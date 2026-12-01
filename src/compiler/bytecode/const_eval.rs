@@ -13,6 +13,8 @@ impl<'a> BytecodeCompiler<'a> {
                 if h.root.is_none() && h.path.len() == 1 && h.path[0].selects.is_empty() {
                     if let Some(v) = self.local_const_vars.get(&h.path[0].name.name) {
                         v.clone()
+                    } else if self.local_var_reg_of(h).is_some() {
+                        return None;
                     } else {
                         self.lookup_param_value(h)?
                     }
@@ -67,14 +69,77 @@ impl<'a> BytecodeCompiler<'a> {
             // §20.8.1: as the interpreter computes it, a 32-bit result, signed
             // as `system_function_result` types it (`$clog2(1) - 1 < 0`).
             ExprKind::SystemCall { name, args } if name == "$clog2" && args.len() == 1 => {
-                let v = self.clog2_const_operand(&args[0])?;
-                let mut r = Value::from_u64(u64::from(clog2_u64(v)), 32);
+                let log = self.fold_clog2(&args[0])?;
+                let mut r = Value::from_u64(u64::from(log), 32);
                 r.is_signed = true;
                 r
             }
             _ => return None,
         };
         (!v.has_xz() && !v.is_real).then_some(v)
+    }
+
+    /// §11.4.3 Table 11-4: `left ** right` folded as the Pow insn computes
+    /// it: the base widened to the operation width `opw` (unsigned when the
+    /// expression is) and the exponent self-determined. The base must be a
+    /// simple operand: a context-determined operator inside it (`4'd8 +
+    /// 4'd8`, `~4'd0`) is evaluated at the context width, which a
+    /// self-determined fold does not reproduce, and a negative one would
+    /// need to know whether its leaves extend signed. Those stay at run time.
+    pub(super) fn fold_power(
+        &mut self,
+        left: &Expression,
+        right: &Expression,
+        opw: u32,
+        unsigned: bool,
+    ) -> Option<Value> {
+        fn simple(e: &Expression) -> bool {
+            match &e.kind {
+                ExprKind::Paren(inner) => simple(inner),
+                ExprKind::Number(_)
+                | ExprKind::Ident(_)
+                | ExprKind::MemberAccess { .. }
+                | ExprKind::SystemCall { .. } => true,
+                ExprKind::Unary {
+                    op: UnaryOp::Minus | UnaryOp::Plus,
+                    operand,
+                } => simple(operand),
+                _ => false,
+            }
+        }
+        if !simple(left) {
+            return None;
+        }
+        let mut base = self.fold_power_operand(left)?;
+        let exp = self.fold_power_operand(right)?;
+        if base.width < opw {
+            if base.width == 0
+                || base.get_bit(base.width as usize - 1) != xezim_core::value::LogicBit::Zero
+            {
+                return None;
+            }
+            base = base.resize_for_assign(opw);
+        }
+        if unsigned {
+            base.is_signed = false;
+        }
+        Some(base.power(&exp))
+    }
+
+    /// A `fold_const` operand of `**`, reading an unrolled `foreach` index
+    /// as the `int` it is (§12.7.3).
+    fn fold_power_operand(&mut self, e: &Expression) -> Option<Value> {
+        if let ExprKind::Ident(h) = &e.kind
+            && h.root.is_none()
+            && let [seg] = h.path.as_slice()
+            && seg.selects.is_empty()
+            && let Some(&k) = self.const_var_binds.get(seg.name.name.as_str())
+        {
+            let mut v = Value::from_u64(u64::from(k as u32), 32);
+            v.is_signed = true;
+            return Some(v);
+        }
+        self.fold_const(e)
     }
 
     /// §6.20.2, §7.2.1: a member of a struct-typed parameter (`Cfg.LW`) is a
@@ -118,8 +183,9 @@ impl<'a> BytecodeCompiler<'a> {
             return None;
         }
         let pv = self.lookup_param_value(h)?;
-        let (_, fields) = self.packed_struct_layout_for_hier(h)?;
-        let &(_, off, w) = fields.iter().find(|(n, _, _)| n == member)?;
+        let (_, layout) = self.packed_struct_layout_for_hier(h)?;
+        let f = layout.get(member)?;
+        let (off, w) = (f.offset, f.width);
         if w == 0 || off.checked_add(w)? > pv.width {
             return None;
         }
@@ -181,24 +247,23 @@ impl<'a> BytecodeCompiler<'a> {
             }
             // §20.8.1: `$clog2` of a constant is a constant (`a[$clog2(N)-1:3]`).
             ExprKind::SystemCall { name, args } if name == "$clog2" && args.len() == 1 => {
-                Some(i64::from(clog2_u64(self.clog2_const_operand(&args[0])?)))
+                Some(i64::from(self.fold_clog2(&args[0])?))
             }
             _ => self.eval_const_expr(e).map(|v| v as i64),
         }
     }
 
     /// §20.8.1: the operand of a `$clog2` that folds, as the unsigned value
-    /// the interpreter's `$clog2` reads: a literal at its full value up to 64
-    /// bits (`64'h1_0000_0000`, which `eval_const_expr` would narrow to 32), a
-    /// parameter, or an unrolled loop's index, optionally in parentheses.
+    /// the interpreter's `$clog2` reads: a full-width literal, a parameter,
+    /// or an unrolled loop's index, optionally in parentheses.
     /// An operator expression is self-determined (§11.6.1: `8'hff + 8'h01` is
     /// 0, `64'd1 << 33` keeps bit 33), which neither `eval_const_bound`
     /// (64-bit integers) nor `eval_const_expr` (32 bits) models, so it keeps
     /// the interpreter's call. So does a frame local that hides a parameter
-    /// (§23.9), and an x/z or wider than 64-bit value.
-    fn clog2_const_operand(&self, e: &Expression) -> Option<u64> {
+    /// (§23.9), and an x/z value.
+    fn fold_clog2(&self, e: &Expression) -> Option<u32> {
         let v = match &e.kind {
-            ExprKind::Paren(inner) => return self.clog2_const_operand(inner),
+            ExprKind::Paren(inner) => return self.fold_clog2(inner),
             ExprKind::Number(n) => self.eval_number_static(n)?,
             ExprKind::Ident(h)
                 if h.root.is_none() && h.path.len() == 1 && h.path[0].selects.is_empty() =>
@@ -206,7 +271,7 @@ impl<'a> BytecodeCompiler<'a> {
                 let name = h.path[0].name.name.as_str();
                 // A `foreach` index is an `int` (§12.7.3).
                 if let Some(&k) = self.const_var_binds.get(name) {
-                    return Some(u64::from(k as u32));
+                    return Some(Value::from_u64(u64::from(k as u32), 32).clog2_unsigned());
                 }
                 match self.local_const_vars.get(name) {
                     Some(v) => v.clone(),
@@ -216,10 +281,10 @@ impl<'a> BytecodeCompiler<'a> {
             }
             _ => return None,
         };
-        if v.has_xz() || v.is_real || v.width > 64 {
+        if v.has_xz() || v.is_real {
             return None;
         }
-        v.to_u64()
+        Some(v.clog2_unsigned())
     }
 
     pub(super) fn eval_const_expr(&self, e: &Expression) -> Option<u32> {

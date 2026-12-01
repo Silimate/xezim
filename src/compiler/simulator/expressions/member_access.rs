@@ -415,7 +415,19 @@ impl Simulator {
         if let Some(v) = self.try_read_whole_struct_class_prop(expr) {
             return v;
         }
-        // §7.3.2 tagged-union member read (`t.Valid`).
+        // §7.3.2 tagged-union member read (`t.Valid`, `arr[i].Val`, `ip.Jmp.JmpC.addr`).
+        if self.design_has_tagged_unions() {
+            let full = Expression::new(
+                ExprKind::MemberAccess {
+                    expr: expr.clone(),
+                    member: member.clone(),
+                },
+                member.span,
+            );
+            if let Some(v) = self.read_tagged_union_member_chain(&full) {
+                return v;
+            }
+        }
         if let ExprKind::Ident(h) = &expr.kind {
             if h.path.len() == 1 && self.active_union_tag.contains_key(&h.path[0].name.name) {
                 let (base, m) = (h.path[0].name.name.clone(), member.name.clone());
@@ -578,27 +590,24 @@ impl Simulator {
                 }
                 return v;
             }
-            if let Some(fields) = self.module.packed_struct_fields.get(&base_flat).cloned() {
-                if let Some((_, off, w)) =
-                    fields.iter().find(|(m, _, _)| *m == member.name).cloned()
-                {
-                    if let Some(cur) = self.get_local_or_signal(&base_flat) {
-                        let mut out = Value::zero(w.max(1));
-                        for i in 0..w {
-                            out.set_bit(i as usize, cur.get_bit((off + i) as usize));
-                        }
-                        if w == 64 && self.union_real_member(&base_flat, &member.name) {
-                            return Self::union_real_read(out);
-                        }
-                        // §7.2.1: a 2-state member of a 4-state struct.
-                        if out.has_xz()
-                            && !self.mixed_packed_vars.is_empty()
-                            && self.packed_member_two_state(&base_flat, &member.name)
-                        {
-                            out = out.to_two_state();
-                        }
-                        return out;
+            if let Some((off, w)) = self.module.packed_struct_fields.get(&base_flat).and_then(|fs| {
+                fs.iter()
+                    .find(|(m, _, _)| *m == member.name)
+                    .map(|&(_, o, w)| (o, w))
+            }) {
+                if let Some(cur) = self.get_local_or_signal(&base_flat) {
+                    let mut out = cur.range_select((off + w - 1) as usize, off as usize);
+                    if w == 64 && self.union_real_member(&base_flat, &member.name) {
+                        return Self::union_real_read(out);
                     }
+                    // §7.2.1: a 2-state member of a 4-state struct.
+                    if out.has_xz()
+                        && !self.mixed_packed_vars.is_empty()
+                        && self.packed_member_two_state(&base_flat, &member.name)
+                    {
+                        out = out.to_two_state();
+                    }
+                    return out;
                 }
             }
         }
@@ -635,6 +644,63 @@ impl Simulator {
         // A nonexistent struct element reads its member defaults.
         if let Some(v) = self.missing_struct_elem_member(expr, &member.name) {
             return v;
+        }
+        // Unpacked-struct element member read (`arr[i].field` for assoc,
+        // dynamic/queue, or fixed unpacked-struct arrays): must run BEFORE
+        // `self.eval_expr(expr)` + packed layout guessing below, because an
+        // OOB element read of a single-field 32-bit unpacked struct returns
+        // a 32-bit `x` whose width happens to match the struct width.
+        if let ExprKind::Index {
+            expr: idx_base,
+            index,
+        } = &expr.kind
+        {
+            if let ExprKind::Ident(hier) = &idx_base.kind {
+                let mut an = self.resolve_hier_name(hier);
+                if let Some(scoped) = self.instance_assoc_member(&an) {
+                    an = std::borrow::Cow::Owned(scoped);
+                } else if !self.is_associative_array(&an)
+                    && !self.module.dynamic_arrays.contains(&*an)
+                    && !self.module.arrays.contains_key(&*an)
+                {
+                    // Through an object handle (`c.slices[0].path`).
+                    an = std::borrow::Cow::Owned(self.resolve_locator_storage(&an));
+                }
+                if self.is_associative_array(&an) {
+                    let idx_val = self.eval_expr(index);
+                    let key_str = self.assoc_key_str(&an, &idx_val);
+                    let target = format!("{}[{}].{}", an, key_str, member.name);
+                    if let Some(v) = self.get_signal_value_by_name(&target) {
+                        return v;
+                    }
+                } else if (self.module.dynamic_arrays.contains(&*an)
+                    || self.module.arrays.contains_key(&*an))
+                    && self.queue_elem_struct(&an).is_some()
+                {
+                    let an_owned = an.into_owned();
+                    let Some(i) = self.eval_expr(index).to_index() else {
+                        return self
+                            .unpacked_struct_member_oob_default(&an_owned, &member.name)
+                            .unwrap_or_else(|| Value::new(1));
+                    };
+                    let target = format!("{}[{}].{}", an_owned, i, member.name);
+                    if let Some(v) = self.get_signal_value_by_name(&target) {
+                        return v;
+                    }
+                    let is_oob = if self.module.dynamic_arrays.contains(&an_owned) {
+                        i < 0 || (i as u64) >= self.get_queue_size(&an_owned)
+                    } else if let Some(&(lo, hi, _)) = self.module.arrays.get(&an_owned) {
+                        i < lo || i > hi
+                    } else {
+                        false
+                    };
+                    if is_oob {
+                        return self
+                            .unpacked_struct_member_oob_default(&an_owned, &member.name)
+                            .unwrap_or_else(|| Value::new(1));
+                    }
+                }
+            }
         }
         {
             let base_val = self.eval_expr(expr);
@@ -697,6 +763,18 @@ impl Simulator {
                             });
                             if mreal {
                                 v.is_real = true;
+                            }
+                            if v.has_xz()
+                                && !self.mixed_packed_vars.is_empty()
+                                && let Some(flat) = self.flat_member_name(expr)
+                                && let Some((root, prefix)) = flat.split_once('.')
+                            {
+                                let field = format!("{prefix}.{}", member.name);
+                                if self.packed_member_two_state(root, &field) {
+                                    let signed = v.is_signed;
+                                    v = v.to_two_state();
+                                    v.is_signed = signed;
+                                }
                             }
                             return v;
                         }
@@ -779,12 +857,11 @@ impl Simulator {
                     .module
                     .packed_struct_fields
                     .get(&*base_name)
-                    .cloned()
                     .map(|fs| {
-                        fs.into_iter()
+                        fs.iter()
                             .map(|(n, o, w)| {
-                                let fr = *real_fields.get(&n).unwrap_or(&false);
-                                (n, o, w, fr)
+                                let fr = *real_fields.get(n).unwrap_or(&false);
+                                (n.clone(), *o, *w, fr)
                             })
                             .collect()
                     });
@@ -979,64 +1056,32 @@ impl Simulator {
                 if !self.local_stack.is_empty() {
                     if let Some(locals) = self.local_stack.last() {
                         if let Some(struct_val) = locals.get(base_name) {
-                            if let Some(fields) =
-                                self.module.packed_struct_fields.get(base_name).cloned()
+                            if let Some((off, w)) = self
+                                .module
+                                .packed_struct_fields
+                                .get(base_name)
+                                .and_then(|fs| {
+                                    fs.iter()
+                                        .find(|(m, _, _)| m == &member.name)
+                                        .map(|&(_, o, w)| (o, w))
+                                })
                             {
-                                if let Some((_, off, w)) =
-                                    fields.iter().find(|(m, _, _)| m == &member.name).cloned()
-                                {
-                                    return struct_val
-                                        .range_select((off + w - 1) as usize, off as usize);
+                                let mut out = struct_val
+                                    .range_select((off + w - 1) as usize, off as usize);
+                                if self.struct_member_signed(base_name, &member.name) {
+                                    out.is_signed = true;
                                 }
+                                if out.has_xz()
+                                    && !self.mixed_packed_vars.is_empty()
+                                    && self.packed_member_two_state(base_name, &member.name)
+                                {
+                                    let signed = out.is_signed;
+                                    out = out.to_two_state();
+                                    out.is_signed = signed;
+                                }
+                                return out;
                             }
                         }
-                    }
-                }
-            }
-        }
-        // Associative-array element struct-member read:
-        // `assoc[key].field` (element = unpacked struct). Mirror of the
-        // assign-side handler — reads the dotted signal
-        // `assoc[keystr].field`. Guarded by signal presence, so a
-        // class-handle element (`rtab[nm].method`/`.prop`) where no such
-        // signal exists correctly falls through to the handle path.
-        if let ExprKind::Index {
-            expr: idx_base,
-            index,
-        } = &expr.kind
-        {
-            if let ExprKind::Ident(hier) = &idx_base.kind {
-                let mut an = self.resolve_hier_name(hier);
-                if let Some(scoped) = self.instance_assoc_member(&an) {
-                    an = std::borrow::Cow::Owned(scoped);
-                } else if !self.is_associative_array(&an)
-                    && !self.module.dynamic_arrays.contains(&*an)
-                    && !self.module.arrays.contains_key(&*an)
-                {
-                    // Through an object handle (`c.slices[0].path`).
-                    an = std::borrow::Cow::Owned(self.resolve_locator_storage(&an));
-                }
-                if self.is_associative_array(&an) {
-                    let idx_val = self.eval_expr(index);
-                    let key_str = self.assoc_key_str(&an, &idx_val);
-                    let target = format!("{}[{}].{}", an, key_str, member.name);
-                    if let Some(v) = self.get_signal_value_by_name(&target) {
-                        return v;
-                    }
-                } else if (self.module.dynamic_arrays.contains(&*an)
-                    || self.module.arrays.contains_key(&*an))
-                    && self.queue_elem_struct(&an).is_some()
-                {
-                    // Same leaf read for a DYNAMIC/fixed collection of
-                    // unpacked structs reached through an instance
-                    // scope (`<h>#slices[0].path`) — the bare
-                    // flattened name misses the storage, so a
-                    // class-member `slices[t].path` read x while the
-                    // write (fixed above) landed correctly.
-                    let i = self.eval_expr(index).to_u64().unwrap_or(0);
-                    let target = format!("{}[{}].{}", an, i, member.name);
-                    if let Some(v) = self.get_signal_value_by_name(&target) {
-                        return v;
                     }
                 }
             }
@@ -1059,11 +1104,15 @@ impl Simulator {
                 }
             }
             field_path.reverse();
-            let mut indices: Vec<u64> = Vec::new();
+            let mut indices: Vec<i64> = Vec::new();
+            let mut invalid_idx = false;
             let root_name: Option<String> = loop {
                 match &cur_expr.kind {
                     ExprKind::Index { expr: b, index } => {
-                        indices.push(self.eval_expr(index).to_u64().unwrap_or(0));
+                        match self.eval_expr(index).to_index() {
+                            Some(i) => indices.push(i),
+                            None => invalid_idx = true,
+                        }
                         cur_expr = b.as_ref();
                     }
                     // Same bare-name fallback as the write side: a
@@ -1097,6 +1146,10 @@ impl Simulator {
                             segs.push(self.resolve_hier_name(h).into_owned());
                             segs.reverse();
                             break Some(segs.join("."));
+                        } else if let Some(flat_c) = self.flat_member_name(c) {
+                            segs.push(flat_c);
+                            segs.reverse();
+                            break Some(segs.join("."));
                         }
                         break None;
                     }
@@ -1104,62 +1157,95 @@ impl Simulator {
                 }
             };
             if let Some(arr_name) = root_name {
-                if !indices.is_empty() {
+                if !indices.is_empty() || invalid_idx {
                     indices.reverse();
-                    if let Some(fields) = self.module.packed_struct_fields.get(&arr_name).cloned() {
-                        let field_key = field_path.join(".");
-                        if let Some((_, off, w)) =
-                            fields.iter().find(|(m, _, _)| m == &field_key).cloned()
-                        {
-                            let mut elem_name = arr_name.clone();
-                            for i in &indices {
-                                elem_name.push_str(&format!("[{}]", i));
-                            }
-                            if let Some(sig) = self.get_signal_value_by_name(&elem_name) {
-                                return sig.range_select((off + w - 1) as usize, off as usize);
-                            }
-                            // §7.4.2: PACKED array of packed structs —
-                            // `arr[i]` is a bit SLICE of one backing
-                            // vector, not a signal of its own, so the
-                            // `elem_name` lookup above finds nothing.
-                            // The write path already had this fallback;
-                            // without it here the read silently returned
-                            // the default, so a correctly-stored value
-                            // read back as 0 (and `$bits` as 32).
-                            //
-                            // `struct_w` comes from the field layout, NOT
-                            // `packed_signal_elem_widths[arr_name]`: that
-                            // is the width of an element of the OUTERMOST
-                            // dimension, which for `t [0:0][1:0]` is the
-                            // whole `[1:0]` sub-array rather than one
-                            // struct.
-                            let struct_w =
-                                fields.iter().map(|(_, o, fw)| o + fw).max().unwrap_or(0);
-                            let dims = self.module.packed_full_dims.get(&arr_name).cloned();
-                            // A package parameter (`p::ENC[f].man_bits` in a
-                            // class method reaches here as `p.ENC`) is no
-                            // signal: read its value from the parameters.
-                            if struct_w > 0
-                                && let Some(slot) =
-                                    Self::flatten_packed_slot(&indices, dims.as_deref())
-                                && let Some(sig) =
-                                    self.get_local_or_signal(&arr_name).or_else(|| {
-                                        self.module
-                                            .parameters
-                                            .get(&arr_name)
-                                            .or_else(|| {
-                                                self.module
-                                                    .parameters
-                                                    .get(&arr_name.replacen('.', "::", 1))
-                                            })
-                                            .cloned()
-                                    })
+                    let field_key = field_path.join(".");
+                    if let Some((off, w, struct_w)) = self
+                        .module
+                        .packed_struct_fields
+                        .get(&arr_name)
+                        .and_then(|fs| {
+                            let (_, off, w) = fs.iter().find(|(m, _, _)| m == &field_key)?;
+                            let struct_w = fs.iter().map(|(_, o, fw)| o + fw).max().unwrap_or(0);
+                            Some((*off, *w, struct_w))
+                        })
+                    {
+                        let oob_val = |sim: &Self| -> Value {
+                            let mut v = if sim.packed_array_two_state(&arr_name)
+                                || sim.packed_member_two_state(&arr_name, &field_key)
                             {
-                                let lo = slot * struct_w + off;
-                                if lo + w <= sig.width {
-                                    return sig.range_select((lo + w - 1) as usize, lo as usize);
-                                }
+                                Value::zero(w)
+                            } else {
+                                Value::new(w)
+                            };
+                            v.is_signed = sim.struct_member_signed(&arr_name, &field_key);
+                            v
+                        };
+                        if invalid_idx {
+                            return oob_val(self);
+                        }
+                        let mut elem_name = arr_name.clone();
+                        for i in &indices {
+                            elem_name.push('[');
+                            Self::push_i64(&mut elem_name, *i);
+                            elem_name.push(']');
+                        }
+                        if let Some(sig) = self.get_signal_value_by_name(&elem_name) {
+                            let mut v = sig.range_select((off + w - 1) as usize, off as usize);
+                            if self.struct_member_signed(&arr_name, &field_key) {
+                                v.is_signed = true;
                             }
+                            if v.has_xz() && self.packed_member_two_state(&arr_name, &field_key) {
+                                let signed = v.is_signed;
+                                v = v.to_two_state();
+                                v.is_signed = signed;
+                            }
+                            return v;
+                        }
+                        let slot = Self::flatten_packed_slot_iter(
+                            indices.iter().copied(),
+                            self.module
+                                .packed_full_dims
+                                .get(&arr_name)
+                                .map(|d| d.as_slice()),
+                        );
+                        if struct_w > 0
+                            && let Some(slot) = slot
+                            && let Some(sig) =
+                                self.get_local_or_signal(&arr_name).or_else(|| {
+                                    self.module
+                                        .parameters
+                                        .get(&arr_name)
+                                        .or_else(|| {
+                                            self.module
+                                                .parameters
+                                                .get(&arr_name.replacen('.', "::", 1))
+                                        })
+                                        .cloned()
+                                })
+                        {
+                            let lo = slot * struct_w + off;
+                            if lo + w <= sig.width {
+                                let mut v = sig.range_select((lo + w - 1) as usize, lo as usize);
+                                if self.struct_member_signed(&arr_name, &field_key) {
+                                    v.is_signed = true;
+                                }
+                                if v.has_xz()
+                                    && self.packed_member_two_state(&arr_name, &field_key)
+                                {
+                                    let signed = v.is_signed;
+                                    v = v.to_two_state();
+                                    v.is_signed = signed;
+                                }
+                                return v;
+                            }
+                        }
+                        if self.module.arrays.contains_key(&arr_name)
+                            || self.module.dynamic_arrays.contains(&arr_name)
+                            || self.module.packed_full_dims.contains_key(&arr_name)
+                            || self.get_local_or_signal(&arr_name).is_some()
+                        {
+                            return oob_val(self);
                         }
                     }
                 }
@@ -1167,20 +1253,20 @@ impl Simulator {
         }
         if let ExprKind::Ident(hier) = &expr.kind {
             let name = self.resolve_hier_name(hier);
-            if let Some(fields) = self.module.packed_struct_fields.get(&*name).cloned() {
-                if let Some((_, off, w)) =
-                    fields.iter().find(|(m, _, _)| m == &member.name).cloned()
-                {
-                    if let Some(sig) = self.get_local_or_signal(&name) {
-                        let mut v = sig.range_select((off + w - 1) as usize, off as usize);
-                        if w == 64 && self.union_real_member(&name, &member.name) {
-                            return Self::union_real_read(v);
-                        }
-                        if self.struct_member_signed(&name, &member.name) {
-                            v.is_signed = true;
-                        }
-                        return v;
+            if let Some((off, w)) = self.module.packed_struct_fields.get(&*name).and_then(|fs| {
+                fs.iter()
+                    .find(|(m, _, _)| *m == member.name)
+                    .map(|&(_, o, w)| (o, w))
+            }) {
+                if let Some(sig) = self.get_local_or_signal(&name) {
+                    let mut v = sig.range_select((off + w - 1) as usize, off as usize);
+                    if w == 64 && self.union_real_member(&name, &member.name) {
+                        return Self::union_real_read(v);
                     }
+                    if self.struct_member_signed(&name, &member.name) {
+                        v.is_signed = true;
+                    }
+                    return v;
                 }
             }
             if self.is_associative_array(&name) {
@@ -1190,11 +1276,7 @@ impl Simulator {
                     return Self::int_count(count as u64);
                 }
                 if mname == "delete" {
-                    let prefix = format!("{}[", name);
-                    let keys: Vec<String> = self.signals.keys_with_elem_prefix(&prefix);
-                    for k in keys {
-                        self.signals.remove(&k);
-                    }
+                    self.assoc_clear(&name, false);
                     return Value::zero(32);
                 }
                 let qualified = format!("{}.{}", name, mname);

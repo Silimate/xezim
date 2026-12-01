@@ -65,6 +65,8 @@ mod child_decl_init_and_wide_rand;
 mod cli_files;
 #[path = "misc/cli_max_time_units.rs"]
 mod cli_max_time_units;
+#[path = "misc/max_time_end_time.rs"]
+mod max_time_end_time;
 #[path = "misc/command_file_runtime_argv.rs"]
 mod command_file_runtime_argv;
 #[path = "misc/clocked_loop_case_nest_compiled.rs"]
@@ -503,6 +505,8 @@ mod preprocessor_directives;
 mod process_status_name;
 #[path = "misc/pure_fn_loops_compiled.rs"]
 mod pure_fn_loops_compiled;
+#[path = "misc/q_exam_longest_wait.rs"]
+mod q_exam_longest_wait;
 #[path = "misc/queue_ref_formal_shadowing.rs"]
 mod queue_ref_formal_shadowing;
 #[path = "misc/ref_formal_actual_storage.rs"]
@@ -709,3 +713,12 @@ mod relax_wildcard_import_conflict;
 
 #[path = "misc/release_lock.rs"]
 mod release_lock;
+
+#[path = "misc/default_nettype_1635.rs"]
+mod default_nettype_1635;
+
+#[path = "misc/ferror_status.rs"]
+mod ferror_status;
+
+#[path = "misc/power_negative_exp.rs"]
+mod power_negative_exp;

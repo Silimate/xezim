@@ -555,6 +555,48 @@ impl Simulator {
         }
     }
 
+    /// §6.21, §13.3: the names `wanted` accepts that a task (of the module,
+    /// a package, an interface or a class) declares as a local or a formal.
+    /// A suspended task keeps its frame, and its declarations keep their
+    /// width, signedness and declared type in the tables keyed by the bare
+    /// name, which a frameless process local of the same name is typed by
+    /// too (#1727).
+    pub(super) fn task_frame_names(
+        module: &ElaboratedModule,
+        wanted: &dyn Fn(&str) -> bool,
+    ) -> std::collections::HashSet<String> {
+        let mut out = std::collections::HashSet::new();
+        let mut visit = |td: &crate::ast::decl::TaskDeclaration| {
+            for p in &td.ports {
+                if wanted(&p.name.name) {
+                    out.insert(p.name.name.clone());
+                }
+            }
+            for s in td.items.iter() {
+                Self::for_each_decl_name(s, &mut |n, _| {
+                    if wanted(n) {
+                        out.insert(n.to_string());
+                    }
+                });
+            }
+        };
+        for td in module.tasks.values() {
+            visit(td);
+        }
+        let mut seen: HashSet<usize> = HashSet::default();
+        for cd in module.classes.values() {
+            if !seen.insert(std::sync::Arc::as_ptr(&cd.methods) as usize) {
+                continue;
+            }
+            for m in cd.methods.values() {
+                if let crate::ast::decl::ClassMethodKind::Task(td) = &m.kind {
+                    visit(td);
+                }
+            }
+        }
+        out
+    }
+
     /// Whether `rename_nested_shadowed` may rename anything in `stmt`: some
     /// collection local named like a claimed name or like an earlier local
     /// of the body (a read-only scan, so a body without one is not cloned).
@@ -956,10 +998,19 @@ impl Simulator {
             }
         }
         for assign in &module.continuous_assigns {
-            let mut names = HashSet::default();
-            expr_names(&assign.lhs, &mut names);
-            expr_names(&assign.rhs, &mut names);
-            insert(&names.into_iter().collect::<Vec<_>>(), "");
+            match assign {
+                crate::compiler::elaborate::ContinuousAssignment::PlainLink {
+                    lhs, rhs, ..
+                } => {
+                    insert(&[lhs.to_string(), rhs.to_string()], "");
+                }
+                crate::compiler::elaborate::ContinuousAssignment::Full(f) => {
+                    let mut names = HashSet::default();
+                    expr_names(&f.lhs, &mut names);
+                    expr_names(&f.rhs, &mut names);
+                    insert(&names.into_iter().collect::<Vec<_>>(), "");
+                }
+            }
         }
         for assign in &module.pending_cont_assign {
             let mut names = HashSet::default();
@@ -2101,29 +2152,18 @@ impl Simulator {
                 sv.declared_names.push(nm.to_string());
                 // §13.5 / §25.9: a variable of any type hides a key left under
                 // its name by an enclosing or a caller's binding too.
-                if (d.dimensions.is_empty() && self.is_virtual_iface_type(data_type))
-                    || self.vif_local_names.contains(nm)
+                let alias_hit = self
+                    .local_iface_aliases
+                    .last_mut()
+                    .and_then(Option::as_deref_mut)
+                    .and_then(|f| f.bindings.remove(nm));
+                if alias_hit.is_some()
+                    || (d.dimensions.is_empty() && self.is_virtual_iface_type(data_type))
                 {
                     // §6.21 / §25.9: hiding a variable also hides its binding.
                     // Values alone cannot restore the enclosing vif after a
                     // nested block has rebound or cleared the same bare name.
-                    if let Some(aliases) = self.local_iface_aliases.last_mut() {
-                        sv.vif_aliases.push((nm.to_string(), aliases.remove(nm)));
-                    }
-                    let mut keys = vec![format!("__vif_local__{nm}")];
-                    if let Some(th) = self
-                        .this_stack
-                        .last()
-                        .copied()
-                        .flatten()
-                        .filter(|&h| h != 0)
-                    {
-                        keys.push(format!("__vif_local__{th}#{nm}"));
-                    }
-                    for key in keys {
-                        let saved = self.signals.remove(&key);
-                        sv.vif_slots.push((key, saved));
-                    }
+                    sv.vif_aliases.push((nm.to_string(), alias_hit));
                 }
                 let type_changes = match self.module.var_decl_types.get(nm) {
                     Some(old) => !Self::dt_trivially_equal(old, data_type),
@@ -2203,7 +2243,6 @@ impl Simulator {
         // The statics the block's variables hid are visible again.
         // Each goes back at its position, which `static_mark` relies on.
         self.unhide_statics(sv.static_hidden.take());
-        let forked = self.next_pid != sv.pid_mark;
         for s in stmts {
             let (data_type, declarators) = match &s.kind {
                 StatementKind::VarDecl {
@@ -2239,9 +2278,7 @@ impl Simulator {
                         .map(|pos| ld.remove(pos))
                 });
                 if let Some((_, key)) = gone {
-                    if !forked {
-                        self.cleanup_dyn_storage(&key);
-                    }
+                    self.cleanup_dyn_storage(&key);
                 }
             }
         }
@@ -2255,25 +2292,21 @@ impl Simulator {
                 ld.extend(sv.dyn_shadowed);
             }
         }
-        if let Some(aliases) = self.local_iface_aliases.last_mut() {
-            for (name, previous) in sv.vif_aliases {
-                match previous {
-                    Some(bound) => {
-                        aliases.insert(name, bound);
-                    }
-                    None => {
-                        aliases.remove(&name);
-                    }
-                }
-            }
-        }
-        for (key, previous) in sv.vif_slots {
+        for (name, previous) in sv.vif_aliases {
             match previous {
-                Some(value) => {
-                    self.signals.insert(key, value);
+                Some(bound) => {
+                    if let Some(aliases) = self.local_vif_frame_mut() {
+                        aliases.bindings.insert(name, bound);
+                    }
                 }
                 None => {
-                    self.signals.remove(&key);
+                    if let Some(aliases) = self
+                        .local_iface_aliases
+                        .last_mut()
+                        .and_then(Option::as_deref_mut)
+                    {
+                        aliases.bindings.remove(&name);
+                    }
                 }
             }
         }
@@ -3074,9 +3107,9 @@ impl Simulator {
             } => contains(then_stmt) || else_stmt.as_deref().is_some_and(contains),
             Case { items, .. } => items.iter().any(|item| contains(&item.stmt)),
             RandCase { items } => items.iter().any(|(_, stmt)| contains(stmt)),
+            ForeachTail(ft) => contains(&ft.body),
             For { body, .. }
             | Foreach { body, .. }
-            | ForeachTail { body, .. }
             | While { body, .. }
             | DoWhile { body, .. }
             | Repeat { body, .. }
@@ -3142,7 +3175,7 @@ impl Simulator {
         if !needs_frame {
             return None;
         }
-        let key = (declaration, call_span.start, call_span.end);
+        let key = (declaration, call_span.start as usize, call_span.end as usize);
         if let Some((_, frame)) = self.task_frame_cache.get(&key) {
             if let Some(frame) = frame {
                 return Some(frame.clone());
@@ -3170,7 +3203,11 @@ impl Simulator {
         tm: &Arc<crate::ast::decl::ClassMethod>,
         call_span: crate::ast::Span,
     ) -> Arc<[Statement]> {
-        let key = (Arc::as_ptr(tm) as usize, call_span.start, call_span.end);
+        let key = (
+            Arc::as_ptr(tm) as usize,
+            call_span.start as usize,
+            call_span.end as usize,
+        );
         if let Some((_, f)) = self.class_task_frame_cache.get(&key) {
             return f.clone();
         }
@@ -3196,7 +3233,7 @@ impl Simulator {
         kind: u8,
         first: &Statement,
     ) -> Arc<[Statement]> {
-        let key = (pid, body.span.start, body.span.end, i, kind);
+        let key = (pid, body.span.start as usize, body.span.end as usize, i, kind);
         if let Some(cont) = self.forever_cont_cache.get(&key) {
             return cont.clone();
         }
@@ -3312,6 +3349,9 @@ impl Simulator {
                         let cached = self.forever_sens_cache.get(&key).cloned();
                         let (resolved, is_clk_ev) = match cached {
                             Some(c) => c,
+                            None if self.event_needs_indexed_class_waiter(event) => {
+                                (Vec::new(), false)
+                            }
                             None => {
                                 let sens = if is_star {
                                     self.star_sens_from_body(tbody, true)
@@ -3807,14 +3847,26 @@ impl Simulator {
                 span,
             )
         };
+        let xz_lit = |span| {
+            Expression::new(
+                ExprKind::Number(NumberLiteral::Integer {
+                    size: Some(1),
+                    signed: false,
+                    base: NumberBase::Binary,
+                    value: "x".to_string(),
+                    cached_val: crate::ast::cache::LiteralCache::new(Some((0u64, 1u64, 1u32))),
+                }),
+                span,
+            )
+        };
         // A STRING key (`aa["name"] <= v`, or a string variable) must not be
         // folded into a decimal literal — the associative key would change.
         // Same for wide (>64-bit) keys, which are string-keyed in disguise
         // (`pool#(string,…)`). Those indices keep their expression; §10.4.2
         // staleness only bites loop/temp variables, which are integral.
-        let freezable = |sim: &mut Self, idx: &Expression| -> Option<i64> {
+        let freezable = |sim: &mut Self, idx: &Expression| -> Option<Expression> {
             match &idx.kind {
-                ExprKind::StringLiteral(_) => return None,
+                ExprKind::StringLiteral(_) | ExprKind::Dollar => return None,
                 ExprKind::Ident(h) => {
                     let n = sim.resolve_hier_name(h);
                     if sim.string_signals.contains(&*n) {
@@ -3827,18 +3879,30 @@ impl Simulator {
             if v.is_real || v.width > 64 {
                 return None;
             }
-            // An x/z bound must NOT freeze into a literal: `to_i64` masks the
-            // unknown bits away, so `i = 'hx; x[i +: 2] <= 2'b11` froze to
-            // `x[0 +: 2]` and wrote the low bits. Leaving the expression alone
-            // lets the apply-time path see the x and discard the write (§11.5.1).
+            // §10.4.2 + §11.5.1: an x/z bound evaluated in the NBA schedule
+            // phase must freeze as x rather than keeping the mutable variable,
+            // so overwriting the index variable afterward cannot retarget the
+            // write during NBA apply.
             if v.has_xz() {
-                return None;
+                return Some(xz_lit(idx.span));
             }
-            v.to_i64()
+            v.to_i64().map(|n| lit(n, idx.span))
         };
         match &e.kind {
             ExprKind::Index { expr, index } => {
                 let base = self.freeze_lvalue_indices(expr);
+                if let Some(dt) = self.assoc_struct_key_type_for_expr(expr) {
+                    let frozen_idx = self
+                        .freeze_struct_key_expr(index, &dt)
+                        .unwrap_or_else(|| Expression::new(ExprKind::AssignmentPattern(Vec::new()), index.span));
+                    return Expression::new(
+                        ExprKind::Index {
+                            expr: Box::new(base),
+                            index: Box::new(frozen_idx),
+                        },
+                        e.span,
+                    );
+                }
                 // Same `$` bound the apply-time path installs, so a frozen
                 // `q[$]` literal is the queue's last index and not u64::MAX.
                 let qbound = if Self::expr_contains_dollar(index) {
@@ -3849,23 +3913,18 @@ impl Simulator {
                 if let Some(b) = qbound {
                     self.dollar_bound.push(b);
                 }
-                let frozen_idx = freezable(self, index);
+                let frozen_idx = if Self::expr_contains_dollar(index) && qbound.is_none() {
+                    None
+                } else {
+                    freezable(self, index)
+                };
                 if qbound.is_some() {
                     self.dollar_bound.pop();
                 }
-                let Some(iv) = frozen_idx else {
-                    return Expression::new(
-                        ExprKind::Index {
-                            expr: Box::new(base),
-                            index: index.clone(),
-                        },
-                        e.span,
-                    );
-                };
                 Expression::new(
                     ExprKind::Index {
                         expr: Box::new(base),
-                        index: Box::new(lit(iv, index.span)),
+                        index: Box::new(frozen_idx.unwrap_or_else(|| index.as_ref().clone())),
                     },
                     e.span,
                 )
@@ -3877,23 +3936,22 @@ impl Simulator {
                 right,
             } => {
                 let base = self.freeze_lvalue_indices(expr);
-                let (Some(lv), Some(rv)) = (freezable(self, left), freezable(self, right)) else {
-                    return Expression::new(
-                        ExprKind::RangeSelect {
-                            expr: Box::new(base),
-                            kind: *kind,
-                            left: left.clone(),
-                            right: right.clone(),
-                        },
-                        e.span,
-                    );
+                let frozen_left = if Self::expr_contains_dollar(left) {
+                    None
+                } else {
+                    freezable(self, left)
+                };
+                let frozen_right = if Self::expr_contains_dollar(right) {
+                    None
+                } else {
+                    freezable(self, right)
                 };
                 Expression::new(
                     ExprKind::RangeSelect {
                         expr: Box::new(base),
                         kind: *kind,
-                        left: Box::new(lit(lv, left.span)),
-                        right: Box::new(lit(rv, right.span)),
+                        left: Box::new(frozen_left.unwrap_or_else(|| left.as_ref().clone())),
+                        right: Box::new(frozen_right.unwrap_or_else(|| right.as_ref().clone())),
                     },
                     e.span,
                 )
@@ -3960,11 +4018,16 @@ impl Simulator {
             _ => return None,
         };
         if let Some(bound) = self
-            .local_iface_aliases
-            .last()
-            .and_then(|frame| frame.get(prop))
+            .local_vif_frame()
+            .and_then(|frame| frame.bindings.get(prop))
         {
+            if bound.is_empty() {
+                return None;
+            }
             return Some(format!("{}.{}", bound, member.name));
+        }
+        if self.local_stack.last().is_some_and(|l| l.contains_key(prop)) {
+            return None;
         }
         let this_h = self.this_stack.last().copied().flatten()?;
         let cls_name = self
@@ -4172,14 +4235,20 @@ impl Simulator {
                 };
                 if let Some(prop) = vif_prop_name {
                     {
-                        // Check `local_iface_aliases` first (task formal arg vif).
-                        if let Some(frame) = self.local_iface_aliases.last() {
-                            if let Some(bound) = frame.get(prop).cloned() {
-                                let target = format!("{}.{}", bound, member.name);
-                                if let Some(&id) = self.signal_name_to_id.get(target.as_str()) {
-                                    return Some(id);
-                                }
+                        // Check `local_vif_frame` first (formal/local vif shadows `this`).
+                        if let Some(bound) = self
+                            .local_vif_frame()
+                            .and_then(|frame| frame.bindings.get(prop))
+                            .cloned()
+                        {
+                            if bound.is_empty() {
+                                return None;
                             }
+                            let target = format!("{}.{}", bound, member.name);
+                            return self.signal_name_to_id.get(target.as_str()).copied();
+                        }
+                        if self.local_stack.last().is_some_and(|l| l.contains_key(prop)) {
+                            return None;
                         }
                         // Check `virtual_iface_bindings` via `this_stack`.
                         if let Some(Some(this_h)) = self.this_stack.last().copied() {
@@ -4608,12 +4677,7 @@ impl Simulator {
     /// (a nested member is a flattened key of its own, so the split points
     /// are tried from the longest base down).
     fn packed_nba_flat_slice(&self, flat: &str) -> Option<(String, u32, u32)> {
-        for (i, _) in flat
-            .match_indices('.')
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-        {
+        for (i, _) in flat.rmatch_indices('.') {
             let (b, prefix) = (&flat[..i], &flat[i + 1..]);
             let Some(layout) = self.module.packed_struct_fields.get(b) else {
                 continue;
@@ -4629,10 +4693,14 @@ impl Simulator {
     /// a task formal (`local_iface_aliases`) or a class property of the
     /// running method's `this` (`virtual_iface_bindings`).
     fn nba_vif_bound_instance(&self, head: &str) -> Option<String> {
-        if let Some(frame) = self.local_iface_aliases.last() {
-            if let Some(bound) = frame.get(head) {
-                return Some(bound.clone());
-            }
+        if let Some(bound) = self
+            .local_vif_frame()
+            .and_then(|frame| frame.bindings.get(head))
+        {
+            return (!bound.is_empty()).then(|| bound.clone());
+        }
+        if self.local_stack.last().is_some_and(|l| l.contains_key(head)) {
+            return None;
         }
         if let Some(Some(this_h)) = self.this_stack.last().copied() {
             let cls_name = self
@@ -4707,6 +4775,15 @@ impl Simulator {
             let mut reuse = entries;
             reuse.clear();
             self.packed_nba = reuse;
+        }
+        if !self.packed_wide_nba.is_empty() {
+            let entries = std::mem::take(&mut self.packed_wide_nba);
+            for (eid, val) in &entries {
+                self.packed_store_value(*eid, val);
+            }
+            let mut reuse = entries;
+            reuse.clear();
+            self.packed_wide_nba = reuse;
         }
 
         // §4.9.4: commit matured future-time NBAs first — they were scheduled
@@ -4911,6 +4988,17 @@ impl Simulator {
         }
     }
 
+    /// Queue a wide (`> 64`-bit) NBA into a packed-arena cell.
+    pub(super) fn queue_packed_wide_nba(&mut self, eid: usize, val: Value) {
+        if let Some(e) = self.packed_wide_nba.iter_mut().find(|(i, _)| *i == eid) {
+            e.1 = val;
+        } else if self.packed.read(eid) != val {
+            self.packed_wide_nba.push((eid, val));
+        } else {
+            self.prof_nba_elided += 1;
+        }
+    }
+
     /// A whole-signal update queued behind a partial one
     /// (`nba_behind_queued_partial`). Out of line, so the `nba_fast` commit
     /// loop keeps `apply_nba_entry` inlined.
@@ -4929,8 +5017,7 @@ impl Simulator {
         // Defensive landing for a packed-arena id: the per-signal table
         // indexing below cannot take one (it would index far out of bounds).
         if is_packed_id(entry.signal_id) {
-            let (v, x) = entry.value.raw_bits();
-            self.packed_store(entry.signal_id, v, x);
+            self.packed_store_value(entry.signal_id, &entry.value);
             return;
         }
         let id = entry.signal_id;

@@ -734,6 +734,7 @@ impl Simulator {
         // `dist` geometry memoized under a stable constraint-item pointer.
         self.dist_geometry_memo.borrow_mut().clear();
         self.push_local_frame(HashMap::default());
+        self.local_iface_aliases.push(None);
         self.method_local_base.push(self.local_stack.len() - 1);
         let scopes = std::mem::take(&mut self.constraint_scopes);
         // §18.5.9: a sub-object's solve extends the chain of the call that
@@ -773,6 +774,7 @@ impl Simulator {
         }
         self.constraint_scopes = scopes;
         self.method_local_base.pop();
+        self.local_iface_aliases.pop();
         self.pop_local_frame();
         r
     }
@@ -875,7 +877,7 @@ impl Simulator {
                     let enum_t = class_def
                         .properties
                         .get(prop)
-                        .and_then(|sig| sig.type_name.clone())
+                        .and_then(|sig| sig.type_name.as_deref().cloned())
                         .filter(|tn| self.module.enum_members.contains_key(tn));
                     // A member typed by a class (a handle, or a collection of
                     // handles) holds object references, not random values.
@@ -960,7 +962,7 @@ impl Simulator {
                             }
                         }
                         if let Some(tn) = &sig.type_name {
-                            prop_type_names.insert(prop.clone(), tn.clone());
+                            prop_type_names.insert(prop.clone(), tn.to_string());
                             // §7.4.1: the DECLARED type keeps the packed
                             // dimensions written before the declarator
                             // (`cand_t [0:2] a`); the type name alone is one
@@ -1714,22 +1716,18 @@ impl Simulator {
                 if is_coll {
                     if self.is_associative_array(&coll_name) {
                         // Associative array: iterate the stored keys.
-                        let prefix = format!("{}[", coll_name);
-                        let keys: Vec<String> = self
-                            .signals
-                            .keys_with_elem_prefix(&prefix)
-                            .into_iter()
-                            .filter(|k| k.ends_with(']'))
-                            .map(|k| k[prefix.len()..k.len() - 1].to_string())
-                            .collect();
+                        let keys = self.assoc_top_level_keys(&coll_name);
                         for key in keys {
                             // §18.8: an element handle whose rand_mode is
                             // off keeps its object as it is.
                             if rand_disabled.contains(&format!("{}[{}]", p, key)) {
                                 continue;
                             }
-                            if let Some(v) =
-                                self.get_signal_value_by_name(&format!("{}[{}]", coll_name, key))
+                            if let Some(v) = self
+                                .assoc_get_by_canon(&coll_name, &key)
+                                .or_else(|| {
+                                    self.get_signal_value_by_name(&format!("{}[{}]", coll_name, key))
+                                })
                             {
                                 let sub = v.to_u64().unwrap_or(0) as usize;
                                 if sub != 0
@@ -2018,7 +2016,7 @@ impl Simulator {
             // must land the target INSIDE its declared range, not just satisfy
             // the one item they are looking at (§18.5.12 — the constraint set is
             // solved as a whole).
-            self.rand_ranges = prop_allowed_ranges.clone();
+            self.replace_rand_ranges(prop_allowed_ranges.clone());
 
             // Second pass: identify equality "assignments"
             let mut assignments: HashMap<String, Expression> = HashMap::default();
@@ -2557,7 +2555,7 @@ impl Simulator {
                     let rank = if con.name.name == "__inline__" {
                         (0, usize::MAX, ii)
                     } else {
-                        (constraint_depth[bi], con.span.start, ii)
+                        (constraint_depth[bi], con.span.start as usize, ii)
                     };
                     let wins = match soft_rank.get(&v) {
                         None => true,
@@ -4329,7 +4327,7 @@ impl Simulator {
                 }
                 let (lo, hi) = self.inst_fixed_bounds(cdef, handle, prop, (lo, hi));
                 let scoped = format!("{}#{}", handle, prop);
-                self.module.arrays.insert(scoped.clone(), (lo, hi, w));
+                class_metadata!(self.module.arrays, insert(scoped.clone(), (lo, hi, w)));
                 // §6.8: x for a 4-state element type.
                 let fill = self.class_bound_array_fill(cdef, handle, prop, w);
                 let su = self
@@ -4427,7 +4425,7 @@ impl Simulator {
             || ps
                 .type_name
                 .as_ref()
-                .is_some_and(|t| self.module.classes.contains_key(t))
+                .is_some_and(|t| self.module.classes.contains_key(t.as_str()))
             || cd.queue_properties.contains_key(prop)
             || cd.assoc_properties.contains_key(prop)
             || cd.array_properties.contains_key(prop)

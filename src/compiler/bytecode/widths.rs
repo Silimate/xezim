@@ -222,9 +222,41 @@ impl<'a> BytecodeCompiler<'a> {
             // sizes the right-hand side before the compiled store.
             ExprKind::MemberAccess { .. } => self
                 .packed_const_member_path_target(lhs)
-                .map_or(32, |(_, _, _, _, w)| w),
+                .map(|(_, _, _, _, w)| w)
+                .or_else(|| self.packed_elem_member_width(lhs))
+                .unwrap_or(32),
             _ => 32,
         }
+    }
+
+    /// §7.2.1, §10.7: the width of a member of a packed-struct ELEMENT
+    /// selected with any index (`arr[k].m`, `q[i].hdr.len`): the layout entry
+    /// of the member path in the element type. Without it such a target
+    /// sized its right-hand side at 32 bits, and a wider member lost its
+    /// upper bits (`arr[k].addr = 64'h1234_5678_9abc_def0` stored
+    /// `'h9abcdef0`).
+    fn packed_elem_member_width(&self, lhs: &Expression) -> Option<u32> {
+        let mut path: Vec<&str> = Vec::new();
+        let mut cur = lhs;
+        while let ExprKind::MemberAccess { expr, member } = &cur.kind {
+            path.push(member.name.as_str());
+            cur = expr;
+        }
+        if !matches!(cur.kind, ExprKind::Index { .. }) {
+            return None;
+        }
+        while let ExprKind::Index { expr, .. } = &cur.kind {
+            cur = expr;
+        }
+        let ExprKind::Ident(hier) = &cur.kind else {
+            return None;
+        };
+        path.reverse();
+        let (_, layout) = self.packed_struct_layout_for_hier(hier)?;
+        layout
+            .get(&path.join("."))
+            .map(|f| f.width)
+            .filter(|&w| w > 0)
     }
 
     /// LRM §11.6.1 SELF-determined width — max-of-operands with NO carry
@@ -419,8 +451,11 @@ impl<'a> BytecodeCompiler<'a> {
                 sign
             }
             // §11.5, §13.4.1: a function call has its return type's sign.
-            ExprKind::Call { func, .. } => {
-                if let Some((_, signed)) = self.class_method_return_type(func) {
+            ExprKind::Call { func, args } => {
+                if let Some((_, signed)) = self
+                    .coll_count_return_type(func, args)
+                    .or_else(|| self.class_method_return_type(func))
+                {
                     return Some(signed);
                 }
                 let ExprKind::Ident(h) = &func.kind else {
@@ -448,10 +483,8 @@ impl<'a> BytecodeCompiler<'a> {
                 let ExprKind::Ident(hier) = &root.kind else {
                     return None;
                 };
-                let (key, fields) = self.packed_struct_layout_for_hier(hier)?;
-                if !fields.iter().any(|(name, _, _)| name == &member.name) {
-                    return None;
-                }
+                let (key, layout) = self.packed_struct_layout_for_hier(hier)?;
+                layout.get(&member.name)?;
                 self.packed_member_signed(&key, &member.name)
                     .or_else(|| self.packed_member_signed(&Self::hier_raw_name(hier), &member.name))
             }
@@ -952,7 +985,9 @@ impl<'a> BytecodeCompiler<'a> {
                 // §11.6.1: a function call is as wide as its return type; its
                 // arguments are sized by the formals, not by the call's
                 // context (`f(16'(a))` with an 8-bit result is 8 bits).
-                if let Some((w, _)) = self.class_method_return_type(func)
+                if let Some((w, _)) = self
+                    .coll_count_return_type(func, args)
+                    .or_else(|| self.class_method_return_type(func))
                     && w > 0
                 {
                     return w;
@@ -1070,6 +1105,7 @@ impl<'a> BytecodeCompiler<'a> {
                     // comparing 0 < 0. The plan's element-width fact
                     // (`coll_elem_widths`) is the missing table.
                     .or_else(|| self.member_elem_plan_width_of(hier))
+                    .or_else(|| self.member_coll_elem_width(base))
                     .unwrap_or(1),
                 // issue-301: a select INTO a member-collection element
                 // (`arr[i][2]` on `bit [8:0][7:0] arr[3]`) — the width is
@@ -1093,6 +1129,9 @@ impl<'a> BytecodeCompiler<'a> {
                         .or_else(|| self.member_elem_plan_width(&member.name, true))
                         .unwrap_or(1)
                 }
+                // A collection reached through a handle has the element
+                // width of the receiver's declared class.
+                ExprKind::MemberAccess { .. } => self.member_coll_elem_width(base).unwrap_or(1),
                 _ => 1,
             },
             ExprKind::Replication { count, exprs } => {

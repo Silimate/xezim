@@ -42,6 +42,7 @@ pub(super) mod vpi {
     pub const RELEASE_FLAG: c_int = 6;
 
     // vpi_get properties.
+    pub const DEF_NET_TYPE: c_int = 13;
     pub const UNDEFINED: c_int = -1;
     pub const TYPE: c_int = 1;
     pub const NAME: c_int = 2;
@@ -855,7 +856,11 @@ fn vpi_module_handle(sim: &Simulator, inst_idx: isize) -> *mut libc::c_void {
             .next()
             .unwrap_or(&inst.path)
             .to_string();
-        (leaf, vpi_full_name(sim, &inst.path), inst.def_name.clone())
+        (
+            leaf,
+            vpi_full_name(sim, &inst.path),
+            inst.def_name.to_string(),
+        )
     };
     VpiHandle {
         kind: VpiKind::Module,
@@ -881,7 +886,7 @@ pub(super) fn vpi_scope_path(sim: &Simulator, h: &VpiHandle) -> String {
     if h.inst_idx < 0 {
         String::new()
     } else {
-        sim.module.instances[h.inst_idx as usize].path.clone()
+        sim.module.instances[h.inst_idx as usize].path.to_string()
     }
 }
 
@@ -1820,6 +1825,14 @@ pub extern "C" fn vpi_get(property: libc::c_int, handle: *mut libc::c_void) -> l
     let Some(h) = (unsafe { vpi_deref(handle) }) else {
         return vpi::UNDEFINED;
     };
+    // §37.3: this property is available for source and compiled designs.
+    if property == vpi::DEF_NET_TYPE && h.kind == VpiKind::Module {
+        return try_active_sim("vpi_get", |sim| {
+            vpi_model::default_net_type(sim, h.inst_idx)
+        })
+        .flatten()
+        .unwrap_or(vpi::UNDEFINED);
+    }
     // VPI object model (vpi_model.rs): the properties of every object it
     // knows, including the declared type.
     let model = match vpi_model::get_static(property, h) {
@@ -2111,7 +2124,7 @@ fn dpi_scope_timescale(sim: &Simulator, scope: *mut libc::c_void) -> (i32, i32) 
     let def = if rel.is_empty() || name == sim.module.name {
         sim.module.name.clone()
     } else if let Some(inst) = sim.instance_by_path(&rel) {
-        inst.def_name.clone()
+        inst.def_name.to_string()
     } else if sim.module.module_timescale_exp.contains_key(name.as_str()) {
         name
     } else {

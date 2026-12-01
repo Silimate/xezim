@@ -251,6 +251,7 @@ fn print_usage() {
         eprintln!("  --relax-{}  Accept, with a warning: {}.", f.name, f.help);
         eprintln!("                   Also enabled by {}=1.", f.env);
     }
+    eprintln!("  --verilog-2005-initializers  Run .v module variable declaration assignments at time zero.");
     eprintln!("  --keywords <ver> Keyword set outside `begin_keywords` regions (§22.14):");
     eprintln!("                   1364-1995 ... 1800-2023, each also with -noconfig.");
     eprintln!("                   Also XEZIM_KEYWORDS=<ver>.");
@@ -331,6 +332,9 @@ fn print_usage() {
     eprintln!("                   as --dpi-lib");
     eprintln!("  --show-env-avail Print every XEZIM_* environment variable with a description");
     eprintln!("  --vpi-lib <so>   Load a VPI module and run its vlog_startup_routines (-m)");
+    eprintln!("  --vpi-net-drivers  With --compile -o and no DPI/VPI library or C file named: keep each");
+    eprintln!("                   net driver's own value in the image, so that a VPI deposit made when");
+    eprintln!("                   the image runs holds until a driver's value changes");
     eprintln!("  --x-warn         Warn when a signal holding a valid 0/1 value takes an x bit");
     eprintln!("                   after time 0, naming the signal, its instance/module and its");
     eprintln!("                   drivers. Signals x/z from the start are never reported.");
@@ -794,13 +798,18 @@ fn push_plus_libext(arg: &str, lib_exts: &mut Option<Vec<String>>) {
 }
 
 /// The opt-in relaxations (`--relax-<name>`, one per `xezim::relax_flags()`
-/// entry: the parser's and the lint's), `--no-config-keywords` and `--keywords=<ver>`
+/// entry: the parser's and the lint's), `--no-config-keywords`, `--keywords=<ver>`,
+/// and legacy Verilog initializers.
 /// (#608, #622-#629). True when `flag` is one of them.
 fn handle_relax_flag(flag: &str) -> bool {
     if let Some(name) = flag.strip_prefix("--relax-")
         && let Some(f) = xezim::relax_flags().find(|f| f.name == name)
     {
         f.set(true);
+        return true;
+    }
+    if flag == "--verilog-2005-initializers" {
+        xezim_core::elaborate::set_verilog_2005_initializers(true);
         return true;
     }
     if flag == "--no-config-keywords" {
@@ -1888,13 +1897,14 @@ fn strip_duplicate_unit_typedefs(
         if td.forward || matches!(td.data_type, xezim::ast::types::DataType::Void(_)) {
             continue;
         }
+        let (start, end) = (td.span.start as usize, td.span.end as usize);
         if !seen.insert(td.name.name.clone())
-            && td.span.start < td.span.end
-            && td.span.end <= text.len()
-            && text.is_char_boundary(td.span.start)
-            && text.is_char_boundary(td.span.end)
+            && start < end
+            && end <= text.len()
+            && text.is_char_boundary(start)
+            && text.is_char_boundary(end)
         {
-            spans.push((td.span.start, td.span.end, td.name.name.clone()));
+            spans.push((start, end, td.name.name.clone()));
         }
     }
     if spans.is_empty() {
@@ -2445,6 +2455,7 @@ fn run_main() -> i32 {
     let mut upf_files: Vec<String> = Vec::new();
     let mut dpi_libs: Vec<String> = Vec::new();
     let mut vpi_libs: Vec<String> = Vec::new();
+    let mut vpi_net_drivers = false;
     let mut module_timescale_args: Vec<String> = Vec::new();
     let mut plusargs: Vec<String> = Vec::new();
     let mut direct_plusarg_positions: Vec<usize> = Vec::new();
@@ -3458,6 +3469,9 @@ fn run_main() -> i32 {
                     vpi_libs.push(args[i].clone());
                 }
             }
+            // Keep each net driver's own value in a compiled image that is
+            // written without a foreign library (§38.34).
+            "--vpi-net-drivers" => vpi_net_drivers = true,
             // Implementation-defined extension: assign a time unit/precision to
             // module definitions that have no explicit source-level timescale.
             "--module-timescale" => {
@@ -4389,80 +4403,62 @@ suppressed but the explicit SDF annotation still applies."
     }
 
     if mode == Mode::Compile {
-        let mut total_desc = 0;
-        let mut total_err = 0;
-        let mut total_warn = 0;
-
-        for (fi, (label, source)) in file_labels
-            .iter()
-            .zip(preprocessed_sources.iter())
-            .enumerate()
-        {
-            xezim::progress_status(&format!(
-                "[{}] parsing {}/{}: {}",
-                if mode == Mode::Parse {
-                    "parse"
-                } else {
-                    "compile"
-                },
-                fi + 1,
-                file_labels.len(),
-                label.rsplit('/').next().unwrap_or(label)
-            ));
-            let tokens = xezim::lexer::Lexer::new(source).tokenize();
-            let mut parser = sv_parser::parse::Parser::new(tokens);
-            let source_ast = parser.parse_source_text();
-            let diags = parser.diagnostics().to_vec();
-            drop(parser);
-            report_parse_diagnostics(&diags, source, line_maps[fi].as_ref(), label);
-            total_desc += source_ast.descriptions.len();
-            total_err += diags
-                .iter()
-                .filter(|d| d.severity == xezim::diagnostics::Severity::Error)
-                .count();
-            total_warn += diags
-                .iter()
-                .filter(|d| d.severity == xezim::diagnostics::Severity::Warning)
-                .count();
-        }
-        xezim::progress_clear();
-        println!(
-            "Parsed {} file(s): {} descriptions, {} errors, {} warnings",
-            preprocessed_sources.len(),
-            total_desc,
-            total_err,
-            total_warn
-        );
-        if total_err > 0 {
-            std::process::exit(1);
-        }
-
         // §9.4.5 intra-assignment delay canonicalization — keep the compiled
         // artifact consistent with the simulate path (see xezim::intra_delay):
-        // rewrite the PREPROCESSED texts too, so a delay spliced in by
+        // rewrite in-place without cloning unchanged files, and reuse the
+        // front-end preprocessing pass when no raw source changed instead of
+        // holding duplicate preprocessed copies or parsing every file twice
+        // (#721).
+        let mut any_src_changed = false;
+        for s in sources.iter_mut() {
+            if let std::borrow::Cow::Owned(rewritten) =
+                xezim::intra_delay::rewrite_intra_assignment_delays_cow(s)
+            {
+                *s = rewritten;
+                any_src_changed = true;
+            }
+        }
+        let mut pre = if !any_src_changed && dump_merged_sv.is_none() {
+            pp_state.texts = std::mem::take(&mut preprocessed_sources);
+            pp_state.line_maps = std::mem::take(&mut line_maps);
+            pp_state
+        } else {
+            if dump_merged_sv.is_none() {
+                preprocessed_sources.clear();
+                preprocessed_sources.shrink_to_fit();
+            }
+            line_maps.clear();
+            line_maps.shrink_to_fit();
+            xezim_core::preprocess_design(&sources, &source_files, &include_dirs, &defines)
+        };
+        // Rewrite the PREPROCESSED texts too, so a delay spliced in by
         // `include or a macro is a timing control here as well (#567).
-        let sources: Vec<String> = sources
-            .iter()
-            .map(|s| xezim::intra_delay::rewrite_intra_assignment_delays(s))
-            .collect();
-        let mut pre = xezim_core::preprocess_design(&sources, &source_files, &include_dirs, &defines);
         for t in pre.texts.iter_mut() {
-            let rewritten = xezim::intra_delay::rewrite_intra_assignment_delays(t);
-            if rewritten != *t {
+            if let std::borrow::Cow::Owned(rewritten) =
+                xezim::intra_delay::rewrite_intra_assignment_delays_cow(t)
+            {
                 *t = rewritten;
             }
         }
-        // A saved image can be loaded later with a VPI or DPI library (§38.34).
+        // Drop the raw source buffers before parsing and elaboration — `pre`
+        // already holds the preprocessed texts, line maps, and raw line counts
+        // (#721).
+        drop(sources);
+        // §38.34: a deposit on a driven net holds until a driver's value
+        // changes, which needs each driver's own value kept apart. That is a
+        // signal and an assignment more per net driver, so an image written
+        // without a foreign library keeps them only on request (#721).
         xezim_core::elaborate::set_vpi_net_drivers(
-            _output_file.is_some() || !vpi_libs.is_empty() || !dpi_libs.is_empty(),
+            vpi_net_drivers
+                || !vpi_libs.is_empty()
+                || !dpi_libs.is_empty()
+                || !foreign.is_empty(),
         );
-        match xezim_core::parse_and_elaborate_multi_preprocessed(
-            &sources,
+        match xezim_core::parse_and_elaborate_preprocessed_owned(
+            pre,
             top_module.as_deref(),
             &include_dirs,
-            &source_files,
             &defines,
-            Some(pre),
         ) {
             Ok((_defs, mut elab)) => {
                 // Second-pass `should_fail` lint (additive — does not alter the
@@ -4495,21 +4491,34 @@ suppressed but the explicit SDF annotation still applies."
                     print_design_summary(&_defs, &elab);
                     print_resource_usage(compile_wall_start);
                 }
+                if std::env::var_os("XEZIM_MEM_CENSUS").is_some() {
+                    xezim::print_elab_census(&elab);
+                }
                 emit_run_stats(report_mode, compile_wall_start, None);
                 // §6.21: keep compiled artifacts consistent with the simulate
                 // path — re-issue static initializers that call simulation-time
                 // system functions as time-0 assignments (issue #26).
                 xezim::defer_static_syscall_inits(&_defs, &mut elab);
                 if let Some(ref out) = _output_file {
-                    // The serialized artifact format flattens always_blocks /
-                    // initial_blocks / continuous_assigns; pending_* are
-                    // `#[serde(skip)]` and would be silently dropped.
-                    // Materialize before serialize so the artifact is complete.
-                    elab.materialize_pending();
                     // The language choice (`-sv`) is part of the design: a
                     // `.v` file's declaration assignments become time-0
                     // processes now, and the loaded artifact keeps them.
                     xezim::compiler::Simulator::seal_verilog_decl_inits(&mut elab);
+                    // Release the parsed AST, scope trees, and skipped
+                    // preprocessed texts/line maps before streaming the
+                    // elaborated module into the artifact (#721).
+                    drop(_defs);
+                    preprocessed_sources.clear();
+                    preprocessed_sources.shrink_to_fit();
+                    elab.source_texts.clear();
+                    elab.source_texts.shrink_to_fit();
+                    elab.source_line_maps.clear();
+                    elab.source_line_maps.shrink_to_fit();
+                    // The library texts serve only the VPI object model,
+                    // which an artifact without sources does not build.
+                    elab.adopted_libs.clear();
+                    xezim_core::scope_tree::clear();
+                    xezim_core::release_free_memory();
                     match xezim::write_compiled(&elab, out) {
                         Ok(()) => println!("Wrote compiled artifact to {}", out),
                         Err(e) => {

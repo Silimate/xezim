@@ -19,6 +19,8 @@ mod array_of_module_instances;
 mod bind_audit;
 #[path = "hierarchy/bind_directive_basic.rs"]
 mod bind_directive_basic;
+#[path = "hierarchy/bound_instance_scope_args.rs"]
+mod bound_instance_scope_args;
 #[path = "hierarchy/bind_static_init_syscall_scope.rs"]
 mod bind_static_init_syscall_scope;
 #[path = "hierarchy/bind_in_module.rs"]
@@ -39,6 +41,8 @@ mod c910_scoped_cont_assign;
 mod class_method_hier_subroutine_calls;
 #[path = "hierarchy/colliding_actual_child_body.rs"]
 mod colliding_actual_child_body;
+#[path = "hierarchy/constant_inside_generate.rs"]
+mod constant_inside_generate;
 #[path = "hierarchy/default_nettype_inferred_ports.rs"]
 mod default_nettype_inferred_ports;
 #[path = "hierarchy/defparam_upward_paths.rs"]
@@ -165,6 +169,10 @@ mod nonansi_wildcard_placeholders;
 mod nonzero_lsb_port_select;
 #[path = "hierarchy/null_ports_lib_defines_nowarn.rs"]
 mod null_ports_lib_defines_nowarn;
+#[path = "hierarchy/omitted_port_warning.rs"]
+mod omitted_port_warning;
+#[path = "hierarchy/review_omitted_port_warning.rs"]
+mod review_omitted_port_warning;
 #[path = "hierarchy/package_scoped_vars_and_methods.rs"]
 mod package_scoped_vars_and_methods;
 #[path = "hierarchy/packed_port_formal_type.rs"]
@@ -575,7 +583,15 @@ mod top_ansi_packed_ports;
 mod signed_port_unsigned_actual;
 #[path = "hierarchy/generate_nettype_drivers.rs"]
 mod generate_nettype_drivers;
+#[path = "hierarchy/generate_output_port_drivers.rs"]
+mod generate_output_port_drivers;
 #[path = "hierarchy/instance_array_packed_actual_slices_1488.rs"]
 mod instance_array_packed_actual_slices_1488;
 #[path = "hierarchy/package_imports_in_instances_1530.rs"]
 mod package_imports_in_instances_1530;
+#[path = "hierarchy/identity_net_time0_update_1532.rs"]
+mod identity_net_time0_update_1532;
+#[path = "hierarchy/struct_array_variable_ports.rs"]
+mod struct_array_variable_ports;
+#[path = "hierarchy/typedef_instance_scope.rs"]
+mod typedef_instance_scope;

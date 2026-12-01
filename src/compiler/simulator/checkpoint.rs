@@ -51,8 +51,13 @@ use serde::ser::{SerializeSeq, Serializer};
 // Wide partial NBA profiling retains separate quiet and cloned counts.
 // §16.14.6: Simulator::delay_pids and ::delay_resumed, SvaClockedSite::tick_time.
 // §6.21: BlockScopeSave::static_hidden keeps each hidden static's position.
+// Per-frame VifAliasFrame, prop_vif_bindings, pending_vif_return, and LoopVarSnapshot replace flat vif keys.
+// Dynamic dependency masks, their controller tables and wide case-selector offsets.
+// §7.2-§7.10: Simulator::assoc_tables, ::queue_elem_ids, ::detached_qref_vals, ::next_qref_id,
+// ::mixed_local_two_state, ::tagged_union_strings, ::packed_seg_deps / ::packed_seg_dirty /
+// ::dirty_packed_segs and 2-D, N-D and wide packed-memory cells.
 // Downstream assertion counts and coverage state accompany upstream's scheduler state.
-const MAGIC: &[u8; 8] = b"XZCKPT\x00\x25";
+const MAGIC: &[u8; 8] = b"XZCKPT\x00\x2a";
 
 #[derive(Default)]
 struct Session {
@@ -165,6 +170,22 @@ fn restored(n: u32) -> Option<Arc<[Statement]>> {
     with(|s| s.restored.get(n as usize).map(|(l, _)| l.clone()))
 }
 
+/// Pack a 64-bit runtime `ForeachTail` body pointer id into the two `u32`
+/// halves of a synthetic `StatementKind::Null` marker's `Span` (#721).
+pub(in crate::compiler::simulator) fn encode_foreach_body_id(id: usize) -> crate::ast::Span {
+    let raw = id as u64;
+    crate::ast::Span {
+        start: raw as u32,
+        end: (raw >> 32) as u32,
+    }
+}
+
+/// Unpack a 64-bit runtime `ForeachTail` body pointer id from its synthetic
+/// `StatementKind::Null` marker's `Span`.
+pub(in crate::compiler::simulator) fn decode_foreach_body_id(span: crate::ast::Span) -> usize {
+    (((span.end as u64) << 32) | (span.start as u64)) as usize
+}
+
 /// §12.7.3: a `foreach` loop suspended in its body resumes through a
 /// `ForeachTail` whose body is a marker holding the address of the loop's
 /// body statement (see `run_process_stmts`). Point the markers of a list read
@@ -174,12 +195,12 @@ fn rewrite_markers(list: &mut Arc<[Statement]>) {
         return;
     };
     for st in stmts.iter_mut() {
-        if let StatementKind::ForeachTail { body, .. } = &mut st.kind
-            && matches!(body.kind, StatementKind::Null)
-            && body.span.end == 0
+        if let StatementKind::ForeachTail(ft) = &mut st.kind
+            && matches!(ft.body.kind, StatementKind::Null)
         {
-            match with(|s| s.remap.get(&body.span.start).copied()) {
-                Some(new) => body.span.start = new,
+            let old = decode_foreach_body_id(ft.body.span);
+            match with(|s| s.remap.get(&old).copied()) {
+                Some(new) => ft.body.span = encode_foreach_body_id(new),
                 None => with(|s| s.unresolved += 1),
             }
         }
@@ -949,6 +970,8 @@ impl Simulator {
         // Open handles of a `$restart` close first.
         self.flush_file_writes();
         self.file_handles.clear();
+        self.file_errors.clear();
+        self.last_fopen_error = None;
         let mut fields: std::collections::VecDeque<_> = file.fields.into();
         with_session(|| -> Result<(), String> {
             let (_, b) = fields.pop_front().ok_or("the checkpoint ends early")?;
@@ -1007,9 +1030,18 @@ impl Simulator {
             }
             Ok(())
         })?;
+        self.signals.rebuild_owner_index();
+        self.rebuild_class_metadata_keys();
+        self.rebuild_mailbox_put_index();
         self.reopen_files(file.files)?;
         self.unresolved_force_count = self.active_force_exprs.iter()
             .filter(|entry| entry.has_unresolved_reads).count();
+        if !self.active_force_exprs.is_empty()
+            && self.active_force_signal_epochs.len() < self.signal_table.len()
+        {
+            self.active_force_signal_epochs
+                .resize(self.signal_table.len(), 0);
+        }
         // §10.6.2: the writers index is built from the restored entry table.
         self.comb_writer_index = None;
         // Caches keyed by an address in the run that wrote the checkpoint.
@@ -1022,6 +1054,11 @@ impl Simulator {
         self.lazy_initial.clear();
         // #1149: the listed-once bits of the restored deferred reads.
         self.rebuild_deferred_proc_seen();
+        // A run that disables dynamic masking must remove the saved masks
+        // and restore the fused gate entries before rebuilding its routes.
+        if !self.ctl_on {
+            self.ctl_revert();
+        }
         // Rebuild the derived edge routes and gate queues together after restore.
         self.gate_lane_valid = false;
         self.build_mux_guards();
@@ -1218,6 +1255,7 @@ checkpoint_state!(
     active_force_skips,
     active_task_pids,
     active_union_tag,
+    tagged_union_strings,
     adopted_pids,
     annex_n_seed,
     any_struct_formal_markers,
@@ -1239,9 +1277,17 @@ checkpoint_state!(
     assoc_elem_colls,
     assoc_keys_cache,
     assoc_static_keys_cache,
+    assoc_tables,
+    detached_qref_vals,
+    next_qref_id,
+    queue_elem_ids,
     await_waiters,
     bit_sens_pending,
     block_scope_saves,
+    case_ctl,
+    case_ctl_by_entry,
+    case_ctl_dsts,
+    case_ctl_rearm_pending,
     cg_event_waiters,
     cg_heap,
     cg_instance_event_waiters,
@@ -1318,6 +1364,10 @@ checkpoint_state!(
     condition_waiters,
     constraint_mode_disabled,
     cross_block_wakeup_count,
+    ctl_dsts,
+    ctl_gates,
+    ctl_rearm_pending,
+    ctl_sig,
     current_auto_task,
     current_pid,
     current_scope,
@@ -1512,6 +1562,10 @@ checkpoint_state!(
     output,
     p_top_level,
     packed,
+    packed_wide_nba,
+    packed_seg_deps,
+    packed_seg_dirty,
+    dirty_packed_segs,
     packed_array_copy_values,
     packed_blocking_fill_collapses,
     par_cal_seq_insns,
@@ -1578,6 +1632,7 @@ checkpoint_state!(
     program_pid_scope,
     program_pids,
     prop_raw_ty_cache,
+    prop_vif_bindings,
     prop_width_memo,
     queue_elem_moves,
     queue_frame_saves,
@@ -1671,6 +1726,7 @@ checkpoint_state!(
     struct_root_names_built,
     stuck_clock_aborted,
     sva_preponed,
+    sva_preponed_names,
     sva_preponed_slot,
     sva_sites,
     sync_name_pool,
@@ -1693,13 +1749,21 @@ checkpoint_state!(
     ts_asleep_edge,
     ts_comb,
     ts_comb_xb,
+    ts_ctl,
+    ts_ctl_by_entry,
+    ts_ctl_dsts,
+    ts_ctl_rearm_pending,
     ts_cur_eidx,
     ts_edge,
     ts_edge_abortn,
+    ts_edge_arena,
+    ts_edge_hdr,
+    ts_edge_hdr_tsx,
     ts_edge_xb,
     ts_exec_aborted,
     ts_hdr,
     ts_hdr_tsx,
+    ts_has_overflow,
     ts_last_xbail,
     ts_rec0,
     ts_regs,
@@ -1719,9 +1783,7 @@ checkpoint_state!(
     var_type_args,
     var_typedef_types,
     vc_saved,
-    vif_key_scratch,
-    vif_local_names,
-    vif_return_pending,
+    pending_vif_return,
     vif_tokens_stored,
     viface_var_aliases,
     virtual_iface_bindings,
@@ -1743,6 +1805,7 @@ checkpoint_state!(
     module.assoc_defaults,
     module.assoc_elem_widths,
     module.assoc_index_widths,
+    module.assoc_key_struct_types,
     module.assoc_key_type_names,
     module.associative_arrays,
     module.coll_shapes,
@@ -1761,6 +1824,7 @@ checkpoint_state!(
     module.typedefs,
     module.unpacked_decl_dims,
     module.var_decl_types,
+    module.wildcard_assoc_arrays,
 );
 
 /// `XEZIM_CKPT_AUDIT=<file>`: the digest of each field of the simulator,

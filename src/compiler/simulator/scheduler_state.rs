@@ -95,7 +95,7 @@ pub(super) struct AwaitWaiter {
 #[derive(Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct TsHdr {
     pub(super) off: u32,
-    /// Stream length (13 bits) | executor kind (3 bits, `TS_HDR_KIND_SHIFT`);
+    /// Stream length (12 bits) | executor kind (4 bits, `TS_HDR_KIND_SHIFT`);
     /// kind 0 = no arena stream. Eight bytes per entry keeps twice as many
     /// headers per cache line as the unpacked form did — the header load is
     /// the first touch of every settle evaluation.
@@ -103,7 +103,7 @@ pub(super) struct TsHdr {
     pub(super) num_regs: u16,
 }
 
-pub(super) const TS_HDR_KIND_SHIFT: u32 = 13;
+pub(super) const TS_HDR_KIND_SHIFT: u32 = 12;
 
 pub(super) const TS_HDR_LEN_MAX: usize = (1 << TS_HDR_KIND_SHIFT) - 1;
 
@@ -282,16 +282,16 @@ pub(super) struct Sensitivity {
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct EdgeFanout {
-    pub(super) posedge: Vec<usize>,
-    pub(super) negedge: Vec<usize>,
+    pub(super) posedge: Box<[u32]>,
+    pub(super) negedge: Box<[u32]>,
     #[serde(skip)]
-    pub(super) posedge_batches: Vec<edges::EdgeBatch>,
+    pub(super) posedge_batches: Box<[edges::EdgeBatch]>,
     #[serde(skip)]
-    pub(super) negedge_batches: Vec<edges::EdgeBatch>,
-    pub(super) anyedge: Vec<usize>,
+    pub(super) negedge_batches: Box<[edges::EdgeBatch]>,
+    pub(super) anyedge: Box<[u32]>,
     /// `@(edge x)` blocks — §9.4.2 LSB edge (posedge OR negedge of bit 0),
     /// NOT the whole-vector change that `anyedge` (`@(x)` level) fires on.
-    pub(super) lsbedge: Vec<usize>,
+    pub(super) lsbedge: Box<[u32]>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -781,10 +781,12 @@ impl NbaFastIndex {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub(super) fn get(&self, id: usize) -> Option<usize> {
         let e = if id < self.dense_entries.len() {
-            self.dense_entries[id]
+            unsafe { *self.dense_entries.get_unchecked(id) }
+        } else if self.sparse_entries.is_empty() {
+            return None;
         } else {
             *self.sparse_entries.get(&id)?
         };

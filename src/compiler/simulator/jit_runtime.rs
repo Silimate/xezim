@@ -11,10 +11,10 @@ pub(super) struct CaseComparison {
 impl Simulator {
     #[inline]
     pub(crate) fn jit_load_signal_slice_xz(&self, id: usize, lo: u32, w: u32) -> u64 {
-        if id >= self.signal_table.len() {
-            return 0;
-        }
-        Self::raw_bits_slice(&self.signal_table[id], lo as u16, w as u16).1
+        self.signal_table
+            .get(id)
+            .filter(|v| lo < v.width)
+            .map_or(0, |v| v.slice_bits_swar(lo as usize, w as usize).1)
     }
 
     /// JIT bridge: Path B X/Z pre-check. Returns true if ANY signal in
@@ -499,7 +499,9 @@ impl Simulator {
                 self.mark_dirty_id(id);
             }
             changed
-        } else if let Some(id) = resolve_array_elem_id(name, &self.array_first_id) {
+        } else if let Some(id) = resolve_array_elem_id(name, &self.array_first_id)
+            .or_else(|| resolve_nd_array_elem_id(name, &self.array_nd_first_id))
+        {
             // Array-element fast path. Required because per-element entries
             // are no longer materialised in signal_name_to_id; without this,
             // every $readmemh element falls into the slow path that runs
@@ -903,7 +905,7 @@ impl Simulator {
                 .or_else(|| cd.queue_properties.get(&name).map(|(w, _)| *w))
                 .or_else(|| cd.assoc_index_props.get(&name).map(|(w, _)| *w));
             let type_name = cd.properties.get(&name).and_then(|s| s.type_name.clone());
-            let whole_w = cd.properties.get(&name).map(|s| s.value.width);
+            let whole_w = cd.properties.get(&name).map(|s| s.value.width());
             if last {
                 return if seg.selects.is_empty() && !indexed_last {
                     whole_w.filter(|w| *w > 0)
@@ -915,8 +917,8 @@ impl Simulator {
                 return None;
             }
             let tn = type_name?;
-            if self.module.classes.contains_key(&tn) {
-                cls = tn;
+            if self.module.classes.contains_key(tn.as_str()) {
+                cls = tn.to_string();
                 i += 1;
                 continue;
             }

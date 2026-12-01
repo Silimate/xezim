@@ -322,6 +322,14 @@ impl<'a> BytecodeCompiler<'a> {
     }
 
     pub(super) fn lookup_param_value(&self, hier: &HierarchicalIdentifier) -> Option<Value> {
+        // §23.9: a loop-local index hides a module parameter of the same name.
+        // Only the typed loop binding may supply its value during unrolling.
+        if hier.root.is_none()
+            && let [seg] = hier.path.as_slice()
+            && self.local_const_vars.contains_key(&seg.name.name)
+        {
+            return None;
+        }
         if let Some(value) = self.method_enum_constant(hier) {
             return Some(value);
         }
@@ -334,6 +342,16 @@ impl<'a> BytecodeCompiler<'a> {
         let raw = Self::hier_raw_cow(hier);
         let raw: &str = &raw;
         if let Some(v) = params.get(raw) {
+            return Some(v.clone());
+        }
+        // §26.3: in the body of an inlined `pkg::f`, a bare name with no bare
+        // parameter entry is `pkg`'s own parameter.
+        if hier.root.is_none()
+            && let [seg] = hier.path.as_slice()
+            && seg.selects.is_empty()
+            && let Some((pkg, _)) = self.inlining_stack.last().and_then(|n| n.rsplit_once("::"))
+            && let Some(v) = params.get(format!("{pkg}::{}", seg.name.name).as_str())
+        {
             return Some(v.clone());
         }
         // §26.3: `pkg::P` (a two-segment path) is the package's own

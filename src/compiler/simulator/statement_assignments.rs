@@ -92,12 +92,115 @@ impl Simulator {
     }
 
     /// Active tag of a tagged-union subject (§7.3.2), if it is one.
-    pub(super) fn subject_union_tag(&self, subject: &Expression) -> Option<String> {
-        if let ExprKind::Ident(h) = &subject.kind {
+    pub(super) fn subject_union_tag(&mut self, subject: &Expression) -> Option<String> {
+        if let Some((hint, _, su)) = self.tagged_union_dt_of_expr(subject) {
+            let v = if let Some(ref n) = hint {
+                self.get_local_or_signal(n)
+                    .unwrap_or_else(|| self.eval_expr(subject))
+            } else {
+                self.eval_expr(subject)
+            };
+            if let Some((_, tag, _, _)) = self.decode_tagged_union_val(&su, &v, hint.as_deref()) {
+                return Some(tag);
+            }
+        }
+        if let ExprKind::Ident(h) = &Self::unparen(subject).kind {
             let n = self.resolve_hier_name(h);
             return self.active_union_tag.get(&*n).cloned();
         }
         None
+    }
+
+    fn match_pattern_val(
+        &mut self,
+        val: &Value,
+        dt: Option<&DataType>,
+        pat: &Pattern,
+        binds: &mut Vec<(String, Value)>,
+        storage_hint: Option<&str>,
+    ) -> bool {
+        match pat {
+            Pattern::Wildcard => true,
+            Pattern::Binding(id) => {
+                binds.push((id.name.clone(), val.clone()));
+                true
+            }
+            Pattern::Expr(e) => {
+                let rhs = self.eval_expr(e);
+                let tw = val.width.max(rhs.width).max(1);
+                let a = val.resize(tw);
+                let b = rhs.resize(tw);
+                a.case_eq(&b).is_true()
+            }
+            Pattern::Tagged { tag, inner } => {
+                let Some(su) = dt.and_then(|d| self.resolve_tagged_su(d)) else {
+                    return false;
+                };
+                let Some((_, active_tag, mw, mdt)) =
+                    self.decode_tagged_union_val(&su, val, storage_hint)
+                else {
+                    return false;
+                };
+                if active_tag != tag.name {
+                    return false;
+                }
+                match inner {
+                    None => true,
+                    Some(ip) => {
+                        let mv = self.extract_tagged_member_value(val, mw, &mdt, storage_hint);
+                        self.match_pattern_val(&mv, Some(&mdt), ip, binds, None)
+                    }
+                }
+            }
+            Pattern::Struct(members) => {
+                let Some(dt) = dt else {
+                    return false;
+                };
+                let DataType::Struct(su) = self.resolve_dt(dt) else {
+                    return false;
+                };
+                // Collect member (name, offset, width, dt) MSB-first matching how the
+                // struct payload was packed into `val`.
+                let mut raw: Vec<(String, u32, DataType)> = Vec::new();
+                for m in &su.members {
+                    let mw = super::elaborate::resolve_type_width(
+                        &m.data_type,
+                        Some(&self.module.parameters),
+                        Some(&self.module.typedefs),
+                    );
+                    for d in &m.declarators {
+                        raw.push((d.name.name.clone(), mw, m.data_type.clone()));
+                    }
+                }
+                let mut fields: Vec<(String, u32, u32, DataType)> = Vec::with_capacity(raw.len());
+                let mut off = 0u32;
+                for (mn, mw, mdt) in raw.into_iter().rev() {
+                    fields.push((mn, off, mw, mdt));
+                    off += mw;
+                }
+                fields.reverse();
+                for (i, (name, sub)) in members.iter().enumerate() {
+                    let target = match name {
+                        Some(id) => fields.iter().find(|(n, _, _, _)| *n == id.name),
+                        None => fields.get(i),
+                    };
+                    let Some((_, foff, fw, fdt)) = target else {
+                        return false;
+                    };
+                    let mut fv = if *fw > 0 {
+                        val.range_select((*foff + *fw - 1) as usize, *foff as usize)
+                    } else {
+                        Value::zero(1)
+                    };
+                    fv.is_signed =
+                        super::elaborate::is_type_signed_resolved(fdt, &self.module.typedef_types);
+                    if !self.match_pattern_val(&fv, Some(fdt), sub, binds, None) {
+                        return false;
+                    }
+                }
+                true
+            }
+        }
     }
 
     /// Test a §12.6 pattern against `subject`, collecting `.v` bindings.
@@ -115,10 +218,32 @@ impl Simulator {
                 true
             }
             Pattern::Tagged { tag, inner } => {
-                // Subject must be a tagged union currently holding this member.
+                if let Some((hint, _, su)) = self.tagged_union_dt_of_expr(subject) {
+                    let v = if let Some(ref n) = hint {
+                        self.get_local_or_signal(n)
+                            .unwrap_or_else(|| self.eval_expr(subject))
+                    } else {
+                        self.eval_expr(subject)
+                    };
+                    let Some((_, active_tag, mw, mdt)) =
+                        self.decode_tagged_union_val(&su, &v, hint.as_deref())
+                    else {
+                        return false;
+                    };
+                    if active_tag != tag.name {
+                        return false;
+                    }
+                    return match inner {
+                        None => true,
+                        Some(ip) => {
+                            let mv =
+                                self.extract_tagged_member_value(&v, mw, &mdt, hint.as_deref());
+                            self.match_pattern_val(&mv, Some(&mdt), ip, binds, None)
+                        }
+                    };
+                }
                 match self.subject_union_tag(subject) {
                     Some(cur) if cur == tag.name => match inner {
-                        // The union's stored value IS the member payload.
                         Some(ip) => self.match_pattern(subject, ip, binds),
                         None => true,
                     },
@@ -128,7 +253,8 @@ impl Simulator {
             Pattern::Expr(e) => {
                 let a = self.eval_expr(subject);
                 let b = self.eval_expr(e);
-                a.case_eq(&b).is_true()
+                let tw = a.width.max(b.width).max(1);
+                a.resize(tw).case_eq(&b.resize(tw)).is_true()
             }
             // §12.6 structure pattern `'{a: .x, b: 3}`: members bind by name
             // when named, positionally otherwise.
@@ -552,11 +678,12 @@ impl Simulator {
         let snap = Self::RET_STRUCT_SNAP;
         if name != snap {
             let w = self.module.arrays.get(name).map_or(32, |t| t.2);
-            self.module.arrays.insert(snap.to_string(), (0, -1, w));
-            self.module.dynamic_arrays.insert(snap.to_string());
-            self.module
-                .var_decl_types
-                .insert(snap.to_string(), DataType::Struct(su.clone()));
+            class_metadata!(self.module.arrays, insert(snap.to_string(), (0, -1, w)));
+            class_metadata!(self.module.dynamic_arrays, insert(snap.to_string()));
+            class_metadata!(
+                self.module.var_decl_types,
+                insert(snap.to_string(), DataType::Struct(su.clone()))
+            );
             for (pos, i) in idx.iter().enumerate() {
                 self.copy_unpacked_struct(&format!("{snap}[{pos}]"), &format!("{name}[{i}]"), su);
             }
@@ -600,6 +727,55 @@ impl Simulator {
         true
     }
 
+    /// §7.4.6 Table 7-1: assign declared member defaults when reading an
+    /// out-of-bounds / missing element of a flat/module unpacked-struct array.
+    /// Class-property collections return `false` so they fall through to
+    /// [`Self::assign_struct_memberwise`].
+    fn try_assign_oob_struct_defaults(
+        &mut self,
+        dst: &str,
+        rvalue: &Expression,
+        su: &crate::ast::types::StructUnionType,
+    ) -> bool {
+        let ExprKind::Index { expr: base_e, .. } = &rvalue.kind else {
+            return false;
+        };
+        if !Self::cond_expr_is_effect_free(base_e, false)
+            || self.class_prop_struct_of(base_e).is_some()
+        {
+            return false;
+        }
+        let Some(bn) = self.flat_member_name(base_e) else {
+            return false;
+        };
+        if bn.contains('#')
+            || self.instance_assoc_member(&bn).is_some()
+            || self.resolve_locator_storage(&bn) != bn
+            || self
+                .this_stack
+                .last()
+                .copied()
+                .flatten()
+                .is_some_and(|h| self.class_prop_struct(h, &bn).is_some())
+        {
+            return false;
+        }
+        if !(self.module.arrays.contains_key(&bn)
+            || self.module.arrays_2d.contains_key(&bn)
+            || self.module.arrays_nd.contains_key(&bn)
+            || self.module.dynamic_arrays.contains(&bn)
+            || self.is_associative_array(&bn))
+        {
+            return false;
+        }
+        let mut leaves = Vec::new();
+        self.unpacked_struct_leaf_defaults(dst, su, 0, &mut leaves);
+        for (k, dv, _) in leaves {
+            self.set_signal_value_by_name(&k, dv);
+        }
+        true
+    }
+
     /// The full path's step after evaluating a call RHS: a collection the
     /// call just returned (`pending_ret_collection`) is copied whole into a
     /// collection target. `true` when the assignment is done.
@@ -627,10 +803,26 @@ impl Simulator {
                 // §7.6: whole-array assignment pairs elements in each
                 // declaration's order, including descending/nonzero ranges.
                 let descending = self.module.descending_arrays.contains(&dst);
-                for pos in 0..=(hi - lo) {
-                    let idx = if descending { hi - pos } else { lo + pos };
-                    if let Some(v) = self.get_signal_value_by_name(&format!("{src}[{pos}]")) {
-                        self.set_signal_value_by_name(&format!("{dst}[{idx}]"), v);
+                if src == Self::RET_STRUCT_SNAP
+                    && let Some(su) = self.queue_elem_struct(&src)
+                {
+                    let avail = self.get_queue_size(&src);
+                    if avail == (hi - lo + 1) as u64 {
+                        for pos in 0..=(hi - lo) {
+                            let idx = if descending { hi - pos } else { lo + pos };
+                            self.copy_unpacked_struct(
+                                &Self::name_with_index(&dst, idx),
+                                &Self::name_with_index(&src, pos),
+                                &su,
+                            );
+                        }
+                    }
+                } else {
+                    for pos in 0..=(hi - lo) {
+                        let idx = if descending { hi - pos } else { lo + pos };
+                        if let Some(v) = self.get_signal_value_by_name(&format!("{src}[{pos}]")) {
+                            self.set_signal_value_by_name(&format!("{dst}[{idx}]"), v);
+                        }
                     }
                 }
             } else {
@@ -722,13 +914,13 @@ impl Simulator {
             // source was a fixed array with another declared range (§7.6).
             // The return side channel supplies size and leaves; collection
             // consumers also need its type and storage classification.
-            self.module.arrays.insert(name.clone(), (0, -1, width));
-            self.module.dynamic_arrays.insert(name.clone());
-            self.module.var_decl_types.insert(name.clone(), data_type);
+            class_metadata!(self.module.arrays, insert(name.clone(), (0, -1, width)));
+            class_metadata!(self.module.dynamic_arrays, insert(name.clone()));
+            class_metadata!(self.module.var_decl_types, insert(name.clone(), data_type));
         } else if name == Self::RET_ASSOC_SNAP {
             // §21.2.1.7: the element type of a returned associative array
             // (an enum prints its labels, a string is quoted).
-            self.module.var_decl_types.insert(name.clone(), data_type);
+            class_metadata!(self.module.var_decl_types, insert(name.clone(), data_type));
         }
         Some(name)
     }
@@ -996,7 +1188,7 @@ impl Simulator {
         // A struct-typed property (declared via typedef) is a real struct
         // copy target, not an integral scalar.
         if let Some(tn) = prop.type_name.as_ref() {
-            if self.module.typedef_types.get(tn).is_some_and(|dt| {
+            if self.module.typedef_types.get(tn.as_str()).is_some_and(|dt| {
                 matches!(
                     Self::resolve_type_ref(dt, &self.module.typedef_types),
                     crate::ast::types::DataType::Struct(_)
@@ -1772,6 +1964,37 @@ impl Simulator {
                 return;
             }
         }
+        // §7.6, §11.3.2: parentheses preserve an unpacked row operand.
+        // Resolve the copy before scalar probes can consume its selector.
+        let rvalue = Self::unparen(rvalue);
+        let row_source = (!self.module.arrays_2d.is_empty() || !self.module.arrays_nd.is_empty())
+            && self.is_fixed_row_select(rvalue);
+        let frozen_rhs = if row_source && Self::is_effect_select_read(rvalue) {
+            self.rewrite_lvalue_index_side_effects(rvalue)
+        } else {
+            None
+        };
+        let rvalue = frozen_rhs.as_ref().unwrap_or(rvalue);
+        if row_source && self.copy_multi_dim_array(lvalue, rvalue) {
+            self.settle_after_proc_write();
+            return;
+        }
+        // §7.6: a fixed class array of unpacked structs copies its fields,
+        // before the collection and scalar paths can consume either operand.
+        if !self.no_class_objects()
+            && matches!(
+                rvalue.kind,
+                ExprKind::Ident(_) | ExprKind::MemberAccess { .. } | ExprKind::Index { .. }
+            )
+            && (self.lvalue_root_is_unpacked_struct_prop(lvalue, true)
+                || self.lvalue_root_is_unpacked_struct_prop(rvalue, true))
+            && Self::operand_chain_effect_free(lvalue)
+            && Self::operand_chain_effect_free(rvalue)
+            && self.copy_multi_dim_array(lvalue, rvalue)
+        {
+            self.settle_after_proc_write();
+            return;
+        }
         if self.assign_class_scalar_row(lvalue, rvalue) {
             self.settle_after_proc_write();
             return;
@@ -1851,6 +2074,74 @@ impl Simulator {
         }
         // §7.4.6, §7.6: a slice of an unpacked array on either side pairs
         // its elements left to right with the other side's (#867).
+        if matches!(rvalue.kind, ExprKind::RangeSelect { .. })
+            && let Some(dst) = self.expr_assoc_name(lvalue).or_else(|| self.pending_coll_dst(lvalue))
+        {
+            let dst_is_dyn =
+                self.module.dynamic_arrays.contains(&dst) || self.class_queue_prop(&dst);
+            let dst_fixed = (!dst_is_dyn)
+                .then(|| self.module.arrays.get(&dst).copied())
+                .flatten();
+            if (dst_is_dyn || (dst_fixed.is_some() && self.queue_elem_struct(&dst).is_some()))
+                && let Some((src, idx, width)) = self.collection_slice_indices(rvalue)
+                && let src_struct = self.queue_elem_struct(&src)
+                && (dst_is_dyn || src_struct.is_some())
+            {
+                // Resolve the source and evaluate its bounds once, before
+                // choosing scalar or member-wise copying.
+                let Some(su) = src_struct else {
+                    let values = self.collection_values_at(&src, &idx, width);
+                    self.set_queue_size(&dst, values.len() as u64);
+                    for (position, value) in values.into_iter().enumerate() {
+                        let value = self.fit_queue_push_elem(&dst, value);
+                        self.set_signal_value_by_name(
+                            &Self::name_with_index(&dst, position as i64),
+                            value,
+                        );
+                    }
+                    self.settle_after_proc_write();
+                    return;
+                };
+                let (copy_src, staged) = if dst == src {
+                    let saved = self.pending_ret_collection.take();
+                    self.snapshot_ret_structs(&src, &idx, &su);
+                    self.pending_ret_collection = saved;
+                    (Self::RET_STRUCT_SNAP, true)
+                } else {
+                    (src.as_str(), false)
+                };
+                if dst_is_dyn {
+                    for (pos, i) in idx.iter().enumerate() {
+                        let si = if staged { pos as i64 } else { *i };
+                        self.copy_unpacked_struct(
+                            &Self::name_with_index(&dst, pos as i64),
+                            &Self::name_with_index(copy_src, si),
+                            &su,
+                        );
+                    }
+                    self.set_queue_size(&dst, idx.len() as u64);
+                } else if let Some((lo, hi, _)) = dst_fixed
+                    && idx.len() as i64 == hi - lo + 1
+                {
+                    let descending = self.module.descending_arrays.contains(&dst);
+                    for (pos, i) in idx.iter().enumerate() {
+                        let di = if descending {
+                            hi - pos as i64
+                        } else {
+                            lo + pos as i64
+                        };
+                        let si = if staged { pos as i64 } else { *i };
+                        self.copy_unpacked_struct(
+                            &Self::name_with_index(&dst, di),
+                            &Self::name_with_index(copy_src, si),
+                            &su,
+                        );
+                    }
+                }
+                self.settle_after_proc_write();
+                return;
+            }
+        }
         if self.assign_unpacked_slice(lvalue, rvalue) {
             self.settle_after_proc_write();
             return;
@@ -1870,8 +2161,36 @@ impl Simulator {
         // stale `Invalid` and raised a spurious run-time error. Ahead of the
         // simple-assign fast path, which is where `b = a` stores and returns;
         // a design without tagged unions pays the one `is_empty` test.
-        if !self.active_union_tag.is_empty() && !matches!(rvalue.kind, ExprKind::Tagged { .. }) {
-            if let ExprKind::Ident(lh) = &lvalue.kind {
+        if (!self.active_union_tag.is_empty() || !self.tagged_union_strings.is_empty())
+            && !matches!(rvalue.kind, ExprKind::Tagged { .. })
+        {
+            if let Some((Some(lname), _, _)) = self.tagged_union_dt_of_expr(lvalue) {
+                let rname = self
+                    .tagged_union_dt_of_expr(rvalue)
+                    .and_then(|(n, _, _)| n);
+                let src_tag = rname
+                    .as_deref()
+                    .and_then(|rn| self.active_union_tag.get(rn).cloned());
+                match src_tag {
+                    Some(tag) => {
+                        class_metadata!(self.active_union_tag, insert(lname.clone(), tag));
+                    }
+                    None => {
+                        class_metadata!(self.active_union_tag, remove(&lname));
+                    }
+                }
+                let src_str = rname
+                    .as_deref()
+                    .and_then(|rn| self.tagged_union_strings.get(rn).cloned());
+                match src_str {
+                    Some(s) => {
+                        class_metadata!(self.tagged_union_strings, insert(lname, s));
+                    }
+                    None => {
+                        class_metadata!(self.tagged_union_strings, remove(&lname));
+                    }
+                }
+            } else if let ExprKind::Ident(lh) = &lvalue.kind {
                 if lh.path.len() == 1 && lh.path[0].selects.is_empty() {
                     let lname = self.resolve_hier_name(lh);
                     let src_tag = match &rvalue.kind {
@@ -1885,10 +2204,10 @@ impl Simulator {
                     };
                     match src_tag {
                         Some(tag) => {
-                            self.active_union_tag.insert(lname.to_string(), tag);
+                            class_metadata!(self.active_union_tag, insert(lname.to_string(), tag));
                         }
                         None => {
-                            self.active_union_tag.remove(&*lname);
+                            class_metadata!(self.active_union_tag, remove(&*lname));
                         }
                     }
                 }
@@ -1981,6 +2300,18 @@ impl Simulator {
         // instance-scoped SIGNAL names (`<h>#arr[i].<m>`) that nothing
         // reads back, which is what left every element 0.
         if let ExprKind::AssignmentPattern(items) = &rvalue.kind {
+            // A fixed class-array element uses its heap leaves even when
+            // a module array has the same name as the property (§8.4).
+            if matches!(lvalue.kind, ExprKind::Index { .. })
+                && self.lvalue_root_is_unpacked_struct_prop(lvalue, false)
+                && Self::operand_chain_effect_free(lvalue)
+                && self.class_unpacked_elem_is_heap_owned(lvalue)
+                && let Some((_, _, su)) = self.class_unpacked_array_prop_of(lvalue)
+            {
+                self.assign_class_unpacked_elem(lvalue, rvalue, &su);
+                self.settle_after_proc_write();
+                return;
+            }
             if let Some((handle, prop, su)) = self
                 .lvalue_root_is_unpacked_struct_prop(lvalue, true)
                 .then(|| self.class_unpacked_array_prop_of(lvalue))
@@ -2158,7 +2489,7 @@ impl Simulator {
                     self.settle_after_proc_write();
                     return;
                 }
-                self.module.dynamic_arrays.insert(row.clone());
+                class_metadata!(self.module.dynamic_arrays, insert(row.clone()));
                 self.fill_sized_new(&row, n_expr, src_expr);
                 self.settle_after_proc_write();
                 return;
@@ -2406,6 +2737,8 @@ impl Simulator {
         if self.lvalue_root_is_unpacked_struct_prop(lvalue, false)
             && self.queue_pop_call(rvalue).is_none()
             && self.class_unpacked_elem_is_heap_owned(lvalue)
+            // A whole fixed-array property must reach the array-copy path.
+            && self.fixed_array_operand(lvalue).is_none()
         {
             if let Some((_, _, su)) = self.class_unpacked_array_prop_of(lvalue) {
                 self.assign_class_unpacked_elem(lvalue, rvalue, &su);
@@ -2438,12 +2771,16 @@ impl Simulator {
                             }
                             let dst_s = format!("{}{}", cont_s, &dst[cut..]);
                             let src = eval_rflat(self, &mut rflat_cache);
-                            if let Some(src) = src {
-                                if self.struct_storage_exists(&src, &su) {
-                                    self.copy_unpacked_struct(&dst_s, &src, &su);
+                            if let Some(src) = &src {
+                                if self.struct_storage_exists(src, &su) {
+                                    self.copy_unpacked_struct(&dst_s, src, &su);
                                     self.settle_after_proc_write();
                                     return;
                                 }
+                            }
+                            if self.try_assign_oob_struct_defaults(&dst_s, rvalue, &su) {
+                                self.settle_after_proc_write();
+                                return;
                             }
                             if Self::is_struct_elem_ref(rvalue) {
                                 self.assign_struct_memberwise(lvalue, rvalue, &su, 0);
@@ -2498,12 +2835,19 @@ impl Simulator {
                     return;
                 }
                 let src = eval_rflat(self, &mut rflat_cache);
-                if let Some(src) = src {
-                    if src != dst && self.struct_storage_exists(&src, &su) {
-                        self.copy_unpacked_struct(&dst, &src, &su.clone());
-                        self.settle_after_proc_write();
-                        return;
-                    }
+                if let Some(src) = &src
+                    && *src != dst
+                    && self.struct_storage_exists(src, &su)
+                {
+                    self.copy_unpacked_struct(&dst, src, &su.clone());
+                    self.settle_after_proc_write();
+                    return;
+                }
+                if !dst_is_collection
+                    && self.try_assign_oob_struct_defaults(&dst, rvalue, &su)
+                {
+                    self.settle_after_proc_write();
+                    return;
                 }
                 // §7.2: an element of a CLASS-PROPERTY collection
                 // (`r = q[i]` in a method, `r = c.q[i]`) has its
@@ -2651,7 +2995,7 @@ impl Simulator {
                                 if let Some(tn) = cd
                                     .properties
                                     .get(&member_name)
-                                    .and_then(|s| s.type_name.clone())
+                                    .and_then(|s| s.type_name.as_deref().cloned())
                                 {
                                     mtn = Some(tn);
                                     decl_cn = Some(cn);
@@ -2776,7 +3120,7 @@ impl Simulator {
                                         if let Some(tn) = cd
                                             .properties
                                             .get(&bname)
-                                            .and_then(|sig| sig.type_name.clone())
+                                            .and_then(|sig| sig.type_name.as_deref().cloned())
                                         {
                                             break Some(tn);
                                         }
@@ -2810,8 +3154,10 @@ impl Simulator {
                             }
                             match self.module.classes.get(&cn) {
                                 Some(cd) => {
-                                    if let Some(tn) =
-                                        cd.properties.get(&bname).and_then(|s| s.type_name.clone())
+                                    if let Some(tn) = cd
+                                        .properties
+                                        .get(&bname)
+                                        .and_then(|s| s.type_name.as_deref().cloned())
                                     {
                                         found = Some(tn);
                                         break;
@@ -2876,8 +3222,10 @@ impl Simulator {
                             let mut cur = self.class_context_stack.last().cloned().flatten();
                             while let Some(cn) = cur {
                                 if let Some(cd) = self.module.classes.get(&cn) {
-                                    if let Some(tn) =
-                                        cd.properties.get(&bname).and_then(|s| s.type_name.clone())
+                                    if let Some(tn) = cd
+                                        .properties
+                                        .get(&bname)
+                                        .and_then(|s| s.type_name.as_deref().cloned())
                                     {
                                         return Some(tn);
                                     }
@@ -2913,8 +3261,10 @@ impl Simulator {
                             let mut cur = hcn;
                             while let Some(cn) = cur {
                                 if let Some(cd) = self.module.classes.get(&cn) {
-                                    if let Some(tn) =
-                                        cd.properties.get(&member).and_then(|s| s.type_name.clone())
+                                    if let Some(tn) = cd
+                                        .properties
+                                        .get(&member)
+                                        .and_then(|s| s.type_name.as_deref().cloned())
                                     {
                                         found = Some(tn);
                                         break;
@@ -3168,10 +3518,8 @@ impl Simulator {
                         for k in stale {
                             self.signals.remove(&k);
                         }
-                        self.module.dynamic_arrays.insert(lname.to_string());
-                        self.module
-                            .arrays
-                            .entry(lname.to_string())
+                        class_metadata!(self.module.dynamic_arrays, insert(lname.to_string()));
+                        class_metadata!(self.module.arrays, entry(lname.to_string()))
                             .or_insert((0, 63, w));
                         // A STRUCT-element array keeps each member in its
                         // own leaf signal (`arr[i].path`); registering a
@@ -3207,39 +3555,36 @@ impl Simulator {
                 }
             }
         }
-        // Tagged union assignment: un = tagged Name (inner);
+        // Tagged union assignment: `un = tagged Name (inner);` or `un = cond ? tagged ... : tagged ...;`
+        if let Some((lname_opt, _, su)) = self.tagged_union_dt_of_expr(lvalue)
+            && let Some((tag_name, v, str_payload)) = self.eval_tagged_rhs(&su, rvalue)
+        {
+            if let Some(lname) = lname_opt {
+                class_metadata!(self.active_union_tag, insert(lname.clone(), tag_name));
+                match str_payload {
+                    Some(s) => {
+                        class_metadata!(self.tagged_union_strings, insert(lname, s));
+                    }
+                    None => {
+                        class_metadata!(self.tagged_union_strings, remove(&lname));
+                    }
+                }
+            }
+            self.assign_value(lvalue, &v);
+            self.settle_after_proc_write();
+            return;
+        }
         if let ExprKind::Tagged { tag, inner } = &rvalue.kind {
             if let ExprKind::Ident(lh) = &lvalue.kind {
                 let lname = self.resolve_hier_name(lh);
-                // §7.3.2: the pattern literal `tagged '{ member: value }`
-                // carries no member name between `tagged` and `'{` — the
-                // tag IS the first named item of the pattern. Without it
-                // `active_union_tag` stays empty and every later
-                // `u.member` read (tagged_union_member) returns x.
-                let tag_name = if tag.name.is_empty() {
-                    inner.as_ref().map_or(String::new(), |ie| {
-                        if let ExprKind::AssignmentPattern(items) = &ie.kind {
-                            items
-                                .iter()
-                                .find_map(|it| match it {
-                                    AssignmentPatternItem::Named(id, _) => Some(id.name.clone()),
-                                    _ => None,
-                                })
-                                .unwrap_or_default()
-                        } else {
-                            String::new()
-                        }
-                    })
-                } else {
-                    tag.name.clone()
-                };
-                self.active_union_tag.insert(lname.to_string(), tag_name);
-                if let Some(inner_expr) = inner {
+                let (tag_name, inner_expr) = Self::extract_tag_and_inner(tag, inner);
+                class_metadata!(self.active_union_tag, insert(lname.to_string(), tag_name));
+                if let Some(inner_expr) = inner_expr {
                     let v = self.eval_expr(inner_expr);
-                    self.set_signal_value_by_name(&lname, v);
+                    self.set_local_or_signal(&lname, v);
                 } else {
                     let w = self.lookup_signal_width(&lname).unwrap_or(1);
-                    self.set_signal_value_by_name(&lname, Value::zero(w));
+                    self.set_local_or_signal(&lname, Value::zero(w));
                 }
                 self.settle_after_proc_write();
                 return;
@@ -3294,15 +3639,20 @@ impl Simulator {
                 //    — writing the bare name lost `component::m_name =
                 //    {m_parent.get_full_name(), ".", get_name()}`, leaving
                 //    every non-top component's get_full_name() empty.
-                if self
+                if let Some(slot) = self
                     .local_stack
-                    .last()
-                    .is_some_and(|f| f.contains_key(&*lname))
+                    .last_mut()
+                    .and_then(|f| f.get_mut(&*lname))
                 {
-                    self.local_stack
-                        .last_mut()
-                        .unwrap()
-                        .insert(lname.to_string(), sval);
+                    *slot = sval;
+                    // §13.4.2: this direct frame write still updates the
+                    // shared cell of a static local or output formal.
+                    if !self.in_const_param_eval
+                        && self.static_local_names.contains(&*lname)
+                        && let Some(key) = self.static_local_key_for(&lname)
+                    {
+                        self.static_cell_sync(&lname, &key, true);
+                    }
                 } else {
                     self.assign_value(lvalue, &sval);
                 }
@@ -3395,26 +3745,38 @@ impl Simulator {
                 // elements + size, not re-key assoc entries. Distinguish
                 // by whether the collection is a true assoc array.
                 let dst_is_assoc = self.is_associative_array(&dst);
+                if dst_is_assoc && self.is_associative_array(&src) {
+                    self.copy_assoc_entries(&dst, &src);
+                    self.touch_queue(&dst);
+                    self.settle_after_proc_write();
+                    return;
+                }
                 // §7.6, §7.2: a FIXED class-property array of unpacked
                 // structs from a queue or dynamic array (`fx = da`): each
                 // element member by member, from the destination's left
                 // bound, into the instance cells its reads use.
                 if !dst_is_assoc
-                    && !self.is_associative_array(&src)
+                    && self.module.dynamic_arrays.contains(&src)
                     && let Some((_, lo, hi)) = self.fixed_array_operand(lvalue)
                     && let Some(su) = self
                         .queue_elem_struct(&src)
                         .or_else(|| self.queue_elem_struct(&dst))
                 {
                     let n = self.get_queue_size(&src).min((hi - lo + 1) as u64);
+                    let descending = self.module.descending_arrays.contains(&dst);
                     for i in 0..n {
-                        let (d, s) = (format!("{dst}[{}]", lo + i as i64), format!("{src}[{i}]"));
-                        self.copy_unpacked_struct(&d, &s, &su);
+                        let index = if descending { hi - i as i64 } else { lo + i as i64 };
+                        self.copy_unpacked_struct(
+                            &format!("{dst}[{index}]"),
+                            &format!("{src}[{i}]"),
+                            &su,
+                        );
                     }
                     self.settle_after_proc_write();
                     return;
                 }
                 if !dst_is_assoc
+                    && self.module.dynamic_arrays.contains(&src)
                     && (self.module.dynamic_arrays.contains(&dst)
                         || self.signals.contains_key(&format!("{}.size", dst)))
                 {
@@ -3442,27 +3804,31 @@ impl Simulator {
                     }
                     return;
                 }
-                let dst_prefix = format!("{}[", dst);
-                let dst_keys: Vec<String> = self.signals.keys_with_elem_prefix(&dst_prefix);
-                for k in dst_keys {
-                    self.signals.remove(&k);
+                // Copying a fixed source into a dynamic destination must
+                // translate its index bounds and resize the destination.
+                if !self.module.dynamic_arrays.contains(&dst) {
+                    let dst_prefix = format!("{}[", dst);
+                    let dst_keys: Vec<String> = self.signals.keys_with_elem_prefix(&dst_prefix);
+                    for k in dst_keys {
+                        self.signals.remove(&k);
+                    }
+                    // Re-key each `<src>[k]` entry as `<dst>[k]` — the
+                    // suffix from `src.len()` already includes `[k]`.
+                    let src_prefix = format!("{}[", src);
+                    let entries: Vec<(String, Value)> = self
+                        .signals
+                        .keys_with_elem_prefix(&src_prefix)
+                        .into_iter()
+                        .filter_map(|k| {
+                            let v = self.signals.get(&k)?.clone();
+                            Some((format!("{}{}", dst, &k[src.len()..]), v))
+                        })
+                        .collect();
+                    for (k, v) in entries {
+                        self.signals.insert(k, v);
+                    }
+                    return;
                 }
-                // Re-key each `<src>[k]` entry as `<dst>[k]` — the
-                // suffix from `src.len()` already includes `[k]`.
-                let src_prefix = format!("{}[", src);
-                let entries: Vec<(String, Value)> = self
-                    .signals
-                    .keys_with_elem_prefix(&src_prefix)
-                    .into_iter()
-                    .filter_map(|k| {
-                        let v = self.signals.get(&k)?.clone();
-                        Some((format!("{}{}", dst, &k[src.len()..]), v))
-                    })
-                    .collect();
-                for (k, v) in entries {
-                    self.signals.insert(k, v);
-                }
-                return;
             }
         } // !formal_operand
         // Slice assignment for N-dimensional unpacked arrays where LHS
@@ -4360,9 +4726,7 @@ impl Simulator {
                     // A conditional or cast item can stand for a row too.
                     nested |= matches!(
                         Self::unparen(part).kind,
-                        ExprKind::Concatenation(_)
-                            | ExprKind::Conditional { .. }
-                            | ExprKind::SystemCall { .. }
+                        ExprKind::Conditional { .. } | ExprKind::SystemCall { .. }
                     );
                     self.fixed_row_concat_shape(part).map(|row| (part, row))
                 });
@@ -4711,15 +5075,9 @@ impl Simulator {
             // lives under "<handle>#member" — resolve it like element
             // accesses already do, else a whole-array copy involving
             // a property is silently dropped.
-            // A FIXED multi-dimensional member is not a collection: it
-            // copies element-wise by shape (`copy_multi_dim_array`).
+            // Fixed arrays use their declared bounds in the mixed copy.
             sim.expr_assoc_name(e)
-                .filter(|an| !sim.is_associative_array(an))
-                .filter(|an| {
-                    sim.module.dynamic_arrays.contains(an)
-                        || !(sim.module.arrays_2d.contains_key(an)
-                            || sim.module.arrays_nd.contains_key(an))
-                })
+                .filter(|an| sim.module.dynamic_arrays.contains(an))
                 .map(|an| (an, true))
         };
         let l_res = resolve_coll(self, lvalue);
@@ -4815,8 +5173,19 @@ impl Simulator {
         }
         if let (Some((dst, lo, hi)), Some(src)) = (l_fix, r_dyn.clone()) {
             let desc = self.module.descending_arrays.contains(&dst);
-            let cap = (hi - lo + 1) as u64;
-            let n = self.get_queue_size(&src).min(cap);
+            let cap = (hi - lo + 1).max(0) as u64;
+            let rsize = self.get_queue_size(&src);
+            if rsize != cap {
+                self.emit_severity_text(
+                    "Error",
+                    &format!(
+                        "Dynamic array size mismatch assigning '{}' (size {}) to fixed array '{}' (size {})",
+                        src, rsize, dst, cap
+                    ),
+                );
+                return;
+            }
+            let n = rsize;
             let su = self
                 .queue_elem_struct(&src)
                 .or_else(|| self.queue_elem_struct(&dst));
@@ -4852,35 +5221,19 @@ impl Simulator {
             let lname = self.resolve_hier_name(lhier);
             let rname = self.resolve_hier_name(rhier);
             if self.is_associative_array(&lname) && self.is_associative_array(&rname) {
-                let prefix = format!("{}[", rname);
-                let entries: Vec<(String, Value)> = self
-                    .signals
-                    .keys_with_elem_prefix(&prefix)
-                    .into_iter()
-                    .filter(|k| k.ends_with(']'))
-                    .filter_map(|k| {
-                        let v = self.signals.get(&k)?.clone();
-                        let key = &k[prefix.len()..k.len() - 1];
-                        Some((format!("{}[{}]", lname, key), v))
-                    })
-                    .collect();
-                for (k, v) in entries {
-                    self.signals.insert(k, v);
-                }
-                // §7.2/§7.2.1: a struct element's members are leaves under
-                // the element (`aa[k].m`), and its dynamic members are
-                // collections with sizes of their own — not cells of the
-                // array the raw copy above moved. Copy each element whole.
-                if let Some(su) = self.queue_elem_struct(&rname) {
-                    let (lname, rname) = (lname.into_owned(), rname.into_owned());
-                    for key in self.assoc_top_level_keys(&rname) {
-                        let (d, s) = (format!("{}[{}]", lname, key), format!("{}[{}]", rname, key));
+                let (lname_s, rname_s) = (lname.into_owned(), rname.into_owned());
+                self.copy_assoc_entries(&lname_s, &rname_s);
+                if let Some(su) = self.queue_elem_struct(&rname_s) {
+                    for key in self.assoc_top_level_keys(&rname_s) {
+                        let (d, s) =
+                            (format!("{}[{}]", lname_s, key), format!("{}[{}]", rname_s, key));
                         self.copy_unpacked_struct(&d, &s, &su);
                         if self.get_signal_value_by_name(&d).is_none() {
                             self.set_signal_value_by_name(&d, Value::zero(1));
                         }
                     }
                 }
+                self.touch_queue(&lname_s);
                 self.settle_after_proc_write();
                 return;
             }
@@ -4888,8 +5241,23 @@ impl Simulator {
             {
                 let (llo, lhi, _) = self.module.arrays[&*lname];
                 let (rlo, rhi, _) = self.module.arrays[&*rname];
-                let lsize = (lhi - llo + 1) as usize;
-                let rsize = (rhi - rlo + 1) as usize;
+                let lsize = (lhi - llo + 1).max(0) as usize;
+                let rsize = (rhi - rlo + 1).max(0) as usize;
+                if !self.module.dynamic_arrays.contains(&*lname)
+                    && self.module.dynamic_arrays.contains(&*rname)
+                {
+                    let dsz = self.get_queue_size(&rname);
+                    if dsz != lsize as u64 {
+                        self.emit_severity_text(
+                            "Error",
+                            &format!(
+                                "Dynamic array size mismatch assigning '{}' (size {}) to fixed array '{}' (size {})",
+                                rname, dsz, lname, lsize
+                            ),
+                        );
+                        return;
+                    }
+                }
                 // §7.2 / §7.6: an unpacked struct element consists of
                 // member leaves; its container scalar carries no value.
                 if let Some(su) = self.queue_elem_struct(&rname) {

@@ -14,6 +14,10 @@ impl Simulator {
     }
 
     fn push_active_force_expr(&mut self, entry: ActiveForceExpr) {
+        if self.active_force_signal_epochs.len() < self.signal_table.len() {
+            self.active_force_signal_epochs
+                .resize(self.signal_table.len(), 0);
+        }
         self.unresolved_force_count += usize::from(entry.has_unresolved_reads);
         self.active_force_exprs.push(entry);
     }
@@ -193,6 +197,7 @@ impl Simulator {
                 Some((_, Some(id))) => {
                     if self.forced_signals.get(&id) != Some(&v) {
                         self.forced_signals.remove(&id);
+                        self.ctl_note_external_write(id);
                         self.assign_value(&lvalue, &v);
                         let stored = self.signal_table.get(id).cloned().unwrap_or(v);
                         self.forced_signals.insert(id, stored);
@@ -249,6 +254,7 @@ impl Simulator {
                 self.packed.release_forced(id);
             } else if let Some(id) = id {
                 self.forced_signals.remove(&id);
+                self.ctl_note_external_write(id);
                 // Re-evaluate continuous drivers (nets). For a variable no
                 // comb entry writes it, so the scan finds nothing and the
                 // value is retained.
@@ -504,6 +510,7 @@ impl Simulator {
             }
         }
         self.forced_signals.remove(&id);
+        self.ctl_note_external_write(id);
         if !self.settling && !self.in_edge_block {
             let drivers: Vec<CombEntry> = self
                 .comb_writers_of(id)
@@ -556,6 +563,11 @@ impl Simulator {
         // previous behaviour.
         if let Some(name) = self.flat_member_name(lv) {
             if let Some(&id) = self.signal_name_to_id.get(name.as_str()) {
+                return Some((name, Some(id)));
+            }
+            // §10.6.2: an element of a 2-D/N-D array kept in packed memory
+            // has no name entry, only a cell in the arena.
+            if let Some(id) = resolve_nd_array_elem_id(&name, &self.array_nd_first_id) {
                 return Some((name, Some(id)));
             }
             if self.signals.contains_key(&name) {

@@ -3,6 +3,139 @@
 use super::*;
 
 impl<'a> BytecodeCompiler<'a> {
+    /// Compile whole unpacked-struct `==`, `!=`, `===`, `!==` leaf-by-leaf.
+    /// Returns `None` if neither side names a registered unpacked struct,
+    /// `Some(Some(reg))` on success, or `Some(None)` (after bailing) when an
+    /// unpacked-struct comparison must fall back to the interpreter.
+    fn compile_unpacked_struct_eq(
+        &mut self,
+        op: BinaryOp,
+        left: &Expression,
+        right: &Expression,
+    ) -> Option<Option<RegId>> {
+        if !matches!(
+            op,
+            BinaryOp::Eq | BinaryOp::Neq | BinaryOp::CaseEq | BinaryOp::CaseNeq
+        ) {
+            return None;
+        }
+        let map = self.unpacked_structs?;
+        enum StructLeaves<'m> {
+            NotStruct,
+            Ambiguous,
+            Leaves(&'m [(String, String)]),
+        }
+        let resolve_side = |e: &Expression| -> StructLeaves<'_> {
+            let mut cur = e;
+            while let ExprKind::Paren(inner) = &cur.kind {
+                cur = inner;
+            }
+            let ExprKind::Ident(h) = &cur.kind else {
+                return StructLeaves::NotStruct;
+            };
+            if !h.path.iter().all(|s| s.selects.is_empty()) {
+                return StructLeaves::NotStruct;
+            }
+            let Some(id) = self.lookup_signal_id(h) else {
+                return StructLeaves::NotStruct;
+            };
+            if map.contains_key(&id) && self.names_local(&h.path[0].name.name) {
+                return StructLeaves::Ambiguous;
+            }
+            if let (Some(scope), Some((path, leaf))) = (
+                self.scope_hint.as_deref(),
+                map.get(&id).and_then(|v| v.first()),
+            ) {
+                let raw = Self::hier_raw_cow(h);
+                let shadowed = scope
+                    .match_indices('.')
+                    .map(|(i, _)| i)
+                    .chain([scope.len()])
+                    .any(|end| {
+                        let key = format!("{}.{raw}.{path}", &scope[..end]);
+                        key != *leaf && self.signal_name_to_id.get(key.as_str()).is_some()
+                    });
+                if shadowed {
+                    return StructLeaves::Ambiguous;
+                }
+            }
+            match map.get(&id) {
+                Some(v) if !v.is_empty() => StructLeaves::Leaves(v.as_slice()),
+                Some(_) => StructLeaves::Ambiguous,
+                None => StructLeaves::NotStruct,
+            }
+        };
+        let (ls, rs) = (resolve_side(left), resolve_side(right));
+        let (l_leaves, r_leaves) = match (ls, rs) {
+            (StructLeaves::NotStruct, StructLeaves::NotStruct) => return None,
+            (StructLeaves::Leaves(l), StructLeaves::Leaves(r))
+                if l.len() == r.len() && l.iter().zip(r).all(|(a, b)| a.0 == b.0) =>
+            {
+                (l, r)
+            }
+            _ => {
+                self.bail("Expr_unpacked_struct_eq");
+                return Some(None);
+            }
+        };
+        let is_case = matches!(op, BinaryOp::CaseEq | BinaryOp::CaseNeq);
+        let pairs: Option<Vec<(usize, usize, bool)>> = l_leaves
+            .iter()
+            .zip(r_leaves)
+            .map(|((_, lname), (_, rname))| {
+                let lid = *self.signal_name_to_id.get(lname.as_str())?;
+                let rid = *self.signal_name_to_id.get(rname.as_str())?;
+                let l_str = self.string_signals.is_some_and(|s| s.contains(lname.as_str()));
+                let r_str = self.string_signals.is_some_and(|s| s.contains(rname.as_str()));
+                if l_str != r_str || (l_str && is_case) {
+                    return None;
+                }
+                let l_real = self.signal_real.and_then(|r| r.get(lid).copied()).unwrap_or(false);
+                let r_real = self.signal_real.and_then(|r| r.get(rid).copied()).unwrap_or(false);
+                if (l_real || r_real) && is_case {
+                    return None;
+                }
+                Some((lid, rid, l_str))
+            })
+            .collect();
+        let Some(pairs) = pairs else {
+            self.bail("Expr_unpacked_struct_eq");
+            return Some(None);
+        };
+        let mut acc: Option<RegId> = None;
+        for (lid, rid, is_str) in pairs {
+            let lr = self.alloc_reg();
+            let rr = self.alloc_reg();
+            self.emit(Insn::LoadSignal(lr, as_sig_id(lid)));
+            self.emit(Insn::LoadSignal(rr, as_sig_id(rid)));
+            let cmp = self.alloc_reg();
+            if is_str {
+                let ord = self.alloc_reg();
+                self.emit(Insn::StrOp(ord, StrOpKind::Order, Box::new(vec![lr, rr])));
+                let zero = self.alloc_reg();
+                let mut zv = Value::from_u64(0, 32);
+                zv.is_signed = true;
+                self.emit(Insn::LoadConst(zero, Box::new(zv)));
+                self.emit(Insn::Eq(cmp, ord, zero));
+            } else if is_case {
+                self.emit(Insn::CaseEq(cmp, lr, rr));
+            } else {
+                self.emit(Insn::Eq(cmp, lr, rr));
+            }
+            match acc {
+                None => acc = Some(cmp),
+                Some(prev) => {
+                    self.emit(Insn::BitAnd(prev, prev, cmp));
+                }
+            }
+        }
+        let acc = acc?;
+        if matches!(op, BinaryOp::Neq | BinaryOp::CaseNeq) {
+            self.emit(Insn::LogNot(acc, acc));
+        }
+        Some(Some(acc))
+    }
+
     pub(super) fn compile_expr(&mut self, expr: &Expression, ctx_width: u32) -> Option<RegId> {
         // §8.8: a bare typed constructor `C::new` constructs, as `C::new()`
         // does, rather than reading a class-scope name.
@@ -531,6 +664,9 @@ impl<'a> BytecodeCompiler<'a> {
                     self.bail("string_formal_non_eq_binary");
                     return None;
                 }
+                if let Some(res) = self.compile_unpacked_struct_eq(*op, left, right) {
+                    return res;
+                }
                 // §11.8.2: an operator with a REAL operand follows the real
                 // rules, not the integral width/sign propagation below.
                 if let Some(r) = self.compile_real_operator(*op, left, right) {
@@ -923,30 +1059,20 @@ impl<'a> BytecodeCompiler<'a> {
                             self.emit(Insn::AShr(dest, l, r));
                         }
                     }
-                    // LRM §11.4.3 power. There is no runtime Pow instruction;
-                    // every `**` seen in RTL has constant operands (`2**level`
-                    // after genvar substitution, `2**N` parameters), so fold
-                    // it to a constant here. Without this arm `**` hit the
-                    // catch-all `bail` below — which, for a `**` inside an
-                    // array-element LHS index like `mem[2**lvl-1+k]`, dropped
-                    // the whole continuous assign to the AST interpreter and
-                    // mis-evaluated the RHS. A genuinely non-constant `a**b`
-                    // still bails (rare; preserves prior behavior).
+                    // LRM §11.4.3 power. A constant `**` (`2**level` after
+                    // genvar substitution, `2**N` parameters) folds to a
+                    // constant here, so an index like `mem[2**lvl-1+k]` stays
+                    // static. The fold computes what the Pow insn below would
+                    // (`Value::power` on the widened base, Table 11-4); the
+                    // u32 fold it replaces read `0 ** -1` as 0 and `(-1) **
+                    // -3` as 1.
                     BinaryOp::Power => {
-                        // Fold `**` to a constant (no runtime Pow insn). Compute
-                        // the result in u64 and load it at the expression's
-                        // natural width: `eval_const_expr` truncates to u32 and
-                        // the old `from_u64(v, 32)` truncated again, so 2**N for
-                        // N>=32 collapsed to 0 (e.g. 2**51 -> 0). (pr2865563)
-                        if let (Some(base), Some(exp)) =
-                            (self.eval_const_expr(left), self.eval_const_expr(right))
+                        let lw = self.expr_max_width(left);
+                        let opw = sub_ctx.max(lw);
+                        if lw > 0
+                            && let Some(v) = self.fold_power(left, right, opw, left_unsigned)
                         {
-                            let mut result: u64 = 1;
-                            for _ in 0..(exp as u64).min(64) {
-                                result = result.wrapping_mul(base as u64);
-                            }
-                            let w = self.expr_max_width(expr).max(ctx_width).max(1);
-                            self.emit(Insn::LoadConst(dest, Box::new(Value::from_u64(result, w))));
+                            self.emit(Insn::LoadConst(dest, Box::new(v)));
                         } else {
                             // Non-constant base: a REAL Pow insn. The left
                             // operand is context-determined (§11.6.1) — a
@@ -954,8 +1080,6 @@ impl<'a> BytecodeCompiler<'a> {
                             // to the operation width first; `a ** 2` in a
                             // 32-bit context computed at 8 bits (0x90) and
                             // then bailed the whole block to the interpreter.
-                            let lw = self.expr_max_width(left);
-                            let opw = sub_ctx.max(lw);
                             if lw > 0 && opw > 0 {
                                 self.emit(Insn::Resize(l, opw));
                             }
@@ -1390,6 +1514,21 @@ impl<'a> BytecodeCompiler<'a> {
                 if self.nd_chain_names_no_element(expr, index) {
                     self.bail("nd_unpacked_dyn_index");
                     return None;
+                }
+                if matches!(expr.kind, ExprKind::Index { .. }) {
+                    let mut root = expr.as_ref();
+                    while let ExprKind::Index { expr: inner, .. } = &root.kind {
+                        root = inner.as_ref();
+                    }
+                    if let ExprKind::Ident(hier) = &root.kind
+                        && (self.is_assoc_target(hier)
+                            || self
+                                .lookup_array_name(hier)
+                                .is_some_and(|n| self.is_dynamic_collection(&n)))
+                    {
+                        self.bail("nested_dynamic_collection_index");
+                        return None;
+                    }
                 }
                 // Array element access
                 if let ExprKind::Ident(hier) = &expr.kind {
@@ -2244,6 +2383,32 @@ impl<'a> BytecodeCompiler<'a> {
                 // signal reductions use ~4x per cycle) or a plain SIGNAL
                 // (declared width). Anything else — strings, class
                 // handles, unpacked aggregates — keeps the interpreter.
+                "$__xz_type_op" => {
+                    let r = self.alloc_reg();
+                    self.emit(Insn::LoadConst(r, Box::new(Value::zero(1))));
+                    Some(r)
+                }
+                "$dimensions"
+                | "$unpacked_dimensions"
+                | "$left"
+                | "$right"
+                | "$low"
+                | "$high"
+                | "$increment"
+                | "$size" => {
+                    if let Some(v) = self.try_fold_static_array_query(name, args) {
+                        let r = self.alloc_reg();
+                        self.emit(Insn::LoadConst(r, Box::new(v)));
+                        return Some(r);
+                    }
+                    if let Some(r) =
+                        self.emit_expr_fallback(expr, ctx_width, "SystemCall_array_query")
+                    {
+                        return Some(r);
+                    }
+                    self.bail("SystemCall_array_query");
+                    None
+                }
                 "$bits" => {
                     let w: Option<u32> = args.first().and_then(|a| match &a.kind {
                         ExprKind::Ident(h)
@@ -2670,12 +2835,12 @@ impl<'a> BytecodeCompiler<'a> {
                 // are already flattened in the layout table.
                 let direct_start = self.insns.len();
                 let direct_reg = self.next_reg;
-                if let Some((root, key, hier, fields)) = self.compile_packed_struct_value(base)
-                    && let Some((_, off, width)) =
-                        fields.iter().find(|(name, _, _)| name == &member.name)
+                if let Some((root, key, hier, layout)) = self.compile_packed_struct_value(base)
+                    && let Some(f) = layout.get(&member.name)
                 {
+                    let (off, width) = (f.offset, f.width);
                     let dest = self.alloc_reg();
-                    self.emit(Insn::RangeSelectConst(dest, root, *off + *width - 1, *off));
+                    self.emit(Insn::RangeSelectConst(dest, root, off + width - 1, off));
                     // §7.2.1: the member keeps its declared type's sign.
                     let var = Self::hier_raw_name(&hier);
                     if self
@@ -2826,6 +2991,9 @@ impl<'a> BytecodeCompiler<'a> {
                 acc
             }
             ExprKind::Call { func, args } => {
+                if let Some(reg) = self.compile_module_queue_pop(func, args) {
+                    return Some(reg);
+                }
                 // §18.8 (#846): mode builtins address a variable/constraint
                 // through its receiver expression. CallMethod carries only
                 // a handle value, losing `sub` versus `this.sub` and bypassing
@@ -2986,8 +3154,7 @@ impl<'a> BytecodeCompiler<'a> {
                 // that branch would bail. Not admitted (method/arity/receiver
                 // gate) => falls through to the pre-existing paths unchanged.
                 if self.method_mode
-                    && let ExprKind::MemberAccess { expr: base, member } = &func.kind
-                    && let Some(r) = self.compile_coll_method_call(base, member.name.as_str(), args)
+                    && let Some(r) = self.try_compile_coll_call(func, args)
                 {
                     return Some(r);
                 }
@@ -3553,5 +3720,248 @@ impl<'a> BytecodeCompiler<'a> {
                 None
             }
         }
+    }
+
+    /// Constant-fold static §7.11 / §20.7 array queries (`$dimensions`,
+    /// `$unpacked_dimensions`, `$left`, `$right`, `$low`, `$high`,
+    /// `$increment`, `$size`) over fixed-size types and non-local/non-dynamic
+    /// module variables/arrays. Dynamic, string, indexed, or shadowed operands
+    /// return `None` to preserve runtime semantics via fallback.
+    fn try_fold_static_array_query(&mut self, name: &str, args: &[Expression]) -> Option<Value> {
+        let is_dim_count = matches!(name, "$dimensions" | "$unpacked_dimensions");
+        if (is_dim_count && args.len() != 1) || (!is_dim_count && !(1..=2).contains(&args.len())) {
+            return None;
+        }
+        let signed_i64_32 = |v: i64| {
+            let mut out = Value::from_u64((v as u64) & 0xFFFF_FFFF, 32);
+            out.is_signed = true;
+            out
+        };
+        let signed_x32 = || {
+            let mut out = Value::new(32);
+            out.is_signed = true;
+            out
+        };
+
+        let dim: usize = if is_dim_count {
+            1
+        } else if let Some(d_expr) = args.get(1) {
+            match self.fold_const(d_expr) {
+                Some(v) => match v.to_i64() {
+                    Some(d) if d >= 1 => d as usize,
+                    _ => return Some(signed_x32()),
+                },
+                None if matches!(&d_expr.kind, ExprKind::Number(_)) => {
+                    return Some(signed_x32());
+                }
+                None => return None,
+            }
+        } else {
+            1
+        };
+
+        let mut arg = &args[0];
+        loop {
+            match &arg.kind {
+                ExprKind::Paren(inner) => arg = inner,
+                ExprKind::SystemCall {
+                    name: sn,
+                    args: sargs,
+                } if sn == "$__xz_type_op" && sargs.len() == 1 => {
+                    arg = &sargs[0];
+                }
+                _ => break,
+            }
+        }
+
+        if let ExprKind::TypeLiteral(dt) = &arg.kind {
+            if let crate::ast::types::DataType::TypeReference { name: tn, .. } = dt.as_ref()
+                && self
+                    .typedef_unpacked_dims
+                    .and_then(|m| m.get(&tn.name.name))
+                    .is_some_and(|ds| {
+                        ds.iter().any(|d| {
+                            !matches!(
+                                d,
+                                crate::ast::types::UnpackedDimension::Range { .. }
+                                    | crate::ast::types::UnpackedDimension::Expression { .. }
+                            )
+                        })
+                    })
+            {
+                return None;
+            }
+            let q = crate::compiler::elaborate::type_query_dims_of(
+                dt,
+                self.params,
+                self.typedefs,
+                self.typedef_types,
+            );
+            return Some(match crate::compiler::elaborate::type_query_bound(name, &q, dim) {
+                Some(v) => signed_i64_32(v),
+                None => signed_x32(),
+            });
+        }
+
+        let ExprKind::Ident(h) = &arg.kind else {
+            return None;
+        };
+        if h.root.is_some() || h.path.len() != 1 || !h.path[0].selects.is_empty() {
+            return None;
+        }
+        let nm = h.path[0].name.name.as_str();
+        if self.method_mode
+            || self.scope_hint.is_some()
+            || self.names_local(nm)
+            || self.local_const_vars.contains_key(nm)
+            || self.params.is_some_and(|p| p.contains_key(nm))
+            || self.dynamic_arrays.is_some_and(|d| d.contains(nm))
+            || self.queue_vars.is_some_and(|q| q.contains(nm))
+            || self.assoc_arrays.is_some_and(|a| a.contains_key(nm))
+            || self.string_signals.is_some_and(|s| s.contains(nm))
+            || self.coll_shapes.is_some_and(|c| c.contains_key(nm))
+        {
+            return None;
+        }
+
+        let has_arr = self.arrays.contains_key(nm)
+            || self.arrays_2d.is_some_and(|m| m.contains_key(nm))
+            || self.arrays_nd.is_some_and(|m| m.contains_key(nm));
+        let dt = self.var_decl_types.and_then(|m| m.get(nm));
+        if !has_arr && dt.is_none() && !self.signal_name_to_id.contains_key(nm) {
+            if self
+                .typedef_unpacked_dims
+                .and_then(|m| m.get(nm))
+                .is_some_and(|ds| {
+                    ds.iter().any(|d| {
+                        !matches!(
+                            d,
+                            crate::ast::types::UnpackedDimension::Range { .. }
+                                | crate::ast::types::UnpackedDimension::Expression { .. }
+                        )
+                    })
+                })
+            {
+                return None;
+            }
+            let q = crate::compiler::elaborate::type_query_dims_by_name(
+                nm,
+                self.params,
+                self.typedefs,
+                self.typedef_types,
+                self.typedef_unpacked_dims,
+            )?;
+            if q.dims.is_empty() && !q.is_string && is_dim_count {
+                return None;
+            }
+            return Some(match crate::compiler::elaborate::type_query_bound(name, &q, dim) {
+                Some(v) => signed_i64_32(v),
+                None => signed_x32(),
+            });
+        }
+
+        let dt = dt?;
+        let u_dims = if let Some((shape, _)) = self.arrays_nd.and_then(|m| m.get(nm)) {
+            shape.len()
+        } else if self.arrays_2d.is_some_and(|m| m.contains_key(nm)) {
+            2
+        } else if self.arrays.contains_key(nm) {
+            1
+        } else {
+            0
+        };
+        let pq = crate::compiler::elaborate::type_query_dims_of(
+            dt,
+            self.params,
+            self.typedefs,
+            self.typedef_types,
+        );
+        if pq.is_string {
+            return None;
+        }
+        let pd = self.packed_full_dims.and_then(|m| m.get(nm));
+        if is_dim_count {
+            if name == "$unpacked_dimensions" {
+                return Some(signed_i64_32(u_dims as i64));
+            }
+            let p_dims = pd.map_or(pq.dims.len(), |s| s.len());
+            return Some(signed_i64_32((u_dims + p_dims) as i64));
+        }
+
+        if dim <= u_dims {
+            let decl_sel = self
+                .unpacked_decl_dims
+                .and_then(|m| m.get(nm))
+                .and_then(|d| d.get(dim - 1))
+                .copied();
+            let (lo, hi, desc) = if let Some((l, r)) = decl_sel {
+                (l.min(r), l.max(r), l >= r)
+            } else if let Some((l, h)) = self
+                .arrays_nd
+                .and_then(|m| m.get(nm))
+                .and_then(|(s, _)| s.get(dim - 1).copied())
+                .or_else(|| {
+                    self.arrays_2d.and_then(|m| m.get(nm)).and_then(|&(a, b, _)| {
+                        match dim {
+                            1 => Some(a),
+                            2 => Some(b),
+                            _ => None,
+                        }
+                    })
+                })
+                .or_else(|| {
+                    if dim == 1 {
+                        self.arrays.get(nm).map(|&(lo, hi, _)| (lo, hi))
+                    } else {
+                        None
+                    }
+                })
+            {
+                let d = l == h
+                    || (dim == 1 && self.descending_arrays.is_some_and(|s| s.contains(nm)));
+                (l, h, d)
+            } else {
+                return Some(signed_x32());
+            };
+            let left = if desc { hi } else { lo };
+            let right = if desc { lo } else { hi };
+            let result = match name {
+                "$left" => left,
+                "$right" => right,
+                "$high" => hi,
+                "$low" => lo,
+                "$size" => (hi - lo + 1).max(0),
+                "$increment" => if desc { 1 } else { -1 },
+                _ => return None,
+            };
+            return Some(signed_i64_32(result));
+        }
+
+        let p_idx = dim - u_dims - 1;
+        if let Some(pd) = pd {
+            let Some(&(l, r)) = pd.get(p_idx) else {
+                return Some(signed_x32());
+            };
+            let (lo, hi, desc) = (l.min(r), l.max(r), l >= r);
+            let left = if desc { hi } else { lo };
+            let right = if desc { lo } else { hi };
+            let result = match name {
+                "$left" => left,
+                "$right" => right,
+                "$high" => hi,
+                "$low" => lo,
+                "$size" => (hi - lo + 1).max(0),
+                "$increment" => if desc { 1 } else { -1 },
+                _ => return None,
+            };
+            return Some(signed_i64_32(result));
+        }
+
+        Some(
+            match crate::compiler::elaborate::type_query_bound(name, &pq, p_idx + 1) {
+                Some(v) => signed_i64_32(v),
+                None => signed_x32(),
+            },
+        )
     }
 }

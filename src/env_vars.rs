@@ -715,12 +715,28 @@ pub static ENV_VARS: &[(&str, &str)] = &[
         "Memory diagnostics: stream JSONL phase/source/instance and RSS samples to a file (1 = stderr; 0 = off)",
     ),
     (
+        "XEZIM_OOM_TRACE_MIN_DELTA_KIB",
+        "Memory diagnostics: skip high-frequency per-instance OOM trace records unless the heap moved by at least N KiB (0 = all)",
+    ),
+    (
+        "XEZIM_OOM_TRACE_REDACT",
+        "Memory diagnostics: redact source paths, definition names, instance paths, and byte offsets to opaque per-session IDs (1 enables; 2 also rounds counts to two significant digits)",
+    ),
+    (
+        "XEZIM_OOM_TRACE_SITES",
+        "Memory diagnostics: sample which functions hold the heap, one allocation per N KiB allocated (1 = 512 KiB; 0 = off)",
+    ),
+    (
         "XEZIM_OPCODE_CENSUS",
         "Print executed-insn opcode histogram at end of sim",
     ),
     (
         "XEZIM_PACKED_MEM",
         "Memory: packed arena storage for large integral arrays (on; 0 turns it off)",
+    ),
+    (
+        "XEZIM_PACKED_MEM_MIN_CELLS",
+        "Memory: minimum cell count for packed arena storage (default 100000)",
     ),
     (
         "XEZIM_PARALLEL_SERIALIZE",

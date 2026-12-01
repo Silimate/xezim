@@ -152,7 +152,7 @@ impl<'a> BytecodeCompiler<'a> {
     /// inspected (no branch can land between them: conditionals compile to
     /// `Select`), and anything not recognised keeps the `DropXz`. A loop
     /// counter's `i = i + 1` / `i++` therefore costs nothing extra.
-    fn stored_value_two_state(&self, reg: RegId) -> bool {
+    pub(super) fn stored_value_two_state(&self, reg: RegId) -> bool {
         let insns = &self.insns;
         let mut end = insns.len();
         while end > 0
@@ -185,7 +185,10 @@ impl<'a> BytecodeCompiler<'a> {
                     Insn::LoadConst(d, v) if *d == r => Some(!v.has_xz() && !v.is_real),
                     i if Self::dest_reg(i) == Some(r)
                         || Self::in_place_reg(i) == Some(r)
-                        || matches!(i, Insn::EvalExprFallback(_, d, _) if *d == r)
+                        || matches!(
+                            i,
+                            Insn::EvalExprFallback(_, d, _) | Insn::QueuePop(d, ..) if *d == r
+                        )
                         || matches!(i, Insn::StmtFallback(..))
                         || matches!(i, Insn::InitLocalColl(..)) =>
                     {

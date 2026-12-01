@@ -1135,12 +1135,69 @@ struct Ctx {
     /// Prefix of child instance paths (`module.instances[..].path`).
     inst_prefix: String,
     /// Parameter values visible here (instance parameters and genvars).
-    params: std::rc::Rc<HashMap<String, Value>>,
+    params: std::rc::Rc<ParamScope>,
     automatic: bool,
     /// Body parameters are local (the definition has a parameter port list).
     body_params_local: bool,
     /// Names declared by `PropertyDeclaration` anywhere in this definition.
     props: std::rc::Rc<HashSet<String>>,
+}
+
+/// The parameter values visible in a scope: the scope's own values laid
+/// over the table of the scope around it, down to the design-wide package
+/// parameters. A scope shares the tables under it instead of copying them,
+/// so a package of P parameters costs P once, not once per instance and
+/// generate scope (#1723).
+pub(super) struct ParamScope {
+    own: HashMap<String, Value>,
+    under: Option<std::rc::Rc<ParamScope>>,
+}
+
+impl ParamScope {
+    fn over(own: HashMap<String, Value>, under: &std::rc::Rc<ParamScope>) -> std::rc::Rc<Self> {
+        std::rc::Rc::new(ParamScope {
+            own,
+            under: Some(under.clone()),
+        })
+    }
+
+    fn layers(&self) -> impl Iterator<Item = &ParamScope> {
+        std::iter::successors(Some(self), |s| s.under.as_deref())
+    }
+
+    fn get(&self, key: &str) -> Option<&Value> {
+        self.layers().find_map(|s| s.own.get(key))
+    }
+}
+
+impl xezim_core::elaborate::ParamLookup for ParamScope {
+    fn get(&self, key: &str) -> Option<&Value> {
+        ParamScope::get(self, key)
+    }
+
+    fn keys(&self) -> xezim_core::hasher::HashSet<&str> {
+        self.layers()
+            .flat_map(|s| s.own.keys().map(String::as_str))
+            .collect()
+    }
+
+    fn rows(&self) -> Vec<(&str, &Value)> {
+        let mut seen: xezim_core::hasher::HashSet<&str> = Default::default();
+        let mut out = Vec::new();
+        for s in self.layers() {
+            for (k, v) in &s.own {
+                if seen.insert(k.as_str()) {
+                    out.push((k.as_str(), v));
+                }
+            }
+        }
+        out
+    }
+
+    fn as_hashmap_base(&self) -> Option<&HashMap<String, Value>> {
+        // One layer is a complete table.
+        self.under.is_none().then_some(&self.own)
+    }
 }
 
 /// Names declared by `ModuleItem::PropertyDeclaration` anywhere in `items`
@@ -1168,6 +1225,27 @@ fn collect_prop_decls(items: &[ModuleItem], out: &mut HashSet<String>) {
     }
 }
 
+/// A genvar's value as a constant expression reads it: §27.4, a genvar is
+/// a signed integer, so a loop counting down (`g >= 0; g--`) ends at -1
+/// as the elaborator's does.
+fn genvar_param(v: i64) -> Value {
+    let mut val = Value::from_u64(v as u64 as u32 as u64, 32);
+    val.is_signed = true;
+    val
+}
+
+/// The entries of sorted `v` that start with `prefix` (they are adjacent).
+fn with_prefix<'a, 'p, 'v>(
+    v: &'v [&'a str],
+    prefix: &'p str,
+) -> impl Iterator<Item = &'a str> + use<'a, 'p, 'v> {
+    let start = v.partition_point(|p| *p < prefix);
+    v[start..]
+        .iter()
+        .copied()
+        .take_while(move |p| p.starts_with(prefix))
+}
+
 /// Port information gathered before the port objects are made.
 struct PortDecl {
     name: String,
@@ -1188,10 +1266,23 @@ struct Builder<'a> {
     /// Names declared by `PackageItem::Property` in active packages or `$unit`.
     pkg_props: HashSet<String>,
     inst_by_path: HashMap<&'a str, InstIdx>,
+    /// The elements of each instance array, by the array's path
+    /// (`top.u` -> `top.u[0]`, `top.u[1]`, ...), in instance order: the
+    /// keys of `inst_by_path` whose last name component has a `[` after the
+    /// array's path. Made on first use.
+    array_elems: std::cell::OnceCell<HashMap<&'a str, Vec<InstIdx>>>,
+    /// The keys of `inst_by_path`, sorted, for prefix lookups. Made on
+    /// first use.
+    sorted_paths: std::cell::OnceCell<Vec<&'a str>>,
+    /// The signal-table names, sorted, for prefix lookups. Made on first
+    /// use (only a generate loop whose bounds do not evaluate here asks).
+    sorted_signals: std::cell::OnceCell<Vec<&'a str>>,
     attached: Vec<bool>,
     /// Parameters grouped by their flat scope prefix.
     params_by_prefix: HashMap<String, ParamList>,
-    global_params: HashMap<String, Value>,
+    /// The package parameters, by qualified and by plain name: the bottom
+    /// layer of every scope's parameter table.
+    global_params: std::rc::Rc<ParamScope>,
     adopted: HashSet<String>,
     cell_regions: HashMap<String, Regions>,
     struct_memo: HashMap<AstKey, u32>,
@@ -1202,7 +1293,7 @@ struct Builder<'a> {
     line_starts: Vec<Option<Vec<usize>>>,
     /// Adopted library files: path, preprocessed text, and whether its
     /// lines are the file's own.
-    lib_texts: Vec<(String, String, bool)>,
+    lib_texts: Vec<(String, std::sync::Arc<str>, bool)>,
     depth: u32,
 }
 
@@ -1221,17 +1312,19 @@ impl<'a> Builder<'a> {
         };
         let mut asts: Vec<crate::ast::SourceText> = texts.iter().map(|t| parse(t)).collect();
         // `-v`/`-y` library files the elaboration adopted definitions from
-        // are not among the sources: preprocess and parse them again. They
+        // are not among the sources: parse the text each was preprocessed
+        // to. The design keeps that record, so a design loaded from the
+        // design cache has them as the run that elaborated it did. They
         // follow the sources in file numbering.
-        let mut lib_texts: Vec<(String, String, bool)> = Vec::new();
-        for (path, _) in xezim_core::adopted_lib_files() {
-            if let Some(text) = xezim_core::preprocess_adopted_lib(&path) {
+        let mut lib_texts: Vec<(String, std::sync::Arc<str>, bool)> = Vec::new();
+        for lib in &sim.module.adopted_libs {
+            if let Some(text) = &lib.text {
                 // Lines are exact only when preprocessing kept the line
                 // structure (no `include` spliced in).
-                let exact = std::fs::read_to_string(&path)
+                let exact = std::fs::read_to_string(&lib.path)
                     .is_ok_and(|orig| orig.lines().count() == text.lines().count());
-                asts.push(parse(&text));
-                lib_texts.push((path.display().to_string(), text, exact));
+                asts.push(parse(text));
+                lib_texts.push((lib.path.clone(), text.clone(), exact));
             }
         }
         for ast in &mut asts {
@@ -1264,9 +1357,15 @@ impl<'a> Builder<'a> {
             def_props: HashMap::default(),
             pkg_props: HashSet::default(),
             inst_by_path: HashMap::default(),
+            array_elems: std::cell::OnceCell::new(),
+            sorted_paths: std::cell::OnceCell::new(),
+            sorted_signals: std::cell::OnceCell::new(),
             attached: vec![false; sim.module.instances.len()],
             params_by_prefix: HashMap::default(),
-            global_params: HashMap::default(),
+            global_params: std::rc::Rc::new(ParamScope {
+                own: HashMap::default(),
+                under: None,
+            }),
             adopted: HashSet::default(),
             cell_regions: HashMap::default(),
             struct_memo: HashMap::default(),
@@ -1375,11 +1474,12 @@ impl<'a> Builder<'a> {
         for (i, inst) in self.sim.module.instances.iter().enumerate() {
             self.inst_by_path.insert(inst.path.as_str(), InstIdx(i));
         }
+        let mut global_params: HashMap<String, Value> = HashMap::default();
         for (k, v) in self.sim.module.parameters.iter() {
             if k.contains("::") {
-                self.global_params.insert(k.clone(), v.clone());
+                global_params.insert(k.clone(), v.clone());
                 if let Some((_, leaf)) = k.rsplit_once("::") {
-                    self.global_params
+                    global_params
                         .entry(leaf.to_string())
                         .or_insert_with(|| v.clone());
                 }
@@ -1395,8 +1495,12 @@ impl<'a> Builder<'a> {
                 .0
                 .push((leaf.to_string(), v.clone()));
         }
-        for (_, mods) in xezim_core::adopted_lib_files() {
-            self.adopted.extend(mods);
+        self.global_params = std::rc::Rc::new(ParamScope {
+            own: global_params,
+            under: None,
+        });
+        for lib in &self.sim.module.adopted_libs {
+            self.adopted.extend(lib.modules.iter().cloned());
         }
         for n in self.sim.module.implicit_nets.iter() {
             let (prefix, leaf) = match n.rfind('.') {
@@ -1466,18 +1570,17 @@ impl<'a> Builder<'a> {
     }
 
     /// Parameter values of the instance whose flat names start `prefix`.
-    fn params_for(&self, prefix: &str) -> std::rc::Rc<HashMap<String, Value>> {
-        let mut p = self.global_params.clone();
-        if let Some(ParamList(own)) = self.params_by_prefix.get(prefix) {
-            for (k, v) in own {
-                p.insert(k.clone(), v.clone());
+    fn params_for(&self, prefix: &str) -> std::rc::Rc<ParamScope> {
+        match self.params_by_prefix.get(prefix) {
+            Some(ParamList(own)) => {
+                ParamScope::over(own.iter().cloned().collect(), &self.global_params)
             }
+            None => self.global_params.clone(),
         }
-        std::rc::Rc::new(p)
     }
 
     fn eval(&self, e: &Expression, ctx: &Ctx) -> Option<i64> {
-        xezim_core::elaborate::const_eval_i64_with_params(e, Some(&ctx.params))
+        xezim_core::elaborate::const_eval_i64_with_params_env(e, Some(&*ctx.params))
     }
 
     /// `(file, line)` of a span in source file `file`, through the file's
@@ -1497,7 +1600,7 @@ impl<'a> Builder<'a> {
                 _ => return (NONE, 0),
             },
         };
-        if span.start >= text.len() {
+        if span.start as usize >= text.len() {
             return (NONE, 0);
         }
         let starts = self.line_starts[fi].get_or_insert_with(|| {
@@ -1511,7 +1614,7 @@ impl<'a> Builder<'a> {
             v
         });
         let out = starts
-            .partition_point(|&s| s <= span.start)
+            .partition_point(|&s| s <= span.start as usize)
             .saturating_sub(1);
         if fi >= nsrc {
             let path = self.lib_texts[fi - nsrc].0.clone();
@@ -1535,6 +1638,51 @@ impl<'a> Builder<'a> {
 
     fn sig_of(&self, flat: &str) -> Option<usize> {
         self.sim.signal_name_to_id.get(flat).copied()
+    }
+
+    /// The elements of the instance array at `path`, in instance order.
+    fn array_elements(&self, path: &str) -> &[InstIdx] {
+        let index = self.array_elems.get_or_init(|| {
+            let mut index: HashMap<&'a str, Vec<InstIdx>> = HashMap::default();
+            for (&p, &i) in &self.inst_by_path {
+                let leaf = p.rfind('.').map_or(0, |d| d + 1);
+                for (k, _) in p[leaf..].match_indices('[') {
+                    index.entry(&p[..leaf + k]).or_default().push(i);
+                }
+            }
+            for v in index.values_mut() {
+                v.sort_by_key(|i| i.0);
+            }
+            index
+        });
+        index.get(path).map_or(&[], Vec::as_slice)
+    }
+
+    /// The instance paths that start with `prefix`.
+    fn paths_with_prefix<'p>(
+        &self,
+        prefix: &'p str,
+    ) -> impl Iterator<Item = &'a str> + use<'a, 'p, '_> {
+        let sorted = self.sorted_paths.get_or_init(|| {
+            let mut v: Vec<&'a str> = self.inst_by_path.keys().copied().collect();
+            v.sort_unstable();
+            v
+        });
+        with_prefix(sorted, prefix)
+    }
+
+    /// The signal-table names that start with `prefix`.
+    fn signals_with_prefix<'p>(
+        &self,
+        prefix: &'p str,
+    ) -> impl Iterator<Item = &'a str> + use<'a, 'p, '_> {
+        let sim: &'a Simulator = self.sim;
+        let sorted = self.sorted_signals.get_or_init(|| {
+            let mut v: Vec<&'a str> = sim.signal_name_to_id.keys().map(|k| &**k).collect();
+            v.sort_unstable();
+            v
+        });
+        with_prefix(sorted, prefix)
     }
 
     // --- design --------------------------------------------------------
@@ -1640,7 +1788,7 @@ impl<'a> Builder<'a> {
         let mut def_name = if inst_idx < 0 {
             sim.module.name.clone()
         } else {
-            sim.module.instances[inst_idx as usize].def_name.clone()
+            sim.module.instances[inst_idx as usize].def_name.to_string()
         };
         // §23.11 / §37: bind specializations retain the host's source
         // definition, so its declarations and bound port connections exist.
@@ -1825,7 +1973,7 @@ impl<'a> Builder<'a> {
             flat_prefix: format!("{}::", name),
             flat_suffix: String::new(),
             inst_prefix: String::new(),
-            params: std::rc::Rc::new(self.global_params.clone()),
+            params: self.global_params.clone(),
             automatic: p.lifetime == Some(Lifetime::Automatic),
             body_params_local: false,
             props: std::rc::Rc::default(),
@@ -2041,7 +2189,7 @@ impl<'a> Builder<'a> {
             a.span,
             AssertRole::Directive,
             lab.clone(),
-            a.span.start,
+            a.span.start as usize,
             kind,
             ctx,
         );
@@ -2070,7 +2218,7 @@ impl<'a> Builder<'a> {
                 a.span,
                 AssertRole::PropertyInst,
                 lab,
-                a.span.start,
+                a.span.start as usize,
                 kind,
                 ctx,
             );
@@ -2788,7 +2936,7 @@ impl<'a> Builder<'a> {
                 // §10.3.1 net declaration assignment.
                 let lhs = self.var_expr(o);
                 let rhs = self.expr_obj(init, ctx.scope, ctx.file);
-                let delay = match &nd.delay {
+                let delay = match nd.delay() {
                     Some(e) => self.expr_obj(e, ctx.scope, ctx.file),
                     None => NONE,
                 };
@@ -3288,7 +3436,7 @@ impl<'a> Builder<'a> {
                 prim_type,
                 def,
                 &terms,
-                gi.delay.as_ref(),
+                gi.delay.as_deref(),
                 inputs,
                 g.span,
                 ctx,
@@ -3303,7 +3451,7 @@ impl<'a> Builder<'a> {
         ty: c_int,
         prim_type: c_int,
         def: &str,
-        terms: &[(&'a Expression, c_int)],
+        terms: &[(&Expression, c_int)],
         delay: Option<&'a Expression>,
         inputs: u32,
         span: Span,
@@ -3371,19 +3519,26 @@ impl<'a> Builder<'a> {
         let def = self.defs.get(mi.module_name.name.as_str()).copied();
         if let Some((DefRef::Udp(u), _)) = def {
             for hi in &mi.instances {
-                let exprs: Vec<&'a Expression> = hi
+                let exprs: Vec<std::borrow::Cow<'a, Expression>> = hi
                     .connections
                     .iter()
                     .filter_map(|c| match c {
-                        PortConnection::Ordered(Some(e)) => Some(e),
-                        PortConnection::Named { expr: Some(e), .. } => Some(e),
+                        PortConnection::Ordered(Some(e)) => {
+                            Some(std::borrow::Cow::Borrowed(e.as_ref()))
+                        }
+                        PortConnection::Named { expr: Some(e), .. } => {
+                            Some(std::borrow::Cow::Borrowed(e.as_ref()))
+                        }
+                        PortConnection::NamedIdent { actual, bound, .. } => Some(
+                            std::borrow::Cow::Owned(PortConnection::ident_expr(actual, *bound)),
+                        ),
                         _ => None,
                     })
                     .collect();
-                let terms: Vec<(&'a Expression, c_int)> = exprs
+                let terms: Vec<(&Expression, c_int)> = exprs
                     .iter()
                     .enumerate()
-                    .map(|(i, e)| (*e, if i == 0 { c::OUTPUT } else { c::INPUT }))
+                    .map(|(i, e)| (e.as_ref(), if i == 0 { c::OUTPUT } else { c::INPUT }))
                     .collect();
                 let inputs = u.ports.len().saturating_sub(1) as u32;
                 self.primitive(
@@ -3418,15 +3573,11 @@ impl<'a> Builder<'a> {
                 found.push((i, path.clone()));
             } else if !hi.dimensions.is_empty() {
                 // An instance array: its elements `u[3]`, `u[2]`, ...
-                let pre = format!("{}[", path);
-                let mut v: Vec<(usize, String)> = self
-                    .inst_by_path
+                found = self
+                    .array_elements(&path)
                     .iter()
-                    .filter(|(p, _)| p.starts_with(&pre) && !p[pre.len()..].contains('.'))
-                    .map(|(p, &InstIdx(i))| (i, p.to_string()))
+                    .map(|&InstIdx(i)| (i, self.sim.module.instances[i].path.to_string()))
                     .collect();
-                v.sort_by_key(|(i, _)| *i);
-                found = v;
             }
             for (i, p) in found {
                 if self.attached[i] {
@@ -3460,7 +3611,7 @@ impl<'a> Builder<'a> {
         let scope_full = self.m.scopes[ctx.scope as usize].full.clone();
         let by_name_conn = conns.is_some_and(|(cs, _)| {
             cs.iter()
-                .any(|c| matches!(c, PortConnection::Named { .. } | PortConnection::Wildcard))
+                .any(|c| c.is_named() || matches!(c, PortConnection::Wildcard))
         });
         let wildcard =
             conns.is_some_and(|(cs, _)| cs.iter().any(|c| matches!(c, PortConnection::Wildcard)));
@@ -3485,20 +3636,28 @@ impl<'a> Builder<'a> {
                     let mut e: Option<Expression> = None;
                     let mut named = false;
                     for c in cs {
-                        if let PortConnection::Named {
-                            name,
-                            expr,
-                            implicit,
-                        } = c
-                        {
-                            if name.name == *pname {
+                        match c {
+                            PortConnection::Named {
+                                name,
+                                expr,
+                                implicit,
+                            } if name.name == *pname => {
                                 named = true;
                                 e = match expr {
-                                    Some(x) => Some(x.clone()),
+                                    Some(x) => Some((**x).clone()),
                                     None if *implicit => Some(ident_expr(pname)),
                                     None => None,
                                 };
                             }
+                            PortConnection::NamedIdent {
+                                name,
+                                actual,
+                                bound,
+                            } if name.name == *pname => {
+                                named = true;
+                                e = Some(PortConnection::ident_expr(actual, *bound));
+                            }
+                            _ => {}
                         }
                     }
                     if !named {
@@ -3507,7 +3666,7 @@ impl<'a> Builder<'a> {
                                 e = Some(ident_expr(pname));
                             }
                         } else if let Some(PortConnection::Ordered(Some(x))) = cs.get(i) {
-                            e = Some(x.clone());
+                            e = Some((**x).clone());
                         }
                     }
                     match e {
@@ -3569,7 +3728,7 @@ impl<'a> Builder<'a> {
         flat_prefix: String,
         flat_suffix: String,
         inst_prefix: String,
-        params: std::rc::Rc<HashMap<String, Value>>,
+        params: std::rc::Rc<ParamScope>,
         array: u32,
         index: i64,
     ) -> Ctx {
@@ -3655,21 +3814,19 @@ impl<'a> Builder<'a> {
         ctx: &Ctx,
         flat_prefix: &str,
         genvar: Option<(&str, i64)>,
-    ) -> std::rc::Rc<HashMap<String, Value>> {
+    ) -> std::rc::Rc<ParamScope> {
         let own = self.params_by_prefix.get(flat_prefix);
         if own.is_none() && genvar.is_none() {
             return ctx.params.clone();
         }
-        let mut p = (*ctx.params).clone();
+        let mut p: HashMap<String, Value> = HashMap::default();
         if let Some(ParamList(own)) = own {
-            for (k, v) in own {
-                p.insert(k.clone(), v.clone());
-            }
+            p.extend(own.iter().cloned());
         }
         if let Some((g, v)) = genvar {
-            p.insert(g.to_string(), Value::from_u64(v as u64, 32));
+            p.insert(g.to_string(), genvar_param(v));
         }
-        std::rc::Rc::new(p)
+        ParamScope::over(p, &ctx.params)
     }
 
     fn generate_if(&mut self, gi: &'a GenerateIf, ctx: &Ctx) {
@@ -3778,7 +3935,7 @@ impl<'a> Builder<'a> {
             None => implicit.to_string(),
         };
         let ipre = format!("{}{}.", ctx.inst_prefix, name);
-        if self.inst_by_path.keys().any(|p| p.starts_with(&ipre)) {
+        if self.paths_with_prefix(&ipre).next().is_some() {
             return true;
         }
         let fpre = format!("{}{}.", ctx.flat_prefix, name);
@@ -3810,12 +3967,17 @@ impl<'a> Builder<'a> {
         };
         // The iteration values, as the elaborator computed them.
         let mut values: Vec<i64> = Vec::new();
-        let mut i = xezim_core::elaborate::generate_for_start(gf, &ctx.params);
-        let mut p = (*ctx.params).clone();
+        let mut i = xezim_core::elaborate::generate_for_start(gf, &*ctx.params);
+        // The genvar laid over the loop's scope.
+        let mut p = ParamScope {
+            own: HashMap::default(),
+            under: Some(ctx.params.clone()),
+        };
+        let eval = xezim_core::elaborate::const_eval_i64_with_params_env::<ParamScope>;
         let mut ok = true;
         for _ in 0..10000 {
-            p.insert(gf.var.clone(), Value::from_u64(i as u64, 32));
-            match xezim_core::elaborate::const_eval_i64_with_params(&gf.cond, Some(&p)) {
+            p.own.insert(gf.var.clone(), genvar_param(i));
+            match eval(&gf.cond, Some(&p)) {
                 Some(0) => break,
                 Some(_) => values.push(i),
                 None => {
@@ -3832,13 +3994,11 @@ impl<'a> Builder<'a> {
                     op: UnaryOp::PostDecr | UnaryOp::PreDecr,
                     ..
                 } => i - 1,
-                ExprKind::AssignExpr { rvalue, .. } => {
-                    match xezim_core::elaborate::const_eval_i64_with_params(rvalue, Some(&p)) {
-                        Some(v) if v != i => v,
-                        _ => i + 1,
-                    }
-                }
-                _ => match xezim_core::elaborate::const_eval_i64_with_params(&gf.incr, Some(&p)) {
+                ExprKind::AssignExpr { rvalue, .. } => match eval(rvalue, Some(&p)) {
+                    Some(v) if v != i => v,
+                    _ => i + 1,
+                },
+                _ => match eval(&gf.incr, Some(&p)) {
                     Some(v) if v != i => v,
                     _ => i + 1,
                 },
@@ -3850,18 +4010,22 @@ impl<'a> Builder<'a> {
             let pre = format!("{}{}[", ctx.inst_prefix, name);
             let fpre = format!("{}{}[", ctx.flat_prefix, name);
             let mut set: std::collections::BTreeSet<i64> = Default::default();
-            for p in self.inst_by_path.keys() {
-                if let Some(r) = p.strip_prefix(&pre) {
-                    if let Some(n) = r.split(']').next().and_then(|n| n.parse().ok()) {
-                        set.insert(n);
-                    }
+            for p in self.paths_with_prefix(&pre) {
+                if let Some(n) = p[pre.len()..]
+                    .split(']')
+                    .next()
+                    .and_then(|n| n.parse().ok())
+                {
+                    set.insert(n);
                 }
             }
-            for k in self.sim.signal_name_to_id.keys() {
-                if let Some(r) = k.strip_prefix(fpre.as_str()) {
-                    if let Some(n) = r.split(']').next().and_then(|n| n.parse().ok()) {
-                        set.insert(n);
-                    }
+            for k in self.signals_with_prefix(&fpre) {
+                if let Some(n) = k[fpre.len()..]
+                    .split(']')
+                    .next()
+                    .and_then(|n| n.parse().ok())
+                {
+                    set.insert(n);
                 }
             }
             values.extend(set);
@@ -4464,21 +4628,33 @@ pub(super) fn obj_handle(m: &mut VpiModel, sim: &mut Simulator, o: u32) -> VpiHa
                 }
                 return plain_obj_handle(m, o);
             }
-            let Some(id) = v.sig else {
-                return plain_obj_handle(m, o);
-            };
             if td_is_array(m, v.td) {
                 let t = &m.tdescs[v.td as usize];
                 let lo = match t.unpacked.first() {
                     Some(UDim::Range(l, r)) => (*l).min(*r),
                     _ => 0,
                 };
-                let mut h = VpiHandle::signal(id, ty, &name, &full);
-                h.kind = VpiKind::Memory;
-                h.lsb = lo as u32;
-                h.width = fixed_count(t).unwrap_or(0);
-                return h;
+                if let Some(id) = v.sig {
+                    let mut h = VpiHandle::signal(id, ty, &name, &full);
+                    h.kind = VpiKind::Memory;
+                    h.lsb = lo as u32;
+                    h.width = fixed_count(t).unwrap_or(0);
+                    return h;
+                }
+                if matches!(
+                    t.unpacked.first(),
+                    Some(UDim::Dynamic | UDim::Queue | UDim::Assoc)
+                ) {
+                    let mut h = VpiHandle::signal(usize::MAX, ty, &name, &full);
+                    h.kind = VpiKind::Memory;
+                    h.lsb = lo as u32;
+                    h.width = 0;
+                    return h;
+                }
             }
+            let Some(id) = v.sig else {
+                return plain_obj_handle(m, o);
+            };
             let mut h = VpiHandle::signal(id, ty, &name, &full);
             h.direction = v.dir;
             h
@@ -5021,7 +5197,21 @@ fn element_handle(
         h.width = fixed_count(&et).unwrap_or(0);
         return Some(h);
     }
-    let id = *sim.signal_name_to_id.get(fname.as_str())?;
+    let is_dyn_like = idx.last().is_some()
+        && matches!(
+            t.unpacked.get(idx.len() - 1),
+            Some(UDim::Dynamic | UDim::Queue | UDim::Assoc)
+        );
+    let id = match sim.signal_name_to_id.get(fname.as_str()) {
+        Some(&id) => id,
+        None if is_dyn_like
+            && (sim.signals.contains_key(&fname)
+                || sim.get_signal_value_by_name(&fname).is_some()) =>
+        {
+            usize::MAX
+        }
+        None => return None,
+    };
     let ty = if net {
         m.net_type_code(&et)
     } else {
@@ -6016,6 +6206,21 @@ fn op_type(e: &Expression) -> c_int {
 /// Integer properties. For a model scope or object every property is
 /// answered here (`vpiUndefined` when it does not apply); for other handles
 /// `None` leaves the call to the flat-table code.
+/// §37.3: definition metadata remains available in a compiled design.
+pub(super) fn default_net_type(sim: &Simulator, instance: isize) -> Option<c_int> {
+    let kind = if instance < 0 {
+        sim.module.default_net_type
+    } else {
+        let def = &sim.module.instances.get(instance as usize)?.def_name;
+        sim.module
+            .default_net_types
+            .get(def.as_str())
+            .copied()
+            .unwrap_or(Some(NetType::Wire))
+    };
+    Some(kind.map_or(c::NONE_NET, Builder::net_type_code))
+}
+
 /// The properties answered without the simulator: the location of a
 /// `$systf` call, its constant arguments and an iterator (none the model
 /// knows), and those of the objects made on the fly.
@@ -6202,7 +6407,7 @@ fn obj_get(
                                         .and_then(|x| x.to_u64())
                                         .unwrap_or(0) as c_int
                                 }
-                                Some(UDim::Assoc) => sim.signals.elem_keys(&v.flat).len() as c_int,
+                                Some(UDim::Assoc) => sim.assoc_len(&v.flat) as c_int,
                                 _ => fixed_count(&t).map(|n| n as c_int).unwrap_or(c::UNDEFINED),
                             }
                         } else if matches!(t.kind, TKind::Event) {

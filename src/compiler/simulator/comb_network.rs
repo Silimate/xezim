@@ -141,9 +141,25 @@ pub(super) enum CombItem {
     /// while the other input holds the controlling value: the gate is
     /// `ctl_gates[slot]` (see `CtlGate`). Made from `FusedGate` entries at
     /// the first settle, never before the prepared-comb cache is written.
+    /// Controlling-value skip for a binary gate or one mux data arm.
     CtlGate {
         slot: u32,
     },
+    /// Whole-array, slice, or row continuous copy between fixed unpacked arrays,
+    /// lowered without expanding into per-element AST entries.
+    BulkArrayCopy {
+        runs: Box<[BulkCopyRun]>,
+    },
+}
+
+/// One contiguous run of element copies in [`CombItem::BulkArrayCopy`].
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub(super) struct BulkCopyRun {
+    pub(super) dst_first: usize,
+    pub(super) src_first: usize,
+    pub(super) len: usize,
+    pub(super) dst_step: isize,
+    pub(super) src_step: isize,
 }
 
 /// Controlling-value skip for a binary gate or one mux data arm.
@@ -176,6 +192,53 @@ pub(super) struct CtlGate {
     pub(super) smask: u64,
     /// Known control code that makes changes on the hot input irrelevant.
     pub(super) ctl: u8,
+}
+
+/// Dynamic controlling-value edge mask for specialized two-state arena
+/// entries (`TS_AND_EQ`, `TS_AND_BIT`, `TS_AND2`, `TS_OR2`).
+/// While the controlling input holds its controlling value (`0` for AND,
+/// definite `1` for OR) and no forces are active, the non-controlling data
+/// inputs' dependency edges have `mask = 0` so broadcast toggles skip waking
+/// the entry completely. The controlling input's own edge is never masked.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub(super) struct TsCtl {
+    /// First masked data edge span `(pos0..pos0+npos0)` in `comb_dep_edges`.
+    pub(super) pos0: u32,
+    pub(super) npos0: u32,
+    pub(super) smask0: u64,
+    /// Optional second masked data edge span (`npos1 == 0` when unused).
+    pub(super) pos1: u32,
+    pub(super) npos1: u32,
+    pub(super) smask1: u64,
+    /// Dynamic mask state of `(pos0, pos1)`:
+    /// `0` = neither masked, `1` = `pos0` masked / `pos1` active,
+    /// `2` = `pos0` active / `pos1` masked, `3` = both masked.
+    pub(super) mask_state: u8,
+    /// For `TS_AND2` / `TS_OR2`: true when `sig2` is the controlling input
+    /// (and `sig1` is masked); false when `sig1` is controlling.
+    pub(super) ctl_is_sig2: bool,
+}
+
+/// Per-arm dependency masks for a single-writer combinational `case` or `if`.
+/// Each set bit identifies an edge unused by the selected arm.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub(super) struct CaseCtl {
+    /// Primary selector signal (`sel_lo0..sel_lo0+sel_w0`).
+    pub(super) sel_sig0: u32,
+    pub(super) sel_lo0: u32,
+    pub(super) sel_w0: u16,
+    /// Optional second 1-bit selector signal for `{sel_sig0[sel_lo0], sel_sig1[sel_lo1]}`
+    /// concats (`u32::MAX` for a single-signal selector).
+    pub(super) sel_sig1: u32,
+    pub(super) sel_lo1: u32,
+    /// Per-selector-value maskable-edge bitset (up to 64 maskable edges).
+    pub(super) arm_masks: Box<[u64]>,
+    /// Maskable-edge bitset for selector values `>= arm_masks.len()`.
+    pub(super) default_mask: u64,
+    /// Dependency edge spans `(pos, npos, smask)` in `comb_dep_edges`.
+    pub(super) edges: Box<[(u32, u32, u64)]>,
+    /// Bit `i` is 1 iff `edges[i]` currently carries `mask = 0`.
+    pub(super) cur_masked: u64,
 }
 
 /// A continuous mux with equal-width, in-bounds descending ranges. Arms
@@ -396,12 +459,12 @@ pub(super) mod edgesel_writers {
                     proc_cont_targets(&it.stmt, out);
                 }
             }
+            StatementKind::ForeachTail(ft) => proc_cont_targets(&ft.body, out),
             StatementKind::For { body, .. }
             | StatementKind::Foreach { body, .. }
             | StatementKind::While { body, .. }
             | StatementKind::DoWhile { body, .. }
             | StatementKind::Repeat { body, .. }
-            | StatementKind::ForeachTail { body, .. }
             | StatementKind::Forever { body }
             | StatementKind::ForeverTail { body }
             | StatementKind::RsAction { body } => proc_cont_targets(body, out),
@@ -440,9 +503,16 @@ pub(super) mod edgesel_writers {
                 }
             }
             for (i, ca) in module.continuous_assigns.iter().enumerate() {
-                for t in targets(&ca.lhs) {
-                    if let Some(b) = base_ident(t) {
-                        ix.cont.entry(leaf(&b).to_string()).or_default().push(i);
+                match ca {
+                    crate::compiler::elaborate::ContinuousAssignment::PlainLink { lhs, .. } => {
+                        ix.cont.entry(leaf(lhs.as_str()).to_string()).or_default().push(i);
+                    }
+                    crate::compiler::elaborate::ContinuousAssignment::Full(f) => {
+                        for t in targets(&f.lhs) {
+                            if let Some(b) = base_ident(t) {
+                                ix.cont.entry(leaf(&b).to_string()).or_default().push(i);
+                            }
+                        }
                     }
                 }
             }
@@ -614,6 +684,10 @@ pub(super) struct CombEntryCold {
     /// §9.2.2.2: evaluating the entry is observable beyond its outputs
     /// (see `time0_effects`); it waits for the time-0 start batch.
     pub(super) time0_effects: bool,
+    /// Nonzero `alias_t0_kind` tags (`1` = 4-state `X`, `2` = 2-state `0`) for
+    /// read signals accessed through a collapsed identity input port formal,
+    /// for top-scope non-`always_comb` entries checked by `fire_time0_input_port_blocks`.
+    pub(super) alias_t0_reads: Option<Box<Vec<(usize, u8)>>>,
 }
 
 /// One `comb_dep_edges` element: a dependent entry and the bits of the

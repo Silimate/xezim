@@ -72,7 +72,7 @@ impl Simulator {
             // INTERNAL continuation sentinel — only meaningful in the
             // suspend-aware `run_process_stmts` stream. If reached here
             // (synchronous exec), it is a no-op.
-            StatementKind::ForeachTail { .. } => {}
+            StatementKind::ForeachTail(_) => {}
             StatementKind::ForeverTail { .. } => {}
             // Same: the synchronous `for` runs its own step, so the barrier
             // has nothing to do here. (It cannot even be reached with a
@@ -921,6 +921,13 @@ impl Simulator {
                             // `for (int hart...)` never iterate).
                             if let Some(frame) = self.local_stack.last_mut() {
                                 frame.insert(name.name.clone(), rv);
+                                if let Some(aliases) = self
+                                    .local_iface_aliases
+                                    .last_mut()
+                                    .and_then(Option::as_deref_mut)
+                                {
+                                    aliases.bindings.remove(&name.name);
+                                }
                             } else {
                                 self.set_signal_value_by_name(&name.name, rv);
                             }
@@ -1614,9 +1621,7 @@ impl Simulator {
                         .then(|| self.resolve_vif_rhs_name_strict(e))
                         .flatten()
                     {
-                        self.signals
-                            .insert("__vif_return__".to_string(), Value::from_string(&nm));
-                        self.vif_return_pending = true;
+                        self.pending_vif_return = Some(nm);
                     }
                     // §13.4: `return <collection>` — record the collection's
                     // storage name so the caller's assign can copy elements
@@ -1771,6 +1776,33 @@ impl Simulator {
                             self.pending_ret_collection = Some(RET_SNAP.to_string());
                         }
                     }
+                    if self.pending_ret_collection.is_none()
+                        && self
+                            .fn_ret_collection_stack
+                            .last()
+                            .copied()
+                            .unwrap_or(false)
+                        && matches!(Self::unparen(e).kind, ExprKind::RangeSelect { .. })
+                    {
+                        if let Some((src, idx, width)) =
+                            self.collection_slice_indices(Self::unparen(e))
+                        {
+                            if let Some(su) = self.queue_elem_struct(&src) {
+                                self.snapshot_ret_structs(&src, &idx, &su);
+                            } else {
+                                const RET_SNAP: &str = "__xz_ret_coll__";
+                                let vals = self.collection_values_at(&src, &idx, width);
+                                for (i, v) in vals.into_iter().enumerate() {
+                                    self.set_signal_value_by_name(
+                                        &Self::name_with_index(RET_SNAP, i as i64),
+                                        v,
+                                    );
+                                }
+                                self.set_queue_size(RET_SNAP, idx.len() as u64);
+                                self.pending_ret_collection = Some(RET_SNAP.to_string());
+                            }
+                        }
+                    }
                     // §7.10.2.4, §7.10.2.5: `return q.pop_front()` on a queue
                     // of fixed-size rows hands back the removed row.
                     if self.pending_ret_collection.is_none()
@@ -1806,7 +1838,10 @@ impl Simulator {
                                 // and 8-bit u in an int function is 9 bits).
                                 // §10.8: a pattern takes the return type.
                                 None => match self
-                                    .ret_struct_elem_value(e)
+                                    .return_frame_type()
+                                    .and_then(|dt| self.resolve_tagged_su(&dt))
+                                    .and_then(|su| self.eval_tagged_rhs(&su, e).map(|(_, v, _)| v))
+                                    .or_else(|| self.ret_struct_elem_value(e))
                                     .or_else(|| self.ret_pattern_value(e))
                                 {
                                     Some(v) => v,
@@ -2170,7 +2205,10 @@ impl Simulator {
                             for i in 0..self.sva_sites.len() {
                                 if !self.sva_sites[i].explicit_disable {
                                     let key = self.sva_sites[i].disable_scope.clone();
-                                    self.sva_sites[i].disable = self.sva_default_disable_for(&key);
+                                    let disable = self.sva_default_disable_for(&key);
+                                    self.sva_sites[i].quiet_disable =
+                                        disable.as_ref().is_some_and(Self::sva_quiet_disable);
+                                    self.sva_sites[i].disable = disable;
                                 }
                             }
                         }
@@ -2271,7 +2309,7 @@ impl Simulator {
                         },
                     };
                     if let Some((events, body)) = clocked {
-                        let span_key = a.span.start;
+                        let span_key = a.span.start as usize;
                         let here = self.running_instance_scope();
                         let existing = self
                             .sva_sites

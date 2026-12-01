@@ -107,14 +107,20 @@ pub fn lint_design(defs: &[&SourceDefinition], elab: &ElaboratedModule) -> LintR
                     &local_types,
                     &mut errs,
                 );
-                check_proc_net_assign(&m.name.name, &m.ports, &m.items, &mut errs, &mut warns);
+                check_proc_net_assign(&m.name.name, &m.ports, &m.items, elab, &mut errs, &mut warns);
                 check_monitor_automatic(&m.items, &mut errs);
                 check_unpacked_pattern_counts(&m.items, &mut errs);
                 check_stream_widths(&m.items, scope, &mut errs);
                 check_wildcard_cmp(&m.items, elab, &mut errs);
                 if unit.elaborated {
                     check_instantiations(&m.items, &port_map, &mut errs);
-                    check_implicit_ports(&m.ports, &m.items, &port_map, &mut errs);
+                    check_implicit_ports(
+                        &m.ports,
+                        &m.items,
+                        m.default_net_type.is_some(),
+                        &port_map,
+                        &mut errs,
+                    );
                 }
             }
             SourceDefinition::Interface(m) => {
@@ -146,7 +152,13 @@ pub fn lint_design(defs: &[&SourceDefinition], elab: &ElaboratedModule) -> LintR
                 check_unpacked_pattern_counts(&m.items, &mut errs);
                 if unit.elaborated {
                     check_instantiations(&m.items, &port_map, &mut errs);
-                    check_implicit_ports(&m.ports, &m.items, &port_map, &mut errs);
+                    check_implicit_ports(
+                        &m.ports,
+                        &m.items,
+                        m.default_net_type.is_some(),
+                        &port_map,
+                        &mut errs,
+                    );
                 }
             }
             SourceDefinition::Program(m) => {
@@ -179,7 +191,13 @@ pub fn lint_design(defs: &[&SourceDefinition], elab: &ElaboratedModule) -> LintR
                 check_unpacked_pattern_counts(&m.items, &mut errs);
                 if unit.elaborated {
                     check_instantiations(&m.items, &port_map, &mut errs);
-                    check_implicit_ports(&m.ports, &m.items, &port_map, &mut errs);
+                    check_implicit_ports(
+                        &m.ports,
+                        &m.items,
+                        m.default_net_type.is_some(),
+                        &port_map,
+                        &mut errs,
+                    );
                 }
             }
             SourceDefinition::Package(p) => {
@@ -333,6 +351,7 @@ fn check_module_item(
             check_packed_dims(&d.data_type, scope.elab, errs);
             // §7.4: a net array has fixed-size dimensions only.
             for decl in &d.declarators {
+                check_unpacked_dims(&decl.name.name, &decl.dimensions, scope, errs);
                 let kind = decl.dimensions.iter().find_map(|dim| match dim {
                     UnpackedDimension::Unsized(_) => Some("a dynamic array"),
                     UnpackedDimension::Queue { .. } => Some("a queue"),
@@ -521,60 +540,135 @@ pub static RELAX_UNTYPED_OUTPUT_PORT: xezim_core::sv_parser::RelaxFlag =
 /// parser's for the command line, `--help` and the design-cache key.
 pub static LINT_RELAX_FLAGS: [&xezim_core::sv_parser::RelaxFlag; 1] = [&RELAX_UNTYPED_OUTPUT_PORT];
 
-/// §6.5: a net (an explicit `wire`/`tri`/... declaration) may not be the target
-/// of a procedural assignment (`=`/`<=` inside always/initial) — only a
-/// continuous assignment or `force`. Catches `wire w; initial w = ...;`.
-/// Nets are the explicit NetDeclarations and the ANSI output ports that
-/// §23.2.2.3 makes nets (`output b`, `output [3:0] c`, `output wire d`, and
-/// the ports inheriting from one); `output logic q` / `output reg q` are
-/// variables. Only `=`/`<=` targets are checked (force/release/assign are
-/// separate statement kinds). An output port that is a net only because its
-/// declaration has no data type (`output b`, `output [3:0] c`) gets a message
-/// that says so, and `--relax-untyped-output-port` takes it as a variable.
+/// §6.5/§10.4: procedural writes require variable lvalues. An output port
+/// that is a net only because its declaration has no data type gets a
+/// message that says so, and `--relax-untyped-output-port` takes it as a
+/// variable, with a warning.
 fn check_proc_net_assign(
     module: &str,
     ports: &PortList,
     items: &[ModuleItem],
+    elab: &ElaboratedModule,
     errs: &mut Vec<String>,
     warns: &mut Vec<String>,
 ) {
-    use std::collections::HashSet;
-    let (nets, untyped) = proc_net_targets(ports, items);
-    if nets.is_empty() {
+    if !items.iter().any(|item| {
+        matches!(
+            item,
+            ModuleItem::AlwaysConstruct(_)
+                | ModuleItem::InitialConstruct(_)
+                | ModuleItem::FinalConstruct(_)
+                | ModuleItem::FunctionDeclaration(_)
+                | ModuleItem::TaskDeclaration(_)
+        )
+    }) {
         return;
     }
-    let mut flagged: HashSet<String> = HashSet::new();
-    for_each_proc_stmt(items, &mut |stmt| {
-        for_each_proc_assign_lhs(stmt, &mut |lv| {
-            if let Some(b) = base_ident(lv) {
-                if nets.contains(&b) && flagged.insert(b.clone()) {
-                    if !untyped.contains(&b) {
-                        errs.push(format!(
-                            "net '{}' is the target of a procedural assignment (LRM 1800-2017 \
-                             §6.5 — nets need a continuous assignment)",
-                            b
-                        ));
-                    } else if RELAX_UNTYPED_OUTPUT_PORT.get() {
-                        warns.push(format!(
-                            "[xezim][warning] output port '{b}' of module '{module}' has no data \
-                             type, so it is a net (IEEE 1800-2023 §23.2.2.3), and a procedural \
-                             block assigns it (§6.5); taking it as a variable, as if it were \
-                             declared `output logic` (--relax-untyped-output-port)"
-                        ));
-                    } else {
-                        errs.push(format!(
-                            "output port '{b}' of module '{module}' is the target of a \
-                             procedural assignment, but it is a net: its declaration has no \
-                             data type (IEEE 1800-2023 §23.2.2.3), and a net cannot be assigned \
-                             procedurally (§6.5). Declare it `output logic` rather than \
-                             `output`, or pass --relax-untyped-output-port to take it as a \
-                             variable"
-                        ));
+    let mut nets = HashSet::new();
+    let mut implicit_output_nets = HashSet::new();
+    for item in items {
+        match item {
+            ModuleItem::NetDeclaration(nd) => {
+                nets.extend(nd.declarators.iter().map(|d| d.name.name.as_str()));
+            }
+            ModuleItem::DataDeclaration(d) => {
+                // User nettypes use the data declaration syntax. The top's
+                // elaborated net table distinguishes them from typedefs.
+                for decl in &d.declarators {
+                    let name = decl.name.name.as_str();
+                    if d.net_type.is_some()
+                        || (module == elab.name
+                            && matches!(d.data_type, DataType::TypeReference { .. })
+                            && elab.nets.contains(name)
+                            && !elab.implicit_nets.contains(name))
+                    {
+                        nets.insert(name);
                     }
                 }
             }
-        });
-    });
+            _ => {}
+        }
+    }
+    if let PortList::Ansi(ps) = ports {
+        let mut prev_net = false;
+        let mut prev_implicit_net = false;
+        for p in ps {
+            let omitted =
+                p.direction.is_none() && p.net_type.is_none() && !p.var_kw && p.data_type.is_none();
+            let implicit = p.net_type.is_none()
+                && p.direction == Some(PortDirection::Output)
+                && !p.var_kw
+                && matches!(p.data_type, None | Some(DataType::Implicit { .. }));
+            let net = if omitted {
+                prev_net
+            } else {
+                p.net_type.is_some() && !p.var_kw || implicit
+            };
+            if net {
+                nets.insert(p.name.name.as_str());
+            }
+            if implicit || (omitted && prev_implicit_net) {
+                implicit_output_nets.insert(p.name.name.as_str());
+            }
+            prev_net = net;
+            prev_implicit_net = implicit || (omitted && prev_implicit_net);
+        }
+    }
+    if nets.is_empty() {
+        return;
+    }
+    let mut flagged = HashSet::new();
+    let mut emit = |name: &str| {
+        if !nets.contains(name) || !flagged.insert(name.to_owned()) {
+            return;
+        }
+        if !implicit_output_nets.contains(name) {
+            errs.push(format!(
+                "net '{name}' is the target of a procedural assignment (LRM 1800-2017 §6.5 — nets need a continuous assignment)"
+            ));
+        } else if RELAX_UNTYPED_OUTPUT_PORT.get() {
+            warns.push(format!(
+                "[xezim][warning] output port '{name}' of module '{module}' has no data \
+                 type, so it is a net (IEEE 1800-2023 §23.2.2.3), and a procedural \
+                 block assigns it (§6.5); taking it as a variable, as if it were \
+                 declared `output logic` (--relax-untyped-output-port)"
+            ));
+        } else {
+            errs.push(format!(
+                "output port '{name}' of module '{module}' is the target of a \
+                 procedural assignment, but it is a net: its declaration has no \
+                 data type (IEEE 1800-2023 §23.2.2.3), and a net cannot be assigned \
+                 procedurally (§6.5). Declare it `output logic` rather than \
+                 `output`, or pass --relax-untyped-output-port to take it as a \
+                 variable"
+            ));
+        }
+    };
+    for item in items {
+        let mut locals = Vec::new();
+        match item {
+            ModuleItem::AlwaysConstruct(ac) => {
+                visit_proc_net_writes(&ac.stmt, &mut locals, &mut emit)
+            }
+            ModuleItem::InitialConstruct(ic) => {
+                visit_proc_net_writes(&ic.stmt, &mut locals, &mut emit)
+            }
+            ModuleItem::FinalConstruct(fc) => {
+                visit_proc_net_writes(&fc.stmt, &mut locals, &mut emit)
+            }
+            ModuleItem::FunctionDeclaration(func) => {
+                locals.extend(func.ports.iter().map(|port| port.name.name.as_str()));
+                locals.extend(func.strict_body_ports.iter().map(|port| port.name.as_str()));
+                visit_proc_net_write_list(&func.items, &mut locals, &mut emit);
+            }
+            ModuleItem::TaskDeclaration(task) => {
+                locals.extend(task.ports.iter().map(|port| port.name.name.as_str()));
+                locals.extend(task.strict_body_ports.iter().map(|port| port.name.as_str()));
+                visit_proc_net_write_list(&task.items, &mut locals, &mut emit);
+            }
+            _ => {}
+        }
+    }
 }
 
 /// The ANSI output ports of a module that `--relax-untyped-output-port`
@@ -684,6 +778,121 @@ fn proc_net_targets(
         }
     }
     (nets, untyped)
+}
+
+fn visit_proc_net_write_list<'a>(
+    statements: &'a [Statement],
+    locals: &mut Vec<&'a str>,
+    emit: &mut dyn FnMut(&str),
+) {
+    let restore = locals.len();
+    for stmt in statements {
+        if let StatementKind::VarDecl { declarators, .. }
+        | StatementKind::ParamDecl { declarators, .. } = &stmt.kind
+        {
+            locals.extend(declarators.iter().map(|decl| decl.name.name.as_str()));
+        }
+        visit_proc_net_writes(stmt, locals, emit);
+    }
+    locals.truncate(restore);
+}
+
+fn proc_net_write_target(lvalue: &Expression, locals: &[&str], emit: &mut dyn FnMut(&str)) {
+    match &lvalue.kind {
+        ExprKind::Concatenation(parts) => {
+            for part in parts {
+                proc_net_write_target(part, locals, emit);
+            }
+        }
+        ExprKind::Ident(h) if h.path.len() == 1 && h.root.is_none() => {
+            let name = h.path[0].name.name.as_str();
+            if !locals.contains(&name) {
+                emit(name);
+            }
+        }
+        ExprKind::Index { expr, .. }
+        | ExprKind::RangeSelect { expr, .. }
+        | ExprKind::MemberAccess { expr, .. }
+        | ExprKind::Paren(expr) => {
+            proc_net_write_target(expr, locals, emit);
+        }
+        _ => {}
+    }
+}
+
+fn proc_net_expr_writes(expr: &Expression, locals: &[&str], emit: &mut dyn FnMut(&str)) {
+    use xezim_core::ast::expr::UnaryOp;
+    xezim_core::elaborate::for_each_sub_expr(expr, &mut |node| match &node.kind {
+        ExprKind::AssignExpr { lvalue, .. } => proc_net_write_target(lvalue, locals, emit),
+        ExprKind::Unary {
+            op: UnaryOp::PreIncr | UnaryOp::PreDecr | UnaryOp::PostIncr | UnaryOp::PostDecr,
+            operand,
+        } => proc_net_write_target(operand, locals, emit),
+        _ => {}
+    });
+}
+
+fn visit_proc_net_writes<'a>(
+    stmt: &'a Statement,
+    locals: &mut Vec<&'a str>,
+    emit: &mut dyn FnMut(&str),
+) {
+    use StatementKind as K;
+    use xezim_core::ast::stmt::{ForInit, ProceduralContinuous};
+    match &stmt.kind {
+        K::BlockingAssign { lvalue, rvalue }
+        | K::NonblockingAssign { lvalue, rvalue, .. }
+        | K::ProceduralContinuous(ProceduralContinuous::Assign { lvalue, rvalue }) => {
+            proc_net_write_target(lvalue, locals, emit);
+            proc_net_expr_writes(rvalue, locals, emit);
+        }
+        K::Expr(expr) => proc_net_expr_writes(expr, locals, emit),
+        K::If {
+            condition,
+            then_stmt,
+            else_stmt,
+            ..
+        } => {
+            proc_net_expr_writes(condition, locals, emit);
+            visit_proc_net_writes(then_stmt, locals, emit);
+            if let Some(other) = else_stmt {
+                visit_proc_net_writes(other, locals, emit);
+            }
+        }
+        K::Case { items, .. } => {
+            for item in items {
+                visit_proc_net_writes(&item.stmt, locals, emit);
+            }
+        }
+        K::For {
+            init, step, body, ..
+        } => {
+            let restore = locals.len();
+            for item in init {
+                match item {
+                    ForInit::VarDecl { name, .. } => locals.push(name.name.as_str()),
+                    ForInit::Assign { lvalue, .. } => proc_net_write_target(lvalue, locals, emit),
+                }
+            }
+            for expr in step {
+                proc_net_expr_writes(expr, locals, emit);
+            }
+            visit_proc_net_writes(body, locals, emit);
+            locals.truncate(restore);
+        }
+        K::Foreach { body, .. }
+        | K::While { body, .. }
+        | K::DoWhile { body, .. }
+        | K::Repeat { body, .. }
+        | K::Forever { body } => visit_proc_net_writes(body, locals, emit),
+        K::SeqBlock { stmts, .. } | K::ParBlock { stmts, .. } => {
+            visit_proc_net_write_list(stmts, locals, emit);
+        }
+        K::TimingControl { stmt, .. } | K::Wait { stmt, .. } => {
+            visit_proc_net_writes(stmt, locals, emit);
+        }
+        _ => {}
+    }
 }
 
 /// Call `f(lvalue, rvalue)` for each procedural blocking/nonblocking assignment.
@@ -841,6 +1050,7 @@ struct ConstScope<'a> {
 /// every scope reads by that spelling (§26.3); the two never share a key,
 /// since a stripped key holds no `::`. Copying the constants into the table
 /// of every instance instead held instances x constants entries (#721).
+/// Instances of a definition whose own constants are equal share one view.
 /// A bare top-level key is NOT part of a child's view: the child's own `N`
 /// is registered as `u.N`, and a `$unit` or top-module `N` it could see is
 /// told apart from nothing by the flat table.
@@ -858,16 +1068,16 @@ impl InstanceViews {
                 scoped: ParamMap::default(),
             };
         }
-        // Instance path -> (definition, index of its view in `by_def`).
-        let mut slots: HashMap<&str, (&str, usize)> = HashMap::default();
-        for inst in &elab.instances {
-            let views = by_def.entry(inst.def_name.clone()).or_default();
-            views.push(ParamMap::default());
-            slots.insert(
-                inst.path.as_str(),
-                (inst.def_name.as_str(), views.len() - 1),
-            );
-        }
+        // Instance path -> its position in `elab.instances`.
+        let slots: HashMap<&str, usize> = elab
+            .instances
+            .iter()
+            .enumerate()
+            .map(|(at, inst)| (inst.path.as_str(), at))
+            .collect();
+        // The own constants of each instance, borrowed. A view is copied out
+        // only once per distinct table of a definition below.
+        let mut own: Vec<Vec<(&str, &Value)>> = vec![Vec::new(); elab.instances.len()];
         let mut scoped = ParamMap::default();
         for (key, value) in &elab.parameters {
             if key.contains("::") {
@@ -877,19 +1087,46 @@ impl InstanceViews {
             // The longest instance path the key starts with owns it.
             let mut pos = key.len();
             while let Some(dot) = key[..pos].rfind('.') {
-                if let Some(&(def, idx)) = slots.get(&key[..dot]) {
-                    by_def.get_mut(def).expect("views of a definition")[idx]
-                        .insert(key[dot + 1..].to_string(), value.clone());
+                if let Some(&at) = slots.get(&key[..dot]) {
+                    own[at].push((&key[dot + 1..], value));
                     break;
                 }
                 pos = dot;
             }
         }
+        // Instances of one definition with equal constants fold alike: one
+        // view stands for all of them. A design repeats a few
+        // parameterizations over many instances, so this holds what differs
+        // instead of instances x constants entries (#721).
+        let mut known: HashMap<(&str, u64), Vec<usize>> = HashMap::default();
+        for (inst, mut constants) in elab.instances.iter().zip(own) {
+            use std::hash::BuildHasher;
+            constants.sort_unstable_by(|a, b| a.0.cmp(b.0));
+            let hash = xezim_core::hasher::DeterministicState::default().hash_one(&constants);
+            let views = by_def.entry(inst.def_name.to_string()).or_default();
+            let same = known.entry((inst.def_name.as_str(), hash)).or_default();
+            let seen = same.iter().any(|&at| {
+                let view = &views[at];
+                view.len() == constants.len()
+                    && constants
+                        .iter()
+                        .all(|(name, value)| view.get(*name) == Some(*value))
+            });
+            if !seen {
+                same.push(views.len());
+                views.push(
+                    constants
+                        .into_iter()
+                        .map(|(name, value)| (name.to_string(), value.clone()))
+                        .collect(),
+                );
+            }
+        }
         InstanceViews { by_def, scoped }
     }
 
-    /// The own tables of the instances of `def`, empty when it is not
-    /// instantiated.
+    /// The distinct own tables of the instances of `def`, in the order of
+    /// their first instance; empty when it is not instantiated.
     fn of(&self, def: &str) -> &[ParamMap] {
         self.by_def.get(def).map_or(&[], Vec::as_slice)
     }
@@ -2074,6 +2311,8 @@ fn check_typedef(
         return;
     }
     check_enum_type(&t.data_type, scope, errs);
+    check_packed_dims(&t.data_type, elab, errs);
+    check_unpacked_dims(&t.name.name, &t.dimensions, scope, errs);
     if let DataType::TypeReference { name, .. } = &t.data_type {
         // package-qualified (`pkg::T`) — out of scope for this conservative check
         if name.has_scope() {
@@ -2717,7 +2956,7 @@ fn check_unpacked_dims(
                     ));
                 } else {
                     match scope.fold(bound) {
-                        Folded::Value(v) if v < 0 => errs.push(format!(
+                        Folded::Value(v) if v <= 0 => errs.push(format!(
                             "queue '{}' bound must be positive (LRM 1800-2017 §7.10)",
                             name
                         )),
@@ -2757,19 +2996,17 @@ fn check_new_array_target(dt: &DataType, decl: &VarDeclarator, errs: &mut Vec<St
     if !is_new_construction(init) {
         return;
     }
-    // Only reason about plainly-integral targets — a class handle legitimately
-    // takes `new(...)`, and a typedef could alias a dynamic array.
-    if !matches!(
-        dt,
-        DataType::IntegerVector { .. } | DataType::IntegerAtom { .. } | DataType::Implicit { .. }
-    ) {
+    let has_dynamic_dim = matches!(decl.dimensions.first(), Some(UnpackedDimension::Unsized(_)));
+    if has_dynamic_dim {
         return;
     }
-    let has_dynamic_dim = decl
-        .dimensions
-        .iter()
-        .any(|d| matches!(d, UnpackedDimension::Unsized(_)));
-    if !has_dynamic_dim {
+    let is_plain_integral = matches!(
+        dt,
+        DataType::IntegerVector { .. } | DataType::IntegerAtom { .. } | DataType::Implicit { .. }
+    );
+    // Reject integral/scalar targets AND any declaration whose outermost
+    // unpacked dimension is not `[]` (fixed array, queue, assoc, `arr[1][2][]`).
+    if is_plain_integral || !decl.dimensions.is_empty() {
         errs.push(format!(
             "the `new[]` array constructor may only initialize a dynamic array, not '{}' \
              (LRM 1800-2017 §7.5)",
@@ -2862,7 +3099,7 @@ fn elaborated_definitions(
     }
     let mut seen: HashSet<String> = HashSet::new();
     let mut stack: Vec<String> = std::iter::once(elab.name.clone())
-        .chain(elab.instances.iter().map(|i| i.def_name.clone()))
+        .chain(elab.instances.iter().map(|i| i.def_name.to_string()))
         .chain(bound)
         .chain(
             elab.resolved_binds
@@ -2896,7 +3133,7 @@ fn check_instantiations(
         };
         for instance in &inst.instances {
             for conn in &instance.connections {
-                if let xezim_core::ast::decl::PortConnection::Named { name, .. } = conn {
+                if let Some(name) = conn.named_port() {
                     if !ports.contains(&name.name) {
                         errs.push(format!(
                             "port '{}' is not a port of module '{}' (LRM 1800-2017 §23.3.2)",
@@ -2912,7 +3149,11 @@ fn check_instantiations(
 /// Names visible in a module scope for implicit-port matching. Returns None
 /// (bailing the check) when the scope can gain names we don't track here — any
 /// package import or generate construct — to avoid false positives.
-fn collect_scope_names(ports: &PortList, items: &[ModuleItem]) -> Option<HashSet<String>> {
+fn collect_scope_names(
+    ports: &PortList,
+    items: &[ModuleItem],
+    allow_implicit_nets: bool,
+) -> Option<HashSet<String>> {
     use xezim_core::ast::decl::ParameterKind;
     let mut names: HashSet<String> = HashSet::new();
     match ports {
@@ -2971,7 +3212,7 @@ fn collect_scope_names(ports: &PortList, items: &[ModuleItem]) -> Option<HashSet
                     // §6.10: an undeclared identifier in an instance's port
                     // connection list is an implicit scalar net of this scope,
                     // so a `.name` / `.*` elsewhere in the scope binds to it.
-                    if !xezim_core::sv_parser::default_nettype_none_seen() {
+                    if allow_implicit_nets {
                         for conn in &inst.connections {
                             match conn {
                                 xezim_core::ast::decl::PortConnection::Ordered(Some(e))
@@ -2979,6 +3220,11 @@ fn collect_scope_names(ports: &PortList, items: &[ModuleItem]) -> Option<HashSet
                                     expr: Some(e),
                                     ..
                                 } => collect_implicit_net_names(e, &mut names),
+                                xezim_core::ast::decl::PortConnection::NamedIdent {
+                                    actual, ..
+                                } => {
+                                    names.insert(actual.name.clone());
+                                }
                                 _ => {}
                             }
                         }
@@ -3030,10 +3276,32 @@ fn collect_implicit_net_names(e: &Expression, out: &mut HashSet<String>) {
 fn check_implicit_ports(
     ports: &PortList,
     items: &[ModuleItem],
+    allow_implicit_nets: bool,
     port_map: &HashMap<String, HashSet<String>>,
     errs: &mut Vec<String>,
 ) {
-    let Some(scope) = collect_scope_names(ports, items) else {
+    let has_implicit_or_wildcard = items.iter().any(|it| {
+        let ModuleItem::ModuleInstantiation(inst) = it else {
+            return false;
+        };
+        inst.instances.iter().any(|instance| {
+            instance.connections.iter().any(|conn| {
+                matches!(
+                    conn,
+                    xezim_core::ast::decl::PortConnection::Wildcard
+                        | xezim_core::ast::decl::PortConnection::Named {
+                            expr: None,
+                            implicit: true,
+                            ..
+                        }
+                )
+            })
+        })
+    });
+    if !has_implicit_or_wildcard {
+        return;
+    }
+    let Some(scope) = collect_scope_names(ports, items, allow_implicit_nets) else {
         return;
     };
     for it in items {
@@ -3046,12 +3314,7 @@ fn check_implicit_ports(
             let explicit: HashSet<String> = instance
                 .connections
                 .iter()
-                .filter_map(|c| match c {
-                    xezim_core::ast::decl::PortConnection::Named { name, .. } => {
-                        Some(name.name.clone())
-                    }
-                    _ => None,
-                })
+                .filter_map(|c| c.named_port().map(|name| name.name.clone()))
                 .collect();
             for conn in &instance.connections {
                 match conn {
@@ -3815,24 +4078,43 @@ fn check_port_actuals(defs: &[&SourceDefinition], items: &[ModuleItem], errs: &m
         let (by_pos, by_name) = port_directions(tp, titems);
         for inst in &mi.instances {
             for (i, c) in inst.connections.iter().enumerate() {
-                let (dir, actual, port) = match c {
+                let (dir, bad, port) = match c {
                     PortConnection::Ordered(Some(e)) => {
-                        (by_pos.get(i).copied().flatten(), e, format!("#{}", i + 1))
+                        let dir = by_pos.get(i).copied().flatten();
+                        let bad = match dir {
+                            Some(PortDirection::Output) => !assignable(e),
+                            Some(PortDirection::Inout) => {
+                                !assignable(e)
+                                    || root(e).is_some_and(|r| vars.contains(r) && !ports.contains(r))
+                            }
+                            _ => false,
+                        };
+                        (dir, bad, format!("#{}", i + 1))
                     }
                     PortConnection::Named {
                         name,
                         expr: Some(e),
                         ..
-                    } => (by_name.get(&name.name).copied(), e, name.name.clone()),
-                    _ => continue,
-                };
-                let bad = match dir {
-                    Some(PortDirection::Output) => !assignable(actual),
-                    Some(PortDirection::Inout) => {
-                        !assignable(actual)
-                            || root(actual).is_some_and(|r| vars.contains(r) && !ports.contains(r))
+                    } => {
+                        let dir = by_name.get(&name.name).copied();
+                        let bad = match dir {
+                            Some(PortDirection::Output) => !assignable(e),
+                            Some(PortDirection::Inout) => {
+                                !assignable(e)
+                                    || root(e).is_some_and(|r| vars.contains(r) && !ports.contains(r))
+                            }
+                            _ => false,
+                        };
+                        (dir, bad, name.name.clone())
                     }
-                    _ => false,
+                    PortConnection::NamedIdent { name, actual, .. } => {
+                        let dir = by_name.get(&name.name).copied();
+                        let bad = matches!(dir, Some(PortDirection::Inout))
+                            && vars.contains(actual.name.as_str())
+                            && !ports.contains(actual.name.as_str());
+                        (dir, bad, name.name.clone())
+                    }
+                    _ => continue,
                 };
                 if bad {
                     errs.push(format!(
@@ -4806,19 +5088,25 @@ fn check_nettype_partial_drivers(
     fn nets_in(
         items: &[ModuleItem],
         is_nettype: &dyn Fn(&DataType) -> bool,
-        out: &mut HashSet<String>,
+        out: &mut HashMap<String, usize>,
     ) {
         for it in items {
             match it {
-                ModuleItem::DataDeclaration(d) if is_nettype(&d.data_type) => {
-                    out.extend(d.declarators.iter().map(|x| x.name.name.clone()))
-                }
-                ModuleItem::NetDeclaration(d) if is_nettype(&d.data_type) => {
-                    out.extend(d.declarators.iter().map(|x| x.name.name.clone()))
-                }
-                ModuleItem::PortDeclaration(d) if is_nettype(&d.data_type) => {
-                    out.extend(d.declarators.iter().map(|x| x.name.name.clone()))
-                }
+                ModuleItem::DataDeclaration(d) if is_nettype(&d.data_type) => out.extend(
+                    d.declarators
+                        .iter()
+                        .map(|x| (x.name.name.clone(), x.dimensions.len())),
+                ),
+                ModuleItem::NetDeclaration(d) if is_nettype(&d.data_type) => out.extend(
+                    d.declarators
+                        .iter()
+                        .map(|x| (x.name.name.clone(), x.dimensions.len())),
+                ),
+                ModuleItem::PortDeclaration(d) if is_nettype(&d.data_type) => out.extend(
+                    d.declarators
+                        .iter()
+                        .map(|x| (x.name.name.clone(), x.dimensions.len())),
+                ),
                 ModuleItem::GenerateRegion(g) => nets_in(&g.items, is_nettype, out),
                 ModuleItem::GenerateIf(g) => {
                     for (_, its) in &g.branches {
@@ -4830,32 +5118,42 @@ fn check_nettype_partial_drivers(
             }
         }
     }
-    /// The nettype net a target selects into, if it does.
-    fn partial_target(e: &Expression, nets: &HashSet<String>) -> Option<String> {
-        let root_net = |x: &Expression| match &x.kind {
-            ExprKind::Ident(h) if h.root.is_none() && nets.contains(&h.path[0].name.name) => {
-                Some(h.path[0].name.name.clone())
-            }
-            _ => None,
-        };
+    /// §10.3: consume unpacked indices before testing whether this LHS
+    /// selects into the data type of an individual atomic net.
+    fn partial_target(
+        e: &Expression,
+        nets: &HashMap<String, usize>,
+        indices: usize,
+        selects_inside_value: bool,
+    ) -> Option<String> {
         match &e.kind {
-            ExprKind::Ident(h) if h.root.is_none() && !h.path.is_empty() => {
-                let n = &h.path[0].name.name;
-                (nets.contains(n) && (h.path.len() > 1 || !h.path[0].selects.is_empty()))
-                    .then(|| n.clone())
+            ExprKind::Ident(h) if h.root.is_none() => {
+                let root = h.path.first()?;
+                let rank = *nets.get(&root.name.name)?;
+                let partial = h.path.len() > 1
+                    || selects_inside_value
+                    || indices + root.selects.len() > rank
+                    || root
+                        .selects
+                        .iter()
+                        .any(|s| matches!(s.kind, ExprKind::RangeSelect { .. }));
+                partial.then(|| root.name.name.clone())
             }
-            ExprKind::MemberAccess { expr, .. }
-            | ExprKind::Index { expr, .. }
-            | ExprKind::RangeSelect { expr, .. } => {
-                root_net(expr).or_else(|| partial_target(expr, nets))
+            ExprKind::Index { expr, .. } => {
+                partial_target(expr, nets, indices + 1, selects_inside_value)
             }
-            ExprKind::Concatenation(xs) => xs.iter().find_map(|x| partial_target(x, nets)),
+            ExprKind::MemberAccess { expr, .. } | ExprKind::RangeSelect { expr, .. } => {
+                partial_target(expr, nets, indices, true)
+            }
+            ExprKind::Concatenation(xs) => {
+                xs.iter().find_map(|x| partial_target(x, nets, 0, false))
+            }
             _ => None,
         }
     }
     fn walk(
         items: &[ModuleItem],
-        nets: &HashSet<String>,
+        nets: &HashMap<String, usize>,
         elab: &ElaboratedModule,
         errs: &mut Vec<String>,
     ) {
@@ -4863,7 +5161,7 @@ fn check_nettype_partial_drivers(
             match it {
                 ModuleItem::ContinuousAssign(ca) => {
                     for (l, _) in &ca.assignments {
-                        if let Some(n) = partial_target(l, nets) {
+                        if let Some(n) = partial_target(l, nets, 0, false) {
                             let at = xezim_core::elaborate::span_location(elab, l.span)
                                 .map(|a| format!(" (at {a})"))
                                 .unwrap_or_default();
@@ -4893,11 +5191,11 @@ fn check_nettype_partial_drivers(
             SourceDefinition::Program(m) => (&m.ports, &m.items),
             _ => continue,
         };
-        let mut nets = HashSet::new();
+        let mut nets = HashMap::new();
         if let PortList::Ansi(ps) = ports {
             for p in ps {
                 if p.data_type.as_ref().is_some_and(|dt| is_nettype(dt)) {
-                    nets.insert(p.name.name.clone());
+                    nets.insert(p.name.name.clone(), p.dimensions.len());
                 }
             }
         }
@@ -5103,6 +5401,7 @@ fn check_wildcard_import_conflicts(
         for_each_expr(e, &mut |x| {
             if let ExprKind::Ident(h) = &x.kind
                 && h.path.len() == 1
+                && h.root.is_none()
                 && ambiguous(&h.path[0].name.name)
                 && !locals.contains(&h.path[0].name.name)
             {
@@ -5727,7 +6026,11 @@ fn check_cont_assign_rhs_names(
             }
         }
     }
-    if !is_top {
+    if !is_top
+        || !items
+            .iter()
+            .any(|it| matches!(it, ModuleItem::ContinuousAssign(_)))
+    {
         return;
     }
     let mut names = HashSet::new();
@@ -5754,6 +6057,9 @@ fn check_cont_assign_rhs_names(
                         xezim_core::ast::decl::PortConnection::Ordered(Some(e))
                         | xezim_core::ast::decl::PortConnection::Named { expr: Some(e), .. } => {
                             bare(e, &mut implied)
+                        }
+                        xezim_core::ast::decl::PortConnection::NamedIdent { actual, .. } => {
+                            implied.push(actual.name.clone());
                         }
                         _ => {}
                     }
@@ -6280,8 +6586,8 @@ impl<'a> UndeclaredTypeFinder<'a> {
                 }
                 self.stmt(body);
             }
+            StatementKind::ForeachTail(ft) => self.stmt(&ft.body),
             StatementKind::Foreach { body, .. }
-            | StatementKind::ForeachTail { body, .. }
             | StatementKind::While { body, .. }
             | StatementKind::DoWhile { body, .. }
             | StatementKind::Repeat { body, .. }
@@ -6531,5 +6837,45 @@ mod instance_view_tests {
         }
         seen.sort_unstable();
         assert_eq!(seen, (0..25).collect::<Vec<i64>>());
+    }
+
+    /// Instances with equal constants share a view (#721); one with none
+    /// still gives its definition the instance scope.
+    #[test]
+    fn instances_with_equal_constants_share_one_view() {
+        let mut src = String::from(
+            "module leaf #(parameter int N = 1, parameter int W = 8) (); localparam int M = N + W; endmodule\n\
+             module bare (); endmodule\n\
+             module top;\n",
+        );
+        for i in 0..60 {
+            src.push_str(&format!("  leaf #(.N({})) u{i} ();\n  bare b{i} ();\n", i % 3));
+        }
+        src.push_str("  leaf #(.N(0), .W(9)) v ();\nendmodule\n");
+        let (_, elab) = xezim_core::parse_and_elaborate_multi(
+            &[src],
+            Some("top"),
+            &[],
+            &["shared.sv".to_string()],
+            &[],
+        )
+        .expect("elaborate");
+        let views = InstanceViews::build(&elab);
+        let leaves = views.of("leaf");
+        let mut seen: Vec<(i64, i64, i64)> = leaves
+            .iter()
+            .map(|view| {
+                let scope = ConstScope::instance(&elab, view, &views.scoped);
+                let get = |name| scope.param(name).and_then(|v| v.to_i64()).expect("constant");
+                (get("N"), get("W"), get("M"))
+            })
+            .collect();
+        // The order is that of each table's first instance.
+        assert_eq!(seen[..3], [(0, 8, 8), (1, 8, 9), (2, 8, 10)]);
+        seen.sort_unstable();
+        assert_eq!(seen, [(0, 8, 8), (0, 9, 9), (1, 8, 9), (2, 8, 10)]);
+        assert_eq!(views.of("bare").len(), 1);
+        assert!(views.of("bare")[0].is_empty());
+        assert!(views.of("absent").is_empty());
     }
 }

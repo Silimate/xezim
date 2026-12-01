@@ -69,8 +69,10 @@ impl Simulator {
                         .contains_key(cn.split('#').next().unwrap_or(cn)));
             if cn_is_class {
                 self.record_local_class_type(name, cn);
-                self.var_class_types
-                    .insert(name.to_string(), cn.to_string());
+                class_metadata!(
+                    self.var_class_types,
+                    insert(name.to_string(), cn.to_string())
+                );
                 // A typedef'd local (e.g. `table_q_t rq` where
                 // `table_q_t = shared#(Foo[$])`) resolves to
                 // `cn` but hides the type_args inside the
@@ -80,7 +82,7 @@ impl Simulator {
                 // (§8.25 — otherwise `T` stays unbound).
                 if let crate::ast::types::DataType::TypeReference { name: tref, .. } = data_type {
                     if let Some((_, Some(ta))) = self.resolve_typeref_class_with_type_args(tref) {
-                        self.var_type_args.insert(name.to_string(), ta);
+                        class_metadata!(self.var_type_args, insert(name.to_string(), ta));
                     }
                 }
             } else if self.resolve_type_param_binding(cn).is_some() {
@@ -102,8 +104,10 @@ impl Simulator {
                 // `new()` could not resolve CB, and the return
                 // value came back null to the caller.
                 self.record_local_class_type(name, cn);
-                self.var_class_types
-                    .insert(name.to_string(), cn.to_string());
+                class_metadata!(
+                    self.var_class_types,
+                    insert(name.to_string(), cn.to_string())
+                );
             }
         }
         // Record a parameterized local's declared `#(...)` type
@@ -122,18 +126,20 @@ impl Simulator {
                 None
             };
         if let Some(ta) = self.scoped_class_type_args(data_type) {
-            self.var_type_args.insert(name.to_string(), ta);
+            class_metadata!(self.var_type_args, insert(name.to_string(), ta));
         } else if let crate::ast::types::DataType::TypeReference { type_args, .. } = data_type {
             if !type_args.is_empty() {
-                self.var_type_args
-                    .insert(name.to_string(), type_args.clone());
+                class_metadata!(
+                    self.var_type_args,
+                    insert(name.to_string(), type_args.clone())
+                );
             } else if let Some(ta) = resolved_ta {
-                self.var_type_args.insert(name.to_string(), ta);
+                class_metadata!(self.var_type_args, insert(name.to_string(), ta));
             } else {
-                self.var_type_args.remove(name);
+                class_metadata!(self.var_type_args, remove(name));
             }
         } else {
-            self.var_type_args.remove(name);
+            class_metadata!(self.var_type_args, remove(name));
         }
         // §15.3/§15.4: record a mailbox/semaphore-typed local so
         // a later separate `name = new(bound)` allocates the right
@@ -142,11 +148,13 @@ impl Simulator {
         // var_class_types) when this decl isn't a container.
         match class_name.and_then(|t| self.builtin_container_kind(t)) {
             Some(k) => {
-                self.var_container_types
-                    .insert(name.to_string(), k.to_string());
+                class_metadata!(
+                    self.var_container_types,
+                    insert(name.to_string(), k.to_string())
+                );
             }
             None => {
-                self.var_container_types.remove(name);
+                class_metadata!(self.var_container_types, remove(name));
             }
         }
         // LRM §6.19.6: track typedef-typed locals so
@@ -182,7 +190,7 @@ impl Simulator {
                 || self.module.typedefs.contains_key(&tn)
                 || self.module.typedef_types.contains_key(&tn)
             {
-                self.var_typedef_types.insert(name.to_string(), tn.clone());
+                class_metadata!(self.var_typedef_types, insert(name.to_string(), tn.clone()));
                 // Record the frame-scoped typedef too so a
                 // method-local enum type is resolvable without
                 // the flat `var_class_types`/`var_typedef_types`
@@ -251,8 +259,8 @@ impl Simulator {
             m.struct_members.contains_key(name) || m.packed_struct_fields.contains_key(name);
         let known = known.filter(|k| k.members == members);
         let pfx = format!("{name}.");
-        fn pick<V: Clone, W>(
-            map: &HashMap<String, V>,
+        fn pick_name_map<V: Clone, W>(
+            map: &xezim_core::shared_names::SharedNameMap<V>,
             name: &str,
             pfx: &str,
             members: bool,
@@ -274,6 +282,29 @@ impl Simulator {
                     .collect(),
             }
         }
+        fn pick_shared<T: Clone, W>(
+            map: &xezim_core::shared_names::SharedSliceMap<T>,
+            name: &str,
+            pfx: &str,
+            members: bool,
+            known: Option<&[(String, W)]>,
+        ) -> Vec<(String, Vec<T>)> {
+            let bare = map.get(name).map(|v| (name.to_string(), v.to_vec()));
+            match known {
+                _ if !members => bare.into_iter().collect(),
+                Some(keys) => bare
+                    .into_iter()
+                    .chain(keys.iter().filter(|(k, _)| k != name).filter_map(|(k, _)| {
+                        map.get(k.as_str()).map(|v| (k.clone(), v.to_vec()))
+                    }))
+                    .collect(),
+                None => map
+                    .iter()
+                    .filter(|(k, _)| *k == name || k.starts_with(pfx))
+                    .map(|(k, v)| (k.clone(), v.to_vec()))
+                    .collect(),
+            }
+        }
         LocalMeta {
             members,
             typedef: self.var_typedef_types.get(name).cloned(),
@@ -288,7 +319,7 @@ impl Simulator {
                     .map(|(key, ty)| (key.clone(), ty.clone()))
                     .collect()
             } else {
-                pick(
+                pick_name_map(
                     m.var_decl_types.as_map(),
                     name,
                     &pfx,
@@ -296,28 +327,39 @@ impl Simulator {
                     known.map(|k| &k.decl_types[..]),
                 )
             },
-            struct_members: pick(
+            struct_members: pick_shared(
                 &m.struct_members,
                 name,
                 &pfx,
                 members,
                 known.map(|k| &k.struct_members[..]),
             ),
-            packed_fields: pick(
+            packed_fields: pick_shared(
                 &m.packed_struct_fields,
                 name,
                 &pfx,
                 members,
                 known.map(|k| &k.packed_fields[..]),
             ),
-            elem_widths: pick(
-                &m.packed_signal_elem_widths,
-                name,
-                &pfx,
-                members,
-                known.map(|k| &k.elem_widths[..]),
-            ),
-            full_dims: pick(
+            elem_widths: {
+                let map = &m.packed_signal_elem_widths;
+                let bare = map.get(name).map(|v| (name.to_string(), *v));
+                match known.map(|k| &k.elem_widths[..]) {
+                    _ if !members => bare.into_iter().collect(),
+                    Some(keys) => bare
+                        .into_iter()
+                        .chain(keys.iter().filter(|(k, _)| k != name).filter_map(|(k, _)| {
+                            map.get(k.as_str()).map(|v| (k.clone(), *v))
+                        }))
+                        .collect(),
+                    None => map
+                        .iter()
+                        .filter(|(k, _)| *k == name || k.starts_with(&pfx))
+                        .map(|(k, v)| (k.clone(), *v))
+                        .collect(),
+                }
+            },
+            full_dims: pick_shared(
                 &m.packed_full_dims,
                 name,
                 &pfx,
@@ -334,79 +376,74 @@ impl Simulator {
     /// Make `meta` the name-keyed metadata of local `name` again, replacing
     /// `out`, the installed declaration's entries just captured.
     fn apply_local_meta(&mut self, name: &str, meta: &LocalMeta, out: &LocalMeta) {
-        fn put<V: Clone>(map: &mut HashMap<String, V>, k: &str, v: &Option<V>) {
-            match v {
-                Some(v) => {
-                    map.insert(k.to_string(), v.clone());
+        macro_rules! restore {
+            ($($field:ident).+, $value:expr) => {
+                if let Some(value) = $value {
+                    class_metadata!(self.$($field).+, insert(name.to_owned(), value.clone()));
+                } else {
+                    class_metadata!(self.$($field).+, remove(name));
                 }
-                None => {
-                    map.remove(k);
+            };
+        }
+        macro_rules! flag {
+            ($field:ident, $on:expr) => {
+                if $on {
+                    class_metadata!(self.$field, insert(name.to_owned()));
+                } else {
+                    class_metadata!(self.$field, remove(name));
                 }
-            }
+            };
         }
-        fn flag(set: &mut HashSet<String>, k: &str, on: bool) {
-            if on {
-                set.insert(k.to_string());
-            } else {
-                set.remove(k);
-            }
-        }
-        fn keyed<V: Clone>(
-            map: &mut HashMap<String, V>,
-            name: &str,
-            out: &[(String, V)],
-            v: &[(String, V)],
-        ) {
-            map.remove(name);
-            for (k, _) in out {
-                map.remove(k.as_str());
-            }
-            map.extend(v.iter().cloned());
-        }
-        put(&mut self.var_typedef_types, name, &meta.typedef);
-        put(&mut self.var_class_types, name, &meta.class);
-        put(&mut self.var_container_types, name, &meta.container);
-        put(&mut self.var_type_args, name, &meta.type_args);
+        restore!(var_typedef_types, &meta.typedef);
+        restore!(var_class_types, &meta.class);
+        restore!(var_container_types, &meta.container);
+        restore!(var_type_args, &meta.type_args);
         if let Some(w) = meta.width {
             self.widths.insert(name.to_owned(), w);
         } else {
             self.widths.remove(name);
         }
-        flag(&mut self.signed_signals, name, meta.signed);
-        flag(&mut self.real_signals, name, meta.real);
-        flag(&mut self.string_signals, name, meta.string);
-        let m = &mut self.module;
-        m.var_decl_types.remove(name);
-        for (key, _) in &out.decl_types {
-            m.var_decl_types.remove(key);
+        flag!(signed_signals, meta.signed);
+        flag!(real_signals, meta.real);
+        flag!(string_signals, meta.string);
+
+        // Clear the outgoing shape, then install the saved shape.
+        macro_rules! replace_members {
+            ($field:ident, $old:expr, $new:expr, $insert:ident) => {
+                class_metadata!(self.module.$field, remove(name));
+                for (key, _) in $old {
+                    class_metadata!(self.module.$field, remove(key.as_str()));
+                }
+                for (key, value) in $new {
+                    class_metadata!(self.module.$field, $insert(key.clone(), value.clone()));
+                }
+            };
         }
-        for (key, ty) in &meta.decl_types {
-            m.var_decl_types.insert_shared(key.clone(), ty.clone());
-        }
-        keyed(
-            &mut m.struct_members,
-            name,
+        replace_members!(
+            var_decl_types,
+            &out.decl_types,
+            &meta.decl_types,
+            insert_shared
+        );
+        replace_members!(
+            struct_members,
             &out.struct_members,
             &meta.struct_members,
+            insert
         );
-        keyed(
-            &mut m.packed_struct_fields,
-            name,
+        replace_members!(
+            packed_struct_fields,
             &out.packed_fields,
             &meta.packed_fields,
+            insert
         );
-        keyed(
-            &mut m.packed_signal_elem_widths,
-            name,
+        replace_members!(
+            packed_signal_elem_widths,
             &out.elem_widths,
             &meta.elem_widths,
+            insert
         );
-        keyed(
-            &mut m.packed_full_dims,
-            name,
-            &out.full_dims,
-            &meta.full_dims,
-        );
+        replace_members!(packed_full_dims, &out.full_dims, &meta.full_dims, insert);
     }
 
     /// Capture the installed metadata of `name`, which declaration `origin`
@@ -440,7 +477,7 @@ impl Simulator {
             return;
         };
         let origin = MetaOrigin {
-            span: (stmt.span.start, stmt.span.end),
+            span: (stmt.span.start as usize, stmt.span.end as usize),
             class: self.class_context_stack.last().cloned().flatten(),
             spec: self.current_spec.clone(),
         };
@@ -720,19 +757,19 @@ impl Simulator {
             }
         }
         if m.1 {
-            self.signed_signals.insert(name.to_string());
+            class_metadata!(self.signed_signals, insert(name.to_string()));
         } else {
-            self.signed_signals.remove(name);
+            class_metadata!(self.signed_signals, remove(name));
         }
         if m.2 {
-            self.real_signals.insert(name.to_string());
+            class_metadata!(self.real_signals, insert(name.to_string()));
         } else {
-            self.real_signals.remove(name);
+            class_metadata!(self.real_signals, remove(name));
         }
         if m.3 {
-            self.string_signals.insert(name.to_string());
+            class_metadata!(self.string_signals, insert(name.to_string()));
         } else {
-            self.string_signals.remove(name);
+            class_metadata!(self.string_signals, remove(name));
         }
     }
 
@@ -875,9 +912,9 @@ impl Simulator {
         let mut v = v.resize(w);
         v.is_signed = self.type_is_signed_concrete(data_type);
         if v.is_signed {
-            self.signed_signals.insert(name.to_string());
+            class_metadata!(self.signed_signals, insert(name.to_string()));
         } else {
-            self.signed_signals.remove(name);
+            class_metadata!(self.signed_signals, remove(name));
         }
         v
     }
@@ -1196,8 +1233,8 @@ impl Simulator {
         }
         if let Some(sig) = self.module.signals.get(vname) {
             if let Some(tn) = &sig.type_name {
-                if self.module.classes.contains_key(tn) {
-                    return Some(tn.clone());
+                if self.module.classes.contains_key(tn.as_str()) {
+                    return Some(tn.to_string());
                 }
             }
         }
@@ -1392,7 +1429,7 @@ impl Simulator {
         }
         if let Some(sig) = self.module.signals.get(dotted.as_str()) {
             if let Some(tn) = &sig.type_name {
-                if self.module.classes.contains_key(tn) {
+                if self.module.classes.contains_key(tn.as_str()) {
                     return true;
                 }
             }
@@ -1502,7 +1539,7 @@ impl Simulator {
                         }
                         if let Some(sig) = self.module.signals.get(flat.as_str()) {
                             if let Some(tn) = &sig.type_name {
-                                if self.module.classes.contains_key(tn) {
+                                if self.module.classes.contains_key(tn.as_str()) {
                                     return true;
                                 }
                             }
@@ -2161,6 +2198,7 @@ impl Simulator {
             dims: udims,
             unpacked,
             whole: inner.whole,
+            is_string: inner.is_string,
         })
     }
 
@@ -2168,7 +2206,7 @@ impl Simulator {
     pub(super) fn class_type_ref(cn: &str) -> DataType {
         let span = crate::ast::Span::dummy();
         DataType::TypeReference {
-            name: crate::ast::types::TypeName {
+            name: Box::new(crate::ast::types::TypeName {
                 scopes: Vec::new(),
                 name: crate::ast::Identifier {
                     name: cn.to_string(),
@@ -2176,7 +2214,7 @@ impl Simulator {
                 },
                 span,
                 bound: Default::default(),
-            },
+            }),
             dimensions: Vec::new(),
             type_args: Vec::new(),
             span,
@@ -2226,6 +2264,46 @@ impl Simulator {
 
     /// The declared type and unpacked dimensions of member `seg` of a value
     /// of type `dt`: a property of a class, or a member of a struct.
+    /// `O(dims.len())` declared `(left, right)` bounds of fixed unpacked
+    /// dimensions, without materializing per-element index vectors.
+    pub(super) fn fixed_dim_bounds(&self, dim: &crate::ast::types::UnpackedDimension) -> Option<(i64, i64)> {
+        use crate::ast::types::UnpackedDimension as UD;
+        let dims = super::elaborate::normalize_unpacked_dims(
+            std::slice::from_ref(dim),
+            &self.module.parameters,
+            &self.module.typedef_types,
+        );
+        let p = Some(&self.module.parameters);
+        match dims.first()? {
+            UD::Expression { expr, .. } => {
+                match super::elaborate::const_eval_i64_with_params(expr, p) {
+                    Some(n) if n > 0 => Some((0, n - 1)),
+                    _ => None,
+                }
+            }
+            UD::Range { left, right, .. } => {
+                let l = super::elaborate::const_eval_i64_with_params(left, p)?;
+                let r = super::elaborate::const_eval_i64_with_params(right, p)?;
+                Some((l, r))
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn member_dim_bounds(
+        &self,
+        dims: &[crate::ast::types::UnpackedDimension],
+    ) -> Option<Vec<(i64, i64)>> {
+        if dims.is_empty() {
+            return None;
+        }
+        let mut out = Vec::with_capacity(dims.len());
+        for d in dims {
+            out.push(self.fixed_dim_bounds(d)?);
+        }
+        Some(out)
+    }
+
     pub(super) fn member_decl_type(
         &self,
         dt: &DataType,
@@ -2250,10 +2328,7 @@ impl Simulator {
         let udims = if dims.is_empty() {
             Vec::new()
         } else {
-            self.member_dim_indices(&dims)?
-                .iter()
-                .map(|l| Some((*l.first()?, *l.last()?)))
-                .collect::<Option<Vec<_>>>()?
+            self.member_dim_bounds(&dims)?
         };
         Some((mdt, udims))
     }
@@ -2311,12 +2386,11 @@ impl Simulator {
             return None;
         }
         let flat = self.flat_member_name(arg)?;
-        if !flat.contains('.') || self.foreach_dims(&flat).is_some() {
+        if !flat.contains('.') || self.has_fixed_array_dims(&flat) {
             return None;
         }
-        let (_, lists) = self.flat_path_type(&flat)?;
-        let list = lists?.get(dim.checked_sub(1)?)?.clone();
-        let (left, right) = (*list.first()?, *list.last()?);
+        let (_, bounds) = self.flat_path_dim_bounds(&flat)?;
+        let &(left, right) = bounds?.get(dim.checked_sub(1)?)?;
         let (lo, hi) = (left.min(right), left.max(right));
         let result = match sn {
             "$left" => left,

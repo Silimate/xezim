@@ -105,6 +105,8 @@ mod decl_init_time_literal_scaling;
 mod assertion_control;
 #[path = "scheduling/deferred_immediate_assertions.rs"]
 mod deferred_immediate_assertions;
+#[path = "scheduling/deferred_assertion_actions.rs"]
+mod deferred_assertion_actions;
 #[path = "scheduling/procedural_assert_after_delay.rs"]
 mod procedural_assert_after_delay;
 #[path = "scheduling/procedural_assert_woken_off_tick.rs"]
@@ -615,6 +617,8 @@ mod observer_runs_after_settle;
 mod time0_effect_entries_1314;
 #[path = "scheduling/sva_default_actuals_1309.rs"]
 mod sva_default_actuals_1309;
+#[path = "scheduling/sva_repetition_precedence_1692.rs"]
+mod sva_repetition_precedence_1692;
 #[path = "scheduling/indexed_member_event.rs"]
 mod indexed_member_event;
 
@@ -634,3 +638,32 @@ mod review_foreach_hides_static;
 mod forced_partial_stores;
 #[path = "scheduling/array_write_feedback.rs"]
 mod array_write_feedback;
+
+#[path = "scheduling/delayed_unpacked_array_drive.rs"]
+mod delayed_unpacked_array_drive;
+
+#[path = "scheduling/timed_star_and_time_zero.rs"]
+mod timed_star_and_time_zero;
+
+#[path = "scheduling/runtime_var_init_no_time0_event_1533.rs"]
+mod runtime_var_init_no_time0_event_1533;
+
+#[path = "scheduling/star_timing_and_self_read_1539.rs"]
+mod star_timing_and_self_read_1539;
+#[path = "scheduling/time0_always_event_prearm_1545.rs"]
+mod time0_always_event_prearm_1545;
+
+#[path = "scheduling/delayed_nested_collections.rs"]
+mod delayed_nested_collections;
+
+#[path = "scheduling/unpacked_slice_nba_1644.rs"]
+mod unpacked_slice_nba_1644;
+
+#[path = "scheduling/intra_delay_signed_exponent.rs"]
+mod intra_delay_signed_exponent;
+
+#[path = "scheduling/delayed_generate_and_compound_lhs.rs"]
+mod delayed_generate_and_compound_lhs;
+
+#[path = "scheduling/suspended_task_local_name_1727.rs"]
+mod suspended_task_local_name_1727;

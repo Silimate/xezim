@@ -137,28 +137,15 @@ impl Simulator {
     ///    the vec is nonempty (build-time CLI annotation never fuses a
     ///    delayed destination, so the check is one `is_empty()` there).
     ///
-    /// `CompiledContAssign` (bytecode VM) entries keep their build-time
-    /// behavior — the VM's BlockingAssign does not model SDF delay, which is
-    /// the same limitation the CLI --sdf path has.
+    /// Specify-path drivers eligible for runtime annotation keep their
+    /// continuous-assignment evaluator, which also handles pulse rejection.
     pub(super) fn apply_sdf_annotation_late(&mut self) {
         if self.sdf_delays.len() != self.signal_table.len() {
             self.sdf_delays.resize(self.signal_table.len(), 0);
         }
         // Gate read masks assume no delays (`comb_entry_read_masks`).
         self.comb_dep_edges.clear();
-        let Some(ann) = self.sdf_annotation.take() else {
-            return;
-        };
-        let mut count = 0usize;
-        for (sig_name, &delay) in &ann.signal_delays {
-            if let Some(&id) = self.signal_name_to_id.get(sig_name.as_str()) {
-                self.sdf_delays[id] = delay;
-                self.drop_module_paths_of(id);
-                count += 1;
-            }
-        }
-        self.sdf_annotation = Some(ann);
-        eprintln!("[SDF] annotated {} signals with delays", count);
+        self.apply_sdf_path_delays();
         self.apply_sdf_timing_limits();
         for e in self.comb_entries.iter_mut() {
             if let CombItem::FastDirectCopy { dst_id, src_id } = e.item {
@@ -699,7 +686,8 @@ impl Simulator {
                     _ => SeekFrom::Start(off as u64),
                 };
                 if let Some(f) = self.file_handles.get_mut(&fd) {
-                    let _ = f.seek(from);
+                    let result = f.seek(from);
+                    self.file_io_result(fd, result);
                     self.file_eof.remove(&fd);
                     // Seeking discards pushed-back characters (§21.3.4.1
                     // NOTE: "$fseek might erase any pushed back characters").
@@ -713,7 +701,8 @@ impl Simulator {
                     .map(|a| self.eval_file_handle_arg(a))
                     .unwrap_or(0);
                 if let Some(f) = self.file_handles.get_mut(&fd) {
-                    let _ = f.seek(SeekFrom::Start(0));
+                    let result = f.seek(SeekFrom::Start(0));
+                    self.file_io_result(fd, result);
                     self.file_eof.remove(&fd);
                     self.ungetc_buf.remove(&fd);
                 }
@@ -728,6 +717,7 @@ impl Simulator {
                     .map(|a| self.eval_file_handle_arg(a))
                     .unwrap_or(0);
                 self.ungetc_buf.entry(fd).or_default().push(ch);
+                self.clear_file_error(fd);
             }
             // §21.3.4.3 task form: scan and assign, discarding the count.
             // Previously this form had no arm at all and silently did
@@ -736,40 +726,17 @@ impl Simulator {
                 let _ = self.fscanf_impl(args);
             }
             "$fgets" => {
-                // task form: discard return value, just write to the string arg
-                use std::io::Read;
                 let dest = args.first();
                 let fd = args
                     .get(1)
                     .map(|a| self.eval_file_handle_arg(a))
                     .unwrap_or(0);
-                let mut line = Vec::new();
-                if let Some(f) = self.file_handles.get_mut(&fd) {
-                    let mut b = [0u8; 1];
-                    loop {
-                        if let Some(buf) = self.ungetc_buf.get_mut(&fd) {
-                            if let Some(c) = buf.pop() {
-                                if c == b'\n' {
-                                    line.push(c);
-                                    break;
-                                }
-                                line.push(c);
-                                continue;
-                            }
-                        }
-                        match f.read(&mut b) {
-                            Ok(0) => break,
-                            Ok(_) => {
-                                if b[0] == b'\n' {
-                                    line.push(b[0]);
-                                    break;
-                                }
-                                line.push(b[0]);
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                }
+                // The task form assigns even an empty line and leaves EOF alone.
+                let line = if self.file_handles.contains_key(&fd) {
+                    self.sv_read_line(fd, false)
+                } else {
+                    Vec::new()
+                };
                 if let Some(d) = dest {
                     self.assign_value(d, &Self::sv_string_from_bytes(&line));
                 }
@@ -781,10 +748,7 @@ impl Simulator {
             }
             "$feof" => { /* function-only; task form is a no-op */ }
             "$ferror" => {
-                // task form: just write the message string
-                if let Some(out) = args.get(1) {
-                    self.assign_value(out, &Value::from_string("No error"));
-                }
+                let _ = self.ferror_impl(args);
             }
             "$readmemh" => {
                 let _ = self.read_memory_file(args, 16);
@@ -798,25 +762,44 @@ impl Simulator {
             "$writememb" | "$writememh" | "$writememd" => {
                 let _ = self.write_memory_file(args, name);
             }
-            // §20.16 `$sdf_annotate("file" [, instance])` — runtime SDF
-            // annotation routed through the SAME xezim_core::sdf machinery as
-            // the --sdf CLI flag, honoring the CLI-selected min/typ/max
-            // (--sdf-min/typ/max or +mindelays/+typdelays/+maxdelays; default
-            // Typ). The instance argument is approximated: annotation is
-            // applied globally (SDF cell INSTANCE paths are design-absolute
-            // in xezim's model). A missing/unparsable file is fatal, matching
-            // the CLI path's hard failure.
+            // §20.16 and §32.9: annotate relative to the requested instance.
             "$sdf_annotate" => {
                 let path = args
                     .first()
                     .map(|a| self.system_string_arg(a))
                     .unwrap_or_default();
-                if args.len() >= 2 {
-                    self.warn_system_task_once(
-                        "$sdf_annotate(instance)",
-                        "Note: $sdf_annotate instance argument is approximated — annotation applies globally",
-                    );
+                let mut scope = self.active_instance_scope();
+                if let Some(arg) = args.get(1)
+                    && let ExprKind::Ident(h) = &arg.kind
+                {
+                    let name = Self::resolve_hier_name_static(h, &self.module);
+                    let relative = self.instance_relative_scope(&name);
+                    let local = if scope.is_empty() {
+                        relative.clone()
+                    } else {
+                        format!("{scope}.{relative}")
+                    };
+                    if self.instance_by_path(&local).is_some() {
+                        scope = local;
+                    } else if name == self.module.name || self.instance_by_path(&relative).is_some()
+                    {
+                        scope = relative;
+                    } else {
+                        eprintln!("[SDF] annotation scope '{name}' was not found");
+                        return;
+                    }
                 }
+                let select = args
+                    .get(4)
+                    .map(|a| self.system_string_arg(a))
+                    .and_then(|s| match s.to_ascii_uppercase().as_str() {
+                        "MINIMUM" => Some(super::sdf::DelaySelect::Min),
+                        "TYPICAL" => Some(super::sdf::DelaySelect::Typ),
+                        "MAXIMUM" => Some(super::sdf::DelaySelect::Max),
+                        _ => None,
+                    })
+                    .or(self.sdf_select)
+                    .unwrap_or(super::sdf::DelaySelect::Typ);
                 match std::fs::read_to_string(&path) {
                     Err(e) => {
                         eprintln!(
@@ -834,11 +817,11 @@ impl Simulator {
                             self.abort_run();
                         }
                         Ok(sdf) => {
-                            let select = self.sdf_select.unwrap_or(super::sdf::DelaySelect::Typ);
-                            // Scaled to the simulation tick, as the CLI's --sdf.
-                            let ann = super::sdf::annotate_sdf(&sdf, self.tick_s, select);
-                            self.sdf_annotation = Some(ann);
-                            self.apply_sdf_annotation_late();
+                            if delay_mode() != 1 {
+                                self.sdf_annotation =
+                                    Some(self.resolve_sdf(sdf, select, Some(&scope)));
+                                self.apply_sdf_annotation_late();
+                            }
                         }
                     },
                 }
@@ -1389,8 +1372,6 @@ impl Simulator {
                         });
                         q.sum_wait_removed += wait as i128;
                         q.count_wait_removed += 1;
-                        // longest wait over jobs STILL queued (code 5)
-                        q.longest_wait_queued = q.entries.iter().map(|(_, _, t)| now - *t).max();
                         (job, inform, 0)
                     }
                 }
@@ -1438,14 +1419,13 @@ impl Simulator {
                     }
                     3 => q.max_len_seen as i64, // maximum length
                     4 => q.shortest_wait_ever.unwrap_or(-1), // shortest wait ever
-                    5 => q.longest_wait_queued.unwrap_or_else(|| {
-                        // longest wait, jobs still queued
-                        q.entries
-                            .iter()
-                            .map(|(_, _, t)| now - *t)
-                            .max()
-                            .unwrap_or(-1)
-                    }),
+                    // §20.15.5: measure the remaining jobs at the time of the query.
+                    5 => q
+                        .entries
+                        .iter()
+                        .map(|(_, _, t)| now - *t)
+                        .max()
+                        .unwrap_or(-1),
                     6 => {
                         if q.count_wait_removed >= 1 {
                             // average wait time
@@ -2896,8 +2876,8 @@ impl Simulator {
                                         filter.as_ref(),
                                         iter_name.as_deref(),
                                     );
-                                    const TMP: &str = "__xz_locator_fmt";
-                                    self.materialize_locator(TMP, &arr_name, &mname, &idxs);
+                                    let tmp =
+                                        self.materialize_locator_temp(&arr_name, &mname, &idxs);
                                     // An `_index` form yields indices: strings
                                     // only for a string-keyed array.
                                     let is_str = if mname.ends_with("_index") {
@@ -2928,7 +2908,7 @@ impl Simulator {
                                     let mut parts: Vec<String> = Vec::with_capacity(idxs.len());
                                     for i in 0..idxs.len() {
                                         if let Some(v) = self
-                                            .get_signal_value_by_name(&format!("{}[{}]", TMP, i))
+                                            .get_signal_value_by_name(&format!("{}[{}]", tmp, i))
                                         {
                                             let label =
                                                 members.and_then(|m| Self::enum_label(m, &v));
@@ -2937,7 +2917,12 @@ impl Simulator {
                                             }));
                                         }
                                     }
+                                    self.cleanup_dyn_storage(&tmp);
                                     result.push_str(&format!("'{{{}}}", parts.join(", ")));
+                                    continue;
+                                }
+                                if let Some(s) = self.render_p_tagged_union_expr(arg) {
+                                    result.push_str(&s);
                                     continue;
                                 }
                                 if let ExprKind::Ident(h) = &arg.kind {
@@ -2945,7 +2930,7 @@ impl Simulator {
                                     if let Some(tag) = self.active_union_tag.get(&*name).cloned() {
                                         let v = self.eval_expr(arg);
                                         result.push_str(&format!(
-                                            "'{{{}:{}}}",
+                                            "'{{tagged {}:{}}}",
                                             tag,
                                             v.to_dec_string()
                                         ));
@@ -2970,10 +2955,12 @@ impl Simulator {
                                     result.push_str(&s);
                                     continue;
                                 }
-                                // An unpacked-struct ELEMENT of one (`c.sta[1]`)
-                                // renders from the element's instance cells.
+                                // A class collection's row or unpacked-struct
+                                // element renders from its instance cells.
                                 if !self.no_class_objects()
-                                    && let Some(s) = self.render_p_class_struct_elem(arg)
+                                    && let Some(s) = self
+                                        .render_p_class_row(arg)
+                                        .or_else(|| self.render_p_class_struct_elem(arg))
                                 {
                                     result.push_str(&s);
                                     continue;
@@ -3548,51 +3535,47 @@ impl Simulator {
                                             result.push_str(&full);
                                         }
                                     }
-                                    'f' | 'F' => {
+                                    'f' | 'F' | 'g' | 'G' | 'e' | 'E' => {
                                         let x = v.to_f64();
-                                        let mut core = Self::nonfinite_float(x, spec == 'F')
-                                            .unwrap_or_else(|| {
-                                                format!("{:.*}", precision.unwrap_or(6), x)
+                                        let upper = matches!(spec, 'F' | 'G' | 'E');
+                                        let mut core = Self::nonfinite_float(x, upper)
+                                            .unwrap_or_else(|| match spec {
+                                                'f' | 'F' => {
+                                                    format!("{:.*}", precision.unwrap_or(6), x)
+                                                }
+                                                'g' | 'G' => {
+                                                    Self::format_g(x, precision.unwrap_or(6), upper)
+                                                }
+                                                // C-style exponent: `1.0e+02`, two
+                                                // exponent digits minimum (§21.2.1.2).
+                                                _ => Self::c_style_exp(
+                                                    x,
+                                                    precision.unwrap_or(6),
+                                                    upper,
+                                                ),
                                             });
-                                        if plus_sign && !core.starts_with('-') {
-                                            core.insert(0, '+');
-                                        }
-                                        result.push_str(&field(core, 0));
-                                    }
-                                    'g' | 'G' => {
                                         // §21.2.1.2: the `+` flag forces a sign
-                                        // on %g just as it does on %f/%d.
-                                        let x = v.to_f64();
-                                        let mut s = Self::nonfinite_float(x, spec == 'G')
-                                            .unwrap_or_else(|| {
-                                                Self::format_g(
-                                                    x,
-                                                    precision.unwrap_or(6),
-                                                    spec == 'G',
-                                                )
-                                            });
-                                        if plus_sign && !s.starts_with('-') {
-                                            s.insert(0, '+');
-                                        }
-                                        result.push_str(&field(s, 0));
-                                    }
-                                    'e' | 'E' => {
-                                        // C-style exponent: `1.0e+02`, two
-                                        // exponent digits minimum (§21.2.1.2).
-                                        // The `+` flag forces a leading sign.
-                                        let x = v.to_f64();
-                                        let mut core = Self::nonfinite_float(x, spec == 'E')
-                                            .unwrap_or_else(|| {
-                                                Self::c_style_exp(
-                                                    x,
-                                                    precision.unwrap_or(6),
-                                                    spec == 'E',
-                                                )
-                                            });
+                                        // on %f/%e/%g just as it does on %d.
                                         if plus_sign && !core.starts_with('-') {
                                             core.insert(0, '+');
                                         }
-                                        result.push_str(&field(core, 0));
+                                        if x.is_finite() {
+                                            result.push_str(&field(core, 0));
+                                        } else {
+                                            // §21.2.1.1 Table 21-2 gives the real
+                                            // specifiers C's formatting, and C ignores
+                                            // the `0` flag for infinity and NaN: the
+                                            // field is padded with spaces, never `0`.
+                                            let w = if has_width { pad_width } else { 0 };
+                                            let pad = " ".repeat(w.saturating_sub(core.len()));
+                                            if left_align {
+                                                result.push_str(&core);
+                                                result.push_str(&pad);
+                                            } else {
+                                                result.push_str(&pad);
+                                                result.push_str(&core);
+                                            }
+                                        }
                                     }
                                     's' | 'S' => {
                                         // A literal takes the same field

@@ -52,7 +52,7 @@ impl Simulator {
                 })
                 .collect();
             for (k, v) in ret_layouts {
-                self.module.packed_struct_fields.entry(k).or_insert(v);
+                class_metadata!(self.module.packed_struct_fields, insert_if_absent(k, || v));
             }
         }
         self.sanitize_class_hierarchy();
@@ -481,7 +481,7 @@ impl Simulator {
         // into the bit-concat path and truncates to one operand's 1024-bit
         // width. LRM §6.16 / §11.4.12.
         for name in self.module.string_signals.iter() {
-            self.string_signals.insert(name.clone());
+            class_metadata!(self.string_signals, insert(name.clone()));
         }
 
         // Register static member collections (`static T m[$]`, `static T
@@ -492,23 +492,6 @@ impl Simulator {
         // from each declaring class's `static_assoc_key_types` so a
         // `static T map[string]` gets string storage (hashing the bare name
         // as NUMERIC would corrupt foreach()/first()/next()).
-        let _static_cols: Vec<(String, bool, u32, bool)> = self
-            .module
-            .classes
-            .values()
-            .flat_map(|cd| {
-                cd.static_collections
-                    .iter()
-                    .map(move |(name, is_assoc, width)| {
-                        let is_str = cd
-                            .static_assoc_key_types
-                            .get(name)
-                            .map(|kt| kt == "string")
-                            .unwrap_or(false);
-                        (name.clone(), *is_assoc, *width, is_str)
-                    })
-            })
-            .collect();
         // A static-collection bare name declared by TWO SIBLING classes must
         // be stored per DECLARING class (§8.9) — compute that set up front.
         // A static-collection name needs per-DECLARING-class storage whenever
@@ -576,25 +559,30 @@ impl Simulator {
                     *width,
                     is_str,
                     cd.queue_property_names.contains(name),
+                    cd.queue_property_bounds.get(name).and_then(|bound| {
+                        super::elaborate::const_eval_i64_with_params(
+                            bound,
+                            Some(&self.module.parameters),
+                        )
+                        .and_then(Self::bounded_queue_capacity)
+                    }),
                 ));
             }
         }
         self.register_struct_member_collections();
-        for (name, is_assoc, width, is_str, is_queue) in static_cols {
+        for (name, is_assoc, width, is_str, is_queue, capacity) in static_cols {
             if is_queue {
-                self.module.queue_vars.insert(name.clone());
+                class_metadata!(self.module.queue_vars, insert(name.clone()));
+                if let Some(capacity) = capacity {
+                    class_metadata!(self.module.queue_max_sizes, insert(name.clone(), capacity));
+                }
             }
             if is_assoc {
-                self.module
-                    .associative_arrays
-                    .entry(name.clone())
+                class_metadata!(self.module.associative_arrays, entry(name.clone()))
                     .or_insert(is_str);
             } else {
-                self.module.dynamic_arrays.insert(name.clone());
-                self.module
-                    .arrays
-                    .entry(name.clone())
-                    .or_insert((0, 63, width));
+                class_metadata!(self.module.dynamic_arrays, insert(name.clone()));
+                class_metadata!(self.module.arrays, entry(name.clone())).or_insert((0, 63, width));
                 self.set_queue_size(&name, 0);
             }
         }
@@ -622,10 +610,6 @@ impl Simulator {
         // classes declaring the same member name get separate stores.
         for (cls, name, lo, hi, width) in static_fixed {
             let key = format!("{}::{}", cls, name);
-            self.module
-                .arrays
-                .entry(key.clone())
-                .or_insert((lo, hi, width));
             // §6.8: a 4-STATE element type defaults to x, not 0 — only
             // two-state elements (int/byte/bit...) start at zero. The
             // declared type is on the owning class's property table.
@@ -642,6 +626,7 @@ impl Simulator {
             } else {
                 Value::all_x(width)
             };
+            class_metadata!(self.module.arrays, entry(key.clone())).or_insert((lo, hi, width));
             for i in lo..=hi {
                 let elem = format!("{}[{}]", key, i);
                 self.widths.insert(elem.clone(), width);
@@ -819,7 +804,12 @@ impl Simulator {
                 let name = classes
                     .get(cn)
                     .map_or_else(|| cn.clone(), |cd| cd.name.clone());
-                (name, prop.clone(), init.span.start, init.span.end)
+                (
+                    name,
+                    prop.clone(),
+                    init.span.start as usize,
+                    init.span.end as usize,
+                )
             };
         let mut spellings: HashMap<(String, String, usize, usize), Vec<String>> =
             HashMap::default();
@@ -883,7 +873,7 @@ impl Simulator {
                 .classes
                 .get(&cn)
                 .and_then(|cd| cd.properties.get(&prop))
-                .map(|p| p.value.clone())
+                .map(|p| p.value.to_value())
                 .unwrap_or_else(|| Value::zero(32));
             let cells: Vec<String> = names
                 .iter()
@@ -954,7 +944,7 @@ impl Simulator {
                         args.iter().map(|e| self.expr_to_spec_fragment(e)).collect();
                     if let Some(frags) = frags {
                         referenced_specs.push((
-                            base.clone(),
+                            base.to_string(),
                             self.canonicalize_spec_sig(base, &frags.join(",")),
                         ));
                     }
@@ -1251,35 +1241,15 @@ impl Simulator {
             // Gate read masks assume no delays (`comb_entry_read_masks`).
             self.comb_dep_edges.clear();
         }
-        // Signals whose delay came from SDF back-annotation. SDF is
-        // authoritative: it REPLACES the specify path delay (SDF standard, and
-        // it keeps this CLI path consistent with the runtime `$sdf_annotate`
-        // path, which clobbers). Without this set a specify delay could `.max()`
-        // upward over a smaller annotated value — the two paths would disagree.
-        let mut sdf_annotated: std::collections::HashSet<usize> = std::collections::HashSet::new();
-        if let Some(ref ann) = self.sdf_annotation {
-            let mut count = 0;
-            for (sig_name, &delay) in &ann.signal_delays {
-                if let Some(&id) = self.signal_name_to_id.get(sig_name.as_str()) {
-                    self.sdf_delays[id] = apply_delay_mode(delay);
-                    sdf_annotated.insert(id);
-                    count += 1;
-                }
-            }
-            eprintln!("[SDF] annotated {} signals with delays", count);
-        }
         if use_specify {
             for (sig_name, &delay) in &self.module.specify_delays {
                 if let Some(&id) = self.signal_name_to_id.get(sig_name.as_str()) {
-                    if sdf_annotated.contains(&id) {
-                        continue; // SDF back-annotation overrides the specify delay
-                    }
                     self.sdf_delays[id] = self.sdf_delays[id].max(apply_delay_mode(delay));
                 }
             }
-            // The per-transition, per-condition choice between them.
-            self.build_module_paths(&sdf_annotated, apply_delay_mode);
+            self.build_module_paths(apply_delay_mode);
         }
+        self.apply_sdf_path_delays();
         // §28.11 gate fall delays: resolve names to ids once. Honours the same
         // delay-mode overrides as the rise delay (`+delay_mode_zero` etc.), so
         // a zero-delay GLS run stays zero-delay on both edges.
@@ -1334,6 +1304,7 @@ impl Simulator {
                             CombItem::ContAssign { .. } => "ca",
                             CombItem::DirectCopy { .. } => "dc",
                             CombItem::FastDirectCopy { .. } => "fdc",
+                            CombItem::BulkArrayCopy { .. } => "bac",
                             CombItem::CompiledAlwaysBlock { .. } => "cab",
                             CombItem::AlwaysBlock { .. } => "ab",
                             _ => "other",
@@ -1561,15 +1532,23 @@ impl Simulator {
         // only a few thousand edge-sensitive ones, the dense layout wasted
         // ~14 MB on empty Vec stubs. Walk blocks once into a temp HashMap,
         // then materialize in edge_signal_ids order.
-        let mut by_sid: HashMap<usize, EdgeFanout> = HashMap::default();
+        #[derive(Default)]
+        struct EdgeFanoutBuild {
+            posedge: Vec<u32>,
+            negedge: Vec<u32>,
+            anyedge: Vec<u32>,
+            lsbedge: Vec<u32>,
+        }
+        let mut by_sid: HashMap<usize, EdgeFanoutBuild> = HashMap::default();
         for (block_idx, block) in self.edge_blocks.iter().enumerate() {
+            let b = block_idx as u32;
             for sid in &block.resolved_sensitivities {
                 let fanout = by_sid.entry(sid.signal_id).or_default();
                 match sid.edge {
-                    EdgeKind::Posedge => fanout.posedge.push(block_idx),
-                    EdgeKind::Negedge => fanout.negedge.push(block_idx),
-                    EdgeKind::AnyEdge => fanout.anyedge.push(block_idx),
-                    EdgeKind::LsbEdge => fanout.lsbedge.push(block_idx),
+                    EdgeKind::Posedge => fanout.posedge.push(b),
+                    EdgeKind::Negedge => fanout.negedge.push(b),
+                    EdgeKind::AnyEdge => fanout.anyedge.push(b),
+                    EdgeKind::LsbEdge => fanout.lsbedge.push(b),
                 }
             }
         }
@@ -1580,14 +1559,23 @@ impl Simulator {
             .edge_signal_ids
             .iter()
             .map(|sid| {
-                let mut fanout = by_sid.remove(sid).unwrap_or_default();
-                if batch_armed_edges {
-                    fanout.posedge_batches =
-                        edges::EdgeBatch::build(&fanout.posedge, edge_block_count);
-                    fanout.negedge_batches =
-                        edges::EdgeBatch::build(&fanout.negedge, edge_block_count);
+                let b = by_sid.remove(sid).unwrap_or_default();
+                let (posedge_batches, negedge_batches) = if batch_armed_edges {
+                    (
+                        edges::EdgeBatch::build(&b.posedge, edge_block_count),
+                        edges::EdgeBatch::build(&b.negedge, edge_block_count),
+                    )
+                } else {
+                    (Box::default(), Box::default())
+                };
+                EdgeFanout {
+                    posedge: b.posedge.into_boxed_slice(),
+                    negedge: b.negedge.into_boxed_slice(),
+                    posedge_batches,
+                    negedge_batches,
+                    anyedge: b.anyedge.into_boxed_slice(),
+                    lsbedge: b.lsbedge.into_boxed_slice(),
                 }
-                fanout
             })
             .collect();
         if batch_armed_edges {
@@ -1626,6 +1614,44 @@ impl Simulator {
             "build edge and dependency indexes",
             &mut compile_phase_start,
         );
+        // §6.18: reject assigning a non-class value (an enum member or integer
+        // literal) to a class-handle variable before any initializer executes.
+        // Must stay side-effect free (no `resolve_hier_name` cache pollution).
+        self.check_class_handle_assignment_type();
+        if !self.compile_errors.is_empty() {
+            return;
+        }
+        // §6.8, §6.21, §10.5: execute static / package-global initializers and
+        // synthesized top-level runtime declaration initializers BEFORE time 0
+        // (`capture_sampled_defaults`, edge snapshots, and process start) so
+        // variables hold their initialized values before any `always` process
+        // observes or snapshots them, generating no time-0 event. Verilog
+        // declaration assignments are the exception, split out just below.
+        {
+            let init_blocks = std::mem::take(&mut self.module.initial_blocks);
+            for ib in &init_blocks {
+                self.hoist_static_decls(&ib.stmt, &ib.scope);
+            }
+            self.module.initial_blocks = init_blocks;
+        }
+        let mut pre_inits = Vec::new();
+        // IEEE 1364-2005 §6.2.1: a Verilog declaration assignment is a time-0
+        // update, after the always processes that arm first. Those blocks
+        // stay in `static_init_blocks` for the scheduler below. Every other
+        // static initializer takes effect before time 0 and generates no event.
+        for ib in std::mem::take(&mut self.module.static_init_blocks) {
+            if Self::verilog_decl_block(&ib.stmt).is_some() {
+                self.module.static_init_blocks.push(ib);
+            } else {
+                pre_inits.push(ib);
+            }
+        }
+        pre_inits.extend(
+            self.module
+                .initial_blocks
+                .extract_if(.., |ib| Self::is_synthesized_decl_init(ib)),
+        );
+        self.exec_pre_time0_init_blocks(pre_inits, false);
         // §16.5.1: a sampled-value function's default sampled values are the
         // values before time 0 — declaration initializers, else type
         // defaults — so take them before the time-0 settle drives any net or
@@ -1656,7 +1682,18 @@ impl Simulator {
                 self.dirty_list.push(i);
             }
         }
-        self.dirty_any = !self.dirty_list.is_empty() || !self.comb_time0_idx.is_empty();
+        for seg in 0..self.packed_seg_deps.len() {
+            if !self.packed_seg_deps[seg].is_empty()
+                && seg < self.packed_seg_dirty.len()
+                && !self.packed_seg_dirty[seg]
+            {
+                self.packed_seg_dirty[seg] = true;
+                self.dirty_packed_segs.push(seg);
+            }
+        }
+        self.dirty_any = !self.dirty_list.is_empty()
+            || !self.dirty_packed_segs.is_empty()
+            || !self.comb_time0_idx.is_empty();
         let t_settle0 = std::time::Instant::now();
         let entries_before = self.entry_evals;
         let iters_before = self.settle_iters;
@@ -1734,18 +1771,6 @@ impl Simulator {
         // #7 lazy-prefix path: also drain `pending_initial` one-at-a-time.
         // A pending block is materialized just before scheduling and dropped
         // after, so peak memory is at most one materialized InitialBlock.
-        // §6.18: reject assigning a non-class value (an enum member or integer
-        // literal) to a class-handle variable. The reference elaborator flags
-        // this at compile time; surface a compile error so simulation never
-        // runs. Deliberately conservative and side-effect free (it only reads
-        // declared types and enum-member tables — it must NOT call
-        // resolve_hier_name, which would pre-populate the shared per-AST-node
-        // name cache with process-scope-free resolutions that later corrupt
-        // name resolution at simulation time).
-        self.check_class_handle_assignment_type();
-        if !self.compile_errors.is_empty() {
-            return;
-        }
         let pending_initial = std::mem::take(&mut self.module.pending_initial);
         let initial_blocks = std::mem::take(&mut self.module.initial_blocks);
         if std::env::var("XEZIM_TRACE_INIT").ok().as_deref() == Some("1") {
@@ -1770,26 +1795,44 @@ impl Simulator {
             // A local claimed elsewhere: by a top item, or by another
             // process (another instance of the module included).
             let mut counts: HashMap<&str, usize> = HashMap::default();
-            for st in pending_initial
-                .iter()
-                .map(|p| &*p.source)
-                .chain(initial_blocks.iter().map(|b| &b.stmt))
-            {
-                Self::for_each_decl_name(st, &mut |n, _| *counts.entry(n).or_insert(0) += 1);
-            }
+            let mut scoped_conflicts = HashSet::default();
             let m = &self.module;
-            counts
-                .into_iter()
-                .filter(|&(n, c)| {
-                    c >= 2
-                        || self.signal_name_to_id.contains_key(n)
-                        || m.arrays.contains_key(n)
-                        || m.associative_arrays.contains_key(n)
-                        || m.dynamic_arrays.contains(n)
-                        || m.queue_vars.contains(n)
-                })
-                .map(|(n, _)| n.to_string())
-                .collect()
+            for p in &pending_initial {
+                Self::for_each_decl_name(&p.source, &mut |name, _| {
+                    *counts.entry(name).or_insert(0) += 1;
+                    // A local may shadow an instance parameter even when
+                    // its bare name is unused anywhere else in the design.
+                    if m.parameters.contains_key(&format!("{}{name}", p.ctx.prefix))
+                        || (!p.gen_scope.is_empty()
+                            && m.parameters.contains_key(&format!(
+                                "{}{}.{name}", p.ctx.prefix, p.gen_scope
+                            )))
+                    {
+                        scoped_conflicts.insert(name.to_string());
+                    }
+                });
+            }
+            for b in &initial_blocks {
+                Self::for_each_decl_name(&b.stmt, &mut |n, _| *counts.entry(n).or_insert(0) += 1);
+            }
+            // Or by a task's frame, typed under the same bare name (#1727).
+            let task_names = Self::task_frame_names(m, &|n| counts.contains_key(n));
+            scoped_conflicts.extend(
+                counts
+                    .into_iter()
+                    .filter(|&(n, c)| {
+                        c >= 2
+                            || task_names.contains(n)
+                            || self.signal_name_to_id.contains_key(n)
+                            || m.parameters.contains_key(n)
+                            || m.arrays.contains_key(n)
+                            || m.associative_arrays.contains_key(n)
+                            || m.dynamic_arrays.contains(n)
+                            || m.queue_vars.contains(n)
+                    })
+                    .map(|(n, _)| n.to_string()),
+            );
+            scoped_conflicts
         };
         let claims = |nm: &str| claim_set.contains(nm);
         let mut rename_pending = |p: super::elaborate::PendingInitial| {
@@ -1825,7 +1868,7 @@ impl Simulator {
         } else {
             pending_initial
         };
-        for ib in early.iter().chain(initial_blocks.iter()) {
+        for ib in early.iter() {
             self.hoist_static_decls(&ib.stmt, &ib.scope);
         }
         // Static/package-global initializers must run before any `initial`
@@ -2023,7 +2066,7 @@ impl Simulator {
                     self.clock_gen_src.push((
                         self.clock_generators.len(),
                         scope.clone(),
-                        span.start,
+                        span.start as usize,
                     ));
                     self.clock_generators.push(cg);
                     if !self.sva_sites.is_empty() {
@@ -2153,6 +2196,127 @@ impl Simulator {
         self.cov_resolve_constants();
         self.init_value_trace();
         self.rebuild_signal_commit_plans();
+        // `scope_parents_by_leaf` is only consulted while compiling comb/process
+        // sensitivity; release the full-namespace index once compilation ends.
+        self.scope_parents_by_leaf = HashMap::default();
         self.compiled = true;
+    }
+
+    /// True if `ib` is an elaborator-synthesized variable declaration
+    /// initializer (`Span::dummy()` on either the statement or its blocking
+    /// assignment lvalue, containing only blocking assignments).
+    fn is_synthesized_decl_init(ib: &super::elaborate::InitialBlock) -> bool {
+        let dummy = |sp: crate::ast::Span| sp.start == 0 && sp.end == 0;
+        let s = &ib.stmt;
+        let synth_span = dummy(s.span)
+            || matches!(&s.kind, StatementKind::BlockingAssign { lvalue, .. } if dummy(lvalue.span));
+        if !synth_span {
+            return false;
+        }
+        fn all_blocking(st: &Statement) -> bool {
+            match &st.kind {
+                StatementKind::BlockingAssign { .. } => true,
+                StatementKind::SeqBlock { name: None, stmts } => {
+                    !stmts.is_empty() && stmts.iter().all(all_blocking)
+                }
+                _ => false,
+            }
+        }
+        all_blocking(s)
+    }
+
+    /// Execute static and synthesized declaration initializer blocks before
+    /// time 0 (`compile()`), cleaning up transient process state and dirty
+    /// tracking so initialization generates no time-0 change events (§6.8).
+    fn exec_pre_time0_init_blocks(
+        &mut self,
+        blocks: Vec<super::elaborate::InitialBlock>,
+        refresh_edge_snap: bool,
+    ) {
+        if blocks.is_empty() {
+            return;
+        }
+        let prev_active = ACTIVE_SIMULATOR.with(|cell| cell.get());
+        let self_ptr = self as *mut Simulator;
+        ACTIVE_SIMULATOR.with(|cell| cell.set(self_ptr));
+        let prev_global =
+            GLOBAL_ACTIVE_SIMULATOR.swap(self_ptr, std::sync::atomic::Ordering::AcqRel);
+        self.vpi_self_ptr = self_ptr;
+
+        let saved_pid = self.current_pid;
+        let saved_scope = self.current_scope.clone();
+        let saved_hint = self.name_resolve_hint.borrow_mut().take();
+        let saved_activation = self.activation_scope.borrow_mut().take();
+        let saved_block_scope = std::mem::take(&mut self.m_block_scope);
+        let saved_block_scope_id = std::mem::replace(&mut self.m_block_scope_id, u32::MAX);
+        let saved_block_active = std::mem::replace(&mut self.m_block_active, false);
+        self.in_pre_time0_init = true;
+
+        for ib in blocks {
+            if self.finished {
+                break;
+            }
+            let tmp_pid = self.next_pid;
+            self.next_pid += 1;
+            self.current_pid = tmp_pid;
+            self.current_scope.clone_from(&ib.scope);
+            *self.name_resolve_hint.borrow_mut() =
+                (!ib.scope.is_empty()).then(|| ib.scope.clone());
+            *self.activation_scope.borrow_mut() =
+                (!ib.scope.is_empty()).then(|| ib.scope.clone());
+            self.m_block_scope.clear();
+            self.m_block_scope_id = u32::MAX;
+            self.m_block_active = false;
+            if !ib.scope.is_empty() {
+                self.process_scope_hint.insert(tmp_pid, ib.scope);
+            }
+            self.exec_statement(&ib.stmt);
+            if !self.process_parents.values().any(|&p| p == tmp_pid) {
+                self.process_scope_hint.remove(&tmp_pid);
+                self.process_m_scope.remove(&tmp_pid);
+                self.process_m_label.remove(&tmp_pid);
+                self.process_origin.remove(&tmp_pid);
+                self.pid_src_file.remove(&tmp_pid);
+                self.process_contexts.remove(&tmp_pid);
+                self.finished_pids.remove(&tmp_pid);
+                self.killed_pids.remove(&tmp_pid);
+            }
+        }
+
+        self.in_pre_time0_init = false;
+        self.current_pid = saved_pid;
+        self.current_scope = saved_scope;
+        *self.name_resolve_hint.borrow_mut() = saved_hint;
+        *self.activation_scope.borrow_mut() = saved_activation;
+        self.m_block_scope = saved_block_scope;
+        self.m_block_scope_id = saved_block_scope_id;
+        self.m_block_active = saved_block_active;
+        ACTIVE_SIMULATOR.with(|cell| cell.set(prev_active));
+        GLOBAL_ACTIVE_SIMULATOR.store(prev_global, std::sync::atomic::Ordering::Release);
+
+        if refresh_edge_snap {
+            for &id in &self.dirty_list {
+                if id < self.prev_val.len() && id < self.signal_table.len() {
+                    let (v, x) = self.signal_table[id].raw_bits();
+                    self.prev_val[id] = v;
+                    self.prev_xz[id] = x;
+                    if self.signal_widths.get(id).copied().unwrap_or(0) > 64 {
+                        self.prev_wide.insert(id, self.signal_table[id].clone());
+                    }
+                }
+            }
+        }
+        for id in self.dirty_list.drain(..) {
+            if id < self.dirty_signals.len() {
+                self.dirty_signals[id] = false;
+            }
+        }
+        self.dirty_any = false;
+        self.table_modified = false;
+        for p in self.changed_edge_pos.drain(..) {
+            if p < self.edge_pos_seen.len() {
+                self.edge_pos_seen[p] = false;
+            }
+        }
     }
 }

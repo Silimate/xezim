@@ -11,6 +11,8 @@
 //! plain `mod x;` beside itself, not into `tests/<group>/`. To add a test,
 //! drop the file in this group's directory and add one entry here.
 
+#[path = "collections/bounded_class_queues.rs"]
+mod bounded_class_queues;
 #[path = "collections/struct_copy_selector.rs"]
 mod struct_copy_selector;
 
@@ -137,6 +139,8 @@ mod with_clause_class_receivers;
 
 #[path = "collections/queue_dyn_write_semantics.rs"]
 mod queue_dyn_write_semantics;
+#[path = "collections/nested_collection_patterns.rs"]
+mod nested_collection_patterns;
 
 #[path = "collections/assoc_of_struct.rs"]
 mod assoc_of_struct;
@@ -241,6 +245,8 @@ mod row_value_into_collection_rows;
 
 #[path = "collections/conditional_aggregate_659.rs"]
 mod conditional_aggregate_659;
+#[path = "collections/conditional_struct_operands_1688.rs"]
+mod conditional_struct_operands_1688;
 
 #[path = "collections/assoc_key_enumeration_cache.rs"]
 mod assoc_key_enumeration_cache;
@@ -431,3 +437,12 @@ mod review_queue_rows_dollar_pop;
 mod real_reduction_with;
 #[path = "collections/local_coll_elem_compare_1497.rs"]
 mod local_coll_elem_compare_1497;
+
+#[path = "collections/row_read_operands.rs"]
+mod row_read_operands;
+
+#[path = "collections/dynamic_row_input_foreach.rs"]
+mod dynamic_row_input_foreach;
+
+#[path = "collections/compiled_dyn_elem_store.rs"]
+mod compiled_dyn_elem_store;

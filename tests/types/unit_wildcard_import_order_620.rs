@@ -23,7 +23,7 @@ fn wildcard_type_conflict_in_cast_names_the_packages_and_scope() {
         "wildcard-imported package",
         "pkg_one",
         "pkg_two",
-        "scope 'top'",
+        "imported into 'top'",
     ] {
         assert!(err.contains(part), "{err}");
     }
@@ -55,7 +55,7 @@ fn wildcard_value_conflicts_name_the_packages_and_scope() {
             "wildcard-imported package",
             "'p1'",
             "'p2'",
-            "scope 'top'",
+            "imported into 'top'",
         ] {
             assert!(err.contains(part), "{err}");
         }

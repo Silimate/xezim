@@ -1,7 +1,7 @@
 //! IEEE 1800-2023 §9.2 / §6.8 (#1545): unconditional event-headed `always`
 //! processes arm before `initial` blocks run at time 0 so they catch time-0
-//! `initial` assignments, while declaration initializers follow SystemVerilog
-//! pre-time-0 semantics (no time-0 event) by default even in `.v` files.
+//! `initial` assignments. A `.v` file's declaration initializers are time-0
+//! updates (IEEE 1364-2005 §6.2.1) that those processes see.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -51,7 +51,7 @@ fn event_headed_always_processes_prearm_for_initial_writes() {
 }
 
 #[test]
-fn event_headed_always_processes_prearm_under_proc_fsm_and_v_keeps_sv_inits() {
+fn event_headed_always_processes_prearm_under_proc_fsm_and_v_inits_at_time0() {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("t1545_prearm");
     std::fs::create_dir_all(&dir).unwrap();
 
@@ -115,8 +115,8 @@ endmodule
     );
     assert!(out_v.status.success(), ".v run failed:\n{txt_v}");
     assert!(
-        txt_v.contains("n1=0 n2=0 n3=0") && txt_v.contains("any_a=x neg_a=x pos_b=x any_v=x"),
-        "expected SV declaration init semantics on .v:\n{txt_v}"
+        txt_v.contains("n1=100 n2=100 n3=1") && txt_v.contains("any_a=0 neg_a=0 pos_b=0 any_v=0"),
+        "expected time-0 declaration assignments on .v:\n{txt_v}"
     );
 }
 

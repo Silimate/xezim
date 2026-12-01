@@ -12,6 +12,7 @@ pub(super) enum DistItem {
     One(Value),
     /// lo, hi, width
     Span(i64, i64, u32),
+    RealSpan(f64, f64),
 }
 
 /// A fully resolved `dist`: its items with masses, the mass vector, and the
@@ -25,6 +26,24 @@ pub(super) struct ResolvedDist {
 }
 
 impl Simulator {
+    pub(super) fn real_span_bounds(lo: &Value, hi: &Value) -> Option<(f64, f64)> {
+        if lo.has_xz() || hi.has_xz() {
+            return None;
+        }
+        let (lo, hi) = (lo.to_f64(), hi.to_f64());
+        (lo.is_finite() && hi.is_finite() && lo <= hi).then_some((lo, hi))
+    }
+
+    pub(super) fn draw_real_span(&mut self, lo: f64, hi: f64) -> Value {
+        use rand::Rng;
+        if lo == hi {
+            return Value::from_f64(lo);
+        }
+        // The difference can overflow for finite endpoints of opposite sign.
+        let u = self.cur_rng().r#gen::<f64>();
+        Value::from_f64((lo * (1.0 - u) + hi * u).clamp(lo, hi))
+    }
+
     pub(super) fn randomize_check_items(
         &mut self,
         handle: usize,
@@ -95,12 +114,12 @@ impl Simulator {
                 (vec![d], ew)
             } else if let Some(&(r0, r1, ew)) = self.module.arrays_2d.get(name) {
                 match self.module.unpacked_decl_dims.get(name) {
-                    Some(d) if d.len() == 2 => (d.clone(), ew),
+                    Some(d) if d.len() == 2 => (d.to_vec(), ew),
                     _ => (vec![r0, r1], ew),
                 }
             } else if let Some((shape, ew)) = self.module.arrays_nd.get(name) {
                 match self.module.unpacked_decl_dims.get(name) {
-                    Some(d) if d.len() == shape.len() => (d.clone(), *ew),
+                    Some(d) if d.len() == shape.len() => (d.to_vec(), *ew),
                     _ => (shape.clone(), *ew),
                 }
             } else {
@@ -436,11 +455,8 @@ impl Simulator {
         }
     }
 
-    /// §11.4.13: an unpacked array in an inside set contributes its values,
-    /// including associative arrays with sparse or string keys.
-    pub(super) fn inside_operand_keys(&mut self, expr: &Expression) -> Option<Vec<String>> {
-        // §11.4.13, §13.4.1: a call returning an unpacked array contributes
-        // the elements it returns, evaluated once; read as a scalar it was 0.
+    /// §11.4.13: evaluate the element values of an unpacked array / AA operand in `inside`.
+    pub(super) fn inside_operand_values(&mut self, expr: &Expression) -> Option<Vec<Value>> {
         if let Some(src) = self.ret_collection_operand(expr) {
             let Some(src) = src else {
                 return Some(Vec::new());
@@ -449,19 +465,16 @@ impl Simulator {
                 return Some(
                     self.assoc_top_level_keys(&src)
                         .into_iter()
-                        .map(|key| format!("{}[{}]", src, key))
+                        .filter_map(|key| self.assoc_get_by_canon(&src, &key))
                         .collect(),
                 );
             }
             return Some(
                 (0..self.get_queue_size(&src))
-                    .map(|i| format!("{}[{}]", src, i))
+                    .filter_map(|i| self.get_signal_value_by_name(&format!("{}[{}]", src, i)))
                     .collect(),
             );
         }
-        // An associative member (`h.aa`), or a module, package or local
-        // associative variable by its own name (`v inside {aa}` read the
-        // whole array as a scalar).
         let assoc = match self.expr_assoc_name(expr) {
             Some(name) if self.is_associative_array(&name) => Some(name),
             _ if !self.module.associative_arrays.is_empty()
@@ -475,13 +488,13 @@ impl Simulator {
             return Some(
                 self.assoc_top_level_keys(&name)
                     .into_iter()
-                    .map(|key| format!("{}[{}]", name, key))
+                    .filter_map(|key| self.assoc_get_by_canon(&name, &key))
                     .collect(),
             );
         }
         self.array_operand_name(expr).map(|name| {
             (0..self.get_queue_size(&name))
-                .map(|i| format!("{}[{}]", name, i))
+                .filter_map(|i| self.get_signal_value_by_name(&format!("{}[{}]", name, i)))
                 .collect()
         })
     }
@@ -599,6 +612,66 @@ impl Simulator {
             .map(|&(lo, hi, _)| vec![(lo, hi)])
     }
 
+    #[inline]
+    pub(super) fn has_fixed_array_dims(&self, name: &str) -> bool {
+        self.module.arrays_nd.contains_key(name)
+            || self.module.arrays_2d.contains_key(name)
+            || self.module.arrays.contains_key(name)
+    }
+
+    #[inline]
+    pub(super) fn fixed_unpacked_dim_count(&self, name: &str) -> usize {
+        if let Some((shape, _)) = self.module.arrays_nd.get(name) {
+            shape.len()
+        } else if self.module.arrays_2d.contains_key(name) {
+            2
+        } else if self.module.arrays.contains_key(name) {
+            1
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    pub(super) fn fixed_unpacked_dim_at(&self, name: &str, idx: usize) -> Option<(i64, i64)> {
+        if let Some((shape, _)) = self.module.arrays_nd.get(name) {
+            shape.get(idx).copied()
+        } else if let Some(&(d1, d2, _)) = self.module.arrays_2d.get(name) {
+            match idx {
+                0 => Some(d1),
+                1 => Some(d2),
+                _ => None,
+            }
+        } else if idx == 0 {
+            self.module.arrays.get(name).map(|&(lo, hi, _)| (lo, hi))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub(super) fn coll_shape_of(&self, name: &str) -> Option<&CollShape> {
+        self.module
+            .coll_shapes
+            .get(name)
+            .or_else(|| self.local_coll_shapes.get(name))
+    }
+
+    #[inline]
+    pub(super) fn unpacked_dim_count(&self, name: &str) -> usize {
+        if let Some(shape) = self.coll_shape_of(name) {
+            return shape.dims.len();
+        }
+        let fixed = self.fixed_unpacked_dim_count(name);
+        if fixed > 0 {
+            return fixed;
+        }
+        usize::from(
+            self.module.dynamic_arrays.contains(name)
+                || self.module.associative_arrays.contains_key(name),
+        )
+    }
+
     /// §20.7: the array query functions also accept a TYPE as their operand
     /// (`$size(int)`, `$left(my_vec_t)`, `$size(logic [7:0])`). A bare type
     /// keyword or a typedef name in an argument list parses as a plain Ident
@@ -609,6 +682,18 @@ impl Simulator {
         &self,
         arg: &Expression,
     ) -> Option<super::elaborate::TypeQueryDims> {
+        let mut arg = arg;
+        loop {
+            match &arg.kind {
+                ExprKind::Paren(inner) => arg = inner,
+                ExprKind::SystemCall { name, args }
+                    if name == "$__xz_type_op" && args.len() == 1 =>
+                {
+                    arg = &args[0];
+                }
+                _ => break,
+            }
+        }
         if let ExprKind::TypeLiteral(dt) = &arg.kind {
             return Some(super::elaborate::type_query_dims_of(
                 dt,
@@ -804,18 +889,6 @@ impl Simulator {
         } else {
             None
         }
-    }
-
-    /// Flat storage name of `<assoc>[key]` for such an element.
-    pub(super) fn indexed_assoc_elem(
-        &mut self,
-        base: &Expression,
-        index: &Expression,
-    ) -> Option<String> {
-        let an = self.indexed_assoc_base(base)?;
-        let kv = self.eval_expr(index);
-        let key = self.assoc_key_str(&an, &kv);
-        Some(format!("{}[{}]", an, key))
     }
 
     /// The text of key `kv` selecting into `level` of the nested associative
@@ -1762,18 +1835,18 @@ impl Simulator {
             }
         }
         for (base, (lo, hi), w) in new_outer {
-            self.module.arrays_2d.remove(&base);
-            self.module.arrays.insert(base, (lo, hi, w));
+            class_metadata!(self.module.arrays_2d, remove(&base));
+            class_metadata!(self.module.arrays, insert(base, (lo, hi, w)));
         }
         for (name, w, is_q) in new_dyn {
             if self.module.dynamic_arrays.contains(&name) {
                 continue;
             }
-            self.module.dynamic_arrays.insert(name.clone());
+            class_metadata!(self.module.dynamic_arrays, insert(name.clone()));
             if is_q {
-                self.module.queue_vars.insert(name.clone());
+                class_metadata!(self.module.queue_vars, insert(name.clone()));
             }
-            self.module.arrays.insert(name.clone(), (0, 63, w));
+            class_metadata!(self.module.arrays, insert(name.clone(), (0, 63, w)));
             self.set_queue_size(&name, 0);
         }
         // Every other statically named dynamic member: one inside a NESTED
@@ -3690,6 +3763,16 @@ impl Simulator {
         self.pick_dist_draw(key, &g)
     }
 
+    pub(super) fn pick_real_dist_value(
+        &mut self,
+        key: Option<(usize, String)>,
+        ranges: &[ConstraintRange],
+        weights: &[Option<crate::ast::decl::DistWeight>],
+    ) -> Option<Value> {
+        let geometry = self.resolve_dist_geometry_typed(ranges, weights, true)?;
+        self.pick_dist_draw(key, &geometry)
+    }
+
     /// Memoized twin of `pick_dist_value` for hot foreach fast paths where
     /// the scalar bounds/weights are loop-invariant. `item_ptr` identifies the
     /// constraint site; the resolved geometry is cached per solve (cleared at
@@ -3765,6 +3848,7 @@ impl Simulator {
                 };
                 Some(Value::from_u64(v as u64, bw))
             }
+            DistItem::RealSpan(lo, hi) => Some(self.draw_real_span(lo, hi)),
         }
     }
 
@@ -3776,6 +3860,15 @@ impl Simulator {
         &mut self,
         ranges: &[ConstraintRange],
         weights: &[Option<crate::ast::decl::DistWeight>],
+    ) -> Option<ResolvedDist> {
+        self.resolve_dist_geometry_typed(ranges, weights, false)
+    }
+
+    fn resolve_dist_geometry_typed(
+        &mut self,
+        ranges: &[ConstraintRange],
+        weights: &[Option<crate::ast::decl::DistWeight>],
+        real_target: bool,
     ) -> Option<ResolvedDist> {
         use crate::ast::decl::DistWeight;
         // Fixed-point scaler: keeps `Total(w)` masses exact for small w.
@@ -3791,12 +3884,28 @@ impl Simulator {
             };
             match r {
                 ConstraintRange::Value(e) => {
-                    let v = self.eval_expr(e);
+                    let mut v = self.eval_expr(e);
+                    if real_target {
+                        if v.has_xz() || !v.to_f64().is_finite() {
+                            continue;
+                        }
+                        v = Value::from_f64(v.to_f64());
+                    }
                     items.push((DistItem::One(v), w as u128 * SCALER));
                 }
                 ConstraintRange::Range { lo, hi } => {
                     let lov = self.eval_expr(lo);
                     let hiv = self.eval_expr(hi);
+                    // §18.5.3: a real span has one weight for the entire
+                    // range, and the draw retains its fractional endpoints.
+                    if real_target || lov.is_real || hiv.is_real {
+                        if matches!(w_kind, Some(DistWeight::Total(_)))
+                            && let Some((lo, hi)) = Self::real_span_bounds(&lov, &hiv)
+                        {
+                            items.push((DistItem::RealSpan(lo, hi), w as u128 * SCALER));
+                        }
+                        continue;
+                    }
                     // An item must be as wide as its bounds: `[64'h1_0000_0000 :
                     // 64'h1_0000_00FF]` truncated to 32 bits and produced 0.
                     let bw = lov.width.max(hiv.width).max(32);
@@ -4005,6 +4114,12 @@ impl Simulator {
                 ExprKind::Range(lo, hi) => {
                     let lov = self.eval_expr(lo);
                     let hiv = self.eval_expr(hi);
+                    if target.is_real {
+                        if let Some((lo, hi)) = Self::real_span_bounds(&lov, &hiv) {
+                            candidates.push(self.draw_real_span(lo, hi));
+                        }
+                        continue;
+                    }
                     let l = lov.to_i64().unwrap_or(0);
                     let h = hiv.to_i64().unwrap_or(l);
                     if h >= l {
@@ -4060,7 +4175,7 @@ impl Simulator {
         }
         if let Some(sig) = self.module.signals.get(vname) {
             if let Some(tn) = &sig.type_name {
-                return Some(tn.clone());
+                return Some(tn.to_string());
             }
         }
         if let Some(&id) = self.signal_name_to_id.get(vname) {
@@ -4254,8 +4369,8 @@ impl Simulator {
         let mut seen: std::collections::HashSet<String> =
             std::iter::once(self.module.name.clone()).collect();
         for inst in &self.module.instances {
-            if seen.insert(inst.def_name.clone()) {
-                defs.push(inst.def_name.clone());
+            if seen.insert(inst.def_name.to_string()) {
+                defs.push(inst.def_name.to_string());
             }
         }
         defs.sort();

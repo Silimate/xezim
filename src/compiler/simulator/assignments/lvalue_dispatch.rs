@@ -18,16 +18,24 @@ impl Simulator {
             return self.assign_value_inner(&folded, val);
         }
         // §19.7 `cg.option.<name> = v` on a covergroup instance.
-        if let ExprKind::Ident(h) = &lhs.kind {
-            if h.path.len() == 3 && h.path[1].name.name == "option" {
-                if let Some(idx) = self.cg_option_target(h) {
-                    if let Some(Some(inst)) = self.cg_heap.get_mut(idx) {
-                        inst.options
-                            .insert(h.path[2].name.name.clone(), val.clone());
-                    }
-                    return true;
+        let cg_opt = match &lhs.kind {
+            ExprKind::Ident(h) => match Self::cg_option_ident_field(h) {
+                Some(f) => {
+                    let f = f.to_string();
+                    self.cg_option_target(h).map(|i| (i, f))
                 }
+                None => None,
+            },
+            ExprKind::MemberAccess { expr: base, member } => {
+                self.cg_option_member_target(base, member)
             }
+            _ => None,
+        };
+        if let Some((idx, field)) = cg_opt {
+            if let Some(Some(inst)) = self.cg_heap.get_mut(idx) {
+                inst.options.insert(field, val.clone());
+            }
+            return true;
         }
         if !self.module.packages.is_empty() {
             if let Some(stripped) = self.strip_package_lvalue(lhs) {
@@ -41,16 +49,7 @@ impl Simulator {
         // the FIRST assignment target after the call — `value = r.read(c)`
         // in uvm_config_db::get (issue #113). One-shot; also cleared at the
         // next function-call entry so it cannot leak further than that.
-        // The marker is probed only when a `return <vif>` left one: the
-        // signal-map lookup was a string hash on EVERY assignment.
-        if self.vif_return_pending
-            && let Some(nm) = self
-                .signals
-                .remove("__vif_return__")
-                .map(|x| x.to_sv_string())
-                .filter(|s| !s.is_empty())
-        {
-            self.vif_return_pending = false;
+        if let Some(nm) = self.pending_vif_return.take().filter(|s| !s.is_empty()) {
             let synth = Expression::new(
                 ExprKind::Ident(crate::ast::expr::HierarchicalIdentifier {
                     root: None,
@@ -162,7 +161,7 @@ impl Simulator {
         // clobbered a[0]. The right-hand side is still evaluated by the caller
         // (its side effects stand); only the store is dropped.
         if let ExprKind::Index { expr: base, index } = &lhs.kind {
-            if !Self::expr_is_stream(base) {
+            if !Self::expr_is_stream(base) && self.assoc_struct_key_type_for_expr(base).is_none() {
                 let iv = self.eval_expr(index);
                 if iv.has_xz() && !iv.is_real {
                     let store = self.expr_assoc_name(base).or_else(|| self.flat_member_name(base));
@@ -553,6 +552,15 @@ impl Simulator {
                 return r;
             }
         }
+        if !self.no_class_objects()
+            && matches!(
+                lhs.kind,
+                ExprKind::Index { .. } | ExprKind::RangeSelect { .. }
+            )
+            && let Some(changed) = self.class_collection_member_select_write(lhs, val)
+        {
+            return changed;
+        }
         match &lhs.kind {
             ExprKind::Ident(hier) => {
                 // §7.2.1/§23.7: preserve the full registered struct path
@@ -571,10 +579,7 @@ impl Simulator {
                     let name = dotted
                         .strip_prefix(&format!("{}.", self.module.name))
                         .unwrap_or(&dotted);
-                    if let Some((base, off, width)) = self.packed_leaf_of_hier(name)
-                        && let Some(cur) = self.get_signal_value_by_name(&base)
-                    {
-                        let mut next = cur.clone();
+                    if let Some((base, off, width)) = self.packed_leaf_of_hier(name) {
                         // §7.3: a real union member stores real bits.
                         let real_member = width == 64
                             && !val.is_real
@@ -582,19 +587,24 @@ impl Simulator {
                                 .strip_prefix(&format!("{base}."))
                                 .is_some_and(|f| self.union_real_member(&base, f));
                         let fitted = if real_member {
-                            Value::from_f64(val.to_f64())
+                            Value::from_u64(val.to_f64().to_bits(), 64)
                         } else {
                             val.resize_for_assign(width)
                         };
                         let rhs = self.packed_member_piece(&base, name, fitted);
-                        for bit in 0..width as usize {
-                            next.set_bit(off as usize + bit, rhs.get_bit(bit));
+                        if !self.warn_x
+                            && let Some(&id) = self.signal_name_to_id.get(base.as_str())
+                            && let Some(changed) = self.splice_signal_bits(id, off as usize, &rhs)
+                        {
+                            return changed;
                         }
-                        if next == cur {
-                            return false;
+                        if let Some(mut next) = self.get_signal_value_by_name(&base) {
+                            if !next.copy_bits_from(off as usize, &rhs, 0, width as usize) {
+                                return false;
+                            }
+                            self.set_signal_value_by_name(&base, next);
+                            return true;
                         }
-                        self.set_signal_value_by_name(&base, next);
-                        return true;
                     }
                 }
                 // LRM §25.9: virtual-interface alias (task/function
@@ -964,28 +974,33 @@ impl Simulator {
                             .map(|s| s.name.name.as_str())
                             .collect::<Vec<_>>()
                             .join(".");
-                        if let Some(fields) =
-                            self.module.packed_struct_fields.get(obj_name).cloned()
+                        if let Some((off, w)) =
+                            self.module.packed_struct_fields.get(obj_name).and_then(|fs| {
+                                fs.iter()
+                                    .find(|(m, _, _)| m == &sub)
+                                    .map(|&(_, o, w)| (o, w))
+                            })
                         {
-                            if let Some((_, off, w)) =
-                                fields.iter().find(|(m, _, _)| m == &sub).cloned()
-                            {
-                                // The container may be a procedural LOCAL (a
-                                // packed struct declared inside a task), which
-                                // `get/set_signal_value_by_name` cannot see.
-                                if let Some(cur_sig) = self.get_local_or_signal(obj_name) {
-                                    let total_w = cur_sig.width;
-                                    let mut cur = cur_sig.resize(total_w);
-                                    let piece = val.resize_for_assign(w);
-                                    for i in 0..w {
-                                        let bit = piece.get_bit(i as usize);
-                                        cur.set_bit((off + i) as usize, bit);
-                                    }
-                                    let prev = self.get_local_or_signal(obj_name);
-                                    let changed = prev.as_ref() != Some(&cur);
-                                    self.set_local_or_signal(obj_name, cur);
-                                    return changed;
+                            // The container may be a procedural LOCAL (a
+                            // packed struct declared inside a task), which
+                            // `get/set_signal_value_by_name` cannot see.
+                            if let Some(cur_sig) = self.get_local_or_signal(obj_name) {
+                                let total_w = cur_sig.width;
+                                let mut cur = cur_sig.resize(total_w);
+                                let mut piece = val.resize_for_assign(w);
+                                if piece.has_xz()
+                                    && !self.mixed_packed_vars.is_empty()
+                                    && self.packed_member_two_state(obj_name, &sub)
+                                {
+                                    let signed = piece.is_signed;
+                                    piece = piece.to_two_state();
+                                    piece.is_signed = signed;
                                 }
+                                cur.copy_bits_from(off as usize, &piece, 0, w as usize);
+                                let prev = self.get_local_or_signal(obj_name);
+                                let changed = prev.as_ref() != Some(&cur);
+                                self.set_local_or_signal(obj_name, cur);
+                                return changed;
                             }
                         }
                     }
@@ -1153,18 +1168,19 @@ impl Simulator {
                 // name parses as one hierarchical ident, so the root-keyed field
                 // lookups above never matched it.
                 if let Some((base, off, w)) = self.packed_leaf_of_hier(&name) {
-                    if let Some(cur) = self.get_signal_value_by_name(&base) {
-                        let mut next = cur.clone();
-                        let mut piece = val.resize_for_assign(w);
-                        if !self.mixed_packed_vars.is_empty() {
-                            piece = self.packed_member_piece(&base, &name, piece);
-                        }
-                        for i in 0..w {
-                            next.set_bit((off + i) as usize, piece.get_bit(i as usize));
-                        }
-                        let changed = next != cur;
+                    let mut piece = val.resize_for_assign(w);
+                    if !self.mixed_packed_vars.is_empty() {
+                        piece = self.packed_member_piece(&base, &name, piece);
+                    }
+                    if let Some(&id) = self.signal_name_to_id.get(base.as_str())
+                        && let Some(changed) = self.splice_signal_bits(id, off as usize, &piece)
+                    {
+                        return changed;
+                    }
+                    if let Some(mut cur) = self.get_signal_value_by_name(&base) {
+                        let changed = cur.copy_bits_from(off as usize, &piece, 0, w as usize);
                         if changed {
-                            self.set_signal_value_by_name(&base, next);
+                            self.set_signal_value_by_name(&base, cur);
                         }
                         return changed;
                     }
@@ -1217,6 +1233,9 @@ impl Simulator {
                     self.mark_dirty(&name);
                 }
                 self.signals.insert(name.to_string(), resized.clone());
+                if !self.module.associative_arrays.is_empty() && name.contains("].") {
+                    self.mark_struct_coll_owner_present(&name);
+                }
 
                 // If this is an array or queue, and we are assigning a packed value,
                 // we might want to split it into elements.
@@ -1314,7 +1333,12 @@ impl Simulator {
                         };
                         let name = self.resolve_hier_name(h);
                         self.is_associative_array(&name)
-                            .then(|| self.module.packed_full_dims.get(&*name).cloned())
+                            .then(|| {
+                                self.module
+                                    .packed_full_dims
+                                    .get(&*name)
+                                    .map(|d| d.to_vec())
+                            })
                             .flatten()
                     })
                     .filter(|d| d.len() > 1);
@@ -1557,8 +1581,13 @@ impl Simulator {
                     index,
                 } = &expr.kind
                 {
-                    let index_value = self.eval_expr(index);
-                    if index_value.has_xz() && !index_value.is_real {
+                    let is_struct_aa_key = self.assoc_struct_key_type_for_expr(array_expr).is_some();
+                    let index_value = if is_struct_aa_key {
+                        Value::zero(1)
+                    } else {
+                        self.eval_expr(index)
+                    };
+                    if !is_struct_aa_key && index_value.has_xz() && !index_value.is_real {
                         return false;
                     }
                     // §7.8.6: a select write to an ABSENT associative element
@@ -1586,6 +1615,46 @@ impl Simulator {
                         Some(format!("{}[{}]", base, index))
                     });
                     if let Some(element_name) = element_name {
+                        let base_assoc = self.expr_assoc_name(array_expr).or_else(|| {
+                            let ExprKind::Ident(h) = &array_expr.kind else {
+                                return None;
+                            };
+                            let n = self.resolve_hier_name(h).into_owned();
+                            let n = self.instance_assoc_member(&n).unwrap_or(n);
+                            self.is_associative_array(&n).then_some(n)
+                        });
+                        if let Some(an) = base_assoc.filter(|n| self.is_associative_array(n)) {
+                            let Some(key) = self.eval_assoc_key(&an, index) else {
+                                self.warn_invalid_assoc_index(&an);
+                                return false;
+                            };
+                            let mut current = self
+                                .assoc_get_scalar(&an, &key)
+                                .or_else(|| self.assoc_default_val(&an))
+                                .unwrap_or_else(|| self.assoc_type_default(&an, 32));
+                            let width = current.width as usize;
+                            let hi = msb.min(width.saturating_sub(1));
+                            if oob_write_discard(msb_i, src_base, width as u32) {
+                                return false;
+                            }
+                            let base_src = if src_base < 0 { src_base } else { lsb as i64 };
+                            if msb_i >= 0 && hi >= lsb {
+                                for bit in lsb..=hi {
+                                    let source = bit as i64 - base_src;
+                                    if source < 0 {
+                                        continue;
+                                    }
+                                    let next = val.get_bit(source as usize);
+                                    current.set_bit(bit, next);
+                                }
+                            }
+                            let fitted = self.fit_assoc_elem_val(&an, current);
+                            let changed = self.assoc_set_scalar(&an, key, fitted);
+                            if changed {
+                                self.touch_queue(&an);
+                            }
+                            return changed;
+                        }
                         if let Some(mut current) = self
                             .get_signal_value_by_name(&element_name)
                             .or(assoc_default)
@@ -1662,10 +1731,10 @@ impl Simulator {
                         if let ExprKind::Ident(hier) = &arr_expr.kind {
                             let name = self.resolve_hier_name(hier);
                             if self.module.arrays.contains_key(&*name) {
-                                // §7.4.6: SIGNED index — a negative-lo array
-                                // (`m[-2:1]`) loses its negative elements when
-                                // the index goes through to_u64.
-                                let idx = self.eval_expr(index).to_i64().unwrap_or(0);
+                                // §7.4.6, §11.5.1: SIGNED index (invalid/x/z discards write).
+                                let Some(idx) = self.eval_expr(index).to_index() else {
+                                    return false;
+                                };
                                 self.get_array_elem_id(&name, idx)
                             } else {
                                 None
@@ -1787,10 +1856,13 @@ impl Simulator {
                         let fname = hier.path[1].name.name.clone();
                         // (b) Packed struct: slice into the parent signal at
                         //     `packed_struct_fields[root] → (fname, off, w)`.
-                        if let Some(fields) = self.module.packed_struct_fields.get(&root).cloned() {
-                            if let Some((_, field_off, field_w)) =
-                                fields.iter().find(|(m, _, _)| m == &fname).cloned()
-                            {
+                        if let Some((field_off, field_w)) =
+                            self.module.packed_struct_fields.get(&root).and_then(|fs| {
+                                fs.iter()
+                                    .find(|(m, _, _)| m == &fname)
+                                    .map(|&(_, o, w)| (o, w))
+                            })
+                        {
                                 // §7.4.1: an ASCENDING member dim mirrors the
                                 // bit labels (`bit [0:15] b; b[14:15]` = the
                                 // LOW two bits).
@@ -1851,7 +1923,6 @@ impl Simulator {
                                     }
                                 }
                             }
-                        }
                         // Resolve `root` to a handle from any storage class.
                         let root_handle: Option<usize> = {
                             let from_local = self
@@ -2020,14 +2091,18 @@ impl Simulator {
                         && self.frame_bound_bare_name(bh).is_none()
                     {
                         let base_name = self.resolve_hier_name(bh);
-                        if let Some(fields) =
-                            self.module.packed_struct_fields.get(&*base_name).cloned()
+                        if let Some((field_off, field_w)) = self
+                            .module
+                            .packed_struct_fields
+                            .get(&*base_name)
+                            .and_then(|fs| {
+                                fs.iter()
+                                    .find(|(m, _, _)| m == &member.name)
+                                    .map(|&(_, o, w)| (o, w))
+                            })
                         {
-                            if let Some((_, field_off, field_w)) =
-                                fields.iter().find(|(m, _, _)| m == &member.name).cloned()
-                            {
-                                // signal_table path
-                                if let Some(&id) = self.signal_name_to_id.get(base_name.as_ref()) {
+                            // signal_table path
+                            if let Some(&id) = self.signal_name_to_id.get(base_name.as_ref()) {
                                     let total_w = self.signal_widths[id] as usize;
                                     let lo = (field_off as usize) + lsb;
                                     let hi = (field_off as usize)
@@ -2077,7 +2152,6 @@ impl Simulator {
                                 }
                             }
                         }
-                    }
                     // (c) any other member receiver — notably a struct
                     // variable or a struct-element collection whose VALUE
                     // must not be read back as a heap handle (the (a) gate
@@ -2115,10 +2189,10 @@ impl Simulator {
                         let arr_name = self.resolve_hier_name(ah);
                         if let Some(&elem_w) = self.module.packed_signal_elem_widths.get(&*arr_name)
                         {
-                            let idx = self.eval_expr(index).to_u64().unwrap_or(0) as usize;
-                            let Some(base_off) =
-                                self.packed_elem_lsb(&arr_name, idx as i64, elem_w)
-                            else {
+                            let Some(idx) = self.eval_expr(index).to_index() else {
+                                return false;
+                            };
+                            let Some(base_off) = self.packed_elem_lsb(&arr_name, idx, elem_w) else {
                                 return false;
                             };
                             // Inner-dim labels mirror on an ascending
@@ -2338,9 +2412,7 @@ impl Simulator {
                         elem = elem.resize(total);
                     }
                     let fv = val.resize_for_assign(w);
-                    for i in 0..w {
-                        elem.set_bit((off + i) as usize, fv.get_bit(i as usize));
-                    }
+                    elem.copy_bits_from(off as usize, &fv, 0, w as usize);
                     return self.assign_value(elem_expr, &elem);
                 }
                 // §13.4.2: a member of a subroutine-local / formal unpacked
@@ -2410,6 +2482,82 @@ impl Simulator {
                     // INSTANCE one does not — `u.q[0].latency = v` fell through
                     // every arm and vanished, so a router's per-element
                     // `q[i].latency--` never drained its queue.
+                    if let Some((elem, top_opt, su)) = self.resolve_assoc_struct_elem(expr)
+                        && self.coll_field_width(&su, &member.name).is_some()
+                    {
+                        if let Some((base_name, key)) = top_opt {
+                            self.init_assoc_struct_elem_defaults(&base_name, key, &elem, &su);
+                        }
+                        let target = format!("{}.{}", elem, member.name);
+                        let prev = self.get_signal_value_by_name(&target);
+                        let (w, is_signed, is_two_state, is_real, is_string) = su
+                            .members
+                            .iter()
+                            .find(|m| m.declarators.iter().any(|d| d.name.name == member.name))
+                            .map(|m| {
+                                let w = super::elaborate::resolve_type_width(
+                                    &m.data_type,
+                                    Some(&self.module.parameters),
+                                    Some(&self.module.typedefs),
+                                )
+                                .max(1);
+                                let sg = super::elaborate::is_type_signed_resolved(
+                                    &m.data_type,
+                                    &self.module.typedef_types,
+                                );
+                                let ts = super::elaborate::is_type_two_state_resolved(
+                                    &m.data_type,
+                                    &self.module.typedef_types,
+                                );
+                                let rl = super::elaborate::is_type_real_resolved(
+                                    &m.data_type,
+                                    &self.module.typedef_types,
+                                );
+                                let st = matches!(
+                                    self.resolve_dt_ref(&m.data_type),
+                                    DataType::Simple {
+                                        kind: crate::ast::types::SimpleType::String,
+                                        ..
+                                    }
+                                );
+                                (w, sg, ts, rl, st)
+                            })
+                            .unwrap_or_else(|| {
+                                let w = prev.as_ref().map(|v| v.width).unwrap_or(val.width);
+                                (
+                                    w,
+                                    prev.as_ref().is_some_and(|v| v.is_signed),
+                                    false,
+                                    prev.as_ref().is_some_and(|v| v.is_real),
+                                    self.string_signals.contains(&target),
+                                )
+                            });
+                        let mut resized = if is_string {
+                            class_metadata!(self.string_signals, insert(target.clone()));
+                            val.clone()
+                        } else if is_real && !val.is_real {
+                            Value::from_f64(val.to_f64())
+                        } else if !is_real && val.is_real {
+                            Self::real_to_int(val.to_f64(), w)
+                        } else {
+                            val.resize_for_assign(w)
+                        };
+                        if !is_string && !is_real && is_two_state && resized.has_xz() {
+                            resized = resized.to_two_state();
+                        }
+                        if !is_string {
+                            resized.is_signed = is_signed;
+                        }
+                        let changed = prev.as_ref() != Some(&resized);
+                        self.set_signal_value_by_name(&target, resized);
+                        if self.get_signal_value_by_name(&elem).is_none() {
+                            self.set_signal_value_by_name(&elem, Value::zero(1));
+                        }
+                        if let Some((base_name, _)) = elem.rsplit_once('[') {
+                            self.touch_queue(base_name);
+                        }
+                        return changed;
+                    }
                     if let Some((parent, _)) = flat.rsplit_once('.') {
                         if let Some(cont) = parent.rfind('[').map(|i| &parent[..i]) {
                             // A class-member collection stores under its
@@ -2468,6 +2616,12 @@ impl Simulator {
                                 };
                                 let changed = prev.as_ref() != Some(&fitted);
                                 self.set_signal_value_by_name(&flat_s, fitted);
+                                if !self.module.associative_arrays.is_empty() && flat_s.contains("].") {
+                                    self.mark_struct_coll_owner_present(&flat_s);
+                                }
+                                if changed {
+                                    self.touch_queue(&cont_s);
+                                }
                                 return changed;
                             }
                         }
@@ -2519,9 +2673,7 @@ impl Simulator {
                         let total_w = cur_sig.width;
                         let mut cur = cur_sig.resize(total_w);
                         let piece = val.resize_for_assign(w);
-                        for i in 0..w {
-                            cur.set_bit((off + i) as usize, piece.get_bit(i as usize));
-                        }
+                        cur.copy_bits_from(off as usize, &piece, 0, w as usize);
                         let changed = cur != cur_sig;
                         self.set_local_or_signal(&base, cur);
                         return changed;
@@ -2589,6 +2741,7 @@ impl Simulator {
                             if self.get_signal_value_by_name(&elem).is_none() {
                                 self.set_signal_value_by_name(&elem, Value::zero(1));
                             }
+                            self.mark_struct_coll_owner_present(&target);
                             return changed;
                         }
                     }
@@ -2815,31 +2968,28 @@ impl Simulator {
                 // packed_struct_fields for signal-based structs
                 if let ExprKind::Ident(hier) = &expr.kind {
                     let name = self.resolve_hier_name(hier);
-                    if let Some(fields) = self.module.packed_struct_fields.get(&*name).cloned() {
-                        if let Some((_, off, w)) =
-                            fields.iter().find(|(m, _, _)| m == &member.name).cloned()
-                        {
-                            if let Some(cur_sig) = self.get_signal_value_by_name(&name) {
-                                let total_w = cur_sig.width;
-                                let mut cur = cur_sig.resize(total_w);
-                                // §7.3: a real union member stores real bits.
-                                let piece = if w == 64
-                                    && !val.is_real
-                                    && self.union_real_member(&name, &member.name)
-                                {
-                                    Value::from_f64(val.to_f64()).resize(w)
-                                } else {
-                                    val.resize_for_assign(w)
-                                };
-                                for i in 0..w {
-                                    let bit = piece.get_bit(i as usize);
-                                    cur.set_bit((off + i) as usize, bit);
-                                }
-                                let prev = self.get_signal_value_by_name(&name);
-                                let changed = prev.as_ref() != Some(&cur);
-                                self.set_signal_value_by_name(&name, cur);
-                                return changed;
-                            }
+                    if let Some((off, w)) = self.module.packed_struct_fields.get(&*name).and_then(|fs| {
+                        fs.iter()
+                            .find(|(m, _, _)| m == &member.name)
+                            .map(|&(_, o, w)| (o, w))
+                    }) {
+                        if let Some(cur_sig) = self.get_signal_value_by_name(&name) {
+                            let total_w = cur_sig.width;
+                            let mut cur = cur_sig.resize(total_w);
+                            // §7.3: a real union member stores real bits.
+                            let piece = if w == 64
+                                && !val.is_real
+                                && self.union_real_member(&name, &member.name)
+                            {
+                                Value::from_f64(val.to_f64()).resize(w)
+                            } else {
+                                val.resize_for_assign(w)
+                            };
+                            cur.copy_bits_from(off as usize, &piece, 0, w as usize);
+                            let prev = self.get_signal_value_by_name(&name);
+                            let changed = prev.as_ref() != Some(&cur);
+                            self.set_signal_value_by_name(&name, cur);
+                            return changed;
                         }
                     }
                 }
@@ -2867,11 +3017,15 @@ impl Simulator {
                         }
                     }
                     field_path.reverse();
-                    let mut indices: Vec<u64> = Vec::new();
+                    let mut indices: Vec<i64> = Vec::new();
+                    let mut invalid_idx = false;
                     let root_name: Option<String> = loop {
                         match &cur_expr.kind {
                             ExprKind::Index { expr: b, index } => {
-                                indices.push(self.eval_expr(index).to_u64().unwrap_or(0));
+                                match self.eval_expr(index).to_index() {
+                                    Some(i) => indices.push(i),
+                                    None => invalid_idx = true,
+                                }
                                 cur_expr = b.as_ref();
                             }
                             // A procedural LOCAL registers its layout under
@@ -2910,6 +3064,10 @@ impl Simulator {
                                     segs.push(self.resolve_hier_name(h).into_owned());
                                     segs.reverse();
                                     break Some(segs.join("."));
+                                } else if let Some(flat_c) = self.flat_member_name(c) {
+                                    segs.push(flat_c);
+                                    segs.reverse();
+                                    break Some(segs.join("."));
                                 }
                                 break None;
                             }
@@ -2917,75 +3075,63 @@ impl Simulator {
                         }
                     };
                     if let Some(arr_name) = root_name {
-                        if !indices.is_empty() {
+                        if !indices.is_empty() || invalid_idx {
                             indices.reverse();
-                            if let Some(fields) =
-                                self.module.packed_struct_fields.get(&arr_name).cloned()
+                            let field_key = field_path.join(".");
+                            if let Some((off, w, struct_w)) = self
+                                .module
+                                .packed_struct_fields
+                                .get(&arr_name)
+                                .and_then(|fs| {
+                                    let (_, off, w) = fs.iter().find(|(m, _, _)| m == &field_key)?;
+                                    let struct_w =
+                                        fs.iter().map(|(_, o, fw)| o + fw).max().unwrap_or(0);
+                                    Some((*off, *w, struct_w))
+                                })
                             {
-                                let field_key = field_path.join(".");
-                                if let Some((_, off, w)) =
-                                    fields.iter().find(|(m, _, _)| m == &field_key).cloned()
-                                {
-                                    let mut elem_name = arr_name.clone();
-                                    for i in &indices {
-                                        elem_name.push_str(&format!("[{}]", i));
-                                    }
-                                    if let Some(cur_sig) = self.get_signal_value_by_name(&elem_name)
-                                    {
+                                if invalid_idx {
+                                    return false;
+                                }
+                                let mut elem_name = arr_name.clone();
+                                for i in &indices {
+                                    elem_name.push('[');
+                                    Self::push_i64(&mut elem_name, *i);
+                                    elem_name.push(']');
+                                }
+                                if let Some(cur_sig) = self.get_signal_value_by_name(&elem_name) {
+                                    let total_w = cur_sig.width;
+                                    let mut cur = cur_sig.resize(total_w);
+                                    let piece = val.resize_for_assign(w);
+                                    cur.copy_bits_from(off as usize, &piece, 0, w as usize);
+                                    let prev = self.get_signal_value_by_name(&elem_name);
+                                    let changed = prev.as_ref() != Some(&cur);
+                                    self.set_signal_value_by_name(&elem_name, cur);
+                                    return changed;
+                                }
+                                // §7.4.2: PACKED array of packed struct —
+                                // `foo[i]` is NOT a separate signal but a bit
+                                // slice of the single backing vector. Splice
+                                // the field at `i*elem_w + off`.
+                                if let Some(slot) = Self::flatten_packed_slot_iter(
+                                    indices.iter().copied(),
+                                    self.module
+                                        .packed_full_dims
+                                        .get(&arr_name)
+                                        .map(|d| d.as_slice()),
+                                ) {
+                                    // Frame-aware: a task/function local
+                                    // lives in the call frame, not the
+                                    // signal table (`get_local_or_signal`
+                                    // covers both).
+                                    if let Some(cur_sig) = self.get_local_or_signal(&arr_name) {
                                         let total_w = cur_sig.width;
                                         let mut cur = cur_sig.resize(total_w);
+                                        let abs_off = slot * struct_w + off;
                                         let piece = val.resize_for_assign(w);
-                                        for i in 0..w {
-                                            let bit = piece.get_bit(i as usize);
-                                            cur.set_bit((off + i) as usize, bit);
-                                        }
-                                        let prev = self.get_signal_value_by_name(&elem_name);
-                                        let changed = prev.as_ref() != Some(&cur);
-                                        self.set_signal_value_by_name(&elem_name, cur);
+                                        cur.copy_bits_from(abs_off as usize, &piece, 0, w as usize);
+                                        let changed = cur != cur_sig;
+                                        self.set_local_or_signal(&arr_name, cur);
                                         return changed;
-                                    }
-                                    // §7.4.2: PACKED array of packed struct —
-                                    // `foo[i]` is NOT a separate signal but a bit
-                                    // slice of the single backing vector. Splice
-                                    // the field at `i*elem_w + off`.
-                                    {
-                                        // Struct width from the field layout, and
-                                        // the slot flattened over ALL declared
-                                        // dims — the old form handled a single
-                                        // index with `packed_signal_elem_widths`,
-                                        // which is the OUTERMOST element width, so
-                                        // `t [0:0][1:0]` (two dims) both failed the
-                                        // arity check and would have used 2x the
-                                        // struct width had it passed.
-                                        let struct_w =
-                                            fields.iter().map(|(_, o, w)| o + w).max().unwrap_or(0);
-                                        let dims =
-                                            self.module.packed_full_dims.get(&arr_name).cloned();
-                                        if let Some(slot) =
-                                            Self::flatten_packed_slot(&indices, dims.as_deref())
-                                        {
-                                            // Frame-aware: a task/function local
-                                            // lives in the call frame, not the
-                                            // signal table (`get_local_or_signal`
-                                            // covers both).
-                                            if let Some(cur_sig) =
-                                                self.get_local_or_signal(&arr_name)
-                                            {
-                                                let total_w = cur_sig.width;
-                                                let mut cur = cur_sig.resize(total_w);
-                                                let abs_off = slot * struct_w + off;
-                                                let piece = val.resize_for_assign(w);
-                                                for i in 0..w {
-                                                    cur.set_bit(
-                                                        (abs_off + i) as usize,
-                                                        piece.get_bit(i as usize),
-                                                    );
-                                                }
-                                                let changed = cur != cur_sig;
-                                                self.set_local_or_signal(&arr_name, cur);
-                                                return changed;
-                                            }
-                                        }
                                     }
                                 }
                             }

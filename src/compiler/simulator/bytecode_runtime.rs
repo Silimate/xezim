@@ -5,6 +5,17 @@ use super::*;
 use crate::{log_eprintln as eprintln, log_println as println};
 
 impl Simulator {
+    pub(in crate::compiler::simulator) fn negate_value(v: &Value) -> Value {
+        let mut r = if v.is_real {
+            // §6.12, §11.4.3: real unary minus flips the sign, including for zero.
+            v.negate()
+        } else {
+            Value::zero(v.width).sub(v).resize(v.width)
+        };
+        r.is_signed = v.is_signed;
+        r
+    }
+
     /// Execute bytecode instructions in isolation (no &mut self).
     /// Returns NBA entries produced. Used for parallel edge block execution.
     pub(super) fn exec_insns_isolated(
@@ -208,10 +219,7 @@ impl Simulator {
                     vm_regs[*d as usize] = vm_regs[*s as usize].logic_not();
                 }
                 Insn::Negate(d, s) => {
-                    let w = vm_regs[*s as usize].width;
-                    let mut r = Value::zero(w).sub(&vm_regs[*s as usize]).resize(w);
-                    r.is_signed = vm_regs[*s as usize].is_signed;
-                    vm_regs[*d as usize] = r;
+                    vm_regs[*d as usize] = Self::negate_value(&vm_regs[*s as usize]);
                 }
                 Insn::ReduceAnd(d, s) => {
                     vm_regs[*d as usize] = vm_regs[*s as usize].reduce_and();
@@ -771,6 +779,8 @@ impl Simulator {
                 Insn::StmtFallback(..)
                 | Insn::EvalExprFallback(..)
                 | Insn::LoadDynElem(..)
+                | Insn::QueuePop(..)
+                | Insn::StoreDynElem(..)
                 | Insn::BlockingAssign(..)
                 | Insn::BlockingAssignString(..)
                 | Insn::BlockingAssignRange(..)
@@ -1019,10 +1029,7 @@ impl Simulator {
                     vm_regs[*d as usize] = vm_regs[*s as usize].logic_not();
                 }
                 Insn::Negate(d, s) => {
-                    let w = vm_regs[*s as usize].width;
-                    let mut r = Value::zero(w).sub(&vm_regs[*s as usize]).resize(w);
-                    r.is_signed = vm_regs[*s as usize].is_signed;
-                    vm_regs[*d as usize] = r;
+                    vm_regs[*d as usize] = Self::negate_value(&vm_regs[*s as usize]);
                 }
                 Insn::ReduceAnd(d, s) => {
                     vm_regs[*d as usize] = vm_regs[*s as usize].reduce_and();
@@ -1705,6 +1712,8 @@ impl Simulator {
                 | Insn::StmtFallback(..)
                 | Insn::EvalExprFallback(..)
                 | Insn::LoadDynElem(..)
+                | Insn::QueuePop(..)
+                | Insn::StoreDynElem(..)
                 | Insn::CovHit(..) => {
                     unsupported = true;
                 }
@@ -1737,7 +1746,9 @@ impl Simulator {
                     "always@*"
                 }
             }
-            CombItem::ContAssign { .. } | CombItem::CompiledContAssign { .. } => "assign",
+            CombItem::ContAssign { .. }
+            | CombItem::CompiledContAssign { .. }
+            | CombItem::BulkArrayCopy { .. } => "assign",
             _ => "comb",
         };
         let writes: Vec<&str> = entry
@@ -2003,7 +2014,13 @@ impl Simulator {
                 }
             }
         }
-        // P5: X-free edge bodies run on u64 words. NBA queue semantics are
+        // Try the two-state arena after tracing, scope setup, and native dispatch.
+        if let Some(h) = self.ts_edge_hdr.get(block_idx).copied()
+            && h.kind() != 0
+        {
+            return self.ts_guard_and_exec_edge_arena(block_idx, h);
+        }
+        // X-free edge bodies run on u64 words. NBA queue semantics are
         // preserved by StoreNba; blocking stores record §9.2 edge writes
         // through after_signal_write. The resolved slot is checked FIRST so
         // non-lowerable blocks pay one enum test; only the initial lowering
@@ -2030,6 +2047,9 @@ impl Simulator {
                         self.ts_edge_abortn[block_idx].saturating_add(1);
                     if self.ts_edge_abortn[block_idx] >= TS_ABORT_DEMOTE {
                         self.ts_edge[block_idx] = TsSlot::No;
+                        if let Some(h) = self.ts_edge_hdr.get_mut(block_idx) {
+                            h.len_kind = 0;
+                        }
                     }
                 }
             }
@@ -2049,6 +2069,10 @@ impl Simulator {
             }
         }
         // Interpreter path.
+        self.exec_bytecode_interp(block_idx)
+    }
+
+    pub(super) fn exec_bytecode_interp(&mut self, block_idx: usize) -> bool {
         if !self.ts_sleep.is_empty() {
             if let Some(c) = self.ts_asleep_edge.get_mut(block_idx) {
                 if *c != 0 {
@@ -2576,6 +2600,8 @@ impl Simulator {
                         {
                             self.coll_missing_elem_value(&an)
                                 .unwrap_or_else(|| Value::zero(32))
+                        } else if self.is_associative_array(&an) {
+                            self.coll_elem_read(&an, &an, idx_val, 32)
                         } else {
                             self.signals
                                 .get(&elem)
@@ -2619,11 +2645,43 @@ impl Simulator {
                     }
                 };
                 if let Some(an) = store {
+                    let is_assoc = self.is_associative_array(&an);
+                    if is_assoc {
+                        let Some(key) = self.assoc_key_from_val(&an, &idx_val) else {
+                            self.warn_invalid_assoc_index(&an);
+                            return 1;
+                        };
+                        let fitted = self.fit_assoc_elem_val(&an, val);
+                        let changed = self.assoc_set_scalar(&an, key, fitted);
+                        if changed {
+                            self.touch_queue(&an);
+                            if !self.condition_waiters.is_empty() {
+                                let lhs = Expression::new(
+                                    ExprKind::Ident(HierarchicalIdentifier {
+                                        root: None,
+                                        path: vec![HierPathSegment {
+                                            name: crate::ast::Identifier {
+                                                name: member.to_string(),
+                                                span: crate::ast::Span::dummy(),
+                                            },
+                                            selects: Vec::new(),
+                                        }],
+                                        span: crate::ast::Span::dummy(),
+                                        cached_signal_id: crate::ast::cache::SignalCache::new(None),
+                                        cached_resolved_name: crate::ast::cache::NameCache::new(),
+                                        bound: crate::ast::binding::Bound::UNSET,
+                                    }),
+                                    crate::ast::Span::dummy(),
+                                );
+                                self.check_condition_waiters_for_write(&lhs);
+                            }
+                        }
+                        return 1;
+                    }
                     let key = self.assoc_key_str(&an, &idx_val);
                     // class-perf: pre-sized manual renderer, as in `LoadCollElem`.
                     let elem_name = Self::name_with_key(&an, &key);
-                    let is_assoc = self.is_associative_array(&an);
-                    if !is_assoc && self.prepare_sequence_write(&an, &idx_val).is_none() {
+                    if self.prepare_sequence_write(&an, &idx_val).is_none() {
                         return 1;
                     }
                     // §10.7: fit to the DECLARED element width when one
@@ -2632,26 +2690,12 @@ impl Simulator {
                         Some(w) if w != val.width && !val.is_real => val.resize_for_assign(w),
                         _ => val.clone(),
                     };
-                    // The element takes its declared signedness, not the RHS's
-                    // (`byte m[int]; m[k] = 8'hF0` is -16) — mirror the AST
-                    // store (`assignments.rs::assign_queue_elem_value`). The
-                    // compiled path dropped this, so a byte array element
-                    // written as a negative RHS stored unsigned 8'hFF and
-                    // later sign-RE-ad to 255.
-                    if is_assoc {
-                        if !fitted.is_real
-                            && let Some(sg) = self.assoc_elem_signed(&an)
-                        {
-                            fitted.is_signed = sg;
-                        }
-                    } else {
-                        // §7.10/§10.7: a queue or dynamic-array element takes
-                        // the element type (an `int unsigned` element of -1
-                        // is 2**32-1).
-                        fitted = self.fit_coll_store_elem(&an, fitted);
-                        if !fitted.is_real && !fitted.is_signed && self.signed_class_coll(&an) {
-                            fitted = self.fit_signed_class_coll_elem(&an, fitted);
-                        }
+                    // §7.10/§10.7: a queue or dynamic-array element takes
+                    // the element type (an `int unsigned` element of -1
+                    // is 2**32-1).
+                    fitted = self.fit_coll_store_elem(&an, fitted);
+                    if !fitted.is_real && !fitted.is_signed && self.signed_class_coll(&an) {
+                        fitted = self.fit_signed_class_coll_elem(&an, fitted);
                     }
                     let changed = self.signals.get(&elem_name) != Some(&fitted);
                     self.signals.insert(elem_name, fitted);
@@ -3401,10 +3445,7 @@ impl Simulator {
                     }
                 }
                 Insn::Negate(d, s) => {
-                    let w = self.vm_regs[*s as usize].width;
-                    let mut r = Value::zero(w).sub(&self.vm_regs[*s as usize]).resize(w);
-                    r.is_signed = self.vm_regs[*s as usize].is_signed;
-                    self.vm_regs[*d as usize] = r;
+                    self.vm_regs[*d as usize] = Self::negate_value(&self.vm_regs[*s as usize]);
                 }
                 Insn::ReduceAnd(d, s) => {
                     self.vm_regs[*d as usize] = self.vm_regs[*s as usize].reduce_and();
@@ -3874,8 +3915,12 @@ impl Simulator {
                         &self.signal_name_to_id,
                     ) {
                         Some(eid) if is_packed_id(eid) => {
-                            let (v, x, _) = self.packed.raw(eid);
-                            Value::from_inline(v, x, *width)
+                            if self.packed.is_wide(eid) {
+                                self.packed.read(eid).resize_for_assign(*width)
+                            } else {
+                                let (v, x, _) = self.packed.raw(eid);
+                                Value::from_inline(v, x, *width)
+                            }
                         }
                         Some(eid) => self.signal_table[eid].resize_for_assign(*width),
                         None => Value::new((*width).max(1)),
@@ -4095,6 +4140,19 @@ impl Simulator {
                 Insn::LoadDynElem(dest, op, idx_reg) => {
                     let v = self.load_dyn_elem(op, *idx_reg);
                     self.vm_regs[*dest as usize] = v;
+                }
+                Insn::QueuePop(dest, queue, front) => {
+                    let method = if *front { "pop_front" } else { "pop_back" };
+                    self.vm_regs[*dest as usize] = self
+                        .eval_builtin_method(&queue.0, method, &[])
+                        .unwrap_or_else(|| Value::zero(32));
+                }
+                Insn::StoreDynElem(op, idx_reg, val_reg) => {
+                    self.store_dyn_elem(op, *idx_reg, *val_reg);
+                    // §20.2: as after a statement fallback.
+                    if self.finished {
+                        break;
+                    }
                 }
                 Insn::EvalExprFallback(payload, r, ctxw) => {
                     // Expression-level AST escape hatch: interpret one
@@ -4498,8 +4556,12 @@ impl Simulator {
                         // XEZIM_ARRAY_SOA_SHADOW=1 also assert coherence with
                         // the canonical signal_table before trusting it.
                         if is_packed_id(eid) {
-                            let (v, x, w, signed) = self.packed.raw_signed(eid);
-                            vm_store(&mut self.vm_regs[*dest as usize], v, x, w, signed);
+                            if self.packed.is_wide(eid) {
+                                self.vm_regs[*dest as usize] = self.packed.read(eid);
+                            } else {
+                                let (v, x, w, signed) = self.packed.raw_signed(eid);
+                                vm_store(&mut self.vm_regs[*dest as usize], v, x, w, signed);
+                            }
                         } else if eid < soa_len && self.soa_read_ok[eid] {
                             let [v, x] = self.signal_inline_bits[eid];
                             if self.soa_shadow {
@@ -4569,8 +4631,13 @@ impl Simulator {
                             // a packed RAM must mature in the NBA region like
                             // any other, or a same-timestep reader in another
                             // edge block sees it a delta early.
-                            let (bv, bx) = val.raw_bits();
-                            self.queue_packed_nba(eid, bv, bx);
+                            let val = self.vm_regs[*val_reg as usize].resize_for_assign(*width);
+                            if self.packed.is_wide(eid) {
+                                self.queue_packed_wide_nba(eid, val);
+                            } else {
+                                let (bv, bx) = val.raw_bits();
+                                self.queue_packed_nba(eid, bv, bx);
+                            }
                         } else if let Some(i) = self.nba_fast_index.get(eid) {
                             self.nba_fast[i].value = val;
                         } else if self.signal_table[eid] != val {
@@ -4599,8 +4666,12 @@ impl Simulator {
                     ) {
                         if is_packed_id(eid) {
                             let val = self.vm_regs[*val_reg as usize].resize_for_assign(*width);
-                            let (bv, bx) = val.raw_bits();
-                            self.packed_store(eid, bv, bx);
+                            if self.packed.is_wide(eid) {
+                                self.packed_store_value(eid, &val);
+                            } else {
+                                let (bv, bx) = val.raw_bits();
+                                self.packed_store(eid, bv, bx);
+                            }
                         } else {
                             let mut val = self.vm_regs[*val_reg as usize].resize_for_assign(*width);
                             // §6.11.2/§10.7: a 2-state element (`int a[4]`)
@@ -4648,19 +4719,36 @@ impl Simulator {
                                 pc += 1;
                                 continue;
                             }
-                            let (mut cv, mut cx) =
-                                match self.packed_nba.iter().find(|(i, _, _)| *i == eid) {
-                                    Some(&(_, v, x)) => (v, x),
-                                    None => {
-                                        let (v, x, _) = self.packed.raw(eid);
-                                        (v, x)
-                                    }
-                                };
                             let high_eff = high.min(cell_w.saturating_sub(1));
-                            let (sv, sx) = val.raw_bits();
-                            cv = splice_bits(cv, sv, low, high_eff);
-                            cx = splice_bits(cx, sx, low, high_eff);
-                            self.queue_packed_nba(eid, cv, cx);
+                            if self.packed.is_wide(eid) {
+                                let mut cur = self
+                                    .packed_wide_nba
+                                    .iter()
+                                    .rev()
+                                    .find(|(i, _)| *i == eid)
+                                    .map(|(_, v)| v.clone())
+                                    .unwrap_or_else(|| self.packed.read(eid));
+                                for bit_pos in low..=high_eff {
+                                    cur.set_bit(
+                                        bit_pos as usize,
+                                        val.get_bit((bit_pos - low) as usize),
+                                    );
+                                }
+                                self.queue_packed_wide_nba(eid, cur);
+                            } else {
+                                let (mut cv, mut cx) =
+                                    match self.packed_nba.iter().find(|(i, _, _)| *i == eid) {
+                                        Some(&(_, v, x)) => (v, x),
+                                        None => {
+                                            let (v, x, _) = self.packed.raw(eid);
+                                            (v, x)
+                                        }
+                                    };
+                                let (sv, sx) = val.raw_bits();
+                                cv = splice_bits(cv, sv, low, high_eff);
+                                cx = splice_bits(cx, sx, low, high_eff);
+                                self.queue_packed_nba(eid, cv, cx);
+                            }
                             // Advance past the store (see the blocking arm):
                             // a bare `continue` re-ran this NBA forever.
                             pc += 1;
@@ -4762,16 +4850,28 @@ impl Simulator {
                             // Blocking splice into a packed cell — immediate,
                             // like assign_value's packed path; the per-signal
                             // indexing below would panic on the arena id.
-                            let (mut cv, mut cx, cell_w) = self.packed.raw(eid);
+                            let cell_w = self.packed.width(eid);
                             if oob_write_discard(high as i64, low as i64, cell_w) {
                                 pc += 1;
                                 continue;
                             }
                             let high_eff = high.min(cell_w.saturating_sub(1));
-                            let (sv, sx) = val.raw_bits();
-                            cv = splice_bits(cv, sv, low, high_eff);
-                            cx = splice_bits(cx, sx, low, high_eff);
-                            self.packed_store(eid, cv, cx);
+                            if self.packed.is_wide(eid) {
+                                let mut cur = self.packed.read(eid);
+                                for bit_pos in low..=high_eff {
+                                    cur.set_bit(
+                                        bit_pos as usize,
+                                        val.get_bit((bit_pos - low) as usize),
+                                    );
+                                }
+                                self.packed_store_value(eid, &cur);
+                            } else {
+                                let (mut cv, mut cx, _) = self.packed.raw(eid);
+                                let (sv, sx) = val.raw_bits();
+                                cv = splice_bits(cv, sv, low, high_eff);
+                                cx = splice_bits(cx, sx, low, high_eff);
+                                self.packed_store(eid, cv, cx);
+                            }
                             // Advance past the store: `continue` without it
                             // re-executed this instruction forever (the C906
                             // testbench's memory-image loop never finished
@@ -4869,6 +4969,45 @@ impl Simulator {
             pc += 1;
         }
         self.prof_insns_executed += local_count;
+    }
+
+    /// `Insn::StoreDynElem`: the interpreter's store of `op.lvalue` with the
+    /// index register as its index (§7.5, §7.10). A member store inside the
+    /// collection writes the element with the member's bits replaced, read
+    /// as `load_dyn_elem` reads it — what the interpreter does for a member
+    /// of a packed element (§7.2.1); outside it the interpreter's own member
+    /// store decides.
+    pub(super) fn store_dyn_elem(
+        &mut self,
+        op: &super::bytecode::DynStoreOp,
+        idx_reg: super::bytecode::RegId,
+        val_reg: super::bytecode::RegId,
+    ) {
+        let idx = self.vm_regs[idx_reg as usize].clone();
+        let mut val = self.vm_regs[val_reg as usize].clone();
+        let mut lvalue = &op.lvalue;
+        if let Some(m) = &op.member {
+            let inside = !idx.has_xz()
+                && idx.to_i64().is_some_and(|i| {
+                    i >= 0
+                        && *self.spec_static_coll_key(&m.elem.name) == *m.elem.name
+                        && (i as u64) < self.get_queue_size(&m.elem.name)
+                });
+            if inside {
+                let mut elem = self.load_dyn_elem(&m.elem, idx_reg);
+                if elem.width != m.elem.ctx_width {
+                    elem = elem.resize(m.elem.ctx_width);
+                }
+                let piece = val.resize_for_assign(m.width);
+                elem.copy_bits_from(m.offset as usize, &piece, 0, m.width as usize);
+                val = elem;
+            } else {
+                lvalue = &m.lvalue;
+            }
+        }
+        let saved = std::mem::replace(&mut self.vm_store_index, idx);
+        self.assign_value(lvalue, &val);
+        self.vm_store_index = saved;
     }
 
     /// `Insn::LoadDynElem`: element `idx_reg` of a design-scope dynamic array

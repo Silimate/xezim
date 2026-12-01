@@ -335,7 +335,7 @@ impl Simulator {
         while let Some(cn) = cur {
             let cd = self.module.classes.get(&cn)?;
             if let Some(sig) = cd.properties.get(prop) {
-                let mut tn = sig.type_name.clone();
+                let mut tn = sig.type_name.as_deref().cloned();
                 // A member whose declared type is a class TYPE PARAMETER
                 // (e.g. `REQ req` in `uvm_sequence #(trans)`) is not itself a
                 // registered class — `classes.contains_key` below would drop
@@ -443,7 +443,7 @@ impl Simulator {
         while let Some(cn) = cur {
             let cd = self.module.classes.get(cn)?;
             if let Some(sig) = cd.properties.get(prop) {
-                let mut tn = sig.type_name.clone();
+                let mut tn = sig.type_name.as_deref().cloned();
                 if let Some(raw) = &tn {
                     let resolved = owner
                         .and_then(|h| self.ancestor_type_param_binding(h, &cn, raw))
@@ -870,6 +870,15 @@ impl Simulator {
     /// The populated keys of an associative-array member, in numeric (or
     /// lexicographic, for string keys) order — the §7.8.4 iteration order.
     pub(super) fn assoc_key_strs(&self, scoped: &str) -> Vec<String> {
+        if let Some(table) = self.assoc_tables.get(scoped)
+            && !table.entries.is_empty()
+        {
+            return table
+                .entries
+                .keys()
+                .map(super::assoc_store::AssocKey::to_canon_string)
+                .collect();
+        }
         let prefix = format!("{}[", scoped);
         let mut keys: Vec<String> = self
             .signals
@@ -896,12 +905,25 @@ impl Simulator {
         if self.is_string_keyed_array(scoped) {
             return Self::name_key_value(key);
         }
-        let (kw, signed) = self.assoc_index_width_for(scoped).unwrap_or((32, false));
+        // Some flattened struct-member stores carry keys but no index
+        // metadata. Preserve the stored sign and the full index in that case.
+        let (kw, signed) = self.assoc_index_width_for(scoped).unwrap_or_else(|| {
+            if key.starts_with('-') {
+                (if key.parse::<i32>().is_ok() { 32 } else { 64 }, true)
+            } else {
+                (if key.parse::<u32>().is_ok() { 32 } else { 64 }, false)
+            }
+        });
         if kw > 64 {
             // Wide numeric keys are keyed by hex digits.
             return Value::from_str_radix(key, 16, kw);
         }
-        let mut v = Value::from_u64(key.parse::<i64>().unwrap_or(0) as u64, kw);
+        let bits = if signed {
+            key.parse::<i64>().unwrap_or(0) as u64
+        } else {
+            key.parse::<u64>().unwrap_or(0)
+        };
+        let mut v = Value::from_u64(bits, kw);
         v.is_signed = signed;
         v
     }
@@ -1214,6 +1236,12 @@ impl Simulator {
             val.is_signed = self.class_prop_signed_of(handle, prop);
         }
         self.signals.insert(key.to_string(), val.clone());
+        if key.ends_with(']')
+            && let Some((base, rest)) = key.rsplit_once('[')
+            && self.is_associative_array(base)
+        {
+            self.assoc_set_by_canon(base, &rest[..rest.len() - 1], val.clone());
+        }
         if let Some((_h, bare)) = key.split_once('#') {
             if self.signal_name_to_id.contains_key(bare) {
                 self.set_signal_value_by_name(bare, val);
@@ -1222,6 +1250,13 @@ impl Simulator {
     }
 
     pub(super) fn read_coll_elem(&self, key: &str) -> Option<Value> {
+        if key.ends_with(']')
+            && let Some((base, rest)) = key.rsplit_once('[')
+            && self.is_associative_array(base)
+            && let Some(v) = self.assoc_get_by_canon(base, &rest[..rest.len() - 1])
+        {
+            return Some(v);
+        }
         self.signals.get(key).cloned()
     }
 
@@ -1253,7 +1288,7 @@ impl Simulator {
             } else {
                 self.resize_coll(&c.scoped, n);
             }
-            self.module.dynamic_arrays.insert(c.scoped.clone());
+            class_metadata!(self.module.dynamic_arrays, insert(c.scoped.clone()));
             if c.nested {
                 for i in 0..n {
                     let row = format!("{}[{}]", c.scoped, i);
@@ -1264,7 +1299,7 @@ impl Simulator {
                         PickedSize::Impossible => return false,
                     };
                     self.resize_coll(&row, m);
-                    self.module.dynamic_arrays.insert(row);
+                    class_metadata!(self.module.dynamic_arrays, insert(row));
                 }
             }
         }
@@ -1320,8 +1355,8 @@ impl Simulator {
         if c.row_tail == Some(RowTail::Dyn) {
             for i in old.min(n)..n {
                 let row = format!("{}[{}]", c.scoped, i);
-                self.module.dynamic_arrays.insert(row.clone());
-                self.module.arrays.insert(row.clone(), (0, 63, c.width));
+                class_metadata!(self.module.dynamic_arrays, insert(row.clone()));
+                class_metadata!(self.module.arrays, insert(row.clone(), (0, 63, c.width)));
                 self.set_queue_size(&row, 0);
             }
         }

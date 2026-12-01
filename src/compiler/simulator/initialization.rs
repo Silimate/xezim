@@ -109,6 +109,44 @@ impl Simulator {
         let mut classes: Vec<String> = module.classes.keys().cloned().collect();
         classes.sort();
         for cn in classes {
+            let mut chain: Vec<String> = Vec::new();
+            let mut cur = Some(cn.as_str());
+            let mut has_params = false;
+            while let Some(c) = cur {
+                if chain.len() >= 64 {
+                    break;
+                }
+                let Some(cdef) = module.classes.get(c) else {
+                    break;
+                };
+                if !cdef.param_defaults.is_empty() {
+                    has_params = true;
+                }
+                chain.push(c.to_string());
+                cur = cdef.extends.as_deref();
+            }
+            let mut class_params: HashMap<String, Value> = HashMap::default();
+            if has_params {
+                for cname in chain.iter().rev() {
+                    let Some(cdef) = module.classes.get(cname) else {
+                        continue;
+                    };
+                    for (pn, pdefault) in &cdef.param_defaults {
+                        if let Some(init) = pdefault {
+                            let env = super::elaborate::ParamEnv::Overlay {
+                                base: &module.parameters,
+                                top: &class_params,
+                            };
+                            if let Some(v) = super::elaborate::const_eval_i64_with_params_env(
+                                init,
+                                Some(&env),
+                            ) {
+                                class_params.insert(pn.clone(), Value::from_u64(v as u64, 32));
+                            }
+                        }
+                    }
+                }
+            }
             let Some(cd) = module.classes.get(&cn) else {
                 continue;
             };
@@ -118,6 +156,10 @@ impl Simulator {
                 .map(|(n, dt)| (n.clone(), dt.clone()))
                 .collect();
             targets.sort_by(|a, b| a.0.cmp(&b.0));
+            let env = (!class_params.is_empty()).then(|| super::elaborate::ParamEnv::Overlay {
+                base: &module.parameters,
+                top: &class_params,
+            });
             for (name, dt) in targets {
                 match &dt {
                     DataType::Enum(et) => {
@@ -127,12 +169,17 @@ impl Simulator {
                         let base_width = et
                             .base_type
                             .as_ref()
-                            .map(|bt| {
-                                resolve_type_width(
+                            .map(|bt| match &env {
+                                Some(env) => super::elaborate::resolve_type_width_env(
+                                    bt,
+                                    Some(env),
+                                    Some(&module.typedefs),
+                                ),
+                                None => resolve_type_width(
                                     bt,
                                     Some(&module.parameters),
                                     Some(&module.typedefs),
-                                )
+                                ),
                             })
                             .unwrap_or(32)
                             .max(1);
@@ -142,9 +189,20 @@ impl Simulator {
                         let mut members: Vec<(String, u64)> = Vec::new();
                         for m in &et.members {
                             let val = match &m.init {
-                                Some(init) => {
-                                    Self::const_expr_u64(init, &module.parameters).unwrap_or(next)
-                                }
+                                Some(init) => match &env {
+                                    Some(env) => {
+                                        super::elaborate::const_eval_i64_with_params_env(
+                                            init,
+                                            Some(env),
+                                        )
+                                        .map(|v| v as u64)
+                                        .or_else(|| Self::const_expr_u64(init, &module.parameters))
+                                        .unwrap_or(next)
+                                    }
+                                    None => {
+                                        Self::const_expr_u64(init, &module.parameters).unwrap_or(next)
+                                    }
+                                },
                                 None => next,
                             };
                             next = val.wrapping_add(1);
@@ -154,11 +212,18 @@ impl Simulator {
                         module.enum_members.insert(name, members);
                     }
                     _ => {
-                        let w = resolve_type_width(
-                            &dt,
-                            Some(&module.parameters),
-                            Some(&module.typedefs),
-                        )
+                        let w = match &env {
+                            Some(env) => super::elaborate::resolve_type_width_env(
+                                &dt,
+                                Some(env),
+                                Some(&module.typedefs),
+                            ),
+                            None => resolve_type_width(
+                                &dt,
+                                Some(&module.parameters),
+                                Some(&module.typedefs),
+                            ),
+                        }
                         .max(1);
                         module.typedefs.insert_if_absent(name.clone(), w);
                         module.typedef_types.entry(name).or_insert(dt);
@@ -1001,13 +1066,25 @@ impl Simulator {
         let mut best_scopes: HashMap<Vec<String>, Option<String>> = HashMap::default();
         for ca in &module.continuous_assigns {
             let mut leaves = HashSet::default();
-            let mut reads = HashSet::default();
-            let mut writes = HashSet::default();
-            Self::collect_expr_reads(&ca.rhs, module, &mut reads);
-            collect_lhs_leaves(&ca.lhs, &mut writes);
-            for name in reads.iter().chain(writes.iter()) {
-                if !name.contains('.') && !name.contains('[') {
-                    leaves.insert(name.clone());
+            match ca {
+                crate::compiler::elaborate::ContinuousAssignment::PlainLink { lhs, rhs, .. } => {
+                    if !lhs.contains('.') && !lhs.contains('[') {
+                        leaves.insert(lhs.to_string());
+                    }
+                    if !rhs.contains('.') && !rhs.contains('[') {
+                        leaves.insert(rhs.to_string());
+                    }
+                }
+                crate::compiler::elaborate::ContinuousAssignment::Full(f) => {
+                    let mut reads = HashSet::default();
+                    let mut writes = HashSet::default();
+                    Self::collect_expr_reads(&f.rhs, module, &mut reads);
+                    collect_lhs_leaves(&f.lhs, &mut writes);
+                    for name in reads.iter().chain(writes.iter()) {
+                        if !name.contains('.') && !name.contains('[') {
+                            leaves.insert(name.clone());
+                        }
+                    }
                 }
             }
             // Only a bare (unscoped) leaf can need an implicit net; a
@@ -1025,10 +1102,22 @@ impl Simulator {
                 (Some(leaf), None) => Some(leaf.as_str()),
                 _ => None,
             };
-            let lhs_raw = ident_raw(&ca.lhs);
-            let rhs_raw = ident_raw(&ca.rhs);
-            let lhs_leaf = ident_leaf(&ca.lhs);
-            let rhs_leaf = ident_leaf(&ca.rhs);
+            let (lhs_raw, rhs_raw, lhs_leaf, rhs_leaf) = match ca {
+                crate::compiler::elaborate::ContinuousAssignment::PlainLink {
+                    lhs, rhs, ..
+                } => (
+                    Some(lhs.to_string()),
+                    Some(rhs.to_string()),
+                    (!lhs.contains('.')).then(|| lhs.to_string()),
+                    (!rhs.contains('.')).then(|| rhs.to_string()),
+                ),
+                crate::compiler::elaborate::ContinuousAssignment::Full(f) => (
+                    ident_raw(&f.lhs),
+                    ident_raw(&f.rhs),
+                    ident_leaf(&f.lhs),
+                    ident_leaf(&f.rhs),
+                ),
+            };
 
             let scope = if lhs_leaf.is_none() && rhs_leaf.is_some() {
                 lhs_raw.as_deref().and_then(|raw| parent_n(raw, 1))
@@ -1090,7 +1179,7 @@ impl Simulator {
                     is_real: false,
                     is_const: false,
                     direction: None,
-                    value: Value::new(1),
+                    value: Value::new(1).into(),
                     type_name: None,
                 },
             );
@@ -1412,18 +1501,10 @@ impl Simulator {
                         );
                         let alias = allocate_edge_alias();
                         new_signals.push((alias.clone(), width));
-                        new_assigns.push(super::elaborate::ContinuousAssignment {
-                            gate_delay_fall: None,
-                            delay_select: None,
-                            origin: None,
-                            lhs: mk_ident(&alias, span),
+                        new_assigns.push(super::elaborate::ContinuousAssignment::plain(
+                            mk_ident(&alias, span),
                             rhs,
-                            delay_exprs: None,
-                            delay: 0,
-                            rhs_parent_scoped: false,
-                            delay_fall: None,
-                            delay_off: None,
-                        });
+                        ));
                         alias
                     });
                     if dbg {
@@ -1573,18 +1654,10 @@ impl Simulator {
                 let alias = aliases.entry(canon).or_insert_with(|| {
                     let alias = allocate_edge_alias();
                     new_signals.push((alias.clone(), 1));
-                    new_assigns.push(super::elaborate::ContinuousAssignment {
-                        delay_exprs: None,
-                        gate_delay_fall: None,
-                        delay_select: None,
-                        origin: None,
-                        lhs: mk_ident(&alias, span),
+                    new_assigns.push(super::elaborate::ContinuousAssignment::plain(
+                        mk_ident(&alias, span),
                         rhs,
-                        delay: 0,
-                        rhs_parent_scoped: false,
-                        delay_fall: None,
-                        delay_off: None,
-                    });
+                    ));
                     alias
                 });
                 if dbg {
@@ -1609,7 +1682,7 @@ impl Simulator {
                     is_real: false,
                     is_const: false,
                     direction: None,
-                    value: Value::new(width),
+                    value: Value::new(width).into(),
                     type_name: None,
                 },
             );
@@ -1754,7 +1827,9 @@ impl Simulator {
         let none: Vec<usize> = Vec::new();
         for &i in index.cont.get(vleaf).unwrap_or(&none) {
             let ca = &module.continuous_assigns[i];
-            classify(&ca.lhs, Some(&ca.rhs));
+            let lhs = ca.lhs_expr();
+            let rhs = ca.rhs_expr();
+            classify(&lhs, Some(&rhs));
         }
         for &i in index.pend.get(vleaf).unwrap_or(&none) {
             let p = &module.pending_cont_assign[i];
@@ -1848,15 +1923,15 @@ impl Simulator {
         }
     }
 
-    /// Whether a 1-D array's cells may live in the packed arena
-    /// (`PackedMem`): a plain integral VARIABLE element of 1..=64 bits.
-    /// Everything whose storage semantics the arena does not model stays an
-    /// ordinary array — strings (dynamic length), reals, class handles,
-    /// chandles, events, unpacked structs, interfaces, the queue / dynamic /
-    /// associative collections `module.arrays` also lists, and nets (driver
-    /// resolution, z initialization).
+    /// Whether an array's cells may live in the packed arena
+    /// (`PackedMem`): a plain integral VARIABLE element of
+    /// `1..=PACKED_MAX_WIDTH` bits. Everything whose storage semantics the
+    /// arena does not model stays an ordinary array — strings (dynamic length),
+    /// reals, class handles, chandles, events, unpacked structs, interfaces,
+    /// the queue / dynamic / associative collections `module.arrays` also
+    /// lists, and nets (driver resolution, z initialization).
     pub(super) fn packed_admissible(module: &ElaboratedModule, base: &str, w: u32) -> bool {
-        if w == 0 || w > 64 {
+        if w == 0 || w > packed_mem::PACKED_MAX_WIDTH {
             return false;
         }
         let leaf = base.rsplit('.').next().unwrap_or(base);
@@ -1867,6 +1942,7 @@ impl Simulator {
             || module.string_signals.contains(leaf)
             || module.nets.contains(base)
             || module.z_init_signals.contains(base)
+            || module.events.contains(base)
         {
             return false;
         }
@@ -2057,7 +2133,9 @@ impl Simulator {
                 // Its value is the placeholder; the static initializer
                 // assigns the real one.
                 deferred.insert(n.to_string());
-            } else if (0..sig.width as usize).any(|i| sig.value.get_bit(i) != LogicBit::X) {
+            } else if let v = sig.value.to_value()
+                && (0..sig.width as usize).any(|i| v.get_bit(i) != LogicBit::X)
+            {
                 found.push(n.to_string());
             }
         }
@@ -2083,8 +2161,8 @@ impl Simulator {
                 continue;
             };
             let mut x = Value::all_x(sig.width);
-            x.is_signed = sig.value.is_signed;
-            let init = std::mem::replace(&mut sig.value, x);
+            x.is_signed = sig.value.is_signed();
+            let init = std::mem::replace(&mut sig.value, x.into());
             if deferred.contains(n) {
                 continue;
             }
@@ -2093,8 +2171,8 @@ impl Simulator {
                     lvalue: super::vpi_model::ident_expr(n),
                     rvalue: Expression::new(
                         ExprKind::Number(crate::ast::expr::NumberLiteral::Integer {
-                            size: Some(init.width),
-                            signed: init.is_signed,
+                            size: Some(init.width()),
+                            signed: init.is_signed(),
                             base: crate::ast::expr::NumberBase::Binary,
                             value: init.to_bin_string(),
                             cached_val: crate::ast::cache::LiteralCache::new(None),
@@ -2141,7 +2219,19 @@ impl Simulator {
         }
     }
 
-    pub fn new(mut module: ElaboratedModule, max_time: u64) -> Self {
+    pub fn new(module: ElaboratedModule, max_time: u64) -> Self {
+        Self::new_for_sdf(module, max_time, false)
+    }
+
+    pub(crate) fn new_for_sdf(mut module: ElaboratedModule, max_time: u64, cli_sdf: bool) -> Self {
+        // §32.4.4: wire delay belongs to the receiver terminal, which
+        // must keep its own id even when an identity port connects it.
+        let preserve_sdf_wiring = cli_sdf
+            || module
+                .source_texts
+                .iter()
+                .any(|s| s.contains("$sdf_annotate"));
+
         let _oom_scope = xezim_core::oom_trace::scope("construct simulator", "", &module.name, "");
         let phase_total = std::time::Instant::now();
         let checkpoint_requested =
@@ -2267,6 +2357,19 @@ impl Simulator {
                 .packed_signal_elem_widths
                 .retain(|n, _| !assoc.contains_key(n));
         }
+        // §6.21, §27.6: eagerly elaborated processes can also belong to a
+        // generate scope. Give them the same qualified local storage as
+        // pending instance processes before any lexical-collision pass.
+        for block in &mut module.initial_blocks {
+            Self::rename_instance_locals(&mut block.stmt, &block.scope);
+        }
+        for block in &mut module.always_blocks {
+            Self::rename_instance_locals(&mut block.stmt, &block.scope);
+        }
+        // §24.3: a program's initial blocks are processes of its instance too.
+        for block in &mut module.program_initial_blocks {
+            Self::rename_instance_locals(&mut block.stmt, &block.scope);
+        }
         // Lazy always blocks (see `LazyAlways`) everywhere except where a
         // pass reads every always-block body before classification: code
         // coverage instruments them, and opt-in signal placement walks them.
@@ -2282,7 +2385,7 @@ impl Simulator {
         // class-local aliases. A generic `typedef C#(N) own_type` is not a
         // reference to C's DEFAULT specialization; resolve it only when its
         // declaring class has concrete parameter bindings.
-        let generic_alias_spans: HashSet<(&str, usize, usize)> = module
+        let generic_alias_spans: HashSet<(&str, u32, u32)> = module
             .classes
             .values()
             .filter(|cd| !cd.param_order.is_empty() || !cd.type_param_names.is_empty())
@@ -2348,6 +2451,7 @@ impl Simulator {
             let mut taken: std::collections::HashSet<String> = std::collections::HashSet::new();
             let module_claims = |nm: &str| {
                 module.signals.contains_key(nm)
+                    || module.parameters.contains_key(nm)
                     || module.arrays.contains_key(nm)
                     || module.dynamic_arrays.contains(nm)
                     || module.associative_arrays.contains_key(nm)
@@ -2657,13 +2761,22 @@ impl Simulator {
                 DeferredAlways::Lazy { .. } => None,
             }));
             all_proc.extend(module.final_blocks.iter().map(|b| &b.stmt));
+            all_proc.extend(module.program_initial_blocks.iter().map(|b| &b.stmt));
             for st in all_proc.iter() {
                 for nm in frameless_locals(st) {
                     *per_proc_counts.entry(nm).or_insert(0) += 1;
                 }
             }
+            // §6.21, §13.3: the same holds for a local or formal of a task,
+            // which can sit suspended in another process with its type
+            // installed under the shared name (#1727).
+            let task_names = if per_proc_counts.is_empty() {
+                std::collections::HashSet::new()
+            } else {
+                Self::task_frame_names(&module, &|nm| per_proc_counts.contains_key(nm))
+            };
             for (nm, c) in per_proc_counts {
-                if c >= 2 || module_claims(&nm) {
+                if c >= 2 || module_claims(&nm) || task_names.contains(&nm) {
                     taken.insert(nm);
                 }
             }
@@ -2680,6 +2793,7 @@ impl Simulator {
                     DeferredAlways::Lazy { .. } => None,
                 }))
                 .chain(module.final_blocks.iter_mut().map(|b| &mut b.stmt))
+                .chain(module.program_initial_blocks.iter_mut().map(|b| &mut b.stmt))
             {
                 Self::rename_nested_shadowed(
                     b,
@@ -2731,6 +2845,15 @@ impl Simulator {
                     &format!("f{}", i),
                 ) {
                     fb.stmt = new_stmt;
+                }
+            }
+            for (i, pb) in module.program_initial_blocks.iter_mut().enumerate() {
+                if let Some(new_stmt) = super::elaborate::rename_process_shadowed_locals(
+                    &pb.stmt,
+                    &taken,
+                    &format!("r{}", i),
+                ) {
+                    pb.stmt = new_stmt;
                 }
             }
         }
@@ -2922,23 +3045,15 @@ impl Simulator {
                         is_real: false,
                         is_const: false,
                         direction: None,
-                        value: Value::new(1),
+                        value: Value::new(1).into(),
                         type_name: None,
                     });
                 module
                     .continuous_assigns
-                    .push(super::elaborate::ContinuousAssignment {
-                        delay_exprs: None,
-                        gate_delay_fall: None,
-                        delay_select: None,
-                        origin: None,
-                        lhs: mk_ident(&nm, rhs.span),
+                    .push(super::elaborate::ContinuousAssignment::plain(
+                        mk_ident(&nm, rhs.span),
                         rhs,
-                        delay: 0,
-                        rhs_parent_scoped: false,
-                        delay_fall: None,
-                        delay_off: None,
-                    });
+                    ));
             }
         }
         // The passes over always-block headers are done: keep only the
@@ -2991,7 +3106,7 @@ impl Simulator {
         for n in &vif_vars {
             if let Some(sig) = module.signals.get_mut(n) {
                 if sig.value.has_xz() {
-                    sig.value = Value::zero(sig.value.width.max(1));
+                    sig.value = Value::zero(sig.value.width().max(1)).into();
                 }
             }
         }
@@ -3031,13 +3146,13 @@ impl Simulator {
                         is_real: false,
                         is_const: false,
                         direction: None,
-                        value: Value::zero(32),
+                        value: Value::zero(32).into(),
                         type_name: None,
                     });
             // It is also what a paren-less `q.size` / `a.num` reads, and
             // those return `int` (§7.5.2, §7.9.1, §7.10.2.1): SIGNED.
             sig.is_signed = true;
-            sig.value.is_signed = true;
+            sig.value.set_signed(true);
         }
         let materialize_ms = phase_materialize.elapsed().as_secs_f64() * 1000.0;
         crate::rss_trace("sim::new materialize");
@@ -3204,16 +3319,18 @@ impl Simulator {
             }
             id_to_name.push(arc_name);
             if let Some(sig) = sig {
-                let mut val = sig.value.clone();
+                let mut val = sig.value.to_value();
                 if sig.is_signed {
                     val.is_signed = true;
                 }
                 if sig.is_real {
                     val.is_real = true;
                     let declared = module.var_decl_types.get(name).or_else(|| {
-                        sig.type_name.as_ref().and_then(|ty| module.typedef_types.get(ty))
+                        sig.type_name
+                            .as_ref()
+                            .and_then(|ty| module.typedef_types.get(ty.as_str()))
                     });
-                    if sig.type_name.as_deref() == Some("shortreal")
+                    if sig.type_name.as_deref().map(String::as_str) == Some("shortreal")
                         || declared.is_some_and(|dt| matches!(
                             super::elaborate::resolve_typedef_chain(dt, &module.typedef_types),
                             DataType::Real { kind: crate::ast::types::RealType::ShortReal, .. }
@@ -3246,7 +3363,7 @@ impl Simulator {
                 signal_signed_vec.push(sig.is_signed);
                 signal_real_vec.push(sig.is_real);
                 if let Some(ref tn) = sig.type_name {
-                    signal_type_names.insert(id, tn.clone());
+                    signal_type_names.insert(id, tn.to_string());
                 }
             } else if let Some(val) = module.parameters.get(name) {
                 sim_dbg_eprintln!(
@@ -3372,6 +3489,16 @@ impl Simulator {
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(257);
+        // Arrays with at least this many cells (and eligible plain integral
+        // storage) live in `PackedMem` rather than per-cell `Value` + side
+        // tables. `XEZIM_PACKED_MEM_MIN_CELLS` overrides. Compiled blocks
+        // reach a packed cell more slowly than a table cell: admitting from
+        // 256 cells cut the C906 memcpy peak RSS by 30% but cost 10% more
+        // instructions, so the default stays at the large-memory floor.
+        let packed_min_cells: usize = std::env::var("XEZIM_PACKED_MEM_MIN_CELLS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(100_000);
         // For unnamed (skipped-large-array) elements, we don't push to
         // id_to_name at all. id_to_name ends up shorter than signal_table.
         // Helpers like `name_for_id(id)` synthesize the name on demand
@@ -3419,27 +3546,6 @@ impl Simulator {
             signed_vec.push(false);
             real_vec.push(false);
         };
-        let push_elem = |name: &str,
-                         w: u32,
-                         sig_table: &mut Vec<Value>,
-                         widths_vec: &mut Vec<u32>,
-                         signed_vec: &mut Vec<bool>,
-                         real_vec: &mut Vec<bool>,
-                         name_to_id: &mut NameMap,
-                         names: &mut IdNames| {
-            push_elem_named(
-                name,
-                w,
-                sig_table,
-                widths_vec,
-                signed_vec,
-                real_vec,
-                name_to_id,
-                names,
-                true,
-                &_unnamed_arc,
-            );
-        };
         // Static signals/parameters reserved only `n` slots above; unpacked
         // arrays can add millions more signal IDs. Reserve once so large
         // memory construction does not repeatedly grow/copy the SoA vectors.
@@ -3463,74 +3569,132 @@ impl Simulator {
                 std::process::exit(1);
             }
         };
+        // Toggle coverage needs the declarations too (see
+        // `cov_toggle_candidates`); empty unless the run asked for it.
+        let code_cov_toggle_names = Self::cov_toggle_candidates(&module);
+        // Strip trailing `[idx]` suffixes from an elaboration signal name to
+        // locate the owning 1-D, 2-D, or N-D unpacked array key. Multi-D
+        // parameter arrays only register their top-level key in `arrays_2d` /
+        // `arrays_nd` (no duplicate sub-rows in `arrays`), so stripping all
+        // element indices finds both 1-D and N-D parameter initializers.
+        fn elab_array_base<'a>(module: &ElaboratedModule, mut key: &'a str) -> Option<&'a str> {
+            while let Some(prefix) = key
+                .strip_suffix(']')
+                .and_then(|s| s.rsplit_once('[').map(|(b, _)| b))
+            {
+                key = prefix;
+                if module.arrays.contains_key(key)
+                    || module.arrays_2d.contains_key(key)
+                    || module.arrays_nd.contains_key(key)
+                {
+                    return Some(key);
+                }
+            }
+            None
+        }
+        // Snapshot array-element values before the map is dropped: the array
+        // builder below re-registers these names onto freshly zeroed slots.
+        let elab_signals = std::mem::take(&mut module.signals);
+        let array_elem_inits: Vec<(String, Value)> = elab_signals
+            .iter()
+            .filter(|(k, _)| k.ends_with(']') && elab_array_base(&module, k.as_str()).is_some())
+            .map(|(k, s)| (k.clone(), s.value.to_value()))
+            .collect();
+        let arrays_with_elab_values: HashSet<String> = array_elem_inits
+            .iter()
+            .filter_map(|(name, _)| elab_array_base(&module, name.as_str()).map(str::to_string))
+            .collect();
+        drop(elab_signals);
+        let packed_mem = packed_mem_enabled();
+        // A wide (> 64-bit) cell is read and written as a whole `Value`
+        // built from its arena words, which costs more than the table's
+        // stored `Value`; only a large wide memory saves enough to pay for it.
+        const PACKED_WIDE_MIN_CELLS: usize = 100_000;
+        let can_pack_array = |base: &str, count: usize, w: u32| -> bool {
+            let min_cells = if w > 64 {
+                packed_min_cells.max(PACKED_WIDE_MIN_CELLS)
+            } else {
+                packed_min_cells
+            };
+            if !packed_mem || count == 0 || (count < min_cells && count <= large_array_threshold) {
+                return false;
+            }
+            let ts_base = module.two_state_signals.contains(base);
+            let ts_any = ts_base
+                || module
+                    .two_state_signals
+                    .contains(base.rsplit('.').next().unwrap_or(base));
+            ts_base == ts_any
+                && !arrays_with_elab_values.contains(base)
+                && Self::packed_admissible(&module, base, w)
+        };
+        let packed_array_bytes = |base: &str, count: usize, w: u32| -> usize {
+            let ts_base = module.two_state_signals.contains(base);
+            let plane = if w <= 64 {
+                (w as usize).div_ceil(8).next_power_of_two()
+            } else {
+                8usize * (w as usize).div_ceil(64)
+            };
+            let per_cell = if ts_base { plane } else { 2 * plane };
+            count
+                .saturating_mul(per_cell)
+                .saturating_add(PACKED_PAD + 8)
+        };
+        let is_virtual_array_base = |base: &str, count: usize| -> bool {
+            count >= virtual_name_min_cells
+                && module.var_decl_types.contains_key(base)
+                && !arrays_with_elab_values.contains(base)
+                && !base.ends_with(']')
+                && !module.queue_vars.contains(base)
+                && !module.dynamic_arrays.contains(base)
+                && !module.associative_arrays.contains_key(base)
+        };
         let mut array_elem_count: usize = 0;
-        // How many of those elements will actually be REGISTERED by name
-        // below (1-D arrays at or under `large_array_threshold` keep their
-        // per-element names; 2-D / N-D always do). Used only to size
-        // `signal_name_to_id` / `id_to_name` up front — without it those two
-        // grow from `n` to ~1.5 M entries on c906 by repeated doubling, and
-        // every rehash re-hashes every `Arc<str>` key.
         let mut named_elem_count: usize = 0;
-        for (name, &(lo, hi, _)) in module.arrays.iter() {
+        let mut packed_reserve_bytes: usize = 0;
+        for (name, &(lo, hi, w)) in module.arrays.iter() {
             let count = (hi - lo + 1).max(0) as usize;
             check_array_size(name, count);
+            if can_pack_array(name.as_str(), count, w) {
+                packed_reserve_bytes = packed_reserve_bytes
+                    .saturating_add(packed_array_bytes(name.as_str(), count, w));
+                continue;
+            }
             array_elem_count = array_elem_count.saturating_add(count);
-            // Only collection elements are stored names; a plain array's
-            // element names are virtual (see the 1-D loop below).
-            if count <= large_array_threshold
-                && (count < virtual_name_min_cells
-                    || name.ends_with(']')
-                    || module.queue_vars.contains(name.as_str())
-                    || module.dynamic_arrays.contains(name.as_str())
-                    || module.associative_arrays.contains_key(name.as_str()))
-            {
+            if count <= large_array_threshold && !is_virtual_array_base(name.as_str(), count) {
                 named_elem_count = named_elem_count.saturating_add(count);
             }
         }
-        for (name, &((lo1, hi1), (lo2, hi2), _)) in module.arrays_2d.iter() {
+        for (name, &((lo1, hi1), (lo2, hi2), w)) in module.arrays_2d.iter() {
             let d1 = (hi1 - lo1 + 1).max(0) as usize;
             let d2 = (hi2 - lo2 + 1).max(0) as usize;
             let count = d1.saturating_mul(d2);
             check_array_size(name, count);
+            if can_pack_array(name.as_str(), count, w) {
+                packed_reserve_bytes = packed_reserve_bytes
+                    .saturating_add(packed_array_bytes(name.as_str(), count, w));
+                continue;
+            }
             array_elem_count = array_elem_count.saturating_add(count);
-            named_elem_count = named_elem_count.saturating_add(count);
+            if count <= large_array_threshold && !is_virtual_array_base(name.as_str(), count) {
+                named_elem_count = named_elem_count.saturating_add(count);
+            }
         }
-        for (name, (shape, _)) in module.arrays_nd.iter() {
+        for (name, (shape, w)) in module.arrays_nd.iter() {
             let count = shape.iter().fold(1usize, |acc, &(lo, hi)| {
                 acc.saturating_mul((hi - lo + 1).max(0) as usize)
             });
             check_array_size(name, count);
+            if can_pack_array(name.as_str(), count, *w) {
+                packed_reserve_bytes = packed_reserve_bytes
+                    .saturating_add(packed_array_bytes(name.as_str(), count, *w));
+                continue;
+            }
             array_elem_count = array_elem_count.saturating_add(count);
-            named_elem_count = named_elem_count.saturating_add(count);
+            if count <= large_array_threshold && !is_virtual_array_base(name.as_str(), count) {
+                named_elem_count = named_elem_count.saturating_add(count);
+            }
         }
-        // Free the elaboration-time `signals` map BEFORE allocating the
-        // (potentially multi-GB) array-element storage below — its data
-        // (per-signal width, signed/real, type_name) is already projected into
-        // the parallel signal_widths/signal_signed/signal_real/
-        // signal_type_names vectors + signal_name_to_id, which the sim uses
-        // instead. Clearing it here (rather than at end of construction) keeps
-        // its ~one-long-name-string-plus-Signal-per-entry footprint out of the
-        // peak-RSS window during the big array reserve.
-        // Toggle coverage needs the declarations too (see
-        // `cov_toggle_candidates`); empty unless the run asked for it.
-        let code_cov_toggle_names = Self::cov_toggle_candidates(&module);
-        // Snapshot array-element values before the map is dropped: the array
-        // builder below re-registers these names onto freshly zeroed slots.
-        let array_elem_inits: Vec<(String, Value)> = module
-            .signals
-            .iter()
-            .filter(|(k, _)| k.ends_with(']'))
-            .filter(|(k, _)| {
-                k.rsplit_once('[')
-                    .is_some_and(|(b, _)| module.arrays.contains_key(b))
-            })
-            .map(|(k, s)| (k.clone(), s.value.clone()))
-            .collect();
-        let arrays_with_elab_values: HashSet<String> = array_elem_inits
-            .iter()
-            .filter_map(|(name, _)| name.rsplit_once('[').map(|(base, _)| base.to_string()))
-            .collect();
-        module.signals = Default::default();
         // Return those pages to the OS before the array storage below claims
         // fresh memory (see `release_free_memory`).
         xezim_core::release_free_memory();
@@ -3560,6 +3724,11 @@ impl Simulator {
         // replacement for the per-element entries.
         let mut array_first_id: HashMap<Arc<str>, (usize, i64, i64)> =
             HashMap::with_capacity_and_hasher(module.arrays.len(), Default::default());
+        let mut array_nd_first_id: HashMap<Arc<str>, (usize, Vec<(i64, i64)>)> =
+            HashMap::with_capacity_and_hasher(
+                module.arrays_2d.len() + module.arrays_nd.len(),
+                Default::default(),
+            );
         let phase_arrays_1d = crate::WallTimer::now();
         let _ = (
             "[ARR] arrays={} arrays_2d={} arrays_nd={} signals_pre={} names_pre={}",
@@ -3587,41 +3756,18 @@ impl Simulator {
         // an argument -- same census-first shape the AOT template dedup used.
         let mem_census = std::env::var_os("XEZIM_MEM_CENSUS").is_some();
         let mut census: Vec<(String, usize, u32)> = Vec::new();
-        let packed_mem = packed_mem_enabled();
         let mut packed_mem_arena = PackedMem::default();
-        // Reserve the arena once for every array that can be admitted (an
-        // upper bound: rejected arrays leave their share untouched, so it
-        // never becomes resident). Growing by doubling instead copied the
-        // whole arena at each step and briefly held two copies of it.
-        if packed_mem {
-            let bound: usize = module
-                .arrays
-                .values()
-                .map(|&(lo, hi, w)| ((hi - lo + 1).max(0) as usize, w))
-                .filter(|&(count, w)| count > large_array_threshold && (1..=64).contains(&w))
-                .map(|(count, w)| {
-                    count.saturating_mul(2 * (w as usize).div_ceil(8).next_power_of_two())
-                        + PACKED_PAD
-                })
-                .fold(0usize, usize::saturating_add);
+        // Reserve the arena once for every 1-D, 2-D, and N-D array that can be
+        // admitted (an upper bound: rejected arrays leave their share
+        // untouched).
+        if packed_mem && packed_reserve_bytes > 0 {
             xezim_core::oom_trace::checkpoint(
                 "reserve packed arrays",
-                &[("packed_capacity_bytes", bound)],
+                &[("packed_capacity_bytes", packed_reserve_bytes)],
             );
-            packed_mem_arena.reserve(bound);
+            packed_mem_arena.reserve(packed_reserve_bytes);
         }
-        let mut packed_arrays: std::collections::HashSet<String> =
-            std::collections::HashSet::default();
-        let mut packed_cells: usize = 0;
-        for (base, &(lo, hi, w)) in arrays_sorted {
-            let count = (hi - lo + 1).max(0) as usize;
-            let _oom_array = trace_array_storage(base, count, w);
-            if mem_census && count > 0 {
-                census.push((base.clone(), count, w));
-            }
-            let register_names = count <= large_array_threshold;
-            // Resolve element traits before packed admission: arena ids have
-            // no entries in the ordinary signed/two-state side tables.
+        let elem_decl_traits = |base: &str| -> (Option<&DataType>, bool, bool) {
             let elem_dt = module.var_decl_types.get(base).or_else(|| {
                 let mut b: &str = base;
                 loop {
@@ -3639,39 +3785,31 @@ impl Simulator {
             let elem_signed = elem_dt.is_some_and(|dt| {
                 super::elaborate::is_type_signed_resolved(dt, &module.typedef_types)
             });
-            // Packed admission (see `PackedMem`): an array big enough to
-            // forgo per-element names whose element is a plain integral
-            // variable of at most 64 bits. Cells get ids above PACKED_BASE
-            // and no `signal_table` / side-table entries at all — that
-            // omission IS the saving. Everything with storage semantics the
-            // arena does not model stays an ordinary array: strings (dynamic
-            // length), reals, class handles and other non-integral elements,
-            // queue / dynamic / associative collections (which `module.arrays`
-            // also lists), nets, and arrays already holding elaboration
-            // values (parameters).
-            // Two-state-ness mirrors the ordinary array exactly: elements
-            // zero-initialize when the BASE is a 2-state signal and drop x/z
-            // on stores when the base OR its leaf is (see the fixups below).
-            // An array where the two tests disagree stays ordinary.
-            let ts_base = module.two_state_signals.contains(base.as_str());
-            let ts_any = ts_base
-                || module
-                    .two_state_signals
-                    .contains(base.rsplit('.').next().unwrap_or(base));
-            if packed_mem
-                && !register_names
-                && count > 0
-                && ts_base == ts_any
-                && !arrays_with_elab_values.contains(base)
-                && Self::packed_admissible(&module, base, w)
-            {
+            let ts_base = module.two_state_signals.contains(base);
+            (elem_dt, elem_signed, ts_base)
+        };
+        let mut packed_arrays: std::collections::HashSet<String> =
+            std::collections::HashSet::default();
+        let mut packed_cells: usize = 0;
+        for (base, &(lo, hi, w)) in arrays_sorted {
+            let count = (hi - lo + 1).max(0) as usize;
+            if count == 0 {
+                continue;
+            }
+            let _oom_array = trace_array_storage(base, count, w);
+            if mem_census && count > 0 {
+                census.push((base.clone(), count, w));
+            }
+            let register_names = count <= large_array_threshold;
+            let (elem_dt, elem_signed, ts_base) = elem_decl_traits(base.as_str());
+            if can_pack_array(base.as_str(), count, w) {
                 let init = if ts_base {
                     Value::zero(w)
                 } else {
                     array_init(w)
                 };
                 if let Some(first_id) =
-                    packed_mem_arena.admit(count, w, elem_signed, ts_base, init.raw_bits())
+                    packed_mem_arena.admit_value(count, w, elem_signed, ts_base, &init)
                 {
                     array_first_id.insert(Arc::from(base.as_str()), (first_id, lo, hi));
                     packed_arrays.insert(base.clone());
@@ -3681,29 +3819,7 @@ impl Simulator {
             }
             let first_id = signal_table.len();
             array_first_id.insert(Arc::from(base.as_str()), (first_id, lo, hi));
-            // A named array's element names are VIRTUAL (see `NameMap`):
-            // `base[idx]` resolves arithmetically and is never stored.
-            // Collections keep real per-element entries — their element
-            // names are enumerated by prefix and their fake 0..63 backing
-            // range is not the collection's extent — and so does an
-            // array-of-collection element registered under a compound base
-            // (`aq[0]`; a generate-scope bracket inside the path is fine).
-            // Small arrays keep stored names too: their few entries cost
-            // little, and a testbench's (a UVM BFM's 256-entry scoreboards)
-            // are read by name at run time, where a stored name is one hash
-            // probe and a virtual one two.
-            // Only an array with a declaration of its own is virtual: a
-            // struct member's array (`s.arr`) and a parameter array holding
-            // elaboration values are reached through their element names by
-            // prefix walks and the restore below, which keep stored names.
-            let virtual_names = register_names
-                && count >= virtual_name_min_cells
-                && module.var_decl_types.contains_key(base.as_str())
-                && !arrays_with_elab_values.contains(base.as_str())
-                && !base.ends_with(']')
-                && !module.queue_vars.contains(base.as_str())
-                && !module.dynamic_arrays.contains(base.as_str())
-                && !module.associative_arrays.contains_key(base.as_str());
+            let virtual_names = register_names && is_virtual_array_base(base.as_str(), count);
             if register_names && !virtual_names {
                 for idx in lo..=hi {
                     // Same bytes `format!("{}[{}]", base, idx)` produced, into
@@ -3821,21 +3937,18 @@ impl Simulator {
                 let n = (hi - lo + 1).max(0) as usize;
                 for id in first_id..first_id + n {
                     signal_table[id] = match module.resolved_net_kinds.get(base.as_str()) {
-                        Some(super::elaborate::ResolvedNetKind::Tri0) => Value::zero(signal_widths_vec[id]),
-                        Some(super::elaborate::ResolvedNetKind::Tri1) => Value::ones(signal_widths_vec[id]),
+                        Some(
+                            super::elaborate::ResolvedNetKind::Tri0
+                            | super::elaborate::ResolvedNetKind::Supply0,
+                        ) => Value::zero(signal_widths_vec[id]),
+                        Some(
+                            super::elaborate::ResolvedNetKind::Tri1
+                            | super::elaborate::ResolvedNetKind::Supply1,
+                        ) => Value::ones(signal_widths_vec[id]),
                         _ => Value::all_z(signal_widths_vec[id]),
                     };
                 }
             }
-        }
-        if packed_mem && packed_cells > 0 && (mem_census || crate::verbose()) {
-            eprintln!(
-                "[PACKED-MEM] arrays={} cells={} arena={:.2} MB (vs {:.2} MB unpacked)",
-                packed_arrays.len(),
-                packed_cells,
-                packed_mem_arena.bytes() as f64 / 1e6,
-                (packed_cells * (std::mem::size_of::<Value>() + 24)) as f64 / 1e6,
-            );
         }
         if mem_census {
             // Per-cell cost today: the Value itself plus the fixed-size
@@ -3925,45 +4038,83 @@ impl Simulator {
             module.arrays_2d.iter().collect();
         arrays_2d_sorted.sort_by(|a, b| a.0.cmp(b.0));
         for (base, &((lo1, hi1), (lo2, hi2), w)) in arrays_2d_sorted {
-            let _oom_array = trace_array_storage(
-                base,
-                ((hi1 - lo1 + 1).max(0) as usize).saturating_mul((hi2 - lo2 + 1).max(0) as usize),
-                w,
-            );
+            let count = ((hi1 - lo1 + 1).max(0) as usize).saturating_mul((hi2 - lo2 + 1).max(0) as usize);
+            if count == 0 {
+                continue;
+            }
+            let _oom_array = trace_array_storage(base, count, w);
+            let shape = vec![(lo1, hi1), (lo2, hi2)];
+            let (elem_dt, elem_signed, ts_base) = elem_decl_traits(base.as_str());
+            if can_pack_array(base.as_str(), count, w) {
+                let init = if ts_base {
+                    Value::zero(w)
+                } else {
+                    array_init(w)
+                };
+                if let Some(first_id) =
+                    packed_mem_arena.admit_value(count, w, elem_signed, ts_base, &init)
+                {
+                    array_nd_first_id.insert(Arc::from(base.as_str()), (first_id, shape));
+                    packed_arrays.insert(base.clone());
+                    packed_cells += count;
+                    continue;
+                }
+            }
             let first_id = signal_table.len();
-            for i in lo1..=hi1 {
-                for j in lo2..=hi2 {
-                    push_elem(
-                        format!("{}[{}][{}]", base, i, j).as_str(),
-                        w,
-                        &mut signal_table,
-                        &mut signal_widths_vec,
-                        &mut signal_signed_vec,
-                        &mut signal_real_vec,
-                        &mut signal_name_to_id,
-                        &mut id_to_name,
+            array_nd_first_id.insert(Arc::from(base.as_str()), (first_id, shape.clone()));
+            let register_names = count <= large_array_threshold;
+            let virtual_names = register_names && is_virtual_array_base(base.as_str(), count);
+            if register_names && !virtual_names {
+                for i in lo1..=hi1 {
+                    for j in lo2..=hi2 {
+                        elem_name_buf.clear();
+                        elem_name_buf.push_str(base);
+                        elem_name_buf.push('[');
+                        Self::push_i64(&mut elem_name_buf, i);
+                        elem_name_buf.push_str("][");
+                        Self::push_i64(&mut elem_name_buf, j);
+                        elem_name_buf.push(']');
+                        push_elem_named(
+                            elem_name_buf.as_str(),
+                            w,
+                            &mut signal_table,
+                            &mut signal_widths_vec,
+                            &mut signal_signed_vec,
+                            &mut signal_real_vec,
+                            &mut signal_name_to_id,
+                            &mut id_to_name,
+                            true,
+                            &_unnamed_arc,
+                        );
+                    }
+                }
+            } else {
+                signal_table.extend(std::iter::repeat_n(array_init(w), count));
+                signal_widths_vec.extend(std::iter::repeat_n(w, count));
+                signal_signed_vec.extend(std::iter::repeat_n(false, count));
+                signal_real_vec.extend(std::iter::repeat_n(false, count));
+                id_to_name.push_gap(count, virtual_names);
+                if virtual_names {
+                    signal_name_to_id.add_virtual_nd_array(
+                        Arc::from(base.as_str()),
+                        first_id,
+                        shape,
                     );
                 }
             }
-            // §25.9: a virtual-interface element starts null (see the 1-D
-            // loop).
             if vif_vars.contains(base.as_str()) {
                 for id in first_id..signal_table.len() {
                     signal_table[id] = Value::zero(signal_widths_vec[id]);
                 }
             }
-            // §6.11.1: same element-signedness inheritance the 1-D loop
-            // applies — without it `int a2[2][2]; a2[0][0] = -1` read back
-            // unsigned (4294967295, and `a2[0][0] < 0` was FALSE).
-            if module.var_decl_types.get(base).is_some_and(|dt| {
+            if elem_dt.is_some_and(|dt| {
                 super::elaborate::is_type_signed_resolved(dt, &module.typedef_types)
             }) {
                 for id in first_id..signal_table.len() {
                     signal_signed_vec[id] = true;
                 }
             }
-            // Element REALNESS inheritance — see the 1-D loop.
-            if module.var_decl_types.get(base).is_some_and(|dt| {
+            if elem_dt.is_some_and(|dt| {
                 super::elaborate::is_type_real_resolved(dt, &module.typedef_types)
             }) {
                 for id in first_id..signal_table.len() {
@@ -3976,58 +4127,101 @@ impl Simulator {
             module.arrays_nd.iter().collect();
         arrays_nd_sorted.sort_by(|a, b| a.0.cmp(b.0));
         for (base, (shape, w)) in arrays_nd_sorted {
+            let count = shape.iter().fold(1usize, |count, &(lo, hi)| {
+                count.saturating_mul((hi - lo + 1).max(0) as usize)
+            });
+            if count == 0 {
+                continue;
+            }
             let _oom_array = if xezim_core::oom_trace::enabled() {
-                Some(trace_array_storage(
-                    base,
-                    shape.iter().fold(1usize, |count, &(lo, hi)| {
-                        count.saturating_mul((hi - lo + 1).max(0) as usize)
-                    }),
-                    *w,
-                ))
+                Some(trace_array_storage(base, count, *w))
             } else {
                 None
             };
-            fn enumerate(dims: &[(i64, i64)], prefix: String, out: &mut Vec<String>) {
-                if dims.is_empty() {
-                    out.push(prefix);
-                    return;
-                }
-                let (lo, hi) = dims[0];
-                for i in lo..=hi {
-                    enumerate(&dims[1..], format!("{}[{}]", prefix, i), out);
+            let (elem_dt, elem_signed, ts_base) = elem_decl_traits(base.as_str());
+            if can_pack_array(base.as_str(), count, *w) {
+                let init = if ts_base {
+                    Value::zero(*w)
+                } else {
+                    array_init(*w)
+                };
+                if let Some(first_id) =
+                    packed_mem_arena.admit_value(count, *w, elem_signed, ts_base, &init)
+                {
+                    array_nd_first_id.insert(Arc::from(base.as_str()), (first_id, shape.clone()));
+                    packed_arrays.insert(base.clone());
+                    packed_cells += count;
+                    continue;
                 }
             }
-            let mut names = Vec::new();
-            enumerate(shape, base.clone(), &mut names);
             let first_id = signal_table.len();
-            for name in names {
-                push_elem(
-                    name.as_str(),
-                    *w,
-                    &mut signal_table,
-                    &mut signal_widths_vec,
-                    &mut signal_signed_vec,
-                    &mut signal_real_vec,
-                    &mut signal_name_to_id,
-                    &mut id_to_name,
-                );
+            array_nd_first_id.insert(Arc::from(base.as_str()), (first_id, shape.clone()));
+            let register_names = count <= large_array_threshold;
+            let virtual_names = register_names && is_virtual_array_base(base.as_str(), count);
+            if register_names && !virtual_names {
+                #[allow(clippy::too_many_arguments)]
+                fn emit_nd<F: FnMut(&str)>(
+                    dims: &[(i64, i64)],
+                    buf: &mut String,
+                    push: &mut F,
+                ) {
+                    if dims.is_empty() {
+                        push(buf.as_str());
+                        return;
+                    }
+                    let (lo, hi) = dims[0];
+                    let saved = buf.len();
+                    for i in lo..=hi {
+                        buf.push('[');
+                        Simulator::push_i64(buf, i);
+                        buf.push(']');
+                        emit_nd(&dims[1..], buf, push);
+                        buf.truncate(saved);
+                    }
+                }
+                elem_name_buf.clear();
+                elem_name_buf.push_str(base);
+                emit_nd(shape, &mut elem_name_buf, &mut |name| {
+                    push_elem_named(
+                        name,
+                        *w,
+                        &mut signal_table,
+                        &mut signal_widths_vec,
+                        &mut signal_signed_vec,
+                        &mut signal_real_vec,
+                        &mut signal_name_to_id,
+                        &mut id_to_name,
+                        true,
+                        &_unnamed_arc,
+                    );
+                });
+            } else {
+                signal_table.extend(std::iter::repeat_n(array_init(*w), count));
+                signal_widths_vec.extend(std::iter::repeat_n(*w, count));
+                signal_signed_vec.extend(std::iter::repeat_n(false, count));
+                signal_real_vec.extend(std::iter::repeat_n(false, count));
+                id_to_name.push_gap(count, virtual_names);
+                if virtual_names {
+                    signal_name_to_id.add_virtual_nd_array(
+                        Arc::from(base.as_str()),
+                        first_id,
+                        shape.clone(),
+                    );
+                }
             }
             if vif_vars.contains(base.as_str()) {
                 for id in first_id..signal_table.len() {
                     signal_table[id] = Value::zero(signal_widths_vec[id]);
                 }
             }
-            // §6.11.1: element-signedness inheritance (see the 1-D / 2-D
-            // loops above).
-            if module.var_decl_types.get(base).is_some_and(|dt| {
+            if elem_dt.is_some_and(|dt| {
                 super::elaborate::is_type_signed_resolved(dt, &module.typedef_types)
             }) {
                 for id in first_id..signal_table.len() {
                     signal_signed_vec[id] = true;
                 }
             }
-            // Element REALNESS inheritance — see the 1-D loop.
-            if module.var_decl_types.get(base).is_some_and(|dt| {
+            if elem_dt.is_some_and(|dt| {
                 super::elaborate::is_type_real_resolved(dt, &module.typedef_types)
             }) {
                 for id in first_id..signal_table.len() {
@@ -4040,33 +4234,62 @@ impl Simulator {
         // parameter, §6.20.2). Deliberately after the 2-D / N-D creation
         // loops: those rebuild storage for their names, so restoring earlier
         // left a multi-dimensional parameter array zero-filled.
+        if packed_mem && packed_cells > 0 && (mem_census || crate::verbose()) {
+            eprintln!(
+                "[PACKED-MEM] arrays={} cells={} arena={:.2} MB (vs {:.2} MB unpacked)",
+                packed_arrays.len(),
+                packed_cells,
+                packed_mem_arena.bytes() as f64 / 1e6,
+                (packed_cells * (std::mem::size_of::<Value>() + 24)) as f64 / 1e6,
+            );
+        }
         for (nm, v) in array_elem_inits {
-            if let Some(&id) = signal_name_to_id.get(nm.as_str()) {
-                signal_table[id] = v;
+            if let Some(id) = signal_name_to_id
+                .get(nm.as_str())
+                .copied()
+                .or_else(|| resolve_array_elem_id(nm.as_str(), &array_first_id))
+                .or_else(|| resolve_nd_array_elem_id(nm.as_str(), &array_nd_first_id))
+            {
+                if !is_packed_id(id) {
+                    signal_table[id] = v;
+                }
             }
         }
-        // §6.8 again for the 2-D / N-D element storage (named slots).
+        // §6.8 again for the 2-D / N-D element storage (both named and virtual/unnamed).
         for base in module.two_state_signals.iter() {
-            if !module.arrays_2d.contains_key(base) && !module.arrays_nd.contains_key(base) {
-                continue;
-            }
-            let prefix = format!("{}[", base);
-            for (name, &id) in signal_name_to_id.iter() {
-                if name.starts_with(prefix.as_str()) && !signal_real_vec[id] {
-                    signal_table[id] = Value::zero(signal_widths_vec[id]);
+            if let Some((first_id, shape)) = array_nd_first_id.get(base.as_str()) {
+                if is_packed_id(*first_id) {
+                    continue;
+                }
+                let n = shape.iter().fold(1usize, |acc, &(lo, hi)| {
+                    acc.saturating_mul((hi - lo + 1).max(0) as usize)
+                });
+                for id in *first_id..*first_id + n {
+                    if !signal_real_vec[id] {
+                        signal_table[id] = Value::zero(signal_widths_vec[id]);
+                    }
                 }
             }
         }
         for base in module.z_init_signals.iter() {
-            if !module.arrays_2d.contains_key(base) && !module.arrays_nd.contains_key(base) {
-                continue;
-            }
-            let prefix = format!("{}[", base);
-            for (name, &id) in signal_name_to_id.iter() {
-                if name.starts_with(prefix.as_str()) {
-                    signal_table[id] = match module.resolved_net_kinds.get(base.as_str()) {
-                        Some(super::elaborate::ResolvedNetKind::Tri0) => Value::zero(signal_widths_vec[id]),
-                        Some(super::elaborate::ResolvedNetKind::Tri1) => Value::ones(signal_widths_vec[id]),
+            if let Some((first_id, shape)) = array_nd_first_id.get(base.as_str()) {
+                if is_packed_id(*first_id) {
+                    continue;
+                }
+                let n = shape.iter().fold(1usize, |acc, &(lo, hi)| {
+                    acc.saturating_mul((hi - lo + 1).max(0) as usize)
+                });
+                let net_kind = module.resolved_net_kinds.get(base.as_str());
+                for id in *first_id..*first_id + n {
+                    signal_table[id] = match net_kind {
+                        Some(
+                            super::elaborate::ResolvedNetKind::Tri0
+                            | super::elaborate::ResolvedNetKind::Supply0,
+                        ) => Value::zero(signal_widths_vec[id]),
+                        Some(
+                            super::elaborate::ResolvedNetKind::Tri1
+                            | super::elaborate::ResolvedNetKind::Supply1,
+                        ) => Value::ones(signal_widths_vec[id]),
                         _ => Value::all_z(signal_widths_vec[id]),
                     };
                 }
@@ -4151,6 +4374,23 @@ impl Simulator {
                 {
                     let n = (hi - lo + 1).max(0) as usize;
                     for id in first_id..(first_id + n).min(num_signals) {
+                        signal_two_state[id] = true;
+                    }
+                }
+            }
+            for (base_name, (first_id, shape)) in array_nd_first_id.iter() {
+                if is_packed_id(*first_id) {
+                    continue;
+                }
+                let base_ref: &str = base_name.as_ref();
+                let leaf = base_ref.rsplit('.').next().unwrap_or(base_ref);
+                if module.two_state_signals.contains(base_ref)
+                    || module.two_state_signals.contains(leaf)
+                {
+                    let n = shape.iter().fold(1usize, |acc, &(lo, hi)| {
+                        acc.saturating_mul((hi - lo + 1).max(0) as usize)
+                    });
+                    for id in *first_id..(*first_id + n).min(num_signals) {
                         signal_two_state[id] = true;
                     }
                 }
@@ -4572,7 +4812,7 @@ impl Simulator {
             static_fn_ret: HashMap::default(),
             active_force_exprs: Vec::new(),
             unresolved_force_count: 0,
-            active_force_signal_epochs: vec![0; signal_table.len()],
+            active_force_signal_epochs: Vec::new(),
             active_force_evals: 0,
             active_force_skips: 0,
             signal_has_xz: signal_has_xz_init,
@@ -4586,6 +4826,8 @@ impl Simulator {
             scope_parents_by_leaf,
             array_elem_ids: HashMap::default(),
             array_first_id,
+            large_array_threshold,
+            array_nd_first_id,
             leaf_name_to_ids,
             id_to_name,
             elem_name_cache: RefCell::new(HashMap::default()),
@@ -4643,6 +4885,7 @@ impl Simulator {
             sva_default_disable: HashMap::default(),
             active_sva_site: None,
             sva_preponed: HashMap::default(),
+            sva_preponed_names: HashMap::default(),
             sva_preponed_slot: None,
             sva_owed: false,
             sva_abort_step: false,
@@ -4694,8 +4937,10 @@ impl Simulator {
             mixed_packed_vars: HashSet::default(),
             static_struct_holders: HashMap::default(),
             static_struct_names: HashSet::default(),
-            bc_packed_fields: None,
+            packed_struct_layouts: HashMap::default(),
+            mixed_local_two_state: HashMap::default(),
             active_union_tag: HashMap::default(),
+            tagged_union_strings: HashMap::default(),
             max_time,
             tick_s,
             time_format: None,
@@ -4738,11 +4983,16 @@ impl Simulator {
             sdf_annotation: None,
             sdf_select: None,
             sdf_delays: Vec::new(),
+            preserve_sdf_wiring,
             delayed_updates: Vec::new(),
             delayed_slice_chains: false,
             delayed_nba: Vec::new(),
             delayed_nba_queue: Vec::new(),
             packed_nba: Vec::new(),
+            packed_wide_nba: Vec::new(),
+            packed_seg_deps: Vec::new(),
+            packed_seg_dirty: Vec::new(),
+            dirty_packed_segs: Vec::new(),
             udp_runtime: Vec::new(),
             has_udp: false,
             timing_checks: Vec::new(),
@@ -4762,7 +5012,12 @@ impl Simulator {
             nonstatic_scope_reported: HashSet::default(),
             dpi_bind_tried: HashSet::default(),
             uvm_dpi: Default::default(),
-            heap: vec![None], // index 0 is null
+            heap: {
+                // index 0 is null
+                let mut heap = super::object_heap::ObjectHeap::default();
+                heap.push(None);
+                heap
+            },
             class_gc_heap_len: 0,
             class_gc_survivors: Vec::new(),
             class_gc_scan_from: 0,
@@ -4775,7 +5030,8 @@ impl Simulator {
             class_gc_live_signals: 0,
             class_gc_released: 0,
             class_gc_runs: 0,
-            virtual_iface_bindings: HashMap::default(),
+            class_metadata_keys: Default::default(),
+            virtual_iface_bindings: Default::default(),
             static_vif_bindings: HashMap::default(),
             static_vif_names: HashSet::default(),
             vif_capable_statics: std::cell::OnceCell::new(),
@@ -4788,6 +5044,7 @@ impl Simulator {
             tb_cache: task_suspend::CycleMemo::default(),
             ts: task_suspend::TsState::default(),
             local_iface_aliases: Vec::new(),
+            prop_vif_bindings: HashMap::default(),
             viface_var_aliases: HashMap::default(),
             last_vif_return: None,
             item_alias: None,
@@ -4830,6 +5087,7 @@ impl Simulator {
             iface_path_parts: std::cell::OnceCell::new(),
             quiet_bits: Vec::new(),
             quiet_valid: false,
+            fast_quiet_obs: false,
             prof_quiet_stores: 0,
             prof_observed_stores: 0,
             #[cfg(feature = "jit")]
@@ -4875,6 +5133,7 @@ impl Simulator {
             mbx_patterns: HashMap::default(),
             mailbox_bound: HashMap::default(),
             mailbox_put_waiters: HashMap::default(),
+            mailbox_put_by_pid: HashMap::default(),
             rand_mode_disabled: HashMap::default(),
             constraint_mode_disabled: HashMap::default(),
             static_constraint_disabled: HashSet::default(),
@@ -4890,11 +5149,11 @@ impl Simulator {
             randomize_budget_deadline: None,
             randomize_budget_exhausted: false,
             rand_child_snapshots: Vec::new(),
-            randc_used: HashMap::default(),
-            randc_pending: HashMap::default(),
+            randc_used: Default::default(),
+            randc_pending: Default::default(),
             randc_wide: HashMap::default(),
             randc_wide_pending: HashMap::default(),
-            dist_decks: HashMap::default(),
+            dist_decks: Default::default(),
             semaphores: HashMap::default(),
             cg_heap: vec![None],
             assertion_stats: HashMap::default(),
@@ -5031,7 +5290,7 @@ impl Simulator {
             pending_nba_instance_triggers: Vec::new(),
             active_task_pids: HashMap::default(),
             event_aliases: HashMap::default(),
-            event_obj_ids: HashMap::default(),
+            event_obj_ids: Default::default(),
             event_obj_slots: HashMap::default(),
             next_event_obj_id: 0,
             class_event_prop_names: None,
@@ -5086,6 +5345,7 @@ impl Simulator {
             t0_timing_free: HashSet::default(),
             t0_event_led: HashSet::default(),
             t0_decl_init_pids: HashSet::default(),
+            t0_event_heads: HashSet::default(),
             t0_pid_ord: HashMap::default(),
             fast_delay_always: HashMap::default(),
             lazy_initial: HashMap::default(),
@@ -5133,6 +5393,9 @@ impl Simulator {
             warned_assoc_index: HashSet::default(),
             warned_delay_spikes: HashSet::default(),
             warned_uncovered_patterns: HashSet::default(),
+            cg_with_checked: HashSet::default(),
+            packed_plan_cache: HashMap::default(),
+            packed_plan_cache_gen: 0,
             typed_pattern_seq: 0,
             enum_recv_cache: HashMap::default(),
             enum_recv_cache_gen: 0,
@@ -5155,11 +5418,13 @@ impl Simulator {
             pending_formal_dyn: Vec::new(),
             ref_redirect_hot: false,
             ref_pin_users: HashMap::default(),
+            qref_users: HashMap::default(),
+            class_assoc_key_kinds: std::cell::Cell::new((usize::MAX, true, true)),
+            tagged_union_presence: std::cell::Cell::new(0),
             cg_type_options: HashMap::default(),
             method_receiver_cache: HashMap::default(),
             hint_key_scratch: std::cell::RefCell::new(String::new()),
             decl_param_scope_cache: std::cell::RefCell::default(),
-            vif_key_scratch: std::cell::RefCell::new(String::new()),
             spec_frag_fold_cache: RefCell::new(HashMap::default()),
             param_leaf_names: std::cell::OnceCell::new(),
             unpacked_typedef_reps: std::cell::OnceCell::new(),
@@ -5183,7 +5448,6 @@ impl Simulator {
             pending_struct_coll_wb: Vec::new(),
             pending_ret_struct: None,
             class_member_names_cell: std::cell::OnceCell::new(),
-            vif_local_names: HashSet::default(),
             method_def_cache: std::cell::RefCell::new(HashMap::default()),
             string_keyed_member_cache: std::cell::RefCell::new(HashMap::default()),
             nonvirtual_target_cache: std::cell::RefCell::new(HashMap::default()),
@@ -5300,6 +5564,7 @@ impl Simulator {
             dump_dirty_epoch: 1,
             vcd_id_to_trace: Vec::new(),
             vcd_event_indices: Vec::new(),
+            vcd_packed_indices: Vec::new(),
             dump_dirty_active: false,
             dump_full: false,
             vcd_enabled: false,
@@ -5322,6 +5587,7 @@ impl Simulator {
             xtrace_writer: None,
             xtrace_trace: Vec::new(),
             xtrace_id_to_trace: Vec::new(),
+            xtrace_packed_indices: Vec::new(),
             xtrace_prev_signals: Vec::new(),
             xtrace_real: Vec::new(),
             xtrace_string: Vec::new(),
@@ -5359,6 +5625,7 @@ impl Simulator {
             elem_dotted_bases: RefCell::new(None),
             fst_trace: Vec::new(),
             fst_id_to_trace: Vec::new(),
+            fst_packed_indices: Vec::new(),
             fst_prev_signals: Vec::new(),
             fst_events: Vec::new(),
             fst_event_last: Vec::new(),
@@ -5397,7 +5664,11 @@ impl Simulator {
             comb_plan: Vec::new(),
             ts_arena: Vec::new(),
             ts_hdr: Vec::new(),
+            ts_has_overflow: false,
             ts_edge: Vec::new(),
+            ts_edge_arena: Vec::new(),
+            ts_edge_hdr: Vec::new(),
+            ts_edge_hdr_tsx: Vec::new(),
             ts_regs: Vec::new(),
             ts_xregs: Vec::new(),
             ts_hdr_tsx: Vec::new(),
@@ -5442,6 +5713,14 @@ impl Simulator {
             ctl_sig: Vec::new(),
             ctl_dsts: Vec::new(),
             ctl_rearm_pending: Vec::new(),
+            ts_ctl: Vec::new(),
+            ts_ctl_by_entry: Vec::new(),
+            ts_ctl_dsts: Vec::new(),
+            ts_ctl_rearm_pending: Vec::new(),
+            case_ctl: Vec::new(),
+            case_ctl_by_entry: Vec::new(),
+            case_ctl_dsts: Vec::new(),
+            case_ctl_rearm_pending: Vec::new(),
             ctl_on: !matches!(std::env::var("XEZIM_CTL_MASK").as_deref(), Ok("0"))
                 && std::env::var_os("XEZIM_BSP_SETTLE").is_none()
                 && std::env::var_os("XEZIM_BSP_SHADOW").is_none(),
@@ -5449,9 +5728,9 @@ impl Simulator {
             mux_guards: Vec::new(),
             mux_guard_by_entry: Vec::new(),
             prof_mux_skipped: 0,
-            ts_mux_stream_on: std::env::var("XEZIM_TS_MUX_STREAM").as_deref() == Ok("1"),
-            settle_pop_word: std::env::var("XEZIM_SETTLE_POP_WORD").as_deref() == Ok("1"),
-            ts_range_delta: std::env::var("XEZIM_TS_RANGE_DELTA").as_deref() == Ok("1"),
+            ts_mux_stream_on: std::env::var("XEZIM_TS_MUX_STREAM").ok().as_deref() != Some("0"),
+            settle_pop_word: std::env::var("XEZIM_SETTLE_POP_WORD").ok().as_deref() != Some("0"),
+            ts_range_delta: std::env::var("XEZIM_TS_RANGE_DELTA").ok().as_deref() != Some("0"),
             ts_rec0: (0, 0),
             ts_rec_n: 0,
             ts_recs: Vec::new(),
@@ -5596,7 +5875,7 @@ impl Simulator {
             forever_cont_cache: HashMap::default(),
             settle_inject_bits: Vec::new(),
             settle_inject_sum: Vec::new(),
-            vif_return_pending: false,
+            pending_vif_return: None,
             lhs_leaf_width_cache: HashMap::default(),
             blocking_cont_cache: HashMap::default(),
             share_task_frames,
@@ -5630,6 +5909,7 @@ impl Simulator {
             comb_eval_counts: Vec::new(),
             comb_eval_last_time: Vec::new(),
             prof_fallback_by_reason: HashMap::default(),
+            vm_store_index: Value::zero(32),
             prof_settle_dc_ns: 0,
             prof_settle_ca_ns: 0,
             prof_settle_ab_ns: 0,
@@ -5689,6 +5969,8 @@ impl Simulator {
             checkpoint_audit: None,
             file_writes_pending: false,
             file_eof: HashSet::default(),
+            file_errors: HashMap::default(),
+            last_fopen_error: None,
             ungetc_buf: HashMap::default(),
             queues: HashMap::default(),
             static_task_init: HashSet::default(),
@@ -5705,6 +5987,10 @@ impl Simulator {
             has_modclass: std::cell::Cell::new(None),
             assoc_static_keys_cache: RefCell::new(HashMap::default()),
             assoc_keys_cache: RefCell::new(HashMap::default()),
+            assoc_tables: HashMap::default(),
+            queue_elem_ids: HashMap::default(),
+            detached_qref_vals: HashMap::default(),
+            next_qref_id: 1,
             sampled_watches: Vec::new(),
             sampled_defaults: HashMap::default(),
             start_of_simulation_writes: None,
@@ -5719,10 +6005,14 @@ impl Simulator {
             sampled_registering: false,
             pending_t0_triggers: Vec::new(),
             time0_port_edges: Vec::new(),
+            time0_wide_port_edges: Vec::new(),
             time0_alias_edges: Vec::new(),
+            time0_wide_alias_edges: Vec::new(),
+            t0_deferred_ran: HashSet::default(),
             edge_t0_pending: Vec::new(),
             edge_forced_fire: Vec::new(),
             in_pre_process_settle: false,
+            in_pre_time0_init: false,
             comb_direct_eval: false,
         };
         sim.unpacked_struct_leaves = sim.build_unpacked_struct_leaves();

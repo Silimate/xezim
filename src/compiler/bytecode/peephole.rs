@@ -227,7 +227,7 @@ impl<'a> BytecodeCompiler<'a> {
             Insn::StmtFallback(..) => return false,
             // A local-collection declaration has storage side effects.
             Insn::InitLocalColl(..) => return false,
-            Insn::EvalExprFallback(..) => return false,
+            Insn::EvalExprFallback(..) | Insn::QueuePop(..) | Insn::StoreDynElem(..) => return false,
         }
         true
     }
@@ -626,6 +626,8 @@ impl<'a> BytecodeCompiler<'a> {
                 | Insn::CallStaticScoped(..)
                 | Insn::CallFreeFunction(..)
                 | Insn::CallCollMethod(..)
+                | Insn::QueuePop(..)
+                | Insn::StoreDynElem(..)
                 | Insn::ConstructObject(..)
                 | Insn::ForeachNext(..)
                 | Insn::Cast(..)
@@ -1476,6 +1478,7 @@ impl<'a> BytecodeCompiler<'a> {
                 | Insn::BlockingAssignArrayRange(..)
                 | Insn::BlockingAssignString(..)
                 | Insn::StmtFallback(..)
+                | Insn::StoreDynElem(..)
                 | Insn::InitLocalColl(..)
                 | Insn::WaitDelayReg(..)
                 | Insn::WaitEdge(..)
@@ -1978,10 +1981,13 @@ impl<'a> BytecodeCompiler<'a> {
                 }
                 // Collection element read: width follows the runtime store —
                 // bare dest store (like LoadClassMember).
-                Insn::LoadCollElem(d, ..) => store(&mut rw, *d, None),
+                Insn::QueuePop(d, ..) | Insn::LoadCollElem(d, ..) => store(&mut rw, *d, None),
                 // Collection element store defines nothing (the storage key
                 // is a flat string in `signals`).
                 Insn::StoreCollElem(..) => {}
+                // A dynamic element store writes a collection element, not
+                // a register.
+                Insn::StoreDynElem(..) => {}
                 // Collection-return hand-off defines no SSA value (the
                 // result leaves via the side-channel snapshot store).
                 Insn::RetCollection(..) => {}

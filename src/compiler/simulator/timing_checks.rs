@@ -512,6 +512,7 @@ impl Simulator {
                     span: crate::ast::Span::dummy(),
                     cov: None,
                     time0_effects: false,
+                    alias_t0_reads: None,
                 }),
                 has_unresolved_reads: false,
                 defer_at_time0: false,
@@ -546,6 +547,15 @@ impl Simulator {
             Some(old) => *old != self.signal_table[sig],
             None => self.signal_table[sig].raw_bits() != (watch.prev_v, watch.prev_x),
         }
+    }
+
+    pub(super) fn timing_watch_transition(&self, w: usize, sig: usize) -> u16 {
+        let watch = &self.timing_watches[w];
+        let old = watch.wide.as_ref().map_or_else(
+            || level(watch.prev_v, watch.prev_x, 0),
+            |value| value.get_bit_code(0).min(2),
+        );
+        timing_edge_bit(old, self.signal_table[sig].get_bit_code(0).min(2))
     }
 
     /// VPI `vpiTchk` objects: the number of timing checks.
@@ -790,16 +800,6 @@ impl Simulator {
             self.timing_watches[w].prev_v = cv;
             self.timing_watches[w].prev_x = cx;
         }
-        for k in 0..self.timing_watches[w].path_srcs.len() {
-            let slot = self.timing_watches[w].path_srcs[k];
-            let now = self.time;
-            if let Some(mp) = self.module_paths.as_mut() {
-                mp.stamp(slot, now);
-            }
-        }
-        if self.time == 0 {
-            return;
-        }
         let bit_levels = |sim: &Self, b: u32| -> (u8, u8) {
             match &old_wide {
                 Some(old) => (
@@ -810,6 +810,16 @@ impl Simulator {
             }
         };
         let (from, to) = bit_levels(self, 0);
+        for k in 0..self.timing_watches[w].path_srcs.len() {
+            let slot = self.timing_watches[w].path_srcs[k];
+            let now = self.time;
+            if let Some(mp) = self.module_paths.as_mut() {
+                mp.stamp(slot, now, timing_edge_bit(from, to));
+            }
+        }
+        if self.time == 0 {
+            return;
+        }
         if from != to {
             let t = (from * 3 + to) as usize;
             for k in 0..self.timing_watches[w].by_tr[t].len() {
@@ -968,11 +978,7 @@ impl Simulator {
         compiler.set_params(&self.module.parameters);
         compiler.set_param_leaf_idx(self.param_leaf_index());
         compiler.set_cast_widths(&self.cast_widths);
-        compiler.set_packed_struct_fields(
-            self.bc_packed_fields
-                .as_ref()
-                .unwrap_or(&self.module.packed_struct_fields),
-        );
+        compiler.set_packed_struct_layouts(&self.packed_struct_layouts);
         compiler.set_packed_elem_widths(&self.module.packed_signal_elem_widths);
         compiler.set_typedefs(&self.module.typedefs, &self.module.typedef_elem_widths);
         compiler.set_typedef_types(&self.module.typedef_types);
@@ -984,6 +990,7 @@ impl Simulator {
         compiler.set_arrays_2d(&self.module.arrays_2d);
         compiler.set_collection_denies(&self.module.dynamic_arrays, &self.module.queue_vars);
         compiler.set_array_first_id(&self.array_first_id);
+        compiler.set_array_nd_first_id(&self.array_nd_first_id);
         compiler.set_string_signals(&self.module.string_signals);
         compiler.set_signal_real(&self.signal_real);
         compiler.top_module_name = Some(self.module.name.clone());

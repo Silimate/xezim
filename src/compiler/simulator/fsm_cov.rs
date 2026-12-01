@@ -1802,7 +1802,7 @@ impl Simulator {
                 // variable over one outside (a reset, a default), then one in
                 // the state process over one in the next-state logic, then
                 // the last in the source.
-                let mut best: BTreeMap<(u32, u32), ((bool, bool, usize), Span, Span)> =
+                let mut best: BTreeMap<(u32, u32), ((bool, bool, u32), Span, Span)> =
                     BTreeMap::new();
                 // The transitions some assignment outside a reset branch
                 // makes (see `reset_branch`).
@@ -2049,10 +2049,10 @@ impl Simulator {
         let mut by: HashMap<String, Vec<Option<usize>>> = HashMap::default();
         let mut tested = HashSet::default();
         for ca in &self.module.continuous_assigns {
-            if let (Some(n), Some(_)) = (whole(&ca.lhs), &ca.origin) {
+            if let (Some(n), Some(_)) = (whole(&ca.lhs_expr()), ca.origin()) {
                 by.entry(n.to_string()).or_default().push(None);
             }
-            tests(&ca.rhs, "", &mut tested);
+            tests(&ca.rhs_expr(), "", &mut tested);
         }
         for (k, p) in self.module.pending_cont_assign.iter().enumerate() {
             if let (Some(n), Some(_)) = (whole(&p.lhs_source), p.origin_span) {
@@ -2077,15 +2077,15 @@ impl Simulator {
                 .module
                 .continuous_assigns
                 .iter()
-                .find(|ca| whole(&ca.lhs) == Some(n) && ca.origin.is_some())
-                .map(|ca| (ca.rhs.clone(), ca.origin.as_ref().unwrap().0)),
+                .find(|ca| whole(&ca.lhs_expr()) == Some(n) && ca.origin().is_some())
+                .map(|ca| (ca.rhs_expr().into_owned(), ca.origin().unwrap().0)),
             [Some(k)] => {
                 let ca = self.module.pending_cont_assign[*k]
                     .clone()
                     .materialize(&self.module.parameters);
-                (whole(&ca.lhs) == Some(n)).then_some(())?;
-                let span = ca.origin.as_ref()?.0;
-                Some((ca.rhs, span))
+                (whole(&ca.lhs_expr()) == Some(n)).then_some(())?;
+                let span = ca.origin()?.0;
+                Some((ca.rhs_expr().into_owned(), span))
             }
             _ => None,
         }
@@ -2506,7 +2506,7 @@ impl Simulator {
                 next: f.next.clone(),
                 file,
                 line,
-                start: f.span.start,
+                start: f.span.start as usize,
                 states: f
                     .states
                     .iter()

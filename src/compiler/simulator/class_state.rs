@@ -164,9 +164,9 @@ pub(super) struct ClassMemberNames {
     pub(super) ident_slow_first: std::cell::OnceCell<[bool; 256]>,
 }
 
-/// A foreach index variable's outer state, restored when the loop exits:
+/// A foreach/for index variable's outer state, restored when the loop exits:
 /// (name, value, lived in a frame, typedef binding, trusted mark, packed
-/// struct layout).
+/// struct layout, (width, signed), shadowed vif frame alias).
 pub(super) type LoopVarSnapshot = (
     String,
     Option<Value>,
@@ -175,6 +175,7 @@ pub(super) type LoopVarSnapshot = (
     bool,
     Option<Vec<(String, u32, u32)>>,
     (Option<u32>, bool),
+    Option<String>,
 );
 
 /// `instance_assoc_member`'s class-only verdict for a bare name inside a
@@ -331,9 +332,8 @@ pub(super) fn atom_type_keyword_width(name: &str) -> Option<u32> {
 }
 
 /// IEEE 1800-2017 §18.4: where a member of an aggregate (struct/union) CLASS
-/// property actually lives. Class properties are cells in `heap[h].properties`,
-/// not signals, so member access has to be routed here rather than through the
-/// flat-signal struct paths.
+/// property actually lives. The layout may use the object heap or the
+/// instance-scoped signal store.
 #[derive(Debug, Clone)]
 pub(super) enum ClassAggRef {
     /// Member of a PACKED struct/union — a bit slice `[off +: w]` of the
@@ -353,6 +353,8 @@ pub(super) enum ClassAggRef {
     },
     /// Member of an UNPACKED struct — its own cell, keyed `<prop>.<member>`.
     Unpacked { handle: usize, key: String, w: u32 },
+    /// Member of a fully indexed multidimensional fixed struct array.
+    Flat { handle: usize, key: String, w: u32 },
     /// A bit SLICE of one per-instance cell of an unpacked-struct property
     /// member: `[off +: w]` of the cell's `cell_w` bits. This is how a
     /// PACKED-ARRAY member of an unpacked struct is addressed (the whole

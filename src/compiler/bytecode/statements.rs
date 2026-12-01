@@ -142,7 +142,7 @@ impl<'a> BytecodeCompiler<'a> {
     /// struct variable.
     /// True when `name` is a register-bound local, a formal or a local
     /// collection of the code being compiled, or a member of one (`name.m`).
-    fn names_local(&self, name: &str) -> bool {
+    pub(super) fn names_local(&self, name: &str) -> bool {
         let member = format!("{name}.");
         self.local_var_regs
             .keys()
@@ -151,6 +151,94 @@ impl<'a> BytecodeCompiler<'a> {
             || self.local_coll_names.contains(name)
             || self.decl_local_regs.contains(name)
             || self.process_local_names.contains(name)
+    }
+
+    /// Recursively match an assignment pattern `items` onto flattened unpacked-struct
+    /// `(member_path, leaf_index)` entries in declaration order, yielding the RHS
+    /// expression for each leaf. Returns `None` on unsupported keys (`Typed`,
+    /// `Keyed`, sub-struct non-pattern expressions, missing/duplicate keys).
+    fn match_unpacked_pattern_leaves<'e>(
+        leaves: &[(&str, usize)],
+        items: &'e [crate::ast::expr::AssignmentPatternItem],
+    ) -> Option<Vec<(usize, &'e Expression)>> {
+        use crate::ast::expr::AssignmentPatternItem as API;
+        enum PatGroup<'s> {
+            Leaf(&'s str, usize),
+            Sub(&'s str, Vec<(&'s str, usize)>),
+        }
+        if leaves.is_empty() {
+            return None;
+        }
+        let mut groups: Vec<PatGroup<'_>> = Vec::new();
+        for &(path, idx) in leaves {
+            if let Some((head, tail)) = path.split_once('.') {
+                if let Some(PatGroup::Sub(prev, list)) = groups.last_mut()
+                    && *prev == head
+                {
+                    list.push((tail, idx));
+                } else {
+                    groups.push(PatGroup::Sub(head, vec![(tail, idx)]));
+                }
+            } else {
+                groups.push(PatGroup::Leaf(path, idx));
+            }
+        }
+        let mut group_exprs: Vec<&'e Expression> = Vec::with_capacity(groups.len());
+        if let Some(parts) =
+            crate::compiler::elaborate::struct_pattern_replication(items, groups.len())
+        {
+            group_exprs.extend(parts);
+        } else if items.iter().all(|it| matches!(it, API::Ordered(_))) {
+            if items.len() != groups.len() {
+                return None;
+            }
+            group_exprs.extend(items.iter().map(|it| it.expr()));
+        } else {
+            let group_names: Vec<&str> = groups
+                .iter()
+                .map(|g| match g {
+                    PatGroup::Leaf(n, _) | PatGroup::Sub(n, _) => *n,
+                })
+                .collect();
+            let mut default_expr: Option<&'e Expression> = None;
+            let mut named_hits: Vec<Option<&'e Expression>> = vec![None; groups.len()];
+            for it in items {
+                match it {
+                    API::Default(v) => default_expr = Some(v),
+                    API::Named(id, v) => {
+                        let pos = group_names.iter().position(|n| *n == id.ident.name)?;
+                        if named_hits[pos].replace(v).is_some() {
+                            return None;
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            for hit in named_hits {
+                group_exprs.push(hit.or(default_expr)?);
+            }
+        }
+        let mut out = Vec::with_capacity(leaves.len());
+        for (g, expr) in groups.into_iter().zip(group_exprs) {
+            match g {
+                PatGroup::Leaf(_, idx) => out.push((idx, expr)),
+                PatGroup::Sub(_, sub_leaves) => {
+                    let mut inner = expr;
+                    loop {
+                        match &inner.kind {
+                            ExprKind::Paren(x) => inner = x,
+                            ExprKind::TypedPattern { pattern, .. } => inner = pattern,
+                            _ => break,
+                        }
+                    }
+                    let ExprKind::AssignmentPattern(sub_items) = &inner.kind else {
+                        return None;
+                    };
+                    out.extend(Self::match_unpacked_pattern_leaves(&sub_leaves, sub_items)?);
+                }
+            }
+        }
+        Some(out)
     }
 
     fn compile_unpacked_struct_copy(&mut self, stmt: &Statement) -> Option<bool> {
@@ -164,6 +252,11 @@ impl<'a> BytecodeCompiler<'a> {
             } => (lvalue, rvalue, Some(delay)),
             _ => return None,
         };
+        // §10.4.2: parentheses preserve the struct value and its leaves.
+        let mut rvalue = rvalue;
+        while let ExprKind::Paren(inner) = &rvalue.kind {
+            rvalue = inner;
+        }
         // `lookup_signal_id` falls back from `<scope>.<n>` to outer names. A
         // struct declared in an inner scope may have member leaves but no
         // container signal, so an outer hit can be an unrelated struct of
@@ -203,32 +296,126 @@ impl<'a> BytecodeCompiler<'a> {
             return Some(false);
         };
         let dst = map.get(&dst)?;
-        // §7.2 / §13.5: project an automatic scalar-member constructor to
-        // registers, then scatter. The destination may also be an actual.
-        if nb_delay.is_none()
+        if dst.is_empty() {
+            return Some(false);
+        }
+        let simple_nba = nb_delay.is_some_and(|d| d.is_none());
+        // §7.2 / §13.5: compile a pure struct-returning call ONCE (via
+        // multi-output `struct_sra`) and scatter its output registers across
+        // the destination leaf signals.
+        if (nb_delay.is_none() || simple_nba)
             && let ExprKind::Call { func, args } = &rvalue.kind
         {
-            let ExprKind::Ident(h) = &func.kind else { return Some(false); };
-            let [segment] = h.path.as_slice() else { return Some(false); };
-            let constructor = self.scoped_callee_name(segment.name.name.clone())
-                .and_then(|name| self.functions?.get(&name));
-            if !constructor.is_some_and(|f| super::struct_sra::projectable_constructor(f, args)) {
+            let leaves: Option<Vec<_>> = dst
+                .iter()
+                .map(|(member, leaf)| {
+                    let id = self.signal_name_to_id.get(leaf.as_str()).copied()?;
+                    Some((member.clone(), id, *self.signal_widths.get(id)?))
+                })
+                .collect();
+            let Some(leaves) = leaves else {
                 return Some(false);
-            }
-            let leaves: Option<Vec<_>> = dst.iter().map(|(member, leaf)| {
-                let id = self.signal_name_to_id.get(leaf.as_str()).copied()?;
-                Some((member.clone(), id, *self.signal_widths.get(id)?))
-            }).collect();
-            let Some(leaves) = leaves else { return Some(false); };
+            };
+            let start = self.insns.len();
+            let start_reg = self.next_reg;
+            let saved_reason = self.bail_reason;
+            let Some(outputs) = self.compile_struct_call_multi(func, args) else {
+                self.truncate_insns(start);
+                self.next_reg = start_reg;
+                self.bail_reason = saved_reason;
+                return Some(false);
+            };
             let mut writes = Vec::with_capacity(leaves.len());
             for (member, id, width) in leaves {
-                let Some(value) = self.compile_struct_member_call(func, args, &member) else {
+                let Some((_, out_reg, _, _)) = outputs.iter().find(|(m, _, _, _)| *m == member)
+                else {
+                    self.truncate_insns(start);
+                    self.next_reg = start_reg;
+                    self.bail_reason = saved_reason;
                     return Some(false);
                 };
-                writes.push(Insn::BlockingAssign(as_sig_id(id), value, width));
+                writes.push(if nb_delay.is_none() {
+                    Insn::BlockingAssign(as_sig_id(id), *out_reg, width)
+                } else {
+                    Insn::NbaAssign(as_sig_id(id), *out_reg, width)
+                });
             }
             for insn in writes {
                 self.emit(insn);
+            }
+            return Some(true);
+        }
+        // §10.9.2 / §7.2: compile unpacked-struct `'{...}` assignment
+        // patterns (ordered, named, nested, default, swap) directly into
+        // leaf register evaluations followed by leaf stores.
+        let pat_inner = rvalue.peel_typed_pattern();
+        if (nb_delay.is_none() || simple_nba)
+            && let ExprKind::AssignmentPattern(items) = &pat_inner.kind
+        {
+            let leaf_meta: Option<Vec<_>> = dst
+                .iter()
+                .map(|(member, leaf)| {
+                    if self.string_signals.is_some_and(|s| s.contains(leaf.as_str())) {
+                        return None;
+                    }
+                    let id = self.signal_name_to_id.get(leaf.as_str()).copied()?;
+                    let w = *self.signal_widths.get(id)?;
+                    if w == 0 {
+                        return None;
+                    }
+                    let is_real = self.signal_real.and_then(|r| r.get(id).copied()).unwrap_or(false);
+                    let is_ts = self
+                        .signal_two_state
+                        .and_then(|t| t.get(id).copied())
+                        .unwrap_or(false);
+                    Some((member.as_str(), id, w, is_real, is_ts))
+                })
+                .collect();
+            let Some(leaf_meta) = leaf_meta else {
+                return Some(false);
+            };
+            let indexed_paths: Vec<(&str, usize)> = leaf_meta
+                .iter()
+                .enumerate()
+                .map(|(i, (m, ..))| (*m, i))
+                .collect();
+            let Some(matched) = Self::match_unpacked_pattern_leaves(&indexed_paths, items) else {
+                return Some(false);
+            };
+            if matched.len() != leaf_meta.len() {
+                return Some(false);
+            }
+            let start = self.insns.len();
+            let start_reg = self.next_reg;
+            let saved_reason = self.bail_reason;
+            let mut writes: Vec<(usize, RegId, u32)> = Vec::with_capacity(matched.len());
+            for (idx, rhs_expr) in matched {
+                let &(_, id, w, is_real, is_ts) = &leaf_meta[idx];
+                let Some(src_reg) = self.compile_expr(rhs_expr, if is_real { 0 } else { w }) else {
+                    self.truncate_insns(start);
+                    self.next_reg = start_reg;
+                    self.bail_reason = saved_reason;
+                    return Some(false);
+                };
+                let tmp = self.alloc_reg();
+                self.emit(Insn::Move(tmp, src_reg));
+                if is_real {
+                    self.emit_to_real(tmp);
+                } else {
+                    self.emit_real_to_int_fit(tmp, rhs_expr, w);
+                    self.emit(Insn::Resize(tmp, w));
+                    if is_ts {
+                        self.emit(Insn::DropXz(tmp));
+                    }
+                }
+                writes.push((id, tmp, w));
+            }
+            for (id, reg, width) in writes {
+                self.emit(if nb_delay.is_none() {
+                    Insn::BlockingAssign(as_sig_id(id), reg, width)
+                } else {
+                    Insn::NbaAssign(as_sig_id(id), reg, width)
+                });
             }
             return Some(true);
         }
@@ -300,6 +487,102 @@ impl<'a> BytecodeCompiler<'a> {
             _ => return false,
         };
         Simulator::select_mentions_dollar(target)
+    }
+
+    /// §11.4.2: an increment or decrement statement in a module process
+    /// (`q[0].cnt--;`, `lane_bits[k]++;`) behaves as the blocking assignment
+    /// `x = x + 1` (`x - 1`), so it compiles through exactly that assignment
+    /// whenever its target does. Only an operand without side effects
+    /// qualifies, since the lowering evaluates it twice. Returns false with
+    /// nothing emitted when the assignment does not compile.
+    pub(super) fn compile_incdec_as_assign(
+        &mut self,
+        operand: &Expression,
+        op: BinaryOp,
+        span: crate::ast::Span,
+    ) -> bool {
+        if self.method_mode || !Self::incdec_operand_pure(operand) {
+            return false;
+        }
+        let one = Expression::new(
+            ExprKind::Number(crate::ast::expr::NumberLiteral::Integer {
+                size: None,
+                signed: true,
+                base: crate::ast::expr::NumberBase::Decimal,
+                value: "1".to_string(),
+                cached_val: crate::ast::cache::LiteralCache::new(None),
+            }),
+            span,
+        );
+        let rvalue = Expression::new(
+            ExprKind::Binary {
+                op,
+                left: Box::new(operand.clone()),
+                right: Box::new(one),
+            },
+            span,
+        );
+        let assign = Statement::new(
+            StatementKind::BlockingAssign {
+                lvalue: operand.clone(),
+                rvalue,
+            },
+            span,
+        );
+        let start = self.insns.len();
+        let start_reg = self.next_reg;
+        let saved_reason = self.bail_reason;
+        let saved_mute = std::mem::replace(&mut self.fallback_trace_muted, true);
+        // An assignment that only compiled as its own interpreter fallback is
+        // no gain: the caller falls the original statement back instead.
+        let compiled = self.compile_stmt_strict(&assign)
+            && !self.register_overflow
+            && !self.insns[start..]
+                .iter()
+                .any(|i| matches!(i, Insn::StmtFallback(..)));
+        self.fallback_trace_muted = saved_mute;
+        if compiled {
+            return true;
+        }
+        self.truncate_insns(start);
+        self.next_reg = start_reg;
+        self.bail_reason = saved_reason;
+        false
+    }
+
+    /// An increment/decrement operand that can be read and written as two
+    /// separate evaluations: names, constant or name-valued selects and
+    /// member selects, with no call, assignment or nested increment.
+    fn incdec_operand_pure(e: &Expression) -> bool {
+        match &e.kind {
+            ExprKind::Ident(h) => h
+                .path
+                .iter()
+                .all(|seg| seg.selects.iter().all(Self::incdec_operand_pure)),
+            ExprKind::Number(_) => true,
+            ExprKind::Paren(inner) => Self::incdec_operand_pure(inner),
+            ExprKind::MemberAccess { expr, .. } => Self::incdec_operand_pure(expr),
+            ExprKind::Index { expr, index } => {
+                Self::incdec_operand_pure(expr) && Self::incdec_operand_pure(index)
+            }
+            ExprKind::RangeSelect {
+                expr, left, right, ..
+            } => {
+                Self::incdec_operand_pure(expr)
+                    && Self::incdec_operand_pure(left)
+                    && Self::incdec_operand_pure(right)
+            }
+            ExprKind::Unary { op, operand } => {
+                !matches!(
+                    op,
+                    UnaryOp::PreIncr | UnaryOp::PostIncr | UnaryOp::PreDecr | UnaryOp::PostDecr
+                ) && Self::incdec_operand_pure(operand)
+            }
+            ExprKind::Binary { left, right, .. } => {
+                Self::incdec_operand_pure(left) && Self::incdec_operand_pure(right)
+            }
+            _ => false,
+        }
     }
 
     fn compile_stmt_strict(&mut self, stmt: &Statement) -> bool {
@@ -455,6 +738,9 @@ impl<'a> BytecodeCompiler<'a> {
                     let arg_start = self.alloc_reg();
                     for _ in 1..items.len() {
                         self.alloc_reg();
+                    }
+                    if self.register_overflow {
+                        return false;
                     }
                     for (i, item) in items.iter().enumerate() {
                         let crate::ast::expr::AssignmentPatternItem::Ordered(item) = item else {
@@ -624,6 +910,14 @@ impl<'a> BytecodeCompiler<'a> {
                 // silently dropped (issue #160).
                 if Self::is_intra_timing_marker(rvalue) {
                     self.bail("nba_intra_timing");
+                    return self.emit_fallback(stmt);
+                }
+                // Unpacked copies snapshot the RHS and schedule one update
+                // per element. The scalar NBA instructions cannot do that.
+                if self.names_unpacked_collection(lvalue)
+                    || self.names_unpacked_collection(rvalue)
+                {
+                    self.bail("nba_unpacked_collection");
                     return self.emit_fallback(stmt);
                 }
                 let width = self.infer_lhs_width(lvalue);
@@ -1218,6 +1512,9 @@ impl<'a> BytecodeCompiler<'a> {
                             self.truncate_insns(start);
                             self.next_reg = start_reg;
                         }
+                        if self.compile_incdec_as_assign(operand, BinaryOp::Add, stmt.span) {
+                            return true;
+                        }
                         self.bail("Expr_PreIncr");
                         return self.emit_fallback(stmt);
                     }
@@ -1275,6 +1572,9 @@ impl<'a> BytecodeCompiler<'a> {
                             }
                             self.truncate_insns(start);
                             self.next_reg = start_reg;
+                        }
+                        if self.compile_incdec_as_assign(operand, BinaryOp::Sub, stmt.span) {
+                            return true;
                         }
                         self.bail("Expr_PreDecr");
                         return self.emit_fallback(stmt);
@@ -1546,7 +1846,11 @@ impl<'a> BytecodeCompiler<'a> {
                             data_type,
                             name,
                             init,
-                        } if self.for_body_is_simple(body) && !self.stmt_touches_reg_bank(body) => {
+                        } if (self.for_body_is_simple(body)
+                            || (self.fold_const_i64(init).is_none()
+                                && self.for_body_is_simple_with(body, true)))
+                            && !self.stmt_touches_reg_bank(body) =>
+                        {
                             // §12.7.1: `for (int i = ...)` — the loop var
                             // lives in a VM REGISTER (it has no signal).
                             // Body/step reads resolve through local_var_regs,
@@ -1692,7 +1996,15 @@ impl<'a> BytecodeCompiler<'a> {
                 } else {
                     None
                 };
-                if !self.compile_stmt(body_to_compile) {
+                let bounds = self.proven_loop_index(init, condition.as_ref(), step, body_to_compile);
+                if let Some((reg, range)) = bounds {
+                    self.loop_index_bounds.insert(reg, range);
+                }
+                let compiled = self.compile_stmt(body_to_compile);
+                if let Some((reg, _)) = bounds {
+                    self.loop_index_bounds.remove(&reg);
+                }
+                if !compiled {
                     // Bail path — pop patches so they don't leak.
                     self.loop_break_patches.pop();
                     self.loop_continue_patches.pop();

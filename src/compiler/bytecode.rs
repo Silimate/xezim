@@ -712,6 +712,10 @@ pub struct BytecodeCompiler<'a> {
     signal_two_state: Option<&'a [bool]>,
     arrays: &'a HashMap<String, (i64, i64, u32)>,
     array_first_id: Option<&'a HashMap<Arc<str>, (usize, i64, i64)>>,
+    /// First cell id and shape of each 2-D/N-D unpacked array
+    /// (`Simulator::array_nd_first_id`). A packed-memory array has no
+    /// element names in `signal_name_to_id`, only this entry.
+    array_nd_first_id: Option<&'a HashMap<Arc<str>, (usize, Vec<(i64, i64)>)>>,
     widths: &'a dyn SignalWidthLookup,
     pub bail_reason: Option<&'static str>,
     /// When true, unsupported statements emit `StmtFallback` instead of
@@ -925,6 +929,9 @@ pub struct BytecodeCompiler<'a> {
     /// variables, statics) are unresolvable storage for the compiled block
     /// — any read of one declines the whole body (see the Ident arm).
     free_function_mode: bool,
+    /// Set while a trial lowering runs whose fallbacks may be rolled back
+    /// (`compile_incdec_as_assign`): `XEZIM_FALLBACK_SITES` stays quiet.
+    fallback_trace_muted: bool,
     /// §26.3: the package that declares the subroutine or class being
     /// compiled in method mode, and the table holding its `pkg::name`
     /// parameters.
@@ -1042,6 +1049,8 @@ pub struct BytecodeCompiler<'a> {
     /// inside such a loop silently reads the loop var as X. Any unsupported
     /// construct must instead fail the whole loop back to the AST path.
     reg_var_loop_depth: u32,
+    /// Ranges of active register-backed loop counters proven unmodified in the body.
+    loop_index_bounds: HashMap<RegId, (i64, i64)>,
     /// class-perf Step 9d: number of runtime key slots this compiled block
     /// needs — one per `foreach` over a member collection. The arena itself
     /// lives on the Simulator (swapped per method run so nested compiled
@@ -1177,7 +1186,7 @@ pub struct BytecodeCompiler<'a> {
     /// the default bit-select-write (`BlockingAssignBitDyn`) which only sets
     /// bit `i` and silently drops the upper bits. Set via
     /// `set_packed_elem_widths`.
-    packed_elem_widths: Option<&'a HashMap<String, u32>>,
+    packed_elem_widths: Option<&'a xezim_core::shared_names::SharedNameMap<u32>>,
     /// Declared element width of each associative array (§10.7). Without it an
     /// assoc lvalue fell through `infer_lhs_width` to the 1-bit "bit-select on
     /// a plain packed signal" default, so a compiled `aa[k] <= v` truncated the
@@ -1197,7 +1206,11 @@ pub struct BytecodeCompiler<'a> {
     /// `(idx - low_bound) * elem_w` for a DESCENDING range — the plain
     /// `idx * elem_w` is only correct for a normalized `[N-1:0]` range and
     /// mis-places (or drops) elements of e.g. `[2:1]` or an ascending `[0:1]`.
-    packed_full_dims: Option<&'a HashMap<String, Vec<(i64, i64)>>>,
+    unpacked_decl_dims: Option<&'a xezim_core::shared_names::SharedSliceMap<(i64, i64)>>,
+    arrays_nd: Option<&'a HashMap<String, (Vec<(i64, i64)>, u32)>>,
+    coll_shapes: Option<&'a HashMap<String, crate::compiler::elaborate::CollShape>>,
+    descending_arrays: Option<&'a HashSet<String>>,
+    packed_full_dims: Option<&'a xezim_core::shared_names::SharedSliceMap<(i64, i64)>>,
     /// Declared variable types, for the type a pattern assigned to a
     /// variable takes (§10.8).
     var_decl_types: Option<&'a xezim_core::decl_types::DeclTypeMap>,
@@ -1207,7 +1220,7 @@ pub struct BytecodeCompiler<'a> {
     /// Declared types of explicitly typed value parameters.
     param_decl_types: Option<&'a xezim_core::decl_types::ParamDeclTypeMap>,
     /// Ports collapsed onto the nets they connect, formal to actual.
-    port_aliases: Option<&'a HashMap<String, String>>,
+    port_aliases: Option<&'a xezim_core::shared_names::SharedNameMap<xezim_core::shared_names::SharedName>>,
     /// Stack of pending `break` jump-target patches, one entry per enclosing
     /// loop. When the loop's end address is known we rewrite each `Jump(0)`
     /// at these insn-indices to the loop-exit address. LRM §12.7.
@@ -1281,19 +1294,16 @@ pub struct BytecodeCompiler<'a> {
     /// `collection_store_denied`); their READS are unaffected.
     dynamic_arrays: Option<&'a HashSet<String>>,
     queue_vars: Option<&'a HashSet<String>>,
-    /// Packed-struct field layout: container name → ordered
-    /// `(member, lsb_offset, width)`. Lets a member-write LHS like
-    /// `s.m0` (parsed as a 2-segment `Ident(["<scope>.s", "m0"])` after
-    /// submodule inlining) compile to a constant bit-range write into the
-    /// container signal, instead of bailing to the AST interpreter — where
-    /// its read dependency would resolve bare-first to the wrong (top-scope)
-    /// input and never re-trigger when the real scoped input changes. Set via
-    /// `set_packed_struct_fields`.
-    packed_struct_fields: Option<&'a HashMap<String, Vec<(String, u32, u32)>>>,
+    /// Interned packed-struct field layouts: container name → `Arc<StructLayout>`.
+    /// Lets a member-write LHS like `s.m0` (or `s.e[1].dw[0].value`) compile
+    /// to a constant bit-range write in O(1) without scanning `Vec` entries,
+    /// while skipping `is_mixed` layouts cleanly. Set via `set_packed_struct_layouts`.
+    packed_struct_layouts: Option<&'a HashMap<String, Arc<super::struct_layout::StructLayout>>>,
 }
 
 /// Where `packed_path_dyn_range` places a store in its root signal.
 enum PackedPathTarget {
+    Ignore,
     /// `width` bits from the bit in register `lo`.
     Range(RegId, u32),
     /// A part-select with a run-time base, which may run past either end of
@@ -1336,6 +1346,7 @@ impl<'a> BytecodeCompiler<'a> {
             signal_two_state: None,
             arrays,
             array_first_id: None,
+            array_nd_first_id: None,
             widths,
             bail_reason: None,
             allow_ast_fallback: false,
@@ -1387,6 +1398,7 @@ impl<'a> BytecodeCompiler<'a> {
             method_result_is_string: false,
             method_ret_is_collection: false,
             free_function_mode: false,
+            fallback_trace_muted: false,
             method_pkg: None,
             method_pkg_imports: None,
             inline_pkg_stack: Vec::new(),
@@ -1407,6 +1419,7 @@ impl<'a> BytecodeCompiler<'a> {
             local_kinds: HashMap::default(),
             inline_foreign: 0,
             reg_var_loop_depth: 0,
+            loop_index_bounds: HashMap::default(),
             allow_expr_fallback: false,
             cov_fallback: false,
             tasks: None,
@@ -1445,6 +1458,10 @@ impl<'a> BytecodeCompiler<'a> {
             packed_elem_widths: None,
             assoc_elem_widths: None,
             assoc_arrays: None,
+            unpacked_decl_dims: None,
+            arrays_nd: None,
+            coll_shapes: None,
+            descending_arrays: None,
             packed_full_dims: None,
             var_decl_types: None,
             typedef_unpacked_dims: None,
@@ -1468,7 +1485,7 @@ impl<'a> BytecodeCompiler<'a> {
             arrays_2d: None,
             dynamic_arrays: None,
             queue_vars: None,
-            packed_struct_fields: None,
+            packed_struct_layouts: None,
         }
     }
 
@@ -1484,8 +1501,11 @@ impl<'a> BytecodeCompiler<'a> {
         }
     }
 
-    pub fn set_packed_struct_fields(&mut self, f: &'a HashMap<String, Vec<(String, u32, u32)>>) {
-        self.packed_struct_fields = Some(f);
+    pub(crate) fn set_packed_struct_layouts(
+        &mut self,
+        f: &'a HashMap<String, Arc<super::struct_layout::StructLayout>>,
+    ) {
+        self.packed_struct_layouts = Some(f);
     }
 
     pub fn set_string_signals(&mut self, s: &'a HashSet<String>) {
@@ -1528,6 +1548,13 @@ impl<'a> BytecodeCompiler<'a> {
         self.array_first_id = Some(arrays);
     }
 
+    pub fn set_array_nd_first_id(
+        &mut self,
+        arrays: &'a HashMap<Arc<str>, (usize, Vec<(i64, i64)>)>,
+    ) {
+        self.array_nd_first_id = Some(arrays);
+    }
+
     pub fn set_params(&mut self, params: &'a HashMap<String, Value>) {
         self.params = Some(params);
     }
@@ -1536,7 +1563,10 @@ impl<'a> BytecodeCompiler<'a> {
         self.param_leaf_idx = Some(idx);
     }
 
-    pub fn set_packed_elem_widths(&mut self, w: &'a HashMap<String, u32>) {
+    pub fn set_packed_elem_widths(
+        &mut self,
+        w: &'a xezim_core::shared_names::SharedNameMap<u32>,
+    ) {
         self.packed_elem_widths = Some(w);
     }
 
@@ -1581,7 +1611,29 @@ impl<'a> BytecodeCompiler<'a> {
         self.assoc_arrays = Some(a);
     }
 
-    pub fn set_packed_full_dims(&mut self, d: &'a HashMap<String, Vec<(i64, i64)>>) {
+    pub fn set_unpacked_decl_dims(
+        &mut self,
+        d: &'a xezim_core::shared_names::SharedSliceMap<(i64, i64)>,
+    ) {
+        self.unpacked_decl_dims = Some(d);
+    }
+
+    pub fn set_arrays_nd(&mut self, m: &'a HashMap<String, (Vec<(i64, i64)>, u32)>) {
+        self.arrays_nd = Some(m);
+    }
+
+    pub fn set_coll_shapes(&mut self, s: &'a HashMap<String, crate::compiler::elaborate::CollShape>) {
+        self.coll_shapes = Some(s);
+    }
+
+    pub fn set_descending_arrays(&mut self, d: &'a HashSet<String>) {
+        self.descending_arrays = Some(d);
+    }
+
+    pub fn set_packed_full_dims(
+        &mut self,
+        d: &'a xezim_core::shared_names::SharedSliceMap<(i64, i64)>,
+    ) {
         self.packed_full_dims = Some(d);
     }
 
@@ -1589,7 +1641,10 @@ impl<'a> BytecodeCompiler<'a> {
         self.var_decl_types = Some(t);
     }
 
-    pub fn set_port_aliases(&mut self, a: &'a HashMap<String, String>) {
+    pub fn set_port_aliases(
+        &mut self,
+        a: &'a xezim_core::shared_names::SharedNameMap<xezim_core::shared_names::SharedName>,
+    ) {
         self.port_aliases = Some(a);
     }
 
@@ -1729,7 +1784,7 @@ impl<'a> BytecodeCompiler<'a> {
         r
     }
 
-    fn emit(&mut self, insn: Insn) {
+    pub(crate) fn emit(&mut self, insn: Insn) {
         self.insns.push(insn);
     }
 
@@ -1861,10 +1916,12 @@ impl<'a> BytecodeCompiler<'a> {
         // c910, that slack stacks into double-digit MB; one
         // `shrink_to_fit` per finish reclaims it.
         self.insns.shrink_to_fit();
+        // A dynamic element store runs the interpreter's store: as opaque to
+        // the signal-level analyses as a statement fallback.
         let has_fallback = self
             .insns
             .iter()
-            .any(|i| matches!(i, Insn::StmtFallback(..)));
+            .any(|i| matches!(i, Insn::StmtFallback(..) | Insn::StoreDynElem(..)));
         // Any signal written nonblockingly twice — counting the partial forms,
         // since `v[3:0] <= ..; v <= ..` is the same hazard as two whole writes.
         let mut nba_targets: Vec<u32> = Vec::new();
@@ -2262,15 +2319,5 @@ impl crate::compiler::packed_assignment_pattern_plan::PatternTypeResolver
             return hit;
         }
         None
-    }
-}
-
-/// §20.8.1: the ceiling of the base-2 logarithm, with `$clog2(0)` and
-/// `$clog2(1)` both 0 (the interpreter's `$clog2`).
-fn clog2_u64(v: u64) -> u32 {
-    if v <= 1 {
-        0
-    } else {
-        64 - (v - 1).leading_zeros()
     }
 }

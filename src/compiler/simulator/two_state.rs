@@ -435,7 +435,31 @@ impl Simulator {
                 &mut self.ts_comb
             };
             slots[eidx] = match lowered {
-                Some(ts) => TsSlot::Yes(std::sync::Arc::new(ts)),
+                Some(ts) => {
+                    if edge
+                        && ts.insns.len() <= TS_HDR_LEN_MAX
+                        && ts.num_regs <= u16::MAX as u32
+                        && self.ts_edge_arena.len() < (u32::MAX as usize - ts.insns.len())
+                    {
+                        if self.ts_edge_hdr.len() <= eidx {
+                            self.ts_edge_hdr.resize(eidx + 1, TsHdr::default());
+                        }
+                        let off = self.ts_edge_arena.len() as u32;
+                        self.ts_edge_arena.extend(ts.insns.iter().cloned());
+                        let kind = Self::ts_kind_of(&ts);
+                        self.ts_edge_hdr[eidx] = TsHdr {
+                            off,
+                            len_kind: (ts.insns.len() as u16)
+                                | ((kind as u16) << TS_HDR_KIND_SHIFT),
+                            num_regs: ts.num_regs as u16,
+                        };
+                        if self.ts_edge_hdr_tsx.len() <= eidx {
+                            self.ts_edge_hdr_tsx.resize(eidx + 1, 0);
+                        }
+                        self.ts_edge_hdr_tsx[eidx] = ts.tsx as u8;
+                    }
+                    TsSlot::Yes(std::sync::Arc::new(ts))
+                }
                 None => TsSlot::No,
             };
             if !edge && matches!(self.ts_comb[eidx], TsSlot::Yes(_)) {
@@ -471,6 +495,11 @@ impl Simulator {
                     &mut self.ts_comb
                 };
                 slots[eidx] = TsSlot::No;
+                if edge {
+                    if let Some(h) = self.ts_edge_hdr.get_mut(eidx) {
+                        h.len_kind = 0;
+                    }
+                }
             }
         }
         ok
@@ -566,6 +595,12 @@ impl Simulator {
                     return;
                 };
                 rec.slot = Some(std::mem::replace(sl, TsSlot::No));
+                if let Some(h) = self.ts_edge_hdr.get_mut(idx) {
+                    if h.len_kind != 0 {
+                        rec.len_kind = h.len_kind;
+                        h.len_kind = 0;
+                    }
+                }
             }
         }
         // XEZIM_TS_DBG: which streams sleep, by opcode set (census input).
@@ -690,6 +725,11 @@ impl Simulator {
                     if let (Some(sl), Some(slot)) = (self.ts_edge.get_mut(idx), rec.slot) {
                         *sl = slot;
                     }
+                    if rec.len_kind != 0 {
+                        if let Some(h) = self.ts_edge_hdr.get_mut(idx) {
+                            h.len_kind = rec.len_kind;
+                        }
+                    }
                 }
             }
         }
@@ -801,66 +841,126 @@ impl Simulator {
 
     pub(super) const TS_SLICE_TRANSFER: u8 = 5;
     pub(super) const TS_MUX_STREAM: u8 = 6;
+    pub(super) const TS_AND_EQ: u8 = 7;
+    pub(super) const TS_AND_BIT: u8 = 8;
+    pub(super) const TS_AND2: u8 = 9;
+    pub(super) const TS_OR2: u8 = 10;
+    pub(super) const TS_EQ_STORE: u8 = 11;
+    pub(super) const TS_REPL_MASK: u8 = 12;
+    pub(super) const TS_AND_REDOR: u8 = 13;
+    pub(super) const TS_WMUX_STREAM: u8 = 14;
+    pub(super) const TS_WREPL_MASK: u8 = 15;
 
-    /// A lowered conditional whose inputs and one partial write can be
-    /// evaluated without filling a VM register file. The stream starts with
-    /// the existing fused load of the selector and the true arm.
+    /// A lowered conditional (`dst = sel ? yes : no`) whose selector can be
+    /// evaluated first so the unselected arm is never loaded (and may be
+    /// dynamically edge-masked via `TsCtl`).
     pub(super) fn is_mux_stream(insns: &[super::bytecode::TsInsn]) -> bool {
         use super::bytecode::TsInsn::*;
-        matches!(insns, [
-            LoadSigSigRange { dl, d: yes, .. },
-            SigRange { d: no, .. } | SigRangeW { d: no, .. },
-            Sel { d, c, a, b, .. },
-            RangeStore { s, .. } | RangeStoreW { s, .. },
-        ] if dl == c && yes == a && no == b && d == s
-            && dl != yes && dl != no && yes != no)
+        match insns {
+            [
+                LoadSigSigRange { dl, d: yes, .. },
+                LoadSig { d: no, .. } | SigRange { d: no, .. } | SigRangeW { d: no, .. },
+                Sel { d, c, a, b, .. },
+                Store { s, .. } | RangeStore { s, .. } | RangeStoreW { s, .. },
+            ] => dl == c && yes == a && no == b && d == s && dl != yes && dl != no && yes != no,
+            [
+                LoadSig { d: sel, .. },
+                LoadSig { d: yes, .. } | SigRange { d: yes, .. } | SigRangeW { d: yes, .. },
+                LoadSig { d: no, .. } | SigRange { d: no, .. } | SigRangeW { d: no, .. },
+                Sel { d, c, a, b, .. },
+                Store { s, .. } | RangeStore { s, .. } | RangeStoreW { s, .. },
+            ] => {
+                sel == c
+                    && yes == a
+                    && no == b
+                    && d == s
+                    && sel != yes
+                    && sel != no
+                    && yes != no
+            }
+            _ => false,
+        }
     }
 
-    /// Preserve the ordinary stream's X-read bails and range write hooks.
-    /// A bail happens before the only store, so the X-plane fallback can
-    /// execute the unmodified stream.
-    fn exec_mux_stream(&mut self, insns: &[super::bytecode::TsInsn]) -> bool {
+    /// IEEE 1800 §11.4.11: a known selector permits loading only the active arm.
+    #[inline(always)]
+    fn exec_mux_stream(
+        &mut self,
+        insns: &[super::bytecode::TsInsn],
+        eidx: usize,
+        dep_edges: &mut [DepEdge],
+    ) -> bool {
         use super::bytecode::TsInsn::*;
-        let [
-            LoadSigSigRange {
-                sig,
-                sig2,
-                lo,
-                mask,
-                ..
-            },
-            no,
-            Sel { m, .. },
-            store,
-        ] = insns
-        else {
-            unreachable!("lowered mux stream");
+        let (sel_sig, sel_mask, store) = match insns {
+            [
+                LoadSigSigRange { sig, .. },
+                _,
+                Sel { m, .. },
+                st,
+            ]
+            | [LoadSig { sig, .. }, _, _, Sel { m, .. }, st] => (*sig, *m, st),
+            _ => unreachable!("lowered mux stream"),
         };
-        let planes = |id: u32| {
-            self.signal_inline_bits.get(id as usize).map_or_else(
-                || self.signal_table[id as usize].raw_bits(),
-                |bits| (bits[0], bits[1]),
-            )
-        };
-        let (selector, sx) = planes(*sig);
-        let (yes, yx) = planes(*sig2);
-        let yes = (yes >> lo) & mask;
-        let (no, nx) = match *no {
-            SigRange { sig, lo, mask, .. } => {
-                let (value, unknown) = planes(sig);
-                ((value >> lo) & mask, unknown)
-            }
-            SigRangeW { sig, lo, w, .. } => {
-                Self::raw_bits_slice(&self.signal_table[sig as usize], lo, w)
-            }
-            _ => unreachable!("lowered mux false arm"),
-        };
-        if sx | yx | nx != 0 {
+        let (selector, sx) =
+            unsafe { self.signal_table.get_unchecked(sel_sig as usize) }.raw_bits();
+        if sx != 0 {
+            self.ts_ctl_set_state(eidx, dep_edges, 0);
             self.ts_xread_bail = true;
             return false;
         }
-        let value = (if selector != 0 { yes } else { no }) & m;
+        let read_arm = |sim: &Self, insn: &super::bytecode::TsInsn| -> (u64, u64) {
+            match *insn {
+                LoadSig { sig, .. } => {
+                    unsafe { sim.signal_table.get_unchecked(sig as usize) }.raw_bits()
+                }
+                SigRange { sig, lo, mask, .. } => {
+                    let (v, x) = unsafe { sim.signal_table.get_unchecked(sig as usize) }.raw_bits();
+                    ((v >> lo) & mask, (x >> lo) & mask)
+                }
+                SigRangeW {
+                    sig, lo, w, mask, ..
+                } => {
+                    let (v, x) = Self::raw_bits_slice(
+                        unsafe { sim.signal_table.get_unchecked(sig as usize) },
+                        lo,
+                        w,
+                    );
+                    (v & mask, x & mask)
+                }
+                _ => unreachable!("lowered mux arm"),
+            }
+        };
+        let (val, vx, want_state) = if selector != 0 {
+            let (v, x) = match &insns[0] {
+                LoadSigSigRange {
+                    sig2, lo, mask, ..
+                } => {
+                    let (v, x) =
+                        unsafe { self.signal_table.get_unchecked(*sig2 as usize) }.raw_bits();
+                    ((v >> lo) & mask, (x >> lo) & mask)
+                }
+                _ => read_arm(self, &insns[1]),
+            };
+            (v, x, 2u8) // yes active, mask no (pos1)
+        } else {
+            let no_insn = if insns.len() == 4 {
+                &insns[1]
+            } else {
+                &insns[2]
+            };
+            let (v, x) = read_arm(self, no_insn);
+            (v, x, 1u8) // no active, mask yes (pos0)
+        };
+        if vx != 0 {
+            self.ts_ctl_set_state(eidx, dep_edges, 0);
+            self.ts_xread_bail = true;
+            return false;
+        }
+        let value = val & sel_mask;
         match *store {
+            Store { sig, mask, .. } => {
+                self.ts_store(sig as usize, value & mask, mask);
+            }
             RangeStore {
                 sig, hi, lo, mask, ..
             } => {
@@ -873,6 +973,479 @@ impl Simulator {
             }
             _ => unreachable!("lowered mux destination"),
         }
+        if self.forced_signals.is_empty() {
+            self.ts_ctl_set_state(eidx, dep_edges, want_state);
+        }
+        true
+    }
+
+    /// Wide (65..=512-bit) short-circuiting mux: `dst = sel ? wide_a : wide_b`.
+    /// Never loads the unselected arm, preventing X-bails when an idle wide
+    /// slot holds X, and dynamically masks the unselected arm via `TsCtl`.
+    pub(super) fn is_wmux_stream(insns: &[super::bytecode::TsInsn]) -> bool {
+        use super::bytecode::TsInsn::*;
+        matches!(
+            insns,
+            [
+                LoadSig { d: sel, .. },
+                WLoadSig { d: yes, .. } | WSigRange { d: yes, .. },
+                WLoadSig { d: no, .. } | WSigRange { d: no, .. },
+                WSel { d, c, a, b },
+                WStore { s, .. } | WRangeStore { s, .. },
+            ] if sel == c && yes == a && no == b && d == s
+                && sel != yes && sel != no && yes != no
+        )
+    }
+
+    #[inline(always)]
+    fn exec_wmux_stream(
+        &mut self,
+        insns: &[super::bytecode::TsInsn],
+        eidx: usize,
+        dep_edges: &mut [DepEdge],
+    ) -> bool {
+        use super::bytecode::TsInsn::*;
+        let LoadSig { sig: sel_sig, .. } = insns[0] else {
+            unreachable!("wmux sel");
+        };
+        let (selector, sx) =
+            unsafe { self.signal_table.get_unchecked(sel_sig as usize) }.raw_bits();
+        if sx != 0 {
+            self.ts_ctl_set_state(eidx, dep_edges, 0);
+            self.ts_xread_bail = true;
+            return false;
+        }
+        let (arm, want_state) = if selector != 0 {
+            (&insns[1], 2u8)
+        } else {
+            (&insns[2], 1u8)
+        };
+        let mut words = [0u64; 8];
+        let nw = match *arm {
+            WLoadSig { sig, .. } => {
+                let s = sig as usize;
+                let w = self.signal_widths[s] as usize;
+                let nw = w.div_ceil(64);
+                if nw > 8
+                    || !unsafe { self.signal_table.get_unchecked(s) }
+                        .words_if_clean(&mut words[..nw])
+                {
+                    self.ts_ctl_set_state(eidx, dep_edges, 0);
+                    self.ts_xread_bail = true;
+                    return false;
+                }
+                nw
+            }
+            WSigRange { sig, lo, w, .. } => {
+                let s = sig as usize;
+                let nw = (w as usize).div_ceil(64);
+                if nw > 8 {
+                    self.ts_ctl_set_state(eidx, dep_edges, 0);
+                    self.ts_xread_bail = true;
+                    return false;
+                }
+                let tbl = unsafe { self.signal_table.get_unchecked(s) };
+                let mut off = 0u16;
+                let mut i = 0usize;
+                while off < w {
+                    let n = (w - off).min(64);
+                    let (wv, wx) = Self::raw_bits_slice(tbl, lo + off, n);
+                    if wx != 0 {
+                        self.ts_ctl_set_state(eidx, dep_edges, 0);
+                        self.ts_xread_bail = true;
+                        return false;
+                    }
+                    words[i] = wv;
+                    i += 1;
+                    off += 64;
+                }
+                nw
+            }
+            _ => unreachable!("wmux arm"),
+        };
+        match insns[4] {
+            WStore { sig, .. } => {
+                self.ts_store_wide(sig as usize, &words[..nw]);
+            }
+            WRangeStore { sig, lo, w, .. } => {
+                self.ts_wide_range_store2(sig as usize, lo, &words[..nw], w);
+            }
+            _ => unreachable!("wmux dst"),
+        }
+        if self.forced_signals.is_empty() {
+            self.ts_ctl_set_state(eidx, dep_edges, want_state);
+        }
+        true
+    }
+
+    /// A zero enable short-circuits `{N{en}} & src` and masks the source edge.
+    pub(super) fn is_repl_mask_stream(insns: &[super::bytecode::TsInsn]) -> bool {
+        use super::bytecode::TsInsn::*;
+        let dst_w = |st: &super::bytecode::TsInsn| -> Option<u32> {
+            match *st {
+                Store { mask, .. } => Some(mask.count_ones()),
+                RangeStore { hi, lo, .. } | RangeStoreW { hi, lo, .. } => {
+                    hi.checked_sub(lo).map(|d| d + 1)
+                }
+                _ => None,
+            }
+        };
+        match insns {
+            [
+                LoadSigRepl {
+                    dl,
+                    d: r1,
+                    w: 1,
+                    count,
+                    ..
+                },
+                SigRangeAnd {
+                    dr: r2,
+                    d: r3,
+                    a,
+                    b,
+                    ..
+                },
+                st @ (Store { s, .. } | RangeStore { s, .. } | RangeStoreW { s, .. }),
+            ] => {
+                dl != r1
+                    && r1 != r2
+                    && r3 == s
+                    && ((*a == *r1 && *b == *r2) || (*a == *r2 && *b == *r1))
+                    && dst_w(st).is_some_and(|dw| (*count as u32) >= dw)
+            }
+            [
+                LoadSigRepl {
+                    dl,
+                    d: r1,
+                    w: 1,
+                    count,
+                    ..
+                },
+                LoadSig { d: r2, .. } | SigRange { d: r2, .. } | SigRangeW { d: r2, .. },
+                And { d: r3, a, b },
+                st @ (Store { s, .. } | RangeStore { s, .. } | RangeStoreW { s, .. }),
+            ] => {
+                dl != r1
+                    && r1 != r2
+                    && r3 == s
+                    && ((*a == *r1 && *b == *r2) || (*a == *r2 && *b == *r1))
+                    && dst_w(st).is_some_and(|dw| (*count as u32) >= dw)
+            }
+            _ => false,
+        }
+    }
+
+    #[inline(always)]
+    fn exec_repl_mask_stream(
+        &mut self,
+        insns: &[super::bytecode::TsInsn],
+        eidx: usize,
+        dep_edges: &mut [DepEdge],
+    ) -> bool {
+        use super::bytecode::TsInsn::*;
+        let LoadSigRepl { sig: en_sig, .. } = insns[0] else {
+            unreachable!("repl_mask en");
+        };
+        let store = insns.last().unwrap();
+        let (ev, ex) = unsafe { self.signal_table.get_unchecked(en_sig as usize) }.raw_bits();
+        if ex == 0 && (ev & 1) == 0 {
+            match *store {
+                Store { sig, mask, .. } => self.ts_store(sig as usize, 0, mask),
+                RangeStore { sig, hi, lo, .. } => self.ts_range_store(sig as usize, 0, lo, hi),
+                RangeStoreW { sig, hi, lo, .. } => {
+                    self.ts_wide_range_store(sig as usize, lo, hi, 0, 0)
+                }
+                _ => unreachable!("repl_mask dst"),
+            }
+            if self.forced_signals.is_empty() {
+                self.ts_ctl_set_masked(eidx, dep_edges, true);
+            }
+            return true;
+        }
+        self.ts_ctl_set_masked(eidx, dep_edges, false);
+        if ex != 0 {
+            self.ts_xread_bail = true;
+            return false;
+        }
+        let (sv, sx) = match insns[1] {
+            SigRangeAnd { sig, lo, mask, .. } | SigRange { sig, lo, mask, .. } => {
+                let (v, x) = unsafe { self.signal_table.get_unchecked(sig as usize) }.raw_bits();
+                ((v >> lo) & mask, (x >> lo) & mask)
+            }
+            LoadSig { sig, .. } => {
+                unsafe { self.signal_table.get_unchecked(sig as usize) }.raw_bits()
+            }
+            SigRangeW {
+                sig, lo, w, mask, ..
+            } => {
+                let (v, x) = Self::raw_bits_slice(
+                    unsafe { self.signal_table.get_unchecked(sig as usize) },
+                    lo,
+                    w,
+                );
+                (v & mask, x & mask)
+            }
+            _ => unreachable!("repl_mask src"),
+        };
+        if sx != 0 {
+            self.ts_xread_bail = true;
+            return false;
+        }
+        match *store {
+            Store { sig, mask, .. } => self.ts_store(sig as usize, sv & mask, mask),
+            RangeStore {
+                sig, hi, lo, mask, ..
+            } => self.ts_range_store(sig as usize, sv & mask, lo, hi),
+            RangeStoreW {
+                sig, hi, lo, mask, ..
+            } => self.ts_wide_range_store(sig as usize, lo, hi, sv & mask, 0),
+            _ => unreachable!("repl_mask dst"),
+        }
+        true
+    }
+
+    /// Wide replication mask with the same zero-enable shortcut.
+    pub(super) fn is_wrepl_mask_stream(insns: &[super::bytecode::TsInsn]) -> bool {
+        use super::bytecode::TsInsn::*;
+        match insns {
+            [
+                LoadSig { d: r0, .. },
+                WRepl {
+                    d: r1,
+                    s,
+                    w: 1,
+                    count,
+                },
+                WLoadSig { d: r2, .. } | WSigRange { d: r2, .. },
+                WAnd { d: r3, a, b },
+                st @ (WStore { s: st_s, .. } | WRangeStore { s: st_s, .. }),
+            ] => {
+                let dst_ok = match *st {
+                    WStore { .. } => true,
+                    WRangeStore { w, .. } => (*count as u32) >= w,
+                    _ => false,
+                };
+                s == r0
+                    && r1 != r2
+                    && r3 == st_s
+                    && ((*a == *r1 && *b == *r2) || (*a == *r2 && *b == *r1))
+                    && (*count as usize) <= 512
+                    && dst_ok
+            }
+            [
+                WLoadSig { d: r2, .. } | WSigRange { d: r2, .. },
+                LoadSig { d: r0, .. },
+                WRepl {
+                    d: r1,
+                    s,
+                    w: 1,
+                    count,
+                },
+                WAnd { d: r3, a, b },
+                st @ (WStore { s: st_s, .. } | WRangeStore { s: st_s, .. }),
+            ] => {
+                let dst_ok = match *st {
+                    WStore { .. } => true,
+                    WRangeStore { w, .. } => (*count as u32) >= w,
+                    _ => false,
+                };
+                s == r0
+                    && r1 != r2
+                    && r3 == st_s
+                    && ((*a == *r1 && *b == *r2) || (*a == *r2 && *b == *r1))
+                    && (*count as usize) <= 512
+                    && dst_ok
+            }
+            _ => false,
+        }
+    }
+
+    #[inline(always)]
+    fn exec_wrepl_mask_stream(
+        &mut self,
+        insns: &[super::bytecode::TsInsn],
+        eidx: usize,
+        dep_edges: &mut [DepEdge],
+    ) -> bool {
+        use super::bytecode::TsInsn::*;
+        let (en_sig, count, src_insn) = match (&insns[0], &insns[1], &insns[2]) {
+            (LoadSig { sig, .. }, WRepl { count, .. }, src) => (*sig, *count as u32, src),
+            (src, LoadSig { sig, .. }, WRepl { count, .. }) => (*sig, *count as u32, src),
+            _ => unreachable!("wrepl_mask shape"),
+        };
+        let (ev, ex) = unsafe { self.signal_table.get_unchecked(en_sig as usize) }.raw_bits();
+        if ex == 0 && (ev & 1) == 0 {
+            let zeros = [0u64; 8];
+            match insns[4] {
+                WStore { sig, .. } => {
+                    let s = sig as usize;
+                    let nw = (self.signal_widths[s] as usize).div_ceil(64).min(8);
+                    self.ts_store_wide(s, &zeros[..nw]);
+                }
+                WRangeStore { sig, lo, w, .. } => {
+                    let nw = (w as usize).div_ceil(64).min(8);
+                    self.ts_wide_range_store2(sig as usize, lo, &zeros[..nw], w);
+                }
+                _ => unreachable!("wrepl_mask dst"),
+            }
+            if self.forced_signals.is_empty() {
+                self.ts_ctl_set_masked(eidx, dep_edges, true);
+            }
+            return true;
+        }
+        self.ts_ctl_set_masked(eidx, dep_edges, false);
+        if ex != 0 {
+            self.ts_xread_bail = true;
+            return false;
+        }
+        let mut words = [0u64; 8];
+        let nw = match *src_insn {
+            WLoadSig { sig, .. } => {
+                let s = sig as usize;
+                let w = self.signal_widths[s] as usize;
+                let nw = w.div_ceil(64);
+                if nw > 8
+                    || !unsafe { self.signal_table.get_unchecked(s) }
+                        .words_if_clean(&mut words[..nw])
+                {
+                    self.ts_xread_bail = true;
+                    return false;
+                }
+                nw
+            }
+            WSigRange { sig, lo, w, .. } => {
+                let s = sig as usize;
+                let nw = (w as usize).div_ceil(64);
+                if nw > 8 {
+                    self.ts_xread_bail = true;
+                    return false;
+                }
+                let tbl = unsafe { self.signal_table.get_unchecked(s) };
+                let mut off = 0u16;
+                let mut i = 0usize;
+                while off < w {
+                    let n = (w - off).min(64);
+                    let (wv, wx) = Self::raw_bits_slice(tbl, lo + off, n);
+                    if wx != 0 {
+                        self.ts_xread_bail = true;
+                        return false;
+                    }
+                    words[i] = wv;
+                    i += 1;
+                    off += 64;
+                }
+                nw
+            }
+            _ => unreachable!("wrepl_mask src"),
+        };
+        // Apply replication-count mask in case `count` is narrower than `src`.
+        let full_w = (count as usize) / 64;
+        let rem_b = (count as usize) % 64;
+        if full_w < nw {
+            if rem_b != 0 {
+                words[full_w] &= (1u64 << rem_b) - 1;
+                for w in &mut words[full_w + 1..nw] {
+                    *w = 0;
+                }
+            } else {
+                for w in &mut words[full_w..nw] {
+                    *w = 0;
+                }
+            }
+        }
+        match insns[4] {
+            WStore { sig, .. } => {
+                self.ts_store_wide(sig as usize, &words[..nw]);
+            }
+            WRangeStore { sig, lo, w, .. } => {
+                self.ts_wide_range_store2(sig as usize, lo, &words[..nw], w);
+            }
+            _ => unreachable!("wrepl_mask dst"),
+        }
+        true
+    }
+
+    /// A zero first operand short-circuits `|(a & b)`.
+    pub(super) fn is_and_redor_stream(insns: &[super::bytecode::TsInsn]) -> bool {
+        use super::bytecode::TsInsn::*;
+        matches!(
+            insns,
+            [
+                LoadSig { d: r0, .. } | SigRange { d: r0, .. } | SigRangeW { d: r0, .. },
+                SigRangeAnd {
+                    dr: r1,
+                    d: r2,
+                    a,
+                    b,
+                    ..
+                },
+                RedOr { d: r3, s: rs },
+                Store { s, .. } | RangeStore { s, .. } | RangeStoreW { s, .. },
+            ] if r0 != r1
+                && rs == r2
+                && s == r3
+                && ((*a == *r0 && *b == *r1) || (*a == *r1 && *b == *r0))
+        )
+    }
+
+    #[inline(always)]
+    fn exec_and_redor_stream(&mut self, insns: &[super::bytecode::TsInsn]) -> bool {
+        use super::bytecode::TsInsn::*;
+        let (v1, x1) = match insns[0] {
+            LoadSig { sig, .. } => {
+                unsafe { self.signal_table.get_unchecked(sig as usize) }.raw_bits()
+            }
+            SigRange { sig, lo, mask, .. } => {
+                let (v, x) = unsafe { self.signal_table.get_unchecked(sig as usize) }.raw_bits();
+                ((v >> lo) & mask, (x >> lo) & mask)
+            }
+            SigRangeW {
+                sig, lo, w, mask, ..
+            } => {
+                let (v, x) = Self::raw_bits_slice(
+                    unsafe { self.signal_table.get_unchecked(sig as usize) },
+                    lo,
+                    w,
+                );
+                (v & mask, x & mask)
+            }
+            _ => unreachable!("and_redor lhs"),
+        };
+        let store_bit = |sim: &mut Self, bit: u64| match insns[3] {
+            Store { sig, mask, .. } => sim.ts_store(sig as usize, bit & mask, mask),
+            RangeStore {
+                sig, hi, lo, mask, ..
+            } => sim.ts_range_store(sig as usize, bit & mask, lo, hi),
+            RangeStoreW {
+                sig, hi, lo, mask, ..
+            } => sim.ts_wide_range_store(sig as usize, lo, hi, bit & mask, 0),
+            _ => unreachable!("and_redor dst"),
+        };
+        if x1 == 0 && v1 == 0 {
+            store_bit(self, 0);
+            return true;
+        }
+        let SigRangeAnd {
+            sig: s2,
+            lo: lo2,
+            mask: m2,
+            ..
+        } = insns[1]
+        else {
+            unreachable!("and_redor rhs");
+        };
+        let (b, bx) = unsafe { self.signal_table.get_unchecked(s2 as usize) }.raw_bits();
+        let (v2, x2) = ((b >> lo2) & m2, (bx >> lo2) & m2);
+        if x2 == 0 && v2 == 0 {
+            store_bit(self, 0);
+            return true;
+        }
+        if (x1 | x2) != 0 {
+            self.ts_xread_bail = true;
+            return false;
+        }
+        store_bit(self, u64::from((v1 & v2) != 0));
         true
     }
 
@@ -881,19 +1454,26 @@ impl Simulator {
     pub(super) fn is_slice_transfer(insns: &[super::bytecode::TsInsn]) -> bool {
         use super::bytecode::TsInsn::*;
         matches!(insns,
-            [SigRange { d, .. } | SigRangeW { d, .. },
-             RangeStore { s, .. } | RangeStoreW { s, .. }] if d == s)
+            [LoadSig { d, .. } | SigRange { d, .. } | SigRangeW { d, .. },
+             Store { s, .. } | RangeStore { s, .. } | RangeStoreW { s, .. }] if d == s)
     }
 
+    #[inline(always)]
     fn exec_slice_transfer(&mut self, insns: &[super::bytecode::TsInsn]) -> bool {
         use super::bytecode::TsInsn::*;
         let (value, unknown) = match insns[0] {
+            LoadSig { sig, .. } => unsafe { self.signal_table.get_unchecked(sig as usize) }.raw_bits(),
             SigRange { sig, lo, mask, .. } => {
-                let (v, x) = self.signal_table[sig as usize].raw_bits();
+                let (v, x) = unsafe { self.signal_table.get_unchecked(sig as usize) }.raw_bits();
                 ((v >> lo) & mask, (x >> lo) & mask)
             }
-            SigRangeW { sig, lo, w, .. } => {
-                Self::raw_bits_slice(&self.signal_table[sig as usize], lo, w)
+            SigRangeW { sig, lo, w, mask, .. } => {
+                let (v, x) = Self::raw_bits_slice(
+                    unsafe { self.signal_table.get_unchecked(sig as usize) },
+                    lo,
+                    w,
+                );
+                (v & mask, x & mask)
             }
             _ => unreachable!("slice-transfer source"),
         };
@@ -903,6 +1483,9 @@ impl Simulator {
             return false;
         }
         match insns[1] {
+            Store { sig, mask, .. } => {
+                self.ts_store(sig as usize, value & mask, mask);
+            }
             RangeStore {
                 sig, hi, lo, mask, ..
             } => {
@@ -918,19 +1501,590 @@ impl Simulator {
         true
     }
 
+    /// `dst = en && (a[..] == b[..])` (CAM wakeup/tag comparators: ~16.6% of
+    /// all contassign evaluations on C910). Short-circuits on `en === 0`
+    /// without loading `a` or `b` (IEEE 1800 §11.4.7: `0 && anything == 0`).
+    pub(super) fn is_and_eq_stream(insns: &[super::bytecode::TsInsn]) -> bool {
+        use super::bytecode::TsInsn::*;
+        match insns {
+            [
+                LoadSigSigRange { dl: r0, d: r1, .. },
+                SigRangeEq { dr: r2, d: r3, a, b, .. },
+                LogAndStore { a: la, b: lb, .. },
+            ] => {
+                r0 != r1
+                    && r0 != r2
+                    && r1 != r2
+                    && r0 != r3
+                    && ((*a == *r1 && *b == *r2) || (*a == *r2 && *b == *r1))
+                    && ((*la == *r0 && *lb == *r3) || (*la == *r3 && *lb == *r0))
+            }
+            [
+                LoadSig { d: r0, .. },
+                SigRangeW { d: r1, .. },
+                SigRangeEq { dr: r2, d: r3, a, b, .. },
+                LogAndStore { a: la, b: lb, .. },
+            ] => {
+                r0 != r1
+                    && r0 != r2
+                    && r1 != r2
+                    && r0 != r3
+                    && ((*a == *r1 && *b == *r2) || (*a == *r2 && *b == *r1))
+                    && ((*la == *r0 && *lb == *r3) || (*la == *r3 && *lb == *r0))
+            }
+            [
+                LoadSigSigRange { dl: r0, d: r1, .. },
+                SigRangeW { d: r2, .. },
+                Eq { d: r3, a, b },
+                LogAndStore { a: la, b: lb, .. },
+            ] => {
+                r0 != r1
+                    && r0 != r2
+                    && r1 != r2
+                    && r0 != r3
+                    && ((*a == *r1 && *b == *r2) || (*a == *r2 && *b == *r1))
+                    && ((*la == *r0 && *lb == *r3) || (*la == *r3 && *lb == *r0))
+            }
+            [
+                LoadSig { d: r0, .. },
+                SigRangeW { d: r1, .. },
+                SigRangeW { d: r2, .. },
+                Eq { d: r3, a, b },
+                LogAndStore { a: la, b: lb, .. },
+            ] => {
+                r0 != r1
+                    && r0 != r2
+                    && r1 != r2
+                    && r0 != r3
+                    && ((*a == *r1 && *b == *r2) || (*a == *r2 && *b == *r1))
+                    && ((*la == *r0 && *lb == *r3) || (*la == *r3 && *lb == *r0))
+            }
+            _ => false,
+        }
+    }
+
+    #[inline(always)]
+    fn ts_ctl_is_sig2(&self, eidx: usize) -> bool {
+        let Some(&slot) = self.ts_ctl_by_entry.get(eidx) else {
+            return false;
+        };
+        if slot == u32::MAX {
+            return false;
+        }
+        unsafe { self.ts_ctl.get_unchecked(slot as usize) }.ctl_is_sig2
+    }
+
+    #[inline(always)]
+    pub(super) fn ts_ctl_set_state(&mut self, eidx: usize, dep_edges: &mut [DepEdge], want: u8) {
+        let Some(&slot) = self.ts_ctl_by_entry.get(eidx) else {
+            return;
+        };
+        if slot == u32::MAX {
+            return;
+        }
+        let c = unsafe { self.ts_ctl.get_unchecked_mut(slot as usize) };
+        let prev = c.mask_state;
+        if prev == want {
+            return;
+        }
+        c.mask_state = want;
+        let mask0_now = (want & 1) != 0;
+        let mask0_was = (prev & 1) != 0;
+        if mask0_now != mask0_was {
+            let m0 = if mask0_now { 0 } else { c.smask0 };
+            let (lo0, hi0) = (c.pos0 as usize, (c.pos0 + c.npos0) as usize);
+            if let Some(es) = dep_edges.get_mut(lo0..hi0) {
+                for e in es {
+                    e.mask = m0;
+                }
+            }
+        }
+        if c.npos1 != 0 {
+            let mask1_now = (want & 2) != 0;
+            let mask1_was = (prev & 2) != 0;
+            if mask1_now != mask1_was {
+                let m1 = if mask1_now { 0 } else { c.smask1 };
+                let (lo1, hi1) = (c.pos1 as usize, (c.pos1 + c.npos1) as usize);
+                if let Some(es) = dep_edges.get_mut(lo1..hi1) {
+                    for e in es {
+                        e.mask = m1;
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn ts_ctl_set_masked(&mut self, eidx: usize, dep_edges: &mut [DepEdge], want: bool) {
+        self.ts_ctl_set_state(eidx, dep_edges, if want { 3 } else { 0 });
+    }
+
+    #[inline(always)]
+    fn exec_and_eq_stream(
+        &mut self,
+        insns: &[super::bytecode::TsInsn],
+        eidx: usize,
+        dep_edges: &mut [DepEdge],
+    ) -> bool {
+        use super::bytecode::TsInsn::*;
+        let (en_sig, dst_sig, dst_mask) = match (insns.first().unwrap(), insns.last().unwrap()) {
+            (
+                LoadSigSigRange { sig, .. } | LoadSig { sig, .. },
+                LogAndStore {
+                    sig: dst, mask: dm, ..
+                },
+            ) => (*sig, *dst, *dm),
+            _ => unreachable!("and_eq stream"),
+        };
+        let (ev, ex) = unsafe { self.signal_table.get_unchecked(en_sig as usize) }.raw_bits();
+        if ex == 0 && ev == 0 {
+            self.ts_store(dst_sig as usize, 0, dst_mask);
+            if self.forced_signals.is_empty() {
+                self.ts_ctl_set_masked(eidx, dep_edges, true);
+            }
+            return true;
+        }
+        self.ts_ctl_set_masked(eidx, dep_edges, false);
+        if ex != 0 {
+            self.ts_xread_bail = true;
+            return false;
+        }
+        let (v1, x1, v2, x2) = match insns {
+            [
+                LoadSigSigRange {
+                    sig2: s1,
+                    lo: lo1,
+                    mask: m1,
+                    ..
+                },
+                SigRangeEq {
+                    sig: s2,
+                    lo: lo2,
+                    mask: m2,
+                    ..
+                },
+                _,
+            ] => {
+                let (a, ax) = unsafe { self.signal_table.get_unchecked(*s1 as usize) }.raw_bits();
+                let (b, bx) = unsafe { self.signal_table.get_unchecked(*s2 as usize) }.raw_bits();
+                (
+                    (a >> lo1) & m1,
+                    (ax >> lo1) & m1,
+                    (b >> lo2) & m2,
+                    (bx >> lo2) & m2,
+                )
+            }
+            [
+                _,
+                SigRangeW {
+                    sig: s1,
+                    lo: lo1,
+                    w: w1,
+                    mask: m1,
+                    ..
+                },
+                SigRangeEq {
+                    sig: s2,
+                    lo: lo2,
+                    mask: m2,
+                    ..
+                },
+                _,
+            ] => {
+                let (a, ax) = Self::raw_bits_slice(
+                    unsafe { self.signal_table.get_unchecked(*s1 as usize) },
+                    *lo1,
+                    *w1,
+                );
+                let (b, bx) = unsafe { self.signal_table.get_unchecked(*s2 as usize) }.raw_bits();
+                (a & m1, ax & m1, (b >> lo2) & m2, (bx >> lo2) & m2)
+            }
+            [
+                LoadSigSigRange {
+                    sig2: s1,
+                    lo: lo1,
+                    mask: m1,
+                    ..
+                },
+                SigRangeW {
+                    sig: s2,
+                    lo: lo2,
+                    w: w2,
+                    mask: m2,
+                    ..
+                },
+                _,
+                _,
+            ] => {
+                let (a, ax) = unsafe { self.signal_table.get_unchecked(*s1 as usize) }.raw_bits();
+                let (b, bx) = Self::raw_bits_slice(
+                    unsafe { self.signal_table.get_unchecked(*s2 as usize) },
+                    *lo2,
+                    *w2,
+                );
+                ((a >> lo1) & m1, (ax >> lo1) & m1, b & m2, bx & m2)
+            }
+            [
+                _,
+                SigRangeW {
+                    sig: s1,
+                    lo: lo1,
+                    w: w1,
+                    mask: m1,
+                    ..
+                },
+                SigRangeW {
+                    sig: s2,
+                    lo: lo2,
+                    w: w2,
+                    mask: m2,
+                    ..
+                },
+                _,
+                _,
+            ] => {
+                let (a, ax) = Self::raw_bits_slice(
+                    unsafe { self.signal_table.get_unchecked(*s1 as usize) },
+                    *lo1,
+                    *w1,
+                );
+                let (b, bx) = Self::raw_bits_slice(
+                    unsafe { self.signal_table.get_unchecked(*s2 as usize) },
+                    *lo2,
+                    *w2,
+                );
+                (a & m1, ax & m1, b & m2, bx & m2)
+            }
+            _ => unreachable!("and_eq stream body"),
+        };
+        if (x1 | x2) != 0 {
+            self.ts_xread_bail = true;
+            return false;
+        }
+        let res = u64::from(v1 == v2) & dst_mask;
+        self.ts_store(dst_sig as usize, res, dst_mask);
+        true
+    }
+
+    /// `dst = en && bus[bit]` (~8.1% of contassign evals on C910).
+    /// Short-circuits on `en === 0` without loading `bus`.
+    pub(super) fn is_and_bit_stream(insns: &[super::bytecode::TsInsn]) -> bool {
+        use super::bytecode::TsInsn::*;
+        match insns {
+            [
+                LoadSigSigRange { dl: r0, d: r1, .. },
+                Bit { d: r2, s, .. },
+                LogAndStore { a, b, .. },
+            ] => {
+                r0 != r1
+                    && r0 != r2
+                    && s == r1
+                    && ((*a == *r0 && *b == *r2) || (*a == *r2 && *b == *r0))
+            }
+            [
+                LoadSig { d: r0, .. },
+                SigRangeW { d: r1, .. },
+                Bit { d: r2, s, .. },
+                LogAndStore { a, b, .. },
+            ] => {
+                r0 != r1
+                    && r0 != r2
+                    && s == r1
+                    && ((*a == *r0 && *b == *r2) || (*a == *r2 && *b == *r0))
+            }
+            [
+                LoadSig { d: r0, .. },
+                SigBit { d: r1, .. } | SigBitW { d: r1, .. },
+                LogAndStore { a, b, .. },
+            ] => r0 != r1 && ((*a == *r0 && *b == *r1) || (*a == *r1 && *b == *r0)),
+            _ => false,
+        }
+    }
+
+    #[inline(always)]
+    fn exec_and_bit_stream(
+        &mut self,
+        insns: &[super::bytecode::TsInsn],
+        eidx: usize,
+        dep_edges: &mut [DepEdge],
+    ) -> bool {
+        use super::bytecode::TsInsn::*;
+        let (en_sig, dst_sig, dst_mask) = match (insns.first().unwrap(), insns.last().unwrap()) {
+            (
+                LoadSigSigRange { sig, .. } | LoadSig { sig, .. },
+                LogAndStore {
+                    sig: dst, mask: dm, ..
+                },
+            ) => (*sig, *dst, *dm),
+            _ => unreachable!("and_bit stream"),
+        };
+        let (ev, ex) = unsafe { self.signal_table.get_unchecked(en_sig as usize) }.raw_bits();
+        if ex == 0 && ev == 0 {
+            self.ts_store(dst_sig as usize, 0, dst_mask);
+            if self.forced_signals.is_empty() {
+                self.ts_ctl_set_masked(eidx, dep_edges, true);
+            }
+            return true;
+        }
+        self.ts_ctl_set_masked(eidx, dep_edges, false);
+        if ex != 0 {
+            self.ts_xread_bail = true;
+            return false;
+        }
+        let (bv, bx) = match insns {
+            [
+                LoadSigSigRange { sig2, lo, mask, .. },
+                Bit { bit, .. },
+                _,
+            ] => {
+                let (v, x) = unsafe { self.signal_table.get_unchecked(*sig2 as usize) }.raw_bits();
+                let rv = (v >> lo) & mask;
+                let rx = (x >> lo) & mask;
+                ((rv >> bit) & 1, (rx >> bit) & 1)
+            }
+            [
+                _,
+                SigRangeW {
+                    sig, lo, w, mask, ..
+                },
+                Bit { bit, .. },
+                _,
+            ] => {
+                let (v, x) = Self::raw_bits_slice(
+                    unsafe { self.signal_table.get_unchecked(*sig as usize) },
+                    *lo,
+                    *w,
+                );
+                let rv = v & mask;
+                let rx = x & mask;
+                ((rv >> bit) & 1, (rx >> bit) & 1)
+            }
+            [_, SigBit { sig, bit, .. }, _] => {
+                let (v, x) = unsafe { self.signal_table.get_unchecked(*sig as usize) }.raw_bits();
+                ((v >> bit) & 1, (x >> bit) & 1)
+            }
+            [_, SigBitW { sig, bit, .. }, _] => Self::raw_bits_slice(
+                unsafe { self.signal_table.get_unchecked(*sig as usize) },
+                *bit,
+                1,
+            ),
+            _ => unreachable!("and_bit stream body"),
+        };
+        if bx != 0 {
+            self.ts_xread_bail = true;
+            return false;
+        }
+        self.ts_store(dst_sig as usize, bv & dst_mask, dst_mask);
+        true
+    }
+
+    /// `dst = a && b` (~3.1% of contassign evals on C910).
+    /// Short-circuits on `a === 0` without loading `b`.
+    pub(super) fn is_and2_stream(insns: &[super::bytecode::TsInsn]) -> bool {
+        use super::bytecode::TsInsn::*;
+        matches!(
+            insns,
+            [
+                LoadSig2 { d1, d2, .. },
+                LogAndStore { a, b, .. }
+            ] if d1 != d2 && ((*a == *d1 && *b == *d2) || (*a == *d2 && *b == *d1))
+        )
+    }
+
+    #[inline(always)]
+    fn exec_and2_stream(
+        &mut self,
+        insns: &[super::bytecode::TsInsn],
+        eidx: usize,
+        dep_edges: &mut [DepEdge],
+    ) -> bool {
+        use super::bytecode::TsInsn::*;
+        let [
+            LoadSig2 { sig1, sig2, .. },
+            LogAndStore { sig: dst, mask, .. },
+        ] = insns
+        else {
+            unreachable!("and2 stream");
+        };
+        let (en_sig, data_sig) = if self.ts_ctl_is_sig2(eidx) {
+            (*sig2, *sig1)
+        } else {
+            (*sig1, *sig2)
+        };
+        let (v1, x1) = unsafe { self.signal_table.get_unchecked(en_sig as usize) }.raw_bits();
+        if x1 == 0 && v1 == 0 {
+            self.ts_store(*dst as usize, 0, *mask);
+            if self.forced_signals.is_empty() {
+                self.ts_ctl_set_masked(eidx, dep_edges, true);
+            }
+            return true;
+        }
+        self.ts_ctl_set_masked(eidx, dep_edges, false);
+        if x1 != 0 {
+            self.ts_xread_bail = true;
+            return false;
+        }
+        let (v2, x2) = unsafe { self.signal_table.get_unchecked(data_sig as usize) }.raw_bits();
+        if x2 == 0 && v2 == 0 {
+            self.ts_store(*dst as usize, 0, *mask);
+            return true;
+        }
+        if x2 != 0 {
+            self.ts_xread_bail = true;
+            return false;
+        }
+        self.ts_store(*dst as usize, 1 & *mask, *mask);
+        true
+    }
+
+    /// `dst = a || b` (~1.1% of contassign evals on C910).
+    /// Short-circuits on definite-1 controlling input without loading the other.
+    pub(super) fn is_or2_stream(insns: &[super::bytecode::TsInsn]) -> bool {
+        use super::bytecode::TsInsn::*;
+        matches!(
+            insns,
+            [
+                LoadSig2 { d1, d2, .. },
+                LogOrStore { a, b, .. }
+            ] if d1 != d2 && ((*a == *d1 && *b == *d2) || (*a == *d2 && *b == *d1))
+        )
+    }
+
+    #[inline(always)]
+    fn exec_or2_stream(
+        &mut self,
+        insns: &[super::bytecode::TsInsn],
+        eidx: usize,
+        dep_edges: &mut [DepEdge],
+    ) -> bool {
+        use super::bytecode::TsInsn::*;
+        let [
+            LoadSig2 { sig1, sig2, .. },
+            LogOrStore { sig: dst, mask, .. },
+        ] = insns
+        else {
+            unreachable!("or2 stream");
+        };
+        let (en_sig, data_sig) = if self.ts_ctl_is_sig2(eidx) {
+            (*sig2, *sig1)
+        } else {
+            (*sig1, *sig2)
+        };
+        let (v1, x1) = unsafe { self.signal_table.get_unchecked(en_sig as usize) }.raw_bits();
+        if (v1 & !x1) != 0 {
+            self.ts_store(*dst as usize, 1 & *mask, *mask);
+            if self.forced_signals.is_empty() {
+                self.ts_ctl_set_masked(eidx, dep_edges, true);
+            }
+            return true;
+        }
+        self.ts_ctl_set_masked(eidx, dep_edges, false);
+        if x1 != 0 {
+            self.ts_xread_bail = true;
+            return false;
+        }
+        let (v2, x2) = unsafe { self.signal_table.get_unchecked(data_sig as usize) }.raw_bits();
+        if (v2 & !x2) != 0 {
+            self.ts_store(*dst as usize, 1 & *mask, *mask);
+            return true;
+        }
+        if x2 != 0 {
+            self.ts_xread_bail = true;
+            return false;
+        }
+        self.ts_store(*dst as usize, 0, *mask);
+        true
+    }
+
+    /// `dst = (a[..] == b[..])` (~3.1% of contassign evals on C910).
+    pub(super) fn is_eq_store_stream(insns: &[super::bytecode::TsInsn]) -> bool {
+        use super::bytecode::TsInsn::*;
+        matches!(
+            insns,
+            [
+                SigRange { d: r0, .. } | SigRangeW { d: r0, .. },
+                SigRangeEq { dr: r1, d: r2, a, b, .. },
+                Store { s, .. } | RangeStore { s, .. } | RangeStoreW { s, .. }
+            ] if r0 != r1
+                && s == r2
+                && ((*a == *r0 && *b == *r1) || (*a == *r1 && *b == *r0))
+        )
+    }
+
+    #[inline(always)]
+    fn exec_eq_store_stream(&mut self, insns: &[super::bytecode::TsInsn]) -> bool {
+        use super::bytecode::TsInsn::*;
+        let (v1, x1) = match insns[0] {
+            SigRange { sig, lo, mask, .. } => {
+                let (v, x) = unsafe { self.signal_table.get_unchecked(sig as usize) }.raw_bits();
+                ((v >> lo) & mask, (x >> lo) & mask)
+            }
+            SigRangeW {
+                sig, lo, w, mask, ..
+            } => {
+                let (v, x) = Self::raw_bits_slice(
+                    unsafe { self.signal_table.get_unchecked(sig as usize) },
+                    lo,
+                    w,
+                );
+                (v & mask, x & mask)
+            }
+            _ => unreachable!("eq_store lhs"),
+        };
+        let SigRangeEq {
+            sig: s2,
+            lo: lo2,
+            mask: m2,
+            ..
+        } = insns[1]
+        else {
+            unreachable!("eq_store rhs");
+        };
+        let (b, bx) = unsafe { self.signal_table.get_unchecked(s2 as usize) }.raw_bits();
+        let (v2, x2) = ((b >> lo2) & m2, (bx >> lo2) & m2);
+        if (x1 | x2) != 0 {
+            self.ts_xread_bail = true;
+            return false;
+        }
+        let res = u64::from(v1 == v2);
+        match insns[2] {
+            Store { sig, mask, .. } => {
+                self.ts_store(sig as usize, res & mask, mask);
+            }
+            RangeStore {
+                sig, hi, lo, mask, ..
+            } => {
+                self.ts_range_store(sig as usize, res & mask, lo, hi);
+            }
+            RangeStoreW {
+                sig, hi, lo, mask, ..
+            } => {
+                self.ts_wide_range_store(sig as usize, lo, hi, res & mask, 0);
+            }
+            _ => unreachable!("eq_store dst"),
+        }
+        true
+    }
+
     /// `ts_guard_and_exec` for a comb entry whose lowered stream lives in the
     /// arena (`ts_arena` / `ts_hdr`): one dense header load and a contiguous
     /// instruction slice instead of an `Arc` deref plus a per-block heap
     /// `Vec` — the executor's cycles were dominated by those two misses.
-    pub(super) fn ts_guard_and_exec_arena(&mut self, eidx: usize) -> bool {
-        let h = self.ts_hdr[eidx];
+    pub(super) fn ts_guard_and_exec_arena(
+        &mut self,
+        eidx: usize,
+        h: TsHdr,
+        dep_edges: &mut [DepEdge],
+    ) -> bool {
         self.ts_exec_aborted = false;
         self.ts_last_xbail = false;
         if self.warn_x {
+            self.ts_ctl_set_masked(eidx, dep_edges, false);
             self.prof_ts_bail_warnx += 1;
             return false;
         }
         if !self.forced_signals.is_empty() {
+            self.ts_ctl_set_masked(eidx, dep_edges, false);
             if let Some(TsSlot::Yes(ts)) = self.ts_comb.get(eidx) {
                 let p: *const super::bytecode::TwoStateBlock = std::sync::Arc::as_ptr(ts);
                 if self.ts_writes_forced(unsafe { &*p }) {
@@ -948,7 +2102,20 @@ impl Simulator {
         self.ts_cur_eidx = eidx as u32;
         let ok = match h.kind() {
             Self::TS_SLICE_TRANSFER => self.exec_slice_transfer(insns),
-            Self::TS_MUX_STREAM if self.ts_mux_stream_on => self.exec_mux_stream(insns),
+            Self::TS_AND_EQ => self.exec_and_eq_stream(insns, eidx, dep_edges),
+            Self::TS_AND_BIT => self.exec_and_bit_stream(insns, eidx, dep_edges),
+            Self::TS_AND2 => self.exec_and2_stream(insns, eidx, dep_edges),
+            Self::TS_OR2 => self.exec_or2_stream(insns, eidx, dep_edges),
+            Self::TS_EQ_STORE => self.exec_eq_store_stream(insns),
+            Self::TS_REPL_MASK => self.exec_repl_mask_stream(insns, eidx, dep_edges),
+            Self::TS_WREPL_MASK => self.exec_wrepl_mask_stream(insns, eidx, dep_edges),
+            Self::TS_AND_REDOR => self.exec_and_redor_stream(insns),
+            Self::TS_MUX_STREAM if self.ts_mux_stream_on => {
+                self.exec_mux_stream(insns, eidx, dep_edges)
+            }
+            Self::TS_WMUX_STREAM if self.ts_mux_stream_on => {
+                self.exec_wmux_stream(insns, eidx, dep_edges)
+            }
             kind => self.exec_two_state_parts(insns, h.num_regs as u32, kind),
         };
         if !ok {
@@ -975,6 +2142,69 @@ impl Simulator {
             self.prof_ts_bail_abort += 1;
             self.ts_exec_aborted = true;
             return false;
+        }
+        self.ts_save_list.truncate(save_base);
+        self.prof_ts_evals += 1;
+        true
+    }
+
+    /// Run an edge block from the arena and fall back to four-state bytecode.
+    pub(super) fn ts_guard_and_exec_edge_arena(&mut self, block_idx: usize, h: TsHdr) -> bool {
+        self.ts_exec_aborted = false;
+        self.ts_last_xbail = false;
+        if self.warn_x {
+            self.prof_ts_bail_warnx += 1;
+            return self.exec_bytecode_interp(block_idx);
+        }
+        if !self.forced_signals.is_empty() {
+            if let Some(TsSlot::Yes(ts)) = self.ts_edge.get(block_idx) {
+                let p: *const super::bytecode::TwoStateBlock = std::sync::Arc::as_ptr(ts);
+                if self.ts_writes_forced(unsafe { &*p }) {
+                    self.prof_ts_bail_forced += 1;
+                    return self.exec_bytecode_interp(block_idx);
+                }
+            }
+        }
+        // SAFETY: `ts_edge_arena` only grows at lowering time, never inside
+        // an executor, and the executors never touch `ts_edge_arena`.
+        let insns: &[super::bytecode::TsInsn] = unsafe {
+            std::slice::from_raw_parts(self.ts_edge_arena.as_ptr().add(h.off as usize), h.len())
+        };
+        let save_base = self.ts_save_list.len();
+        self.ts_cur_eidx = u32::MAX;
+        let ok = self.exec_two_state_parts(insns, h.num_regs as u32, h.kind());
+        if !ok {
+            self.ts_restore_saved(save_base);
+            if std::mem::take(&mut self.ts_xread_bail) {
+                if self.tsx_on
+                    && self.ts_edge_hdr_tsx.get(block_idx).copied().unwrap_or(0) != 0
+                    && self.exec_two_state_x(insns, h.num_regs as u32)
+                {
+                    self.ts_save_list.truncate(save_base);
+                    self.prof_tsx_evals += 1;
+                    self.prof_ts_evals += 1;
+                    return true;
+                }
+                self.prof_ts_bail_xread += 1;
+                self.ts_last_xbail = true;
+                self.ts_xbail_note(2, block_idx);
+                return self.exec_bytecode_interp(block_idx);
+            }
+            self.prof_ts_bail_abort += 1;
+            self.ts_exec_aborted = true;
+            if block_idx >= self.ts_edge_abortn.len() {
+                self.ts_edge_abortn.resize(block_idx + 1, 0);
+            }
+            self.ts_edge_abortn[block_idx] = self.ts_edge_abortn[block_idx].saturating_add(1);
+            if self.ts_edge_abortn[block_idx] >= TS_ABORT_DEMOTE {
+                if let Some(sl) = self.ts_edge.get_mut(block_idx) {
+                    *sl = TsSlot::No;
+                }
+                if let Some(eh) = self.ts_edge_hdr.get_mut(block_idx) {
+                    eh.len_kind = 0;
+                }
+            }
+            return self.exec_bytecode_interp(block_idx);
         }
         self.ts_save_list.truncate(save_base);
         self.prof_ts_evals += 1;
@@ -1051,18 +2281,45 @@ impl Simulator {
     }
 
     pub(super) fn ts_store_nba_wide(&mut self, id: usize, v: &[u64], w: u32) {
-        let val = Value::from_words(v, w);
         if let Some(i) = self.nba_fast_index.get(id) {
-            self.nba_fast[i].value = val;
-        } else if self.signal_table[id] != val {
-            self.nba_fast_index.insert(id, self.nba_fast.len());
-            self.nba_fast.push(NbaFast {
-                block_index: 0,
-                signal_id: id,
-                value: val,
-            });
+            self.nba_fast[i].value = Value::from_words(v, w);
         } else {
-            self.prof_nba_elided += 1;
+            let cur = unsafe { self.signal_table.get_unchecked(id) };
+            // Fast stack-only equality check avoids heap-allocating `WidePlanes`
+            // on elided wide NBAs (millions per CoreMark run).
+            if w > 64 && w <= 512 && cur.width == w && !cur.is_signed && !cur.is_real && !cur.is_fill
+            {
+                let n = (w as usize).div_ceil(64);
+                let mut cur_w = [0u64; 8];
+                if cur.words_if_clean(&mut cur_w[..n]) {
+                    let r = w % 64;
+                    let top_mask = if r == 0 { u64::MAX } else { (1u64 << r) - 1 };
+                    let mut same = true;
+                    for i in 0..n {
+                        let want = v.get(i).copied().unwrap_or(0)
+                            & if i + 1 == n { top_mask } else { u64::MAX };
+                        if cur_w[i] != want {
+                            same = false;
+                            break;
+                        }
+                    }
+                    if same {
+                        self.prof_nba_elided += 1;
+                        return;
+                    }
+                }
+            }
+            let val = Value::from_words(v, w);
+            if *cur != val {
+                self.nba_fast_index.insert(id, self.nba_fast.len());
+                self.nba_fast.push(NbaFast {
+                    block_index: 0,
+                    signal_id: id,
+                    value: val,
+                });
+            } else {
+                self.prof_nba_elided += 1;
+            }
         }
     }
 
@@ -1577,6 +2834,16 @@ impl Simulator {
                 TsInsn::RedAnd { d, s, mask } => {
                     regs[*d as usize] = (regs[*s as usize] == *mask) as u64;
                 }
+                TsInsn::RedXor { d, s } => {
+                    regs[*d as usize] = (regs[*s as usize].count_ones() & 1) as u64;
+                }
+                TsInsn::Mod { d, a, b, mask } => {
+                    let rhs = regs[*b as usize];
+                    if rhs == 0 {
+                        bail!();
+                    }
+                    regs[*d as usize] = (regs[*a as usize] % rhs) & mask;
+                }
                 TsInsn::CovHit(c) => self.ts_cov_hit(*c),
                 TsInsn::WaitEdge { .. } | TsInsn::WaitDelayRaw { .. } => {
                     // FSM streams run on the control executor only.
@@ -1632,6 +2899,8 @@ impl Simulator {
                 | TsInsn::SaveSigW { .. }
                 | TsInsn::WNbaFromElem(..)
                 | TsInsn::RangeFillXW { .. }
+                | TsInsn::RangeFillNbaXW { .. }
+                | TsInsn::ConstStoreNbaX(..)
                 | TsInsn::LoopPoll) => match unsafe { self.ts_exec_dyn(insn, regs.as_mut_ptr()) } {
                     0 => {}
                     1 => return false,
@@ -2088,8 +3357,20 @@ impl Simulator {
     /// inside (`Value::raw_bits`) then fell out of the inlining budget and
     /// became calls — a C910 SoC ran 1% more instructions with nothing new
     /// executing.
-    #[inline(never)]
     pub(super) fn exec_two_state_line(
+        &mut self,
+        insns: &[super::bytecode::TsInsn],
+        num_regs: u32,
+    ) -> bool {
+        if self.signal_inline_bits.is_empty() {
+            self.exec_two_state_line_inner::<false>(insns, num_regs)
+        } else {
+            self.exec_two_state_line_inner::<true>(insns, num_regs)
+        }
+    }
+
+    #[inline(never)]
+    fn exec_two_state_line_inner<const MIRROR: bool>(
         &mut self,
         insns: &[super::bytecode::TsInsn],
         num_regs: u32,
@@ -2110,17 +3391,13 @@ impl Simulator {
         // every operand access are provably redundant, so go through a raw
         // pointer (this loop is a quarter of a c906 run).
         let rp: *mut u64 = regs.as_mut_ptr();
-        // Signal (value, x) planes for a load. The plane mirror exists only
-        // under XEZIM_INLINE_BITS / JIT runs; test for it once per block
-        // instead of per load (a load through `self` cannot be hoisted past
-        // the stores' `&mut self` calls). Signal ids come from the lowered
-        // stream, validated against the table at lowering, and the table
-        // never shrinks, so the index is unchecked (as in the store helpers).
-        let mirror = !self.signal_inline_bits.is_empty();
+        // Signal (value, x) planes for a load. Const-specialized on `MIRROR`
+        // so the common non-JIT path compiles with zero mirror branches and
+        // smaller I-cache footprint.
         macro_rules! planes {
             ($s:expr) => {{
                 let __s: usize = $s;
-                if mirror {
+                if MIRROR {
                     match self.signal_inline_bits.get(__s) {
                         Some(sl) => (sl[0], sl[1]),
                         None => self.signal_table[__s].raw_bits(),
@@ -2540,6 +3817,16 @@ impl Simulator {
                     TsInsn::RedAnd { d, s, mask } => {
                         r!(*d) = (r!(*s) == *mask) as u64;
                     }
+                    TsInsn::RedXor { d, s } => {
+                        r!(*d) = (r!(*s).count_ones() & 1) as u64;
+                    }
+                    TsInsn::Mod { d, a, b, mask } => {
+                        let rhs = r!(*b);
+                        if rhs == 0 {
+                            return false;
+                        }
+                        r!(*d) = (r!(*a) % rhs) & mask;
+                    }
                     TsInsn::CovHit(c) => self.ts_cov_hit(*c),
                     TsInsn::WaitEdge { .. } | TsInsn::WaitDelayRaw { .. } => {
                         // FSM streams run on the control executor only.
@@ -2585,6 +3872,8 @@ impl Simulator {
                     | TsInsn::SaveSigW { .. }
                     | TsInsn::WNbaFromElem(..)
                     | TsInsn::RangeFillXW { .. }
+                    | TsInsn::RangeFillNbaXW { .. }
+                    | TsInsn::ConstStoreNbaX(..)
                     | TsInsn::LoopPoll => match self.ts_exec_dyn(insn, rp) {
                         0 => {}
                         1 => return false,
@@ -3019,6 +4308,48 @@ impl Simulator {
         self.after_signal_write_premirrored(id);
     }
 
+    pub(super) fn ts_wide_range_fill_nba_xz(&mut self, id: usize, lo: u32, hi: u32, vbit: u8) {
+        if self.signal_two_state.get(id).copied().unwrap_or(false) {
+            return self.ts_wide_range_fill_nba(id, lo, hi, 0);
+        }
+        let fill_v = if vbit != 0 { u64::MAX } else { 0 };
+        let end = hi as usize + 1;
+        if let Some(i) = self.nba_fast_index.get(id) {
+            let mut pos = lo as usize;
+            while pos < end {
+                let n = (end - pos).min(64);
+                let m = if n >= 64 { u64::MAX } else { (1u64 << n) - 1 };
+                self.nba_fast[i]
+                    .value
+                    .splice_bits64(pos, fill_v & m, m, n);
+                pos += n;
+            }
+        } else {
+            let mut nv = self.signal_table[id].clone();
+            let mut changed = false;
+            let mut pos = lo as usize;
+            while pos < end {
+                let n = (end - pos).min(64);
+                let m = if n >= 64 { u64::MAX } else { (1u64 << n) - 1 };
+                if nv.splice_bits64(pos, fill_v & m, m, n) {
+                    changed = true;
+                }
+                pos += n;
+            }
+            if !changed {
+                self.prof_nba_elided += 1;
+            } else {
+                nv.is_signed = self.signal_signed[id];
+                self.nba_fast_index.insert(id, self.nba_fast.len());
+                self.nba_fast.push(NbaFast {
+                    block_index: 0,
+                    signal_id: id,
+                    value: nv,
+                });
+            }
+        }
+    }
+
     pub(super) fn ts_restore_saved(&mut self, base: usize) {
         while self.ts_save_list.len() > base {
             let Some((sig, v, x)) = self.ts_save_list.pop() else {
@@ -3417,6 +4748,22 @@ impl Simulator {
                     self.ts_wide_range_fill_xz(*sig as usize, *lo, *hi, *v);
                     0
                 }
+                TsInsn::RangeFillNbaXW { sig, hi, lo, v } => {
+                    self.ts_wide_range_fill_nba_xz(*sig as usize, *lo, *hi, *v);
+                    0
+                }
+                TsInsn::ConstStoreNbaX(p) => {
+                    let w = p.hi.saturating_sub(p.lo) + 1;
+                    let (v, x) = self.ts_scrub_two_state(p.sig as usize, p.v, p.x);
+                    if x == 0 {
+                        self.ts_store_nba(p.sig as usize, v, w);
+                    } else {
+                        let mut val = Value::from_inline(v, x, w.max(1));
+                        val.is_signed = self.signal_signed[p.sig as usize];
+                        self.ts_store_nba_val(p.sig as usize, val);
+                    }
+                    0
+                }
                 _ => 0,
             }
         }
@@ -3461,6 +4808,7 @@ impl Simulator {
         true
     }
 
+    #[inline]
     pub(crate) fn ts_range_store_nba(&mut self, id: usize, lo: u32, hi: u32, v: u64) {
         if let Some(i) = self.nba_fast_index.get(id) {
             let target = &mut self.nba_fast[i].value;
@@ -3469,7 +4817,27 @@ impl Simulator {
             target.set_inline_bits(new_v, new_x);
             target.is_signed = self.signal_signed[id];
         } else {
-            let (base_v, base_x) = self.signal_table[id].raw_bits();
+            debug_assert!(id < self.signal_table.len());
+            let (base_v, base_x) = unsafe { self.signal_table.get_unchecked(id) }.raw_bits();
+            if hi >= lo && hi < 64 {
+                let width = hi - lo + 1;
+                let mask = (u64::MAX >> (64 - width)) << lo;
+                let dv = (base_v ^ (v << lo)) & mask;
+                let dx = base_x & mask;
+                if (dv | dx) == 0 {
+                    self.prof_nba_elided += 1;
+                    return;
+                }
+                let mut nv = Value::from_inline(base_v ^ dv, base_x ^ dx, self.signal_widths[id]);
+                nv.is_signed = self.signal_signed[id];
+                self.nba_fast_index.insert(id, self.nba_fast.len());
+                self.nba_fast.push(NbaFast {
+                    block_index: 0,
+                    signal_id: id,
+                    value: nv,
+                });
+                return;
+            }
             let (new_v, new_x) = Self::compose_inline_range_bits(base_v, base_x, v, 0, lo, hi);
             if new_v == base_v && new_x == base_x {
                 self.prof_nba_elided += 1;
@@ -3486,19 +4854,36 @@ impl Simulator {
         }
     }
 
+    #[inline]
     pub(crate) fn ts_store_nba(&mut self, id: usize, v: u64, w: u32) {
-        let val = Value::from_u64(v, w);
         if let Some(i) = self.nba_fast_index.get(id) {
-            self.nba_fast[i].value = val;
-        } else if self.signal_table[id] != val {
-            self.nba_fast_index.insert(id, self.nba_fast.len());
-            self.nba_fast.push(NbaFast {
-                block_index: 0,
-                signal_id: id,
-                value: val,
-            });
+            self.nba_fast[i].value = Value::from_u64(v, w);
         } else {
-            self.prof_nba_elided += 1;
+            let cur = unsafe { self.signal_table.get_unchecked(id) };
+            if w <= 64 && cur.width == w && !cur.is_signed && !cur.is_real && !cur.is_fill {
+                let mask = if w == 64 {
+                    u64::MAX
+                } else if w == 0 {
+                    0
+                } else {
+                    (1u64 << w) - 1
+                };
+                if cur.inline_bits() == Some((v & mask, 0)) {
+                    self.prof_nba_elided += 1;
+                    return;
+                }
+            }
+            let val = Value::from_u64(v, w);
+            if *cur != val {
+                self.nba_fast_index.insert(id, self.nba_fast.len());
+                self.nba_fast.push(NbaFast {
+                    block_index: 0,
+                    signal_id: id,
+                    value: val,
+                });
+            } else {
+                self.prof_nba_elided += 1;
+            }
         }
     }
 
@@ -3513,8 +4898,21 @@ impl Simulator {
     /// Control executor entered at stream index `start` (process FSMs resume
     /// mid-stream); a wait opcode records the suspend and returns true.
     /// Standalone for the same reason as `exec_two_state_line`.
-    #[inline(never)]
     pub(super) fn exec_two_state_ctrl_from(
+        &mut self,
+        insns: &[super::bytecode::TsInsn],
+        num_regs: u32,
+        start: usize,
+    ) -> bool {
+        if self.signal_inline_bits.is_empty() {
+            self.exec_two_state_ctrl_inner::<false>(insns, num_regs, start)
+        } else {
+            self.exec_two_state_ctrl_inner::<true>(insns, num_regs, start)
+        }
+    }
+
+    #[inline(never)]
+    fn exec_two_state_ctrl_inner<const MIRROR: bool>(
         &mut self,
         insns: &[super::bytecode::TsInsn],
         num_regs: u32,
@@ -3535,17 +4933,13 @@ impl Simulator {
         // `num_regs` and the file was just sized to it: every operand access
         // goes through a raw pointer, as in the straight-line executor.
         let rp: *mut u64 = regs.as_mut_ptr();
-        // Signal (value, x) planes for a load. The plane mirror exists only
-        // under XEZIM_INLINE_BITS / JIT runs; test for it once per block
-        // instead of per load (a load through `self` cannot be hoisted past
-        // the stores' `&mut self` calls). Signal ids come from the lowered
-        // stream, validated against the table at lowering, and the table
-        // never shrinks, so the index is unchecked (as in the store helpers).
-        let mirror = !self.signal_inline_bits.is_empty();
+        // Signal (value, x) planes for a load. Const-specialized on `MIRROR`
+        // so the common non-JIT path compiles with zero mirror branches and
+        // smaller I-cache footprint.
         macro_rules! planes {
             ($s:expr) => {{
                 let __s: usize = $s;
-                if mirror {
+                if MIRROR {
                     match self.signal_inline_bits.get(__s) {
                         Some(sl) => (sl[0], sl[1]),
                         None => self.signal_table[__s].raw_bits(),
@@ -4027,6 +5421,16 @@ impl Simulator {
                     TsInsn::RedAnd { d, s, mask } => {
                         (*rp.add(*d as usize)) = ((*rp.add(*s as usize)) == *mask) as u64;
                     }
+                    TsInsn::RedXor { d, s } => {
+                        (*rp.add(*d as usize)) = ((*rp.add(*s as usize)).count_ones() & 1) as u64;
+                    }
+                    TsInsn::Mod { d, a, b, mask } => {
+                        let rhs = *rp.add(*b as usize);
+                        if rhs == 0 {
+                            return false;
+                        }
+                        (*rp.add(*d as usize)) = ((*rp.add(*a as usize)) % rhs) & mask;
+                    }
                     TsInsn::CovHit(c) => self.ts_cov_hit(*c),
                     TsInsn::WaitEdge { ix, resume } => {
                         self.fsm_suspend = Some((*resume, FsmWait::Edge(*ix)));
@@ -4078,6 +5482,8 @@ impl Simulator {
                     | TsInsn::SaveSigW { .. }
                     | TsInsn::WNbaFromElem(..)
                     | TsInsn::RangeFillXW { .. }
+                    | TsInsn::RangeFillNbaXW { .. }
+                    | TsInsn::ConstStoreNbaX(..)
                     | TsInsn::LoopPoll) => match self.ts_exec_dyn(insn, rp) {
                         0 => {}
                         1 => return false,
@@ -4418,6 +5824,7 @@ impl Simulator {
             }
         }
         let buf_collapse_on = !matches!(std::env::var("XEZIM_BUF_COLLAPSE").as_deref(), Ok("0"))
+            && !self.preserve_sdf_wiring
             && self.sdf_delays.is_empty()
             && self.module.dpi_imports.is_empty()
             && configured_vpi_libs().is_empty()
@@ -4463,18 +5870,24 @@ impl Simulator {
         // exactly one continuous driver — the connect itself — collapse.
         let mut ca_driver_counts: HashMap<Cow<'_, str>, u32> = HashMap::default();
         for ca in &self.module.continuous_assigns {
-            let base = match &ca.lhs.kind {
-                ExprKind::Ident(h) => Some(h),
-                ExprKind::Index { expr, .. } => match &expr.kind {
-                    ExprKind::Ident(h) => Some(h),
-                    _ => None,
-                },
-                _ => None,
+            let name = match ca {
+                crate::compiler::elaborate::ContinuousAssignment::PlainLink { lhs, .. } => {
+                    Cow::Borrowed(lhs.as_str())
+                }
+                crate::compiler::elaborate::ContinuousAssignment::Full(f) => {
+                    let base = match &f.lhs.kind {
+                        ExprKind::Ident(h) => Some(h),
+                        ExprKind::Index { expr, .. } => match &expr.kind {
+                            ExprKind::Ident(h) => Some(h),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    let Some(h) = base else { continue };
+                    flat_name(h, &self.module)
+                }
             };
-            let Some(h) = base else { continue };
-            *ca_driver_counts
-                .entry(flat_name(h, &self.module))
-                .or_insert(0) += 1;
+            *ca_driver_counts.entry(name).or_insert(0) += 1;
         }
         // INPUT identity connects only (`u1.din = src`, rhs in parent
         // scope): the child name re-points at the parent's id. Output
@@ -4489,22 +5902,29 @@ impl Simulator {
             .module
             .continuous_assigns
             .iter()
-            .filter_map(|ca| {
-                if ca.delay != 0 {
-                    return None;
+            .filter_map(|ca| match ca {
+                crate::compiler::elaborate::ContinuousAssignment::PlainLink {
+                    lhs,
+                    rhs,
+                    rhs_parent_scoped,
+                } => (*rhs_parent_scoped).then(|| (lhs.as_str(), Cow::Borrowed(rhs.as_str()))),
+                crate::compiler::elaborate::ContinuousAssignment::Full(f) => {
+                    if f.delay != 0 {
+                        return None;
+                    }
+                    let (ExprKind::Ident(lh), ExprKind::Ident(rh)) = (&f.lhs.kind, &f.rhs.kind)
+                    else {
+                        return None;
+                    };
+                    if lh.path.len() != 1
+                        || !lh.path[0].selects.is_empty()
+                        || !rh.path.iter().all(|s| s.selects.is_empty())
+                        || !f.rhs_parent_scoped
+                    {
+                        return None;
+                    }
+                    Some((lh.path[0].name.name.as_str(), flat_name(rh, &self.module)))
                 }
-                let (ExprKind::Ident(lh), ExprKind::Ident(rh)) = (&ca.lhs.kind, &ca.rhs.kind)
-                else {
-                    return None;
-                };
-                if lh.path.len() != 1
-                    || !lh.path[0].selects.is_empty()
-                    || !rh.path.iter().all(|s| s.selects.is_empty())
-                    || !ca.rhs_parent_scoped
-                {
-                    return None;
-                }
-                Some((lh.path[0].name.name.as_str(), flat_name(rh, &self.module)))
             })
             .collect();
         // The passes below re-point names in `signal_name_to_id` and read
@@ -4558,14 +5978,22 @@ impl Simulator {
         // (the same predicate the dump-side fold trusts), driven by the
         // connect alone (the net it drives is its CA lhs), between non-event
         // names.
+        fn is_unpacked_array(m: &ElaboratedModule, n: &str) -> bool {
+            m.arrays.contains_key(n)
+                || m.arrays_2d.contains_key(n)
+                || m.arrays_nd.contains_key(n)
+        }
         let mut port_links: Vec<(usize, usize)> = Vec::new();
         for (lhs_name, rhs_name) in &port_candidates {
             let (child, parent): (&str, &str) = (lhs_name, rhs_name);
-            if self.module.sampled_input_ports.contains(child)
-                || self.module.port_aliases.get(child).map(String::as_str) != Some(parent)
+            if self.preserve_sdf_wiring
+                || self.module.sampled_input_ports.contains(child)
+                || self.module.port_aliases.get(child).map(|s| s.as_str()) != Some(parent)
                 || ca_driver_counts.get(child).copied().unwrap_or(0) != 1
                 || self.module.events.contains(child)
                 || self.module.events.contains(parent)
+                || is_unpacked_array(&self.module, child)
+                || is_unpacked_array(&self.module, parent)
             {
                 continue;
             }
@@ -4681,22 +6109,37 @@ impl Simulator {
                 .continuous_assigns
                 .iter()
                 .filter_map(|ca| {
-                    if ca.delay != 0 {
-                        return None;
-                    }
-                    let (ExprKind::Ident(lh), ExprKind::Ident(rh)) = (&ca.lhs.kind, &ca.rhs.kind)
-                    else {
-                        return None;
+                    let (ln, rn) = match ca {
+                        crate::compiler::elaborate::ContinuousAssignment::PlainLink {
+                            lhs,
+                            rhs,
+                            ..
+                        } => (Cow::Borrowed(lhs.as_str()), Cow::Borrowed(rhs.as_str())),
+                        crate::compiler::elaborate::ContinuousAssignment::Full(f) => {
+                            if f.delay != 0 {
+                                return None;
+                            }
+                            let (ExprKind::Ident(lh), ExprKind::Ident(rh)) =
+                                (&f.lhs.kind, &f.rhs.kind)
+                            else {
+                                return None;
+                            };
+                            if !lh.path.iter().all(|s| s.selects.is_empty())
+                                || !rh.path.iter().all(|s| s.selects.is_empty())
+                            {
+                                return None;
+                            }
+                            (flat_name(lh, &self.module), flat_name(rh, &self.module))
+                        }
                     };
-                    if !lh.path.iter().all(|s| s.selects.is_empty())
-                        || !rh.path.iter().all(|s| s.selects.is_empty())
-                    {
-                        return None;
-                    }
-                    let (ln, rn) = (flat_name(lh, &self.module), flat_name(rh, &self.module));
                     if self.module.sampled_input_ports.contains(ln.as_ref())
+                        // Cached designs materialize assigns before this pass.
+                        // Keep storage for each specify destination (§30.5).
+                        || self.module.specify_delays.contains_key(ln.as_ref())
                         || alias_members.contains(ln.as_ref())
                         || alias_members.contains(rn.as_ref())
+                        || is_unpacked_array(&self.module, ln.as_ref())
+                        || is_unpacked_array(&self.module, rn.as_ref())
                     {
                         return None;
                     }
@@ -4782,23 +6225,35 @@ impl Simulator {
             let mut identity_single = 0usize;
             for ca in &self.module.continuous_assigns {
                 total_ca += 1;
-                if ca.delay != 0 {
-                    continue;
-                }
-                let (ExprKind::Ident(lh), ExprKind::Ident(rh)) = (&ca.lhs.kind, &ca.rhs.kind)
-                else {
-                    continue;
+                let (ln, rn): (Cow<'_, str>, Cow<'_, str>) = match ca {
+                    crate::compiler::elaborate::ContinuousAssignment::PlainLink {
+                        lhs,
+                        rhs,
+                        ..
+                    } => (Cow::Borrowed(lhs.as_str()), Cow::Borrowed(rhs.as_str())),
+                    crate::compiler::elaborate::ContinuousAssignment::Full(f) => {
+                        if f.delay != 0 {
+                            continue;
+                        }
+                        let (ExprKind::Ident(lh), ExprKind::Ident(rh)) =
+                            (&f.lhs.kind, &f.rhs.kind)
+                        else {
+                            continue;
+                        };
+                        if !lh.path.iter().all(|s| s.selects.is_empty())
+                            || !rh.path.iter().all(|s| s.selects.is_empty())
+                        {
+                            continue;
+                        }
+                        (
+                            Cow::Owned(Self::resolve_hier_name_static(lh, &self.module)),
+                            Cow::Owned(Self::resolve_hier_name_static(rh, &self.module)),
+                        )
+                    }
                 };
-                if !lh.path.iter().all(|s| s.selects.is_empty())
-                    || !rh.path.iter().all(|s| s.selects.is_empty())
-                {
-                    continue;
-                }
-                let ln = Self::resolve_hier_name_static(lh, &self.module);
-                let rn = Self::resolve_hier_name_static(rh, &self.module);
                 let (Some(&lid), Some(&rid)) = (
-                    self.signal_name_to_id.get(ln.as_str()),
-                    self.signal_name_to_id.get(rn.as_str()),
+                    self.signal_name_to_id.get(ln.as_ref()),
+                    self.signal_name_to_id.get(rn.as_ref()),
                 ) else {
                     continue;
                 };
@@ -4806,7 +6261,7 @@ impl Simulator {
                     continue;
                 }
                 identity += 1;
-                if ca_driver_counts.get(ln.as_str()).copied().unwrap_or(0) == 1 {
+                if ca_driver_counts.get(ln.as_ref()).copied().unwrap_or(0) == 1 {
                     identity_single += 1;
                 }
             }
@@ -4851,16 +6306,18 @@ impl Simulator {
             .module
             .continuous_assigns
             .iter()
-            .filter(|ca| {
-                ca.rhs_parent_scoped
-                    && ca.delay == 0
-                    && ca.delay_fall.is_none()
-                    && ca.delay_off.is_none()
-                    && matches!(ca.lhs.kind, ExprKind::Index { .. })
-            })
             .filter_map(|ca| {
-                let (port, pi) = Self::const_elem_ref(&ca.lhs, &self.module)?;
-                let (actual, ai) = Self::const_elem_ref(&ca.rhs, &self.module)?;
+                let f = ca.as_full()?;
+                if !(f.rhs_parent_scoped
+                    && f.delay == 0
+                    && f.delay_fall().is_none()
+                    && f.delay_off().is_none()
+                    && matches!(f.lhs.kind, ExprKind::Index { .. }))
+                {
+                    return None;
+                }
+                let (port, pi) = Self::const_elem_ref(&f.lhs, &self.module)?;
+                let (actual, ai) = Self::const_elem_ref(&f.rhs, &self.module)?;
                 // §23.3.3.7 merges nets. A variable formal or actual keeps
                 // its implicit continuous assignment (§23.3.3.3): aliasing
                 // it would expose a blocking write before propagation.
@@ -4881,7 +6338,15 @@ impl Simulator {
         // Continuous drivers of each port array, its connects included.
         let mut drivers = vec![0usize; ports.len()];
         for ca in &self.module.continuous_assigns {
-            if let Some(b) = base_of(&ca.lhs, &self.module) {
+            let base = match ca {
+                crate::compiler::elaborate::ContinuousAssignment::PlainLink { lhs, .. } => {
+                    Some(std::borrow::Cow::Borrowed(lhs.as_str()))
+                }
+                crate::compiler::elaborate::ContinuousAssignment::Full(f) => {
+                    base_of(&f.lhs, &self.module)
+                }
+            };
+            if let Some(b) = base {
                 if let Ok(k) = ports.binary_search_by(|(p, _)| (*p).cmp(b.as_ref())) {
                     drivers[k] += 1;
                 }
@@ -4952,6 +6417,9 @@ impl Simulator {
                     }
                 }
                 if let Some(e) = self.array_first_id.get_mut(port) {
+                    e.0 = e.0.wrapping_add(delta);
+                }
+                if let Some(e) = self.array_nd_first_id.get_mut(port) {
                     e.0 = e.0.wrapping_add(delta);
                 }
                 // Typed as a wire in a dump, as a collapsed scalar port is.
@@ -5028,6 +6496,7 @@ impl Simulator {
             .get(name.as_str())
             .copied()
             .or_else(|| resolve_array_elem_id(&name, &self.array_first_id))
+            .or_else(|| resolve_nd_array_elem_id(&name, &self.array_nd_first_id))
     }
 
     /// Width, realness and two-state-ness of a cell, in the signal table or
@@ -5035,7 +6504,7 @@ impl Simulator {
     pub(super) fn cell_storage(&self, id: usize) -> Option<(u32, bool, bool)> {
         if is_packed_id(id) {
             let (seg, _) = self.packed.locate(id)?;
-            return Some((seg.width as u32, false, seg.xmask == 0));
+            return Some((seg.width, false, seg.xmask == 0));
         }
         Some((
             *self.signal_widths.get(id)?,
@@ -5069,6 +6538,8 @@ impl Simulator {
                 Insn::StmtFallback(..)
                     | Insn::EvalExprFallback(..)
                     | Insn::LoadDynElem(..)
+                    | Insn::QueuePop(..)
+                    | Insn::StoreDynElem(..)
                     | Insn::NbaAssignArray(..)
                     | Insn::BlockingAssignArray(..)
                     | Insn::NbaAssignArrayRange(..)
@@ -5269,11 +6740,7 @@ impl Simulator {
             compiler.set_params(&self.module.parameters);
             compiler.set_param_leaf_idx(self.param_leaf_index());
             compiler.set_cast_widths(&self.cast_widths);
-            compiler.set_packed_struct_fields(
-                self.bc_packed_fields
-                    .as_ref()
-                    .unwrap_or(&self.module.packed_struct_fields),
-            );
+            compiler.set_packed_struct_layouts(&self.packed_struct_layouts);
             compiler.set_packed_elem_widths(&self.module.packed_signal_elem_widths);
             compiler.set_typedefs(&self.module.typedefs, &self.module.typedef_elem_widths);
             compiler.set_typedef_types(&self.module.typedef_types);
@@ -5281,15 +6748,12 @@ impl Simulator {
             compiler.set_assoc_arrays(&self.module.associative_arrays);
             compiler.set_packed_full_dims(&self.module.packed_full_dims);
             Self::set_pattern_type_tables(&self.module, &mut compiler);
-            compiler.set_packed_struct_fields(
-                self.bc_packed_fields
-                    .as_ref()
-                    .unwrap_or(&self.module.packed_struct_fields),
-            );
+            compiler.set_packed_struct_layouts(&self.packed_struct_layouts);
             compiler.set_multi_dim_arrays(&self.multi_dim_array_names);
             compiler.set_arrays_2d(&self.module.arrays_2d);
             compiler.set_collection_denies(&self.module.dynamic_arrays, &self.module.queue_vars);
             compiler.set_array_first_id(&self.array_first_id);
+            compiler.set_array_nd_first_id(&self.array_nd_first_id);
             compiler.set_string_signals(&self.module.string_signals);
             compiler.set_signal_real(&self.signal_real);
             compiler.set_signal_two_state(&self.signal_two_state);
@@ -5366,6 +6830,9 @@ impl Simulator {
         }
         self.compiled_edge_blocks = compiled;
         self.ts_edge.clear();
+        self.ts_edge_arena.clear();
+        self.ts_edge_hdr.clear();
+        self.ts_edge_hdr_tsx.clear();
 
         // Process merging:
         // merge edge blocks with IDENTICAL plain sensitivities into one
@@ -5388,7 +6855,15 @@ impl Simulator {
         // `=census` sizes the population, and `=N` selects another cap.
         {
             use super::bytecode::Insn as EI;
-            let em = std::env::var("XEZIM_EDGE_MERGE").unwrap_or_else(|_| "8".to_string());
+            let em = std::env::var("XEZIM_EDGE_MERGE").unwrap_or_else(|_| {
+                if self.armed_edge
+                    && std::env::var("XEZIM_ARMED_EDGE_BATCH").ok().as_deref() == Some("1")
+                {
+                    "0".to_string()
+                } else {
+                    "8".to_string()
+                }
+            });
             let census_only = em == "census";
             let cap: usize = if census_only {
                 usize::MAX
@@ -5693,11 +7168,7 @@ impl Simulator {
                 compiler.set_params(&self.module.parameters);
                 compiler.set_param_leaf_idx(self.param_leaf_index());
                 compiler.set_cast_widths(&self.cast_widths);
-                compiler.set_packed_struct_fields(
-                    self.bc_packed_fields
-                        .as_ref()
-                        .unwrap_or(&self.module.packed_struct_fields),
-                );
+                compiler.set_packed_struct_layouts(&self.packed_struct_layouts);
                 compiler.set_packed_elem_widths(&self.module.packed_signal_elem_widths);
                 compiler.set_typedefs(&self.module.typedefs, &self.module.typedef_elem_widths);
                 compiler.set_typedef_types(&self.module.typedef_types);
@@ -5710,6 +7181,7 @@ impl Simulator {
                 compiler
                     .set_collection_denies(&self.module.dynamic_arrays, &self.module.queue_vars);
                 compiler.set_array_first_id(&self.array_first_id);
+                compiler.set_array_nd_first_id(&self.array_nd_first_id);
                 compiler.set_string_signals(&self.module.string_signals);
                 compiler.set_signal_real(&self.signal_real);
                 compiler.set_signal_two_state(&self.signal_two_state);
@@ -5744,11 +7216,7 @@ impl Simulator {
                 delay_compiler.set_params(&self.module.parameters);
                 delay_compiler.set_param_leaf_idx(self.param_leaf_index());
                 delay_compiler.set_cast_widths(&self.cast_widths);
-                delay_compiler.set_packed_struct_fields(
-                    self.bc_packed_fields
-                        .as_ref()
-                        .unwrap_or(&self.module.packed_struct_fields),
-                );
+                delay_compiler.set_packed_struct_layouts(&self.packed_struct_layouts);
                 delay_compiler.set_packed_elem_widths(&self.module.packed_signal_elem_widths);
                 delay_compiler
                     .set_typedefs(&self.module.typedefs, &self.module.typedef_elem_widths);
@@ -5762,6 +7230,7 @@ impl Simulator {
                 delay_compiler
                     .set_collection_denies(&self.module.dynamic_arrays, &self.module.queue_vars);
                 delay_compiler.set_array_first_id(&self.array_first_id);
+                delay_compiler.set_array_nd_first_id(&self.array_nd_first_id);
                 delay_compiler.set_string_signals(&self.module.string_signals);
                 delay_compiler.set_signal_real(&self.signal_real);
                 delay_compiler.set_signal_two_state(&self.signal_two_state);
@@ -6231,6 +7700,8 @@ impl Simulator {
                             | super::bytecode::Insn::CovHit(..)
                             | super::bytecode::Insn::EvalExprFallback(..)
                             | super::bytecode::Insn::LoadDynElem(..)
+                            | super::bytecode::Insn::QueuePop(..)
+                            | super::bytecode::Insn::StoreDynElem(..)
                     )
                 })
             });
@@ -6262,6 +7733,8 @@ impl Simulator {
                         | BcInsn::CovHit(..)
                         | BcInsn::EvalExprFallback(..)
                         | BcInsn::LoadDynElem(..)
+                        | BcInsn::QueuePop(..)
+                        | BcInsn::StoreDynElem(..)
                         | BcInsn::BlockingAssign(..)
                         | BcInsn::BlockingAssignRange(..)
                         | BcInsn::BlockingAssignRangeDyn(..)
@@ -6369,7 +7842,10 @@ impl Simulator {
                 for insn in &cb.instructions {
                     let c = match insn {
                         Insn::StmtFallback(..) => 0,
-                        Insn::EvalExprFallback(..) | Insn::LoadDynElem(..) => 0,
+                        Insn::EvalExprFallback(..)
+                        | Insn::LoadDynElem(..)
+                        | Insn::QueuePop(..)
+                        | Insn::StoreDynElem(..) => 0,
                         Insn::BlockingAssign(..) => 1,
                         Insn::BlockingAssignRange(..)
                         | Insn::BlockingAssignRangeDyn(..)
@@ -6459,6 +7935,8 @@ impl Simulator {
                             | Insn::CovHit(..)
                             | Insn::EvalExprFallback(..)
                             | Insn::LoadDynElem(..)
+                            | Insn::QueuePop(..)
+                            | Insn::StoreDynElem(..)
                             | Insn::BlockingAssign(..)
                             | Insn::BlockingAssignRange(..)
                             | Insn::BlockingAssignRangeDyn(..)
@@ -6609,5 +8087,254 @@ endmodule
         ] {
             assert_eq!(sim.get_signal(name).and_then(Value::to_u64), Some(expected));
         }
+    }
+
+    #[test]
+    fn ts_ctl_dynamic_masking_preserves_four_state_deposit_and_force() {
+        let source = r#"
+module entry_m(
+  input logic en,
+  input logic [7:0] bus,
+  input logic [7:0] tag,
+  input logic hot_bit,
+  output wire d_eq,
+  output wire d_bit,
+  output wire d_and,
+  output wire d_or,
+  output wire [3:0] d_mux,
+  output wire [3:0] d_repl,
+  output wire d_redor,
+  input logic [79:0] w_a,
+  input logic [79:0] w_b,
+  output wire [79:0] d_wmux,
+  output wire [79:0] d_wrepl,
+  output wire [3:0] d_xnor
+);
+  assign d_eq    = en && (bus[3:0] == tag[3:0]);
+  assign d_bit   = en && bus[0];
+  assign d_and   = en && hot_bit;
+  assign d_or    = en || hot_bit;
+  assign d_mux   = en ? bus[3:0] : tag[3:0];
+  assign d_repl  = {4{en}} & bus[3:0];
+  assign d_redor = |(bus[3:0] & tag[3:0]);
+  assign d_wmux  = en ? w_a : w_b;
+  assign d_wrepl = {80{en}} & w_a;
+  assign d_xnor  = bus[3:0] ~^ tag[3:0];
+endmodule
+
+module top;
+  logic [15:0] en;
+  logic [7:0]  bus;
+  logic [7:0]  tag;
+  logic        hot_bit;
+  logic [79:0] w_a, w_b;
+  wire [15:0]  d_eq, d_bit, d_and, d_or, d_redor;
+  wire [3:0]   d_mux [0:15];
+  wire [3:0]   d_repl [0:15];
+  wire [79:0]  d_wmux [0:15];
+  wire [79:0]  d_wrepl [0:15];
+  wire [3:0]   d_xnor [0:15];
+  logic [15:0] chk;
+  genvar i;
+  generate
+    for (i = 0; i < 16; i = i + 1) begin : gf
+      wire en_i = en[i];
+      entry_m u (
+        .en(en_i), .bus(bus), .tag(tag), .hot_bit(hot_bit),
+        .d_eq(d_eq[i]), .d_bit(d_bit[i]), .d_and(d_and[i]), .d_or(d_or[i]),
+        .d_mux(d_mux[i]), .d_repl(d_repl[i]), .d_redor(d_redor[i]),
+        .w_a(w_a), .w_b(w_b), .d_wmux(d_wmux[i]), .d_wrepl(d_wrepl[i]),
+        .d_xnor(d_xnor[i])
+      );
+    end
+  endgenerate
+
+  initial begin
+    chk = 0;
+    en = 16'h0;
+    bus = 8'h00;
+    tag = 8'h5a;
+    hot_bit = 1'b0;
+    w_a = 80'hx; // Unselected wide arm holds X while en == 0!
+    w_b = 80'h1234_5678_9abc_def0_1357;
+    #1;
+    // Controlled state: en == 0, bus/hot_bit/w_a toggle while masked.
+    bus = 8'h5a;
+    hot_bit = 1'b1;
+    #1;
+    if (d_eq[0] !== 1'b0 || d_bit[0] !== 1'b0 || d_and[0] !== 1'b0 || d_or[0] !== 1'b1) chk = chk + 1;
+    if (d_mux[0] !== 4'ha || d_repl[0] !== 4'h0 || d_redor[0] !== 1'b1) chk = chk + 128;
+    if (d_wmux[0] !== 80'h1234_5678_9abc_def0_1357 || d_wrepl[0] !== 80'h0 || d_xnor[0] !== 4'hf) chk = chk + 256;
+    // Unmask en[0]: switch muxes & repl to live bus/w_a (now clean).
+    w_a = 80'hdead_beef_cafe_babe_2468;
+    w_b = 80'hx; // Now unselected arm w_b is X!
+    en[0] = 1'b1;
+    #1;
+    if (d_eq[0] !== 1'b1 || d_bit[0] !== 1'b0 || d_and[0] !== 1'b1 || d_or[0] !== 1'b1) chk = chk + 2;
+    if (d_mux[0] !== 4'ha || d_repl[0] !== 4'ha || d_wmux[0] !== 80'hdead_beef_cafe_babe_2468 || d_wrepl[0] !== 80'hdead_beef_cafe_babe_2468) chk = chk + 512;
+    // Toggle bus and w_a while unmasked.
+    bus = 8'h5b;
+    w_a = 80'h0102_0304_0506_0708_090a;
+    #1;
+    if (d_eq[0] !== 1'b0 || d_bit[0] !== 1'b1 || d_mux[0] !== 4'hb || d_repl[0] !== 4'hb || d_wmux[0] !== 80'h0102_0304_0506_0708_090a || d_wrepl[0] !== 80'h0102_0304_0506_0708_090a || d_xnor[0] !== 4'he) chk = chk + 4;
+    // Transition en[0] from 0 -> X while masked: must unmask so bus toggle sees X && 0 = 0.
+    en[0] = 1'b0;
+    bus = 8'h5a;
+    w_b = 80'h5555_5555_5555_5555_5555;
+    #1;
+    en[0] = 1'bx;
+    #1;
+    if (d_eq[0] !== 1'bx) chk = chk + 8;
+    bus = 8'h00;
+    #1;
+    if (d_eq[0] !== 1'b0 || d_redor[0] !== 1'b0) chk = chk + 16;
+    // Force and release while controlled.
+    en[0] = 1'b0;
+    bus = 8'h5a;
+    #1;
+    force gf[0].u.d_eq = 1'b1;
+    #1;
+    if (d_eq[0] !== 1'b1) chk = chk + 32;
+    release gf[0].u.d_eq;
+    #1;
+    if (d_eq[0] !== 1'b0) chk = chk + 64;
+    $finish;
+  end
+endmodule
+"#;
+        let sim = crate::simulate(source, 100).expect("simulate ts_ctl");
+        assert!(sim.finished);
+        assert_eq!(sim.error_count, 0);
+        assert_eq!(sim.get_signal("chk").and_then(Value::to_u64), Some(0));
+        assert!(
+            !sim.ts_ctl.is_empty(),
+            "expected TsCtl slots to register on high-fanout bus"
+        );
+    }
+
+    #[test]
+    fn case_ctl_dynamic_masking_preserves_four_state_and_force() {
+        let source = r#"
+module entry_c(
+  input logic en0,
+  input logic en1,
+  input logic [3:0] create_sel,
+  input logic [7:0] bus0,
+  input logic [7:0] bus1,
+  input logic [7:0] bus2,
+  input logic [7:0] bus3,
+  input logic [7:0] hold_val,
+  output reg [7:0] out_lch,
+  output reg [7:0] out_create,
+  output reg [7:0] out_if,
+  output reg [3:0] out_fsm
+);
+  always @* begin
+    case ({en1, en0})
+      2'b01  : out_lch = bus0;
+      2'b10  : out_lch = bus1;
+      default: out_lch = hold_val;
+    endcase
+  end
+  always @* begin
+    case (create_sel[3:0])
+      4'h1   : out_create = bus0;
+      4'h2   : out_create = bus1;
+      4'h4   : out_create = bus2;
+      4'h8   : out_create = bus3;
+      default: out_create = 8'hxx;
+    endcase
+  end
+  always @* begin
+    if (en0) out_if = bus0;
+    else out_if = hold_val;
+  end
+  always @* begin
+    case (create_sel[3:0])
+      4'h1   : if (bus0[0]) out_fsm = 4'h2; else out_fsm = 4'h1;
+      4'h2   : if (bus1[0]) out_fsm = 4'h4; else out_fsm = 4'h2;
+      4'h4   : if (bus2[0]) out_fsm = 4'h8; else out_fsm = 4'h4;
+      4'h8   : if (bus3[0]) out_fsm = 4'h1; else out_fsm = 4'h8;
+      default: out_fsm = 4'h0;
+    endcase
+  end
+endmodule
+
+module top;
+  logic [7:0] en0, en1;
+  logic [3:0] create_sel [0:7];
+  logic [7:0] bus0, bus1, bus2, bus3, hold_val;
+  wire [7:0] out_lch [0:7];
+  wire [7:0] out_create [0:7];
+  wire [7:0] out_if [0:7];
+  wire [3:0] out_fsm [0:7];
+  logic [15:0] chk;
+  genvar i;
+  generate
+    for (i = 0; i < 8; i = i + 1) begin : gc
+      wire e0 = en0[i];
+      wire e1 = en1[i];
+      entry_c u (
+        .en0(e0), .en1(e1), .create_sel(create_sel[i]),
+        .bus0(bus0), .bus1(bus1), .bus2(bus2), .bus3(bus3),
+        .hold_val(hold_val),
+        .out_lch(out_lch[i]), .out_create(out_create[i]), .out_if(out_if[i]),
+        .out_fsm(out_fsm[i])
+      );
+    end
+  endgenerate
+
+  initial begin
+    chk = 0;
+    en0 = 8'h00; en1 = 8'h00;
+    for (int k = 0; k < 8; k++) create_sel[k] = 4'h0;
+    bus0 = 8'h11; bus1 = 8'h22; bus2 = 8'h33; bus3 = 8'h44;
+    hold_val = 8'haa;
+    #1;
+    // Idle default arm: broadcast buses toggle while masked.
+    bus0 = 8'h51; bus1 = 8'h62; bus2 = 8'h73; bus3 = 8'h84;
+    #1;
+    if (out_lch[0] !== 8'haa || out_create[0] !== 8'hxx || out_if[0] !== 8'haa || out_fsm[0] !== 4'h0) chk = chk + 1;
+    // Default arm still tracks hold_val.
+    hold_val = 8'hbb;
+    #1;
+    if (out_lch[0] !== 8'hbb || out_if[0] !== 8'hbb) chk = chk + 2;
+    // Activate non-default arms on lane 0: must unmask active arm's bus only.
+    en0[0] = 1'b1;
+    create_sel[0] = 4'h4;
+    #1;
+    if (out_lch[0] !== 8'h51 || out_create[0] !== 8'h73 || out_if[0] !== 8'h51 || out_fsm[0] !== 4'h8) chk = chk + 4;
+    // Toggle broadcast buses while active: bus2[0] flips 1 -> 0 so out_fsm flips 8 -> 4.
+    bus0 = 8'h99; bus2 = 8'hcc;
+    #1;
+    if (out_lch[0] !== 8'h99 || out_create[0] !== 8'hcc || out_if[0] !== 8'h99 || out_fsm[0] !== 4'h4) chk = chk + 8;
+    // Return to idle, then force/release.
+    en0[0] = 1'b0;
+    create_sel[0] = 4'h0;
+    #1;
+    if (out_lch[0] !== 8'hbb || out_create[0] !== 8'hxx || out_if[0] !== 8'hbb) chk = chk + 16;
+    force gc[0].u.out_lch = 8'hff;
+    #1;
+    if (out_lch[0] !== 8'hff) chk = chk + 32;
+    release gc[0].u.out_lch;
+    #1;
+    if (out_lch[0] !== 8'hbb) chk = chk + 64;
+    // Selector X must stay unmasked and evaluate default accurately.
+    en0[0] = 1'bx;
+    #1;
+    if (out_lch[0] !== 8'hbb || out_if[0] !== 8'hbb) chk = chk + 128;
+    $finish;
+  end
+endmodule
+"#;
+        let sim = crate::simulate(source, 100).expect("simulate case_ctl");
+        assert!(sim.finished);
+        assert_eq!(sim.error_count, 0);
+        assert_eq!(sim.get_signal("chk").and_then(Value::to_u64), Some(0));
+        assert!(
+            sim.case_ctl.len() >= 16,
+            "expected CaseCtl slots for case/if entries, got {}",
+            sim.case_ctl.len()
+        );
     }
 }

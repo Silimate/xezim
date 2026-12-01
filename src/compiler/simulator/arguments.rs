@@ -198,12 +198,10 @@ impl Simulator {
         }
         // An array item, also an associative one or a call returning an
         // array (§11.4.13, §13.4.1), matches any of its elements.
-        if let Some(keys) = self.inside_operand_keys(pat) {
-            for key in keys {
-                if let Some(ev) = self.get_signal_value_by_name(&key) {
-                    if Self::inside_values_equal(val, &ev).is_true() {
-                        return true;
-                    }
+        if let Some(vals) = self.inside_operand_values(pat) {
+            for ev in vals {
+                if Self::inside_values_equal(val, &ev).is_true() {
+                    return true;
                 }
             }
             return false;
@@ -424,10 +422,8 @@ impl Simulator {
     /// [`Self::named_cast_key`] there is NO suffix fallback — used where a
     /// partial match would capture a same-named local.
     /// §8.9/§8.25: the store of a class-scoped static array receiver of an
-    /// element select — `Cls::fa` (a static fixed array: its declaring
-    /// class's `Cls::fa`) or `alias_t::q` through a typedef of a
-    /// specialization (that specialization's store, `C#int::q`). None for
-    /// any other receiver.
+    /// element select. Fixed arrays and dynamic collections both use the
+    /// same store reached through an object handle or the declaring class.
     pub(super) fn class_scoped_elem_store(&mut self, e: &Expression) -> Option<String> {
         if self.class_member_names().static_or_param.is_empty() {
             return None;
@@ -458,7 +454,9 @@ impl Simulator {
             return None;
         }
         if self.module.classes.contains_key(head) {
-            return self.static_fixed_key_in(head, member);
+            return self
+                .static_fixed_key_in(head, member)
+                .or_else(|| self.class_scoped_static_coll(head, member));
         }
         let (base, sig) = self.scope_prefix_spec(head)?;
         if let Some(k) = self.static_fixed_key_in(&base, member) {
@@ -1152,7 +1150,7 @@ impl Simulator {
                         .max(1);
                         if !self.module.arrays.contains_key(&key) {
                             self.meta_note(&key);
-                            self.module.arrays.insert(key, (lo, hi, w));
+                            class_metadata!(self.module.arrays, insert(key, (lo, hi, w)));
                         }
                     }
                     _ => {}
@@ -1351,16 +1349,12 @@ impl Simulator {
     /// its fields into the leaf, as a packed-struct variable does.
     pub(super) fn register_packed_leaf_layout(&mut self, key: &str, dt: &DataType) {
         self.meta_note(key);
-        if let Some(fields) = super::elaborate::packed_struct_field_layout(
-            dt,
-            &self.module.parameters,
-            &self.module.typedefs,
-            &self.module.typedef_types,
-        ) {
+        if let Some(fields) = self.packed_struct_layout_in_ctx(dt) {
             if !fields.is_empty() {
-                self.module
-                    .packed_struct_fields
-                    .insert(key.to_string(), fields);
+                class_metadata!(
+                    self.module.packed_struct_fields,
+                    insert(key.to_string(), fields)
+                );
             }
         }
     }
@@ -1625,6 +1619,17 @@ impl Simulator {
         locals: &mut HashMap<String, Value>,
     ) -> Option<Vec<(String, Expression)>> {
         let su = self.unpacked_struct_of(dt)?;
+        // §11.4.11, §13.5: a conditional actual is the arm its predicate
+        // selects (or, when ambiguous, both arms merged), evaluated once;
+        // reading `(c ? a : b).m` per member read 0.
+        let selected;
+        let arg = match self.selected_aggregate_formal_rhs(dt, &[], arg) {
+            Some(e) => {
+                selected = e;
+                &selected
+            }
+            None => arg,
+        };
         let copies_in = matches!(
             dir,
             PortDirection::Input | PortDirection::Inout | PortDirection::Ref
@@ -1986,6 +1991,19 @@ impl Simulator {
         if !Self::spreads_member_wise(&su) {
             return None;
         }
+        // §11.4.11, §13.5: a conditional actual, as in
+        // `bind_unpacked_struct_formal`.
+        let selected;
+        let arg = match matches!(Self::unparen(arg).kind, ExprKind::Conditional { .. })
+            .then(|| self.selected_aggregate_formal_rhs(&DataType::Struct(su.clone()), &[], arg))
+            .flatten()
+        {
+            Some(e) => {
+                selected = e;
+                &selected
+            }
+            None => arg,
+        };
         let mut entries = Vec::new();
         // A positional STRUCT pattern literal argument (`'{a, b}`) can't be
         // read member-by-member (`.a` on a pattern returns x), so bind its
@@ -2321,9 +2339,10 @@ impl Simulator {
                 ),
                 _ => false,
             });
-            self.module
-                .associative_arrays
-                .insert(key.clone(), is_string_key);
+            class_metadata!(
+                self.module.associative_arrays,
+                insert(key.clone(), is_string_key)
+            );
             let w = resolve_type_width(
                 &port.data_type,
                 Some(&self.module.parameters),
@@ -2349,32 +2368,21 @@ impl Simulator {
         // §13.5.1: copied associative elements retain their packed fields.
         self.register_packed_leaf_layout(&key, &port.data_type);
         self.register_formal_shape(&key, &port.dimensions);
-        if !matches!(port.direction, PortDirection::Output) {
-            // §13.5.1: copy every element in, including unpacked-struct
-            // member leaves (`caller[k].x`).
-            let prefix = format!("{}[", caller);
-            let entries: Vec<(String, Value)> = self
-                .signals
-                .keys_with_elem_prefix(&prefix)
-                .into_iter()
-                .filter_map(|k| {
-                    let v = self.signals.get(&k)?.clone();
-                    Some((format!("{}{}", key, &k[caller.len()..]), v))
-                })
-                .collect();
-            for (k, v) in entries {
-                self.signals.insert(k, v);
-            }
-        }
         let is_string_key = self.is_string_keyed_array(&caller);
-        self.module
-            .associative_arrays
-            .insert(key.clone(), is_string_key);
+        class_metadata!(
+            self.module.associative_arrays,
+            insert(key.clone(), is_string_key)
+        );
+        if !matches!(port.direction, PortDirection::Output) {
+            // §13.5.1: copy every element in, including `AssocTable` (with
+            // evaluated `default:`), nested row tables, and unpacked-struct member leaves.
+            self.copy_assoc_entries(&key, &caller);
+        }
         if let Some(&w) = self.widths.get(caller.as_str()) {
             self.widths.insert(key.clone(), w);
         }
         if self.string_signals.contains(caller.as_str()) {
-            self.string_signals.insert(key.clone());
+            class_metadata!(self.string_signals, insert(key.clone()));
         }
         Some((key, caller, None))
     }
@@ -2386,27 +2394,20 @@ impl Simulator {
     /// happens to share the name — the flat `module.associative_arrays` table
     /// is shared across nesting depths.
     pub(super) fn purge_assoc_param(&mut self, param: &str, prior: Option<bool>) {
-        let prefix = format!("{}[", param);
-        let keys: Vec<String> = self.signals.keys_with_elem_prefix(&prefix);
-        for k in keys {
-            self.signals.remove(&k);
-        }
-        // A pattern-bound formal's `default:` (see `bind_assoc_param`).
-        if !self.module.assoc_defaults.is_empty() {
-            self.module.assoc_defaults.remove(param);
-        }
+        self.assoc_clear(param, true);
         match prior {
             // An entry predated THIS call (it belongs to an enclosing frame
             // whose bindings are still live) — put it back.
             Some(is_string_key) => {
-                self.module
-                    .associative_arrays
-                    .insert(param.to_string(), is_string_key);
+                class_metadata!(
+                    self.module.associative_arrays,
+                    insert(param.to_string(), is_string_key)
+                );
             }
             // This call created the registration; no enclosing frame wanted
             // it — drop it.
             None => {
-                self.module.associative_arrays.remove(param);
+                class_metadata!(self.module.associative_arrays, remove(param));
             }
         }
     }
@@ -2421,6 +2422,33 @@ impl Simulator {
         let id = self.next_dyn_id;
         self.next_dyn_id += 1;
         let tmp = format!("@wb#{}", id);
+        if let Some(table) = self.assoc_tables.get(param).cloned() {
+            let mut moved_entries = std::collections::BTreeMap::new();
+            for (ak, entry) in table.entries {
+                match entry {
+                    super::assoc_store::AssocEntry::Scalar(v) => {
+                        moved_entries.insert(ak, super::assoc_store::AssocEntry::Scalar(v));
+                    }
+                    super::assoc_store::AssocEntry::Compound(_) => {
+                        let dst_prefix = Self::name_with_key(&tmp, &ak.to_canon_string());
+                        moved_entries.insert(
+                            ak,
+                            super::assoc_store::AssocEntry::Compound(dst_prefix),
+                        );
+                    }
+                }
+            }
+            class_metadata!(
+                self.assoc_tables,
+                insert(
+                    tmp.clone(),
+                    super::assoc_store::AssocTable {
+                        entries: moved_entries,
+                        evaluated_default: table.evaluated_default,
+                    },
+                )
+            );
+        }
         let pre = format!("{}[", param);
         let moved: Vec<(String, Value)> = self
             .signals
@@ -2462,11 +2490,9 @@ impl Simulator {
     pub(super) fn apply_assoc_writebacks(&mut self, staged: Vec<(String, String)>) {
         for (tmp, caller) in staged {
             self.writeback_assoc_param(&tmp, &caller);
-            let tprefix = format!("{}[", tmp);
-            for k in self.signals.keys_with_elem_prefix(&tprefix) {
-                self.signals.remove(&k);
-            }
-            self.signals.remove(&format!("{}.size", tmp));
+            self.assoc_clear(&tmp, true);
+            class_metadata!(self.assoc_tables, remove(&tmp));
+            self.cleanup_dyn_storage(&tmp);
         }
     }
 
@@ -2480,24 +2506,7 @@ impl Simulator {
         if param == caller {
             return;
         }
-        let cprefix = format!("{}[", caller);
-        let old: Vec<String> = self.signals.keys_with_elem_prefix(&cprefix);
-        for k in old {
-            self.signals.remove(&k);
-        }
-        let pprefix = format!("{}[", param);
-        let entries: Vec<(String, Value)> = self
-            .signals
-            .keys_with_elem_prefix(&pprefix)
-            .into_iter()
-            .filter_map(|k| {
-                let v = self.signals.get(&k)?.clone();
-                Some((format!("{}{}", caller, &k[param.len()..]), v))
-            })
-            .collect();
-        for (k, v) in entries {
-            self.signals.insert(k, v);
-        }
+        self.copy_assoc_entries(caller, param);
     }
 
     /// §13.5.1: the per-call storage key of a fixed unpacked array formal (see
@@ -2507,7 +2516,7 @@ impl Simulator {
     pub(super) fn array_formal_key(&mut self, port: &crate::ast::decl::FunctionPort) -> String {
         let dt = &port.data_type;
         let key = self.formal_dyn_key(&port.name.name, dt);
-        self.module.var_decl_types.insert(key.clone(), dt.clone());
+        class_metadata!(self.module.var_decl_types, insert(key.clone(), dt.clone()));
         key
     }
 
@@ -2578,6 +2587,11 @@ impl Simulator {
         // array concatenation. An array operand contributes all of its
         // elements; there is no storage to copy back.
         if let ExprKind::Concatenation(parts) = &Self::unparen(arg).kind {
+            if let [_, UD::Unsized(_)] = dims.as_slice()
+                && port.direction == PortDirection::Input
+            {
+                return self.bind_dynamic_rows_input(port, &dims, parts, lo, hi, descending);
+            }
             if dims.len() != 1 {
                 return None;
             }
@@ -2588,9 +2602,9 @@ impl Simulator {
             )
             .max(1);
             let param = self.array_formal_key(port);
-            self.module.arrays.insert(param.clone(), (lo, hi, w));
+            class_metadata!(self.module.arrays, insert(param.clone(), (lo, hi, w)));
             if descending {
-                self.module.descending_arrays.insert(param.clone());
+                class_metadata!(self.module.descending_arrays, insert(param.clone()));
             }
             if self.assign_struct_concat(&param, parts.iter().collect()) {
                 return Some((param, String::new(), lo, hi));
@@ -2626,7 +2640,7 @@ impl Simulator {
             )
             .max(1);
             let param = self.array_formal_key(port);
-            self.module.arrays.insert(param.clone(), (lo, hi, w));
+            class_metadata!(self.module.arrays, insert(param.clone(), (lo, hi, w)));
             self.note_formal_direction(&param, descending);
             let indices: Vec<i64> = if descending {
                 (lo..=hi).rev().collect()
@@ -2706,16 +2720,18 @@ impl Simulator {
                 .map(|s| s.2)
                 .or_else(|| self.module.arrays_nd.get(&*caller).map(|s| s.1))?;
             if numeric.len() == 2 {
-                self.module
-                    .arrays_2d
-                    .insert(param.clone(), (numeric[0], numeric[1], w));
+                class_metadata!(
+                    self.module.arrays_2d,
+                    insert(param.clone(), (numeric[0], numeric[1], w))
+                );
             } else {
-                self.module.arrays_nd.insert(param.clone(), (numeric, w));
+                class_metadata!(self.module.arrays_nd, insert(param.clone(), (numeric, w)));
             }
-            self.module
-                .unpacked_decl_dims
-                .insert(param.clone(), declared);
-            self.multi_dim_array_names.insert(param.clone());
+            class_metadata!(
+                self.module.unpacked_decl_dims,
+                insert(param.clone(), declared)
+            );
+            class_metadata!(self.multi_dim_array_names, insert(param.clone()));
             if param != caller {
                 let w = match self.module.arrays_2d.get(&param) {
                     Some(&(_, _, w)) => w,
@@ -2766,14 +2782,48 @@ impl Simulator {
             .or_else(|| self.p_elem_type(&param))
             .and_then(|dt| self.unpacked_struct_of(&dt));
         let w = self.module.arrays.get(&*caller).map(|t| t.2).unwrap_or(32);
+        let formal_len = (hi - lo + 1).max(0) as usize;
+        let caller_is_dyn = self.module.dynamic_arrays.contains(&*caller);
+        let caller_range = if caller_is_dyn {
+            let dyn_len = self.get_queue_size(&caller) as usize;
+            if dyn_len != formal_len {
+                self.emit_severity_text(
+                    "Error",
+                    &format!(
+                        "Dynamic array actual '{}' size ({}) does not match fixed array formal '{}' size ({})",
+                        caller, dyn_len, port.name.name, formal_len
+                    ),
+                );
+                return None;
+            }
+            (0i64, (dyn_len as i64) - 1, false)
+        } else {
+            let (clo, chi, _) = self.module.arrays[&*caller];
+            (clo, chi, self.module.descending_arrays.contains(&*caller))
+        };
         let out_default = if param == caller {
             None
         } else {
             self.output_formal_elem_default(port, w)
         };
-        for idx in lo..=hi {
+        let copy_len = if caller_is_dyn {
+            formal_len
+        } else {
+            formal_len.min((caller_range.1 - caller_range.0 + 1).max(0) as usize)
+        };
+        for pos in 0..copy_len {
+            let f_idx = if descending {
+                hi - pos as i64
+            } else {
+                lo + pos as i64
+            };
+            let c_idx = if caller_range.2 {
+                caller_range.1 - pos as i64
+            } else {
+                caller_range.0 + pos as i64
+            };
             if let Some(su) = &elem_su {
-                let d = format!("{}[{}]", param, idx);
+                let d = format!("{}[{}]", param, f_idx);
                 if out_default.is_some() {
                     let mut leaves = Vec::new();
                     self.unpacked_struct_leaf_defaults(&d, su, 0, &mut leaves);
@@ -2782,19 +2832,19 @@ impl Simulator {
                     }
                     continue;
                 }
-                let s = format!("{}[{}]", caller, idx);
+                let s = format!("{}[{}]", caller, c_idx);
                 self.copy_unpacked_struct(&d, &s, &su.clone());
                 continue;
             }
             let v = match &out_default {
                 Some(d) => Some(d.clone()),
-                None => self.get_signal_value_by_name(&format!("{}[{}]", caller, idx)),
+                None => self.get_signal_value_by_name(&format!("{}[{}]", caller, c_idx)),
             };
             if let Some(v) = v {
-                self.signals.insert(format!("{}[{}]", param, idx), v);
+                self.signals.insert(format!("{}[{}]", param, f_idx), v);
             }
         }
-        self.module.arrays.insert(param.clone(), (lo, hi, w));
+        class_metadata!(self.module.arrays, insert(param.clone(), (lo, hi, w)));
         // §7.6: a store to a descending formal (`output int o[5:3]`) starts
         // at its left bound, as for any other descending array.
         self.note_formal_direction(&param, descending);
@@ -2805,9 +2855,9 @@ impl Simulator {
     /// descending, for the stores of the body (§7.6).
     fn note_formal_direction(&mut self, param: &str, descending: bool) {
         if descending {
-            self.module.descending_arrays.insert(param.to_string());
+            class_metadata!(self.module.descending_arrays, insert(param.to_string()));
         } else {
-            self.module.descending_arrays.remove(param);
+            class_metadata!(self.module.descending_arrays, remove(param));
         }
     }
 
@@ -2824,7 +2874,10 @@ impl Simulator {
         if !matches!(port.direction, PortDirection::Output) {
             return None;
         }
-        let dt = &port.data_type;
+        Some(self.formal_type_default(&port.data_type, w))
+    }
+
+    pub(super) fn formal_type_default(&self, dt: &DataType, w: u32) -> Value {
         let resolved = super::elaborate::resolve_typedef_chain(dt, &self.module.typedef_types);
         if matches!(
             resolved,
@@ -2833,15 +2886,24 @@ impl Simulator {
                 ..
             }
         ) {
-            return Some(Value::from_string(""));
+            return Value::from_string("");
+        }
+        if matches!(
+            resolved,
+            DataType::Simple {
+                kind: crate::ast::types::SimpleType::Chandle,
+                ..
+            }
+        ) {
+            return Value::zero(w);
         }
         if self.dt_is_real(dt) {
-            return Some(Value::from_f64(0.0));
+            return Value::from_f64(0.0);
         }
         if super::elaborate::is_type_two_state_resolved(dt, &self.module.typedef_types) {
-            Some(Value::zero(w))
+            Value::zero(w)
         } else {
-            Some(Value::new(w))
+            Value::new(w)
         }
     }
 
@@ -2897,6 +2959,64 @@ impl Simulator {
             .collect()
     }
 
+    /// §7.4.5, §10.10, §13.5.1: each dynamic array in a concatenation
+    /// contributes a whole row to a fixed array whose element is a dynamic
+    /// array. Copy the rows into the call frame with their own sizes.
+    fn bind_dynamic_rows_input(
+        &mut self,
+        port: &crate::ast::decl::FunctionPort,
+        dims: &[crate::ast::types::UnpackedDimension],
+        parts: &[Expression],
+        lo: i64,
+        hi: i64,
+        descending: bool,
+    ) -> Option<(String, String, i64, i64)> {
+        if hi.checked_sub(lo)?.checked_add(1)? != i64::try_from(parts.len()).ok()? {
+            return None;
+        }
+        let rows: Vec<String> = parts
+            .iter()
+            .map(|part| {
+                self.array_actual_storage(part)
+                    .filter(|name| self.module.dynamic_arrays.contains(name))
+            })
+            .collect::<Option<_>>()?;
+        let width = super::elaborate::resolve_type_width(
+            &port.data_type,
+            Some(&self.module.parameters),
+            Some(&self.module.typedefs),
+        )
+        .max(1);
+        let decl = crate::ast::stmt::VarDeclarator {
+            decl: Default::default(),
+            name: port.name.clone(),
+            dimensions: Vec::new(),
+            init: None,
+            span: port.span,
+        };
+        let folded = self.scope_sized_local_dims(dims);
+        if !self.declare_local_coll_array(
+            &decl,
+            &port.data_type,
+            folded.as_deref().unwrap_or(dims),
+            1,
+            width,
+            Some(crate::ast::types::Lifetime::Automatic),
+        ) {
+            return None;
+        }
+        let name = self
+            .dyn_name_lookup_innermost(&port.name.name)
+            .unwrap_or(&port.name.name)
+            .to_owned();
+        self.note_formal_direction(&name, descending);
+        for (i, src) in rows.into_iter().enumerate() {
+            let index = if descending { hi - i as i64 } else { lo + i as i64 };
+            self.copy_whole_queue(&Self::name_with_index(&name, index), &src);
+        }
+        Some((name, String::new(), lo, hi))
+    }
+
     /// Element suffixes of a name registered as a multi-dimensional array.
     pub(super) fn nd_formal_suffixes(&self, name: &str) -> Option<Vec<String>> {
         if let Some(&(a, b, _)) = self.module.arrays_2d.get(name) {
@@ -2931,12 +3051,12 @@ impl Simulator {
 
     /// Drop the array registrations a formal received in `bind_array_arg`.
     pub(super) fn purge_array_formal(&mut self, param: &str) {
-        self.module.arrays.remove(param);
-        if self.module.arrays_2d.remove(param).is_some()
-            | self.module.arrays_nd.remove(param).is_some()
+        class_metadata!(self.module.arrays, remove(param));
+        if class_metadata!(self.module.arrays_2d, remove(param)).is_some()
+            | class_metadata!(self.module.arrays_nd, remove(param)).is_some()
         {
-            self.module.unpacked_decl_dims.remove(param);
-            self.multi_dim_array_names.remove(param);
+            class_metadata!(self.module.unpacked_decl_dims, remove(param));
+            class_metadata!(self.multi_dim_array_names, remove(param));
         }
     }
 
@@ -2948,14 +3068,26 @@ impl Simulator {
         &mut self,
         e: &Expression,
     ) -> Option<(String, Vec<String>, bool)> {
-        // `c.m` through a class handle: the object's own store.
-        if let ExprKind::Ident(h) = &e.kind
-            && h.path.len() >= 2
-            && h.path.iter().all(|s| s.selects.is_empty())
-            && let Some(store) = self.class_nd_store(e, "")
+        // Class-property storage wins over a module array of the same
+        // name. This also covers a one-dimensional destination (a row copy
+        // to `r` in a method) under its per-instance key (§8.10, §7.6).
+        let unselected = match &e.kind {
+            ExprKind::Ident(h) => h.path.iter().all(|seg| seg.selects.is_empty()),
+            ExprKind::MemberAccess { .. } => true,
+            _ => false,
+        };
+        if unselected
+            && !self.no_class_objects()
+            && let Some(store) = self.expr_assoc_name(e)
+            && !self.module.dynamic_arrays.contains(&store)
         {
-            let sfx = self.nd_formal_suffixes(&store)?;
-            return Some((store, sfx, true));
+            if let Some(suffixes) = self.nd_formal_suffixes(&store) {
+                return Some((store, suffixes, true));
+            }
+            if let Some(&(lo, hi, _)) = self.module.arrays.get(&store) {
+                let suffixes = self.nd_ordered_suffixes(&store, &[(lo, hi)], 0);
+                return Some((store, suffixes, false));
+            }
         }
         match &e.kind {
             ExprKind::Ident(h)
@@ -2990,7 +3122,9 @@ impl Simulator {
                 let name: String = match &expr.kind {
                     ExprKind::Ident(h) if h.path.iter().all(|s| s.selects.is_empty()) => {
                         let n = self.resolve_hier_name(h).into_owned();
-                        if self.module.arrays_2d.contains_key(&n)
+                        if let Some(store) = self.class_nd_store(expr, &n) {
+                            store
+                        } else if self.module.arrays_2d.contains_key(&n)
                             || self.module.arrays_nd.contains_key(&n)
                         {
                             n
@@ -3011,7 +3145,7 @@ impl Simulator {
                                 true,
                             ));
                         } else {
-                            self.class_nd_store(expr, &n)?
+                            return None;
                         }
                     }
                     ExprKind::MemberAccess { .. } => self.class_nd_store(expr, "")?,
@@ -3067,8 +3201,33 @@ impl Simulator {
         .then_some(store)
     }
 
+    /// Whether a single index selects a fixed unpacked row (§7.6)
+    /// without evaluating that index or an effectful receiver.
+    pub(super) fn is_fixed_row_select(&mut self, expr: &Expression) -> bool {
+        let ExprKind::Index { expr: base, .. } = &expr.kind else {
+            return false;
+        };
+        if Self::recv_chain_call(base).is_some() || Self::lvalue_has_incdec_index(base) {
+            return false;
+        }
+        if self.class_nd_store(base, "").is_some() {
+            return true;
+        }
+        let ExprKind::Ident(h) = &base.kind else {
+            return false;
+        };
+        if h.path.iter().any(|seg| !seg.selects.is_empty())
+            || self.ident_shadowed_by_non_collection(h)
+        {
+            return false;
+        }
+        let name = self.resolve_hier_name(h);
+        self.module.arrays_2d.contains_key(name.as_ref())
+            || self.module.arrays_nd.contains_key(name.as_ref())
+    }
+
     /// `w = v` / `r = v[1]` / `v[1] = r` over multi-dimensional unpacked
-    /// arrays. Returns true when it performed the copy.
+    /// arrays or fixed class-property arrays. Returns true on a copy.
     pub(super) fn copy_multi_dim_array(
         &mut self,
         lvalue: &Expression,
@@ -3079,6 +3238,7 @@ impl Simulator {
         if self.module.arrays_2d.is_empty()
             && self.module.arrays_nd.is_empty()
             && self.module.coll_shapes.is_empty()
+            && self.no_class_objects()
         {
             return false;
         }
@@ -3088,24 +3248,38 @@ impl Simulator {
         let Some((rbase, rsfx, r_nd)) = self.nd_array_operand(rvalue) else {
             return false;
         };
-        if !(l_nd || r_nd) || (lbase == rbase && lsfx == rsfx) {
+        let class_array = !self.no_class_objects()
+            && (Self::class_storage_owner(&lbase).is_some()
+                || Self::class_storage_owner(&rbase).is_some());
+        if !(l_nd || r_nd || class_array) {
             return false;
         }
         // §7.2: an element of an unpacked-struct array is its member leaves.
+        // For a class row the type belongs to the root property (§8.4).
         let elem_su = self
             .nd_elem_struct(&rbase)
             .or_else(|| self.nd_elem_struct(&lbase))
             .or_else(|| {
-                self.p_elem_type(&rbase)
-                    .and_then(|dt| self.unpacked_struct_of(&dt))
+                if class_array {
+                    let lroot = lbase.split('[').next().unwrap_or(&lbase);
+                    let rroot = rbase.split('[').next().unwrap_or(&rbase);
+                    self.queue_elem_struct(rroot)
+                        .or_else(|| self.queue_elem_struct(lroot))
+                } else {
+                    self.p_elem_type(&rbase)
+                        .and_then(|dt| self.unpacked_struct_of(&dt))
+                }
             });
+        if lbase == rbase && lsfx == rsfx {
+            return true;
+        }
         // §7.8.6: an element of a row an associative array does not hold
         // reads the element type's default.
         let missing = self.assoc_row_missing_value(&rbase);
         for (ls, rs) in lsfx.iter().zip(rsfx.iter()) {
             if let Some(su) = &elem_su {
                 let (d, s) = (format!("{}{}", lbase, ls), format!("{}{}", rbase, rs));
-                self.copy_unpacked_struct(&d, &s, &su.clone());
+                self.copy_unpacked_struct(&d, &s, su);
                 continue;
             }
             let v = self
@@ -3148,19 +3322,22 @@ impl Simulator {
                 self.signals.insert(k, v);
             }
             if let Some(shape) = self.module.arrays.get(param).copied() {
-                self.module.arrays.insert(tmp.clone(), shape);
+                class_metadata!(self.module.arrays, insert(tmp.clone(), shape));
             }
             if let Some(shape) = self.module.arrays_2d.get(param).copied() {
-                self.module.arrays_2d.insert(tmp.clone(), shape);
+                class_metadata!(self.module.arrays_2d, insert(tmp.clone(), shape));
             }
             if let Some(shape) = self.module.arrays_nd.get(param).cloned() {
-                self.module.arrays_nd.insert(tmp.clone(), shape);
+                class_metadata!(self.module.arrays_nd, insert(tmp.clone(), shape));
             }
             if let Some(bounds) = self.module.unpacked_decl_dims.get(param).cloned() {
-                self.module.unpacked_decl_dims.insert(tmp.clone(), bounds);
+                class_metadata!(self.module.unpacked_decl_dims, insert(tmp.clone(), bounds));
             }
             if self.multi_dim_array_names.contains(param) {
-                self.multi_dim_array_names.insert(tmp.clone());
+                class_metadata!(self.multi_dim_array_names, insert(tmp.clone()));
+            }
+            if self.module.descending_arrays.contains(param) {
+                class_metadata!(self.module.descending_arrays, insert(tmp.clone()));
             }
             staged.push((tmp, caller.clone(), *lo, *hi));
         }
@@ -3203,17 +3380,41 @@ impl Simulator {
                 .p_elem_type(param)
                 .or_else(|| self.p_elem_type(caller))
                 .and_then(|dt| self.unpacked_struct_of(&dt));
-            for idx in *lo..=*hi {
+            let formal_len = (*hi - *lo + 1).max(0) as usize;
+            let p_desc = self.module.descending_arrays.contains(param);
+            let caller_is_dyn = self.module.dynamic_arrays.contains(caller.as_str());
+            let (clo, chi, c_desc) = if caller_is_dyn {
+                let dyn_len = self.get_queue_size(caller) as usize;
+                if dyn_len != formal_len {
+                    self.emit_severity_text(
+                        "Error",
+                        &format!(
+                            "Fixed array formal '{}' size ({}) does not match dynamic array actual '{}' size ({})",
+                            param, formal_len, caller, dyn_len
+                        ),
+                    );
+                    continue;
+                }
+                (0i64, (dyn_len as i64) - 1, false)
+            } else if let Some(&(c_lo, c_hi, _)) = self.module.arrays.get(caller.as_str()) {
+                (c_lo, c_hi, self.module.descending_arrays.contains(caller.as_str()))
+            } else {
+                (*lo, *hi, p_desc)
+            };
+            let copy_len = formal_len.min((chi - clo + 1).max(0) as usize);
+            for pos in 0..copy_len {
+                let f_idx = if p_desc { *hi - pos as i64 } else { *lo + pos as i64 };
+                let c_idx = if c_desc { chi - pos as i64 } else { clo + pos as i64 };
                 if let Some(su) = &elem_su {
                     let (d, s) = (
-                        format!("{}[{}]", caller, idx),
-                        format!("{}[{}]", param, idx),
+                        format!("{}[{}]", caller, c_idx),
+                        format!("{}[{}]", param, f_idx),
                     );
                     self.copy_unpacked_struct(&d, &s, &su.clone());
                     continue;
                 }
-                if let Some(v) = self.get_signal_value_by_name(&format!("{}[{}]", param, idx)) {
-                    self.set_signal_value_by_name(&format!("{}[{}]", caller, idx), v);
+                if let Some(v) = self.get_signal_value_by_name(&format!("{}[{}]", param, f_idx)) {
+                    self.set_signal_value_by_name(&format!("{}[{}]", caller, c_idx), v);
                 }
             }
         }
@@ -3379,7 +3580,7 @@ impl Simulator {
         for (i, p) in ports.iter().enumerate().take(last + 1) {
             out.push(match bound[i].take() {
                 Some(e) => e,
-                None => p.default.clone().unwrap_or_else(zero),
+                None => p.default.as_deref().cloned().unwrap_or_else(zero),
             });
         }
         Some(out)

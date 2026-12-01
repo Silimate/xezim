@@ -307,6 +307,8 @@ mod shift_width_and_scope_hint;
 mod compiled_member_operand_width;
 #[path = "types/shortreal_binary32.rs"]
 mod shortreal_binary32;
+#[path = "types/shortreal_parameters.rs"]
+mod shortreal_parameters;
 #[path = "types/signedness_and_power_context.rs"]
 mod signedness_and_power_context;
 #[path = "types/size_cast_context_and_fn_return_default.rs"]
@@ -402,6 +404,8 @@ mod unpacked_struct_func_arg;
 mod unpacked_struct_multidim_members;
 #[path = "types/unpacked_struct_pattern_return.rs"]
 mod unpacked_struct_pattern_return;
+#[path = "types/unary_neg_real_zero.rs"]
+mod unary_neg_real_zero;
 #[path = "types/untyped_param_width.rs"]
 mod untyped_param_width;
 #[path = "types/valparam_spec_cycle.rs"]
@@ -911,3 +915,76 @@ mod nested_member_typedef_sign;
 mod negative_packed_element_read;
 #[path = "types/unit_member_vs_unimported_package.rs"]
 mod unit_member_vs_unimported_package;
+
+#[path = "types/nested_two_state_packed_member.rs"]
+mod nested_two_state_packed_member;
+
+#[path = "types/packed_package_field_net_width.rs"]
+mod packed_package_field_net_width;
+
+#[path = "types/transitive_packed_typedef_width.rs"]
+mod transitive_packed_typedef_width;
+
+
+#[path = "types/unit_parameter_over_hidden_enum.rs"]
+mod unit_parameter_over_hidden_enum;
+#[path = "types/packed_member_xz_index_1561.rs"]
+mod packed_member_xz_index_1561;
+#[path = "types/packed_struct_member_array_part_select_1564.rs"]
+mod packed_struct_member_array_part_select_1564;
+#[path = "types/unrolled_two_state_packed_member_store.rs"]
+mod unrolled_two_state_packed_member_store;
+
+#[path = "types/thomas_data_types_1638.rs"]
+mod thomas_data_types_1638;
+
+#[path = "types/packed_struct_input_actual_1645.rs"]
+mod packed_struct_input_actual_1645;
+
+#[path = "types/chapter6_nets_1638.rs"]
+mod chapter6_nets_1638;
+
+#[path = "types/typename_nested_pkg.rs"]
+mod typename_nested_pkg;
+
+#[path = "types/elaboration_scope_and_value_width.rs"]
+mod elaboration_scope_and_value_width;
+
+#[path = "types/ch07_struct_semantics.rs"]
+mod ch07_struct_semantics;
+
+#[path = "types/ch07_struct_perf_sra.rs"]
+mod ch07_struct_perf_sra;
+
+#[path = "types/ch07_union_semantics.rs"]
+mod ch07_union_semantics;
+
+#[path = "types/ch07_array_semantics.rs"]
+mod ch07_array_semantics;
+
+#[path = "types/ch07_array_legality.rs"]
+mod ch07_array_legality;
+
+#[path = "types/ch07_array_packed_mem.rs"]
+mod ch07_array_packed_mem;
+
+#[path = "types/ch07_assoc_semantics.rs"]
+mod ch07_assoc_semantics;
+
+#[path = "types/ch07_assoc_legality.rs"]
+mod ch07_assoc_legality;
+
+#[path = "types/ch07_queue_semantics.rs"]
+mod ch07_queue_semantics;
+
+#[path = "types/ch07_coll_containers_perf.rs"]
+mod ch07_coll_containers_perf;
+
+#[path = "types/ch07_array_query_semantics.rs"]
+mod ch07_array_query_semantics;
+
+#[path = "types/ch07_array_query_legality.rs"]
+mod ch07_array_query_legality;
+
+#[path = "types/ch07_packed_mem_2d.rs"]
+mod ch07_packed_mem_2d;

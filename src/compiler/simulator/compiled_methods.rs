@@ -758,9 +758,9 @@ impl Simulator {
                 }
             }
             SK::Case { items, .. } => out.extend(items.iter().map(|it| &it.stmt)),
+            SK::ForeachTail(ft) => out.push(&ft.body),
             SK::For { body, .. }
             | SK::Foreach { body, .. }
-            | SK::ForeachTail { body, .. }
             | SK::While { body, .. }
             | SK::DoWhile { body, .. }
             | SK::Repeat { body, .. }
@@ -789,7 +789,7 @@ impl Simulator {
             match &st.kind {
                 SK::For { .. }
                 | SK::Foreach { .. }
-                | SK::ForeachTail { .. }
+                | SK::ForeachTail(_)
                 | SK::While { .. }
                 | SK::DoWhile { .. }
                 | SK::Repeat { .. }
@@ -844,9 +844,9 @@ impl Simulator {
                         walk(&it.stmt, sim, out);
                     }
                 }
+                SK::ForeachTail(ft) => walk(&ft.body, sim, out),
                 SK::For { body, .. }
                 | SK::Foreach { body, .. }
-                | SK::ForeachTail { body, .. }
                 | SK::While { body, .. }
                 | SK::DoWhile { body, .. }
                 | SK::Repeat { body, .. }
@@ -909,9 +909,9 @@ impl Simulator {
                     Self::walk_type_param_locals(&it.stmt, cd, out);
                 }
             }
+            SK::ForeachTail(ft) => Self::walk_type_param_locals(&ft.body, cd, out),
             SK::For { body, .. }
             | SK::Foreach { body, .. }
-            | SK::ForeachTail { body, .. }
             | SK::While { body, .. }
             | SK::DoWhile { body, .. }
             | SK::Repeat { body, .. }
@@ -2402,7 +2402,7 @@ impl Simulator {
                         for (vname, tp_name) in tp_locals {
                             let span = crate::ast::Span::dummy();
                             let dt = crate::ast::types::DataType::TypeReference {
-                                name: crate::ast::types::TypeName {
+                                name: Box::new(crate::ast::types::TypeName {
                                     scopes: Vec::new(),
                                     name: crate::ast::Identifier {
                                         name: tp_name.clone(),
@@ -2410,7 +2410,7 @@ impl Simulator {
                                     },
                                     span,
                                     bound: Default::default(),
-                                },
+                                }),
                                 dimensions: Vec::new(),
                                 type_args: Vec::new(),
                                 span,
@@ -2715,7 +2715,7 @@ impl Simulator {
                                 .or_else(|| cd.static_assoc_key_types.get(member))
                             {
                                 let dt = crate::ast::types::DataType::TypeReference {
-                                    name: crate::ast::types::TypeName {
+                                    name: Box::new(crate::ast::types::TypeName {
                                         scopes: Vec::new(),
                                         name: crate::ast::Identifier {
                                             name: kt.clone(),
@@ -2723,7 +2723,7 @@ impl Simulator {
                                         },
                                         span: crate::ast::Span::dummy(),
                                         bound: Default::default(),
-                                    },
+                                    }),
                                     dimensions: Vec::new(),
                                     type_args: Vec::new(),
                                     span: crate::ast::Span::dummy(),
@@ -3269,7 +3269,7 @@ impl Simulator {
                             local_typedef_types.entry(name.clone()).or_insert_with(|| {
                                 let span = crate::ast::Span::dummy();
                                 DataType::TypeReference {
-                                    name: crate::ast::types::TypeName {
+                                    name: Box::new(crate::ast::types::TypeName {
                                         scopes: vec![crate::ast::types::TypeScope {
                                             name: crate::ast::Identifier {
                                                 name: cn.clone(),
@@ -3283,7 +3283,7 @@ impl Simulator {
                                         },
                                         span,
                                         bound: Default::default(),
-                                    },
+                                    }),
                                     dimensions: vec![],
                                     type_args: vec![],
                                     span,
@@ -3486,6 +3486,8 @@ impl Simulator {
                             | I::StmtFallback(..)
                             | I::EvalExprFallback(..)
                             | I::LoadDynElem(..)
+                            | I::QueuePop(..)
+                            | I::StoreDynElem(..)
                     )
                 };
                 let reentrant_static =
@@ -3692,7 +3694,7 @@ impl Simulator {
             if self.module.classes.contains_key(&cn) {
                 let rn = pre.fn_ret_name.clone();
                 self.record_local_class_type(&rn, &cn);
-                self.var_class_types.insert(rn, cn);
+                class_metadata!(self.var_class_types, insert(rn, cn));
             }
         }
         let _prev_comp = if SAMPLER_READY.load(Ordering::Relaxed) {
@@ -3969,6 +3971,7 @@ impl Simulator {
                 i,
                 Insn::EvalExprFallback(..)
                     | Insn::StmtFallback(..)
+                    | Insn::StoreDynElem(..)
                     | Insn::LoadProcessLocal(..)
                     | Insn::Cast(..)
             )
@@ -4206,6 +4209,7 @@ impl Simulator {
                 i,
                 Insn::EvalExprFallback(..)
                     | Insn::StmtFallback(..)
+                    | Insn::StoreDynElem(..)
                     | Insn::LoadProcessLocal(..)
                     | Insn::Cast(..)
             )
@@ -4473,6 +4477,7 @@ impl Simulator {
                 i,
                 Insn::EvalExprFallback(..)
                     | Insn::StmtFallback(..)
+                    | Insn::StoreDynElem(..)
                     | Insn::LoadProcessLocal(..)
                     | Insn::Cast(..)
             )
@@ -4925,7 +4930,7 @@ impl Simulator {
         }
         self.push_local_frame(locals);
         self.method_local_base.push(self.local_stack.len() - 1);
-        self.local_iface_aliases.push(HashMap::default());
+        self.local_iface_aliases.push(None);
         let saved_m_scope = std::mem::take(&mut self.m_scope_stack);
         let saved_break = self.break_flag;
         let saved_continue = self.continue_flag;
@@ -5250,6 +5255,13 @@ impl Simulator {
             && let Some(handle) = self.eval_ident_handle(obj_name)
         {
             return Some(handle);
+        }
+        if let Some((base, rest)) = obj_name.rsplit_once('[')
+            && rest.ends_with(']')
+            && self.is_associative_array(base)
+            && let Some(v) = self.assoc_get_by_canon(base, &rest[..rest.len() - 1])
+        {
+            return Some(v.to_u64().unwrap_or(0) as usize);
         }
         if let Some(v) = self.get_signal_value_by_name(obj_name) {
             return Some(v.to_u64().unwrap_or(0) as usize);
@@ -5662,17 +5674,17 @@ impl Simulator {
             if let Some((_, cd)) = owners.get(prop) {
                 if let Some(sig) = cd.properties.get(prop) {
                     if let Some(t) = &sig.type_name {
-                        if self.module.classes.contains_key(t)
-                            || self.module.enum_members.contains_key(t)
+                        if self.module.classes.contains_key(t.as_str())
+                            || self.module.enum_members.contains_key(t.as_str())
                             // A covergroup-typed property (the implicit
                             // variable a class-body covergroup declares).
-                            || self.module.covergroups.contains_key(t)
+                            || self.module.covergroups.contains_key(t.as_str())
                             // §6.20.3: a TYPE-parameter name passes through —
                             // the caller resolves it to the bound concrete
                             // type via the instance's type_bindings.
                             || cd.type_param_names.iter().any(|p| p == t)
                         {
-                            return Some(t.clone());
+                            return Some(t.to_string());
                         }
                         // A class-local typedef (e.g. `this_type` =
                         // `Self#(T)`): resolve it to the concrete class so a
@@ -5685,7 +5697,7 @@ impl Simulator {
                         let tn = crate::ast::types::TypeName {
                             scopes: Vec::new(),
                             name: crate::ast::Identifier {
-                                name: t.clone(),
+                                name: t.to_string(),
                                 span: crate::ast::Span::dummy(),
                             },
                             span: crate::ast::Span::dummy(),

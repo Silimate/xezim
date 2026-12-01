@@ -158,12 +158,6 @@ impl Simulator {
         values: &mut Vec<AggregateValue>,
     ) {
         let item = Self::unparen(item);
-        if let ExprKind::Concatenation(parts) = &item.kind {
-            for part in parts {
-                self.snapshot_struct_concat_item(part, dt, values);
-            }
-            return;
-        }
         if let Some(selected) = self.selected_aggregate_rhs(None, item) {
             self.snapshot_struct_concat_item(&selected, dt, values);
             return;
@@ -461,49 +455,92 @@ impl Simulator {
                 let mut h = h.clone();
                 h.cached_signal_id = crate::ast::cache::SignalCache::new(None);
                 h.cached_resolved_name = crate::ast::cache::NameCache::new();
-                for seg in &mut h.path {
-                    for sel in &mut seg.selects {
-                        let value = if evaluate {
-                            self.eval_expr(sel)
-                        } else {
-                            Value::zero(32)
+                for k in 0..h.path.len() {
+                    for j in 0..h.path[k].selects.len() {
+                        let sel = &h.path[k].selects[j];
+                        // §7.10.1: `$` in the first select of a queue
+                        // (`q[$]`) names its last element.
+                        let queue = (evaluate
+                            && j == 0
+                            && h.path[..k].iter().all(|s| s.selects.is_empty())
+                            && Self::expr_contains_dollar(sel))
+                        .then(|| {
+                            let mut prefix = h.clone();
+                            prefix.path.truncate(k + 1);
+                            prefix.path[k].selects.clear();
+                            self.flat_member_name(&Expression::new(ExprKind::Ident(prefix), e.span))
+                        })
+                        .flatten();
+                        let sel = h.path[k].selects[j].clone();
+                        let value = match (&queue, evaluate) {
+                            (Some(base), _) => self.eval_index_of_queue(base, &sel),
+                            (None, true) => self.eval_expr(&sel),
+                            (None, false) => Value::zero(32),
                         };
-                        *sel = literal(value, sel.span);
+                        h.path[k].selects[j] = literal(value, sel.span);
                     }
                 }
                 ExprKind::Ident(h)
             }
             ExprKind::Index { expr, index } => {
                 let expr = self.freeze_conditional_path(expr, evaluate);
-                let value = if evaluate {
-                    self.eval_expr(index)
-                } else {
-                    Value::zero(32)
+                // §7.10.1: `$` names the last element of the queue indexed.
+                let queue = (evaluate && Self::expr_contains_dollar(index))
+                    .then(|| {
+                        self.queue_actual_storage(&expr)
+                            .or_else(|| self.flat_member_name(&expr))
+                    })
+                    .flatten();
+                let value = match (&queue, evaluate) {
+                    (Some(base), _) => self.eval_index_of_queue(base, index),
+                    (None, true) => self.eval_expr(index),
+                    (None, false) => Value::zero(32),
                 };
                 ExprKind::Index {
                     expr: Box::new(expr),
                     index: Box::new(literal(value, index.span)),
                 }
             }
-            // §7.4.6, §7.10.1: a slice keeps its bounds, which `$` may name
-            // and which its reader evaluates once; its receiver is frozen
-            // like any other (`get_obj().q[0:1]`).
-            ExprKind::RangeSelect {
-                expr,
-                left,
-                right,
-                kind,
-            } => ExprKind::RangeSelect {
+            ExprKind::RangeSelect { expr, kind, left, right } => ExprKind::RangeSelect {
                 expr: Box::new(self.freeze_conditional_path(expr, evaluate)),
+                kind: *kind,
+                // A collection slice evaluates its bounds with `$` bound
+                // to the selected object's live final index.
                 left: left.clone(),
                 right: right.clone(),
-                kind: *kind,
             },
             ExprKind::MemberAccess { expr, member } => {
-                let memo = matches!(expr.kind, ExprKind::Call { .. })
+                let struct_call = match &expr.kind {
+                    ExprKind::Call { func, .. } if evaluate => self
+                        .call_return_type(func)
+                        .and_then(|dt| self.unpacked_struct_of(&dt).map(|su| (dt, su))),
+                    _ => None,
+                };
+                let memo = (struct_call.is_none() && matches!(expr.kind, ExprKind::Call { .. }))
                     .then(|| self.recv_call_memo_hit(expr))
                     .flatten();
-                let base = if let Some(value) = memo {
+                let base = if let Some((dt, su)) = struct_call {
+                    // §11.4.11: a member of a call returning an unpacked
+                    // struct (`mk().inner`) reads the call's value, held
+                    // once; the call is no class-handle receiver.
+                    let value = self.eval_expr(expr);
+                    let name = format!(
+                        "__xz_cond_struct_recv_{}_{}__",
+                        expr.span.start, expr.span.end
+                    );
+                    class_metadata!(self.module.var_decl_types, insert(name.clone(), dt));
+                    self.spread_into_unpacked_struct(&name, &su, &value);
+                    Self::hier_ident_expr(
+                        vec![crate::ast::expr::HierPathSegment {
+                            name: crate::ast::Identifier {
+                                name,
+                                span: expr.span,
+                            },
+                            selects: Vec::new(),
+                        }],
+                        expr.span,
+                    )
+                } else if let Some(value) = memo {
                     self.conditional_receiver_expr(value, expr.span)
                 } else if matches!(expr.kind, ExprKind::Call { .. }) && evaluate {
                     let value = self.eval_expr(expr);
@@ -527,8 +564,10 @@ impl Simulator {
         let handle = value.to_u64().unwrap_or(0) as usize;
         let name = format!("__xz_cond_receiver_{handle}__");
         if let Some(instance) = self.heap.get(handle).and_then(|o| o.as_ref()) {
-            self.var_class_types
-                .insert(name.clone(), instance.class_name.clone());
+            class_metadata!(
+                self.var_class_types,
+                insert(name.clone(), instance.class_name.clone())
+            );
         }
         self.signals.insert(name.clone(), value);
         Self::hier_ident_expr(
@@ -582,7 +621,7 @@ impl Simulator {
             // Unpacked struct functions use the existing packed transport.
             if let Some(su) = self.unpacked_struct_of(&dt) {
                 let name = "__xz_cond_struct_call__";
-                self.module.var_decl_types.insert(name.into(), dt.clone());
+                class_metadata!(self.module.var_decl_types, insert(name.into(), dt.clone()));
                 self.spread_into_unpacked_struct(name, &su, &value);
                 let ident = Self::hier_ident_expr(
                     vec![crate::ast::expr::HierPathSegment {
@@ -598,6 +637,9 @@ impl Simulator {
             }
             return None;
         }
+        // §10.9, §11.4.11: an unpacked typed pattern `T'{...}` places its
+        // items as the untyped pattern does in the operand's context.
+        let e = self.unpacked_pattern(e);
         if let ExprKind::AssignmentPattern(items) = &e.kind {
             let declared = match context {
                 Some(AggregateContext::Declared(dt, dims)) => Some((dt.clone(), dims.to_vec())),
@@ -630,7 +672,16 @@ impl Simulator {
         let name = self
             .queue_actual_storage(probe)
             .or_else(|| fixed.as_ref().map(|(n, _, _)| n.clone()))
-            .or_else(|| self.flat_member_name(probe));
+            .or_else(|| self.flat_member_name(probe))
+            .or_else(|| match &probe.kind {
+                // §23.6, §27.5: a path through a generate or instance array
+                // (`$root.top.gen[1].rec`) carries its (frozen) interior
+                // selects; the hierarchical resolver spells its storage.
+                ExprKind::Ident(h) if h.path.iter().any(|s| !s.selects.is_empty()) => {
+                    Some(self.resolve_hier_name(h).into_owned())
+                }
+                _ => None,
+            });
         let dt = name
             .as_deref()
             .and_then(|n| {
@@ -638,7 +689,8 @@ impl Simulator {
                     .or_else(|| self.class_member_coll_type(n).cloned())
             })
             .or_else(|| self.class_prop_struct_of(probe).map(DataType::Struct))
-            .or_else(|| self.struct_elem_type(probe).map(DataType::Struct))?;
+            .or_else(|| self.struct_elem_type(probe).map(DataType::Struct))
+            .or_else(|| self.context_struct_type(context))?;
         let dynamic = name
             .as_ref()
             .is_some_and(|n| self.module.dynamic_arrays.contains(n));
@@ -653,7 +705,7 @@ impl Simulator {
             self.module
                 .unpacked_decl_dims
                 .get(n)
-                .cloned()
+                .map(|d| d.to_vec())
                 .or_else(|| self.foreach_dims(n))
         }) {
             dims.into_iter()
@@ -677,6 +729,33 @@ impl Simulator {
             dims = d.into_iter().map(|(l, r)| (l..=r).collect()).collect();
         }
         Some(self.snapshot_aggregate_shape(e, &dt, &dims, dynamic))
+    }
+
+    /// The unpacked struct type `context` gives an operand whose own
+    /// storage does not name a type (`top.gen[1].rec`): an unpacked struct
+    /// operand has the type of the struct it is assigned to (§6.22.3), and
+    /// a struct formal's actual the formal's type (§13.5). None when the
+    /// context is not a single unpacked struct.
+    fn context_struct_type(&mut self, context: Option<AggregateContext<'_>>) -> Option<DataType> {
+        let dt = match context? {
+            AggregateContext::Declared(dt, []) => dt.clone(),
+            AggregateContext::Declared(..) => return None,
+            AggregateContext::Storage(target) => {
+                let probe = self.freeze_conditional_path(target, false);
+                let name = self.flat_member_name(&probe)?;
+                if self.foreach_dims(&name).is_some()
+                    || self.module.dynamic_arrays.contains(&name)
+                    || self
+                        .flat_path_type(&name)
+                        .is_some_and(|(_, dims)| dims.is_some())
+                {
+                    return None;
+                }
+                self.p_elem_type(&name)
+                    .or_else(|| self.class_prop_struct_of(&probe).map(DataType::Struct))?
+            }
+        };
+        self.unpacked_struct_of(&dt).is_some().then_some(dt)
     }
 
     fn snapshot_aggregate_shape(
@@ -815,16 +894,42 @@ impl Simulator {
             self.ensure_struct_member_coll(&name);
             if matches!(dims.first(), Some(UD::Associative { .. })) {
                 let string_keyed = self.string_keyed_dim(&dims[0]);
-                let default = self
-                    .module
-                    .assoc_defaults
-                    .get(&name)
-                    .cloned()
-                    .map(|e| self.eval_expr(&e));
+                let default = self.assoc_default_val(&name);
                 let keys = self.assoc_top_level_keys(&name);
+                let resolved_elem = self.resolve_dt(dt);
+                let leaf_scalar = !matches!(
+                    resolved_elem,
+                    DataType::Struct(ref su) if Self::spreads_member_wise(su)
+                ) && dims.len() == 1;
+                let scalar_default = leaf_scalar
+                    .then(|| {
+                        default.clone().or_else(|| self.coll_missing_elem_value(&name)).unwrap_or_else(|| {
+                            let ew = self.assoc_elem_width(&name).unwrap_or(32).max(1);
+                            if self.is_assoc_elem_two_state(&name) {
+                                Value::zero(ew)
+                            } else {
+                                Value::new(ew)
+                            }
+                        })
+                    });
                 let entries = keys
                     .into_iter()
                     .map(|key| {
+                        if let Some(def) = &scalar_default {
+                            let val = self
+                                .assoc_get_by_canon(&name, &key)
+                                .unwrap_or_else(|| def.clone());
+                            return (
+                                key,
+                                AggregateValue {
+                                    data_type: dt.clone(),
+                                    kind: AggregateKind::Scalar {
+                                        value: val,
+                                        default: def.clone(),
+                                    },
+                                },
+                            );
+                        }
                         let leaf = Self::hier_ident_expr(
                             vec![crate::ast::expr::HierPathSegment {
                                 name: crate::ast::Identifier {
@@ -948,22 +1053,40 @@ impl Simulator {
         f: impl FnOnce(&mut Self, &Expression) -> R,
     ) -> Option<R> {
         let (dt, dims) = self.unpacked_type_shape(ty)?;
+        self.with_formal_value_storage(pattern, &dt, &dims, |sim, name| {
+            let held = Self::hier_ident_expr(
+                vec![crate::ast::expr::HierPathSegment {
+                    name: crate::ast::Identifier {
+                        name: name.to_string(),
+                        span,
+                    },
+                    selects: Vec::new(),
+                }],
+                span,
+            );
+            f(sim, &held)
+        })
+    }
+
+    /// §13.5, §35.6.1: run `f` on private storage holding the value of the
+    /// actual `e` copied into a formal declared `dt dims`: a pattern takes
+    /// the formal's type, a call or conditional is evaluated once. The
+    /// storage is laid out as a variable of that type (leaves `<name>.m`,
+    /// `<name>[i].m`), then released. None when `e` cannot be snapshotted
+    /// against the formal's type.
+    pub(super) fn with_formal_value_storage<R>(
+        &mut self,
+        e: &Expression,
+        dt: &DataType,
+        dims: &[crate::ast::types::UnpackedDimension],
+        f: impl FnOnce(&mut Self, &str) -> R,
+    ) -> Option<R> {
         let value =
-            self.snapshot_aggregate_operand(pattern, Some(AggregateContext::Declared(&dt, &dims)))?;
+            self.snapshot_aggregate_operand(e, Some(AggregateContext::Declared(dt, dims)))?;
         self.typed_pattern_seq += 1;
         let name = format!("__xz_typed_pattern_{}__", self.typed_pattern_seq);
         self.store_conditional_aggregate(&name, &value);
-        let held = Self::hier_ident_expr(
-            vec![crate::ast::expr::HierPathSegment {
-                name: crate::ast::Identifier {
-                    name: name.clone(),
-                    span,
-                },
-                selects: Vec::new(),
-            }],
-            span,
-        );
-        let out = f(self, &held);
+        let out = f(self, &name);
         self.release_conditional_aggregate(&name, &value);
         self.typed_pattern_seq -= 1;
         Some(out)
@@ -1051,15 +1174,15 @@ impl Simulator {
 
     /// Remove what `store_conditional_aggregate` stored for `value`.
     fn release_conditional_aggregate(&mut self, name: &str, value: &AggregateValue) {
-        self.module.var_decl_types.remove(name);
-        self.module.arrays.remove(name);
-        self.module.arrays_2d.remove(name);
-        self.module.arrays_nd.remove(name);
-        self.module.dynamic_arrays.remove(name);
-        self.module.unpacked_decl_dims.remove(name);
-        self.module.descending_arrays.remove(name);
-        self.module.associative_arrays.remove(name);
-        self.module.assoc_defaults.remove(name);
+        class_metadata!(self.module.var_decl_types, remove(name));
+        class_metadata!(self.module.arrays, remove(name));
+        class_metadata!(self.module.arrays_2d, remove(name));
+        class_metadata!(self.module.arrays_nd, remove(name));
+        class_metadata!(self.module.dynamic_arrays, remove(name));
+        class_metadata!(self.module.unpacked_decl_dims, remove(name));
+        class_metadata!(self.module.descending_arrays, remove(name));
+        class_metadata!(self.module.associative_arrays, remove(name));
+        class_metadata!(self.module.assoc_defaults, remove(name));
         match &value.kind {
             AggregateKind::Scalar { .. } => {
                 self.signals.remove(name);
@@ -1090,15 +1213,16 @@ impl Simulator {
     }
 
     fn store_conditional_aggregate(&mut self, name: &str, value: &AggregateValue) {
-        self.module
-            .var_decl_types
-            .insert(name.into(), value.data_type.clone());
-        self.module.arrays.remove(name);
-        self.module.arrays_2d.remove(name);
-        self.module.arrays_nd.remove(name);
-        self.module.dynamic_arrays.remove(name);
-        self.module.unpacked_decl_dims.remove(name);
-        self.module.descending_arrays.remove(name);
+        class_metadata!(
+            self.module.var_decl_types,
+            insert(name.into(), value.data_type.clone())
+        );
+        class_metadata!(self.module.arrays, remove(name));
+        class_metadata!(self.module.arrays_2d, remove(name));
+        class_metadata!(self.module.arrays_nd, remove(name));
+        class_metadata!(self.module.dynamic_arrays, remove(name));
+        class_metadata!(self.module.unpacked_decl_dims, remove(name));
+        class_metadata!(self.module.descending_arrays, remove(name));
         match &value.kind {
             AggregateKind::Scalar { value, .. } => {
                 // §10.10: storing an element must update its live member cells,
@@ -1106,6 +1230,7 @@ impl Simulator {
                 // without registered cells retain their map-backed storage.
                 if self.signal_name_to_id.contains_key(name)
                     || resolve_array_elem_id(name, &self.array_first_id).is_some()
+                    || resolve_nd_array_elem_id(name, &self.array_nd_first_id).is_some()
                 {
                     self.set_signal_value_by_name(name, value.clone());
                 } else {
@@ -1122,18 +1247,29 @@ impl Simulator {
                 string_keyed,
                 default,
             } => {
-                self.module
-                    .associative_arrays
-                    .insert(name.into(), *string_keyed);
-                self.eval_builtin_method(name, "delete", &[]);
+                class_metadata!(
+                    self.module.associative_arrays,
+                    insert(name.into(), *string_keyed)
+                );
+                self.assoc_clear(name, true);
                 if let Some(default) = default {
-                    let expr = self.value_method_arg_expr(default);
-                    self.module.assoc_defaults.insert(name.into(), expr);
+                    let fitted = self.fit_assoc_elem_val(name, default.clone());
+                    class_metadata!(self.assoc_tables, entry(name.to_string()))
+                        .or_default()
+                        .evaluated_default = Some(fitted);
                 } else {
-                    self.module.assoc_defaults.remove(name);
+                    class_metadata!(self.module.assoc_defaults, remove(name));
                 }
                 for (key, child) in entries {
-                    self.store_conditional_aggregate(&format!("{name}[{key}]"), child);
+                    let elem = format!("{name}[{key}]");
+                    if let AggregateKind::Scalar { value, .. } = &child.kind {
+                        self.assoc_set_by_canon(name, key, value.clone());
+                        continue;
+                    }
+                    self.store_conditional_aggregate(&elem, child);
+                    if let Some(ak) = self.assoc_key_from_canon(name, key) {
+                        self.assoc_mark_compound(name, ak, elem.clone());
+                    }
                 }
             }
             AggregateKind::Array {
@@ -1168,28 +1304,33 @@ impl Simulator {
                     ));
                     child = values.first();
                 }
-                self.module
-                    .unpacked_decl_dims
-                    .insert(name.into(), shape.clone());
+                class_metadata!(
+                    self.module.unpacked_decl_dims,
+                    insert(name.to_string(), shape.clone())
+                );
                 if shape[0].0 > shape[0].1 {
-                    self.module.descending_arrays.insert(name.into());
+                    class_metadata!(self.module.descending_arrays, insert(name.into()));
                 }
                 let bounds = |(l, r): (i64, i64)| (l.min(r), l.max(r));
                 if *dynamic || shape.len() == 1 {
                     let (lo, hi) = bounds(shape[0]);
-                    self.module.arrays.insert(name.into(), (lo, hi, width));
+                    class_metadata!(self.module.arrays, insert(name.into(), (lo, hi, width)));
                 } else if shape.len() == 2 {
-                    self.module
-                        .arrays_2d
-                        .insert(name.into(), (bounds(shape[0]), bounds(shape[1]), width));
+                    class_metadata!(
+                        self.module.arrays_2d,
+                        insert(name.into(), (bounds(shape[0]), bounds(shape[1]), width))
+                    );
                 } else {
-                    self.module.arrays_nd.insert(
-                        name.into(),
-                        (shape.iter().copied().map(bounds).collect(), width),
+                    class_metadata!(
+                        self.module.arrays_nd,
+                        insert(
+                            name.into(),
+                            (shape.iter().copied().map(bounds).collect(), width),
+                        )
                     );
                 }
                 if *dynamic {
-                    self.module.dynamic_arrays.insert(name.into());
+                    class_metadata!(self.module.dynamic_arrays, insert(name.into()));
                     self.set_queue_size(name, values.len() as u64);
                 }
                 for (i, child) in indices.iter().zip(values) {

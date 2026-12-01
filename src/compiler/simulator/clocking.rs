@@ -170,7 +170,7 @@ impl Simulator {
     /// of its value is `w[1]`. Any other select (an element of a packed
     /// array) gives its raw index range (`delayed_lhs_select_range`) with
     /// `false`, which only an identical select supersedes.
-    fn clocking_drive_bits(&mut self, lhs: &Expression) -> Option<(usize, u32, u32, bool)> {
+    pub(super) fn drive_select_bits(&mut self, lhs: &Expression) -> Option<(usize, u32, u32, bool)> {
         let (base, a, b) = match &lhs.kind {
             ExprKind::RangeSelect {
                 expr,
@@ -245,7 +245,7 @@ impl Simulator {
     }
 
     /// The signal, low bit and width that queued update `slot` writes: its
-    /// select's (`clocking_drive_bits`), or the whole signal's, and whether
+    /// select's (`drive_select_bits`), or the whole signal's, and whether
     /// those are physical bits. The target is read in place: it is taken out
     /// of the entry for the call and put back.
     fn queued_drive_range(&mut self, slot: NbaSlot) -> Option<(usize, u32, u32, bool)> {
@@ -266,7 +266,7 @@ impl Simulator {
                     self.get_lhs_signal_id(l).and_then(|id| whole(self, id))
                 }
                 ExprKind::Ident(_) => None,
-                _ => self.clocking_drive_bits(l),
+                _ => self.drive_select_bits(l),
             },
         };
         match slot {
@@ -943,6 +943,11 @@ impl Simulator {
                 for (i, sid) in waiter.resolved_sensitivities.iter().enumerate() {
                     waiter.captured_prev[i] = self.term_raw_bits(sid.signal_id);
                     if let Some(v) = self.term_wide_value(sid.signal_id) {
+                        if waiter.captured_prev_wide.len() < waiter.resolved_sensitivities.len() {
+                            waiter
+                                .captured_prev_wide
+                                .resize(waiter.resolved_sensitivities.len(), None);
+                        }
                         waiter.captured_prev_wide[i] = Some(v);
                     }
                 }
@@ -1489,7 +1494,7 @@ impl Simulator {
                         .instances
                         .iter()
                         .filter(|i| i.def_name == enc)
-                        .map(|i| i.path.clone())
+                        .map(|i| i.path.to_string())
                         .collect::<Vec<_>>();
                     // §8.3 / §23.6: canonical module-class names already
                     // include their owner. Adding it again made reads miss
@@ -1624,7 +1629,7 @@ impl Simulator {
                     .chain(m.dynamic_arrays.iter())
                     .chain(m.queue_vars.iter())
                     .chain(m.struct_members.keys())
-                    .chain(m.instances.iter().map(|i| &i.path))
+                    .chain(m.instances.iter().map(|i| &*i.path))
                     .filter_map(|k| k.strip_prefix(pre.as_str()))
                     .filter(|r| !r.contains('.') && !r.contains('['))
                     .map(str::to_string)

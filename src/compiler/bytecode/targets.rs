@@ -29,8 +29,9 @@ impl<'a> BytecodeCompiler<'a> {
         let ExprKind::Ident(hier) = &arr_expr.kind else {
             return None;
         };
-        let (_, fields) = self.packed_struct_layout_for_hier(hier)?;
-        let &(_, off, mw) = fields.iter().find(|(m, _, _)| m == member)?;
+        let (_, layout) = self.packed_struct_layout_for_hier(hier)?;
+        let f = layout.get(member)?;
+        let (off, mw) = (f.offset, f.width);
         if mw == 0 {
             return None;
         }
@@ -70,7 +71,7 @@ impl<'a> BytecodeCompiler<'a> {
     /// stands. An x/z index poisons the offset arithmetic, so the
     /// dynamic-range store discards the write exactly as the single-level
     /// arms do (§11.5.1).
-    fn packed_path_dyn_range(&mut self, lhs: &Expression) -> Option<(usize, PackedPathTarget)> {
+    fn packed_path_dyn_range(&mut self, lhs: &Expression) -> Option<(usize, PackedPathTarget, Option<RegId>)> {
         // A member or part-select may only sit at the LEAF; everything above
         // it must be an index chain over a packed root.
         let mut tail_member: Option<&str> = None;
@@ -124,7 +125,7 @@ impl<'a> BytecodeCompiler<'a> {
                 (base_id, off, Some(mw))
             }
         };
-        let dims: Vec<(i64, i64)> = self.packed_full_dims_of(hier)?.clone();
+        let dims: Vec<(i64, i64)> = self.packed_full_dims_of(hier)?.to_vec();
         if dims.is_empty() || dims.len() < idx_nodes.len() {
             return None;
         }
@@ -160,6 +161,7 @@ impl<'a> BytecodeCompiler<'a> {
         }
 
         let mut acc: Option<RegId> = None;
+        let mut valid: Option<RegId> = None;
         let mut slots: Option<(RegId, u64, u32, u64)> = None;
         let add_term = |c: &mut Self, term: RegId, acc: &mut Option<RegId>| match *acc {
             None => *acc = Some(term),
@@ -178,7 +180,7 @@ impl<'a> BytecodeCompiler<'a> {
             if elem_w == 0 {
                 return None;
             }
-            if let Some(k) = self.eval_const_bound(index) {
+            if let Some(k) = self.fold_const_i64(index) {
                 let lsb = Self::packed_elem_lsb(Some(dims[level]), k, elem_w);
                 if lsb < 0 {
                     return None;
@@ -186,8 +188,33 @@ impl<'a> BytecodeCompiler<'a> {
                 const_off = const_off.checked_add(u32::try_from(lsb).ok()?)?;
                 continue;
             }
-            let idx_reg = self.compile_expr(index, 0)?;
-            let slot = self.emit_packed_slot_index(Some(dims[level]), idx_reg);
+            let dim = dims[level];
+            let proven = self.packed_index_bounds(index)
+                .is_some_and(|(lo, hi)| lo >= dim.0.min(dim.1) && hi <= dim.0.max(dim.1));
+            let slot = if proven {
+                if (0..=i64::from(i32::MAX)).contains(&dim.1) {
+                    let index = self.compile_expr(index, 0)?;
+                    self.emit_packed_slot_index(Some(dim), index)
+                } else {
+                    self.compile_packed_store_slot(index, dim)?
+                }
+            } else {
+                let slot = self.compile_packed_store_slot(index, dim)?;
+                // §7.4.6: a subscript outside this dimension cannot address
+                // a neighbouring element, even if its combined offset is valid.
+                let count = self.alloc_reg();
+                self.emit(Insn::LoadConst(count, Box::new(Value::from_u64(counts[level], 64))));
+                let in_bounds = self.alloc_reg();
+                self.emit(Insn::Lt(in_bounds, slot, count));
+                valid = Some(if let Some(previous) = valid {
+                    let both = self.alloc_reg();
+                    self.emit(Insn::LogAnd(both, previous, in_bounds));
+                    both
+                } else {
+                    in_bounds
+                });
+                slot
+            };
             let term = if elem_w == 1 {
                 slot
             } else {
@@ -206,15 +233,16 @@ impl<'a> BytecodeCompiler<'a> {
         let width = if let Some(m) = tail_member {
             // The layout map holds the ELEMENT struct's fields for an
             // array-of-struct signal (as `packed_array_member_store` uses it).
-            let (_, fields) = self.packed_struct_layout_for_hier(hier)?;
-            let &(_, off, mw) = fields.iter().find(|(n, _, _)| n == m)?;
+            let (_, layout) = self.packed_struct_layout_for_hier(hier)?;
+            let f = layout.get(m)?;
+            let (off, mw) = (f.offset, f.width);
             if mw == 0 {
                 return None;
             }
             const_off = const_off.checked_add(off)?;
             mw
         } else if let Some((left, right, kind)) = tail_range
-            && idx_nodes.len() + 1 < dims.len()
+            && idx_nodes.len() < dims.len()
         {
             // §7.4.3, §11.5.1: the part-select addresses the NEXT declared
             // dimension, whose elements are `ew` bits wide — on
@@ -231,6 +259,9 @@ impl<'a> BytecodeCompiler<'a> {
                     let b = Self::label_to_phys(dim, self.eval_const_bound(right)?);
                     // A partly out-of-range select keeps the interpreter's
                     // per-bit placement (§11.5.1).
+                    if a.min(b) >= count || a.max(b) < 0 {
+                        return Some((id, PackedPathTarget::Ignore, None));
+                    }
                     if !in_dim(a) || !in_dim(b) {
                         return None;
                     }
@@ -245,10 +276,14 @@ impl<'a> BytecodeCompiler<'a> {
                         .filter(|&w| w > 0 && w <= count as u64)?;
                     // On an ascending dimension `+:` runs down the slots.
                     let up = (*kind == RangeKind::IndexedUp) != Self::dim_is_ascending(Some(dim));
-                    if let Some(b) = self.eval_const_bound(left) {
+                    if let Some(b) = self.fold_const_i64(left) {
                         let first = Self::label_to_phys(dim, b);
                         let low = if up { first } else { first - (w as i64 - 1) };
-                        if !in_dim(low) || !in_dim(low + w as i64 - 1) {
+                        let high = low.checked_add(w as i64 - 1)?;
+                        if low >= count || high < 0 {
+                            return Some((id, PackedPathTarget::Ignore, None));
+                        }
+                        if !in_dim(low) || !in_dim(high) {
                             return None;
                         }
                         let lsb = u32::try_from(low).ok()?.checked_mul(ew)?;
@@ -257,9 +292,7 @@ impl<'a> BytecodeCompiler<'a> {
                         // §11.5.1: a run-time base can run past either end
                         // of the dimension; only the slots inside it are
                         // written (see `emit_slot_run_store`).
-                        let base = self.compile_expr(left, 0)?;
-                        let base = self.widen_part_select_base(left, base);
-                        let slot = self.emit_packed_slot_index(Some(dim), base);
+                        let slot = self.compile_packed_store_slot(left, dim)?;
                         let low = if up {
                             slot
                         } else {
@@ -272,59 +305,29 @@ impl<'a> BytecodeCompiler<'a> {
                             ));
                             out
                         };
-                        slots = Some((low, w, ew, count as u64));
+                        let offset = w as i64 - 1;
+                        let inside = self.packed_index_bounds(left).is_some_and(|(a, b)| {
+                            let a = Self::label_to_phys(dim, a);
+                            let b = Self::label_to_phys(dim, b);
+                            if up {
+                                in_dim(a.min(b)) && b.max(a).checked_add(offset).is_some_and(in_dim)
+                            } else {
+                                in_dim(a.max(b)) && a.min(b).checked_sub(offset).is_some_and(in_dim)
+                            }
+                        });
+                        if inside {
+                            let scaled = if ew == 1 { low } else { self.emit_slot_bit(low, ew, 0) };
+                            add_term(self, scaled, &mut acc);
+                        } else {
+                            slots = Some((low, w, ew, count as u64));
+                        }
                     }
                     w
                 }
             };
             u32::try_from(n).ok()?.checked_mul(ew)?
-        } else if let Some((left, right, kind)) = tail_range {
-            match kind {
-                RangeKind::Constant => {
-                    let hi = self.eval_const_bound(left)?;
-                    let lo = self.eval_const_bound(right)?;
-                    if lo < 0 || hi < lo {
-                        return None;
-                    }
-                    const_off = const_off.checked_add(u32::try_from(lo).ok()?)?;
-                    u32::try_from(hi - lo + 1).ok()?
-                }
-                RangeKind::IndexedUp | RangeKind::IndexedDown => {
-                    let w = self
-                        .fold_const(right)
-                        .and_then(|v| v.to_u64())
-                        .filter(|&w| w > 0)?;
-                    let w = u32::try_from(w).ok()?;
-                    if let Some(b) = self.eval_const_bound(left) {
-                        // `b -: w` runs down from b, so its low bit is b-w+1.
-                        let lo = if matches!(kind, RangeKind::IndexedUp) {
-                            b
-                        } else {
-                            b - (w as i64) + 1
-                        };
-                        if lo < 0 {
-                            return None;
-                        }
-                        const_off = const_off.checked_add(u32::try_from(lo).ok()?)?;
-                    } else {
-                        let base = self.compile_expr(left, 0)?;
-                        let lo_reg = if matches!(kind, RangeKind::IndexedUp) {
-                            base
-                        } else {
-                            let d = self.alloc_reg();
-                            self.emit(Insn::LoadConst(
-                                d,
-                                Box::new(Value::from_u64((w - 1) as u64, 32)),
-                            ));
-                            let out = self.alloc_reg();
-                            self.emit(Insn::Sub(out, base, d));
-                            out
-                        };
-                        add_term(self, lo_reg, &mut acc);
-                    }
-                    w
-                }
-            }
+        } else if tail_range.is_some() {
+            return None;
         } else {
             u32::try_from(stride(idx_nodes.len() - 1)).ok()?
         };
@@ -363,9 +366,63 @@ impl<'a> BytecodeCompiler<'a> {
                     ew,
                     count,
                 }),
+                valid,
             ),
-            None => (id, PackedPathTarget::Range(lo_reg, width)),
+            None => (id, PackedPathTarget::Range(lo_reg, width), valid),
         })
+    }
+
+    /// Bounds implied by an unsigned width or a constant-count loop.
+    fn packed_index_bounds(&mut self, expr: &Expression) -> Option<(i64, i64)> {
+        if let Some(index) = self.fold_const_i64(expr) {
+            return Some((index, index));
+        }
+        if let ExprKind::Ident(h) = &expr.kind
+            && let Some((reg, _)) = self.local_var_reg_of(h)
+            && let Some(&range) = self.loop_index_bounds.get(&reg)
+        {
+            return Some(range);
+        }
+        let width = self.lrm_self_width(expr);
+        if let ExprKind::Binary { op: BinaryOp::Mul, left, right } = &expr.kind
+            && let Some((a, b)) = self.packed_index_bounds(left)
+            && let Some((c, d)) = self.packed_index_bounds(right)
+            && a >= 0 && c >= 0 && width > 0
+        {
+            let high = b.checked_mul(d)?;
+            let magnitude = width - u32::from(self.expr_signedness(expr)?);
+            if magnitude >= 63 || high < (1i64 << magnitude) {
+                return Some((a.checked_mul(c)?, high));
+            }
+        }
+        (width > 0 && width < 63 && self.expr_signedness(expr) == Some(false))
+            .then(|| (0, (1i64 << width) - 1))
+    }
+
+    /// Translate a signed or unsigned label to its LSB-first slot before any
+    /// truncation. Widen small signed indices before subtracting the origin.
+    fn compile_packed_store_slot(&mut self, expr: &Expression, dim: (i64, i64)) -> Option<RegId> {
+        let index = self.compile_expr(expr, 0)?;
+        let index = if self.lrm_self_width(expr) < 64 {
+            let wide = self.alloc_reg();
+            self.emit(Insn::MoveResize(wide, index, 64));
+            wide
+        } else {
+            index
+        };
+        let (left, right) = dim;
+        if left >= right && right == 0 {
+            return Some(index);
+        }
+        let origin = self.alloc_reg();
+        self.emit(Insn::LoadConst(origin, Box::new(Value::from_u64(right as u64, 64))));
+        let slot = self.alloc_reg();
+        self.emit(if left >= right {
+            Insn::Sub(slot, index, origin)
+        } else {
+            Insn::Sub(slot, origin, index)
+        });
+        Some(slot)
     }
 
     /// §11.5.1: store a part-select whose base is only known at run time,
@@ -556,21 +613,28 @@ impl<'a> BytecodeCompiler<'a> {
         let start = self.insns.len();
         let start_reg = self.next_reg;
         let saved_reason = self.bail_reason;
-        if let Some((id, target)) = self.packed_path_dyn_range(lhs) {
+        if let Some((id, target, valid)) = self.packed_path_dyn_range(lhs) {
             let sig = as_sig_id(id);
-            let (lo_reg, w) = match target {
-                PackedPathTarget::Range(lo, w) => (lo, w),
-                PackedPathTarget::Slots(run) => {
-                    self.emit_slot_run_store(sig, run, val_reg, nba);
-                    return true;
-                }
-            };
-            let (hi_reg, resized) = self.packed_path_store_regs(lo_reg, w, val_reg);
-            self.emit(if nba {
-                Insn::NbaAssignRangeDyn(sig, hi_reg, lo_reg, resized)
-            } else {
-                Insn::BlockingAssignRangeDyn(sig, hi_reg, lo_reg, resized)
+            let guard = valid.map(|condition| {
+                let branch = self.insns.len();
+                self.emit(Insn::BranchIfFalse(condition, 0));
+                (branch, condition)
             });
+            match target {
+                PackedPathTarget::Ignore => {}
+                PackedPathTarget::Range(lo, width) => {
+                    let (hi, resized) = self.packed_path_store_regs(lo, width, val_reg);
+                    self.emit(if nba {
+                        Insn::NbaAssignRangeDyn(sig, hi, lo, resized)
+                    } else {
+                        Insn::BlockingAssignRangeDyn(sig, hi, lo, resized)
+                    });
+                }
+                PackedPathTarget::Slots(run) => self.emit_slot_run_store(sig, run, val_reg, nba),
+            }
+            if let Some((branch, condition)) = guard {
+                self.insns[branch] = Insn::BranchIfFalse(condition, self.insns.len() as u32);
+            }
             return true;
         }
         self.truncate_insns(start);
@@ -590,6 +654,56 @@ impl<'a> BytecodeCompiler<'a> {
     /// §23.8: a frame declaration shadows the design namespace even when
     /// this compiler cannot lower its selected write. Decline that write;
     /// resolving a homonymous module signal would change a different object.
+    /// §6.11.2, §10.7: a bit, part or element select of a 2-state signal
+    /// (`bit [15:0] v; v[7:0] = 1 / 0;`) stores x/z bits as 0. The runtime
+    /// drops x/z on a whole-signal write by the signal's 2-state mark, but its
+    /// range and bit stores splice the bits as given, so the value is made
+    /// 2-state here, as the packed-member stores do. The register returned is
+    /// the one to store.
+    fn two_state_select_value(&mut self, lhs: &Expression, val_reg: RegId) -> RegId {
+        let Some(marks) = self.signal_two_state else {
+            return val_reg;
+        };
+        let mut root = lhs;
+        let mut selected = false;
+        loop {
+            match &root.kind {
+                ExprKind::Index { expr, .. } | ExprKind::RangeSelect { expr, .. } => {
+                    root = expr;
+                    selected = true;
+                }
+                ExprKind::Paren(inner) => root = inner,
+                _ => break,
+            }
+        }
+        let ExprKind::Ident(h) = &root.kind else {
+            return val_reg;
+        };
+        if self.frame_bound_target(root) {
+            return val_reg;
+        }
+        let id = if h.path.last().is_some_and(|seg| !seg.selects.is_empty()) {
+            let mut base = h.clone();
+            if let Some(seg) = base.path.last_mut() {
+                seg.selects.clear();
+            }
+            selected = true;
+            self.lookup_signal_id(&base)
+        } else {
+            self.lookup_signal_id(h)
+        };
+        if !selected
+            || !id.is_some_and(|id| marks.get(id).copied().unwrap_or(false))
+            || self.stored_value_two_state(val_reg)
+        {
+            return val_reg;
+        }
+        let r = self.alloc_reg();
+        self.emit(Insn::Move(r, val_reg));
+        self.emit(Insn::DropXz(r));
+        r
+    }
+
     pub(super) fn frame_bound_target(&self, lhs: &Expression) -> bool {
         let mut base = lhs;
         while let ExprKind::Index { expr, .. }
@@ -625,6 +739,7 @@ impl<'a> BytecodeCompiler<'a> {
             self.bail("nba_frame_target");
             return false;
         }
+        let val_reg = self.two_state_select_value(lhs, val_reg);
         match &lhs.kind {
             ExprKind::Ident(hier) => {
                 if let Some(id) = self.lookup_signal_id(hier) {
@@ -1087,12 +1202,17 @@ impl<'a> BytecodeCompiler<'a> {
                     return true;
                 }
                 // `s.e[1].dw[0].value <= v`: one static range of `s`.
-                if let Some((base_id, key, _, off, mw)) = self.packed_const_member_path_target(lhs)
-                    && self.packed_container_four_state(base_id, &key)
+                if let Some((base_id, key, member, off, mw)) =
+                    self.packed_const_member_path_target(lhs)
+                    && let Some(two_state) =
+                        self.packed_member_store_two_state(base_id, &key, &member)
                 {
                     let resized = self.alloc_reg();
                     self.emit(Insn::Move(resized, val_reg));
                     self.emit(Insn::Resize(resized, mw));
+                    if two_state && !self.stored_value_two_state(resized) {
+                        self.emit(Insn::DropXz(resized));
+                    }
                     self.emit(Insn::NbaAssignRange(
                         as_sig_id(base_id),
                         off + mw - 1,
@@ -1395,7 +1515,7 @@ impl<'a> BytecodeCompiler<'a> {
                 let signed = self.expr_signedness(ix)?;
                 // A negative part-select base may still overlap the local.
                 if signed && fw != 1 {
-                    return None;
+                    return self.compile_local_signed_part_store(ix, yreg, yw, fw, val_reg);
                 }
                 let Some(lo_reg) = self.compile_expr(ix, 0) else {
                     return Some(false);
@@ -1451,6 +1571,217 @@ impl<'a> BytecodeCompiler<'a> {
         }
     }
 
+    /// §7.5, §7.10: a blocking store of an element of a design-scope dynamic
+    /// array or queue (`q[i] = v`), or of a member of a packed-struct element
+    /// (`q[i].m = v`). The index and the value are computed here and the
+    /// interpreter's own store of `q[<index>]` runs on them
+    /// (`Insn::StoreDynElem`), so growth at `size()`, ignored writes and the
+    /// element fit stay exactly the interpreter's (see `store_dyn_elem` for
+    /// a member store). None leaves the target to the other arms (which
+    /// bail); Some(false) is a failed compile.
+    fn compile_dyn_elem_store(
+        &mut self,
+        lhs: &Expression,
+        val_reg: RegId,
+        width: u32,
+    ) -> Option<bool> {
+        if self.method_mode || !self.allow_ast_fallback || !self.allow_expr_fallback {
+            return None;
+        }
+        let (elem_expr, member) = match &lhs.kind {
+            ExprKind::Index { .. } => (lhs, None),
+            ExprKind::MemberAccess { expr, member }
+                if matches!(expr.kind, ExprKind::Index { .. }) =>
+            {
+                (expr.as_ref(), Some(member.name.as_str()))
+            }
+            _ => return None,
+        };
+        let ExprKind::Index { expr: base, index } = &elem_expr.kind else {
+            return None;
+        };
+        let ExprKind::Ident(hier) = &base.kind else {
+            return None;
+        };
+        if hier.root.is_some() || hier.path.iter().any(|seg| !seg.selects.is_empty()) {
+            return None;
+        }
+        let head = hier.path[0].name.name.as_str();
+        if self.local_var_regs.contains_key(head)
+            || self.process_local_names.contains(head)
+            || self.local_coll_names.contains(head)
+            || self.signal_is_string_name(hier)
+        {
+            return None;
+        }
+        let name = self.lookup_array_name(hier)?;
+        if !self.is_dynamic_collection(&name) {
+            return None;
+        }
+        // §7.10.1: `$` names the queue's last index, which only the
+        // interpreter's own index evaluation binds.
+        fn has_dollar(e: &Expression) -> bool {
+            let mut found = false;
+            crate::type_lint::visit_expr(e, &mut |x| {
+                found |= matches!(x.kind, ExprKind::Dollar);
+            });
+            found
+        }
+        if has_dollar(index) {
+            return None;
+        }
+        // An integral element with placeholder cells: its type is known, and
+        // the value arrives fitted to it (a real or string element keeps the
+        // interpreter's own conversions).
+        let cells = self
+            .array_first_id
+            .and_then(|m| m.get(name.as_str()).copied())?;
+        let elem_w = *self.signal_widths.get(cells.0)?;
+        if elem_w == 0
+            || self
+                .signal_real
+                .is_some_and(|r| r.get(cells.0) == Some(&true))
+        {
+            return None;
+        }
+        let field = match member {
+            None if width == elem_w => None,
+            None => return None,
+            Some(m) => {
+                let (_, layout) = self.packed_struct_layout_for_hier(hier)?;
+                let f = layout.get(m)?;
+                if f.width == 0 || f.width != width || f.offset + f.width > elem_w {
+                    return None;
+                }
+                Some((f.offset, f.width))
+            }
+        };
+        let Some(idx) = self.compile_expr(index, 0) else {
+            self.bail("dyn_elem_store_index");
+            return Some(false);
+        };
+        let marker = Expression::new(
+            ExprKind::SystemCall {
+                name: crate::compiler::simulator::VM_INDEX_MARKER.to_string(),
+                args: Vec::new(),
+            },
+            index.span,
+        );
+        let elem_lvalue = Expression::new(
+            ExprKind::Index {
+                expr: base.clone(),
+                index: Box::new(marker),
+            },
+            elem_expr.span,
+        );
+        let member = match (field, member) {
+            (Some((offset, width)), Some(m)) => Some(Box::new(DynMemberStore {
+                lvalue: Arc::new(Expression::new(
+                    ExprKind::MemberAccess {
+                        expr: Box::new(elem_lvalue.clone()),
+                        member: crate::ast::Identifier {
+                            name: m.to_string(),
+                            span: lhs.span,
+                        },
+                    },
+                    lhs.span,
+                )),
+                elem: DynElemOp {
+                    size_key: format!("{name}.size").into_boxed_str(),
+                    name: name.into_boxed_str(),
+                    cells: Some(cells),
+                    ctx_width: elem_w,
+                },
+                offset,
+                width,
+            })),
+            _ => None,
+        };
+        self.emit(Insn::StoreDynElem(
+            Box::new(DynStoreOp {
+                lvalue: Arc::new(elem_lvalue),
+                member,
+            }),
+            idx,
+            val_reg,
+        ));
+        Some(true)
+    }
+
+    /// `y[b +: fw] = v` on a register-backed integral local with a SIGNED
+    /// run-time base `b` (`tmp[(i*8)+:8]` with `int i`). §11.5.1: the bits of
+    /// the field inside the local are written and the rest dropped, which a
+    /// negative base still overlaps (`y[-4 +: 8]` writes `y[3:0]` from the
+    /// value's high nibble); an x/z base writes nothing. Branch-free: the
+    /// field is placed both by `<< b` and by `>> -b`, and for each sign one of
+    /// the two shift amounts, read as an unsigned 64-bit count, is past every
+    /// width and contributes nothing (for `b == 0` both place it the same).
+    /// Only bases of at most 32 bits, so neither count can wrap to a small
+    /// shift.
+    fn compile_local_signed_part_store(
+        &mut self,
+        ix: &Expression,
+        yreg: RegId,
+        yw: u32,
+        fw: u32,
+        val_reg: RegId,
+    ) -> Option<bool> {
+        if !(1..=32).contains(&self.lrm_self_width(ix)) {
+            return None;
+        }
+        let Some(b) = self.compile_expr(ix, 0) else {
+            return Some(false);
+        };
+        let ones = |w: u32| -> Value {
+            if w >= 64 {
+                Value::from_u64(u64::MAX, 64)
+            } else {
+                Value::from_u64((1u64 << w) - 1, w)
+            }
+        };
+        let known = self.alloc_reg();
+        self.emit(Insn::Eq(known, b, b));
+        let skip = self.insns.len();
+        self.emit(Insn::BranchIfFalse(known, 0));
+        // Both counts as unsigned 64-bit patterns: `up = b`, `down = -b`.
+        let up = self.alloc_reg();
+        self.emit(Insn::MoveResize(up, b, 64));
+        let zero = self.alloc_reg();
+        self.emit(Insn::LoadConst(zero, Box::new(Value::from_u64(0, 64))));
+        let down = self.alloc_reg();
+        self.emit(Insn::Sub(down, zero, up));
+        self.emit(Insn::Resize(down, 64));
+        self.emit(Insn::ClearSigned(down));
+        self.emit(Insn::ClearSigned(up));
+        let mask = self.alloc_reg();
+        self.emit(Insn::LoadConst(mask, Box::new(ones(fw).resize(yw))));
+        let vex = self.alloc_reg();
+        self.emit(Insn::Move(vex, val_reg));
+        self.emit(Insn::Resize(vex, fw));
+        self.emit(Insn::ClearSigned(vex));
+        self.emit(Insn::Resize(vex, yw));
+        let (m_up, m_down, field) = (self.alloc_reg(), self.alloc_reg(), self.alloc_reg());
+        self.emit(Insn::Shl(m_up, mask, up));
+        self.emit(Insn::Shr(m_down, mask, down));
+        self.emit(Insn::BitOr(field, m_up, m_down));
+        let (v_up, v_down, placed) = (self.alloc_reg(), self.alloc_reg(), self.alloc_reg());
+        self.emit(Insn::Shl(v_up, vex, up));
+        self.emit(Insn::Shr(v_down, vex, down));
+        self.emit(Insn::BitOr(placed, v_up, v_down));
+        let inv = self.alloc_reg();
+        self.emit(Insn::BitNot(inv, field));
+        let cleared = self.alloc_reg();
+        self.emit(Insn::BitAnd(cleared, yreg, inv));
+        let merged = self.alloc_reg();
+        self.emit(Insn::BitOr(merged, cleared, placed));
+        self.emit(Insn::Move(yreg, merged));
+        self.emit(Insn::Resize(yreg, yw));
+        self.emit_local_fit(yreg);
+        let end = self.insns.len() as u32;
+        self.insns[skip] = Insn::BranchIfFalse(known, end);
+        Some(true)
+    }
+
     /// Whether `e` selects, through two or more indices, an array member
     /// reached through a select (`lane[0].nest[1][2]`).
     pub(super) fn inst_array_multidim_elem(&self, e: &Expression) -> bool {
@@ -1484,6 +1815,7 @@ impl<'a> BytecodeCompiler<'a> {
             self.bail("inst_array_member");
             return false;
         }
+        let val_reg = self.two_state_select_value(lhs, val_reg);
         // class-perf method-mode: `this.<member> = e` / `<classlocal>.<member> = e`
         // is an OBJECT-field store off the heap.
         if self.method_mode
@@ -1520,6 +1852,9 @@ impl<'a> BytecodeCompiler<'a> {
                 member.name.clone().into_boxed_str(),
             ));
             return true;
+        }
+        if let Some(done) = self.compile_dyn_elem_store(lhs, val_reg, width) {
+            return done;
         }
         // Packed element WRITE on a register-backed local (`y[i] = v` on a
         // `u8_vec16_t y` inside an inlined function): mask-splice with plain
@@ -1684,13 +2019,14 @@ impl<'a> BytecodeCompiler<'a> {
             // and nothing else records one for it.
             if let ExprKind::Ident(bh) = &expr.kind
                 && let Some((slot, rw)) = self.local_var_reg_of(bh)
-                && let Some(fields) = self
-                    .packed_struct_fields
+                && let Some(layout) = self
+                    .packed_struct_layouts
                     .and_then(|m| m.get(format!("fn ret:{}", Self::hier_raw_name(bh)).as_str()))
-                && let Some(&(_, off, mw)) = fields.iter().find(|(n, _, _)| *n == member.name)
-                && mw > 0
+                && let Some(f) = layout.get(&member.name)
+                && f.width > 0
                 && rw > 0
             {
+                let (off, mw) = (f.offset, f.width);
                 let fields_w = rw;
                 // value & mask, widened, shifted into place
                 let vex = self.alloc_reg();
@@ -1757,12 +2093,17 @@ impl<'a> BytecodeCompiler<'a> {
                     return true;
                 }
                 // `s.e[1].dw[0].value = v`: one static range of `s`.
-                if let Some((base_id, key, _, off, mw)) = self.packed_const_member_path_target(lhs)
-                    && self.packed_container_four_state(base_id, &key)
+                if let Some((base_id, key, member, off, mw)) =
+                    self.packed_const_member_path_target(lhs)
+                    && let Some(two_state) =
+                        self.packed_member_store_two_state(base_id, &key, &member)
                 {
                     let resized = self.alloc_reg();
                     self.emit(Insn::Move(resized, val_reg));
                     self.emit(Insn::Resize(resized, mw));
+                    if two_state && !self.stored_value_two_state(resized) {
+                        self.emit(Insn::DropXz(resized));
+                    }
                     self.emit(Insn::BlockingAssignRange(
                         as_sig_id(base_id),
                         off + mw - 1,

@@ -798,7 +798,7 @@ impl Simulator {
         {
             return None;
         }
-        match m.packed_full_dims.get(name).map(Vec::as_slice) {
+        match m.packed_full_dims.get(name).map(|d| d.as_slice()) {
             None => Some((cur.width as i64 - 1, 0)),
             Some(&[(l, r)]) if l.abs_diff(r) + 1 == u64::from(cur.width) => Some((l, r)),
             Some(_) => None,
@@ -1714,15 +1714,31 @@ impl Simulator {
                 {
                     (h.path[0].name.name.clone(), None, member.name.clone())
                 } else {
-                    let handle = match &recv.kind {
-                        ExprKind::This => self.this_stack.last().copied().flatten()?,
-                        ExprKind::Ident(h) if h.path.len() == 1 => {
-                            self.eval_ident_handle(&h.path[0].name.name)?
-                        }
+                    let (handle, var, resolved) = match &recv.kind {
+                        ExprKind::This => (
+                            self.this_stack.last().copied().flatten()?,
+                            Some("this".to_string()),
+                            None,
+                        ),
+                        ExprKind::Ident(h) if h.path.len() == 1 => (
+                            self.eval_ident_handle(&h.path[0].name.name)?,
+                            Some(h.path[0].name.name.clone()),
+                            Some(self.resolve_hier_name(h).into_owned()),
+                        ),
                         _ => return None,
                     };
-                    let (class, spec) =
-                        self.static_member_target(handle, None, None, &member.name)?;
+                    if var.as_deref() == Some("this")
+                        && let Some(ctx) = self.lexical_class()
+                        && !self.member_is_static_prop(&ctx, &member.name)
+                    {
+                        return None;
+                    }
+                    let (class, spec) = self.static_member_target(
+                        handle,
+                        var.as_deref(),
+                        resolved.as_deref(),
+                        &member.name,
+                    )?;
                     (class, spec, member.name.clone())
                 }
             }
@@ -1760,8 +1776,10 @@ impl Simulator {
                 offset: 0,
                 width,
                 dimensions,
-                element_type,
+                element_type: std::rc::Rc::new(element_type),
                 unpacked: 0,
+                invalid: false,
+                from_unpacked: false,
             })
         })();
         Some(match access {
@@ -1863,22 +1881,24 @@ impl Simulator {
                 // index into it (`s.m[1][2:1]`) selects whole elements. It
                 // fell to the generic select, which read the labels as bits.
                 if h.path.len() >= 2 && !self.module.var_decl_types.contains_key(&name) {
-                    let mut head = h.clone();
-                    head.path.truncate(1);
-                    head.cached_signal_id = crate::ast::cache::SignalCache::new(None);
-                    head.cached_resolved_name = crate::ast::cache::NameCache::new();
-                    let mut chain = Expression::new(ExprKind::Ident(head), expr.span);
-                    for seg in &h.path[1..] {
-                        chain = Expression::new(
-                            ExprKind::MemberAccess {
-                                expr: Box::new(chain),
-                                member: seg.name.clone(),
-                            },
-                            expr.span,
-                        );
-                    }
-                    if let Some(access) = self.declared_packed_access(&chain) {
-                        return Some(access);
+                    for split in (1..h.path.len()).rev() {
+                        let mut head = h.clone();
+                        head.path.truncate(split);
+                        head.cached_signal_id = crate::ast::cache::SignalCache::new(None);
+                        head.cached_resolved_name = crate::ast::cache::NameCache::new();
+                        let mut chain = Expression::new(ExprKind::Ident(head), expr.span);
+                        for seg in &h.path[split..] {
+                            chain = Expression::new(
+                                ExprKind::MemberAccess {
+                                    expr: Box::new(chain),
+                                    member: seg.name.clone(),
+                                },
+                                expr.span,
+                            );
+                        }
+                        if let Some(access) = self.declared_packed_access(&chain) {
+                            return Some(access);
+                        }
                     }
                 }
                 let recorded_type;
@@ -1915,7 +1935,7 @@ impl Simulator {
                     for &(l, r) in recorded {
                         total = total.checked_mul(u32::try_from(l.abs_diff(r) + 1).ok()?)?;
                     }
-                    dimensions = recorded.clone();
+                    dimensions = recorded.to_vec();
                     width = total;
                 }
                 let unpacked = if let Some((dims, _)) = self.module.arrays_nd.get(&name) {
@@ -1950,8 +1970,10 @@ impl Simulator {
                     offset: 0,
                     width,
                     dimensions,
-                    element_type,
+                    element_type: std::rc::Rc::new(element_type),
                     unpacked,
+                    invalid: false,
+                    from_unpacked: unpacked > 0,
                 })
             }
             ExprKind::Paren(inner) => self.declared_packed_access(inner),
@@ -1960,14 +1982,38 @@ impl Simulator {
                     return None;
                 }
                 let mut access = self.declared_packed_access(base)?;
-                let index = self.eval_expr(index).to_index()?;
+                let idx = self.eval_expr(index).to_index();
                 if access.unpacked > 0
                     || self.module.dynamic_arrays.contains(&access.storage)
                     || self.module.queue_vars.contains(&access.storage)
                 {
-                    access.storage.push('[');
-                    Self::push_i64(&mut access.storage, index);
-                    access.storage.push(']');
+                    access.from_unpacked = true;
+                    if !access.invalid {
+                        match idx {
+                            Some(i) => {
+                                let in_bounds = if self.module.dynamic_arrays.contains(&access.storage)
+                                    || self.module.queue_vars.contains(&access.storage)
+                                {
+                                    i >= 0 && (i as u64) < self.get_queue_size(&access.storage)
+                                } else if access.unpacked == 1
+                                    && let Some(&(lo, hi, _)) =
+                                        self.module.arrays.get(&access.storage)
+                                {
+                                    i >= lo.min(hi) && i <= lo.max(hi)
+                                } else {
+                                    true
+                                };
+                                if in_bounds {
+                                    access.storage.push('[');
+                                    Self::push_i64(&mut access.storage, i);
+                                    access.storage.push(']');
+                                } else {
+                                    access.invalid = true;
+                                }
+                            }
+                            None => access.invalid = true,
+                        }
+                    }
                     access.unpacked = access.unpacked.saturating_sub(1);
                     return Some(access);
                 }
@@ -1976,15 +2022,23 @@ impl Simulator {
                     .first()
                     .copied()
                     .unwrap_or((access.width as i64 - 1, 0));
-                if index < left.min(right) || index > left.max(right) {
-                    return None;
-                }
                 let count = u32::try_from(left.abs_diff(right) + 1).ok()?;
                 if access.width % count != 0 {
                     return None;
                 }
                 access.width /= count;
                 access.is_signed = false;
+                if !access.dimensions.is_empty() {
+                    access.dimensions.remove(0);
+                }
+                if access.invalid {
+                    return Some(access);
+                }
+                let Some(index) = idx.filter(|&i| i >= left.min(right) && i <= left.max(right))
+                else {
+                    access.invalid = true;
+                    return Some(access);
+                };
                 let slot = if left >= right {
                     index - right
                 } else {
@@ -1993,9 +2047,6 @@ impl Simulator {
                 access.offset = access
                     .offset
                     .checked_add((slot as u32).checked_mul(access.width)?)?;
-                if !access.dimensions.is_empty() {
-                    access.dimensions.remove(0);
-                }
                 Some(access)
             }
             ExprKind::RangeSelect {
@@ -2018,8 +2069,61 @@ impl Simulator {
                     .first()
                     .copied()
                     .unwrap_or((access.width as i64 - 1, 0));
-                let a = self.eval_expr(left).to_index()?;
-                let b = self.eval_expr(right).to_index()?;
+                let count = u32::try_from(dl.abs_diff(dr) + 1).ok()?;
+                if access.width % count != 0 {
+                    return None;
+                }
+                let stride = access.width / count;
+                let a = self.eval_expr(left).to_index();
+                let b = self.eval_expr(right).to_index();
+                let invalid_range_width = || -> Option<u32> {
+                    let elems = match kind {
+                        RangeKind::Constant => {
+                            if let Some((a, b)) = a.zip(b) {
+                                u32::try_from(a.abs_diff(b) + 1).ok()?
+                            } else {
+                                let ca = a.or_else(|| {
+                                    super::elaborate::const_eval_i64_with_params(
+                                        left,
+                                        Some(&self.module.parameters),
+                                    )
+                                });
+                                let cb = b.or_else(|| {
+                                    super::elaborate::const_eval_i64_with_params(
+                                        right,
+                                        Some(&self.module.parameters),
+                                    )
+                                });
+                                ca.zip(cb)
+                                    .and_then(|(x, y)| u32::try_from(x.abs_diff(y) + 1).ok())
+                                    .unwrap_or(1)
+                            }
+                        }
+                        RangeKind::IndexedUp | RangeKind::IndexedDown => {
+                            b.filter(|&n| n > 0).and_then(|n| u32::try_from(n).ok())?
+                        }
+                    };
+                    elems.checked_mul(stride)
+                };
+                if access.invalid || a.is_none() || b.is_none() {
+                    let w = invalid_range_width()?;
+                    if w == 0 {
+                        return None;
+                    }
+                    access.invalid = true;
+                    access.is_signed = false;
+                    access.width = w;
+                    let elems = w / stride.max(1);
+                    if elems > 0 {
+                        if access.dimensions.is_empty() {
+                            access.dimensions.push((elems as i64 - 1, 0));
+                        } else {
+                            access.dimensions[0] = (elems as i64 - 1, 0);
+                        }
+                    }
+                    return Some(access);
+                }
+                let (a, b) = (a?, b?);
                 let (l, r) = match kind {
                     RangeKind::Constant => (a, b),
                     RangeKind::IndexedUp if b > 0 => {
@@ -2046,11 +2150,6 @@ impl Simulator {
                 {
                     return None;
                 }
-                let count = u32::try_from(dl.abs_diff(dr) + 1).ok()?;
-                if access.width % count != 0 {
-                    return None;
-                }
-                let stride = access.width / count;
                 access.is_signed = false;
                 let slot = if dl >= dr { r - dr } else { dr - r };
                 access.offset = access
@@ -2065,6 +2164,19 @@ impl Simulator {
                 Some(access)
             }
             ExprKind::MemberAccess { expr: base, member } => {
+                // §23.6, §27.4: a declaration under an indexed generate
+                // scope has a stored hierarchical name. A flattened member
+                // of an unpacked struct may also match that spelling, but
+                // must resolve through its own variable or call-frame root.
+                if Self::select_entered_member_shape(expr)
+                    && let Some(name) = self.constant_selected_storage(expr)
+                    && let Some((owner, _)) = name.rsplit_once('.')
+                    && !self.module.struct_members.contains_key(owner)
+                    && let Some(access) =
+                        self.declared_packed_access(&Self::flat_name_ident(name, expr.span))
+                {
+                    return Some(access);
+                }
                 if !self.class_member_names().statics.is_empty()
                     && let Some(access) = self.declared_static_packed_root(expr)
                 {
@@ -2077,37 +2189,43 @@ impl Simulator {
                 if access.unpacked != 0 || !access.dimensions.is_empty() {
                     return None;
                 }
-                let DataType::Struct(su) = &access.element_type else {
+                let DataType::Struct(su) = access.element_type.as_ref() else {
                     return None;
                 };
-                // Memoized per declaration position: the root variable, the
-                // offset and width already selected into it, and the member.
-                // (A source span alone is not unique across files.) Not for
-                // instance-parameterized or static roots.
-                let memo_key = (access.params.is_none()
+                // Memoized per declaration root + member + struct span/width:
+                // element indices in `storage` are stripped so large unpacked
+                // arrays of packed structs share one entry per member instead
+                // of allocating per element, and hits allocate nothing.
+                let root_base = access
+                    .storage
+                    .split('[')
+                    .next()
+                    .unwrap_or(&access.storage);
+                let can_memo = access.params.is_none()
                     && access.static_target.is_none()
-                    && !access.storage.is_empty())
-                .then(|| {
-                    (
-                        access.storage.clone(),
-                        access.offset,
-                        access.width,
-                        member.name.clone(),
-                    )
-                });
-                if let Some(memo_key) = &memo_key {
-                    if let Some(cached) = self.packed_struct_member_memo.borrow().get(memo_key) {
-                        if let Some((offset, width, is_signed, element, dimensions)) = cached {
-                            access.offset = access.offset.checked_add(*offset)?;
+                    && !root_base.is_empty()
+                    && !(su.span.start == 0 && su.span.end == 0);
+                let span_key = (su.span.start, su.span.end, access.width);
+                if can_memo
+                    && let Some(by_member) = self.packed_struct_member_memo.borrow().get(root_base)
+                    && let Some(entries) = by_member.get(member.name.as_str())
+                    && let Some((_, _, _, cached)) = entries
+                        .iter()
+                        .find(|&&(s, e, w, _)| s == span_key.0 && e == span_key.1 && w == span_key.2)
+                {
+                    return match cached {
+                        Some((offset, width, is_signed, element, dimensions)) => {
+                            if !access.invalid {
+                                access.offset = access.offset.checked_add(*offset)?;
+                            }
                             access.width = *width;
                             access.is_signed = *is_signed;
-                            access.dimensions = dimensions.clone();
-                            access.element_type = element.clone();
-                            return Some(access);
-                        } else {
-                            return None;
+                            access.dimensions = dimensions.to_vec();
+                            access.element_type = std::rc::Rc::clone(element);
+                            Some(access)
                         }
-                    }
+                        None => None,
+                    };
                 }
                 let mut remaining = access.width;
                 for m in &su.members {
@@ -2134,31 +2252,46 @@ impl Simulator {
                                 &m.data_type,
                                 &self.module.typedef_types,
                             );
-                            if let Some(memo_key) = memo_key {
-                                self.packed_struct_member_memo.borrow_mut().insert(
-                                    memo_key,
+                            let element_rc = std::rc::Rc::new(element);
+                            if can_memo {
+                                let dims_rc: std::rc::Rc<[(i64, i64)]> =
+                                    std::rc::Rc::from(dimensions.as_slice());
+                                let mut memo = self.packed_struct_member_memo.borrow_mut();
+                                let by_member = memo
+                                    .entry(root_base.into())
+                                    .or_default();
+                                let entries = by_member
+                                    .entry(member.name.as_str().into())
+                                    .or_default();
+                                entries.push((
+                                    span_key.0,
+                                    span_key.1,
+                                    span_key.2,
                                     Some((
                                         offset,
                                         width,
                                         is_signed,
-                                        element.clone(),
-                                        dimensions.clone(),
+                                        std::rc::Rc::clone(&element_rc),
+                                        dims_rc,
                                     )),
-                                );
+                                ));
                             }
-                            access.offset = access.offset.checked_add(offset)?;
+                            if !access.invalid {
+                                access.offset = access.offset.checked_add(offset)?;
+                            }
                             access.width = width;
                             access.is_signed = is_signed;
                             access.dimensions = dimensions;
-                            access.element_type = element;
+                            access.element_type = element_rc;
                             return Some(access);
                         }
                     }
                 }
-                if let Some(memo_key) = memo_key {
-                    self.packed_struct_member_memo
-                        .borrow_mut()
-                        .insert(memo_key, None);
+                if can_memo {
+                    let mut memo = self.packed_struct_member_memo.borrow_mut();
+                    let by_member = memo.entry(root_base.into()).or_default();
+                    let entries = by_member.entry(member.name.as_str().into()).or_default();
+                    entries.push((span_key.0, span_key.1, span_key.2, None));
                 }
                 None
             }
@@ -2167,48 +2300,65 @@ impl Simulator {
     }
 
     pub(super) fn needs_declared_packed_access(&self, expr: &Expression) -> bool {
-        match &expr.kind {
-            ExprKind::Index { expr: base, .. } | ExprKind::RangeSelect { expr: base, .. } => {
-                match &base.kind {
-                    ExprKind::MemberAccess { .. } => true,
-                    ExprKind::Index { .. } => {
-                        let mut root = base.as_ref();
-                        while let ExprKind::Index { expr, .. } = &root.kind {
-                            root = expr;
-                        }
-                        let ExprKind::Ident(h) = &root.kind else {
-                            return false;
-                        };
-                        let name = self
-                            .frame_bound_bare_name(h)
-                            .map(std::borrow::Cow::Borrowed)
-                            .unwrap_or_else(|| self.resolve_hier_name(h));
-                        // Ordinary vectors in unpacked memories already use the
-                        // existing fast element path. Only packed geometry needs
-                        // the declaration walk below the unpacked boundary.
-                        self.module
-                            .packed_full_dims
-                            .get(name.as_ref())
-                            .is_some_and(|d| d.len() > 1)
-                            || self.module.packed_struct_fields.contains_key(name.as_ref())
-                    }
-                    _ => false,
+        let mut cur = expr;
+        let mut has_member = false;
+        let mut select_count = 0usize;
+        let h = loop {
+            match &cur.kind {
+                ExprKind::Paren(inner) => cur = inner,
+                ExprKind::Index { expr: base, .. }
+                | ExprKind::RangeSelect { expr: base, .. } => {
+                    select_count += 1;
+                    cur = base;
                 }
+                ExprKind::MemberAccess { expr: base, .. } => {
+                    has_member = true;
+                    cur = base;
+                }
+                ExprKind::Ident(h) => break h,
+                _ => return false,
             }
-            ExprKind::MemberAccess { expr: base, .. } => {
-                matches!(base.kind, ExprKind::Index { .. })
-            }
-            _ => false,
+        };
+        if select_count == 0 || h.path.is_empty() {
+            return false;
         }
+        let head = h.path[0].name.name.as_str();
+        if matches!(head, "this" | "super") {
+            return false;
+        }
+        if !self.no_class_objects()
+            && h.path.len() == 1
+            && (self.this_prop_hides(head) || self.bare_name_is_class_channel(head))
+        {
+            return false;
+        }
+        if has_member {
+            return true;
+        }
+        if select_count == 1 && h.path.len() < 2 {
+            return false;
+        }
+        let name = self
+            .frame_bound_bare_name(h)
+            .map(std::borrow::Cow::Borrowed)
+            .unwrap_or_else(|| self.resolve_hier_name(h));
+        self.module
+            .packed_full_dims
+            .get(name.as_ref())
+            .is_some_and(|d| d.len() > 1)
+            || self.module.packed_struct_fields.contains_key(name.as_ref())
+            || (h.path.len() >= 2 && self.packed_leaf_of_hier(name.as_ref()).is_some())
     }
 
     pub(super) fn needs_static_packed_access(&self, expr: &Expression) -> bool {
-        let mut base = match &expr.kind {
-            ExprKind::Index { expr, .. } | ExprKind::RangeSelect { expr, .. } => expr.as_ref(),
+        let (mut base, mut had_select) = match &expr.kind {
+            ExprKind::Index { expr, .. } | ExprKind::RangeSelect { expr, .. } => {
+                (expr.as_ref(), true)
+            }
             // §8.9: a member (not a whole-property) target of a static packed
             // struct (`Cls::sp.m = v`, `sp.m = v` in a method).
-            ExprKind::MemberAccess { .. } => expr,
-            ExprKind::Ident(h) if h.path.len() >= 3 => expr,
+            ExprKind::MemberAccess { .. } => (expr, false),
+            ExprKind::Ident(h) if h.path.len() >= 3 => (expr, false),
             _ => return false,
         };
         // Values are seeded lazily: an empty value map must not discard the
@@ -2223,33 +2373,35 @@ impl Simulator {
                 .is_some_and(|&b| names.static_first[b as usize])
                 && names.statics.contains(name)
         };
+        let mut in_member = false;
         loop {
             match &base.kind {
-                ExprKind::Index { expr, .. }
-                | ExprKind::RangeSelect { expr, .. }
-                | ExprKind::Paren(expr) => base = expr,
+                ExprKind::Index { expr, .. } | ExprKind::RangeSelect { expr, .. } => {
+                    had_select = true;
+                    base = expr;
+                }
+                ExprKind::Paren(expr) => base = expr,
+                ExprKind::MemberAccess { expr, member } => {
+                    if (had_select || in_member) && candidate(&member.name) {
+                        return true;
+                    }
+                    in_member = true;
+                    base = expr;
+                }
                 _ => break,
             }
         }
-        // A member chain (`sp.a.b`, `Cls::sp.a`): the static is its root.
-        let mut in_member = false;
-        while let ExprKind::MemberAccess { expr, member } = &base.kind {
-            if candidate(&member.name) {
-                return true;
-            }
-            in_member = true;
-            base = expr;
-        }
         match &base.kind {
             ExprKind::Ident(h) if h.path.len() == 1 => {
-                (self.class_context_stack.last().is_some_and(Option::is_some)
-                    || self.this_stack.last().copied().flatten().is_some())
+                (had_select || in_member)
+                    && (self.class_context_stack.last().is_some_and(Option::is_some)
+                        || self.this_stack.last().copied().flatten().is_some())
                     && candidate(&h.path[0].name.name)
             }
-            ExprKind::Ident(h) if h.path.len() == 2 => candidate(&h.path[1].name.name),
-            ExprKind::Ident(h) if h.path.len() >= 3 || in_member => {
-                h.path.len() >= 2 && candidate(&h.path[1].name.name)
+            ExprKind::Ident(h) if h.path.len() == 2 => {
+                (had_select || in_member) && candidate(&h.path[1].name.name)
             }
+            ExprKind::Ident(h) if h.path.len() >= 3 => candidate(&h.path[1].name.name),
             _ => false,
         }
     }
@@ -2269,6 +2421,19 @@ impl Simulator {
         self.get_local_or_signal(name)
     }
 
+    fn invalid_packed_access_val(&self, access: &DeclaredPackedAccess) -> Value {
+        let mut out = if super::elaborate::is_type_two_state_resolved(
+            &access.element_type,
+            &self.module.typedef_types,
+        ) {
+            Value::zero(access.width)
+        } else {
+            Value::new(access.width)
+        };
+        out.is_signed = access.is_signed;
+        out
+    }
+
     pub(super) fn read_declared_packed_access(&mut self, expr: &Expression) -> Option<Value> {
         let Some(access) = self.declared_packed_access(expr) else {
             return self.read_partial_packed_range(expr);
@@ -2276,16 +2441,33 @@ impl Simulator {
         if access.unpacked != 0 || access.width == 0 {
             return None;
         }
+        if access.invalid {
+            return Some(self.invalid_packed_access_val(&access));
+        }
         let value = if let Some((class, spec, member)) = &access.static_target {
             self.static_read_in(class, spec.clone(), member)?
         } else {
-            self.packed_local_value(&access.storage)?
+            match self.packed_local_value(&access.storage) {
+                Some(v) => v,
+                None if access.from_unpacked => {
+                    return Some(self.invalid_packed_access_val(&access));
+                }
+                None => return None,
+            }
         };
         let end = access.offset.checked_add(access.width)?;
         if end > value.width {
             return None;
         }
         let mut selected = value.range_select((end - 1) as usize, access.offset as usize);
+        if selected.has_xz()
+            && super::elaborate::is_type_two_state_resolved(
+                &access.element_type,
+                &self.module.typedef_types,
+            )
+        {
+            selected = selected.to_two_state();
+        }
         selected.is_signed = access.is_signed;
         Some(selected)
     }
@@ -2310,19 +2492,11 @@ impl Simulator {
         if access.unpacked != 0 || fit_w == 0 {
             return None;
         }
+        if access.invalid {
+            return Some(false);
+        }
         let single = [(access.offset, 0, access.width)];
         let pieces: &[(u32, u32, u32)] = partial.as_deref().unwrap_or(&single);
-        let mut stored = if let Some((class, spec, member)) = &access.static_target {
-            self.static_read_in(class, spec.clone(), member)?
-        } else {
-            self.packed_local_value(&access.storage)?
-        };
-        for &(dst, _, w) in pieces {
-            if dst.checked_add(w)? > stored.width {
-                return None;
-            }
-        }
-        let before = stored.clone();
         if access.static_target.is_none() && self.forced_names.contains(&access.storage) {
             return Some(false);
         }
@@ -2335,19 +2509,68 @@ impl Simulator {
         } else {
             value.resize_for_assign(fit_w)
         };
-        for &(dst, src, w) in pieces {
-            for bit in 0..w {
-                stored.set_bit((dst + bit) as usize, fitted.get_bit((src + bit) as usize));
+        if access.static_target.is_none() && pieces.len() == 1 {
+            let (dst, src, w) = pieces[0];
+            if let Some(store) = self.whole_var_store(&access.storage) {
+                match store {
+                    VarStore::Table(id) if src == 0 && w == fit_w => {
+                        if let Some(changed) = self.splice_signal_bits(id, dst as usize, &fitted) {
+                            if changed {
+                                self.touch_elem_base(&access.storage);
+                            }
+                            return Some(changed);
+                        }
+                    }
+                    VarStore::Frame
+                        if self.packed_local_static_key(&access.storage).is_none() =>
+                    {
+                        if let Some(cur) = self
+                            .local_stack
+                            .last_mut()
+                            .and_then(|f| f.get_mut(&access.storage))
+                        {
+                            if dst.checked_add(w)? > cur.width {
+                                return None;
+                            }
+                            return Some(cur.copy_bits_from(
+                                dst as usize,
+                                &fitted,
+                                src as usize,
+                                w as usize,
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
-        let changed = stored != before;
-        if let Some((class, spec, member)) = access.static_target {
-            self.static_write_in(&class, spec, &member, stored);
+        let mut stored = if let Some((class, spec, member)) = &access.static_target {
+            self.static_read_in(class, spec.clone(), member)?
         } else {
-            if let Some(key) = self.packed_local_static_key(&access.storage) {
-                self.static_local_vars.insert(key, stored.clone());
+            match self.packed_local_value(&access.storage) {
+                Some(v) => v,
+                None if access.from_unpacked => return Some(false),
+                None => return None,
             }
-            self.set_local_or_signal(&access.storage, stored);
+        };
+        for &(dst, _, w) in pieces {
+            if dst.checked_add(w)? > stored.width {
+                return None;
+            }
+        }
+        let mut changed = false;
+        for &(dst, src, w) in pieces {
+            changed |= stored.copy_bits_from(dst as usize, &fitted, src as usize, w as usize);
+        }
+        if changed {
+            if let Some((class, spec, member)) = access.static_target {
+                self.static_write_in(&class, spec, &member, stored);
+            } else {
+                if let Some(key) = self.packed_local_static_key(&access.storage) {
+                    self.static_local_vars.insert(key, stored.clone());
+                }
+                self.set_local_or_signal(&access.storage, stored);
+            }
         }
         Some(changed)
     }
@@ -2360,19 +2583,42 @@ impl Simulator {
         if fit_w == 0 {
             return None;
         }
+        if access.invalid {
+            let mut out = if super::elaborate::is_type_two_state_resolved(
+                &access.element_type,
+                &self.module.typedef_types,
+            ) {
+                Value::zero(fit_w)
+            } else {
+                Value::new(fit_w)
+            };
+            out.is_signed = false;
+            return Some(out);
+        }
         let stored = if let Some((class, spec, member)) = &access.static_target {
             self.static_read_in(class, spec.clone(), member)?
         } else {
-            self.packed_local_value(&access.storage)?
+            match self.packed_local_value(&access.storage) {
+                Some(v) => v,
+                None if access.from_unpacked => {
+                    return Some(if super::elaborate::is_type_two_state_resolved(
+                        &access.element_type,
+                        &self.module.typedef_types,
+                    ) {
+                        Value::zero(fit_w)
+                    } else {
+                        Value::new(fit_w)
+                    });
+                }
+                None => return None,
+            }
         };
         let mut out = Value::new(fit_w);
         for (src, dst, w) in pieces {
             if src.checked_add(w)? > stored.width {
                 return None;
             }
-            for bit in 0..w {
-                out.set_bit((dst + bit) as usize, stored.get_bit((src + bit) as usize));
-            }
+            out.copy_bits_from(dst as usize, &stored, src as usize, w as usize);
         }
         // A two-state element reads its missing bits as 0 (§7.4.6).
         if super::elaborate::is_type_two_state_resolved(
@@ -2415,10 +2661,14 @@ impl Simulator {
             return None;
         }
         let access = self.declared_packed_access(base)?;
-        if access.unpacked != 0 {
+        if access.unpacked != 0 || access.width == 0 {
             return None;
         }
-        let &(dl, dr) = access.dimensions.first()?;
+        let (dl, dr) = access
+            .dimensions
+            .first()
+            .copied()
+            .unwrap_or((access.width as i64 - 1, 0));
         let a = self.eval_expr(left).to_index()?;
         let b = self.eval_expr(right).to_index()?;
         let (l, r) = match kind {
@@ -2449,6 +2699,9 @@ impl Simulator {
         let stride = access.width / count;
         let n = u32::try_from(l.abs_diff(r) + 1).ok()?;
         let fit_w = n.checked_mul(stride)?;
+        if access.invalid {
+            return Some((access, fit_w, Vec::new()));
+        }
         // Element `k` of the value (from its least significant end) has
         // label `r + k*step`.
         let step: i64 = if l >= r { 1 } else { -1 };
@@ -2491,7 +2744,7 @@ impl Simulator {
 
     /// The packed dimensions of the element an index chain `base` lands in,
     /// and which of them a select on `base` addresses.
-    fn select_base_elem_level(&self, base: &Expression) -> Option<(&Vec<(i64, i64)>, usize)> {
+    fn select_base_elem_level(&self, base: &Expression) -> Option<(&[(i64, i64)], usize)> {
         let mut cur = base;
         let mut layers = 0usize;
         while let ExprKind::Index { expr: inner, .. } = &cur.kind {
@@ -2540,7 +2793,7 @@ impl Simulator {
             // An unpacked SLICE (a row of a 2-D array), not a packed element.
             return None;
         }
-        Some((dims, layers - udepth))
+        Some((dims.as_slice(), layers - udepth))
     }
 
     /// `[N-1:0]` maps idx→(idx-lo)·w, an ASCENDING `[0:N-1]` mirrors the slot
@@ -2933,7 +3186,10 @@ impl Simulator {
                             if dyn_rows {
                                 for i in old.min(n)..n {
                                     let row = format!("{key}[{i}]");
-                                    self.module.dynamic_arrays.insert(row.clone());
+                                    class_metadata!(
+                                        self.module.dynamic_arrays,
+                                        insert(row.clone())
+                                    );
                                     self.set_queue_size(&row, 0);
                                 }
                             }
@@ -3503,14 +3759,6 @@ impl Simulator {
                 args[0] = folded;
                 return self.eval_expr_system_call_body(expr, ctx_width, name, &args);
             }
-            // §7.4.6, §20.7: a slice of an unpacked array has the size of its
-            // range, not its width in bits (#867).
-            if name == "$size"
-                && args.len() == 1
-                && let Some(n) = self.unpacked_slice_size(operand)
-            {
-                return Value::from_u64(n as u64, 32);
-            }
             // §20.7, §13.4.1: `$size` of a call returning an unpacked array
             // counts the elements it returns, the call running once.
             if name == "$size"
@@ -3864,19 +4112,12 @@ impl Simulator {
                 Value::zero(n.max(1))
             }
             "$clog2" => {
-                let v = args
+                let log = args
                     .first()
-                    .map(|a| self.eval_expr(a).to_u64().unwrap_or(0))
-                    .unwrap_or(0);
-                // §20.8.1: $clog2(0) and $clog2(1) are both 0.
-                Value::from_u64(
-                    if v <= 1 {
-                        0
-                    } else {
-                        64 - (v - 1).leading_zeros()
-                    } as u64,
-                    32,
-                )
+                    .map_or(0, |a| self.eval_expr(a).clog2_unsigned());
+                let mut result = Value::from_u64(u64::from(log), 32);
+                result.is_signed = true;
+                result
             }
             "$bits" => {
                 if let Some(arg) = args.first() {
@@ -3919,10 +4160,12 @@ impl Simulator {
                         let target = resolved_dt.as_ref().unwrap_or(dt);
                         let spec = self.class_type_env(target);
                         let params = self.spec_param_env(&spec);
-                        let w = super::elaborate::resolve_type_width_env(
+                        let w = super::elaborate::resolve_type_width_with_typedef_dims(
                             target,
                             Some(&params),
                             Some(&self.module.typedefs),
+                            &self.module.typedef_types,
+                            &self.module.typedef_unpacked_dims,
                         )
                         .max(1);
                         return Value::from_u64(w as u64, 32);
@@ -3959,7 +4202,7 @@ impl Simulator {
                         // specialization's value parameters.
                         if let Some(leaf) = hier.path.last().map(|s| s.name.name.clone()) {
                             let as_ty = crate::ast::types::DataType::TypeReference {
-                                name: crate::ast::types::TypeName {
+                                name: Box::new(crate::ast::types::TypeName {
                                     scopes: Vec::new(),
                                     name: crate::ast::Identifier {
                                         name: leaf,
@@ -3967,7 +4210,7 @@ impl Simulator {
                                     },
                                     span: arg.span,
                                     bound: Default::default(),
-                                },
+                                }),
                                 dimensions: Vec::new(),
                                 type_args: Vec::new(),
                                 span: arg.span,
@@ -4216,6 +4459,11 @@ impl Simulator {
                             }
                         }
                     }
+                    // §7.3.2 / §20.6.2: `$bits(u.Val)` on a tagged union member
+                    // returns the member's declared width, not the whole union's.
+                    if let Some(w) = self.tagged_union_member_width_of_expr(arg) {
+                        return Value::from_u64(w as u64, 32);
+                    }
                     // §20.6.2: `$bits(s.arr)` on a struct member declared
                     // with UNPACKED dimensions is the WHOLE array —
                     // element_bits × element count. An unpacked struct is
@@ -4415,7 +4663,12 @@ impl Simulator {
             // §28.12 `$__sres(width, pair, ctl, value, ...)`: a net whose
             // drivers carry strengths, resolved by strength (see
             // `strength_bit`).
-            "$__sres" => {
+            "$__sres" | "$__sres_and" | "$__sres_or" => {
+                let wired_and = match name.as_str() {
+                    "$__sres_and" => Some(true),
+                    "$__sres_or" => Some(false),
+                    _ => None,
+                };
                 let w = args
                     .first()
                     .and_then(|a| self.eval_expr(a).to_u64())
@@ -4431,7 +4684,8 @@ impl Simulator {
                     self.eval_strength_drivers(w, drv.into_iter().map(|(c, k, v)| (c, Some(k), v)));
                 let mut out = Value::zero(w);
                 for i in 0..w as usize {
-                    out.set_bit(i, Self::strength_value_bit(Self::strength_bit(&ds, i)));
+                    let strength = Self::resolve_strength_bit(&ds, i, wired_and);
+                    out.set_bit(i, Self::strength_value_bit(strength));
                 }
                 out
             }
@@ -4598,11 +4852,8 @@ impl Simulator {
                 // position. Reporting the raw OS position made a
                 // `$ftell`/`$fseek` round-trip land PAST them.
                 let pushback = self.ungetc_buf.get(&fd).map_or(0, Vec::len) as u64;
-                let pos = self
-                    .file_handles
-                    .get_mut(&fd)
-                    .and_then(|f| f.stream_position().ok())
-                    .unwrap_or(0);
+                let result = self.file_handles.get_mut(&fd).map(|f| f.stream_position());
+                let pos = result.and_then(|r| self.file_io_result(fd, r)).unwrap_or(0);
                 Value::from_u64(pos.saturating_sub(pushback), 32)
             }
             "$fseek" => {
@@ -4625,7 +4876,8 @@ impl Simulator {
                     _ => SeekFrom::Start(off as u64),
                 };
                 if let Some(f) = self.file_handles.get_mut(&fd) {
-                    let _ = f.seek(from);
+                    let result = f.seek(from);
+                    self.file_io_result(fd, result);
                     self.file_eof.remove(&fd);
                     // Seeking discards pushed-back characters (§21.3.4.1
                     // NOTE: "Operations like $fseek might erase any pushed
@@ -4643,7 +4895,8 @@ impl Simulator {
                     .map(|a| self.eval_file_handle_arg(a))
                     .unwrap_or(0);
                 if let Some(f) = self.file_handles.get_mut(&fd) {
-                    let _ = f.seek(SeekFrom::Start(0));
+                    let result = f.seek(SeekFrom::Start(0));
+                    self.file_io_result(fd, result);
                     self.file_eof.remove(&fd);
                     self.ungetc_buf.remove(&fd);
                 }
@@ -4660,6 +4913,7 @@ impl Simulator {
                     .unwrap_or(0);
                 self.ungetc_buf.entry(fd).or_default().push(ch);
                 self.file_eof.remove(&fd);
+                self.clear_file_error(fd);
                 Value::from_u64(ch as u64, 32)
             }
             "$fgets" => {
@@ -4667,18 +4921,13 @@ impl Simulator {
                     .get(1)
                     .map(|a| self.eval_file_handle_arg(a))
                     .unwrap_or(0);
-                match self.sv_read_line(fd) {
-                    Some(line) => {
-                        // One char per byte (the text form of a string), so
-                        // the CHAR count is the byte count (§21.3.4.2).
-                        let n = line.chars().count() as u64;
-                        if let Some(dst) = args.first() {
-                            self.assign_value(dst, &Value::from_string(&line));
-                        }
-                        Value::from_u64(n, 32)
-                    }
-                    None => Value::zero(32),
+                let line = self.sv_read_line(fd, true);
+                if !line.is_empty()
+                    && let Some(dst) = args.first()
+                {
+                    self.assign_value(dst, &Self::sv_string_from_bytes(&line));
                 }
+                Value::from_u64(line.len() as u64, 32)
             }
             // §21.3.4.4 binary read; returns bytes read (0 on EOF).
             "$fread" => self.fread_impl(args),
@@ -4696,33 +4945,14 @@ impl Simulator {
                 Value::from_u64(flag as u64, 32)
             }
             "$fgetc" => {
-                use std::io::Read;
                 let fd = args
                     .first()
                     .map(|a| self.eval_file_handle_arg(a))
                     .unwrap_or(0);
-                if let Some(buf) = self.ungetc_buf.get_mut(&fd) {
-                    if let Some(c) = buf.pop() {
-                        return Value::from_u64(c as u64, 32);
-                    }
-                }
-                if let Some(f) = self.file_handles.get_mut(&fd) {
-                    let mut b = [0u8; 1];
-                    if f.read(&mut b).unwrap_or(0) == 1 {
-                        return Value::from_u64(b[0] as u64, 32);
-                    }
-                    self.file_eof.insert(fd);
-                }
-                Value::from_u64(u32::MAX as u64, 32)
+                let result = self.read_file_byte(fd, true).map_or(u32::MAX, u32::from);
+                Value::from_u64(result as u64, 32)
             }
-            // §21.3.7 `$ferror(fd, str)`: returns 0 if no error, writes a
-            // description string to the 2nd argument.
-            "$ferror" => {
-                if let Some(out) = args.get(1) {
-                    self.assign_value(out, &Value::from_string("No error"));
-                }
-                Value::zero(32)
-            }
+            "$ferror" => self.ferror_impl(args),
             "$readmemh" => self.read_memory_file(args, 16),
             "$readmemb" => self.read_memory_file(args, 2),
             "$readmemd" => self.read_memory_file(args, 10),
@@ -4894,14 +5124,11 @@ impl Simulator {
                 Value::from_f64(f64::from_bits(v.to_u64().unwrap_or(0)))
             }
             "$itor" => {
-                // §20.4: convert a (signed) integer to real. `to_u64` read a
-                // negative arg as a huge unsigned value ($itor(-5) -> 4.29e9);
-                // `to_i64` honors the operand's signedness so -5 -> -5.0.
                 let v = args
                     .first()
                     .map(|a| self.eval_expr(a))
                     .unwrap_or(Value::zero(32));
-                Value::from_f64(v.to_i64().unwrap_or(0) as f64)
+                v.itor()
             }
             // §11.4.13: a bound of a tolerance range `[A +/- B]`/`[A +%- B]`.
             n if n == xezim_core::ast::expr::TOLERANCE_BOUND_FN && args.len() == 3 => {
@@ -5355,424 +5582,27 @@ impl Simulator {
                 Value::from_f64(f as f64)
             }
 
+            "$__xz_type_op" => Value::zero(1),
             "$dimensions" | "$unpacked_dimensions" => {
-                if let Some(arg) = args.first() {
-                    // §20.7: a TYPE operand — `$dimensions(int)` is 1,
-                    // `$dimensions(logic)` 0 (a scalar has no dimension),
-                    // `$dimensions(bit [3:0][7:0])` 2.
-                    if let Some(q) = self.type_query_operand(arg) {
-                        let n = super::elaborate::type_query_bound(name, &q, 1).unwrap_or(0);
-                        return Value::from_u64(n as u64, 32);
-                    }
-                    // §7.4.5: a select of `k` elements leaves the dimensions
-                    // after the first `k` (`$dimensions(a3[1])` of `logic
-                    // [1:0][3:0][7:0] a3` is 2). A select that leaves one
-                    // dimension or none keeps the answers below.
-                    if name == "$dimensions"
-                        && let Some((base, k)) = Self::peel_index_selects(arg)
-                        && !self.query_base_is_collection(&base)
-                    {
-                        let probe = Expression::new(
-                            ExprKind::SystemCall {
-                                name: "$dimensions".to_string(),
-                                args: vec![base.clone()],
-                            },
-                            base.span,
-                        );
-                        let nd = self.eval_expr(&probe).to_u64().unwrap_or(0) as usize;
-                        if nd > k + 1 {
-                            return Value::from_u64((nd - k) as u64, 32);
-                        }
-                    }
-                    // A class property or a struct member path (`m`,
-                    // `this.m`, `a.w`): its declared type, unpacked and
-                    // packed dimensions alike. A multi-dimensional packed
-                    // one is stored flattened and counted as one dimension.
-                    if let Some(q) = self
-                        .query_operand_decl_dims(arg)
-                        .filter(|q| !q.dims.is_empty())
-                    {
-                        let n = super::elaborate::type_query_bound(name, &q, 1).unwrap_or(0);
-                        return Value::from_u64(n as u64, 32);
-                    }
-                    if let ExprKind::Ident(hier) = &arg.kind {
-                        let mut aname = self.resolve_hier_name(hier);
-                        // A class-member collection (`h.raw`) is shaped under
-                        // its instance store (see the bound queries below).
-                        if self.foreach_dims(&aname).is_none()
-                            && let Some(nm) = self
-                                .array_operand_name(arg)
-                                .filter(|n| self.foreach_dims(n).is_some())
-                        {
-                            aname = std::borrow::Cow::Owned(nm);
-                        }
-                        // §20.7: EVERY unpacked dimension counts, not just
-                        // the first — `int m[2][3]` has two, `int n[2][3][4]`
-                        // three. Only the 1-D table was consulted.
-                        let unpacked_dim = self.foreach_dims(&aname).map_or(0, |d| d.len()) as u64;
-                        if name == "$unpacked_dimensions" {
-                            return Value::from_u64(unpacked_dim, 32);
-                        }
-                        let elem_w = self
-                            .module
-                            .arrays
-                            .get(&*aname)
-                            .map(|&(_, _, w)| w)
-                            .or_else(|| self.module.arrays_2d.get(&*aname).map(|&(_, _, w)| w))
-                            .or_else(|| self.module.arrays_nd.get(&*aname).map(|(_, w)| *w))
-                            .or_else(|| {
-                                self.signal_name_to_id
-                                    .get(aname.as_ref())
-                                    .map(|&id| self.signal_widths[id])
-                            })
-                            .unwrap_or(0);
-                        let packed_dim: u64 = self
-                            .module
-                            .packed_full_dims
-                            .get(&*aname)
-                            .map(|d| d.len() as u64)
-                            .unwrap_or(if elem_w > 1 { 1 } else { 0 });
-                        let total = packed_dim + unpacked_dim;
-                        return Value::from_u64(total.max(1), 32);
-                    }
-                }
-                Value::from_u64(1, 32)
+                let unpacked_only = name == "$unpacked_dimensions";
+                let n = args
+                    .first()
+                    .map_or(0, |arg| self.eval_dimensions_query(arg, unpacked_only));
+                Self::signed_int32(n)
             }
             sn @ ("$left" | "$high" | "$right" | "$low" | "$size" | "$increment") => {
-                let sn = sn.to_string();
-                // §20.7: a TYPE operand — the query describes THAT TYPE's
-                // dimensions, so it must report the DECLARED bounds of the
-                // selected one (`$size(int)` 32, `$left(byte)` 7,
-                // `$left(logic [15:4])` 15, `$size(bit [3:0][7:0], 2)` 8).
-                // Only the whole type's width was consulted, which is wrong
-                // for any non-zero-based or multi-dimensional shape — and a
-                // bare type keyword / typedef NAME parses as an Ident (see
-                // `parse_call_args`), so it missed this branch entirely and
-                // fell through to the signal path, reporting the bounds of
-                // a nonexistent signal (-1:0).
-                if let Some(q) = args.first().and_then(|a| self.type_query_operand(a)) {
-                    let dim = args
-                        .get(1)
-                        .map(|a| self.eval_expr(a).to_u64().unwrap_or(1))
-                        .unwrap_or(1) as usize;
-                    // §20.7: an out-of-range dimension has no bounds to
-                    // report — the result is x, not 0.
-                    return Self::type_query_value(&sn, &q, dim);
-                }
-                let dim = args
-                    .get(1)
-                    .map(|a| self.eval_expr(a).to_u64().unwrap_or(1))
-                    .unwrap_or(1) as usize;
-                // §20.7: a query of a selected sub-array (`m[0]`, `dm[1]`)
-                // describes the dimensions left after the selects:
-                // dimension d of `m[i]` is dimension d + 1 of `m`.
-                if let Some((base, k)) = args.first().and_then(Self::peel_index_selects) {
-                    let probe = Expression::new(
-                        ExprKind::SystemCall {
-                            name: "$unpacked_dimensions".to_string(),
-                            args: vec![base.clone()],
-                        },
-                        base.span,
-                    );
-                    let mut nd = self.eval_expr(&probe).to_u64().unwrap_or(0) as usize;
-                    if nd <= k && !self.query_base_is_collection(&base) {
-                        // §7.4.5: past the unpacked dimensions the selects
-                        // name elements of the packed ones, numbered on from
-                        // them: `$size(a3[1])` of `logic [1:0][3:0][7:0] a3`
-                        // is `$size(a3, 2)`, 4, not the 32 bits of `a3[1]`.
-                        // A dynamic array, queue or associative array keeps
-                        // its own row answers below (its rows' shape is not
-                        // in the declared dimensions).
-                        let probe = Expression::new(
-                            ExprKind::SystemCall {
-                                name: "$dimensions".to_string(),
-                                args: vec![base.clone()],
-                            },
-                            base.span,
-                        );
-                        nd = self.eval_expr(&probe).to_u64().unwrap_or(0) as usize;
+                let Some(arg) = args.first() else {
+                    return Self::signed_x32();
+                };
+                let dim: usize = if let Some(d_expr) = args.get(1) {
+                    match self.eval_expr(d_expr).to_i64() {
+                        Some(d) if d >= 1 => d as usize,
+                        _ => return Self::signed_x32(),
                     }
-                    if nd > k {
-                        let call = Expression::new(
-                            ExprKind::SystemCall {
-                                name: sn.clone(),
-                                args: vec![
-                                    base.clone(),
-                                    Self::int_lit_expr((dim + k) as i64, base.span),
-                                ],
-                            },
-                            base.span,
-                        );
-                        return self.eval_expr(&call);
-                    }
-                }
-                // §20.7 / §7.5: on a DYNAMIC array or queue the query
-                // functions report the CURRENT element count, not a static
-                // packed width — `$size(d)` == `d.size()`. The declared-dims
-                // table below only knows fixed arrays, so a dynamic array
-                // fell through to the "packed vector" branch and reported
-                // its element width (or 0). `array_operand_name` also lifts
-                // a class member (`dyn_array` inside a constraint, `o.q`
-                // from outside) to its instance-scoped storage, which is
-                // what §18.5.12 needs for `array_size == $size(dyn_array)`.
-                if dim <= 1 {
-                    if let Some(arg) = args.first() {
-                        // §20.7: `$size` of an ASSOCIATIVE array is its
-                        // number of entries, `num()` — the declared-dims
-                        // table has no row for it, so it fell through to the
-                        // packed-vector branch and reported the element
-                        // width (32 for `int a[int]`).
-                        if sn == "$size" {
-                            if let Some(an) = self.assoc_operand_name(arg) {
-                                return Self::int_count(self.assoc_top_level_keys(&an).len() as u64);
-                            }
-                        }
-                        if let Some(nm) = self.array_operand_name(arg) {
-                            if self.module.dynamic_arrays.contains(&nm) {
-                                let size = self.get_queue_size(&nm);
-                                return Self::dynamic_query_result(&sn, size);
-                            }
-                        }
-                        // §7.11 applies to strings too: a string acts as a
-                        // dynamic array of bytes, so the queries track its
-                        // CURRENT length ($left 0, $right len-1) — not the
-                        // 1024-bit placeholder width it fell through to.
-                        // BUT a FIXED-SIZE string-array member (`string[16]`)
-                        // must keep reporting its DECLARED element count, not
-                        // the current (empty) string value read back from the
-                        // array — `$size(a)` == 16, not 0. Resolve any
-                        // instance-scoped / module-scope fixed array first
-                        // and fall through to the array-dim branch below.
-                        if self.expr_is_string_valued(arg) {
-                            let mut is_fixed_array = false;
-                            if let ExprKind::Ident(h) = &arg.kind {
-                                let rname = self.resolve_hier_name(h);
-                                let fixed = |m: &str| {
-                                    self.module.arrays.contains_key(m)
-                                        || self.module.arrays_2d.contains_key(m)
-                                        || self.module.arrays_nd.contains_key(m)
-                                };
-                                is_fixed_array = self
-                                    .instance_assoc_member(&rname)
-                                    .map_or_else(|| fixed(&rname), |s| fixed(&s));
-                            }
-                            if !is_fixed_array {
-                                let len = self.eval_expr(arg).sv_string_bytes().len() as u64;
-                                return Self::dynamic_query_result(&sn, len);
-                            }
-                        }
-                    }
-                }
-                if let Some(arg) = args.first() {
-                    if let Some(rv) = self.member_array_query(&sn, arg, dim) {
-                        return rv;
-                    }
-                    // §8.3.2/§6.20.2 (issue #388): the query on a class-scope
-                    // ARRAY constant — `$size(pkg::Cls::T)`, `$size(Cls::T)`
-                    // (which parses as a MemberAccess when the prefix is a
-                    // plain class), bare `$size(T)` in a method of the
-                    // declaring class. The constant has no module-scope shape
-                    // row, so the query fell through to the operand's packed
-                    // width (32) while the element reads were right.
-                    if dim == 1 {
-                        if let Some(c) = self.resolve_class_scope_array_const(arg) {
-                            let size = (c.hi - c.lo + 1).max(0) as u64;
-                            // Declared bounds in source order: a descending
-                            // `[5:4]` constant reports `$left` 5 / `$right` 4
-                            // and `$increment` 1 (§20.7); the normalized
-                            // (lo, hi) pair covers `$low`/`$high`/`$size`.
-                            // Falls back to the normalized pair (ascending)
-                            // when no declared-dimension row was recorded.
-                            let result = match sn.as_str() {
-                                "$left" => c.left as u64,
-                                "$right" => c.right as u64,
-                                "$high" => c.hi as u64,
-                                "$low" => c.lo as u64,
-                                "$size" => size,
-                                "$increment" => {
-                                    if c.left >= c.right {
-                                        1
-                                    } else {
-                                        0u64.wrapping_sub(1)
-                                    }
-                                }
-                                _ => 0,
-                            };
-                            let mut rv = Value::from_u64(result & 0xFFFF_FFFF, 32);
-                            rv.is_signed = true;
-                            return rv;
-                        }
-                    }
-                    // Resolve the operand to the name its declared bounds
-                    // are registered under. A plain / hierarchical Ident
-                    // resolves as it always did; a HANDLE-QUALIFIED member
-                    // resolves to the instance-scoped store below.
-                    let mut aname: Option<std::borrow::Cow<str>> = None;
-                    if let ExprKind::Ident(hier) = &arg.kind {
-                        let mut n = self.resolve_hier_name(hier);
-                        // A fixed-size ARRAY class member lives at
-                        // `<handle>#<member>`; the bare name has no dims.
-                        if let Some(scoped) = self.instance_assoc_member(&n) {
-                            if self.module.arrays.contains_key(&scoped)
-                                || self.module.arrays_2d.contains_key(&scoped)
-                                || self.module.arrays_nd.contains_key(&scoped)
-                            {
-                                n = std::borrow::Cow::Owned(scoped);
-                            }
-                        }
-                        // §8.9: `$size(Cls::S)` — the resolver collapses
-                        // the 2-segment form to the bare leaf; map from
-                        // the original segments to the qualified store.
-                        if !self.module.arrays.contains_key(&*n) {
-                            if let Some(k) = self.static_fixed_key_from_hier(hier) {
-                                n = std::borrow::Cow::Owned(k);
-                            }
-                        }
-                        aname = Some(n);
-                    }
-                    // §20.7: `$size(a.M)` on a class member array. The
-                    // handle-qualified spelling parses either as a
-                    // `MemberAccess`, which never entered the Ident arm at
-                    // all, or as a two-segment Ident that resolves to a
-                    // name carrying no registered shape. Either way no
-                    // bounds were found and the query fell through to the
-                    // operand's evaluated BIT WIDTH below, so every
-                    // `$size(a.M)` reported 32 while the in-method
-                    // `$size(M)` on the same member reported 3.
-                    // `foreach (a.M[i])` already iterates the member, so
-                    // the shape was known all along — only this path
-                    // missed it.
-                    if aname
-                        .as_deref()
-                        .is_none_or(|n| self.foreach_dims(n).is_none())
-                    {
-                        if let Some(scoped) = self.handle_member_array_name(arg) {
-                            aname = Some(std::borrow::Cow::Owned(scoped));
-                        }
-                    }
-                    // A class-member QUEUE / dynamic array of fixed rows
-                    // (`h.raw` on `bit [7:0] raw[][2]`) has its shape under
-                    // its instance store `<h>#raw` too; unfound, `$size(h.raw,
-                    // 2)` reported the element's 8 bits (§20.7).
-                    if aname
-                        .as_deref()
-                        .is_none_or(|n| self.foreach_dims(n).is_none())
-                    {
-                        if let Some(nm) = self
-                            .array_operand_name(arg)
-                            .filter(|n| self.foreach_dims(n).is_some())
-                        {
-                            aname = Some(std::borrow::Cow::Owned(nm));
-                        }
-                    }
-                    if let Some(aname) = aname {
-                        // Every unpacked dimension, outermost first. Only the
-                        // 1-D table was consulted, so `$size(m, 2)` — and even
-                        // `$size(m)` on a 2-D/N-D array — returned 0.
-                        let dims = self.foreach_dims(&aname);
-                        let elem_w = self
-                            .module
-                            .arrays
-                            .get(&*aname)
-                            .map(|&(_, _, w)| w)
-                            .or_else(|| self.module.arrays_2d.get(&*aname).map(|&(_, _, w)| w))
-                            .or_else(|| self.module.arrays_nd.get(&*aname).map(|(_, w)| *w));
-                        let packed_w = if let Some(w) = elem_w {
-                            w
-                        } else if let Some(&id) = self.signal_name_to_id.get(aname.as_ref()) {
-                            self.signal_widths[id]
-                        } else {
-                            // Block-local vector: width lives in the
-                            // runtime maps, not the compact table.
-                            self.lookup_signal_width(&aname).unwrap_or_else(|| {
-                                // A class-member packed vector (`$size(o.big)`
-                                // on a `bit[88:0]` field) is not in the
-                                // compact tables, so the lookup returns None
-                                // and the query collapsed to 0 while `$bits`
-                                // reported 89. Fall back to the evaluated
-                                // value's width, which resolves class
-                                // members to their full bit width.
-                                args.first()
-                                    .map(|a| self.eval_expr(a).width as u32)
-                                    .unwrap_or(0)
-                            })
-                        };
-                        let sel = dims.as_ref().and_then(|d| d.get(dim.saturating_sub(1)));
-                        let n_unpacked = dims.as_ref().map(|d| d.len()).unwrap_or(0);
-                        // Declared per-dimension order (`[3:1]` -> left=3,
-                        // right=1) — the arrays* tables normalize to
-                        // (lo, hi) and would report the bounds flipped.
-                        let decl_sel = self
-                            .module
-                            .unpacked_decl_dims
-                            .get(&*aname)
-                            .and_then(|d| d.get(dim.saturating_sub(1)))
-                            .copied();
-                        let (lo, hi, descending) = if let Some((l, r)) = decl_sel {
-                            (l.min(r), l.max(r), l > r)
-                        } else if let Some(&(l, h)) = sel {
-                            let desc = dim == 1 && self.module.descending_arrays.contains(&*aname);
-                            (l, h, desc)
-                        } else if let Some(&(l, r)) =
-                            self.module.packed_full_dims.get(&*aname).and_then(|pd| {
-                                pd.get(dim.saturating_sub(1).saturating_sub(n_unpacked))
-                            })
-                        {
-                            // §7.4.5: dimensions number unpacked-first, then
-                            // packed. A multi-D packed vector (`logic
-                            // [3:0][7:0]`) has per-dimension bounds in
-                            // packed_full_dims (declared left,right) — without
-                            // this the query collapsed to the FLATTENED vector,
-                            // so `$left([3:0][7:0])` returned 31, not 3.
-                            (l.min(r), l.max(r), l > r)
-                        } else if let Some(q) = self
-                            .query_operand_decl_dims(arg)
-                            .filter(|q| q.unpacked >= n_unpacked && !q.dims.is_empty())
-                        {
-                            return Self::type_query_value(&sn, &q, dim);
-                        } else {
-                            (0i64, packed_w as i64 - 1, true)
-                        };
-                        let left = if descending { hi } else { lo };
-                        let right = if descending { lo } else { hi };
-                        let size = (hi - lo + 1).max(0) as u64;
-                        let result = match sn.as_str() {
-                            "$left" => left as u64,
-                            "$right" => right as u64,
-                            "$high" => hi as u64,
-                            "$low" => lo as u64,
-                            "$size" => size,
-                            "$increment" => {
-                                if descending {
-                                    1
-                                } else {
-                                    0u64.wrapping_sub(1)
-                                }
-                            }
-                            _ => 0,
-                        };
-                        // §20.7: array query functions return `int`
-                        // (signed) — `$increment` of an ascending range is
-                        // -1, and negative declared bounds print negative.
-                        let mut rv = Value::from_u64(result & 0xFFFF_FFFF, 32);
-                        rv.is_signed = true;
-                        return rv;
-                    }
-                    if let Some(q) = self
-                        .query_operand_decl_dims(arg)
-                        .filter(|q| !q.dims.is_empty())
-                    {
-                        return Self::type_query_value(&sn, &q, dim);
-                    }
-                    let v = self.eval_expr(arg);
-                    match sn.as_str() {
-                        "$left" | "$high" => return Value::from_u64(v.width as u64 - 1, 32),
-                        "$size" => return Value::from_u64(v.width as u64, 32),
-                        "$increment" => return Value::from_u64(1, 32),
-                        _ => return Value::zero(32),
-                    }
-                }
-                Value::zero(32)
+                } else {
+                    1
+                };
+                self.eval_bound_query(sn, arg, dim)
             }
             "$get_randstate" => {
                 // §18.13.4: the RNG state as an implementation-defined
@@ -6121,6 +5951,7 @@ impl Simulator {
                 match a {
                     Some(e) => {
                         let mut ids = Vec::new();
+                        let mut names = Vec::new();
                         self.collect_sva_signal_ids(&e, &mut ids);
                         ids.extend(cells.iter().flat_map(|(_, c)| c.iter().copied()));
                         ids.sort_unstable();
@@ -6129,15 +5960,17 @@ impl Simulator {
                         // §16.5.1: an element of an unpacked array has no
                         // "signal id" through collect_sva_signal_ids, but its
                         // Preponed sample lives at the cell's id in
-                        // `sva_preponed`. Collect the cell ids too (sva_cells
-                        // resolves `mem[k]` to its cell id) so install_preponed
-                        // swaps in the Preponed values during the eval below,
-                        // immune to any in-slot writes to that cell.
-                        self.sva_cells(&e, &mut ids);
+                        // `sva_preponed` (or in `sva_preponed_names` for
+                        // dynamic arrays, queues, and associative arrays).
+                        self.sva_cells_with_names(&e, &mut ids, &mut names);
                         ids.sort_unstable();
                         ids.dedup();
+                        names.sort_unstable();
+                        names.dedup();
                         let saved = self.install_preponed(&ids);
+                        let saved_names = self.install_preponed_names(&names);
                         let v = self.eval_expr(&e);
+                        self.restore_preponed_names(saved_names);
                         self.restore_preponed(saved);
                         self.restore_preponed(index_saved);
                         v
@@ -6158,5 +5991,648 @@ impl Simulator {
                 Value::zero(32)
             }
         }
+    }
+
+    #[inline]
+    fn signed_int32(v: i64) -> Value {
+        let mut rv = Value::from_u64((v as u64) & 0xFFFF_FFFF, 32);
+        rv.is_signed = true;
+        rv
+    }
+
+    #[inline]
+    fn signed_x32() -> Value {
+        let mut xv = Value::new(32);
+        xv.is_signed = true;
+        xv
+    }
+
+    fn unwrap_type_op(mut arg: &Expression) -> &Expression {
+        loop {
+            match &arg.kind {
+                ExprKind::Paren(inner) => arg = inner,
+                ExprKind::SystemCall { name, args }
+                    if name == "$__xz_type_op" && args.len() == 1 =>
+                {
+                    arg = &args[0];
+                }
+                _ => return arg,
+            }
+        }
+    }
+
+    fn resolve_query_var_name<'e>(
+        &mut self,
+        arg: &'e Expression,
+    ) -> Option<std::borrow::Cow<'e, str>> {
+        let mut aname: Option<std::borrow::Cow<'e, str>> = None;
+        if let ExprKind::Ident(hier) = &arg.kind {
+            let mut n = self.resolve_hier_name(hier);
+            if !self.has_fixed_array_dims(&n) && self.coll_shape_of(&n).is_none() {
+                if let Some(scoped) = self.instance_assoc_member(&n)
+                    && (self.has_fixed_array_dims(&scoped)
+                        || self.coll_shape_of(&scoped).is_some()
+                        || self.module.associative_arrays.contains_key(&scoped)
+                        || self.module.dynamic_arrays.contains(&scoped))
+                {
+                    n = std::borrow::Cow::Owned(scoped);
+                } else if !self.module.arrays.contains_key(&*n)
+                    && let Some(k) = self.static_fixed_key_from_hier(hier)
+                {
+                    n = std::borrow::Cow::Owned(k);
+                }
+            }
+            aname = Some(n);
+        }
+        if aname.as_deref().is_none_or(|n| {
+            !self.has_fixed_array_dims(n) && self.coll_shape_of(n).is_none()
+        }) && let Some(scoped) = self.handle_member_array_name(arg)
+        {
+            aname = Some(std::borrow::Cow::Owned(scoped));
+        }
+        if aname.as_deref().is_none_or(|n| {
+            !self.has_fixed_array_dims(n) && self.coll_shape_of(n).is_none()
+        }) && let Some(nm) = self
+            .array_operand_name(arg)
+            .filter(|n| self.has_fixed_array_dims(n) || self.coll_shape_of(n).is_some())
+        {
+            aname = Some(std::borrow::Cow::Owned(nm));
+        }
+        aname
+    }
+
+    fn packed_dims_for_name(&self, aname: &str) -> usize {
+        if let Some(pd) = self.module.packed_full_dims.get(aname) {
+            return pd.len();
+        }
+        if let Some(pd) = self.module.packed_full_dims.get(aname) {
+            return pd.len();
+        }
+        if self.real_signals.contains(aname)
+            || self.unpacked_struct_sens.contains_key(aname)
+        {
+            return 0;
+        }
+        if self.module.string_signals.contains(aname) {
+            return 1;
+        }
+        if let Some(dt) = self.module.var_decl_types.get(aname) {
+            let mut total = 0usize;
+            let mut cur = dt;
+            let mut seen_resolved = true;
+            for _ in 0..32 {
+                match cur {
+                    crate::ast::types::DataType::Simple {
+                        kind: crate::ast::types::SimpleType::String,
+                        ..
+                    } => return total + 1,
+                    crate::ast::types::DataType::IntegerAtom { .. } => return total + 1,
+                    crate::ast::types::DataType::IntegerVector { dimensions, .. }
+                    | crate::ast::types::DataType::Implicit { dimensions, .. } => {
+                        return total + dimensions.len();
+                    }
+                    crate::ast::types::DataType::Real { .. }
+                    | crate::ast::types::DataType::Enum(_)
+                    | crate::ast::types::DataType::Simple { .. }
+                    | crate::ast::types::DataType::Void(_)
+                    | crate::ast::types::DataType::Interface { .. } => return total,
+                    crate::ast::types::DataType::Struct(su) => {
+                        return total + if su.packed { su.dimensions.len() } else { 0 };
+                    }
+                    crate::ast::types::DataType::TypeReference {
+                        name, dimensions, ..
+                    } => {
+                        total += dimensions.len();
+                        if let Some(next) = self.module.typedef_types.get(&name.name.name) {
+                            cur = next;
+                        } else {
+                            seen_resolved = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if seen_resolved || total > 0 {
+                return total;
+            }
+        }
+        let elem_w = self
+            .module
+            .arrays
+            .get(aname)
+            .map(|&(_, _, w)| w)
+            .or_else(|| self.module.arrays_2d.get(aname).map(|&(_, _, w)| w))
+            .or_else(|| self.module.arrays_nd.get(aname).map(|(_, w)| *w))
+            .or_else(|| {
+                self.signal_name_to_id
+                    .get(aname)
+                    .map(|&id| self.signal_widths[id])
+            })
+            .or_else(|| self.lookup_signal_width(aname))
+            .unwrap_or(0);
+        usize::from(elem_w > 1)
+    }
+
+    fn eval_assoc_dim_query(&self, sn: &str, an: &str) -> Value {
+        if sn == "$size" {
+            let count = if let Some(table) = self.assoc_tables.get(an)
+                && !table.entries.is_empty()
+            {
+                table.entries.len() as u64
+            } else {
+                self.assoc_top_level_keys_shared(an).len() as u64
+            };
+            return Self::int_count(count);
+        }
+        if self.is_string_keyed_array(an) {
+            return Self::signed_x32();
+        }
+        match sn {
+            "$left" => Self::signed_int32(0),
+            "$increment" => Self::signed_int32(-1),
+            "$right" => {
+                let max_val: i64 = match self.assoc_index_width_for(an) {
+                    Some((w, true)) => {
+                        if w >= 32 {
+                            i32::MAX as i64
+                        } else {
+                            (1i64 << (w - 1)) - 1
+                        }
+                    }
+                    Some((w, false)) => {
+                        if w >= 32 {
+                            u32::MAX as i64
+                        } else {
+                            (1i64 << w) - 1
+                        }
+                    }
+                    None => i32::MAX as i64,
+                };
+                Self::signed_int32(max_val)
+            }
+            "$low" | "$high" => {
+                if let Some(table) = self.assoc_tables.get(an)
+                    && !table.entries.is_empty()
+                {
+                    let key = if sn == "$low" {
+                        table.entries.keys().next()
+                    } else {
+                        table.entries.keys().next_back()
+                    };
+                    let val = match key {
+                        Some(super::assoc_store::AssocKey::Int64(v)) => Some(*v),
+                        Some(super::assoc_store::AssocKey::UInt64(u)) => Some(*u as i64),
+                        Some(super::assoc_store::AssocKey::WideUnsigned(w)) => {
+                            Some(w.first().copied().unwrap_or(0) as i64)
+                        }
+                        Some(super::assoc_store::AssocKey::WideSigned { words, .. }) => {
+                            Some(words.first().copied().unwrap_or(0) as i64)
+                        }
+                        _ => None,
+                    };
+                    return val.map_or_else(Self::signed_x32, Self::signed_int32);
+                }
+                let keys = self.assoc_top_level_keys_shared(an);
+                let raw = if sn == "$low" {
+                    keys.first()
+                } else {
+                    keys.last()
+                };
+                match raw.and_then(|s| s.parse::<i128>().ok()) {
+                    Some(v) => Self::signed_int32(v as i64),
+                    None => Self::signed_x32(),
+                }
+            }
+            _ => Self::signed_x32(),
+        }
+    }
+
+    fn eval_dimensions_query(&mut self, raw_arg: &Expression, unpacked_only: bool) -> i64 {
+        let arg = Self::unwrap_type_op(raw_arg);
+        if self.unpacked_slice_bounds(arg).is_some()
+            && let ExprKind::RangeSelect { expr: base, .. } = &arg.kind
+        {
+            return self.eval_dimensions_query(base, unpacked_only);
+        }
+        if let Some(q) = self.type_query_operand(arg) {
+            return if unpacked_only {
+                q.unpacked as i64
+            } else {
+                (q.dims.len() + usize::from(q.is_string)) as i64
+            };
+        }
+        if let Some((base, k)) = Self::peel_index_selects(arg) {
+            let base_unpacked = self.eval_dimensions_query(&base, true) as usize;
+            if unpacked_only {
+                return base_unpacked.saturating_sub(k) as i64;
+            }
+            if k <= base_unpacked {
+                let base_total = self.eval_dimensions_query(&base, false) as usize;
+                return base_total.saturating_sub(k) as i64;
+            }
+            if !self.query_base_is_collection(&base)
+                && !(base_unpacked == 0 && self.expr_is_string_valued(&base))
+            {
+                let base_total = self.eval_dimensions_query(&base, false) as usize;
+                return base_total.saturating_sub(k) as i64;
+            }
+            if base_unpacked == 0 && self.expr_is_string_valued(&base) {
+                return 1;
+            }
+        }
+        if let Some(q) = self.query_operand_decl_dims(arg) {
+            return if unpacked_only {
+                q.unpacked as i64
+            } else {
+                (q.dims.len() + usize::from(q.is_string)) as i64
+            };
+        }
+        if let Some(an) = self.assoc_operand_name(arg) {
+            let u = self.unpacked_dim_count(&an).max(1);
+            if unpacked_only {
+                return u as i64;
+            }
+            let p = self.packed_dims_for_name(&an);
+            return (u + p) as i64;
+        }
+        if let Some(aname) = self.resolve_query_var_name(arg) {
+            let u = self.unpacked_dim_count(&aname);
+            if unpacked_only {
+                return u as i64;
+            }
+            let p = self.packed_dims_for_name(&aname);
+            return (u + p) as i64;
+        }
+        if unpacked_only {
+            return 0;
+        }
+        if self.expr_is_string_valued(arg) || matches!(arg.kind, ExprKind::RangeSelect { .. }) {
+            return 1;
+        }
+        let w = self.eval_expr(arg).width;
+        i64::from(w > 1)
+    }
+
+    fn eval_bound_query(&mut self, sn: &str, raw_arg: &Expression, dim: usize) -> Value {
+        let arg = Self::unwrap_type_op(raw_arg);
+        if let Some((sl, sr)) = self.unpacked_slice_bounds(arg) {
+            if dim == 1 {
+                let (lo, hi) = (sl.min(sr), sl.max(sr));
+                let result = match sn {
+                    "$left" => sl,
+                    "$right" => sr,
+                    "$low" => lo,
+                    "$high" => hi,
+                    "$size" => hi - lo + 1,
+                    "$increment" => if sl >= sr { 1 } else { -1 },
+                    _ => 0,
+                };
+                return Self::signed_int32(result);
+            } else if let ExprKind::RangeSelect { expr: base, .. } = &arg.kind {
+                return self.eval_bound_query(sn, base, dim);
+            }
+        }
+        if let Some(q) = self.type_query_operand(arg) {
+            return Self::type_query_value(sn, &q, dim);
+        }
+        if let Some((base, k)) = Self::peel_index_selects(arg) {
+            let base_coll_dim = if let Some(bname) = self.resolve_query_var_name(&base)
+                && let Some(shape) = self.coll_shape_of(&bname).cloned()
+            {
+                Some((bname.into_owned(), shape))
+            } else {
+                None
+            };
+            if let Some((_bname, shape)) = base_coll_dim {
+                let target_idx = k + dim - 1;
+                if target_idx < shape.dims.len() {
+                    match &shape.dims[target_idx] {
+                        Dim::Fixed(Some((l, r))) => {
+                            let (lo, hi) = ((*l).min(*r), (*l).max(*r));
+                            let result = match sn {
+                                "$left" => *l,
+                                "$right" => *r,
+                                "$low" => lo,
+                                "$high" => hi,
+                                "$size" => hi - lo + 1,
+                                "$increment" => if *l >= *r { 1 } else { -1 },
+                                _ => 0,
+                            };
+                            return Self::signed_int32(result);
+                        }
+                        Dim::Dyn | Dim::Queue => {
+                            if dim == 1 {
+                                let row = self.flat_member_name(arg).unwrap_or_default();
+                                let sz = if row.is_empty() {
+                                    0
+                                } else {
+                                    self.get_queue_size(&row)
+                                };
+                                return Self::dynamic_query_result(sn, sz);
+                            }
+                            return Self::signed_x32();
+                        }
+                        Dim::Assoc(_) => {
+                            if dim == 1 {
+                                let row = self.flat_member_name(arg).unwrap_or_default();
+                                return if row.is_empty() {
+                                    Self::signed_x32()
+                                } else {
+                                    self.eval_assoc_dim_query(sn, &row)
+                                };
+                            }
+                            return Self::signed_x32();
+                        }
+                        Dim::Fixed(None) => return Self::signed_x32(),
+                    }
+                } else {
+                    return self.eval_bound_query(sn, &base, dim + k);
+                }
+            }
+            let base_unpacked = self.eval_dimensions_query(&base, true) as usize;
+            if k < base_unpacked {
+                return self.eval_bound_query(sn, &base, dim + k);
+            }
+            if !self.query_base_is_collection(&base) {
+                let base_total = self.eval_dimensions_query(&base, false) as usize;
+                if k < base_total {
+                    return self.eval_bound_query(sn, &base, dim + k);
+                }
+                if !(base_unpacked == 0 && self.expr_is_string_valued(&base)) {
+                    return Self::signed_x32();
+                }
+            }
+        }
+        if dim == 1 {
+            if let Some(an) = self.assoc_operand_name(arg) {
+                return self.eval_assoc_dim_query(sn, &an);
+            }
+            if let Some(nm) = self.array_operand_name(arg)
+                && self.module.dynamic_arrays.contains(&nm)
+            {
+                let size = self.get_queue_size(&nm);
+                return Self::dynamic_query_result(sn, size);
+            }
+            if self.expr_is_string_valued(arg) {
+                let mut is_array = false;
+                if let ExprKind::Ident(h) = &arg.kind {
+                    let rname = self.resolve_hier_name(h);
+                    is_array = self
+                        .instance_assoc_member(&rname)
+                        .map_or_else(
+                            || {
+                                self.has_fixed_array_dims(&rname)
+                                    || self.module.dynamic_arrays.contains(&*rname)
+                                    || self.module.associative_arrays.contains_key(&*rname)
+                            },
+                            |s| {
+                                self.has_fixed_array_dims(&s)
+                                    || self.module.dynamic_arrays.contains(&s)
+                                    || self.module.associative_arrays.contains_key(&s)
+                            },
+                        );
+                }
+                if !is_array {
+                    let len = self.eval_expr(arg).sv_string_bytes().len() as u64;
+                    return Self::dynamic_query_result(sn, len);
+                }
+            }
+        }
+        if dim == 1
+            && matches!(&arg.kind, ExprKind::MemberAccess { expr, .. }
+                if matches!(expr.kind, ExprKind::Specialization { .. }))
+            && let Some(store) = self.array_operand_name(arg)
+            && let Some(bounds) = self.module.unpacked_decl_dims.get(&store)
+            && let Some(&(left, right)) = bounds.first()
+        {
+            let dims = super::elaborate::TypeQueryDims {
+                dims: vec![(left, right)],
+                unpacked: 1,
+                whole: None,
+                is_string: false,
+            };
+            return Self::type_query_value(sn, &dims, dim);
+        }
+        if let Some(rv) = self.member_array_query(sn, arg, dim) {
+            return rv;
+        }
+        if dim == 1
+            && let Some(c) = self.resolve_class_scope_array_const(arg)
+        {
+            let size = (c.hi - c.lo + 1).max(0) as u64;
+            let result = match sn {
+                "$left" => c.left,
+                "$right" => c.right,
+                "$high" => c.hi,
+                "$low" => c.lo,
+                "$size" => size as i64,
+                "$increment" => if c.left >= c.right { 1 } else { -1 },
+                _ => 0,
+            };
+            return Self::signed_int32(result);
+        }
+        if let Some(aname) = self.resolve_query_var_name(arg) {
+            let aname = aname.as_ref();
+            if let Some(shape) = self.coll_shape_of(aname).cloned() {
+                if dim <= shape.dims.len() {
+                    return match &shape.dims[dim - 1] {
+                        Dim::Fixed(Some((l, r))) => {
+                            let (lo, hi) = ((*l).min(*r), (*l).max(*r));
+                            let result = match sn {
+                                "$left" => *l,
+                                "$right" => *r,
+                                "$low" => lo,
+                                "$high" => hi,
+                                "$size" => hi - lo + 1,
+                                "$increment" => if *l >= *r { 1 } else { -1 },
+                                _ => 0,
+                            };
+                            Self::signed_int32(result)
+                        }
+                        Dim::Dyn | Dim::Queue => {
+                            if dim == 1 {
+                                Self::dynamic_query_result(sn, self.get_queue_size(aname))
+                            } else {
+                                Self::signed_x32()
+                            }
+                        }
+                        Dim::Assoc(_) => {
+                            if dim == 1 {
+                                self.eval_assoc_dim_query(sn, aname)
+                            } else {
+                                Self::signed_x32()
+                            }
+                        }
+                        Dim::Fixed(None) => Self::signed_x32(),
+                    };
+                }
+            }
+            let n_unpacked = self.unpacked_dim_count(aname);
+            if dim <= n_unpacked {
+                let decl_sel = self
+                    .module
+                    .unpacked_decl_dims
+                    .get(aname)
+                    .and_then(|d| d.get(dim - 1))
+                    .copied();
+                let (lo, hi, descending) = if let Some((l, r)) = decl_sel {
+                    (l.min(r), l.max(r), l >= r)
+                } else if let Some((l, h)) = self.fixed_unpacked_dim_at(aname, dim - 1) {
+                    let desc = l == h
+                        || (dim == 1 && self.module.descending_arrays.contains(aname));
+                    (l, h, desc)
+                } else {
+                    return Self::signed_x32();
+                };
+                let left = if descending { hi } else { lo };
+                let right = if descending { lo } else { hi };
+                let result = match sn {
+                    "$left" => left,
+                    "$right" => right,
+                    "$high" => hi,
+                    "$low" => lo,
+                    "$size" => (hi - lo + 1).max(0),
+                    "$increment" => if descending { 1 } else { -1 },
+                    _ => 0,
+                };
+                return Self::signed_int32(result);
+            }
+            let p_idx = dim - n_unpacked - 1;
+            if let Some(pd) = self.module.packed_full_dims.get(aname) {
+                let Some(&(l, r)) = pd.get(p_idx) else {
+                    return Self::signed_x32();
+                };
+                let (lo, hi, descending) = (l.min(r), l.max(r), l >= r);
+                let left = if descending { hi } else { lo };
+                let right = if descending { lo } else { hi };
+                let result = match sn {
+                    "$left" => left,
+                    "$right" => right,
+                    "$high" => hi,
+                    "$low" => lo,
+                    "$size" => (hi - lo + 1).max(0),
+                    "$increment" => if descending { 1 } else { -1 },
+                    _ => 0,
+                };
+                return Self::signed_int32(result);
+            }
+            if let Some(q) = self
+                .query_operand_decl_dims(arg)
+                .filter(|q| q.unpacked >= n_unpacked && (!q.dims.is_empty() || q.whole.is_some()))
+            {
+                return Self::type_query_value(sn, &q, dim);
+            }
+            if self.real_signals.contains(aname)
+                || self.unpacked_struct_sens.contains_key(aname)
+                || self.module.string_signals.contains(aname)
+            {
+                return Self::signed_x32();
+            }
+            let elem_w = self
+                .module
+                .arrays
+                .get(aname)
+                .map(|&(_, _, w)| w)
+                .or_else(|| self.module.arrays_2d.get(aname).map(|&(_, _, w)| w))
+                .or_else(|| self.module.arrays_nd.get(aname).map(|(_, w)| *w));
+            let packed_w = if let Some(w) = elem_w {
+                w
+            } else if let Some(&id) = self.signal_name_to_id.get(aname) {
+                self.signal_widths[id]
+            } else if let Some(w) = self.lookup_signal_width(aname) {
+                w
+            } else {
+                self.eval_expr(arg).width as u32
+            };
+            if let Some(dt) = self.module.var_decl_types.get(aname) {
+                let resolved =
+                    super::elaborate::resolve_typedef_chain(dt, &self.module.typedef_types);
+                match resolved {
+                    crate::ast::types::DataType::Real { .. }
+                    | crate::ast::types::DataType::Simple { .. }
+                    | crate::ast::types::DataType::Void(_)
+                    | crate::ast::types::DataType::Interface { .. } => {
+                        return Self::signed_x32();
+                    }
+                    crate::ast::types::DataType::Struct(su) if !su.packed => {
+                        return Self::signed_x32();
+                    }
+                    crate::ast::types::DataType::IntegerVector { dimensions, .. }
+                    | crate::ast::types::DataType::Implicit { dimensions, .. } => {
+                        if dimensions.is_empty() {
+                            return Self::signed_x32();
+                        }
+                        if dimensions.len() == 1 {
+                            if p_idx == 0 && packed_w > 0 {
+                                let result = match sn {
+                                    "$left" | "$high" => packed_w as i64 - 1,
+                                    "$right" | "$low" => 0,
+                                    "$size" => packed_w as i64,
+                                    "$increment" => 1,
+                                    _ => 0,
+                                };
+                                return Self::signed_int32(result);
+                            }
+                            return Self::signed_x32();
+                        }
+                        let q = super::elaborate::type_query_dims_of(
+                            dt,
+                            Some(&self.module.parameters),
+                            Some(&self.module.typedefs),
+                            Some(&self.module.typedef_types),
+                        );
+                        return Self::type_query_value(sn, &q, p_idx + 1);
+                    }
+                    crate::ast::types::DataType::IntegerAtom { .. }
+                    | crate::ast::types::DataType::Enum(_)
+                    | crate::ast::types::DataType::Struct(_) => {
+                        if p_idx == 0 && packed_w > 0 {
+                            let result = match sn {
+                                "$left" | "$high" => packed_w as i64 - 1,
+                                "$right" | "$low" => 0,
+                                "$size" => packed_w as i64,
+                                "$increment" => 1,
+                                _ => 0,
+                            };
+                            return Self::signed_int32(result);
+                        }
+                        return Self::signed_x32();
+                    }
+                    crate::ast::types::DataType::TypeReference { .. } => {}
+                }
+            }
+            if p_idx == 0 && packed_w > 1 {
+                let result = match sn {
+                    "$left" | "$high" => packed_w as i64 - 1,
+                    "$right" | "$low" => 0,
+                    "$size" => packed_w as i64,
+                    "$increment" => 1,
+                    _ => 0,
+                };
+                return Self::signed_int32(result);
+            }
+            return Self::signed_x32();
+        }
+        if let Some(q) = self
+            .query_operand_decl_dims(arg)
+            .filter(|q| !q.dims.is_empty() || q.whole.is_some())
+        {
+            return Self::type_query_value(sn, &q, dim);
+        }
+        if dim > 1 {
+            return Self::signed_x32();
+        }
+        let v = self.eval_expr(arg);
+        if v.width == 0 || (v.width == 1 && !matches!(arg.kind, ExprKind::RangeSelect { .. })) {
+            return Self::signed_x32();
+        }
+        let result = match sn {
+            "$left" | "$high" => v.width as i64 - 1,
+            "$right" | "$low" => 0,
+            "$size" => v.width as i64,
+            "$increment" => 1,
+            _ => 0,
+        };
+        Self::signed_int32(result)
     }
 }

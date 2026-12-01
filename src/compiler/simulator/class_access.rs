@@ -294,15 +294,17 @@ impl Simulator {
             .cloned()
     }
 
-    /// The covergroup instance of a `cg.option.<name>` access.
+    /// The covergroup instance of a `cg.option.<name>` access: the path
+    /// before `option`, so `o.cc.option.<name>` reaches a covergroup held
+    /// by a class object. The caller checks the `option` segment.
     pub(super) fn cg_option_target(&mut self, hier: &HierarchicalIdentifier) -> Option<usize> {
-        if hier.path.iter().any(|s| !s.selects.is_empty()) {
+        if hier.path.len() < 3 || hier.path.iter().any(|s| !s.selects.is_empty()) {
             return None;
         }
         let head = Expression::new(
             ExprKind::Ident(HierarchicalIdentifier {
                 root: hier.root.clone(),
-                path: vec![hier.path[0].clone()],
+                path: hier.path[..hier.path.len() - 2].to_vec(),
                 span: hier.span,
                 cached_signal_id: crate::ast::cache::SignalCache::new(None),
                 cached_resolved_name: crate::ast::cache::NameCache::new(),
@@ -315,7 +317,9 @@ impl Simulator {
     }
 
     /// §19.7 `cg.option.<name>`: the value set at run time, else by the
-    /// covergroup body, else the option's default.
+    /// covergroup body, else the option's default. A body option is read in
+    /// the instance's own scope (`cg_bin_scope`), so one set from a
+    /// constructor argument reads back as the value the coverage uses.
     pub(super) fn cg_option_read(&mut self, idx: usize, field: &str) -> Option<Value> {
         let inst = self.cg_heap.get(idx)?.as_ref()?;
         if let Some(v) = inst.options.get(field) {
@@ -328,7 +332,27 @@ impl Simulator {
             })
         });
         if let Some(e) = body {
-            return Some(self.eval_expr(&e));
+            let scope = Self::cg_bin_scope(inst);
+            if scope.is_empty() {
+                return Some(self.eval_expr(&e));
+            }
+            let frame = scope.iter().cloned().collect();
+            let owner = inst.owner;
+            let scope_hint = inst
+                .cg_name
+                .rsplit_once('.')
+                .filter(|_| !inst.cg_name.contains("::"))
+                .map(|(scope, _)| scope.to_string());
+            let saved_hint = scope_hint.map(|scope| self.name_resolve_hint.replace(Some(scope)));
+            self.push_local_frame(frame);
+            self.this_stack.push(owner);
+            let value = self.eval_expr(&e);
+            self.this_stack.pop();
+            self.pop_local_frame();
+            if let Some(saved_hint) = saved_hint {
+                self.name_resolve_hint.replace(saved_hint);
+            }
+            return Some(value);
         }
         let n = match field {
             "weight" | "at_least" => 1,
@@ -495,7 +519,7 @@ impl Simulator {
                     return None;
                 }
                 if let Some(inst) = self.instance_by_path(cur) {
-                    break inst.def_name.clone();
+                    break inst.def_name.to_string();
                 }
                 match cur.rsplit_once('.') {
                     Some((p, _)) => cur = p,
@@ -725,7 +749,7 @@ impl Simulator {
                 // §3.12.1: the unit's storage has this flat name; a scope
                 // hint must not find a module's declaration of the name.
                 if self.unit_scope_decl_exists(bare) {
-                    stripped.root = Some("$root".to_string());
+                    stripped.root = Some(crate::ast::expr::HierRoot::Root);
                 }
                 stripped.cached_signal_id = crate::ast::cache::SignalCache::new(None);
                 stripped.cached_resolved_name = crate::ast::cache::NameCache::new();
@@ -805,7 +829,7 @@ impl Simulator {
             let is_modport = self.instance_by_path(&prefix).is_some_and(|inst| {
                 self.module
                     .modport_member_dirs
-                    .contains_key(&(inst.def_name.clone(), segs[i].to_string()))
+                    .contains_key(&(inst.def_name.to_string(), segs[i].to_string()))
             });
             if is_modport {
                 segs.remove(i);
@@ -1638,6 +1662,15 @@ impl Simulator {
         }
         // Fallback
         let mut v = self.signals.get(&*name).cloned().unwrap_or_else(|| {
+            if let Some(close) = name.rfind(']')
+                && name.as_bytes().get(close + 1) == Some(&b'.')
+                && let Some(arr_base) = Self::strip_trailing_index_groups(&name[..=close])
+                && !self.module.z_init_signals.contains(arr_base)
+                && let Some(oob) =
+                    self.unpacked_struct_member_oob_default(arr_base, &name[close + 2..])
+            {
+                return oob;
+            }
             // §7.4.6: an out-of-range element read (`mem[9]` of `mem[0:3]`
             // names no signal) yields x at the ELEMENT width, not a 1-bit
             // x that a store then zero-extends.
@@ -1658,6 +1691,67 @@ impl Simulator {
             v.is_signed = true;
         }
         v
+    }
+
+    fn strip_trailing_index_groups(mut s: &str) -> Option<&str> {
+        let mut stripped = false;
+        while let Some(rest) = s.strip_suffix(']') {
+            let open = rest.rfind('[')?;
+            s = &rest[..open];
+            stripped = true;
+        }
+        (stripped && !s.is_empty()).then_some(s)
+    }
+
+    /// §7.4.6 Table 7-1: OOB / invalid-index member read on an array of
+    /// unpacked structs yields the member type's default value (NOT any
+    /// declared struct member initializer).
+    pub(super) fn unpacked_struct_member_oob_default(
+        &self,
+        arr_name: &str,
+        member_path: &str,
+    ) -> Option<Value> {
+        let mut cur_su = self.queue_elem_struct(arr_name)?;
+        let mut parts = member_path.split('.').peekable();
+        while let Some(seg) = parts.next() {
+            let member = cur_su
+                .members
+                .iter()
+                .find(|m| m.declarators.iter().any(|d| d.name.name == seg))?;
+            if parts.peek().is_some() {
+                cur_su = match self.resolve_dt_ref(&member.data_type) {
+                    crate::ast::types::DataType::Struct(su) if Self::spreads_member_wise(su) => {
+                        su.clone()
+                    }
+                    _ => return None,
+                };
+                continue;
+            }
+            let resolved_dt = self.resolve_dt_ref(&member.data_type);
+            if matches!(resolved_dt, crate::ast::types::DataType::Real { .. }) {
+                return Some(Value::from_f64(0.0));
+            }
+            let w = resolve_type_width(
+                &member.data_type,
+                Some(&self.module.parameters),
+                Some(&self.module.typedefs),
+            )
+            .max(1);
+            let mut v = if super::elaborate::is_type_two_state_resolved(
+                &member.data_type,
+                &self.module.typedef_types,
+            ) {
+                Value::zero(w)
+            } else {
+                Value::new(w)
+            };
+            v.is_signed = super::elaborate::is_type_signed_resolved(
+                &member.data_type,
+                &self.module.typedef_types,
+            );
+            return Some(v);
+        }
+        None
     }
 
     #[inline(always)]

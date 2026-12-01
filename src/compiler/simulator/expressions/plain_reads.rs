@@ -446,6 +446,7 @@ impl Simulator {
             || self.module.packed_struct_fields.contains_key(n)
             || self.module.associative_arrays.contains_key(n)
             || self.active_union_tag.contains_key(n)
+            || self.tagged_union_dt_of_name(n).is_some()
             || self.dyn_name_lookup(n).is_some()
             || (self.clocking_read_possible(base)
                 && self.try_clocking_signal_read(&[n, m]).is_some())
@@ -700,11 +701,17 @@ impl Simulator {
                     return false;
                 }
                 let n = h.path[0].name.name.as_str();
-                if self.class_member_names().vif_props.contains(n)
-                    || self.vif_local_names.contains(n)
-                    || self.is_interface_instance(n)
-                    || self.iface_alias_for(n).is_some()
+                if self
+                    .local_vif_frame()
+                    .is_some_and(|f| f.bindings.contains_key(n))
                 {
+                    return false;
+                }
+                let outer_vif = self.vif_prop_name_possible(n)
+                    || self.this_has_prop_vif(n)
+                    || self.is_interface_instance(n)
+                    || self.iface_alias_for(n).is_some();
+                if outer_vif && !self.local_stack.last().is_some_and(|l| l.contains_key(n)) {
                     return false;
                 }
                 // `ev == null` compares event identities.
@@ -1065,7 +1072,15 @@ impl Simulator {
         if self.is_associative_array(&name) {
             let keys = self.assoc_top_level_keys_shared(&name);
             let found = handles
-                .then(|| keys.iter().find(|k| live(self, &format!("{name}[{k}]"))))
+                .then(|| {
+                    keys.iter().find(|k| {
+                        self.assoc_get_by_canon(&name, k)
+                            .and_then(|v| v.to_u64())
+                            .is_some_and(|h| {
+                                h != 0 && self.heap.get(h as usize).is_some_and(|o| o.is_some())
+                            })
+                    })
+                })
                 .flatten();
             let Some(key) = found.or(keys.first()) else {
                 return zero();
@@ -1292,7 +1307,7 @@ impl Simulator {
                     self.module
                         .signals
                         .get(name)
-                        .and_then(|s| s.type_name.clone())
+                        .and_then(|s| s.type_name.as_deref().cloned())
                 })
                 .or_else(|| {
                     self.signal_name_to_id

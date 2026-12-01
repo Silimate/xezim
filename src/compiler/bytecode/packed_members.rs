@@ -13,7 +13,7 @@ impl<'a> BytecodeCompiler<'a> {
         &self,
         hier: &HierarchicalIdentifier,
     ) -> Option<(usize, u32, u32)> {
-        let fields_map = self.packed_struct_fields?;
+        let fields_map = self.packed_struct_layouts?;
         if hier.path.len() < 2 || hier.path.iter().any(|s| !s.selects.is_empty()) {
             return None;
         }
@@ -37,15 +37,19 @@ impl<'a> BytecodeCompiler<'a> {
                 continue;
             };
             // Field layout is keyed by both the bare and scope-qualified base name.
-            let Some(fields) = fields_map.get(base.as_str()).or_else(|| {
-                self.scope_hint
-                    .as_ref()
-                    .and_then(|sc| fields_map.get(&format!("{}.{}", sc, base)))
-            }) else {
+            let Some(layout) = fields_map
+                .get(base.as_str())
+                .or_else(|| {
+                    self.scope_hint
+                        .as_ref()
+                        .and_then(|sc| fields_map.get(&format!("{}.{}", sc, base)))
+                })
+                .filter(|l| !l.is_mixed)
+            else {
                 continue;
             };
-            if let Some((_, off, w)) = fields.iter().find(|(m, _, _)| *m == member) {
-                return Some((base_id, *off, *w));
+            if let Some(f) = layout.get(&member) {
+                return Some((base_id, f.offset, f.width));
             }
         }
         None
@@ -63,7 +67,7 @@ impl<'a> BytecodeCompiler<'a> {
         &self,
         lhs: &Expression,
     ) -> Option<(usize, String, String, u32, u32)> {
-        let fields_map = self.packed_struct_fields?;
+        let fields_map = self.packed_struct_layouts?;
         // A local of the frame (a function's own struct) shadows a module
         // signal of the same name; it is not this signal's layout.
         if self.frame_bound_target(lhs) {
@@ -133,13 +137,13 @@ impl<'a> BytecodeCompiler<'a> {
             else {
                 continue;
             };
-            let Some(fields) = fields_map.get(key.as_str()) else {
+            let Some(layout) = fields_map.get(key.as_str()).filter(|l| !l.is_mixed) else {
                 continue;
             };
-            if let Some(&(_, off, w)) = fields.iter().find(|(m, _, _)| *m == member)
-                && w > 0
+            if let Some(f) = layout.get(&member)
+                && f.width > 0
             {
-                return Some((base_id, key, member, off, w));
+                return Some((base_id, key, member, f.offset, f.width));
             }
         }
         None
@@ -186,6 +190,11 @@ impl<'a> BytecodeCompiler<'a> {
             ExprKind::Number(n) => Self::exact_index_value(&self.eval_number_static(n)?),
             ExprKind::Ident(h) if h.path.len() == 1 && h.path[0].selects.is_empty() => {
                 let name = h.path[0].name.name.as_str();
+                if h.root.is_none()
+                    && let Some(v) = self.local_const_vars.get(name)
+                {
+                    return Self::exact_index_value(v);
+                }
                 if let Some(&v) = self.const_var_binds.get(name) {
                     return Some(v as i64);
                 }
@@ -211,17 +220,15 @@ impl<'a> BytecodeCompiler<'a> {
         }
     }
 
-    /// Resolve a packed-struct container and clone its flattened field layout.
-    /// The clone keeps later instruction emission free to mutably borrow the
-    /// compiler without retaining a borrow into elaboration metadata.
+    /// Resolve a packed-struct container and return its interned field layout.
     pub(super) fn packed_struct_layout_for_hier(
         &self,
         hier: &HierarchicalIdentifier,
-    ) -> Option<(String, Vec<(String, u32, u32)>)> {
+    ) -> Option<(String, Arc<super::super::struct_layout::StructLayout>)> {
         if hier.path.iter().any(|s| !s.selects.is_empty()) {
             return None;
         }
-        let fields_map = self.packed_struct_fields?;
+        let fields_map = self.packed_struct_layouts?;
         let raw = Self::hier_raw_name(hier);
         let mut candidates = Vec::with_capacity(3);
         candidates.push(raw.clone());
@@ -234,8 +241,8 @@ impl<'a> BytecodeCompiler<'a> {
             candidates.push(leaf.name.name.clone());
         }
         for candidate in candidates {
-            if let Some(fields) = fields_map.get(candidate.as_str()) {
-                return Some((candidate, fields.clone()));
+            if let Some(layout) = fields_map.get(candidate.as_str()).filter(|l| !l.is_mixed) {
+                return Some((candidate, Arc::clone(layout)));
             }
         }
         None
@@ -250,7 +257,7 @@ impl<'a> BytecodeCompiler<'a> {
         RegId,
         String,
         HierarchicalIdentifier,
-        Vec<(String, u32, u32)>,
+        Arc<super::super::struct_layout::StructLayout>,
     )> {
         let mut unwrapped = expr;
         while let ExprKind::Paren(inner) = &unwrapped.kind {
@@ -272,9 +279,9 @@ impl<'a> BytecodeCompiler<'a> {
             return None;
         }
         let hier = hier.clone();
-        let (key, fields) = self.packed_struct_layout_for_hier(&hier)?;
+        let (key, layout) = self.packed_struct_layout_for_hier(&hier)?;
         let value = self.compile_expr(unwrapped, 0)?;
-        Some((value, key, hier, fields))
+        Some((value, key, hier, layout))
     }
 
     /// The flattened member layout of a packed-struct formal, computed as the
@@ -630,14 +637,15 @@ impl<'a> BytecodeCompiler<'a> {
         let ExprKind::MemberAccess { expr: root, member } = &cur.kind else {
             return None;
         };
-        let (root_value, root_key, hier, fields) = self.compile_packed_struct_value(root)?;
-        let &(_, field_offset, field_w) = fields.iter().find(|(n, _, _)| n == &member.name)?;
+        let (root_value, root_key, hier, layout) = self.compile_packed_struct_value(root)?;
+        let f = layout.get(&member.name)?;
+        let (field_offset, field_w) = (f.offset, f.width);
         let all_dims = self.packed_full_dims?;
         let dims: Vec<(i64, i64)> = self
             .packed_member_keys(&root_key, &hier, &member.name)
             .iter()
             .find_map(|k| all_dims.get(k.as_str()))?
-            .clone();
+            .to_vec();
         let counts: Vec<i64> = dims.iter().map(|(l, r)| (l - r).abs() + 1).collect();
         if idx_exprs.len() > dims.len() || counts.iter().product::<i64>() != i64::from(field_w) {
             return None;
@@ -755,20 +763,20 @@ impl<'a> BytecodeCompiler<'a> {
                 member: m1,
             } = &mid.kind
         {
-            let (v, key, hier, fields) = self.compile_packed_struct_value(r2)?;
-            let &(_, m1_off, _) = fields.iter().find(|(n, _, _)| n == &m1.name)?;
+            let (v, key, hier, layout) = self.compile_packed_struct_value(r2)?;
+            let m1_off = layout.get(&m1.name)?.offset;
             let (stride1, dim1) = self.packed_member_array_shape(&key, &hier, &m1.name)?;
             let elem = self.emit_packed_member_slice(v, idx1, dim1, stride1, m1_off, stride1)?;
-            let (_, mem_off, _) = Self::elem_zero_field(&fields, &m1.name, &member.name, stride1)?;
+            let (_, mem_off, _) = Self::elem_zero_field(&layout, &m1.name, &member.name, stride1)?;
             let rel = mem_off.checked_sub(m1_off)?;
             let nested = format!("{}.{}", m1.name, member.name);
             let (elem_w, dim2) = self.packed_member_array_shape(&key, &hier, &nested)?;
             return self.emit_packed_member_slice(elem, index, dim2, elem_w, rel, elem_w);
         }
-        let (root_value, root_key, hier, fields) = self.compile_packed_struct_value(root)?;
-        let (_, field_offset, _) = fields.iter().find(|(name, _, _)| name == &member.name)?;
+        let (root_value, root_key, hier, layout) = self.compile_packed_struct_value(root)?;
+        let field_offset = layout.get(&member.name)?.offset;
         let (elem_w, dim) = self.packed_member_array_shape(&root_key, &hier, &member.name)?;
-        self.emit_packed_member_slice(root_value, index, dim, elem_w, *field_offset, elem_w)
+        self.emit_packed_member_slice(root_value, index, dim, elem_w, field_offset, elem_w)
     }
 
     /// Compile `container.array_member[index].field` using the flattened
@@ -799,10 +807,10 @@ impl<'a> BytecodeCompiler<'a> {
         let ExprKind::MemberAccess { expr: root, member } = &base.kind else {
             return None;
         };
-        let (root_value, root_key, hier, fields) = self.compile_packed_struct_value(root)?;
+        let (root_value, root_key, hier, layout) = self.compile_packed_struct_value(root)?;
         let (elem_w, dim) = self.packed_member_array_shape(&root_key, &hier, &member.name)?;
         let (_, field_offset, field_width) =
-            Self::elem_zero_field(&fields, &member.name, leaf, elem_w)?;
+            Self::elem_zero_field(&layout, &member.name, leaf, elem_w)?;
         self.emit_packed_member_slice(root_value, index, dim, elem_w, field_offset, field_width)
     }
 
@@ -815,23 +823,30 @@ impl<'a> BytecodeCompiler<'a> {
     /// is the most significant element, so the leaf's offset is reduced to
     /// its place within one `stride`-bit element above the member's base.
     fn elem_zero_field(
-        fields: &[(String, u32, u32)],
+        layout: &super::super::struct_layout::StructLayout,
         member: &str,
         leaf: &str,
         stride: u32,
     ) -> Option<(String, u32, u32)> {
         let rel = format!("{}.{}", member, leaf);
-        let per_elem = format!("{}[0].{}", member, leaf);
-        let (name, off, w) = fields
-            .iter()
-            .find(|(name, _, _)| name == &rel || name == &per_elem)
-            .cloned()?;
-        match fields.iter().find(|(n, _, _)| n == member) {
-            Some(&(_, base, _)) if stride > 0 && off >= base => {
-                Some((name, base + (off - base) % stride, w))
-            }
-            _ => Some((name, off, w)),
+        if let Some(f) = layout.get(&rel) {
+            let off = match layout.get(member) {
+                Some(b) if stride > 0 && f.offset >= b.offset => {
+                    b.offset + (f.offset - b.offset) % stride
+                }
+                _ => f.offset,
+            };
+            return Some((rel, off, f.width));
         }
+        let per_elem = format!("{}[0].{}", member, leaf);
+        let f = layout.get(&per_elem)?;
+        let off = match layout.get(member) {
+            Some(b) if stride > 0 && f.offset >= b.offset => {
+                b.offset + (f.offset - b.offset) % stride
+            }
+            _ => f.offset,
+        };
+        Some((per_elem, off, f.width))
     }
 
     /// `<path>.<member>[i].<leaf>` where the container and member arrive as
@@ -854,9 +869,9 @@ impl<'a> BytecodeCompiler<'a> {
         for seg in &mut bare.path {
             seg.selects.clear();
         }
-        let (root_key, fields) = self.packed_struct_layout_for_hier(&bare)?;
+        let (root_key, layout) = self.packed_struct_layout_for_hier(&bare)?;
         let (elem_w, dim) = self.packed_member_array_shape(&root_key, &bare, member)?;
-        let (_, field_offset, field_width) = Self::elem_zero_field(&fields, member, leaf, elem_w)?;
+        let (_, field_offset, field_width) = Self::elem_zero_field(&layout, member, leaf, elem_w)?;
         let root = if root_hier.path.iter().any(|s| !s.selects.is_empty()) {
             let e = Expression::new(ExprKind::Ident(root_hier.clone()), root_hier.span);
             self.compile_expr(&e, 0)?
@@ -997,7 +1012,7 @@ impl<'a> BytecodeCompiler<'a> {
     /// memory cell. A bracket in an indexed instance prefix is not a cell.
     pub(super) fn packed_shape_at<'t, T>(
         &self,
-        table: &'t HashMap<String, T>,
+        table: &'t xezim_core::shared_names::SharedNameMap<T>,
         name: &str,
     ) -> Option<&'t T> {
         table.get(name).or_else(|| {
@@ -1010,6 +1025,21 @@ impl<'a> BytecodeCompiler<'a> {
         })
     }
 
+    pub(super) fn packed_dims_at<'t>(
+        &self,
+        table: &'t xezim_core::shared_names::SharedSliceMap<(i64, i64)>,
+        name: &str,
+    ) -> Option<&'t [(i64, i64)]> {
+        table.get(name).map(|d| d.as_slice()).or_else(|| {
+            let (base, idx) = name.strip_suffix(']')?.rsplit_once('[')?;
+            let shape = table.get(base)?;
+            let idx = idx.parse::<i64>().ok()?;
+            let &(lo, hi, _) = self.arrays.get(base)?;
+            ((lo.min(hi)..=lo.max(hi)).contains(&idx) && self.signal_name_to_id.contains_key(name))
+                .then_some(shape.as_slice())
+        })
+    }
+
     /// Declared packed dimensions of `hier`: exact name, then the name under
     /// the current instance scope, then — for a SINGLE-segment name only —
     /// the bare leaf. A multi-segment name (a struct member, a hierarchical
@@ -1018,7 +1048,7 @@ impl<'a> BytecodeCompiler<'a> {
     pub(super) fn packed_full_dims_of(
         &self,
         hier: &HierarchicalIdentifier,
-    ) -> Option<&'a Vec<(i64, i64)>> {
+    ) -> Option<&'a [(i64, i64)]> {
         let raw = Self::hier_raw_cow(hier);
         let m = self.packed_full_dims?;
         // §23.6 / §7.4.1: absolute names use the same top-prefix
@@ -1027,18 +1057,20 @@ impl<'a> BytecodeCompiler<'a> {
             .and_then(|top| raw.strip_prefix(top.as_str()).and_then(|s| s.strip_prefix('.')));
         let rooted = hier.root.is_some() || top_rest.is_some();
         let raw = top_rest.unwrap_or(raw.as_ref());
-        self.packed_shape_at(m, raw)
+        self.packed_dims_at(m, raw)
             .or_else(|| {
                 if rooted { return None; }
                 self.scope_hint
                     .as_ref()
-                    .and_then(|sc| with_dotted(sc, &raw, |k| m.get(k)))
+                    .and_then(|sc| with_dotted(sc, &raw, |k| m.get(k).map(|d| d.as_slice())))
             })
             .or_else(|| {
                 if hier.path.len() != 1 {
                     return None;
                 }
-                hier.path.last().and_then(|s| m.get(s.name.name.as_str()))
+                hier.path
+                    .last()
+                    .and_then(|s| m.get(s.name.name.as_str()).map(|d| d.as_slice()))
             })
     }
 
@@ -1157,13 +1189,12 @@ impl<'a> BytecodeCompiler<'a> {
         &self,
         hier: &HierarchicalIdentifier,
     ) -> Option<(usize, String, String, u32, u32)> {
-        let fields_tbl = self.packed_struct_fields?;
+        let fields_tbl = self.packed_struct_layouts?;
         if hier.root.is_some() || hier.path.iter().any(|s| !s.selects.is_empty()) {
             return None;
         }
         let raw = Self::hier_raw_name(hier);
-        let splits: Vec<usize> = raw.match_indices('.').map(|(i, _)| i).collect();
-        for &dot in splits.iter().rev() {
+        for (dot, _) in raw.rmatch_indices('.') {
             let (base, member) = (&raw[..dot], &raw[dot + 1..]);
             let scoped = self
                 .scope_hint
@@ -1176,10 +1207,15 @@ impl<'a> BytecodeCompiler<'a> {
             }) else {
                 continue;
             };
-            let Some(layout) = fields_tbl.get(&key).or_else(|| fields_tbl.get(base)) else {
+            let Some(layout) = fields_tbl
+                .get(&key)
+                .or_else(|| fields_tbl.get(base))
+                .filter(|l| !l.is_mixed)
+            else {
                 continue;
             };
-            if let Some(&(_, off, w)) = layout.iter().find(|(m, _, _)| m == member) {
+            if let Some(f) = layout.get(member) {
+                let (off, w) = (f.offset, f.width);
                 // A nested member is compiled only when its declared sign is
                 // known (§7.2.1); otherwise it keeps the interpreter's path.
                 if w == 0
@@ -1233,7 +1269,9 @@ impl<'a> BytecodeCompiler<'a> {
             if self
                 .packed_full_dims
                 .and_then(|m| {
-                    scoped.and_then(|q| self.packed_shape_at(m, q)).or_else(|| self.packed_shape_at(m, raw))
+                    scoped
+                        .and_then(|q| self.packed_dims_at(m, q))
+                        .or_else(|| self.packed_dims_at(m, raw))
                 })
                 .is_some_and(|dims| dims.len() > 1)
             {
@@ -1335,27 +1373,50 @@ impl<'a> BytecodeCompiler<'a> {
         depth == Some(selects)
     }
 
-    /// §6.11.2: can a range store into the packed container `var` (signal
-    /// `id`) skip the 2-state conversion? A 2-state variable stores x/z as 0
-    /// across its whole value on the interpreter's path, which a range store
-    /// does not do, so the compiled store is taken only when neither the
-    /// runtime's mark for the signal nor its declared type is 2-state. Without
-    /// the runtime table the answer is no, which keeps the interpreter.
-    pub(super) fn packed_container_four_state(&self, id: usize, var: &str) -> bool {
-        let Some(marks) = self.signal_two_state else {
-            return false;
-        };
+    /// §6.11.2, §7.2.1: whether a static member-path store (`member` of
+    /// packed container `var`, signal `id`) must coerce x/z bits to 0 (`Some(true)`
+    /// for 2-state container or 2-state member, `Some(false)` for 4-state
+    /// member). Returns `None` when runtime 2-state tracking is absent or the
+    /// member path cannot be resolved cleanly against a packed struct layout.
+    pub(super) fn packed_member_store_two_state(
+        &self,
+        id: usize,
+        var: &str,
+        member: &str,
+    ) -> Option<bool> {
+        let marks = self.signal_two_state?;
         if marks.get(id).copied().unwrap_or(true) {
-            return false;
+            return Some(true);
         }
         let (Some(decls), Some(types)) = (self.var_decl_types, self.typedef_types) else {
-            return true;
+            return Some(false);
         };
         let leaf = var.rsplit_once('.').map_or(var, |(_, leaf)| leaf);
-        decls
-            .get(var)
-            .or_else(|| decls.get(leaf))
-            .is_none_or(|dt| !crate::compiler::elaborate::is_type_two_state_resolved(dt, types))
+        let Some(mut dt) = decls.get(var).or_else(|| decls.get(leaf)) else {
+            return Some(false);
+        };
+        if crate::compiler::elaborate::is_type_two_state_resolved(dt, types) {
+            return Some(true);
+        }
+        for segment in member.split('.') {
+            let field = segment.split('[').next().unwrap_or(segment);
+            let crate::ast::types::DataType::Struct(su) =
+                crate::compiler::elaborate::resolve_typedef_chain(dt, types)
+            else {
+                return None;
+            };
+            if !su.packed {
+                return None;
+            }
+            dt = &su
+                .members
+                .iter()
+                .find(|m| m.declarators.iter().any(|d| d.name.name == field))?
+                .data_type;
+        }
+        Some(crate::compiler::elaborate::is_type_two_state_resolved(
+            dt, types,
+        ))
     }
 
     /// §7.2.1, §6.11.3: the signedness of `member` (a dotted path) of the

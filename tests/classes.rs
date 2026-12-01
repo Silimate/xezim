@@ -29,6 +29,8 @@ mod blocking_task_super_nested_module;
 mod static_collection_initializers;
 #[path = "classes/nested_member_elem_write.rs"]
 mod nested_member_elem_write;
+#[path = "classes/forward_class_dyn_array_element_new.rs"]
+mod forward_class_dyn_array_element_new;
 #[path = "classes/global_class_assert_else_block_local.rs"]
 mod global_class_assert_else_block_local;
 #[path = "classes/assert_action_block_local_visibility.rs"]
@@ -243,6 +245,8 @@ mod compiled_method_ref_formals;
 mod class_member_ref_alias;
 #[path = "classes/ref_formal_array_of_collections_row.rs"]
 mod ref_formal_array_of_collections_row;
+#[path = "classes/ref_formal_local_collection_row.rs"]
+mod ref_formal_local_collection_row;
 #[path = "classes/compiled_method_string_members.rs"]
 mod compiled_method_string_members;
 
@@ -386,12 +390,20 @@ mod covergroup_cross_bins;
 mod covergroup_illegal_bins;
 #[path = "classes/covergroup_implicit_names.rs"]
 mod covergroup_implicit_names;
+#[path = "classes/covergroup_cross_implicit_points.rs"]
+mod covergroup_cross_implicit_points;
+#[path = "classes/covergroup_cross_with_warning.rs"]
+mod covergroup_cross_with_warning;
 #[path = "classes/covergroup_options.rs"]
 mod covergroup_options;
+#[path = "classes/covergroup_class_options.rs"]
+mod covergroup_class_options;
 #[path = "classes/covergroup_placement.rs"]
 mod covergroup_placement;
 #[path = "classes/covergroup_queries.rs"]
 mod covergroup_queries;
+#[path = "classes/covergroup_real_bin_intervals.rs"]
+mod covergroup_real_bin_intervals;
 #[path = "classes/covergroup_real_bins.rs"]
 mod covergroup_real_bins;
 #[path = "classes/covergroup_sample_args.rs"]
@@ -1396,3 +1408,42 @@ mod class_row_replication_once;
 mod inherited_packed_typedef_width;
 #[path = "classes/factory_specialization_in_child.rs"]
 mod factory_specialization_in_child;
+#[path = "classes/randomize_signed_modulo_elements.rs"]
+mod randomize_signed_modulo_elements;
+
+
+#[path = "classes/waiting_vif_formal_name_reuse_1478.rs"]
+mod waiting_vif_formal_name_reuse_1478;
+
+
+
+
+#[path = "classes/imported_enum_over_unit_parameter.rs"]
+mod imported_enum_over_unit_parameter;
+
+#[path = "classes/property_pattern_element_context.rs"]
+mod property_pattern_element_context;
+
+
+#[path = "classes/class_collection_member_index_write.rs"]
+mod class_collection_member_index_write;
+
+#[path = "classes/class_scoped_blocking_task.rs"]
+mod class_scoped_blocking_task;
+#[path = "classes/class_array_packed_member_select.rs"]
+mod class_array_packed_member_select;
+
+#[path = "classes/param_static_collections.rs"]
+mod param_static_collections;
+
+#[path = "classes/inherited_packed_typedef_cousins.rs"]
+mod inherited_packed_typedef_cousins;
+
+#[path = "classes/indexed_compare_dispatch.rs"]
+mod indexed_compare_dispatch;
+#[path = "classes/static_collection_member_scope.rs"]
+mod static_collection_member_scope;
+#[path = "classes/undeclared_class_member.rs"]
+mod undeclared_class_member;
+#[path = "classes/review_undeclared_class_member.rs"]
+mod review_undeclared_class_member;

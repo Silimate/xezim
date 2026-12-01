@@ -126,7 +126,7 @@ thread_local! {
         const { RefCell::new(Vec::new()) };
     /// Source span of the system task call statement being executed; read
     /// back when that task turns out to be a registered `$systf`.
-    static TASK_CALL_SPAN: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+    static TASK_CALL_SPAN: Cell<(u32, u32)> = const { Cell::new((0, 0)) };
 }
 
 /// Remember the span of the system-task statement about to execute.
@@ -154,7 +154,12 @@ pub(super) fn systf_site(sim: &Simulator, name: &str, span: crate::ast::Span) ->
     } else {
         sim.current_scope.clone()
     };
-    let key = (name.to_string(), span.start, span.end, scope);
+    let key = (
+        name.to_string(),
+        span.start as usize,
+        span.end as usize,
+        scope,
+    );
     SITES.with(|t| {
         let mut t = t.borrow_mut();
         let next = t.sites.len();
@@ -529,7 +534,7 @@ pub(super) fn cell_signed(sim: &Simulator, id: usize) -> bool {
     }
 }
 
-fn cell_real(sim: &Simulator, id: usize) -> bool {
+pub(super) fn cell_real(sim: &Simulator, id: usize) -> bool {
     !is_packed_id(id) && sim.signal_real.get(id).copied().unwrap_or(false)
 }
 
@@ -562,7 +567,9 @@ fn deposit(sim: &mut Simulator, id: usize, value: Value) {
 /// told (§38.35) — no wake-ups, no value-change callbacks.
 fn deposit_quiet(sim: &mut Simulator, id: usize, value: Value) {
     if is_packed_id(id) {
-        sim.packed.write(id, &value);
+        if sim.packed.write(id, &value) {
+            sim.note_packed_seg_dirty(id);
+        }
         return;
     }
     write_sig!(sim, id, value);
@@ -1076,7 +1083,7 @@ fn array_dims(sim: &Simulator, base: &str) -> Option<Vec<(i64, i64)>> {
                 if d.len() == norm.len()
                     && d.iter().zip(&norm).all(|(&a, &b)| dim_len(a) == dim_len(b)) =>
             {
-                d.clone()
+                d.to_vec()
             }
             _ => norm,
         }
@@ -1127,6 +1134,25 @@ fn element_id(sim: &Simulator, view: &ArrayView, idx: &[i64]) -> Option<usize> {
         if let Some(&(first, lo, hi)) = sim.array_first_id.get(view.base.as_str()) {
             let i = idx[0];
             return (i >= lo && i <= hi).then(|| first + (i - lo) as usize);
+        }
+    }
+    if view.dims.len() >= 2 {
+        if let Some((first, shape)) = sim.array_nd_first_id.get(view.base.as_str()) {
+            if shape.len() == idx.len() {
+                let mut off = 0usize;
+                let mut ok = true;
+                for (&i, &(lo, hi)) in idx.iter().zip(shape.iter()) {
+                    if i < lo || i > hi {
+                        ok = false;
+                        break;
+                    }
+                    let span = (hi - lo + 1) as usize;
+                    off = off * span + (i - lo) as usize;
+                }
+                if ok {
+                    return Some(*first + off);
+                }
+            }
         }
     }
     let mut name = view.base.clone();
@@ -1184,7 +1210,7 @@ fn packed_dims(sim: &Simulator, decl: &str, w: u32) -> Vec<(i64, i64)> {
     use xezim_core::ast::types::{DataType, PackedDimension};
     if let Some(d) = sim.module.packed_full_dims.get(decl) {
         if d.iter().map(|&x| dim_len(x)).product::<usize>() == w as usize {
-            return d.clone();
+            return d.to_vec();
         }
     }
     if let Some(&(lo, hi)) = sim.module.ascending_packed.get(decl) {
@@ -1855,7 +1881,7 @@ fn delay_obj_def(sim: &Simulator, obj: &DelayObj) -> String {
             .instances
             .iter()
             .find(|i| i.path == scope)
-            .map_or_else(|| sim.module.name.clone(), |i| i.def_name.clone())
+            .map_or_else(|| sim.module.name.clone(), |i| i.def_name.to_string())
     };
     match obj {
         DelayObj::Net(id) | DelayObj::ModPath(id, _) | DelayObj::InterMod(id) => {
@@ -1968,6 +1994,7 @@ fn set_net_delays(
                 CombItem::ContAssign { .. }
                 | CombItem::DirectCopy { .. }
                 | CombItem::FastDirectCopy { .. }
+                | CombItem::BulkArrayCopy { .. }
                 | CombItem::FusedGate { .. } => {}
                 _ => {
                     return Err(

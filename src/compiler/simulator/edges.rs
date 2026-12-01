@@ -14,14 +14,15 @@ pub(super) struct EdgeBatch {
 }
 
 impl EdgeBatch {
-    pub(super) fn build(blocks: &[usize], block_count: usize) -> Vec<Self> {
+    pub(super) fn build(blocks: &[u32], block_count: usize) -> Box<[Self]> {
         // Preserve scalar accounting for duplicate sensitivity terms and keep
         // short fanouts on the cheaper per-member path.
         if blocks.len() < 32 || !blocks.windows(2).all(|pair| pair[0] < pair[1]) {
-            return Vec::new();
+            return Box::default();
         }
         let mut batches: Vec<Self> = Vec::new();
         for &block in blocks {
+            let block = block as usize;
             let start = (block & !7).min(block_count - 8);
             if batches.last().is_none_or(|batch| batch.start != start) {
                 batches.push(Self { start, members: 0 });
@@ -30,9 +31,9 @@ impl EdgeBatch {
         }
         // A sparse list wastes the word loads and mask iteration.
         if batches.len() <= blocks.len() / 4 {
-            batches
+            batches.into_boxed_slice()
         } else {
-            Vec::new()
+            Box::default()
         }
     }
 
@@ -71,7 +72,7 @@ mod edge_batch_tests {
 
     #[test]
     fn dense_fanout_preserves_scalar_order_and_skip_count() {
-        let blocks: Vec<_> = (0..16).chain(19..43).collect();
+        let blocks: Vec<u32> = (0..16).chain(19..43).collect();
         let batches = EdgeBatch::build(&blocks, 43);
         assert!(!batches.is_empty());
         let mut flags = [0; 43];
@@ -96,9 +97,9 @@ mod edge_batch_tests {
 
     #[test]
     fn sparse_and_duplicate_fanouts_use_scalar_path() {
-        let sparse: Vec<_> = (0..32).map(|block| block * 8).collect();
+        let sparse: Vec<u32> = (0..32).map(|block| block * 8).collect();
         assert!(EdgeBatch::build(&sparse, 256).is_empty());
-        let mut duplicate: Vec<_> = (0..32).collect();
+        let mut duplicate: Vec<u32> = (0..32).collect();
         duplicate.insert(8, 7);
         assert!(EdgeBatch::build(&duplicate, 32).is_empty());
     }
@@ -335,7 +336,7 @@ impl Simulator {
             .module
             .instances
             .iter()
-            .filter(|i| self.module.interfaces.contains(&i.def_name))
+            .filter(|i| self.module.interfaces.contains(i.def_name.as_str()))
             .map(|i| i.path.as_str())
             .collect();
         let port_step = |formal: &str| -> u8 {
@@ -516,7 +517,7 @@ impl Simulator {
             .map(|c| self.name_resolve_hint.replace(c.scope.clone()));
         for (i, sid) in waiter.resolved_sensitivities.iter().enumerate() {
             let (pv, px) = waiter.captured_prev[i];
-            let pw = waiter.captured_prev_wide[i].as_ref();
+            let pw = waiter.captured_prev_wide.get(i).and_then(|o| o.as_ref());
             if !self.term_fires(sid, pv, px, pw) {
                 continue;
             }
@@ -636,6 +637,11 @@ impl Simulator {
             for (i, sid) in waiter.resolved_sensitivities.iter().enumerate() {
                 waiter.captured_prev[i] = self.term_raw_bits(sid.signal_id);
                 if let Some(v) = self.term_wide_value(sid.signal_id) {
+                    if waiter.captured_prev_wide.len() < waiter.resolved_sensitivities.len() {
+                        waiter
+                            .captured_prev_wide
+                            .resize(waiter.resolved_sensitivities.len(), None);
+                    }
                     waiter.captured_prev_wide[i] = Some(v);
                 }
             }
@@ -667,15 +673,28 @@ impl Simulator {
             let fixed = terms.iter().take_while(|t| !t.cell).count();
             self.resolve_cell_terms(&mut terms);
             w.captured_prev.truncate(fixed);
-            w.captured_prev_wide.truncate(fixed);
             w.arm_bits.truncate(fixed);
-            w.guard_prev.truncate(fixed);
+            if !w.captured_prev_wide.is_empty() {
+                w.captured_prev_wide.truncate(fixed);
+            }
+            if !w.guard_prev.is_empty() {
+                w.guard_prev.truncate(fixed);
+            }
             for t in &terms[fixed..] {
                 let bits = self.term_raw_bits(t.signal_id);
                 w.captured_prev.push(bits);
                 w.arm_bits.push(bits);
-                w.captured_prev_wide.push(self.term_wide_value(t.signal_id));
-                w.guard_prev.push(None);
+                let wide = self.term_wide_value(t.signal_id);
+                if wide.is_some() || !w.captured_prev_wide.is_empty() {
+                    if w.captured_prev_wide.is_empty() {
+                        w.captured_prev_wide
+                            .resize(w.captured_prev.len() - 1, None);
+                    }
+                    w.captured_prev_wide.push(wide);
+                }
+                if !w.guard_prev.is_empty() {
+                    w.guard_prev.push(None);
+                }
             }
             w.resolved_sensitivities = terms;
         }
@@ -684,6 +703,9 @@ impl Simulator {
             let Some(e) = w.resolved_sensitivities[i].value_of.as_ref() else {
                 continue;
             };
+            if w.guard_prev.len() < w.resolved_sensitivities.len() {
+                w.guard_prev.resize(w.resolved_sensitivities.len(), None);
+            }
             w.guard_prev[i] = Some(self.event_value_snapshot(e, &mut last));
         }
     }
@@ -808,7 +830,7 @@ impl Simulator {
             if !self.clocking_meta.contains_key("__xz_default_clocking") {
                 let (ec, cid) = Self::sampled_site_lookup(
                     &self.sampled_site_clock,
-                    expr.span.start,
+                    expr.span.start as usize,
                     self.activation_scope.borrow().as_deref().unwrap_or(""),
                     !self.sampled_registering,
                 )?;
@@ -827,7 +849,7 @@ impl Simulator {
         }
         let clk_id = clk_id?;
         let operand = args.first()?.clone();
-        let site = expr.span.start;
+        let site = expr.span.start as usize;
         let widx = self.sampled_watch_for(
             site,
             &operand,
@@ -1015,6 +1037,7 @@ impl Simulator {
                     Self::sva_stmt_names(s, all, out);
                 }
             }
+            SK::ForeachTail(ft) => Self::sva_stmt_names(&ft.body, all, out),
             SK::For { body, .. }
             | SK::While { body, .. }
             | SK::DoWhile { body, .. }
@@ -1022,7 +1045,6 @@ impl Simulator {
             | SK::Forever { body }
             | SK::ForeverTail { body }
             | SK::Foreach { body, .. }
-            | SK::ForeachTail { body, .. }
             | SK::RsAction { body } => Self::sva_stmt_names(body, all, out),
             _ => {}
         }
@@ -1067,6 +1089,7 @@ impl Simulator {
                     Self::sva_stmt_clocks(s, out);
                 }
             }
+            SK::ForeachTail(ft) => Self::sva_stmt_clocks(&ft.body, out),
             SK::For { body, .. }
             | SK::While { body, .. }
             | SK::DoWhile { body, .. }
@@ -1074,7 +1097,6 @@ impl Simulator {
             | SK::Forever { body }
             | SK::ForeverTail { body }
             | SK::Foreach { body, .. }
-            | SK::ForeachTail { body, .. }
             | SK::RsAction { body } => Self::sva_stmt_clocks(body, out),
             _ => {}
         }
@@ -1523,7 +1545,7 @@ impl Simulator {
                     "$rose" | "$fell" | "$stable" | "$changed" | "$past"
                 ) =>
             {
-                out.push(e.span.start);
+                out.push(e.span.start as usize);
                 for a in args {
                     Self::collect_sampled_sites_expr(a, out);
                 }
@@ -1792,7 +1814,7 @@ impl Simulator {
         } else if self.module.arrays_2d.contains_key(name)
             || self.module.arrays_nd.contains_key(name)
         {
-            self.module.unpacked_decl_dims.get(name)?.clone()
+            self.module.unpacked_decl_dims.get(name)?.to_vec()
         } else {
             return None;
         };
@@ -2612,7 +2634,7 @@ impl Simulator {
                     );
                 } else {
                     for &block_idx in &fanout.posedge {
-                        dispatch_block!(block_idx, EdgeKind::Posedge);
+                        dispatch_block!(block_idx as usize, EdgeKind::Posedge);
                     }
                 }
             }
@@ -2627,19 +2649,19 @@ impl Simulator {
                     );
                 } else {
                     for &block_idx in &fanout.negedge {
-                        dispatch_block!(block_idx, EdgeKind::Negedge);
+                        dispatch_block!(block_idx as usize, EdgeKind::Negedge);
                     }
                 }
             }
             if fires_any {
                 for &block_idx in &fanout.anyedge {
-                    dispatch_block!(block_idx, EdgeKind::AnyEdge);
+                    dispatch_block!(block_idx as usize, EdgeKind::AnyEdge);
                 }
             }
             // §9.4.2 `@(edge x)`: an LSB posedge OR negedge (not any change).
             if fires_pos || fires_neg {
                 for &block_idx in &fanout.lsbedge {
-                    dispatch_block!(block_idx, EdgeKind::LsbEdge);
+                    dispatch_block!(block_idx as usize, EdgeKind::LsbEdge);
                 }
             }
             if woke_any && stats_on && sid < self.sensitivity_trigger_count.len() {
@@ -3104,18 +3126,37 @@ impl Simulator {
             }
 
             // Separate into parallel-eligible and sequential blocks
+            const PAR_CAL_TICKS: u32 = 64;
+            let use_partition =
+                self.edge_block_partition_count > 0 && !self.edge_block_partition.is_empty();
+            // The serial executor preserves block order and avoids chunk allocation.
+            let parallel_disabled = parallel_disabled_by_env()
+                || (parallel_serialize_enabled()
+                    && !use_partition
+                    && !env_is_one_cached!("XEZIM_FORCE_PARALLEL"));
             let mut parallel_blocks = std::mem::take(&mut self.edge_parallel_work);
             let mut sequential_blocks = std::mem::take(&mut self.edge_sequential_work);
             parallel_blocks.clear();
             sequential_blocks.clear();
             let mut parallel_insn_count = 0usize;
-            for &bi in &triggered {
-                if bi < self.edge_block_parallel.len() && self.edge_block_parallel[bi] {
-                    parallel_insn_count +=
-                        self.edge_block_insn_len.get(bi).copied().unwrap_or(0) as usize;
-                    parallel_blocks.push(bi);
-                } else {
-                    sequential_blocks.push(bi);
+            if parallel_disabled {
+                let par_len = self.edge_block_parallel.len();
+                for &bi in &triggered {
+                    if bi < par_len && self.edge_block_parallel[bi] {
+                        parallel_blocks.push(bi);
+                    } else {
+                        sequential_blocks.push(bi);
+                    }
+                }
+            } else {
+                for &bi in &triggered {
+                    if bi < self.edge_block_parallel.len() && self.edge_block_parallel[bi] {
+                        parallel_insn_count +=
+                            self.edge_block_insn_len.get(bi).copied().unwrap_or(0) as usize;
+                        parallel_blocks.push(bi);
+                    } else {
+                        sequential_blocks.push(bi);
+                    }
                 }
             }
 
@@ -3134,8 +3175,6 @@ impl Simulator {
             // XEZIM_NO_PARALLEL=1 forces the regular sequential executor;
             // XEZIM_FORCE_PARALLEL=1 forces eligible isolated dispatch without
             // waiting for calibration. Its chunks run serially by default.
-            const PAR_CAL_TICKS: u32 = 64;
-            let parallel_disabled = parallel_disabled_by_env();
             let qualifies = parallel_blocks.len() >= 2 && parallel_insn_count >= 10_000;
             let use_parallel = if parallel_disabled {
                 false

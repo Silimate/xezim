@@ -38,7 +38,6 @@ endmodule"#,
 /// A property of a selected class handle (`ca[1].v`), including a
 /// replacement of the handle in the array.
 #[test]
-#[ignore = "open: an always block on a property of a selected class handle does not track the property or the handle (§9.4.2, #1472)"]
 fn indexed_member_event_tracks_values_and_receiver_replacement() {
     let lines = delta(
         r#"
@@ -82,6 +81,31 @@ module tb;
     #1 ca[0].v = 6;
     #1 ca[1].v = 7;
     #1 $display("DELTA %0d", n);
+    $finish;
+  end
+endmodule"#,
+    );
+    assert_eq!(lines, ["DELTA 2"]);
+}
+
+/// Both edges in a combined event control must be observed (§9.4.2).
+#[test]
+fn indexed_class_property_and_signal_share_an_event_list() {
+    let lines = delta(
+        r#"
+module tb;
+  class C; int v; endclass
+  C first = new, second = new;
+  C ca[2] = '{first, second};
+  int idx, edges;
+  logic flag = 0;
+  always @(posedge ca[idx].v or posedge flag) edges++;
+  initial begin
+    #1 second.v = 1;
+    #1 idx = 1;
+    #1 first.v = 1;
+    #1 flag = 1;
+    #1 $display("DELTA %0d", edges);
     $finish;
   end
 endmodule"#,

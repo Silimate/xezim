@@ -202,6 +202,48 @@ impl Simulator {
             .unwrap_or_default()
     }
 
+    pub(super) fn exec_bulk_array_copy(&mut self, runs: &[super::comb_network::BulkCopyRun]) {
+        let warn_x_on = self.warn_x;
+        let has_forces = !self.forced_signals.is_empty();
+        for run in runs {
+            let mut dst_id = run.dst_first as isize;
+            let mut src_id = run.src_first as isize;
+            for _ in 0..run.len {
+                let d = dst_id as usize;
+                let s = src_id as usize;
+                dst_id += run.dst_step;
+                src_id += run.src_step;
+                if d == s {
+                    continue;
+                }
+                if is_packed_id(d) {
+                    let val = self.cell_read(s);
+                    let changed = self.packed.write(d, &val);
+                    if changed {
+                        self.table_modified = true;
+                        self.note_packed_seg_dirty(d);
+                    }
+                } else {
+                    if has_forces && self.forced_signals.contains_key(&d) {
+                        continue;
+                    }
+                    let src_val = self.cell_read(s);
+                    let resized = self.fit_value_to_signal(d, &src_val);
+                    if self.signal_table[d] != resized {
+                        if warn_x_on {
+                            let (sv, sx) = resized.raw_bits();
+                            let (dv, dx) = self.signal_table[d].raw_bits();
+                            self.warn_x_note_bits(d, dv, dx, sv, sx);
+                        }
+                        self.mark_dirty_id(d);
+                        write_sig!(self, d, resized);
+                        self.table_modified = true;
+                    }
+                }
+            }
+        }
+    }
+
     pub(super) fn mark_release_sources_dirty(&mut self, id: usize) {
         let mut sources: Vec<usize> = Vec::new();
         let mut constant_drivers: Vec<CombEntry> = Vec::new();
@@ -312,6 +354,24 @@ impl Simulator {
         }
         self.dirty_list.clear();
         self.dirty_any = false;
+        let dirty_segs = std::mem::take(&mut self.dirty_packed_segs);
+        for seg in dirty_segs {
+            if seg < self.packed_seg_dirty.len() {
+                self.packed_seg_dirty[seg] = false;
+            }
+            if let Some(deps) = self.packed_seg_deps.get(seg) {
+                for &eidx_u32 in deps {
+                    let eidx = eidx_u32 as usize;
+                    if skip_deferred_at_t0 && self.comb_entries[eidx].defer_at_time0 {
+                        continue;
+                    }
+                    if !self.settle_triggered[eidx] {
+                        self.settle_triggered[eidx] = true;
+                        self.settle_triggered_list.push(eidx);
+                    }
+                }
+            }
+        }
         for ui in 0..self.comb_unresolved_idx.len() {
             let eidx = self.comb_unresolved_idx[ui];
             if eidx < num_entries && !self.settle_triggered[eidx] {
@@ -412,6 +472,13 @@ impl Simulator {
                     }
                     if par_scratch.len() >= self.bsp_par_threshold {
                         self.entry_evals += par_scratch.len() as u64;
+                        if self.in_pre_process_settle {
+                            for &eidx in &par_scratch {
+                                if self.comb_entries[eidx].defer_at_time0 {
+                                    self.t0_deferred_ran.insert(eidx);
+                                }
+                            }
+                        }
                         dirtied.clear();
                         let nthreads = std::thread::available_parallelism()
                             .map(|x| x.get().min(8))
@@ -544,6 +611,9 @@ impl Simulator {
                     }
                     self.settle_triggered[eidx] = false;
                     self.entry_evals += 1;
+                    if self.in_pre_process_settle && self.comb_entries[eidx].defer_at_time0 {
+                        self.t0_deferred_ran.insert(eidx);
+                    }
                     dirtied.clear();
                     let is_ast = matches!(
                         self.comb_entries[eidx].item,
@@ -633,6 +703,32 @@ impl Simulator {
                                         buckets[dl].push(dep);
                                     } else {
                                         next_seed.push(dep);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // Propagate changed packed-arena segments to their comb dependents.
+                    if !self.dirty_packed_segs.is_empty() {
+                        let dirty_segs = std::mem::take(&mut self.dirty_packed_segs);
+                        for seg in dirty_segs {
+                            if seg < self.packed_seg_dirty.len() {
+                                self.packed_seg_dirty[seg] = false;
+                            }
+                            if let Some(deps) = self.packed_seg_deps.get(seg) {
+                                for &dep_u32 in deps {
+                                    let dep = dep_u32 as usize;
+                                    if dep == eidx && self.comb_self_exempt[eidx] {
+                                        continue;
+                                    }
+                                    if !self.settle_triggered[dep] {
+                                        self.settle_triggered[dep] = true;
+                                        let dl = self.comb_level[dep] as usize;
+                                        if dl > l {
+                                            buckets[dl].push(dep);
+                                        } else {
+                                            next_seed.push(dep);
+                                        }
                                     }
                                 }
                             }
@@ -823,6 +919,37 @@ impl Simulator {
                         .unwrap_or_default()
                         .to_owned(),
                 );
+                // Coalesced whole-unpacked-struct continuous call (`assign s = f(args);`):
+                // evaluate `f(args)` ONCE and scatter its result across every leaf signal,
+                // rather than re-running `f` N times inside per-member drivers.
+                if *explicit_delay == 0
+                    && delay_exprs.is_none()
+                    && matches!(rhs.kind, ExprKind::Call { .. })
+                    && entry.cold.write_signal_ids.len() >= 2
+                    && let Some(flat) = self.flat_member_name(lhs)
+                {
+                    let (dst, spread_su) = self.struct_copy_target(flat);
+                    if let Some(su) = spread_su
+                        && !self.module.dynamic_arrays.contains(&dst)
+                        && !self.module.arrays.contains_key(&dst)
+                        && !self.names_nd_subarray(&dst)
+                        && !self.module.associative_arrays.contains_key(&dst)
+                    {
+                        self.pending_ret_struct = None;
+                        let v = self.eval_expr(rhs);
+                        let spread = self.spread_into_unpacked_struct(&dst, &su, &v);
+                        if spread {
+                            if self.pending_ret_struct.is_some() {
+                                self.copy_ret_struct_colls(&dst, &su);
+                            }
+                            self.timescale_scope_override = saved_ts;
+                            *self.name_resolve_hint.borrow_mut() = saved_hint;
+                            self.prof_settle_ca_ns += t_entry.elapsed().as_nanos() as u64;
+                            self.prof_settle_ca_count += 1;
+                            return;
+                        }
+                    }
+                }
                 let val = match self.eval_pattern_for_lvalue(lhs, rhs) {
                     Some(v) => v.resize(w),
                     None => self.eval_expr_ctx(rhs, w).resize(w),
@@ -878,35 +1005,14 @@ impl Simulator {
                         } else {
                             self.cancel_delayed(id);
                         }
-                    } else if let Some((base_id, lo, sel_w)) = self.delayed_lhs_select_range(lhs) {
-                        // Select-LHS delayed assign — same fix as the other
-                        // ContAssign eval site (see delayed_lhs_select_range):
-                        // this used to DROP the write silently. Composes
-                        // against the PENDING delayed value (issue #143).
-                        let sel_val = val.resize(sel_w);
-                        // §10.3.3 / §28.16: the select's own transition
-                        // delay, from the selected bits' current value.
-                        let delay = match delay_target {
-                            Some(DelayTarget {
-                                vector,
-                                select_delays: Some((fall, off)),
-                                ..
-                            }) => {
-                                let (fall, off) = runtime.map_or((fall, off), |[_, f, o]| (f, o));
-                                let hi = (lo + sel_w - 1) as usize;
-                                let old = self.signal_table[base_id].range_select(hi, lo as usize);
-                                Self::transition_delay(
-                                    &sel_val,
-                                    &old,
-                                    delay,
-                                    fall,
-                                    off,
-                                    vector || sel_w > 1,
-                                )
-                            }
-                            _ => delay,
-                        };
-                        self.schedule_delayed_slice(base_id, lo, sel_w, &sel_val, delay);
+                    } else {
+                        self.schedule_delayed_cont_lhs(
+                            lhs,
+                            &val,
+                            delay,
+                            delay_target,
+                            runtime.map(|[_, fall, off]| (fall, off)),
+                        );
                     }
                 } else if let Some(id) = lhs_id {
                     let width = self.signal_widths[id];
@@ -963,6 +1069,62 @@ impl Simulator {
                 self.prof_settle_ab_count += 1;
             }
             _ => {}
+        }
+    }
+
+    /// §10.3.3: a delayed assignment captures each destination and its bits
+    /// at evaluation time. Use the same physical offsets as clocking drives.
+    fn schedule_delayed_cont_lhs(
+        &mut self,
+        lhs: &Expression,
+        value: &Value,
+        rise: u64,
+        target: Option<DelayTarget>,
+        runtime: Option<(Option<u64>, Option<u64>)>,
+    ) {
+        match &lhs.kind {
+            ExprKind::Paren(inner) => {
+                self.schedule_delayed_cont_lhs(inner, value, rise, target, runtime);
+                return;
+            }
+            ExprKind::Concatenation(parts) => {
+                let mut low = 0usize;
+                for part in parts.iter().rev() {
+                    let width = self.infer_lhs_width(part) as usize;
+                    if width != 0 {
+                        let bits = value.range_select(low + width - 1, low);
+                        self.schedule_delayed_cont_lhs(part, &bits, rise, None, runtime);
+                        low += width;
+                    }
+                }
+                return;
+            }
+            _ => {}
+        }
+
+        let slice = self
+            .packed_struct_member_slice(lhs)
+            .and_then(|(name, lo, width)| Some((self.resolve_signal_id(&name)?, lo, width)))
+            .or_else(|| self.drive_select_bits(lhs).map(|(id, lo, width, _)| (id, lo, width)));
+        if let Some((id, lo, width)) = slice {
+            let value = value.resize(width);
+            let fall_off = runtime.or(target.and_then(|t| t.select_delays));
+            let delay = if let Some((fall, off)) = fall_off {
+                let old = self.signal_table[id]
+                    .range_select((lo + width - 1) as usize, lo as usize);
+                let vector = width > 1 || target.is_some_and(|t| t.vector);
+                Self::transition_delay(&value, &old, rise, fall, off, vector)
+            } else {
+                rise
+            };
+            self.schedule_delayed_slice(id, lo, width, &value, delay);
+        } else if let Some(id) = self.get_lhs_signal_id(lhs) {
+            let value = self.fit_value_to_signal(id, value);
+            if self.signal_table[id] == value {
+                self.cancel_delayed(id);
+            } else if !self.delayed_update_pending_is(id, &value) {
+                self.schedule_delayed_transition(id, value, rise, target, runtime);
+            }
         }
     }
 
@@ -1083,6 +1245,9 @@ impl Simulator {
                     self.mark_dirty_id(*dst_id);
                     write_sig!(self, *dst_id, v);
                 }
+            }
+            CombItem::BulkArrayCopy { runs } => {
+                self.exec_bulk_array_copy(runs);
             }
             CombItem::Noop => {}
         }
@@ -1343,13 +1508,23 @@ impl Simulator {
         for ca in &module.continuous_assigns {
             reads.clear();
             writes.clear();
-            expr_names(&ca.rhs, module, &mut reads);
-            let mut lhs = Vec::new();
-            expr_names(&ca.lhs, module, &mut lhs);
-            if let Some(first) = lhs.first() {
-                writes.push(first.clone());
+            match ca {
+                crate::compiler::elaborate::ContinuousAssignment::PlainLink {
+                    lhs, rhs, ..
+                } => {
+                    reads.push(rhs.to_string());
+                    writes.push(lhs.to_string());
+                }
+                crate::compiler::elaborate::ContinuousAssignment::Full(f) => {
+                    expr_names(&f.rhs, module, &mut reads);
+                    let mut lhs = Vec::new();
+                    expr_names(&f.lhs, module, &mut lhs);
+                    if let Some(first) = lhs.first() {
+                        writes.push(first.clone());
+                    }
+                    reads.extend(lhs.into_iter().skip(1));
+                }
             }
-            reads.extend(lhs.into_iter().skip(1));
             link(&reads, &writes, &mut adj);
         }
         for ab in &module.always_blocks {
@@ -1559,7 +1734,10 @@ impl Simulator {
         // #35: deferred cont-assign entries make a full settle necessary even
         // when nothing is freshly dirty — the deferral consumed the source
         // dirt when it recorded the entries.
-        if !self.dirty_any && (self.proc_settle_defer || self.deferred_proc_entries.is_empty()) {
+        if !self.dirty_any
+            && (self.proc_settle_defer
+                || (self.deferred_proc_entries.is_empty() && self.dirty_packed_segs.is_empty()))
+        {
             return;
         }
         self.settling = true;
@@ -1575,6 +1753,16 @@ impl Simulator {
         if !self.ctl_rearm_pending.is_empty() {
             for s in std::mem::take(&mut self.ctl_rearm_pending) {
                 self.ctl_rearm(s);
+            }
+        }
+        if !self.ts_ctl_rearm_pending.is_empty() {
+            for s in std::mem::take(&mut self.ts_ctl_rearm_pending) {
+                self.ts_ctl_rearm(s);
+            }
+        }
+        if !self.case_ctl_rearm_pending.is_empty() {
+            for s in std::mem::take(&mut self.case_ctl_rearm_pending) {
+                self.case_ctl_rearm(s);
             }
         }
         if !self.gate_lane_valid || self.gate_lane.len() != self.comb_entries.len() {
@@ -1634,7 +1822,8 @@ impl Simulator {
             && self.trace_always.is_none()
             && !self.profile_report
             && !self.trace_comb_paths
-            && self.proc_depth == 0;
+            && self.proc_depth == 0
+            && !self.proc_settle_defer;
         let mut gate_queue = std::mem::take(&mut self.gate_queue);
         let mut gate_queued = std::mem::take(&mut self.gate_queued);
 
@@ -1711,6 +1900,14 @@ impl Simulator {
                                 if tree_clk && tree_entry.get(eidx).copied().unwrap_or(false) {
                                     continue;
                                 }
+                                if lane_on && dep_edges[lo + j].gate_slot != 0 {
+                                    let gate = (dep_edges[lo + j].gate_slot - 1) as usize;
+                                    if !gate_queued[gate] {
+                                        gate_queued[gate] = true;
+                                        gate_queue.push(gate as u32);
+                                    }
+                                    continue;
+                                }
                                 if !triggered[eidx] {
                                     triggered[eidx] = true;
                                     next_list.push(eidx);
@@ -1746,6 +1943,26 @@ impl Simulator {
         }
         self.dirty_list.clear();
         self.dirty_any = false;
+        if !defer_mode && !self.dirty_packed_segs.is_empty() {
+            let dirty_segs = std::mem::take(&mut self.dirty_packed_segs);
+            for seg in dirty_segs {
+                if seg < self.packed_seg_dirty.len() {
+                    self.packed_seg_dirty[seg] = false;
+                }
+                if let Some(deps) = self.packed_seg_deps.get(seg) {
+                    for &eidx_u32 in deps {
+                        let eidx = eidx_u32 as usize;
+                        if skip_deferred_at_t0 && entries[eidx].defer_at_time0 {
+                            continue;
+                        }
+                        if !triggered[eidx] {
+                            triggered[eidx] = true;
+                            next_list.push(eidx);
+                        }
+                    }
+                }
+            }
+        }
 
         // Unresolved entries always re-eval. Iterate the precomputed
         // index list instead of scanning `0..num_entries` (can be ~500K
@@ -1792,7 +2009,7 @@ impl Simulator {
             self.comb_time0_fired = true;
         }
 
-        if next_list.is_empty() {
+        if next_list.is_empty() && gate_queue.is_empty() {
             self.settle_entries_view = (std::ptr::null(), 0);
             self.comb_entries = entries;
             self.comb_dep_offsets = dep_offsets;
@@ -1848,17 +2065,6 @@ impl Simulator {
             self.prof_cur = s.cur.clone();
             self.prof_sampler = Some(s);
         }
-        // Settle-worklist prefetch distance (entries ahead of the cursor).
-        // Latched once per settle: it is a process-wide env knob.
-        let prefetch_dist: usize = {
-            static D: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-            *D.get_or_init(|| {
-                std::env::var("XEZIM_PREFETCH_DIST")
-                    .ok()
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(8)
-            })
-        };
         static PREFETCH_MODE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
         let prefetch_mode = *PREFETCH_MODE.get_or_init(|| {
             std::env::var("XEZIM_PREFETCH_MODE")
@@ -1866,9 +2072,21 @@ impl Simulator {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(0)
         });
+        // Settle-worklist prefetch distance (entries ahead of the cursor).
+        // Default 0 in mode 0: two-state arena entries never load `entries[]`,
+        // so prefetching `entries[nxt]` pollutes L1 with dead 64B lines.
+        let prefetch_dist: usize = {
+            static D: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+            *D.get_or_init(|| {
+                std::env::var("XEZIM_PREFETCH_DIST")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(if prefetch_mode == 0 { 0 } else { 8 })
+            })
+        };
         static INJECT_PREFETCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let inject_prefetch = *INJECT_PREFETCH
-            .get_or_init(|| std::env::var("XEZIM_INJECT_PREFETCH").ok().as_deref() != Some("0"));
+            .get_or_init(|| std::env::var("XEZIM_INJECT_PREFETCH").ok().as_deref() == Some("1"));
         let mon_on = self.activity_mon;
         let trace_on = self.trace_always.is_some();
         // Any per-evaluation diagnostic hook armed. All are construction-time
@@ -1947,6 +2165,29 @@ impl Simulator {
         // written bit by bit while it is read) ran once per carry step, and
         // an immediate assertion in it failed on values that never coexist.
         let has_obs = self.comb_has_observer;
+        let has_mux_guard = !self.mux_guard_by_entry.is_empty();
+        let has_clock_tree = !tree_sig.is_empty();
+        // Hoist observer and deferral checks out of the clean settle loop.
+        let fast_no_guard = !self.proc_settle_defer
+            && !has_obs
+            && !self.in_pre_process_settle
+            && !has_mux_guard
+            && !diag_on;
+        // Latch clean-settle fast path for `after_signal_write_inner`: avoids
+        // checking 8 global observer flags on every signal write (~1.7B/run).
+        self.fast_quiet_obs = self.signal_commit_plan.is_empty()
+            && self.quiet_valid
+            && self.value_trace_ids.is_none()
+            && !self.dump_dirty_active
+            && self.active_force_exprs.is_empty()
+            && self.signal_inline_bits.is_empty()
+            && !(self.event_measure && !self.armed_edge)
+            && !self.in_edge_block
+            && !self.in_edge_cont
+            && !self.dirty_edge
+            && !self.dirty_edge_shadow
+            && self.arm_census.is_none()
+            && !self.profile_report;
         let observer = std::mem::take(&mut self.comb_observer);
         let mut held_obs: Vec<usize> = Vec::new();
         let mut obs_pass_next = false;
@@ -1986,7 +2227,8 @@ impl Simulator {
                     let __hi = unsafe { *dep_offsets.get_unchecked(__tid + 1) } as usize;
                     debug_assert!(__lo <= __hi && __hi <= dep_entries.len());
                     n_dep_edges += (__hi - __lo) as u64;
-                    let __tree_clk = tree_sig.get(__tid).copied().unwrap_or(false);
+                    let __tree_clk =
+                        has_clock_tree && tree_sig.get(__tid).copied().unwrap_or(false);
                     // SAFETY: `dep_edges` parallels `dep_entries`
                     // (`bit_sens_refresh` sizes it before every settle).
                     for __e in unsafe { dep_edges.get_unchecked(__lo..__hi) } {
@@ -1997,19 +2239,11 @@ impl Simulator {
                         }
                         let __dep = __e.entry as usize;
                         // §9.2.2.2.1(b): an `always_comb` is never re-armed
-                        // by its OWN write. One that writes a member of a
-                        // packed struct and reads ANOTHER member depends on
-                        // the whole signal here (CVA6's decoder exception
-                        // block: `instruction_o.ex = ex_i; … .ex.valid = 1;`
-                        // beside a read of `instruction_o.pc`), so its own
-                        // two-step member write re-queued it every pass to
-                        // the settle limit and the core never left its first
-                        // fetch. Only always_comb/always_latch: an explicit
-                        // `always @(a)` and a continuous assign DO re-fire on
-                        // their own writes (the zero-delay loop the limit is
-                        // there to report).
-                        if __dep == $eidx
-                            && matches!(
+                        // by its OWN write, nor is a self-exempt `always @*`.
+                        // Merge both checks under a single `__dep == $eidx`
+                        // branch so the common non-self edge pays one compare.
+                        if __dep == $eidx {
+                            if matches!(
                                 entries[__dep].item,
                                 CombItem::AlwaysBlock {
                                     is_always_comb: true,
@@ -2018,25 +2252,16 @@ impl Simulator {
                                     is_always_comb: true,
                                     ..
                                 }
-                            )
-                        {
-                            continue;
-                        }
-                        if __tree_clk && tree_entry.get(__dep).copied().unwrap_or(false) {
-                            continue;
-                        }
-                        // An `always @*` that reads a packed element it also
-                        // writes after packed-region exclusion, the one
-                        // kind the arm above lets through. Precomputed; only
-                        // a self-dependency gets this far, and only an entry
-                        // added since the table was built misses it.
-                        if __dep == $eidx
-                            && self
+                            ) || self
                                 .comb_self_exempt
                                 .get(__dep)
                                 .copied()
                                 .unwrap_or_else(|| entries[__dep].reads_own_writes())
-                        {
+                            {
+                                continue;
+                            }
+                        }
+                        if __tree_clk && tree_entry.get(__dep).copied().unwrap_or(false) {
                             continue;
                         }
                         if lane_on && __e.gate_slot != 0 {
@@ -2057,8 +2282,14 @@ impl Simulator {
                                 // re-triggered into a second pass. Appending
                                 // it to the pass list ran it last and cost
                                 // 15% more entry evaluations on c906.
-                                inject_bits[__dep >> 6] |= 1u64 << (__dep & 63);
-                                inject_sum[__dep >> 12] |= 1u64 << ((__dep >> 6) & 63);
+                                // SAFETY: `inject_bits` is sized to `num_entries.div_ceil(64)`
+                                // and `inject_sum` to `words.div_ceil(64)`; `__dep < num_entries`.
+                                unsafe {
+                                    *inject_bits.get_unchecked_mut(__dep >> 6) |=
+                                        1u64 << (__dep & 63);
+                                    *inject_sum.get_unchecked_mut(__dep >> 12) |=
+                                        1u64 << ((__dep >> 6) & 63);
+                                }
                                 if __dep < next_inject {
                                     next_inject = __dep;
                                 }
@@ -2118,10 +2349,13 @@ impl Simulator {
                 {
                     let e = next_inject;
                     let word_index = e >> 6;
-                    let remaining = inject_bits[word_index] & !(1u64 << (e & 63));
-                    inject_bits[word_index] = remaining;
+                    let remaining = unsafe { *inject_bits.get_unchecked(word_index) }
+                        & !(1u64 << (e & 63));
+                    unsafe { *inject_bits.get_unchecked_mut(word_index) = remaining };
                     if remaining == 0 {
-                        inject_sum[e >> 12] &= !(1u64 << ((e >> 6) & 63));
+                        unsafe {
+                            *inject_sum.get_unchecked_mut(e >> 12) &= !(1u64 << ((e >> 6) & 63));
+                        }
                     }
                     next_inject = if pop_word {
                         // e is the smallest pending index. The word we
@@ -2178,7 +2412,7 @@ impl Simulator {
                 // around. BOTH indices are bounds-checked here, which keeps
                 // the address inside the allocation on every path.
                 #[cfg(target_arch = "x86_64")]
-                {
+                if prefetch_dist != 0 {
                     let d = cur_pos + prefetch_dist;
                     if prefetch_mode != 0 {
                         // Two-state entries never touch `entries[]` any more:
@@ -2298,91 +2532,72 @@ impl Simulator {
                 // later this pass (or next), the entry is re-triggered by
                 // the worklist propagation below.
                 triggered[eidx] = false;
-                // #35 §5.5/§10.3: while a PROCESS's post-write settle runs,
-                // cont-assign re-evaluation is a SEPARATE active-region event
-                // the process must not observe before yielding — defer these
-                // entries to the next full settle. UDP/gate entries (a
-                // synthesized netlist's cells) stay eager, which is the
-                // reference-measured split (c1b lazy vs dep eager).
-                // #t0-comb-defer: the optimizer lowers `assign p = a` (and
-                // port connects) to gate-shaped entries, which the variant
-                // list above missed — they evaluated eagerly during the
-                // writer's own settle, firing the t=0 edge before a
-                // source-later blocking-body `always` armed.
-                // `gate_entry_is_assign_origin` recovers the assign origin
-                // from `signal_gate_driven` so those entries defer too while
-                // true gate primitives stay eager.
-                // §4.5, §9.2.2.2: a level-sensitive `always` (always_comb,
-                // always @*, always @(a or b)) is a process of its own, not a
-                // cell: the writer's change only schedules it, and it runs
-                // once the writer suspends, after the continuous assignments
-                // it reads have been updated (the settle walks entries in
-                // dependency order). Run inline, it saw each blocking write
-                // separately and before the assignments, so an immediate
-                // assertion in it failed on values that never coexist.
-                if self.proc_settle_defer
-                    && (matches!(
-                        entries[eidx].item,
-                        CombItem::ContAssign { .. }
-                            | CombItem::CompiledContAssign { .. }
-                            | CombItem::DirectCopy { .. }
-                            | CombItem::FastDirectCopy { .. }
-                            | CombItem::FastDirectFanout { .. }
-                            | CombItem::FusedBufFanout { .. }
-                            | CombItem::FusedAndFanout { .. }
-                            | CombItem::AlwaysBlock { .. }
-                            | CombItem::CompiledAlwaysBlock { .. }
-                    ) || self.gate_entry_is_assign_origin(&entries[eidx]))
-                {
-                    // An `always` entry lists the signals that changed in this
-                    // settle, each once: re-dirtied at the yield, they wake
-                    // exactly the blocks they woke here. Its other reads did
-                    // not change, and would also wake blocks sensitive to them
-                    // alone. With nothing changed (an entry woken by an
-                    // unresolved read, which every settle re-seeds) or at the
-                    // time-0 seeding, it lists its reads as before.
-                    if matches!(
-                        entries[eidx].item,
-                        CombItem::AlwaysBlock { .. } | CombItem::CompiledAlwaysBlock { .. }
-                    ) && !t0_seeded
-                        && !defer_changed.is_empty()
+                if !fast_no_guard {
+                    if self.proc_settle_defer
+                        && (matches!(
+                            entries[eidx].item,
+                            CombItem::ContAssign { .. }
+                                | CombItem::CompiledContAssign { .. }
+                                | CombItem::DirectCopy { .. }
+                                | CombItem::FastDirectCopy { .. }
+                                | CombItem::FastDirectFanout { .. }
+                                | CombItem::BulkArrayCopy { .. }
+                                | CombItem::FusedBufFanout { .. }
+                                | CombItem::FusedAndFanout { .. }
+                                | CombItem::AlwaysBlock { .. }
+                                | CombItem::CompiledAlwaysBlock { .. }
+                        ) || self.gate_entry_is_assign_origin(&entries[eidx]))
                     {
-                        if defer_listed < defer_changed.len() {
-                            self.defer_proc_reads(&defer_changed[defer_listed..], false);
-                            defer_listed = defer_changed.len();
+                        if matches!(
+                            entries[eidx].item,
+                            CombItem::AlwaysBlock { .. } | CombItem::CompiledAlwaysBlock { .. }
+                        ) && !t0_seeded
+                            && !defer_changed.is_empty()
+                        {
+                            if defer_listed < defer_changed.len() {
+                                self.defer_proc_reads(&defer_changed[defer_listed..], false);
+                                defer_listed = defer_changed.len();
+                            }
+                            continue;
                         }
+                        if let CombItem::BulkArrayCopy { runs } = &entries[eidx].item {
+                            for run in runs.iter() {
+                                if is_packed_id(run.src_first) {
+                                    self.note_packed_seg_dirty(run.src_first);
+                                }
+                            }
+                        }
+                        let reads = &entries[eidx].cold.read_signal_ids;
+                        self.defer_proc_reads(
+                            reads,
+                            entries[eidx].has_unresolved_reads && reads.is_empty(),
+                        );
                         continue;
                     }
-                    // An entry with no resolvable read (one reading only
-                    // memory cells without element names) has no id to
-                    // re-dirty: an out-of-range marker still makes the next
-                    // full settle run, which seeds every unresolved entry.
-                    let reads = &entries[eidx].cold.read_signal_ids;
-                    self.defer_proc_reads(
-                        reads,
-                        entries[eidx].has_unresolved_reads && reads.is_empty(),
-                    );
-                    continue;
-                }
-                if has_obs && !obs_pass && observer.get(eidx).copied().unwrap_or(false) {
-                    triggered[eidx] = true;
-                    held_obs.push(eidx);
-                    continue;
+                    if has_obs && !obs_pass && observer.get(eidx).copied().unwrap_or(false) {
+                        triggered[eidx] = true;
+                        held_obs.push(eidx);
+                        continue;
+                    }
+                    if self.in_pre_process_settle && entries[eidx].defer_at_time0 {
+                        self.t0_deferred_ran.insert(eidx);
+                    }
+                    if has_mux_guard
+                        && let Some(Some(slot)) = self.mux_guard_by_entry.get(eidx)
+                        && self.mux_body_unchanged(slot.get() - 1)
+                    {
+                        mux_skipped += 1;
+                        continue;
+                    }
                 }
                 evaluated_any = true;
-                if let Some(Some(slot)) = self.mux_guard_by_entry.get(eidx)
-                    && self.mux_body_unchanged(slot.get() - 1)
-                {
-                    mux_skipped += 1;
-                    continue;
-                }
                 let dirty_before = self.dirty_list.len();
 
                 n_evals += 1;
                 if _iteration > 0 {
                     n_repass += 1;
                 }
-                if diag_on {
+                if !fast_no_guard && diag_on {
                     if self.trace_comb_paths {
                         if eidx >= self.comb_eval_counts.len() {
                             self.comb_eval_counts.resize(eidx + 1, [0; 2]);
@@ -2498,13 +2713,13 @@ impl Simulator {
                     }
                 }
                 if !ts_fast && !ts_native_bailed && self.proc_depth == 0 {
-                    let arena_kind = self.ts_hdr.get(eidx).map_or(0, |h| h.kind());
-                    if arena_kind != 0 {
+                    let arena_hdr = self.ts_hdr.get(eidx).copied().unwrap_or_default();
+                    if arena_hdr.kind() != 0 {
                         if !ts_keep_recs {
                             self.ts_rec_n = 0;
                         }
                         self.ts_direct_writes = true;
-                        let ok = self.ts_guard_and_exec_arena(eidx);
+                        let ok = self.ts_guard_and_exec_arena(eidx, arena_hdr, &mut dep_edges);
                         self.ts_direct_writes = false;
                         if !ok && self.ts_last_xbail {
                             self.ts_xbail_note(0, eidx);
@@ -2527,7 +2742,15 @@ impl Simulator {
                                 if let (Some(TsSlot::Yes(ts)), Some(m)) =
                                     (self.ts_comb.get(eidx), self.ts_jit.as_mut())
                                 {
-                                    if !ts.has_ctrl && !ts.has_wide {
+                                    if !ts.has_ctrl
+                                        && !ts.has_wide
+                                        && self
+                                            .ts_ctl_by_entry
+                                            .get(eidx)
+                                            .copied()
+                                            .unwrap_or(u32::MAX)
+                                            == u32::MAX
+                                    {
                                         m.compile(eidx, &ts.insns, ts.num_regs);
                                     }
                                 }
@@ -2536,11 +2759,18 @@ impl Simulator {
                         if ok {
                             ts_fast = true;
                             n_dc += 1;
+                            if matches!(arena_hdr.kind(), 2..=4) && !self.case_ctl.is_empty() {
+                                self.case_ctl_update(eidx, &mut dep_edges);
+                            }
                             if self.trace_comb_paths {
                                 self.note_comb_path(eidx, 0);
                             }
+                        } else {
+                            self.ts_ctl_set_masked(eidx, &mut dep_edges, false);
                         }
-                    } else if let Some(CombPlan::Ts(ts)) = self.comb_plan.get(eidx) {
+                    } else if self.ts_has_overflow
+                        && let Some(CombPlan::Ts(ts)) = self.comb_plan.get(eidx)
+                    {
                         let tp: *const super::bytecode::TwoStateBlock = std::sync::Arc::as_ptr(ts);
                         if !ts_keep_recs {
                             self.ts_rec_n = 0;
@@ -2562,6 +2792,9 @@ impl Simulator {
                     }
                 }
                 if !ts_fast {
+                    if self.proc_depth != 0 && !self.ts_ctl.is_empty() {
+                        self.ts_ctl_set_masked(eidx, &mut dep_edges, false);
+                    }
                     if !self.ts_sleep.is_empty() {
                         if let Some(c) = self.ts_asleep_comb.get_mut(eidx) {
                             if *c != 0 {
@@ -2903,6 +3136,9 @@ impl Simulator {
                             if let Some(saved_ts) = saved_ts {
                                 self.timescale_scope_override = saved_ts;
                             }
+                            if !self.case_ctl.is_empty() {
+                                self.case_ctl_update(eidx, &mut dep_edges);
+                            }
                         }
                         // The three fused arms are the settle loop's highest-volume
                         // shapes on RTL netlists (c906: 57.8% / 5.8% / 0.02% of all
@@ -3082,6 +3318,10 @@ impl Simulator {
                             self.eval_timing_watch(idx);
                             n_dc += 1;
                         }
+                        CombItem::BulkArrayCopy { runs } => {
+                            self.exec_bulk_array_copy(runs);
+                            n_dc += 1;
+                        }
                     }
                 }
 
@@ -3132,6 +3372,56 @@ impl Simulator {
                         trigger_deps!(sig_id, eidx, u64::MAX);
                     }
                 }
+                if !defer_mode && !self.dirty_packed_segs.is_empty() {
+                    let dirty_segs = std::mem::take(&mut self.dirty_packed_segs);
+                    for seg in dirty_segs {
+                        if seg < self.packed_seg_dirty.len() {
+                            self.packed_seg_dirty[seg] = false;
+                        }
+                        if let Some(deps) = self.packed_seg_deps.get(seg) {
+                            for &dep_u32 in deps {
+                                let dep = dep_u32 as usize;
+                                if dep == eidx {
+                                    continue;
+                                }
+                                if !triggered[dep] {
+                                    triggered[dep] = true;
+                                    if dep > eidx {
+                                        unsafe {
+                                            *inject_bits.get_unchecked_mut(dep >> 6) |=
+                                                1u64 << (dep & 63);
+                                            *inject_sum.get_unchecked_mut(dep >> 12) |=
+                                                1u64 << ((dep >> 6) & 63);
+                                        }
+                                        if dep < next_inject {
+                                            next_inject = dep;
+                                        }
+                                    } else {
+                                        next_list.push(dep);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for &dep in self.comb_unresolved_idx.iter() {
+                        if dep != eidx && dep < num_entries && !triggered[dep] {
+                            triggered[dep] = true;
+                            if dep > eidx {
+                                unsafe {
+                                    *inject_bits.get_unchecked_mut(dep >> 6) |=
+                                        1u64 << (dep & 63);
+                                    *inject_sum.get_unchecked_mut(dep >> 12) |=
+                                        1u64 << ((dep >> 6) & 63);
+                                }
+                                if dep < next_inject {
+                                    next_inject = dep;
+                                }
+                            } else {
+                                next_list.push(dep);
+                            }
+                        }
+                    }
+                }
             }
 
             // Gate lane: the fused gates queued during this pass, in one
@@ -3172,7 +3462,7 @@ impl Simulator {
             self.dirty_any = false;
             // Prepare cur_list for next pass reuse (it'll be swapped in).
             cur_list.clear();
-            if next_list.is_empty() {
+            if next_list.is_empty() && gate_queue.is_empty() {
                 converged = true;
                 break;
             }
@@ -3236,6 +3526,7 @@ impl Simulator {
             self.max_settle_iters = total_iters;
         }
         self.leave_private_regs(caller_regs);
+        self.fast_quiet_obs = false;
         self.settling = false;
     }
 

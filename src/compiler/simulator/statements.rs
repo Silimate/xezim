@@ -6292,7 +6292,8 @@ impl Simulator {
                             if let Some(name) = self.sva_named_key(&a.expr) =>
                         {
                             if let Some(body) = self.module.property_decls.get(&name).cloned() {
-                                body
+                                // silimate: property `not` of a boolean, against the declaration's file
+                                self.sva_mark_decl_not(body, &name)
                             } else {
                                 a.expr.clone()
                             }
@@ -6321,6 +6322,8 @@ impl Simulator {
                                 });
                             let resolved = pname.and_then(|n| {
                                 let body = self.module.property_decls.get(&n).cloned()?;
+                                // silimate: property `not` of a boolean, against the declaration's file
+                                let body = self.sva_mark_decl_not(body, &n);
                                 let formals = self
                                     .module
                                     .property_params

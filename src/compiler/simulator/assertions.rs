@@ -234,18 +234,13 @@ impl Simulator {
             return e.clone();
         }
         match &e.kind {
-            ExprKind::Unary { op, operand }
-                if matches!(op, crate::ast::expr::UnaryOp::LogNot)
-                    && self.sva_written_not(e.span.start as usize, src) =>
-            {
-                Expression::new(
-                    ExprKind::SystemCall {
-                        name: "$sva_not".into(),
-                        args: vec![self.sva_expand_named(operand, depth, src)],
-                    },
-                    e.span,
-                )
-            }
+            ExprKind::Unary { operand, .. } if self.sva_written_not(e, src) => Expression::new(
+                ExprKind::SystemCall {
+                    name: "$sva_not".into(),
+                    args: vec![self.sva_expand_named(operand, depth, src)],
+                },
+                e.span,
+            ),
             // /silimate
             ExprKind::Ident(_) | ExprKind::MemberAccess { .. }
                 if let Some(key) = self.sva_named_key(e) =>
@@ -339,11 +334,20 @@ impl Simulator {
     }
 
     // silimate: property `not` of a boolean, which the parser hands over as `!`
-    /// Was the `!` at offset `start` of file `src` written as the property
-    /// operator `not`? The parser desugars `not b` to `!b`, but they differ
-    /// when `b` is X: §16.6 makes the boolean `b` (and `!b`) fail, so the
-    /// property `not b` holds (§16.12.3).
-    fn sva_written_not(&self, start: usize, src: Option<u32>) -> bool {
+    /// Is `e`, a `!` whose spans index file `src`, the property operator `not`
+    /// as written? The parser desugars `not b` to `!b`, but they differ when
+    /// `b` is X: §16.6 makes the boolean `b` (and `!b`) fail, so the property
+    /// `not b` holds (§16.12.3).
+    fn sva_written_not(&self, e: &Expression, src: Option<u32>) -> bool {
+        let ExprKind::Unary { op: crate::ast::expr::UnaryOp::LogNot, operand } = &e.kind else {
+            return false;
+        };
+        let start = e.span.start as usize;
+        // `not` leaves at least 3 bytes before its operand, which keeps a `!`
+        // read against the wrong file's text from passing.
+        if (operand.span.start as usize) < start + 3 {
+            return false;
+        }
         let Some(t) = self
             .src_text_index(start, src)
             .map(|i| self.module.source_texts[i].as_bytes())
@@ -373,6 +377,22 @@ impl Simulator {
             })
             .map(|(_, &f)| f)
             .or(own)
+    }
+
+    /// The named sequence or property `key`'s body with each written `not`
+    /// marked against its declaration's file, for a site that names it whole.
+    /// Names inside stay unexpanded until the site's actuals are bound.
+    pub(super) fn sva_mark_decl_not(&self, mut body: Expression, key: &str) -> Expression {
+        let own = self.scope_src_file(Some(self.active_instance_scope().as_str()));
+        let src = self.sva_decl_src(key, own);
+        crate::compiler::elaborate::for_each_sub_expr_mut(&mut body, &mut |e| {
+            if self.sva_written_not(e, src)
+                && let ExprKind::Unary { operand, .. } = std::mem::replace(&mut e.kind, ExprKind::Empty)
+            {
+                e.kind = ExprKind::SystemCall { name: "$sva_not".into(), args: vec![*operand] };
+            }
+        });
+        body
     }
     // /silimate
 

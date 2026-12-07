@@ -831,6 +831,8 @@ const NOT_OF_X: &str = r#"module top;
   logic [7:0] d;
   logic e = 1;
   always #5 clk = ~clk;
+  property zero; 1'b0; endproperty
+  property sh(zero); @(posedge clk) not zero; endproperty
   a_not  : assert property (@(posedge clk) not (d != 0));
   a_bang : assert property (@(posedge clk) !(d != 0));
   a_cons : assert property (@(posedge clk) e |-> not (d != 0));
@@ -839,6 +841,7 @@ const NOT_OF_X: &str = r#"module top;
   a_pkg  : assert property (@(posedge clk) p::np(d != 0));
   a_imp  : assert property (@(posedge clk) nq(d != 0));
   a_whole: assert property (p::cp(clk, d != 0));
+  a_shadow: assert property (sh(d != 0));
   initial begin
     #12 d = 0;
     #10 d = 1;
@@ -850,7 +853,7 @@ endmodule
 /// §16.6, §16.12.3: at the first tick `d` is X, so the boolean `d != 0` (and
 /// `!(d != 0)`) fails and the property `not (d != 0)` holds, also as an
 /// operand of `and` (§16.12.6) and in a package's named property (§16.8),
-/// clocked or not.
+/// clocked or not, whose formal may share a property's name (§16.8).
 /// Ticks 5, 15 and 25 sample `d` as X, 0 and 1.
 #[test]
 fn not_of_an_x_boolean_holds() {
@@ -864,6 +867,7 @@ fn not_of_an_x_boolean_holds() {
         ("a_pkg", [3, 2, 0, 1, 0]),
         ("a_imp", [3, 2, 0, 1, 0]),
         ("a_whole", [3, 2, 0, 1, 0]),
+        ("a_shadow", [3, 2, 0, 1, 0]),
     ] {
         assert_eq!(counts(&json, "top", name), want, "{name}:\n{json}");
     }

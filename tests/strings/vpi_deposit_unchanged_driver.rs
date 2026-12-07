@@ -24,6 +24,39 @@ void deposit_bits(const char *path) {
     s_vpi_value value = { .format = vpiVectorVal, .value.vector = &bits };
     deposit(path, &value);
 }
+
+// silimate: a VPI deposit on a port-connected net lands on every net the port joins
+void force_bits(const char *path) {
+    s_vpi_vecval bits = { .aval = 0x33, .bval = 0 };
+    s_vpi_value value = { .format = vpiVectorVal, .value.vector = &bits };
+    vpiHandle net = vpi_handle_by_name((PLI_BYTE8 *)path, NULL);
+    vpi_put_value(net, &value, NULL, vpiForceFlag);
+    vpi_free_object(net);
+}
+
+static vpiHandle peer;
+
+static PLI_INT32 report(p_cb_data data) {
+    s_vpi_value value = { .format = vpiHexStrVal };
+    vpi_get_value(peer, &value);
+    vpi_printf("T|callback %s %s\n", data->value->value.str, value.value.str);
+    return 0;
+}
+
+void watch(const char *path, const char *other) {
+    static s_vpi_time time = { .type = vpiSuppressTime };
+    static s_vpi_value value = { .format = vpiHexStrVal };
+    peer = vpi_handle_by_name((PLI_BYTE8 *)other, NULL);
+    s_cb_data cb = {
+        .reason = cbValueChange,
+        .cb_rtn = report,
+        .obj = vpi_handle_by_name((PLI_BYTE8 *)path, NULL),
+        .time = &time,
+        .value = &value,
+    };
+    vpi_register_cb(&cb);
+}
+// /silimate
 "#;
 
 const CONDITIONAL_REAL: &str = r#"
@@ -405,5 +438,39 @@ fn deposit_on_a_port_connected_net_reaches_the_port() {
             "driver changed 11 11 11 11 11 11 11 11 11 11",
         ],
     );
+}
+
+const PORT_NET_EVENTS: &str = r#"
+`timescale 1ns/1ps
+module child(input logic clk, output wire [7:0] o);
+  logic [7:0] r;
+  assign o = r;
+  always @(posedge clk) r <= 8'h11;
+endmodule
+module top;
+  import "DPI-C" context function void deposit_bits(input string path);
+  import "DPI-C" context function void force_bits(input string path);
+  import "DPI-C" context function void watch(input string path, input string other);
+  logic clk = 0;
+  wire [7:0] n, f;
+  child u(.clk(clk), .o(n));
+  child v(.clk(clk), .o(f));
+  initial begin
+    watch("top.u.o", "top.n");
+    #1 deposit_bits("top.n");
+    force_bits("top.f");
+    deposit_bits("top.f");
+    #1 $display("T|forced %h %b", f, v.o === 8'h4a);
+    $finish;
+  end
+endmodule
+"#;
+
+/// IEEE 1800-2023 §38.36.1, §10.6.2: a value-change callback on one name of a
+/// port-joined net (`u.o`) sees the deposit on every name (`n`), and a forced
+/// net (`f`) ignores a deposit on all of its names (`v.o`).
+#[test]
+fn deposit_on_a_port_connected_net_is_one_event() {
+    check_deposit(PORT_NET_EVENTS, &["callback 4a 4a", "forced 33 0"]);
 }
 // /silimate

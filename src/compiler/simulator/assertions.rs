@@ -228,11 +228,25 @@ impl Simulator {
         }
     }
 
-    pub(super) fn sva_expand_named(&self, e: &Expression, depth: u32) -> Expression {
+    // silimate: `src` is the file `e`'s spans index, to tell a written `not` from `!`
+    pub(super) fn sva_expand_named(&self, e: &Expression, depth: u32, src: Option<u32>) -> Expression {
         if depth > 16 {
             return e.clone();
         }
         match &e.kind {
+            ExprKind::Unary { op, operand }
+                if matches!(op, crate::ast::expr::UnaryOp::LogNot)
+                    && self.sva_written_not(e.span.start as usize, src) =>
+            {
+                Expression::new(
+                    ExprKind::SystemCall {
+                        name: "$sva_not".into(),
+                        args: vec![self.sva_expand_named(operand, depth, src)],
+                    },
+                    e.span,
+                )
+            }
+            // /silimate
             ExprKind::Ident(_) | ExprKind::MemberAccess { .. }
                 if let Some(key) = self.sva_named_key(e) =>
             {
@@ -246,7 +260,7 @@ impl Simulator {
                 {
                     if let Some(body) = self.module.property_decls.get(name) {
                         let inner = Self::sva_unclocked(body);
-                        return self.sva_expand_named(&inner, depth + 1);
+                        return self.sva_expand_named(&inner, depth + 1, self.sva_decl_src(name, src));
                     }
                 }
                 e.clone()
@@ -277,7 +291,7 @@ impl Simulator {
                             &HashMap::default(),
                         );
                         let inner = Self::sva_unclocked(&body);
-                        return self.sva_expand_named(&inner, depth + 1);
+                        return self.sva_expand_named(&inner, depth + 1, self.sva_decl_src(&name, src));
                     }
                 }
                 Expression::new(
@@ -285,7 +299,7 @@ impl Simulator {
                         func: func.clone(),
                         args: args
                             .iter()
-                            .map(|a| self.sva_expand_named(a, depth))
+                            .map(|a| self.sva_expand_named(a, depth, src))
                             .collect(),
                     },
                     e.span,
@@ -296,7 +310,7 @@ impl Simulator {
                     name: name.clone(),
                     args: args
                         .iter()
-                        .map(|a| self.sva_expand_named(a, depth))
+                        .map(|a| self.sva_expand_named(a, depth, src))
                         .collect(),
                 },
                 e.span,
@@ -304,25 +318,63 @@ impl Simulator {
             ExprKind::Binary { op, left, right } => Expression::new(
                 ExprKind::Binary {
                     op: op.clone(),
-                    left: Box::new(self.sva_expand_named(left, depth)),
-                    right: Box::new(self.sva_expand_named(right, depth)),
+                    left: Box::new(self.sva_expand_named(left, depth, src)),
+                    right: Box::new(self.sva_expand_named(right, depth, src)),
                 },
                 e.span,
             ),
             ExprKind::Unary { op, operand } => Expression::new(
                 ExprKind::Unary {
                     op: op.clone(),
-                    operand: Box::new(self.sva_expand_named(operand, depth)),
+                    operand: Box::new(self.sva_expand_named(operand, depth, src)),
                 },
                 e.span,
             ),
             ExprKind::Paren(inner) => Expression::new(
-                ExprKind::Paren(Box::new(self.sva_expand_named(inner, depth))),
+                ExprKind::Paren(Box::new(self.sva_expand_named(inner, depth, src))),
                 e.span,
             ),
             _ => e.clone(),
         }
     }
+
+    // silimate: property `not` of a boolean, which the parser hands over as `!`
+    /// Was the `!` at offset `start` of file `src` written as the property
+    /// operator `not`? The parser desugars `not b` to `!b`, but they differ
+    /// when `b` is X: §16.6 makes the boolean `b` (and `!b`) fail, so the
+    /// property `not b` holds (§16.12.3).
+    fn sva_written_not(&self, start: usize, src: Option<u32>) -> bool {
+        let Some(t) = self
+            .src_text_index(start, src)
+            .map(|i| self.module.source_texts[i].as_bytes())
+        else {
+            return false;
+        };
+        t.get(start..start + 3) == Some(b"not")
+            && !t
+                .get(start + 3)
+                .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'$'))
+    }
+
+    /// The file a named sequence or property's body was parsed from: its
+    /// package's (§26.3, a package body is also registered under its bare
+    /// name), else `own`, the referencing module's.
+    fn sva_decl_src(&self, key: &str, own: Option<u32>) -> Option<u32> {
+        let files = &self.module.src_file_of_module;
+        if let Some((pkg, _)) = key.split_once("::") {
+            return files.get(pkg).copied();
+        }
+        let body = self.module.property_decls.get(key);
+        files
+            .iter()
+            .find(|(pkg, _)| {
+                body.zip(self.module.property_decls.get(&format!("{pkg}::{key}")))
+                    .is_some_and(|(a, b)| (a.span.start, a.span.end) == (b.span.start, b.span.end))
+            })
+            .map(|(_, &f)| f)
+            .or(own)
+    }
+    // /silimate
 
     /// §16.9.2 delay bounds of a `##` count: `N`, `[m:n]`, `[m:$]`.
     pub(super) fn sva_delay_bounds(&mut self, d: &Expression) -> (u64, u64) {
@@ -678,6 +730,11 @@ impl Simulator {
             ExprKind::Unary { op, operand } if matches!(op, UnaryOp::SAlways) => {
                 SvaNode::Always((**operand).clone())
             }
+            // silimate: property `not` of a boolean, marked by `sva_expand_named`
+            ExprKind::SystemCall { name, args } if name == "$sva_not" && args.len() == 1 => {
+                SvaNode::Not(Box::new(self.sva_compile_node(&args[0])))
+            }
+            // /silimate
             ExprKind::Binary { op, left, right }
                 if matches!(op, BinaryOp::Until | BinaryOp::SUntil) =>
             {
@@ -998,7 +1055,8 @@ impl Simulator {
             ExprKind::SystemCall { name, .. }
                 if matches!(
                     name.as_str(),
-                    "$sva_follow_overlap" | "$sva_follow_nonoverlap" | "$sva_implies"
+                    // silimate: `$sva_not`, property `not` of a boolean
+                    "$sva_follow_overlap" | "$sva_follow_nonoverlap" | "$sva_implies" | "$sva_not"
                 ) || Self::sva_abort_marker(name) =>
             {
                 true
@@ -1965,7 +2023,9 @@ impl Simulator {
         };
         // Named sequence / property instances INSIDE the body (`a |=> s`)
         // expand here, once.
-        let mut body_expanded = self.sva_expand_named(&body, 0);
+        // silimate: the site's own spans index its module's file
+        let src = self.scope_src_file(Some(self.active_instance_scope().as_str()));
+        let mut body_expanded = self.sva_expand_named(&body, 0, src);
         self.sva_fold_scopes(&mut body_expanded);
         let mut lv_init: Vec<Value> = Vec::new();
         let mut lv_types =

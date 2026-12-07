@@ -814,3 +814,58 @@ fn generate_copies_keep_their_own_deferred_reports() {
     }
     assert_eq!(out.matches("failed").count(), 2, "{out}");
 }
+
+// silimate: property `not` of a boolean, which the parser hands over as `!`
+const NOT_OF_X_PKG: &str = r#"package p;
+  property np(x); not x; endproperty
+  property cp(c, x); @(posedge c) not x; endproperty
+endpackage
+package q;
+  property nq(x); not x; endproperty
+endpackage
+"#;
+
+const NOT_OF_X: &str = r#"module top;
+  import q::*;
+  logic clk = 0;
+  logic [7:0] d;
+  logic e = 1;
+  always #5 clk = ~clk;
+  a_not  : assert property (@(posedge clk) not (d != 0));
+  a_bang : assert property (@(posedge clk) !(d != 0));
+  a_cons : assert property (@(posedge clk) e |-> not (d != 0));
+  a_nn   : assert property (@(posedge clk) not not (d != 0));
+  a_and  : assert property (@(posedge clk) (not (d != 0)) and e);
+  a_pkg  : assert property (@(posedge clk) p::np(d != 0));
+  a_imp  : assert property (@(posedge clk) nq(d != 0));
+  a_whole: assert property (p::cp(clk, d != 0));
+  initial begin
+    #12 d = 0;
+    #10 d = 1;
+    #10 $finish;
+  end
+endmodule
+"#;
+
+/// §16.6, §16.12.3: at the first tick `d` is X, so the boolean `d != 0` (and
+/// `!(d != 0)`) fails and the property `not (d != 0)` holds, also as an
+/// operand of `and` (§16.12.6) and in a package's named property (§16.8),
+/// clocked or not.
+/// Ticks 5, 15 and 25 sample `d` as X, 0 and 1.
+#[test]
+fn not_of_an_x_boolean_holds() {
+    let (json, _) = run("not_of_x", &[("p.sv", NOT_OF_X_PKG), ("n.sv", NOT_OF_X)]);
+    for (name, want) in [
+        ("a_not", [3, 2, 0, 1, 0]),
+        ("a_bang", [3, 1, 0, 2, 0]),
+        ("a_cons", [3, 2, 0, 1, 0]),
+        ("a_nn", [3, 1, 0, 2, 0]),
+        ("a_and", [3, 2, 0, 1, 0]),
+        ("a_pkg", [3, 2, 0, 1, 0]),
+        ("a_imp", [3, 2, 0, 1, 0]),
+        ("a_whole", [3, 2, 0, 1, 0]),
+    ] {
+        assert_eq!(counts(&json, "top", name), want, "{name}:\n{json}");
+    }
+}
+// /silimate

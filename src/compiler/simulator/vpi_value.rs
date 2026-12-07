@@ -560,9 +560,15 @@ pub extern "C" fn vpi_put_value(
             }
         } else {
             // silimate: a VPI deposit on a port-connected net lands on every net the port joins
-            let peers = vpi_api::port_net_peers(sim, sig_id).unwrap_or_default();
-            let peers = peers.iter().copied().filter(|&id| id != sig_id);
-            for id in peers.clone() {
+            // A forced net ignores the deposit (§10.6.2), on every one of its names.
+            let peers = (!sim.forced_signals.contains_key(&sig_id))
+                .then(|| vpi_api::port_net_peers(sim, sig_id))
+                .flatten()
+                .unwrap_or_default();
+            // Value-change callbacks wait until every name holds the new value.
+            let cbs = (!peers.is_empty()).then(|| std::mem::take(&mut sim.dpi_value_change_cbs));
+            let others = peers.iter().copied().filter(|&id| id != sig_id);
+            for id in others.clone() {
                 write_sig!(sim, id, value.clone());
                 sim.ctl_note_external_write(id);
                 sim.after_signal_write(id);
@@ -573,7 +579,7 @@ pub extern "C" fn vpi_put_value(
             }
             if let Some(w) = sim.start_of_simulation_writes.as_mut() {
                 let part = (h.kind == VpiKind::Slice).then_some((h.lsb as usize, h.width as usize));
-                w.extend(peers.map(|id| (id, part)));
+                w.extend(others.map(|id| (id, part)));
             }
             // /silimate
             // Normal write - write_sig! will skip if signal is forced
@@ -591,6 +597,14 @@ pub extern "C" fn vpi_put_value(
                 sim.dirty_list.push(sig_id);
             }
             sim.dirty_any = true;
+            // silimate: report the change on every name of the net at once
+            if let Some(cbs) = cbs {
+                sim.dpi_value_change_cbs = cbs;
+                for &id in peers.iter() {
+                    vpi_cb::vpi_vc_written(sim.vpi_self_ptr, id);
+                }
+            }
+            // /silimate
         }
         if let Some(w) = sim.start_of_simulation_writes.as_mut() {
             let part = (h.kind == VpiKind::Slice).then_some((h.lsb as usize, h.width as usize));

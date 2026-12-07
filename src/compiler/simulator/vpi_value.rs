@@ -559,6 +559,23 @@ pub extern "C" fn vpi_put_value(
                 sim.vpi_notify_override(vpi_cb::CB_FORCE, Some(sig_id));
             }
         } else {
+            // silimate: a VPI deposit on a port-connected net lands on every net the port joins
+            let peers = vpi_api::port_net_peers(sim, sig_id).unwrap_or_default();
+            let peers = peers.iter().copied().filter(|&id| id != sig_id);
+            for id in peers.clone() {
+                write_sig!(sim, id, value.clone());
+                sim.ctl_note_external_write(id);
+                sim.after_signal_write(id);
+                if id < sim.dirty_signals.len() && !sim.dirty_signals[id] {
+                    sim.dirty_signals[id] = true;
+                    sim.dirty_list.push(id);
+                }
+            }
+            if let Some(w) = sim.start_of_simulation_writes.as_mut() {
+                let part = (h.kind == VpiKind::Slice).then_some((h.lsb as usize, h.width as usize));
+                w.extend(peers.map(|id| (id, part)));
+            }
+            // /silimate
             // Normal write - write_sig! will skip if signal is forced
             write_sig!(sim, sig_id, value);
             sim.ctl_note_external_write(sig_id);

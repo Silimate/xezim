@@ -2225,7 +2225,8 @@ impl Simulator {
                             if let Some(name) = self.sva_named_key(&a.expr) =>
                         {
                             if let Some(body) = self.sva_body_with_defaults(&name) {
-                                body
+                                // silimate: property `not` of a boolean, against the declaration's file
+                                self.sva_mark_decl_not(body, &name)
                             } else {
                                 a.expr.clone()
                             }
@@ -2254,6 +2255,8 @@ impl Simulator {
                                 });
                             let resolved = pname.and_then(|n| {
                                 let body = self.module.property_decls.get(&n).cloned()?;
+                                // silimate: property `not` of a boolean, against the declaration's file
+                                let body = self.sva_mark_decl_not((*body).clone(), &n);
                                 let map = self.sva_bind_actuals(&n, args);
                                 Some(super::elaborate::rewrite_expr(
                                     &body,

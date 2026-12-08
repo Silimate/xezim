@@ -11685,6 +11685,11 @@ struct SampledWatch {
     /// tick before the first one. Known only for a watch registered before
     /// the run starts.
     default: Option<Value>,
+    // silimate: a $past nested in a $past operand is clocked by the assertion
+    /// The concurrent assertion that clocks this watch, if any.
+    #[serde(default)]
+    site: Option<usize>,
+    // /silimate
 }
 
 /// Empty static used as fallback name for unnamed array-element ids

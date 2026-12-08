@@ -57,7 +57,10 @@ use serde::ser::{SerializeSeq, Serializer};
 // ::mixed_local_two_state, ::tagged_union_strings, ::packed_seg_deps / ::packed_seg_dirty /
 // ::dirty_packed_segs and 2-D, N-D and wide packed-memory cells.
 // Downstream assertion counts and coverage state accompany upstream's scheduler state.
-const MAGIC: &[u8; 8] = b"XZCKPT\x00\x2a";
+// silimate: a $past nested in a $past operand is clocked by the assertion
+// §16.9.3: SampledWatch::site.
+// /silimate
+const MAGIC: &[u8; 8] = b"XZCKPT\x00\x2b";
 
 #[derive(Default)]
 struct Session {

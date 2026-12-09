@@ -353,7 +353,10 @@ fn instance_assertions_in_another_file_carry_its_file_and_line() {
     assert!(has("a_def", &chk, 6, "assert", 10, 0), "{json}");
     assert!(has("c_comb", &chk, 7, "cover", 1, 10), "{json}");
     assert!(has("t_imm", &top, 6, "assert", 10, 0), "{json}");
-    assert_eq!(json.matches("\"name\": ").count(), 5, "{json}");
+    // silimate: `assertion_instances` repeats the names; count the sites.
+    let sites = &json[json.find("\"assertions\": [").unwrap()..];
+    let sites = &sites[..sites.find("\n  ],").unwrap()];
+    assert_eq!(sites.matches("\"name\": ").count(), 5, "{json}");
     assert!(json.contains("\"assertion_sites\": 5"), "{json}");
     let _ = std::fs::remove_dir_all(&d);
 }

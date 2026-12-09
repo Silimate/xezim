@@ -339,9 +339,10 @@ fn scope<'a>(json: &'a str, name: &str) -> &'a str {
     &json[start..start + key.len() + end]
 }
 
+/// A toggle row up to its counts (its `t1` and `tx` follow).
 fn toggle(signal: &str, rise: &[u32], fall: &[u32]) -> String {
     format!(
-        "{{\"signal\": \"{}\", \"width\": {}, \"type\": \"logic\", \"rise\": {:?}, \"fall\": {:?}}}",
+        "{{\"signal\": \"{}\", \"width\": {}, \"type\": \"logic\", \"rise\": {:?}, \"fall\": {:?},",
         signal,
         rise.len(),
         rise,
@@ -1047,13 +1048,20 @@ endmodule
     );
     let json = results(&d);
     assert!(json.contains("\"sim_time\": 100"), "{json}");
+    // silimate: rows carry each signal's declared `type`; match without it.
+    let untyped = |rows: &str| {
+        rows.split("\"type\": \"")
+            .enumerate()
+            .map(|(i, p)| if i == 0 { p } else { p.split_once("\", ").map_or(p, |(_, r)| r) })
+            .collect::<String>()
+    };
     let scope_toggles = |kind: &str, name: &str| {
         let needle = format!("\"{kind}\": \"{name}\",");
         let at = json
             .find(&needle)
             .unwrap_or_else(|| panic!("no {needle}: {json}"));
         let rows = at + json[at..].find("\"toggles\": [").unwrap();
-        json[rows..rows + json[rows..].find('\n').unwrap()].to_string()
+        untyped(&json[rows..rows + json[rows..].find('\n').unwrap()])
     };
     let top_rows = scope_toggles("scope", "top");
     assert!(
@@ -1075,7 +1083,7 @@ endmodule
     let du_child_at = du_section.find("\"design_unit\": \"child\",").unwrap();
     let du_child_rows_start = du_child_at + du_section[du_child_at..].find("\"toggles\": [").unwrap();
     let du_child_rows =
-        du_section[du_child_rows_start..du_child_rows_start + du_section[du_child_rows_start..].find('\n').unwrap()].to_string();
+        untyped(&du_section[du_child_rows_start..du_child_rows_start + du_section[du_child_rows_start..].find('\n').unwrap()]);
     for (label, rows) in [("scope top.u", scope_toggles("scope", "top.u")), ("design_unit child", du_child_rows)] {
         assert!(
             rows.contains("\"signal\": \"a\", \"width\": 2, \"rise\": [5, 3], \"fall\": [5, 2], \"t1\": [50, 45], \"tx\": [0, 0]"),

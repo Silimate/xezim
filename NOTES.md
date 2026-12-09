@@ -24,6 +24,12 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   with the port's width (§11.4.12, §11.8.1). It kept its own net, so code
   coverage counted it as a term of the child's expressions even where it
   reads a constant bit.
+* A compiled access `a[i][j]` to a 2-D unpacked array with a negative lower
+  bound checks an index wider than 32 bits at its full width (§7.4.6). An
+  index of 2**32 wrapped to 0, so it read and wrote `a[0][j]`.
+* A function or task argument or local named like an interface port of its
+  module is not checked against that port's modport (§23.9, §25.5.4). A
+  struct argument `b` beside a port `b` was rejected for `b.field`.
 * A method argument or result declared with a class's packed typedef keeps
   its width when a class constant sizes the range, including when a derived
   class inherits the typedef. The Coral RVV model's 128-bit ALU arguments

@@ -3872,20 +3872,18 @@ impl Report {
                             (true, false) => {
                                 t.rise[b] = r.rise[b];
                                 t.fall[b] = r.fall[b];
+                                t.t1[b] = r.t1[b];
+                                t.tx[b] = r.tx[b];
                                 t.tied[b] = false;
                             }
                             (false, true) => {}
                             _ => {
                                 t.rise[b] = t.rise[b].saturating_add(r.rise[b]);
                                 t.fall[b] = t.fall[b].saturating_add(r.fall[b]);
+                                t.t1[b] = t.t1[b].saturating_add(r.t1[b]);
+                                t.tx[b] = t.tx[b].saturating_add(r.tx[b]);
                             }
                         }
-                    }
-                    for (a, b) in t.t1.iter_mut().zip(&r.t1) {
-                        *a = a.saturating_add(*b);
-                    }
-                    for (a, b) in t.tx.iter_mut().zip(&r.tx) {
-                        *a = a.saturating_add(*b);
                     }
                 }
                 _ => {

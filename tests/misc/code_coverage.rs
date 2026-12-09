@@ -2121,6 +2121,46 @@ endmodule
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A port connected to a constant bit of a concatenation is no term of the
+/// child's items, as a port connected to a literal is: `four` hands each
+/// `fa` a bit of `{1'b0, y, y, 1'b0}`, so `g[0].f`'s `a ^ b ^ cin` reads only
+/// `a` and is no item, while `g[1].f`'s reads `a` and `y` (§11.4.12, §11.8.1,
+/// §23.3.3).
+#[test]
+fn constant_bits_of_concatenation_actuals() {
+    let d = scratch("concat-actual");
+    let src = "\
+module fa(input a, input b, input cin, output sum);
+  assign sum = a ^ b ^ cin;
+endmodule
+module four(input [3:0] a, input [3:0] b, output [3:0] s);
+  for (genvar i = 0; i < 2; i++) begin : g
+    fa f(.a(a[i]), .b(b[i]), .cin(1'b0), .sum(s[i]));
+  end
+endmodule
+module tb;
+  logic [3:0] x;
+  logic y;
+  wire [3:0] s;
+  four u(.a(x), .b({1'b0, y, y, 1'b0}), .s);
+  initial begin
+    for (int k = 0; k < 32; k++) begin {y, x} = k; #1; end
+    $finish;
+  end
+endmodule
+";
+    let out = run(&d, src, &["--code-coverage=expr"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json = results(&d);
+    assert!(!has_item(scope_entry(&json, "tb.u.g[0].f"), 2), "{json}");
+    assert!(has_item(scope_entry(&json, "tb.u.g[1].f"), 2), "{json}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// Each kind's results are the same whichever other kinds are collected: the
 /// `?:` of a 1-bit value is a multiplexer of the expression item (its
 /// condition no condition item) even when only conditions are collected,

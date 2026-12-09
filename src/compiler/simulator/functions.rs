@@ -5,6 +5,25 @@ use super::*;
 use crate::{log_eprintln as eprintln, log_println as println};
 
 impl Simulator {
+    pub(super) fn fit_string_formal_arg(
+        &mut self,
+        dt: &DataType,
+        dims_empty: bool,
+        expr: &Expression,
+        val: Value,
+    ) -> Value {
+        if dims_empty
+            && !val.is_real
+            && self.method_return_is_string(dt)
+            && !matches!(&expr.kind, ExprKind::SystemCall { name, .. } if name == INTRA_SAVED_MARKER)
+            && !self.operand_has_string_type(expr)
+        {
+            val.sv_string_strip_nul()
+        } else {
+            val
+        }
+    }
+
     /// Refcounted handle to a module-scope function declaration. Clones the
     /// AST at most once per name; every later call is a pointer copy. Returns
     /// `None` for a name this module does not declare, exactly like the map
@@ -200,58 +219,6 @@ impl Simulator {
             self.meta_note(&port.name.name);
         }
         self.meta_note(&fd.name.name.name);
-        // §7.4.1: packed-of-packed FORMALS (and the return variable) need
-        // their element width registered under the bare formal name, or the
-        // body's `x[i]` reads collapse to single-bit selects (same defect as
-        // the VarDecl path; see the local-declaration twin).
-        for port in fd.ports.iter() {
-            if !port.dimensions.is_empty() {
-                continue;
-            }
-            let w = super::elaborate::resolve_type_width(
-                &port.data_type,
-                Some(&self.module.parameters),
-                Some(&self.module.typedefs),
-            );
-            if let Some(ew) = self.ast_decl_elem_width(&port.data_type) {
-                if ew > 0 && w > ew && w % ew == 0 {
-                    class_metadata!(
-                        self.module.packed_signal_elem_widths,
-                        insert(port.name.name.clone(), ew)
-                    );
-                } else {
-                    class_metadata!(
-                        self.module.packed_signal_elem_widths,
-                        remove(&port.name.name)
-                    );
-                }
-            } else {
-                class_metadata!(
-                    self.module.packed_signal_elem_widths,
-                    remove(&port.name.name)
-                );
-            }
-        }
-        {
-            let rw = super::elaborate::resolve_type_width(
-                &fd.return_type,
-                Some(&self.module.parameters),
-                Some(&self.module.typedefs),
-            );
-            let rname = &fd.name.name.name;
-            if let Some(ew) = self.ast_decl_elem_width(&fd.return_type) {
-                if ew > 0 && rw > ew && rw % ew == 0 {
-                    class_metadata!(
-                        self.module.packed_signal_elem_widths,
-                        insert(rname.clone(), ew)
-                    );
-                } else {
-                    class_metadata!(self.module.packed_signal_elem_widths, remove(rname));
-                }
-            } else {
-                class_metadata!(self.module.packed_signal_elem_widths, remove(rname));
-            }
-        }
         let args: &[Expression] = normalized.as_deref().unwrap_or(args);
         let arg_supplied = |i: usize| {
             i < args.len()
@@ -290,6 +257,7 @@ impl Simulator {
         // return (e.g. `get_int_arg_value(string s, ref int val)`).
         let mut output_bindings: Vec<(String, Expression)> = Vec::new();
         let mut default_output_bindings = Vec::new();
+        let mut ref_aliases: HashMap<String, String> = HashMap::default();
         let mut array_writebacks: Vec<(String, String, i64, i64)> = Vec::new();
         let mut array_inputs: Vec<(String, String, i64, i64)> = Vec::new();
         let mut assoc_params: Vec<(String, String, bool, Option<bool>)> = Vec::new();
@@ -303,6 +271,9 @@ impl Simulator {
         let static_fn = !matches!(fd.lifetime, Some(crate::ast::types::Lifetime::Automatic))
             && self.module.functions.contains_key(&fd.name.name.name);
         let mut static_outputs = Vec::new();
+        // Install scalar formal types after supplied arguments have been
+        // evaluated. A caller's variable may have the same bare name.
+        let mut scalar_formals: Vec<usize> = Vec::new();
         for (i, port) in fd.ports.iter().enumerate() {
             let is_out = matches!(
                 port.direction,
@@ -386,6 +357,7 @@ impl Simulator {
                     actual,
                     &port.data_type,
                     port.direction,
+                    None,
                 ) {
                     if is_out && !caller.is_empty() {
                         queue_writebacks.push((store, caller));
@@ -423,7 +395,15 @@ impl Simulator {
             // default binds the default as its actual, so `output o = a`
             // copies `o` back to `a` on return.
             if is_out {
-                if let Some(actual) = actual.filter(|a| arg_supplied(i) || Self::is_lvalue_expr(a))
+                let ref_storage = if port.direction == PortDirection::Ref && arg_supplied(i) {
+                    self.ref_call_alias_target(port, &args[i])
+                } else {
+                    None
+                };
+                if let Some(storage) = ref_storage {
+                    ref_aliases.insert(port.name.name.clone(), storage);
+                } else if let Some(actual) =
+                    actual.filter(|a| arg_supplied(i) || Self::is_lvalue_expr(a))
                 {
                     if arg_supplied(i) {
                         output_bindings.push((port.name.name.clone(), actual.clone()));
@@ -431,6 +411,32 @@ impl Simulator {
                         default_output_bindings.push((port.name.name.clone(), actual.clone()));
                     }
                 }
+            }
+            if port.dimensions.is_empty() && self.is_event_data_type(&port.data_type) {
+                let canon = if port.direction == PortDirection::Output {
+                    self.fresh_unbacked_event_key(&port.name.name)
+                } else if arg_supplied(i) {
+                    self.event_handle_capture_key(&args[i])
+                        .unwrap_or_else(|| Self::EVENT_NULL_KEY.to_string())
+                } else if let Some(def) = &port.default {
+                    self.in_subroutine_default_scope(None, None, |sim| {
+                        sim.push_local_frame_typed(locals.clone(), frame_types.clone());
+                        sim.push_pending_formal_dyn(&formal_dyn);
+                        let canon = sim
+                            .event_handle_capture_key(def)
+                            .unwrap_or_else(|| Self::EVENT_NULL_KEY.to_string());
+                        sim.pop_pending_formal_dyn();
+                        sim.pop_local_frame();
+                        canon
+                    })
+                } else {
+                    self.fresh_unbacked_event_key(&port.name.name)
+                };
+                self.note_event_handle_live();
+                let val = Self::encode_event_handle_value(&canon);
+                self.register_formal_type_metadata(&port.name.name, &port.data_type, true);
+                locals.insert(port.name.name.clone(), val);
+                continue;
             }
             let mut val = if port.direction == PortDirection::Output {
                 let default = if self.port_class_ref(port).is_some()
@@ -480,6 +486,12 @@ impl Simulator {
                         None => self.eval_expr(&args[i]),
                     },
                 };
+                let value = self.fit_string_formal_arg(
+                    &port.data_type,
+                    port.dimensions.is_empty(),
+                    &args[i],
+                    value,
+                );
                 self.vif_argument_value(port, &args[i], value)
             } else if let Some(def) = &port.default {
                 // §13.5.3: a default may reference EARLIER formals (`int b =
@@ -488,12 +500,38 @@ impl Simulator {
                 self.in_subroutine_default_scope(None, None, |sim| {
                     sim.push_local_frame_typed(locals.clone(), frame_types.clone());
                     sim.push_pending_formal_dyn(&formal_dyn);
+                    // Defaults may index previously bound formals. Expose
+                    // their types for this expression, then restore the caller.
+                    let prior_types: Vec<_> = scalar_formals
+                        .iter()
+                        .map(|&j| {
+                            let p = &fd.ports[j];
+                            let saved = sim.snapshot_formal_metadata(&p.name.name);
+                            sim.register_formal_type_metadata(
+                                &p.name.name,
+                                &p.data_type,
+                                p.dimensions.is_empty(),
+                            );
+                            saved
+                        })
+                        .collect();
                     let value = sim.eval_formal_default(port, def);
+                    let value = sim.fit_string_formal_arg(
+                        &port.data_type,
+                        port.dimensions.is_empty(),
+                        def,
+                        value,
+                    );
                     let value = sim.vif_argument_value(port, def, value);
+                    for saved in prior_types.into_iter().rev() {
+                        sim.restore_formal_metadata(saved);
+                    }
                     sim.pop_pending_formal_dyn();
                     sim.pop_local_frame();
                     value
                 })
+            } else if port.dimensions.is_empty() && self.method_return_is_string(&port.data_type) {
+                Value::zero(0)
             } else {
                 Value::zero(32)
             };
@@ -513,10 +551,7 @@ impl Simulator {
                     frame_types
                         .0
                         .insert(port.name.name.clone(), type_name.clone());
-                    class_metadata!(
-                        self.var_class_types,
-                        insert(port.name.name.clone(), type_name)
-                    );
+                    self.var_class_types.insert(port.name.name.clone(), type_name);
                     self.note_formal_type_args(&port.name.name, type_args);
                 } else if self.module.enum_members.contains_key(&type_name)
                     || self.module.typedefs.contains_key(&type_name)
@@ -524,10 +559,7 @@ impl Simulator {
                     frame_types
                         .1
                         .insert(port.name.name.clone(), type_name.clone());
-                    class_metadata!(
-                        self.var_typedef_types,
-                        insert(port.name.name.clone(), type_name)
-                    );
+                    self.var_typedef_types.insert(port.name.name.clone(), type_name);
                 } else if let Some(concrete) = self.resolve_type_param_binding(&type_name) {
                     // The formal is typed with a class TYPE PARAMETER
                     // (`IMP imp` inside a parameterized class, e.g. the
@@ -553,20 +585,20 @@ impl Simulator {
                         frame_types
                             .0
                             .insert(port.name.name.clone(), concrete.clone());
-                        class_metadata!(
-                            self.var_class_types,
-                            insert(port.name.name.clone(), concrete)
-                        );
+                        self.var_class_types.insert(port.name.name.clone(), concrete);
                     }
                 }
             }
-            // Same §13.3 metadata registration as the task path.
+            scalar_formals.push(i);
+            locals.insert(port.name.name.clone(), val);
+        }
+        for i in scalar_formals {
+            let port = &fd.ports[i];
             self.register_formal_type_metadata(
                 &port.name.name,
                 &port.data_type,
                 port.dimensions.is_empty(),
             );
-            locals.insert(port.name.name.clone(), val);
         }
         // Initialize return variable (function name). Size it to the
         // declared return type's width so a bit-select write
@@ -611,15 +643,19 @@ impl Simulator {
             ),
         };
         if ret_signed {
-            class_metadata!(self.signed_signals, insert(ret_name.clone()));
+            self.signed_signals.insert(ret_name.clone());
         } else {
-            class_metadata!(self.signed_signals, remove(&ret_name));
+            self.signed_signals.remove(&ret_name);
         }
         // §13.4.1: the return variable is a VARIABLE of the return type — its
         // initial value is the type default: x for a 4-state type, 0 for a
         // 2-state one. An empty `function integer y(); endfunction` returns
         // 'bx (ivtest br_gh337); seeding zero unconditionally masked that.
-        let mut ret_init = if self.dt_is_real(&fd.return_type) {
+        let mut ret_init = if self.is_event_data_type(&fd.return_type) {
+            self.note_event_handle_live();
+            let k = self.fresh_unbacked_event_key(&ret_name);
+            Self::encode_event_handle_value(&k)
+        } else if self.dt_is_real(&fd.return_type) {
             Value::from_f64(0.0)
         } else if match &ret_tp {
             Some((_, c)) => self.concrete_type_two_state(c),
@@ -667,12 +703,12 @@ impl Simulator {
             // also key the typedef width table).
             if self.module.classes.contains_key(&type_name) {
                 frame_types.0.insert(ret_name.clone(), type_name.clone());
-                class_metadata!(self.var_class_types, insert(ret_name.clone(), type_name));
+                self.var_class_types.insert(ret_name.clone(), type_name);
             } else if self.module.enum_members.contains_key(&type_name)
                 || self.module.typedefs.contains_key(&type_name)
             {
                 frame_types.1.insert(ret_name.clone(), type_name.clone());
-                class_metadata!(self.var_typedef_types, insert(ret_name.clone(), type_name));
+                self.var_typedef_types.insert(ret_name.clone(), type_name);
             }
         }
         // Mark string-typed return var / params for character indexing.
@@ -694,19 +730,30 @@ impl Simulator {
         // §13.4 / §6.21: a non-string formal shadows any string flag its name
         // carries from another scope for the duration of this frame, the way
         // a non-string local declaration does.
-        for port in fd.ports.iter() {
-            if !Self::is_string_data_type(&port.data_type) {
+        let mut formal_string_mask: u64 = 0;
+        for (i, port) in fd.ports.iter().enumerate() {
+            let is_str = self.dt_is_string(&port.data_type);
+            if is_str && i < 64 {
+                formal_string_mask |= 1u64 << i;
+            }
+            if !is_str {
                 self.forget_string_flag(&port.name.name);
             }
         }
-        if Self::is_string_data_type(&fd.return_type) {
-            if class_metadata!(self.string_signals, insert(ret_name.clone())) {
+        let ret_is_string = self.dt_is_string(&fd.return_type);
+        if ret_is_string {
+            if self.string_signals.insert(ret_name.clone()) {
                 frame_string_signals.push(ret_name.clone());
             }
         }
-        for port in fd.ports.iter() {
-            if Self::is_string_data_type(&port.data_type) {
-                if class_metadata!(self.string_signals, insert(port.name.name.clone())) {
+        for (i, port) in fd.ports.iter().enumerate() {
+            let is_str = if i < 64 {
+                (formal_string_mask & (1u64 << i)) != 0
+            } else {
+                self.dt_is_string(&port.data_type)
+            };
+            if is_str {
+                if self.string_signals.insert(port.name.name.clone()) {
                     frame_string_signals.push(port.name.name.clone());
                 }
             }
@@ -737,6 +784,12 @@ impl Simulator {
             {
                 iface_alias_frame.insert(port.name.name.clone(), bound);
             }
+            if iface_alias_frame.contains_key(&port.name.name)
+                && ref_aliases.remove(&port.name.name).is_some()
+                && let Some(actual) = supplied_arg
+            {
+                output_bindings.push((port.name.name.clone(), actual.clone()));
+            }
         }
         let vif_frame = if iface_alias_frame.is_empty() {
             None
@@ -748,6 +801,21 @@ impl Simulator {
             }))
         };
         self.local_iface_aliases.push(vif_frame);
+        let aliased_formals = !ref_aliases.is_empty();
+        let ref_frame = aliased_formals || self.ref_redirect_possible();
+        if ref_frame {
+            if ref_aliases
+                .values()
+                .any(|s| Self::is_ref_elem_storage(s))
+            {
+                self.ref_park_flags |= super::ref_aliases::REF_PARK_ELEMS;
+            }
+            self.ref_pins_acquire(&ref_aliases);
+            self.ref_alias_stack.push(ref_aliases);
+            self.ref_identity_stack.push(Vec::new());
+            self.ref_binding_stack.push(HashMap::default());
+            self.refresh_ref_redirect_hot();
+        }
         self.commit_formal_dyn(formal_dyn);
         self.push_local_frame_typed(locals, frame_types);
         // §6.21, §13.4.2: the caller's task lifetime governs the actuals,
@@ -772,7 +840,7 @@ impl Simulator {
                 }
             }
         }
-        self.return_value = None;
+        let saved_return_value = self.return_value.take();
         let saved_break = self.break_flag;
         let saved_continue = self.continue_flag;
         let saved_return = self.return_flag;
@@ -876,13 +944,55 @@ impl Simulator {
         // unchanged, exactly as after an interpreted `return`.
         // Register-backed formals cannot expose writes during a recursive call.
         let compiled = if !has_live_outputs && compiled_methods_enabled() {
-            self.try_run_compiled_free_function(fd, pkg_scope.as_deref())
+            if !aliased_formals {
+                self.try_run_compiled_free_function(fd, pkg_scope.as_deref())
+            } else {
+                let body_refs: Vec<&Statement> = fd.items.iter().collect();
+                let exact = self.ref_alias_stack.last().is_some_and(|a| {
+                    self.ref_copy_is_exact(
+                        a,
+                        &output_bindings,
+                        &default_output_bindings,
+                        None,
+                        &body_refs,
+                    )
+                });
+                if exact {
+                    let parked = std::mem::take(self.ref_alias_stack.last_mut().unwrap());
+                    self.refresh_ref_redirect_hot();
+                    let res = self.try_run_compiled_free_function(fd, pkg_scope.as_deref());
+                    if res.is_some() {
+                        for (formal, storage) in &parked {
+                            if let Some(v) =
+                                self.local_stack.last().and_then(|f| f.get(formal)).cloned()
+                            {
+                                self.ref_alias_write(storage, &v);
+                            }
+                        }
+                    }
+                    *self.ref_alias_stack.last_mut().unwrap() = parked;
+                    self.refresh_ref_redirect_hot();
+                    res
+                } else {
+                    None
+                }
+            }
         } else {
             None
         };
         if let Some(cval) = compiled {
             self.return_value = Some(cval);
         } else {
+            if aliased_formals
+                && let Some(aliases) = self.ref_alias_stack.last()
+                && let Some(frame) = self.local_stack.last_mut()
+            {
+                for (formal, storage) in aliases {
+                    if formal == storage {
+                        frame.remove(formal);
+                    }
+                }
+            }
             // Execute function body
             for stmt in &fd.items {
                 self.exec_statement(stmt);
@@ -898,7 +1008,7 @@ impl Simulator {
                 .dyn_name_lookup(&ret_name)
                 .map(str::to_string)
                 .unwrap_or_else(|| ret_name.clone());
-            if self.module.dynamic_arrays.contains(&n) || self.is_associative_array(&n) {
+            if self.has_dynamic_array(&n) || self.is_associative_array(&n) {
                 if ret_is_assoc {
                     self.snapshot_ret_assoc(&n);
                 } else if let Some(su) = self.queue_elem_struct(&n) {
@@ -921,11 +1031,11 @@ impl Simulator {
         // at entry), so this frame's non-string locals can't leak a `remove`.
         self.close_decl_shadow_frame();
         for n in &frame_string_signals {
-            class_metadata!(self.string_signals, remove(n));
+            self.string_signals.remove(n);
         }
         if let Some(removed) = self.string_signals_removed.pop() {
             for n in removed {
-                class_metadata!(self.string_signals, insert(n));
+                self.string_signals.insert(n);
             }
         }
         for (name, _) in output_bindings.iter().chain(&default_output_bindings) {
@@ -970,6 +1080,7 @@ impl Simulator {
                 .and_then(|l| l.get(&ret_name).cloned())
                 .unwrap_or(Value::zero(32))
         };
+        self.return_value = saved_return_value;
         // §13.4.1: the return value takes the function's declared type — a
         // `function signed [7:0]` truncates its result to 8 bits (150 -> -106),
         // a `function [3:0]` to 4 bits. The return var was sized 32 and never
@@ -992,7 +1103,8 @@ impl Simulator {
         }
         if !result.is_real
             && !unpacked_struct_ret
-            && !Self::is_string_data_type(&fd.return_type)
+            && !ret_is_string
+            && !self.is_event_data_type(&fd.return_type)
             && !matches!(
                 fd.return_type,
                 crate::ast::types::DataType::Void { .. } | crate::ast::types::DataType::Real { .. }
@@ -1062,11 +1174,22 @@ impl Simulator {
                     .map(|v| (caller_lval.clone(), v))
             })
             .collect();
+        if ref_frame {
+            let frame = self.ref_alias_stack.pop().unwrap();
+            self.ref_pins_release(&frame);
+            self.ref_binding_stack.pop();
+            self.ref_identity_stack.pop();
+            self.refresh_ref_redirect_hot();
+        }
         self.pop_local_frame();
         // A vif binding an out/inout formal ended with propagates to the
         // caller's actual — instance prop or another plain name — whatever
         // the actual held on entry.
         for (pn, v, caller) in writebacks {
+            if let Some(canon) = Self::decode_event_handle_value(&v) {
+                self.assign_event_handle_canon(&caller, &canon);
+                continue;
+            }
             self.vif_writeback(
                 &caller,
                 &v,
@@ -1098,10 +1221,10 @@ impl Simulator {
                 // `module.associative_arrays` entry wrong).
                 match prior {
                     Some(v) => {
-                        class_metadata!(self.module.associative_arrays, insert(param.clone(), v));
+                        self.module.associative_arrays.insert(param.clone(), v);
                     }
                     None => {
-                        class_metadata!(self.module.associative_arrays, remove(&param));
+                        self.module.associative_arrays.remove(&param);
                     }
                 }
                 continue;
@@ -1291,7 +1414,11 @@ impl Simulator {
         let locals = self.pop_local_frame_take().unwrap_or_default();
         for (port_name, caller_expr) in &c.output_bindings {
             if let Some(val) = locals.get(port_name) {
-                self.assign_value(caller_expr, val);
+                if let Some(canon) = Self::decode_event_handle_value(val) {
+                    self.assign_event_handle_canon(caller_expr, &canon);
+                } else {
+                    self.assign_value(caller_expr, val);
+                }
             }
         }
         for (actual, bound) in vif_outputs {
@@ -1345,19 +1472,19 @@ impl Simulator {
                 continue; // identity binding — the keys ARE the caller's
             }
             self.assoc_clear(&param_name, true);
-            class_metadata!(self.assoc_tables, remove(&param_name));
-            class_metadata!(self.module.associative_arrays, remove(&param_name));
+            self.assoc_tables.remove(&param_name);
+            self.module.associative_arrays.remove(&param_name);
             if !self.module.assoc_defaults.is_empty() {
-                class_metadata!(self.module.assoc_defaults, remove(&param_name));
+                self.module.assoc_defaults.remove(&param_name);
             }
         }
         self.writeback_array_args(&staged_arrays);
         self.purge_array_formals(&staged_arrays);
         for param_name in &array_params {
             let prefix = format!("{}[", param_name);
-            let keys: Vec<String> = self.signals.keys_with_elem_prefix(&prefix);
+            let keys: Vec<String> = self.sig_keys_with_elem_prefix(&prefix);
             for k in keys {
-                self.signals.remove(&k);
+                self.sig_remove(&k);
             }
             self.purge_array_formal(param_name);
         }
@@ -1614,7 +1741,8 @@ impl Simulator {
     /// selects of it resolve: a packed struct's field layout, or the
     /// dimensions of a multidimensional packed array.
     pub(super) fn formal_meta_has_selects(&self, name: &str) -> bool {
-        self.module.packed_struct_fields.contains_key(name)
+        self.module.struct_members.contains_key(name)
+            || self.module.packed_struct_fields.contains_key(name)
             || self.module.packed_signal_elem_widths.contains_key(name)
             || self
                 .module
@@ -1643,17 +1771,15 @@ impl Simulator {
         let frames = std::mem::take(&mut self.task_cleanup);
         for c in &frames {
             for (name, own) in &c.struct_formal_meta {
-                let same = self
-                    .module
-                    .packed_struct_fields
-                    .get(name)
-                    .map(|f| f.as_slice())
-                    == own.packed_fields.as_deref()
+                let same = self.module.struct_members.get(name).map(|m| m.as_slice())
+                    == own.struct_members.as_deref()
                     && self
                         .module
-                        .packed_full_dims
+                        .packed_struct_fields
                         .get(name)
-                        .map(|d| d.as_slice())
+                        .map(|f| f.as_slice())
+                        == own.packed_fields.as_deref()
+                    && self.module.packed_full_dims.get(name).map(|d| d.as_slice())
                         == own.packed_dimensions.as_deref()
                     && self.module.packed_signal_elem_widths.get(name).copied()
                         == own
@@ -1676,7 +1802,7 @@ impl Simulator {
         }
     }
 
-    /// Formal-metadata write barrier: called before any write to the six
+    /// Formal-metadata write barrier: called before any write to the
     /// tables `snapshot_formal_parts` reads, with the written key. Every open
     /// class-method save (see `MetaFrame`) that names the key's base and has
     /// no snapshot yet takes it now.
@@ -1774,6 +1900,7 @@ impl Simulator {
         };
         FormalMetaParts {
             declared_type: self.module.var_decl_types.get_shared(name).cloned(),
+            struct_members: self.module.struct_members.get(name).map(|m| m.to_vec()),
             packed_fields: self
                 .module
                 .packed_struct_fields
@@ -1789,33 +1916,26 @@ impl Simulator {
 
     pub(super) fn clear_formal_metadata(&mut self, name: &str) {
         self.meta_note(name);
-        class_metadata!(self.module.var_decl_types, remove(name));
-        class_metadata!(self.module.packed_struct_fields, remove(name));
+        self.module.var_decl_types.remove(name);
+        self.module.struct_members.remove(name);
+        self.module.packed_struct_fields.remove(name);
         self.clear_formal_elem_widths(name);
-        class_metadata!(self.module.packed_full_dims, remove(name));
-        class_metadata!(self.var_class_types, remove(name));
-        class_metadata!(self.var_typedef_types, remove(name));
-        class_metadata!(self.mixed_packed_vars, remove(name));
-        class_metadata!(self.mixed_local_two_state, remove(name));
+        self.module.packed_full_dims.remove(name);
+        self.var_class_types.remove(name);
+        self.var_typedef_types.remove(name);
+        self.mixed_packed_vars.remove(name);
+        self.mixed_local_two_state.remove(name);
     }
 
     /// The `packed_signal_elem_widths` part of `clear_formal_metadata`.
     pub(super) fn clear_formal_elem_widths(&mut self, name: &str) {
         self.meta_note(name);
         if self.elem_base_has_dotted(name) {
-            let metadata = &mut self.class_metadata_keys;
             self.module.packed_signal_elem_widths.retain(|key, _| {
-                let keep = key.as_str() != name
+                key.as_str() != name
                     && !key
                         .strip_prefix(name)
-                        .is_some_and(|rest| rest.starts_with('.'));
-                if !keep {
-                    metadata.forget(
-                        super::heap_gc::ClassMetadataField::ModulePackedSignalElemWidths,
-                        key,
-                    );
-                }
-                keep
+                        .is_some_and(|rest| rest.starts_with('.'))
             });
             // Every `name.…` key is gone; later calls for this base take the
             // fast path again. (Deeper stale prefixes like `name.sub` may
@@ -1824,7 +1944,7 @@ impl Simulator {
                 set.remove(name);
             }
         } else {
-            class_metadata!(self.module.packed_signal_elem_widths, remove(name));
+            self.module.packed_signal_elem_widths.remove(name);
         }
     }
 
@@ -1855,12 +1975,12 @@ impl Simulator {
         }
         match self.module.var_decl_types.get(name) {
             Some(old) if Self::dt_trivially_equal(old, dt) => return,
-            None if !self.widths.contains_key(name) => {
+            None if !self.width_contains_key(name) => {
                 // §6.21: a fresh `string` local still adds its name to the
                 // global `string_signals` set, where a later task's same-named
                 // enum formal read as text (`256 >= 16` compared false). Take
                 // just that flag back when the activation ends.
-                if Self::is_string_data_type(dt)
+                if self.dt_is_string(dt)
                     && !self.string_signals.contains(name)
                     && let Some(top) = self.decl_shadow_log.last_mut()
                     && !top.fresh_strings.iter().any(|n| n == name)
@@ -1890,7 +2010,7 @@ impl Simulator {
         // a bit slice into the handle. Putting back a finished call's stale
         // entries is harmless: it is the state from before this call.
         let save = DeclShadow {
-            width: self.widths.get(name).copied(),
+            width: self.width_get(name),
             signed: self.signed_signals.contains(name),
             real: self.real_signals.contains(name),
             string: self.string_signals.contains(name),
@@ -1966,26 +2086,28 @@ impl Simulator {
         let packed_element_widths = if self.elem_base_has_dotted(name) {
             let snap = self.snapshot_formal_parts(name).packed_element_widths;
             for (k, _) in &snap {
-                class_metadata!(self.module.packed_signal_elem_widths, remove(k));
+                self.module.packed_signal_elem_widths.remove(k);
             }
             snap
         } else {
-            class_metadata!(self.module.packed_signal_elem_widths, remove_entry(name))
+            self.module.packed_signal_elem_widths.remove_entry(name)
                 .into_iter()
                 .collect()
         };
         FormalMetadataSnapshot {
             name: name.to_string(),
             parts: FormalMetaParts {
-                declared_type: class_metadata!(self.module.var_decl_types, remove(name)),
-                packed_fields: class_metadata!(self.module.packed_struct_fields, remove(name))
+                declared_type: self.module.var_decl_types.remove(name),
+                struct_members: self.module.struct_members.remove(name)
+                    .map(|m| m.to_vec()),
+                packed_fields: self.module.packed_struct_fields.remove(name)
                     .map(|f| f.to_vec()),
                 packed_element_widths,
-                packed_dimensions: class_metadata!(self.module.packed_full_dims, remove(name))
+                packed_dimensions: self.module.packed_full_dims.remove(name)
                     .map(|d| d.to_vec()),
-                class_type: class_metadata!(self.var_class_types, remove(name)),
-                typedef_type: class_metadata!(self.var_typedef_types, remove(name)),
-                mixed_packed: class_metadata!(self.mixed_packed_vars, remove(name)),
+                class_type: self.var_class_types.remove(name),
+                typedef_type: self.var_typedef_types.remove(name),
+                mixed_packed: self.mixed_packed_vars.remove(name),
             },
         }
     }
@@ -2013,7 +2135,7 @@ impl Simulator {
             return;
         }
         for n in &frame.fresh_strings {
-            class_metadata!(self.string_signals, remove(n));
+            self.string_signals.remove(n);
         }
         for n in &frame.fresh_names {
             self.drop_fresh_local_geometry(n);
@@ -2041,16 +2163,17 @@ impl Simulator {
             && !m.packed_full_dims.contains_key(name)
             && !m.packed_signal_elem_widths.contains_key(name)
             && !m.packed_struct_fields.contains_key(name)
+            && !m.struct_members.contains_key(name)
         {
             return;
         }
         drop(self.take_formal_metadata(name));
         self.widths.remove(name);
-        class_metadata!(self.signed_signals, remove(name));
-        class_metadata!(self.real_signals, remove(name));
-        class_metadata!(self.string_signals, remove(name));
-        class_metadata!(self.mixed_packed_vars, remove(name));
-        class_metadata!(self.mixed_local_two_state, remove(name));
+        self.signed_signals.remove(name);
+        self.real_signals.remove(name);
+        self.string_signals.remove(name);
+        self.mixed_packed_vars.remove(name);
+        self.mixed_local_two_state.remove(name);
     }
 
     /// A declared type whose registration is only its width and signedness:
@@ -2081,19 +2204,19 @@ impl Simulator {
                 }
             }
             if d.signed {
-                class_metadata!(self.signed_signals, insert(name.clone()));
+                self.signed_signals.insert(name.clone());
             } else {
-                class_metadata!(self.signed_signals, remove(&name));
+                self.signed_signals.remove(&name);
             }
             if d.real {
-                class_metadata!(self.real_signals, insert(name.clone()));
+                self.real_signals.insert(name.clone());
             } else {
-                class_metadata!(self.real_signals, remove(&name));
+                self.real_signals.remove(&name);
             }
             if d.string {
-                class_metadata!(self.string_signals, insert(name));
+                self.string_signals.insert(name);
             } else {
-                class_metadata!(self.string_signals, remove(&name));
+                self.string_signals.remove(&name);
             }
             self.restore_formal_metadata(d.meta);
         }
@@ -2115,38 +2238,36 @@ impl Simulator {
                     Some(value) => match self.$field.get_mut(name) {
                         Some(slot) => *slot = value,
                         None => {
-                            class_metadata!(self.$field, insert(name.to_owned(), value));
+                            self.$field.insert(name.to_owned(), value);
                         }
                     },
                     None => {
-                        class_metadata!(self.$field, remove(name));
+                        self.$field.remove(name);
                     }
                 }
             };
         }
         match saved.declared_type {
             Some(ty) => {
-                class_metadata!(
-                    self.module.var_decl_types,
-                    insert_shared(name.to_string(), ty)
-                );
+                self.module.var_decl_types.insert_shared(name.to_string(), ty);
             }
             None => {
-                class_metadata!(self.module.var_decl_types, remove(name));
+                self.module.var_decl_types.remove(name);
             }
         }
         macro_rules! put_shared {
             ($field:ident, $saved:expr) => {
                 match $saved {
                     Some(value) => {
-                        class_metadata!(self.module.$field, insert(name.to_owned(), value));
+                        self.module.$field.insert(name.to_owned(), value);
                     }
                     None => {
-                        class_metadata!(self.module.$field, remove(name));
+                        self.module.$field.remove(name);
                     }
                 }
             };
         }
+        put_shared!(struct_members, saved.struct_members);
         put_shared!(packed_struct_fields, saved.packed_fields);
         let mut elem_widths = saved.packed_element_widths;
         if elem_widths.iter().all(|(key, _)| key == name) && !self.elem_base_has_dotted(name) {
@@ -2155,29 +2276,29 @@ impl Simulator {
                 Some((key, width)) => match self.module.packed_signal_elem_widths.get_mut(name) {
                     Some(slot) => *slot = width,
                     None => {
-                        class_metadata!(self.module.packed_signal_elem_widths, insert(key, width));
+                        self.module.packed_signal_elem_widths.insert(key, width);
                     }
                 },
                 None => {
-                    class_metadata!(self.module.packed_signal_elem_widths, remove(name));
+                    self.module.packed_signal_elem_widths.remove(name);
                 }
             }
         } else {
             self.clear_formal_elem_widths(name);
             for (key, width) in elem_widths {
                 self.note_elem_width_key(&key);
-                class_metadata!(self.module.packed_signal_elem_widths, insert(key, width));
+                self.module.packed_signal_elem_widths.insert(key, width);
             }
         }
         put_shared!(packed_full_dims, saved.packed_dimensions);
         put!(var_class_types, saved.class_type);
         put!(var_typedef_types, saved.typedef_type);
         if saved.mixed_packed {
-            class_metadata!(self.mixed_packed_vars, insert(name.to_string()));
+            self.mixed_packed_vars.insert(name.to_string());
             self.refresh_mixed_local_two_state(name);
         } else {
-            class_metadata!(self.mixed_packed_vars, remove(name));
-            class_metadata!(self.mixed_local_two_state, remove(name));
+            self.mixed_packed_vars.remove(name);
+            self.mixed_local_two_state.remove(name);
         }
     }
 
@@ -2199,11 +2320,11 @@ impl Simulator {
         match dims {
             Some(d) if self.module.packed_full_dims.get(name).map(|x| x.as_slice()) != Some(d.as_slice()) => {
                 self.meta_note(name);
-                class_metadata!(self.module.packed_full_dims, insert(name.to_string(), d));
+                self.module.packed_full_dims.insert(name.to_string(), d);
             }
             None if self.module.packed_full_dims.contains_key(name) => {
                 self.meta_note(name);
-                class_metadata!(self.module.packed_full_dims, remove(name));
+                self.module.packed_full_dims.remove(name);
             }
             _ => {}
         }
@@ -2217,10 +2338,19 @@ impl Simulator {
     ) {
         // `clear_formal_metadata` notes `name` before any write.
         self.clear_formal_metadata(name);
-        class_metadata!(
-            self.module.var_decl_types,
-            insert(name.to_string(), dt.clone())
-        );
+        // §8.25, §13.5: a formal of a packed struct named through a class
+        // specialization (`box#(PX)::item_t x`) is that specialization's
+        // struct; the bare `item_t` names the default specialization's. An
+        // argument read from the executing class is bound first (§6.20.2).
+        let bound = self.scope_args_bound_in_ctx(dt);
+        let spec = self.design_specialized_decl_type(bound.as_ref().unwrap_or(dt));
+        let dt = spec.as_ref().unwrap_or(dt);
+        if let Some(members) = super::elaborate::struct_member_names(dt, &self.module.typedef_types)
+            && !members.is_empty()
+        {
+            self.module.struct_members.insert(name.to_string(), members);
+        }
+        self.module.var_decl_types.insert(name.to_string(), dt.clone());
         if let DataType::TypeReference {
             name: type_name,
             type_args,
@@ -2232,12 +2362,12 @@ impl Simulator {
             // WIDTH table, which misfiled class-typed formals into the
             // typedef maps (`class_of_var` missed them).
             if self.module.classes.contains_key(&type_name) {
-                class_metadata!(self.var_class_types, insert(name.to_string(), type_name));
+                self.var_class_types.insert(name.to_string(), type_name);
                 self.note_formal_type_args(name, type_args);
             } else if self.module.enum_members.contains_key(&type_name)
                 || self.module.typedefs.contains_key(&type_name)
             {
-                class_metadata!(self.var_typedef_types, insert(name.to_string(), type_name));
+                self.var_typedef_types.insert(name.to_string(), type_name);
             }
         }
         if !no_unpacked_dims {
@@ -2250,12 +2380,9 @@ impl Simulator {
             )
             .filter(|dims| dims.len() > 1)
             {
-                class_metadata!(self.module.packed_full_dims, insert(name.to_string(), dims));
+                self.module.packed_full_dims.insert(name.to_string(), dims);
                 if let Some(width) = self.ast_decl_elem_width(dt) {
-                    class_metadata!(
-                        self.module.packed_signal_elem_widths,
-                        insert(name.to_string(), width)
-                    );
+                    self.module.packed_signal_elem_widths.insert(name.to_string(), width);
                 }
             }
             return;
@@ -2266,10 +2393,7 @@ impl Simulator {
         if Self::type_is_plain_scalar(dt) || self.plain_class_ref(dt).is_some() {
             if let Some(fdims) = super::elaborate::packed_full_dims_of(dt, &self.module.parameters)
             {
-                class_metadata!(
-                    self.module.packed_full_dims,
-                    insert(name.to_string(), fdims)
-                );
+                self.module.packed_full_dims.insert(name.to_string(), fdims);
             }
             return;
         }
@@ -2286,10 +2410,7 @@ impl Simulator {
                 &self.module.typedefs,
             )
         }) {
-            class_metadata!(
-                self.module.packed_signal_elem_widths,
-                insert(name.to_string(), ew)
-            );
+            self.module.packed_signal_elem_widths.insert(name.to_string(), ew);
         }
         if let Some(fdims) = super::elaborate::packed_full_dims_of(dt, &self.module.parameters)
             .or_else(|| super::elaborate::packed_full_dims_of(&dt1, &self.module.parameters))
@@ -2302,10 +2423,7 @@ impl Simulator {
             })
             .or_else(|| self.struct_array_full_dims(dt))
         {
-            class_metadata!(
-                self.module.packed_full_dims,
-                insert(name.to_string(), fdims)
-            );
+            self.module.packed_full_dims.insert(name.to_string(), fdims);
         }
         if let DataType::Struct(su) = self.resolve_dt_in_ctx(dt) {
             for m in &su.members {
@@ -2319,16 +2437,13 @@ impl Simulator {
                     let key = format!("{}.{}", name, mdecl.name.name);
                     if let Some(ew) = ew {
                         self.note_elem_width_key(&key);
-                        class_metadata!(
-                            self.module.packed_signal_elem_widths,
-                            insert(key.clone(), ew)
-                        );
+                        self.module.packed_signal_elem_widths.insert(key.clone(), ew);
                     }
                     // §7.4.1: every dimension, so `a.f0[i][j][k]` of a
                     // typedef-element member selects an element at each index.
                     if let Some(fd) = &fd {
                         self.meta_note(&key);
-                        class_metadata!(self.module.packed_full_dims, insert(key, fd.clone()));
+                        self.module.packed_full_dims.insert(key, fd.clone());
                     }
                 }
             }
@@ -2341,16 +2456,13 @@ impl Simulator {
                 .get(name)
                 .is_none_or(|cur| cur.as_slice() != fields.as_slice())
         {
-            class_metadata!(
-                self.module.packed_struct_fields,
-                insert(name.to_string(), fields)
-            );
+            self.module.packed_struct_fields.insert(name.to_string(), fields);
         }
         if self.packed_type_is_mixed(dt) {
-            class_metadata!(self.mixed_packed_vars, insert(name.to_string()));
+            self.mixed_packed_vars.insert(name.to_string());
             self.set_mixed_local_two_state(name, dt);
         } else {
-            class_metadata!(self.mixed_local_two_state, remove(name));
+            self.mixed_local_two_state.remove(name);
         }
     }
 
@@ -2378,6 +2490,460 @@ impl Simulator {
             return self.resolve_dt(cur);
         }
         self.resolve_dt(dt)
+    }
+
+    /// IEEE 1800-2023 §8.25, §8.25.1, §6.20.2 (#1754): evaluate value arguments
+    /// in a class-scoped type reference (`box#(W)::item_t`, `box#(V * 2)::item_t`)
+    /// that read a parameter or constant of the executing class (or an ancestor)
+    /// in the method's own scope, replacing them with integer literals so the
+    /// downstream sizing and layout paths do not resolve them against the target
+    /// class's defaults.
+    ///
+    /// Returns `None` without cloning or evaluating when `dt` is not a
+    /// parameterized class-scoped reference or none of its value arguments
+    /// mentions a parameter/constant of the executing class hierarchy.
+    pub(super) fn scope_args_bound_in_ctx(&mut self, dt: &DataType) -> Option<DataType> {
+        let DataType::TypeReference {
+            name,
+            dimensions,
+            type_args,
+            span,
+        } = dt
+        else {
+            return None;
+        };
+        if !name.has_scope() || !name.scopes.iter().any(|s| !s.type_args.is_empty()) {
+            return None;
+        }
+        let ctx = self.class_context_stack.last().cloned().flatten()?;
+        if !self.class_chain_has_params_or_consts(&ctx) {
+            return None;
+        }
+        let mut needs_bind = false;
+        'scan: for scope in &name.scopes {
+            if scope.type_args.is_empty() {
+                continue;
+            }
+            let Some(target_cls) = self.module.classes.get(&scope.name.name) else {
+                continue;
+            };
+            for (idx, arg) in scope.type_args.iter().enumerate() {
+                let Some(val_expr) = Self::scope_value_arg_expr(target_cls, idx, arg) else {
+                    continue;
+                };
+                if self.expr_reads_class_param_or_const(&ctx, val_expr) {
+                    needs_bind = true;
+                    break 'scan;
+                }
+            }
+        }
+        if !needs_bind {
+            return None;
+        }
+
+        let mut new_name = name.clone();
+        let mut changed = false;
+        for scope in &mut new_name.scopes {
+            if scope.type_args.is_empty() {
+                continue;
+            }
+            let Some(target_cls) = self.module.classes.get(&scope.name.name).cloned() else {
+                continue;
+            };
+            for (idx, arg) in scope.type_args.iter_mut().enumerate() {
+                let val_expr = match Self::scope_value_arg_expr(&target_cls, idx, arg) {
+                    Some(e) if self.expr_reads_class_param_or_const(&ctx, e) => e.clone(),
+                    _ => continue,
+                };
+                let val = self.eval_expr(&val_expr);
+                if val.has_xz() {
+                    continue;
+                }
+                let Some(n) = val.to_i64() else {
+                    continue;
+                };
+                let lit = Self::int_literal_expr(n, val_expr.span);
+                match &mut arg.kind {
+                    ExprKind::NamedArg { expr: Some(inner), .. } => {
+                        **inner = lit;
+                    }
+                    _ => {
+                        *arg = lit;
+                    }
+                }
+                changed = true;
+            }
+        }
+        changed.then(|| DataType::TypeReference {
+            name: new_name,
+            dimensions: dimensions.clone(),
+            type_args: type_args.clone(),
+            span: *span,
+        })
+    }
+
+    fn scope_value_arg_expr<'a>(
+        target_cls: &crate::elaborate::ElaboratedClass,
+        idx: usize,
+        arg: &'a Expression,
+    ) -> Option<&'a Expression> {
+        match &arg.kind {
+            ExprKind::NamedArg {
+                name: pn,
+                expr: Some(inner),
+            } => {
+                if target_cls.type_param_names.iter().any(|t| t == &pn.name)
+                    || matches!(inner.kind, ExprKind::TypeLiteral(_))
+                {
+                    None
+                } else {
+                    Some(inner.as_ref())
+                }
+            }
+            ExprKind::NamedArg { .. } | ExprKind::TypeLiteral(_) => None,
+            _ => {
+                if target_cls
+                    .param_order
+                    .get(idx)
+                    .is_some_and(|pn| target_cls.type_param_names.iter().any(|t| t == pn))
+                {
+                    None
+                } else {
+                    Some(arg)
+                }
+            }
+        }
+    }
+
+    /// §7.2.1, §8.25: `dt` named through a class specialization
+    /// (`box#(PX)::item_t`) as the packed type that specialization defines,
+    /// its arguments read with the design's constants. `None` when a value
+    /// argument reads a parameter or constant of the executing class, or one
+    /// of the named class that the design's constants do not fold (`W` in a
+    /// method of `box#(W)`): only the executing specialization binds it
+    /// (`scope_args_bound_in_ctx`, §6.20.2), and a design-scope reading would
+    /// take the class default.
+    pub(super) fn design_specialized_decl_type(&self, dt: &DataType) -> Option<DataType> {
+        let DataType::TypeReference { name, .. } = dt else {
+            return None;
+        };
+        let ctx = self.class_context_stack.last().and_then(|c| c.as_deref());
+        for scope in name.scopes.iter().filter(|s| !s.type_args.is_empty()) {
+            let Some(target) = self.module.classes.get(&scope.name.name) else {
+                continue;
+            };
+            for (idx, arg) in scope.type_args.iter().enumerate() {
+                let Some(e) = Self::scope_value_arg_expr(target, idx, arg) else {
+                    continue;
+                };
+                if ctx.is_some_and(|c| self.expr_reads_class_param_or_const(c, e))
+                    || (self.expr_reads_class_param_or_const(&scope.name.name, e)
+                        && super::elaborate::const_eval_i64_with_params(
+                            e,
+                            Some(&self.module.parameters),
+                        )
+                        .is_none())
+                {
+                    return None;
+                }
+            }
+        }
+        super::elaborate::specialized_decl_type(dt, &self.module)
+            .filter(super::elaborate::packed_specialized_type)
+    }
+
+    fn int_literal_expr(v: i64, span: crate::ast::Span) -> Expression {
+        let lit = Expression::new(
+            ExprKind::Number(crate::ast::expr::NumberLiteral::Integer {
+                size: None,
+                signed: false,
+                base: crate::ast::expr::NumberBase::Decimal,
+                value: v.unsigned_abs().to_string(),
+                cached_val: crate::ast::cache::LiteralCache::new(None),
+            }),
+            span,
+        );
+        if v < 0 {
+            Expression::new(
+                ExprKind::Unary {
+                    op: crate::ast::expr::UnaryOp::Minus,
+                    operand: Box::new(lit),
+                },
+                span,
+            )
+        } else {
+            lit
+        }
+    }
+
+    /// True when `start_class` or any ancestor declares a value parameter or
+    /// class-body constant (stored in `param_defaults` / `param_order`).
+    pub(super) fn class_chain_has_params_or_consts(&self, start_class: &str) -> bool {
+        let mut cur = Some(start_class);
+        let mut guard = 0usize;
+        while let Some(cn) = cur {
+            guard += 1;
+            if guard > 64 {
+                break;
+            }
+            let Some(cd) = self.module.classes.get(cn) else {
+                break;
+            };
+            if !cd.param_defaults.is_empty()
+                || cd.param_order.iter().any(|p| !cd.type_param_names.contains(p))
+            {
+                return true;
+            }
+            cur = cd.extends.as_deref();
+        }
+        false
+    }
+
+    fn class_chain_has_named_value_param_or_const(&self, start_class: &str, ident: &str) -> bool {
+        let mut cur = Some(start_class);
+        let mut guard = 0usize;
+        while let Some(cn) = cur {
+            guard += 1;
+            if guard > 64 {
+                break;
+            }
+            let Some(cd) = self.module.classes.get(cn) else {
+                break;
+            };
+            if cd.type_param_names.iter().any(|t| t == ident) {
+                return false;
+            }
+            if cd.param_defaults.iter().any(|(p, _)| p == ident)
+                || cd.param_order.iter().any(|p| p == ident)
+            {
+                return true;
+            }
+            cur = cd.extends.as_deref();
+        }
+        false
+    }
+
+    fn expr_reads_class_param_or_const(&self, ctx: &str, e: &Expression) -> bool {
+        match &e.kind {
+            ExprKind::Ident(h) if h.root.is_none() && h.path.len() == 1 => {
+                self.class_chain_has_named_value_param_or_const(ctx, &h.path[0].name.name)
+            }
+            ExprKind::Paren(inner) => self.expr_reads_class_param_or_const(ctx, inner),
+            ExprKind::Unary { operand, .. } => self.expr_reads_class_param_or_const(ctx, operand),
+            ExprKind::Binary { left, right, .. } => {
+                self.expr_reads_class_param_or_const(ctx, left)
+                    || self.expr_reads_class_param_or_const(ctx, right)
+            }
+            ExprKind::Conditional {
+                condition,
+                then_expr,
+                else_expr,
+            } => {
+                self.expr_reads_class_param_or_const(ctx, condition)
+                    || self.expr_reads_class_param_or_const(ctx, then_expr)
+                    || self.expr_reads_class_param_or_const(ctx, else_expr)
+            }
+            ExprKind::Concatenation(parts) => parts
+                .iter()
+                .any(|p| self.expr_reads_class_param_or_const(ctx, p)),
+            ExprKind::Replication { count, exprs } => {
+                self.expr_reads_class_param_or_const(ctx, count)
+                    || exprs
+                        .iter()
+                        .any(|p| self.expr_reads_class_param_or_const(ctx, p))
+            }
+            ExprKind::Call { func, args } => {
+                self.expr_reads_class_param_or_const(ctx, func)
+                    || args
+                        .iter()
+                        .any(|a| self.expr_reads_class_param_or_const(ctx, a))
+            }
+            ExprKind::SystemCall { args, .. } => args
+                .iter()
+                .any(|a| self.expr_reads_class_param_or_const(ctx, a)),
+            ExprKind::Index { expr, index } => {
+                self.expr_reads_class_param_or_const(ctx, expr)
+                    || self.expr_reads_class_param_or_const(ctx, index)
+            }
+            ExprKind::RangeSelect {
+                expr, left, right, ..
+            } => {
+                self.expr_reads_class_param_or_const(ctx, expr)
+                    || self.expr_reads_class_param_or_const(ctx, left)
+                    || self.expr_reads_class_param_or_const(ctx, right)
+            }
+            ExprKind::MemberAccess { expr, .. } => self.expr_reads_class_param_or_const(ctx, expr),
+            _ => false,
+        }
+    }
+
+    /// IEEE 1800-2023 §7.2.1, §7.4, §8.25 (#1756): specialize a class-local
+    /// typedef's target type by folding all packed ranges under the executing
+    /// specialization's and object's bound value parameters, so `declared_packed_type`
+    /// sizes collection-element member selects (`q[1].data`, `a[2].data`, `d[1].data`)
+    /// with the object's parameter values rather than `self.module.parameters`.
+    fn class_specialized_decl_type(&mut self, ctx: &str, tname: &str) -> Option<DataType> {
+        let (owner, target) = self.class_typedef_target_chain(ctx, tname)?;
+        let owner = owner.to_string();
+        let target = target.clone();
+
+        let mut top: HashMap<String, Value> = HashMap::default();
+        self.populate_class_chain_params(ctx, &mut top);
+        if let Some(spec_map) = self.class_spec_value_params() {
+            top.extend(spec_map);
+        }
+        if let Some(h) = self.this_stack.last().copied().flatten() {
+            top.extend(self.instance_value_params(h));
+        }
+        if owner != ctx {
+            let spec = match &self.current_spec {
+                Some((b, _)) if *b == ctx || self.class_extends(ctx, b) => {
+                    self.current_spec.clone()
+                }
+                _ => self.inherited_param_spec(ctx),
+            };
+            if let Some((base, sig)) = spec
+                && let Some(ancestor_params) = self.class_typedef_spec_params(&base, &sig, &owner)
+            {
+                top.extend(ancestor_params);
+            }
+        }
+        // Re-evaluate class-body constants (localparams not in `param_order`)
+        // along `owner`'s chain on top of the active value parameters so a
+        // static method or specialization override sees the bound constant.
+        let mut chain: Vec<String> = Vec::new();
+        let mut cur = Some(owner.as_str());
+        while let Some(cn) = cur {
+            if chain.len() >= 64 {
+                break;
+            }
+            let Some(cd) = self.module.classes.get(cn) else {
+                break;
+            };
+            chain.push(cn.to_string());
+            cur = cd.extends.as_deref();
+        }
+        for cn in chain.iter().rev() {
+            let Some(cd) = self.module.classes.get(cn) else {
+                continue;
+            };
+            for (pn, init) in &cd.param_defaults {
+                if cd.param_order.iter().any(|p| p == pn) {
+                    continue;
+                }
+                if let Some(init) = init {
+                    let env = super::elaborate::ParamEnv::Overlay {
+                        base: &self.module.parameters,
+                        top: &top,
+                    };
+                    if let Some(v) =
+                        super::elaborate::const_eval_i64_with_params_env(init, Some(&env))
+                    {
+                        top.insert(pn.clone(), Value::from_u64(v as u64, 32));
+                    }
+                }
+            }
+        }
+
+        let env = super::elaborate::ParamEnv::Overlay {
+            base: &self.module.parameters,
+            top: &top,
+        };
+        let mut changed = false;
+        let folded = self.fold_member_dt_env(&target, &env, &mut changed);
+        Some(folded)
+    }
+
+    /// Memoized entry point for [`Self::class_specialized_decl_type`] used by
+    /// `declared_packed_access` (#1756). Keeps up to 16 states per
+    /// `(class, typedef_name)` keyed by `(current_spec, spec_scope_stack,
+    /// this instance's value parameters)` and invalidated by `type_tables_gen`.
+    pub(super) fn class_local_specialized_decl_type(
+        &mut self,
+        tname_ref: &str,
+        dimensions: &[crate::ast::types::PackedDimension],
+    ) -> Option<Rc<DataType>> {
+        const DECL_TYPE_MEMO_WAYS: usize = 16;
+
+        let ctx_ref = self.class_context_stack.last()?.as_deref()?;
+        if !self.class_chain_has_params_or_consts(ctx_ref) {
+            return None;
+        }
+        self.class_local_typedef_decl(ctx_ref, tname_ref)?;
+
+        let resolving = class_state::VALPARAM_RESOLVING.with(|r| !r.borrow().is_empty());
+        if !dimensions.is_empty() || resolving {
+            let ctx_owned = ctx_ref.to_string();
+            let tname_owned = tname_ref.to_string();
+            let mut specialized = self.class_specialized_decl_type(&ctx_owned, &tname_owned)?;
+            if !dimensions.is_empty() {
+                match &mut specialized {
+                    DataType::Struct(su) => {
+                        let mut merged = dimensions.to_vec();
+                        merged.extend(std::mem::take(&mut su.dimensions));
+                        su.dimensions = merged;
+                    }
+                    DataType::IntegerVector {
+                        dimensions: vdims, ..
+                    }
+                    | DataType::Implicit {
+                        dimensions: vdims, ..
+                    } => {
+                        let mut merged = dimensions.to_vec();
+                        merged.extend(std::mem::take(vdims));
+                        *vdims = merged;
+                    }
+                    _ => {}
+                }
+            }
+            return Some(Rc::new(specialized));
+        }
+
+        if self.decl_type_memo_gen != self.type_tables_gen {
+            self.decl_type_memo.clear();
+            self.decl_type_memo_gen = self.type_tables_gen;
+        }
+        let this_h = self.this_stack.last().copied().flatten();
+        if let Some(entries) = self
+            .decl_type_memo
+            .get(ctx_ref)
+            .and_then(|m| m.get(tname_ref))
+        {
+            for entry in entries {
+                if entry.spec == self.current_spec
+                    && entry.spec_scope == self.spec_scope_stack
+                    && self.instance_value_params_are(this_h, &entry.inst_params)
+                {
+                    return entry.result.clone();
+                }
+            }
+        }
+
+        let ctx_owned = ctx_ref.to_string();
+        let tname_owned = tname_ref.to_string();
+        let result = self
+            .class_specialized_decl_type(&ctx_owned, &tname_owned)
+            .map(Rc::new);
+        let inst_params = this_h
+            .map(|h| self.instance_value_params(h))
+            .unwrap_or_default();
+        let entry = class_state::DeclTypeMemoEntry {
+            spec: self.current_spec.clone(),
+            spec_scope: self.spec_scope_stack.clone(),
+            inst_params,
+            result: result.clone(),
+        };
+        let bucket = self
+            .decl_type_memo
+            .entry(ctx_owned)
+            .or_default()
+            .entry(tname_owned)
+            .or_default();
+        if bucket.len() >= DECL_TYPE_MEMO_WAYS {
+            bucket.remove(0);
+        }
+        bucket.push(entry);
+        result
     }
 
     /// Follow lexical alias links, retaining the owner of the final target.
@@ -2489,16 +3055,44 @@ impl Simulator {
             .collect::<Option<Vec<_>>>()?;
         let sig = self.canonicalize_spec_sig(base, &args.join(","));
         let bindings = self.class_typedef_spec_params(base, &sig, &owner)?;
-        let mut params = self.module.parameters.clone();
+        // §6.18, §8.25 (#1734): return ONLY the class overlay bindings; callers
+        // layer them over `&self.module.parameters` via `ParamEnv::Overlay`.
+        let mut params: HashMap<String, Value> = HashMap::default();
         self.populate_class_chain_params(&owner, &mut params);
         params.extend(bindings);
         Some((target, params))
+    }
+
+    /// True when `dt` (following design typedef aliases) resolves to a struct
+    /// or union, avoiding unnecessary parameter-overlay construction for
+    /// non-struct locals in `packed_struct_layout_in_ctx` (#1734).
+    fn names_struct_type(&self, dt: &DataType) -> bool {
+        matches!(self.resolve_dt_ref(dt), DataType::Struct(_))
     }
 
     pub(super) fn packed_struct_layout_in_ctx(
         &mut self,
         dt: &DataType,
     ) -> Option<Vec<(String, u32, u32)>> {
+        let bound_scope;
+        let dt = match self.scope_args_bound_in_ctx(dt) {
+            Some(b) => {
+                bound_scope = b;
+                &bound_scope
+            }
+            None => dt,
+        };
+        // §7.2.1, §8.25: a packed struct named through a specialization
+        // (`box#(PX)::item_t x`) has the member layout of the struct that
+        // specialization defines; class-scope arguments are bound above.
+        if let Some(st) = self.design_specialized_decl_type(dt) {
+            return super::elaborate::packed_struct_field_layout(
+                &st,
+                &self.module.parameters,
+                &self.module.typedefs,
+                &self.module.typedef_types,
+            );
+        }
         if let DataType::TypeReference {
             name,
             dimensions,
@@ -2515,16 +3109,23 @@ impl Simulator {
             let target_dt = self
                 .follow_class_local_typedef(owner, target_dt)
                 .map_or_else(|| target_dt.clone(), |(_, dt)| dt.clone());
-            if let Some((target, params)) = self.scoped_inherited_typedef(name) {
-                return super::elaborate::packed_struct_field_layout(
+            if !self.names_struct_type(&target_dt) {
+                return None;
+            }
+            if let Some((target, top)) = self.scoped_inherited_typedef(name) {
+                let env = super::elaborate::ParamEnv::Overlay {
+                    base: &self.module.parameters,
+                    top: &top,
+                };
+                return super::elaborate::packed_struct_field_layout_env(
                     &target,
-                    &params,
+                    &env,
                     &self.module.typedefs,
                     &self.module.typedef_types,
                 );
             }
             if !scope.type_args.is_empty() || self.class_chain_has_value_params(&cls.name) {
-                let mut params = self.module.parameters.clone();
+                let mut params: HashMap<String, Value> = HashMap::default();
                 self.populate_class_chain_params(&cls.name, &mut params);
                 let mut overridden: HashSet<String> = HashSet::default();
                 for (i, arg) in scope.type_args.iter().enumerate() {
@@ -2572,9 +3173,13 @@ impl Simulator {
                         }
                     }
                 }
-                return super::elaborate::packed_struct_field_layout(
+                let env = super::elaborate::ParamEnv::Overlay {
+                    base: &self.module.parameters,
+                    top: &params,
+                };
+                return super::elaborate::packed_struct_field_layout_env(
                     &target_dt,
-                    &params,
+                    &env,
                     &self.module.typedefs,
                     &self.module.typedef_types,
                 )
@@ -2594,8 +3199,11 @@ impl Simulator {
                 .map(|(owner, dt)| (owner.to_string(), dt.clone()));
             if local.is_some() || self.class_chain_has_value_params(&ctx) {
                 let target_dt = local.as_ref().map_or(dt, |(_, target)| target);
+                if !self.names_struct_type(target_dt) {
+                    return None;
+                }
                 if self.class_chain_has_value_params(&ctx) {
-                    let mut params = self.module.parameters.clone();
+                    let mut params: HashMap<String, Value> = HashMap::default();
                     self.populate_class_chain_params(&ctx, &mut params);
                     if let Some(spec_map) = self.class_spec_value_params() {
                         params.extend(spec_map);
@@ -2611,9 +3219,13 @@ impl Simulator {
                             params.extend(spec);
                         }
                     }
-                    return super::elaborate::packed_struct_field_layout(
+                    let env = super::elaborate::ParamEnv::Overlay {
+                        base: &self.module.parameters,
+                        top: &params,
+                    };
+                    return super::elaborate::packed_struct_field_layout_env(
                         target_dt,
-                        &params,
+                        &env,
                         &self.module.typedefs,
                         &self.module.typedef_types,
                     )
@@ -2704,7 +3316,11 @@ impl Simulator {
             .collect();
         for (actual, value, binding) in default_outputs {
             if let Some(value) = value {
-                self.assign_value(&actual, &value);
+                if let Some(canon) = Self::decode_event_handle_value(&value) {
+                    self.assign_event_handle_canon(&actual, &canon);
+                } else {
+                    self.assign_value(&actual, &value);
+                }
             }
             if let Some(binding) = binding {
                 if binding.is_empty() {
@@ -2906,10 +3522,7 @@ impl Simulator {
                 let base = b.split('#').next().unwrap_or(b);
                 if self.module.classes.contains_key(base) {
                     frame_types.0.insert(port.name.name.clone(), b.to_string());
-                    class_metadata!(
-                        self.var_class_types,
-                        insert(port.name.name.clone(), b.to_string())
-                    );
+                    self.var_class_types.insert(port.name.name.clone(), b.to_string());
                 } else if self.module.enum_members.contains_key(b)
                     || self.module.typedefs.contains_key(b)
                 {
@@ -3010,6 +3623,7 @@ impl Simulator {
                     actual,
                     &port.data_type,
                     port.direction,
+                    None,
                 ) {
                     if matches!(
                         port.direction,
@@ -3051,6 +3665,46 @@ impl Simulator {
             }
             match port.direction {
                 PortDirection::Output | PortDirection::Inout => {
+                    if port.dimensions.is_empty() && self.is_event_data_type(&port.data_type) {
+                        let canon = if port.direction == PortDirection::Output {
+                            self.fresh_unbacked_event_key(&port.name.name)
+                        } else if arg_supplied(i) {
+                            self.event_handle_capture_key(&args[i])
+                                .unwrap_or_else(|| Self::EVENT_NULL_KEY.to_string())
+                        } else if let Some(default) = &port.default {
+                            self.in_subroutine_default_scope(
+                                default_receiver.as_ref(),
+                                default_spec.clone(),
+                                |sim| {
+                                    sim.push_local_frame_typed(locals.clone(), frame_types.clone());
+                                    sim.push_pending_formal_dyn(&formal_dyn);
+                                    let canon = sim
+                                        .event_handle_capture_key(default)
+                                        .unwrap_or_else(|| Self::EVENT_NULL_KEY.to_string());
+                                    sim.pop_pending_formal_dyn();
+                                    sim.pop_local_frame();
+                                    canon
+                                },
+                            )
+                        } else {
+                            self.fresh_unbacked_event_key(&port.name.name)
+                        };
+                        self.note_event_handle_live();
+                        locals.insert(
+                            port.name.name.clone(),
+                            Self::encode_event_handle_value(&canon),
+                        );
+                        if let Some(a) =
+                            actual.filter(|a| arg_supplied(i) || Self::is_lvalue_expr(a))
+                        {
+                            if arg_supplied(i) {
+                                output_bindings.push((port.name.name.clone(), a.clone()));
+                            } else {
+                                default_output_bindings.push((port.name.name.clone(), a.clone()));
+                            }
+                        }
+                        continue;
+                    }
                     // §13.5.3 (1800-2023): an omitted argument with a default
                     // binds the default as its actual, so `output o = a`
                     // copies `o` back to `a` on return.
@@ -3102,6 +3756,12 @@ impl Simulator {
                             && !self.vif_collection_formal(port);
                         if arg_supplied(i) {
                             let value = self.eval_expr(&args[i]);
+                            let value = self.fit_string_formal_arg(
+                                &port.data_type,
+                                port.dimensions.is_empty(),
+                                &args[i],
+                                value,
+                            );
                             self.vif_argument_value_resolved(is_vif, false, &args[i], value)
                         } else if let Some(default) = &port.default {
                             self.in_subroutine_default_scope(
@@ -3111,6 +3771,12 @@ impl Simulator {
                                     sim.push_local_frame_typed(locals.clone(), frame_types.clone());
                                     sim.push_pending_formal_dyn(&formal_dyn);
                                     let value = sim.eval_expr(default);
+                                    let value = sim.fit_string_formal_arg(
+                                        &port.data_type,
+                                        port.dimensions.is_empty(),
+                                        default,
+                                        value,
+                                    );
                                     let value = sim.vif_argument_value_resolved(
                                         is_vif, false, default, value,
                                     );
@@ -3119,6 +3785,10 @@ impl Simulator {
                                     value
                                 },
                             )
+                        } else if port.dimensions.is_empty()
+                            && self.method_return_is_string(&port.data_type)
+                        {
+                            Value::zero(0)
                         } else {
                             Value::zero(32)
                         }
@@ -3141,13 +3811,7 @@ impl Simulator {
                     // the stale value captured at call time, cancelling the
                     // edge before the main loop delivered it: the trigger
                     // "happened" and the caller's `@e` waiter still hung.
-                    if matches!(
-                        &port.data_type,
-                        crate::ast::types::DataType::Simple {
-                            kind: crate::ast::types::SimpleType::Event,
-                            ..
-                        }
-                    ) {
+                    if port.dimensions.is_empty() && self.is_event_data_type(&port.data_type) {
                         continue;
                     }
                     static REF_DBG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -3184,6 +3848,35 @@ impl Simulator {
                     }
                 }
                 _ => {
+                    if port.dimensions.is_empty() && self.is_event_data_type(&port.data_type) {
+                        let canon = if arg_supplied(i) {
+                            self.event_handle_capture_key(&args[i])
+                                .unwrap_or_else(|| Self::EVENT_NULL_KEY.to_string())
+                        } else if let Some(def) = &port.default {
+                            self.in_subroutine_default_scope(
+                                default_receiver.as_ref(),
+                                default_spec.clone(),
+                                |sim| {
+                                    sim.push_local_frame_typed(locals.clone(), frame_types.clone());
+                                    sim.push_pending_formal_dyn(&formal_dyn);
+                                    let canon = sim
+                                        .event_handle_capture_key(def)
+                                        .unwrap_or_else(|| Self::EVENT_NULL_KEY.to_string());
+                                    sim.pop_pending_formal_dyn();
+                                    sim.pop_local_frame();
+                                    canon
+                                },
+                            )
+                        } else {
+                            self.fresh_unbacked_event_key(&port.name.name)
+                        };
+                        self.note_event_handle_live();
+                        locals.insert(
+                            port.name.name.clone(),
+                            Self::encode_event_handle_value(&canon),
+                        );
+                        continue;
+                    }
                     let is_vif =
                         vif_formal_indices.contains(&i) && !self.vif_collection_formal(port);
                     let mut val = if arg_supplied(i) {
@@ -3204,6 +3897,12 @@ impl Simulator {
                                 None => self.eval_expr(&args[i]),
                             },
                         };
+                        let value = self.fit_string_formal_arg(
+                            &port.data_type,
+                            port.dimensions.is_empty(),
+                            &args[i],
+                            value,
+                        );
                         self.vif_argument_value_resolved(is_vif, false, &args[i], value)
                     } else if let Some(def) = &port.default {
                         // Caller omitted this arg → apply the formal's default
@@ -3217,6 +3916,12 @@ impl Simulator {
                                 sim.push_local_frame_typed(locals.clone(), frame_types.clone());
                                 sim.push_pending_formal_dyn(&formal_dyn);
                                 let value = sim.eval_formal_default(port, def);
+                                let value = sim.fit_string_formal_arg(
+                                    &port.data_type,
+                                    port.dimensions.is_empty(),
+                                    def,
+                                    value,
+                                );
                                 let value =
                                     sim.vif_argument_value_resolved(is_vif, false, def, value);
                                 sim.pop_pending_formal_dyn();
@@ -3224,6 +3929,10 @@ impl Simulator {
                                 value
                             },
                         )
+                    } else if port.dimensions.is_empty()
+                        && self.method_return_is_string(&port.data_type)
+                    {
+                        Value::zero(0)
                     } else {
                         Value::zero(32)
                     };
@@ -3540,21 +4249,20 @@ impl Simulator {
         let mut spec = None;
         if let Some(h) = handle_opt {
             if let Some(inst) = self.heap.get(h).and_then(|o| o.as_ref()) {
-                let cn = inst.class_name.clone();
-                let bindings = inst.type_bindings.clone();
+                let cn = inst.class_name.to_string();
+                let bindings = inst.type_bindings().clone();
                 let differs = match self.current_spec.as_ref() {
                     None => true,
                     Some((b, s)) => {
                         *b != self.class_origin(&cn)
                             || inst
-                                .spec
-                                .as_ref()
+                                .spec()
                                 .is_some_and(|(ib, is)| ib != b || is != s)
                     }
                 };
                 if differs {
-                    if inst.spec.is_some() {
-                        spec = inst.spec.clone();
+                    if inst.spec().is_some() {
+                        spec = inst.spec().cloned();
                     } else if let Some(cd) = self.module.classes.get(&cn) {
                         let mut param_names = cd.param_order.clone();
                         if param_names.is_empty() {
@@ -3566,7 +4274,7 @@ impl Simulator {
                                 .filter_map(|p| {
                                     if let Some(b) = bindings.get(p) {
                                         Some(b.clone())
-                                    } else if let Some(v) = inst.properties.get(p) {
+                                    } else if let Some(v) = inst.get_unslotted_prop(p) {
                                         Some(v.to_string())
                                     } else {
                                         None

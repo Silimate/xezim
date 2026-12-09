@@ -335,9 +335,10 @@ impl Simulator {
             deps.sort_unstable();
             let one = Self::literal_of(&Value::from_u64(1, 1), crate::ast::Span::dummy());
             if c.modulus == 1i128 << c.w.min(64) && c.remainder == ws_range(c.w, c.s) {
-                csp.carries.push((sv, kv, terms));
+                csp.carries.push((sv, kv, terms.clone()));
                 csp.carry_accs.push((c.acc.clone(), c.w, c.s));
             }
+            csp.carry_deps.push((sv, kv, terms));
             let src = self.csp_src(csp, SrcItem::Expr(one), &Env::default(), deps);
             csp.nodes.push(Node::Lin {
                 lin,
@@ -386,7 +387,7 @@ impl Simulator {
             .heap
             .get(owner)
             .and_then(|o| o.as_ref())
-            .map(|i| i.class_name.clone());
+            .map(|i| i.class_name.to_string());
         let mut cur = class;
         let mut found = None;
         while let Some(cn) = cur {

@@ -13,6 +13,20 @@
 
 #[path = "classes/array_equality_class.rs"]
 mod array_equality_class;
+#[path = "classes/batch20_struct_fixes.rs"]
+mod batch20_struct_fixes;
+#[path = "classes/class_struct_percent_p.rs"]
+mod class_struct_percent_p;
+#[path = "classes/class_param_struct_percent_p_shapes.rs"]
+mod class_param_struct_percent_p_shapes;
+#[path = "classes/class_param_struct_property_percent_p.rs"]
+mod class_param_struct_property_percent_p;
+#[path = "classes/nested_assoc_row_release.rs"]
+mod nested_assoc_row_release;
+#[path = "classes/shallow_copy_nested_rows.rs"]
+mod shallow_copy_nested_rows;
+#[path = "classes/solve_before_modulo_distribution.rs"]
+mod solve_before_modulo_distribution;
 #[path = "classes/assoc_typedef_element_class.rs"]
 mod assoc_typedef_element_class;
 #[path = "classes/bit_class_property_signedness.rs"]
@@ -83,6 +97,12 @@ mod compiled_super_hidden_method_width;
 mod issue320_harness_mwe;
 #[path = "classes/randomize_empty_dyn_foreach.rs"]
 mod randomize_empty_dyn_foreach;
+#[path = "classes/struct_member_assoc_bits.rs"]
+mod struct_member_assoc_bits;
+#[path = "classes/struct_member_cell_admission.rs"]
+mod struct_member_cell_admission;
+#[path = "classes/struct_member_cell_store.rs"]
+mod struct_member_cell_store;
 #[path = "classes/vif_specialization_keys.rs"]
 mod vif_specialization_keys;
 #[path = "classes/package_scoped_type_args.rs"]
@@ -578,6 +598,8 @@ mod struct_with_class_handle;
 mod subroutine_local_unpacked_structs;
 #[path = "classes/super_property_access.rs"]
 mod super_property_access;
+#[path = "classes/class_qualified_property_access.rs"]
+mod class_qualified_property_access;
 #[path = "classes/this_chain_edge_sensitivity.rs"]
 mod this_chain_edge_sensitivity;
 #[path = "classes/type_param_struct_formal.rs"]
@@ -675,6 +697,8 @@ mod nested_rand_joint_solve;
 mod cast_defaulted_extends_type_argument;
 #[path = "classes/null_deref_fatal.rs"]
 mod null_deref_fatal;
+#[path = "classes/null_this_nonvirtual_read.rs"]
+mod null_this_nonvirtual_read;
 #[path = "classes/shadowed_property_initializers.rs"]
 mod shadowed_property_initializers;
 #[path = "classes/std_randomize_object_member.rs"]
@@ -776,6 +800,8 @@ mod compiled_string_member_methods;
 
 #[path = "classes/compiled_coll_elem_store_width.rs"]
 mod compiled_coll_elem_store_width;
+#[path = "classes/formal_shadowing_member_array_element_store.rs"]
+mod formal_shadowing_member_array_element_store;
 #[path = "classes/compiled_ctor_decl_init.rs"]
 mod compiled_ctor_decl_init;
 
@@ -1182,6 +1208,8 @@ mod review_pr720_followups;
 mod class_param_local_width_681;
 #[path = "classes/class_param_sized_method_widths.rs"]
 mod class_param_sized_method_widths;
+#[path = "classes/class_param_struct_member.rs"]
+mod class_param_struct_member;
 #[path = "classes/class_param_formal_width_per_spec.rs"]
 mod class_param_formal_width_per_spec;
 #[path = "classes/class_param_typedef_chain.rs"]
@@ -1322,6 +1350,10 @@ mod typed_constructor_scope;
 
 #[path = "classes/gc_large_payload_reclamation_1054.rs"]
 mod gc_large_payload_reclamation_1054;
+#[path = "classes/gc_handle_reuse_churn.rs"]
+mod gc_handle_reuse_churn;
+#[path = "classes/shadowed_prop_compiled_access.rs"]
+mod shadowed_prop_compiled_access;
 #[path = "classes/class_property_nba_real_targets.rs"]
 mod class_property_nba_real_targets;
 #[path = "classes/static_packed_member_reads.rs"]
@@ -1447,3 +1479,177 @@ mod static_collection_member_scope;
 mod undeclared_class_member;
 #[path = "classes/review_undeclared_class_member.rs"]
 mod review_undeclared_class_member;
+#[path = "classes/null_handle_value_param.rs"]
+mod null_handle_value_param;
+#[path = "classes/ctor_derived_init_after_super_new.rs"]
+mod ctor_derived_init_after_super_new;
+#[path = "classes/ctor_legality.rs"]
+mod ctor_legality;
+#[path = "classes/shallow_copy_rand_and_vif.rs"]
+mod shallow_copy_rand_and_vif;
+#[path = "classes/shallow_copy_cg_and_arrays.rs"]
+mod shallow_copy_cg_and_arrays;
+#[path = "classes/shallow_copy_type_check.rs"]
+mod shallow_copy_type_check;
+#[path = "classes/this_legality.rs"]
+mod this_legality;
+#[path = "classes/static_member_access.rs"]
+mod static_member_access;
+#[path = "classes/typed_new_legality.rs"]
+mod typed_new_legality;
+#[path = "classes/ch8_legality_checks.rs"]
+mod ch8_legality_checks;
+#[path = "classes/lrm_ch8_inheritance_ctor_cast.rs"]
+mod lrm_ch8_inheritance_ctor_cast;
+#[path = "classes/lrm_ch8_encap_virtual_scope.rs"]
+mod lrm_ch8_encap_virtual_scope;
+#[path = "classes/lrm_ch8_vtable_cast_perf.rs"]
+mod lrm_ch8_vtable_cast_perf;
+#[path = "classes/interface_class_method_default_1713.rs"]
+mod interface_class_method_default_1713;
+#[path = "classes/interface_class_multi_extends_1713.rs"]
+mod interface_class_multi_extends_1713;
+#[path = "classes/interface_class_typedef_1713.rs"]
+mod interface_class_typedef_1713;
+#[path = "classes/interface_class_unqualified_typedef_1713.rs"]
+mod interface_class_unqualified_typedef_1713;
+#[path = "classes/extern_method_validation_1713.rs"]
+mod extern_method_validation_1713;
+#[path = "classes/interface_class_legality_1713.rs"]
+mod interface_class_legality_1713;
+#[path = "classes/param_class_scope_17b_1713.rs"]
+mod param_class_scope_17b_1713;
+#[path = "classes/param_class_required_17a_1713.rs"]
+mod param_class_required_17a_1713;
+#[path = "classes/param_class_extends_type_17d_1713.rs"]
+mod param_class_extends_type_17d_1713;
+#[path = "classes/param_class_distinct_spec_17c_1713.rs"]
+mod param_class_distinct_spec_17c_1713;
+#[path = "classes/spec_width_paths.rs"]
+mod spec_width_paths;
+#[path = "classes/class_scope_arg_design_params.rs"]
+mod class_scope_arg_design_params;
+#[path = "classes/class_scope_typedef_alias.rs"]
+mod class_scope_typedef_alias;
+#[path = "classes/class_scope_arg_use_site.rs"]
+mod class_scope_arg_use_site;
+#[path = "classes/class_scope_typedef_property.rs"]
+mod class_scope_typedef_property;
+#[path = "classes/class_scope_member_layout.rs"]
+mod class_scope_member_layout;
+#[path = "classes/class_scope_decl_dims.rs"]
+mod class_scope_decl_dims;
+#[path = "classes/class_scope_const_bits.rs"]
+mod class_scope_const_bits;
+#[path = "classes/class_scope_port_pkg_var.rs"]
+mod class_scope_port_pkg_var;
+#[path = "classes/class_struct_array_property_members.rs"]
+mod class_struct_array_property_members;
+#[path = "classes/class_static_struct_fill.rs"]
+mod class_static_struct_fill;
+#[path = "classes/class_struct_formal_width.rs"]
+mod class_struct_formal_width;
+#[path = "classes/class_in_module_specialization.rs"]
+mod class_in_module_specialization;
+#[path = "classes/class_type_bits.rs"]
+mod class_type_bits;
+#[path = "classes/class_handle_stream.rs"]
+mod class_handle_stream;
+#[path = "classes/class_struct_element_push_conditional.rs"]
+mod class_struct_element_push_conditional;
+#[path = "classes/class_struct_prop_string_member_text.rs"]
+mod class_struct_prop_string_member_text;
+#[path = "classes/compiled_method_struct_property_copy.rs"]
+mod compiled_method_struct_property_copy;
+#[path = "classes/compiled_method_string_local_shadowed_name.rs"]
+mod compiled_method_string_local_shadowed_name;
+#[path = "classes/class_typedef_struct_member_width.rs"]
+mod class_typedef_struct_member_width;
+#[path = "classes/class_own_scope_spec_args.rs"]
+mod class_own_scope_spec_args;
+#[path = "classes/class_local_collection_struct_member.rs"]
+mod class_local_collection_struct_member;
+#[path = "classes/foreach_string_property.rs"]
+mod foreach_string_property;
+#[path = "classes/typedef_string_prop.rs"]
+mod typedef_string_prop;
+#[path = "classes/class_struct_element_nba.rs"]
+mod class_struct_element_nba;
+#[path = "classes/static_fixed_array_struct_push.rs"]
+mod static_fixed_array_struct_push;
+#[path = "classes/class_struct_element_array_member_copy.rs"]
+mod class_struct_element_array_member_copy;
+#[path = "classes/typed_value_param_declared_type.rs"]
+mod typed_value_param_declared_type;
+#[path = "classes/struct_class_param_member_1704.rs"]
+mod struct_class_param_member_1704;
+#[path = "classes/compiled_method_string_output_writeback.rs"]
+mod compiled_method_string_output_writeback;
+#[path = "classes/class_static_struct_array_element_push.rs"]
+mod class_static_struct_array_element_push;
+#[path = "classes/class_nested_struct_member_pattern_call.rs"]
+mod class_nested_struct_member_pattern_call;
+#[path = "classes/reproducer_paths.rs"]
+mod reproducer_paths;
+#[path = "classes/issue_1763_reproducers.rs"]
+mod issue_1763_reproducers;
+#[path = "classes/issue_1766_reproducers.rs"]
+mod issue_1766_reproducers;
+#[path = "classes/issue_1769_reproducers.rs"]
+mod issue_1769_reproducers;
+#[path = "classes/issue_1772_reproducers.rs"]
+mod issue_1772_reproducers;
+#[path = "classes/compiled_method_class_scope_namesake.rs"]
+mod compiled_method_class_scope_namesake;
+#[path = "classes/issue_1704_reproducers.rs"]
+mod issue_1704_reproducers;
+#[path = "classes/class_member_select_chain_namesake.rs"]
+mod class_member_select_chain_namesake;
+#[path = "classes/static_multidim_class_array.rs"]
+mod static_multidim_class_array;
+#[path = "classes/class_packed_member_select_namesake.rs"]
+mod class_packed_member_select_namesake;
+#[path = "classes/method_bits_property.rs"]
+mod method_bits_property;
+#[path = "classes/class_packed_member_write_namesake.rs"]
+mod class_packed_member_write_namesake;
+#[path = "classes/static_multidim_struct_member.rs"]
+mod static_multidim_struct_member;
+#[path = "classes/static_multidim_param_sized.rs"]
+mod static_multidim_param_sized;
+#[path = "classes/static_nd_through_specialization.rs"]
+mod static_nd_through_specialization;
+#[path = "classes/vif_key_folded_defaults.rs"]
+mod vif_key_folded_defaults;
+#[path = "classes/extends_spec_scoped_type_arg.rs"]
+mod extends_spec_scoped_type_arg;
+#[path = "classes/local_class_bits_scope.rs"]
+mod local_class_bits_scope;
+#[path = "classes/sibling_foreach_fixes.rs"]
+mod sibling_foreach_fixes;
+#[path = "classes/sibling_class_value_params.rs"]
+mod sibling_class_value_params;
+#[path = "classes/sibling_struct_nba_fixes.rs"]
+mod sibling_struct_nba_fixes;
+#[path = "classes/sibling_string_and_repeat_fixes.rs"]
+mod sibling_string_and_repeat_fixes;
+#[path = "classes/weak_reference.rs"]
+mod weak_reference;
+#[path = "classes/static_array_elem_type_fit.rs"]
+mod static_array_elem_type_fit;
+#[path = "classes/class_param_struct_collections.rs"]
+mod class_param_struct_collections;
+#[path = "classes/class_typedef_nested_struct_layout.rs"]
+mod class_typedef_nested_struct_layout;
+#[path = "classes/class_typedef_packed_array_local.rs"]
+mod class_typedef_packed_array_local;
+#[path = "classes/batch21_class_struct_foreach_fixes.rs"]
+mod batch21_class_struct_foreach_fixes;
+#[path = "classes/batch22_class_and_cg_fixes.rs"]
+mod batch22_class_and_cg_fixes;
+#[path = "classes/fixed_outer_coll.rs"]
+mod fixed_outer_coll;
+#[path = "classes/multi_dyn_queue_coll.rs"]
+mod multi_dyn_queue_coll;
+#[path = "classes/fixed_scalar_nd.rs"]
+mod fixed_scalar_nd;

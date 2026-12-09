@@ -13,6 +13,10 @@
 
 #[path = "misc/always_timing_lint_forms.rs"]
 mod always_timing_lint_forms;
+#[path = "misc/batch20_standalone_fixes.rs"]
+mod batch20_standalone_fixes;
+#[path = "misc/stop_batch_exit_and_message.rs"]
+mod stop_batch_exit_and_message;
 #[path = "misc/cache_scope_regressions.rs"]
 mod cache_scope_regressions;
 #[path = "misc/ansi_net_port_procedural_assign.rs"]
@@ -499,6 +503,10 @@ mod package_const_fn_params;
 mod package_property_assertions;
 #[path = "misc/packed_mem_nba_region.rs"]
 mod packed_mem_nba_region;
+#[path = "misc/pragma_protect_begin.rs"]
+mod pragma_protect_begin;
+#[path = "misc/pragma_protect_keywords.rs"]
+mod pragma_protect_keywords;
 #[path = "misc/preprocessor_directives.rs"]
 mod preprocessor_directives;
 #[path = "misc/process_status_name.rs"]
@@ -722,3 +730,17 @@ mod ferror_status;
 
 #[path = "misc/power_negative_exp.rs"]
 mod power_negative_exp;
+#[path = "misc/string_line_cont.rs"]
+mod string_line_cont;
+
+#[path = "misc/string_line_cont_macros.rs"]
+mod string_line_cont_macros;
+
+#[path = "misc/ifdef_boolean_expr_1758.rs"]
+mod ifdef_boolean_expr_1758;
+
+#[path = "misc/batch21_standalone_fixes.rs"]
+mod batch21_standalone_fixes;
+
+#[path = "misc/batch22_core_and_sva_fixes.rs"]
+mod batch22_core_and_sva_fixes;

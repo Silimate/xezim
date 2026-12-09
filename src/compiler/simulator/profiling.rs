@@ -1001,6 +1001,8 @@ impl Simulator {
                             Insn::StmtFallback(..)
                             | Insn::CovHit(..)
                             | Insn::EvalExprFallback(..)
+                            | Insn::LoadStaticLocal(..)
+                            | Insn::StoreStaticLocal(..)
                             | Insn::LoadDynElem(..)
                             | Insn::QueuePop(..)
                             | Insn::StoreDynElem(..)
@@ -5060,7 +5062,10 @@ impl Simulator {
             Insn::CallScopedMethod(..) => "CallScopedMethod",
             Insn::LoadClassStatic(..) => "LoadClassStatic",
             Insn::StoreClassStatic(..) => "StoreClassStatic",
+            Insn::LoadStaticLocal(..) => "LoadStaticLocal",
+            Insn::StoreStaticLocal(..) => "StoreStaticLocal",
             Insn::ConstructObject(..) => "ConstructObject",
+            Insn::ShallowCopy(..) => "ShallowCopy",
             Insn::CallStaticScoped(..) => "CallStaticScoped",
             Insn::CallFreeFunction(..) => "CallFreeFunction",
             Insn::CallCollMethod(..) => "CallCollMethod",

@@ -1,6 +1,82 @@
 //! Bytecode instructions, operands, and instruction stream relocation.
 use super::*;
 
+/// Class-member operand for `LoadClassMember` / `StoreClassMember`: carries
+/// the field name plus an optional static `ClassLayout` slot hint (`u16::MAX`
+/// when unknown) for O(1) indexed access into `ClassInstance::fields`.
+///
+/// `lexical_class` resolves a SHADOWED field against a fixed lexical (method
+/// declaring) class at runtime: a bare `m` inside a `base` method reads the
+/// copy `base` declares (`properties["base::m"]` when the object's leaf class
+/// also declares `m`, else the bare `"m"`) — the `shadowed_prop_key_in` rule
+/// the interpreter applies, which a compile-time-fixed key cannot express
+/// because the object's runtime leaf class varies.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct ClassMemberRef {
+    pub field: Box<str>,
+    pub slot_hint: u16,
+    /// When set, resolve `field` as a possibly-shadowed member of a method
+    /// declared in `lexical_class` at runtime before reading/writing, instead
+    /// of reading/writing the exact `field` key. `None` keeps the old exact-
+    /// key behaviour.
+    pub lexical_class: Option<Box<str>>,
+    /// When set, `field` names an UNPACKED-STRUCT instance-property member
+    /// cell (`p.<member>`) of declared width `agg_width`. The runtime then
+    /// reads/writes that unslotted cell with the aggregate member semantics
+    /// (`get_unslotted_prop` / `fit_member_cell`) instead of the plain
+    /// slotted class-property path, matching the interpreter's
+    /// `ClassAggRef::Unpacked` read/write byte-for-byte. `None` keeps the
+    /// existing class-property behaviour.
+    pub agg_width: Option<u32>,
+    /// The member's declared signedness (§6.11.3), stamped on the stored
+    /// cell with `agg_width`: the right-hand side's own signedness must
+    /// not leak into an unsigned member (`bit [3:0] a = -1` reads 15).
+    pub agg_signed: bool,
+}
+
+impl ClassMemberRef {
+    #[inline]
+    pub fn new(field: impl Into<Box<str>>, slot_hint: u16) -> Self {
+        Self {
+            field: field.into(),
+            slot_hint,
+            lexical_class: None,
+            agg_width: None,
+            agg_signed: false,
+        }
+    }
+
+    #[inline]
+    pub fn lexical(
+        field: impl Into<Box<str>>,
+        slot_hint: u16,
+        lexical_class: impl Into<Box<str>>,
+    ) -> Self {
+        Self {
+            field: field.into(),
+            slot_hint,
+            lexical_class: Some(lexical_class.into()),
+            agg_width: None,
+            agg_signed: false,
+        }
+    }
+
+    /// An unpacked-struct instance-property member cell (`<prop>.<member>`)
+    /// of declared width `w` and signedness `signed`: the runtime reads and
+    /// writes that unslotted cell with aggregate-member semantics
+    /// (`agg_width = Some(w)`).
+    #[inline]
+    pub fn struct_cell(field: impl Into<Box<str>>, w: u32, signed: bool) -> Self {
+        Self {
+            field: field.into(),
+            slot_hint: u16::MAX,
+            lexical_class: None,
+            agg_width: Some(w),
+            agg_signed: signed,
+        }
+    }
+}
+
 /// Which binary operator an [`Insn::BinOpConst`] applies to its register
 /// operand and its embedded constant.
 ///
@@ -115,6 +191,8 @@ pub enum StrOpKind {
     /// every NUL removed (§6.16 — `string'(24'hab0063)` is 2 characters,
     /// not 3). Appended last so cached bytecode keeps its variant indices.
     ToStr,
+    /// [s, i] -> 8-bit signed byte at index `i`, 0 if `i` has X/Z or is out of range (§6.16.3).
+    Index,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -205,6 +283,12 @@ pub enum Insn {
     LoadSignalSigned(RegId, SigId),
     /// Load a value from the active process's innermost local frame.
     LoadProcessLocal(RegId, Box<str>),
+    /// §6.21: load a process block's static variable from its cell, the
+    /// storage the interpreter keeps under the same name; the declared
+    /// default when there is no cell yet.
+    LoadStaticLocal(RegId, Box<(Box<str>, Value)>),
+    /// §6.21: write a register back to a process block's static variable.
+    StoreStaticLocal(Box<str>, RegId),
     /// §9.7: Query the status of a process from its handle.
     LoadProcessStatus(RegId, RegId),
     /// Resize register to given width.
@@ -404,9 +488,9 @@ pub enum Insn {
     /// signal namespace) resolve `this.<field>` to this. `class-perf` tier-1
     /// opcode; always rendered as a bytecode op but only reachable from the
     /// (gated) method-body compile path.
-    LoadClassMember(RegId, RegId, Box<str>), // (dest, this_handle_reg, field)
-    /// Write a field of the object whose handle is in a register: `heap[handle].properties[field] = value`.
-    StoreClassMember(RegId, RegId, Box<str>), // (this_handle_reg, value_reg, field)
+    LoadClassMember(RegId, RegId, Box<ClassMemberRef>), // (dest, this_handle_reg, field+slot_hint)
+    /// Write a field of the object whose handle is in a register: `heap[handle].fields[slot] = value`.
+    StoreClassMember(RegId, RegId, Box<ClassMemberRef>), // (this_handle_reg, value_reg, field+slot_hint)
     /// class-perf tier-2: call a method on the object whose handle is in
     /// `handle_reg`, passing the `n_args` actuals already computed into the
     /// contiguous registers `arg_start..arg_start+n_args`. Writes the scalar
@@ -415,7 +499,7 @@ pub enum Insn {
     /// full AST semantics (virtual dispatch, defaults, output/ref/string);
     /// `class-perf` bridges a compiled caller's method call back to the
     /// battle-tested interpreter — correctness pilot, not the end-state.
-    CallMethod(RegId, RegId, Box<Name>, RegId, u32), // (dest, handle_reg, method, arg_start, n_args)
+    CallMethod(RegId, RegId, Box<MethodCallTarget>, RegId, u32), // (dest, handle_reg, target, arg_start, n_args)
 
     /// class-perf Step 9f: STATIC class-method dispatch with the
     /// resolution-chain START CLASS baked at compile time. Two surfaces:
@@ -453,6 +537,11 @@ pub enum Insn {
     /// Allocation + the whole ctor chain stay interpreter-owned
     /// (`instantiate_class`). (dest, class, arg_start, n_args)
     ConstructObject(RegId, Box<Name>, RegId, u32),
+    /// Shallow copy of a class instance (`new src`, §8.12): clones scalar
+    /// properties, collections, `rand_mode`/`constraint_mode`, and virtual
+    /// interface bindings via `copy_construct` and nulls embedded covergroup
+    /// handles. (dest, src_handle)
+    ShallowCopy(RegId, RegId),
     /// class-perf Step 9h: a CLASS-SCOPE static call `Cls.m(args)` /
     /// `alias.m(args)` — the receiver names a class, a typedef alias, or a
     /// type parameter (admitted at the compile site). The RAW receiver name
@@ -750,6 +839,12 @@ pub enum ArrayOperand {
         first_id: usize,
         lo: i64,
         hi: i64,
+        #[serde(default)]
+        elem_w: u32,
+        #[serde(default)]
+        elem_signed: bool,
+        #[serde(default)]
+        elem_two_state: bool,
     },
     Named(String),
 }
@@ -758,6 +853,14 @@ impl ArrayOperand {
     pub fn name(&self) -> &str {
         match self {
             Self::Dense { name, .. } | Self::Named(name) => name,
+        }
+    }
+
+    #[inline(always)]
+    pub fn elem_two_state(&self) -> bool {
+        match self {
+            Self::Dense { elem_two_state, .. } => *elem_two_state,
+            Self::Named(_) => false,
         }
     }
 }
@@ -770,6 +873,22 @@ impl ArrayOperand {
 /// `Box<str>` is a 16 B fat pointer).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Name(pub Box<str>);
+
+/// Target metadata for `Insn::CallMethod` — carries the method name plus the
+/// optional compile-time declared receiver class so virtual calls with omitted
+/// default arguments resolve defaults from the static handle type (§8.20).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct MethodCallTarget {
+    pub method: Box<str>,
+    pub static_class: Option<Box<str>>,
+    /// Cached dense method-name slot index (`0` = uncached, `slot + 1` = cached).
+    #[serde(skip)]
+    pub vslot_plus1: std::cell::Cell<u16>,
+    /// Cached constant default-argument table resolved from `static_class` (§8.20).
+    #[serde(skip)]
+    pub static_const_defaults:
+        std::cell::RefCell<Option<Option<std::rc::Rc<[Option<Value>]>>>>,
+}
 
 /// One boxed `(name, name)` pair — the 2-string payloads of the class
 /// call/static insns. Grouping them keeps `Insn` at 24 B: two separate
@@ -791,6 +910,19 @@ pub struct CastInsn {
     /// (`begin my_comp tmp; ... $cast(tmp, parent)`). The executor uses
     /// it as the cast's destination type instead of the overlay lookup.
     pub decl_class: Option<Box<str>>,
+    /// Source expression of `$cast(dest, src)` so null-valued variables
+    /// of incompatible class types can be distinguished from literal `null`
+    /// (§8.16).
+    pub src_expr: Box<Expression>,
+    /// Declared class of `src` when it is a simple local handle whose type
+    /// is known at compile time without `#` specialization.
+    pub src_decl_class: Option<Box<str>>,
+    /// Cached `ClassMetaId + 1` (`0` = uncached, `u32::MAX` = slow path) for O(1) `$cast`.
+    #[serde(skip)]
+    pub cached_dest_meta: std::cell::Cell<u32>,
+    /// `type_tables_gen` at which `cached_dest_meta` was populated.
+    #[serde(skip)]
+    pub cached_gen: std::cell::Cell<u64>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -1093,6 +1225,8 @@ impl Insn {
             // non-offsettable (side effects / interpreter re-entry).
             LoadClassStatic(a, _) => *a += rb,
             LoadProcessLocal(..)
+            | LoadStaticLocal(..)
+            | StoreStaticLocal(..)
             | LoadProcessStatus(..)
             | Format(..)
             | CaseMaskJump(..)
@@ -1108,6 +1242,7 @@ impl Insn {
             | CallScopedMethod(..)
             | StoreClassStatic(..)
             | ConstructObject(..)
+            | ShallowCopy(..)
             | CallStaticScoped(..)
             | CallFreeFunction(..)
             | QueuePop(..)
@@ -1184,8 +1319,11 @@ pub fn insn_opcode_name(i: &Insn) -> &'static str {
         Insn::CallScopedMethod(..) => "CallScp,",
         Insn::CallFreeFunction(..) => "CallFre,",
         Insn::LoadClassStatic(..) => "LoadSta,",
+        Insn::LoadStaticLocal(..) => "LoadStLoc,",
+        Insn::StoreStaticLocal(..) => "StorStLoc,",
         Insn::StoreClassStatic(..) => "StorSta,",
         Insn::ConstructObject(..) => "NewObj,",
+        Insn::ShallowCopy(..) => "ShallowCopy,",
         Insn::CallStaticScoped(..) => "CallStatScp,",
         Insn::CallCollMethod(..) => "CallColl,",
         Insn::LoadCollElem(..) => "CollElemR,",

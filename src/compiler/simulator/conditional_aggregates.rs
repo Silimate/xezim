@@ -131,8 +131,8 @@ impl Simulator {
         for item in items {
             self.snapshot_struct_concat_item(item, &dt, &mut values);
         }
-        let dynamic = self.module.dynamic_arrays.contains(name);
-        let (lo, hi, _) = self.module.arrays.get(name).copied().unwrap_or((0, -1, 32));
+        let dynamic = self.has_dynamic_array(name);
+        let (lo, hi, _) = self.array_bounds_opt(name).unwrap_or((0, -1, 32));
         let descending = self.module.descending_arrays.contains(name);
         for (pos, value) in values.iter().enumerate() {
             if !dynamic && pos as i64 > hi - lo {
@@ -173,10 +173,10 @@ impl Simulator {
                 let base = self.freeze_conditional_path(expr, true);
                 let source = self.queue_actual_storage(&base);
                 let upper = source.as_deref().map_or(-1, |n| {
-                    if self.module.dynamic_arrays.contains(n) {
+                    if self.has_dynamic_array(n) {
                         self.get_queue_size(n) as i64 - 1
                     } else {
-                        self.module.arrays.get(n).map_or(-1, |a| a.1)
+                        self.array_bounds_opt(n).map_or(-1, |a| a.1)
                     }
                 });
                 self.dollar_bound.push(upper);
@@ -193,13 +193,9 @@ impl Simulator {
             _ => (self.queue_actual_storage(&frozen), None),
         };
         if let Some(source) = source {
-            let (lo, hi, _) = self
-                .module
-                .arrays
-                .get(&source)
-                .copied()
+            let (lo, hi, _) = self.array_bounds_opt(&source)
                 .unwrap_or((0, -1, 32));
-            let hi = if self.module.dynamic_arrays.contains(&source) {
+            let hi = if self.has_dynamic_array(&source) {
                 self.get_queue_size(&source) as i64 - 1
             } else {
                 hi
@@ -301,17 +297,25 @@ impl Simulator {
             return true;
         }
         if let Some(name) = self.flat_member_name(e) {
-            if self.foreach_dims(&name).is_some()
-                || self
-                    .flat_path_type(&name)
-                    .is_some_and(|(_, dims)| dims.is_some())
-            {
+            if self.foreach_dims(&name).is_some() || self.flat_path_has_unpacked_dims(&name) {
                 return true;
             }
-            let (_, su) = self.struct_copy_target(name);
-            if su.is_some_and(|s| Self::spreads_member_wise(&s)) {
+            if self.struct_copy_target_ref(&name).1.is_some() {
                 return true;
             }
+        }
+        // §7.2.2, §11.4.11: an element of a class property's collection of
+        // structs (`q[2]`, `this.arr[k]`, `arr[k].inner`) is a whole
+        // structure; its members live in the object (`<handle>#q[2].<m>`),
+        // not under its spelling.
+        if (matches!(e.kind, ExprKind::Index { .. })
+            || matches!(&e.kind, ExprKind::MemberAccess { member, .. }
+                if self.struct_member_name_possible(&member.name)))
+            && !self.no_class_objects()
+            && self.chain_may_name_struct_prop(e)
+            && self.struct_elem_type(e).is_some()
+        {
+            return true;
         }
         self.class_prop_struct_of(e).is_some()
     }
@@ -333,7 +337,7 @@ impl Simulator {
             _ => {
                 let probe = self.freeze_conditional_path(e, false);
                 self.queue_actual_storage(&probe)
-                    .is_some_and(|n| self.module.dynamic_arrays.contains(&n))
+                    .is_some_and(|n| self.has_dynamic_array(&n))
             }
         }
     }
@@ -528,7 +532,7 @@ impl Simulator {
                         "__xz_cond_struct_recv_{}_{}__",
                         expr.span.start, expr.span.end
                     );
-                    class_metadata!(self.module.var_decl_types, insert(name.clone(), dt));
+                    self.module.var_decl_types.insert(name.clone(), dt);
                     self.spread_into_unpacked_struct(&name, &su, &value);
                     Self::hier_ident_expr(
                         vec![crate::ast::expr::HierPathSegment {
@@ -564,12 +568,9 @@ impl Simulator {
         let handle = value.to_u64().unwrap_or(0) as usize;
         let name = format!("__xz_cond_receiver_{handle}__");
         if let Some(instance) = self.heap.get(handle).and_then(|o| o.as_ref()) {
-            class_metadata!(
-                self.var_class_types,
-                insert(name.clone(), instance.class_name.clone())
-            );
+            self.var_class_types.insert(name.clone(), instance.class_name.to_string());
         }
-        self.signals.insert(name.clone(), value);
+        self.sig_insert(name.clone(), value);
         Self::hier_ident_expr(
             vec![crate::ast::expr::HierPathSegment {
                 name: crate::ast::Identifier { name, span },
@@ -621,7 +622,7 @@ impl Simulator {
             // Unpacked struct functions use the existing packed transport.
             if let Some(su) = self.unpacked_struct_of(&dt) {
                 let name = "__xz_cond_struct_call__";
-                class_metadata!(self.module.var_decl_types, insert(name.into(), dt.clone()));
+                self.module.var_decl_types.insert(name.into(), dt.clone());
                 self.spread_into_unpacked_struct(name, &su, &value);
                 let ident = Self::hier_ident_expr(
                     vec![crate::ast::expr::HierPathSegment {
@@ -693,7 +694,7 @@ impl Simulator {
             .or_else(|| self.context_struct_type(context))?;
         let dynamic = name
             .as_ref()
-            .is_some_and(|n| self.module.dynamic_arrays.contains(n));
+            .is_some_and(|n| self.has_dynamic_array(n));
         let mut dims: Vec<Vec<i64>> = if dynamic {
             let n = if let ExprKind::AssignmentPattern(items) = &e.kind {
                 self.pattern_ordered(items).len() as u64
@@ -744,10 +745,8 @@ impl Simulator {
                 let probe = self.freeze_conditional_path(target, false);
                 let name = self.flat_member_name(&probe)?;
                 if self.foreach_dims(&name).is_some()
-                    || self.module.dynamic_arrays.contains(&name)
-                    || self
-                        .flat_path_type(&name)
-                        .is_some_and(|(_, dims)| dims.is_some())
+                    || self.has_dynamic_array(&name)
+                    || self.flat_path_has_unpacked_dims(&name)
                 {
                     return None;
                 }
@@ -1174,18 +1173,18 @@ impl Simulator {
 
     /// Remove what `store_conditional_aggregate` stored for `value`.
     fn release_conditional_aggregate(&mut self, name: &str, value: &AggregateValue) {
-        class_metadata!(self.module.var_decl_types, remove(name));
-        class_metadata!(self.module.arrays, remove(name));
-        class_metadata!(self.module.arrays_2d, remove(name));
-        class_metadata!(self.module.arrays_nd, remove(name));
-        class_metadata!(self.module.dynamic_arrays, remove(name));
-        class_metadata!(self.module.unpacked_decl_dims, remove(name));
-        class_metadata!(self.module.descending_arrays, remove(name));
-        class_metadata!(self.module.associative_arrays, remove(name));
-        class_metadata!(self.module.assoc_defaults, remove(name));
+        self.module.var_decl_types.remove(name);
+        self.module.arrays.remove(name);
+        self.module.arrays_2d.remove(name);
+        self.module.arrays_nd.remove(name);
+        self.module.dynamic_arrays.remove(name);
+        self.module.unpacked_decl_dims.remove(name);
+        self.module.descending_arrays.remove(name);
+        self.module.associative_arrays.remove(name);
+        self.module.assoc_defaults.remove(name);
         match &value.kind {
             AggregateKind::Scalar { .. } => {
-                self.signals.remove(name);
+                self.sig_remove(name);
             }
             AggregateKind::Struct(fields) => {
                 for (field, value) in fields {
@@ -1203,7 +1202,7 @@ impl Simulator {
                 dynamic,
             } => {
                 if *dynamic {
-                    self.signals.remove(&Self::name_with_suffix(name, ".size"));
+                    self.sig_remove(&Self::name_with_suffix(name, ".size"));
                 }
                 for (i, child) in indices.iter().zip(values) {
                     self.release_conditional_aggregate(&format!("{name}[{i}]"), child);
@@ -1213,16 +1212,13 @@ impl Simulator {
     }
 
     fn store_conditional_aggregate(&mut self, name: &str, value: &AggregateValue) {
-        class_metadata!(
-            self.module.var_decl_types,
-            insert(name.into(), value.data_type.clone())
-        );
-        class_metadata!(self.module.arrays, remove(name));
-        class_metadata!(self.module.arrays_2d, remove(name));
-        class_metadata!(self.module.arrays_nd, remove(name));
-        class_metadata!(self.module.dynamic_arrays, remove(name));
-        class_metadata!(self.module.unpacked_decl_dims, remove(name));
-        class_metadata!(self.module.descending_arrays, remove(name));
+        self.module.var_decl_types.insert(name.into(), value.data_type.clone());
+        self.module.arrays.remove(name);
+        self.module.arrays_2d.remove(name);
+        self.module.arrays_nd.remove(name);
+        self.module.dynamic_arrays.remove(name);
+        self.module.unpacked_decl_dims.remove(name);
+        self.module.descending_arrays.remove(name);
         match &value.kind {
             AggregateKind::Scalar { value, .. } => {
                 // §10.10: storing an element must update its live member cells,
@@ -1234,7 +1230,7 @@ impl Simulator {
                 {
                     self.set_signal_value_by_name(name, value.clone());
                 } else {
-                    self.signals.insert(name.into(), value.clone());
+                    self.sig_insert(name.into(), value.clone());
                 }
             }
             AggregateKind::Struct(fields) => {
@@ -1247,18 +1243,13 @@ impl Simulator {
                 string_keyed,
                 default,
             } => {
-                class_metadata!(
-                    self.module.associative_arrays,
-                    insert(name.into(), *string_keyed)
-                );
+                self.module.associative_arrays.insert(name.into(), *string_keyed);
                 self.assoc_clear(name, true);
                 if let Some(default) = default {
                     let fitted = self.fit_assoc_elem_val(name, default.clone());
-                    class_metadata!(self.assoc_tables, entry(name.to_string()))
-                        .or_default()
-                        .evaluated_default = Some(fitted);
+                    self.assoc_table_or_default(name).evaluated_default = Some(fitted);
                 } else {
-                    class_metadata!(self.module.assoc_defaults, remove(name));
+                    self.module.assoc_defaults.remove(name);
                 }
                 for (key, child) in entries {
                     let elem = format!("{name}[{key}]");
@@ -1304,33 +1295,24 @@ impl Simulator {
                     ));
                     child = values.first();
                 }
-                class_metadata!(
-                    self.module.unpacked_decl_dims,
-                    insert(name.to_string(), shape.clone())
-                );
+                self.module.unpacked_decl_dims.insert(name.to_string(), shape.clone());
                 if shape[0].0 > shape[0].1 {
-                    class_metadata!(self.module.descending_arrays, insert(name.into()));
+                    self.module.descending_arrays.insert(name.into());
                 }
                 let bounds = |(l, r): (i64, i64)| (l.min(r), l.max(r));
                 if *dynamic || shape.len() == 1 {
                     let (lo, hi) = bounds(shape[0]);
-                    class_metadata!(self.module.arrays, insert(name.into(), (lo, hi, width)));
+                    self.module.arrays.insert(name.into(), (lo, hi, width));
                 } else if shape.len() == 2 {
-                    class_metadata!(
-                        self.module.arrays_2d,
-                        insert(name.into(), (bounds(shape[0]), bounds(shape[1]), width))
-                    );
+                    self.module.arrays_2d.insert(name.into(), (bounds(shape[0]), bounds(shape[1]), width));
                 } else {
-                    class_metadata!(
-                        self.module.arrays_nd,
-                        insert(
+                    self.module.arrays_nd.insert(
                             name.into(),
                             (shape.iter().copied().map(bounds).collect(), width),
-                        )
-                    );
+                        );
                 }
                 if *dynamic {
-                    class_metadata!(self.module.dynamic_arrays, insert(name.into()));
+                    self.module.dynamic_arrays.insert(name.into());
                     self.set_queue_size(name, values.len() as u64);
                 }
                 for (i, child) in indices.iter().zip(values) {

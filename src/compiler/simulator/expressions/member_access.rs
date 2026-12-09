@@ -3,6 +3,44 @@
 use super::*;
 
 impl Simulator {
+    /// §7.2.1, §6.11.1 (#1803): stamp a packed struct member slice's declared
+    /// signedness (and convert x/z bits to 0 for a 2-state member in a 4-state
+    /// struct) from the struct declaration `su`.
+    fn packed_member_typed(
+        &self,
+        su: &crate::ast::types::StructUnionType,
+        member_name: &str,
+        mut v: Value,
+    ) -> Value {
+        if v.is_real {
+            return v;
+        }
+        let Some(m) = su
+            .members
+            .iter()
+            .find(|m| m.declarators.iter().any(|d| d.name.name == member_name))
+        else {
+            return v;
+        };
+        let resolved = Self::resolve_type_ref(&m.data_type, &self.module.typedef_types);
+        if matches!(resolved, DataType::Real { .. }) {
+            v.is_real = true;
+            return v;
+        }
+        let is_signed =
+            super::elaborate::is_type_signed_resolved(&m.data_type, &self.module.typedef_types);
+        if v.has_xz()
+            && super::elaborate::is_type_two_state_resolved(
+                &m.data_type,
+                &self.module.typedef_types,
+            )
+        {
+            v = v.to_two_state();
+        }
+        v.is_signed = is_signed;
+        v
+    }
+
     /// §7.2.1: the signedness of a packed-struct member read (`m.s`,
     /// `p.s` and `o.p.s` of a struct class property): its declared type's.
     /// Unknown, an unsigned sibling (`p.s + 1 < l.s + b.u`) did not make the
@@ -109,6 +147,22 @@ impl Simulator {
         if let Some(folded) = self.inst_array_member_canon_parts(expr, member) {
             return self.eval_expr_ctx(&folded, ctx_width);
         }
+        // §8.23: a member or select of a class-qualified property
+        // (`storage::s.f`) reads it through the current object.
+        if matches!(
+            expr.kind,
+            ExprKind::Index { .. } | ExprKind::MemberAccess { .. }
+        ) && let Some(this_rel) = self.class_qualified_canon(expr)
+        {
+            let folded = Expression::new(
+                ExprKind::MemberAccess {
+                    expr: Box::new(this_rel),
+                    member: member.clone(),
+                },
+                expr.span,
+            );
+            return self.eval_expr_ctx(&folded, ctx_width);
+        }
         // §18.7 — inside `obj.randomize() with { obj.member … }` the
         // receiver `obj` is a caller-scope handle that no longer evals
         // in the randomized frame, so `obj.member` would read 0 and
@@ -125,7 +179,7 @@ impl Simulator {
                             .heap
                             .get(obj)
                             .and_then(|o| o.as_ref())
-                            .and_then(|i| i.properties.get(&member.name))
+                            .and_then(|i| i.read_prop(&member.name))
                             .cloned();
                         if let Some(v) = v {
                             return v;
@@ -140,7 +194,7 @@ impl Simulator {
         if let Some(pkg) = Self::member_path_head(expr)
             && self.module.packages.contains(pkg)
             && !self.signal_name_to_id.contains_key(pkg)
-            && !self.signals.contains_key(pkg)
+            && !self.sig_contains_key(pkg)
             && !self.local_stack.last().is_some_and(|frame| frame.contains_key(pkg))
             && let Some(path) = Self::flatten_member_path(expr)
             && path.len() >= 2
@@ -313,7 +367,11 @@ impl Simulator {
                 && h.path[0].selects.is_empty()
                 && self.module.classes.contains_key(&h.path[0].name.name)
             {
-                if let Some(v) = self.class_scoped_const(&h.path[0].name.name, &member.name) {
+                let scope = &h.path[0].name.name;
+                if let Some(v) = self
+                    .class_qualified_instance_value(scope, &member.name)
+                    .or_else(|| self.class_scoped_const(scope, &member.name))
+                {
                     return v;
                 }
             }
@@ -326,6 +384,16 @@ impl Simulator {
             && self.module.classes.contains_key(&cls)
             && let Some(v) = self.class_scoped_const(&cls, &member.name)
         {
+            return v;
+        }
+        // §8.25 / §10.9: a member of a struct-typed class VALUE PARAMETER or
+        // class `localparam` read through class-scope resolution
+        // (`C#()::Cfg.Member`, `pkg::C::LP.Member`, bare `Cfg.Member` in a
+        // method, `this.Cfg.Member`). The whole-value read is already exact;
+        // without this arm the projection falls to the terminal fallback,
+        // which reads the packed value's BITS as a heap handle and returns 0
+        // — or an unrelated object's property when one lives at that index.
+        if let Some(v) = self.class_param_struct_member(expr, member) {
             return v;
         }
         if let ExprKind::Ident(h) = &expr.kind {
@@ -349,7 +417,7 @@ impl Simulator {
                 let base = &h.path[0].name.name;
                 if self.module.packages.contains(base)
                     && !self.signal_name_to_id.contains_key(base.as_str())
-                    && !self.signals.contains_key(base)
+                    && !self.sig_contains_key(base)
                 {
                     let qual = format!("{}::{}", base, member.name);
                     if let Some(v) = self.module.parameters.get(&qual) {
@@ -469,18 +537,18 @@ impl Simulator {
                     // object's store even when a package variable of the
                     // same name is registered under the bare name.
                     let member_store = (!cont.is_empty()
-                        && (self.module.dynamic_arrays.contains(&cont)
-                            || self.module.arrays.contains_key(&cont)
-                            || self.module.associative_arrays.contains_key(&cont))
+                        && (self.has_dynamic_array(&cont)
+                            || self.has_array_entry(&cont)
+                            || self.has_assoc_entry(&cont))
                         && self.this_stack.last().copied().flatten().is_some())
                     .then(|| self.instance_assoc_member(&cont))
                     .flatten();
                     if let Some(sc) = member_store {
                         format!("{}{}", sc, &base_flat[cut..])
                     } else if !cont.is_empty()
-                        && !self.module.dynamic_arrays.contains(&cont)
-                        && !self.module.arrays.contains_key(&cont)
-                        && !self.module.associative_arrays.contains_key(&cont)
+                        && !self.has_dynamic_array(&cont)
+                        && !self.has_array_entry(&cont)
+                        && !self.has_assoc_entry(&cont)
                         && self
                             .get_signal_value_by_name(&format!("{}.{}", base_flat, member.name))
                             .is_none()
@@ -495,7 +563,8 @@ impl Simulator {
                             match base_flat.find('[').filter(|&f| f < cut) {
                                 Some(f) => {
                                     let sc = self.resolve_locator_storage(&base_flat[..f]);
-                                    if sc != base_flat[..f] && self.queue_elem_struct(&sc).is_some()
+                                    if sc != base_flat[..f]
+                                        && self.queue_elem_struct_cow(&sc).is_some()
                                     {
                                         format!("{}{}", sc, &base_flat[f..])
                                     } else {
@@ -534,7 +603,7 @@ impl Simulator {
                                 scoped.push('.');
                                 scoped.push_str(&flat);
                                 if self.signal_name_to_id.contains_key(scoped.as_str())
-                                    || self.signals.contains_key(&scoped)
+                                    || self.sig_contains_key(&scoped)
                                 {
                                     found = Some(scoped);
                                     break;
@@ -578,7 +647,7 @@ impl Simulator {
                         .map(|i| &base_flat[..i])
                         .filter(|c| !c.is_empty())
                     {
-                        if let Some(su) = self.queue_elem_struct(cont) {
+                        if let Some(su) = self.queue_elem_struct_cow(cont) {
                             for m in &su.members {
                                 if m.declarators.iter().any(|d| d.name.name == member.name) {
                                     v.is_signed = super::elaborate::is_type_signed(&m.data_type);
@@ -630,7 +699,7 @@ impl Simulator {
             };
             if let Some(base) = base_name {
                 let dotted = format!("{}.{}", base, member.name);
-                if let Some(v) = self.signals.get(&dotted).cloned() {
+                if let Some(v) = self.sig_get(&dotted).cloned() {
                     return v;
                 }
             }
@@ -645,6 +714,11 @@ impl Simulator {
         if let Some(v) = self.missing_struct_elem_member(expr, &member.name) {
             return v;
         }
+        // §6.8, §7.2.2 (#1804): an unwritten member of a static fixed array
+        // of unpacked structs reads its declared type default.
+        if let Some(v) = self.unwritten_static_elem_member(expr, &member.name) {
+            return v;
+        }
         // Unpacked-struct element member read (`arr[i].field` for assoc,
         // dynamic/queue, or fixed unpacked-struct arrays): must run BEFORE
         // `self.eval_expr(expr)` + packed layout guessing below, because an
@@ -655,17 +729,31 @@ impl Simulator {
             index,
         } = &expr.kind
         {
-            if let ExprKind::Ident(hier) = &idx_base.kind {
-                let mut an = self.resolve_hier_name(hier);
-                if let Some(scoped) = self.instance_assoc_member(&an) {
-                    an = std::borrow::Cow::Owned(scoped);
-                } else if !self.is_associative_array(&an)
-                    && !self.module.dynamic_arrays.contains(&*an)
-                    && !self.module.arrays.contains_key(&*an)
-                {
-                    // Through an object handle (`c.slices[0].path`).
-                    an = std::borrow::Cow::Owned(self.resolve_locator_storage(&an));
+            let an_opt: Option<std::borrow::Cow<'_, str>> = match &idx_base.kind {
+                ExprKind::Ident(hier) => {
+                    let mut an = self.resolve_hier_name(hier);
+                    if let Some(scoped) = self.instance_assoc_member(&an) {
+                        an = std::borrow::Cow::Owned(scoped);
+                    } else if !self.is_associative_array(&an)
+                        && !self.has_dynamic_array(&*an)
+                        && !self.has_array_entry(&*an)
+                    {
+                        // Through an object handle (`c.slices[0].path`, including
+                        // block-local handles `h.q[$].m0`).
+                        if let Some(st) = self.expr_assoc_name(idx_base) {
+                            an = std::borrow::Cow::Owned(st);
+                        } else {
+                            an = std::borrow::Cow::Owned(self.resolve_locator_storage(&an));
+                        }
+                    }
+                    Some(an)
                 }
+                ExprKind::MemberAccess { .. } => {
+                    self.expr_assoc_name(idx_base).map(std::borrow::Cow::Owned)
+                }
+                _ => None,
+            };
+            if let Some(an) = an_opt {
                 if self.is_associative_array(&an) {
                     let idx_val = self.eval_expr(index);
                     let key_str = self.assoc_key_str(&an, &idx_val);
@@ -673,12 +761,17 @@ impl Simulator {
                     if let Some(v) = self.get_signal_value_by_name(&target) {
                         return v;
                     }
-                } else if (self.module.dynamic_arrays.contains(&*an)
-                    || self.module.arrays.contains_key(&*an))
-                    && self.queue_elem_struct(&an).is_some()
+                } else if (self.has_dynamic_array(&*an)
+                    || self.has_array_entry(&*an))
+                    && self.queue_elem_struct_cow(&an).is_some()
                 {
                     let an_owned = an.into_owned();
-                    let Some(i) = self.eval_expr(index).to_index() else {
+                    let idx_val = if Self::expr_contains_dollar(index) {
+                        self.eval_index_of_queue(&an_owned, index)
+                    } else {
+                        self.eval_expr(index)
+                    };
+                    let Some(i) = idx_val.to_index() else {
                         return self
                             .unpacked_struct_member_oob_default(&an_owned, &member.name)
                             .unwrap_or_else(|| Value::new(1));
@@ -687,9 +780,9 @@ impl Simulator {
                     if let Some(v) = self.get_signal_value_by_name(&target) {
                         return v;
                     }
-                    let is_oob = if self.module.dynamic_arrays.contains(&an_owned) {
+                    let is_oob = if self.has_dynamic_array(&an_owned) {
                         i < 0 || (i as u64) >= self.get_queue_size(&an_owned)
-                    } else if let Some(&(lo, hi, _)) = self.module.arrays.get(&an_owned) {
+                    } else if let Some((lo, hi, _)) = self.array_bounds_opt(&an_owned) {
                         i < lo || i > hi
                     } else {
                         false
@@ -700,6 +793,22 @@ impl Simulator {
                             .unwrap_or_else(|| Value::new(1));
                     }
                 }
+            }
+        }
+        // Local-stack dotted lookup: e.g. "item.index" or packed-struct iterator
+        // fields ("item.a") inside a with-clause. Checked before the generic
+        // `eval_expr(expr)` + typedef width-guessing fallback so a 2-field
+        // packed struct doesn't collide with an unrelated typedef of the same width.
+        if let ExprKind::Ident(hier) = &expr.kind
+            && hier.path.len() == 1
+            && hier.path[0].selects.is_empty()
+        {
+            let base_name = &hier.path[0].name.name;
+            let dotted = format!("{}.{}", base_name, member.name);
+            if let Some(locals) = self.local_stack.last()
+                && let Some(v) = locals.get(&dotted)
+            {
+                return v.clone();
             }
         }
         {
@@ -716,7 +825,8 @@ impl Simulator {
                         if let Some((_, off, w)) =
                             fields.iter().find(|(m, _, _)| m == &member.name).cloned()
                         {
-                            return base_val.range_select((off + w - 1) as usize, off as usize);
+                            let v = base_val.range_select((off + w - 1) as usize, off as usize);
+                            return self.packed_member_typed(&su, &member.name, v);
                         }
                     }
                 }
@@ -763,6 +873,8 @@ impl Simulator {
                             });
                             if mreal {
                                 v.is_real = true;
+                            } else {
+                                v = self.packed_member_typed(&su, &member.name, v);
                             }
                             if v.has_xz()
                                 && !self.mixed_packed_vars.is_empty()
@@ -822,9 +934,14 @@ impl Simulator {
                 // 3-tuple without is_real). Augment is_real by resolving
                 // the base's struct typedef members. Then fall back to
                 // `struct_field_layout` for unpacked structs.
-                let real_fields: std::collections::HashMap<String, bool> = {
+                let (real_fields, base_su): (
+                    std::collections::HashMap<String, bool>,
+                    Option<crate::ast::types::StructUnionType>,
+                ) = {
                     // Resolve the base's element/member type to a struct
-                    // typedef and map field name → is_real.
+                    // typedef and map field name → is_real, retaining the
+                    // resolved StructUnionType for packed signedness / 2-state
+                    // masking (#1803).
                     let dt_opt = self
                         .module
                         .typedef_types
@@ -841,17 +958,41 @@ impl Simulator {
                                 .get(base_name.as_ref())
                                 .and_then(|id| self.signal_type_names.get(id).cloned())
                                 .and_then(|tn| self.module.typedef_types.get(tn.as_str()).cloned())
+                        })
+                        .or_else(|| self.module.var_decl_types.get(&*base_name).cloned())
+                        .or_else(|| {
+                            if let ExprKind::Call { func, .. } = &expr.kind {
+                                self.call_return_type(func).or_else(|| {
+                                    if let ExprKind::Ident(h) = &func.kind
+                                        && let Some(fn_name) =
+                                            h.path.last().map(|s| s.name.name.as_str())
+                                    {
+                                        self.module
+                                            .functions
+                                            .get(fn_name)
+                                            .map(|fd| fd.return_type.clone())
+                                    } else {
+                                        None
+                                    }
+                                })
+                            } else {
+                                None
+                            }
                         });
                     let mut m = std::collections::HashMap::new();
+                    let mut su_out = None;
                     if let Some(dt) = dt_opt {
                         let resolved = Self::resolve_type_ref(&dt, &self.module.typedef_types);
+                        if let DataType::Struct(su) = &resolved {
+                            su_out = Some(su.clone());
+                        }
                         if let Some(fs) = self.struct_field_layout(&resolved) {
                             for (fn_, _, _, fr) in fs {
                                 m.insert(fn_, fr);
                             }
                         }
                     }
-                    m
+                    (m, su_out)
                 };
                 let from_packed = self
                     .module
@@ -869,17 +1010,20 @@ impl Simulator {
                     .or_else(|| {
                         // For Call base: resolve the function's return type
                         if let ExprKind::Call { func, .. } = &expr.kind {
-                            if let ExprKind::Ident(h) = &func.kind {
-                                let fn_name = h.path.last()?.name.name.as_str();
-                                let fd = self.module.functions.get(fn_name)?;
-                                let resolved = Self::resolve_type_ref(
-                                    &fd.return_type,
-                                    &self.module.typedef_types,
-                                );
-                                self.struct_field_layout(&resolved)
-                            } else {
-                                None
-                            }
+                            let ret_dt = self.call_return_type(func).or_else(|| {
+                                if let ExprKind::Ident(h) = &func.kind {
+                                    let fn_name = h.path.last()?.name.name.as_str();
+                                    self.module
+                                        .functions
+                                        .get(fn_name)
+                                        .map(|fd| fd.return_type.clone())
+                                } else {
+                                    None
+                                }
+                            })?;
+                            let resolved =
+                                Self::resolve_type_ref(&ret_dt, &self.module.typedef_types);
+                            self.struct_field_layout(&resolved)
                         } else if let Some(type_name) = self.var_typedef_types.get(&*base_name) {
                             // Local variable/parameter with typedef type
                             let dt = self.module.typedef_types.get(type_name.as_str())?;
@@ -929,6 +1073,13 @@ impl Simulator {
                             let mut v = base_val.range_select((off + w - 1) as usize, off as usize);
                             if fr {
                                 v.is_real = true;
+                                return v;
+                            }
+                            if let Some(su) = &base_su {
+                                return self.packed_member_typed(su, &member.name, v);
+                            }
+                            if self.struct_member_signed(&base_name, &member.name) {
+                                v.is_signed = true;
                             }
                             return v;
                         }
@@ -948,6 +1099,13 @@ impl Simulator {
                         let mut v = base_val.range_select((off + w - 1) as usize, off as usize);
                         if fr {
                             v.is_real = true;
+                            return v;
+                        }
+                        if let Some(su) = &base_su {
+                            return self.packed_member_typed(su, &member.name, v);
+                        }
+                        if self.struct_member_signed(&base_name, &member.name) {
+                            v.is_signed = true;
                         }
                         return v;
                     }
@@ -995,7 +1153,7 @@ impl Simulator {
                 if self.module.classes.contains_key(cls)
                     && !self.local_stack.last().is_some_and(|m| m.contains_key(cls))
                     && !self.signal_name_to_id.contains_key(cls.as_str())
-                    && !self.signals.contains_key(cls)
+                    && !self.sig_contains_key(cls)
                 {
                     // `Class::method` with NO parens invokes a
                     // parameterless STATIC function (LRM §13.4.1) —
@@ -1028,7 +1186,7 @@ impl Simulator {
                     if self.class_member_names().scope_prefixes.contains(nm)
                         && !self.local_stack.last().is_some_and(|m| m.contains_key(nm))
                         && !self.signal_name_to_id.contains_key(nm.as_str())
-                        && !self.signals.contains_key(nm)
+                        && !self.sig_contains_key(nm)
                         && let Some(v) = self.class_scope_member_value(nm, &member.name)
                     {
                         return v;
@@ -1120,6 +1278,14 @@ impl Simulator {
                     // submodule scope hint would otherwise turn
                     // `a[0].p` into an unknown `u.a`.
                     ExprKind::Ident(h) => {
+                        // §8.9: an element of a multi-dimensional static
+                        // class array lives in the declaring class's store.
+                        if let Some(key) = self
+                            .static_nd_store_key(h)
+                            .filter(|k| self.module.packed_struct_fields.contains_key(k))
+                        {
+                            break Some(key);
+                        }
                         let scoped = self.resolve_hier_name(h);
                         if !self.module.packed_struct_fields.contains_key(&*scoped)
                             && h.path.len() == 1
@@ -1240,8 +1406,8 @@ impl Simulator {
                                 return v;
                             }
                         }
-                        if self.module.arrays.contains_key(&arr_name)
-                            || self.module.dynamic_arrays.contains(&arr_name)
+                        if self.has_array_entry(&arr_name)
+                            || self.has_dynamic_array(&arr_name)
                             || self.module.packed_full_dims.contains_key(&arr_name)
                             || self.get_local_or_signal(&arr_name).is_some()
                         {
@@ -1305,8 +1471,8 @@ impl Simulator {
                             return Self::int_count(count as u64);
                         }
                         // Queue / dynamic array: read `.size` signal.
-                        if self.module.dynamic_arrays.contains(&scoped)
-                            || self.signals.contains_key(&format!("{}.size", scoped))
+                        if self.has_dynamic_array(&scoped)
+                            || self.sig_contains_key(&format!("{}.size", scoped))
                         {
                             return Self::int_count(self.get_queue_size(&scoped));
                         }
@@ -1316,9 +1482,9 @@ impl Simulator {
                     // the CURRENT scope (§8.10): then the user
                     // method must dispatch, not a same-named global.
                     if !self.bare_receiver_is_class_handle(&name)
-                        && (self.module.arrays.contains_key(&*name)
-                            || self.module.dynamic_arrays.contains(&*name)
-                            || self.signals.contains_key(&format!("{}.size", name)))
+                        && (self.has_array_entry(&*name)
+                            || self.has_dynamic_array(&*name)
+                            || self.sig_contains_key(&format!("{}.size", name)))
                     {
                         return Self::int_count(self.get_queue_size(&name));
                     }
@@ -1349,7 +1515,7 @@ impl Simulator {
                     let is_vif = self
                         .heap
                         .get(this_h)
-                        .and_then(|o| o.as_ref().map(|i| i.class_name.clone()))
+                        .and_then(|o| o.as_ref().map(|i| i.class_name.to_string()))
                         .is_some_and(|cn| self.class_vif_decl(&cn, seg0).is_some());
                     if is_vif {
                         if let Some((bound, _mp)) = self
@@ -1433,7 +1599,7 @@ impl Simulator {
         let static_class: Option<String> = if member_static {
             None
         } else if handle != 0 && handle < self.heap.len() {
-            self.heap[handle].as_ref().map(|i| i.class_name.clone())
+            self.heap[handle].as_ref().map(|i| i.class_name.to_string())
         } else if let ExprKind::Ident(h) = &expr.kind {
             let n = self.resolve_hier_name(h);
             self.class_of_var(&n)
@@ -1451,6 +1617,26 @@ impl Simulator {
                     return v;
                 }
             }
+            // §8.5/§8.25: a class HEADER value parameter read through a null
+            // receiver resolves from the handle's DECLARED specialization
+            // (e.g. `vector #(3) v = null; v.WIDTH` is 3), not the default the
+            // shared cell folds. Value params are bound per instance at
+            // construction, so a null handle has no instance copy and the
+            // active spec may name an unrelated caller class; re-resolve from
+            // the declared specialization (see `null_channel_member_value`),
+            // mirroring `call_on_null_receiver_of` for method bodies.
+            if handle == 0
+                && let Some(var) = match &expr.kind {
+                    ExprKind::Ident(h) if h.path.len() == 1 => {
+                        Some(h.path[0].name.name.as_str())
+                    }
+                    ExprKind::This => Some("this"),
+                    _ => None,
+                }
+                && let Some(v) = self.null_channel_member_value(var, &member.name)
+            {
+                return v;
+            }
         }
         if handle == 0 || handle >= self.heap.len() {
             // §8.4: reading an instance property through a null handle
@@ -1461,17 +1647,23 @@ impl Simulator {
                 if self.null_deref_fatal(&n, &member.name) {
                     return Value::new(32);
                 }
+            } else if matches!(expr.kind, ExprKind::This) {
+                // `this.x` inside a method running on a null receiver: the
+                // null receiver is `this` itself, so the read dereferences it.
+                if self.null_this_property_fault(handle, &member.name) {
+                    return Value::new(32);
+                }
             }
             Value::zero(32)
         } else {
             let prop = self.heap[handle]
                 .as_ref()
-                .and_then(|i| i.properties.get(&member.name).cloned())
+                .and_then(|i| i.read_prop(&member.name).cloned())
                 .or_else(|| {
                     let prefix = format!("{}.", member.name);
                     self.heap[handle]
                         .as_ref()
-                        .and_then(|i| i.properties.get(&format!("{}m_type", prefix)).cloned())
+                        .and_then(|i| i.get_unslotted_prop(&format!("{}m_type", prefix)).cloned())
                 });
             if let Some(v) = prop {
                 return v;
@@ -1480,7 +1672,7 @@ impl Simulator {
             // no-argument function `f`. The member matched no
             // property, so dispatch to a same-named parameterless
             // function if the class declares one (e.g. `if (port.size < 1)`).
-            let cls = self.heap[handle].as_ref().map(|i| i.class_name.clone());
+            let cls = self.heap[handle].as_ref().map(|i| i.class_name.to_string());
             match cls {
                 Some(cn) if self.class_bare_method(&cn, &member.name) => {
                     let res = self.exec_method_call(handle, &member.name, &[]);

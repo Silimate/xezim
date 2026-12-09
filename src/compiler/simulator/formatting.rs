@@ -16,39 +16,30 @@ impl Simulator {
         use super::bytecode::StrOpKind as K;
         let v = |i: usize| -> &Value { &regs[args[i] as usize] };
         match kind {
-            K::Len => Self::int_count(v(0).sv_string_bytes().len() as u64),
+            K::Len => Self::int_count(v(0).sv_string_len() as u64),
             K::GetC => {
-                let idx = v(1).to_u64().unwrap_or(0) as usize;
-                let b = v(0).sv_string_bytes().get(idx).copied().unwrap_or(0);
+                let idx = Self::sv_int_arg(v(1));
+                let b = if idx >= 0 {
+                    v(0).sv_string_getc(idx as usize)
+                } else {
+                    0
+                };
                 Self::sv_byte(b)
             }
+            K::Index => Self::sv_index_read(v(0), v(1)),
             K::Substr => {
-                // Mirror of the AST rule: length from the highest set bit,
-                // inclusive [start, end] byte slice, "" out of range.
-                let base = v(0);
-                let start = v(1).to_u64().unwrap_or(0) as usize;
-                let end = v(2).to_u64().unwrap_or(0) as usize;
-                let mut highest_bit = 0usize;
-                for i in (0..base.width as usize).rev() {
-                    if base.get_bit(i) != LogicBit::Zero {
-                        highest_bit = i;
-                        break;
-                    }
-                }
-                let actual_len = highest_bit.div_ceil(8);
-                if actual_len > 0 && start < actual_len && end < actual_len && start <= end {
-                    let l = (actual_len - 1 - start) * 8 + 7;
-                    let r = (actual_len - 1 - end) * 8;
-                    base.range_select(l, r)
-                } else {
+                let start = Self::sv_int_arg(v(1));
+                let end = Self::sv_int_arg(v(2));
+                if start < 0 || end < start {
                     Value::zero(0)
+                } else {
+                    v(0).sv_string_slice(start as usize, end as usize)
                 }
             }
-            K::ToUpper => Value::from_string(&Self::sv_ascii_case(&v(0).to_sv_string(), true)),
-            K::ToLower => Value::from_string(&Self::sv_ascii_case(&v(0).to_sv_string(), false)),
+            K::ToUpper => v(0).sv_string_ascii_case(true),
+            K::ToLower => v(0).sv_string_ascii_case(false),
             K::Compare | K::ICompare | K::Order => {
-                let (a, b) = (v(0).to_sv_string(), v(1).to_sv_string());
-                let d = Self::sv_strcmp(&a, &b, matches!(kind, K::ICompare));
+                let d = v(0).sv_string_cmp(v(1), matches!(kind, K::ICompare));
                 let mut out = Value::from_u64(d as u64, 32);
                 out.is_signed = true;
                 out
@@ -57,38 +48,21 @@ impl Simulator {
             K::AToHex => sv_ato_value(&v(0).to_sv_string(), 16),
             K::AToOct => sv_ato_value(&v(0).to_sv_string(), 8),
             K::AToBin => sv_ato_value(&v(0).to_sv_string(), 2),
-            K::Concat => {
-                let mut bytes: Vec<u8> = Vec::new();
-                for &r in args {
-                    bytes.extend(regs[r as usize].sv_string_bytes());
-                }
-                let text: String = bytes.into_iter().map(|b| b as char).collect();
-                Value::from_string(&text)
-            }
+            K::Concat => Value::sv_string_concat_refs(args.iter().map(|&r| &regs[r as usize])),
             K::PutC => {
-                let mut b = v(0).sv_string_bytes();
-                let idx = v(1).to_i64().unwrap_or(-1);
-                let ch = (v(2).to_u64().unwrap_or(0) & 0xFF) as u8;
-                if idx >= 0 && (idx as usize) < b.len() && ch != 0 {
-                    b[idx as usize] = ch;
-                    Self::sv_string_from_bytes(&b)
-                } else {
-                    v(0).clone()
+                let idx = Self::sv_int_arg(v(1));
+                let mut cv = v(2).resize_for_assign(8);
+                if cv.has_xz() {
+                    cv = cv.to_two_state();
                 }
+                let ch = (cv.to_u64().unwrap_or(0) & 0xFF) as u8;
+                v(0).sv_string_putc(i64::from(idx), ch)
             }
-            K::IToA => {
-                let x = v(0);
-                let text = if x.width > 32 {
-                    format!("{}", x.to_i64().unwrap_or(0))
-                } else {
-                    format!("{}", x.to_u64().unwrap_or(0) as u32 as i32)
-                };
-                Value::from_string(&text)
-            }
-            K::HexToA => Value::from_string(&format!("{:x}", v(0).to_u64().unwrap_or(0))),
-            K::OctToA => Value::from_string(&format!("{:o}", v(0).to_u64().unwrap_or(0))),
-            K::BinToA => Value::from_string(&format!("{:b}", v(0).to_u64().unwrap_or(0))),
-            K::ToStr => Self::sv_string_cast(v(0)),
+            K::IToA => Self::sv_int_toa(v(0), 10),
+            K::HexToA => Self::sv_int_toa(v(0), 16),
+            K::OctToA => Self::sv_int_toa(v(0), 8),
+            K::BinToA => Self::sv_int_toa(v(0), 2),
+            K::ToStr => v(0).sv_string_strip_nul(),
         }
     }
 
@@ -619,24 +593,76 @@ impl Simulator {
         }
     }
 
-    /// §28.12.2: combine two strength ranges point by point.
+    /// §28.12.2: combine two strength ranges point by point in O(1).
     pub(super) fn combine_strength(a: (i8, i8), b: (i8, i8), wired_and: Option<bool>) -> (i8, i8) {
+        if a.0 > a.1 || b.0 > b.1 {
+            return (i8::MAX, i8::MIN);
+        }
+        let (a0, a1) = (a.0 as i16, a.1 as i16);
+        let (b0, b1) = (b.0 as i16, b.1 as i16);
         let (mut lo, mut hi) = (i8::MAX, i8::MIN);
-        for p in a.0..=a.1 {
-            for q in b.0..=b.1 {
-                let outs: [i8; 2] = if p.abs() > q.abs() {
-                    [p, p]
-                } else if q.abs() > p.abs() {
-                    [q, q]
-                } else if let Some(and) = wired_and {
-                    let value = if and { p.min(q) } else { p.max(q) };
-                    [value, value]
-                } else {
-                    [p, q]
-                };
-                for o in outs {
-                    lo = lo.min(o);
-                    hi = hi.max(o);
+        let mut include = |x: i16| {
+            let x = x as i8;
+            lo = lo.min(x);
+            hi = hi.max(x);
+        };
+        let min_abs = |l: i16, h: i16| -> i16 {
+            if l <= 0 && h >= 0 {
+                0
+            } else {
+                l.abs().min(h.abs())
+            }
+        };
+        let mb = min_abs(b0, b1);
+        if a0 < -mb {
+            include(a0);
+            include(a1.min(-(mb + 1)));
+        }
+        if a1 > mb {
+            include(a0.max(mb + 1));
+            include(a1);
+        }
+        let ma = min_abs(a0, a1);
+        if b0 < -ma {
+            include(b0);
+            include(b1.min(-(ma + 1)));
+        }
+        if b1 > ma {
+            include(b0.max(ma + 1));
+            include(b1);
+        }
+        let a_pos = (a0.max(0), a1);
+        let a_neg = ((-a1).max(0), -a0);
+        let b_pos = (b0.max(0), b1);
+        let b_neg = ((-b1).max(0), -b0);
+        let (pp0, pp1) = (a_pos.0.max(b_pos.0), a_pos.1.min(b_pos.1));
+        if pp0 <= pp1 {
+            include(pp0);
+            include(pp1);
+        }
+        let (nn0, nn1) = (a_neg.0.max(b_neg.0), a_neg.1.min(b_neg.1));
+        if nn0 <= nn1 {
+            include(-nn1);
+            include(-nn0);
+        }
+        for (o0, o1) in [
+            (a_pos.0.max(b_neg.0), a_pos.1.min(b_neg.1)),
+            (a_neg.0.max(b_pos.0), a_neg.1.min(b_pos.1)),
+        ] {
+            if o0 <= o1 {
+                match wired_and {
+                    None => {
+                        include(-o1);
+                        include(o1);
+                    }
+                    Some(true) => {
+                        include(-o1);
+                        include(-o0);
+                    }
+                    Some(false) => {
+                        include(o0);
+                        include(o1);
+                    }
                 }
             }
         }
@@ -698,6 +724,96 @@ impl Simulator {
         false
     }
 
+    /// Whether `pred` holds for a packed range of `dt`: its own packed
+    /// dimensions and, for a packed struct or union, those of every member,
+    /// nested structs included. A member naming a typedef counts only its
+    /// own dimensions (the typedef's width is fixed).
+    pub(super) fn packed_layout_any_range(
+        dt: &DataType,
+        depth: u32,
+        pred: &mut dyn FnMut(&Expression, &Expression) -> bool,
+    ) -> bool {
+        fn dims_any(
+            dims: &[crate::ast::types::PackedDimension],
+            pred: &mut dyn FnMut(&Expression, &Expression) -> bool,
+        ) -> bool {
+            dims.iter().any(|d| {
+                matches!(d, crate::ast::types::PackedDimension::Range { left, right, .. }
+                    if pred(left, right))
+            })
+        }
+        if depth > 16 {
+            return false;
+        }
+        match dt {
+            DataType::IntegerVector { dimensions, .. }
+            | DataType::Implicit { dimensions, .. }
+            | DataType::TypeReference { dimensions, .. } => dims_any(dimensions, pred),
+            DataType::Enum(en) => {
+                dims_any(&en.dimensions, pred)
+                    || en
+                        .base_type
+                        .as_deref()
+                        .is_some_and(|b| Self::packed_layout_any_range(b, depth + 1, pred))
+            }
+            DataType::Struct(su) => Self::packed_struct_any_range(su, depth, pred),
+            _ => false,
+        }
+    }
+
+    /// [`Self::packed_layout_any_range`] for a packed struct or union.
+    pub(super) fn packed_struct_any_range(
+        su: &crate::ast::types::StructUnionType,
+        depth: u32,
+        pred: &mut dyn FnMut(&Expression, &Expression) -> bool,
+    ) -> bool {
+        su.packed
+            && depth <= 16
+            && (su.dimensions.iter().any(|d| {
+                matches!(d, crate::ast::types::PackedDimension::Range { left, right, .. }
+                    if pred(left, right))
+            }) || su
+                .members
+                .iter()
+                .any(|m| Self::packed_layout_any_range(&m.data_type, depth + 1, pred)))
+    }
+
+    /// Whether a packed range of `su` reads a name no design constant binds
+    /// (a class value parameter).
+    pub(super) fn packed_struct_reads_unbound(su: &crate::ast::types::StructUnionType) -> bool {
+        Self::packed_struct_any_range(su, 0, &mut |l, r| {
+            crate::elaborate::const_eval_i64_with_params(l, None).is_none()
+                || crate::elaborate::const_eval_i64_with_params(r, None).is_none()
+        })
+    }
+
+    /// §7.2.1, §8.25: `su`, a struct declared in the class of object
+    /// `handle`, with every packed range that reads a class value parameter
+    /// folded under that object's values, so its layout is the object's.
+    pub(super) fn struct_for_object(
+        &self,
+        handle: usize,
+        su: crate::ast::types::StructUnionType,
+    ) -> crate::ast::types::StructUnionType {
+        // A class with no value parameter (the common case) answers from
+        // the cached parameter-name list, before any range is evaluated.
+        let has_value_params = self
+            .heap
+            .get(handle)
+            .and_then(|o| o.as_ref())
+            .is_some_and(|inst| !self.instance_value_param_names(&inst.class_name).is_empty());
+        if !has_value_params || !Self::packed_struct_reads_unbound(&su) {
+            return su;
+        }
+        let values: HashMap<String, Value> =
+            self.instance_value_params(handle).into_iter().collect();
+        if values.is_empty() {
+            return su;
+        }
+        let env = self.instance_param_env(&values);
+        self.fold_struct_dims(&su, &env).0
+    }
+
     pub(super) fn respec_packed_width(
         &self,
         decl_class: &str,
@@ -728,11 +844,16 @@ impl Simulator {
         }
         let cd = self.module.classes.get(decl_class)?;
         let dt = self.class_prop_decl_type(cd, prop);
-        let dims = match dt {
+        // §7.2.1, §8.25: a packed struct (a class typedef, members inlined
+        // at startup) whose member ranges read a class value parameter is
+        // sized per object too, like a vector.
+        let is_struct = matches!(dt, Some(DataType::Struct(su)) if su.packed);
+        let dims: &[crate::ast::types::PackedDimension] = match dt {
             Some(DataType::IntegerVector { dimensions, .. }) if !dimensions.is_empty() => {
                 dimensions
             }
             Some(DataType::Implicit { dimensions, .. }) if !dimensions.is_empty() => dimensions,
+            Some(DataType::Struct(su)) if su.packed => &su.dimensions,
             _ => {
                 note(false);
                 return None;
@@ -743,11 +864,17 @@ impl Simulator {
         let is_dyn = match known {
             Some(v) => v,
             None => {
-                let v = dims.iter().any(|d| {
-                    matches!(d, crate::ast::types::PackedDimension::Range { left, right, .. }
-                        if crate::elaborate::const_eval_i64_with_params(left, None).is_none()
-                            || crate::elaborate::const_eval_i64_with_params(right, None).is_none())
-                });
+                let v = match dt {
+                    Some(sdt) if is_struct => Self::packed_layout_any_range(sdt, 0, &mut |l, r| {
+                        crate::elaborate::const_eval_i64_with_params(l, None).is_none()
+                            || crate::elaborate::const_eval_i64_with_params(r, None).is_none()
+                    }),
+                    _ => dims.iter().any(|d| {
+                        matches!(d, crate::ast::types::PackedDimension::Range { left, right, .. }
+                            if crate::elaborate::const_eval_i64_with_params(left, None).is_none()
+                                || crate::elaborate::const_eval_i64_with_params(right, None).is_none())
+                    }),
+                };
                 note(v);
                 v
             }
@@ -776,7 +903,7 @@ impl Simulator {
                     continue;
                 }
                 seen_params.push(pname.as_str());
-                if let Some(v) = inst.properties.get(pname) {
+                if let Some(v) = inst.get_unslotted_prop(pname) {
                     fingerprint.push_str(pname);
                     fingerprint.push('=');
                     fingerprint.push_str(&v.to_dec_string());
@@ -794,7 +921,7 @@ impl Simulator {
         }
         let mut params: HashMap<String, Value> = HashMap::default();
         for pname in seen_params {
-            if let Some(v) = inst.properties.get(pname) {
+            if let Some(v) = inst.get_unslotted_prop(pname) {
                 params.insert(pname.to_string(), v.clone());
             }
         }
@@ -804,15 +931,28 @@ impl Simulator {
         // cannot evaluate rather than failing — which would silently hand back
         // 1 and undo the elaboration-time width. Only override when every
         // range bound actually resolves against these bindings.
-        let all_resolved = dims.iter().all(|d| match d {
-            crate::ast::types::PackedDimension::Range { left, right, .. } => {
-                crate::elaborate::const_eval_i64_with_params(left, Some(&params)).is_some()
-                    && crate::elaborate::const_eval_i64_with_params(right, Some(&params)).is_some()
-            }
-            _ => true,
-        });
+        let all_resolved = if is_struct {
+            !Self::packed_layout_any_range(dt, 0, &mut |l, r| {
+                crate::elaborate::const_eval_i64_with_params(l, Some(&params)).is_none()
+                    || crate::elaborate::const_eval_i64_with_params(r, Some(&params)).is_none()
+            })
+        } else {
+            dims.iter().all(|d| match d {
+                crate::ast::types::PackedDimension::Range { left, right, .. } => {
+                    crate::elaborate::const_eval_i64_with_params(left, Some(&params)).is_some()
+                        && crate::elaborate::const_eval_i64_with_params(right, Some(&params))
+                            .is_some()
+                }
+                _ => true,
+            })
+        };
         let out = if all_resolved {
-            let w = crate::elaborate::resolve_type_width(dt, Some(&params), None);
+            // A struct member may name a design typedef (its width table).
+            let w = if is_struct {
+                resolve_type_width(dt, Some(&params), Some(&self.module.typedefs))
+            } else {
+                crate::elaborate::resolve_type_width(dt, Some(&params), None)
+            };
             Some(w).filter(|w| *w > 0)
         } else {
             None
@@ -865,6 +1005,9 @@ impl Simulator {
             let cn = cn.as_str();
             if let Some(sig) = cd.properties.get(prop) {
                 if sig.is_real
+                    || self.class_prop_decl_type(cd, prop).is_some_and(|dt| {
+                        super::elaborate::is_type_real_resolved(dt, &self.module.typedef_types)
+                    })
                     || sig
                         .type_name
                         .as_ref()
@@ -872,7 +1015,9 @@ impl Simulator {
                 {
                     return None;
                 }
-                if cd.string_properties.contains(prop) {
+                if cd.string_properties.contains(prop)
+                    || self.class_prop_typedef_is_string(cd, prop)
+                {
                     return None;
                 }
                 // A property whose type is a TYPE PARAMETER (`class C#(type T);
@@ -957,11 +1102,15 @@ impl Simulator {
             return Some(None);
         };
         if sig.is_real
+            || self.class_prop_decl_type(cd, prop).is_some_and(|dt| {
+                super::elaborate::is_type_real_resolved(dt, &self.module.typedef_types)
+            })
             || sig
                 .type_name
                 .as_ref()
                 .is_some_and(|t| self.module.classes.contains_key(t.as_str()))
             || cd.string_properties.contains(prop)
+            || self.class_prop_typedef_is_string(cd, prop)
         {
             return Some(None);
         }
@@ -992,6 +1141,14 @@ impl Simulator {
                     if crate::elaborate::const_eval_i64_with_params(left, None).is_none()
                         || crate::elaborate::const_eval_i64_with_params(right, None).is_none())
             })
+        }) || decl_dt.is_some_and(|dt| {
+            // §7.2.1, §8.25: a packed struct laid out by a class value
+            // parameter (see `respec_packed_width`).
+            matches!(dt, DataType::Struct(su) if su.packed)
+                && Self::packed_layout_any_range(dt, 0, &mut |l, r| {
+                    crate::elaborate::const_eval_i64_with_params(l, None).is_none()
+                        || crate::elaborate::const_eval_i64_with_params(r, None).is_none()
+                })
         });
         if has_param_dims && self.class_chain_has_value_params(cn.as_str()) {
             return None;
@@ -1036,6 +1193,102 @@ impl Simulator {
             .borrow_mut()
             .insert(class_name.to_string(), owners.clone());
         owners
+    }
+
+    /// An explicitly class-qualified property in an instance method uses the
+    /// current receiver, with property hiding resolved from the named class.
+    pub(super) fn class_qualified_instance_value(
+        &mut self,
+        scope: &str,
+        name: &str,
+    ) -> Option<Value> {
+        let (handle, key) = self.class_qualified_instance_key(scope, name)?;
+        self.read_whole_struct_class_prop(handle, &key).or_else(|| {
+            self.heap
+                .get(handle)?
+                .as_ref()?
+                .read_prop(&key)
+                .cloned()
+        })
+    }
+
+    /// §8.23: the object and the property key that `scope::name` names in an
+    /// instance method when `scope` is the method's class or one of its
+    /// bases and `name` an instance property: the current object, and the
+    /// declaration `scope` sees (§8.14).
+    pub(super) fn class_qualified_instance_key(
+        &self,
+        scope: &str,
+        name: &str,
+    ) -> Option<(usize, String)> {
+        // A static method runs with a null `this`: no instance to read.
+        let handle = self.this_stack.last().copied().flatten().filter(|&h| h != 0)?;
+        let lexical_class = self.class_context_stack.last()?.as_deref()?;
+        // The parser also uses member access for a dotted object reference.
+        // A visible value declaration supplies that receiver in the usual way.
+        if !self.class_is_a(lexical_class, scope)
+            || self.method_local_shadows(scope)
+            || self.prop_owners(lexical_class).contains_key(scope)
+        {
+            return None;
+        }
+        let owners = self.prop_owners(scope);
+        let (_, decl) = owners.get(name)?;
+        // A static property or a class constant has one cell for the class.
+        if decl.static_properties.contains(name)
+            || decl.param_defaults.iter().any(|(p, _)| p == name)
+        {
+            return None;
+        }
+        let key = self
+            .shadowed_prop_key_in(scope, handle, name)
+            .unwrap_or_else(|| name.to_string());
+        Some((handle, key))
+    }
+
+    /// §8.23: `expr` with its class-qualified root (`storage::arr` of
+    /// `storage::arr[1]`, `storage::s` of `storage::s.f`, or `storage::depth`
+    /// itself) written as a member of `this` under the key
+    /// `class_qualified_instance_key` resolves, so the select, member, call
+    /// and assignment paths of `this.<member>` reach that declaration.
+    pub(super) fn class_qualified_canon(&self, expr: &Expression) -> Option<Expression> {
+        let rebuilt = match &expr.kind {
+            ExprKind::MemberAccess {
+                expr: inner,
+                member,
+            } => {
+                if let ExprKind::Ident(h) = &inner.kind {
+                    if h.root.is_some() || h.path.len() != 1 || !h.path[0].selects.is_empty() {
+                        return None;
+                    }
+                    let scope = &h.path[0].name.name;
+                    if !matches!(self.this_stack.last(), Some(Some(_)))
+                        || !self.module.classes.contains_key(scope)
+                    {
+                        return None;
+                    }
+                    let (_, key) = self.class_qualified_instance_key(scope, &member.name)?;
+                    ExprKind::MemberAccess {
+                        expr: Box::new(Expression::new(ExprKind::This, inner.span)),
+                        member: crate::ast::Identifier {
+                            name: key,
+                            span: member.span,
+                        },
+                    }
+                } else {
+                    ExprKind::MemberAccess {
+                        expr: Box::new(self.class_qualified_canon(inner)?),
+                        member: member.clone(),
+                    }
+                }
+            }
+            ExprKind::Index { expr: inner, index } => ExprKind::Index {
+                expr: Box::new(self.class_qualified_canon(inner)?),
+                index: index.clone(),
+            },
+            _ => return None,
+        };
+        Some(Expression::new(rebuilt, expr.span))
     }
 
     /// Declared width of `prop` on the object `handle` points at, resolved
@@ -1099,7 +1352,7 @@ impl Simulator {
             .heap
             .get(handle)
             .and_then(|o| o.as_ref())
-            .map(|i| i.class_name.clone())?;
+            .map(|i| i.class_name.to_string())?;
         let mut cur = Some(leaf);
         while let Some(cn) = cur {
             let cd = self.module.classes.get(&cn)?;
@@ -1116,6 +1369,14 @@ impl Simulator {
     }
 
     pub(super) fn fit_class_prop(&self, handle: usize, prop: &str, val: &Value) -> Value {
+        if let Some(fitted) = self
+            .heap
+            .get(handle)
+            .and_then(|o| o.as_ref())
+            .and_then(|inst| inst.fit_slotted(prop, val))
+        {
+            return fitted;
+        }
         // §10.7: every integral store takes the destination's signedness,
         // including stores whose width already matches the declaration.
         if val.is_real {
@@ -1128,7 +1389,13 @@ impl Simulator {
                     f.is_signed = self.class_prop_signed_of(handle, prop);
                     f
                 }
-                None => val.clone(),
+                None => {
+                    if self.may_name_real_class_prop(prop) && self.class_prop_shortreal(handle, prop) {
+                        Value::from_f64(val.to_f64() as f32 as f64)
+                    } else {
+                        val.clone()
+                    }
+                }
             };
         }
         let fitted = match self.heap_prop_width(handle, prop) {
@@ -1137,7 +1404,17 @@ impl Simulator {
                 fitted.is_signed = self.class_prop_signed_of(handle, prop);
                 fitted
             }
-            None => val.clone(),
+            None => {
+                if self.may_name_real_class_prop(prop) {
+                    if self.class_prop_shortreal(handle, prop) {
+                        return Value::from_f64(val.to_f64() as f32 as f64);
+                    }
+                    if self.class_prop_is_real(handle, prop) {
+                        return Value::from_f64(val.to_f64());
+                    }
+                }
+                val.clone()
+            }
         };
         // §6.11.1/§10.7: a 2-state property drops X/Z on every write.
         if fitted.has_xz() && self.class_prop_two_state(handle, prop) {
@@ -1286,6 +1563,65 @@ impl Simulator {
         false
     }
 
+    pub(super) fn class_prop_shortreal(&self, handle: usize, prop: &str) -> bool {
+        if !self.may_name_real_class_prop(prop) {
+            return false;
+        }
+        let Some(Some(inst)) = self.heap.get(handle) else {
+            return false;
+        };
+        let (start, prop) = prop
+            .rsplit_once("::")
+            .unwrap_or((inst.class_name.as_str(), prop));
+        let mut cur = Some(start);
+        while let Some(cn) = cur {
+            let Some(cd) = self.module.classes.get(cn) else {
+                return false;
+            };
+            if let Some(dt) = cd.property_types.get(prop) {
+                let dt = match dt {
+                    DataType::TypeReference { name, .. } => {
+                        cd.typedef_targets.get(&name.name.name).unwrap_or(dt)
+                    }
+                    _ => dt,
+                };
+                if let DataType::TypeReference { name, .. } = dt
+                    && !name.has_scope()
+                    && cd.type_param_names.iter().any(|t| *t == name.name.name)
+                    && let Some(b) = self.obj_type_param(handle, cn, &name.name.name)
+                {
+                    let b = b.trim();
+                    let td = cd
+                        .typedef_targets
+                        .get(b)
+                        .or_else(|| self.module.typedef_types.get(b))
+                        .or_else(|| {
+                            b.rsplit_once("::")
+                                .and_then(|(_, t)| self.module.typedef_types.get(t))
+                        });
+                    return b == "shortreal"
+                        || td.is_some_and(|td| {
+                            super::elaborate::is_type_shortreal_resolved(
+                                td,
+                                &self.module.typedef_types,
+                            )
+                        });
+                }
+                let bound =
+                    self.bind_type_params_in(dt, &|name| self.obj_type_param(handle, cn, name));
+                return super::elaborate::is_type_shortreal_resolved(
+                    bound.as_ref().unwrap_or(dt),
+                    &self.module.typedef_types,
+                );
+            }
+            if cd.properties.contains_key(prop) {
+                return false;
+            }
+            cur = cd.extends.as_deref();
+        }
+        false
+    }
+
     /// §8.4: `var.prop` where `var` is a DECLARED class handle currently
     /// null and `prop` is an instance property of that class — a runtime
     /// fatal. Emits the error and terminates; returns true when it fired.
@@ -1386,5 +1722,60 @@ impl Simulator {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod combine_strength_tests {
+    use super::Simulator;
+
+    fn combine_strength_ref(a: (i8, i8), b: (i8, i8), wired_and: Option<bool>) -> (i8, i8) {
+        let (mut lo, mut hi) = (i8::MAX, i8::MIN);
+        for p in a.0..=a.1 {
+            for q in b.0..=b.1 {
+                let outs: [i8; 2] = if p.abs() > q.abs() {
+                    [p, p]
+                } else if q.abs() > p.abs() {
+                    [q, q]
+                } else if let Some(and) = wired_and {
+                    let value = if and { p.min(q) } else { p.max(q) };
+                    [value, value]
+                } else {
+                    [p, q]
+                };
+                for o in outs {
+                    lo = lo.min(o);
+                    hi = hi.max(o);
+                }
+            }
+        }
+        (lo, hi)
+    }
+
+    #[test]
+    fn combine_strength_exhaustive_43200() {
+        let mut count = 0usize;
+        for a0 in -7i8..=7 {
+            for a1 in a0..=7 {
+                for b0 in -7i8..=7 {
+                    for b1 in b0..=7 {
+                        for wired_and in [None, Some(true), Some(false)] {
+                            assert_eq!(
+                                Simulator::combine_strength((a0, a1), (b0, b1), wired_and),
+                                combine_strength_ref((a0, a1), (b0, b1), wired_and),
+                                "mismatch for ({a0}, {a1}), ({b0}, {b1}), {wired_and:?}"
+                            );
+                            count += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(count, 43_200);
+        // Empty intervals match reference sentinel.
+        assert_eq!(
+            Simulator::combine_strength((3, 1), (0, 5), None),
+            combine_strength_ref((3, 1), (0, 5), None)
+        );
     }
 }

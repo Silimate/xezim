@@ -796,12 +796,13 @@ impl Simulator {
 
     pub(super) fn ts_writes_forced(&self, ts: &super::bytecode::TwoStateBlock) -> bool {
         self.forced_signals.keys().any(|&f| {
-            let f = f as u32;
-            ts.writes.binary_search(&f).is_ok()
+            u32::try_from(f)
+                .ok()
+                .is_some_and(|f32| ts.writes.binary_search(&f32).is_ok())
                 || ts
                     .writes_span
                     .iter()
-                    .any(|&(first, count)| f >= first && f - first < count)
+                    .any(|&(first, count)| f >= first && f - first < count as usize)
         })
     }
 
@@ -2228,6 +2229,12 @@ impl Simulator {
     }
 
     pub(super) fn ts_store_wide(&mut self, id: usize, v: &[u64]) {
+        if is_packed_id(id) {
+            let w = self.packed.width(id);
+            let val = Value::from_words(v, w);
+            self.packed_store_value(id, &val);
+            return;
+        }
         if self.signal_table[id].set_words(v) {
             if self.ts_direct_writes {
                 self.ts_direct_dirty(id, u64::MAX);
@@ -2281,6 +2288,10 @@ impl Simulator {
     }
 
     pub(super) fn ts_store_nba_wide(&mut self, id: usize, v: &[u64], w: u32) {
+        if is_packed_id(id) {
+            self.queue_packed_wide_nba(id, Value::from_words(v, w));
+            return;
+        }
         if let Some(i) = self.nba_fast_index.get(id) {
             self.nba_fast[i].value = Value::from_words(v, w);
         } else {
@@ -3077,8 +3088,13 @@ impl Simulator {
                     if i < op.lo || i > op.hi {
                         bail!();
                     }
-                    let eid = op.first as usize + (i - op.lo) as usize;
-                    let (v, x) = self.signal_table[eid].raw_bits();
+                    let eid = op.first + (i - op.lo) as usize;
+                    let (v, x) = if is_packed_id(eid) {
+                        let (v, x, _) = self.packed.raw(eid);
+                        (v, x)
+                    } else {
+                        self.signal_table[eid].raw_bits()
+                    };
                     if x != 0 {
                         bail!();
                     }
@@ -3089,13 +3105,35 @@ impl Simulator {
                     if i < op.lo || i > op.hi {
                         bail!();
                     }
-                    let eid = op.first as usize + (i - op.lo) as usize;
+                    let eid = op.first + (i - op.lo) as usize;
                     let mut wv = [0u64; N];
-                    if !self.signal_table[eid].words_if_clean(&mut wv) {
+                    let ok = if is_packed_id(eid) {
+                        self.packed.read(eid).words_if_clean(&mut wv)
+                    } else {
+                        self.signal_table[eid].words_if_clean(&mut wv)
+                    };
+                    if !ok {
                         xbail!();
                     }
                     wregs[op.s as usize] = wv;
                 }
+                TsInsn::WElemStore(op) => {
+                    let i = regs[op.idx as usize] as i64;
+                    if i >= op.lo && i <= op.hi {
+                        let eid = op.first + (i - op.lo) as usize;
+                        let v = wregs[op.s as usize];
+                        self.ts_store_wide(eid, &v);
+                    }
+                }
+                TsInsn::WElemStoreNba(op) => {
+                    let i = regs[op.idx as usize] as i64;
+                    if i >= op.lo && i <= op.hi {
+                        let eid = op.first + (i - op.lo) as usize;
+                        let v = wregs[op.s as usize];
+                        self.ts_store_nba_wide(eid, &v, op.w);
+                    }
+                }
+                TsInsn::DropXz { .. } => {}
                 TsInsn::ElemStoreNbaFromSig(f) => {
                     // Data straight from the source signal's planes; x/z bits
                     // are queued as a 4-state value (see the variant's doc).
@@ -3104,10 +3142,10 @@ impl Simulator {
                     regs[f.dl as usize] = sv;
                     let i = regs[op.idx as usize] as i64;
                     if i >= op.lo && i <= op.hi {
-                        let eid = op.first as usize + (i - op.lo) as usize;
+                        let eid = op.first + (i - op.lo) as usize;
                         if sx & op.mask != 0 {
                             let mut v = Value::from_inline(sv & op.mask, sx & op.mask, op.w.max(1));
-                            v.is_signed = false;
+                            v.is_signed = self.signal_signed.get(eid).copied().unwrap_or(false);
                             self.ts_store_nba_val(eid, v);
                         } else {
                             self.ts_store_nba(eid, sv & op.mask, op.w);
@@ -3119,7 +3157,7 @@ impl Simulator {
                         (op.first, op.lo, op.hi, op.idx, op.s, op.w, op.mask);
                     let i = regs[idx as usize] as i64;
                     if i >= lo && i <= hi {
-                        let eid = first as usize + (i - lo) as usize;
+                        let eid = first + (i - lo) as usize;
                         let v = regs[s as usize] & mask;
                         self.ts_store_nba(eid, v, w);
                     }
@@ -3127,7 +3165,7 @@ impl Simulator {
                 TsInsn::ElemStore(op) => {
                     let i = regs[op.idx as usize] as i64;
                     if i >= op.lo && i <= op.hi {
-                        let eid = op.first as usize + (i - op.lo) as usize;
+                        let eid = op.first + (i - op.lo) as usize;
                         let v = regs[op.s as usize] & op.mask;
                         self.ts_store(eid, v, op.mask);
                     }
@@ -3135,14 +3173,19 @@ impl Simulator {
                 TsInsn::NbaFromElem(op) => {
                     let (iv, ix) = self.signal_table[op.idx_sig as usize].raw_bits();
                     if ix != 0 {
-                        // §11.5.1: an x/z index reads an all-x element. Queue
-                        // it as a 4-state value (the NBA queue holds Values)
-                        // instead of bailing the block: an idle RAM whose
-                        // address input holds x fired this bail on every
-                        // clock edge (c906: 1.7M x-read bails per 100
-                        // iterations, all from the 32 SPSRAM blocks).
-                        let mut v = Value::new(op.w.max(1));
-                        v.is_signed = false;
+                        // §7.4.5 / §11.5.1: an x/z index reads 0 for 2-state
+                        // elements and all-x for 4-state elements. Queue it as
+                        // a 4-state value instead of bailing the block.
+                        let mut v = if op.two_state {
+                            Value::zero(op.w.max(1))
+                        } else {
+                            Value::new(op.w.max(1))
+                        };
+                        v.is_signed = self
+                            .signal_signed
+                            .get(op.dst as usize)
+                            .copied()
+                            .unwrap_or(false);
                         self.ts_store_nba_val(op.dst as usize, v);
                         pc += 1;
                         continue;
@@ -3151,8 +3194,13 @@ impl Simulator {
                     if i < op.lo || i > op.hi {
                         bail!();
                     }
-                    let eid = op.first as usize + (i - op.lo) as usize;
-                    let (ev, ex) = self.signal_table[eid].raw_bits();
+                    let eid = op.first + (i - op.lo) as usize;
+                    let (ev, ex) = if is_packed_id(eid) {
+                        let (v, x, _) = self.packed.raw(eid);
+                        (v, x)
+                    } else {
+                        self.signal_table[eid].raw_bits()
+                    };
                     let m = if op.w >= 64 {
                         u64::MAX
                     } else {
@@ -3166,7 +3214,11 @@ impl Simulator {
                         // common case, and a mid-block abort is what forces
                         // reads to precede every side effect.
                         let mut v = Value::from_inline(ev & m, ex & m, op.w.max(1));
-                        v.is_signed = false;
+                        v.is_signed = self
+                            .signal_signed
+                            .get(op.dst as usize)
+                            .copied()
+                            .unwrap_or(false);
                         self.ts_store_nba_val(op.dst as usize, v);
                     } else {
                         self.ts_store_nba(op.dst as usize, ev & m, op.w);
@@ -3965,13 +4017,19 @@ impl Simulator {
                         if i < op.lo || i > op.hi {
                             return false;
                         }
-                        let eid = op.first as usize + (i - op.lo) as usize;
-                        let (v, x) = self.signal_table[eid].raw_bits();
+                        let eid = op.first + (i - op.lo) as usize;
+                        let (v, x) = if is_packed_id(eid) {
+                            let (v, x, _) = self.packed.raw(eid);
+                            (v, x)
+                        } else {
+                            self.signal_table[eid].raw_bits()
+                        };
                         if x != 0 {
                             return false;
                         }
                         r!(op.s) = v;
                     }
+                    TsInsn::DropXz { .. } => {}
                     TsInsn::ElemStoreNbaFromSig(f) => {
                         // Data straight from the source signal's planes; x/z bits
                         // are queued as a 4-state value (see the variant's doc).
@@ -3980,11 +4038,11 @@ impl Simulator {
                         r!(f.dl) = sv;
                         let i = r!(op.idx) as i64;
                         if i >= op.lo && i <= op.hi {
-                            let eid = op.first as usize + (i - op.lo) as usize;
+                            let eid = op.first + (i - op.lo) as usize;
                             if sx & op.mask != 0 {
                                 let mut v =
                                     Value::from_inline(sv & op.mask, sx & op.mask, op.w.max(1));
-                                v.is_signed = false;
+                                v.is_signed = self.signal_signed.get(eid).copied().unwrap_or(false);
                                 self.ts_store_nba_val(eid, v);
                             } else {
                                 self.ts_store_nba(eid, sv & op.mask, op.w);
@@ -3994,7 +4052,7 @@ impl Simulator {
                     TsInsn::ElemStoreNba(op) => {
                         let i = r!(op.idx) as i64;
                         if i >= op.lo && i <= op.hi {
-                            let eid = op.first as usize + (i - op.lo) as usize;
+                            let eid = op.first + (i - op.lo) as usize;
                             let v = r!(op.s) & op.mask;
                             self.ts_store_nba(eid, v, op.w);
                         }
@@ -4003,7 +4061,7 @@ impl Simulator {
                     TsInsn::ElemStore(op) => {
                         let i = r!(op.idx) as i64;
                         if i >= op.lo && i <= op.hi {
-                            let eid = op.first as usize + (i - op.lo) as usize;
+                            let eid = op.first + (i - op.lo) as usize;
                             let v = r!(op.s) & op.mask;
                             self.ts_store(eid, v, op.mask);
                         }
@@ -4011,10 +4069,18 @@ impl Simulator {
                     TsInsn::NbaFromElem(op) => {
                         let (iv, ix) = self.signal_table[op.idx_sig as usize].raw_bits();
                         if ix != 0 {
-                            // §11.5.1: an x/z index reads an all-x element (see
-                            // the straight-line executor's arm).
-                            let mut v = Value::new(op.w.max(1));
-                            v.is_signed = false;
+                            // §7.4.5 / §11.5.1: an x/z index reads 0 for
+                            // 2-state elements and all-x for 4-state elements.
+                            let mut v = if op.two_state {
+                                Value::zero(op.w.max(1))
+                            } else {
+                                Value::new(op.w.max(1))
+                            };
+                            v.is_signed = self
+                                .signal_signed
+                                .get(op.dst as usize)
+                                .copied()
+                                .unwrap_or(false);
                             self.ts_store_nba_val(op.dst as usize, v);
                             continue;
                         }
@@ -4022,8 +4088,13 @@ impl Simulator {
                         if i < op.lo || i > op.hi {
                             return false;
                         }
-                        let eid = op.first as usize + (i - op.lo) as usize;
-                        let (ev, ex) = self.signal_table[eid].raw_bits();
+                        let eid = op.first + (i - op.lo) as usize;
+                        let (ev, ex) = if is_packed_id(eid) {
+                            let (v, x, _) = self.packed.raw(eid);
+                            (v, x)
+                        } else {
+                            self.signal_table[eid].raw_bits()
+                        };
                         if ex != 0 {
                             return false;
                         }
@@ -4110,6 +4181,8 @@ impl Simulator {
                     | TsInsn::WOr { .. }
                     | TsInsn::WSel { .. }
                     | TsInsn::WElemLoad(..)
+                    | TsInsn::WElemStore(..)
+                    | TsInsn::WElemStoreNba(..)
                     | TsInsn::WNot { .. }
                     | TsInsn::WRange { .. }
                     | TsInsn::RangeFromW { .. }
@@ -4244,6 +4317,10 @@ impl Simulator {
     /// Whole-signal blocking store of a folded 4-state constant. Mirrors
     /// `ts_store`'s bookkeeping but carries an x/z plane.
     pub(crate) fn ts_store_xz(&mut self, id: usize, v: u64, x: u64) {
+        if is_packed_id(id) {
+            self.packed_store(id, v, x);
+            return;
+        }
         let (v, x) = self.ts_scrub_two_state(id, v, x);
         let (dv, dx) = self.signal_table[id].raw_bits();
         if v == dv && x == dx {
@@ -4465,6 +4542,10 @@ impl Simulator {
     }
 
     pub(crate) fn ts_store(&mut self, id: usize, v: u64, mask: u64) {
+        if is_packed_id(id) {
+            self.packed_store(id, v & mask, 0);
+            return;
+        }
         debug_assert!(id < self.signal_table.len());
         let entry: &mut Value = unsafe { self.signal_table.get_unchecked_mut(id) };
         let (dv, dx) = entry.raw_bits();
@@ -4500,6 +4581,15 @@ impl Simulator {
     /// NBA queue holds full Values, so an X element read by a two-state
     /// block can be queued without the block aborting.
     pub(super) fn ts_store_nba_val(&mut self, id: usize, val: Value) {
+        if is_packed_id(id) {
+            if self.packed.is_wide(id) {
+                self.queue_packed_wide_nba(id, val);
+            } else {
+                let (v, x) = val.raw_bits();
+                self.queue_packed_nba(id, v, x);
+            }
+            return;
+        }
         if let Some(i) = self.nba_fast_index.get(id) {
             self.nba_fast[i].value = val;
         } else if self.signal_table[id] != val {
@@ -4710,9 +4800,18 @@ impl Simulator {
                 TsInsn::WNbaFromElem(op) => {
                     let (iv, ix) = self.signal_table[op.idx_sig as usize].raw_bits();
                     if ix != 0 {
-                        // §11.5.1: an x/z index reads an all-x element.
-                        let mut v = Value::new(op.w.max(1));
-                        v.is_signed = false;
+                        // §7.4.5 / §11.5.1: an x/z index reads 0 for 2-state
+                        // elements and all-x for 4-state elements.
+                        let mut v = if op.two_state {
+                            Value::zero(op.w.max(1))
+                        } else {
+                            Value::new(op.w.max(1))
+                        };
+                        v.is_signed = self
+                            .signal_signed
+                            .get(op.dst as usize)
+                            .copied()
+                            .unwrap_or(false);
                         self.ts_store_nba_val(op.dst as usize, v);
                         return 0;
                     }
@@ -4720,9 +4819,17 @@ impl Simulator {
                     if i < op.lo || i > op.hi {
                         return 1;
                     }
-                    let eid = op.first as usize + (i - op.lo) as usize;
-                    let mut v = self.signal_table[eid].clone();
-                    v.is_signed = false;
+                    let eid = op.first + (i - op.lo) as usize;
+                    let mut v = if is_packed_id(eid) {
+                        self.packed.read(eid)
+                    } else {
+                        self.signal_table[eid].clone()
+                    };
+                    v.is_signed = self
+                        .signal_signed
+                        .get(op.dst as usize)
+                        .copied()
+                        .unwrap_or(false);
                     self.ts_store_nba_val(op.dst as usize, v);
                     0
                 }
@@ -4856,11 +4963,24 @@ impl Simulator {
 
     #[inline]
     pub(crate) fn ts_store_nba(&mut self, id: usize, v: u64, w: u32) {
+        if is_packed_id(id) {
+            let mask = if w >= 64 { u64::MAX } else { (1u64 << w) - 1 };
+            self.queue_packed_nba(id, v & mask, 0);
+            return;
+        }
         if let Some(i) = self.nba_fast_index.get(id) {
-            self.nba_fast[i].value = Value::from_u64(v, w);
+            let mut val = Value::from_u64(v, w);
+            val.is_signed = self.signal_signed[id];
+            self.nba_fast[i].value = val;
         } else {
             let cur = unsafe { self.signal_table.get_unchecked(id) };
-            if w <= 64 && cur.width == w && !cur.is_signed && !cur.is_real && !cur.is_fill {
+            let sig_signed = self.signal_signed[id];
+            if w <= 64
+                && cur.width == w
+                && cur.is_signed == sig_signed
+                && !cur.is_real
+                && !cur.is_fill
+            {
                 let mask = if w == 64 {
                     u64::MAX
                 } else if w == 0 {
@@ -4873,7 +4993,8 @@ impl Simulator {
                     return;
                 }
             }
-            let val = Value::from_u64(v, w);
+            let mut val = Value::from_u64(v, w);
+            val.is_signed = sig_signed;
             if *cur != val {
                 self.nba_fast_index.insert(id, self.nba_fast.len());
                 self.nba_fast.push(NbaFast {
@@ -5646,13 +5767,19 @@ impl Simulator {
                         if i < op.lo || i > op.hi {
                             return false;
                         }
-                        let eid = op.first as usize + (i - op.lo) as usize;
-                        let (v, x) = self.signal_table[eid].raw_bits();
+                        let eid = op.first + (i - op.lo) as usize;
+                        let (v, x) = if is_packed_id(eid) {
+                            let (v, x, _) = self.packed.raw(eid);
+                            (v, x)
+                        } else {
+                            self.signal_table[eid].raw_bits()
+                        };
                         if x != 0 {
                             return false;
                         }
                         (*rp.add(op.s as usize)) = v;
                     }
+                    TsInsn::DropXz { .. } => {}
                     TsInsn::ElemStoreNbaFromSig(f) => {
                         // Data straight from the source signal's planes; x/z bits
                         // are queued as a 4-state value (see the variant's doc).
@@ -5661,11 +5788,11 @@ impl Simulator {
                         (*rp.add(f.dl as usize)) = sv;
                         let i = (*rp.add(op.idx as usize)) as i64;
                         if i >= op.lo && i <= op.hi {
-                            let eid = op.first as usize + (i - op.lo) as usize;
+                            let eid = op.first + (i - op.lo) as usize;
                             if sx & op.mask != 0 {
                                 let mut v =
                                     Value::from_inline(sv & op.mask, sx & op.mask, op.w.max(1));
-                                v.is_signed = false;
+                                v.is_signed = self.signal_signed.get(eid).copied().unwrap_or(false);
                                 self.ts_store_nba_val(eid, v);
                             } else {
                                 self.ts_store_nba(eid, sv & op.mask, op.w);
@@ -5675,7 +5802,7 @@ impl Simulator {
                     TsInsn::ElemStoreNba(op) => {
                         let i = (*rp.add(op.idx as usize)) as i64;
                         if i >= op.lo && i <= op.hi {
-                            let eid = op.first as usize + (i - op.lo) as usize;
+                            let eid = op.first + (i - op.lo) as usize;
                             let v = (*rp.add(op.s as usize)) & op.mask;
                             self.ts_store_nba(eid, v, op.w);
                         }
@@ -5684,7 +5811,7 @@ impl Simulator {
                     TsInsn::ElemStore(op) => {
                         let i = (*rp.add(op.idx as usize)) as i64;
                         if i >= op.lo && i <= op.hi {
-                            let eid = op.first as usize + (i - op.lo) as usize;
+                            let eid = op.first + (i - op.lo) as usize;
                             let v = (*rp.add(op.s as usize)) & op.mask;
                             self.ts_store(eid, v, op.mask);
                         }
@@ -5692,10 +5819,18 @@ impl Simulator {
                     TsInsn::NbaFromElem(op) => {
                         let (iv, ix) = self.signal_table[op.idx_sig as usize].raw_bits();
                         if ix != 0 {
-                            // §11.5.1: an x/z index reads an all-x element (see
-                            // the straight-line executor's arm).
-                            let mut v = Value::new(op.w.max(1));
-                            v.is_signed = false;
+                            // §7.4.5 / §11.5.1: an x/z index reads 0 for
+                            // 2-state elements and all-x for 4-state elements.
+                            let mut v = if op.two_state {
+                                Value::zero(op.w.max(1))
+                            } else {
+                                Value::new(op.w.max(1))
+                            };
+                            v.is_signed = self
+                                .signal_signed
+                                .get(op.dst as usize)
+                                .copied()
+                                .unwrap_or(false);
                             self.ts_store_nba_val(op.dst as usize, v);
                             pc += 1;
                             continue;
@@ -5704,8 +5839,13 @@ impl Simulator {
                         if i < op.lo || i > op.hi {
                             return false;
                         }
-                        let eid = op.first as usize + (i - op.lo) as usize;
-                        let (ev, ex) = self.signal_table[eid].raw_bits();
+                        let eid = op.first + (i - op.lo) as usize;
+                        let (ev, ex) = if is_packed_id(eid) {
+                            let (v, x, _) = self.packed.raw(eid);
+                            (v, x)
+                        } else {
+                            self.signal_table[eid].raw_bits()
+                        };
                         if ex != 0 {
                             return false;
                         }
@@ -5792,6 +5932,8 @@ impl Simulator {
                     | TsInsn::WOr { .. }
                     | TsInsn::WSel { .. }
                     | TsInsn::WElemLoad(..)
+                    | TsInsn::WElemStore(..)
+                    | TsInsn::WElemStoreNba(..)
                     | TsInsn::WNot { .. }
                     | TsInsn::WRange { .. }
                     | TsInsn::RangeFromW { .. }
@@ -7255,7 +7397,8 @@ impl Simulator {
         }
 
         // Pre-allocate register file for the largest compiled block
-        self.vm_regs = vec![Value::zero(1); max_regs as usize];
+        self.vm_regs.clear();
+        self.vm_regs.resize(max_regs as usize, Value::zero(1));
         sim_dbg_eprintln!(
             "[OPT] bytecode compiled: {}/{} edge blocks",
             bc_count,
@@ -7732,6 +7875,8 @@ impl Simulator {
                         BcInsn::StmtFallback(..)
                         | BcInsn::CovHit(..)
                         | BcInsn::EvalExprFallback(..)
+                        | BcInsn::LoadStaticLocal(..)
+                        | BcInsn::StoreStaticLocal(..)
                         | BcInsn::LoadDynElem(..)
                         | BcInsn::QueuePop(..)
                         | BcInsn::StoreDynElem(..)

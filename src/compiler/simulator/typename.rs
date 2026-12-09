@@ -432,8 +432,91 @@ impl Simulator {
                 }
                 Some(s)
             }
-            DataType::Struct(_) | DataType::Enum(_) | DataType::Void(_) => None,
+            DataType::Struct(su) => {
+                let (cn, tn, extra_dims) = self.class_typedef_of_struct(su)?;
+                let mut s = self.tn_named_aggregate(
+                    dt,
+                    &Self::tn_type_name(&format!("{cn}::{tn}")),
+                )?;
+                for d in su.dimensions[..extra_dims].iter().rev() {
+                    if let PackedDimension::Range { left, right, .. } = d
+                        && let (Some(l), Some(r)) = (self.tn_const(left), self.tn_const(right))
+                    {
+                        s.push_str(&format!("[{}:{}]", l, r));
+                    }
+                }
+                Some(s)
+            }
+            DataType::Enum(_) | DataType::Void(_) => None,
         }
+    }
+
+    /// §20.6.1 (#1753): recover the class typedef name of a packed struct/union
+    /// member that `inline_class_member_typedefs` expanded in `typedef_targets`,
+    /// so `$typename` prints the typedef name as before.
+    fn class_typedef_of_struct(
+        &self,
+        su: &crate::ast::types::StructUnionType,
+    ) -> Option<(String, String, usize)> {
+        let matches_cand = |cand: &crate::ast::types::StructUnionType| -> Option<usize> {
+            if cand.span == su.span
+                && cand.kind == su.kind
+                && cand.packed == su.packed
+                && cand.members.len() == su.members.len()
+                && su.dimensions.len() >= cand.dimensions.len()
+                && cand.members.iter().zip(su.members.iter()).all(|(a, b)| {
+                    a.declarators.len() == b.declarators.len()
+                        && a.declarators
+                            .iter()
+                            .zip(b.declarators.iter())
+                            .all(|(da, db)| da.name.name == db.name.name)
+                })
+            {
+                Some(su.dimensions.len() - cand.dimensions.len())
+            } else {
+                None
+            }
+        };
+        if let Some(Some(ctx)) = self.class_context_stack.last() {
+            let mut cur = Some(ctx.as_str());
+            let mut depth = 0usize;
+            while let Some(cn) = cur {
+                if depth >= 64 {
+                    break;
+                }
+                depth += 1;
+                let Some(cd) = self.module.classes.get(cn) else {
+                    break;
+                };
+                let mut names: Vec<&String> = cd.typedef_targets.keys().collect();
+                names.sort();
+                for tn in names {
+                    if let Some(DataType::Struct(cand)) = cd.typedef_targets.get(tn)
+                        && let Some(extra) = matches_cand(cand)
+                    {
+                        return Some((cn.to_string(), tn.clone(), extra));
+                    }
+                }
+                cur = cd.extends.as_deref();
+            }
+        }
+        let mut classes: Vec<&String> = self.module.classes.keys().collect();
+        classes.sort();
+        for cn in classes {
+            let Some(cd) = self.module.classes.get(cn) else {
+                continue;
+            };
+            let mut names: Vec<&String> = cd.typedef_targets.keys().collect();
+            names.sort();
+            for tn in names {
+                if let Some(DataType::Struct(cand)) = cd.typedef_targets.get(tn)
+                    && let Some(extra) = matches_cand(cand)
+                {
+                    return Some((cn.clone(), tn.clone(), extra));
+                }
+            }
+        }
+        None
     }
 
     /// §20.6.1: a struct, union or enum typedef is named with its scope —
@@ -614,18 +697,15 @@ impl Simulator {
         if let Some(d) = self.module.unpacked_decl_dims.get(base) {
             return d.iter().map(|&(l, r)| TnDim::Fixed(l, r)).collect();
         }
-        if self.module.queue_vars.contains(base) {
+        if self.has_queue_var(base) {
             return vec![TnDim::Queue(
-                self.module
-                    .queue_max_sizes
-                    .get(base)
-                    .map(|n| i64::from(*n) - 1),
+                self.queue_max_size_for(base).map(|n| i64::from(n) - 1),
             )];
         }
-        if self.module.dynamic_arrays.contains(base) {
+        if self.has_dynamic_array(base) {
             return vec![TnDim::Unsized];
         }
-        if let Some(&string_keyed) = self.module.associative_arrays.get(base) {
+        if let Some(string_keyed) = self.assoc_string_keyed_opt(base) {
             let key = if string_keyed {
                 "string".to_string()
             } else {

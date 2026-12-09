@@ -260,9 +260,9 @@ endmodule
 }
 
 /// Toggles: per bit, 0->1 and 1->0 between the ends of time slots, never to
-/// or from x; memories and reals untracked, and input ports too under
-/// `--no-toggle-input-ports`. As in the reference simulator's report, a
-/// 0-1-0 within one time slot is no toggle.
+/// or from x, plus time at 1 (`t1`) and at x/z (`tx`) (#1795); memories and
+/// reals untracked, and input ports too under `--no-toggle-input-ports`. As in
+/// the reference simulator's report, a 0-1-0 within one time slot is no toggle.
 #[test]
 fn toggle_counts() {
     let d = scratch("toggle");
@@ -301,10 +301,10 @@ endmodule
     );
     let json = results(&d);
     for row in [
-        "{\"signal\": \"x\", \"width\": 1, \"type\": \"logic\", \"rise\": [1], \"fall\": [1]}",
-        "{\"signal\": \"g\", \"width\": 1, \"type\": \"logic\", \"rise\": [0], \"fall\": [0]}",
-        "{\"signal\": \"v\", \"width\": 2, \"type\": \"logic\", \"rise\": [1, 0], \"fall\": [0, 0]}",
-        "{\"signal\": \"o\", \"width\": 1, \"type\": \"logic\", \"rise\": [1], \"fall\": [1]}",
+        "{\"signal\": \"x\", \"width\": 1, \"type\": \"logic\", \"rise\": [1], \"fall\": [1], \"t1\": [4], \"tx\": [0]}",
+        "{\"signal\": \"g\", \"width\": 1, \"type\": \"logic\", \"rise\": [0], \"fall\": [0], \"t1\": [0], \"tx\": [0]}",
+        "{\"signal\": \"v\", \"width\": 2, \"type\": \"logic\", \"rise\": [1, 0], \"fall\": [0, 0], \"t1\": [2, 0], \"tx\": [0, 1]}",
+        "{\"signal\": \"o\", \"width\": 1, \"type\": \"logic\", \"rise\": [1], \"fall\": [1], \"t1\": [1], \"tx\": [0]}",
     ] {
         assert!(json.contains(row), "{row}: {json}");
     }
@@ -339,9 +339,10 @@ fn scope<'a>(json: &'a str, name: &str) -> &'a str {
     &json[start..start + key.len() + end]
 }
 
+/// A toggle row up to its counts (its `t1` and `tx` follow).
 fn toggle(signal: &str, rise: &[u32], fall: &[u32]) -> String {
     format!(
-        "{{\"signal\": \"{}\", \"width\": {}, \"type\": \"logic\", \"rise\": {:?}, \"fall\": {:?}}}",
+        "{{\"signal\": \"{}\", \"width\": {}, \"type\": \"logic\", \"rise\": {:?}, \"fall\": {:?},",
         signal,
         rise.len(),
         rise,
@@ -1016,6 +1017,83 @@ endmodule
     assert!(u.contains("\"total\": 54,"), "{u}");
     let bi = scope(&json, "tb.bi");
     assert_eq!(toggled(bi), ["clk", "data"], "{bi}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// #1795 and #1796: per-bit time at 1 (`t1`) and at x/z (`tx`) for SAIF T0/T1,
+/// and child instance input ports listed in both instance scope and design unit.
+/// Expected values verified against the reference simulator (`T1 clk=50 cnt=[50,45] y=[50,55]`).
+#[test]
+fn toggle_input_ports_and_t1_1795_1796() {
+    let d = scratch("t1_inputs");
+    let src = "\
+module child(input [1:0] a, output [1:0] y);
+   assign y = ~a;
+endmodule
+module top;
+   reg clk = 0;
+   reg [1:0] cnt = 0;
+   wire [1:0] y;
+   child u(.a(cnt), .y(y));
+   always #5 clk = ~clk;
+   always @(posedge clk) cnt <= cnt + 1;
+   initial begin #100 $finish; end
+endmodule
+";
+    let out = run(&d, src, &["--code-coverage=toggle"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json = results(&d);
+    assert!(json.contains("\"sim_time\": 100"), "{json}");
+    // silimate: rows carry each signal's declared `type`; match without it.
+    let untyped = |rows: &str| {
+        rows.split("\"type\": \"")
+            .enumerate()
+            .map(|(i, p)| if i == 0 { p } else { p.split_once("\", ").map_or(p, |(_, r)| r) })
+            .collect::<String>()
+    };
+    let scope_toggles = |kind: &str, name: &str| {
+        let needle = format!("\"{kind}\": \"{name}\",");
+        let at = json
+            .find(&needle)
+            .unwrap_or_else(|| panic!("no {needle}: {json}"));
+        let rows = at + json[at..].find("\"toggles\": [").unwrap();
+        untyped(&json[rows..rows + json[rows..].find('\n').unwrap()])
+    };
+    let top_rows = scope_toggles("scope", "top");
+    assert!(
+        top_rows.contains("\"signal\": \"clk\", \"width\": 1, \"rise\": [10], \"fall\": [9], \"t1\": [50], \"tx\": [0]")
+            || top_rows.contains("\"signal\": \"clk\", \"width\": 1, \"rise\": [10], \"fall\": [10], \"t1\": [50], \"tx\": [0]"),
+        "{top_rows}"
+    );
+    assert!(
+        top_rows.contains("\"signal\": \"cnt\", \"width\": 2, \"rise\": [5, 3], \"fall\": [5, 2], \"t1\": [50, 45], \"tx\": [0, 0]"),
+        "{top_rows}"
+    );
+    assert!(
+        top_rows.contains("\"signal\": \"y\", \"width\": 2, \"rise\": [5, 2], \"fall\": [5, 3], \"t1\": [50, 55], \"tx\": [0, 0]"),
+        "{top_rows}"
+    );
+    // #1796: child instance scope `top.u` and design unit `child` list input port `a`
+    // alongside output port `y` with the exact toggle counts and T1 of `cnt`.
+    let du_section = &json[json.find("\"design_units\": [").unwrap()..];
+    let du_child_at = du_section.find("\"design_unit\": \"child\",").unwrap();
+    let du_child_rows_start = du_child_at + du_section[du_child_at..].find("\"toggles\": [").unwrap();
+    let du_child_rows =
+        untyped(&du_section[du_child_rows_start..du_child_rows_start + du_section[du_child_rows_start..].find('\n').unwrap()]);
+    for (label, rows) in [("scope top.u", scope_toggles("scope", "top.u")), ("design_unit child", du_child_rows)] {
+        assert!(
+            rows.contains("\"signal\": \"a\", \"width\": 2, \"rise\": [5, 3], \"fall\": [5, 2], \"t1\": [50, 45], \"tx\": [0, 0]"),
+            "{label}: {rows}"
+        );
+        assert!(
+            rows.contains("\"signal\": \"y\", \"width\": 2, \"rise\": [5, 2], \"fall\": [5, 3], \"t1\": [50, 55], \"tx\": [0, 0]"),
+            "{label}: {rows}"
+        );
+    }
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -2040,6 +2118,46 @@ endmodule
         2,
         "{scope}"
     );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A port connected to a constant bit of a concatenation is no term of the
+/// child's items, as a port connected to a literal is: `four` hands each
+/// `fa` a bit of `{1'b0, y, y, 1'b0}`, so `g[0].f`'s `a ^ b ^ cin` reads only
+/// `a` and is no item, while `g[1].f`'s reads `a` and `y` (§11.4.12, §11.8.1,
+/// §23.3.3).
+#[test]
+fn constant_bits_of_concatenation_actuals() {
+    let d = scratch("concat-actual");
+    let src = "\
+module fa(input a, input b, input cin, output sum);
+  assign sum = a ^ b ^ cin;
+endmodule
+module four(input [3:0] a, input [3:0] b, output [3:0] s);
+  for (genvar i = 0; i < 2; i++) begin : g
+    fa f(.a(a[i]), .b(b[i]), .cin(1'b0), .sum(s[i]));
+  end
+endmodule
+module tb;
+  logic [3:0] x;
+  logic y;
+  wire [3:0] s;
+  four u(.a(x), .b({1'b0, y, y, 1'b0}), .s);
+  initial begin
+    for (int k = 0; k < 32; k++) begin {y, x} = k; #1; end
+    $finish;
+  end
+endmodule
+";
+    let out = run(&d, src, &["--code-coverage=expr"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json = results(&d);
+    assert!(!has_item(scope_entry(&json, "tb.u.g[0].f"), 2), "{json}");
+    assert!(has_item(scope_entry(&json, "tb.u.g[1].f"), 2), "{json}");
     let _ = std::fs::remove_dir_all(&d);
 }
 

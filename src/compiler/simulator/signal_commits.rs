@@ -480,6 +480,16 @@ impl Simulator {
             return;
         }
         for (id, name) in self.id_to_name.iter() {
+            // Dynamic arrays and queues keep their first backing cells in
+            // `signal_table` and elements past those in `self.signals`'s
+            // element run. Mirroring the backing cells into `self.signals`
+            // shifts the run's start down to 0 and disables `queue_shift_fast`
+            // (#1647).
+            if let Some((base, _)) = split_elem_key(name)
+                && self.module.dynamic_arrays.contains(base)
+            {
+                continue;
+            }
             if let Some(v) = self.signal_table.get(id) {
                 self.signals.insert(name.to_string(), v.clone());
             }
@@ -488,13 +498,16 @@ impl Simulator {
         // names too; mirror them the same way.
         let mut elems: Vec<(String, usize)> = Vec::new();
         for (base, first, lo, hi) in self.signal_name_to_id.virtual_arrays() {
+            if self.module.dynamic_arrays.contains(base.as_ref()) {
+                continue;
+            }
             for idx in lo..=hi {
                 elems.push((format!("{}[{}]", base, idx), first + (idx - lo) as usize));
             }
         }
         for (name, id) in elems {
             if let Some(v) = self.signal_table.get(id) {
-                self.signals.insert(name, v.clone());
+                self.sig_insert(name, v.clone());
             }
         }
         self.table_modified = false;
@@ -1431,7 +1444,7 @@ impl Simulator {
                         // per-element names, which is what this path did
                         // before, so the writer census stays exact.
                         None => {
-                            if let Some(&(lo, hi, _)) = self.module.arrays.get(&name) {
+                            if let Some((lo, hi, _)) = self.array_bounds_opt(&name) {
                                 for i in lo..=hi {
                                     if let Some(id) = self
                                         .resolve_read_name(&format!("{}[{}]", name, i), &top_prefix)
@@ -1501,7 +1514,7 @@ impl Simulator {
         // 4 array write, 5 opaque (StmtFallback), 6 wide-without-armed,
         // 7 another block claims the same bits, 8 another block claims the
         // same array.
-        let mut gate_census = [0usize; 9];
+        let mut gate_census = [0usize; 10];
         let mut arm_extra: Vec<Vec<u32>> = vec![Vec::new(); nb];
         let mut arm_only: Vec<bool> = vec![false; nb];
         let mut wide_read: Vec<bool> = vec![false; nb];
@@ -1590,12 +1603,15 @@ impl Simulator {
             let mut opaque = false;
             for insn in &cb.instructions {
                 match insn {
-                    // A counted block must run on every edge.
+                    // A counted block must run on every edge, and so must one
+                    // whose static local carries a value between fires.
                     Insn::StmtFallback(..)
                     | Insn::EvalExprFallback(..)
                     | Insn::LoadDynElem(..)
                     | Insn::QueuePop(..)
                     | Insn::StoreDynElem(..)
+                    | Insn::LoadStaticLocal(..)
+                    | Insn::StoreStaticLocal(..)
                     | Insn::CovHit(..) => opaque = true,
                     // Constant bit/part selects record only the SLICE they
                     // read (see `edge_block_reads_meta`); everything else is
@@ -1717,16 +1733,33 @@ impl Simulator {
                 gate_census[5] += 1;
             }
             // Drop only true clock signals; keep reset/enable/data.
+            //
+            // A clock still has to be *seen* here before it is dropped. A
+            // free-running clock toggles every cycle, so leaving it in the
+            // change-check would never let a flop skip — that is why it is
+            // removed. But a block that reads the clock as DATA (typically
+            // `always @(a or clk)` with `if (clk === 1'b1 && ...)` in the
+            // body) is not a pure flop: its outcome depends on the clock's
+            // LEVEL, and the level differs between a fire caused by `a` and
+            // the following clock edge even when every data input is
+            // unchanged. Gating such a block on "no tracked data-input
+            // change" drops the clocked fire and with it any write the body
+            // performs (a memory write, for example). Keep it non-gateable.
+            let mut reads_clock_as_data = false;
             {
                 let mut i = 0;
                 while i < reads.len() {
                     if clock_sids.contains(&reads[i]) {
+                        reads_clock_as_data = true;
                         reads.swap_remove(i);
                         metas.swap_remove(i);
                     } else {
                         i += 1;
                     }
                 }
+            }
+            if reads_clock_as_data {
+                gate_census[9] += 1;
             }
             // Wide values cannot use the compact snapshot. Write-armed mode
             // can still gate them safely: no input write permits a skip, and
@@ -1758,7 +1791,11 @@ impl Simulator {
                 gate_census[8] += 1;
             }
             let shared_output = span_shared || array_shared;
-            gateable[bi] = !dynamic && !opaque && !shared_output && (!has_wide || self.armed_edge);
+            gateable[bi] = !dynamic
+                && !opaque
+                && !shared_output
+                && !reads_clock_as_data
+                && (!has_wide || self.armed_edge);
             wide_read[bi] = has_wide;
             data_reads[bi] = reads;
             data_metas[bi] = metas;
@@ -1778,7 +1815,7 @@ impl Simulator {
             let arm_elems: usize = arm_extra.iter().map(|v| v.len()).sum();
             let wide_n = self.edge_block_wide_read.iter().filter(|&&a| a).count();
             eprintln!(
-                "[EVENT-EDGE-CENSUS] non-gateable: uncompiled={} range_oob={} load_array_elem={} nba_array_read={} array_write={} opaque={} wide_unarmed={} shared_bits={} shared_array={}; arm-only blocks={} (element inputs={}); gateable wide-read blocks={}",
+                "[EVENT-EDGE-CENSUS] non-gateable: uncompiled={} range_oob={} load_array_elem={} nba_array_read={} array_write={} opaque={} wide_unarmed={} shared_bits={} shared_array={} clock_read_as_data={}; arm-only blocks={} (element inputs={}); gateable wide-read blocks={}",
                 gate_census[0],
                 gate_census[1],
                 gate_census[2],
@@ -1788,6 +1825,7 @@ impl Simulator {
                 gate_census[6],
                 gate_census[7],
                 gate_census[8],
+                gate_census[9],
                 arm_only_n,
                 arm_elems,
                 wide_n
@@ -2756,7 +2794,19 @@ impl Simulator {
                 Insn::LoadArrayElem(_, arr, _) | Insn::BlockingAssignArray(arr, ..) => {
                     match arr.as_ref() {
                         super::bytecode::ArrayOperand::Dense { first_id, .. } => {
-                            Some(*first_id as u32)
+                            if is_packed_id(*first_id) {
+                                let pw = self.packed.width(*first_id);
+                                if pw > 64 {
+                                    return Some(format!(
+                                        "wide packed array id{} ({pw} bits) via {}",
+                                        *first_id,
+                                        super::bytecode::insn_opcode_name(insn)
+                                    ));
+                                }
+                                None
+                            } else {
+                                Some(*first_id as u32)
+                            }
                         }
                         _ => None,
                     }
@@ -2883,28 +2933,26 @@ impl Simulator {
     pub(super) fn block_signals_fit_u64(&self, cb: &super::bytecode::CompiledBlock) -> bool {
         use super::bytecode::Insn;
         // §PACKED_MEM pre-pass: cells of a PACKED array live in the arena
-        // above `PACKED_BASE` and have no `signal_table` slot at all, while
-        // the JIT addresses array elements relative to `signal_table`. The
-        // per-signal width test below narrows ids with `as u32`, which
-        // TRUNCATES a packed id (`1<<48 + off` -> `off`) and so silently
-        // aliases a whole RAM onto an unrelated signal — the opposite of the
-        // loud out-of-bounds failure `PACKED_BASE` was chosen to give. Under
-        // `XEZIM_PACKED_MEM=1` that miscompiled every JIT'd SRAM block on the
-        // C906 SoC (a 524288x128 macro among them), so reject such blocks up
-        // front, on EVERY array-bearing opcode.
+        // above `PACKED_BASE`. The JIT and AOT bridges now accept full 64-bit
+        // signal IDs (`u64`) and dispatch `is_packed_id(id)` to `self.packed`,
+        // so packed arrays whose element width fits in `u64` (`<= 64` bits) are
+        // eligible for native compilation; wide (`> 64`-bit) packed arrays and
+        // `BlockingAssignArrayRange` (not lowered in JIT/AOT) still fall back.
         for insn in &cb.instructions {
+            if matches!(insn, Insn::BlockingAssignArrayRange(..)) {
+                return false;
+            }
             let arr = match insn {
                 Insn::LoadArrayElem(_, a, _)
                 | Insn::NbaAssignArray(a, ..)
                 | Insn::BlockingAssignArray(a, ..)
                 | Insn::NbaAssignArrayRange(a, ..)
-                | Insn::BlockingAssignArrayRange(a, ..)
                 | Insn::NbaAssignArrayRead(_, a, ..) => Some(a),
                 _ => None,
             };
             if let Some(a) = arr {
                 if let super::bytecode::ArrayOperand::Dense { first_id, .. } = a.as_ref() {
-                    if is_packed_id(*first_id as usize) {
+                    if is_packed_id(*first_id) && self.packed.width(*first_id) > 64 {
                         return false;
                     }
                 }
@@ -2953,7 +3001,14 @@ impl Simulator {
                 | Insn::BlockingAssignArray(arr, ..)
                 | Insn::NbaAssignArray(arr, ..) => match arr.as_ref() {
                     super::bytecode::ArrayOperand::Dense { first_id, .. } => {
-                        Some(*first_id as u32)
+                        if is_packed_id(*first_id) {
+                            if self.packed.width(*first_id) > 64 {
+                                return false;
+                            }
+                            None
+                        } else {
+                            Some(*first_id as u32)
+                        }
                     }
                     _ => None,
                 },
@@ -3029,11 +3084,17 @@ impl Simulator {
                 match arr.as_ref() {
                     super::bytecode::ArrayOperand::Dense { first_id, .. } => {
                         let f = *first_id;
-                        if f < self.signal_widths.len() && self.signal_widths[f] > 64 {
-                            return false;
-                        }
-                        if self.signal_table.get(f).map(|v| v.is_real).unwrap_or(false) {
-                            return false;
+                        if is_packed_id(f) {
+                            if self.packed.width(f) > 64 {
+                                return false;
+                            }
+                        } else {
+                            if f < self.signal_widths.len() && self.signal_widths[f] > 64 {
+                                return false;
+                            }
+                            if self.signal_table.get(f).map(|v| v.is_real).unwrap_or(false) {
+                                return false;
+                            }
                         }
                     }
                     _ => return false,
@@ -3065,6 +3126,9 @@ impl Simulator {
     /// `block_signals_fit_u64` is the pre-JIT gate that guarantees this.
     #[inline]
     pub(crate) fn jit_load_signal(&self, id: usize) -> u64 {
+        if is_packed_id(id) {
+            return self.packed.raw(id).0;
+        }
         if id >= self.signal_table.len() {
             return 0;
         }
@@ -3162,6 +3226,10 @@ impl Simulator {
     /// JIT bridge: both planes in one call (see `xezim_jit_load_signal2`).
     #[inline]
     pub(crate) fn jit_load_signal2(&self, id: usize) -> (u64, u64) {
+        if is_packed_id(id) {
+            let (v, x, _) = self.packed.raw(id);
+            return (v, x);
+        }
         if id >= self.signal_table.len() {
             return (0, 0);
         }

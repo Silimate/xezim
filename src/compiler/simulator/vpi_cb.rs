@@ -290,6 +290,8 @@ impl Fire<'_> {
 
 thread_local! {
     static CB_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    // silimate: set while a batch of due delayed puts is applied.
+    static HOLD_VC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Inside a cbPLIError routine: its own VPI errors do not re-enter it.
     static IN_PLI_ERROR_CB: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Storage `vpi_get_cb_info` hands back for `time` and `value`.
@@ -1446,6 +1448,15 @@ pub(super) fn vpi_notify_pli_error() {
     VPI_LAST_ERROR.with(|c| *c.borrow_mut() = saved);
 }
 
+// silimate: cocotb applies a timestep's writes as one batch of zero-delay
+// inertial puts; the reference simulator lands them all before the
+// routines watching them run.
+/// Hold (or release) the synchronous reports of `vpi_vc_written`, returning
+/// the previous setting.
+pub(super) fn hold_value_changes(on: bool) -> bool {
+    HOLD_VC.with(|h| h.replace(on))
+}
+
 /// `write_sig!` wrote a watched signal: report the change now, so the
 /// routine runs in the same region as the write. A write from inside a
 /// callback (`vpi_put_value` from a routine) is not reported from within
@@ -1455,7 +1466,7 @@ pub(super) fn vpi_notify_pli_error() {
 #[cold]
 #[inline(never)]
 pub(super) fn vpi_vc_written(sp: *mut Simulator, sig: usize) {
-    if sp.is_null() || CB_DEPTH.with(|d| d.get()) > 0 {
+    if sp.is_null() || CB_DEPTH.with(|d| d.get()) > 0 || HOLD_VC.with(|h| h.get()) {
         return;
     }
     let sim = unsafe { &mut *sp };

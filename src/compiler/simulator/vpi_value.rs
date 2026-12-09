@@ -52,6 +52,9 @@ impl Simulator {
         let mut applied = false;
         let first_new = self.vpi_put_seq;
         let mut rearmed = 0;
+        // silimate: every put due now lands before a value-change routine
+        // runs, as a routine's own writes do; the caller's settle reports them.
+        let held = vpi_cb::hold_value_changes(true);
         while !self.finished && !self.zero_delay_defer_pending && self.vpi_put_due() {
             // A deposit can invoke VPI callbacks that change the pending queue.
             let (key, PendingPut { target, value }) = self.vpi_puts.pop_first().unwrap();
@@ -66,6 +69,7 @@ impl Simulator {
                 applied = true;
             }
         }
+        vpi_cb::hold_value_changes(held);
         applied
     }
 

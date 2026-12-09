@@ -680,6 +680,11 @@ pub extern "C" fn vpi_put_value(
             return std::ptr::null_mut();
         };
 
+        // silimate: cbStartOfSimulation writes become default sampled values
+        if let Some(w) = sim.start_of_simulation_writes.as_mut() {
+            let part = (h.kind == VpiKind::Slice).then_some((h.lsb as usize, h.width as usize));
+            w.push((sig_id, part));
+        }
         // A word of a packed-arena memory has no signal-table slot.
         if flags != vpi::FORCE_FLAG {
             deposit(sim, sig_id, value);
@@ -720,11 +725,6 @@ pub extern "C" fn vpi_put_value(
         if sim.vpi_cb_mask != 0 {
             sim.vpi_notify_override(vpi_cb::CB_FORCE, Some(sig_id));
         }
-        if let Some(w) = sim.start_of_simulation_writes.as_mut() {
-            let part = (h.kind == VpiKind::Slice).then_some((h.lsb as usize, h.width as usize));
-            w.push((sig_id, part));
-        }
-
         std::ptr::null_mut()
     })
     .unwrap_or(std::ptr::null_mut())

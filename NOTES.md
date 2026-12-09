@@ -14,6 +14,16 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* The no-delay VPI puts due in a time slot (how cocotb applies its writes,
+  its Python `Clock`s among them) all land before a value-change routine
+  watching them runs (§38.34). A coroutine woken by one clock's edge that
+  then waited for another clock's edge in the same slot resumed at once
+  instead of a period later.
+* An input port connected to a bit of a concatenation (`.b(b[i])` with
+  `{1'b0, y}` in the parent's place) takes the select as its value again,
+  with the port's width (§11.4.12, §11.8.1). It kept its own net, so code
+  coverage counted it as a term of the child's expressions even where it
+  reads a constant bit.
 * A method argument or result declared with a class's packed typedef keeps
   its width when a class constant sizes the range, including when a derived
   class inherits the typedef. The Coral RVV model's 128-bit ALU arguments

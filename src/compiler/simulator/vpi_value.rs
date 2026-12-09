@@ -28,6 +28,7 @@ pub(super) struct PendingPut {
     target: PutTarget,
     value: Value,
     // silimate: made with no delay (see `apply_due_vpi_puts`).
+    #[serde(default)]
     now: bool,
 }
 
@@ -65,7 +66,7 @@ impl Simulator {
                 break;
             }
             if let Some(value) = target.splice(self, value) {
-                // silimate: the no-delay puts due now land before a
+                // silimate: the no-delay puts due now (§38.34) land before a
                 // value-change routine runs, as a routine's own writes do;
                 // the caller's settle reports them.
                 vpi_cb::hold_value_changes(held || now);

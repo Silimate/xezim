@@ -26,6 +26,7 @@ impl Simulator {
     /// A `string` keeps its text unresized: resizing to the placeholder
     /// width padded it with NULs that later concatenations copied.
     pub(in crate::compiler::simulator) fn fit_local_decl_init(
+        &self,
         raw: Value,
         w: u32,
         data_type: &DataType,
@@ -34,7 +35,10 @@ impl Simulator {
         signed: bool,
     ) -> Value {
         if is_real_type {
-            if matches!(data_type, DataType::Real { kind: crate::ast::types::RealType::ShortReal, .. }) {
+            if super::elaborate::is_type_shortreal_resolved(
+                self.resolve_dt_ref(data_type),
+                &self.module.typedef_types,
+            ) {
                 return Value::from_f64(raw.to_f64() as f32 as f64);
             }
             return if raw.is_real {
@@ -43,13 +47,7 @@ impl Simulator {
                 Value::from_f64(raw.to_f64())
             };
         }
-        if matches!(
-            data_type,
-            crate::ast::types::DataType::Simple {
-                kind: crate::ast::types::SimpleType::String,
-                ..
-            }
-        ) {
+        if self.dt_is_string(data_type) {
             return raw;
         }
         let mut v = if raw.is_real {
@@ -62,6 +60,27 @@ impl Simulator {
         }
         v.is_signed = signed;
         v
+    }
+
+    fn typedef_string_decl_type(&self, dt: &DataType) -> Option<DataType> {
+        let DataType::TypeReference {
+            dimensions,
+            type_args,
+            ..
+        } = dt
+        else {
+            return None;
+        };
+        if !dimensions.is_empty() || !type_args.is_empty() {
+            return None;
+        }
+        if !self.dt_is_string(dt) {
+            return None;
+        }
+        Some(DataType::Simple {
+            kind: crate::ast::types::SimpleType::String,
+            span: crate::ast::Span::dummy(),
+        })
     }
 
     fn resolve_var_decl_shape<'a>(
@@ -86,48 +105,110 @@ impl Simulator {
         // So is a struct whose members name a type parameter (`typedef
         // struct packed { T inner; logic [3:0] tag; } wrap_t;`) with the
         // members bound: `w.inner` had no width in its layout.
+        let ctx_bound = if tp_concrete.is_none() {
+            self.scope_args_bound_in_ctx(data_type)
+        } else {
+            None
+        };
+        let eff_for_spec: &DataType = ctx_bound.as_ref().unwrap_or(data_type);
+        let spec_res = if tp_concrete.is_none() {
+            super::elaborate::resolve_specialized_class_data_type(
+                eff_for_spec,
+                &self.module.parameters,
+                &self.module,
+            )
+        } else {
+            None
+        };
+        // §8.25, §8.25.1: `spec_res` folds the specialization's arguments
+        // with the design's parameters only; its width is the local's only
+        // when it gave the type. A local named through the executing class's
+        // own specialization (`box#(W)::item_t v;` in `box`) is bound above
+        // with the object's `W`, which the design's parameters do not hold.
+        let mut spec_res_used = false;
         let bound_typedef = match tp_concrete.as_deref() {
             Some(c) => self.bound_typedef_dt(c),
-            None => self.struct_with_bound_members(data_type),
-        };
+            None => self
+                .struct_with_bound_members(eff_for_spec)
+                .or_else(|| {
+                    // §7.2.1, §8.25: `box#(W)::item_t` read in a method of
+                    // `box`: the executing specialization binds `W`, and the
+                    // struct it names is declared with that value, as a formal's
+                    // is (`register_formal_type_metadata`). Left as the bound
+                    // reference, an element of a collection of it (`q[0].data`)
+                    // took the default specialization's member layout.
+                    ctx_bound
+                        .as_ref()
+                        .and_then(|b| self.design_specialized_decl_type(b))
+                })
+                .or_else(|| {
+                    let res = spec_res.as_ref()?;
+                    spec_res_used = true;
+                    Some(res.data_type.clone())
+                })
+                .or(ctx_bound),
+        }
+        .or_else(|| {
+            // §7.2.1, §8.25: a packed struct named through a specialization
+            // (`box#(5)::pair_t v;`) is declared as the struct that
+            // specialization defines, so its members and elements are laid
+            // out with the specialization's values.
+            self.design_specialized_decl_type(data_type)
+        });
         let resolved_dt: std::borrow::Cow<'a, DataType> = match bound_typedef {
-            Some(dt) => std::borrow::Cow::Owned(dt),
-            None => std::borrow::Cow::Borrowed(data_type),
+            Some(dt) => match self.typedef_string_decl_type(&dt) {
+                Some(sdt) => std::borrow::Cow::Owned(sdt),
+                None => std::borrow::Cow::Owned(dt),
+            },
+            None => match self.typedef_string_decl_type(data_type) {
+                Some(sdt) => std::borrow::Cow::Owned(sdt),
+                None => std::borrow::Cow::Borrowed(data_type),
+            },
         };
         let data_type: &DataType = resolved_dt.as_ref();
         let tp_width = tp_concrete
             .as_deref()
             .and_then(|c| self.concrete_type_width(c));
-        let scoped_class_w = match data_type {
-            crate::ast::types::DataType::TypeReference {
-                name, dimensions, ..
-            } if name.has_scope() => {
-                let width = self
-                    .scoped_inherited_typedef(name)
-                    .map(|(target, params)| {
-                        super::elaborate::resolve_type_width(
-                            &target,
-                            Some(&params),
-                            Some(&self.module.typedefs),
-                        )
+        let scoped_class_w = if let Some(res) = spec_res.as_ref().filter(|_| spec_res_used) {
+            Some(res.width)
+        } else {
+            match data_type {
+                crate::ast::types::DataType::TypeReference {
+                    name, dimensions, ..
+                } if name.has_scope() => {
+                    let width = self
+                        .scoped_inherited_typedef(name)
+                        .map(|(target, top)| {
+                            let env = super::elaborate::ParamEnv::Overlay {
+                                base: &self.module.parameters,
+                                top: &top,
+                            };
+                            super::elaborate::resolve_type_width_env(
+                                &target,
+                                Some(&env),
+                                Some(&self.module.typedefs),
+                            )
+                        })
+                        .filter(|&w| w > 0)
+                        .or_else(|| {
+                            super::elaborate::specialized_class_scope_width(name, &self.module)
+                        });
+                    width.and_then(|w| {
+                        let mut total: u64 = u64::from(w);
+                        for d in dimensions {
+                            let crate::ast::types::PackedDimension::Range { left, right, .. } = d
+                            else {
+                                return None;
+                            };
+                            let l = super::elaborate::const_eval_i64_with_params(left, None)?;
+                            let r = super::elaborate::const_eval_i64_with_params(right, None)?;
+                            total = total.checked_mul(l.abs_diff(r) + 1)?;
+                        }
+                        u32::try_from(total).ok()
                     })
-                    .filter(|&w| w > 0)
-                    .or_else(|| super::elaborate::specialized_class_scope_width(name, &self.module));
-                width.and_then(|w| {
-                    let mut total: u64 = u64::from(w);
-                    for d in dimensions {
-                        let crate::ast::types::PackedDimension::Range { left, right, .. } = d
-                        else {
-                            return None;
-                        };
-                        let l = super::elaborate::const_eval_i64_with_params(left, None)?;
-                        let r = super::elaborate::const_eval_i64_with_params(right, None)?;
-                        total = total.checked_mul(l.abs_diff(r) + 1)?;
-                    }
-                    u32::try_from(total).ok()
-                })
+                }
+                _ => None,
             }
-            _ => None,
         };
         // §8.25: a local sized by a class parameter or localparam
         // (`bit [N-1:0] x;` in a method of `C #(N)`) takes the executing
@@ -227,6 +308,13 @@ impl Simulator {
         // defaults to `null`, also when its type is a typedef alias
         // (`vif_t v;`) or an explicit `virtual bus_if v` declaration.
         let is_vif_handle = !is_class_handle && self.decl_is_virtual_iface(data_type);
+        let is_string_type = matches!(
+            self.resolve_dt_ref(data_type),
+            crate::ast::types::DataType::Simple {
+                kind: crate::ast::types::SimpleType::String,
+                ..
+            }
+        );
         let is_untagged_unpacked_union = matches!(
             &*resolved_dt,
             crate::ast::types::DataType::Struct(su)
@@ -237,6 +325,8 @@ impl Simulator {
         );
         let mut default_v = if is_real_type {
             Value::from_f64(0.0)
+        } else if is_string_type {
+            Value::zero(0)
         } else if is_untagged_unpacked_union {
             super::elaborate::default_value_for_type_resolved(
                 &resolved_dt,
@@ -317,7 +407,7 @@ impl Simulator {
             // and the local stayed null.
             if produced.is_none() && !self.module.classes.contains_key(cn) {
                 if let (Some(kind), Some(call_args)) =
-                    (Self::container_base(cn), is_new.as_ref())
+                    (self.builtin_container_kind(cn), is_new.as_ref())
                 {
                     let handle = self.alloc_builtin_container(kind, call_args);
                     produced = Some(Value::from_u64(handle as u64, 32));
@@ -496,10 +586,7 @@ impl Simulator {
             // Record the declared type so type-directed
             // consumers (`%s` string-member detection, `%p`)
             // can resolve `p.member` through the typedef.
-            class_metadata!(
-                self.module.var_decl_types,
-                insert(d.name.name.clone(), data_type.clone())
-            );
+            self.module.var_decl_types.insert(d.name.name.clone(), data_type.clone());
             self.note_struct_root(&d.name.name);
             self.note_struct_type(data_type);
             // §6.21: each entry gets FRESH (empty) dynamic members.
@@ -525,7 +612,7 @@ impl Simulator {
                 }
             }
         } else {
-            self.signals.insert(d.name.name.clone(), v);
+            self.sig_insert(d.name.name.clone(), v);
             // §7.2: an unpacked-struct local of an `initial`/`always`
             // block (no call frame) gets its member leaves as
             // signals, as module-scope structs do; a member write
@@ -544,9 +631,9 @@ impl Simulator {
                             // §6.11.3: a signed member (`int`, `byte`) reads
                             // signed, as a module-scope leaf does.
                             if dv.is_signed {
-                                class_metadata!(self.signed_signals, insert(k.clone()));
+                                self.signed_signals.insert(k.clone());
                             }
-                            self.signals.insert(k, dv);
+                            self.sig_insert(k, dv);
                         }
                         self.register_local_struct_member_arrays(&d.name.name, &su, 0);
                         if self.struct_colls_possible() {
@@ -638,6 +725,55 @@ impl Simulator {
         )
     }
 
+    fn static_local_collection_key(&self, name: &str) -> Option<String> {
+        if self.local_dyn.is_empty() {
+            return None;
+        }
+        let raw = self.static_local_storage_key(name)?;
+        let sanitized: String = raw
+            .chars()
+            .map(|c| match c {
+                '[' | ']' | '.' => '_',
+                _ => c,
+            })
+            .collect();
+        Some(format!("$st:{sanitized}"))
+    }
+
+    fn bind_local_dyn(&mut self, bare: &str, key: String) {
+        if let Some(frame) = self.local_dyn.last_mut() {
+            if let Some(slot) = frame.iter_mut().find(|(k, _)| k == bare) {
+                slot.1 = key;
+            } else {
+                frame.push((bare.to_string(), key));
+            }
+        }
+    }
+
+    fn finish_static_local_dyn(&mut self, bare: &str, sk: &str) {
+        if let Some((fields, name, prev)) = self.local_elem_layout.take()
+            && name == bare
+        {
+            self.module.packed_struct_fields.insert(sk.to_string(), fields);
+            match prev {
+                Some(p) => self.module.packed_struct_fields.insert(name, p),
+                None => self.module.packed_struct_fields.remove(&name),
+            };
+        }
+        if let Some(dimensions) = self
+            .module
+            .packed_full_dims
+            .get(bare)
+            .filter(|d| d.len() > 1)
+            .cloned()
+        {
+            self.module.packed_full_dims.insert(sk.to_string(), dimensions);
+            if let Some(width) = self.module.packed_signal_elem_widths.get(bare).copied() {
+                self.module.packed_signal_elem_widths.insert(sk.to_string(), width);
+            }
+        }
+    }
+
     #[inline(never)]
     pub(in crate::compiler::simulator) fn exec_stmt_var_decl(
         &mut self,
@@ -653,6 +789,16 @@ impl Simulator {
                 self.claim_local_meta(&d.name.name, stmt);
             }
         }
+        let ctx_bound_udims = self.scope_args_bound_in_ctx(data_type);
+        let spec_udims: Vec<crate::ast::types::UnpackedDimension> =
+            super::elaborate::resolve_specialized_class_data_type(
+                ctx_bound_udims.as_ref().unwrap_or(data_type),
+                &self.module.parameters,
+                &self.module,
+            )
+            .map(|r| r.unpacked_dims)
+            .unwrap_or_default();
+        let orig_data_type = data_type;
         let (resolved_dt, shape) = self.resolve_var_decl_shape(data_type);
         let data_type: &DataType = resolved_dt.as_ref();
         let VarDeclShape {
@@ -679,10 +825,54 @@ impl Simulator {
         // variable is implicitly static, §6.21); such a declaration keeps
         // running each time, as an automatic one would.
         let explicit_static = matches!(lifetime, Some(crate::ast::types::Lifetime::Static));
+        let in_class_method = matches!(self.class_context_stack.last(), Some(Some(_)));
+        // §6.18/§6.20.3: resolve typedef'd / type-param unpacked dims once per decl.
+        let typedef_dims_dt = if matches!(data_type, crate::ast::types::DataType::TypeReference { .. })
+        {
+            data_type
+        } else {
+            orig_data_type
+        };
+        let typedef_dims: Vec<crate::ast::types::UnpackedDimension> = if !spec_udims.is_empty() {
+            spec_udims
+        } else if !plain_class {
+            if let crate::ast::types::DataType::TypeReference { name, .. } = typedef_dims_dt {
+                let tn = &name.name.name;
+                let concrete = self
+                    .resolve_type_param_binding(tn)
+                    .unwrap_or_else(|| tn.clone());
+                self.module
+                    .typedef_unpacked_dims
+                    .get(&concrete)
+                    .cloned()
+                    .or_else(|| {
+                        let start = name
+                            .scopes
+                            .first()
+                            .map(|s| s.name.name.clone())
+                            .or_else(|| self.class_context_stack.last().cloned().flatten())
+                            .or_else(|| {
+                                self.this_stack.last().copied().flatten().and_then(|h| {
+                                    self.heap
+                                        .get(h)
+                                        .and_then(|x| x.as_ref())
+                                        .map(|i| i.class_name.to_string())
+                                })
+                            })?;
+                        Self::typedef_dims_via_tables(&self.module, &start, &concrete)
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
         for d in declarators {
             // Set below for an unpacked collection; never carried over.
             self.pending_local_shape = None;
             if explicit_static
+                && !in_class_method
                 && !self.static_local_syncs.is_empty()
                 && self.hoisted_sub_static_names.contains(&d.name.name)
             {
@@ -709,7 +899,8 @@ impl Simulator {
             // the array/queue/assoc bookkeeping so e.g. a scalar `string
             // str` after a previous `string str[$]` isn't still treated
             // as a queue.
-            self.clear_shadowed_collection_meta(&d.name.name, data_type);
+            let is_scalar_decl = d.dimensions.is_empty() && typedef_dims.is_empty();
+            self.clear_shadowed_collection_meta(&d.name.name, data_type, is_scalar_decl, w);
             // Register a *packed*-struct local's field layout so member
             // access (`p.field`) aliases into the whole variable, as
             // module-level packed-struct signals already do. Without
@@ -720,13 +911,8 @@ impl Simulator {
             // `->e` / `@(e)` resolve through module.events. Arrays
             // and queues of events register their BASE name so
             // element refs (`ev_arr[i]`) are recognized as events.
-            if matches!(
-                data_type,
-                crate::ast::types::DataType::Simple {
-                    kind: crate::ast::types::SimpleType::Event,
-                    ..
-                }
-            ) {
+            let is_event_decl = self.is_event_data_type(data_type);
+            if is_event_decl && (!is_scalar_decl || self.local_stack.is_empty() || static_block) {
                 self.module.events.insert(d.name.name.clone());
             }
             // Declared ELEMENT type of a local. `var_decl_types` holds
@@ -743,10 +929,7 @@ impl Simulator {
             match self.module.var_decl_types.get_mut(d.name.name.as_str()) {
                 Some(slot) => *slot = data_type.clone(),
                 None => {
-                    class_metadata!(
-                        self.module.var_decl_types,
-                        insert(d.name.name.clone(), data_type.clone())
-                    );
+                    self.module.var_decl_types.insert(d.name.name.clone(), data_type.clone());
                 }
             }
             if self.tagged_union_presence.get() == 1 && Self::dt_has_tagged_union(&data_type) {
@@ -754,8 +937,8 @@ impl Simulator {
             }
             // Reset any prior call's tagged-union tracking for an uninitialized local.
             if d.init.is_none() {
-                class_metadata!(self.active_union_tag, remove(&d.name.name));
-                class_metadata!(self.tagged_union_strings, remove(&d.name.name));
+                self.active_union_tag.remove(&d.name.name);
+                self.tagged_union_strings.remove(&d.name.name);
             }
             // §7.4.1: a packed-of-packed local (`u8_vec16_t y;`)
             // needs its ELEMENT width registered, or `y[i]` reads
@@ -763,13 +946,17 @@ impl Simulator {
             // long-standing AST bug behind self-checking TBs whose
             // reference functions silently agreed with equally-broken
             // DUT paths (pixel-conversion battery).
+            // §7.4.1, §8.25: `vec_t [3:0] v;` of a class typedef sized by a
+            // class value parameter has the specialization's element width.
+            let class_ew = if d.dimensions.is_empty() && !plain {
+                self.class_typedef_array_elem_width(data_type)
+            } else {
+                None
+            };
             if d.dimensions.is_empty() && !plain {
-                if let Some(ew) = self.ast_decl_elem_width(data_type) {
-                    if ew > 0 && w > ew && w % ew == 0 {
-                        class_metadata!(
-                            self.module.packed_signal_elem_widths,
-                            insert(d.name.name.clone(), ew)
-                        );
+                if let Some(ew) = class_ew.or_else(|| self.ast_decl_elem_width(data_type)) {
+                    if ew > 0 && w >= ew && w % ew == 0 {
+                        self.module.packed_signal_elem_widths.insert(d.name.name.clone(), ew);
                     }
                 }
             }
@@ -778,13 +965,10 @@ impl Simulator {
                 // layout; only a vector's own non-normalized range is kept.
                 match super::elaborate::packed_full_dims_of(data_type, &self.module.parameters) {
                     Some(fdims) => {
-                        class_metadata!(
-                            self.module.packed_full_dims,
-                            insert(d.name.name.clone(), fdims)
-                        );
+                        self.module.packed_full_dims.insert(d.name.name.clone(), fdims);
                     }
                     None => {
-                        class_metadata!(self.module.packed_full_dims, remove(&d.name.name));
+                        self.module.packed_full_dims.remove(&d.name.name);
                     }
                 }
             } else if d.dimensions.is_empty() {
@@ -796,24 +980,24 @@ impl Simulator {
                 // `typedef_one_step`. Without this the element width was
                 // never recorded and `v[i]` degraded to a BIT select.
                 let dt1_local = self.typedef_one_step(data_type);
-                if let Some(elem_w) = super::elaborate::packed_inner_elem_width(
-                    data_type,
-                    &self.module.parameters,
-                    &self.module.typedefs,
-                )
-                .or_else(|| {
+                if let Some(elem_w) = class_ew
+                    .or_else(|| {
+                        super::elaborate::packed_inner_elem_width(
+                            data_type,
+                            &self.module.parameters,
+                            &self.module.typedefs,
+                        )
+                    })
+                    .or_else(|| {
                     super::elaborate::packed_inner_elem_width(
                         &dt1_local,
                         &self.module.parameters,
                         &self.module.typedefs,
                     )
                 }) {
-                    class_metadata!(
-                        self.module.packed_signal_elem_widths,
-                        insert(d.name.name.clone(), elem_w)
-                    );
+                    self.module.packed_signal_elem_widths.insert(d.name.name.clone(), elem_w);
                 } else {
-                    class_metadata!(self.module.packed_signal_elem_widths, remove(&d.name.name));
+                    self.module.packed_signal_elem_widths.remove(&d.name.name);
                 }
                 if let Some(fdims) =
                     super::elaborate::packed_full_dims_of(data_type, &self.module.parameters)
@@ -832,12 +1016,9 @@ impl Simulator {
                         })
                         .or_else(|| self.struct_array_full_dims(data_type))
                 {
-                    class_metadata!(
-                        self.module.packed_full_dims,
-                        insert(d.name.name.clone(), fdims)
-                    );
+                    self.module.packed_full_dims.insert(d.name.name.clone(), fdims);
                 } else {
-                    class_metadata!(self.module.packed_full_dims, remove(&d.name.name));
+                    self.module.packed_full_dims.remove(&d.name.name);
                 }
                 // Per-field element widths (`u.n[i]` where the member
                 // is itself a packed array) — mirrors the module-scope
@@ -876,23 +1057,14 @@ impl Simulator {
                                 // member has different packed dims).
                                 if let Some(ew) = ew {
                                     self.note_elem_width_key(&key);
-                                    class_metadata!(
-                                        self.module.packed_signal_elem_widths,
-                                        insert(key.clone(), ew)
-                                    );
+                                    self.module.packed_signal_elem_widths.insert(key.clone(), ew);
                                 } else {
-                                    class_metadata!(
-                                        self.module.packed_signal_elem_widths,
-                                        remove(&key)
-                                    );
+                                    self.module.packed_signal_elem_widths.remove(&key);
                                 }
                                 if let Some(fd) = &fd {
-                                    class_metadata!(
-                                        self.module.packed_full_dims,
-                                        insert(key.clone(), fd.clone())
-                                    );
+                                    self.module.packed_full_dims.insert(key.clone(), fd.clone());
                                 } else {
-                                    class_metadata!(self.module.packed_full_dims, remove(&key));
+                                    self.module.packed_full_dims.remove(&key);
                                 }
                                 if let crate::ast::types::DataType::Struct(nested) =
                                     self.resolve_dt(&m.data_type)
@@ -933,28 +1105,22 @@ impl Simulator {
                         if env_set_cached!("XEZIM_PSDBG") {
                             eprintln!("[PSDBG] register packed local {}", d.name.name);
                         }
-                        class_metadata!(
-                            self.module.packed_struct_fields,
-                            insert(d.name.name.clone(), fields)
-                        );
+                        self.module.packed_struct_fields.insert(d.name.name.clone(), fields);
                     }
                 }
                 if self.packed_type_is_mixed(data_type) {
-                    class_metadata!(self.mixed_packed_vars, insert(d.name.name.clone()));
+                    self.mixed_packed_vars.insert(d.name.name.clone());
                     self.set_mixed_local_two_state(&d.name.name, data_type);
                 } else {
-                    class_metadata!(self.mixed_packed_vars, remove(&d.name.name));
-                    class_metadata!(self.mixed_local_two_state, remove(&d.name.name));
+                    self.mixed_packed_vars.remove(&d.name.name);
+                    self.mixed_local_two_state.remove(&d.name.name);
                 }
                 // Declaration-order member names for `%p` (§21.2.1.7).
                 if let Some(names) =
                     super::elaborate::struct_member_names(data_type, &self.module.typedef_types)
                 {
                     if !names.is_empty() {
-                        class_metadata!(
-                            self.module.struct_members,
-                            insert(d.name.name.clone(), names)
-                        );
+                        self.module.struct_members.insert(d.name.name.clone(), names);
                     }
                 }
             } else {
@@ -968,21 +1134,18 @@ impl Simulator {
                     .packed_struct_layout_in_ctx(data_type)
                     .filter(|f| !f.is_empty())
                 {
-                    let prev = class_metadata!(
-                        self.module.packed_struct_fields,
-                        insert(d.name.name.clone(), fields.clone())
-                    )
+                    let prev = self.module.packed_struct_fields.insert(d.name.name.clone(), fields.clone())
                     .map(|f| f.to_vec());
                     // An array local to an automatic task lives under a
                     // per-call key (`declare_local_dyn`).
                     self.local_elem_layout = Some((fields, d.name.name.clone(), prev));
                 }
                 if self.packed_type_is_mixed(data_type) {
-                    class_metadata!(self.mixed_packed_vars, insert(d.name.name.clone()));
+                    self.mixed_packed_vars.insert(d.name.name.clone());
                     self.set_mixed_local_two_state(&d.name.name, data_type);
                 } else {
-                    class_metadata!(self.mixed_packed_vars, remove(&d.name.name));
-                    class_metadata!(self.mixed_local_two_state, remove(&d.name.name));
+                    self.mixed_packed_vars.remove(&d.name.name);
+                    self.mixed_local_two_state.remove(&d.name.name);
                 }
                 // §7.4/§20.7: an ARRAY local of a packed multi-dimensional
                 // element (`logic [7:0][3:0] pk [2][3];`) keeps its packed
@@ -1006,69 +1169,21 @@ impl Simulator {
                         )
                         .or_else(|| self.ast_decl_elem_width(data_type))
                         {
-                            class_metadata!(
-                                self.module.packed_signal_elem_widths,
-                                insert(d.name.name.clone(), ew)
-                            );
+                            self.module.packed_signal_elem_widths.insert(d.name.name.clone(), ew);
                         }
-                        class_metadata!(
-                            self.module.packed_full_dims,
-                            insert(d.name.name.clone(), fdims)
-                        );
-                        class_metadata!(self.array_local_packed_dims, insert(d.name.name.clone()));
+                        self.module.packed_full_dims.insert(d.name.name.clone(), fdims);
+                        self.array_local_packed_dims.insert(d.name.name.clone());
                     }
                     // Only a name this arm registered can hold a stale
                     // geometry: the common array local pays no lookup.
                     _ if !self.array_local_packed_dims.is_empty()
-                        && class_metadata!(self.array_local_packed_dims, remove(&d.name.name)) =>
+                        && self.array_local_packed_dims.remove(&d.name.name) =>
                     {
-                        class_metadata!(self.module.packed_full_dims, remove(&d.name.name));
+                        self.module.packed_full_dims.remove(&d.name.name);
                     }
                     _ => {}
                 }
             }
-            // §6.18/§6.20.3: a typedef'd (or type-param-bound) local
-            // carries its unpacked dims on the TYPE — `my_array_t a;`
-            // declared inside a task elaborated as a scalar.
-            let typedef_dims: Vec<crate::ast::types::UnpackedDimension> = if !plain_class {
-                if let crate::ast::types::DataType::TypeReference { name, .. } = data_type {
-                    let tn = &name.name.name;
-                    let concrete = self
-                        .resolve_type_param_binding(tn)
-                        .unwrap_or_else(|| tn.clone());
-                    self.module
-                        .typedef_unpacked_dims
-                        .get(&concrete)
-                        .cloned()
-                        .or_else(|| {
-                            // CLASS-LOCAL typedef: an explicit
-                            // `C::t_t v;` scope, else the class
-                            // whose method is executing — a
-                            // `Ph::d_t dd;` local bound as a
-                            // scalar, so a later `ref` call saw
-                            // no collection to write back to.
-                            let start = name
-                                .scopes
-                                .first()
-                                .map(|s| s.name.name.clone())
-                                .or_else(|| self.class_context_stack.last().cloned().flatten())
-                                .or_else(|| {
-                                    self.this_stack.last().copied().flatten().and_then(|h| {
-                                        self.heap
-                                            .get(h)
-                                            .and_then(|x| x.as_ref())
-                                            .map(|i| i.class_name.clone())
-                                    })
-                                })?;
-                            Self::typedef_dims_via_tables(&self.module, &start, &concrete)
-                        })
-                        .unwrap_or_default()
-                } else {
-                    Vec::new()
-                }
-            } else {
-                Vec::new()
-            };
             // §7.4.5: a local with dimensions of its own (`q_t l[$];`) puts
             // them first, then the typedef's, as at module scope; the
             // typedef's were dropped, so each row of `l` held one scalar.
@@ -1144,7 +1259,19 @@ impl Simulator {
                     // per-invocation key in a class method or automatic task.
                     let bare = d.name.name.clone();
                     let in_method = matches!(self.class_context_stack.last(), Some(Some(_)));
-                    let name = if (in_method || self.current_auto_task.is_some())
+                    let static_sk = if explicit_static {
+                        self.static_local_collection_key(&bare)
+                    } else {
+                        None
+                    };
+                    let name = if let Some(sk) = &static_sk {
+                        self.bind_local_dyn(&bare, sk.clone());
+                        self.finish_static_local_dyn(&bare, sk);
+                        if !self.static_task_init.insert(sk.clone()) {
+                            continue;
+                        }
+                        sk.clone()
+                    } else if (in_method || self.current_auto_task.is_some())
                         && self.current_static_task.is_none()
                         && !matches!(lifetime, Some(crate::ast::types::Lifetime::Static))
                     {
@@ -1154,23 +1281,14 @@ impl Simulator {
                     };
                     self.adopt_local_shape(&name);
                     if let Some(bounds) = self.declared_fixed_dims(dims) {
-                        class_metadata!(
-                            self.module.unpacked_decl_dims,
-                            insert(name.clone(), bounds)
-                        );
+                        self.module.unpacked_decl_dims.insert(name.clone(), bounds);
                     }
                     match shape.len() {
                         2 => {
-                            class_metadata!(
-                                self.module.arrays_2d,
-                                insert(name.clone(), (shape[0], shape[1], w))
-                            );
+                            self.module.arrays_2d.insert(name.clone(), (shape[0], shape[1], w));
                         }
                         _ => {
-                            class_metadata!(
-                                self.module.arrays_nd,
-                                insert(name.clone(), (shape.clone(), w))
-                            );
+                            self.module.arrays_nd.insert(name.clone(), (shape.clone(), w));
                         }
                     }
                     // Every element, row-major.
@@ -1192,7 +1310,7 @@ impl Simulator {
                         }
                     );
                     if is_string_elem {
-                        class_metadata!(self.string_signals, insert(name.clone()));
+                        self.string_signals.insert(name.clone());
                     }
                     for sfx in suffixes {
                         let elem = format!("{}{}", name, sfx);
@@ -1201,19 +1319,16 @@ impl Simulator {
                         } else {
                             default_v.clone()
                         };
-                        self.signals.insert(elem.clone(), seed);
+                        self.sig_insert(elem.clone(), seed);
                         self.widths.insert(elem, w);
                     }
                     self.widths.insert(name.clone(), w);
-                    class_metadata!(
-                        self.module.var_decl_types,
-                        insert(name.clone(), data_type.clone())
-                    );
+                    self.module.var_decl_types.insert(name.clone(), data_type.clone());
                     if super::elaborate::is_type_two_state_resolved(
                         &data_type,
                         &self.module.typedef_types,
                     ) {
-                        class_metadata!(self.module.two_state_signals, insert(name.clone()));
+                        self.module.two_state_signals.insert(name.clone());
                     }
                     if let Some(init) = &d.init {
                         self.route_decl_init_via_assign(&name, init, d.name.span);
@@ -1253,7 +1368,19 @@ impl Simulator {
                         // other's.
                         let bare = d.name.name.clone();
                         let in_method = matches!(self.class_context_stack.last(), Some(Some(_)));
-                        let name = if (in_method || self.current_auto_task.is_some())
+                        let static_sk = if explicit_static {
+                            self.static_local_collection_key(&bare)
+                        } else {
+                            None
+                        };
+                        let name = if let Some(sk) = &static_sk {
+                            self.bind_local_dyn(&bare, sk.clone());
+                            self.finish_static_local_dyn(&bare, sk);
+                            if !self.static_task_init.insert(sk.clone()) {
+                                continue;
+                            }
+                            sk.clone()
+                        } else if (in_method || self.current_auto_task.is_some())
                             && self.current_static_task.is_none()
                             && !matches!(lifetime, Some(crate::ast::types::Lifetime::Static))
                         {
@@ -1262,23 +1389,17 @@ impl Simulator {
                             bare.clone()
                         };
                         self.adopt_local_shape(&name);
-                        class_metadata!(self.module.arrays, insert(name.clone(), (0, -1, w)));
-                        class_metadata!(self.module.dynamic_arrays, insert(name.clone()));
+                        self.module.arrays.insert(name.clone(), (0, -1, w));
+                        self.module.dynamic_arrays.insert(name.clone());
                         if name != bare {
                             // The element type, under the per-call key too
                             // (a queue of structs spreads its members by it).
-                            class_metadata!(
-                                self.module.var_decl_types,
-                                insert(name.clone(), data_type.clone())
-                            );
+                            self.module.var_decl_types.insert(name.clone(), data_type.clone());
                             if let crate::ast::types::DataType::TypeReference { name: tn, .. } =
                                 data_type
                             {
                                 if self.module.classes.contains_key(&tn.name.name) {
-                                    class_metadata!(
-                                        self.module.array_elem_class,
-                                        insert(name.clone(), tn.name.name.clone())
-                                    );
+                                    self.module.array_elem_class.insert(name.clone(), tn.name.name.clone());
                                 }
                             }
                         }
@@ -1289,17 +1410,14 @@ impl Simulator {
                         // range rule of an unallocated dynamic array.
                         // Mirror the module-scope classification.
                         if let UnpackedDimension::Queue { max_size, .. } = first {
-                            class_metadata!(self.module.queue_vars, insert(name.clone()));
+                            self.module.queue_vars.insert(name.clone());
                             if let Some(bound) = max_size
                                 && let Some(capacity) = self
                                     .eval_expr(bound)
                                     .to_i64()
                                     .and_then(Self::bounded_queue_capacity)
                             {
-                                class_metadata!(
-                                    self.module.queue_max_sizes,
-                                    insert(name.clone(), capacity)
-                                );
+                                self.module.queue_max_sizes.insert(name.clone(), capacity);
                             }
                         }
                         self.widths.insert(name.clone(), w);
@@ -1330,28 +1448,19 @@ impl Simulator {
                             if let Some(inner) = inner
                                 .filter(|sh| sh.iter().all(|&(lo, hi)| hi >= lo && hi - lo < 4096))
                             {
-                                class_metadata!(self.module.arrays, remove(&name));
+                                self.module.arrays.remove(&name);
                                 if inner.len() == 1 {
-                                    class_metadata!(
-                                        self.module.arrays_2d,
-                                        insert(name.clone(), ((0, 63), inner[0], w))
-                                    );
+                                    self.module.arrays_2d.insert(name.clone(), ((0, 63), inner[0], w));
                                 } else {
                                     let mut shape = vec![(0i64, 63i64)];
                                     shape.extend(inner.iter().cloned());
-                                    class_metadata!(
-                                        self.module.arrays_nd,
-                                        insert(name.clone(), (shape, w))
-                                    );
+                                    self.module.arrays_nd.insert(name.clone(), (shape, w));
                                 }
                                 if let crate::ast::types::DataType::TypeReference {
                                     name: tn, ..
                                 } = data_type
                                 {
-                                    class_metadata!(
-                                        self.module.array_elem_class,
-                                        insert(name.clone(), tn.name.name.clone())
-                                    );
+                                    self.module.array_elem_class.insert(name.clone(), tn.name.name.clone());
                                 }
                             }
                         }
@@ -1370,7 +1479,7 @@ impl Simulator {
                                 ..
                             }
                         ) {
-                            class_metadata!(self.string_signals, insert(name.clone()));
+                            self.string_signals.insert(name.clone());
                         } else {
                             self.forget_string_flag(&name);
                         }
@@ -1395,8 +1504,38 @@ impl Simulator {
                         // resolve to the signal-keyed assoc storage instead
                         // of being mistaken for a scalar.
                         let bare = d.name.name.clone();
-                        let name = if matches!(lifetime, Some(crate::ast::types::Lifetime::Static))
-                        {
+                        let static_sk = if explicit_static {
+                            self.static_local_collection_key(&bare)
+                        } else {
+                            None
+                        };
+                        let key_tn = key_dt
+                            .as_ref()
+                            .and_then(|dt| match dt.as_ref() {
+                                crate::ast::types::DataType::TypeReference { name: tn, .. } => {
+                                    Some(tn.name.name.clone())
+                                }
+                                _ => None,
+                            })
+                            .filter(|tn| {
+                                self.module.enum_members.contains_key(tn)
+                                    || self.module.typedef_types.contains_key(tn)
+                            });
+                        let name = if let Some(sk) = &static_sk {
+                            self.bind_local_dyn(&bare, sk.clone());
+                            self.finish_static_local_dyn(&bare, sk);
+                            if !self.static_task_init.insert(sk.clone()) {
+                                if !self.local_type_stack.is_empty() {
+                                    let slot = format!("{}[]", bare);
+                                    self.record_local_typedef_type(
+                                        &slot,
+                                        key_tn.as_deref().unwrap_or(""),
+                                    );
+                                }
+                                continue;
+                            }
+                            sk.clone()
+                        } else if matches!(lifetime, Some(crate::ast::types::Lifetime::Static)) {
                             bare.clone()
                         } else {
                             self.declare_local_dyn(&bare)
@@ -1415,11 +1554,8 @@ impl Simulator {
                         // same-named local before this fresh declaration —
                         // struct-element member leaves (`m[k].x`) included.
                         self.assoc_clear(&name, true);
-                        class_metadata!(self.assoc_tables, remove(&name));
-                        class_metadata!(
-                            self.module.associative_arrays,
-                            insert(name.clone(), is_string_key)
-                        );
+                        self.assoc_tables.remove(&name);
+                        self.module.associative_arrays.insert(name.clone(), is_string_key);
                         self.widths.insert(name.clone(), w);
                         // §7.8.2 / §7.9: the key's width and signedness, as
                         // elaboration records them for a module-scope array.
@@ -1450,13 +1586,10 @@ impl Simulator {
                             .0
                         }) {
                             Some(iw) => {
-                                class_metadata!(
-                                    self.module.assoc_index_widths,
-                                    insert(name.clone(), iw)
-                                );
+                                self.module.assoc_index_widths.insert(name.clone(), iw);
                             }
                             None => {
-                                class_metadata!(self.module.assoc_index_widths, remove(&name));
+                                self.module.assoc_index_widths.remove(&name);
                             }
                         }
                         // §6.19.6/§7.8: a NAMED key type (`int aa[e_t];`)
@@ -1468,31 +1601,13 @@ impl Simulator {
                         // have that name), so a same-named array elsewhere
                         // keeps its own key type; an unnamed key type records
                         // "" there to shadow an outer entry.
-                        let key_tn = key_dt
-                            .as_ref()
-                            .and_then(|dt| match dt.as_ref() {
-                                crate::ast::types::DataType::TypeReference { name: tn, .. } => {
-                                    Some(tn.name.name.clone())
-                                }
-                                _ => None,
-                            })
-                            .filter(|tn| {
-                                self.module.enum_members.contains_key(tn)
-                                    || self.module.typedef_types.contains_key(tn)
-                            });
                         if self.local_type_stack.is_empty() {
                             match key_tn {
                                 Some(tn) => {
-                                    class_metadata!(
-                                        self.module.assoc_key_type_names,
-                                        insert(bare.clone(), tn)
-                                    );
+                                    self.module.assoc_key_type_names.insert(bare.clone(), tn);
                                 }
                                 None => {
-                                    class_metadata!(
-                                        self.module.assoc_key_type_names,
-                                        remove(&bare)
-                                    );
+                                    self.module.assoc_key_type_names.remove(&bare);
                                 }
                             }
                         } else {
@@ -1504,14 +1619,11 @@ impl Simulator {
                         // the element class (incl. parameterized
                         // typedefs — UVM's sort_by_precedence local
                         // `rsrc_q_t all[int]`; issue #113).
-                        class_metadata!(
-                            self.module.var_decl_types,
-                            insert(name.clone(), data_type.clone())
-                        );
+                        self.module.var_decl_types.insert(name.clone(), data_type.clone());
                         if let crate::ast::types::DataType::TypeReference { name: tn, .. } =
                             data_type
                         {
-                            class_metadata!(self.module.array_elem_class, entry(name.clone()))
+                            self.module.array_elem_class.entry(name.clone())
                                 .or_insert_with(|| tn.name.name.clone());
                         }
                         // A `string m[...]` (string-VALUED assoc): mark the
@@ -1526,7 +1638,7 @@ impl Simulator {
                                 ..
                             }
                         ) {
-                            class_metadata!(self.string_signals, insert(name.clone()));
+                            self.string_signals.insert(name.clone());
                         } else {
                             self.forget_string_flag(&name);
                         }
@@ -1539,10 +1651,7 @@ impl Simulator {
                         {
                             let ecn = en.name.name.clone();
                             if self.module.classes.contains_key(&ecn) {
-                                class_metadata!(
-                                    self.module.array_elem_class,
-                                    insert(name.clone(), ecn)
-                                );
+                                self.module.array_elem_class.insert(name.clone(), ecn);
                             }
                         }
                         // A local ASSOCIATIVE array's declaration
@@ -1571,7 +1680,19 @@ impl Simulator {
                 // key the associative locals already use.
                 let bare = d.name.name.clone();
                 let in_method = matches!(self.class_context_stack.last(), Some(Some(_)));
-                let name = if (in_method || self.current_auto_task.is_some())
+                let static_sk = if explicit_static {
+                    self.static_local_collection_key(&bare)
+                } else {
+                    None
+                };
+                let name = if let Some(sk) = &static_sk {
+                    self.bind_local_dyn(&bare, sk.clone());
+                    self.finish_static_local_dyn(&bare, sk);
+                    if !self.static_task_init.insert(sk.clone()) {
+                        continue;
+                    }
+                    sk.clone()
+                } else if (in_method || self.current_auto_task.is_some())
                     && self.current_static_task.is_none()
                     && !matches!(lifetime, Some(crate::ast::types::Lifetime::Static))
                 {
@@ -1607,29 +1728,30 @@ impl Simulator {
                 };
                 if let Some(shape) = nd_shape {
                     if let Some(bounds) = self.declared_fixed_dims(&dims) {
-                        class_metadata!(
-                            self.module.unpacked_decl_dims,
-                            insert(name.clone(), bounds)
-                        );
+                        self.module.unpacked_decl_dims.insert(name.clone(), bounds);
                     }
-                    class_metadata!(self.module.arrays, remove(&name));
+                    self.module.arrays.remove(&name);
                     if shape.len() == 2 {
-                        class_metadata!(
-                            self.module.arrays_2d,
-                            insert(name.clone(), (shape[0], shape[1], w))
-                        );
-                        class_metadata!(self.module.arrays_nd, remove(&name));
+                        self.module.arrays_2d.insert(name.clone(), (shape[0], shape[1], w));
+                        self.module.arrays_nd.remove(&name);
                     } else {
-                        class_metadata!(self.module.arrays_nd, insert(name.clone(), (shape, w)));
-                        class_metadata!(self.module.arrays_2d, remove(&name));
+                        self.module.arrays_nd.insert(name.clone(), (shape, w));
+                        self.module.arrays_2d.remove(&name);
                     }
                     continue;
                 }
-                class_metadata!(self.module.arrays, insert(name.clone(), (lo, hi, w)));
-                class_metadata!(self.module.arrays_2d, remove(&name));
-                class_metadata!(self.module.arrays_nd, remove(&name));
+                if let Some(bounds) = self.declared_fixed_dims(&dims) {
+                    self.module.unpacked_decl_dims.insert(name.clone(), bounds);
+                } else {
+                    self.module.unpacked_decl_dims.remove(&name);
+                }
+                self.module.arrays.insert(name.clone(), (lo, hi, w));
+                self.module.arrays_2d.remove(&name);
+                self.module.arrays_nd.remove(&name);
                 if descending {
-                    class_metadata!(self.module.descending_arrays, insert(name.clone()));
+                    self.module.descending_arrays.insert(name.clone());
+                } else {
+                    self.module.descending_arrays.remove(&name);
                 }
                 // A local FIXED array of STRINGS: mark the array name
                 // (the element-string check keys off it, like the
@@ -1647,7 +1769,7 @@ impl Simulator {
                     }
                 );
                 if is_string_elem {
-                    class_metadata!(self.string_signals, insert(name.clone()));
+                    self.string_signals.insert(name.clone());
                 } else {
                     self.forget_string_flag(&name);
                 }
@@ -1673,9 +1795,9 @@ impl Simulator {
                             // §6.11.3: a signed member (`int`, `byte`) reads
                             // signed, as a module-scope leaf does.
                             if dv.is_signed {
-                                class_metadata!(self.signed_signals, insert(k.clone()));
+                                self.signed_signals.insert(k.clone());
                             }
-                            self.signals.insert(k, dv);
+                            self.sig_insert(k, dv);
                         }
                         continue;
                     }
@@ -1684,17 +1806,14 @@ impl Simulator {
                     } else {
                         default_v.clone()
                     };
-                    self.signals.insert(elem.clone(), seed);
+                    self.sig_insert(elem.clone(), seed);
                     self.widths.insert(elem, w);
                 }
                 self.widths.insert(name.clone(), w);
                 // Element type of a LOCAL array: the pattern spread and
                 // the type-directed `%p` renderer both need it, and only
                 // module-scope declarations recorded one.
-                class_metadata!(
-                    self.module.var_decl_types,
-                    insert(name.clone(), data_type.clone())
-                );
+                self.module.var_decl_types.insert(name.clone(), data_type.clone());
                 // A local FIXED array's declaration initializer was
                 // dropped, so `int a[4] = '{10,20,30,40};` inside a block
                 // read back all zeros. Route it through an assignment,
@@ -1769,8 +1888,42 @@ impl Simulator {
                 } else {
                     None
                 };
+                let in_frame = !self.local_stack.is_empty() && !static_block;
+                let is_event_scalar = is_scalar_decl && is_event_decl;
                 let v = if let Some(saved) = saved_static {
                     saved
+                } else if is_event_scalar && in_frame {
+                    let canon = match &d.init {
+                        Some(init_expr) => self
+                            .event_handle_capture_key(init_expr)
+                            .unwrap_or_else(|| Self::EVENT_NULL_KEY.to_string()),
+                        None => self.fresh_unbacked_event_key(&d.name.name),
+                    };
+                    self.note_event_handle_live();
+                    Self::encode_event_handle_value(&canon)
+                } else if is_event_scalar {
+                    match &d.init {
+                        Some(init_expr) => {
+                            let target = self
+                                .event_handle_capture_key(init_expr)
+                                .unwrap_or_else(|| Self::EVENT_NULL_KEY.to_string());
+                            note_event_trigger();
+                            if target == d.name.name {
+                                self.event_aliases.remove(&d.name.name);
+                            } else {
+                                self.event_aliases.insert(d.name.name.clone(), target);
+                            }
+                        }
+                        None => {
+                            if matches!(lifetime, Some(crate::ast::types::Lifetime::Automatic)) {
+                                let fresh = self.fresh_unbacked_event_key(&d.name.name);
+                                self.event_aliases.insert(d.name.name.clone(), fresh);
+                            } else {
+                                self.event_aliases.remove(&d.name.name);
+                            }
+                        }
+                    }
+                    Value::new(1)
                 } else if let Some(init_expr) = d
                     .init
                     .as_ref()
@@ -1790,8 +1943,19 @@ impl Simulator {
                             } else {
                                 None
                             };
-                            let raw = typed.unwrap_or_else(|| self.eval_expr_ctx(init_expr, eff_w));
-                            Self::fit_local_decl_init(
+                            let mut raw = typed.unwrap_or_else(|| self.eval_expr_ctx(init_expr, eff_w));
+                            if matches!(
+                                self.resolve_dt_ref(data_type),
+                                crate::ast::types::DataType::Simple {
+                                    kind: crate::ast::types::SimpleType::String,
+                                    ..
+                                }
+                            ) && !raw.is_real
+                                && !self.operand_has_string_type(init_expr)
+                            {
+                                raw = raw.sv_string_strip_nul();
+                            }
+                            self.fit_local_decl_init(
                                 raw,
                                 eff_w,
                                 data_type,
@@ -1817,19 +1981,19 @@ impl Simulator {
                 // same-named signed flag from another frame.
                 if decl_signed {
                     if !self.signed_signals.contains(d.name.name.as_str()) {
-                        class_metadata!(self.signed_signals, insert(d.name.name.clone()));
+                        self.signed_signals.insert(d.name.name.clone());
                     }
                 } else {
-                    class_metadata!(self.signed_signals, remove(&d.name.name));
+                    self.signed_signals.remove(&d.name.name);
                 }
                 // Track `real` locals so assignments coerce to real —
                 // without this a block-local `real r; r = 3.14159;`
                 // rounded through real_to_int and read back 3.0
                 // (issue #23). A non-real decl clears a stale flag.
                 if is_real_type {
-                    class_metadata!(self.real_signals, insert(d.name.name.clone()));
+                    self.real_signals.insert(d.name.name.clone());
                 } else {
-                    class_metadata!(self.real_signals, remove(&d.name.name));
+                    self.real_signals.remove(&d.name.name);
                 }
                 // Track `string`-typed locals so `{a, b}` concatenations
                 // involving them are evaluated as string concat. A
@@ -1844,7 +2008,7 @@ impl Simulator {
                         ..
                     }
                 ) {
-                    class_metadata!(self.string_signals, insert(d.name.name.clone()));
+                    self.string_signals.insert(d.name.name.clone());
                 } else {
                     self.forget_string_flag(&d.name.name);
                 }
@@ -1861,6 +2025,7 @@ impl Simulator {
                 // already route a covergroup type name to
                 // instantiate_covergroup — they just never saw it
                 // for a procedural local.
+                let mut class_typed = false;
                 if let Some(cn) = &class_name {
                     // §8.25: `class_name` may be a resolved
                     // VALUE-PARAMETERIZED specialization (e.g. `T me;`
@@ -1876,12 +2041,10 @@ impl Simulator {
                                 .classes
                                 .contains_key(cn.split('#').next().unwrap_or(cn)));
                     if cn_is_class {
+                        class_typed = true;
                         self.record_local_class_type(&d.name.name, cn);
                         if self.var_class_types.get(d.name.name.as_str()) != Some(cn) {
-                            class_metadata!(
-                                self.var_class_types,
-                                insert(d.name.name.clone(), cn.clone())
-                            );
+                            self.var_class_types.insert(d.name.name.clone(), cn.clone());
                         }
                         // A typedef'd local (e.g. `table_q_t rq` where
                         // `table_q_t = shared#(Foo[$])`) resolves to
@@ -1896,10 +2059,7 @@ impl Simulator {
                             } else if let Some((_, Some(ta))) =
                                 self.resolve_typeref_class_with_type_args(name)
                             {
-                                class_metadata!(
-                                    self.var_type_args,
-                                    insert(d.name.name.clone(), ta)
-                                );
+                                self.var_type_args.insert(d.name.name.clone(), ta);
                             }
                         }
                     } else if self.resolve_type_param_binding(cn).is_some() {
@@ -1920,11 +2080,22 @@ impl Simulator {
                         // `$cast(cb, ...)` assignment and any later
                         // `new()` could not resolve CB, and the return
                         // value came back null to the caller.
+                        class_typed = true;
                         self.record_local_class_type(&d.name.name, cn);
-                        class_metadata!(
-                            self.var_class_types,
-                            insert(d.name.name.clone(), cn.clone())
-                        );
+                        self.var_class_types.insert(d.name.name.clone(), cn.clone());
+                    }
+                }
+                // §6.21: a local of no class type hides a same-named class
+                // local of an enclosing frame or block (a forked block's
+                // `int x` beside its parent's `C x`): the class type recorded
+                // for the name in this frame's overlay and the shared table
+                // is not this declaration's.
+                if !class_typed {
+                    if let Some((c, _)) = self.local_type_stack.last_mut() {
+                        c.remove(d.name.name.as_str());
+                    }
+                    if self.var_class_types.contains_key(d.name.name.as_str()) {
+                        self.var_class_types.remove(&d.name.name);
                     }
                 }
                 // Record a parameterized local's declared `#(...)` type
@@ -1942,22 +2113,19 @@ impl Simulator {
                     _ => None,
                 };
                 if let Some(ta) = self.scoped_class_type_args(data_type) {
-                    class_metadata!(self.var_type_args, insert(d.name.name.clone(), ta));
+                    self.var_type_args.insert(d.name.name.clone(), ta);
                 } else if let crate::ast::types::DataType::TypeReference { type_args, .. } =
                     data_type
                 {
                     if !type_args.is_empty() {
-                        class_metadata!(
-                            self.var_type_args,
-                            insert(d.name.name.clone(), type_args.clone())
-                        );
+                        self.var_type_args.insert(d.name.name.clone(), type_args.clone());
                     } else if let Some(ta) = resolved_ta {
-                        class_metadata!(self.var_type_args, insert(d.name.name.clone(), ta));
+                        self.var_type_args.insert(d.name.name.clone(), ta);
                     } else {
-                        class_metadata!(self.var_type_args, remove(&d.name.name));
+                        self.var_type_args.remove(&d.name.name);
                     }
                 } else {
-                    class_metadata!(self.var_type_args, remove(&d.name.name));
+                    self.var_type_args.remove(&d.name.name);
                 }
                 // §15.3/§15.4: record a mailbox/semaphore-typed local so
                 // a later separate `name = new(bound)` allocates the right
@@ -1969,13 +2137,10 @@ impl Simulator {
                     .and_then(|t| self.builtin_container_kind(t))
                 {
                     Some(k) => {
-                        class_metadata!(
-                            self.var_container_types,
-                            insert(d.name.name.clone(), k.to_string())
-                        );
+                        self.var_container_types.insert(d.name.name.clone(), k.to_string());
                     }
                     None => {
-                        class_metadata!(self.var_container_types, remove(&d.name.name));
+                        self.var_container_types.remove(&d.name.name);
                     }
                 }
                 // LRM §6.19.6: track typedef-typed locals so
@@ -2010,10 +2175,7 @@ impl Simulator {
                         || self.module.typedef_types.contains_key(&tn)
                     {
                         if self.var_typedef_types.get(d.name.name.as_str()) != Some(&tn) {
-                            class_metadata!(
-                                self.var_typedef_types,
-                                insert(d.name.name.clone(), tn.clone())
-                            );
+                            self.var_typedef_types.insert(d.name.name.clone(), tn.clone());
                         }
                         // Record the frame-scoped typedef too so a
                         // method-local enum type is resolvable without
@@ -2049,9 +2211,9 @@ impl Simulator {
                 }
                 // Skip aggregates: arrays/queues/assoc are not persisted.
                 if !d.dimensions.is_empty()
-                    || self.module.arrays.contains_key(nm)
-                    || self.module.dynamic_arrays.contains(nm)
-                    || self.module.associative_arrays.contains_key(nm)
+                    || self.has_array_entry(nm)
+                    || self.has_dynamic_array(nm)
+                    || self.has_assoc_entry(nm)
                 {
                     continue;
                 }
@@ -2080,7 +2242,7 @@ impl Simulator {
                 // their existing per-call storage semantics and must
                 // not be intercepted.
                 if !self.string_signals.contains(nm.as_str())
-                    && !self.module.arrays.contains_key(nm.as_str())
+                    && !self.has_array_entry(nm.as_str())
                 {
                     if let Some(&b0) = nm.as_bytes().first() {
                         self.static_local_first[b0 as usize] = true;
@@ -2141,18 +2303,18 @@ impl Simulator {
                 }
                 if is_signed {
                     if !self.signed_signals.contains(d.name.name.as_str()) {
-                        class_metadata!(self.signed_signals, insert(d.name.name.clone()));
+                        self.signed_signals.insert(d.name.name.clone());
                     }
                 } else {
-                    class_metadata!(self.signed_signals, remove(&d.name.name));
+                    self.signed_signals.remove(&d.name.name);
                 }
                 if is_real {
-                    class_metadata!(self.real_signals, insert(d.name.name.clone()));
+                    self.real_signals.insert(d.name.name.clone());
                 } else {
-                    class_metadata!(self.real_signals, remove(&d.name.name));
+                    self.real_signals.remove(&d.name.name);
                 }
                 if is_string {
-                    class_metadata!(self.string_signals, insert(d.name.name.clone()));
+                    self.string_signals.insert(d.name.name.clone());
                 } else {
                     self.forget_string_flag(&d.name.name);
                 }
@@ -2160,7 +2322,7 @@ impl Simulator {
                 if let Some(frame) = self.local_stack.last_mut() {
                     frame.insert(d.name.name.clone(), v);
                 } else {
-                    self.signals.insert(d.name.name.clone(), v);
+                    self.sig_insert(d.name.name.clone(), v);
                 }
             }
         } else {
@@ -2189,20 +2351,26 @@ impl Simulator {
                 .iter()
                 .all(|d| matches!(d, UD::Associative { .. }))
         {
-            let name = if matches!(lifetime, Some(crate::ast::types::Lifetime::Static)) {
+            let static_sk = if matches!(lifetime, Some(crate::ast::types::Lifetime::Static)) {
+                self.static_local_collection_key(&d.name.name)
+            } else {
+                None
+            };
+            let name = if let Some(sk) = &static_sk {
+                self.bind_local_dyn(&d.name.name, sk.clone());
+                self.finish_static_local_dyn(&d.name.name, sk);
+                if !self.static_task_init.insert(sk.clone()) {
+                    return true;
+                }
+                sk.clone()
+            } else if matches!(lifetime, Some(crate::ast::types::Lifetime::Static)) {
                 d.name.name.clone()
             } else {
                 self.declare_local_dyn(&d.name.name)
             };
             self.register_coll_name(&name, StructCollKind::Dynamic, w, false);
-            class_metadata!(
-                self.module.var_decl_types,
-                insert(name.clone(), data_type.clone())
-            );
-            class_metadata!(
-                self.dynamic_assoc_dims,
-                insert(name.clone(), dims[1..].to_vec())
-            );
+            self.module.var_decl_types.insert(name.clone(), data_type.clone());
+            self.dynamic_assoc_dims.insert(name.clone(), dims[1..].to_vec());
             self.clear_dynamic_assoc_rows(&name, 0);
             self.set_queue_size(&name, 0);
             if let Some(init) = &d.init
@@ -2236,7 +2404,19 @@ impl Simulator {
             return false;
         };
         let bare = d.name.name.clone();
-        let name = if matches!(lifetime, Some(crate::ast::types::Lifetime::Static)) {
+        let static_sk = if matches!(lifetime, Some(crate::ast::types::Lifetime::Static)) {
+            self.static_local_collection_key(&bare)
+        } else {
+            None
+        };
+        let name = if let Some(sk) = &static_sk {
+            self.bind_local_dyn(&bare, sk.clone());
+            self.finish_static_local_dyn(&bare, sk);
+            if !self.static_task_init.insert(sk.clone()) {
+                return true;
+            }
+            sk.clone()
+        } else if matches!(lifetime, Some(crate::ast::types::Lifetime::Static)) {
             bare
         } else {
             self.declare_local_dyn(&bare)
@@ -2244,22 +2424,13 @@ impl Simulator {
         self.adopt_local_shape(&name);
         match shape.len() {
             1 => {
-                class_metadata!(
-                    self.module.arrays,
-                    insert(name.clone(), (shape[0].0, shape[0].1, w))
-                );
+                self.module.arrays.insert(name.clone(), (shape[0].0, shape[0].1, w));
             }
             2 => {
-                class_metadata!(
-                    self.module.arrays_2d,
-                    insert(name.clone(), (shape[0], shape[1], w))
-                );
+                self.module.arrays_2d.insert(name.clone(), (shape[0], shape[1], w));
             }
             _ => {
-                class_metadata!(
-                    self.module.arrays_nd,
-                    insert(name.clone(), (shape.clone(), w))
-                );
+                self.module.arrays_nd.insert(name.clone(), (shape.clone(), w));
             }
         }
         let assoc_key = match &dims[k] {
@@ -2289,34 +2460,31 @@ impl Simulator {
             elems.push(en.clone());
             // A fresh declaration: drop what a prior frame's same-named
             // local left behind.
-            for key in self.signals.keys_with_elem_prefix(&format!("{}[", en)) {
-                self.signals.remove(&key);
+            for key in self.sig_keys_with_elem_prefix(&format!("{}[", en)) {
+                self.sig_remove(&key);
             }
             match assoc_key {
                 Some(is_str) => {
                     if let Some(index) = key_info.0 {
-                        class_metadata!(self.module.assoc_index_widths, insert(en.clone(), index));
+                        self.module.assoc_index_widths.insert(en.clone(), index);
                     }
                     if let Some(key_type) = &key_info.1 {
-                        class_metadata!(
-                            self.module.assoc_key_type_names,
-                            insert(en.clone(), key_type.clone())
-                        );
+                        self.module.assoc_key_type_names.insert(en.clone(), key_type.clone());
                     }
-                    class_metadata!(self.module.assoc_elem_widths, insert(en.clone(), w));
-                    class_metadata!(self.module.associative_arrays, insert(en, is_str));
+                    self.module.assoc_elem_widths.insert(en.clone(), w);
+                    self.module.associative_arrays.insert(en, is_str);
                 }
                 None => {
-                    class_metadata!(self.module.dynamic_arrays, insert(en.clone()));
-                    class_metadata!(self.module.arrays, insert(en.clone(), (0, 63, w)));
+                    self.module.dynamic_arrays.insert(en.clone());
+                    self.module.arrays.insert(en.clone(), (0, 63, w));
                     self.set_queue_size(&en, 0);
                 }
             }
         }
         if name.starts_with('@') {
-            class_metadata!(self.local_coll_elems, insert(name.clone(), elems));
+            self.local_coll_elems.insert(name.clone(), elems);
         }
-        class_metadata!(self.module.var_decl_types, insert(name, data_type.clone()));
+        self.module.var_decl_types.insert(name, data_type.clone());
         true
     }
 

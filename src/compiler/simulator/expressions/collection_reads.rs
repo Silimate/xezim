@@ -68,21 +68,20 @@ impl Simulator {
         parts.reverse();
         let mut name = parts.join(".");
         // Match the ordinary array reader's absolute-then-instance lookup.
-        if !self.module.arrays.contains_key(&name) {
+        if !self.has_array_entry(&name) {
             name = self.hint_scoped(&name)?;
         }
         let parent = name.rsplit_once('.')?.0;
         if self.instance_by_path(parent).is_none()
             || !self.module.var_decl_types.contains_key(&name)
-            || self.module.dynamic_arrays.contains(&name)
-            || self.module.queue_vars.contains(&name)
-            || self.module.associative_arrays.contains_key(&name)
-            || self.module.arrays_2d.contains_key(&name)
-            || self.module.arrays_nd.contains_key(&name)
+            || self.has_dynamic_array(&name)
+            || self.has_queue_var(&name)
+            || self.has_assoc_entry(&name)
+            || self.has_array_2d_or_nd(&name)
         {
             return None;
         }
-        let width = self.module.arrays.get(&name)?.2.max(1);
+        let width = self.array_bounds_opt(&name)?.2.max(1);
         let &(first, lo, hi) = self.array_first_id.get(name.as_str())?;
         // Evaluate the selector only after binding succeeds, exactly once.
         // Use the same invalid-index and packed-arena handling as the
@@ -118,7 +117,7 @@ impl Simulator {
         let (h, selectors) = Self::index_chain(expr)?;
         let [seg] = h.path.as_slice() else { return None };
         let store = self.dyn_name_lookup(&seg.name.name)?;
-        if !(self.module.queue_vars.contains(store) || self.module.dynamic_arrays.contains(store)
+        if !(self.has_queue_var(store) || self.has_dynamic_array(store)
             || self.is_associative_array(store))
             || self.coll_shape_at(store).is_some_and(|(shape, _)| shape.dims.len() != 1)
         {
@@ -131,7 +130,7 @@ impl Simulator {
         let remaining: u32 = dims[packed.len()..].iter().map(|(a,b)| a.abs_diff(*b) as u32 + 1).product();
         let dims = dims.clone();
         let store = store.to_owned();
-        let has_bound = self.module.dynamic_arrays.contains(&store)
+        let has_bound = self.has_dynamic_array(&store)
             && Self::expr_contains_dollar(row);
         if has_bound {
             self.dollar_bound.push(self.get_queue_size(&store) as i64 - 1);
@@ -150,6 +149,170 @@ impl Simulator {
             Some((lo, w)) => elem.range_select((lo + w - 1) as usize, lo as usize),
             None => Value::new(remaining),
         })
+    }
+
+    pub(in crate::compiler::simulator) fn expr_root_is_frame_local(&self, mut expr: &Expression) -> bool {
+        while let ExprKind::Index { expr: inner, .. } = &expr.kind {
+            expr = inner.as_ref();
+        }
+        if let ExprKind::Ident(h) = &expr.kind
+            && h.path.len() == 1
+        {
+            let root = &h.path[0].name.name;
+            return self.frame_scalar_shadows(root)
+                || self.dyn_name_lookup(root).is_some()
+                || self
+                    .formal_dyn
+                    .last()
+                    .is_some_and(|f| f.iter().any(|(n, _)| n == root));
+        }
+        false
+    }
+
+    pub(in crate::compiler::simulator) fn extra_fixed_oob_elem_read(
+        &mut self,
+        expr: &Expression,
+        first_row: Option<&str>,
+        ctx_width: u32,
+    ) -> Option<Value> {
+        if !self.has_extra_class_colls
+            || self.heap.len() <= 1
+            || self.expr_root_is_frame_local(expr)
+        {
+            return None;
+        }
+        if let Some(row) = first_row
+            && let Some(v) = self.extra_fixed_oob_row_default(row, 1, ctx_width)
+        {
+            return Some(v);
+        }
+        if first_row.is_some() {
+            return None;
+        }
+        let mut cur = expr;
+        let mut outer_count = 1usize;
+        while let ExprKind::Index { expr: inner, .. } = &cur.kind {
+            cur = inner.as_ref();
+            outer_count += 1;
+            if let Some(row) = self.coll_elem_expr_key(cur) {
+                return self.extra_fixed_oob_row_default(&row, outer_count, ctx_width);
+            }
+        }
+        None
+    }
+
+    pub(in crate::compiler::simulator) fn extra_fixed_oob_row_default(
+        &self,
+        row: &str,
+        outer_count: usize,
+        ctx_width: u32,
+    ) -> Option<Value> {
+        let (h_str, after_hash) = row.split_once('#')?;
+        let handle_id: usize = h_str.parse().ok()?;
+        let open = after_hash.find('[')?;
+        let prop = &after_hash[..open];
+        let inst = self.heap.get(handle_id)?.as_ref()?;
+        let ec = inst.collections.as_deref()?.extra.get(prop)?;
+        let mut indices = Vec::new();
+        let mut rest = &after_hash[open..];
+        while let Some(tail) = rest.strip_prefix('[') {
+            let close = tail.find(']')?;
+            indices.push(&tail[..close]);
+            rest = &tail[close + 1..];
+        }
+        if !rest.is_empty() {
+            return None;
+        }
+        if ec.kind == Some(StructCollKind::Fixed) {
+            let total_dims = ec.fixed_dims.len() + ec.tail_levels.len();
+            let total_indices = indices.len() + outer_count;
+            if total_indices < total_dims {
+                return None;
+            }
+            let fixed_checked = ec.fixed_dims.len().min(indices.len());
+            let oob = ec.fixed_dims[..fixed_checked]
+                .iter()
+                .enumerate()
+                .any(|(d, &(lo, hi))| match indices[d].parse::<i64>() {
+                    Ok(v) => v < lo || v > hi,
+                    Err(_) => true,
+                });
+            if !oob {
+                return None;
+            }
+            let mut sample = format!("{handle_id}#{prop}");
+            for &(lo, _) in &ec.fixed_dims {
+                use std::fmt::Write;
+                let _ = write!(sample, "[{lo}]");
+            }
+            let def = self.assoc_type_default(&sample, ctx_width);
+            return Some(if total_indices > total_dims {
+                def.range_select(0, 0)
+            } else {
+                def
+            });
+        }
+        if ec.rows_external
+            && !ec.tail_levels.is_empty()
+            && matches!(ec.kind, Some(StructCollKind::Dynamic | StructCollKind::Queue))
+        {
+            let total_dims = 1 + ec.tail_levels.len();
+            let total_indices = indices.len() + outer_count;
+            if total_indices < total_dims {
+                return None;
+            }
+            let mut oob = match indices.first().and_then(|s| s.parse::<u64>().ok()) {
+                Some(i) => i >= ec.seq_len_raw(),
+                None => true,
+            };
+            if !oob && indices.len() > 1 {
+                let mut sub_rel = format!("{prop}[{}]", indices[0]);
+                for d in 1..indices.len() {
+                    let Some(tail) = ec.tail_levels.get(d - 1) else {
+                        break;
+                    };
+                    match tail {
+                        super::class_state::ExtraTailLevel::Fixed { lo, hi } => {
+                            let (l, h) = ((*lo).min(*hi), (*lo).max(*hi));
+                            if indices[d]
+                                .parse::<i64>()
+                                .is_err_and(|_| true)
+                                || !indices[d]
+                                    .parse::<i64>()
+                                    .is_ok_and(|v| (l..=h).contains(&v))
+                            {
+                                oob = true;
+                                break;
+                            }
+                        }
+                        super::class_state::ExtraTailLevel::Dynamic
+                        | super::class_state::ExtraTailLevel::Queue { .. } => {
+                            let sub_len = inst
+                                .extra_coll(&sub_rel)
+                                .map_or(0, super::class_state::ExtraCollection::seq_len_raw);
+                            if !indices[d].parse::<u64>().is_ok_and(|i| i < sub_len) {
+                                oob = true;
+                                break;
+                            }
+                        }
+                        super::class_state::ExtraTailLevel::Assoc { .. } => break,
+                    }
+                    use std::fmt::Write;
+                    let _ = write!(sub_rel, "[{}]", indices[d]);
+                }
+            }
+            if !oob {
+                return None;
+            }
+            let sample = format!("{handle_id}#{prop}");
+            let def = self.assoc_type_default(&sample, ctx_width);
+            return Some(if total_indices > total_dims {
+                def.range_select(0, 0)
+            } else {
+                def
+            });
+        }
+        None
     }
 
     pub(in crate::compiler::simulator) fn assoc_type_default(&self, name: &str, ctx_width: u32) -> Value {
@@ -198,7 +361,7 @@ impl Simulator {
             }
             return v;
         }
-        if let Some(sv) = self.signals.get(&elem_name) {
+        if let Some(sv) = self.sig_get(&elem_name) {
             let mut v = sv.clone();
             if self.signed_signals.contains(&elem_name) {
                 v.is_signed = true;
@@ -242,7 +405,7 @@ impl Simulator {
                 }
                 return v;
             }
-            if let Some(sv) = self.signals.get(&elem_name) {
+            if let Some(sv) = self.sig_get(&elem_name) {
                 let mut v = sv.clone();
                 if self.signed_signals.contains(&elem_name) {
                     v.is_signed = true;
@@ -267,8 +430,12 @@ impl Simulator {
             if self.is_string_collection(&name) {
                 return Value::from_string("");
             }
-            if let Some(ew) = self.module.arrays.get(&*name).map(|a| a.2) {
-                return Value::new(ew.max(1));
+            if let Some(ew) = self.array_bounds_opt(&*name).map(|a| a.2) {
+                return if self.module.two_state_signals.contains(&*name) {
+                    Value::zero(ew.max(1))
+                } else {
+                    Value::new(ew.max(1))
+                };
             }
         }
         // §7.9 / §7.10.4: an element of a queue or dynamic
@@ -286,7 +453,7 @@ impl Simulator {
         // takes, so the element type still decides the default
         // (x / 0 / null / "").
         let out_of_range = !self.is_associative_array(&name)
-            && self.module.dynamic_arrays.contains(&*name)
+            && self.has_dynamic_array(&*name)
             && idx_val
                 .to_i64()
                 .is_none_or(|i| i < 0 || i as u64 >= self.get_queue_size(&store_name));
@@ -298,16 +465,25 @@ impl Simulator {
         // every element, silently corrupting reads.
         if !self.is_associative_array(&name) {
             if let Some(&(first_id, lo, hi)) = self.array_first_id.get(name) {
-                // §7.4.6: SIGNED index — negative-lo arrays.
-                // §11.5.1: an x/z index reads an all-x element.
+                // §7.4.5 / §11.5.1: an x/z index reads 0 for 2-state elements
+                // and all-x for 4-state elements.
                 let Some(idx) = idx_val.to_index() else {
-                    let ew = self
-                        .module
-                        .arrays
-                        .get(&*name)
+                    if let Some(v) = self.coll_missing_elem_value(&name) {
+                        return v;
+                    }
+                    let ew = self.array_bounds_opt(&*name)
                         .map(|a| a.2)
                         .unwrap_or(ctx_width.max(1));
-                    return Value::new(ew.max(1));
+                    let is_ts = self
+                        .signal_two_state
+                        .get(first_id)
+                        .copied()
+                        .unwrap_or_else(|| self.module.two_state_signals.contains(&*name));
+                    return if is_ts {
+                        Value::zero(ew.max(1))
+                    } else {
+                        Value::new(ew.max(1))
+                    };
                 };
                 if !out_of_range && idx >= lo && idx <= hi {
                     let eid = first_id + (idx - lo) as usize;
@@ -327,8 +503,8 @@ impl Simulator {
                 // §7.4.6 / Table 7-1: an invalid fixed-array
                 // index yields the element type's default,
                 // fitted to its width and signedness.
-                if !self.module.dynamic_arrays.contains(&*name) {
-                    if let Some(ew) = self.module.arrays.get(&*name).map(|a| a.2) {
+                if !self.has_dynamic_array(&*name) {
+                    if let Some(ew) = self.array_bounds_opt(&*name).map(|a| a.2) {
                         return self
                             .assoc_missing_elem_value(&name)
                             .unwrap_or_else(|| Value::new(ew.max(1)));
@@ -360,7 +536,7 @@ impl Simulator {
         let cell = if out_of_range {
             None
         } else {
-            self.signals.get(&elem_name).cloned()
+            self.sig_get(&elem_name).cloned()
         };
         let mut v = if let Some(sv) = cell {
             sv

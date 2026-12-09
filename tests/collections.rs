@@ -13,6 +13,8 @@
 
 #[path = "collections/bounded_class_queues.rs"]
 mod bounded_class_queues;
+#[path = "collections/vcd_queue_pop_front_fast_path.rs"]
+mod vcd_queue_pop_front_fast_path;
 #[path = "collections/struct_copy_selector.rs"]
 mod struct_copy_selector;
 
@@ -98,6 +100,8 @@ mod multidim_assoc_array;
 mod nested_assoc_entries;
 #[path = "collections/nested_assoc_under_outer_dim.rs"]
 mod nested_assoc_under_outer_dim;
+#[path = "collections/nested_assoc_row_copy.rs"]
+mod nested_assoc_row_copy;
 #[path = "collections/noparen_array_methods.rs"]
 mod noparen_array_methods;
 #[path = "collections/pp_queue_slice.rs"]
@@ -359,6 +363,10 @@ mod unpacked_concat_fixed_row;
 mod unpacked_row_pattern_store;
 #[path = "collections/unpacked_row_pattern_followups.rs"]
 mod unpacked_row_pattern_followups;
+#[path = "collections/unpacked_row_whole_array_store.rs"]
+mod unpacked_row_whole_array_store;
+#[path = "collections/unpacked_row_nd_array_store.rs"]
+mod unpacked_row_nd_array_store;
 
 #[path = "collections/concat_actual_queue_formal.rs"]
 mod concat_actual_queue_formal;
@@ -446,3 +454,9 @@ mod dynamic_row_input_foreach;
 
 #[path = "collections/compiled_dyn_elem_store.rs"]
 mod compiled_dyn_elem_store;
+#[path = "collections/collection_stream.rs"]
+mod collection_stream;
+#[path = "collections/class_collection_stream_ranges.rs"]
+mod class_collection_stream_ranges;
+#[path = "collections/stream_unpack_range_past_stream.rs"]
+mod stream_unpack_range_past_stream;

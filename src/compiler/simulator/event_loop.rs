@@ -316,7 +316,7 @@ impl Simulator {
     /// POST-NBA r (one cycle "early" vs the reference simulator; the exact
     /// checker/BFM divergence shape of the rptr race-through report).
     pub(super) fn drain_inactive_pre_nba(&mut self) {
-        self.drain_active_driver_updates();
+        self.drain_active_delayed_updates();
         let mut fuel = 1000u32;
         // §9.2: a `#0` continuation's write happens AFTER this slot's edge
         // detection; without recording it for the rescan drain, the caller
@@ -342,7 +342,7 @@ impl Simulator {
             if self.dirty_any {
                 self.settle_combinatorial();
             }
-            self.drain_active_driver_updates();
+            self.drain_active_delayed_updates();
         }
         self.in_edge_cont = __prev_edge_cont;
         // Re-detect the recorded positions NOW, against the still-pre-write
@@ -1122,8 +1122,26 @@ impl Simulator {
         }
     }
 
-    /// Source file of the running process's module (memoized per process).
+    /// Source file of the module whose code is executing: the running
+    /// process's module (memoized per process), or, for code that runs
+    /// outside its own process, the module `current_module_def` names.
     pub(super) fn current_src_file(&mut self) -> Option<u32> {
+        // An edge block, a settle entry and a subroutine dispatched into
+        // another instance run outside any process of their own, so
+        // `current_pid` is whatever ran last: an immediate assertion in a
+        // submodule's `always` block took that process's file and mapped
+        // its offset into it. Their dispatchers install the executing
+        // scope as `timescale_scope_override` (or the task frame's scope),
+        // the same source `current_module_def` reads for §20.3.
+        if self.timescale_scope_override.is_some()
+            || self
+                .task_cleanup
+                .last()
+                .is_some_and(|c| c.frame_scope_hint.is_some())
+        {
+            let def = self.current_module_def();
+            return self.module.src_file_of_module.get(def).copied();
+        }
         let pid = self.current_pid;
         if let Some(&f) = self.pid_src_file.get(&pid) {
             return f;
@@ -1148,7 +1166,7 @@ impl Simulator {
             {
                 let obj = self.this_stack.last().copied().flatten();
                 let obj = obj.and_then(|h| self.heap.get(h)).and_then(|o| o.as_ref());
-                (2, obj.map_or("", |o| o.creation_scope.as_str()))
+                (2, obj.map_or("", |o| o.creation_scope()))
             }
             None => (0, self.running_instance_scope()),
         };
@@ -1982,7 +2000,8 @@ impl Simulator {
             eprintln!("[sched] t={} +--- tick ---", self.time);
         }
 
-        if self.apply_delayed_updates() {
+        let vpi_applied = !self.vpi_puts.is_empty() && self.apply_due_vpi_puts();
+        if self.apply_delayed_updates() || vpi_applied {
             self.settle_combinatorial();
             non_clock_change = true;
         }
@@ -2014,6 +2033,7 @@ impl Simulator {
                 iters, self.time, has_active
             );
         }
+        let mut put_passes = 0;
         loop {
             while self.event_queue.next_time() == Some(self.time) {
                 if self.finished || self.zero_delay_defer_pending {
@@ -2122,7 +2142,7 @@ impl Simulator {
             // slave's `wait(state!=BEGIN_RESP)` wakes on the clobbered value).
             // The end-of-tick fixpoint alone is too late: the `#0` resume has
             // already committed the overwrite by then.
-            self.drain_active_driver_updates();
+            non_clock_change |= self.drain_active_delayed_updates();
             // The drain settles the continuous assignments (`assign c2 = clk;`
             // follows a clock there) and runs the waiters it releases. Both are
             // changes to signals other than the toggled clocks, so the slot's
@@ -2135,6 +2155,14 @@ impl Simulator {
             self.drain_condition_waiters(true, false);
             if (dirty && !self.dirty_any) || self.late_resume_epoch != epoch {
                 non_clock_change = true;
+            }
+            // §4.4.2.3: a resumed waiter can queue a zero-delay VPI put.
+            // Finish that Active work before resuming any Inactive #0.
+            if self.vpi_put_due() {
+                if !self.continue_vpi_put_pass(&mut put_passes) {
+                    break;
+                }
+                continue;
             }
             if self.promote_inactive_to_active() && self.event_queue.next_time() == Some(self.time)
             {
@@ -2185,7 +2213,7 @@ impl Simulator {
         if self.time == 0 && !self.pending_t0_triggers.is_empty() {
             let evs = std::mem::take(&mut self.pending_t0_triggers);
             for ev in evs {
-                self.fire_named_event(&ev);
+                self.fire_canon_event(&ev);
             }
         }
         // §23.3.3: a time-0 port or alias update the active loop above did
@@ -2308,6 +2336,12 @@ impl Simulator {
             return;
         }
 
+        // §4.4.2: a put queued by post-NBA edges or callbacks belongs
+        // to this slot's Active region, before Observed.
+        if self.vpi_put_due() {
+            return;
+        }
+
         // LRM §4.4 region ordering — observed runs after the NBA region
         // has settled but BEFORE the postponed region (which is where
         // $strobe and $monitor live). No-op when no probes are registered.
@@ -2366,6 +2400,9 @@ impl Simulator {
         }
         self.fire_vpi_synch_cbs();
         if self.finished {
+            return;
+        }
+        if self.vpi_put_due() {
             return;
         }
         self.check_monitor();
@@ -3368,6 +3405,12 @@ impl Simulator {
         );
         chatter!("[PROF] vm_direct_calls={}", self.vm_direct_calls);
         chatter!("[PROF] queue_elem_moves={}", self.queue_elem_moves);
+        chatter!(
+            "[PROF] sva_site_visits={} sva_event_evals={} sva_guard_evals={}",
+            self.sva_edge_counts[0],
+            self.sva_edge_counts[1],
+            self.sva_edge_counts[2]
+        );
         chatter!(
             "[PROF] timing_conds compiled={} interpreted={}",
             self.timing_cond_evals[0],

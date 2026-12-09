@@ -676,6 +676,7 @@ impl Simulator {
     fn vpi_same_time_work(&self) -> bool {
         self.dirty_any
             || self.event_queue.next_time() == Some(self.time)
+            || self.next_vpi_put_time().is_some_and(|tick| tick <= self.time)
             || !self.nba_fast.is_empty()
             || !self.nba_queue.is_empty()
             || !self.inactive_queue.is_empty()
@@ -802,6 +803,7 @@ impl Simulator {
         let now = self.time;
         let due = |s: &BTreeSet<(u64, u64)>| s.first().is_some_and(|&(t, _)| t <= now);
         let mut rounds = 0u32;
+        let mut put_passes = 0;
         // A slot that never settles (a zero-delay spinner) is left to the
         // event loop's livelock handling once the loop gives up.
         while self.sva_owed
@@ -831,8 +833,15 @@ impl Simulator {
                 if self.finished || self.zero_delay_defer_pending {
                     break;
                 }
-                self.drain_active_driver_updates();
+                work |= self.drain_active_delayed_updates();
                 self.drain_condition_waiters(true, false);
+                // §4.4.2.3: finish puts queued by resumed waiters in Active.
+                if self.vpi_put_due() {
+                    if !self.continue_vpi_put_pass(&mut put_passes) {
+                        break;
+                    }
+                    continue;
+                }
                 if self.event_queue.next_time() == Some(now) {
                     continue;
                 }
@@ -904,9 +913,9 @@ impl Simulator {
         .min()
     }
 
-    /// Does a simulation-time callback still need the scheduler to run?
+    /// Can a timed VPI operation still need the scheduler to run?
     pub(super) fn vpi_timed_future(&self) -> bool {
-        self.next_vpi_cb_time().is_some()
+        !self.vpi_puts.is_empty() || self.next_vpi_cb_time().is_some()
     }
 
     /// cbAfterDelay due now (§38.36.2), in the first delta of its time.
@@ -1499,11 +1508,7 @@ fn vpi_watch_target(sim: &Simulator, h: &VpiHandle) -> Result<CbTarget, String> 
         VpiKind::Memory => {
             // §38.36.1: a change of any word; `index` names the word.
             let rel = vpi_strip_top(sim, &h.full_name).to_string();
-            let (lo, hi, _) = sim
-                .module
-                .arrays
-                .get(rel.as_str())
-                .copied()
+            let (lo, hi, _) = sim.array_bounds_opt(rel.as_str())
                 .ok_or("memory not found")?;
             let mut sigs = Vec::new();
             let mut last = Vec::new();
@@ -1858,6 +1863,7 @@ pub extern "C" fn xezim_vpi_control(operation: c_int, _arg: c_int, handle: *mut 
             sim.flush_file_writes();
             sim.finished = true;
             if operation == vpi::STOP {
+                sim.saw_stop = true;
                 sim.vpi_note_stop();
             }
             1

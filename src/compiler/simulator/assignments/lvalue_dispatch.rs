@@ -8,6 +8,23 @@ impl Simulator {
         lhs: &Expression,
         val: &Value,
     ) -> bool {
+        // §8.25: `p#(3)::SQ[2][1] = v` writes that specialization's store of
+        // a multi-dimensional static array.
+        if (matches!(
+            lhs.kind,
+            ExprKind::Index { .. } | ExprKind::RangeSelect { .. }
+        ) || matches!(&lhs.kind, ExprKind::MemberAccess { expr, .. }
+            if matches!(expr.kind, ExprKind::Index { .. } | ExprKind::RangeSelect { .. })))
+            && let Some((spec, flat)) = self.spec_static_nd_chain(lhs)
+        {
+            let saved = match spec {
+                Some(spec) => std::mem::replace(&mut self.current_spec, Some(spec)),
+                None => self.current_spec.clone(),
+            };
+            let changed = self.assign_value_inner(&flat, val);
+            self.current_spec = saved;
+            return changed;
+        }
         // #1108: an array member of an instance-array element, or a select
         // of it (`lane[0].nest[1][j] = v`).
         if matches!(
@@ -16,6 +33,15 @@ impl Simulator {
         ) && let Some(folded) = self.inst_array_member_canon(lhs)
         {
             return self.assign_value_inner(&folded, val);
+        }
+        // §8.23: `storage::depth = v`, `storage::arr[i] = v` in a method
+        // write the current object's declaration that `storage` sees.
+        if matches!(
+            lhs.kind,
+            ExprKind::Index { .. } | ExprKind::MemberAccess { .. }
+        ) && let Some(this_rel) = self.class_qualified_canon(lhs)
+        {
+            return self.assign_value_inner(&this_rel, val);
         }
         // §19.7 `cg.option.<name> = v` on a covergroup instance.
         let cg_opt = match &lhs.kind {
@@ -172,7 +198,7 @@ impl Simulator {
                 }
                 if let ExprKind::Ident(h) = &base.kind {
                     let qn = self.resolve_hier_name(h);
-                    if self.module.queue_vars.contains(&*qn) {
+                    if self.has_queue_var(&*qn) {
                         let name = qn.into_owned();
                         if self.prepare_sequence_write(&name, &iv).is_none() {
                             return false;
@@ -215,11 +241,11 @@ impl Simulator {
                 .heap
                 .get(h)
                 .and_then(|o| o.as_ref())
-                .is_some_and(|inst| inst.properties.contains_key(&member))
+                .is_some_and(|inst| inst.contains_prop(&member))
         {
             let fitted = self.fit_class_prop(h, &member, val);
             if let Some(Some(inst)) = self.heap.get_mut(h) {
-                inst.properties.insert(member, fitted);
+                inst.write_prop(&member, fitted);
                 return true;
             }
         }
@@ -275,6 +301,33 @@ impl Simulator {
                     ) {
                         return ok;
                     }
+                    // §8.23: `Base::prop = val` inside a derived method writes
+                    // the inherited (possibly shadowed) non-static property on `this`.
+                    if self.module.classes.contains_key(&obj)
+                        && let Some(Some(this_h)) = self.this_stack.last().copied()
+                        && this_h != 0
+                        && self.heap.get(this_h).and_then(|o| o.as_ref()).is_some_and(|inst| {
+                            inst.class_name.as_str() == obj.as_str()
+                                || self.class_is_a(inst.class_name.as_str(), &obj)
+                        })
+                        && !self.member_is_static_prop(&obj, &prop)
+                    {
+                        let key = self
+                            .shadowed_prop_key_in(&obj, this_h, &prop)
+                            .unwrap_or_else(|| prop.clone());
+                        let holds = self
+                            .heap
+                            .get(this_h)
+                            .and_then(|o| o.as_ref())
+                            .is_some_and(|i| i.contains_prop(&key));
+                        if holds {
+                            let fitted = self.fit_class_prop(this_h, &key, val);
+                            if let Some(Some(inst)) = self.heap.get_mut(this_h) {
+                                inst.write_prop(&key, fitted);
+                                return true;
+                            }
+                        }
+                    }
                 }
                 let cn = if obj == "this" {
                     self.this_stack
@@ -283,7 +336,7 @@ impl Simulator {
                         .flatten()
                         .and_then(|h| self.heap.get(h))
                         .and_then(|o| o.as_ref())
-                        .map(|i| i.class_name.clone())
+                        .map(|i| i.class_name.to_string())
                 } else {
                     // A named reference was resolved above, by its
                     // declared type.
@@ -337,13 +390,13 @@ impl Simulator {
                     .is_some_and(|l| l.contains_key(&head));
                 let dotted = format!("{}.{}", head, field);
                 let dotted_signal = self.signal_name_to_id.contains_key(dotted.as_str())
-                    || self.signals.contains_key(&dotted);
+                    || self.sig_contains_key(&dotted);
                 if !is_local && !dotted_signal {
                     // §23.7: `<top>.<sig>` from a class method writes the top
                     // module's own variable (silently dropped before).
                     if head == self.module.name
                         && (self.signal_name_to_id.contains_key(field.as_str())
-                            || self.signals.contains_key(&field))
+                            || self.sig_contains_key(&field))
                     {
                         self.set_signal_value_by_name(&dotted, val.clone());
                         return true;
@@ -367,11 +420,11 @@ impl Simulator {
                                     .heap
                                     .get(h)
                                     .and_then(|o| o.as_ref())
-                                    .is_some_and(|inst| inst.properties.contains_key(&field));
+                                    .is_some_and(|inst| inst.contains_prop(&field));
                                 if holds {
                                     let fitted = self.fit_class_prop(h, &field, val);
                                     if let Some(Some(inst)) = self.heap.get_mut(h) {
-                                        inst.properties.insert(field, fitted);
+                                        inst.write_prop(&field, fitted);
                                         return true;
                                     }
                                 }
@@ -407,11 +460,11 @@ impl Simulator {
                             .heap
                             .get(h)
                             .and_then(|o| o.as_ref())
-                            .is_some_and(|inst| inst.properties.contains_key(&member.name));
+                            .is_some_and(|inst| inst.contains_prop(&member.name));
                         if holds {
                             let fitted = self.fit_class_prop(h, &member.name, val);
                             if let Some(Some(inst)) = self.heap.get_mut(h) {
-                                inst.properties.insert(member.name.clone(), fitted);
+                                inst.write_prop(&member.name, fitted);
                                 return true;
                             }
                         }
@@ -460,9 +513,17 @@ impl Simulator {
                 ),
                 _ => false,
             }
-            && let Some(r) = self.class_packed_elem_sel_write(lhs, val)
         {
-            return r;
+            let coerced;
+            let val_ref = if val.has_xz() && self.lvalue_class_prop_two_state(lhs) {
+                coerced = val.to_two_state();
+                &coerced
+            } else {
+                val
+            };
+            if let Some(r) = self.class_packed_elem_sel_write(lhs, val_ref) {
+                return r;
+            }
         }
         // §13.5.2: a write to an ALIASED `ref` formal writes THROUGH to the
         // caller's storage immediately, so concurrent observers of the actual
@@ -518,11 +579,11 @@ impl Simulator {
         if !self.local_stack.is_empty() {
             if let Some(key) = self.frame_leaf_key_of(lhs) {
                 let prev = self.frame_get(&key).cloned();
+                let is_sr = self.name_is_shortreal(&key);
                 let fitted = match prev.as_ref() {
-                    Some(p) if p.is_real && !val.is_real => Value::from_f64(val.to_f64()),
-                    Some(p) if !p.is_real && !val.is_real && p.width > 0 => val.resize_for_assign(p.width),
-                    Some(p) if !p.is_real && val.is_real => Self::real_into_slot(p, val.to_f64()),
-                    _ => val.clone(),
+                    Some(p) => self.fit_frame_leaf(&key, p, val),
+                    None if is_sr => Value::from_f64(val.to_f64() as f32 as f64),
+                    None => val.clone(),
                 };
                 let changed = prev.as_ref() != Some(&fitted);
                 // §13.5.2: a leaf of a `ref` struct formal aliased to the
@@ -658,25 +719,50 @@ impl Simulator {
                                 self.string_signals.contains(&s.name.name)
                                     || self.p_local_is_string(&s.name.name)
                             });
-                            let fitted = if !val.is_real && !is_str {
-                                if let Some(&target_w) = self.widths.get(&joined) {
-                                    if val.width != target_w || val.is_fill {
-                                        val.resize_for_assign(target_w)
+                            // §6.11.3, §10.7 (#1819): a subroutine-local struct,
+                            // formal, or return variable leaf carries a `<base>.`
+                            // marker in the frame; take width & signedness from
+                            // the leaf's typed slot value.
+                            let has_struct_marker = self.any_struct_formal_markers && !is_str && {
+                                let marker = format!("{}.", hier.path[0].name.name);
+                                self.local_stack[last_idx].contains_key(marker.as_str())
+                            };
+                            let fitted = if has_struct_marker
+                                && let Some(p) = self.local_stack[last_idx].get(&joined)
+                            {
+                                self.fit_frame_leaf(&joined, p, val)
+                            } else {
+                                let prev_is_real = self.local_stack[last_idx]
+                                    .get(&joined)
+                                    .is_some_and(|p| p.is_real);
+                                if prev_is_real && !is_str {
+                                    if self.name_is_shortreal(&joined) {
+                                        Value::from_f64(val.to_f64() as f32 as f64)
+                                    } else if !val.is_real {
+                                        Value::from_f64(val.to_f64())
                                     } else {
                                         val.clone()
                                     }
+                                } else if !val.is_real && !is_str {
+                                    if let Some(target_w) = self.width_get(&joined) {
+                                        if val.width != target_w || val.is_fill {
+                                            self.fit_member_cell(&joined, target_w, val)
+                                        } else {
+                                            val.clone()
+                                        }
+                                    } else {
+                                        val.clone()
+                                    }
+                                } else if val.is_real
+                                    && !is_str
+                                    && let Some(p) = self.local_stack[last_idx].get(&joined)
+                                    && !p.is_real
+                                {
+                                    // §6.12.2: a real into an integral leaf rounds.
+                                    Self::real_into_slot(p, val.to_f64())
                                 } else {
                                     val.clone()
                                 }
-                            } else if val.is_real
-                                && !is_str
-                                && let Some(p) = self.local_stack[last_idx].get(&joined)
-                                && !p.is_real
-                            {
-                                // §6.12.2: a real into an integral leaf rounds.
-                                Self::real_into_slot(p, val.to_f64())
-                            } else {
-                                val.clone()
                             };
                             self.local_stack[last_idx].insert(joined, fitted);
                             return true;
@@ -739,9 +825,7 @@ impl Simulator {
                             // locals are exempt (1024-bit internal packed
                             // text).
                             let is_str = self.p_local_is_string(name);
-                            let fitted = if prev_is_real && self.module.var_decl_types.get(name).is_some_and(|dt| matches!(
-                                self.resolve_dt_ref(dt), DataType::Real { kind: crate::ast::types::RealType::ShortReal, .. }
-                            )) {
+                            let fitted = if prev_is_real && self.name_is_shortreal(name) {
                                 Value::from_f64(val.to_f64() as f32 as f64)
                             } else if prev_is_real && !val.is_real && !is_str {
                                 // §6.12.2: an integral value assigned to a REAL
@@ -815,6 +899,9 @@ impl Simulator {
                     // Check 'this' properties
                     if let Some(Some(handle)) = self.this_stack.last() {
                         let handle = *handle;
+                        if handle == 0 && self.null_this_property_fault(0, name) {
+                            return false;
+                        }
                         // §8.10: a base method's write to a shadowed name must
                         // land in the base's own copy, or it silently leaks
                         // into the derived's.
@@ -825,11 +912,11 @@ impl Simulator {
                             .heap
                             .get(handle)
                             .and_then(|o| o.as_ref())
-                            .is_some_and(|i| i.properties.contains_key(&key));
+                            .is_some_and(|i| i.contains_prop(&key));
                         if holds {
                             let fitted = self.fit_class_prop(handle, &key, val);
                             if let Some(Some(instance)) = self.heap.get_mut(handle) {
-                                instance.properties.insert(key, fitted);
+                                instance.write_prop(&key, fitted);
                                 return true;
                             }
                         }
@@ -940,7 +1027,7 @@ impl Simulator {
                                             .heap
                                             .get(cur)
                                             .and_then(|o| o.as_ref())
-                                            .map(|inst| inst.class_name.clone());
+                                            .map(|inst| inst.class_name.to_string());
                                         if let Some(cn) = cn {
                                             if self.static_prop_key(&cn, &mname).is_some()
                                                 && self.class_static_set(&cn, &mname, val.clone())
@@ -951,7 +1038,7 @@ impl Simulator {
                                         if !done {
                                             let fitted = self.fit_class_prop(cur, &mname, val);
                                             if let Some(Some(inst)) = self.heap.get_mut(cur) {
-                                                inst.properties.insert(mname, fitted);
+                                                inst.write_prop(&mname, fitted);
                                                 done = true;
                                             }
                                         }
@@ -1057,7 +1144,7 @@ impl Simulator {
                                     .heap
                                     .get(cur_handle)
                                     .and_then(|o| o.as_ref())
-                                    .is_some_and(|inst| inst.properties.contains_key(member_name));
+                                    .is_some_and(|inst| inst.contains_prop(member_name));
                                 // id-collision-in-heap: the walk may reinterpret
                                 // the head's integral value as a heap handle
                                 // only when the head statically names a
@@ -1068,14 +1155,14 @@ impl Simulator {
                                 if holds && self.bare_name_is_class_channel(obj_name) {
                                     let fitted = self.fit_class_prop(cur_handle, member_name, val);
                                     if let Some(Some(inst)) = self.heap.get_mut(cur_handle) {
-                                        inst.properties.insert(member_name.clone(), fitted);
+                                        inst.write_prop(member_name, fitted);
                                         return true;
                                     }
                                 }
                                 break;
                             }
                             if let Some(Some(inst)) = self.heap.get(cur_handle) {
-                                if let Some(mval) = inst.properties.get(member_name) {
+                                if let Some(mval) = inst.read_prop(member_name) {
                                     cur_handle = mval.to_u64().unwrap_or(0) as usize;
                                 } else {
                                     break;
@@ -1100,13 +1187,17 @@ impl Simulator {
                     // there too; writing that copy loses the write at the next
                     // sync while every read uses the table (#568, §10.4.1).
                     if !self.signal_name_to_id.contains_key(dotted_name.as_str())
-                        && let Some(existing_val) = self.signals.get(&dotted_name).cloned()
+                        && let Some(existing_val) = self.sig_get(&dotted_name).cloned()
                     {
                         let w = existing_val.width;
-                        let is_real =
-                            self.real_signals.contains(&dotted_name) || existing_val.is_real;
+                        let is_sr = self.name_is_shortreal(&dotted_name);
+                        let is_real = is_sr
+                            || self.real_signals.contains(&dotted_name)
+                            || existing_val.is_real;
                         let mut resized = if is_real {
-                            if val.is_real {
+                            if is_sr {
+                                Value::from_f64(val.to_f64() as f32 as f64)
+                            } else if val.is_real {
                                 val.clone()
                             } else {
                                 Value::from_f64(val.to_f64())
@@ -1115,14 +1206,18 @@ impl Simulator {
                             // §6.12.2: round to the nearest, not truncate.
                             Self::real_to_int(val.to_f64(), w.max(1))
                         } else {
-                            val.resize_for_assign(w)
+                            let mut r = val.resize_for_assign(w);
+                            if r.has_xz() && self.name_is_two_state(&dotted_name) {
+                                r = r.to_two_state();
+                            }
+                            r
                         };
                         resized.is_signed = self.signed_signals.contains(&dotted_name);
                         let changed = existing_val != resized;
                         if changed {
                             self.mark_dirty(&dotted_name);
                         }
-                        self.signals.insert(dotted_name, resized);
+                        self.sig_insert(dotted_name, resized);
                         return changed;
                     }
                 }
@@ -1211,9 +1306,12 @@ impl Simulator {
                     || hier
                         .path
                         .last()
-                        .is_some_and(|s| self.string_signals.contains(&s.name.name));
+                        .is_some_and(|s| self.string_signals.contains(&s.name.name))
+                    || self.member_text_overflows(&name, width, val);
                 let mut resized = if is_real {
-                    if val.is_real {
+                    if self.name_is_shortreal(&name) {
+                        Value::from_f64(val.to_f64() as f32 as f64)
+                    } else if val.is_real {
                         val.clone()
                     } else {
                         Value::from_f64(val.to_f64())
@@ -1228,12 +1326,12 @@ impl Simulator {
                     }
                 };
                 resized.is_signed = self.signed_signals.contains(&*name);
-                let changed = self.signals.get(&*name).is_none_or(|p| *p != resized);
+                let changed = self.sig_get(&*name).is_none_or(|p| *p != resized);
                 if changed {
                     self.mark_dirty(&name);
                 }
-                self.signals.insert(name.to_string(), resized.clone());
-                if !self.module.associative_arrays.is_empty() && name.contains("].") {
+                self.sig_insert(name.to_string(), resized.clone());
+                if self.has_any_assoc_arrays() && name.contains("].") {
                     self.mark_struct_coll_owner_present(&name);
                 }
 
@@ -1243,16 +1341,16 @@ impl Simulator {
                     eprintln!(
                         "[A1DBG] whole-name write name={:?} in_arrays={} hint={:?}",
                         name,
-                        self.module.arrays.contains_key(&*name),
+                        self.has_array_entry(&*name),
                         self.name_resolve_hint.borrow().clone()
                     );
                 }
-                if let Some((lo, hi, elem_width)) = self.module.arrays.get(&*name).cloned() {
+                if let Some((lo, hi, elem_width)) = self.array_bounds_opt(&*name) {
                     let num_elements = (resized.width / elem_width) as usize;
                     // For queues/dynamic arrays, we update the size
                     let is_dynamic = hi < lo || hi == 63 && lo == 0; // simplistic check for [lo:hi] vs []/[$]
                     if is_dynamic {
-                        self.signals.insert(
+                        self.sig_insert(
                             format!("{}.size", name),
                             Value::from_u64(num_elements as u64, 32),
                         );
@@ -1262,7 +1360,7 @@ impl Simulator {
                             + (elem_width as usize - 1);
                         let r = (num_elements - 1 - i) * elem_width as usize;
                         let elem_val = resized.range_select(l, r);
-                        self.signals.insert(format!("{}[{}]", name, i), elem_val);
+                        self.sig_insert(format!("{}[{}]", name, i), elem_val);
                     }
                 }
 
@@ -1390,7 +1488,7 @@ impl Simulator {
                         .unwrap_or(0)
                         > 1;
                     let is_ascending = self.module.ascending_packed.contains_key(&*nm);
-                    let is_unpacked = self.module.arrays.contains_key(&*nm);
+                    let is_unpacked = self.has_array_entry(&*nm);
                     if !is_multi_d && !is_ascending && !is_unpacked {
                         if let Some(&(dl, dr)) = self
                             .module
@@ -1547,7 +1645,7 @@ impl Simulator {
                 // Unpacked array slice assignment: copy element-by-element
                 if let ExprKind::Ident(hier) = &expr.kind {
                     let name = self.resolve_hier_name(hier);
-                    if let Some(&(arr_lo, arr_hi, elem_w)) = self.module.arrays.get(&*name) {
+                    if let Some((arr_lo, arr_hi, elem_w)) = self.array_bounds_opt(&*name) {
                         let count = msb + 1 - lsb;
                         let descending = self.module.descending_arrays.contains(&*name);
                         let mut changed = false;
@@ -1580,6 +1678,8 @@ impl Simulator {
                     expr: array_expr,
                     index,
                 } = &expr.kind
+                    && !matches!(&array_expr.kind, ExprKind::Ident(h)
+                        if self.bare_packed_prop_hidden_by_this(h))
                 {
                     let is_struct_aa_key = self.assoc_struct_key_type_for_expr(array_expr).is_some();
                     let index_value = if is_struct_aa_key {
@@ -1665,6 +1765,15 @@ impl Simulator {
                                 return false;
                             }
                             let base = if src_base < 0 { src_base } else { lsb as i64 };
+                            let two_state = self.name_is_two_state(&element_name)
+                                || element_name
+                                    .split_once('#')
+                                    .and_then(|(h, rest)| {
+                                        let h = h.parse::<usize>().ok()?;
+                                        let prop = rest.split('[').next()?;
+                                        Some(self.class_prop_two_state(h, prop))
+                                    })
+                                    .unwrap_or(false);
                             let mut changed = false;
                             if msb_i >= 0 && hi >= lsb {
                                 for bit in lsb..=hi {
@@ -1672,14 +1781,17 @@ impl Simulator {
                                     if source < 0 {
                                         continue;
                                     }
-                                    let next = val.get_bit(source as usize);
+                                    let next = Self::coerce_bit_two_state(
+                                        val.get_bit(source as usize),
+                                        two_state,
+                                    );
                                     if current.get_bit(bit) != next {
                                         current.set_bit(bit, next);
                                         changed = true;
                                     }
                                 }
                             }
-                            if changed || !self.signals.contains_key(&element_name) {
+                            if changed || !self.sig_contains_key(&element_name) {
                                 self.set_signal_value_by_name(&element_name, current);
                             }
                             return changed;
@@ -1699,7 +1811,10 @@ impl Simulator {
                         if oob_write_discard(msb_i, src_base, cur.width) {
                             return false;
                         }
-                        let rhs = val.resize_for_assign((msb_i - src_base + 1).max(1) as u32);
+                        let mut rhs = val.resize_for_assign((msb_i - src_base + 1).max(1) as u32);
+                        if rhs.has_xz() && self.class_prop_two_state(h, member) {
+                            rhs = rhs.to_two_state();
+                        }
                         for bit in lsb..=msb.min(cur.width.saturating_sub(1) as usize) {
                             cur.set_bit(bit, rhs.get_bit((bit as i64 - src_base) as usize));
                         }
@@ -1730,7 +1845,7 @@ impl Simulator {
                     } => {
                         if let ExprKind::Ident(hier) = &arr_expr.kind {
                             let name = self.resolve_hier_name(hier);
-                            if self.module.arrays.contains_key(&*name) {
+                            if self.has_array_entry(&*name) {
                                 // §7.4.6, §11.5.1: SIGNED index (invalid/x/z discards write).
                                 let Some(idx) = self.eval_expr(index).to_index() else {
                                     return false;
@@ -1776,7 +1891,12 @@ impl Simulator {
                     // so resizing the value and storing it whole picks the
                     // wrong bits.
                     if src_base >= 0 && lsb == 0 && msb + 1 >= width {
-                        let resized = val.resize_for_assign(width as u32);
+                        let mut resized = val.resize_for_assign(width as u32);
+                        if self.signal_two_state.get(id).copied().unwrap_or(false)
+                            && resized.has_xz()
+                        {
+                            resized = resized.to_two_state();
+                        }
                         let changed = self.signal_table[id] != resized;
                         if changed {
                             self.mark_dirty_id(id);
@@ -1819,12 +1939,13 @@ impl Simulator {
                             val
                         };
                         let _ = asc_phys_hi;
+                        let two_state = self.signal_two_state.get(id).copied().unwrap_or(false);
                         for i in lsb..=hi {
                             let src = i as i64 - base;
                             if src < 0 {
                                 continue;
                             }
-                            let nb = val.get_bit(src as usize);
+                            let nb = Self::coerce_bit_two_state(val.get_bit(src as usize), two_state);
                             if self.signal_table[id].get_bit(i) != nb {
                                 self.signal_table[id].set_bit(i, nb);
                                 self.sync_mirror(id);
@@ -1882,9 +2003,17 @@ impl Simulator {
                                         + msb.min((field_w as usize).saturating_sub(1));
                                     if hi < total_w {
                                         let mut cur = self.signal_table[id].clone();
+                                        let two_state = self
+                                            .signal_two_state
+                                            .get(id)
+                                            .copied()
+                                            .unwrap_or(false);
                                         let mut changed = false;
                                         for i in lo..=hi {
-                                            let nb = val.get_bit(i - lo);
+                                            let nb = Self::coerce_bit_two_state(
+                                                val.get_bit(i - lo),
+                                                two_state,
+                                            );
                                             if cur.get_bit(i) != nb {
                                                 cur.set_bit(i, nb);
                                                 changed = true;
@@ -1900,23 +2029,27 @@ impl Simulator {
                                         return changed;
                                     }
                                 }
-                                if let Some(cur_sig) = self.signals.get(&root).cloned() {
+                                if let Some(cur_sig) = self.sig_get(&root).cloned() {
                                     let total_w = cur_sig.width as usize;
                                     let lo = (field_off as usize) + lsb;
                                     let hi = (field_off as usize)
                                         + msb.min((field_w as usize).saturating_sub(1));
                                     if hi < total_w {
                                         let mut nv = cur_sig.clone();
+                                        let two_state = self.name_is_two_state(&root);
                                         let mut changed = false;
                                         for i in lo..=hi {
-                                            let nb = val.get_bit(i - lo);
+                                            let nb = Self::coerce_bit_two_state(
+                                                val.get_bit(i - lo),
+                                                two_state,
+                                            );
                                             if nv.get_bit(i) != nb {
                                                 nv.set_bit(i, nb);
                                                 changed = true;
                                             }
                                         }
                                         if changed {
-                                            self.signals.insert(root.clone(), nv);
+                                            self.sig_insert(root.clone(), nv);
                                             self.mark_dirty(&root);
                                         }
                                         return changed;
@@ -1939,13 +2072,11 @@ impl Simulator {
                                 .flatten()
                                 .and_then(|h| self.heap.get(h))
                                 .and_then(|o| o.as_ref())
-                                .and_then(|i| i.properties.get(&root))
+                                .and_then(|i| i.read_prop(&root))
                                 .and_then(|v| v.to_u64())
                                 .map(|h| h as usize)
                                 .filter(|&h| h != 0);
-                            let from_sig = self
-                                .signals
-                                .get(&root)
+                            let from_sig = self.sig_get(&root)
                                 .and_then(|v| v.to_u64())
                                 .map(|h| h as usize)
                                 .filter(|&h| h != 0);
@@ -1994,13 +2125,25 @@ impl Simulator {
                             } else {
                                 val
                             };
+                            let two_state = self.class_prop_two_state(handle, &fname);
+                            let coerced;
+                            let val = if two_state && val.has_xz() {
+                                coerced = val.to_two_state();
+                                &coerced
+                            } else {
+                                val
+                            };
                             if let Some(Some(inst)) = self.heap.get_mut(handle) {
                                 // The property takes the bits in place (§11.5.1); it is
-                                // noted as written only when one changes.
-                                if let Some(cur) = inst.properties.get(&fname) {
-                                    let changed = Self::range_store_differs(cur, lsb, msb, val);
-                                    if changed && let Some(cur) = inst.properties.get_mut(&fname) {
-                                        Self::range_store(cur, lsb, msb, val);
+                                // noted as written only when one changes. Uses
+                                // read_prop/write_prop so a slotted scalar member's
+                                // `fields` mirror stays in lockstep with the map.
+                                if let Some(cur) = inst.read_prop(&fname).cloned() {
+                                    let changed = Self::range_store_differs(&cur, lsb, msb, val);
+                                    if changed {
+                                        let mut next = cur;
+                                        Self::range_store(&mut next, lsb, msb, val);
+                                        inst.write_prop(&fname, next);
                                     }
                                     return changed;
                                 }
@@ -2011,21 +2154,41 @@ impl Simulator {
                         let bare = hier.path[0].name.name.clone();
                         // local_stack frame
                         if !self.local_stack.is_empty() {
+                            let two_state = self.name_is_two_state(&bare);
                             let last_idx = self.local_stack.len() - 1;
                             if let Some(cur) = self.local_stack[last_idx].get_mut(&bare) {
                                 // The local takes the bits in place.
+                                let coerced;
+                                let val = if two_state && val.has_xz() {
+                                    coerced = val.to_two_state();
+                                    &coerced
+                                } else {
+                                    val
+                                };
                                 return Self::range_store(cur, lsb, msb, val);
                             }
                         }
                         // this.<prop>
                         if let Some(Some(handle)) = self.this_stack.last().copied() {
+                            let two_state = self.class_prop_two_state(handle, &bare);
+                            let coerced;
+                            let val = if two_state && val.has_xz() {
+                                coerced = val.to_two_state();
+                                &coerced
+                            } else {
+                                val
+                            };
                             if let Some(Some(inst)) = self.heap.get_mut(handle) {
                                 // The property takes the bits in place (§11.5.1); it is
-                                // noted as written only when one changes.
-                                if let Some(cur) = inst.properties.get(&bare) {
-                                    let changed = Self::range_store_differs(cur, lsb, msb, val);
-                                    if changed && let Some(cur) = inst.properties.get_mut(&bare) {
-                                        Self::range_store(cur, lsb, msb, val);
+                                // noted as written only when one changes. Uses
+                                // read_prop/write_prop so a slotted scalar member's
+                                // `fields` mirror stays in lockstep with the map.
+                                if let Some(cur) = inst.read_prop(&bare).cloned() {
+                                    let changed = Self::range_store_differs(&cur, lsb, msb, val);
+                                    if changed {
+                                        let mut next = cur;
+                                        Self::range_store(&mut next, lsb, msb, val);
+                                        inst.write_prop(&bare, next);
                                     }
                                     return changed;
                                 }
@@ -2034,10 +2197,18 @@ impl Simulator {
                     }
                     // signals slow-path
                     let name = self.resolve_hier_name(hier);
-                    if let Some(cur) = self.signals.get(&*name) {
+                    let two_state = self.name_is_two_state(&name);
+                    if let Some(cur) = self.sig_get(&*name) {
+                        let coerced;
+                        let val = if two_state && val.has_xz() {
+                            coerced = val.to_two_state();
+                            &coerced
+                        } else {
+                            val
+                        };
                         let changed = Self::range_store_differs(cur, lsb, msb, val);
                         if changed {
-                            if let Some(cur) = self.signals.get_mut(&*name) {
+                            if let Some(cur) = self.sig_get_mut(&*name) {
                                 Self::range_store(cur, lsb, msb, val);
                             }
                             self.mark_dirty(&name);
@@ -2071,13 +2242,25 @@ impl Simulator {
                         // (§7.8) and must not be rerouted into the heap.
                         if self.receiver_may_be_handle(base) {
                             let pname = member.name.clone();
+                            let two_state = self.class_prop_two_state(handle, &pname);
+                            let coerced;
+                            let val = if two_state && val.has_xz() {
+                                coerced = val.to_two_state();
+                                &coerced
+                            } else {
+                                val
+                            };
                             if let Some(Some(inst)) = self.heap.get_mut(handle) {
                                 // The property takes the bits in place (§11.5.1); it is
-                                // noted as written only when one changes.
-                                if let Some(cur) = inst.properties.get(&pname) {
-                                    let changed = Self::range_store_differs(cur, lsb, msb, val);
-                                    if changed && let Some(cur) = inst.properties.get_mut(&pname) {
-                                        Self::range_store(cur, lsb, msb, val);
+                                // noted as written only when one changes. Uses
+                                // read_prop/write_prop so a slotted scalar member's
+                                // `fields` mirror stays in lockstep with the map.
+                                if let Some(cur) = inst.read_prop(&pname).cloned() {
+                                    let changed = Self::range_store_differs(&cur, lsb, msb, val);
+                                    if changed {
+                                        let mut next = cur;
+                                        Self::range_store(&mut next, lsb, msb, val);
+                                        inst.write_prop(&pname, next);
                                     }
                                     return changed;
                                 }
@@ -2108,10 +2291,18 @@ impl Simulator {
                                     let hi = (field_off as usize)
                                         + msb.min((field_w as usize).saturating_sub(1));
                                     if hi < total_w {
+                                        let two_state = self
+                                            .signal_two_state
+                                            .get(id)
+                                            .copied()
+                                            .unwrap_or(false);
                                         let mut changed = false;
                                         let mut cur = self.signal_table[id].clone();
                                         for i in lo..=hi {
-                                            let nb = val.get_bit(i - lo);
+                                            let nb = Self::coerce_bit_two_state(
+                                                val.get_bit(i - lo),
+                                                two_state,
+                                            );
                                             if cur.get_bit(i) != nb {
                                                 cur.set_bit(i, nb);
                                                 changed = true;
@@ -2128,7 +2319,8 @@ impl Simulator {
                                     }
                                 }
                                 // signals slow-path
-                                if let Some(cur_sig) = self.signals.get(&*base_name).cloned() {
+                                let two_state = self.name_is_two_state(&base_name);
+                                if let Some(cur_sig) = self.sig_get(&*base_name).cloned() {
                                     let total_w = cur_sig.width as usize;
                                     let lo = (field_off as usize) + lsb;
                                     let hi = (field_off as usize)
@@ -2137,14 +2329,17 @@ impl Simulator {
                                         let mut nv = cur_sig.clone();
                                         let mut changed = false;
                                         for i in lo..=hi {
-                                            let nb = val.get_bit(i - lo);
+                                            let nb = Self::coerce_bit_two_state(
+                                                val.get_bit(i - lo),
+                                                two_state,
+                                            );
                                             if nv.get_bit(i) != nb {
                                                 nv.set_bit(i, nb);
                                                 changed = true;
                                             }
                                         }
                                         if changed {
-                                            self.signals.insert(base_name.to_string(), nv);
+                                            self.sig_insert(base_name.to_string(), nv);
                                             self.mark_dirty(&base_name);
                                         }
                                         return changed;
@@ -2212,10 +2407,15 @@ impl Simulator {
                             if let Some(&id) = self.signal_name_to_id.get(arr_name.as_ref()) {
                                 let total_w = self.signal_widths[id] as usize;
                                 if hi < total_w {
+                                    let two_state =
+                                        self.signal_two_state.get(id).copied().unwrap_or(false);
                                     let mut changed = false;
                                     let mut cur = self.signal_table[id].clone();
                                     for i in lo..=hi {
-                                        let nb = val.get_bit(i - lo);
+                                        let nb = Self::coerce_bit_two_state(
+                                            val.get_bit(i - lo),
+                                            two_state,
+                                        );
                                         if cur.get_bit(i) != nb {
                                             cur.set_bit(i, nb);
                                             changed = true;
@@ -2231,20 +2431,24 @@ impl Simulator {
                                     return changed;
                                 }
                             }
-                            if let Some(cur_sig) = self.signals.get(&*arr_name).cloned() {
+                            let two_state = self.name_is_two_state(&arr_name);
+                            if let Some(cur_sig) = self.sig_get(&*arr_name).cloned() {
                                 let total_w = cur_sig.width as usize;
                                 if hi < total_w {
                                     let mut nv = cur_sig.clone();
                                     let mut changed = false;
                                     for i in lo..=hi {
-                                        let nb = val.get_bit(i - lo);
+                                        let nb = Self::coerce_bit_two_state(
+                                            val.get_bit(i - lo),
+                                            two_state,
+                                        );
                                         if nv.get_bit(i) != nb {
                                             nv.set_bit(i, nb);
                                             changed = true;
                                         }
                                     }
                                     if changed {
-                                        self.signals.insert(arr_name.to_string(), nv);
+                                        self.sig_insert(arr_name.to_string(), nv);
                                         self.mark_dirty(&arr_name);
                                     }
                                     return changed;
@@ -2267,10 +2471,18 @@ impl Simulator {
                                     let alo = field_off as usize + lo;
                                     let ahi = field_off as usize + hi;
                                     if ahi < total_w {
+                                        let two_state = self
+                                            .signal_two_state
+                                            .get(id)
+                                            .copied()
+                                            .unwrap_or(false);
                                         let mut cur = self.signal_table[id].clone();
                                         let mut changed = false;
                                         for i in alo..=ahi {
-                                            let nb = val.get_bit(i - alo);
+                                            let nb = Self::coerce_bit_two_state(
+                                                val.get_bit(i - alo),
+                                                two_state,
+                                            );
                                             if cur.get_bit(i) != nb {
                                                 cur.set_bit(i, nb);
                                                 changed = true;
@@ -2313,6 +2525,7 @@ impl Simulator {
                             let idxv = self.eval_expr(index);
                             if let Some(idx) = idxv.to_i64().filter(|_| !idxv.has_xz()) {
                                 let ename = format!("{}[{}]", arr_name, idx);
+                                let two_state = self.name_is_two_state(&arr_name);
                                 if let Some(cur) = self.get_signal_value_by_name(&ename) {
                                     let w = cur.width as usize;
                                     let mut nv = cur.clone();
@@ -2325,7 +2538,10 @@ impl Simulator {
                                             if src < 0 {
                                                 continue;
                                             }
-                                            let nb = val.get_bit(src as usize);
+                                            let nb = Self::coerce_bit_two_state(
+                                                val.get_bit(src as usize),
+                                                two_state,
+                                            );
                                             if nv.get_bit(i) != nb {
                                                 nv.set_bit(i, nb);
                                                 changed = true;
@@ -2346,6 +2562,7 @@ impl Simulator {
                     // Index layer — build the flat element name for the whole
                     // chain and apply the same read-modify-write.
                     if let Some(ename) = self.flat_member_name(expr) {
+                        let two_state = self.name_is_two_state(&ename);
                         if let Some(cur) = self.get_signal_value_by_name(&ename) {
                             let w = cur.width as usize;
                             let mut nv = cur.clone();
@@ -2358,7 +2575,10 @@ impl Simulator {
                                     if src < 0 {
                                         continue;
                                     }
-                                    let nb = val.get_bit(src as usize);
+                                    let nb = Self::coerce_bit_two_state(
+                                        val.get_bit(src as usize),
+                                        two_state,
+                                    );
                                     if nv.get_bit(i) != nb {
                                         nv.set_bit(i, nb);
                                         changed = true;
@@ -2467,7 +2687,7 @@ impl Simulator {
                         } else if val.is_real {
                             Self::real_to_int(val.to_f64(), width)
                         } else {
-                            val.resize_for_assign(width)
+                            self.fit_member_cell(&flat, width, val)
                         };
                         resized.is_signed = self.signal_signed[id];
                         let prev = self.get_signal_value_by_name(&flat);
@@ -2533,7 +2753,7 @@ impl Simulator {
                                 )
                             });
                         let mut resized = if is_string {
-                            class_metadata!(self.string_signals, insert(target.clone()));
+                            self.string_signals.insert(target.clone());
                             val.clone()
                         } else if is_real && !val.is_real {
                             Value::from_f64(val.to_f64())
@@ -2569,9 +2789,9 @@ impl Simulator {
                             // read 0). Resolve the container through `this`
                             // before gating.
                             let registered = |s: &Self, c: &str| {
-                                s.module.dynamic_arrays.contains(c)
-                                    || s.module.arrays.contains_key(c)
-                                    || s.module.associative_arrays.contains_key(c)
+                                s.has_dynamic_array(c)
+                                    || s.has_array_entry(c)
+                                    || s.has_assoc_entry(c)
                             };
                             let (cont_s, flat_s) = if registered(self, cont) {
                                 (cont.to_string(), flat.clone())
@@ -2604,19 +2824,29 @@ impl Simulator {
                             {
                                 let prev = self.get_signal_value_by_name(&flat_s);
                                 let fitted = match prev.as_ref() {
-                                    Some(p) if p.is_real && !val.is_real => {
-                                        Value::from_f64(val.to_f64())
+                                    Some(p) if p.is_real => {
+                                        if self.name_is_shortreal(&flat_s) {
+                                            Value::from_f64(val.to_f64() as f32 as f64)
+                                        } else if val.is_real {
+                                            val.clone()
+                                        } else {
+                                            Value::from_f64(val.to_f64())
+                                        }
                                     }
-                                    Some(p) if !p.is_real && !val.is_real => val.resize_for_assign(p.width),
+                                    // §6.16: a `string` member keeps a longer text.
+                                    Some(p) if !p.is_real && !val.is_real => {
+                                        self.fit_member_cell(&flat_s, p.width, val)
+                                    }
                                     // §6.12.2: a real into an integral leaf rounds.
                                     Some(p) if !p.is_real && val.is_real => {
                                         Self::real_into_slot(p, val.to_f64())
                                     }
                                     _ => val.clone(),
                                 };
+                                let fitted = self.fit_coll_elem_leaf(&flat_s, fitted);
                                 let changed = prev.as_ref() != Some(&fitted);
                                 self.set_signal_value_by_name(&flat_s, fitted);
-                                if !self.module.associative_arrays.is_empty() && flat_s.contains("].") {
+                                if self.has_any_assoc_arrays() && flat_s.contains("].") {
                                     self.mark_struct_coll_owner_present(&flat_s);
                                 }
                                 if changed {
@@ -2637,10 +2867,23 @@ impl Simulator {
                     // class property (handled by `class_agg_member`) never
                     // reach here.
                     if flat.contains('.') && !self.local_stack.is_empty() {
+                        let is_shortreal = self.name_is_shortreal(flat.as_str());
                         let last_idx = self.local_stack.len() - 1;
                         if self.local_stack[last_idx].contains_key(flat.as_str()) {
-                            let fitted = if !val.is_real {
-                                if let Some(&target_w) = self.widths.get(flat.as_str()) {
+                            let has_struct_marker = self.any_struct_formal_markers
+                                && !self.member_cell_is_string(flat.as_str())
+                                && flat.split_once('.').is_some_and(|(root, _)| {
+                                    let marker = format!("{root}.");
+                                    self.local_stack[last_idx].contains_key(marker.as_str())
+                                });
+                            let fitted = if has_struct_marker
+                                && let Some(p) = self.local_stack[last_idx].get(flat.as_str())
+                            {
+                                self.fit_frame_leaf(flat.as_str(), p, val)
+                            } else if is_shortreal {
+                                Value::from_f64(val.to_f64() as f32 as f64)
+                            } else if !val.is_real {
+                                if let Some(target_w) = self.width_get(flat.as_str()) {
                                     if val.width < target_w {
                                         val.resize_for_assign(target_w)
                                     } else {
@@ -2672,7 +2915,10 @@ impl Simulator {
                     if let Some(cur_sig) = self.get_local_or_signal(&base) {
                         let total_w = cur_sig.width;
                         let mut cur = cur_sig.resize(total_w);
-                        let piece = val.resize_for_assign(w);
+                        let mut piece = val.resize_for_assign(w);
+                        if self.name_is_two_state(&base) && piece.has_xz() {
+                            piece = piece.to_two_state();
+                        }
                         cur.copy_bits_from(off as usize, &piece, 0, w as usize);
                         let changed = cur != cur_sig;
                         self.set_local_or_signal(&base, cur);
@@ -2691,7 +2937,7 @@ impl Simulator {
                                 let cls_name = self
                                     .heap
                                     .get(this_h)
-                                    .and_then(|o| o.as_ref().map(|i| i.class_name.clone()));
+                                    .and_then(|o| o.as_ref().map(|i| i.class_name.to_string()));
                                 let is_vif = cls_name.as_ref().is_some_and(|cn| {
                                     self.class_vif_decl(cn, &prop_base).is_some()
                                 });
@@ -2771,7 +3017,7 @@ impl Simulator {
                     {
                         if let Some(Some(this_h)) = self.this_stack.last() {
                             let cls_name = if let Some(Some(inst)) = self.heap.get(*this_h) {
-                                Some(inst.class_name.clone())
+                                Some(inst.class_name.to_string())
                             } else {
                                 None
                             };
@@ -2860,7 +3106,7 @@ impl Simulator {
                                 .last()
                                 .is_some_and(|m| m.contains_key(&cls))
                             && !self.signal_name_to_id.contains_key(cls.as_str())
-                            && !self.signals.contains_key(&cls)
+                            && !self.sig_contains_key(&cls)
                             && self.class_static_set(&cls, &member.name, val.clone())
                         {
                             return true;
@@ -2872,7 +3118,7 @@ impl Simulator {
                                 .last()
                                 .is_some_and(|m| m.contains_key(&cls))
                             && !self.signal_name_to_id.contains_key(cls.as_str())
-                            && !self.signals.contains_key(&cls)
+                            && !self.sig_contains_key(&cls)
                             && let Some((base, sig)) = self.scope_prefix_spec(&cls)
                         {
                             let saved = self.current_spec.replace((base.clone(), sig));
@@ -2899,19 +3145,36 @@ impl Simulator {
                 // formal whose actual was never pre-touched) has no such key
                 // and correctly falls through to the whole-struct arm.
                 if let Some(flat) = self.flat_member_name(lhs) {
-                    if flat.contains('.') && self.signals.contains_key(flat.as_str()) {
-                        let prev = self.signals.get(flat.as_str()).cloned();
-                        let fitted = match prev.as_ref() {
-                            Some(p) if p.is_real && !val.is_real => Value::from_f64(val.to_f64()),
-                            Some(p) if !p.is_real && !val.is_real => val.resize_for_assign(p.width),
+                    if flat.contains('.') && self.sig_contains_key(flat.as_str()) {
+                        let prev = self.sig_get(flat.as_str()).cloned();
+                        let mut fitted = match prev.as_ref() {
+                            Some(p) if p.is_real => {
+                                if self.name_is_shortreal(&flat) {
+                                    Value::from_f64(val.to_f64() as f32 as f64)
+                                } else if val.is_real {
+                                    val.clone()
+                                } else {
+                                    Value::from_f64(val.to_f64())
+                                }
+                            }
+                            Some(p) if !p.is_real && !val.is_real => {
+                                let mut r = self.fit_member_cell(&flat, p.width, val);
+                                if r.has_xz() && self.name_is_two_state(&flat) {
+                                    r = r.to_two_state();
+                                }
+                                r
+                            }
                             // §6.12.2: a real into an integral leaf rounds.
                             Some(p) if !p.is_real && val.is_real => {
                                 Self::real_into_slot(p, val.to_f64())
                             }
                             _ => val.clone(),
                         };
+                        if let Some(signed) = self.local_struct_leaf_signed(&flat, &fitted) {
+                            fitted.is_signed = signed;
+                        }
                         let changed = prev.as_ref() != Some(&fitted);
-                        self.signals.insert(flat, fitted);
+                        self.sig_insert(flat, fitted);
                         return changed;
                     }
                 }
@@ -3036,6 +3299,15 @@ impl Simulator {
                             // the element read back x, while the same code
                             // in the top module (empty scope) worked.
                             ExprKind::Ident(h) => {
+                                // §8.9: an element of a multi-dimensional
+                                // static class array lives in the declaring
+                                // class's store, not in a same-named array.
+                                if let Some(key) = self
+                                    .static_nd_store_key(h)
+                                    .filter(|k| self.module.packed_struct_fields.contains_key(k))
+                                {
+                                    break Some(key);
+                                }
                                 let scoped = self.resolve_hier_name(h);
                                 if !self.module.packed_struct_fields.contains_key(&*scoped)
                                     && h.path.len() == 1
@@ -3200,6 +3472,10 @@ impl Simulator {
                         // set_prop_if_changed stamps the declared signedness.
                         let fitted = self.fit_class_prop(handle, &member.name, val);
                         return self.set_prop_if_changed(handle, &member.name, fitted);
+                    } else if matches!(expr.kind, ExprKind::This)
+                        && self.null_this_property_fault(handle, &member.name)
+                    {
+                        return false;
                     }
                 }
                 false

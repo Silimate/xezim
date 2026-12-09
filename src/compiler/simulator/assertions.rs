@@ -192,9 +192,8 @@ impl Simulator {
             };
             if self.signal_name_to_id.contains_key(name.as_str())
                 || self.array_first_id.contains_key(name.as_str())
-                || self.module.arrays.contains_key(&name)
-                || self.module.arrays_2d.contains_key(&name)
-                || self.module.arrays_nd.contains_key(&name)
+                || self.has_array_entry(&name)
+                || self.has_array_2d_or_nd(&name)
             {
                 return Some(name);
             }
@@ -740,6 +739,9 @@ impl Simulator {
                     Box::new(self.sva_compile_node(right)),
                 )
             }
+            ExprKind::SystemCall { name, args } if name == "$sva_not" && args.len() == 1 => {
+                SvaNode::Not(Box::new(self.sva_compile_node(&args[0])))
+            }
             ExprKind::Unary { op, operand }
                 if matches!(op, UnaryOp::LogNot) && Self::sva_is_temporal(operand) =>
             {
@@ -1021,9 +1023,22 @@ impl Simulator {
     /// §16.12: `disable iff` uses the current value in the assertion's
     /// scope, independently of its sampling clock.
     pub(super) fn sva_site_disabled(&mut self, i: usize) -> bool {
+        // A guard of signal reads and operators gives the same result while
+        // none of its cells moves (#1654).
+        if let Some(memo) = &self.sva_sites[i].guard_memo
+            && let Some(last) = memo.last
+            && memo
+                .ids
+                .iter()
+                .zip(&memo.seen)
+                .all(|(&id, seen)| self.signal_table[id] == *seen)
+        {
+            return last;
+        }
         let Some(guard) = self.sva_sites[i].disable.take() else {
             return false;
         };
+        self.sva_edge_counts[2] += 1;
         let prev_active = self.active_sva_site.replace(i);
         let prev_scope = self.activation_scope.borrow().clone();
         *self.activation_scope.borrow_mut() = Some(self.sva_sites[i].scope.clone());
@@ -1031,7 +1046,53 @@ impl Simulator {
         self.sva_sites[i].disable = Some(guard);
         self.active_sva_site = prev_active;
         *self.activation_scope.borrow_mut() = prev_scope;
+        if let Some(mut memo) = self.sva_sites[i].guard_memo.take() {
+            memo.seen.clear();
+            memo.seen
+                .extend(memo.ids.iter().map(|&id| self.signal_table[id].clone()));
+            memo.last = Some(disabled);
+            self.sva_sites[i].guard_memo = Some(memo);
+        }
         disabled
+    }
+
+    /// The cells a quiet guard reads, when they are all in the signal table
+    /// (`SvaClockedSite::guard_memo`).
+    pub(super) fn sva_guard_memo(&self, guard: &Expression) -> Option<SvaGuardMemo> {
+        fn cells(e: &Expression, out: &mut Vec<usize>) -> bool {
+            match &e.kind {
+                ExprKind::Number(_) => true,
+                ExprKind::SystemCall { name, args } if name == SVA_SIG_MARKER => {
+                    match Simulator::sva_signal_marker_id(args) {
+                        Some(id) if args.len() == 1 => {
+                            out.push(id);
+                            true
+                        }
+                        _ => false,
+                    }
+                }
+                ExprKind::Paren(inner) => cells(inner, out),
+                ExprKind::Unary { operand, .. } => cells(operand, out),
+                ExprKind::Binary { left, right, .. } => cells(left, out) && cells(right, out),
+                _ => false,
+            }
+        }
+        if !Self::sva_quiet_disable(guard) {
+            return None;
+        }
+        let mut ids = Vec::new();
+        if !cells(guard, &mut ids) {
+            return None;
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        if ids.iter().any(|&id| id >= self.signal_table.len()) {
+            return None;
+        }
+        Some(SvaGuardMemo {
+            ids,
+            ..Default::default()
+        })
     }
 
     /// A guard made of reads and operators has nothing to do when there
@@ -1107,7 +1168,7 @@ impl Simulator {
             ExprKind::SystemCall { name, .. }
                 if matches!(
                     name.as_str(),
-                    "$sva_follow_overlap" | "$sva_follow_nonoverlap" | "$sva_implies"
+                    "$sva_follow_overlap" | "$sva_follow_nonoverlap" | "$sva_implies" | "$sva_not"
                 ) || Self::sva_abort_marker(name) =>
             {
                 true
@@ -1220,6 +1281,12 @@ impl Simulator {
     /// Evaluate `e` for a thread whose local variables (§16.10) are `env`:
     /// they are installed as `sva_lv` for the reads of their slot markers.
     pub(super) fn sva_eval_env(&mut self, e: &Expression, env: &mut SvaEnv) -> Value {
+        if let ExprKind::SystemCall { name, args } = &e.kind
+            && name == "$sva_not"
+            && args.len() == 1
+        {
+            return Value::from_u64(u64::from(!self.sva_eval_env(&args[0], env).is_true()), 1);
+        }
         if env.is_empty() {
             return self.eval_expr(e);
         }
@@ -2318,6 +2385,7 @@ impl Simulator {
             async_abort,
             settled: Vec::new(),
             quiet_disable: disable.as_ref().is_some_and(Self::sva_quiet_disable),
+            guard_memo: disable.as_ref().and_then(|g| self.sva_guard_memo(g)),
             disable,
             fired: false,
             attempts: Vec::new(),
@@ -2493,9 +2561,8 @@ impl Simulator {
         let array = Self::sva_sel_root(e).is_some_and(|h| {
             let n = self.resolve_hier_name(h);
             self.array_first_id.contains_key(n.as_ref())
-                || self.module.arrays.contains_key(n.as_ref())
-                || self.module.arrays_2d.contains_key(n.as_ref())
-                || self.module.arrays_nd.contains_key(n.as_ref())
+                || self.has_array_entry(n.as_ref())
+                || self.has_array_2d_or_nd(n.as_ref())
         });
         // §16.5.1: the whole array (`v inside {m}`, `m == '{default: 0}`)
         // reads every cell, each at its sampled value.
@@ -2743,8 +2810,8 @@ impl Simulator {
                     if let Some(id) = self.resolve_signal_id(&elem) {
                         out.push(id);
                     } else if let Some(names) = out_names.as_deref_mut()
-                        && (self.module.dynamic_arrays.contains(&base)
-                            || self.module.queue_vars.contains(&base))
+                        && (self.has_dynamic_array(&base)
+                            || self.has_queue_var(&base))
                     {
                         names.push(elem);
                     }
@@ -2757,8 +2824,8 @@ impl Simulator {
             out.push(id);
         } else if let Some(names) = out_names.as_deref_mut()
             && name.split_once('[').is_some_and(|(b, _)| {
-                self.module.dynamic_arrays.contains(b)
-                    || self.module.queue_vars.contains(b)
+                self.has_dynamic_array(b)
+                    || self.has_queue_var(b)
                     || self.is_associative_array(b)
             })
         {
@@ -2766,7 +2833,7 @@ impl Simulator {
         }
         // A row of a multi-dimensional array (`m2[1] == m`, the receiver of
         // `m2[1].sum()`) reads each of its cells.
-        if !self.module.arrays_2d.is_empty() || !self.module.arrays_nd.is_empty() {
+        if self.has_any_arrays_2d_or_nd() {
             out.extend(self.sva_row_cells(&name));
         }
         Some(name)
@@ -2782,10 +2849,10 @@ impl Simulator {
         if !rest.ends_with(']') || rest.contains('.') {
             return Vec::new();
         }
-        if !self.module.arrays_2d.contains_key(root) && !self.module.arrays_nd.contains_key(root) {
+        if !self.has_array_2d_or_nd(root) {
             return Vec::new();
         }
-        let Some(dims) = self.module.unpacked_decl_dims.get(root) else {
+        let Some(dims) = self.unpacked_decl_dims_opt(root) else {
             return Vec::new();
         };
         let fixed = rest.matches('[').count() + 1;
@@ -2808,18 +2875,18 @@ impl Simulator {
     /// The index range of the unpacked array or sub-array `base` (`a`, or
     /// `m[1]` of a two-dimensional `m`).
     pub(super) fn sva_slice_bounds(&self, base: &str) -> Option<(i64, i64)> {
-        if self.module.dynamic_arrays.contains(base) || self.module.queue_vars.contains(base) {
+        if self.has_dynamic_array(base) || self.has_queue_var(base) {
             let sz = self.get_queue_size(base);
             return (sz > 0).then(|| (0, sz as i64 - 1));
         }
         if let Some(&(_, lo, hi)) = self.array_first_id.get(base) {
             return Some((lo, hi));
         }
-        if let Some(&(l, r, _)) = self.module.arrays.get(base) {
+        if let Some((l, r, _)) = self.array_bounds_opt(base) {
             return Some((l.min(r), l.max(r)));
         }
         let (root, _) = base.split_once('[')?;
-        let &(_, (l, r), _) = self.module.arrays_2d.get(root)?;
+        let (_, (l, r), _) = self.array_2d_opt(root)?;
         Some((l.min(r), l.max(r)))
     }
 
@@ -2857,8 +2924,8 @@ impl Simulator {
             return;
         };
         let root = self.resolve_hier_name(h);
-        if self.module.dynamic_arrays.contains(root.as_ref())
-            || self.module.queue_vars.contains(root.as_ref())
+        if self.has_dynamic_array(root.as_ref())
+            || self.has_queue_var(root.as_ref())
         {
             let sz = self.get_queue_size(&root);
             for idx in 0..sz {
@@ -3297,18 +3364,43 @@ impl Simulator {
             return;
         }
         self.sva_preponed_slot = Some(self.time);
-        self.sva_preponed.clear();
+        // §16.5.1: every cell a site samples keeps its entry from slot to
+        // slot and is refreshed in place, so a slot costs a comparison per
+        // distinct cell, not a hash insert and a copy per cell of each site
+        // (#1654). A cell no site samples any more keeps an entry that
+        // nothing reads.
+        let table = &self.signal_table;
+        for (&id, v) in self.sva_preponed.iter_mut() {
+            if let Some(cur) = table.get(id) {
+                if cur != v {
+                    v.clone_from(cur);
+                }
+            } else if is_packed_id(id) {
+                *v = self.packed.read(id);
+            }
+        }
+        // Sites registered since the last slot add their cells; the cells of
+        // a variable select move with its index and are taken again.
+        let resync = self.sva_preponed_sites != self.sva_sites.len();
+        self.sva_preponed_sites = self.sva_sites.len();
         self.sva_preponed_names.clear();
         for i in 0..self.sva_sites.len() {
-            if !self.sva_sites[i].sels.is_empty() {
+            let site = &self.sva_sites[i];
+            let sels = !site.sels.is_empty();
+            if !resync && !sels && site.sampled_names.is_empty() {
+                continue;
+            }
+            if sels {
                 self.sva_sel_cells(i);
             }
-            for j in 0..self.sva_sites[i].sampled_ids.len() {
-                let id = self.sva_sites[i].sampled_ids[j];
-                if id < self.signal_table.len() {
-                    self.sva_preponed.insert(id, self.signal_table[id].clone());
-                } else if is_packed_id(id) {
-                    self.sva_preponed.insert(id, self.packed.read(id));
+            if resync || sels {
+                for j in 0..self.sva_sites[i].sampled_ids.len() {
+                    let id = self.sva_sites[i].sampled_ids[j];
+                    if let Some(cur) = self.signal_table.get(id) {
+                        self.sva_preponed.insert(id, cur.clone());
+                    } else if is_packed_id(id) {
+                        self.sva_preponed.insert(id, self.packed.read(id));
+                    }
                 }
             }
             for j in 0..self.sva_sites[i].sampled_names.len() {
@@ -3420,16 +3512,16 @@ impl Simulator {
             if let Some(pre) = self.sva_preponed_names.get(name).cloned() {
                 if name.ends_with(']')
                     && let Some((base, rest)) = name.rsplit_once('[')
-                    && self.assoc_tables.contains_key(base)
+                    && self.assoc_table_contains(base)
                 {
                     let canon = &rest[..rest.len() - 1];
                     let live = self.assoc_get_by_canon(base, canon);
                     saved.push((name.clone(), live));
                     self.assoc_set_by_canon(base, canon, pre);
                 } else {
-                    let live = self.signals.get(name).cloned();
+                    let live = self.sig_get(name).cloned();
                     saved.push((name.clone(), live));
-                    self.signals.insert(name.clone(), pre);
+                    self.sig_insert(name.clone(), pre);
                 }
             }
         }
@@ -3441,7 +3533,7 @@ impl Simulator {
         for (name, v) in saved.into_iter().rev() {
             if name.ends_with(']')
                 && let Some((base, rest)) = name.rsplit_once('[')
-                && self.assoc_tables.contains_key(base)
+                && self.assoc_table_contains(base)
             {
                 let canon = &rest[..rest.len() - 1];
                 if let Some(v) = v {
@@ -3450,9 +3542,9 @@ impl Simulator {
                     self.assoc_delete_key(base, &ak);
                 }
             } else if let Some(v) = v {
-                self.signals.insert(name, v);
+                self.sig_insert(name, v);
             } else {
-                self.signals.remove(&name);
+                self.sig_remove(&name);
             }
         }
     }
@@ -3514,7 +3606,23 @@ impl Simulator {
     /// Mark each site whose clock event happened since the last call, with
     /// its `iff` guard checked then.
     pub(super) fn sva_note_edges(&mut self) {
+        self.sva_edge_counts[0] += self.sva_sites.len() as u64;
         for i in 0..self.sva_sites.len() {
+            // §16.5: no clock event without a clock that moved. A scalar
+            // clock cell whose bit is the one the site saw last cannot have
+            // an edge or a change, and its `iff` is not looked at (#1654).
+            let site = &self.sva_sites[i];
+            if site.events.iter().all(|e| {
+                e.scalar_clock_id.is_some_and(|id| {
+                    self.signal_table[id].get_bit_code(0) == e.previous.get_bit_code(0)
+                })
+            }) {
+                if !site.quiet_disable || !site.attempts.is_empty() || !site.matured.is_empty() {
+                    self.sva_cancel_disabled(i);
+                }
+                continue;
+            }
+            self.sva_edge_counts[1] += 1;
             let mut events = std::mem::take(&mut self.sva_sites[i].events);
             let fired = self.sva_events_fired(&mut events);
             self.sva_sites[i].events = events;
@@ -3849,11 +3957,10 @@ impl Simulator {
                 let Some(&id) = self.signal_name_to_id.get(name.as_str()) else {
                     return;
                 };
-                if self.module.arrays.contains_key(&name)
-                    || self.module.arrays_2d.contains_key(&name)
-                    || self.module.arrays_nd.contains_key(&name)
-                    || self.module.dynamic_arrays.contains(&name)
-                    || self.module.associative_arrays.contains_key(&name)
+                if self.has_array_entry(&name)
+                    || self.has_array_2d_or_nd(&name)
+                    || self.has_dynamic_array(&name)
+                    || self.has_assoc_entry(&name)
                     || self.string_signals.contains(&name)
                 {
                     return;
@@ -4351,13 +4458,73 @@ impl Simulator {
                 self.collect_past_arg_names(then_expr, out);
                 self.collect_past_arg_names(else_expr, out);
             }
-            ExprKind::Call { args, .. } => {
+            ExprKind::Call { func, args } => {
+                self.collect_past_arg_names(func, out);
                 for a in args {
                     self.collect_past_arg_names(a, out);
                 }
             }
             ExprKind::SvaClocked { body, .. } => {
                 self.collect_past_arg_names(body, out);
+            }
+            ExprKind::Inside { expr, ranges } => {
+                self.collect_past_arg_names(expr, out);
+                for r in ranges {
+                    self.collect_past_arg_names(r, out);
+                }
+            }
+            ExprKind::Range(lo, hi) => {
+                self.collect_past_arg_names(lo, out);
+                self.collect_past_arg_names(hi, out);
+            }
+            ExprKind::Concatenation(items) => {
+                for i in items {
+                    self.collect_past_arg_names(i, out);
+                }
+            }
+            ExprKind::Replication { count, exprs } => {
+                self.collect_past_arg_names(count, out);
+                for i in exprs {
+                    self.collect_past_arg_names(i, out);
+                }
+            }
+            ExprKind::Index { expr, index } => {
+                self.collect_past_arg_names(expr, out);
+                self.collect_past_arg_names(index, out);
+            }
+            ExprKind::RangeSelect {
+                expr, left, right, ..
+            } => {
+                self.collect_past_arg_names(expr, out);
+                self.collect_past_arg_names(left, out);
+                self.collect_past_arg_names(right, out);
+            }
+            ExprKind::MemberAccess { expr, .. } => {
+                self.collect_past_arg_names(expr, out);
+            }
+            ExprKind::AssignmentPattern(items) => {
+                for it in items {
+                    if let crate::ast::expr::AssignmentPatternItem::Keyed(k, _) = it {
+                        self.collect_past_arg_names(k, out);
+                    }
+                    self.collect_past_arg_names(it.expr(), out);
+                }
+            }
+            ExprKind::TypedPattern { pattern, .. } => {
+                self.collect_past_arg_names(pattern, out);
+            }
+            ExprKind::StreamOp {
+                slice_size, exprs, ..
+            } => {
+                if let Some(s) = slice_size {
+                    self.collect_past_arg_names(s, out);
+                }
+                for i in exprs {
+                    self.collect_past_arg_names(i, out);
+                }
+            }
+            ExprKind::NamedArg { expr: Some(e), .. } => {
+                self.collect_past_arg_names(e, out);
             }
             _ => {}
         }

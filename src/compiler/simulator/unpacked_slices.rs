@@ -88,7 +88,7 @@ impl Simulator {
                     self.get_signal_value_by_name(&format!("{name}[0]"))
                         .map(|v| v.width)
                 })
-                .or_else(|| self.module.arrays.get(name).map(|a| a.2))
+                .or_else(|| self.array_bounds_opt(name).map(|a| a.2))
                 .unwrap_or(32);
             return Some((vec![(0, size as i64 - 1)], ew));
         }
@@ -131,24 +131,24 @@ impl Simulator {
             }
             return None;
         }
-        if let Some(&(lo, hi, ew)) = self.module.arrays.get(name) {
-            let d = match self.module.unpacked_decl_dims.get(name) {
+        if let Some((lo, hi, ew)) = self.array_bounds_opt(name) {
+            let d = match self.unpacked_decl_dims_opt(name) {
                 Some(d) if d.len() == 1 => d[0],
-                _ if self.module.descending_arrays.contains(name) => (hi, lo),
+                _ if self.is_descending_array(name) => (hi, lo),
                 _ => (lo, hi),
             };
             return Some((vec![d], ew));
         }
-        if let Some(&(r0, r1, ew)) = self.module.arrays_2d.get(name) {
-            return Some(match self.module.unpacked_decl_dims.get(name) {
+        if let Some((r0, r1, ew)) = self.array_2d_opt(name) {
+            return Some(match self.unpacked_decl_dims_opt(name) {
                 Some(d) if d.len() == 2 => (d.to_vec(), ew),
                 _ => (vec![r0, r1], ew),
             });
         }
-        let (shape, ew) = self.module.arrays_nd.get(name)?;
-        Some(match self.module.unpacked_decl_dims.get(name) {
-            Some(d) if d.len() == shape.len() => (d.to_vec(), *ew),
-            _ => (shape.clone(), *ew),
+        let (shape, ew) = self.array_nd_opt(name)?;
+        Some(match self.unpacked_decl_dims_opt(name) {
+            Some(d) if d.len() == shape.len() => (d.to_vec(), ew),
+            _ => (shape.to_vec(), ew),
         })
     }
 
@@ -202,6 +202,111 @@ impl Simulator {
     pub(super) fn unpacked_operand_elems(&mut self, e: &Expression) -> Option<UnpackedElems> {
         let layout = self.unpacked_operand_layout::<false>(e)?;
         self.unpacked_elems_from_layout(layout, false)
+    }
+
+    /// §35.5.6.1, §7.4.6 (#1862): collect an unpacked-array slice (`a[1:3]`,
+    /// `a[i+:3]`, `desc[3:1]`, `dyn[1:3]`) or sub-array row (`m[1]`) for a
+    /// DPI-C open-array formal. Evaluates index/range expressions ONCE and
+    /// returns `(values, shape, elem_names, elem_width)` with `values` and
+    /// `elem_names` laid out row-major in ascending index order per dimension
+    /// (matching `DpiOpenArrayArg::new` and `svGetArrElemPtr*`).
+    pub(super) fn dpi_collect_open_array_slice(
+        &mut self,
+        e: &Expression,
+    ) -> Option<(Vec<Value>, Vec<(i64, i64)>, Vec<Option<String>>, u32)> {
+        let e = Self::unparen(e);
+        if !matches!(e.kind, ExprKind::Index { .. } | ExprKind::RangeSelect { .. }) {
+            return None;
+        }
+        let UnpackedLayout {
+            root_name,
+            dims,
+            ew,
+            steps,
+            ..
+        } = self.unpacked_operand_layout::<false>(e)?;
+        let sliced = matches!(steps.last(), Some(Step::Range(..)));
+        if !sliced && steps.len() >= dims.len() {
+            // Scalar element select (`a[0]`, `m[1][2]`), not a slice or row.
+            return None;
+        }
+        let mut names: Vec<Option<String>> = vec![Some(root_name.clone())];
+        let mut shape: Vec<(i64, i64)> = Vec::new();
+        for (d, step) in steps.iter().enumerate() {
+            let (l, r) = dims[d];
+            let (lo, hi) = (l.min(r), l.max(r));
+            match step {
+                Step::Index(ix) => {
+                    let i = self.eval_expr(ix).to_index()?;
+                    names = names
+                        .into_iter()
+                        .map(|p| {
+                            p.filter(|_| (lo..=hi).contains(&i))
+                                .map(|p| format!("{p}[{i}]"))
+                        })
+                        .collect();
+                }
+                Step::Range(kind, sl, sr) => {
+                    let mut idx = self.slice_indices(*kind, sl, sr, l > r)?;
+                    if idx.is_empty() {
+                        shape.push((0, -1));
+                        names.clear();
+                    } else {
+                        let (sl_bound, sr_bound) = (idx[0], *idx.last().unwrap());
+                        shape.push((sl_bound, sr_bound));
+                        if sl_bound > sr_bound {
+                            // `DpiOpenArrayArg::new` addresses elements in
+                            // ascending index order (`idx - lo`).
+                            idx.reverse();
+                        }
+                        names = names
+                            .iter()
+                            .flat_map(|p| {
+                                idx.iter().map(move |&i| {
+                                    p.as_ref()
+                                        .filter(|_| (lo..=hi).contains(&i))
+                                        .map(|p| format!("{p}[{i}]"))
+                                })
+                            })
+                            .collect();
+                    }
+                }
+            }
+        }
+        for &(l, r) in &dims[steps.len()..] {
+            shape.push((l, r));
+            let (lo, hi) = (l.min(r), l.max(r));
+            names = names
+                .iter()
+                .flat_map(|p| {
+                    (lo..=hi).map(move |i| p.as_ref().map(|p| format!("{p}[{i}]")))
+                })
+                .collect();
+        }
+        if shape.is_empty() || shape.len() > 4 {
+            return None;
+        }
+        // Only plain-value elements (not unpacked structs stored member-wise).
+        if let Some(first) = names.iter().flatten().next()
+            && self.get_signal_value_by_name(first).is_none()
+        {
+            return None;
+        }
+        let default_val = self.coll_missing_elem_value(&root_name).unwrap_or_else(|| {
+            if self.module.two_state_signals.contains(&root_name) {
+                Value::zero(ew.max(1))
+            } else {
+                Value::new(ew.max(1))
+            }
+        });
+        let values = names
+            .iter()
+            .map(|n| {
+                self.read_unpacked_elem(n.as_deref())
+                    .unwrap_or_else(|| default_val.clone())
+            })
+            .collect();
+        Some((values, shape, names, ew.max(1)))
     }
 
     fn unpacked_operand_layout<'e, const FIXED_ROW: bool>(
@@ -301,8 +406,8 @@ impl Simulator {
         }
         if FIXED_ROW
             && (selects + 1 != dims.len()
-                || self.module.dynamic_arrays.contains(&root_name)
-                || self.module.queue_vars.contains(&root_name)
+                || self.has_dynamic_array(&root_name)
+                || self.has_queue_var(&root_name)
                 || self.coll_shape_at(&root_name).is_some_and(|(shape, depth)| {
                     shape.dims.iter().skip(depth).any(|d| !matches!(d, Dim::Fixed(_)))
                 })
@@ -411,9 +516,7 @@ impl Simulator {
         e: &'e Expression,
     ) -> Option<UnpackedLayout<'e>> {
         let e = Self::unparen(e);
-        if !matches!(e.kind, ExprKind::Index { .. })
-            || (self.module.arrays_2d.is_empty() && self.module.arrays_nd.is_empty())
-        {
+        if !matches!(e.kind, ExprKind::Index { .. }) || !self.has_any_arrays_2d_or_nd() {
             return None;
         }
         self.unpacked_operand_layout::<true>(e)
@@ -421,10 +524,10 @@ impl Simulator {
 
     /// Reject element selects before building a layout or allocating dimensions.
     fn fixed_concat_rank(&self, name: &str) -> Option<usize> {
-        if self.module.arrays_2d.contains_key(name) {
+        if self.has_array_2d(name) {
             return Some(2);
         }
-        if let Some((dims, _)) = self.module.arrays_nd.get(name) {
+        if let Some((dims, _)) = self.array_nd_opt(name) {
             return Some(dims.len());
         }
         let (handle, member) = name.split_once('#')?;
@@ -460,9 +563,8 @@ impl Simulator {
                         .is_some()))
     }
 
-    fn concat_row_elem_type(&self, root: &str) -> Option<std::borrow::Cow<'_, DataType>> {
+    fn concat_row_elem_type(&self, root: &str) -> Option<&DataType> {
         self.class_member_coll_type(root)
-            .map(std::borrow::Cow::Borrowed)
             .or_else(|| self.p_elem_type_ref(root))
     }
 
@@ -658,8 +760,7 @@ impl Simulator {
                     continue;
                 };
                 let target = Self::index_expr(&dst.root, position);
-                if self.module.arrays_2d.get(&dst.root_name).is_none()
-                    && self.module.arrays_nd.get(&dst.root_name).is_none()
+                if !self.has_array_2d_or_nd(&dst.root_name)
                     && self.class_unpacked_elem_is_heap_owned(&target)
                 {
                     self.assign_class_unpacked_elem(&target, value, &su);
@@ -737,8 +838,7 @@ impl Simulator {
         // A row needs a multidimensional array; a member, a structure or an
         // object.
         match lvalue.kind {
-            ExprKind::Index { .. }
-                if !(self.module.arrays_2d.is_empty() && self.module.arrays_nd.is_empty()) => {}
+            ExprKind::Index { .. } if self.has_any_arrays_2d_or_nd() => {}
             ExprKind::MemberAccess { .. } => {}
             _ => return false,
         }
@@ -902,9 +1002,9 @@ impl Simulator {
             None => self.read_unpacked_elems(&src),
         };
         for (&i, v) in order.iter().zip(values) {
-            self.signals.insert(format!("{param}[{i}]"), v);
+            self.sig_insert(format!("{param}[{i}]"), v);
         }
-        class_metadata!(self.module.arrays, insert(param.clone(), (lo, hi, src.ew)));
+        self.module.arrays.insert(param.clone(), (lo, hi, src.ew));
         let copies_back = !matches!(port.direction, crate::ast::types::PortDirection::Input);
         let caller = if copies_back {
             self.slice_arg_seq += 1;
@@ -943,39 +1043,45 @@ impl Simulator {
     /// (`a[2:4]`, `a[b +: w]`, `a[b -: w]`), or `None` when `e` is no such slice.
     pub(super) fn unpacked_slice_bounds(&mut self, e: &Expression) -> Option<(i64, i64)> {
         let ExprKind::RangeSelect {
-            expr,
             kind,
             left,
             right,
+            ..
         } = &e.kind
         else {
             return None;
         };
-        self.unpacked_operand_elems(e).filter(|el| el.sliced)?;
-        let desc = match kind {
-            RangeKind::Constant => false,
-            _ => {
-                if let ExprKind::Ident(h) = &expr.kind {
-                    let rname = self.resolve_hier_name(h);
-                    self.module
-                        .unpacked_decl_dims
-                        .get(&*rname)
-                        .and_then(|d| d.first())
-                        .is_some_and(|&(l, r)| l >= r)
-                        || self.module.descending_arrays.contains(&*rname)
-                } else {
-                    false
-                }
+        let layout = self.unpacked_operand_layout::<false>(e)?;
+        if !matches!(layout.steps.last(), Some(Step::Range(..)))
+            || layout.steps.len() != layout.dims.len()
+        {
+            return None;
+        }
+        for (d, step) in layout.steps[..layout.steps.len() - 1].iter().enumerate() {
+            let Step::Index(ix) = step else {
+                return None;
+            };
+            let v = self.eval_expr(ix);
+            let i = v.to_index()?;
+            let (l, r) = layout.dims[d];
+            if !(l.min(r)..=l.max(r)).contains(&i) {
+                return None;
             }
+        }
+        let (dl, dr) = layout.dims[layout.steps.len() - 1];
+        let desc = dl >= dr;
+        let konst = |sim: &mut Self, ex: &Expression| -> Option<i64> {
+            let v = sim.eval_expr(ex);
+            if v.has_xz() { None } else { v.to_i64() }
         };
         Some(match kind {
-            RangeKind::Constant => (
-                self.eval_expr(left).to_i64()?,
-                self.eval_expr(right).to_i64()?,
-            ),
+            RangeKind::Constant => (konst(self, left)?, konst(self, right)?),
             RangeKind::IndexedUp => {
-                let b = self.eval_expr(left).to_i64()?;
-                let w = self.eval_expr(right).to_i64()?;
+                let b = konst(self, left)?;
+                let w = konst(self, right)?;
+                if w <= 0 || w > 1 << 20 {
+                    return None;
+                }
                 if desc {
                     (b + w - 1, b)
                 } else {
@@ -983,8 +1089,11 @@ impl Simulator {
                 }
             }
             RangeKind::IndexedDown => {
-                let b = self.eval_expr(left).to_i64()?;
-                let w = self.eval_expr(right).to_i64()?;
+                let b = konst(self, left)?;
+                let w = konst(self, right)?;
+                if w <= 0 || w > 1 << 20 {
+                    return None;
+                }
                 if desc {
                     (b, b - w + 1)
                 } else {

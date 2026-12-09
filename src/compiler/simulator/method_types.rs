@@ -73,7 +73,7 @@ impl Simulator {
                     "pop_front" | "pop_back" => {
                         let w = self
                             .lookup_signal_width(&format!("{}[0]", obj))
-                            .or_else(|| self.module.arrays.get(&obj).map(|t| t.2));
+                            .or_else(|| self.array_bounds_opt(&obj).map(|t| t.2));
                         if let Some(w) = w.filter(|w| *w > 0) {
                             return Some(w);
                         }
@@ -377,7 +377,7 @@ impl Simulator {
                         .last()
                         .is_some_and(|l| l.contains_key(leaf));
                     if is_active_local {
-                        if let Some(w) = self.widths.get(&*name).copied() {
+                        if let Some(w) = self.width_get(&*name) {
                             if w > 0 {
                                 return w;
                             }
@@ -432,7 +432,7 @@ impl Simulator {
                 // A width of 0 is never valid for an lvalue — it usually
                 // means the flat `widths` map was polluted by a same-named
                 // class-handle elsewhere. Ignore it and fall through.
-                if let Some(w) = self.widths.get(&*name).copied() {
+                if let Some(w) = self.width_get(&*name) {
                     if w > 0 {
                         if let Some(k) = leaf_key {
                             self.lhs_leaf_width_cache.insert(k, w);
@@ -597,7 +597,23 @@ impl Simulator {
                 // flit's LSB. Resolve the binding to the interface signal's
                 // flat name and ask the same width questions about it.
                 let root_name: Option<std::borrow::Cow<'_, str>> = match &cur.kind {
-                    ExprKind::Ident(h) => Some(self.resolve_hier_name(h)),
+                    ExprKind::Ident(h) => {
+                        let n = self.resolve_hier_name(h);
+                        // §8.9, §7.4.5: an element of a static class array
+                        // (`S[i][j]` in a method of its class, `C::S[i][j]`)
+                        // is sized by the declaring class's store; the
+                        // resolver gives the bare leaf, which names no
+                        // array, and an NBA kept one bit of its value.
+                        match (!self.module.arrays.contains_key(&*n)
+                            && !self.module.arrays_2d.contains_key(&*n)
+                            && !self.module.arrays_nd.contains_key(&*n))
+                        .then(|| self.static_array_store_key(h))
+                        .flatten()
+                        {
+                            Some(k) => Some(std::borrow::Cow::Owned(k)),
+                            None => Some(n),
+                        }
+                    }
                     ExprKind::MemberAccess { .. } => {
                         self.vif_member_flat_name(cur).map(std::borrow::Cow::Owned)
                     }
@@ -605,8 +621,8 @@ impl Simulator {
                 };
                 if let Some(n) = root_name {
                     if depth == 1 {
-                        if let Some((_, _, w)) = self.module.arrays.get(&*n) {
-                            return *w;
+                        if let Some((_, _, w)) = self.array_bounds_opt(&*n) {
+                            return w;
                         }
                         // §7.8: an associative element has the declared
                         // element width (`ma[k] = (1 << 69) - 1`).
@@ -619,13 +635,13 @@ impl Simulator {
                         }
                     }
                     if depth == 2 {
-                        if let Some((_, _, w)) = self.module.arrays_2d.get(&*n) {
-                            return *w;
+                        if let Some((_, _, w)) = self.array_2d_opt(&*n) {
+                            return w;
                         }
                     }
-                    if let Some((shape, w)) = self.module.arrays_nd.get(&*n) {
+                    if let Some((shape, w)) = self.array_nd_opt(&*n) {
                         if depth == shape.len() {
-                            return *w;
+                            return w;
                         }
                     }
                     // Multi-D PACKED vector (`logic [1:0][3:0][7:0] foo`):
@@ -642,13 +658,13 @@ impl Simulator {
                     // The unpacked element's width comes from the same
                     // lookup, for the packed-select width below.
                     let (num_unpacked, unpacked_elem_w) =
-                        if let Some((d, w)) = self.module.arrays_nd.get(&*n) {
-                            (d.len(), Some(*w))
-                        } else if let Some(&(_, _, w)) = self.module.arrays_2d.get(&*n) {
+                        if let Some((d, w)) = self.array_nd_opt(&*n) {
+                            (d.len(), Some(w))
+                        } else if let Some((_, _, w)) = self.array_2d_opt(&*n) {
                             (2, Some(w))
-                        } else if let Some(&(_, _, w)) = self.module.arrays.get(&*n) {
+                        } else if let Some((_, _, w)) = self.array_bounds_opt(&*n) {
                             (1, Some(w))
-                        } else if self.module.dynamic_arrays.contains(&*n)
+                        } else if self.has_dynamic_array(&*n)
                             || self.is_associative_array(&n)
                         {
                             (1, None)
@@ -719,6 +735,35 @@ impl Simulator {
                         };
                         if w > 0 {
                             return w;
+                        }
+                    }
+                }
+                // §7.2, §7.4.5, §10.4.2 (#1806): NBA to an element of an
+                // array member of a class/static struct element (`sarr[1].tail[1]`,
+                // `box::sarr[1].tail[1]`, `h.q[0].tail[1]`) takes the member's
+                // declared width even when no class instance has been constructed.
+                if !self.module.classes.is_empty()
+                    && matches!(cur.kind, ExprKind::MemberAccess { .. })
+                    && self.chain_may_name_struct_prop(expr)
+                    && let Some(w) = self.class_struct_elem_leaf_width(expr)
+                {
+                    return w;
+                }
+                // §7.2, §7.4.5, §10.4.2 (#1806): NBA to an element of an array
+                // member of a module-level struct array (`av[1].tail[0] <= 9`).
+                if matches!(cur.kind, ExprKind::MemberAccess { .. })
+                    && Self::cond_expr_is_effect_free(expr, false)
+                    && let Some(flat) = self.flat_member_name(expr)
+                {
+                    if let Some(&id) = self.signal_name_to_id.get(flat.as_str()) {
+                        let w = self.signal_widths[id];
+                        if w > 0 {
+                            return w;
+                        }
+                    }
+                    if let Some(v) = self.get_signal_value_by_name(&flat) {
+                        if v.width > 0 {
+                            return v.width;
                         }
                     }
                 }

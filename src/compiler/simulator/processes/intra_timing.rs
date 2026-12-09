@@ -63,6 +63,11 @@ impl Simulator {
             }
             if f.is_finite() && f > 0.0 { f } else { 0.0 }
         } else {
+            // §9.4.1 (#1717): a delay expression containing any X or Z bit
+            // shall be interpreted as zero delay.
+            if v.has_xz() {
+                return 0;
+            }
             return Self::quantize_integral_delay_ticks(v.to_u64().unwrap_or(0), precision_diff);
         };
         // §3.14.3: a delay rounds to the CURRENT MODULE's time precision, not
@@ -165,7 +170,7 @@ impl Simulator {
         rhs: &Expression,
     ) -> Option<Expression> {
         let rhs = Self::unparen(rhs);
-        if (self.module.arrays_2d.is_empty() && self.module.arrays_nd.is_empty())
+        if !self.has_any_arrays_2d_or_nd()
             || !matches!(rhs.kind, ExprKind::Index { .. })
             || Self::cond_expr_is_effect_free(rhs, false)
         {
@@ -188,10 +193,10 @@ impl Simulator {
             }
             _ => return None,
         };
-        let rank = if self.module.arrays_2d.contains_key(&name) {
+        let rank = if self.has_array_2d(&name) {
             2
         } else {
-            self.module.arrays_nd.get(&name)?.0.len()
+            self.array_nd_opt(&name)?.0.len()
         };
         (rank > selects).then(|| self.freeze_conditional_path(rhs, true))
     }
@@ -204,8 +209,7 @@ impl Simulator {
     ) -> Option<Vec<Value>> {
         let dst = self.array_operand_name(lhs)?;
         if self.is_associative_array(&dst)
-            || self.module.arrays_2d.contains_key(&dst)
-            || self.module.arrays_nd.contains_key(&dst)
+            || self.has_array_2d_or_nd(&dst)
             || self.queue_elem_struct(&dst).is_some()
         {
             return None;
@@ -424,7 +428,10 @@ impl Simulator {
         Some((snapshot, Some(Self::intra_release_stmt(&slots, span))))
     }
 
-    fn struct_has_collection_member(&self, su: &StructUnionType) -> bool {
+    pub(in crate::compiler::simulator) fn struct_has_collection_member(
+        &self,
+        su: &StructUnionType,
+    ) -> bool {
         su.members.iter().any(|member| {
             member.declarators.iter().any(|decl| {
                 self.member_dims(&member.data_type, &decl.dimensions)

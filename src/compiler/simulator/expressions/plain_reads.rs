@@ -186,9 +186,9 @@ impl Simulator {
         if !holds_objects {
             return None;
         }
-        let (lo, n) = if self.module.dynamic_arrays.contains(name) {
+        let (lo, n) = if self.has_dynamic_array(name) {
             (0, self.get_queue_size(name) as i64)
-        } else if let Some(&(l, r, _)) = self.module.arrays.get(name) {
+        } else if let Some((l, r, _)) = self.array_bounds_opt(name) {
             (l.min(r), l.abs_diff(r) as i64 + 1)
         } else {
             return None;
@@ -324,6 +324,13 @@ impl Simulator {
         }
         if let Some(locals) = self.local_stack.last() {
             if let Some(v) = locals.get(name) {
+                if let Some(canon) = Self::decode_event_handle_value(v) {
+                    return Some(if canon == Self::EVENT_NULL_KEY {
+                        Value::zero(1)
+                    } else {
+                        Value::ones(1)
+                    });
+                }
                 return Some(v.clone());
             }
         }
@@ -334,8 +341,7 @@ impl Simulator {
         self.heap
             .get(handle)?
             .as_ref()?
-            .properties
-            .get(name)
+            .read_prop(name)
             .cloned()
     }
 
@@ -432,6 +438,7 @@ impl Simulator {
         if names.vif_props.contains(n)
             || names.params.contains(n)
             || names.static_or_param.contains(m)
+            || names.ident_slow.contains(m)
             || self.struct_prop_name_possible(n)
             || self.struct_prop_name_possible(m)
         {
@@ -444,7 +451,7 @@ impl Simulator {
             || self.module.packages.contains(n)
             || self.module.package_enum_members.contains_key(n)
             || self.module.packed_struct_fields.contains_key(n)
-            || self.module.associative_arrays.contains_key(n)
+            || self.has_assoc_entry(n)
             || self.active_union_tag.contains_key(n)
             || self.tagged_union_dt_of_name(n).is_some()
             || self.dyn_name_lookup(n).is_some()
@@ -460,11 +467,16 @@ impl Simulator {
         // struct, a module signal, or a typedef name.
         match self.var_typedef_types.get(n) {
             Some(tn) => {
-                if let Some(dt) = self.module.typedef_types.get(tn.as_str()) {
-                    let resolved = Self::resolve_type_ref(dt, &self.module.typedef_types);
-                    if self.struct_field_layout(&resolved).is_some() {
-                        return None;
-                    }
+                // An unpacked struct (the types `struct_field_layout` lays
+                // out), judged by borrow: a copy and a layout of the whole
+                // type cost a member read time in its size (§7.2).
+                if let Some(dt) = self.module.typedef_types.get(tn.as_str())
+                    && matches!(
+                        Self::resolve_type_ref_borrowed(dt, &self.module.typedef_types),
+                        DataType::Struct(su) if !su.packed
+                    )
+                {
+                    return None;
                 }
             }
             None => {
@@ -495,7 +507,7 @@ impl Simulator {
                 .last()
                 .is_some_and(|l| l.contains_key(key.as_str()))
                 || self.signal_name_to_id.contains_key(key.as_str())
-                || self.signals.contains_key(key.as_str())
+                || self.sig_contains_key(key.as_str())
             {
                 return None;
             }
@@ -508,7 +520,7 @@ impl Simulator {
                     scoped.push('.');
                     scoped.push_str(&key);
                     if self.signal_name_to_id.contains_key(scoped.as_str())
-                        || self.signals.contains_key(&scoped)
+                        || self.sig_contains_key(&scoped)
                     {
                         return None;
                     }
@@ -523,7 +535,7 @@ impl Simulator {
         if handle == 0 || (self.shadowed_prop_mask != 0 && self.prop_maybe_shadowed(m)) {
             return None;
         }
-        self.heap.get(handle)?.as_ref()?.properties.get(m).cloned()
+        self.heap.get(handle)?.as_ref()?.read_prop(m).cloned()
     }
 
     /// `h.m(args)`: `h` a name `plain_ident_read` resolves to a live object
@@ -623,9 +635,9 @@ impl Simulator {
         }
         if self.module.packages.contains(n)
             || self.module.classes.contains_key(n)
-            || self.module.dynamic_arrays.contains(n)
-            || self.module.associative_arrays.contains_key(n)
-            || self.module.arrays.contains_key(n)
+            || self.has_dynamic_array(n)
+            || self.has_assoc_entry(n)
+            || self.has_array_entry(n)
             || self.coll_member_possible(n)
             || self.iface_alias_for(n).is_some()
             || self.dyn_name_lookup(n).is_some()
@@ -637,7 +649,7 @@ impl Simulator {
         if !self.local_stack.last().is_some_and(|l| l.contains_key(n)) {
             if self.resolve_hier_name(h) != n
                 || self.signal_name_to_id.contains_key(n)
-                || self.signals.contains_key(n)
+                || self.sig_contains_key(n)
                 || self.lookup_typedef_target(n).is_some()
             {
                 return None;
@@ -657,7 +669,7 @@ impl Simulator {
                     .heap
                     .get(handle)
                     .and_then(|o| o.as_ref())
-                    .map(|i| i.class_name.clone());
+                    .map(|i| i.class_name.to_string());
                 let target_on_chain = runtime
                     .as_deref()
                     .is_some_and(|rt| target == rt || self.class_is_a(rt, &target));
@@ -715,7 +727,14 @@ impl Simulator {
                     return false;
                 }
                 // `ev == null` compares event identities.
-                if matches!(other.kind, ExprKind::Null) && self.module.events.contains(n) {
+                if matches!(other.kind, ExprKind::Null)
+                    && (self.module.events.contains(n)
+                        || self.local_event_handle(n).is_some()
+                        || (!self.ref_binding_stack.is_empty()
+                            && self.ref_bound_event_key(n).is_some())
+                        || (self.this_stack.last().copied().flatten().is_some()
+                            && self.class_event_names().contains(n)))
+                {
                     return false;
                 }
             }
@@ -735,6 +754,7 @@ impl Simulator {
                         .vif_props
                         .contains(member.name.as_str())
                     || self.struct_prop_name_possible(&member.name)
+                    || self.class_event_names().contains(member.name.as_str())
                 {
                     return false;
                 }
@@ -758,8 +778,11 @@ impl Simulator {
         let n = h.path[0].name.name.as_str();
         if self.struct_prop_name_possible(n)
             || self.coll_member_possible(n)
-            || self.module.dynamic_arrays.contains(n)
+            || self.has_dynamic_array(n)
             || self.module.events.contains(n)
+            || self.local_event_handle(n).is_some()
+            || (!self.ref_binding_stack.is_empty()
+                && self.ref_binding_stack.last().is_some_and(|m| m.contains_key(n)))
             || self.dyn_name_lookup(n).is_some()
             || self
                 .module
@@ -770,10 +793,9 @@ impl Simulator {
             return false;
         }
         let r = self.resolve_hier_name(h);
-        !(self.module.arrays.contains_key(&*r)
-            || self.module.arrays_2d.contains_key(&*r)
-            || self.module.arrays_nd.contains_key(&*r)
-            || self.module.associative_arrays.contains_key(&*r))
+        !(self.has_array_entry(&*r)
+            || self.has_array_2d_or_nd(&*r)
+            || self.has_assoc_entry(&*r))
     }
 
     /// Whether the comparison operand `e` may be an unpacked aggregate: not
@@ -802,6 +824,16 @@ impl Simulator {
             ExprKind::StringLiteral(_) => false,
             ExprKind::Paren(inner) => self.operand_has_string_type(inner),
             ExprKind::Concatenation(parts) => parts.iter().any(|e| self.operand_has_string_type(e)),
+            ExprKind::Replication { exprs, .. } => {
+                exprs.iter().any(|e| self.operand_has_string_type(e))
+            }
+            ExprKind::Conditional {
+                then_expr,
+                else_expr,
+                ..
+            } => {
+                self.operand_has_string_type(then_expr) || self.operand_has_string_type(else_expr)
+            }
             _ => self.operand_is_string(e),
         }
     }
@@ -1095,8 +1127,8 @@ impl Simulator {
         }
         // A queue or dynamic array by its live size: the fixed-array table
         // can hold a placeholder shape for it.
-        let (lo, n) = match self.module.arrays.get(&name) {
-            Some(&(l, r, _)) if !self.module.dynamic_arrays.contains(&name) => {
+        let (lo, n) = match self.array_bounds_opt(&name) {
+            Some((l, r, _)) if !self.has_dynamic_array(&name) => {
                 (l.min(r), l.abs_diff(r) + 1)
             }
             _ => (0, self.get_queue_size(&name)),
@@ -1122,7 +1154,7 @@ impl Simulator {
             .parse::<usize>()
             .ok()
             .and_then(|h| self.heap.get(h)?.as_ref())
-            .map(|o| o.class_name.clone())
+            .map(|o| o.class_name.to_string())
         else {
             return false;
         };

@@ -13,6 +13,8 @@
 
 #[path = "strings/assoc_in_always_ff_and_string_element_methods.rs"]
 mod assoc_in_always_ff_and_string_element_methods;
+#[path = "strings/batch20_string_fixes.rs"]
+mod batch20_string_fixes;
 #[path = "strings/call_time_defaults_and_string_queries.rs"]
 mod call_time_defaults_and_string_queries;
 #[path = "strings/class_member_string_queue_element_via_path.rs"]
@@ -155,6 +157,10 @@ mod vpi_net_kinds;
 mod vpi_object_model_walk;
 #[path = "strings/vpi_package_resolver_deposit.rs"]
 mod vpi_package_resolver_deposit;
+#[path = "strings/vpi_put_value_delay.rs"]
+mod vpi_put_value_delay;
+#[path = "strings/vpi_put_value_param.rs"]
+mod vpi_put_value_param;
 #[path = "strings/vpi_routines.rs"]
 mod vpi_routines;
 #[path = "strings/vpi_seed_option.rs"]
@@ -207,3 +213,15 @@ mod vpi_shortreal_force;
 
 #[path = "strings/vpi_model_sources.rs"]
 mod vpi_model_sources;
+
+#[path = "strings/struct_string_member_whole_text.rs"]
+mod struct_string_member_whole_text;
+
+#[path = "strings/module_string_loop_index.rs"]
+mod module_string_loop_index;
+
+#[path = "strings/batch21_dpi_typedef_arrays.rs"]
+mod batch21_dpi_typedef_arrays;
+
+#[path = "strings/batch22_dpi_fixes.rs"]
+mod batch22_dpi_fixes;

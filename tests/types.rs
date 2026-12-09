@@ -129,6 +129,12 @@ mod duplicate_typedef;
 mod enum_base_and_packed_members;
 #[path = "types/enum_cross_cast_assignment.rs"]
 mod enum_cross_cast_assignment;
+#[path = "types/dynamic_aggregate_bits.rs"]
+mod dynamic_aggregate_bits;
+#[path = "types/packed_enum_array_2d.rs"]
+mod packed_enum_array_2d;
+#[path = "types/packed_enum_array_element_type.rs"]
+mod packed_enum_array_element_type;
 #[path = "types/enum_member_per_instance.rs"]
 mod enum_member_per_instance;
 #[path = "types/enum_name_cross_method_local.rs"]
@@ -265,6 +271,8 @@ mod packed_struct_member_width;
 mod param_cb_isolation;
 #[path = "types/param_registry_typeid_identity.rs"]
 mod param_registry_typeid_identity;
+#[path = "types/type_param_typedef_static_call.rs"]
+mod type_param_typedef_static_call;
 #[path = "types/param_range_signedness.rs"]
 mod param_range_signedness;
 #[path = "types/param_signedness_and_generate_scope.rs"]
@@ -513,6 +521,8 @@ mod nettype_struct_variable_driver;
 mod nettype_stateless_resolver;
 #[path = "types/nettype_undriven.rs"]
 mod nettype_undriven;
+#[path = "types/nettype_array_element_drivers.rs"]
+mod nettype_array_element_drivers;
 #[path = "types/package_data_members_in_subroutine.rs"]
 mod package_data_members_in_subroutine;
 #[path = "types/package_param_declared_signedness.rs"]
@@ -988,3 +998,22 @@ mod ch07_array_query_legality;
 
 #[path = "types/ch07_packed_mem_2d.rs"]
 mod ch07_packed_mem_2d;
+
+// The design-path half of the shared helper is used by the classes target only.
+#[allow(dead_code)]
+#[path = "classes/reproducer_paths.rs"]
+mod reproducer_paths;
+#[path = "types/issue_1775_reproducers.rs"]
+mod issue_1775_reproducers;
+
+#[path = "types/ch07_array_manip_semantics.rs"]
+mod ch07_array_manip_semantics;
+
+#[path = "types/ch07_array_manip_legality.rs"]
+mod ch07_array_manip_legality;
+
+#[path = "types/ch07_bytecode_jit_coverage.rs"]
+mod ch07_bytecode_jit_coverage;
+
+#[path = "types/parameter_part_select_dimension.rs"]
+mod parameter_part_select_dimension;

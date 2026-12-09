@@ -260,9 +260,9 @@ endmodule
 }
 
 /// Toggles: per bit, 0->1 and 1->0 between the ends of time slots, never to
-/// or from x; memories and reals untracked, and input ports too under
-/// `--no-toggle-input-ports`. As in the reference simulator's report, a
-/// 0-1-0 within one time slot is no toggle.
+/// or from x, plus time at 1 (`t1`) and at x/z (`tx`) (#1795); memories and
+/// reals untracked, and input ports too under `--no-toggle-input-ports`. As in
+/// the reference simulator's report, a 0-1-0 within one time slot is no toggle.
 #[test]
 fn toggle_counts() {
     let d = scratch("toggle");
@@ -301,10 +301,10 @@ endmodule
     );
     let json = results(&d);
     for row in [
-        "{\"signal\": \"x\", \"width\": 1, \"type\": \"logic\", \"rise\": [1], \"fall\": [1]}",
-        "{\"signal\": \"g\", \"width\": 1, \"type\": \"logic\", \"rise\": [0], \"fall\": [0]}",
-        "{\"signal\": \"v\", \"width\": 2, \"type\": \"logic\", \"rise\": [1, 0], \"fall\": [0, 0]}",
-        "{\"signal\": \"o\", \"width\": 1, \"type\": \"logic\", \"rise\": [1], \"fall\": [1]}",
+        "{\"signal\": \"x\", \"width\": 1, \"type\": \"logic\", \"rise\": [1], \"fall\": [1], \"t1\": [4], \"tx\": [0]}",
+        "{\"signal\": \"g\", \"width\": 1, \"type\": \"logic\", \"rise\": [0], \"fall\": [0], \"t1\": [0], \"tx\": [0]}",
+        "{\"signal\": \"v\", \"width\": 2, \"type\": \"logic\", \"rise\": [1, 0], \"fall\": [0, 0], \"t1\": [2, 0], \"tx\": [0, 1]}",
+        "{\"signal\": \"o\", \"width\": 1, \"type\": \"logic\", \"rise\": [1], \"fall\": [1], \"t1\": [1], \"tx\": [0]}",
     ] {
         assert!(json.contains(row), "{row}: {json}");
     }
@@ -1016,6 +1016,76 @@ endmodule
     assert!(u.contains("\"total\": 54,"), "{u}");
     let bi = scope(&json, "tb.bi");
     assert_eq!(toggled(bi), ["clk", "data"], "{bi}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// #1795 and #1796: per-bit time at 1 (`t1`) and at x/z (`tx`) for SAIF T0/T1,
+/// and child instance input ports listed in both instance scope and design unit.
+/// Expected values verified against the reference simulator (`T1 clk=50 cnt=[50,45] y=[50,55]`).
+#[test]
+fn toggle_input_ports_and_t1_1795_1796() {
+    let d = scratch("t1_inputs");
+    let src = "\
+module child(input [1:0] a, output [1:0] y);
+   assign y = ~a;
+endmodule
+module top;
+   reg clk = 0;
+   reg [1:0] cnt = 0;
+   wire [1:0] y;
+   child u(.a(cnt), .y(y));
+   always #5 clk = ~clk;
+   always @(posedge clk) cnt <= cnt + 1;
+   initial begin #100 $finish; end
+endmodule
+";
+    let out = run(&d, src, &["--code-coverage=toggle"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json = results(&d);
+    assert!(json.contains("\"sim_time\": 100"), "{json}");
+    let scope_toggles = |kind: &str, name: &str| {
+        let needle = format!("\"{kind}\": \"{name}\",");
+        let at = json
+            .find(&needle)
+            .unwrap_or_else(|| panic!("no {needle}: {json}"));
+        let rows = at + json[at..].find("\"toggles\": [").unwrap();
+        json[rows..rows + json[rows..].find('\n').unwrap()].to_string()
+    };
+    let top_rows = scope_toggles("scope", "top");
+    assert!(
+        top_rows.contains("\"signal\": \"clk\", \"width\": 1, \"rise\": [10], \"fall\": [9], \"t1\": [50], \"tx\": [0]")
+            || top_rows.contains("\"signal\": \"clk\", \"width\": 1, \"rise\": [10], \"fall\": [10], \"t1\": [50], \"tx\": [0]"),
+        "{top_rows}"
+    );
+    assert!(
+        top_rows.contains("\"signal\": \"cnt\", \"width\": 2, \"rise\": [5, 3], \"fall\": [5, 2], \"t1\": [50, 45], \"tx\": [0, 0]"),
+        "{top_rows}"
+    );
+    assert!(
+        top_rows.contains("\"signal\": \"y\", \"width\": 2, \"rise\": [5, 2], \"fall\": [5, 3], \"t1\": [50, 55], \"tx\": [0, 0]"),
+        "{top_rows}"
+    );
+    // #1796: child instance scope `top.u` and design unit `child` list input port `a`
+    // alongside output port `y` with the exact toggle counts and T1 of `cnt`.
+    let du_section = &json[json.find("\"design_units\": [").unwrap()..];
+    let du_child_at = du_section.find("\"design_unit\": \"child\",").unwrap();
+    let du_child_rows_start = du_child_at + du_section[du_child_at..].find("\"toggles\": [").unwrap();
+    let du_child_rows =
+        du_section[du_child_rows_start..du_child_rows_start + du_section[du_child_rows_start..].find('\n').unwrap()].to_string();
+    for (label, rows) in [("scope top.u", scope_toggles("scope", "top.u")), ("design_unit child", du_child_rows)] {
+        assert!(
+            rows.contains("\"signal\": \"a\", \"width\": 2, \"rise\": [5, 3], \"fall\": [5, 2], \"t1\": [50, 45], \"tx\": [0, 0]"),
+            "{label}: {rows}"
+        );
+        assert!(
+            rows.contains("\"signal\": \"y\", \"width\": 2, \"rise\": [5, 2], \"fall\": [5, 3], \"t1\": [50, 55], \"tx\": [0, 0]"),
+            "{label}: {rows}"
+        );
+    }
     let _ = std::fs::remove_dir_all(&d);
 }
 

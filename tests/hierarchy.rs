@@ -326,6 +326,12 @@ mod library_file_macros;
 mod library_file_shared_guarded_header;
 #[path = "hierarchy/library_file_latin1.rs"]
 mod library_file_latin1;
+#[path = "hierarchy/library_module_colliding_package_typedef.rs"]
+mod library_module_colliding_package_typedef;
+#[path = "hierarchy/library_forward_typedef_imports.rs"]
+mod library_forward_typedef_imports;
+#[path = "hierarchy/library_unit_import_colliding_package.rs"]
+mod library_unit_import_colliding_package;
 #[path = "hierarchy/lrm_package_variable_scoping.rs"]
 mod lrm_package_variable_scoping;
 #[path = "hierarchy/lrm_audit_time0_port_event.rs"]
@@ -447,6 +453,8 @@ mod nonansi_child_port_width_572;
 
 #[path = "hierarchy/clocking_unpacked_array_input.rs"]
 mod clocking_unpacked_array_input;
+#[path = "hierarchy/clock_read_as_data_gating.rs"]
+mod clock_read_as_data_gating;
 #[path = "hierarchy/nested_iface_vif_612.rs"]
 mod nested_iface_vif_612;
 #[path = "hierarchy/own_definition_name_assign_target.rs"]
@@ -595,3 +603,9 @@ mod identity_net_time0_update_1532;
 mod struct_array_variable_ports;
 #[path = "hierarchy/typedef_instance_scope.rs"]
 mod typedef_instance_scope;
+#[path = "hierarchy/modport_omitted_signal_1759.rs"]
+mod modport_omitted_signal_1759;
+#[path = "hierarchy/non_ansi_shared_inout_net_316.rs"]
+mod non_ansi_shared_inout_net_316;
+#[path = "hierarchy/sibling_wildcard_import_enum_318.rs"]
+mod sibling_wildcard_import_enum_318;

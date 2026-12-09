@@ -82,11 +82,15 @@ impl Simulator {
                         if c.row_tail.is_some() {
                             // Its elements are rows, not values.
                             self.resize_row_owner(c, n);
-                            class_metadata!(self.module.dynamic_arrays, insert(c.scoped.clone()));
+                            if !self.has_dynamic_array(&c.scoped) {
+                                self.module.dynamic_arrays.insert(c.scoped.clone());
+                            }
                             continue;
                         }
                         self.resize_coll(&c.scoped, n);
-                        class_metadata!(self.module.dynamic_arrays, insert(c.scoped.clone()));
+                        if !self.has_dynamic_array(&c.scoped) {
+                            self.module.dynamic_arrays.insert(c.scoped.clone());
+                        }
                         let signed = self.class_prop_signed_of(handle, &c.prop);
                         for i in 0..n {
                             let key = format!("{}[{}]", c.scoped, i);
@@ -848,28 +852,28 @@ impl Simulator {
         // Non-rand, non-solver configuration props must all be plain scalars
         // for the cache to be engaged; anything else -> never cache.
         let mut config: Vec<(String, Value)> = Vec::new();
-        for (n, v) in &inst.properties {
+        for (n, v) in inst.iter_props() {
             if solver.contains(n) {
                 continue;
             }
             if v.is_real || v.width > 64 {
                 return None;
             }
-            config.push((n.clone(), v.clone()));
+            config.push((n.to_string(), v.clone()));
         }
         config.sort_by(|a, b| a.0.cmp(&b.0));
         let mut key = String::new();
         let _ = write!(key, "cls{}", inst.class_name);
         // The specialization, type bindings and creation scope an object
         // carries all steer how its constraint names and types resolve.
-        let mut binds: Vec<_> = inst.type_bindings.iter().collect();
+        let mut binds: Vec<_> = inst.type_bindings().iter().collect();
         binds.sort();
         let _ = write!(
             key,
             "|s:{:?}|t:{:?}|cs:{}",
-            inst.spec, binds, inst.creation_scope
+            inst.spec(), binds, inst.creation_scope()
         );
-        let own: HashSet<String> = inst.properties.keys().cloned().collect();
+        let own: HashSet<String> = inst.prop_keys().into_iter().map(str::to_string).collect();
         let mut ext: Vec<&Expression> = Vec::new();
         let mut locals: Vec<String> = Vec::new();
         let params = &self.module.parameters;

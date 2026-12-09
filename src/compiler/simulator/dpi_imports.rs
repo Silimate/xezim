@@ -196,6 +196,13 @@ impl Simulator {
             }
         } else if self.dt_is_real(dt) && !value.is_real {
             value = Value::from_f64(value.to_f64());
+        } else if !value.is_real
+            && let Some(width) = self.packed_struct_formal_width(dt)
+            && width != value.width
+        {
+            // §13.5, §7.2.1: a packed-struct formal holds the actual
+            // converted to the struct's width.
+            value = value.resize_for_assign(width);
         }
         value
     }
@@ -310,27 +317,57 @@ impl Simulator {
         })
     }
 
+    /// §6.18, §7.4.2, §35.5.6 (#1852): collect a DPI formal's combined unpacked
+    /// dimensions (formal dims outermost first, typedef chain dims innermost).
+    fn dpi_combined_unpacked_dims(
+        &self,
+        dt: &DataType,
+        dims: &[crate::ast::types::UnpackedDimension],
+    ) -> Vec<crate::ast::types::UnpackedDimension> {
+        let mut all = dims.to_vec();
+        let mut cur = dt;
+        for _ in 0..32 {
+            let DataType::TypeReference { name, .. } = cur else {
+                break;
+            };
+            if let Some(d) = super::elaborate::lookup_scoped_type(
+                name,
+                &self.module.typedef_unpacked_dims,
+            ) {
+                all.extend(d.iter().cloned());
+            }
+            match super::elaborate::lookup_scoped_type(name, &self.module.typedef_types)
+            {
+                Some(next) => cur = next,
+                None => break,
+            }
+        }
+        all
+    }
+
     pub(super) fn dpi_atom_kind(
         &self,
         dt: &DataType,
         dims: &[crate::ast::types::UnpackedDimension],
         dir: PortDirection,
     ) -> Option<DpiArgKind> {
+        // §6.18, §7.4.2, §35.5.6 (#1852): collect unpacked dimensions from the
+        // formal and its typedef chain before resolving to the element type.
+        let combined_dims = self.dpi_combined_unpacked_dims(dt, dims);
         // Resolve typedefs (e.g. `hdl_data_t` -> `logic [1023:0]`) so
         // that DPI imports using named types map to the right arg kind.
-        let dt = super::elaborate::resolve_typedef_chain(dt, &self.module.typedef_types);
+        let rdt = super::elaborate::resolve_typedef_chain(dt, &self.module.typedef_types);
         let out_dir = matches!(
             dir,
             PortDirection::Output | PortDirection::Ref | PortDirection::Inout
         );
-        // §35.5.6: an unpacked struct is passed as `const T*` / `T*`, T the C
-        // struct of its members (H.7.6). It mapped to no kind, so the import
-        // was left unbound.
-        if let DataType::Struct(su) = dt {
+        // §35.5.6: an unpacked struct (or fixed-size array of unpacked structs)
+        // is passed as `const T*` / `T*`, T the C struct of its members (H.7.6).
+        if let DataType::Struct(su) = rdt {
             if !su.packed {
                 // Not a layout C can take (an open array of structs, a
                 // member DPI does not carry): unsupported, not a zeroed copy.
-                self.dpi_c_type(dt, dims, false).ok()?;
+                self.dpi_c_type(rdt, &combined_dims, false).ok()?;
                 return Some(if out_dir {
                     DpiArgKind::StructOut
                 } else {
@@ -338,14 +375,14 @@ impl Simulator {
                 });
             }
         }
-        if !dims.is_empty() {
+        if !combined_dims.is_empty() {
             // §35.5.6.1/H.7: an open array's elements take their canonical
             // C form — a `byte` array is `char`s, not `int`s.
-            let elem = self.dpi_oa_elem(dt)?;
+            let elem = self.dpi_oa_elem(rdt)?;
             // §35.5.6.1 / H.12: a formal with several unpacked dimensions
             // (`int a[][]`) is one handle over the whole array, row-major,
             // with a shape per dimension — up to the header's four.
-            if dims.is_empty() || dims.len() > 4 {
+            if combined_dims.len() > 4 {
                 return None;
             }
             return Some(if out_dir {
@@ -354,6 +391,7 @@ impl Simulator {
                 DpiArgKind::OpenArrayIn(elem)
             });
         }
+        let dt = rdt;
         match dt {
             DataType::IntegerAtom { kind, .. } => match kind {
                 IntegerAtomType::Int | IntegerAtomType::Byte | IntegerAtomType::ShortInt => {
@@ -618,6 +656,11 @@ impl Simulator {
     ) -> Option<(DpiRetKind, Vec<DpiArgKind>)> {
         match &spec.proto {
             crate::ast::decl::DPIProto::Function(fd) => {
+                // §35.5.5 (#1852): an unpacked-array typedef return type is
+                // illegal on a DPI function.
+                if !self.dpi_combined_unpacked_dims(&fd.return_type, &[]).is_empty() {
+                    return None;
+                }
                 let ret = self.dpi_return_kind(&self.dpi_resolve_typedef(&fd.return_type))?;
                 let mut args = Vec::with_capacity(fd.ports.len());
                 for p in &fd.ports {
@@ -867,7 +910,7 @@ impl Simulator {
     /// dynamic array or queue (0 .. size-1, empty when size is 0), or any
     /// other expression as a one-element array.
     fn dpi_is_known_open_array(&self, name: &str) -> bool {
-        self.module.arrays.contains_key(name)
+        self.has_array_entry(name)
             || self.dpi_multi_dim_shape(name).is_some()
             || self.dpi_open_array_live_size(name).is_some()
     }
@@ -923,9 +966,9 @@ impl Simulator {
     pub(super) fn dpi_collect_open_array(
         &mut self,
         expr: Option<&Expression>,
-    ) -> (Vec<Value>, Vec<(i64, i64)>) {
+    ) -> (Vec<Value>, Vec<(i64, i64)>, Option<(Vec<Option<String>>, u32)>) {
         let Some(e) = expr else {
-            return (Vec::new(), vec![(0, -1)]);
+            return (Vec::new(), vec![(0, -1)], None);
         };
         if let Some(name) = self.dpi_open_array_actual_name(e) {
             // §35.5.6.1: a multi-dimensional actual (`int a[2][3]`) — every
@@ -939,12 +982,12 @@ impl Simulator {
                             .unwrap_or_else(|| Value::zero(elem_w))
                     })
                     .collect();
-                return (out, shape);
+                return (out, shape, None);
             }
             // A dynamic array or queue also has a `module.arrays` entry, but
             // its range is storage capacity: the live size bounds it.
             let live = self.dpi_open_array_live_size(&name);
-            if let Some((lo, hi, elem_w)) = self.module.arrays.get(&name).copied() {
+            if let Some((lo, hi, elem_w)) = self.array_bounds_opt(&name) {
                 let hi = live.map_or(hi, |n| lo + n as i64 - 1);
                 let mut out = Vec::with_capacity((hi - lo + 1).max(0) as usize);
                 // Compact-resolver fast path: if the array is in
@@ -960,8 +1003,7 @@ impl Simulator {
                         let vv = if let Some(&id) = self.signal_name_to_id.get(elem_name.as_str()) {
                             self.signal_table[id].clone()
                         } else {
-                            self.signals
-                                .get(&elem_name)
+                            self.sig_get(&elem_name)
                                 .cloned()
                                 .unwrap_or_else(|| Value::zero(elem_w.max(1) as u32))
                         };
@@ -974,7 +1016,7 @@ impl Simulator {
                     } else {
                         (lo, hi)
                     };
-                return (out, vec![(left, right)]);
+                return (out, vec![(left, right)], None);
             }
             if let Some(n) = live {
                 let out = (0..n)
@@ -983,13 +1025,20 @@ impl Simulator {
                             .unwrap_or_else(|| Value::zero(32))
                     })
                     .collect();
-                return (out, vec![(0, n as i64 - 1)]);
+                return (out, vec![(0, n as i64 - 1)], None);
             }
+        }
+        // §35.5.6.1, §7.4.6 (#1862): unpacked array slices (`a[1:3]`,
+        // `a[i+:3]`, `desc[3:1]`, `dyn[1:3]`) and sub-array rows (`m[1]`).
+        // Captures element storage names once so `inout`/`output` writeback
+        // never re-evaluates side-effecting slice indices.
+        if let Some((vals, shape, names, elem_w)) = self.dpi_collect_open_array_slice(e) {
+            return (vals, shape, Some((names, elem_w)));
         }
         // §10.9.1: an assignment pattern (`'{1, 2, 3}`, `'{'{1, 2}, '{3, 4}}`)
         // is an unpacked array value — every element, not just the last.
-        if let Some(r) = self.dpi_collect_pattern(e) {
-            return r;
+        if let Some((vals, shape)) = self.dpi_collect_pattern(e) {
+            return (vals, shape, None);
         }
         if !self.dpi_open_array_fallback_is_scalar(e) {
             let key = format!("dpi_open_array:{}:{}", e.span.start, e.span.end);
@@ -1005,7 +1054,7 @@ impl Simulator {
                 self.warn_system_task_once(&key, &msg);
             }
         }
-        (vec![self.eval_expr(e)], vec![(0, 0)])
+        (vec![self.eval_expr(e)], vec![(0, 0)], None)
     }
 
     /// The elements (row-major) and shape of a positional assignment
@@ -1060,13 +1109,10 @@ impl Simulator {
     }
 
     pub(super) fn dpi_multi_dim_elem_width(&self, name: &str) -> u32 {
-        if let Some(&(_, _, w)) = self.module.arrays_2d.get(name) {
+        if let Some((_, _, w)) = self.array_2d_opt(name) {
             return w.max(1);
         }
-        self.module
-            .arrays_nd
-            .get(name)
-            .map_or(32, |(_, w)| (*w).max(1))
+        self.array_nd_opt(name).map_or(32, |(_, w)| w.max(1))
     }
 
     /// Element names of a multi-dimensional array, row-major, each
@@ -1088,20 +1134,54 @@ impl Simulator {
     /// The element count of a dynamic array or queue actual; None for a
     /// fixed-size array.
     pub(super) fn dpi_open_array_live_size(&self, name: &str) -> Option<u64> {
-        let is_fixed = self.module.arrays.contains_key(name)
-            && !self.module.dynamic_arrays.contains(name)
-            && !self.module.queue_vars.contains(name);
+        let is_fixed = self.has_array_entry(name)
+            && !self.has_dynamic_array(name)
+            && !self.has_queue_var(name);
         (!is_fixed
-            && (self.module.dynamic_arrays.contains(name)
-                || self
-                    .signals
-                    .contains_key(&Self::name_with_suffix(name, ".size"))))
+            && (self.has_dynamic_array(name)
+                || self.sig_contains_key(&Self::name_with_suffix(name, ".size"))))
         .then(|| self.get_queue_size(name))
     }
 
     /// Write an output open array back to its actual, element by element
     /// in the order `dpi_collect_open_array` read them.
-    pub(super) fn dpi_writeback_open_array(&mut self, expr: &Expression, data: &[Value]) {
+    pub(super) fn dpi_writeback_open_array(
+        &mut self,
+        expr: &Expression,
+        data: &[Value],
+        captured: Option<&(Vec<Option<String>>, u32)>,
+    ) {
+        if let Some((names, elem_w)) = captured {
+            let elem_w = (*elem_w).max(1);
+            for (name_opt, d) in names.iter().zip(data) {
+                let Some(en) = name_opt.as_deref() else {
+                    continue;
+                };
+                let mut val = if d.is_real {
+                    d.clone()
+                } else {
+                    d.resize(elem_w)
+                };
+                if let Some(&id) = self.signal_name_to_id.get(en) {
+                    if is_packed_id(id) {
+                        self.packed_store_value(id, &val);
+                        continue;
+                    }
+                    val.is_signed = self.signal_signed[id];
+                    if self.signal_table[id] != val {
+                        self.mark_dirty_id(id);
+                        write_sig!(self, id, val);
+                        self.table_modified = true;
+                    }
+                } else {
+                    if !val.is_real && self.signed_signals.contains(en) {
+                        val.is_signed = true;
+                    }
+                    self.set_signal_value_by_name(en, val);
+                }
+            }
+            return;
+        }
         if let Some(name) = self.dpi_open_array_actual_name(expr) {
             if let Some(shape) = self.dpi_multi_dim_shape(&name) {
                 let elem_w = self.dpi_multi_dim_elem_width(&name);
@@ -1116,7 +1196,7 @@ impl Simulator {
                 return;
             }
             let live = self.dpi_open_array_live_size(&name);
-            if let Some((lo, hi, elem_w)) = self.module.arrays.get(&name).copied() {
+            if let Some((lo, hi, elem_w)) = self.array_bounds_opt(&name) {
                 let hi = live.map_or(hi, |n| lo + n as i64 - 1);
                 let elem_w = elem_w.max(1) as u32;
                 let fit = |v: &Value| {
@@ -1158,11 +1238,11 @@ impl Simulator {
                         if self.signed_signals.contains(&elem_name) {
                             val.is_signed = true;
                         }
-                        let changed = self.signals.get(&elem_name).is_none_or(|p| *p != val);
+                        let changed = self.sig_get(&elem_name).is_none_or(|p| *p != val);
                         if changed {
                             self.mark_dirty(&elem_name);
                         }
-                        self.signals.insert(elem_name, val);
+                        self.sig_insert(elem_name, val);
                     }
                 }
                 return;
@@ -1591,7 +1671,8 @@ impl Simulator {
         let mut ptr_vals: Vec<Box<*mut c_void>> = Vec::with_capacity(arg_kinds.len());
         let mut string_ptr_cells: Vec<Box<*const std::ffi::c_char>> =
             Vec::with_capacity(arg_kinds.len());
-        let mut open_arrays: Vec<DpiOpenArrayArg> = Vec::with_capacity(arg_kinds.len());
+        let mut open_arrays: Vec<(DpiOpenArrayArg, Option<(Vec<Option<String>>, u32)>)> =
+            Vec::with_capacity(arg_kinds.len());
         let mut cstrings: Vec<CString> = Vec::with_capacity(arg_kinds.len());
         let mut logic_aval: Vec<Vec<u32>> = Vec::with_capacity(arg_kinds.len());
         // Unpacked-struct arguments: the C object and its type; strings
@@ -1767,7 +1848,7 @@ impl Simulator {
                     }
                 }
                 DpiArgKind::OpenArrayIn(elem) | DpiArgKind::OpenArrayOut(elem) => {
-                    let (mut values, shape) = self.dpi_collect_open_array(args.get(i));
+                    let (mut values, shape, captured) = self.dpi_collect_open_array(args.get(i));
                     // §35.5.6.1: C must not rely on an output formal's entry
                     // value. The reference simulator hands an output array a
                     // zeroed buffer and copies all of it back, so elements C
@@ -1778,12 +1859,16 @@ impl Simulator {
                     }
                     .is_some_and(|pt| matches!(pt.direction, PortDirection::Output));
                     if out_only {
-                        let zero = Value::zero(elem.width());
+                        let zero = if matches!(elem, DpiOaElem::F32 | DpiOaElem::F64) {
+                            Value::from_f64(0.0)
+                        } else {
+                            Value::zero(elem.width())
+                        };
                         values.iter_mut().for_each(|v| *v = zero.clone());
                     }
                     let mut oa = DpiOpenArrayArg::new(*elem, &values, &shape);
                     let p = Box::new(oa.handle());
-                    open_arrays.push(oa);
+                    open_arrays.push((oa, captured));
                     ptr_vals.push(p);
                     arg_refs.push(Arg::new(ptr_vals.last().unwrap().as_ref()));
                     if matches!(kind, DpiArgKind::OpenArrayOut(_)) {
@@ -2148,9 +2233,9 @@ impl Simulator {
                     }
                 }
                 DpiArgKind::OpenArrayOut(_) => {
-                    if let Some(oa) = open_arrays.get(idx) {
+                    if let Some((oa, captured)) = open_arrays.get(idx) {
                         let values = oa.values();
-                        self.dpi_writeback_open_array(&expr, &values);
+                        self.dpi_writeback_open_array(&expr, &values, captured.as_ref());
                     }
                 }
                 DpiArgKind::VecLogicOut(width) => {

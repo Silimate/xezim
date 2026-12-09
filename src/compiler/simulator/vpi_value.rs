@@ -27,6 +27,8 @@ impl PutTarget {
 pub(super) struct PendingPut {
     target: PutTarget,
     value: Value,
+    // silimate: made with no delay (see `apply_due_vpi_puts`).
+    now: bool,
 }
 
 impl Simulator {
@@ -52,12 +54,10 @@ impl Simulator {
         let mut applied = false;
         let first_new = self.vpi_put_seq;
         let mut rearmed = 0;
-        // silimate: every put due now lands before a value-change routine
-        // runs, as a routine's own writes do; the caller's settle reports them.
-        let held = vpi_cb::hold_value_changes(true);
+        let held = vpi_cb::hold_value_changes(false);
         while !self.finished && !self.zero_delay_defer_pending && self.vpi_put_due() {
             // A deposit can invoke VPI callbacks that change the pending queue.
-            let (key, PendingPut { target, value }) = self.vpi_puts.pop_first().unwrap();
+            let (key, PendingPut { target, value, now }) = self.vpi_puts.pop_first().unwrap();
             self.vpi_put_targets.remove(&(target, key));
             // A callback can keep the drain busy without returning to the
             // scheduler's stall guard. Count its re-puts, not the initial batch.
@@ -65,6 +65,10 @@ impl Simulator {
                 break;
             }
             if let Some(value) = target.splice(self, value) {
+                // silimate: the no-delay puts due now land before a
+                // value-change routine runs, as a routine's own writes do;
+                // the caller's settle reports them.
+                vpi_cb::hold_value_changes(held || now);
                 deposit(self, target.id, value);
                 applied = true;
             }
@@ -671,7 +675,8 @@ pub extern "C" fn vpi_put_value(
             let key = (due, sim.vpi_put_seq);
             sim.vpi_put_seq += 1;
             sim.vpi_put_targets.insert((target, key));
-            sim.vpi_puts.insert(key, PendingPut { target, value });
+            let now = due == sim.time;
+            sim.vpi_puts.insert(key, PendingPut { target, value, now });
             if return_event {
                 let mut event = VpiHandle::signal(0, vpi::SCHED_EVENT, "", "");
                 event.kind = VpiKind::SchedEvent(key);

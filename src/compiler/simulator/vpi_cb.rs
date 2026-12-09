@@ -290,7 +290,7 @@ impl Fire<'_> {
 
 thread_local! {
     static CB_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-    // silimate: set while a batch of due delayed puts is applied.
+    // silimate: set while a no-delay put made earlier in the slot lands.
     static HOLD_VC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Inside a cbPLIError routine: its own VPI errors do not re-enter it.
     static IN_PLI_ERROR_CB: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -1448,7 +1448,7 @@ pub(super) fn vpi_notify_pli_error() {
     VPI_LAST_ERROR.with(|c| *c.borrow_mut() = saved);
 }
 
-// silimate: cocotb applies a timestep's writes as one batch of zero-delay
+// silimate: cocotb applies a timestep's writes as one batch of no-delay
 // inertial puts; the reference simulator lands them all before the
 // routines watching them run.
 /// Hold (or release) the synchronous reports of `vpi_vc_written`, returning

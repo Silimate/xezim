@@ -55,7 +55,7 @@ impl Simulator {
                 self.heap
                     .get(th)
                     .and_then(|o| o.as_ref())
-                    .map(|i| i.class_name.clone())
+                    .map(|i| i.class_name.to_string())
             })
             .or_else(|| self.class_context_stack.last().cloned().flatten())
     }
@@ -588,8 +588,7 @@ impl Simulator {
                         .heap
                         .get(oh)?
                         .as_ref()?
-                        .properties
-                        .get(&seg.name.name)?
+                        .read_prop(&seg.name.name)?
                         .to_u64()? as usize;
                 }
                 Some(oh)
@@ -599,8 +598,7 @@ impl Simulator {
                 self.heap
                     .get(base)?
                     .as_ref()?
-                    .properties
-                    .get(&member.name)
+                    .read_prop(&member.name)
                     .and_then(|v| v.to_u64().map(|h| h as usize))
             }
             _ => None,
@@ -746,7 +744,7 @@ impl Simulator {
                             .heap
                             .get(handle)
                             .and_then(|o| o.as_ref())
-                            .and_then(|i| i.spec.clone());
+                            .and_then(|i| i.spec().cloned());
                         self.resolve_type_param_with(&tn, &sp)
                     });
                     self.current_spec = saved_spec;
@@ -782,22 +780,35 @@ impl Simulator {
         let _ = self.try_bind_virtual_iface(caller, &synth);
     }
 
-    /// §13.5.2 / §25.9: output writeback also replaces an old binding with
-    /// null. A zero-valued non-vif actual retains ordinary value semantics.
+    /// §13.5.2 / §25.9 (#1848): output/inout writeback binds the caller actual
+    /// (including a class property `c.vif`) using either the callee's tracked
+    /// alias or a non-zero virtual-interface token stored in `value`, and
+    /// replaces an old binding with null when explicitly cleared. A zero-valued
+    /// non-vif actual retains ordinary value semantics.
     pub(super) fn vif_writeback(
         &mut self,
         caller: &Expression,
         value: &Value,
         bound: Option<&str>,
     ) {
-        if bound == Some("")
+        let eff_bound: Option<String> = bound
+            .filter(|b| !b.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                value
+                    .to_u64()
+                    .filter(|&t| t != 0)
+                    .and_then(|t| self.iface_by_token(t))
+                    .map(str::to_string)
+            });
+        if let Some(inst) = eff_bound {
+            self.vif_bind_actual(caller, &inst);
+        } else if bound == Some("")
             || (bound.is_none() && value.to_u64() == Some(0) && self.vif_operand(caller).is_some())
         {
             let null = Expression::new(ExprKind::Null, caller.span);
             self.bind_static_vif(caller, &null);
             self.try_bind_virtual_iface(caller, &null);
-        } else if let Some(bound) = bound {
-            self.vif_bind_actual(caller, bound);
         }
         self.assign_value(caller, value);
     }
@@ -1074,10 +1085,10 @@ impl Simulator {
                         {
                             Some(th) => {
                                 let inst = self.heap.get(th)?.as_ref()?;
-                                if inst.properties.contains_key(n) {
+                                if inst.contains_prop(n) {
                                     return None;
                                 }
-                                inst.class_name.clone()
+                                inst.class_name.to_string()
                             }
                             None => self.class_context_stack.last().cloned().flatten()?,
                         };
@@ -1093,7 +1104,7 @@ impl Simulator {
                         }
                         let oh = self.eval_ident_handle(&head.name.name)?;
                         let inst = self.heap.get(oh)?.as_ref()?;
-                        keyed(&inst.class_name, inst.spec.clone(), p)
+                        keyed(&inst.class_name, inst.spec().cloned(), p)
                     }
                     [_pkg, cls_seg, prop] => {
                         // §26.3: `pkg::C::p` — the parser keeps the package as
@@ -1128,12 +1139,12 @@ impl Simulator {
                         }
                         let oh = self.eval_ident_handle(&h.path[0].name.name)?;
                         let inst = self.heap.get(oh)?.as_ref()?;
-                        keyed(&inst.class_name, inst.spec.clone(), p)
+                        keyed(&inst.class_name, inst.spec().cloned(), p)
                     }
                     ExprKind::This => {
                         let th = self.this_stack.last().copied().flatten()?;
                         let inst = self.heap.get(th)?.as_ref()?;
-                        keyed(&inst.class_name, inst.spec.clone(), p)
+                        keyed(&inst.class_name, inst.spec().cloned(), p)
                     }
                     // §26.3: `pkg::C::p` — the class head is itself a member
                     // access whose OUTERMOST member names the class, the same
@@ -1192,13 +1203,13 @@ impl Simulator {
         };
         if let Some(d) = dotted {
             if self.signal_name_to_id.contains_key(d.as_str())
-                || self.signals.contains_key(&d)
-                || self.module.arrays.contains_key(&d)
+                || self.sig_contains_key(&d)
+                || self.has_array_entry(&d)
                 || self.module.arrays_2d.contains_key(&d)
                 || self.module.arrays_nd.contains_key(&d)
-                || self.module.dynamic_arrays.contains(&d)
-                || self.module.queue_vars.contains(&d)
-                || self.module.associative_arrays.contains_key(&d)
+                || self.has_dynamic_array(&d)
+                || self.has_queue_var(&d)
+                || self.has_assoc_entry(&d)
                 || self
                     .module
                     .var_decl_types
@@ -1222,7 +1233,7 @@ impl Simulator {
             .and_then(|l| l.get(obj).cloned())
             .or_else(|| {
                 let h = self.this_stack.last().copied().flatten()?;
-                self.heap.get(h)?.as_ref()?.properties.get(obj).cloned()
+                self.heap.get(h)?.as_ref()?.read_prop(obj).cloned()
             })
             .or_else(|| self.get_signal_value_by_name(obj));
         match v.and_then(|x| x.to_u64()) {
@@ -1277,12 +1288,12 @@ impl Simulator {
             return None;
         }
         let dt = self.module.var_decl_types.get(&name)?;
-        if self.module.arrays.contains_key(&name)
+        if self.has_array_entry(&name)
             || self.module.arrays_2d.contains_key(&name)
             || self.module.arrays_nd.contains_key(&name)
-            || self.module.dynamic_arrays.contains(&name)
-            || self.module.queue_vars.contains(&name)
-            || self.module.associative_arrays.contains_key(&name)
+            || self.has_dynamic_array(&name)
+            || self.has_queue_var(&name)
+            || self.has_assoc_entry(&name)
         {
             return None;
         }
@@ -1365,9 +1376,9 @@ impl Simulator {
                     // §25.10: whole-array binding (`vifs = interfaces`). Each
                     // virtual-interface element is an independent alias to the
                     // corresponding structural interface instance.
-                    if !self.module.dynamic_arrays.contains(name)
-                        && !self.module.queue_vars.contains(name)
-                        && let Some(&(lo, hi, _)) = self.module.arrays.get(name)
+                    if !self.has_dynamic_array(name)
+                        && !self.has_queue_var(name)
+                        && let Some((lo, hi, _)) = self.array_bounds_opt(name)
                         && lo <= hi
                     {
                         let lhs_dims = self.module.unpacked_decl_dims.get(name)
@@ -1422,10 +1433,10 @@ impl Simulator {
                     // array formal took the scalar path and the array
                     // never grew (#925).
                     let store = self.dyn_name_lookup(name).unwrap_or(name);
-                    if self.module.arrays.contains_key(store)
-                        || self.module.dynamic_arrays.contains(store)
-                        || self.module.associative_arrays.contains_key(store)
-                        || self.module.queue_vars.contains(store)
+                    if self.has_array_entry(store)
+                        || self.has_dynamic_array(store)
+                        || self.has_assoc_entry(store)
+                        || self.has_queue_var(store)
                     {
                         return false;
                     }
@@ -1754,7 +1765,7 @@ impl Simulator {
         };
         // The owner's class: the object's, else the class scope of a static.
         let class_name: String = match self.heap.get(handle).and_then(|o| o.as_ref()) {
-            Some(inst) if handle != 0 => inst.class_name.clone(),
+            Some(inst) if handle != 0 => inst.class_name.to_string(),
             _ => match static_scope {
                 Some(c) => c,
                 None => return false,
@@ -2013,9 +2024,26 @@ impl Simulator {
                     return Some(p);
                 }
                 let oh = self.eval_ident_handle(head).unwrap_or(0);
+                let member = &h.path[1].name.name;
                 self.virtual_iface_bindings
-                    .get(&(oh, h.path[1].name.name.clone()))
+                    .get(&(oh, member.clone()))
                     .map(|(b, _)| b.clone())
+                    .or_else(|| {
+                        self.prop_vif_bindings
+                            .get(&oh)
+                            .and_then(|m| m.get(member))
+                            .cloned()
+                    })
+                    .or_else(|| {
+                        self.heap
+                            .get(oh)
+                            .and_then(|o| o.as_ref())
+                            .and_then(|inst| inst.read_prop(member))
+                            .and_then(|v| v.to_u64())
+                            .filter(|&t| t != 0)
+                            .and_then(|t| self.iface_by_token(t))
+                            .map(str::to_string)
+                    })
             }
             ExprKind::MemberAccess { expr, member } => {
                 if let ExprKind::Ident(h) = &expr.kind {
@@ -2053,6 +2081,22 @@ impl Simulator {
                 self.virtual_iface_bindings
                     .get(&(oh, member.name.clone()))
                     .map(|(b, _)| b.clone())
+                    .or_else(|| {
+                        self.prop_vif_bindings
+                            .get(&oh)
+                            .and_then(|m| m.get(&member.name))
+                            .cloned()
+                    })
+                    .or_else(|| {
+                        self.heap
+                            .get(oh)
+                            .and_then(|o| o.as_ref())
+                            .and_then(|inst| inst.read_prop(&member.name))
+                            .and_then(|v| v.to_u64())
+                            .filter(|&t| t != 0)
+                            .and_then(|t| self.iface_by_token(t))
+                            .map(str::to_string)
+                    })
             }
             // `a.b.d` / `g[0].a.d` — a nested interface instance.
             ExprKind::Ident(_) => self
@@ -2992,6 +3036,16 @@ impl Simulator {
     }
 
     pub(super) fn try_clocking_signal_read(&self, segs: &[&str]) -> Option<Value> {
+        self.try_clocking_signal_read_with_net(segs).map(|(v, _)| v)
+    }
+
+    /// §14.13 (#1850): like `try_clocking_signal_read`, also returning the
+    /// backing net name in `clocking_meta` so packed bit/element/part selects
+    /// slice the sampled value using the backing net's declared packed dims.
+    pub(super) fn try_clocking_signal_read_with_net(
+        &self,
+        segs: &[&str],
+    ) -> Option<(Value, String)> {
         if segs.len() < 2 {
             return None;
         }
@@ -3005,36 +3059,40 @@ impl Simulator {
             .map(|s| s.as_str())
             .unwrap_or(raw_sig);
         let matches_sig = |k: &str| k == sig || k.rsplit('.').next() == Some(sig);
+        let backing_net = self
+            .clocking_meta
+            .get(&cb)
+            .and_then(|(_, sigs)| sigs.iter().find(|(n, _)| matches_sig(n)))
+            .map(|(n, _)| n.clone())
+            .unwrap_or_else(|| sig.to_string());
         let snap = self.clocking_snapshots.get(&cb)?;
         // Samples are keyed by the clocking-visible name (`clocking_vis`).
         if let Some(v) = snap.get(raw_sig) {
-            return Some(v.clone());
+            return Some((v.clone(), backing_net));
         }
         if let Some((_, v)) = snap
             .iter()
             .find(|(k, _)| k.rsplit('.').next() == Some(raw_sig))
         {
-            return Some(v.clone());
+            return Some((v.clone(), backing_net));
         }
         if let Some(v) = snap.get(sig) {
-            return Some(v.clone());
+            return Some((v.clone(), backing_net));
         }
         if let Some((_, v)) = snap.iter().find(|(k, _)| matches_sig(k)) {
-            return Some(v.clone());
+            return Some((v.clone(), backing_net));
         }
         // §14.13: a clockvar read before the block's first clocking event
         // has not been sampled yet and holds its type's default (x for a
         // 4-state net), not the live net value.
         let (_, sigs) = self.clocking_meta.get(&cb)?;
         let Some((net, _)) = sigs.iter().find(|(n, is_in)| *is_in && matches_sig(n)) else {
-            // §14.3 makes reading an OUTPUT clockvar illegal;
-            // Verilator answers with the driven net's current value
-            // (`$display(mif.cb.addr)` after `mif.cb.addr <= a`), so do the
-            // same instead of reading x.
             let (net, _) = sigs.iter().find(|(n, _)| matches_sig(n))?;
-            return self.get_signal_value_by_name(net);
+            return self
+                .get_signal_value_by_name(net)
+                .map(|v| (v, net.clone()));
         };
-        match self.signal_name_to_id.get(net.as_str()).copied() {
+        let v = match self.signal_name_to_id.get(net.as_str()).copied() {
             Some(id) if id < self.signal_widths.len() => {
                 let w = self.signal_widths[id];
                 if self.signal_two_state.get(id).copied().unwrap_or(false) {
@@ -3044,7 +3102,301 @@ impl Simulator {
                 }
             }
             _ => self.get_signal_value_by_name(net),
+        }?;
+        Some((v, net.clone()))
+    }
+
+    /// Resolve a clockvar expression (`cb.pc`, `u.cb.pc`, `gen[1].cb.pc`,
+    /// `vif.cb.pc`) in either `Ident` (module scope) or `MemberAccess`
+    /// (task/function body) form to `(sampled_value, backing_net_name)`.
+    fn resolve_clocking_expr_read(&self, expr: &Expression) -> Option<(Value, String)> {
+        if self.clocking_meta.is_empty() {
+            return None;
         }
+        match &expr.kind {
+            ExprKind::Ident(hier)
+                if hier.path.len() >= 2
+                    && hier.path.last().is_some_and(|s| s.selects.is_empty()) =>
+            {
+                let scoped = self.clocking_scoped_read_segs(hier);
+                let segs = Self::clocking_segs(hier, &scoped);
+                self.try_clocking_signal_read_with_net(&segs)
+            }
+            ExprKind::MemberAccess { expr: recv, member } => {
+                if self.clocking_read_possible(recv)
+                    && let Some(mut segs) = Self::flatten_member_path(recv)
+                {
+                    segs.push(member.name.clone());
+                    let refs: Vec<&str> = segs.iter().map(String::as_str).collect();
+                    if let Some(res) = self.try_clocking_signal_read_with_net(&refs) {
+                        return Some(res);
+                    }
+                }
+                if let Some(flat) = self.clocking_indexed_term_as_ident(recv)
+                    && let ExprKind::Ident(h) = &flat.kind
+                {
+                    let mut segs: Vec<&str> = h.path.iter().map(|s| s.name.name.as_str()).collect();
+                    segs.push(member.name.as_str());
+                    return self.try_clocking_signal_read_with_net(&segs);
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// §14.13 (#1850): packed element or bit select of a clocking-block input
+    /// (`cb.pc[1]`, `cb.pc[1][12]`, `cb.asc[1]`, `cb.nz[5]`) inside either a
+    /// module process or a task/function body. Always slices the sampled
+    /// clockvar snapshot using the backing net's declared packed dimensions.
+    pub(super) fn clocking_packed_index_read(
+        &mut self,
+        base: &Expression,
+        index: &Expression,
+    ) -> Option<Value> {
+        if self.clocking_meta.is_empty() {
+            return None;
+        }
+        let mut idx_exprs: Vec<&Expression> = vec![index];
+        let mut cur = base;
+        while let ExprKind::Index { expr, index: ix } = &cur.kind {
+            idx_exprs.push(ix);
+            cur = expr;
+        }
+        let (sampled, net) = self.resolve_clocking_expr_read(cur)?;
+        if self.has_array_entry(&net) {
+            return None;
+        }
+        idx_exprs.reverse();
+        let two_state = self.packed_array_two_state(&net);
+        let default_of = |w: u32| {
+            if two_state {
+                Value::zero(w)
+            } else {
+                Value::new(w)
+            }
+        };
+        if let Some(dims) = self.module.packed_full_dims.get(&net).cloned()
+            && !dims.is_empty()
+            && idx_exprs.len() <= dims.len()
+        {
+            // Compute final slice width across all applied dimensions so X/OOB
+            // returns an element of the exact declared width.
+            let mut cur_w = sampled.width as usize;
+            let mut dim_elem_ws = Vec::with_capacity(idx_exprs.len());
+            for &(dl, dr) in dims.iter().take(idx_exprs.len()) {
+                let dim_len = (dl - dr).unsigned_abs() as usize + 1;
+                if dim_len == 0 || cur_w < dim_len || !cur_w.is_multiple_of(dim_len) {
+                    return None;
+                }
+                cur_w /= dim_len;
+                dim_elem_ws.push(cur_w);
+            }
+            let final_w = cur_w as u32;
+            let mut lo_bit: usize = 0;
+            for ((idx_e, &(dl, dr)), elem_w) in idx_exprs
+                .iter()
+                .zip(dims.iter())
+                .zip(dim_elem_ws.into_iter())
+            {
+                let Some(idx) = self.eval_expr(idx_e).to_index() else {
+                    return Some(default_of(final_w));
+                };
+                let (lo_b, hi_b) = (dl.min(dr), dl.max(dr));
+                if idx < lo_b || idx > hi_b {
+                    return Some(default_of(final_w));
+                }
+                let slot = if dl >= dr {
+                    (idx - lo_b) as usize
+                } else {
+                    (hi_b - idx) as usize
+                };
+                lo_bit += slot * elem_w;
+            }
+            if lo_bit + cur_w <= sampled.width as usize {
+                return Some(sampled.range_select(lo_bit + cur_w - 1, lo_bit));
+            }
+            return Some(default_of(final_w));
+        }
+        if idx_exprs.len() == 1 {
+            let Some(idx) = self.eval_expr(idx_exprs[0]).to_index() else {
+                return Some(default_of(1));
+            };
+            if let Some((_, hi_l)) = self.module.ascending_packed.get(&net).copied() {
+                let phys = hi_l - idx;
+                if phys >= 0 && (phys as u32) < sampled.width {
+                    return Some(sampled.bit_select(phys as usize));
+                }
+                return Some(default_of(1));
+            }
+            if idx >= 0 && (idx as u32) < sampled.width {
+                return Some(sampled.bit_select(idx as usize));
+            }
+            return Some(default_of(1));
+        }
+        None
+    }
+
+    /// §14.13 (#1850): packed part-select of a clocking-block input
+    /// (`cb.pc[1:0]`, `cb.pc[1][7:0]`, `cb.asc[0:3]`, `cb.nz[7:5]`, `+:` / `-:`)
+    /// inside a module process or a task/function body.
+    pub(super) fn clocking_packed_range_read(
+        &mut self,
+        base: &Expression,
+        kind: crate::ast::expr::RangeKind,
+        left: &Expression,
+        right: &Expression,
+    ) -> Option<Value> {
+        if self.clocking_meta.is_empty() {
+            return None;
+        }
+        let mut idx_exprs: Vec<&Expression> = Vec::new();
+        let mut cur = base;
+        while let ExprKind::Index { expr, index: ix } = &cur.kind {
+            idx_exprs.push(ix);
+            cur = expr;
+        }
+        let (sampled, net) = self.resolve_clocking_expr_read(cur)?;
+        if self.has_array_entry(&net) {
+            return None;
+        }
+        idx_exprs.reverse();
+        let dims = self.module.packed_full_dims.get(&net).cloned();
+        let two_state = self.packed_array_two_state(&net);
+        let default_of = |w: u32| {
+            if two_state {
+                Value::zero(w)
+            } else {
+                Value::new(w)
+            }
+        };
+
+        // Narrow `sampled` through any leading element indices (`cb.pc[1][7:0]`).
+        let mut slice_lo: usize = 0;
+        let mut slice_w: usize = sampled.width as usize;
+        let mut outer_invalid = false;
+        let rem_dim: Option<(i64, i64)>;
+        if let Some(ref dlist) = dims
+            && !dlist.is_empty()
+            && idx_exprs.len() < dlist.len()
+        {
+            for (idx_e, &(dl, dr)) in idx_exprs.iter().zip(dlist.iter()) {
+                let dim_len = (dl - dr).unsigned_abs() as usize + 1;
+                if dim_len == 0 || slice_w < dim_len || !slice_w.is_multiple_of(dim_len) {
+                    return None;
+                }
+                slice_w /= dim_len;
+                if !outer_invalid {
+                    match self.eval_expr(idx_e).to_index() {
+                        Some(idx) if idx >= dl.min(dr) && idx <= dl.max(dr) => {
+                            let slot = if dl >= dr {
+                                (idx - dl.min(dr)) as usize
+                            } else {
+                                (dl.max(dr) - idx) as usize
+                            };
+                            slice_lo += slot * slice_w;
+                        }
+                        _ => outer_invalid = true,
+                    }
+                }
+            }
+            rem_dim = dlist.get(idx_exprs.len()).copied();
+        } else if !idx_exprs.is_empty() {
+            return None;
+        } else {
+            rem_dim = dims.as_ref().and_then(|d| d.first()).copied();
+        }
+
+        let lv = self.eval_expr(left);
+        let rv = self.eval_expr(right);
+        let elem_w: i64 = match rem_dim {
+            Some((dl, dr)) => {
+                let dim_len = (dl - dr).unsigned_abs() as usize + 1;
+                if dim_len > 0 && slice_w.is_multiple_of(dim_len) {
+                    (slice_w / dim_len) as i64
+                } else {
+                    1
+                }
+            }
+            None => 1,
+        };
+        if lv.has_xz() || rv.has_xz() || outer_invalid {
+            let count = match kind {
+                crate::ast::expr::RangeKind::Constant => {
+                    if let (Some(li), Some(ri)) = (lv.to_i64(), rv.to_i64()) {
+                        (li - ri).unsigned_abs() as u32 + 1
+                    } else {
+                        1
+                    }
+                }
+                crate::ast::expr::RangeKind::IndexedUp
+                | crate::ast::expr::RangeKind::IndexedDown => {
+                    rv.to_i64().unwrap_or(1).max(1) as u32
+                }
+            };
+            return Some(default_of(count * elem_w as u32));
+        }
+        let li = lv.to_i64().unwrap_or(0);
+        let ri = rv.to_i64().unwrap_or(0);
+        let slice_val = if slice_lo == 0 && slice_w == sampled.width as usize {
+            sampled
+        } else {
+            sampled.range_select(slice_lo + slice_w - 1, slice_lo)
+        };
+        if let Some((dl, dr)) = rem_dim {
+            let asc = dl < dr;
+            let (l, r) = match kind {
+                crate::ast::expr::RangeKind::Constant => (li, ri),
+                crate::ast::expr::RangeKind::IndexedUp => {
+                    if asc {
+                        (li, li - (ri - 1))
+                    } else {
+                        (li, li + ri - 1)
+                    }
+                }
+                crate::ast::expr::RangeKind::IndexedDown => {
+                    if asc {
+                        (li, li + ri - 1)
+                    } else {
+                        (li, li - (ri - 1))
+                    }
+                }
+            };
+            let (lo_b, hi_b) = (dl.min(dr), dl.max(dr));
+            let lsb_of = |idx: i64| -> i64 {
+                let slot = if dl >= dr { idx - lo_b } else { hi_b - idx };
+                slot * elem_w
+            };
+            let lsb_l = lsb_of(l);
+            let lsb_r = lsb_of(r);
+            let lo = lsb_l.min(lsb_r);
+            let hi = lsb_l.max(lsb_r) + elem_w - 1;
+            return Some(word_ops::oob_range_select(&slice_val, hi, lo));
+        }
+        if let Some((_, hi_l)) = self.module.ascending_packed.get(&net).copied() {
+            let (lo, hi) = match kind {
+                crate::ast::expr::RangeKind::Constant => {
+                    let p1 = hi_l - li;
+                    let p2 = hi_l - ri;
+                    (p1.min(p2), p1.max(p2))
+                }
+                crate::ast::expr::RangeKind::IndexedUp => {
+                    let p = hi_l - li;
+                    (p, p + ri - 1)
+                }
+                crate::ast::expr::RangeKind::IndexedDown => {
+                    let p = hi_l - li;
+                    (p - ri + 1, p)
+                }
+            };
+            return Some(word_ops::oob_range_select(&slice_val, hi, lo));
+        }
+        let (hi, lo) = match kind {
+            crate::ast::expr::RangeKind::Constant => (li.max(ri), li.min(ri)),
+            crate::ast::expr::RangeKind::IndexedUp => (li + ri - 1, li),
+            crate::ast::expr::RangeKind::IndexedDown => (li, li - ri + 1),
+        };
+        Some(word_ops::oob_range_select(&slice_val, hi, lo))
     }
 
     /// §8.13/§25.9: the virtual-interface declaration of property `prop` as
@@ -3139,7 +3491,7 @@ impl Simulator {
                 .heap
                 .get(handle)
                 .and_then(|o| o.as_ref())
-                .and_then(|o| o.spec.as_ref());
+                .and_then(|o| o.spec());
             return self
                 .static_vif_binding_of_scope(class_name, key, spec)
                 .map(|bound| (bound, modport));
@@ -3599,12 +3951,12 @@ impl Simulator {
 
     /// §7.4/§7.5/§7.10: spare backing slots never denote live elements.
     fn vif_index_in_bounds(&self, collection: &str, index: i64) -> bool {
-        if self.module.dynamic_arrays.contains(collection)
-            || self.module.queue_vars.contains(collection)
-            || self.signals.contains_key(&format!("{}.size", collection))
+        if self.has_dynamic_array(collection)
+            || self.has_queue_var(collection)
+            || self.sig_contains_key(&format!("{}.size", collection))
         {
             index >= 0 && (index as u64) < self.get_queue_size(collection)
-        } else if let Some(&(lo, hi, _)) = self.module.arrays.get(collection) {
+        } else if let Some((lo, hi, _)) = self.array_bounds_opt(collection) {
             (lo..=hi).contains(&index)
         } else {
             true
@@ -4122,10 +4474,10 @@ impl Simulator {
                 .map(|s| s.name.name.as_str())
                 .collect::<Vec<_>>()
                 .join(".");
-            if self.module.associative_arrays.contains_key(&flat)
-                || self.module.dynamic_arrays.contains(&flat)
-                || self.module.queue_vars.contains(&flat)
-                || self.module.arrays.contains_key(&flat)
+            if self.has_assoc_entry(&flat)
+                || self.has_dynamic_array(&flat)
+                || self.has_queue_var(&flat)
+                || self.has_array_entry(&flat)
                 || self.module.arrays_2d.contains_key(&flat)
                 || self.module.arrays_nd.contains_key(&flat)
             {
@@ -4539,7 +4891,7 @@ impl Simulator {
         };
         if !self.module.packages.contains(pkg)
             || self.signal_name_to_id.contains_key(pkg.as_str())
-            || self.signals.contains_key(pkg)
+            || self.sig_contains_key(pkg)
         {
             return None;
         }

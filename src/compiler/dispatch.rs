@@ -100,7 +100,10 @@ pub enum Opcode {
     CallScopedMethod,
     LoadClassStatic,
     StoreClassStatic,
+    LoadStaticLocal,
+    StoreStaticLocal,
     ConstructObject,
+    ShallowCopy,
     CallStaticScoped,
     CallFreeFunction,
     CallCollMethod,
@@ -226,7 +229,10 @@ impl Opcode {
             Insn::CallScopedMethod(..) => Self::CallScopedMethod,
             Insn::LoadClassStatic(..) => Self::LoadClassStatic,
             Insn::StoreClassStatic(..) => Self::StoreClassStatic,
+            Insn::LoadStaticLocal(..) => Self::LoadStaticLocal,
+            Insn::StoreStaticLocal(..) => Self::StoreStaticLocal,
             Insn::ConstructObject(..) => Self::ConstructObject,
+            Insn::ShallowCopy(..) => Self::ShallowCopy,
             Insn::CallStaticScoped(..) => Self::CallStaticScoped,
             Insn::CallFreeFunction(..) => Self::CallFreeFunction,
             Insn::CallCollMethod(..) => Self::CallCollMethod,
@@ -246,7 +252,7 @@ impl Opcode {
     }
 }
 
-pub const NUM_OPCODES: usize = 101;
+pub const NUM_OPCODES: usize = 104;
 
 /// Sizes the opcode-census arrays, which are indexed by `Opcode as usize`. A
 /// stale value panics at run time under `XEZIM_OPCODE_CENSUS=1`, so pin it to

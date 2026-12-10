@@ -1017,7 +1017,7 @@ impl Simulator {
         // Memory destination?
         if let Some(mem_name) = self.resolve_array_name_from_expr(&args[0]) {
             if let Some((lo, hi, width)) = self.one_dim_memory_bounds(&mem_name) {
-                if hi < lo && self.module.dynamic_arrays.contains(&mem_name) {
+                if hi < lo && self.has_dynamic_array(&mem_name) {
                     return Value::zero(32);
                 }
                 let min_idx = lo.min(hi);
@@ -1080,9 +1080,8 @@ impl Simulator {
     /// module's two-dimensional `mem`.
     fn resolve_memory_name(&self, expr: &Expression, kind: MemKind) -> Option<(String, bool)> {
         let is_mem = |n: &str| -> Option<bool> {
-            let one = kind != MemKind::MultiDim && self.module.arrays.contains_key(n);
-            let multi = kind != MemKind::OneDim
-                && (self.module.arrays_2d.contains_key(n) || self.module.arrays_nd.contains_key(n));
+            let one = kind != MemKind::MultiDim && self.has_array_entry(n);
+            let multi = kind != MemKind::OneDim && self.has_array_2d_or_nd(n);
             if one {
                 Some(false)
             } else if multi {
@@ -1165,8 +1164,8 @@ impl Simulator {
     /// Bounds `(lo, hi, width)` for a 1-D fixed or dynamic/queue memory target.
     /// For dynamic arrays/queues, uses the live allocated size (returning `hi < lo` when empty).
     fn one_dim_memory_bounds(&self, name: &str) -> Option<(i64, i64, u32)> {
-        let &(lo, hi, width) = self.module.arrays.get(name)?;
-        if self.module.dynamic_arrays.contains(name) {
+        let (lo, hi, width) = self.array_bounds_opt(name)?;
+        if self.has_dynamic_array(name) {
             let size = self.get_queue_size(name) as i64;
             Some((0, size - 1, width))
         } else {
@@ -1532,7 +1531,7 @@ impl Simulator {
         let step: i128 = if start <= end_addr { 1 } else { -1 };
         let min_idx = lo.min(hi);
         let max_idx = lo.max(hi);
-        let empty_dyn = !assoc && hi < lo && self.module.dynamic_arrays.contains(&mem_name);
+        let empty_dyn = !assoc && hi < lo && self.has_dynamic_array(&mem_name);
         let content = match std::fs::read_to_string(&path) {
             Ok(c) => c,
             Err(e) => {
@@ -1666,7 +1665,7 @@ impl Simulator {
         };
         // A dynamic array or queue holds the elements its size counts, not
         // the storage set aside for it (§7.5, §7.10).
-        let hi = if !assoc && self.module.dynamic_arrays.contains(&mem_name) {
+        let hi = if !assoc && self.has_dynamic_array(&mem_name) {
             let size = self.get_queue_size(&mem_name);
             if size == 0 {
                 let _ = std::fs::write(&path, "");
@@ -1707,7 +1706,7 @@ impl Simulator {
                 .assoc_index_width_for(&mem_name)
                 .filter(|&(kw, _)| kw > 64);
             let mut words: Vec<(i128, Value)> = Vec::new();
-            if let Some(table) = self.assoc_tables.get(&mem_name) {
+            if let Some(table) = self.assoc_table(&mem_name) {
                 for (ak, entry) in &table.entries {
                     let parsed = match ak {
                         super::assoc_store::AssocKey::Int64(i) => {
@@ -1858,7 +1857,7 @@ impl Simulator {
     /// `ram [4][2][3:0]`; §21.4.3). `None` for anything else, which the
     /// one-dimensional path then takes or reports.
     fn nd_memory_target(&mut self, arg: &Expression) -> Option<NdMemory> {
-        if self.module.arrays_2d.is_empty() && self.module.arrays_nd.is_empty() {
+        if !self.has_any_arrays_2d_or_nd() {
             return None;
         }
         // The subarray selects, outermost first. `ram[1]` is an index
@@ -1908,9 +1907,9 @@ impl Simulator {
             return None;
         }
         let dims = self.multi_dim_memory_dims(&base)?;
-        let width = match self.module.arrays_2d.get(&base) {
-            Some(&(_, _, w)) => w,
-            None => self.module.arrays_nd.get(&base)?.1,
+        let width = match self.array_2d_opt(&base) {
+            Some((_, _, w)) => w,
+            None => self.array_nd_opt(&base)?.1,
         };
         if selects.len() >= dims.len() {
             return None;
@@ -1940,7 +1939,7 @@ impl Simulator {
     /// is a vector, a packed struct among them (§21.4.1), and not an
     /// unpacked struct.
     fn multi_dim_memory_dims(&self, name: &str) -> Option<Vec<(i64, i64)>> {
-        if self.module.dynamic_arrays.contains(name) || self.is_associative_array(name) {
+        if self.has_dynamic_array(name) || self.is_associative_array(name) {
             return None;
         }
         if let Some(dt) = self.module.var_decl_types.get(name)
@@ -1948,16 +1947,16 @@ impl Simulator {
         {
             return None;
         }
-        if let Some(&(r0, r1, _)) = self.module.arrays_2d.get(name) {
-            return Some(match self.module.unpacked_decl_dims.get(name) {
+        if let Some((r0, r1, _)) = self.array_2d_opt(name) {
+            return Some(match self.unpacked_decl_dims_opt(name) {
                 Some(d) if d.len() == 2 => d.to_vec(),
                 _ => vec![r0, r1],
             });
         }
-        let (shape, _) = self.module.arrays_nd.get(name)?;
-        Some(match self.module.unpacked_decl_dims.get(name) {
+        let (shape, _) = self.array_nd_opt(name)?;
+        Some(match self.unpacked_decl_dims_opt(name) {
             Some(d) if d.len() == shape.len() => d.to_vec(),
-            _ => shape.clone(),
+            _ => shape.to_vec(),
         })
     }
 

@@ -92,6 +92,252 @@ impl Simulator {
         }
     }
 
+    /// §6.20.2, §8.25 (#1799, #1800): fold constant integer expressions
+    /// (`-5`, `2 + 3`, `-(2 + 3)`, `.N(-5)`, `$clog2(8)`, `int'(5)`) and
+    /// preserve based/signed literals (`'h10`, `8'shFB`) in a class's
+    /// `extends` arguments before `place_named_extends_args`.
+    pub(super) fn fold_constant_extends_args(&mut self, cname: &str) {
+        let Some(cd) = self.module.classes.get(cname) else {
+            return;
+        };
+        if cd.extends_type_args.is_empty()
+            || cd.extends_type_args.len() != cd.extends_args.len()
+        {
+            return;
+        }
+        fn is_const_extends_expr(e: &Expression) -> bool {
+            match &e.kind {
+                ExprKind::Number(NumberLiteral::Integer { .. })
+                | ExprKind::Number(NumberLiteral::UnbasedUnsized(_)) => true,
+                ExprKind::Paren(x) | ExprKind::Unary { operand: x, .. } => is_const_extends_expr(x),
+                ExprKind::Binary { left, right, .. } => {
+                    is_const_extends_expr(left) && is_const_extends_expr(right)
+                }
+                ExprKind::Conditional {
+                    condition,
+                    then_expr,
+                    else_expr,
+                } => {
+                    is_const_extends_expr(condition)
+                        && is_const_extends_expr(then_expr)
+                        && is_const_extends_expr(else_expr)
+                }
+                ExprKind::SystemCall { name, args }
+                    if matches!(
+                        name.as_str(),
+                        "$clog2"
+                            | "$signed"
+                            | "$unsigned"
+                            | "$__xz_type_cast"
+                            | "$__xz_size_cast"
+                            | "$__xz_named_cast"
+                    ) =>
+                {
+                    let start = if matches!(name.as_str(), "$__xz_type_cast" | "$__xz_named_cast") {
+                        1
+                    } else {
+                        0
+                    };
+                    args.iter().skip(start).all(is_const_extends_expr)
+                }
+                _ => false,
+            }
+        }
+        fn expr_has_based_literal(e: &Expression) -> bool {
+            match &e.kind {
+                ExprKind::Number(NumberLiteral::Integer {
+                    size,
+                    signed,
+                    base,
+                    ..
+                }) => !(matches!(base, NumberBase::Decimal) && size.is_none() && *signed),
+                ExprKind::Number(NumberLiteral::UnbasedUnsized(_)) => true,
+                ExprKind::Paren(x) | ExprKind::Unary { operand: x, .. } => {
+                    expr_has_based_literal(x)
+                }
+                ExprKind::Binary { left, right, .. } => {
+                    expr_has_based_literal(left) || expr_has_based_literal(right)
+                }
+                ExprKind::Conditional {
+                    condition,
+                    then_expr,
+                    else_expr,
+                } => {
+                    expr_has_based_literal(condition)
+                        || expr_has_based_literal(then_expr)
+                        || expr_has_based_literal(else_expr)
+                }
+                ExprKind::SystemCall { args, .. } => args.iter().any(expr_has_based_literal),
+                _ => false,
+            }
+        }
+        fn spec_literal_text(e: &Expression) -> Option<String> {
+            let ExprKind::Number(NumberLiteral::Integer {
+                size,
+                signed,
+                base,
+                value,
+                ..
+            }) = &e.kind
+            else {
+                return None;
+            };
+            if matches!(base, NumberBase::Decimal) && size.is_none() && *signed {
+                return None;
+            }
+            let b = match base {
+                NumberBase::Binary => 'b',
+                NumberBase::Octal => 'o',
+                NumberBase::Hex => 'h',
+                NumberBase::Decimal => 'd',
+            };
+            let sz = size.map(|s| s.to_string()).unwrap_or_default();
+            let sgn = if *signed { "s" } else { "" };
+            Some(format!("{sz}'{sgn}{b}{value}"))
+        }
+        let base_cd = cd.extends.as_ref().and_then(|b| self.module.classes.get(b));
+        let mut updates: Vec<(usize, String)> = Vec::new();
+        for (i, (text, expr)) in cd
+            .extends_type_args
+            .iter()
+            .zip(cd.extends_args.iter())
+            .enumerate()
+        {
+            let (named_prefix, raw_text) = match Self::named_spec_arg(text) {
+                Some((n, v)) => (Some(n), v.trim()),
+                None => (None, text.trim()),
+            };
+            let inner = match &expr.kind {
+                ExprKind::NamedArg {
+                    expr: Some(x), ..
+                } => x.as_ref(),
+                _ => expr,
+            };
+            // Determine whether the target base parameter is a typed integral
+            // parameter: untyped parameters must preserve width/signing of
+            // based/sized literals (`extends cpl#(-8'd5)`, `extends cpl#('h10)`).
+            let target_typed = match base_cd {
+                Some(bcd) => {
+                    let pname = match named_prefix {
+                        Some(n) => Some(n),
+                        None => bcd.param_order.get(i).map(String::as_str),
+                    };
+                    pname.is_some_and(|p| self.value_param_integral_context(&bcd.name, p).is_some())
+                }
+                None => true,
+            };
+            let already_plain_dec = {
+                let b = raw_text.as_bytes();
+                let d = b.strip_prefix(b"-").unwrap_or(b);
+                !d.is_empty() && d.iter().all(u8::is_ascii_digit)
+            };
+            let replacement = if !target_typed && expr_has_based_literal(inner) {
+                spec_literal_text(inner)
+            } else if !already_plain_dec && is_const_extends_expr(inner) {
+                crate::elaborate::const_eval_class_param_i64(inner, None)
+                    .map(|v| v.to_string())
+                    .or_else(|| spec_literal_text(inner))
+            } else {
+                None
+            };
+            if let Some(val_txt) = replacement {
+                let new_text = match named_prefix {
+                    Some(n) => format!(".{}({})", n, val_txt),
+                    None => val_txt,
+                };
+                if new_text != *text {
+                    updates.push((i, new_text));
+                }
+            }
+        }
+        if !updates.is_empty()
+            && let Some(cd) = self.module.classes.get_mut(cname).map(std::sync::Arc::make_mut)
+        {
+            for (i, new_text) in updates {
+                cd.extends_type_args[i] = new_text;
+            }
+        }
+    }
+
+    /// §8.25.1 (#1844): an `extends` argument naming a type through a class
+    /// specialization (`extends holder #(box#(PX)::item_t)`) is spelled with
+    /// that specialization's arguments folded (`box#(5)::item_t`), as a
+    /// declaration of the same type is (`expr_to_spec_fragment`), so the
+    /// base's type parameter binds to that type. An argument that names one
+    /// of the class's own parameters is left for each specialization to bind.
+    pub(super) fn fold_scoped_type_extends_args(&mut self, cname: &str) {
+        let Some(cd) = self.module.classes.get(cname) else {
+            return;
+        };
+        if !cd
+            .extends_type_args
+            .iter()
+            .any(|a| a.contains("#(") && a.contains("::"))
+        {
+            return;
+        }
+        let texts: Vec<Option<String>> = cd
+            .extends_type_args
+            .iter()
+            .map(|a| {
+                let (name, value) = match Self::named_spec_arg(a) {
+                    Some((n, v)) => (Some(n), v),
+                    None => (None, a.as_str()),
+                };
+                let folded = self.fold_scoped_type_text(value, &cd.param_order)?;
+                Some(match name {
+                    Some(n) => format!(".{}({})", n, folded),
+                    None => folded,
+                })
+            })
+            .collect();
+        if texts.iter().all(Option::is_none) {
+            return;
+        }
+        if let Some(cd) = self
+            .module
+            .classes
+            .get_mut(cname)
+            .map(std::sync::Arc::make_mut)
+        {
+            for (a, t) in cd.extends_type_args.iter_mut().zip(texts) {
+                if let Some(t) = t {
+                    *a = t;
+                }
+            }
+        }
+    }
+
+    /// `C#(args)::m` with `args` resolved in the design's scope; None for
+    /// any other text or one naming a parameter in `own`.
+    pub(super) fn fold_scoped_type_text(&self, text: &str, own: &[String]) -> Option<String> {
+        let t = text.trim();
+        let close = t.rfind(')')?;
+        let member = t[close + 1..].trim_start().strip_prefix("::")?.trim();
+        if member.is_empty()
+            || !member
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            return None;
+        }
+        let scope = &t[..=close];
+        if own
+            .iter()
+            .any(|p| Self::replace_ident_token(scope, p, "\u{1}") != scope)
+        {
+            return None;
+        }
+        let (b, sig) = self.extract_spec_from_string(scope)?;
+        let r_sig = Self::split_spec_args(&sig)
+            .iter()
+            .map(|f| self.resolve_spec_arg(f, &None))
+            .collect::<Vec<_>>()
+            .join(",");
+        let r_sig = self.canonicalize_spec_sig(&b, &r_sig);
+        Some(format!("{}#({})::{}", b, r_sig, member))
+    }
+
     /// §8.25 / A.4.1.1: `class d extends base #(.W(X));` names the parameters it
     /// sets. Every walk over `extends_type_args` / `extends_args` reads them
     /// by POSITION in the base's `param_order`, so place each named value at
@@ -977,8 +1223,10 @@ impl Simulator {
         // Place named inheritance arguments before substitution so a type
         // parameter reference cannot rewrite the corresponding argument label.
         for c in &names {
+            self.fold_constant_extends_args(c);
             self.place_named_extends_args(c);
             self.place_nested_named_spec_args(c);
+            self.fold_scoped_type_extends_args(c);
         }
         for c in &names {
             let Some(cd) = self.module.classes.get(c) else {
@@ -1215,8 +1463,10 @@ impl Simulator {
             }
         }
         for cname in &names {
+            self.fold_constant_extends_args(cname);
             self.place_named_extends_args(cname);
             self.place_nested_named_spec_args(cname);
+            self.fold_scoped_type_extends_args(cname);
         }
         // §25.9: a property typed by a TYPEDEF of a virtual interface
         // (`typedef virtual bus_if vif_t; vif_t vif;`) is a virtual-interface
@@ -1486,8 +1736,8 @@ impl Simulator {
             ) else {
                 continue;
             };
-            if self.module.associative_arrays.contains_key(&spec_key)
-                || self.module.dynamic_arrays.contains(&spec_key)
+            if self.has_assoc_entry(&spec_key)
+                || self.has_dynamic_array(&spec_key)
             {
                 continue;
             }
@@ -1527,7 +1777,7 @@ impl Simulator {
                 .filter(|&w| w > 0)
                 .unwrap_or_else(|| default_w.max(1));
             if is_queue {
-                class_metadata!(self.module.queue_vars, insert(spec_key.clone()));
+                self.module.queue_vars.insert(spec_key.clone());
                 if let Some(bound) = queue_bound {
                     let params = self.class_spec_value_params();
                     let env = self.spec_param_env(&params);
@@ -1536,10 +1786,7 @@ impl Simulator {
                             .or_else(|| self.eval_expr(&bound).to_i64())
                             .and_then(Self::bounded_queue_capacity)
                     {
-                        class_metadata!(
-                            self.module.queue_max_sizes,
-                            insert(spec_key.clone(), capacity)
-                        );
+                        self.module.queue_max_sizes.insert(spec_key.clone(), capacity);
                     }
                 }
             }
@@ -1563,18 +1810,18 @@ impl Simulator {
                         Some((width, signed))
                     }).or(default_iw)
                 }).flatten();
-                class_metadata!(self.module.associative_arrays, entry(spec_key.clone()))
+                self.module.associative_arrays.entry(spec_key.clone())
                     .or_insert(is_str);
-                class_metadata!(self.module.assoc_elem_widths, entry(spec_key.clone()))
+                self.module.assoc_elem_widths.entry(spec_key.clone())
                     .or_insert(width);
                 if let Some(iw) = assoc_iw {
-                    class_metadata!(self.module.assoc_index_widths, entry(spec_key.clone()))
+                    self.module.assoc_index_widths.entry(spec_key.clone())
                         .or_insert(iw);
                 }
                 self.widths.insert(spec_key.clone(), width);
             } else {
-                class_metadata!(self.module.dynamic_arrays, insert(spec_key.clone()));
-                class_metadata!(self.module.arrays, entry(spec_key.clone()))
+                self.module.dynamic_arrays.insert(spec_key.clone());
+                self.module.arrays.entry(spec_key.clone())
                     .or_insert((0, 63, width));
                 self.widths.insert(spec_key.clone(), width);
                 self.set_queue_size(&spec_key, 0);
@@ -1621,27 +1868,52 @@ impl Simulator {
             ) else {
                 continue;
             };
-            if self.module.arrays.contains_key(&spec_key) {
+            if self.has_array_entry(&spec_key) || self.has_array_2d_or_nd(&spec_key) {
                 continue;
             }
             self.class_context_stack.push(Some(cname.clone()));
             self.this_stack.push(None);
-            if let Some(layout) = self.class_array_layout(&cname, &prop) {
+            // §7.4.5: a multi-dimensional static array has its full shape.
+            let nd = self
+                .module
+                .classes
+                .get(&cname)
+                .and_then(|c| c.static_nd_arrays.get(&prop))
+                .cloned()
+                .filter(|_| self.static_nd_store_applies(&cname, &prop));
+            if let Some((default_shape, width)) = nd {
+                // §8.25: a bound that names a class parameter takes this
+                // specialization's value.
+                let shape = self
+                    .module
+                    .classes
+                    .get(&cname)
+                    .and_then(|c| c.param_sized_props.get(&prop))
+                    .cloned()
+                    .and_then(|dims| self.eval_static_nd_shape(&dims))
+                    .filter(|sh| sh.len() == default_shape.len())
+                    .unwrap_or(default_shape);
+                // §8.25: so does an element width that names one
+                // (`logic [W-1:0]`, a type parameter `T`).
+                let width = self
+                    .class_array_layout(&cname, &prop)
+                    .map(|l| l.width)
+                    .filter(|&w| w > 0)
+                    .unwrap_or(width);
+                self.register_static_nd_store(&cname, &prop, &spec_key, &shape, width);
+                if let Some(init) = init {
+                    self.store_static_nd_init(&spec_key, &init, &shape, width);
+                }
+            } else if let Some(layout) = self.class_array_layout(&cname, &prop) {
                 let default = layout.default_value();
-                class_metadata!(
-                    self.module.arrays,
-                    insert(spec_key.clone(), (layout.lo, layout.hi, layout.width))
-                );
+                self.module.arrays.insert(spec_key.clone(), (layout.lo, layout.hi, layout.width));
                 let declared = if layout.descending {
-                    class_metadata!(self.module.descending_arrays, insert(spec_key.clone()));
+                    self.module.descending_arrays.insert(spec_key.clone());
                     (layout.hi, layout.lo)
                 } else {
                     (layout.lo, layout.hi)
                 };
-                class_metadata!(
-                    self.module.unpacked_decl_dims,
-                    insert(spec_key.clone(), vec![declared])
-                );
+                self.module.unpacked_decl_dims.insert(spec_key.clone(), vec![declared]);
                 self.widths.insert(spec_key.clone(), layout.width);
                 for i in layout.lo..=layout.hi {
                     let mut elem = spec_key.clone();
@@ -1649,8 +1921,8 @@ impl Simulator {
                     Self::push_i64(&mut elem, i);
                     elem.push(']');
                     self.widths.insert(elem.clone(), layout.width);
-                    if !self.signals.contains_key(&elem) {
-                        self.signals.insert(elem, default.clone());
+                    if !self.sig_contains_key(&elem) {
+                        self.sig_insert(elem, default.clone());
                     }
                 }
                 if let Some(init) = init {
@@ -1658,7 +1930,7 @@ impl Simulator {
                 }
             } else {
                 let w = default_w.max(1);
-                class_metadata!(self.module.arrays, insert(spec_key.clone(), (0, -1, w)));
+                self.module.arrays.insert(spec_key.clone(), (0, -1, w));
             }
             self.this_stack.pop();
             self.class_context_stack.pop();
@@ -1941,11 +2213,11 @@ impl Simulator {
                             let mut ptab: HashMap<String, Value> = HashMap::default();
                             for (k, v) in &bindings {
                                 if let Ok(n) = v.parse::<i64>() {
-                                    ptab.insert(k.clone(), Value::from_u64(n as u64, 32));
+                                    ptab.insert(k.clone(), Self::signed_i64_value(n));
                                 }
                             }
                             if let Some(n) =
-                                super::elaborate::const_eval_i64_with_params(e, Some(&ptab))
+                                super::elaborate::const_eval_class_param_i64(e, Some(&ptab))
                             {
                                 return n.to_string();
                             }
@@ -1975,7 +2247,28 @@ impl Simulator {
                             .next()
                             .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
                             && t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-                        v.push(if is_name { name_arg(t) } else { t.to_string() });
+                        v.push(if is_name {
+                            name_arg(t)
+                        } else {
+                            // A parametric type or value fragment: `logic[(W-1):0]`
+                            // or `(W*2)` in an `extends` clause. Substitute this
+                            // class's bound parameters, then fold the result so an
+                            // ancestor method's parameters resolve (e.g. `N` = W*2,
+                            // `$bits(T)` over `logic[W-1:0]`).
+                            let mut sub = t.to_string();
+                            for (p, binding) in bindings.iter() {
+                                if cd.param_order.iter().any(|x| x == p) {
+                                    sub = Self::replace_ident_token(&sub, p, binding);
+                                }
+                            }
+                            if let Some(folded) = self.fold_vector_frag_ranges(&sub) {
+                                folded
+                            } else if let Some(folded) = self.fold_const_spec_text(&sub) {
+                                folded
+                            } else {
+                                sub
+                            }
+                        });
                     }
                     v
                 };
@@ -2122,6 +2415,11 @@ impl Simulator {
         if let Some(folded) = self.fold_vector_frag_ranges(frag_norm) {
             return self.canonicalize_spec_frag(&folded);
         }
+        // §6.22.1: matching built-in types share one specialization signature
+        // (`int` <-> `bit signed[31:0]`, `logic[7:0]` <-> `reg[7:0]`, `real` <-> `realtime`).
+        if let Some(canon) = super::elaborate::canonicalize_builtin_type_fragment(frag_norm) {
+            return canon;
+        }
         // §6.22.1: `pkg::T` and the imported `T` are one type, so they
         // key one specialization.
         if let Some(leaf) = self.package_type_leaf(frag_norm) {
@@ -2153,7 +2451,10 @@ impl Simulator {
             // spelled (`interface` keyword, defaults written out).
             let args = args
                 .iter()
-                .map(|a| self.canonicalize_spec_frag(a))
+                .map(|a| {
+                    self.fold_const_spec_frag(a.trim(), true)
+                        .unwrap_or_else(|| self.canonicalize_spec_frag(a))
+                })
                 .collect();
             self.canonical_vif_frag(&name, args, modport)
         } else if let Some(v) = self.fold_const_spec_frag(frag_norm, false) {
@@ -2356,29 +2657,23 @@ impl Simulator {
             Some((base, sig)) => self.ancestor_spec(base, sig, class).unwrap_or_default(),
             None => String::new(),
         };
-        let number = |fragment: &str| {
-            let (negative, body) = match fragment.trim().strip_prefix('-') {
-                Some(body) => (true, body),
-                None => (false, fragment.trim()),
-            };
-            let mut value = self.eval_number(&Self::parse_spec_number(body)?);
-            if negative {
-                value.is_signed = true;
-                value = value.negate();
-            }
-            Some(value)
-        };
+        let number = |fragment: &str| self.eval_spec_number(fragment, true);
         let arguments = Self::split_spec_args(&signature(owner));
         if let Some(index) = definition.param_order.iter().position(|n| n == name)
             && let Some(argument) = arguments.get(index).filter(|a| !a.trim().is_empty())
         {
-            return number(argument);
+            return number(argument).map(|v| self.fit_class_value_param(definition, name, v, None));
         }
         if let Some((_, Some(initializer))) =
             definition.param_defaults.iter().find(|(n, _)| n == name)
             && let ExprKind::Number(number) = &initializer.kind
         {
-            return Some(self.eval_number(number));
+            return Some(self.fit_class_value_param(
+                definition,
+                name,
+                self.eval_number(number),
+                None,
+            ));
         }
 
         // A body localparam uses its declaring class's values, including the
@@ -2426,7 +2721,7 @@ impl Simulator {
                         // need only the small overlay above. Copy the module
                         // table only when a default actually needs its scope.
                         let class_values = std::mem::take(&mut parameters);
-                        parameters = self.module.parameters.clone();
+                        parameters = self.copy_param_table();
                         for scope in self.class_parameter_scopes(class) {
                             let definition = self.module.classes.get(scope)?;
                             for parameter in &definition.type_param_names {
@@ -2455,7 +2750,10 @@ impl Simulator {
                 }
             }
         }
-        parameters.get(name).cloned()
+        parameters
+            .get(name)
+            .cloned()
+            .map(|v| self.fit_class_value_param(definition, name, v, Some(&parameters)))
     }
 
     /// §8.25: specializations match when their value arguments have the SAME
@@ -2481,7 +2779,7 @@ impl Simulator {
         let ident_start = first.is_ascii_alphabetic() || first == b'_';
         if !(ident_start
             || first.is_ascii_digit()
-            || matches!(first, b'\'' | b'(' | b'-' | b'+' | b'~' | b'!'))
+            || matches!(first, b'\'' | b'(' | b'-' | b'+' | b'~' | b'!' | b'$'))
         {
             return None;
         }
@@ -2510,9 +2808,12 @@ impl Simulator {
         if !digits.is_empty() && digits.iter().all(u8::is_ascii_digit) {
             return None;
         }
-        // A text with names folds only as an expression (`LP * 2`): a type
-        // spelling (`int unsigned`, `virtual bus_if`) has no operator.
+        // A text with names folds only as an expression (`LP * 2`, `int'(5)`,
+        // `$clog2(8)`): a type spelling (`int unsigned`, `virtual bus_if`) has
+        // no operator, cast tick, or system-call prefix.
+        let has_cast_tick = typed && frag.contains("'(");
         if ident_start
+            && !has_cast_tick
             && !b.iter().any(|c| {
                 matches!(
                     c,
@@ -2532,22 +2833,20 @@ impl Simulator {
         {
             return None;
         }
-        if b.iter()
-            .any(|&c| matches!(c, b'.' | b'"' | b'$' | b'?' | b'#' | b'[' | b'{'))
+        let has_dollar = b.contains(&b'$');
+        let allowed_sys = typed
+            && (frag.contains("$clog2(")
+                || frag.contains("$signed(")
+                || frag.contains("$unsigned("));
+        if (has_dollar && !allowed_sys)
+            || b.iter()
+                .any(|&c| matches!(c, b'.' | b'"' | b'?' | b'#' | b'[' | b'{'))
             || Self::has_xz_literal(b)
         {
             return None;
         }
-        if !typed {
-            let mut prev = b' ';
-            for &c in b {
-                if c == b'\'' && prev.is_ascii_digit() {
-                    return None;
-                }
-                if !c.is_ascii_whitespace() {
-                    prev = c;
-                }
-            }
+        if !typed && b.contains(&b'\'') {
+            return None;
         }
         // Class value parameters must be bound before the signature enters a
         // different callee's scope. Named class expressions are not memoized:
@@ -2677,10 +2976,8 @@ impl Simulator {
         }
     }
 
-    #[cold]
     #[inline(never)]
     pub(super) fn fold_const_spec_text(&self, text: &str) -> Option<String> {
-        use crate::ast::decl::{ModuleItem, ParameterKind};
         // Literals, operators, and parameters in the executing lexical scope.
         let literal_only = |e: &Expression| -> bool {
             fn walk(e: &Expression, ok_name: &dyn Fn(&str) -> bool) -> bool {
@@ -2702,6 +2999,27 @@ impl Simulator {
                         walk(condition, ok_name)
                             && walk(then_expr, ok_name)
                             && walk(else_expr, ok_name)
+                    }
+                    ExprKind::SystemCall { name, args }
+                        if matches!(
+                            name.as_str(),
+                            "$clog2"
+                                | "$signed"
+                                | "$unsigned"
+                                | "$__xz_type_cast"
+                                | "$__xz_size_cast"
+                                | "$__xz_named_cast"
+                        ) =>
+                    {
+                        let start = if matches!(name.as_str(), "$__xz_type_cast" | "$__xz_named_cast")
+                        {
+                            1
+                        } else {
+                            0
+                        };
+                        args.iter().skip(start).all(|a| {
+                            matches!(a.kind, ExprKind::TypeLiteral(_)) || walk(a, ok_name)
+                        })
                     }
                     _ => false,
                 }
@@ -2735,33 +3053,23 @@ impl Simulator {
                 _ => None,
             }
         }
-        let src = format!(
-            "module __xezim_spec_arg; localparam __xezim_v = {};\nendmodule\n",
-            text
-        );
-        let tokens = crate::lexer::Lexer::new(&src).tokenize();
-        let mut parser = sv_parser::parse::Parser::new(tokens);
-        let parsed = parser.parse_source_text();
-        if parser
-            .diagnostics()
-            .iter()
-            .any(|d| d.severity == sv_parser::diagnostics::Severity::Error)
-        {
-            return None;
-        }
-        let Some(crate::ast::Description::Module(m)) = parsed.descriptions.into_iter().next()
-        else {
-            return None;
-        };
-        let init = m.items.into_iter().find_map(|it| match it {
-            ModuleItem::LocalparamDeclaration(pd) => match pd.kind {
-                ParameterKind::Data { assignments, .. } => {
-                    assignments.into_iter().next().and_then(|a| a.init)
+        let init = {
+            if let Some(hit) = self.spec_expr_parse_cache.borrow().get(text) {
+                hit.clone()
+            } else {
+                let parsed = Self::parse_const_spec_expr(text).or_else(|| {
+                    (text.contains('$') || text.contains("'("))
+                        .then(|| Self::parse_spec_arg_expr(text))
+                        .flatten()
+                });
+                let mut cache = self.spec_expr_parse_cache.borrow_mut();
+                if cache.len() >= 8192 {
+                    cache.clear();
                 }
-                _ => None,
-            },
-            _ => None,
-        })?;
+                cache.insert(text.to_string(), parsed.clone());
+                parsed
+            }
+        }?;
         if !literal_only(&init) {
             return None;
         }
@@ -2786,6 +3094,16 @@ impl Simulator {
                     names_in(then_expr, out);
                     names_in(else_expr, out);
                 }
+                ExprKind::SystemCall { name, args } => {
+                    let start = if matches!(name.as_str(), "$__xz_type_cast" | "$__xz_named_cast") {
+                        1
+                    } else {
+                        0
+                    };
+                    for a in args.iter().skip(start) {
+                        names_in(a, out);
+                    }
+                }
                 _ => {}
             }
         }
@@ -2798,7 +3116,7 @@ impl Simulator {
             };
             ptab.insert(n, v);
         }
-        let v = super::elaborate::const_eval_i64_with_params(&init, Some(&ptab))?;
+        let v = super::elaborate::const_eval_class_param_i64(&init, Some(&ptab))?;
         Some(v.to_string())
     }
 
@@ -2810,7 +3128,7 @@ impl Simulator {
         if !self.bind_default_operands(e, &[], &[], &mut ptab) {
             return None;
         }
-        super::elaborate::const_eval_i64_with_params(e, Some(&ptab)).map(|n| n.to_string())
+        super::elaborate::const_eval_class_param_i64(e, Some(&ptab)).map(|n| n.to_string())
     }
 
     /// §8.25, §6.20.2: a constant expression over the ACTIVE specialization's
@@ -2825,6 +3143,7 @@ impl Simulator {
                 | ExprKind::Unary { .. }
                 | ExprKind::Paren(_)
                 | ExprKind::Conditional { .. }
+                | ExprKind::SystemCall { .. }
         ) {
             return None;
         }
@@ -2839,7 +3158,7 @@ impl Simulator {
         if !self.bind_default_operands(e, names, &bound, &mut ptab) {
             return None;
         }
-        super::elaborate::const_eval_i64_with_params(e, Some(&ptab)).map(|n| n.to_string())
+        super::elaborate::const_eval_class_param_i64(e, Some(&ptab)).map(|n| n.to_string())
     }
 
     /// `pkg::NAME` when `pkg` is a package of the design: the key
@@ -3037,9 +3356,27 @@ impl Simulator {
                     && self.bind_default_operands(then_expr, earlier, bound, ptab)
                     && self.bind_default_operands(else_expr, earlier, bound, ptab)
             }
-            ExprKind::SystemCall { name, args } if name == "$clog2" => args
-                .iter()
-                .all(|a| self.bind_default_operands(a, earlier, bound, ptab)),
+            ExprKind::SystemCall { name, args }
+                if matches!(
+                    name.as_str(),
+                    "$clog2"
+                        | "$signed"
+                        | "$unsigned"
+                        | "$__xz_type_cast"
+                        | "$__xz_size_cast"
+                        | "$__xz_named_cast"
+                ) =>
+            {
+                let start = if matches!(name.as_str(), "$__xz_type_cast" | "$__xz_named_cast") {
+                    1
+                } else {
+                    0
+                };
+                args.iter().skip(start).all(|a| {
+                    matches!(a.kind, ExprKind::TypeLiteral(_))
+                        || self.bind_default_operands(a, earlier, bound, ptab)
+                })
+            }
             ExprKind::Ident(h) if h.path.iter().all(|s| s.selects.is_empty()) => {
                 match h.path.as_slice() {
                     [seg] => {
@@ -3048,19 +3385,9 @@ impl Simulator {
                             return false;
                         };
                         let t = bound[j].trim();
-                        let (neg, body) = match t.strip_prefix('-') {
-                            Some(b) => (true, b),
-                            None => (false, t),
-                        };
-                        let Some(lit) = Self::parse_spec_number(body) else {
+                        let Some(n) = self.spec_number_i64(t) else {
                             return false;
                         };
-                        let lit = Expression::new(ExprKind::Number(lit), crate::ast::Span::dummy());
-                        let Some(n) = super::elaborate::const_eval_i64_with_params(&lit, None)
-                        else {
-                            return false;
-                        };
-                        let n = if neg { n.wrapping_neg() } else { n };
                         ptab.insert(nm.clone(), Value::from_u64(n as u64, 64));
                         true
                     }
@@ -3109,20 +3436,89 @@ impl Simulator {
     }
 
     pub(super) fn canonicalize_spec_sig(&self, class_name: &str, sig: &str) -> String {
-        // Enclosing value-parameter references depend on active method lexical context,
-        // so only memoize when no class context is active.
-        let has_ctx = self.class_context_stack.last().is_some_and(|c| c.is_some());
-        if !has_ctx {
-            let key = (class_name.to_string(), sig.to_string());
-            if let Some(cached) = self.spec_sig_cache.borrow().get(&key) {
+        let ctx = self.class_context_stack.last().and_then(|c| c.as_deref());
+        let Some(ctx) = ctx else {
+            if let Some(cached) = self
+                .spec_sig_cache
+                .borrow()
+                .no_ctx
+                .get(class_name)
+                .and_then(|m| m.get(sig))
+            {
                 return cached.clone();
             }
+            self.spec_opt_work[1].set(self.spec_opt_work[1].get() + 1);
             let res = self.canonicalize_spec_sig_uncached(class_name, sig);
-            self.spec_sig_cache.borrow_mut().insert(key, res.clone());
-            res
+            self.spec_sig_cache
+                .borrow_mut()
+                .no_ctx
+                .entry(class_name.to_string())
+                .or_default()
+                .insert(sig.to_string(), res.clone());
+            return res;
+        };
+
+        // Inside a class method/constructor: key by the full active lexical
+        // specialization context so repeated calls within the same context hit
+        // without allocating, and switches between contexts stay warm.
+        let num_classes = self.module.classes.len();
+        let current_spec = self
+            .current_spec
+            .as_ref()
+            .map(|(b, s)| (b.as_str(), s.as_str()));
+        let lex_owned = if self
+            .current_spec
+            .as_ref()
+            .is_none_or(|(b, _)| b == ctx || self.class_is_a(ctx, b))
+        {
+            None
         } else {
-            self.canonicalize_spec_sig_uncached(class_name, sig)
+            self.lexical_spec()
+        };
+        let lex_spec = match &lex_owned {
+            Some((b, s)) => Some((b.as_str(), s.as_str())),
+            None => current_spec,
+        };
+        let this_bindings = self
+            .this_stack
+            .last()
+            .copied()
+            .flatten()
+            .and_then(|h| self.heap.get(h))
+            .and_then(|o| o.as_ref())
+            .map(|inst| inst.type_bindings())
+            .filter(|m| !m.is_empty());
+
+        let key = {
+            let hint_guard = self.name_resolve_hint.borrow();
+            let hint = hint_guard.as_deref();
+            if let Some(hit) = self.spec_sig_cache.borrow().get_last_in_ctx(
+                ctx,
+                current_spec,
+                lex_spec,
+                hint,
+                this_bindings,
+                num_classes,
+                class_name,
+                sig,
+            ) {
+                return hit;
+            }
+            SpecSigCtxKey::new(ctx, current_spec, lex_spec, hint, this_bindings, num_classes)
+        };
+        if let Some(hit) = self
+            .spec_sig_cache
+            .borrow_mut()
+            .promote_and_get(&key, class_name, sig)
+        {
+            return hit;
         }
+        self.spec_opt_work[1].set(self.spec_opt_work[1].get() + 1);
+        let res = self.canonicalize_spec_sig_uncached(class_name, sig);
+        self.spec_sig_cache
+            .borrow_mut()
+            .insert_in_ctx(key, class_name, sig, &res);
+        res
     }
 
     fn canonicalize_spec_sig_uncached(&self, class_name: &str, sig: &str) -> String {
@@ -3172,9 +3568,21 @@ impl Simulator {
                 .map(|(i, s)| s.unwrap_or_else(|| order[i].clone()))
                 .collect();
         }
+        // Fold/canonicalize a slot fragment so dependent defaults in later
+        // slots see the folded integer value (`cdep#($clog2(8))` -> `"3,6"`).
+        let fold_slot = |i: usize, f: &str| -> String {
+            let typed = order.get(i).is_some_and(|p| {
+                self.value_param_integral_context(class_name, p).is_some()
+            });
+            typed
+                .then(|| self.fold_const_spec_frag(f.trim(), true))
+                .flatten()
+                .unwrap_or_else(|| self.canonicalize_spec_frag(f))
+        };
         // Resolve each provided fragment: if it is the bare name of the
         // parameter at its own position and that param has a default,
-        // substitute the default.
+        // substitute the default; then canonicalize it before evaluating
+        // later slots.
         for i in 0..frags.len() {
             if order.get(i).is_some_and(|p| frags[i] == *p) {
                 // The fragment is this parameter's own name. An omitted
@@ -3194,6 +3602,7 @@ impl Simulator {
                     frags[i] = d;
                 }
             }
+            frags[i] = fold_slot(i, &frags[i]);
         }
         // Pad missing trailing positions with their defaults, each evaluated
         // in the scope of the parameters before it (§6.20.2). A default that
@@ -3209,30 +3618,15 @@ impl Simulator {
         // specialization.
         while frags.len() < order.len() {
             match self.param_default_fragment(cd, frags.len(), &frags) {
-                Some(d) => frags.push(d),
+                Some(d) => {
+                    let idx = frags.len();
+                    let folded = fold_slot(idx, &d);
+                    frags.push(folded);
+                }
                 None => break, // no reducible default here — leave partial
             }
         }
-        let canon_frags: Vec<String> = frags
-            .iter()
-            .enumerate()
-            .map(|(i, f)| {
-                // §8.25/§6.20.2: an argument of a TYPED integral parameter
-                // (`int N`) is converted to that type, so a sized literal
-                // (`4'd4`) is the same value as `4`.
-                let typed = order.get(i).is_some_and(|p| {
-                    matches!(
-                        cd.property_types.get(p),
-                        Some(DataType::IntegerAtom { .. } | DataType::IntegerVector { .. })
-                    )
-                });
-                typed
-                    .then(|| self.fold_const_spec_frag(f.trim(), true))
-                    .flatten()
-                    .unwrap_or_else(|| self.canonicalize_spec_frag(f))
-            })
-            .collect();
-        canon_frags.join(",")
+        frags.join(",")
     }
 
     /// The active method's lexical specialization, including an inherited
@@ -3544,7 +3938,7 @@ impl Simulator {
             self.heap
                 .get(handle)
                 .and_then(|o| o.as_ref())
-                .and_then(|inst| inst.spec.clone())
+                .and_then(|inst| inst.spec().cloned())
         } else {
             self.current_spec.clone()
         };
@@ -3585,7 +3979,7 @@ impl Simulator {
         if self.class_origin(&inst.class_name) == origin {
             return None;
         }
-        if let Some((base, sig)) = &inst.spec {
+        if let Some((base, sig)) = inst.spec() {
             let inherited = self.ancestor_spec(base, sig, origin)?;
             return Some((
                 origin.to_string(),
@@ -3816,16 +4210,16 @@ impl Simulator {
     /// §20.6.2: the bits of a multi-dimensional unpacked array `name`
     /// (element bits × every dimension's size), from the 2-D / N-D tables.
     pub(super) fn unpacked_nd_bits(&self, name: &str) -> Option<u64> {
-        if let Some(&((a0, a1), (b0, b1), ew)) = self.module.arrays_2d.get(name) {
+        if let Some(((a0, a1), (b0, b1), ew)) = self.array_2d_opt(name) {
             let n = ((a1 - a0).unsigned_abs() + 1) * ((b1 - b0).unsigned_abs() + 1);
             return Some(n * ew as u64);
         }
-        let (shape, ew) = self.module.arrays_nd.get(name)?;
+        let (shape, ew) = self.array_nd_opt(name)?;
         let n: u64 = shape
             .iter()
             .map(|(l, h)| (h - l).unsigned_abs() + 1)
             .product();
-        Some(n * *ew as u64)
+        Some(n * ew as u64)
     }
 
     /// Value of `pkg::MEMBER` for an enum member declared by package `pkg`
@@ -3861,14 +4255,41 @@ impl Simulator {
         }
         // Static property / localparam fallback.
         let mut chain_classes: Vec<String> = Vec::new();
+        let mut seen: Vec<String> = Vec::new();
         let mut cur: Option<&str> = Some(start_class);
         while let Some(cn) = cur {
+            if seen.contains(&cn.to_string()) {
+                break;
+            }
+            seen.push(cn.to_string());
             chain_classes.push(cn.to_string());
-            cur = self
-                .module
-                .classes
-                .get(cn)
-                .and_then(|cd| cd.extends.as_deref());
+            let cd = self.module.classes.get(cn);
+            // §8.26.5: an interface class's extra `extends` bases (and any
+            // directly implemented interfaces) contribute their constants to
+            // its scope, just as its first base does.
+            if let Some(cd) = cd
+                && cd.is_interface
+            {
+                for imp in &cd.implements {
+                    if !seen.contains(imp) {
+                        chain_classes.push(imp.clone());
+                        seen.push(imp.clone());
+                        // Their first-base extends chain is folded in too.
+                        if let Some(e) = self
+                            .module
+                            .classes
+                            .get(imp)
+                            .and_then(|d| d.extends.clone())
+                        {
+                            if !seen.contains(&e) {
+                                chain_classes.push(e.clone());
+                                seen.push(e);
+                            }
+                        }
+                    }
+                }
+            }
+            cur = cd.and_then(|d| d.extends.as_deref());
         }
         for cn in &chain_classes {
             if let Some(v) = self.class_static_get(cn, member) {
@@ -3885,36 +4306,54 @@ impl Simulator {
         start_class: &str,
         member: &str,
     ) -> Option<Value> {
-        let mut enum_tds: Vec<(String, u32)> = Vec::new();
-        {
-            let mut cur: Option<&str> = Some(start_class);
-            while let Some(cn) = cur {
-                match self.module.classes.get(cn) {
-                    Some(cd) => {
-                        for (td_name, dt) in &cd.typedef_targets {
-                            if matches!(dt, DataType::Enum(_)) {
-                                let w = self
-                                    .module
-                                    .typedefs
-                                    .get(td_name)
-                                    .copied()
-                                    .unwrap_or(32)
-                                    .max(1);
-                                enum_tds.push((td_name.clone(), w));
-                            }
-                        }
-                        cur = cd.extends.as_deref();
+        let mut cur: Option<&str> = Some(start_class);
+        let mut guard = 0;
+        while let Some(cn) = cur {
+            guard += 1;
+            let Some(cd) = self.module.classes.get(cn).filter(|_| guard < 64) else {
+                break;
+            };
+            for (td_name, dt) in &cd.typedef_targets {
+                let DataType::Enum(et) = dt else {
+                    continue;
+                };
+                let qual_td = format!("{}::{}", cn, td_name);
+                if let Some(members) = self.module.enum_members.get(&qual_td)
+                    && let Some((_, val)) = members.iter().find(|(n, _)| n == member)
+                {
+                    if let Some(pv) = self.module.parameters.get(&format!("{}::{}", cn, member)) {
+                        return Some(pv.clone());
                     }
-                    None => break,
+                    let w = self
+                        .module
+                        .typedefs
+                        .get(&qual_td)
+                        .or_else(|| self.module.typedefs.get(td_name))
+                        .copied()
+                        .unwrap_or(32)
+                        .max(1);
+                    let mut v = Value::from_u64(*val, w);
+                    v.is_signed =
+                        super::elaborate::is_type_signed_resolved(dt, &self.module.typedef_types);
+                    return Some(v);
+                }
+                let w = super::elaborate::resolve_type_width(
+                    dt,
+                    Some(&self.module.parameters),
+                    Some(&self.module.typedefs),
+                )
+                .max(1);
+                let signed =
+                    super::elaborate::is_type_signed_resolved(dt, &self.module.typedef_types);
+                if let Some((_, _, v)) =
+                    super::elaborate::enum_members_values(et, w, signed, &self.module.parameters)
+                        .into_iter()
+                        .find(|(n, _, _)| n == member)
+                {
+                    return Some(v);
                 }
             }
-        }
-        for (td_name, w) in &enum_tds {
-            if let Some(members) = self.module.enum_members.get(td_name) {
-                if let Some((_, val)) = members.iter().find(|(n, _)| n == member) {
-                    return Some(Value::from_u64(*val, *w));
-                }
-            }
+            cur = cd.extends.as_deref();
         }
         None
     }
@@ -3982,7 +4421,7 @@ impl Simulator {
             // method local or formal of the same name shadows the class
             // constant (the element arm applies the same rule), so `$size`,
             // `foreach` and a whole-array copy read the local.
-            if self.module.arrays.contains_key(&leaf) || self.signal_name_to_id.contains_key(&leaf)
+            if self.has_array_entry(&leaf) || self.signal_name_to_id.contains_key(&leaf)
             {
                 return None;
             }
@@ -4008,8 +4447,8 @@ impl Simulator {
         // array, so mirror the static-fixed element source.
         if start.is_none() && n >= 2 && self.module.packages.contains(&segs[0]) {
             let joined = segs.join("::");
-            if !self.module.dynamic_arrays.contains(&joined) {
-                if let Some(&(lo, hi, _)) = self.module.arrays.get(&joined) {
+            if !self.has_dynamic_array(&joined) {
+                if let Some((lo, hi, _)) = self.array_bounds_opt(&joined) {
                     // Declared order for `$left`/`$right`/`$increment` and the
                     // `foreach` visit order: the `arrays` row is normalized,
                     // so a descending `[5:4]` package array would otherwise
@@ -4089,7 +4528,7 @@ impl Simulator {
                 // (see the registration in compilation.rs) is keyed by the
                 // bare `cd.name`, so building the key from `cn` would miss.
                 let key = format!("{}::{}", reg_name, leaf);
-                let (lo, hi) = self.module.arrays.get(&key).map(|&(lo, hi, _)| (lo, hi))?;
+                let (lo, hi) = self.array_bounds_opt(&key).map(|(lo, hi, _)| (lo, hi))?;
                 let (left, right) = self
                     .module
                     .unpacked_decl_dims
@@ -4267,6 +4706,7 @@ impl Simulator {
                         self.class_context_stack.pop();
                         Some(v)
                     } else if let Some((pd, spec)) = pd_expr
+                        .clone()
                         .filter(|e| {
                             !matches!(e.kind, ExprKind::Number(_) | ExprKind::StringLiteral(_))
                         })
@@ -4290,6 +4730,30 @@ impl Simulator {
                         self.this_stack.pop();
                         self.class_context_stack.pop();
                         self.current_spec = saved_spec;
+                        Some(v)
+                    } else if pd_expr
+                        .as_ref()
+                        .is_some_and(|e| matches!(e.kind, ExprKind::AssignmentPattern(_)))
+                        && self.class_param_decl_is_struct(decl_class, prop)
+                    {
+                        // §6.20.2 / §7.2: a class-body `localparam` of a packed
+                        // struct type (`localparam cfg_t LP = '{Member: 45};`).
+                        // The elaborator seeds such a constant through its
+                        // const evaluator, which has no assignment-pattern
+                        // support, so the seeded `sig.value` is all-zero — and
+                        // `property_inits` records only the ARRAY form of a
+                        // class localparam, so the re-evaluation branch above
+                        // never fires for the scalar one. Evaluate the
+                        // declaration HERE, where the full evaluator builds
+                        // the packed value member by member.
+                        let pd = pd_expr.clone().unwrap();
+                        self.class_statics
+                            .insert(key.clone(), sig_val.clone().unwrap());
+                        self.class_context_stack.push(Some(decl_class.to_string()));
+                        self.this_stack.push(None);
+                        let v = self.eval_expr(&pd);
+                        self.this_stack.pop();
+                        self.class_context_stack.pop();
                         Some(v)
                     } else {
                         sig_val
@@ -4586,5 +5050,716 @@ impl Simulator {
             cur = cd.extends.as_deref();
         }
         false
+    }
+
+    /// Direct recursive-descent Pratt parser for specialization constant
+    /// integer expressions (eliminating runtime `Lexer` + `Parser` invocation
+    /// in `fold_const_spec_text`). Accepts the exact subset allowed by
+    /// `literal_only`: integer literals, `(pkg::|u.)?ident` names, parens,
+    /// unary prefix operators, binary operators, and ternary `?:`.
+    pub(super) fn parse_const_spec_expr(text: &str) -> Option<Expression> {
+        let mut p = ConstSpecExprParser::new(text);
+        let expr = p.parse_expr_bp(0).ok()?;
+        p.skip_ws_and_comments().ok()?;
+        (p.pos == p.bytes.len()).then_some(expr)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct SpecSigCtxKey {
+    ctx: String,
+    current_spec: Option<(String, String)>,
+    lex_spec: Option<(String, String)>,
+    name_resolve_hint: Option<String>,
+    this_type_bindings: Vec<(String, String)>,
+    num_classes: usize,
+}
+
+impl SpecSigCtxKey {
+    fn new(
+        ctx: &str,
+        current_spec: Option<(&str, &str)>,
+        lex_spec: Option<(&str, &str)>,
+        hint: Option<&str>,
+        this_bindings: Option<&HashMap<String, String>>,
+        num_classes: usize,
+    ) -> Self {
+        let mut tb = match this_bindings {
+            Some(m) => m
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect::<Vec<_>>(),
+            None => Vec::new(),
+        };
+        if tb.len() > 1 {
+            tb.sort();
+        }
+        Self {
+            ctx: ctx.to_string(),
+            current_spec: current_spec.map(|(b, s)| (b.to_string(), s.to_string())),
+            lex_spec: lex_spec.map(|(b, s)| (b.to_string(), s.to_string())),
+            name_resolve_hint: hint.map(str::to_string),
+            this_type_bindings: tb,
+            num_classes,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn matches(
+        &self,
+        ctx: &str,
+        current_spec: Option<(&str, &str)>,
+        lex_spec: Option<(&str, &str)>,
+        hint: Option<&str>,
+        this_bindings: Option<&HashMap<String, String>>,
+        num_classes: usize,
+    ) -> bool {
+        if self.num_classes != num_classes
+            || self.ctx != ctx
+            || self.name_resolve_hint.as_deref() != hint
+        {
+            return false;
+        }
+        let pair_eq = |a: &Option<(String, String)>, b: Option<(&str, &str)>| match (a, b) {
+            (None, None) => true,
+            (Some((ab, asig)), Some((bb, bsig))) => ab == bb && asig == bsig,
+            _ => false,
+        };
+        if !pair_eq(&self.current_spec, current_spec) || !pair_eq(&self.lex_spec, lex_spec) {
+            return false;
+        }
+        match this_bindings {
+            None => self.this_type_bindings.is_empty(),
+            Some(tb) => {
+                tb.len() == self.this_type_bindings.len()
+                    && self
+                        .this_type_bindings
+                        .iter()
+                        .all(|(k, v)| tb.get(k) == Some(v))
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct SpecSigCache {
+    no_ctx: HashMap<String, HashMap<String, String>>,
+    last_in_ctx: Option<(SpecSigCtxKey, HashMap<String, HashMap<String, String>>)>,
+    in_ctx: HashMap<SpecSigCtxKey, HashMap<String, HashMap<String, String>>>,
+}
+
+impl SpecSigCache {
+    #[allow(clippy::too_many_arguments)]
+    fn get_last_in_ctx(
+        &self,
+        ctx: &str,
+        current_spec: Option<(&str, &str)>,
+        lex_spec: Option<(&str, &str)>,
+        hint: Option<&str>,
+        this_bindings: Option<&HashMap<String, String>>,
+        num_classes: usize,
+        class_name: &str,
+        sig: &str,
+    ) -> Option<String> {
+        let (last_key, last_map) = self.last_in_ctx.as_ref()?;
+        if !last_key.matches(
+            ctx,
+            current_spec,
+            lex_spec,
+            hint,
+            this_bindings,
+            num_classes,
+        ) {
+            return None;
+        }
+        last_map.get(class_name)?.get(sig).cloned()
+    }
+
+    fn promote_and_get(
+        &mut self,
+        key: &SpecSigCtxKey,
+        class_name: &str,
+        sig: &str,
+    ) -> Option<String> {
+        if let Some((ref last_key, ref last_map)) = self.last_in_ctx
+            && last_key == key
+        {
+            return last_map.get(class_name)?.get(sig).cloned();
+        }
+        let map = self.in_ctx.remove(key)?;
+        if let Some((old_key, old_map)) = self.last_in_ctx.take() {
+            if self.in_ctx.len() >= 4096 {
+                self.in_ctx.clear();
+            }
+            self.in_ctx.insert(old_key, old_map);
+        }
+        let hit = map.get(class_name).and_then(|m| m.get(sig)).cloned();
+        self.last_in_ctx = Some((key.clone(), map));
+        hit
+    }
+
+    fn insert_in_ctx(
+        &mut self,
+        key: SpecSigCtxKey,
+        class_name: &str,
+        sig: &str,
+        res: &str,
+    ) {
+        if let Some((ref last_key, ref mut last_map)) = self.last_in_ctx {
+            if *last_key == key {
+                last_map
+                    .entry(class_name.to_string())
+                    .or_default()
+                    .insert(sig.to_string(), res.to_string());
+                return;
+            }
+            if let Some((old_key, old_map)) = self.last_in_ctx.take() {
+                if self.in_ctx.len() >= 4096 {
+                    self.in_ctx.clear();
+                }
+                self.in_ctx.insert(old_key, old_map);
+            }
+        }
+        let mut map = self.in_ctx.remove(&key).unwrap_or_default();
+        map.entry(class_name.to_string())
+            .or_default()
+            .insert(sig.to_string(), res.to_string());
+        self.last_in_ctx = Some((key, map));
+    }
+}
+
+struct ConstSpecExprParser<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> ConstSpecExprParser<'a> {
+    fn new(src: &'a str) -> Self {
+        Self {
+            src,
+            bytes: src.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn is_lit_space(b: u8) -> bool {
+        matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'\x0c')
+    }
+
+    fn skip_ws_and_comments(&mut self) -> Result<(), ()> {
+        loop {
+            while self.pos < self.bytes.len() && Self::is_lit_space(self.bytes[self.pos]) {
+                self.pos += 1;
+            }
+            if self.pos + 1 < self.bytes.len() && self.bytes[self.pos] == b'/' {
+                if self.bytes[self.pos + 1] == b'/' {
+                    self.pos += 2;
+                    while self.pos < self.bytes.len() && self.bytes[self.pos] != b'\n' {
+                        self.pos += 1;
+                    }
+                    continue;
+                }
+                if self.bytes[self.pos + 1] == b'*' {
+                    self.pos += 2;
+                    let mut closed = false;
+                    while self.pos + 1 < self.bytes.len() {
+                        if self.bytes[self.pos] == b'*' && self.bytes[self.pos + 1] == b'/' {
+                            self.pos += 2;
+                            closed = true;
+                            break;
+                        }
+                        self.pos += 1;
+                    }
+                    if !closed {
+                        return Err(());
+                    }
+                    continue;
+                }
+            }
+            break;
+        }
+        Ok(())
+    }
+
+    fn is_ident_start(b: u8) -> bool {
+        b.is_ascii_alphabetic() || b == b'_'
+    }
+
+    fn is_ident_char(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+    }
+
+    fn is_sv_keyword(s: &str) -> bool {
+        matches!(
+            s,
+            "int"
+                | "logic"
+                | "bit"
+                | "reg"
+                | "byte"
+                | "shortint"
+                | "longint"
+                | "integer"
+                | "time"
+                | "real"
+                | "shortreal"
+                | "realtime"
+                | "string"
+                | "void"
+                | "chandle"
+                | "event"
+                | "virtual"
+                | "signed"
+                | "unsigned"
+                | "const"
+                | "class"
+                | "struct"
+                | "union"
+                | "enum"
+                | "typedef"
+                | "localparam"
+                | "parameter"
+                | "type"
+                | "static"
+                | "automatic"
+                | "rand"
+                | "randc"
+                | "new"
+                | "null"
+                | "this"
+                | "super"
+                | "inside"
+                | "matches"
+                | "dist"
+                | "iff"
+                | "and"
+                | "or"
+                | "xor"
+                | "not"
+                | "implies"
+                | "throughout"
+                | "within"
+                | "until"
+                | "until_with"
+                | "s_until"
+                | "s_until_with"
+                | "intersect"
+                | "module"
+                | "endmodule"
+                | "function"
+                | "endfunction"
+                | "task"
+                | "endtask"
+                | "begin"
+                | "end"
+                | "if"
+                | "else"
+                | "for"
+                | "while"
+                | "case"
+                | "endcase"
+                | "return"
+                | "import"
+                | "export"
+                | "package"
+                | "endpackage"
+                | "interface"
+                | "endinterface"
+                | "modport"
+                | "generate"
+                | "endgenerate"
+                | "genvar"
+                | "tagged"
+        )
+    }
+
+    fn parse_ident(&mut self) -> Result<String, ()> {
+        self.skip_ws_and_comments()?;
+        if self.pos >= self.bytes.len() || !Self::is_ident_start(self.bytes[self.pos]) {
+            return Err(());
+        }
+        let start = self.pos;
+        self.pos += 1;
+        while self.pos < self.bytes.len() && Self::is_ident_char(self.bytes[self.pos]) {
+            self.pos += 1;
+        }
+        let name = &self.src[start..self.pos];
+        if Self::is_sv_keyword(name) {
+            return Err(());
+        }
+        Ok(name.to_string())
+    }
+
+    fn parse_based_tail(&mut self, size: Option<u32>) -> Result<NumberLiteral, ()> {
+        if self.pos >= self.bytes.len() || self.bytes[self.pos] != b'\'' {
+            return Err(());
+        }
+        self.pos += 1;
+        let signed = if self.pos < self.bytes.len() && matches!(self.bytes[self.pos], b's' | b'S') {
+            self.pos += 1;
+            true
+        } else {
+            false
+        };
+        if self.pos >= self.bytes.len() {
+            return Err(());
+        }
+        let base = match self.bytes[self.pos] {
+            b'b' | b'B' => NumberBase::Binary,
+            b'o' | b'O' => NumberBase::Octal,
+            b'd' | b'D' => NumberBase::Decimal,
+            b'h' | b'H' => NumberBase::Hex,
+            _ => return Err(()),
+        };
+        self.pos += 1;
+        while self.pos < self.bytes.len() && Self::is_lit_space(self.bytes[self.pos]) {
+            self.pos += 1;
+        }
+        let val_start = self.pos;
+        let mut has_digit = false;
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b == b'_' {
+                self.pos += 1;
+                continue;
+            }
+            let valid = match base {
+                NumberBase::Binary => matches!(b, b'0' | b'1'),
+                NumberBase::Octal => matches!(b, b'0'..=b'7'),
+                NumberBase::Decimal => b.is_ascii_digit(),
+                NumberBase::Hex => b.is_ascii_hexdigit(),
+            };
+            if valid {
+                has_digit = true;
+                self.pos += 1;
+            } else if b.is_ascii_alphanumeric() || b == b'?' {
+                // x/z/? or invalid digit for base -> cannot fold to i64
+                return Err(());
+            } else {
+                break;
+            }
+        }
+        if !has_digit {
+            return Err(());
+        }
+        Ok(NumberLiteral::Integer {
+            size,
+            signed,
+            base,
+            value: self.src[val_start..self.pos].to_string(),
+            cached_val: crate::ast::cache::LiteralCache::new(None),
+        })
+    }
+
+    fn parse_number(&mut self) -> Result<NumberLiteral, ()> {
+        if self.bytes[self.pos] == b'\'' {
+            if let Ok(lit) = self.parse_based_tail(None) {
+                return Ok(lit);
+            }
+            // Unbased unsized: '0 or '1
+            if self.pos + 1 < self.bytes.len() && matches!(self.bytes[self.pos + 1], b'0' | b'1') {
+                let ch = self.bytes[self.pos + 1] as char;
+                let after = self.pos + 2;
+                if after < self.bytes.len()
+                    && (self.bytes[after].is_ascii_alphanumeric() || self.bytes[after] == b'_')
+                {
+                    return Err(());
+                }
+                self.pos = after;
+                return Ok(NumberLiteral::UnbasedUnsized(ch));
+            }
+            return Err(());
+        }
+
+        let start = self.pos;
+        while self.pos < self.bytes.len()
+            && (self.bytes[self.pos].is_ascii_digit() || self.bytes[self.pos] == b'_')
+        {
+            self.pos += 1;
+        }
+        let digits_end = self.pos;
+
+        // Probe past literal spaces for <size>'<base><digits>
+        let mut probe = self.pos;
+        while probe < self.bytes.len() && Self::is_lit_space(self.bytes[probe]) {
+            probe += 1;
+        }
+        if probe < self.bytes.len() && self.bytes[probe] == b'\'' {
+            let mut b = probe + 1;
+            if b < self.bytes.len() && matches!(self.bytes[b], b's' | b'S') {
+                b += 1;
+            }
+            if b < self.bytes.len()
+                && matches!(
+                    self.bytes[b],
+                    b'b' | b'B' | b'o' | b'O' | b'd' | b'D' | b'h' | b'H'
+                )
+            {
+                let size_str = self.src[start..digits_end].replace('_', "");
+                let size = size_str.parse::<u32>().map_err(|_| ())?;
+                if size == 0 {
+                    return Err(());
+                }
+                self.pos = probe;
+                return self.parse_based_tail(Some(size));
+            }
+        }
+
+        // Reject real literals (digits.digits or digitsEexp) and time literals
+        if self.pos < self.bytes.len()
+            && self.bytes[self.pos] == b'.'
+            && self.bytes.get(self.pos + 1).is_some_and(u8::is_ascii_digit)
+        {
+            return Err(());
+        }
+        if self.pos < self.bytes.len() && matches!(self.bytes[self.pos], b'e' | b'E') {
+            let mut ep = self.pos + 1;
+            if ep < self.bytes.len() && matches!(self.bytes[ep], b'+' | b'-') {
+                ep += 1;
+            }
+            if ep < self.bytes.len() && self.bytes[ep].is_ascii_digit() {
+                return Err(());
+            }
+        }
+        let rest = &self.bytes[self.pos..];
+        for suffix in &[b"ns" as &[u8], b"us", b"ms", b"ps", b"fs", b"s"] {
+            if rest.starts_with(suffix)
+                && !rest
+                    .get(suffix.len())
+                    .is_some_and(|c| c.is_ascii_alphanumeric())
+            {
+                return Err(());
+            }
+        }
+        if self.pos < self.bytes.len()
+            && (self.bytes[self.pos].is_ascii_alphabetic() || self.bytes[self.pos] == b'_')
+        {
+            return Err(());
+        }
+
+        Ok(NumberLiteral::Integer {
+            size: None,
+            signed: true,
+            base: NumberBase::Decimal,
+            value: self.src[start..digits_end].replace('_', ""),
+            cached_val: crate::ast::cache::LiteralCache::new(None),
+        })
+    }
+
+    fn parse_prefix(&mut self) -> Result<Expression, ()> {
+        self.skip_ws_and_comments()?;
+        if self.pos >= self.bytes.len() {
+            return Err(());
+        }
+        let span = crate::ast::Span::dummy();
+        let b0 = self.bytes[self.pos];
+        let b1 = self.bytes.get(self.pos + 1).copied();
+        let unary = match (b0, b1) {
+            (b'~', Some(b'&')) => Some((UnaryOp::BitNand, 2)),
+            (b'~', Some(b'|')) => Some((UnaryOp::BitNor, 2)),
+            (b'~', Some(b'^')) | (b'^', Some(b'~')) => Some((UnaryOp::BitXnor, 2)),
+            (b'+', _) => Some((UnaryOp::Plus, 1)),
+            (b'-', _) => Some((UnaryOp::Minus, 1)),
+            (b'!', _) => Some((UnaryOp::LogNot, 1)),
+            (b'~', _) => Some((UnaryOp::BitNot, 1)),
+            (b'&', _) => Some((UnaryOp::BitAnd, 1)),
+            (b'|', _) => Some((UnaryOp::BitOr, 1)),
+            (b'^', _) => Some((UnaryOp::BitXor, 1)),
+            _ => None,
+        };
+        if let Some((op, len)) = unary {
+            self.pos += len;
+            let operand = self.parse_expr_bp(35)?;
+            return Ok(Expression::new(
+                ExprKind::Unary {
+                    op,
+                    operand: Box::new(operand),
+                },
+                span,
+            ));
+        }
+
+        if b0 == b'(' {
+            self.pos += 1;
+            let inner = self.parse_expr_bp(0)?;
+            self.skip_ws_and_comments()?;
+            if self.pos >= self.bytes.len() || self.bytes[self.pos] != b')' {
+                return Err(());
+            }
+            self.pos += 1;
+            return Ok(Expression::new(ExprKind::Paren(Box::new(inner)), span));
+        }
+
+        if b0.is_ascii_digit() || b0 == b'\'' {
+            let num = self.parse_number()?;
+            return Ok(Expression::new(ExprKind::Number(num), span));
+        }
+
+        if Self::is_ident_start(b0) {
+            let first = self.parse_ident()?;
+            let mut path = vec![crate::ast::expr::HierPathSegment {
+                name: crate::ast::Identifier { name: first, span },
+                selects: Vec::new(),
+            }];
+            loop {
+                self.skip_ws_and_comments()?;
+                if self.pos + 1 < self.bytes.len()
+                    && self.bytes[self.pos] == b':'
+                    && self.bytes[self.pos + 1] == b':'
+                {
+                    self.pos += 2;
+                    let seg = self.parse_ident()?;
+                    path.push(crate::ast::expr::HierPathSegment {
+                        name: crate::ast::Identifier { name: seg, span },
+                        selects: Vec::new(),
+                    });
+                } else {
+                    break;
+                }
+            }
+            let ident_expr = Expression::new(
+                ExprKind::Ident(crate::ast::expr::HierarchicalIdentifier {
+                    root: None,
+                    path,
+                    span,
+                    cached_signal_id: crate::ast::cache::SignalCache::new(None),
+                    cached_resolved_name: crate::ast::cache::NameCache::new(),
+                    bound: crate::ast::binding::Bound::UNSET,
+                }),
+                span,
+            );
+            self.skip_ws_and_comments()?;
+            if self.pos < self.bytes.len() && self.bytes[self.pos] == b'.' {
+                self.pos += 1;
+                let mem = self.parse_ident()?;
+                return Ok(Expression::new(
+                    ExprKind::MemberAccess {
+                        expr: Box::new(ident_expr),
+                        member: crate::ast::Identifier { name: mem, span },
+                    },
+                    span,
+                ));
+            }
+            return Ok(ident_expr);
+        }
+
+        Err(())
+    }
+
+    fn peek_infix(&self) -> Option<(BinaryOp, u8, u8, usize)> {
+        let rem = &self.bytes[self.pos..];
+        if rem.starts_with(b"===") {
+            return Some((BinaryOp::CaseEq, 23, 24, 3));
+        }
+        if rem.starts_with(b"!==") {
+            return Some((BinaryOp::CaseNeq, 23, 24, 3));
+        }
+        if rem.starts_with(b"<<<") {
+            return Some((BinaryOp::ArithShiftLeft, 27, 28, 3));
+        }
+        if rem.starts_with(b">>>") {
+            return Some((BinaryOp::ArithShiftRight, 27, 28, 3));
+        }
+        if rem.starts_with(b"==?") || rem.starts_with(b"!=?") || rem.starts_with(b"<->") {
+            return None;
+        }
+        if rem.starts_with(b"**") {
+            return Some((BinaryOp::Power, 33, 34, 2));
+        }
+        if rem.starts_with(b"<<") {
+            return Some((BinaryOp::ShiftLeft, 27, 28, 2));
+        }
+        if rem.starts_with(b">>") {
+            return Some((BinaryOp::ShiftRight, 27, 28, 2));
+        }
+        if rem.starts_with(b"<=") {
+            return Some((BinaryOp::Leq, 25, 26, 2));
+        }
+        if rem.starts_with(b">=") {
+            return Some((BinaryOp::Geq, 25, 26, 2));
+        }
+        if rem.starts_with(b"==") {
+            return Some((BinaryOp::Eq, 23, 24, 2));
+        }
+        if rem.starts_with(b"!=") {
+            return Some((BinaryOp::Neq, 23, 24, 2));
+        }
+        if rem.starts_with(b"&&") {
+            return Some((BinaryOp::LogAnd, 15, 16, 2));
+        }
+        if rem.starts_with(b"||") {
+            return Some((BinaryOp::LogOr, 13, 14, 2));
+        }
+        if rem.starts_with(b"~^") || rem.starts_with(b"^~") {
+            return Some((BinaryOp::BitXnor, 19, 20, 2));
+        }
+        if rem.starts_with(b"->") {
+            return None;
+        }
+        match *rem.first()? {
+            b'*' => Some((BinaryOp::Mul, 31, 32, 1)),
+            b'/' => Some((BinaryOp::Div, 31, 32, 1)),
+            b'%' => Some((BinaryOp::Mod, 31, 32, 1)),
+            b'+' => Some((BinaryOp::Add, 29, 30, 1)),
+            b'-' => Some((BinaryOp::Sub, 29, 30, 1)),
+            b'<' => Some((BinaryOp::Lt, 25, 26, 1)),
+            b'>' => Some((BinaryOp::Gt, 25, 26, 1)),
+            b'&' => Some((BinaryOp::BitAnd, 21, 22, 1)),
+            b'^' => Some((BinaryOp::BitXor, 19, 20, 1)),
+            b'|' => Some((BinaryOp::BitOr, 17, 18, 1)),
+            _ => None,
+        }
+    }
+
+    fn parse_expr_bp(&mut self, min_bp: u8) -> Result<Expression, ()> {
+        let span = crate::ast::Span::dummy();
+        let mut lhs = self.parse_prefix()?;
+        loop {
+            self.skip_ws_and_comments()?;
+            if self.pos >= self.bytes.len() {
+                break;
+            }
+            if let Some((op, l_bp, r_bp, len)) = self.peek_infix() {
+                if l_bp < min_bp {
+                    break;
+                }
+                self.pos += len;
+                let rhs = self.parse_expr_bp(r_bp)?;
+                lhs = Expression::new(
+                    ExprKind::Binary {
+                        op,
+                        left: Box::new(lhs),
+                        right: Box::new(rhs),
+                    },
+                    span,
+                );
+                continue;
+            }
+            if self.bytes[self.pos] == b'?' {
+                if 1 < min_bp {
+                    break;
+                }
+                self.pos += 1;
+                let then_expr = self.parse_expr_bp(0)?;
+                self.skip_ws_and_comments()?;
+                if self.pos >= self.bytes.len() || self.bytes[self.pos] != b':' {
+                    return Err(());
+                }
+                self.pos += 1;
+                let else_expr = self.parse_expr_bp(1)?;
+                lhs = Expression::new(
+                    ExprKind::Conditional {
+                        condition: Box::new(lhs),
+                        then_expr: Box::new(then_expr),
+                        else_expr: Box::new(else_expr),
+                    },
+                    span,
+                );
+                continue;
+            }
+            break;
+        }
+        Ok(lhs)
     }
 }

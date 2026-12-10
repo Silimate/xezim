@@ -199,7 +199,7 @@ impl Simulator {
             self.time
         );
         let mut i = 0;
-        while i < stmts.len() && !self.finished {
+        while i < stmts.len() && !self.finished && !self.killed_pids.contains(&pid) {
             // `resolve_hier_name` installs the parent scope as the resolution
             // hint whenever it resolves a DOTTED name, and nothing restored it.
             // So after a testbench statement read `u_dut.sig`, the hint stayed
@@ -431,7 +431,7 @@ impl Simulator {
                                 self.heap
                                     .get(hh)
                                     .and_then(|o| o.as_ref())
-                                    .map(|inst| inst.class_name.clone())
+                                    .map(|inst| inst.class_name.to_string())
                             })
                             .is_some_and(|cls| self.class_has_method(&cls, &nm));
                         if is_free_task || is_this_method {
@@ -454,7 +454,7 @@ impl Simulator {
                                 self.heap
                                     .get(hh)
                                     .and_then(|o| o.as_ref())
-                                    .map(|inst| inst.class_name.clone())
+                                    .map(|inst| inst.class_name.to_string())
                             })
                             .is_some_and(|cls| self.class_has_method(&cls, &member.name));
                         if recv_ok {
@@ -479,7 +479,7 @@ impl Simulator {
                                 self.heap
                                     .get(hh)
                                     .and_then(|o| o.as_ref())
-                                    .map(|inst| inst.class_name.clone())
+                                    .map(|inst| inst.class_name.to_string())
                             })
                             .is_some_and(|cls| self.class_has_method(&cls, &mn));
                         if recv_ok {
@@ -543,7 +543,7 @@ impl Simulator {
                                     .copied()
                                     .flatten()
                                     .and_then(|hh| self.heap.get(hh).and_then(|o| o.as_ref()))
-                                    .map(|inst| inst.class_name.clone())
+                                    .map(|inst| inst.class_name.to_string())
                                     .is_some_and(|cls| self.class_has_method(&cls, tname))
                                     // §8.10: in a static method a bare name binds
                                     // to the class's methods before any
@@ -833,7 +833,7 @@ impl Simulator {
                                 self.heap
                                     .get(rh)
                                     .and_then(|o| o.as_ref())
-                                    .map(|inst| inst.class_name.clone())
+                                    .map(|inst| inst.class_name.to_string())
                             };
                             if let Some(cls) = cls {
                                 if let Some((tm, mclass)) = self.resolve_class_task(&cls, &mn) {
@@ -1290,7 +1290,15 @@ impl Simulator {
             if let StatementKind::BlockingAssign { lvalue, rvalue } = &stmt.kind {
                 if let ExprKind::SystemCall { name, args } = &rvalue.kind {
                     if name == crate::intra_delay::INTRA_EVENT_MARKER && args.len() == 4 {
-                        let n_val = self.eval_expr(&args[0]).to_u64().unwrap_or(0) as i64;
+                        // §9.4.5 (#1717): a repeat count <= 0, X, or Z acts as
+                        // if there is no repeat construct (signed i64, never
+                        // zero-extending negative 32-bit values to ~4.29B).
+                        let nv = self.eval_expr(&args[0]);
+                        let n_val = if nv.has_xz() {
+                            0
+                        } else {
+                            nv.to_i64().unwrap_or(0)
+                        };
                         let edge_code = self.eval_expr(&args[1]).to_u64().unwrap_or(0);
                         let (saved, release) =
                             self.capture_intra_rhs(lvalue, &args[3], rvalue.span);
@@ -1529,7 +1537,7 @@ impl Simulator {
                             return;
                         }
                         // Chain the caller's tail rather than copying it (ProcCont::pushed_body).
-                        let cont = pc.pushed_body(body, pc.start + i + 1);
+                        let cont = self.pushed_body_cached(pc, body, pc.start + i + 1);
                         self.delay_pids.insert(pid, delay > 0);
                         if delay == 0 {
                             // `#0` — IEEE 1800-2017 §4.4.2.3: suspend into the
@@ -1572,10 +1580,11 @@ impl Simulator {
                                 })
                                 .collect();
                             if let Some(keys) = keys {
+                                let continuation = self.pushed_body_cached(pc, body, pc.start + i + 1);
                                 self.instance_event_waiters.push(InstanceEventWaiter {
                                     key: InstanceEventKeys::Any(keys),
                                     pid,
-                                    continuation: pc.pushed_body(body, pc.start + i + 1),
+                                    continuation,
                                 });
                                 return;
                             }
@@ -1626,23 +1635,22 @@ impl Simulator {
                         if let Some(e) = elem_expr
                             && let Some(key) = self.expr_instance_event_elem(e)
                         {
-                            let cont = pc.pushed_body(body, pc.start + i + 1);
-                            self.instance_event_waiters.push(InstanceEventWaiter {
-                                key: InstanceEventKeys::One(key),
-                                pid,
-                                continuation: cont,
-                            });
+                            self.park_instance_event_key_wait(pid, key, pc, body, pc.start + i + 1);
                             return;
                         }
-                        if let Some(fname) = self.event_control_field_name(event) {
+                        if let Some(fname) = self.event_control_field_name(event)
+                            && self.local_event_handle(&fname).is_none()
+                            && (self.ref_binding_stack.is_empty()
+                                || self.ref_bound_event_key(&fname).is_none())
+                        {
                             if let Some(key) = self.resolve_this_event_field(&fname) {
-                                // Chain the caller's tail rather than copying it (ProcCont::pushed_body).
-                                let cont = pc.pushed_body(body, pc.start + i + 1);
-                                self.instance_event_waiters.push(InstanceEventWaiter {
-                                    key: InstanceEventKeys::One(key),
+                                self.park_instance_event_key_wait(
                                     pid,
-                                    continuation: cont,
-                                });
+                                    key,
+                                    pc,
+                                    body,
+                                    pc.start + i + 1,
+                                );
                                 return;
                             }
                         }
@@ -1663,13 +1671,56 @@ impl Simulator {
                                     self.park_condition_waiter(pid, cont, &cond);
                                     return;
                                 }
-                                // Chain the caller's tail rather than copying it.
-                                let cont = pc.pushed_body(body, pc.start + i + 1);
-                                self.instance_event_waiters.push(InstanceEventWaiter {
-                                    key: InstanceEventKeys::One(key),
+                                self.park_instance_event_key_wait(
                                     pid,
-                                    continuation: cont,
+                                    key,
+                                    pc,
+                                    body,
+                                    pc.start + i + 1,
+                                );
+                                return;
+                            }
+                        }
+                        // §9.4.2.3 (#1717): `@(h.cev iff guard)` on a class
+                        // event property. Re-arm in the same delta when the
+                        // event fires while `guard` is false.
+                        if let EventControl::EventExpr(terms) = event
+                            && terms.len() == 1
+                            && terms[0].edge.is_none()
+                            && let Some(guard) = &terms[0].iff
+                        {
+                            let mut inner = &terms[0].expr;
+                            while let ExprKind::Paren(p) = &inner.kind {
+                                inner = p;
+                            }
+                            let key = self
+                                .expr_instance_prop_field_general(inner)
+                                .filter(|k| self.class_prop_is_event(k.0, &k.1))
+                                .or_else(|| match &inner.kind {
+                                    ExprKind::Ident(h)
+                                        if h.path.len() == 1 && h.path[0].selects.is_empty() =>
+                                    {
+                                        self.resolve_this_event_field(&h.path[0].name.name)
+                                    }
+                                    _ => None,
                                 });
+                            if let Some(key) = key {
+                                let gated = Statement::new(
+                                    StatementKind::If {
+                                        unique_priority: None,
+                                        condition: guard.clone(),
+                                        then_stmt: body.clone(),
+                                        else_stmt: Some(Box::new(stmt.clone())),
+                                    },
+                                    stmt.span,
+                                );
+                                self.park_instance_event_key_wait(
+                                    pid,
+                                    key,
+                                    pc,
+                                    &gated,
+                                    pc.start + i + 1,
+                                );
                                 return;
                             }
                         }
@@ -1720,12 +1771,7 @@ impl Simulator {
                             }
                         };
                         if let Some(key) = static_ev {
-                            let cont = pc.pushed_body(body, pc.start + i + 1);
-                            self.instance_event_waiters.push(InstanceEventWaiter {
-                                key: InstanceEventKeys::One(key),
-                                pid,
-                                continuation: cont,
-                            });
+                            self.park_instance_event_key_wait(pid, key, pc, body, pc.start + i + 1);
                             return;
                         }
                         // `@prop` / `@(h.prop)` on a NON-event class property:
@@ -1765,38 +1811,8 @@ impl Simulator {
                         // saw `-> e2` — only the TRIGGER side canonicalized
                         // (§15.5.4). Resolving here fixes both, and keeps the
                         // delta-yield fallback for genuine non-event locals.
-                        if let Some(key) = self.event_control_event_key(event) {
-                            let canon = self.resolve_event_key(&key);
-                            if self.signal_name_to_id.contains_key(canon.as_str()) {
-                                // Chain the caller's tail rather than copying it.
-                                let cont = pc.pushed_body(body, pc.start + i + 1);
-                                let sens = vec![Sensitivity {
-                                    signal_name: canon,
-                                    edge: EdgeKind::AnyEdge,
-                                    iff: None,
-                                    value_of: None,
-                                }];
-                                {
-                                    let w = self.make_event_waiter_kind(pid, sens, cont, false);
-                                    self.park_event_waiter(w);
-                                }
-                                return;
-                            }
-                            // §15.5: an event with no signal — a subroutine's
-                            // local `event e;` — waits for `fire_named_event`
-                            // by name. The signal fallback below resumed it
-                            // after the slot's NBA region, i.e. at once. So
-                            // does a labeled block's local stored under its
-                            // hierarchical name (`a.e`, §6.21).
-                            if (!canon.contains('.') || self.module.events.contains(canon.as_str()))
-                                && canon != Self::EVENT_NULL_KEY
-                            {
-                                let cont = pc.pushed_body(body, pc.start + i + 1);
-                                self.instance_event_waiters.push(InstanceEventWaiter {
-                                    key: InstanceEventKeys::One(self.unbacked_event_key(&canon)),
-                                    pid,
-                                    continuation: cont,
-                                });
+                        if let Some(canon) = self.event_control_event_key(event) {
+                            if self.park_canon_event_wait(pid, canon, pc, body, pc.start + i + 1) {
                                 return;
                             }
                         }
@@ -1814,7 +1830,7 @@ impl Simulator {
                         }
                         if !sens.is_empty() {
                             // Chain the caller's tail rather than copying it (ProcCont::pushed_body).
-                            let cont = pc.pushed_body(body, pc.start + i + 1);
+                            let cont = self.pushed_body_cached(pc, body, pc.start + i + 1);
                             // Late-bind virtual-interface / handle-chained
                             // names to their concrete instance signals before
                             // deciding whether anything real is waited on.
@@ -1881,7 +1897,7 @@ impl Simulator {
                     // process, which was never resumed. It runs here as the
                     // next statement, ahead of the rest.
                     if self.stmt_is_blocking(body) {
-                        let cont = pc.pushed_body(body, pc.start + i + 1);
+                        let cont = self.pushed_body_cached(pc, body, pc.start + i + 1);
                         self.continue_stmts_or_trampoline(pid, cont);
                         return;
                     }
@@ -1962,11 +1978,6 @@ impl Simulator {
             if let StatementKind::Repeat { count, body } = &stmt.kind {
                 let reentry = pc.loop_tail_at == Some(pc.start + i)
                     && pc.repeat_remaining.is_some();
-                let n = if reentry {
-                    pc.repeat_remaining.unwrap()
-                } else {
-                    self.repeat_count(count)
-                };
                 // Mirror the While/For arms: unroll not only when the body has
                 // a direct `@event`/`#delay`, but also when it blocks via a
                 // CALL to a task whose own body contains a `wait`/`#delay`/
@@ -1976,7 +1987,15 @@ impl Simulator {
                 // inlined (Stage 1b), and their nested `wait`s fall through
                 // (IEEE 1800-2023 §9.7.4: a false `wait(cond)` must suspend)
                 // instead of parking the process, busy-spinning the loop.
+                // §12.7.2 (#1833): evaluate `count` ONLY inside this gate so a
+                // non-blocking repeat falling through to `exec_statement` does
+                // not evaluate its count expression twice.
                 if reentry || self.stmt_has_event_wait(body) || self.stmt_is_blocking(body) {
+                    let n = if reentry {
+                        pc.repeat_remaining.unwrap()
+                    } else {
+                        self.repeat_count(count)
+                    };
                     // n == 0 (initial count zero, or the natural-exhaustion
                     // sentinel re-entering after the final iteration's body):
                     // clear any loop-control flag left by that body — a
@@ -2952,5 +2971,100 @@ impl Simulator {
                 self.run_process_stmts(pid, &frame);
             }
         }
+    }
+
+    fn park_canon_event_wait(
+        &mut self,
+        pid: usize,
+        canon: String,
+        pc: &ProcCont,
+        body: &Statement,
+        next: usize,
+    ) -> bool {
+        if let Some(id) = Self::parse_instance_event_obj_id(&canon) {
+            if id != Self::EVENT_OBJ_NULL_ID {
+                let cont = pc.pushed_body(body, next);
+                self.instance_event_waiters.push(InstanceEventWaiter {
+                    key: InstanceEventKeys::One((0, canon)),
+                    pid,
+                    continuation: cont,
+                });
+                return true;
+            }
+            return false;
+        }
+        if let Some(slot) = Self::parse_instance_event_slot_key(&canon) {
+            if self.event_obj_ids.get(&slot) != Some(&Self::EVENT_OBJ_NULL_ID) {
+                let cont = pc.pushed_body(body, next);
+                self.instance_event_waiters.push(InstanceEventWaiter {
+                    key: InstanceEventKeys::One(slot),
+                    pid,
+                    continuation: cont,
+                });
+                return true;
+            }
+            return false;
+        }
+        if canon.starts_with("\u{3}ev#") {
+            let cont = pc.pushed_body(body, next);
+            self.instance_event_waiters.push(InstanceEventWaiter {
+                key: InstanceEventKeys::One((0, canon)),
+                pid,
+                continuation: cont,
+            });
+            return true;
+        }
+        if self.signal_name_to_id.contains_key(canon.as_str()) {
+            let cont = pc.pushed_body(body, next);
+            let sens = vec![Sensitivity {
+                signal_name: canon,
+                edge: EdgeKind::AnyEdge,
+                iff: None,
+                value_of: None,
+            }];
+            let w = self.make_event_waiter_kind(pid, sens, cont, false);
+            self.park_event_waiter(w);
+            return true;
+        }
+        if (!canon.contains('.') || self.module.events.contains(canon.as_str()))
+            && canon != Self::EVENT_NULL_KEY
+        {
+            let cont = pc.pushed_body(body, next);
+            self.instance_event_waiters.push(InstanceEventWaiter {
+                key: InstanceEventKeys::One(self.unbacked_event_key(&canon)),
+                pid,
+                continuation: cont,
+            });
+            return true;
+        }
+        false
+    }
+
+    fn park_instance_event_key_wait(
+        &mut self,
+        pid: usize,
+        key: (usize, String),
+        pc: &ProcCont,
+        body: &Statement,
+        next: usize,
+    ) {
+        if let Some(aliased) = self
+            .event_aliases
+            .get(&Self::instance_event_stamp_key(&key))
+            .cloned()
+        {
+            if aliased == Self::EVENT_NULL_KEY
+                || Self::parse_instance_event_obj_id(&aliased) == Some(Self::EVENT_OBJ_NULL_ID)
+                || self.park_canon_event_wait(pid, aliased, pc, body, next)
+            {
+                return;
+            }
+        }
+        let cont = pc.pushed_body(body, next);
+        self.instance_event_waiters.push(InstanceEventWaiter {
+            key: InstanceEventKeys::One(key),
+            pid,
+            continuation: cont,
+        });
     }
 }

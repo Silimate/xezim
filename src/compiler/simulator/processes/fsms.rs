@@ -81,25 +81,26 @@ impl Simulator {
                 };
                 match sig {
                     Some(id) => {
-                        // A packed-arena memory has no table slot for the
-                        // native code's id arithmetic (the `u32` id would
-                        // alias an unrelated signal).
-                        is_packed_id(id)
-                            || self.signal_widths.get(id).copied().unwrap_or(0) > 64
-                            || self.signal_real.get(id).copied().unwrap_or(false)
-                            || self
-                                .signal_table
-                                .get(id)
-                                .map(|v| v.is_real)
-                                .unwrap_or(false)
+                        if is_packed_id(id) {
+                            self.packed.width(id) > 64
+                        } else {
+                            self.signal_widths.get(id).copied().unwrap_or(0) > 64
+                                || self.signal_real.get(id).copied().unwrap_or(false)
+                                || self
+                                    .signal_table
+                                    .get(id)
+                                    .map(|v| v.is_real)
+                                    .unwrap_or(false)
+                        }
                     }
                     None => false,
                 }
             });
             let packed_read = f.compiled.instructions.iter().any(|i| {
-                matches!(i, Insn::NbaAssignArrayRead(_, arr, _, _)
-                    if matches!(arr.as_ref(), super::bytecode::ArrayOperand::Dense { first_id, .. }
-                        if is_packed_id(*first_id)))
+                matches!(i, Insn::BlockingAssignArrayRange(..))
+                    || matches!(i, Insn::NbaAssignArrayRead(_, arr, _, _)
+                        if matches!(arr.as_ref(), super::bytecode::ArrayOperand::Dense { first_id, .. }
+                            if is_packed_id(*first_id) && self.packed.width(*first_id) > 64))
             });
             if bad_signal || packed_read {
                 if verbose {
@@ -348,7 +349,7 @@ impl Simulator {
         if f.regs.len() < f.compiled.num_regs as usize {
             f.regs.resize(f.compiled.num_regs as usize, Value::zero(1));
         }
-        std::mem::swap(&mut self.vm_regs, &mut f.regs);
+        let saved_fsm_regs = self.vm_regs.push_vec_frame(&mut f.regs);
         let saved_hint = self.name_resolve_hint.borrow_mut().take();
         if !f.scope.is_empty() {
             let hint = Self::pooled_string(&mut self.hint_string_pool, &f.scope);
@@ -504,7 +505,7 @@ impl Simulator {
             }
             if !f.is_always {
                 // An `initial` body ran to completion: done for good.
-                std::mem::swap(&mut self.vm_regs, &mut f.regs);
+                self.vm_regs.pop_vec_frame(saved_fsm_regs, &mut f.regs);
                 Self::recycle_string(
                     &mut self.hint_string_pool,
                     self.name_resolve_hint.replace(saved_hint.clone()),
@@ -523,7 +524,7 @@ impl Simulator {
                 break;
             }
         }
-        std::mem::swap(&mut self.vm_regs, &mut f.regs);
+        self.vm_regs.pop_vec_frame(saved_fsm_regs, &mut f.regs);
         Self::recycle_string(
             &mut self.hint_string_pool,
             self.name_resolve_hint.replace(saved_hint),

@@ -52,7 +52,7 @@ impl Simulator {
                 })
                 .collect();
             for (k, v) in ret_layouts {
-                class_metadata!(self.module.packed_struct_fields, insert_if_absent(k, || v));
+                self.module.packed_struct_fields.insert_if_absent(k, || v);
             }
         }
         self.sanitize_class_hierarchy();
@@ -481,7 +481,7 @@ impl Simulator {
         // into the bit-concat path and truncates to one operand's 1024-bit
         // width. LRM §6.16 / §11.4.12.
         for name in self.module.string_signals.iter() {
-            class_metadata!(self.string_signals, insert(name.clone()));
+            self.string_signals.insert(name.clone());
         }
 
         // Register static member collections (`static T m[$]`, `static T
@@ -572,17 +572,17 @@ impl Simulator {
         self.register_struct_member_collections();
         for (name, is_assoc, width, is_str, is_queue, capacity) in static_cols {
             if is_queue {
-                class_metadata!(self.module.queue_vars, insert(name.clone()));
+                self.module.queue_vars.insert(name.clone());
                 if let Some(capacity) = capacity {
-                    class_metadata!(self.module.queue_max_sizes, insert(name.clone(), capacity));
+                    self.module.queue_max_sizes.insert(name.clone(), capacity);
                 }
             }
             if is_assoc {
-                class_metadata!(self.module.associative_arrays, entry(name.clone()))
+                self.module.associative_arrays.entry(name.clone())
                     .or_insert(is_str);
             } else {
-                class_metadata!(self.module.dynamic_arrays, insert(name.clone()));
-                class_metadata!(self.module.arrays, entry(name.clone())).or_insert((0, 63, width));
+                self.module.dynamic_arrays.insert(name.clone());
+                self.module.arrays.entry(name.clone()).or_insert((0, 63, width));
                 self.set_queue_size(&name, 0);
             }
         }
@@ -609,33 +609,50 @@ impl Simulator {
         // inherited access walks the chain via `static_fixed_key_in`). Two
         // classes declaring the same member name get separate stores.
         for (cls, name, lo, hi, width) in static_fixed {
+            // §7.4.5: a multi-dimensional static array is registered below
+            // with its full shape; a 1-D shape here would take its element
+            // selects as bit selects of first-dimension cells.
+            if self.static_nd_store_applies(&cls, &name) {
+                continue;
+            }
             let key = format!("{}::{}", cls, name);
             // §6.8: a 4-STATE element type defaults to x, not 0 — only
             // two-state elements (int/byte/bit...) start at zero. The
             // declared type is on the owning class's property table.
-            let two_state = self
-                .module
-                .classes
-                .get(&cls)
-                .and_then(|c| c.property_types.get(&name))
-                .is_some_and(|dt| {
-                    super::elaborate::is_type_two_state_resolved(dt, &self.module.typedef_types)
-                });
-            let default = if two_state {
-                Value::zero(width)
-            } else {
-                Value::all_x(width)
-            };
-            class_metadata!(self.module.arrays, entry(key.clone())).or_insert((lo, hi, width));
+            let default = self.static_class_array_default(&cls, &name, width);
+            self.module.arrays.entry(key.clone()).or_insert((lo, hi, width));
             for i in lo..=hi {
                 let elem = format!("{}[{}]", key, i);
                 self.widths.insert(elem.clone(), width);
                 // `insert` (not the map's `entry`) keeps the element index
                 // of `SignalMap` exact.
-                if !self.signals.contains_key(&elem) {
-                    self.signals.insert(elem, default.clone());
+                if !self.sig_contains_key(&elem) {
+                    self.sig_insert(elem, default.clone());
                 }
             }
+            self.seed_static_struct_array_leaves(&cls, &name, lo, hi);
+        }
+
+        // §7.4.5, §8.9: a MULTI-dimensional static fixed array
+        // (`static int S[2][2]`) is one shared store of ELEMENTS: its key is
+        // registered as a 2-D or N-D array, with a cell per element
+        // (`C::S[1][0]`), as a module-scope array of that shape is.
+        let static_nd: Vec<(String, String, Vec<(i64, i64)>, u32)> = self
+            .module
+            .classes
+            .values()
+            .flat_map(|c| {
+                c.static_nd_arrays
+                    .iter()
+                    .map(|(n, (shape, w))| (c.name.clone(), n.clone(), shape.clone(), *w))
+            })
+            .collect();
+        for (cls, name, shape, width) in static_nd {
+            if !self.static_nd_store_applies(&cls, &name) {
+                continue;
+            }
+            let key = format!("{}::{}", cls, name);
+            self.register_static_nd_store(&cls, &name, &key, &shape, width);
         }
 
         // §8.9 (issue #423): a static fixed array property with an
@@ -665,6 +682,22 @@ impl Simulator {
             })
             .collect();
         for (cn, prop, init) in static_fixed_inits {
+            if let Some((shape, width)) = self
+                .module
+                .classes
+                .get(&cn)
+                .and_then(|c| c.static_nd_arrays.get(&prop))
+                .cloned()
+                .filter(|_| self.static_nd_store_applies(&cn, &prop))
+            {
+                let key = format!("{}::{}", cn, prop);
+                self.class_context_stack.push(Some(cn.clone()));
+                self.this_stack.push(None);
+                self.store_static_nd_init(&key, &init, &shape, width);
+                self.this_stack.pop();
+                self.class_context_stack.pop();
+                continue;
+            }
             self.initialize_class_fixed_array(&cn, &prop, &init);
         }
 
@@ -1621,12 +1654,24 @@ impl Simulator {
         if !self.compile_errors.is_empty() {
             return;
         }
-        // §6.8, §6.21, §10.5: execute static / package-global initializers and
-        // synthesized top-level runtime declaration initializers BEFORE time 0
-        // (`capture_sampled_defaults`, edge snapshots, and process start) so
-        // variables hold their initialized values before any `always` process
-        // observes or snapshots them, generating no time-0 event. Verilog
-        // declaration assignments are the exception, split out just below.
+        // §6.8, §6.21, §9.2, §10.5: execute package/module static initializers
+        // and synthesized module-level declaration initializers BEFORE hoisting
+        // and running block-local `static` variable initializers, so a block-local
+        // `static int s = b + 1;` observes module-level `int b = a + 5;` before
+        // time 0 (`capture_sampled_defaults`, edge snapshots, and process start)
+        // without generating a time-0 event (#1716).
+        // IEEE 1364-2005 §6.2.1: a Verilog declaration assignment is the
+        // exception, a time-0 update after the always processes that arm
+        // first, so those blocks stay in `static_init_blocks` for the scheduler.
+        let (verilog_decls, mut pre_inits): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.module.static_init_blocks)
+                .into_iter()
+                .partition(|ib| Self::verilog_decl_block(&ib.stmt).is_some());
+        pre_inits.extend(
+            self.module
+                .initial_blocks
+                .extract_if(.., |ib| Self::is_synthesized_decl_init(ib)),
+        );
         {
             let init_blocks = std::mem::take(&mut self.module.initial_blocks);
             for ib in &init_blocks {
@@ -1634,23 +1679,8 @@ impl Simulator {
             }
             self.module.initial_blocks = init_blocks;
         }
-        let mut pre_inits = Vec::new();
-        // IEEE 1364-2005 §6.2.1: a Verilog declaration assignment is a time-0
-        // update, after the always processes that arm first. Those blocks
-        // stay in `static_init_blocks` for the scheduler below. Every other
-        // static initializer takes effect before time 0 and generates no event.
-        for ib in std::mem::take(&mut self.module.static_init_blocks) {
-            if Self::verilog_decl_block(&ib.stmt).is_some() {
-                self.module.static_init_blocks.push(ib);
-            } else {
-                pre_inits.push(ib);
-            }
-        }
-        pre_inits.extend(
-            self.module
-                .initial_blocks
-                .extract_if(.., |ib| Self::is_synthesized_decl_init(ib)),
-        );
+        pre_inits.extend(std::mem::take(&mut self.module.static_init_blocks));
+        self.module.static_init_blocks = verilog_decls;
         self.exec_pre_time0_init_blocks(pre_inits, false);
         // §16.5.1: a sampled-value function's default sampled values are the
         // values before time 0 — declaration initializers, else type

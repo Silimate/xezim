@@ -79,7 +79,7 @@ impl<'a> BytecodeCompiler<'a> {
                     self.widths.declared_width(&raw).unwrap_or(32)
                 }
             }
-            ExprKind::Index { expr, .. } => {
+            ExprKind::Index { expr, index } => {
                 if let ExprKind::Ident(hier) = &expr.kind {
                     // Register-bound LOCAL ARRAY element (inlined pure body):
                     // its declared element width. Missing this returned the
@@ -111,6 +111,14 @@ impl<'a> BytecodeCompiler<'a> {
                         }
                     }
                     if let Some(name) = self.lookup_array_name(hier) {
+                        if let Some(idx) = self.eval_const_bound(index)
+                            && let Some(id) =
+                                self.lookup_signal_id_by_name(&format!("{name}[{idx}]"))
+                            && let Some(&w) = self.signal_widths.get(id)
+                            && w > 0
+                        {
+                            return w;
+                        }
                         if let Some((_, _, elem_w)) = self.arrays.get(&name) {
                             return *elem_w;
                         }
@@ -200,6 +208,30 @@ impl<'a> BytecodeCompiler<'a> {
             // (0) and StoreClassMember fits them; a guessed 32-bit context
             // truncated strings and wide values.
             ExprKind::MemberAccess { expr, member } if self.method_mode => {
+                // class-perf D.5: a bare unpacked-struct instance-property
+                // member store (`p.id = e`) is a struct cell of declared
+                // width `w`; sizing the RHS to that width (not the 32-bit
+                // fallback) keeps a >32-bit value intact before the cell
+                // store's `resize_for_assign(w)`.
+                if let ExprKind::Ident(h) = &expr.kind
+                    && h.root.is_none()
+                    && h.path.len() == 1
+                    && h.path[0].selects.is_empty()
+                {
+                    let p = h.path[0].name.name.as_str();
+                    let key = format!("{}.{}", p, member.name);
+                    if !self.local_var_regs.contains_key(p)
+                        && let Some((w, _)) = self.method_admission.as_ref().and_then(|facts| {
+                            facts
+                                .instance_struct_cell_widths
+                                .get(self.method_class.as_deref().unwrap_or(""))
+                                .and_then(|m| m.get(&key))
+                                .copied()
+                        })
+                    {
+                        return w;
+                    }
+                }
                 if self.method_handle_chain_ok(expr)
                     && self.method_instance_field_ok(expr, &member.name)
                 {
@@ -856,24 +888,38 @@ impl<'a> BytecodeCompiler<'a> {
             ExprKind::Paren(inner) => self.named_cast_key(inner),
             ExprKind::Ident(h) if h.path.len() >= 2 => {
                 let n = h.path.len();
-                let key = format!("{}::{}", h.path[n - 2].name.name, h.path[n - 1].name.name);
+                let prefix = h.path[n - 2].name.name.as_str();
+                let key = format!("{}::{}", prefix, h.path[n - 1].name.name);
                 let known = self.cast_widths.is_some_and(|m| m.contains_key(&key))
                     || self.params.is_some_and(|p| p.contains_key(&key));
-                Some(if known {
-                    key
+                if known {
+                    Some(key)
+                } else if self.deferred_packages.is_some_and(|pkgs| pkgs.contains(prefix))
+                    && !self.cast_widths.is_some_and(|m| m.contains_key(prefix))
+                {
+                    Some(h.path[n - 1].name.name.clone())
                 } else {
-                    h.path[n - 1].name.name.clone()
-                })
+                    None
+                }
             }
             ExprKind::Ident(h) => h.path.last().map(|s| s.name.name.clone()),
             ExprKind::MemberAccess { expr, member } => {
                 let ExprKind::Ident(h) = &expr.kind else {
                     return None;
                 };
-                let key = format!("{}::{}", h.path.last()?.name.name, member.name);
+                let prefix = h.path.last()?.name.name.as_str();
+                let key = format!("{}::{}", prefix, member.name);
                 let known = self.cast_widths.is_some_and(|m| m.contains_key(&key))
                     || self.params.is_some_and(|p| p.contains_key(&key));
-                Some(if known { key } else { member.name.clone() })
+                if known {
+                    Some(key)
+                } else if self.deferred_packages.is_some_and(|pkgs| pkgs.contains(prefix))
+                    && !self.cast_widths.is_some_and(|m| m.contains_key(prefix))
+                {
+                    Some(member.name.clone())
+                } else {
+                    None
+                }
             }
             _ => None,
         }
@@ -1069,8 +1115,18 @@ impl<'a> BytecodeCompiler<'a> {
             // `d[2] = s[1] >> N` (d's element narrower than s's) lost N extra
             // high bits. The procedural interpreter got this right, so the bug
             // only showed inside `always_comb`/compiled blocks.
-            // §6.16: a select on a string local is a byte.
-            ExprKind::Index { expr: base, .. } if self.string_local_reg(base).is_some() => 8,
+            // §6.16, §6.16.3 (#1792, #1829): a character select on a string
+            // local, design string variable, or string class property is one
+            // byte wide (8 bits), not 1 bit.
+            ExprKind::Index { expr: base, .. }
+                if self.string_local_reg(base).is_some()
+                    || self.module_string_select_base(base).is_some()
+                    || self.string_array_elem_select_base(base).is_some()
+                    || self.string_member_select_base(base)
+                    || self.member_string_coll_elem_base(base) =>
+            {
+                8
+            }
             ExprKind::Index { expr: base, .. } => match &base.kind {
                 // An index select is ONE BIT only when the base is a plain
                 // vector. A packed-array element has its element width — and

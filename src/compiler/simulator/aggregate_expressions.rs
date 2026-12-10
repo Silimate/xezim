@@ -146,7 +146,7 @@ impl Simulator {
             .heap
             .get(handle)
             .and_then(|o| o.as_ref())
-            .map(|i| i.class_name.clone())?;
+            .map(|i| i.class_name.to_string())?;
         let mut cur = Some(cn);
         while let Some(c) = cur {
             let cd = self.module.classes.get(&c)?;
@@ -223,25 +223,14 @@ impl Simulator {
     /// object instead of the lexical scope.
     fn class_param_extended(&self, handle: usize, class: &str) -> Option<HashMap<String, Value>> {
         let inst = self.heap.get(handle)?.as_ref()?;
-        let leaf = inst.class_name.clone();
-        let spec = inst.spec.clone().or_else(|| {
+        let leaf = inst.class_name.to_string();
+        let spec = inst.spec().cloned().or_else(|| {
             let lex = self.lexical_value_spec()?;
             (lex.0 == leaf).then_some(lex)
         });
         let (base, sig) = spec.unwrap_or_else(|| (leaf.clone(), String::new()));
-        let arg_value = |arg: &str| -> Option<Value> {
-            let (negative, body) = match arg.trim().strip_prefix('-') {
-                Some(body) => (true, body),
-                None => (false, arg.trim()),
-            };
-            let mut value = self.eval_number(&Self::parse_spec_number(body)?);
-            if negative {
-                value.is_signed = true;
-                value = value.negate();
-            }
-            Some(value)
-        };
-        let mut params = self.module.parameters.clone();
+        let arg_value = |arg: &str| -> Option<Value> { self.eval_spec_number(arg, true) };
+        let mut params = self.copy_param_table();
         let mut scopes = self.class_parameter_scopes(class);
         scopes.reverse();
         for scope in scopes {
@@ -328,7 +317,7 @@ impl Simulator {
             .heap
             .get(handle)
             .and_then(|o| o.as_ref())
-            .map(|i| i.class_name.clone())?;
+            .map(|i| i.class_name.to_string())?;
         let mut cur = Some(cn);
         while let Some(c) = cur {
             let cd = self.module.classes.get(&c)?;
@@ -482,7 +471,10 @@ impl Simulator {
                     .local_stack
                     .last()
                     .is_some_and(|f| f.contains_key(name))
-                    || self.signal_name_to_id.contains_key(name.as_str())
+                    // §8.4, §23.9: a property of `this` hides a same-named
+                    // design variable.
+                    || (self.signal_name_to_id.contains_key(name.as_str())
+                        && !self.this_prop_hides(name))
                 {
                     return None;
                 }
@@ -491,7 +483,7 @@ impl Simulator {
                     .heap
                     .get(handle)
                     .and_then(|o| o.as_ref())
-                    .is_some_and(|i| i.properties.contains_key(name));
+                    .is_some_and(|i| i.contains_prop(name));
                 if !has {
                     return None;
                 }
@@ -565,7 +557,7 @@ impl Simulator {
             .heap
             .get(h)
             .and_then(|o| o.as_ref())
-            .map(|i| i.class_name.clone())?;
+            .map(|i| i.class_name.to_string())?;
         let dt = loop {
             let cd = self.module.classes.get(&cn)?;
             if let Some(dt) = cd.property_types.get(prop) {
@@ -688,7 +680,7 @@ impl Simulator {
         match store {
             ClassPackedStore::Prop => {
                 if let Some(Some(inst)) = self.heap.get_mut(h) {
-                    inst.properties.insert(prop.to_string(), nv);
+                    inst.write_prop(&prop, nv);
                 } else {
                     return Some(false);
                 }
@@ -1065,10 +1057,10 @@ impl Simulator {
         bool,
     )> {
         let (root, name, steps) = self.frame_packed_chain(e)?;
-        if self.module.arrays.contains_key(name)
-            || self.module.dynamic_arrays.contains(name)
-            || self.module.associative_arrays.contains_key(name)
-            || self.module.queue_vars.contains(name)
+        if self.has_array_entry(name)
+            || self.has_dynamic_array(name)
+            || self.has_assoc_entry(name)
+            || self.has_queue_var(name)
         {
             return None;
         }
@@ -1629,6 +1621,18 @@ impl Simulator {
         dt: &DataType,
         params: &P,
     ) -> Option<(DataType, Vec<(i64, i64)>, u32)> {
+        // Only an integral element has a packed layout. Rejected before the
+        // width, the dimension query and the copy below, each of which walks
+        // the whole type: a member read of an unpacked struct element
+        // (`arr[1].m0`) asks here on every execution (§7.2, §7.4).
+        match super::elaborate::resolve_typedef_chain(dt, &self.module.typedef_types) {
+            DataType::Struct(su) if su.packed => {}
+            DataType::IntegerVector { .. }
+            | DataType::IntegerAtom { .. }
+            | DataType::Implicit { .. }
+            | DataType::Enum(_) => {}
+            _ => return None,
+        }
         let width =
             super::elaborate::resolve_type_width_env(dt, Some(params), Some(&self.module.typedefs));
         if width == 0 {
@@ -1643,6 +1647,7 @@ impl Simulator {
         let mut dimensions = query.dims;
         let mut element =
             super::elaborate::resolve_typedef_chain(dt, &self.module.typedef_types).clone();
+        self.record_type_clone(&element);
         match &mut element {
             DataType::Struct(su) if su.packed => {
                 for d in &su.dimensions {
@@ -1901,13 +1906,37 @@ impl Simulator {
                         }
                     }
                 }
+                let scope = self.decl_param_scope(&name);
+                let class_td_key = if scope.is_none()
+                    && let Some(Some(ctx)) = self.class_context_stack.last()
+                    && let Some(DataType::TypeReference {
+                        name: tn,
+                        dimensions: tdims,
+                        type_args,
+                        ..
+                    }) = self.module.var_decl_types.get(&name)
+                    && !tn.has_scope()
+                    && type_args.is_empty()
+                    && self.class_chain_has_params_or_consts(ctx)
+                    && self.class_local_typedef_decl(ctx, &tn.name.name).is_some()
+                {
+                    Some((tn.name.name.clone(), tdims.clone()))
+                } else {
+                    None
+                };
+                let specialized_dt = class_td_key
+                    .as_ref()
+                    .and_then(|(tn, dims)| self.class_local_specialized_decl_type(tn, dims));
                 let recorded_type;
-                let dt = match self.module.var_decl_types.get(&name) {
-                    Some(dt) => dt,
-                    None => {
-                        recorded_type = self.recorded_vector_type(&name)?;
-                        &recorded_type
-                    }
+                let dt: &DataType = match specialized_dt.as_deref() {
+                    Some(sdt) => sdt,
+                    None => match self.module.var_decl_types.get(&name) {
+                        Some(dt) => dt,
+                        None => {
+                            recorded_type = self.recorded_vector_type(&name)?;
+                            &recorded_type
+                        }
+                    },
                 };
                 // §23.10: a declaration inside an instantiated module sizes its
                 // dimensions with THAT instance's parameters, which the
@@ -1916,7 +1945,6 @@ impl Simulator {
                 // `s_t [N-1:0] par` collapsed to a 1-bit element, so
                 // `par[i].a` (1-bit first member) read and wrote bit `i` of
                 // the array (#816). Size the declaration in its own scope.
-                let scope = self.decl_param_scope(&name);
                 let (element_type, mut dimensions, mut width) = match &scope {
                     Some(scope) => {
                         self.declared_packed_type_in(dt, &self.decl_scope_params(scope))?
@@ -1938,12 +1966,12 @@ impl Simulator {
                     dimensions = recorded.to_vec();
                     width = total;
                 }
-                let unpacked = if let Some((dims, _)) = self.module.arrays_nd.get(&name) {
+                let unpacked = if let Some((dims, _)) = self.array_nd_opt(&name) {
                     dims.len()
-                } else if self.module.arrays_2d.contains_key(&name) {
+                } else if self.has_array_2d(&name) {
                     2
-                } else if self.module.arrays.contains_key(&name)
-                    || self.module.dynamic_arrays.contains(&name)
+                } else if self.has_array_entry(&name)
+                    || self.has_dynamic_array(&name)
                 {
                     1
                 } else {
@@ -1984,20 +2012,20 @@ impl Simulator {
                 let mut access = self.declared_packed_access(base)?;
                 let idx = self.eval_expr(index).to_index();
                 if access.unpacked > 0
-                    || self.module.dynamic_arrays.contains(&access.storage)
-                    || self.module.queue_vars.contains(&access.storage)
+                    || self.has_dynamic_array(&access.storage)
+                    || self.has_queue_var(&access.storage)
                 {
                     access.from_unpacked = true;
                     if !access.invalid {
                         match idx {
                             Some(i) => {
-                                let in_bounds = if self.module.dynamic_arrays.contains(&access.storage)
-                                    || self.module.queue_vars.contains(&access.storage)
+                                let in_bounds = if self.has_dynamic_array(&access.storage)
+                                    || self.has_queue_var(&access.storage)
                                 {
                                     i >= 0 && (i as u64) < self.get_queue_size(&access.storage)
                                 } else if access.unpacked == 1
-                                    && let Some(&(lo, hi, _)) =
-                                        self.module.arrays.get(&access.storage)
+                                    && let Some((lo, hi, _)) =
+                                        self.array_bounds_opt(&access.storage)
                                 {
                                     i >= lo.min(hi) && i <= lo.max(hi)
                                 } else {
@@ -2759,13 +2787,13 @@ impl Simulator {
         };
         let nm = self.resolve_hier_name(h);
         let dims = self.module.packed_full_dims.get(&*nm)?;
-        let mut udepth = if let Some((sh, _)) = self.module.arrays_nd.get(&*nm) {
+        let mut udepth = if let Some((sh, _)) = self.array_nd_opt(&*nm) {
             sh.len()
-        } else if self.module.arrays_2d.contains_key(&*nm) {
+        } else if self.has_array_2d(&*nm) {
             2
-        } else if self.module.arrays.contains_key(&*nm)
-            || self.module.dynamic_arrays.contains(&*nm)
-            || self.module.associative_arrays.contains_key(&*nm)
+        } else if self.has_array_entry(&*nm)
+            || self.has_dynamic_array(&*nm)
+            || self.has_assoc_entry(&*nm)
         {
             1
         } else {
@@ -3132,10 +3160,8 @@ impl Simulator {
         let mut sized: HashSet<String> = arrays
             .iter()
             .filter(|a| {
-                (self.module.dynamic_arrays.contains(&a.1)
-                    || self
-                        .signals
-                        .contains_key(&Self::name_with_suffix(&a.1, ".size")))
+                (self.has_dynamic_array(&a.1)
+                    || self.sig_contains_key(&Self::name_with_suffix(&a.1, ".size")))
                     && Self::items_read_size(items, &a.0)
             })
             .map(|a| a.0.clone())
@@ -3153,10 +3179,8 @@ impl Simulator {
                 sized = a2
                     .iter()
                     .filter(|a| {
-                        (self.module.dynamic_arrays.contains(&a.1)
-                            || self
-                                .signals
-                                .contains_key(&Self::name_with_suffix(&a.1, ".size")))
+                        (self.has_dynamic_array(&a.1)
+                            || self.sig_contains_key(&Self::name_with_suffix(&a.1, ".size")))
                             && Self::items_read_size(items, &a.0)
                     })
                     .map(|a| a.0.clone())
@@ -3181,15 +3205,12 @@ impl Simulator {
                             for i in n..old {
                                 let row = format!("{key}[{i}]");
                                 self.clear_dyn_row(&row);
-                                self.signals.remove(&format!("{row}.size"));
+                                self.sig_remove(&format!("{row}.size"));
                             }
                             if dyn_rows {
                                 for i in old.min(n)..n {
                                     let row = format!("{key}[{i}]");
-                                    class_metadata!(
-                                        self.module.dynamic_arrays,
-                                        insert(row.clone())
-                                    );
+                                    self.module.dynamic_arrays.insert(row.clone());
                                     self.set_queue_size(&row, 0);
                                 }
                             }
@@ -3222,10 +3243,8 @@ impl Simulator {
         let n = self.get_queue_size(key);
         if (0..n).any(|i| {
             let row = format!("{key}[{i}]");
-            self.module.dynamic_arrays.contains(&row)
-                || self
-                    .signals
-                    .contains_key(&Self::name_with_suffix(&row, ".size"))
+            self.has_dynamic_array(&row)
+                || self.sig_contains_key(&Self::name_with_suffix(&row, ".size"))
         }) {
             return true;
         }
@@ -3331,12 +3350,7 @@ impl Simulator {
             {
                 let nm = self.resolve_hier_name(h).into_owned();
                 let nm = self.instance_assoc_member(&nm).unwrap_or(nm);
-                let shape: Option<(Vec<(i64, i64)>, u32)> =
-                    if let Some(&(d0, d1, w)) = self.module.arrays_2d.get(&nm) {
-                        Some((vec![d0, d1], w))
-                    } else {
-                        self.module.arrays_nd.get(&nm).map(|(sh, w)| (sh.clone(), *w))
-                    };
+                let shape = self.array_any_nd_opt(&nm);
                 if let Some((dims, w)) = shape
                     && dims.len() >= 2
                 {
@@ -3358,10 +3372,8 @@ impl Simulator {
                     // current size, not the 64-slot buffer; while sizes are
                     // solved it is also a size-only array of its own.
                     let mut dims = dims;
-                    let dyn_outer = self.module.dynamic_arrays.contains(&nm)
-                        || self
-                            .signals
-                            .contains_key(&Self::name_with_suffix(&nm, ".size"));
+                    let dyn_outer = self.has_dynamic_array(&nm)
+                        || self.sig_contains_key(&Self::name_with_suffix(&nm, ".size"));
                     if dyn_outer {
                         let n = self.get_queue_size(&nm) as i64;
                         dims[0] = (0, n - 1);
@@ -3410,15 +3422,11 @@ impl Simulator {
                 }
             }
             if let Some(nm) = self.array_operand_name(lv) {
-                if self.module.arrays_nd.contains_key(&nm)
-                    || self.module.arrays_2d.contains_key(&nm)
-                {
+                if self.has_array_2d_or_nd(&nm) {
                     return Err(rand_csp::CspOutcome::NotApplicable);
                 }
-                let dynamic = self.module.dynamic_arrays.contains(&nm)
-                    || self
-                        .signals
-                        .contains_key(&Self::name_with_suffix(&nm, ".size"));
+                let dynamic = self.has_dynamic_array(&nm)
+                    || self.sig_contains_key(&Self::name_with_suffix(&nm, ".size"));
                 // §7.4.5: dynamic rows (`T d[][]`), each with its own size.
                 if dynamic {
                     let written = match &lv.kind {
@@ -3433,10 +3441,7 @@ impl Simulator {
                         _ => nm.clone(),
                     };
                     if self.scope_dyn_rows(&nm, &written, items) {
-                        let w = self
-                            .module
-                            .arrays
-                            .get(&nm)
+                        let w = self.array_bounds_opt(&nm)
                             .map(|t| t.2)
                             .unwrap_or(32)
                             .max(1);
@@ -3485,7 +3490,7 @@ impl Simulator {
                 }
                 let idx: Vec<i64> = if dynamic {
                     (0..self.get_queue_size(&nm) as i64).collect()
-                } else if let Some(&(lo, hi, _)) = self.module.arrays.get(&nm) {
+                } else if let Some((lo, hi, _)) = self.array_bounds_opt(&nm) {
                     (lo.min(hi)..=lo.max(hi)).collect()
                 } else {
                     return Err(rand_csp::CspOutcome::NotApplicable);
@@ -3508,10 +3513,7 @@ impl Simulator {
                 let Some(first) = idx.first() else {
                     // An empty array has no element variables.
                     if empty && dynamic {
-                        let w = self
-                            .module
-                            .arrays
-                            .get(&nm)
+                        let w = self.array_bounds_opt(&nm)
                             .map(|t| t.2 as u32)
                             .unwrap_or(32);
                         let ev = enum_vals(self, &nm);
@@ -3525,10 +3527,7 @@ impl Simulator {
                 if v0.is_real {
                     return Err(rand_csp::CspOutcome::NotApplicable);
                 }
-                let w = self
-                    .module
-                    .arrays
-                    .get(&nm)
+                let w = self.array_bounds_opt(&nm)
                     .map(|t| t.2 as u32)
                     .unwrap_or(v0.width);
                 // The declared element type decides the signedness: an
@@ -3699,7 +3698,7 @@ impl Simulator {
             .heap
             .get(handle)
             .and_then(|o| o.as_ref())
-            .map(|i| i.class_name.clone());
+            .map(|i| i.class_name.to_string());
         for _ in 0..64 {
             let cd = self.module.classes.get(cur.as_deref()?)?;
             if cd.string_properties.contains(&field) || cd.static_properties.contains(&field) {
@@ -3725,7 +3724,7 @@ impl Simulator {
             return true;
         }
         self.array_operand_name(base).is_some_and(|n| {
-            self.module.dynamic_arrays.contains(&n) || self.module.queue_vars.contains(&n)
+            self.has_dynamic_array(&n) || self.has_queue_var(&n)
         })
     }
 
@@ -4045,14 +4044,14 @@ impl Simulator {
                 // misrouting items to invalid branches.
                 if args.len() >= 2 {
                     let v = self.eval_expr(&args[1]);
-                    let ok = self.cast_type_ok(&args[0], &v);
+                    let ok = self.cast_type_ok(&args[0], Some(&args[1]), &v);
                     if !ok && std::env::var("XEZIM_CAST_DBG").is_ok() {
                         let h = v.to_u64().unwrap_or(0) as usize;
                         let src_cls = self
                             .heap
                             .get(h)
                             .and_then(|o| o.as_ref())
-                            .map(|i| i.class_name.clone())
+                            .map(|i| i.class_name.to_string())
                             .unwrap_or_else(|| "<not-an-object>".into());
                         let dest_cls = match &args[0].kind {
                             ExprKind::Ident(hh) if hh.path.len() == 1 => {
@@ -4139,6 +4138,15 @@ impl Simulator {
                     // implicit NUL).
                     if matches!(&arg.kind, ExprKind::StringLiteral(s) if s.is_empty()) {
                         return Value::from_u64(8, 32);
+                    }
+                    // §20.6.2, §11.4.14.1: a class type or class handle is
+                    // sized by the data members of its object, an associative
+                    // array or a collection of collections by its current
+                    // elements.
+                    if let Some(bits) =
+                        self.special_bits_operand(arg, std::ptr::eq(arg, &args[0]))
+                    {
+                        return Value::from_u64(bits, 32);
                     }
                     // §20.6.2: `$bits(logic [7:0])` — a TYPE operand.
                     if let ExprKind::TypeLiteral(dt) = &arg.kind {
@@ -4244,7 +4252,7 @@ impl Simulator {
                         // its own value — exactly as `$bits(this.name)` does.
                         if let Some(this_h) = self.this_stack.last().copied().flatten() {
                             if let Some(inst) = self.heap.get(this_h).and_then(|o| o.as_ref()) {
-                                let mut cur = Some(inst.class_name.clone());
+                                let mut cur = Some(inst.class_name.to_string());
                                 let mut found_member = false;
                                 while let Some(cn) = &cur {
                                     if let Some(cd) = self.module.classes.get(cn) {
@@ -4263,8 +4271,8 @@ impl Simulator {
                                     // count; its per-instance storage is
                                     // `<handle>#<name>`, not one value.
                                     let scoped = format!("{}#{}", this_h, name);
-                                    if !self.module.dynamic_arrays.contains(&scoped) {
-                                        if let Some(&(lo, hi, ew)) = self.module.arrays.get(&scoped)
+                                    if !self.has_dynamic_array(&scoped) {
+                                        if let Some((lo, hi, ew)) = self.array_bounds_opt(&scoped)
                                         {
                                             let n = (hi - lo).unsigned_abs() + 1;
                                             return Value::from_u64(n * ew as u64, 32);
@@ -4281,8 +4289,8 @@ impl Simulator {
                         // CURRENT contents — element_bits × size(), 0 when
                         // empty. Its `arrays` row holds a (0, 63)
                         // registration placeholder, which read 64 elements.
-                        if self.module.dynamic_arrays.contains(&*name) {
-                            if let Some(&(_, _, ew)) = self.module.arrays.get(&*name) {
+                        if self.has_dynamic_array(&*name) {
+                            if let Some((_, _, ew)) = self.array_bounds_opt(&*name) {
                                 let n = self.get_queue_size(&name);
                                 return Value::from_u64(n * ew as u64, 32);
                             }
@@ -4291,20 +4299,20 @@ impl Simulator {
                         // dimension sizes (IEEE 1800-2017 §20.6.2). The
                         // signal's own Value holds only one element, so the
                         // array shape must be consulted explicitly.
-                        if let Some(&(lo, hi, ew)) = self.module.arrays.get(&*name) {
+                        if let Some((lo, hi, ew)) = self.array_bounds_opt(&*name) {
                             let n = (hi - lo).unsigned_abs() + 1;
                             return Value::from_u64(n * ew as u64, 32);
                         }
-                        if let Some(&((a0, a1), (b0, b1), ew)) = self.module.arrays_2d.get(&*name) {
+                        if let Some(((a0, a1), (b0, b1), ew)) = self.array_2d_opt(&*name) {
                             let n = ((a1 - a0).unsigned_abs() + 1) * ((b1 - b0).unsigned_abs() + 1);
                             return Value::from_u64(n * ew as u64, 32);
                         }
-                        if let Some((shape, ew)) = self.module.arrays_nd.get(&*name) {
+                        if let Some((shape, ew)) = self.array_nd_opt(&*name) {
                             let n: u64 = shape
                                 .iter()
                                 .map(|(l, h)| (h - l).unsigned_abs() + 1)
                                 .product();
-                            return Value::from_u64(n * *ew as u64, 32);
+                            return Value::from_u64(n * ew as u64, 32);
                         }
                         // §8.25/§6.18: a typedef of a parameterized class
                         // (`typedef logic [W-1:0] r;`) is sized by the
@@ -4317,7 +4325,17 @@ impl Simulator {
                                 .and_then(|o| o.as_ref())
                                 .is_some_and(|i| self.class_is_parameterized(&i.class_name))
                             && !self.module.typedef_unpacked_dims.contains_key(&*name)
-                            && let Some(dt) = self.module.typedef_types.get(&*name).cloned()
+                            && let Some(dt) = self
+                                .class_context_stack
+                                .last()
+                                .and_then(|c| c.as_deref())
+                                .and_then(|c| self.class_typedef_target_chain(c, &name))
+                                .map(|(_, dt)| dt.clone())
+                                // §6.18, §8.25: the class's own typedef, its
+                                // members naming other typedefs of the class
+                                // inlined; the design-wide table holds them as
+                                // names, sized with no parameter bound.
+                                .or_else(|| self.module.typedef_types.get(&*name).cloned())
                         {
                             let values: HashMap<String, Value> =
                                 self.instance_value_params(this_h).into_iter().collect();
@@ -4506,8 +4524,8 @@ impl Simulator {
                     if !matches!(arg.kind, ExprKind::Index { .. })
                         && let Some(nm) = self.expr_assoc_name(arg).filter(|n| n.contains('#'))
                     {
-                        if let Some(&(lo, hi, ew)) = self.module.arrays.get(&nm) {
-                            let n = if self.module.dynamic_arrays.contains(&nm) {
+                        if let Some((lo, hi, ew)) = self.array_bounds_opt(&nm) {
+                            let n = if self.has_dynamic_array(&nm) {
                                 self.get_queue_size(&nm)
                             } else {
                                 (hi - lo).unsigned_abs() + 1
@@ -4540,18 +4558,30 @@ impl Simulator {
                     if let ExprKind::Index { expr: base, .. } = &arg.kind {
                         if let Some(row) = self
                             .array_operand_name(arg)
-                            .filter(|n| self.module.dynamic_arrays.contains(n))
-                            && let Some(&(_, _, ew)) = self.module.arrays.get(&row)
+                            .filter(|n| self.has_dynamic_array(n))
+                            && let Some((_, _, ew)) = self.array_bounds_opt(&row)
                         {
                             return Value::from_u64(self.get_queue_size(&row) * ew as u64, 32);
                         }
                         if let Some(nm) = self
                             .array_operand_name(base)
-                            .filter(|n| self.module.dynamic_arrays.contains(n))
-                            && let Some(&(_, (b0, b1), ew)) = self.module.arrays_2d.get(&nm)
+                            .filter(|n| self.has_dynamic_array(n))
+                            && let Some((_, (b0, b1), ew)) = self.array_2d_opt(&nm)
                         {
                             let n = (b1 - b0).unsigned_abs() + 1;
                             return Value::from_u64(n * ew as u64, 32);
+                        }
+                    }
+                    // §20.6.2, §20.7 (#1805): `$bits` of an unpacked-array
+                    // member of a struct element in a class array or static
+                    // struct property (`$bits(h.ia[1].tail)`, `$bits(C::one.tail)`).
+                    if let Some((elem_dt, udims)) = self.operand_decl_walk(arg)
+                        && !udims.is_empty()
+                    {
+                        let ew = self.struct_or_type_bits(&elem_dt);
+                        if ew > 0 {
+                            let n: u64 = udims.iter().map(|&(l, r)| l.abs_diff(r) + 1).product();
+                            return Value::from_u64(ew * n, 32);
                         }
                     }
                     Value::from_u64(self.eval_expr(arg).width as u64, 32)
@@ -4574,27 +4604,23 @@ impl Simulator {
                     return Value::new(1);
                 }
                 let is_and = name == "$__wand";
-                let a = self.eval_expr(&args[0]);
-                let b = self.eval_expr(&args[1]);
-                let w = a.width.max(b.width).max(1);
-                let mut out = Value::zero(w);
-                for i in 0..w as usize {
-                    out.set_bit(i, Self::wired_logic_bit(a.get_bit(i), b.get_bit(i), is_and));
+                let mut acc = self.eval_expr(&args[0]);
+                for arg in &args[1..] {
+                    let rhs = self.eval_expr(arg);
+                    acc = acc.wired_logic(&rhs, is_and);
                 }
-                out
+                acc
             }
             "$__wres" => {
                 if args.len() < 2 {
                     return Value::new(1);
                 }
-                let a = self.eval_expr(&args[0]);
-                let b = self.eval_expr(&args[1]);
-                let w = a.width.max(b.width).max(1);
-                let mut out = Value::zero(w);
-                for i in 0..w as usize {
-                    out.set_bit(i, Self::wire_resolve_bit(a.get_bit(i), b.get_bit(i)));
+                let mut acc = self.eval_expr(&args[0]);
+                for arg in &args[1..] {
+                    let rhs = self.eval_expr(arg);
+                    acc = acc.wire_resolve(&rhs);
                 }
-                out
+                acc
             }
             // `$__wres_tri(acc, ctl1, data1, ctl2, data2, ...)` — resolve the
             // tristate primitives driving a net (`bufif*`/`notif*`/MOS, each
@@ -4705,13 +4731,7 @@ impl Simulator {
                 }
                 let st = self.eval_expr(&args[0]);
                 let wk = self.eval_expr(&args[1]);
-                let w = st.width.max(wk.width).max(1);
-                let mut out = Value::zero(w);
-                for i in 0..w as usize {
-                    let sb = st.get_bit(i);
-                    out.set_bit(i, if sb == LogicBit::Z { wk.get_bit(i) } else { sb });
-                }
-                out
+                st.wire_resolve_pull(&wk)
             }
             // `$__tranif(own_self, own_other, ctl, active)` — the value of
             // THIS terminal of a bidirectional switch.
@@ -4731,30 +4751,23 @@ impl Simulator {
                     (LogicBit::Zero, true) | (LogicBit::One, false) => Some(false),
                     _ => None, // x/z control
                 };
-                let mut out = Value::zero(w);
-                for i in 0..w as usize {
-                    let (m, o) = (me.get_bit(i), other.get_bit(i));
-                    let bit = match conducting {
-                        Some(true) => Self::wire_resolve_bit(m, o),
-                        Some(false) => m,
-                        // An unknown control isolates or connects: a bit
-                        // that agrees either way passes, one that differs
-                        // is unknown.
-                        None => {
-                            if m == o {
-                                m
-                            } else if m == LogicBit::Z {
-                                // z here means "whatever the other side is,
-                                // if connected" -> unknown.
-                                LogicBit::X
-                            } else {
-                                LogicBit::X
-                            }
+                match conducting {
+                    Some(true) => me.wire_resolve(&other),
+                    Some(false) => {
+                        if me.width == w && !me.is_real && !me.is_fill && !me.is_signed {
+                            me
+                        } else {
+                            let mut m = me;
+                            m.is_signed = false;
+                            let mut resized = m.resize(w);
+                            resized.is_signed = false;
+                            resized
                         }
-                    };
-                    out.set_bit(i, bit);
+                    }
+                    // An unknown control isolates or connects: a bit that agrees
+                    // either way passes, one that differs is unknown.
+                    None => me.tranif_uncertain(&other),
                 }
-                out
             }
             "$signed" => {
                 let mut v = args
@@ -5476,8 +5489,8 @@ impl Simulator {
                 }
                 if let Some(nm) = target {
                     // (a) Full typedef (carries signedness / real-ness).
-                    if let Some(dt) = self.module.typedef_types.get(&nm).cloned() {
-                        if self.dt_is_real(&dt) {
+                    if let Some(dt) = self.module.typedef_types.get(&nm) {
+                        if self.dt_is_real(dt) {
                             return Value::from_f64(inner_v.to_f64());
                         }
                         // §6.24.1 cast to an UNPACKED ARRAY / QUEUE typedef
@@ -5492,19 +5505,19 @@ impl Simulator {
                             let mut out = if inner_v.is_real {
                                 Self::real_to_int(
                                     inner_v.to_f64(),
-                                    self.cast_context_width(&dt).max(1),
+                                    self.cast_context_width(dt).max(1),
                                 )
                             } else {
                                 inner_v
                             };
                             out.is_signed = super::elaborate::is_type_signed_resolved(
-                                &dt,
+                                dt,
                                 &self.module.typedef_types,
                             );
                             return out;
                         }
                         let w = super::elaborate::resolve_type_width(
-                            &dt,
+                            dt,
                             Some(&self.module.parameters),
                             Some(&self.module.typedefs),
                         )
@@ -5516,13 +5529,13 @@ impl Simulator {
                         };
                         // §6.24.1: a 2-state typedef target takes x/z as 0.
                         if super::elaborate::is_type_two_state_resolved(
-                            &dt,
+                            dt,
                             &self.module.typedef_types,
                         ) {
                             out = out.to_two_state();
                         }
                         out.is_signed = super::elaborate::is_type_signed_resolved(
-                            &dt,
+                            dt,
                             &self.module.typedef_types,
                         );
                         return out;
@@ -5904,17 +5917,11 @@ impl Simulator {
                 }
                 Value::zero(32)
             }
-            // §20.14 `$countdrivers(net, …)` — driver counting is not
-            // modeled (xezim resolves multiple drivers at settle time
-            // without retaining per-driver identity). Returns 0 ("no
-            // contention") and warns once.
-            "$countdrivers" => {
-                self.warn_system_task_once(
-                    "$countdrivers",
-                    "Warning: $countdrivers is not modeled — returning 0",
-                );
-                Value::zero(1)
-            }
+            // §20.14 (#1839): `$countdrivers(net, …)` inspects the net's
+            // resolved drivers (continuous assigns + `$__wres*` trees +
+            // retained `comb_writer_counts`), populates optional output args,
+            // and returns 1 when more than one active 0/1/x driver exists.
+            "$countdrivers" => self.eval_countdrivers(args),
             // §20.15 `$q_full(q_id, status)`: system FUNCTION returning 0/1
             // and writing the status code to its second argument.
             "$q_full" => {
@@ -6032,11 +6039,11 @@ impl Simulator {
                 if let Some(scoped) = self.instance_assoc_member(&n)
                     && (self.has_fixed_array_dims(&scoped)
                         || self.coll_shape_of(&scoped).is_some()
-                        || self.module.associative_arrays.contains_key(&scoped)
-                        || self.module.dynamic_arrays.contains(&scoped))
+                        || self.has_assoc_entry(&scoped)
+                        || self.has_dynamic_array(&scoped))
                 {
                     n = std::borrow::Cow::Owned(scoped);
-                } else if !self.module.arrays.contains_key(&*n)
+                } else if !self.has_array_entry(&*n)
                     && let Some(k) = self.static_fixed_key_from_hier(hier)
                 {
                     n = std::borrow::Cow::Owned(k);
@@ -6116,13 +6123,10 @@ impl Simulator {
                 return total;
             }
         }
-        let elem_w = self
-            .module
-            .arrays
-            .get(aname)
-            .map(|&(_, _, w)| w)
-            .or_else(|| self.module.arrays_2d.get(aname).map(|&(_, _, w)| w))
-            .or_else(|| self.module.arrays_nd.get(aname).map(|(_, w)| *w))
+        let elem_w = self.array_bounds_opt(aname)
+            .map(|(_, _, w)| w)
+            .or_else(|| self.array_2d_opt(aname).map(|(_, _, w)| w))
+            .or_else(|| self.array_nd_opt(aname).map(|(_, w)| w))
             .or_else(|| {
                 self.signal_name_to_id
                     .get(aname)
@@ -6135,7 +6139,7 @@ impl Simulator {
 
     fn eval_assoc_dim_query(&self, sn: &str, an: &str) -> Value {
         if sn == "$size" {
-            let count = if let Some(table) = self.assoc_tables.get(an)
+            let count = if let Some(table) = self.assoc_table(an)
                 && !table.entries.is_empty()
             {
                 table.entries.len() as u64
@@ -6171,7 +6175,7 @@ impl Simulator {
                 Self::signed_int32(max_val)
             }
             "$low" | "$high" => {
-                if let Some(table) = self.assoc_tables.get(an)
+                if let Some(table) = self.assoc_table(an)
                     && !table.entries.is_empty()
                 {
                     let key = if sn == "$low" {
@@ -6209,6 +6213,16 @@ impl Simulator {
 
     fn eval_dimensions_query(&mut self, raw_arg: &Expression, unpacked_only: bool) -> i64 {
         let arg = Self::unwrap_type_op(raw_arg);
+        // §8.25, §20.7: `p#(3)::SQ` is that specialization's array.
+        if let Some((spec, flat)) = self.spec_static_nd_chain(arg) {
+            let saved = match spec {
+                Some(spec) => std::mem::replace(&mut self.current_spec, Some(spec)),
+                None => self.current_spec.clone(),
+            };
+            let n = self.eval_dimensions_query(&flat, unpacked_only);
+            self.current_spec = saved;
+            return n;
+        }
         if self.unpacked_slice_bounds(arg).is_some()
             && let ExprKind::RangeSelect { expr: base, .. } = &arg.kind
         {
@@ -6240,7 +6254,10 @@ impl Simulator {
                 return 1;
             }
         }
-        if let Some(q) = self.query_operand_decl_dims(arg) {
+        if let Some(q) = self
+            .query_operand_decl_dims(arg)
+            .or_else(|| self.query_elem_member_decl_dims(arg))
+        {
             return if unpacked_only {
                 q.unpacked as i64
             } else {
@@ -6275,6 +6292,16 @@ impl Simulator {
 
     fn eval_bound_query(&mut self, sn: &str, raw_arg: &Expression, dim: usize) -> Value {
         let arg = Self::unwrap_type_op(raw_arg);
+        // §8.25, §20.7: `p#(3)::SQ` is that specialization's array.
+        if let Some((spec, flat)) = self.spec_static_nd_chain(arg) {
+            let saved = match spec {
+                Some(spec) => std::mem::replace(&mut self.current_spec, Some(spec)),
+                None => self.current_spec.clone(),
+            };
+            let v = self.eval_bound_query(sn, &flat, dim);
+            self.current_spec = saved;
+            return v;
+        }
         if let Some((sl, sr)) = self.unpacked_slice_bounds(arg) {
             if dim == 1 {
                 let (lo, hi) = (sl.min(sr), sl.max(sr));
@@ -6322,7 +6349,11 @@ impl Simulator {
                         }
                         Dim::Dyn | Dim::Queue => {
                             if dim == 1 {
-                                let row = self.flat_member_name(arg).unwrap_or_default();
+                                let row = self
+                                    .coll_elem_expr_key(arg)
+                                    .or_else(|| self.array_operand_name(arg))
+                                    .or_else(|| self.flat_member_name(arg))
+                                    .unwrap_or_default();
                                 let sz = if row.is_empty() {
                                     0
                                 } else {
@@ -6334,7 +6365,11 @@ impl Simulator {
                         }
                         Dim::Assoc(_) => {
                             if dim == 1 {
-                                let row = self.flat_member_name(arg).unwrap_or_default();
+                                let row = self
+                                    .coll_elem_expr_key(arg)
+                                    .or_else(|| self.array_operand_name(arg))
+                                    .or_else(|| self.flat_member_name(arg))
+                                    .unwrap_or_default();
                                 return if row.is_empty() {
                                     Self::signed_x32()
                                 } else {
@@ -6368,7 +6403,7 @@ impl Simulator {
                 return self.eval_assoc_dim_query(sn, &an);
             }
             if let Some(nm) = self.array_operand_name(arg)
-                && self.module.dynamic_arrays.contains(&nm)
+                && self.has_dynamic_array(&nm)
             {
                 let size = self.get_queue_size(&nm);
                 return Self::dynamic_query_result(sn, size);
@@ -6382,13 +6417,13 @@ impl Simulator {
                         .map_or_else(
                             || {
                                 self.has_fixed_array_dims(&rname)
-                                    || self.module.dynamic_arrays.contains(&*rname)
-                                    || self.module.associative_arrays.contains_key(&*rname)
+                                    || self.has_dynamic_array(&*rname)
+                                    || self.has_assoc_entry(&*rname)
                             },
                             |s| {
                                 self.has_fixed_array_dims(&s)
-                                    || self.module.dynamic_arrays.contains(&s)
-                                    || self.module.associative_arrays.contains_key(&s)
+                                    || self.has_dynamic_array(&s)
+                                    || self.has_assoc_entry(&s)
                             },
                         );
                 }
@@ -6402,7 +6437,7 @@ impl Simulator {
             && matches!(&arg.kind, ExprKind::MemberAccess { expr, .. }
                 if matches!(expr.kind, ExprKind::Specialization { .. }))
             && let Some(store) = self.array_operand_name(arg)
-            && let Some(bounds) = self.module.unpacked_decl_dims.get(&store)
+            && let Some(bounds) = self.unpacked_decl_dims_opt(&store)
             && let Some(&(left, right)) = bounds.first()
         {
             let dims = super::elaborate::TypeQueryDims {
@@ -6435,51 +6470,57 @@ impl Simulator {
             let aname = aname.as_ref();
             if let Some(shape) = self.coll_shape_of(aname).cloned() {
                 if dim <= shape.dims.len() {
-                    return match &shape.dims[dim - 1] {
-                        Dim::Fixed(Some((l, r))) => {
-                            let (lo, hi) = ((*l).min(*r), (*l).max(*r));
-                            let result = match sn {
-                                "$left" => *l,
-                                "$right" => *r,
-                                "$low" => lo,
-                                "$high" => hi,
-                                "$size" => hi - lo + 1,
-                                "$increment" => if *l >= *r { 1 } else { -1 },
-                                _ => 0,
-                            };
-                            Self::signed_int32(result)
-                        }
-                        Dim::Dyn | Dim::Queue => {
-                            if dim == 1 {
-                                Self::dynamic_query_result(sn, self.get_queue_size(aname))
-                            } else {
-                                Self::signed_x32()
+                    let unresolved_fixed = matches!(shape.dims[dim - 1], Dim::Fixed(None))
+                        && self.extra_fixed_dims_for(aname).is_some();
+                    if !unresolved_fixed {
+                        return match &shape.dims[dim - 1] {
+                            Dim::Fixed(Some((l, r))) => {
+                                let (lo, hi) = ((*l).min(*r), (*l).max(*r));
+                                let result = match sn {
+                                    "$left" => *l,
+                                    "$right" => *r,
+                                    "$low" => lo,
+                                    "$high" => hi,
+                                    "$size" => hi - lo + 1,
+                                    "$increment" => if *l >= *r { 1 } else { -1 },
+                                    _ => 0,
+                                };
+                                Self::signed_int32(result)
                             }
-                        }
-                        Dim::Assoc(_) => {
-                            if dim == 1 {
-                                self.eval_assoc_dim_query(sn, aname)
-                            } else {
-                                Self::signed_x32()
+                            Dim::Dyn | Dim::Queue => {
+                                if dim == 1 {
+                                    Self::dynamic_query_result(sn, self.get_queue_size(aname))
+                                } else {
+                                    Self::signed_x32()
+                                }
                             }
-                        }
-                        Dim::Fixed(None) => Self::signed_x32(),
-                    };
+                            Dim::Assoc(_) => {
+                                if dim == 1 {
+                                    self.eval_assoc_dim_query(sn, aname)
+                                } else {
+                                    Self::signed_x32()
+                                }
+                            }
+                            Dim::Fixed(None) => Self::signed_x32(),
+                        };
+                    }
                 }
             }
             let n_unpacked = self.unpacked_dim_count(aname);
             if dim <= n_unpacked {
                 let decl_sel = self
-                    .module
-                    .unpacked_decl_dims
-                    .get(aname)
+                    .unpacked_decl_dims_opt(aname)
                     .and_then(|d| d.get(dim - 1))
-                    .copied();
+                    .copied()
+                    .or_else(|| {
+                        self.unpacked_decl_dims_of(aname)
+                            .and_then(|d| d.get(dim - 1).copied())
+                    });
                 let (lo, hi, descending) = if let Some((l, r)) = decl_sel {
                     (l.min(r), l.max(r), l >= r)
                 } else if let Some((l, h)) = self.fixed_unpacked_dim_at(aname, dim - 1) {
                     let desc = l == h
-                        || (dim == 1 && self.module.descending_arrays.contains(aname));
+                        || (dim == 1 && self.is_descending_array(aname));
                     (l, h, desc)
                 } else {
                     return Self::signed_x32();
@@ -6518,6 +6559,7 @@ impl Simulator {
             }
             if let Some(q) = self
                 .query_operand_decl_dims(arg)
+                .or_else(|| self.query_elem_member_decl_dims(arg))
                 .filter(|q| q.unpacked >= n_unpacked && (!q.dims.is_empty() || q.whole.is_some()))
             {
                 return Self::type_query_value(sn, &q, dim);
@@ -6528,13 +6570,10 @@ impl Simulator {
             {
                 return Self::signed_x32();
             }
-            let elem_w = self
-                .module
-                .arrays
-                .get(aname)
-                .map(|&(_, _, w)| w)
-                .or_else(|| self.module.arrays_2d.get(aname).map(|&(_, _, w)| w))
-                .or_else(|| self.module.arrays_nd.get(aname).map(|(_, w)| *w));
+            let elem_w = self.array_bounds_opt(aname)
+                .map(|(_, _, w)| w)
+                .or_else(|| self.array_2d_opt(aname).map(|(_, _, w)| w))
+                .or_else(|| self.array_nd_opt(aname).map(|(_, w)| w));
             let packed_w = if let Some(w) = elem_w {
                 w
             } else if let Some(&id) = self.signal_name_to_id.get(aname) {
@@ -6615,6 +6654,7 @@ impl Simulator {
         }
         if let Some(q) = self
             .query_operand_decl_dims(arg)
+            .or_else(|| self.query_elem_member_decl_dims(arg))
             .filter(|q| !q.dims.is_empty() || q.whole.is_some())
         {
             return Self::type_query_value(sn, &q, dim);

@@ -426,6 +426,7 @@ impl Simulator {
         compiler.set_typedef_unpacked_dims(&module.typedef_unpacked_dims);
         compiler.set_param_decl_types(&module.param_decl_types);
         compiler.set_port_aliases(&module.port_aliases);
+        compiler.set_events(&module.events);
         compiler.set_unpacked_decl_dims(&module.unpacked_decl_dims);
         compiler.set_arrays_nd(&module.arrays_nd);
         compiler.set_coll_shapes(&module.coll_shapes);
@@ -667,6 +668,9 @@ impl Simulator {
     /// The `fn_ret_frames` entry of a call of `fd`.
     pub(super) fn return_pattern_type(&mut self, fd: &FunctionDeclaration) -> ReturnPatternType {
         let dt = &fd.return_type;
+        if self.is_event_data_type(dt) {
+            return ReturnPatternType::Event;
+        }
         if !Self::ret_may_take_pattern(dt) {
             return ReturnPatternType::NotPacked;
         }
@@ -712,7 +716,7 @@ impl Simulator {
     /// replaced by the type the specialization binds to it (§8.25).
     pub(super) fn return_frame_type(&self) -> Option<DataType> {
         let dt = match self.fn_ret_frames.last()? {
-            ReturnPatternType::NotPacked => return None,
+            ReturnPatternType::NotPacked | ReturnPatternType::Event => return None,
             ReturnPatternType::Func(dt) => (**dt).clone(),
             ReturnPatternType::Method(m) => match &m.kind {
                 crate::ast::decl::ClassMethodKind::Function(f) => f.return_type.clone(),
@@ -727,6 +731,10 @@ impl Simulator {
             name.name.name = bound;
         }
         Some(dt)
+    }
+
+    pub(super) fn return_frame_is_event(&self) -> bool {
+        matches!(self.fn_ret_frames.last(), Some(ReturnPatternType::Event))
     }
 
     /// The value `e` assigns to the formal `port` when `e` holds a pattern
@@ -770,7 +778,7 @@ impl Simulator {
         let (class, name) = match prop.split_once("::") {
             Some((c, n)) => (c.to_string(), n.to_string()),
             None => (
-                self.heap.get(handle)?.as_ref()?.class_name.clone(),
+                self.heap.get(handle)?.as_ref()?.class_name.to_string(),
                 prop.clone(),
             ),
         };
@@ -994,13 +1002,13 @@ impl Simulator {
             Some(&self.module.port_aliases),
         )?
         .clone();
-        let unpacked = if let Some((dims, _)) = self.module.arrays_nd.get(&name) {
+        let unpacked = if let Some((dims, _)) = self.array_nd_opt(&name) {
             dims.len()
-        } else if self.module.arrays_2d.contains_key(&name) {
+        } else if self.has_array_2d(&name) {
             2
-        } else if self.module.arrays.contains_key(&name)
-            || self.module.dynamic_arrays.contains(&name)
-            || self.module.queue_vars.contains(&name)
+        } else if self.has_array_entry(&name)
+            || self.has_dynamic_array(&name)
+            || self.has_queue_var(&name)
         {
             1
         } else {
@@ -1030,13 +1038,13 @@ impl Simulator {
         if flat.contains('[') {
             return None;
         }
-        let unpacked = if let Some((dims, _)) = self.module.arrays_nd.get(&flat) {
+        let unpacked = if let Some((dims, _)) = self.array_nd_opt(&flat) {
             dims.len()
-        } else if self.module.arrays_2d.contains_key(&flat) {
+        } else if self.has_array_2d(&flat) {
             2
-        } else if self.module.arrays.contains_key(&flat)
-            || self.module.dynamic_arrays.contains(&flat)
-            || self.module.queue_vars.contains(&flat)
+        } else if self.has_array_entry(&flat)
+            || self.has_dynamic_array(&flat)
+            || self.has_queue_var(&flat)
         {
             1
         } else {

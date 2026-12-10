@@ -453,6 +453,34 @@ impl<'a> BytecodeCompiler<'a> {
         self.decl_width_with_arrays(dt, inst_scope)
     }
 
+    /// Whether variable `nm` is declared with a type name that no typedef
+    /// defines: a class (a handle) or a name only the run time resolves.
+    pub(super) fn decl_names_class(&self, nm: &str) -> bool {
+        use crate::ast::types::DataType;
+        let Some(DataType::TypeReference {
+            name, dimensions, ..
+        }) = self.var_decl_types.and_then(|m| m.get(nm))
+        else {
+            return false;
+        };
+        dimensions.is_empty()
+            && !name.has_scope()
+            && !self.local_typedef_types.contains_key(&name.name.name)
+            && !self
+                .typedef_types
+                .is_some_and(|t| t.contains_key(&name.name.name))
+    }
+
+    /// Whether whole stream operand `nm` is sized only at run time: an
+    /// associative array, a collection of collections, or in a method a
+    /// member of the class (§8.5, §11.4.14.1).
+    pub(super) fn stream_name_sized_at_run_time(&self, nm: &str) -> bool {
+        (self.method_mode
+            && (self.bare_member_names.contains(nm) || self.class_shadow_names.contains(nm)))
+            || self.assoc_arrays.is_some_and(|a| a.contains_key(nm))
+            || self.coll_shapes.is_some_and(|c| c.contains_key(nm))
+    }
+
     fn decl_width_with_arrays(&self, dt: &crate::ast::types::DataType, scope: Option<&str>) -> u32 {
         use crate::compiler::scoped_arrays;
         let mut view = HashMap::default();
@@ -622,6 +650,17 @@ impl<'a> BytecodeCompiler<'a> {
             }
             _ => return None,
         };
+        let src_decl_class = match &args[1].kind {
+            ExprKind::Ident(h)
+                if h.root.is_none() && h.path.len() == 1 && h.path[0].selects.is_empty() =>
+            {
+                self.method_handle_local_types
+                    .get(h.path[0].name.name.as_str())
+                    .filter(|c| !c.contains('#'))
+                    .map(|c| c.as_str().to_owned().into_boxed_str())
+            }
+            _ => None,
+        };
         let src_reg = self.compile_expr(&args[1], 0)?;
         let out = self.alloc_reg();
         self.emit(Insn::Cast(
@@ -630,6 +669,10 @@ impl<'a> BytecodeCompiler<'a> {
                 expr: Box::new(args[0].clone()),
                 stmt_form,
                 decl_class,
+                src_expr: Box::new(args[1].clone()),
+                src_decl_class,
+                cached_dest_meta: std::cell::Cell::new(0),
+                cached_gen: std::cell::Cell::new(0),
             }),
             src_reg,
             out,

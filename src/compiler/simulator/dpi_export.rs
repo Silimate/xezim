@@ -311,10 +311,14 @@ impl Simulator {
             let DataType::TypeReference { name, .. } = cur else {
                 break;
             };
-            if let Some(d) = self.module.typedef_unpacked_dims.get(&name.name.name) {
+            if let Some(d) = super::elaborate::lookup_scoped_type(
+                name,
+                &self.module.typedef_unpacked_dims,
+            ) {
                 all.extend(d.iter().cloned());
             }
-            match self.module.typedef_types.get(&name.name.name) {
+            match super::elaborate::lookup_scoped_type(name, &self.module.typedef_types)
+            {
                 Some(next) => cur = next,
                 None => break,
             }
@@ -360,8 +364,12 @@ impl Simulator {
     ) -> Result<DpiCType, Unmodelled> {
         use crate::ast::types::{IntegerAtomType as IA, IntegerVectorType, RealType, SimpleType};
         let dims = self.dpi_formal_dims(dt, dims)?;
+        let rdt = crate::compiler::elaborate::resolve_typedef_chain(dt, &self.module.typedef_types);
         if !dims.is_empty() {
-            let elem = self.dpi_c_type(dt, &[], false)?;
+            // §6.18, §35.5.6 (#1852): recurse on the resolved underlying element
+            // type `rdt` rather than the typedef `dt`, so an unpacked-array
+            // typedef (`typedef s_t s_arr_t[2]`) does not loop infinitely.
+            let elem = self.dpi_c_type(rdt, &[], false)?;
             if let DpiCType::Array { .. } = elem {
                 return Err("an array of arrays".to_string());
             }
@@ -370,7 +378,6 @@ impl Simulator {
                 dims,
             });
         }
-        let rdt = crate::compiler::elaborate::resolve_typedef_chain(dt, &self.module.typedef_types);
         let width = || {
             crate::compiler::elaborate::resolve_type_width(
                 rdt,
@@ -1112,7 +1119,7 @@ impl Simulator {
         let mut names = Vec::with_capacity(leaves.len());
         for (sfx, v) in leaves {
             let n = format!("{}{}", base, sfx);
-            self.signals.insert(n.clone(), v);
+            self.sig_insert(n.clone(), v);
             names.push(n);
         }
         // A string leaf is stored as text of any length (§6.16), not cut
@@ -1132,49 +1139,34 @@ impl Simulator {
             None,
         );
         for n in strs {
-            if let Some(v) = self.signals.get(&n) {
+            if let Some(v) = self.sig_get(&n) {
                 if v.width < str_w {
                     let wide = v.resize(str_w);
-                    self.signals.insert(n.clone(), wide);
+                    self.sig_insert(n.clone(), wide);
                 }
             }
-            class_metadata!(self.module.string_signals, insert(n.clone()));
-            class_metadata!(self.string_signals, insert(n.clone()));
+            self.module.string_signals.insert(n.clone());
+            self.string_signals.insert(n.clone());
             names.push(n);
         }
-        class_metadata!(
-            self.module.var_decl_types,
-            insert(base.to_string(), dt.clone())
-        );
+        self.module.var_decl_types.insert(base.to_string(), dt.clone());
         match ty {
             DpiCType::Array { elem, dims } => {
                 let w = elem.leaf_width().max(1);
                 match dims.as_slice() {
                     [(l, r)] => {
-                        class_metadata!(
-                            self.module.arrays,
-                            insert(base.to_string(), (*l.min(r), *l.max(r), w))
-                        );
+                        self.module.arrays.insert(base.to_string(), (*l.min(r), *l.max(r), w));
                         if l > r {
-                            class_metadata!(
-                                self.module.descending_arrays,
-                                insert(base.to_string())
-                            );
+                            self.module.descending_arrays.insert(base.to_string());
                         }
                     }
                     [a, b] => {
-                        class_metadata!(
-                            self.module.arrays_2d,
-                            insert(base.to_string(), (*a, *b, w))
-                        );
-                        class_metadata!(self.multi_dim_array_names, insert(base.to_string()));
+                        self.module.arrays_2d.insert(base.to_string(), (*a, *b, w));
+                        self.multi_dim_array_names.insert(base.to_string());
                     }
                     _ => {
-                        class_metadata!(
-                            self.module.arrays_nd,
-                            insert(base.to_string(), (dims.clone(), w))
-                        );
-                        class_metadata!(self.multi_dim_array_names, insert(base.to_string()));
+                        self.module.arrays_nd.insert(base.to_string(), (dims.clone(), w));
+                        self.multi_dim_array_names.insert(base.to_string());
                     }
                 }
                 if matches!(**elem, DpiCType::Struct(_)) {
@@ -1190,16 +1182,16 @@ impl Simulator {
     /// Remove what `dpi_export_bind_aggregate` made.
     fn dpi_export_unbind_aggregate(&mut self, base: &str, names: &[String]) {
         for n in names {
-            self.signals.remove(n);
-            class_metadata!(self.module.string_signals, remove(n));
-            class_metadata!(self.string_signals, remove(n));
+            self.sig_remove(n);
+            self.module.string_signals.remove(n);
+            self.string_signals.remove(n);
         }
-        class_metadata!(self.module.var_decl_types, remove(base));
-        class_metadata!(self.module.arrays, remove(base));
-        class_metadata!(self.module.arrays_2d, remove(base));
-        class_metadata!(self.module.arrays_nd, remove(base));
-        class_metadata!(self.module.descending_arrays, remove(base));
-        class_metadata!(self.multi_dim_array_names, remove(base));
+        self.module.var_decl_types.remove(base);
+        self.module.arrays.remove(base);
+        self.module.arrays_2d.remove(base);
+        self.module.arrays_nd.remove(base);
+        self.module.descending_arrays.remove(base);
+        self.multi_dim_array_names.remove(base);
     }
 }
 

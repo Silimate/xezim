@@ -57,24 +57,18 @@ mod batch_sort_tests {
 }
 
 impl Simulator {
-    /// Install a register file of the evaluation's own for the bytecode of
-    /// the combinational logic a settle evaluates, and return the caller's.
-    /// A compiled method or process loop that waits in an interpreted call
-    /// keeps `this`, its formals, locals and held operands in `vm_regs`; the
-    /// logic a write in that call triggers is a separate evaluation (§4.5,
-    /// §9.2.2.2, §10.3) and must not change what the subroutine owns (§13.4,
-    /// §13.5, §8.11). A pointer swap and a pool pop in steady state.
+    /// Install a register frame of the evaluation's own for the bytecode of
+    /// the combinational logic a settle evaluates, and return the caller's
+    /// saved frame descriptor.
     #[inline]
-    pub(super) fn enter_private_regs(&mut self) -> Vec<Value> {
-        let own = self.vm_regs_pool.pop().unwrap_or_default();
-        std::mem::replace(&mut self.vm_regs, own)
+    pub(super) fn enter_private_regs(&mut self) -> super::class_state::VmFrameToken {
+        self.vm_regs.push_frame(0)
     }
 
-    /// Put the caller's register file back (see `enter_private_regs`).
+    /// Put the caller's register frame back (see `enter_private_regs`).
     #[inline]
-    pub(super) fn leave_private_regs(&mut self, caller: Vec<Value>) {
-        let own = std::mem::replace(&mut self.vm_regs, caller);
-        self.vm_regs_pool.push(own);
+    pub(super) fn leave_private_regs(&mut self, caller: super::class_state::VmFrameToken) {
+        self.vm_regs.pop_frame(caller);
     }
 
     pub(super) fn settle_combinatorial(&mut self) {
@@ -411,7 +405,7 @@ impl Simulator {
         next_seed.clear();
         let mut view = std::mem::take(&mut self.signal_table);
         let caller_regs = self.enter_private_regs();
-        let mut vm_regs = std::mem::take(&mut self.vm_regs);
+        let mut vm_regs = self.vm_regs_pool.pop().unwrap_or_default();
         let mut dirtied: Vec<u32> = Vec::new();
         let mut par_scratch: Vec<usize> = Vec::new();
         let mut sweeps = 0u64;
@@ -660,9 +654,9 @@ impl Simulator {
                         }
                     }
                     if needs_full {
-                        // Full path needs the table + vm_regs back on self.
+                        // Full path needs the table back on self; `self.vm_regs`
+                        // already holds its private frame from `enter_private_regs`.
                         self.signal_table = std::mem::take(&mut view);
-                        self.vm_regs = std::mem::take(&mut vm_regs);
                         // SAFETY: eval_comb_entry_full never mutates
                         // self.comb_entries — the canonical settle runs the same
                         // eval with comb_entries taken OUT (empty), proving the
@@ -674,7 +668,6 @@ impl Simulator {
                             unsafe { &*(&self.comb_entries[eidx] as *const CombEntry) };
                         self.eval_comb_entry_full(entry);
                         view = std::mem::take(&mut self.signal_table);
-                        vm_regs = std::mem::take(&mut self.vm_regs);
                         for i in 0..self.dirty_list.len() {
                             let id = self.dirty_list[i];
                             if self.dirty_signals[id] {
@@ -745,7 +738,7 @@ impl Simulator {
         }
 
         self.signal_table = view;
-        self.vm_regs = vm_regs;
+        self.vm_regs_pool.push(vm_regs);
         self.leave_private_regs(caller_regs);
         // Restore reusable buffers (retain capacity for the next call).
         seed_list.clear();
@@ -930,10 +923,10 @@ impl Simulator {
                 {
                     let (dst, spread_su) = self.struct_copy_target(flat);
                     if let Some(su) = spread_su
-                        && !self.module.dynamic_arrays.contains(&dst)
-                        && !self.module.arrays.contains_key(&dst)
+                        && !self.has_dynamic_array(&dst)
+                        && !self.has_array_entry(&dst)
                         && !self.names_nd_subarray(&dst)
-                        && !self.module.associative_arrays.contains_key(&dst)
+                        && !self.has_assoc_entry(&dst)
                     {
                         self.pending_ret_struct = None;
                         let v = self.eval_expr(rhs);
@@ -950,10 +943,26 @@ impl Simulator {
                         }
                     }
                 }
+                let rhs_is_call = matches!(rhs.kind, ExprKind::Call { .. });
+                if rhs_is_call {
+                    self.pending_ret_collection = None;
+                }
                 let val = match self.eval_pattern_for_lvalue(lhs, rhs) {
                     Some(v) => v.resize(w),
                     None => self.eval_expr_ctx(rhs, w).resize(w),
                 };
+                if rhs_is_call
+                    && *explicit_delay == 0
+                    && delay_exprs.is_none()
+                    && self.pending_ret_collection.is_some()
+                    && self.assign_pending_ret_collection(lhs)
+                {
+                    self.timescale_scope_override = saved_ts;
+                    *self.name_resolve_hint.borrow_mut() = saved_hint;
+                    self.prof_settle_ca_ns += t_entry.elapsed().as_nanos() as u64;
+                    self.prof_settle_ca_count += 1;
+                    return;
+                }
                 let runtime = delay_exprs.as_deref().map(|exprs| self.eval_driver_delays(exprs));
                 self.timescale_scope_override = saved_ts;
                 let delay = if let Some([Some(rise), _, _]) = runtime {
@@ -1155,7 +1164,11 @@ impl Simulator {
                         compiled.instructions.len(),
                     )
                 };
-                // §20.3.1, §20.3.3: statement fallbacks in top blocks need the top unit.
+                // §20.3.1, §20.3.3: statement fallbacks run in the block's
+                // own unit (the top unit for a top block). An instance's
+                // block needs its scope installed too: outside it, its
+                // fallbacks took the unit and source file of whichever
+                // process ran last (`current_module_def`, `current_src_file`).
                 let saved_ts = if compiled.has_fallback
                     && matches!(entry.item, CombItem::CompiledContAssign { .. })
                 {
@@ -1163,10 +1176,12 @@ impl Simulator {
                         entry.cold.rhs_time_scope.as_deref().unwrap_or_default().to_owned(),
                     ))
                 } else if compiled.has_fallback
-                    && entry.cold.scope_hint.is_none()
                     && matches!(entry.item, CombItem::CompiledAlwaysBlock { .. })
                 {
-                    Some(self.timescale_scope_override.replace(String::new()))
+                    Some(
+                        self.timescale_scope_override
+                            .replace(entry.cold.scope_hint.clone().unwrap_or_default()),
+                    )
                 } else {
                     None
                 };
@@ -2314,6 +2329,12 @@ impl Simulator {
             }};
         }
 
+        // §9.2.2.2 (#1736): reusable pre-evaluation output snapshot for
+        // `always_comb`/`always @*` re-passes (`_iteration > 0`). Two blocks
+        // that each write a default value and then overwrite it back to the
+        // pre-eval value would otherwise re-trigger each other forever.
+        let mut net_snap: Vec<(usize, Value)> = Vec::new();
+
         for _iteration in 0..=limit {
             if _iteration == limit && !obs_pass_next {
                 break;
@@ -2594,8 +2615,19 @@ impl Simulator {
                 let dirty_before = self.dirty_list.len();
 
                 n_evals += 1;
+                net_snap.clear();
                 if _iteration > 0 {
                     n_repass += 1;
+                    if matches!(
+                        entries[eidx].item,
+                        CombItem::AlwaysBlock { .. } | CombItem::CompiledAlwaysBlock { .. }
+                    ) {
+                        for &wid in &entries[eidx].cold.write_signal_ids {
+                            if let Some(v) = self.signal_table.get(wid) {
+                                net_snap.push((wid, v.clone()));
+                            }
+                        }
+                    }
                 }
                 if !fast_no_guard && diag_on {
                     if self.trace_comb_paths {
@@ -2894,33 +2926,63 @@ impl Simulator {
                             // (need a true resize), or Wide values.
                             let dst_w = self.signal_widths[*dst_id];
                             let mut handled = false;
-                            // 2-state / real destinations take the slow (fit) path so
-                            // X/Z is dropped and real<->int converts (§10.7); the
-                            // raw-bit fast path would copy them verbatim.
-                            if *width <= 64
+                            // Fast inline path for <=64-bit DirectCopy (including
+                            // 2-state targets, coercing X/Z -> 0 per §10.7).
+                            if *width > 0
+                                && *width <= 64
                                 && dst_w == *width
                                 && self.signal_widths[*src_id] == *width
                                 && !self.signal_real[*dst_id]
-                                && !self.signal_two_state.get(*dst_id).copied().unwrap_or(false)
+                                && !self.signal_real[*src_id]
+                                && !self
+                                    .signal_is_string
+                                    .get(*dst_id)
+                                    .copied()
+                                    .unwrap_or(false)
+                                && !self.signal_table[*src_id].is_real
+                                && !self.signal_table[*src_id].is_fill
+                                && self.signal_table[*src_id].width == *width
+                                && !self.signal_table[*dst_id].is_real
+                                && !self.signal_table[*dst_id].is_fill
+                                && self.signal_table[*dst_id].width == *width
                                 && (self.sdf_delays.is_empty()
                                     || self.sdf_delays.get(*dst_id).copied().unwrap_or(0) == 0)
                             {
-                                let (sv, sx) = self.signal_table[*src_id].raw_bits();
-                                let (dv, dx) = self.signal_table[*dst_id].raw_bits();
-                                if warn_x_on {
-                                    self.warn_x_note_bits(*dst_id, dv, dx, sv, sx);
+                                let dst_two_state =
+                                    self.signal_two_state.get(*dst_id).copied().unwrap_or(false);
+                                let mask = if *width >= 64 {
+                                    u64::MAX
+                                } else {
+                                    (1u64 << *width) - 1
+                                };
+                                let (mut sv, mut sx) = self.signal_table[*src_id].raw_bits();
+                                sv &= mask;
+                                sx &= mask;
+                                if dst_two_state {
+                                    sv &= !sx;
+                                    sx = 0;
                                 }
-                                if sv == dv && sx == dx {
+                                let (dv, dx) = self.signal_table[*dst_id].raw_bits();
+                                let dv_m = dv & mask;
+                                let dx_m = dx & mask;
+                                let signed_match =
+                                    self.signal_table[*dst_id].is_signed == self.signal_signed[*dst_id];
+                                if warn_x_on && !dst_two_state {
+                                    self.warn_x_note_bits(*dst_id, dv_m, dx_m, sv, sx);
+                                }
+                                if signed_match && sv == dv_m && sx == dx_m {
                                     // Already equal; no work, no dirty mark.
                                     handled = true;
                                 } else if self.signal_table[*dst_id].set_inline_bits(sv, sx) {
+                                    self.signal_table[*dst_id].is_signed =
+                                        self.signal_signed[*dst_id];
                                     self.table_modified = true;
                                     self.after_signal_write(*dst_id);
                                     if capture_churn {
                                         churn.push((*dst_id, eidx));
                                     }
                                     note_toggle!(*dst_id);
-                                    trigger_deps!(*dst_id, eidx, (sv ^ dv) | (sx ^ dx));
+                                    trigger_deps!(*dst_id, eidx, (sv ^ dv_m) | (sx ^ dx_m));
                                     handled = true;
                                 }
                                 // If set_inline_bits returned false (Wide storage),
@@ -3333,20 +3395,64 @@ impl Simulator {
                 // two-state entry's stores come first, each record with its
                 // changed bits (`ts_direct_dirty`); every other write claims
                 // the whole signal.
+                let net_chg =
+                    |sig_id: usize, chg: u64, table: &[Value], widths: &[u32], reals: &[bool]| -> u64 {
+                        if net_snap.is_empty() {
+                            return chg;
+                        }
+                        let Some((_, old)) = net_snap.iter().find(|(id, _)| *id == sig_id) else {
+                            return chg;
+                        };
+                        let cur = &table[sig_id];
+                        if cur == old {
+                            return 0;
+                        }
+                        if widths[sig_id] <= 64
+                            && !reals[sig_id]
+                            && old.width <= 64
+                            && cur.width <= 64
+                        {
+                            let (ov, ox) = old.raw_bits();
+                            let (nv, nx) = cur.raw_bits();
+                            let net_mask = (ov ^ nv) | (ox ^ nx);
+                            if net_mask != 0 {
+                                return chg & net_mask;
+                            }
+                        }
+                        chg
+                    };
                 let n_recs = self.ts_rec_n;
                 if n_recs != 0 {
                     let (sig_id, chg) = self.ts_rec0;
-                    if capture_churn {
-                        churn.push((sig_id, eidx));
+                    let eff = net_chg(
+                        sig_id,
+                        chg,
+                        &self.signal_table,
+                        &self.signal_widths,
+                        &self.signal_real,
+                    );
+                    if eff != 0 {
+                        if capture_churn {
+                            churn.push((sig_id, eidx));
+                        }
+                        trigger_deps!(sig_id, eidx, eff);
                     }
-                    trigger_deps!(sig_id, eidx, chg);
                     if n_recs > 1 {
                         for ri in 0..self.ts_recs.len() {
                             let (sig_id, chg) = self.ts_recs[ri];
-                            if capture_churn {
-                                churn.push((sig_id, eidx));
+                            let eff = net_chg(
+                                sig_id,
+                                chg,
+                                &self.signal_table,
+                                &self.signal_widths,
+                                &self.signal_real,
+                            );
+                            if eff != 0 {
+                                if capture_churn {
+                                    churn.push((sig_id, eidx));
+                                }
+                                trigger_deps!(sig_id, eidx, eff);
                             }
-                            trigger_deps!(sig_id, eidx, chg);
                         }
                         self.ts_recs.clear();
                     }
@@ -3354,11 +3460,6 @@ impl Simulator {
                 }
                 let dirty_after = self.dirty_list.len();
                 if dirty_after > dirty_before {
-                    if capture_churn {
-                        for di in dirty_before..dirty_after {
-                            churn.push((self.dirty_list[di], eidx));
-                        }
-                    }
                     for di in dirty_before..dirty_after {
                         let sig_id = self.dirty_list[di];
                         // Consume the dirty flag — we're propagating it now.
@@ -3369,7 +3470,19 @@ impl Simulator {
                         if !ts_fast {
                             self.dirty_signals[sig_id] = false;
                         }
-                        trigger_deps!(sig_id, eidx, u64::MAX);
+                        let eff = net_chg(
+                            sig_id,
+                            u64::MAX,
+                            &self.signal_table,
+                            &self.signal_widths,
+                            &self.signal_real,
+                        );
+                        if eff != 0 {
+                            if capture_churn {
+                                churn.push((sig_id, eidx));
+                            }
+                            trigger_deps!(sig_id, eidx, eff);
+                        }
                     }
                 }
                 if !defer_mode && !self.dirty_packed_segs.is_empty() {

@@ -513,14 +513,13 @@ impl Simulator {
             .heap
             .get(handle)
             .and_then(|o| o.as_ref())
-            .and_then(|i| i.properties.get(name).cloned());
+            .and_then(|i| i.read_prop(name).cloned());
         let full = |w: u32| -> f64 { 2f64.powi(w.min(127) as i32) };
         let mut weights: Vec<f64> = Vec::with_capacity(cands.len());
         self.this_stack.push(Some(handle));
         for &c in &cands {
             if let Some(Some(inst)) = self.heap.get_mut(handle) {
-                inst.properties
-                    .insert(name.to_string(), Value::from_u64(c as u64, width));
+                inst.write_prop(&name, Value::from_u64(c as u64, width));
             }
             // per consequent property: the allowed count under the fired
             // consequents, or the full domain when none fires for it
@@ -563,8 +562,7 @@ impl Simulator {
             self.this_stack.push(Some(handle));
             for &c in &cands {
                 if let Some(Some(inst)) = self.heap.get_mut(handle) {
-                    inst.properties
-                        .insert(name.to_string(), Value::from_u64(c as u64, width));
+                    inst.write_prop(&name, Value::from_u64(c as u64, width));
                 }
                 for (cond, cons) in &mine {
                     if self.eval_expr(cond).is_true() {
@@ -588,8 +586,7 @@ impl Simulator {
                     continue;
                 }
                 if let Some(Some(inst)) = self.heap.get_mut(handle) {
-                    inst.properties
-                        .insert(name.to_string(), Value::from_u64(c as u64, width));
+                    inst.write_prop(&name, Value::from_u64(c as u64, width));
                 }
                 let mut per: HashMap<String, f64> = restricted
                     .iter()
@@ -627,10 +624,10 @@ impl Simulator {
         if let Some(Some(inst)) = self.heap.get_mut(handle) {
             match saved {
                 Some(v) => {
-                    inst.properties.insert(name.to_string(), v);
+                    inst.write_prop(&name, v);
                 }
                 None => {
-                    inst.properties.remove(name);
+                    inst.remove_prop(&name);
                 }
             }
         }
@@ -795,7 +792,7 @@ impl Simulator {
         self.randc_wide_pending.clear();
         use rand::Rng;
         let class_name = if let Some(Some(inst)) = self.heap.get(handle) {
-            inst.class_name.clone()
+            inst.class_name.to_string()
         } else {
             return Value::zero(32);
         };
@@ -1347,8 +1344,8 @@ impl Simulator {
         ) {
             let mut backup: HashMap<String, Value> = HashMap::default();
             if let Some(Some(inst)) = self.heap.get(handle) {
-                for (n, v) in &inst.properties {
-                    backup.insert(n.clone(), v.clone());
+                for (n, v) in inst.iter_props() {
+                    backup.insert(n.to_string(), v.clone());
                 }
             }
             // §18.13.3, §18.15: draw from `cur_rng()`, the object's own
@@ -1393,7 +1390,7 @@ impl Simulator {
                         acc
                     };
                     if let Some(Some(inst)) = self.heap.get_mut(handle) {
-                        inst.properties.insert(name.clone(), v);
+                        inst.write_prop(&name, v);
                     }
                 }
                 let ok = constraints.iter().all(|con| {
@@ -1414,7 +1411,7 @@ impl Simulator {
             // No sample landed — restore and fall through to propagation.
             if let Some(Some(inst)) = self.heap.get_mut(handle) {
                 for (n, v) in backup {
-                    inst.properties.insert(n, v);
+                    inst.write_prop(&n, v);
                 }
             }
         }
@@ -1540,7 +1537,7 @@ impl Simulator {
                 .heap
                 .get(handle)
                 .and_then(|o| o.as_ref())
-                .map(|i| i.properties.clone());
+                .map(|i| i.snapshot_props());
             let csp_outcome = self.rand_csp_solve(
                 handle,
                 &constraints,
@@ -1579,8 +1576,8 @@ impl Simulator {
                         rand_csp::CspOutcome::NotApplicable => csp_ok = false,
                         _ => {}
                     }
-                    if let (Some(p), Some(Some(inst))) = (saved, self.heap.get_mut(handle)) {
-                        inst.properties = p;
+                    if let (Some(p), Some(Some(inst))) = (saved.as_ref(), self.heap.get_mut(handle)) {
+                        inst.restore_props(&p);
                     }
                 }
             }
@@ -1704,7 +1701,7 @@ impl Simulator {
                     .heap
                     .get(handle)
                     .and_then(|o| o.as_ref())
-                    .map(|i| i.class_name.clone());
+                    .map(|i| i.class_name.to_string());
                 while let (false, Some(c)) = (is_coll, cn) {
                     let Some(cd) = self.module.classes.get(&c) else {
                         break;
@@ -1775,7 +1772,7 @@ impl Simulator {
                     .heap
                     .get(handle)
                     .and_then(|o| o.as_ref())
-                    .and_then(|i| i.properties.get(p))
+                    .and_then(|i| i.read_prop(p))
                     .and_then(|v| v.to_u64())
                     .unwrap_or(0) as usize;
                 if sub != 0
@@ -2016,7 +2013,7 @@ impl Simulator {
             // must land the target INSIDE its declared range, not just satisfy
             // the one item they are looking at (§18.5.12 — the constraint set is
             // solved as a whole).
-            self.replace_rand_ranges(prop_allowed_ranges.clone());
+            self.rand_ranges = prop_allowed_ranges.clone();
 
             // Second pass: identify equality "assignments"
             let mut assignments: HashMap<String, Expression> = HashMap::default();
@@ -2054,9 +2051,9 @@ impl Simulator {
             // Local copy of properties for solving
             let mut current_props = HashMap::default();
             if let Some(Some(inst)) = self.heap.get(handle) {
-                for (name, val) in &inst.properties {
-                    current_props.insert(name.clone(), val.clone());
-                    backup.insert(name.clone(), val.clone());
+                for (name, val) in inst.iter_props() {
+                    current_props.insert(name.to_string(), val.clone());
+                    backup.insert(name.to_string(), val.clone());
                 }
             }
 
@@ -2161,7 +2158,7 @@ impl Simulator {
                             // We need to update the instance properties during solving if eval_expr depends on them.
                             if let Some(Some(inst)) = self.heap.get_mut(handle) {
                                 for (n, v) in &solved_props {
-                                    inst.properties.insert(n.clone(), v.clone());
+                                    inst.write_prop(n, v.clone());
                                 }
                             }
 
@@ -2250,7 +2247,7 @@ impl Simulator {
                             val = Value::from_f64(pick);
                             solved_props.insert(name.clone(), val.clone());
                             if let Some(Some(inst)) = self.heap.get_mut(handle) {
-                                inst.properties.insert(name.clone(), val);
+                                inst.write_prop(&name, val);
                             }
                             pids_to_solve.remove(i);
                             progress = true;
@@ -2290,7 +2287,7 @@ impl Simulator {
                                 val = Value::from_u64(pick, *width);
                                 solved_props.insert(name.clone(), val.clone());
                                 if let Some(Some(inst)) = self.heap.get_mut(handle) {
-                                    inst.properties.insert(name.clone(), val);
+                                    inst.write_prop(&name, val);
                                 }
                                 pids_to_solve.remove(i);
                                 progress = true;
@@ -2355,7 +2352,7 @@ impl Simulator {
                         val.is_signed = sgn;
                         solved_props.insert(name.clone(), val.clone());
                         if let Some(Some(inst)) = self.heap.get_mut(handle) {
-                            inst.properties.insert(name.clone(), val);
+                            inst.write_prop(&name, val);
                         }
                         self.narrow_from_fired_implications(
                             handle,
@@ -2425,7 +2422,7 @@ impl Simulator {
                             }
                         }
                     }
-                    inst.properties.insert(name.clone(), v);
+                    inst.write_prop(&name, v);
                 }
             }
 
@@ -2498,7 +2495,7 @@ impl Simulator {
                             v.is_signed = s;
                             solved_props.insert(name.clone(), v.clone());
                             if let Some(Some(inst)) = self.heap.get_mut(handle) {
-                                inst.properties.insert(name, v);
+                                inst.write_prop(&name, v);
                             }
                         }
                     }
@@ -2637,7 +2634,7 @@ impl Simulator {
                         .heap
                         .get(handle)
                         .and_then(|o| o.as_ref())
-                        .and_then(|i| i.properties.get(name))
+                        .and_then(|i| i.read_prop(name))
                         .and_then(|v| v.to_u64());
                     if let Some(cv) = cur {
                         if excl.contains(&cv) {
@@ -2658,7 +2655,7 @@ impl Simulator {
                                     .heap
                                     .get(handle)
                                     .and_then(|o| o.as_ref())
-                                    .and_then(|i| i.properties.get(name))
+                                    .and_then(|i| i.read_prop(name))
                                     .map(|v| v.width)
                                     .unwrap_or(32);
                                 if self.set_prop_if_changed(handle, name, Value::from_u64(pick, w))
@@ -2742,7 +2739,7 @@ impl Simulator {
                         self.random_value_of_width(*width)
                     };
                     val.is_signed = signed;
-                    self.signals.insert(format!("{}[{}]", scoped, i), val);
+                    self.sig_insert(format!("{}[{}]", scoped, i), val);
                 }
             }
 
@@ -2785,7 +2782,7 @@ impl Simulator {
                         self.random_value_of_width(*width)
                     };
                     val.is_signed = signed;
-                    self.signals.insert(format!("{}{}", scoped, suffix), val);
+                    self.sig_insert(format!("{}{}", scoped, suffix), val);
                     let mut k = shape.len();
                     loop {
                         if k == 0 {
@@ -3124,7 +3121,7 @@ impl Simulator {
                     rand_csp::CspOutcome::Unsat if !sized && !pinned => {
                         if let Some(Some(inst)) = self.heap.get_mut(handle) {
                             for (name, val) in backup {
-                                inst.properties.insert(name, val);
+                                inst.write_prop(&name, val);
                             }
                         }
                         csp_unsat = true;
@@ -3148,7 +3145,7 @@ impl Simulator {
             if fixed_fe_fail_streak >= 12 {
                 if let Some(Some(inst)) = self.heap.get_mut(handle) {
                     for (name, val) in backup {
-                        inst.properties.insert(name, val);
+                        inst.write_prop(&name, val);
                     }
                 }
                 break;
@@ -3194,7 +3191,7 @@ impl Simulator {
                 match v {
                     Some(v) => self.write_coll_elem(&k, v),
                     None => {
-                        self.signals.remove(&k);
+                        self.sig_remove(&k);
                     }
                 }
             }
@@ -3234,7 +3231,7 @@ impl Simulator {
     fn restore_instance_props(&mut self, handle: usize, saved: HashMap<String, Value>) {
         if let Some(Some(inst)) = self.heap.get_mut(handle) {
             for (name, val) in saved {
-                inst.properties.insert(name, val);
+                inst.write_prop(&name, val);
             }
         }
     }
@@ -3753,7 +3750,7 @@ impl Simulator {
             .heap
             .get(sub)
             .and_then(|o| o.as_ref())
-            .map(|i| i.class_name.clone())?;
+            .map(|i| i.class_name.to_string())?;
         let mut cur = Some(sub_class);
         while let Some(cn) = cur {
             let cd = self.module.classes.get(&cn)?;
@@ -3839,7 +3836,7 @@ impl Simulator {
                 .heap
                 .get(*h)
                 .and_then(|o| o.as_ref())
-                .and_then(|i| i.properties.get(prop))
+                .and_then(|i| i.read_prop(prop))
                 .cloned(),
         }
     }
@@ -3857,7 +3854,7 @@ impl Simulator {
             .heap
             .get(handle)
             .and_then(|o| o.as_ref())
-            .map(|i| i.class_name.clone());
+            .map(|i| i.class_name.to_string());
         let mut guard = 0;
         while let Some(cn) = cur {
             guard += 1;
@@ -3933,7 +3930,7 @@ impl Simulator {
                 .heap
                 .get(sub)
                 .and_then(|o| o.as_ref())
-                .map(|i| i.class_name.clone())
+                .map(|i| i.class_name.to_string())
             else {
                 continue;
             };
@@ -3968,7 +3965,7 @@ impl Simulator {
                 self.heap
                     .get(sub)
                     .and_then(|o| o.as_ref())
-                    .map(|i| i.class_name.clone()),
+                    .map(|i| i.class_name.to_string()),
             );
             let mut ok = true;
             for item in &items {
@@ -4134,7 +4131,7 @@ impl Simulator {
         let mut m: HashMap<String, Value> = HashMap::default();
         for c in chain {
             for (pn, _) in &c.param_defaults {
-                if let Some(v) = instance.properties.get(pn) {
+                if let Some(v) = instance.get_unslotted_prop(pn) {
                     m.entry(pn.clone()).or_insert_with(|| v.clone());
                 }
             }
@@ -4180,7 +4177,7 @@ impl Simulator {
         let mut bound: HashSet<&str> = HashSet::default();
         for c in chain {
             for (pn, _) in &c.param_defaults {
-                if let Some(v) = instance.properties.get(pn)
+                if let Some(v) = instance.get_unslotted_prop(pn)
                     && bound.insert(pn.as_str())
                 {
                     overrides.insert(pn.clone(), v.clone());
@@ -4217,10 +4214,8 @@ impl Simulator {
         if cdef.param_sized_props.is_empty() || !cdef.param_sized_props.contains_key(prop) {
             return default;
         }
-        self.module
-            .arrays
-            .get(format!("{}#{}", handle, prop).as_str())
-            .map(|&(lo, hi, _)| (lo, hi))
+        self.array_bounds_opt(format!("{}#{}", handle, prop).as_str())
+            .map(|(lo, hi, _)| (lo, hi))
             .unwrap_or(default)
     }
 
@@ -4236,13 +4231,11 @@ impl Simulator {
             return None;
         }
         let scoped = format!("{}#{}", handle, prop);
-        if let Some(&(a, b, _)) = self.module.arrays_2d.get(scoped.as_str()) {
+        if let Some((a, b, _)) = self.array_2d_opt(scoped.as_str()) {
             return Some(vec![a, b]);
         }
-        self.module
-            .arrays_nd
-            .get(scoped.as_str())
-            .map(|(sh, _)| sh.clone())
+        self.array_nd_opt(scoped.as_str())
+            .map(|(sh, _)| sh.to_vec())
     }
 
     pub(super) fn respec_member_elem_widths(
@@ -4250,7 +4243,67 @@ impl Simulator {
         handle: usize,
         chain: &[std::sync::Arc<crate::compiler::elaborate::ElaboratedClass>],
     ) {
-        for cdef in chain {
+        for (ci, cdef) in chain.iter().enumerate() {
+            for prop in cdef.array_of_coll_properties.keys() {
+                let Some(inst) = self.heap.get(handle).and_then(|o| o.as_deref()) else {
+                    continue;
+                };
+                if !inst.extra_coll(prop).is_some_and(|ec| {
+                    matches!(ec.kind, Some(super::class_state::StructCollKind::Fixed))
+                }) {
+                    continue;
+                }
+                let updated_tail = self
+                    .class_prop_fixed_of_coll_parent(cdef, prop, inst, chain, ci)
+                    .map(|(_, t)| t);
+                let new_w = self
+                    .spec_member_elem_width(cdef, handle, prop)
+                    .filter(|&w| w > 0);
+                if let Some(inst) = self.heap.get_mut(handle).and_then(|o| o.as_deref_mut())
+                    && let Some(ec) = inst.extra_coll_mut(prop)
+                {
+                    if let Some(w) = new_w {
+                        ec.elem_width = w;
+                    }
+                    if let Some(tail_levels) = updated_tail {
+                        Self::apply_extra_tail_levels(ec, tail_levels);
+                    }
+                }
+            }
+            for prop in cdef.queue_properties.keys() {
+                let Some(inst) = self.heap.get(handle).and_then(|o| o.as_deref()) else {
+                    continue;
+                };
+                if !inst.extra_coll(prop).is_some_and(|ec| {
+                    ec.rows_external
+                        && !ec.tail_levels.is_empty()
+                        && matches!(
+                            ec.kind,
+                            Some(
+                                super::class_state::StructCollKind::Dynamic
+                                    | super::class_state::StructCollKind::Queue
+                            )
+                        )
+                }) {
+                    continue;
+                }
+                let updated_tail = self
+                    .class_prop_dyn_of_coll_parent(cdef, prop, inst, chain, ci)
+                    .map(|(_, t)| t);
+                let new_w = self
+                    .spec_member_elem_width(cdef, handle, prop)
+                    .filter(|&w| w > 0);
+                if let Some(inst) = self.heap.get_mut(handle).and_then(|o| o.as_deref_mut())
+                    && let Some(ec) = inst.extra_coll_mut(prop)
+                {
+                    if let Some(w) = new_w {
+                        ec.elem_width = w;
+                    }
+                    if let Some(tail_levels) = updated_tail {
+                        Self::apply_extra_tail_levels(ec, tail_levels);
+                    }
+                }
+            }
             // §8.25: the default specialization and an explicit binding can
             // have equal widths but different state domains (int/integer).
             for (prop, sig) in &cdef.properties {
@@ -4291,7 +4344,7 @@ impl Simulator {
                     };
                     v.is_signed = sig.is_signed;
                     if let Some(Some(inst)) = self.heap.get_mut(handle) {
-                        inst.properties.insert(prop.clone(), v);
+                        inst.write_prop(&prop, v);
                     }
                     continue;
                 }
@@ -4309,7 +4362,7 @@ impl Simulator {
                     };
                     v.is_signed = self.class_prop_signed_of(handle, prop);
                     if let Some(Some(inst)) = self.heap.get_mut(handle) {
-                        inst.properties.insert(prop.clone(), v);
+                        inst.write_prop(&prop, v);
                     }
                 } else if let Some(su) = self
                     .class_prop_struct(handle, prop)
@@ -4319,6 +4372,17 @@ impl Simulator {
                 }
             }
             for (prop, &(lo, hi, _)) in &cdef.array_properties {
+                if self
+                    .heap
+                    .get(handle)
+                    .and_then(|o| o.as_deref())
+                    .and_then(|inst| inst.extra_coll(prop))
+                    .is_some_and(|ec| {
+                        matches!(ec.kind, Some(super::class_state::StructCollKind::Fixed))
+                    })
+                {
+                    continue;
+                }
                 let Some(w) = self.spec_member_elem_width(cdef, handle, prop) else {
                     continue;
                 };
@@ -4327,7 +4391,7 @@ impl Simulator {
                 }
                 let (lo, hi) = self.inst_fixed_bounds(cdef, handle, prop, (lo, hi));
                 let scoped = format!("{}#{}", handle, prop);
-                class_metadata!(self.module.arrays, insert(scoped.clone(), (lo, hi, w)));
+                self.module.arrays.insert(scoped.clone(), (lo, hi, w));
                 // §6.8: x for a 4-state element type.
                 let fill = self.class_bound_array_fill(cdef, handle, prop, w);
                 let su = self
@@ -4339,13 +4403,46 @@ impl Simulator {
                     if !shared_width {
                         self.widths.insert(en.clone(), w);
                     }
-                    self.signals.insert(en, fill.clone());
+                    self.sig_insert(en, fill.clone());
                     if let Some(su) = &su {
                         self.seed_class_struct_cells(handle, &format!("{}[{}]", prop, i), su);
                     }
                 }
             }
             for (prop, (shape, _)) in &cdef.array_nd_properties {
+                if self
+                    .heap
+                    .get(handle)
+                    .and_then(|o| o.as_deref())
+                    .and_then(|inst| inst.extra_coll(prop))
+                    .is_some_and(|ec| {
+                        matches!(ec.kind, Some(super::class_state::StructCollKind::Fixed))
+                    })
+                {
+                    continue;
+                }
+                if self
+                    .heap
+                    .get(handle)
+                    .and_then(|o| o.as_deref())
+                    .and_then(|inst| inst.extra_fixed_scalar(prop))
+                    .is_some()
+                {
+                    if let Some(w) = self.spec_member_elem_width(cdef, handle, prop).filter(|&w| w > 0) {
+                        let fill = self.class_bound_array_fill(cdef, handle, prop, w);
+                        if let Some(ec) = self
+                            .heap
+                            .get_mut(handle)
+                            .and_then(|o| o.as_deref_mut())
+                            .and_then(|inst| inst.extra_fixed_scalar_mut(prop))
+                        {
+                            ec.elem_width = w;
+                            ec.fixed_fill = Some(fill);
+                            ec.data = super::class_state::ObjectCollection::Empty;
+                        }
+                    }
+                    continue;
+                }
                 let Some(w) = self.spec_member_elem_width(cdef, handle, prop) else {
                     continue;
                 };
@@ -4367,8 +4464,8 @@ impl Simulator {
                     .filter(|su| Self::spreads_member_wise(su));
                 for suffix in Self::nd_index_suffixes(shape) {
                     let en = format!("{}{}", scoped, suffix);
-                    if self.widths.contains_key(&en) {
-                        self.signals.insert(en.clone(), fill.clone());
+                    if self.width_contains_key(&en) {
+                        self.sig_insert(en.clone(), fill.clone());
                         self.widths.insert(en, w);
                         if let Some(su) = &su {
                             self.seed_class_struct_cells(
@@ -4381,6 +4478,19 @@ impl Simulator {
                 }
             }
             for (prop, &(width, _)) in &cdef.queue_properties {
+                let root = prop.split('[').next().unwrap_or(prop);
+                if self
+                    .heap
+                    .get(handle)
+                    .and_then(|o| o.as_deref())
+                    .and_then(|inst| inst.extra_coll(root))
+                    .is_some_and(|ec| {
+                        matches!(ec.kind, Some(super::class_state::StructCollKind::Fixed))
+                            || (ec.rows_external && !ec.tail_levels.is_empty())
+                    })
+                {
+                    continue;
+                }
                 let Some(w) = self.spec_member_elem_width(cdef, handle, prop) else {
                     continue;
                 };
@@ -4390,6 +4500,18 @@ impl Simulator {
                 let scoped = format!("{}#{}", handle, prop);
                 if let Some(e) = self.module.arrays.get_mut(&scoped) {
                     e.2 = w;
+                } else if let Some(inst) = self.heap.get_mut(handle).and_then(|o| o.as_deref_mut())
+                    && let Some(ec) = inst.extra_coll_mut(prop)
+                    && matches!(
+                        ec.kind,
+                        Some(super::class_state::StructCollKind::Queue)
+                            | Some(super::class_state::StructCollKind::Dynamic)
+                    )
+                {
+                    // §8.25: a value-parameter-sized element width recovers
+                    // after `heap.place`; reflect it on the routed `extra`
+                    // collection.
+                    ec.elem_width = w;
                 }
             }
         }
@@ -4465,17 +4587,28 @@ impl Simulator {
             Some(DataType::IntegerVector { .. } | DataType::IntegerAtom { .. }) => {
                 return Some((ps.width, ps.is_signed)).filter(|(w, _)| *w > 0);
             }
+            // §7.2.1, §5.7.1: a packed struct or union (named or anonymous)
+            // of a class without parameters has the width it was elaborated
+            // with; an unsized fill (`st = '1;`) takes it. Kept as given, a
+            // fill stored one bit and the members read through `C::st` past
+            // it.
+            Some(dt @ (DataType::Struct(_) | DataType::TypeReference { .. }))
+                if cd.param_order.is_empty()
+                    && matches!(
+                        super::elaborate::resolve_typedef_chain(dt, &self.module.typedef_types),
+                        DataType::Struct(su) if su.packed
+                    ) =>
+            {
+                return Some((ps.width, ps.is_signed)).filter(|(w, _)| *w > 0);
+            }
             _ => return None,
         };
         // Value parameters in declaration order: the signature's argument,
         // else the default evaluated against the parameters before it.
         let mut params: HashMap<String, Value> = HashMap::default();
         for (pname, pdefault) in &cd.param_defaults {
-            let v = match arg_of(pname).and_then(|a| Self::parse_spec_number(&a)) {
-                Some(lit) => {
-                    let e = Expression::new(ExprKind::Number(lit), crate::ast::Span::dummy());
-                    crate::elaborate::const_eval_i64_with_params(&e, None)
-                }
+            let v = match arg_of(pname).and_then(|a| self.spec_number_i64(&a)) {
+                Some(n) => Some(n),
                 None => pdefault
                     .as_ref()
                     .and_then(|e| crate::elaborate::const_eval_i64_with_params(e, Some(&params))),

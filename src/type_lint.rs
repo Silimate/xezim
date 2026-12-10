@@ -90,6 +90,13 @@ enum Ty {
     Null,
     Void,
     Struct(Rc<StructTy>),
+    /// §7.4.1: a packed array of enums or packed structs. As a whole it is
+    /// an integral vector (`flat`); selecting one element (§7.4.4) gives the
+    /// element type, here one dimension in.
+    PackedArray {
+        bits: Option<u64>,
+        elem: Box<Ty>,
+    },
     /// Unpacked dimensions, outermost first, around a non-unpacked element.
     Unpacked {
         dims: Vec<Dim>,
@@ -168,14 +175,25 @@ impl Ty {
     /// array can never take implicitly.
     fn is_packed_value(&self) -> bool {
         match self {
-            Ty::Int { .. } | Ty::Enum { .. } => true,
+            Ty::Int { .. } | Ty::Enum { .. } | Ty::PackedArray { .. } => true,
             Ty::Struct(s) => s.packed,
             _ => false,
         }
     }
 
+    /// The type as a whole value: a packed array of enums or structs is a
+    /// 4-state integral vector (§7.4.1); only an element select keeps the
+    /// element type (`index_ty`).
+    fn flat(&self) -> std::borrow::Cow<'_, Ty> {
+        match self {
+            Ty::PackedArray { bits, .. } => std::borrow::Cow::Owned(Ty::int(*bits, false, true)),
+            t => std::borrow::Cow::Borrowed(t),
+        }
+    }
+
     fn describe(&self) -> String {
         match self {
+            Ty::PackedArray { .. } => self.flat().describe(),
             Ty::Int {
                 bits, signed, four, ..
             } => {
@@ -220,6 +238,34 @@ impl Ty {
             Ty::Unknown => "unknown".into(),
         }
     }
+}
+
+/// Separator between a class's base name and its `#(...)` specialization
+/// signature in a tagged `Ty::Class` (§8.25). Distinct specializations of
+/// one class are distinct handle types for assignment (§8.25 / §8.15). The
+/// separator cannot occur in an SV identifier.
+const SPEC_TAG: &str = "#<";
+
+/// Strip a `#(...)`-style specialization suffix from a class type name
+/// (`C#<1>` → `C`); bare names pass through unchanged (§8.25).
+fn class_base(n: &str) -> &str {
+    match n.find(SPEC_TAG) {
+        Some(i) => &n[..i],
+        None => n,
+    }
+}
+
+/// `n` names a DIFFERENT EXPLICIT `#(...)` specialization of the same base
+/// class (the LHS target `n` carries a specialization tag).
+fn is_tagged_class(n: &str) -> bool {
+    n.contains(SPEC_TAG)
+}
+
+/// The specialization signature text a tagged `C#<...>` carries (`C#<1>` →
+/// `Some("1")`); `None` for a bare (un-specialized) class name.
+fn class_tag_sig(n: &str) -> Option<&str> {
+    let i = n.find(SPEC_TAG)?;
+    n[i + SPEC_TAG.len()..].strip_suffix('>')
 }
 
 /// Wrap `base` in unpacked dimensions (outermost first).
@@ -315,6 +361,20 @@ fn packed_bits(dims: &[PackedDimension]) -> Option<u64> {
     Some(bits)
 }
 
+/// `elem` wrapped in packed `dims` (outermost first), one `PackedArray`
+/// level per dimension.
+fn packed_array(elem: Ty, dims: &[PackedDimension]) -> Ty {
+    let mut t = elem;
+    for d in dims.iter().rev() {
+        let bits = ty_packed_bits(&t).zip(packed_bits(std::slice::from_ref(d)));
+        t = Ty::PackedArray {
+            bits: bits.and_then(|(a, b)| a.checked_mul(b)),
+            elem: Box::new(t),
+        };
+    }
+    t
+}
+
 struct Sig {
     ret: Ty,
     ports: Vec<PortSig>,
@@ -341,6 +401,8 @@ struct ClassInfo {
     /// Other member names: constraints, covergroups, nested classes,
     /// parameters and enum literals declared in the class scope.
     others: HashSet<String>,
+    /// Class-body `parameter` / `localparam` names (never assignable through a handle).
+    const_params: HashSet<String>,
     /// Holds a member this pass cannot name (a ranged enum literal).
     open: bool,
 }
@@ -349,6 +411,20 @@ struct ClassInfo {
 struct ClassParam {
     name: String,
     is_type: bool,
+    /// Whether the header `#(...)` parameter declares a default value (§8.25
+    /// / §6.20.2). A parameter with no default is *required* — a bare use of
+    /// the parameterized class without `#(...)` override is illegal.
+    has_default: bool,
+    /// The declared default, used to resolve a bare (un-specialized) `C`
+    /// handle to its default specialization when checking §8.25 assignment
+    /// compatibility.
+    default: Option<ParamDefault>,
+}
+
+#[derive(Clone)]
+enum ParamDefault {
+    Data(Box<Expression>),
+    Type(Box<DataType>),
 }
 
 #[derive(Default)]
@@ -435,6 +511,13 @@ struct Ck<'a> {
     /// The concatenation being walked as an unpacked array concatenation
     /// (§10.10): the right-hand side of an assignment to an unpacked array.
     unpacked_concat: Option<Span>,
+    /// Pointer to the `expr` head of an enclosing `ExprKind::WithClause`.
+    with_head: Option<usize>,
+    /// Pointer to the `func` expression of an enclosing `ExprKind::Call`.
+    call_func: Option<usize>,
+    /// Packages a check actually read (`self.env.packages`), so Phase 1 can skip
+    /// re-running packages that never depend on other packages.
+    read_packages: std::cell::Cell<bool>,
     errs: Vec<String>,
 }
 
@@ -461,6 +544,9 @@ impl<'a> Ck<'a> {
             gen_reach: None,
             body_depth: usize::MAX,
             unpacked_concat: None,
+            with_head: None,
+            call_func: None,
+            read_packages: std::cell::Cell::new(false),
             errs: Vec::new(),
         }
     }
@@ -527,11 +613,11 @@ impl<'a> Ck<'a> {
     }
 
     fn is_class_name(&self, n: &str) -> bool {
-        self.env.class_names.get(n) == Some(&1)
+        self.env.class_names.get(class_base(n)) == Some(&1)
     }
 
     fn class(&self, n: &str) -> Option<&Rc<ClassInfo>> {
-        self.env.classes.get(n).and_then(|c| c.as_ref())
+        self.env.classes.get(class_base(n)).and_then(|c| c.as_ref())
     }
 
     // ---- types -------------------------------------------------------------
@@ -658,11 +744,35 @@ impl<'a> Ck<'a> {
                 type_args,
                 span,
             } => {
-                self.check_class_type_args(&name.name.name, type_args);
-                if !type_args.is_empty() {
-                    return Ty::Unknown;
-                }
                 let n = name.name.name.as_str();
+                if n == "weak_reference"
+                    && (name.scopes.is_empty()
+                        || (name.scopes.len() == 1 && name.scopes[0].name.name == "std"))
+                {
+                    self.check_weak_reference_type_args(*span, type_args);
+                    let ty = if type_args.is_empty() {
+                        Ty::Class("weak_reference".into())
+                    } else {
+                        Ty::Class(
+                            format!("weak_reference{SPEC_TAG}{}>", self.spec_sig(type_args))
+                                .into(),
+                        )
+                    };
+                    return if dimensions.is_empty() {
+                        ty
+                    } else {
+                        self.resolve_packed_dims_on_ref(n, &ty, dimensions, *span)
+                    };
+                }
+                let lookup = if name.has_scope() {
+                    let mut path: Vec<String> =
+                        name.scopes.iter().map(|s| s.name.name.clone()).collect();
+                    path.push(n.to_string());
+                    path.join("::")
+                } else {
+                    n.to_string()
+                };
+                self.check_class_type_args(&lookup, type_args, true);
                 let base = if name.has_scope() || n.contains("::") {
                     let mut path: Vec<String> =
                         name.scopes.iter().map(|s| s.name.name.clone()).collect();
@@ -675,6 +785,20 @@ impl<'a> Ck<'a> {
                 } else {
                     Ty::Unknown
                 };
+                if !type_args.is_empty() {
+                    // §8.25: a specialized class name is a distinct handle
+                    // type. Tag it with its `#(...)` argument signature so
+                    // assigning between distinct specializations is flagged;
+                    // `class()`/`class_base()` strip the tag for lookup.
+                    return match &base {
+                        Ty::Class(cn) if dimensions.is_empty() && !is_tagged_class(cn) => {
+                            Ty::Class(
+                                format!("{cn}{SPEC_TAG}{}>", self.spec_sig(type_args)).into(),
+                            )
+                        }
+                        _ => Ty::Unknown,
+                    };
+                }
                 if dimensions.is_empty() {
                     base
                 } else {
@@ -716,16 +840,10 @@ impl<'a> Ck<'a> {
                 let bits = inner_bits.zip(mult).and_then(|(a, b)| a.checked_mul(b));
                 Ty::int(bits, *signed, *four)
             }
-            Ty::Struct(s) if s.packed => {
-                let mult = packed_bits(dimensions);
-                let bits = s.packed_bits.zip(mult).and_then(|(a, b)| a.checked_mul(b));
-                Ty::int(bits, false, true)
-            }
-            Ty::Enum { bits, .. } => {
-                let mult = packed_bits(dimensions);
-                let bits = bits.zip(mult).and_then(|(a, b)| a.checked_mul(b));
-                Ty::int(bits, false, true)
-            }
+            // §7.4.1, §7.4.4: an element of a packed array of enums or
+            // packed structs keeps its type; the array itself is integral.
+            Ty::Struct(s) if s.packed => packed_array(base.clone(), dimensions),
+            Ty::Enum { .. } | Ty::PackedArray { .. } => packed_array(base.clone(), dimensions),
             Ty::Unknown => Ty::Unknown,
             other => {
                 if self.seen.insert(span.start as usize) {
@@ -800,7 +918,7 @@ impl<'a> Ck<'a> {
                         };
                     }
                 }
-                let kty = self.resolve(dt);
+                let kty = self.resolve(dt).flat().into_owned();
                 let key = match kty {
                     Ty::Str => Some(AssocKey::Str),
                     Ty::Int {
@@ -882,6 +1000,11 @@ impl<'a> Ck<'a> {
             Some(b) => top.bases.insert(td.name.name.clone(), b),
             None => top.bases.remove(&td.name.name),
         };
+    }
+
+    fn declare_nettype(&mut self, nt: &xezim_core::ast::decl::NettypeDeclaration) {
+        let t = self.resolve(&nt.data_type);
+        self.top().types.insert(nt.name.name.clone(), t);
     }
 
     fn base_kind(&self, td: &TypedefDeclaration) -> Option<BaseKind> {
@@ -1156,6 +1279,7 @@ impl<'a> Ck<'a> {
     }
 
     fn declare_import(&mut self, imp: &ImportDeclaration) {
+        self.read_packages.set(true);
         let packages = self.env.packages;
         for it in &imp.items {
             let Some(p) = packages.get(&it.package.name) else {
@@ -1261,6 +1385,7 @@ impl<'a> Ck<'a> {
         for it in items {
             match it {
                 ModuleItem::TypedefDeclaration(td) => self.declare_typedef(td),
+                ModuleItem::NettypeDeclaration(nt) => self.declare_nettype(nt),
                 ModuleItem::ParameterDeclaration(pd) | ModuleItem::LocalparamDeclaration(pd) => {
                     self.declare_param(pd)
                 }
@@ -1378,6 +1503,7 @@ impl<'a> Ck<'a> {
         for it in &c.items {
             match it {
                 ClassItem::Typedef(td) => self.declare_typedef(td),
+                ClassItem::Nettype(nt) => self.declare_nettype(nt),
                 ClassItem::Parameter(pd) => self.declare_param(pd),
                 ClassItem::Import(imp) => self.declare_import(imp),
                 _ => {}
@@ -1386,6 +1512,7 @@ impl<'a> Ck<'a> {
         let mut props = HashMap::default();
         let mut methods = HashMap::default();
         let mut others = HashSet::default();
+        let mut const_params = HashSet::default();
         let mut open = false;
         for it in &c.items {
             match it {
@@ -1398,7 +1525,11 @@ impl<'a> Ck<'a> {
                 ClassItem::Class(n) => {
                     others.insert(n.name.name.clone());
                 }
-                ClassItem::Parameter(pd) => others.extend(param_names(pd)),
+                ClassItem::Parameter(pd) => {
+                    let pnames = param_names(pd);
+                    const_params.extend(pnames.iter().cloned());
+                    others.extend(pnames);
+                }
                 ClassItem::Typedef(td) => open |= enum_literals(&td.data_type, &mut others),
                 _ => {}
             }
@@ -1438,6 +1569,7 @@ impl<'a> Ck<'a> {
             types,
             methods,
             others,
+            const_params,
             open,
             params: c
                 .params
@@ -1448,6 +1580,8 @@ impl<'a> Ck<'a> {
                         .map(|a| ClassParam {
                             name: a.name.name.clone(),
                             is_type: false,
+                            has_default: a.init.is_some(),
+                            default: a.init.as_ref().map(|e| ParamDefault::Data(Box::new(e.clone()))),
                         })
                         .collect::<Vec<_>>(),
                     ParameterKind::Type { assignments } => assignments
@@ -1455,6 +1589,8 @@ impl<'a> Ck<'a> {
                         .map(|a| ClassParam {
                             name: a.name.name.clone(),
                             is_type: true,
+                            has_default: a.init.is_some(),
+                            default: a.init.as_ref().map(|d| ParamDefault::Type(Box::new(d.clone()))),
                         })
                         .collect(),
                 })
@@ -1462,15 +1598,128 @@ impl<'a> Ck<'a> {
         }
     }
 
-    /// §6.20.2/§8.25: a type actual must denote a declared type. A default
-    /// type is not a subtype bound, and omitted actuals may use defaults.
-    fn check_class_type_args(&mut self, name: &str, args: &[Expression]) {
+    /// §6.20.2/§8.3/§8.25: a type actual must denote a declared type, and a
+    /// non-parameterized class (including one with only class-body `parameter`
+    /// localparams) cannot be overridden with `#(...)`.
+    /// §8.30.1: `std::weak_reference#(type T)` requires `T` to be a class type.
+    fn check_weak_reference_type_args(&mut self, span: Span, args: &[Expression]) {
         if args.is_empty() {
+            if self.seen.insert(span.start as usize) {
+                self.report(
+                    span,
+                    "weak_reference requires a class type parameter (IEEE 1800-2023 §8.30.1)"
+                        .to_string(),
+                );
+            }
+            return;
+        }
+        if args.len() != 1 {
+            if self.seen.insert(args[1].span.start as usize) {
+                self.report(
+                    args[1].span,
+                    "weak_reference takes exactly one type parameter (IEEE 1800-2023 §8.30.1)"
+                        .to_string(),
+                );
+            }
+            return;
+        }
+        let actual = match &args[0].kind {
+            ExprKind::NamedArg {
+                expr: Some(value), ..
+            } => value.as_ref(),
+            ExprKind::NamedArg { .. } => return,
+            _ => &args[0],
+        };
+        self.check_type_actual(actual);
+        let bad = match &actual.kind {
+            ExprKind::TypeLiteral(dt) => match dt.as_ref() {
+                DataType::TypeReference { name, .. } => {
+                    let leaf = &name.name.name;
+                    if name.scopes.is_empty() && self.enclosing_type_param(leaf) {
+                        false
+                    } else if leaf.starts_with("virtual ") {
+                        true
+                    } else {
+                        let resolved = self.resolve(dt);
+                        !matches!(resolved, Ty::Class(_) | Ty::Unknown)
+                    }
+                }
+                _ => true,
+            },
+            ExprKind::Ident(h) if h.root.is_none() && h.path.len() == 1 => {
+                let leaf = &h.path[0].name.name;
+                if self.enclosing_type_param(leaf) {
+                    false
+                } else {
+                    self.is_definite_nonclass_type(leaf) || leaf.starts_with("virtual ")
+                }
+            }
+            ExprKind::Ident(h) if h.root.is_none() && h.path.len() >= 2 => {
+                let names: Vec<String> = h.path.iter().map(|s| s.name.name.clone()).collect();
+                self.scoped_type(&names)
+                    .is_some_and(|t| !matches!(t, Ty::Class(_) | Ty::Unknown))
+            }
+            _ => true,
+        };
+        if bad && self.seen.insert(actual.span.start as usize) {
+            self.report(
+                actual.span,
+                "type parameter T of std::weak_reference#(T) must be a class type (IEEE 1800-2023 §8.30.1)"
+                    .to_string(),
+            );
+        }
+    }
+
+    fn check_class_type_args(&mut self, name: &str, args: &[Expression], reject_nonparam: bool) {
+        if args.is_empty() {
+            // §8.25: a bare `D` with a REQUIRED header parameter (no default,
+            // §6.20.2) must be specialized — `D obj;` is illegal until every
+            // such parameter is given a value. The reference simulator rejects
+            // it at elaboration (vsim-7039 "parameter 'p' has not been given a
+            // value"). Skip self-references (`D selfref;` inside `class D` is
+            // legal) and names that are themselves currently being bound.
+            if !reject_nonparam {
+                return;
+            }
+            let required = self
+                .class(name)
+                .into_iter()
+                .flat_map(|c| c.params.iter())
+                .find(|p| !p.has_default)
+                .map(|p| p.name.clone());
+            let Some(fp) = required else {
+                return;
+            };
+            if self.cur_class.as_deref() == Some(name) {
+                return;
+            }
+            self.report(
+                Span::new(0, 0),
+                format!(
+                    "parameterized class '{name}' has a required parameter '{fp}' with no \
+                     default; use '{name}#(...)' to supply it (IEEE 1800-2023 §8.25)"
+                ),
+            );
             return;
         }
         let Some(params) = self.class(name).map(|c| c.params.clone()) else {
             return;
         };
+        if params.is_empty() {
+            if reject_nonparam
+                && let Some(first) = args.first()
+                && self.seen.insert(first.span.start as usize)
+            {
+                self.report(
+                    first.span,
+                    format!(
+                        "class '{name}' has no parameter port list and cannot be specialized \
+                         with #(...) (IEEE 1800-2023 §8.3, §8.25)"
+                    ),
+                );
+            }
+            return;
+        }
         for (i, actual) in args.iter().enumerate() {
             let (param, actual) = match &actual.kind {
                 ExprKind::NamedArg {
@@ -1483,6 +1732,268 @@ impl<'a> Ck<'a> {
             if param.is_some_and(|p| p.is_type) {
                 self.check_type_actual(actual);
             }
+        }
+        self.check_extends_type_param(name, args, &params);
+    }
+
+    /// §8.25: `class D4 #(type P = int) extends P;` — extending a TYPE
+    /// PARAMETER is legal only when the parameter is bound to a class. A
+    /// specialization that binds it to a non-class type (`D4#(int)`) makes
+    /// the class extend a non-class type, which the reference simulator
+    /// rejects at elaboration (vsim-8223 "extends a non-class type"). Only
+    /// an EXPLICIT `#(...)` argument is checked — the generic default cannot
+    /// be read here (type_lint sees only the default's presence).
+    fn check_extends_type_param(
+        &mut self,
+        name: &str,
+        args: &[Expression],
+        params: &[ClassParam],
+    ) {
+        let Some(ci) = self.class(name) else {
+            return;
+        };
+        let Some(base) = ci.base.as_deref() else {
+            return;
+        };
+        // The extends target must be one of THIS class's own type parameters.
+        let Some(pidx) = params.iter().position(|p| p.name == base && p.is_type) else {
+            return;
+        };
+        // Find the bound the explicit argument gives this extends type param.
+        let bound_name = match args.get(pidx).map(|a| &a.kind) {
+            Some(ExprKind::NamedArg {
+                name: an,
+                expr: Some(value),
+            }) if an.name == base => self.type_arg_leaf(value),
+            Some(ExprKind::NamedArg { .. }) => None,
+            Some(kind) => self.type_arg_leaf_kind(kind),
+            None => None,
+        };
+        let Some(leaf) = bound_name else {
+            return;
+        };
+        // `leaf` is the argument's base identifier; verify it names a class.
+        // A leaf that names a TYPE PARAMETER of the enclosing class (e.g. `B`
+        // in `class w3 #(type B = derived_c) extends wrap_c #(B)`) is a
+        // DEFERRED binding — its eventual value decides legality, so it is
+        // not a non-class type here. A leaf that resolves (through a typedef)
+        // to a class, or that is an unknown name, is not a non-class type
+        // either.
+        if self.enclosing_type_param(&leaf) {
+            return;
+        }
+        if !self.is_definite_nonclass_type(&leaf) {
+            return;
+        }
+        let first = args
+            .get(pidx)
+            .map(|a| a.span)
+            .unwrap_or(Span::new(0, 0));
+        if self.seen.insert(first.start as usize) {
+            self.report(
+                first,
+                format!(
+                    "class '{name}' extends non-class type '{leaf}' (IEEE 1800-2023 §8.25)"
+                ),
+            );
+        }
+    }
+
+    /// Whether `leaf` is a DEFINITE non-class data type: no class, no
+    /// typedef-to-a-class, no deferred type parameter, no unknown — just a
+    /// primitive type keyword or a name that resolves to a non-class type.
+    fn is_definite_nonclass_type(&self, leaf: &str) -> bool {
+        // A typedef that resolves (through the scope stack) to a class is
+        // legal; a definitely-non-class resolved type is not. Unknown stays
+        // out (uncertain).
+        if let Some(t) = self.lookup_type(leaf) {
+            return !matches!(t, Ty::Class(_) | Ty::Unknown);
+        }
+        if self.is_class_name(leaf) {
+            return false;
+        }
+        matches!(
+            leaf,
+            "bit"
+                | "logic"
+                | "reg"
+                | "byte"
+                | "shortint"
+                | "int"
+                | "longint"
+                | "integer"
+                | "time"
+                | "shortreal"
+                | "real"
+                | "realtime"
+                | "string"
+                | "chandle"
+                | "event"
+                | "void"
+        )
+    }
+
+    /// Whether `n` is a deferred TYPE PARAMETER binding rather than a
+    /// concrete type: either a header `#(...)` type parameter of the current
+    /// class (declared as `Ty::Unknown` in the current scope) or of the
+    /// enclosing enumerated class.
+    fn enclosing_type_param(&mut self, n: &str) -> bool {
+        if self.top().types.get(n) == Some(&Ty::Unknown) {
+            return true;
+        }
+        self.cur_class
+            .as_deref()
+            .and_then(|c| self.class(c))
+            .is_some_and(|ci| ci.params.iter().any(|p| p.name == n))
+    }
+
+    /// §8.25: canonical text signature of a `#(...)` specialization's
+    /// arguments, used to tag a `Ty::Class` so distinct specializations of
+    /// one class are distinct handle types. Same concrete specs must render
+    /// identically (so `C#(1)` at every use site tags as `C#<1>`); the
+    /// renderer is value/text based, never span based.
+    fn spec_sig(&self, args: &[Expression]) -> String {
+        args.iter()
+            .map(|a| self.expr_sig(a))
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    fn expr_sig(&self, e: &Expression) -> String {
+        match &e.kind {
+            ExprKind::Number(n) => self.num_sig(n),
+            ExprKind::StringLiteral(s) => format!("\"{s}\""),
+            ExprKind::Ident(h) => {
+                let mut s = String::new();
+                for seg in &h.path {
+                    s.push_str(&seg.name.name);
+                }
+                s
+            }
+            ExprKind::TypeLiteral(dt) => self.datatype_sig(dt),
+            ExprKind::NamedArg { name, expr: Some(v) } => {
+                format!(".{}({})", name.name, self.expr_sig(v))
+            }
+            ExprKind::NamedArg { .. } => "?".into(),
+            ExprKind::Unary { op, operand } => {
+                format!("{op:?}{}", self.expr_sig(operand))
+            }
+            ExprKind::Binary { op, left, right } => format!(
+                "{} {op:?} {}",
+                self.expr_sig(left),
+                self.expr_sig(right)
+            ),
+            ExprKind::Paren(i) => format!("({})", self.expr_sig(i)),
+            _ => "?".into(),
+        }
+    }
+
+    fn num_sig(&self, n: &NumberLiteral) -> String {
+        match n {
+            NumberLiteral::Integer { value, size, .. } => match size {
+                Some(sz) => format!("{sz}'{value}"),
+                None => value.clone(),
+            },
+            NumberLiteral::Real(v) | NumberLiteral::Time(v) => format!("{v}"),
+            NumberLiteral::UnbasedUnsized(c) => c.to_string(),
+        }
+    }
+
+    fn datatype_sig(&self, dt: &DataType) -> String {
+        match dt {
+            DataType::IntegerVector {
+                kind,
+                signing,
+                dimensions,
+                ..
+            } => {
+                let mut s = format!("{kind:?}").to_lowercase();
+                if let Some(sg) = signing {
+                    s.push_str(&format!("{sg:?}").to_lowercase());
+                }
+                let _ = dimensions;
+                s
+            }
+            DataType::IntegerAtom { kind, signing, .. } => {
+                let mut s = format!("{kind:?}").to_lowercase();
+                if let Some(sg) = signing {
+                    s.push_str(&format!("{sg:?}").to_lowercase());
+                }
+                s
+            }
+            DataType::Real { kind, .. } => format!("{kind:?}").to_lowercase(),
+            DataType::Simple { kind, .. } => format!("{kind:?}").to_lowercase(),
+            DataType::TypeReference {
+                name, type_args, ..
+            } => {
+                let mut s = String::new();
+                for sc in &name.scopes {
+                    s.push_str(&sc.name.name);
+                    if !sc.type_args.is_empty() {
+                        s.push_str(&format!("{SPEC_TAG}{}", self.spec_sig(&sc.type_args)));
+                    }
+                    s.push_str("::");
+                }
+                s.push_str(&name.name.name);
+                if !type_args.is_empty() {
+                    s.push_str(&format!("{SPEC_TAG}{}", self.spec_sig(type_args)));
+                }
+                s
+            }
+            DataType::Void(_) => "void".into(),
+            DataType::Struct(_) => "struct".into(),
+            DataType::Enum(_) => "enum".into(),
+            DataType::Implicit { .. } => "implicit".into(),
+            DataType::Interface {
+                name, modport, ..
+            } => {
+                let mut s = name.name.clone();
+                if let Some(m) = modport {
+                    s.push_str(&format!(".{}", m.name));
+                }
+                s
+            }
+        }
+    }
+
+    /// The `#(...)` specialization signature a BARE (un-specialized) `C`
+    /// handle defaults to (§8.25: a bare `C` is `C#(defaults)`). `None` when
+    /// any header parameter lacks a renderable default (a required parameter
+    /// — illegal as a bare type anyway, cf. item 17a — or a complex default).
+    fn default_class_sig(&self, base: &str) -> Option<String> {
+        let ci = self.class(base)?;
+        let mut parts = Vec::new();
+        for p in &ci.params {
+            if !p.has_default {
+                return None;
+            }
+            match &p.default {
+                Some(ParamDefault::Data(e)) => parts.push(self.expr_sig(e)),
+                Some(ParamDefault::Type(dt)) => parts.push(self.datatype_sig(dt)),
+                None => return None,
+            }
+        }
+        Some(parts.join(","))
+    }
+
+    /// The base identifier a `#(...)` type argument names (`int`, `Parent`,
+    /// or `Parent#(8)` → `Parent`). Returns `None` for a non-ident argument.
+    fn type_arg_leaf(&self, arg: &Expression) -> Option<String> {
+        self.type_arg_leaf_kind(&arg.kind)
+    }
+
+    fn type_arg_leaf_kind(&self, kind: &ExprKind) -> Option<String> {
+        match kind {
+            ExprKind::Ident(h) if h.root.is_none() && h.path.len() == 1 => {
+                Some(h.path[0].name.name.clone())
+            }
+            ExprKind::TypeLiteral(dt) => match dt.as_ref() {
+                DataType::TypeReference { name, .. } if name.scopes.is_empty() => {
+                    Some(name.name.name.clone())
+                }
+                _ => None,
+            },
+            _ => None,
         }
     }
 
@@ -1531,13 +2042,17 @@ impl<'a> Ck<'a> {
                         | "mailbox"
                         | "semaphore"
                         | "process"
+                        | "weak_reference"
                 )
                 && self.lookup_type(n).is_none()
                 && !self.env.class_names.contains_key(n)
                 // SourceDefinition omits compilation-unit imports. A type
                 // provided by a package may be visible through one, so its
                 // visibility is uncertain here; only reject unknown names.
-                && !self.env.packages.values().any(|p| p.types.contains_key(n))
+                && !{
+                    self.read_packages.set(true);
+                    self.env.packages.values().any(|p| p.types.contains_key(n))
+                }
                 && self.seen.insert(actual.span.start as usize)
             {
                 self.report(
@@ -1569,23 +2084,54 @@ impl<'a> Ck<'a> {
         }
     }
 
+    /// Walk a class's ancestry without bailing on parameterized classes.
+    /// Returns `None` only when any class on the chain is unknown (e.g. a
+    /// type parameter base `extends T`) or cyclic.
+    fn class_chain_any(&self, name: &str) -> Option<Vec<(String, Rc<ClassInfo>)>> {
+        let pkg = name.split_once("::").map(|(p, _)| p);
+        let mut out = Vec::new();
+        let mut cur = name.to_string();
+        loop {
+            let ci = self.class(&cur)?.clone();
+            if out.len() > 64 {
+                return None;
+            }
+            let next = ci.base.clone();
+            out.push((cur, ci));
+            match next {
+                Some(b) => {
+                    cur = match pkg {
+                        Some(p)
+                            if !b.contains("::") && self.class(&format!("{p}::{b}")).is_some() =>
+                        {
+                            format!("{p}::{b}")
+                        }
+                        _ => b,
+                    };
+                }
+                None => return Some(out),
+            }
+        }
+    }
+
     /// §8.15: is class `sub` the class `sup` or derived from it?
     fn derives(&self, sub: &str, sup: &str) -> Option<bool> {
         let sup_ci = self.class(sup)?;
-        if sup_ci.param || sup_ci.interface {
+        if sup_ci.interface {
             return None;
         }
-        let chain = self.chain(sub)?;
-        let mut cur = sub.to_string();
-        for ci in &chain {
-            if cur == sup {
+        let chain = self.class_chain_any(sub)?;
+        let sup_short = class_base(sup).rsplit("::").next();
+        for (c, _) in &chain {
+            let cb = class_base(c);
+            if cb == class_base(sup)
+                || (sup_short.is_some_and(|s| cb.rsplit("::").next() == Some(s))
+                    && self.is_class_name(sup_short.unwrap()))
+            {
                 return Some(true);
             }
-            if let Some(b) = &ci.base {
-                cur = b.clone();
-            }
         }
-        Some(cur == sup)
+        Some(false)
     }
 
     fn class_prop(&self, class: &str, member: &str) -> Ty {
@@ -1628,6 +2174,9 @@ impl<'a> Ck<'a> {
         ];
         if BUILTIN.contains(&member) {
             return false;
+        }
+        if class_base(class) == "weak_reference" {
+            return !matches!(member, "get" | "clear" | "get_id");
         }
         let Some(chain) = self.chain(class) else {
             return false;
@@ -1871,6 +2420,20 @@ impl<'a> Ck<'a> {
     /// `Ident`/`MemberAccess` spelling a typedef, or a `TypeLiteral`. Used so
     /// the assignment checks can see an enum-typed cast result (§6.19.3).
     fn cast_target_ty(&self, target: &Expression) -> Ty {
+        if let ExprKind::TypeLiteral(dt) = &peel_parens(target).kind {
+            match dt.as_ref() {
+                DataType::Real { kind, .. } => {
+                    return Ty::Real {
+                        short: *kind == RealType::ShortReal,
+                    };
+                }
+                DataType::Simple {
+                    kind: SimpleType::String,
+                    ..
+                } => return Ty::Str,
+                _ => {}
+            }
+        }
         fn path(e: &Expression, out: &mut Vec<String>) -> bool {
             match &e.kind {
                 ExprKind::Paren(e) => path(e, out),
@@ -1911,6 +2474,14 @@ impl<'a> Ck<'a> {
         if !path(target, &mut names) {
             return Ty::Unknown;
         }
+        if let [single] = names.as_slice() {
+            match single.as_str() {
+                "real" | "realtime" => return Ty::Real { short: false },
+                "shortreal" => return Ty::Real { short: true },
+                "string" => return Ty::Str,
+                _ => {}
+            }
+        }
         self.scoped_type(&names).unwrap_or(Ty::Unknown)
     }
 
@@ -1929,9 +2500,16 @@ impl<'a> Ck<'a> {
             return self.lookup_type(leaf);
         }
         if scopes.len() == 1
+            && {
+                self.read_packages.set(true);
+                true
+            }
             && let Some(p) = self.env.packages.get(&scopes[0])
         {
-            return p.types.get(leaf).cloned();
+            return p.types.get(leaf).cloned().or_else(|| {
+                let qualified = format!("{}::{}", scopes[0], leaf);
+                self.class(&qualified).map(|_| Ty::Class(qualified.into()))
+            });
         }
         let qualified = scopes.join("::");
         let mut current = if self.class(&qualified).is_some() {
@@ -1971,6 +2549,7 @@ impl<'a> Ck<'a> {
                     Ty::Unpacked { dims, elem }
                 }
             }
+            Ty::PackedArray { elem, .. } => *elem,
             t if t.is_packed_value() => Ty::int(None, false, four_state(&t)),
             _ => Ty::Unknown,
         }
@@ -1995,7 +2574,31 @@ impl<'a> Ck<'a> {
     /// member of the class of handle `h`.
     fn check_struct_members(&mut self, e: &Expression) {
         let mut missing: Vec<(String, Option<Rc<str>>, Span)> = Vec::new();
+        let mut wr_specs: Vec<(Span, String)> = Vec::new();
         visit_expr(e, &mut |x| {
+            if let ExprKind::Specialization {
+                base,
+                type_args_text,
+                ..
+            } = &x.kind
+            {
+                let is_wr = match &base.kind {
+                    ExprKind::Ident(h) => {
+                        (h.path.len() == 1 && h.path[0].name.name == "weak_reference")
+                            || (h.path.len() == 2
+                                && h.path[0].name.name == "std"
+                                && h.path[1].name.name == "weak_reference")
+                    }
+                    ExprKind::MemberAccess { expr, member } => {
+                        member.name == "weak_reference"
+                            && matches!(&expr.kind, ExprKind::Ident(h) if h.path.len() == 1 && h.path[0].name.name == "std")
+                    }
+                    _ => false,
+                };
+                if is_wr {
+                    wr_specs.push((x.span, type_args_text.trim().to_string()));
+                }
+            }
             if self.check_parenthesized_field(x) {
                 return;
             }
@@ -2006,10 +2609,8 @@ impl<'a> Ck<'a> {
                     return;
                 }
                 ExprKind::MemberAccess { expr, member } => (self.ty_of(expr), vec![member]),
-                ExprKind::Ident(h)
-                    if h.root.is_none() && h.path.len() > 1 && h.path[0].selects.is_empty() =>
-                {
-                    let base = if h.path[0].name.name == "this" {
+                ExprKind::Ident(h) if h.root.is_none() && h.path.len() > 1 => {
+                    let mut base = if h.path[0].name.name == "this" {
                         match &self.cur_class {
                             Some(c) if !self.scoped_body => Ty::Class(c.as_str().into()),
                             _ => return,
@@ -2020,6 +2621,14 @@ impl<'a> Ck<'a> {
                             None => return,
                         }
                     };
+                    // §7.2, §7.4.4: a member of an element of a packed or
+                    // unpacked struct array (`tickets[0].m`).
+                    for sel in &h.path[0].selects {
+                        base = self.index_ty(base, sel);
+                    }
+                    if !h.path[0].selects.is_empty() && !matches!(base, Ty::Struct(_)) {
+                        return;
+                    }
                     (base, h.path[1..].iter().map(|s| &s.name).collect())
                 }
                 _ => return,
@@ -2044,6 +2653,22 @@ impl<'a> Ck<'a> {
                 t = self.member_ty(t, &m.name);
             }
         });
+        for (span, arg) in wr_specs {
+            let nonclass = !self.enclosing_type_param(&arg)
+                && (self.is_definite_nonclass_type(&arg)
+                    || arg.starts_with("virtual ")
+                    || arg
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_digit() || c == '\''));
+            if nonclass && self.seen.insert(span.start as usize) {
+                self.report(
+                    span,
+                    "type parameter T of std::weak_reference#(T) must be a class type (IEEE 1800-2023 §8.30.1)"
+                        .to_string(),
+                );
+            }
+        }
         for (m, class, span) in missing {
             let msg = match class {
                 Some(c) => format!(
@@ -2098,16 +2723,63 @@ impl<'a> Ck<'a> {
         false
     }
 
-    /// §6.20: a parameter, localparam, genvar or enum member is a constant and
-    /// cannot be assigned.
+    /// If `e` is `<handle>.<member>`, return `(class_name, member_name, member_span)`.
+    fn handle_member_of<'b>(&self, e: &'b Expression) -> Option<(String, &'b str, Span)> {
+        match &peel_parens(e).kind {
+            ExprKind::MemberAccess { expr, member } => match self.ty_of(expr) {
+                Ty::Class(cn) => Some((cn.to_string(), member.name.as_str(), member.span)),
+                _ => None,
+            },
+            ExprKind::Ident(h) if h.root.is_none() && h.path.len() >= 2 => {
+                let last = h.path.last()?;
+                let mut base = h.clone();
+                base.path.pop();
+                let base_ty = self.ty_of(&Expression::new(ExprKind::Ident(base), h.span));
+                match base_ty {
+                    Ty::Class(cn) => {
+                        Some((cn.to_string(), last.name.name.as_str(), last.name.span))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// §6.20/§8.5: a parameter, localparam, genvar or enum member is a constant
+    /// and cannot be assigned (including class parameters through a handle).
     fn check_target_is_variable(&mut self, lv: &Expression) {
         let mut cur = lv;
         loop {
+            while let ExprKind::Index { expr, .. }
+            | ExprKind::RangeSelect { expr, .. }
+            | ExprKind::Paren(expr) = &cur.kind
+            {
+                cur = expr;
+            }
+            if let Some((cn, member, span)) = self.handle_member_of(cur)
+                && let Some(chain) = self.class_chain_any(&cn)
+            {
+                for (_, ci) in &chain {
+                    if ci.props.contains_key(member) {
+                        break;
+                    }
+                    if ci.params.iter().any(|p| !p.is_type && p.name == member)
+                        || ci.const_params.contains(member)
+                    {
+                        self.report(
+                            span,
+                            format!(
+                                "cannot assign to class parameter '{member}' through a class \
+                                 handle (IEEE 1800-2023 §8.5, §6.20)"
+                            ),
+                        );
+                        return;
+                    }
+                }
+            }
             match &cur.kind {
-                ExprKind::Index { expr, .. }
-                | ExprKind::RangeSelect { expr, .. }
-                | ExprKind::MemberAccess { expr, .. }
-                | ExprKind::Paren(expr) => cur = expr,
+                ExprKind::MemberAccess { expr, .. } => cur = expr,
                 ExprKind::Concatenation(xs) => {
                     for x in xs {
                         self.check_target_is_variable(x);
@@ -2143,13 +2815,51 @@ impl<'a> Ck<'a> {
     /// `target = rhs` where `target` has type `lt`; `what` names the target
     /// (built only for a report).
     fn check_value(&mut self, lt: &Ty, rhs: &Expression, what: impl FnOnce() -> String) {
+        let lt = lt.flat();
+        let lt = &*lt;
         if is_new_call(rhs)
             && let Ty::Class(c) = lt
         {
             self.check_ctor_call(c, rhs);
         }
-        if let Some(c) = typed_new_class(rhs) {
-            self.check_ctor_call(c, rhs);
+        if let Some(c) = self.typed_new_class(rhs) {
+            self.check_ctor_call(&c, rhs);
+        }
+        // §8.12: `a = new src` — a shallow copy. The LHS must be a class
+        // handle and the source must be a class handle of an assignment-
+        // compatible type. Before, the source's type fell out of `ty_of` as
+        // Unknown, so unrelated classes (`A a = new b1`) and even a plain int
+        // (`int k = 1; a = new k`) were silently accepted, and the runtime
+        // shallow-copied whatever heap object sat at integer index `k`.
+        if let ExprKind::ShallowCopy { source } = &rhs.kind {
+            if matches!(lt, Ty::Class(_)) {
+                let rt = self.ty_of(peel_parens(source));
+                match &rt {
+                    Ty::Unknown => {}
+                    Ty::Class(_) => {
+                        if let Some(why) = self.incompatible(lt, &rt) {
+                            let what = what();
+                            self.report(
+                                source.span,
+                                format!(
+                                    "cannot shallow-copy {what} from a {} source: {why}",
+                                    rt.describe()
+                                ),
+                            );
+                        }
+                    }
+                    _ => {
+                        self.report(
+                            source.span,
+                            format!(
+                                "a shallow copy source must be a class handle, not {}",
+                                rt.describe()
+                            ),
+                        );
+                    }
+                }
+            }
+            return;
         }
         if is_new_call(rhs) {
             // §6.17: events are created by their declarations or aliased;
@@ -2218,11 +2928,21 @@ impl<'a> Ck<'a> {
             }
             return;
         }
-        let rt = match typed_new_class(rhs) {
-            Some(c) if self.is_class_name(c) => Ty::Class(c.into()),
+        let rt = match self.typed_new_class(rhs) {
+            Some(c) if self.class(&c).is_some() || self.is_class_name(&c) => Ty::Class(c.into()),
             Some(_) => return,
             // §7.6: `(x + 1)` is as scalar as `x + 1` to an unpacked array.
             None if matches!(lt, Ty::Unpacked { .. }) => self.ty_of(peel_parens(rhs)),
+            // §11.4.12, §6.19.3: a concatenation is an unsigned integral
+            // value, never of an enum type, whatever its operands are.
+            None if matches!(lt, Ty::Enum { .. })
+                && matches!(
+                    peel_parens(rhs).kind,
+                    ExprKind::Concatenation(_) | ExprKind::Replication { .. }
+                ) =>
+            {
+                Ty::int(None, false, true)
+            }
             None => self.ty_of(rhs),
         };
         if let Some(why) = self.incompatible(lt, &rt) {
@@ -2241,6 +2961,8 @@ impl<'a> Ck<'a> {
     /// Why a value of type `rt` cannot be assigned to type `lt` (None when it
     /// can, or when that is not certain).
     fn incompatible(&self, lt: &Ty, rt: &Ty) -> Option<String> {
+        let (lt, rt) = (lt.flat(), rt.flat());
+        let (lt, rt) = (&*lt, &*rt);
         if lt.is_packed_value() && matches!(rt, Ty::Unpacked { .. }) {
             return Some(
                 "a packed variable cannot be assigned an unpacked array (IEEE 1800-2023 §7.6)"
@@ -2254,7 +2976,7 @@ impl<'a> Ck<'a> {
                      cast (IEEE 1800-2017 §6.19.3)"
                         .into(),
                 ),
-                Ty::Int { .. } | Ty::Real { .. } => Some(
+                Ty::Int { .. } | Ty::Real { .. } | Ty::Struct(_) => Some(
                     "an enum takes only its own members, values of its own type, or an explicit \
                      cast (IEEE 1800-2017 §6.19.3)"
                         .into(),
@@ -2262,10 +2984,45 @@ impl<'a> Ck<'a> {
                 _ => None,
             },
             Ty::Class(a) => match rt {
-                Ty::Class(b) if self.derives(b, a) == Some(false) => Some(format!(
-                    "class {b} is not {a} or a class derived from it; a base-class handle \
-                     needs $cast (IEEE 1800-2017 §8.15)"
-                )),
+                Ty::Class(b) => {
+                    if a == b {
+                        // Identical base and specialization tag (or both bare).
+                        None
+                    } else if class_base(a) == class_base(b) {
+                        // Same base class, different effective specialization.
+                        // §8.25: a bare `C` handle is the DEFAULT specialization
+                        // (`C#(1)` when `C #(int W = 1)`), so a bare `C` and a
+                        // `C#(2)` handle have DIFFERENT types. Assigning between
+                        // them needs $cast. An unrenderable default (complex type
+                        // or a required parameter) fails open (accepts).
+                        let sa = class_tag_sig(a)
+                            .map(|s| s.to_string())
+                            .or_else(|| self.default_class_sig(class_base(a)));
+                        let sb = class_tag_sig(b)
+                            .map(|s| s.to_string())
+                            .or_else(|| self.default_class_sig(class_base(b)));
+                        match (sa, sb) {
+                            (Some(x), Some(y)) if x != y => {
+                                let ba = class_base(a);
+                                Some(format!(
+                                    "class {ba}#({x}) cannot be assigned from class \
+                                     {ba}#({y}); distinct specializations of a parameterized \
+                                     class need $cast (IEEE 1800-2017 §8.15)"
+                                ))
+                            }
+                            _ => None,
+                        }
+                    } else if self.derives(b, a) == Some(false) {
+                        Some(format!(
+                            "class {} is not {} or a class derived from it; a base-class handle \
+                             needs $cast (IEEE 1800-2017 §8.15)",
+                            class_base(b),
+                            class_base(a)
+                        ))
+                    } else {
+                        None
+                    }
+                }
                 _ => None,
             },
             Ty::Unpacked { dims: ld, elem: le } => match rt {
@@ -2550,12 +3307,19 @@ impl<'a> Ck<'a> {
 
     /// Walk `e`; `value` is false for a call made as a statement.
     fn walk_value(&mut self, e: &Expression, value: bool) {
+        let self_ptr = std::ptr::from_ref(e) as usize;
         match &e.kind {
             ExprKind::Call { func, args } => {
                 self.check_builtin_call(func, e.span);
+                if self.with_head != Some(self_ptr) {
+                    self.check_array_manip_call(e, value, None, e.span);
+                }
                 for a in args {
                     self.walk_value(a, true);
                 }
+                let saved_cf = self
+                    .call_func
+                    .replace(std::ptr::from_ref(peel_parens(func)) as usize);
                 match &func.kind {
                     ExprKind::Ident(h)
                         if h.root.is_none()
@@ -2574,8 +3338,10 @@ impl<'a> Ck<'a> {
                         let pkg = self.package_of(expr).unwrap_or_default();
                         let n = format!("{pkg}::{}", member.name);
                         if !self.check_package_member(pkg, &member.name, member.span) {
+                            self.call_func = saved_cf;
                             return;
                         }
+                        self.read_packages.set(true);
                         let scope = self.env.packages.get(pkg);
                         match scope.and_then(|p| p.subs.get(&member.name)) {
                             Some(Some(sig)) => {
@@ -2605,12 +3371,29 @@ impl<'a> Ck<'a> {
                     }
                     _ => {}
                 }
+                self.call_func = saved_cf;
             }
             ExprKind::AssignExpr { lvalue, rvalue } => {
                 self.walk_value(rvalue, true);
                 self.check_assign(lvalue, rvalue);
             }
-            ExprKind::Unary { operand, .. } => self.walk_value(operand, true),
+            ExprKind::Unary { op, operand } => {
+                // §6.19.4: an enum variable shall not have `++`/`--` applied
+                // without first casting or operating in an integral type.
+                if matches!(
+                    op,
+                    UnaryOp::PreIncr | UnaryOp::PostIncr | UnaryOp::PreDecr | UnaryOp::PostDecr
+                ) && let Ty::Enum { name, .. } = self.ty_of(operand)
+                {
+                    self.report(
+                        operand.span,
+                        format!(
+                            "increment/decrement operator cannot be applied to enum variable of type '{name}' (IEEE 1800-2023 §6.19.4)"
+                        ),
+                    );
+                }
+                self.walk_value(operand, true);
+            }
             ExprKind::Binary { left, right, .. } => {
                 self.walk_value(left, true);
                 self.walk_value(right, true);
@@ -2633,6 +3416,9 @@ impl<'a> Ck<'a> {
             }
             ExprKind::MemberAccess { expr, member } => {
                 self.check_parenthesized_field(e);
+                if self.with_head != Some(self_ptr) && self.call_func != Some(self_ptr) {
+                    self.check_array_manip_call(e, value, None, e.span);
+                }
                 match self.package_of(expr) {
                     Some(pkg) => {
                         self.check_package_member(pkg, &member.name, member.span);
@@ -2640,8 +3426,17 @@ impl<'a> Ck<'a> {
                     None => self.walk_value(expr, true),
                 }
             }
+            ExprKind::Ident(_) => {
+                if self.with_head != Some(self_ptr) && self.call_func != Some(self_ptr) {
+                    self.check_array_manip_call(e, value, None, e.span);
+                }
+            }
             ExprKind::WithClause { expr, filter } => {
-                self.walk_value(expr, true);
+                self.check_array_manip_call(expr, value, Some(filter), e.span);
+                let head_ptr = std::ptr::from_ref(peel_parens(expr)) as usize;
+                let saved_wh = self.with_head.replace(head_ptr);
+                self.walk_value(expr, value);
+                self.with_head = saved_wh;
                 self.walk_value(filter, true);
                 self.check_wildcard_with_clause(expr, filter, e.span);
             }
@@ -2810,11 +3605,227 @@ impl<'a> Ck<'a> {
                     | "and"
                     | "or"
                     | "xor"
+                    | "map"
             ),
             _ => false,
         };
         if invalid && self.seen.insert(span.start as usize) {
             self.report(span, format!("method '{method}' is not defined for {} (IEEE 1800-2017 §15.5.3, §7.10.2, §7.12)", receiver.describe()));
+        }
+    }
+
+    /// §7.12–§7.12.5 array manipulation method compile-time legality checks:
+    /// - `find*` and `map` require a `with` clause;
+    /// - `reverse` and `shuffle` forbid a `with` clause and arguments;
+    /// - iterator arguments require a `with` clause;
+    /// - ordering methods (`sort`, `rsort`, `reverse`, `shuffle`) are illegal
+    ///   on associative arrays and cannot be used in an expression (void);
+    /// - reduction methods (`sum`, `product`, `and`, `or`, `xor`) cannot
+    ///   reduce `string` values, and bitwise reductions (`and`, `or`, `xor`)
+    ///   cannot reduce `real` values.
+    fn check_array_manip_call(
+        &mut self,
+        call_expr: &Expression,
+        value: bool,
+        filter: Option<&Expression>,
+        span: Span,
+    ) {
+        let call = peel_parens(call_expr);
+        let (target, args): (&Expression, &[Expression]) = match &call.kind {
+            ExprKind::Call { func, args } => (peel_parens(func), args.as_slice()),
+            ExprKind::MemberAccess { .. } | ExprKind::Ident(_) => (call, &[]),
+            _ => return,
+        };
+        let (receiver_ty, method) = match &target.kind {
+            ExprKind::MemberAccess { expr, member } => (self.ty_of(expr), member.name.as_str()),
+            ExprKind::Ident(h)
+                if h.root.is_none()
+                    && h.path.len() >= 2
+                    && h.path.last().is_some_and(|s| s.selects.is_empty()) =>
+            {
+                let mut base = h.clone();
+                let m = h.path.last().unwrap().name.name.as_str();
+                base.path.pop();
+                (
+                    self.ty_of(&Expression::new(ExprKind::Ident(base), target.span)),
+                    m,
+                )
+            }
+            _ => return,
+        };
+        let Ty::Unpacked { dims, elem } = &receiver_ty else {
+            return;
+        };
+        let is_manip = matches!(
+            method,
+            "find"
+                | "find_index"
+                | "find_first"
+                | "find_first_index"
+                | "find_last"
+                | "find_last_index"
+                | "min"
+                | "max"
+                | "unique"
+                | "unique_index"
+                | "reverse"
+                | "sort"
+                | "rsort"
+                | "shuffle"
+                | "sum"
+                | "product"
+                | "and"
+                | "or"
+                | "xor"
+                | "map"
+        );
+        if !is_manip {
+            return;
+        }
+        if matches!(
+            method,
+            "find"
+                | "find_index"
+                | "find_first"
+                | "find_first_index"
+                | "find_last"
+                | "find_last_index"
+                | "map"
+        ) && filter.is_none()
+        {
+            if self.seen.insert(span.start as usize) {
+                self.report(
+                    span,
+                    format!(
+                        "array method '{method}' requires a 'with' clause (IEEE 1800-2023 §7.12)"
+                    ),
+                );
+            }
+            return;
+        }
+        if matches!(method, "reverse" | "shuffle") {
+            if filter.is_some() {
+                if self.seen.insert(span.start as usize) {
+                    self.report(
+                        span,
+                        format!(
+                            "array ordering method '{method}' cannot be used with a 'with' clause \
+                             (IEEE 1800-2023 §7.12.2)"
+                        ),
+                    );
+                }
+                return;
+            }
+            if !args.is_empty() {
+                if self.seen.insert(span.start as usize) {
+                    self.report(
+                        span,
+                        format!(
+                            "array ordering method '{method}' does not accept arguments \
+                             (IEEE 1800-2023 §7.12.2)"
+                        ),
+                    );
+                }
+                return;
+            }
+        }
+        if !args.is_empty() && filter.is_none() {
+            if self.seen.insert(span.start as usize) {
+                self.report(
+                    span,
+                    format!(
+                        "array method '{method}' iterator argument requires a 'with' clause \
+                         (IEEE 1800-2023 §7.12)"
+                    ),
+                );
+            }
+            return;
+        }
+        if matches!(method, "sort" | "rsort" | "reverse" | "shuffle") {
+            if matches!(dims.first(), Some(Dim::Assoc(_))) {
+                if self.seen.insert(span.start as usize) {
+                    self.report(
+                        span,
+                        format!(
+                            "array ordering method '{method}' is not allowed on an associative array \
+                             (IEEE 1800-2023 §7.12.2)"
+                        ),
+                    );
+                }
+                return;
+            }
+            if value {
+                if self.seen.insert(span.start as usize) {
+                    self.report(
+                        span,
+                        format!(
+                            "void array method '{method}' cannot be used in an expression \
+                             (IEEE 1800-2023 §7.12.2)"
+                        ),
+                    );
+                }
+                return;
+            }
+        }
+        if matches!(method, "sum" | "product" | "and" | "or" | "xor") {
+            let red_ty = if let Some(f) = filter {
+                let iter_name = args
+                    .first()
+                    .and_then(|a| match &a.kind {
+                        ExprKind::Ident(h)
+                            if h.root.is_none()
+                                && h.path.len() == 1
+                                && h.path[0].selects.is_empty() =>
+                        {
+                            Some(h.path[0].name.name.as_str())
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or("item");
+                let iter_ty = if dims.len() == 1 {
+                    (**elem).clone()
+                } else {
+                    Ty::Unpacked {
+                        dims: dims[1..].to_vec(),
+                        elem: elem.clone(),
+                    }
+                };
+                self.push();
+                self.declare_value(iter_name, iter_ty);
+                let ft = self.ty_of(f);
+                self.pop();
+                ft
+            } else if dims.len() == 1 || dims.iter().all(|d| matches!(d, Dim::Fixed { .. })) {
+                (**elem).clone()
+            } else {
+                Ty::Unknown
+            };
+            let is_str = matches!(red_ty, Ty::Str)
+                || filter.is_some_and(|f| matches!(peel_parens(f).kind, ExprKind::StringLiteral(_)));
+            if is_str {
+                if self.seen.insert(span.start as usize) {
+                    self.report(
+                        span,
+                        format!(
+                            "array reduction method '{method}' cannot reduce 'string' values \
+                             (IEEE 1800-2023 §7.12.3)"
+                        ),
+                    );
+                }
+                return;
+            }
+            if matches!(method, "and" | "or" | "xor") && matches!(red_ty, Ty::Real { .. }) {
+                if self.seen.insert(span.start as usize) {
+                    self.report(
+                        span,
+                        format!(
+                            "bitwise array reduction method '{method}' cannot reduce real values \
+                             (IEEE 1800-2023 §7.12.3)"
+                        ),
+                    );
+                }
+                return;
+            }
         }
     }
 
@@ -3526,6 +4537,31 @@ impl<'a> Ck<'a> {
                             .into(),
                     ));
                 }
+                // §8.5: accessing a type parameter or typedef through an object
+                // handle (`v.T'(x)`) is illegal.
+                if matches!(name.as_str(), "$__xz_named_cast" | "$__xz_size_cast")
+                    && let Some(target) = args.first()
+                    && let Some((cn, member, span)) = self.handle_member_of(target)
+                    && let Some(chain) = self.class_chain_any(&cn)
+                {
+                    for (_, ci) in &chain {
+                        if ci.props.contains_key(member) {
+                            break;
+                        }
+                        if ci.params.iter().any(|p| p.is_type && p.name == member)
+                            || ci.types.contains_key(member)
+                        {
+                            out.push((
+                                span,
+                                format!(
+                                    "cannot access type parameter or typedef '{member}' through \
+                                     an object handle (IEEE 1800-2023 §8.5)"
+                                ),
+                            ));
+                            break;
+                        }
+                    }
+                }
                 if matches!(name.as_str(), "$signed" | "$unsigned")
                     && args
                         .first()
@@ -3543,19 +4579,60 @@ impl<'a> Ck<'a> {
                     self.operand_errors(a, false, out);
                 }
             }
-            ExprKind::Unary { operand, .. } => {
-                if matches!(self.ty_of(operand), Ty::Unpacked { .. }) {
+            ExprKind::Unary { op, operand } => {
+                let ot = self.ty_of(operand);
+                if matches!(op, UnaryOp::LogNot) && matches!(ot, Ty::Event) {
+                    out.push((
+                        operand.span,
+                        "an event cannot be used as an operand of '!' \
+                         (IEEE 1800-2023 §6.17, §11.4.7)"
+                            .into(),
+                    ));
+                }
+                if matches!(ot, Ty::Unpacked { .. }) {
                     out.push((
                         e.span,
                         "unary operator cannot be applied to an unpacked array operand \
                          (IEEE 1800-2023 §7.4, §11.3)"
                             .into(),
                     ));
+                } else if matches!(ot, Ty::Class(_) | Ty::Null) && !matches!(op, UnaryOp::LogNot) {
+                    out.push((
+                        e.span,
+                        "unary operator cannot be applied to a class handle \
+                         (IEEE 1800-2023 §8.4 Table 8-1)"
+                            .into(),
+                    ));
                 }
                 self.operand_errors(operand, false, out);
             }
             ExprKind::Binary { op, left, right } => {
-                if !matches!(
+                let (lt, rt) = (self.ty_of(left), self.ty_of(right));
+                if matches!(
+                    op,
+                    BinaryOp::LogAnd
+                        | BinaryOp::LogOr
+                        | BinaryOp::LogImplies
+                        | BinaryOp::LogEquiv
+                ) {
+                    if matches!(lt, Ty::Event) {
+                        out.push((
+                            left.span,
+                            "an event cannot be used as an operand of a logical operator \
+                             (IEEE 1800-2023 §6.17, §11.4.7)"
+                                .into(),
+                        ));
+                    }
+                    if matches!(rt, Ty::Event) {
+                        out.push((
+                            right.span,
+                            "an event cannot be used as an operand of a logical operator \
+                             (IEEE 1800-2023 §6.17, §11.4.7)"
+                                .into(),
+                        ));
+                    }
+                }
+                if matches!(
                     op,
                     BinaryOp::Eq
                         | BinaryOp::Neq
@@ -3563,13 +4640,48 @@ impl<'a> Ck<'a> {
                         | BinaryOp::CaseNeq
                         | BinaryOp::WildcardEq
                         | BinaryOp::WildcardNeq
-                ) && (matches!(self.ty_of(left), Ty::Unpacked { .. })
-                    || matches!(self.ty_of(right), Ty::Unpacked { .. }))
-                {
+                ) {
+                    if let (Ty::Class(a), Ty::Class(b)) = (&lt, &rt)
+                        && self.derives(a, b) == Some(false)
+                        && self.derives(b, a) == Some(false)
+                    {
+                        out.push((
+                            e.span,
+                            format!(
+                                "cannot compare handles of incompatible classes {a} and {b} \
+                                 (IEEE 1800-2023 §8.4 Table 8-1)"
+                            ),
+                        ));
+                    }
+                } else if matches!(
+                    op,
+                    BinaryOp::LogAnd
+                        | BinaryOp::LogOr
+                        | BinaryOp::LogImplies
+                        | BinaryOp::LogEquiv
+                ) {
+                    if matches!(lt, Ty::Unpacked { .. }) || matches!(rt, Ty::Unpacked { .. }) {
+                        out.push((
+                            e.span,
+                            "operator cannot be applied to an unpacked array operand \
+                             (IEEE 1800-2023 §7.4, §11.4)"
+                                .into(),
+                        ));
+                    }
+                } else if matches!(lt, Ty::Unpacked { .. }) || matches!(rt, Ty::Unpacked { .. }) {
                     out.push((
                         e.span,
                         "operator cannot be applied to an unpacked array operand \
                          (IEEE 1800-2023 §7.4, §11.4)"
+                            .into(),
+                    ));
+                } else if matches!(lt, Ty::Class(_) | Ty::Null)
+                    || matches!(rt, Ty::Class(_) | Ty::Null)
+                {
+                    out.push((
+                        e.span,
+                        "operator cannot be applied to a class handle \
+                         (IEEE 1800-2023 §8.4 Table 8-1)"
                             .into(),
                     ));
                 }
@@ -4113,7 +5225,7 @@ impl<'a> Ck<'a> {
                     }
                 })
                 .collect();
-            self.check_class_type_args(&base.name.name, &args);
+            self.check_class_type_args(&base.name.name, &args, false);
         }
         self.pop();
         if !c.params.is_empty() {
@@ -4139,6 +5251,7 @@ impl<'a> Ck<'a> {
         for it in &c.items {
             match it {
                 ClassItem::Typedef(td) => self.declare_typedef(td),
+                ClassItem::Nettype(nt) => self.declare_nettype(nt),
                 ClassItem::Parameter(pd) => self.declare_param(pd),
                 ClassItem::Import(imp) => self.declare_import(imp),
                 _ => {}
@@ -4315,14 +5428,14 @@ fn inherits_port_type(ports: &[FunctionPort], i: usize) -> bool {
 }
 
 fn four_state(t: &Ty) -> bool {
-    match t {
+    match &*t.flat() {
         Ty::Int { four, .. } => *four,
         _ => true,
     }
 }
 
 fn int_shape(t: &Ty) -> (Option<u64>, bool) {
-    match t {
+    match &*t.flat() {
         Ty::Int { bits, signed, .. } => (*bits, *signed),
         _ => (None, false),
     }
@@ -4334,7 +5447,7 @@ fn equivalent(a: &Ty, b: &Ty) -> Option<bool> {
     if matches!(a, Ty::Unknown) || matches!(b, Ty::Unknown) {
         return None;
     }
-    match (a, b) {
+    match (&*a.flat(), &*b.flat()) {
         (
             Ty::Int {
                 bits: ab,
@@ -4439,7 +5552,11 @@ impl Ck<'_> {
                 }
             }
             AssocKey::Str => {
-                if !is_str_lit && matches!(idx_ty, Ty::Int { .. } | Ty::Real { .. } | Ty::Enum { .. })
+                if !is_str_lit
+                    && matches!(
+                        idx_ty,
+                        Ty::Int { .. } | Ty::PackedArray { .. } | Ty::Real { .. } | Ty::Enum { .. }
+                    )
                 {
                     out.push((
                         index.span,
@@ -4452,6 +5569,55 @@ impl Ck<'_> {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// `C::new`, `C::new(args)`, `pkg::C::new`, `C#(T)::new`: the class it constructs.
+    fn typed_new_class(&self, e: &Expression) -> Option<String> {
+        let mut m = match &e.kind {
+            ExprKind::Call { func, .. } => func.as_ref(),
+            _ => e,
+        };
+        while let ExprKind::Specialization { base, .. } = &m.kind {
+            m = base.as_ref();
+        }
+        let ExprKind::MemberAccess { expr, member } = &m.kind else {
+            return None;
+        };
+        if member.name != "new" {
+            return None;
+        }
+        let mut recv = expr.as_ref();
+        while let ExprKind::Specialization { base, .. } = &recv.kind {
+            recv = base.as_ref();
+        }
+        match &recv.kind {
+            ExprKind::Ident(h)
+                if h.root.is_none() && h.path.iter().all(|s| s.selects.is_empty()) =>
+            {
+                match h.path.as_slice() {
+                    [seg] => Some(seg.name.name.clone()),
+                    [pkg, cls] if self.env.packages.contains_key(&pkg.name.name) => {
+                        Some(format!("{}::{}", pkg.name.name, cls.name.name))
+                    }
+                    _ => None,
+                }
+            }
+            ExprKind::MemberAccess {
+                expr: pkg,
+                member: cls,
+            } => match &pkg.kind {
+                ExprKind::Ident(ph)
+                    if ph.root.is_none()
+                        && ph.path.len() == 1
+                        && ph.path[0].selects.is_empty()
+                        && self.env.packages.contains_key(&ph.path[0].name.name) =>
+                {
+                    Some(format!("{}::{}", ph.path[0].name.name, cls.name))
+                }
+                _ => None,
+            },
+            _ => None,
         }
     }
 }
@@ -4471,7 +5637,7 @@ fn ty_has_dynamic_or_handle(t: &Ty) -> bool {
 
 fn ty_packed_bits(t: &Ty) -> Option<u64> {
     match t {
-        Ty::Int { bits, .. } => *bits,
+        Ty::Int { bits, .. } | Ty::PackedArray { bits, .. } => *bits,
         Ty::Enum { bits, .. } => *bits,
         Ty::Struct(s) if s.packed => s.packed_bits,
         Ty::Void => Some(0),
@@ -4495,25 +5661,6 @@ fn peel_parens(mut e: &Expression) -> &Expression {
         e = inner;
     }
     e
-}
-
-/// `C::new` / `C::new(args)`: the class it constructs.
-fn typed_new_class(e: &Expression) -> Option<&str> {
-    let m = match &e.kind {
-        ExprKind::Call { func, .. } => func,
-        _ => e,
-    };
-    match &m.kind {
-        ExprKind::MemberAccess { expr, member } if member.name == "new" => match &expr.kind {
-            ExprKind::Ident(h)
-                if h.root.is_none() && h.path.len() == 1 && h.path[0].selects.is_empty() =>
-            {
-                Some(h.path[0].name.name.as_str())
-            }
-            _ => None,
-        },
-        _ => None,
-    }
 }
 
 fn expr_name(e: &Expression) -> String {
@@ -4623,15 +5770,30 @@ pub(crate) fn check_with_selection(
         };
         let mut ck = Ck::new(env, elab, "");
         ck.push();
-        for d in defs {
-            if let SourceDefinition::Typedef(td) = d {
+        // The definitions come in no particular order, so a typedef can
+        // precede one it is built from (`typedef struct packed { e_t m; }
+        // s_t;` before `e_t`): declare them again until nothing changes.
+        let typedefs: Vec<&TypedefDeclaration> = defs
+            .iter()
+            .filter_map(|d| match d {
+                SourceDefinition::Typedef(td) => Some(&**td),
+                _ => None,
+            })
+            .collect();
+        for _ in 0..=typedefs.len() {
+            let before = ck.top().types.clone();
+            for td in &typedefs {
                 ck.declare_typedef(td);
+            }
+            if ck.top().types == before {
+                break;
             }
         }
         ck.pop()
     };
     let mut packages: HashMap<String, Scope> = HashMap::default();
-    for _pass in 0..2 {
+    let mut need_second_pass: HashSet<&str> = HashSet::default();
+    {
         let mut next: HashMap<String, Scope> = HashMap::default();
         for d in defs {
             if let SourceDefinition::Package(p) = d {
@@ -4645,15 +5807,51 @@ pub(crate) fn check_with_selection(
                 let mut ck = Ck::new(env, elab, &p.name.name);
                 ck.push();
                 declare_package_items(&mut ck, &p.items);
+                if ck.read_packages.get() {
+                    need_second_pass.insert(p.name.name.as_str());
+                }
                 next.insert(p.name.name.clone(), ck.pop());
             }
         }
         packages = next;
     }
+    if !need_second_pass.is_empty() {
+        let mut updated: Vec<(String, Scope)> = Vec::with_capacity(need_second_pass.len());
+        for d in defs {
+            if let SourceDefinition::Package(p) = d
+                && need_second_pass.contains(p.name.name.as_str())
+            {
+                let env = Env {
+                    class_names: &class_names,
+                    packages: &packages,
+                    unit: Some(&unit),
+                    classes: &no_classes,
+                    pkg_members: &pkg_members,
+                };
+                let mut ck = Ck::new(env, elab, &p.name.name);
+                ck.push();
+                declare_package_items(&mut ck, &p.items);
+                updated.push((p.name.name.clone(), ck.pop()));
+            }
+        }
+        for (name, scope) in updated {
+            packages.insert(name, scope);
+        }
+    }
 
     // Phase 2: class declarations, resolved in the scope that declares them.
     let mut classes: HashMap<String, Option<Rc<ClassInfo>>> = HashMap::default();
-    {
+    if !class_names.is_empty() {
+        fn items_have_class(items: &[ModuleItem]) -> bool {
+            items.iter().any(|it| match it {
+                ModuleItem::ClassDeclaration(_) => true,
+                ModuleItem::GenerateRegion(g) => items_have_class(&g.items),
+                ModuleItem::GenerateIf(g) => g.branches.iter().any(|(_, i)| items_have_class(i)),
+                ModuleItem::GenerateFor(g) => items_have_class(&g.items),
+                ModuleItem::GenerateCase(g) => g.arms.iter().any(|a| items_have_class(&a.items)),
+                _ => false,
+            })
+        }
         let env = || Env {
             class_names: &class_names,
             packages: &packages,
@@ -4665,6 +5863,9 @@ pub(crate) fn check_with_selection(
         for d in defs {
             match d {
                 SourceDefinition::Module(m) => {
+                    if !items_have_class(&m.items) {
+                        continue;
+                    }
                     let mut ck = Ck::new(env(), elab, &m.name.name);
                     ck.push();
                     for p in &m.params {
@@ -4674,6 +5875,9 @@ pub(crate) fn check_with_selection(
                     class_infos_items(&mut ck, &m.items, &mut found);
                 }
                 SourceDefinition::Interface(m) => {
+                    if !items_have_class(&m.items) {
+                        continue;
+                    }
                     let mut ck = Ck::new(env(), elab, &m.name.name);
                     ck.push();
                     for p in &m.params {
@@ -4683,6 +5887,9 @@ pub(crate) fn check_with_selection(
                     class_infos_items(&mut ck, &m.items, &mut found);
                 }
                 SourceDefinition::Program(m) => {
+                    if !items_have_class(&m.items) {
+                        continue;
+                    }
                     let mut ck = Ck::new(env(), elab, &m.name.name);
                     ck.push();
                     for p in &m.params {
@@ -4692,9 +5899,17 @@ pub(crate) fn check_with_selection(
                     class_infos_items(&mut ck, &m.items, &mut found);
                 }
                 SourceDefinition::Package(p) => {
+                    if !p.items.iter().any(|it| matches!(it, PackageItem::Class(_))) {
+                        continue;
+                    }
                     let mut ck = Ck::new(env(), elab, &p.name.name);
-                    ck.push();
-                    declare_package_items(&mut ck, &p.items);
+                    let has_imports = p.items.iter().any(|it| matches!(it, PackageItem::Import(_)));
+                    if !has_imports && let Some(ps) = packages.get(&p.name.name) {
+                        ck.stack.push(Layer::Shared(ps));
+                    } else {
+                        ck.push();
+                        declare_package_items(&mut ck, &p.items);
+                    }
                     for it in &p.items {
                         if let PackageItem::Class(c) = it {
                             let first = found.len();
@@ -4889,6 +6104,7 @@ fn declare_package_items(ck: &mut Ck<'_>, items: &[PackageItem]) {
     for it in items {
         match it {
             PackageItem::Typedef(td) => ck.declare_typedef(td),
+            PackageItem::Nettype(nt) => ck.declare_nettype(nt),
             PackageItem::Parameter(pd) => ck.declare_param(pd),
             PackageItem::Import(imp) => ck.declare_import(imp),
             PackageItem::Data(d) => {

@@ -27,6 +27,7 @@ pub(super) struct FormalMetadataSnapshot {
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct FormalMetaParts {
     pub(super) declared_type: Option<Rc<DataType>>,
+    pub(super) struct_members: Option<Vec<String>>,
     pub(super) packed_fields: Option<Vec<(String, u32, u32)>>,
     pub(super) packed_element_widths: Vec<(String, u32)>,
     pub(super) packed_dimensions: Option<Vec<(i64, i64)>>,
@@ -368,6 +369,7 @@ pub(super) struct TaskCleanup {
 pub(crate) enum ReturnPatternType {
     /// A return type no pattern can target.
     NotPacked,
+    Event,
     Func(std::rc::Rc<DataType>),
     Method(Arc<crate::ast::decl::ClassMethod>),
 }
@@ -394,5 +396,8 @@ pub(super) struct QueueLocalSave {
     /// keys): a same-named callee local drops it at its declaration, and an
     /// int-keyed array re-registered as string-keyed reads its keys as text.
     pub(super) assoc_entry: Option<bool>,
+    /// Fast save for scalar locals that did not shadow any collection metadata:
+    /// only `self.widths` needs restoring on return.
+    pub(super) width_only: bool,
     pub(super) assoc_table: Option<super::assoc_store::AssocTable>,
 }

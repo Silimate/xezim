@@ -174,7 +174,16 @@ impl Simulator {
                 // without blocking (that is what makes it nonblocking).
                 if let ExprKind::SystemCall { name, args } = &rvalue.kind {
                     if name == crate::intra_delay::INTRA_EVENT_MARKER && args.len() == 4 {
-                        let n_val = self.eval_expr(&args[0]).to_u64().unwrap_or(1) as i64;
+                        // §9.4.5 (#1717): repeat count <= 0, X, or Z acts as
+                        // if there is no repeat construct (signed i64, never
+                        // zero-extending negative 32-bit values to ~4.29B).
+                        let nv = self.eval_expr(&args[0]);
+                        let n_val = if nv.has_xz() {
+                            0
+                        } else {
+                            nv.to_i64().unwrap_or(0)
+                        };
+                        let frozen_lvalue = self.freeze_lvalue_indices(lvalue);
                         let edge_code = self.eval_expr(&args[1]).to_u64().unwrap_or(0);
                         let (saved, release) =
                             self.capture_intra_rhs(packed_lvalue, &args[3], rvalue.span);
@@ -202,7 +211,7 @@ impl Simulator {
                         }
                         cont.push(Statement::new(
                             StatementKind::NonblockingAssign {
-                                lvalue: lvalue.clone(),
+                                lvalue: frozen_lvalue,
                                 delay: None,
                                 rvalue: saved,
                             },
@@ -230,8 +239,8 @@ impl Simulator {
                     // Put its captured leaves through the ordinary scheduler
                     // so a later `a[i] <= v` overrides this whole-array store.
                     if let Some(dst) = self.array_operand_name(lvalue)
-                        && !self.module.dynamic_arrays.contains(&dst)
-                        && !self.module.queue_vars.contains(&dst)
+                        && !self.has_dynamic_array(&dst)
+                        && !self.has_queue_var(&dst)
                         && let Some((targets, _)) = self.stream_elem_order(&dst)
                     {
                         for (target, value) in targets.into_iter().zip(elements) {
@@ -262,6 +271,7 @@ impl Simulator {
                             static_key: None,
                             static_slice: None,
                             this_handle: self.this_stack.last().copied().flatten(),
+                            class_context: self.class_context_stack.last().cloned().flatten(),
                             root_frame,
                         },
                         d,
@@ -287,8 +297,8 @@ impl Simulator {
                         }
                         let capture = if let ExprKind::Ident(h) = &root.kind {
                             let name = self.resolve_hier_name(h);
-                            !self.module.dynamic_arrays.contains(name.as_ref())
-                                && !self.module.queue_vars.contains(name.as_ref())
+                            !self.has_dynamic_array(name.as_ref())
+                                && !self.has_queue_var(name.as_ref())
                                 && !self.is_associative_array(name.as_ref())
                         } else {
                             true
@@ -388,7 +398,7 @@ impl Simulator {
                 // Only a design with multidimensional storage has one.
                 if packed_pattern.is_none()
                     && intra_cycles.is_none()
-                    && (!self.module.arrays_2d.is_empty() || !self.module.arrays_nd.is_empty())
+                    && self.has_any_arrays_2d_or_nd()
                     && let Some((pattern, release)) =
                         self.unpacked_array_snapshot(rvalue, rvalue.span)
                 {
@@ -418,6 +428,7 @@ impl Simulator {
                     (None, ExprKind::AssignmentPattern(_)) => self.eval_expr(rvalue),
                     (None, _) => self.eval_target_rhs(packed_lvalue, rvalue),
                 };
+                let val = self.fit_rhs_for_string_target(packed_lvalue, rvalue, val);
                 let val = self.fill_into_real_target(lvalue, val);
                 // LRM §14.4: clocking-block output drive
                 // `cb.<out_sig> <= val`. Defer to the cb's next clock
@@ -618,7 +629,15 @@ impl Simulator {
                 // The caller's actual of a `ref` formal names the caller's
                 // variables, not this frame's.
                 let rebound = !std::ptr::eq(lvalue, written);
-                let w = self.infer_lhs_width(lvalue);
+                let mut w = self.infer_lhs_width(lvalue);
+                // §6.16: a `string` member queues a longer text whole.
+                if w == crate::compiler::simulator::string_members::STRING_CELL_WIDTH
+                    && val.width > w
+                    && !val.is_real
+                    && self.lvalue_member_is_string(lvalue)
+                {
+                    w = val.width;
+                }
                 let d = match intra_d {
                     Some(d) => d,
                     None => delay
@@ -638,6 +657,7 @@ impl Simulator {
                             static_key: Some(key),
                             static_slice: None,
                             this_handle: None,
+                            class_context: None,
                             root_frame: self.nba_root_frame(lvalue),
                         },
                         d,
@@ -662,6 +682,7 @@ impl Simulator {
                             static_key: None,
                             static_slice: None,
                             this_handle: None,
+                            class_context: None,
                             root_frame: None,
                         });
                     } else if let Some(id) = id_opt {
@@ -696,6 +717,7 @@ impl Simulator {
                         };
                         let static_key = self.nba_static_key_for_lvalue(lvalue);
                         let this_handle = self.this_stack.last().copied().flatten();
+                        let class_context = self.class_context_stack.last().cloned().flatten();
                         self.nba_queue.push(NbaEntry {
                             elements: None,
                             lhs: Some(frozen),
@@ -704,6 +726,7 @@ impl Simulator {
                             static_key,
                             static_slice: None,
                             this_handle,
+                            class_context,
                             root_frame: self.nba_root_frame(lvalue),
                         });
                     }
@@ -725,6 +748,7 @@ impl Simulator {
                     };
                     let static_key = self.nba_static_key_for_lvalue(lvalue);
                     let this_handle = self.this_stack.last().copied().flatten();
+                    let class_context = self.class_context_stack.last().cloned().flatten();
                     self.enqueue_context_nba(
                         NbaEntry {
                             elements: None,
@@ -734,6 +758,7 @@ impl Simulator {
                             static_key,
                             static_slice: None,
                             this_handle,
+                            class_context,
                             root_frame: self.nba_root_frame(lvalue),
                         },
                         d,
@@ -1001,7 +1026,7 @@ impl Simulator {
                                 continue;
                             }
                         }
-                        if let Some(v) = self.signals.get_mut(nm) {
+                        if let Some(v) = self.sig_get_mut(nm) {
                             v.is_signed = true;
                         }
                     }
@@ -1680,7 +1705,7 @@ impl Simulator {
                         // §23.9 / §8.10: `return str;` of a scalar `string
                         // str` formal, local or property returns that scalar,
                         // not a same-named module-level `str[$]`.
-                        if self.module.dynamic_arrays.contains(&*n)
+                        if self.has_dynamic_array(&*n)
                             && !(from_bare
                                 && h.path.len() == 1
                                 && self.scalar_hides_module_coll(bare))
@@ -1819,7 +1844,13 @@ impl Simulator {
                     // class-property collection (`return q[i];`) or a
                     // subroutine local (`return r;`) has no container value;
                     // assemble it from its leaves.
-                    let v = if self.pending_ret_collection.is_some() {
+                    let v = if self.return_frame_is_event() {
+                        self.note_event_handle_live();
+                        let canon = self
+                            .event_handle_capture_key(e)
+                            .unwrap_or_else(|| Self::EVENT_NULL_KEY.to_string());
+                        Self::encode_event_handle_value(&canon)
+                    } else if self.pending_ret_collection.is_some() {
                         // §13.4.1: an unpacked return has already been read
                         // into its collection snapshot. Evaluating its bare
                         // function-name variable as a scalar would call the
@@ -1945,30 +1976,11 @@ impl Simulator {
                     }
                 }
                 // A label naming ANOTHER process's top-level block terminates
-                // that process; the disabling process carries on.
+                // that process and all of its fork descendants (§9.6.2, #1718);
+                // the disabling process carries on.
                 if let Some(pid) = self.disable_label_pid(target) {
                     if pid != self.current_pid {
-                        self.killed_pids.insert(pid);
-                        self.release_killed_process_state(pid);
-                        self.vc_cancel_process(pid);
-                        self.process_parents.remove(&pid);
-                        self.process_contexts.remove(&pid);
-                        self.event_queue.remove_pid(pid);
-                        self.event_waiters.remove_pid(pid);
-                        self.instance_event_waiters.remove_pid(pid);
-                        for q in self.mailbox_get_waiters.values_mut() {
-                            q.retain(|w| w.pid != pid);
-                        }
-                        for q in self.semaphore_get_waiters.values_mut() {
-                            q.retain(|w| w.pid != pid);
-                        }
-                        self.await_waiters.retain(|w| w.waiter_pid != pid);
-                        let mut tset = HashSet::default();
-                        tset.insert(pid);
-                        self.wake_await_waiters(&tset);
-                        let mut killed: HashSet<usize> = HashSet::default();
-                        killed.insert(pid);
-                        self.release_killed_from_join_waiters(&killed);
+                        self.proc_kill(pid);
                         return;
                     }
                 }
@@ -2406,6 +2418,13 @@ impl Simulator {
             StatementKind::ProceduralContinuous(pc) => match pc {
                 ProceduralContinuous::Assign { lvalue, rvalue }
                 | ProceduralContinuous::Force { lvalue, rvalue } => {
+                    if self.try_force_unpacked_struct(
+                        lvalue,
+                        rvalue,
+                        matches!(pc, ProceduralContinuous::Force { .. }),
+                    ) {
+                        return;
+                    }
                     // LRM §10.6.2 `force` / §10.6.1 procedural continuous
                     // `assign`: the override supersedes ordinary procedural
                     // assignments and continuous drivers until the matching
@@ -2472,6 +2491,12 @@ impl Simulator {
                     }
                 }
                 ProceduralContinuous::Release(lvalue) | ProceduralContinuous::Deassign(lvalue) => {
+                    if self.try_release_unpacked_struct(
+                        lvalue,
+                        matches!(pc, ProceduralContinuous::Release(_)),
+                    ) {
+                        return;
+                    }
                     // LRM §10.6.2 `release`: a VARIABLE keeps the forced
                     // value until the next procedural assignment — so we
                     // only lift the override and leave the stored value
@@ -2594,6 +2619,32 @@ impl Simulator {
                 target,
                 ..
             } => {
+                // §15.5: a procedural-local or by-value formal `event` handle
+                // shadows module/class members (`local_stack` holds its encoded
+                // canonical target key).
+                let is_bare_target = target.as_deref().is_none_or(|t| {
+                    matches!(&t.kind, ExprKind::Ident(h) if h.root.is_none() && h.path.len() == 1 && h.path[0].selects.is_empty())
+                });
+                if is_bare_target && let Some(canon) = self.local_event_handle(&name.name) {
+                    if *nonblocking {
+                        self.pending_nba_triggers.push(format!("\x05{canon}"));
+                    } else {
+                        self.fire_canon_event(&canon);
+                    }
+                    return;
+                }
+                if is_bare_target
+                    && !self.ref_binding_stack.is_empty()
+                    && !self.is_shadowed_by_non_event_local(&name.name)
+                    && let Some(canon) = self.ref_bound_event_key(&name.name)
+                {
+                    if *nonblocking {
+                        self.pending_nba_triggers.push(format!("\x05{canon}"));
+                    } else {
+                        self.fire_canon_event(&canon);
+                    }
+                    return;
+                }
                 // §15.5: `-> h.evs[i]` — an element of a class event array.
                 if let Some(key) = target
                     .as_deref()
@@ -2669,7 +2720,7 @@ impl Simulator {
                 }
                 if !self.module.events.contains(name.name.as_str()) {
                     if let Some(k) = self.ref_bound_event_key(&name.name) {
-                        self.fire_named_event(&k);
+                        self.fire_canon_event(&k);
                         return;
                     }
                 }

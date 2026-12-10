@@ -520,6 +520,7 @@ impl<'a> BytecodeCompiler<'a> {
         let mut string_formal_names: Vec<String> = Vec::new();
         let mut real_formal_names: Vec<String> = Vec::new();
         let mut array_binds: Vec<(String, LocalArrayBind)> = Vec::new();
+        let mut struct_binds: Vec<(String, (RegId, Vec<(String, FormalMember)>))> = Vec::new();
         for (i, (p, a)) in sfd.ports.iter().zip(&sargs).enumerate() {
             if is_unsized_dim(p) {
                 let ExprKind::AssignmentPattern(pat_items) = &a.kind else {
@@ -616,11 +617,13 @@ impl<'a> BytecodeCompiler<'a> {
             if formal_is_real {
                 real_formal_names.push(p.name.name.clone());
             }
-            if let Some(k) =
-                self.local_kind_of(Self::port_effective_type(&sfd.ports, i), scope)
-            {
+            let eff_dt = Self::port_effective_type(&sfd.ports, i);
+            if let Some(k) = self.local_kind_of(eff_dt, scope) {
                 self.local_kinds.insert(slot, k);
                 self.emit_local_fit(slot);
+            }
+            if let Some(fields) = self.packed_formal_layout(eff_dt, w) {
+                struct_binds.push((p.name.name.clone(), (slot, fields)));
             }
             binds.push((p.name.name.clone(), (slot, w)));
         }
@@ -656,6 +659,13 @@ impl<'a> BytecodeCompiler<'a> {
         let saved_const_binds = std::mem::take(&mut self.const_var_binds);
         let saved_decl_locals = std::mem::take(&mut self.decl_local_regs);
 
+        for (n, sb) in struct_binds {
+            if let Some(pfx) = &qpfx {
+                self.local_var_struct
+                    .insert(format!("{pfx}.{n}"), sb.clone());
+            }
+            self.local_var_struct.insert(n, sb);
+        }
         for (n, ab) in array_binds {
             if let Some(pfx) = &qpfx {
                 self.local_var_array.insert(format!("{pfx}.{n}"), ab.clone());
@@ -1175,6 +1185,20 @@ impl<'a> BytecodeCompiler<'a> {
             self.bail("Expr_Call_impure");
             return None;
         }
+        // §13.5.2 (#1867): an inlined callee holds its `ref` formals in
+        // registers and writes them back on return, which is copy-in/copy-out.
+        // Admit it only when the callee cannot observe any external state
+        // (`allow_ext_reads = false`) and no other writable actual can alias
+        // the same variable or mutate a `ref` actual's index.
+        if fd.ports.iter().any(|p| p.direction == PortDirection::Ref) {
+            let prefix = name.rsplit_once('.').map(|(p, _)| p);
+            if !self.fn_is_pure_in_ext(&fd, prefix, false)
+                || Self::ref_actuals_may_overlap(&fd.ports, args)
+            {
+                self.bail("Expr_Call_ref_alias");
+                return None;
+            }
+        }
         // Unwrap the body, through one level of begin/end.
         let items: Vec<Statement> = match fd.items.as_slice() {
             [one] => match &one.kind {
@@ -1371,7 +1395,7 @@ impl<'a> BytecodeCompiler<'a> {
                 struct_binds.push((p.name.name.clone(), (slot, fields)));
             }
             if let Some(ew) = self.decl_elem_width_in(&p.data_type, Some(&name)) {
-                if ew > 0 && w > ew && w % ew == 0 {
+                if ew > 0 && w >= ew && w % ew == 0 {
                     if self.decl_outer_dim_unnormalized(&p.data_type) {
                         self.bail("Expr_Call_packed_outer_dim");
                         return None;
@@ -1472,6 +1496,16 @@ impl<'a> BytecodeCompiler<'a> {
         }
         self.local_var_regs
             .insert(fd.name.name.name.clone(), (ret_slot, ret_w));
+        if let Some(fields) = self.packed_formal_layout(&fd.return_type, ret_w) {
+            if let Some(pfx) = &qpfx {
+                self.local_var_struct.insert(
+                    format!("{}.{}", pfx, fd.name.name.name),
+                    (ret_slot, fields.clone()),
+                );
+            }
+            self.local_var_struct
+                .insert(fd.name.name.name.clone(), (ret_slot, fields));
+        }
         let callee_pkg = self.inlined_callee_pkg(&name, fd.span, false);
         self.inline_pkg_stack.push(callee_pkg);
         self.inlining_stack.push(name);
@@ -1702,7 +1736,7 @@ impl<'a> BytecodeCompiler<'a> {
                     Arc::from("VarDecl_local_coll"),
                 ))));
                 self.local_coll_names.insert(decl.name.name.clone());
-                if Self::dt_is_string(data_type) {
+                if self.decl_is_string(data_type, None) {
                     self.local_coll_strings.insert(decl.name.name.clone());
                     self.local_coll_elems.remove(&decl.name.name);
                 } else {
@@ -1744,7 +1778,7 @@ impl<'a> BytecodeCompiler<'a> {
             } else {
                 None
             };
-            let Some((lo, len, descending)) = bounds.filter(|&(_, n, _)| n <= 64) else {
+            let Some((lo, len, descending)) = bounds.filter(|&(_, n, _)| n <= 256) else {
                 self.bail("VarDecl_array");
                 return false;
             };
@@ -1902,6 +1936,9 @@ impl<'a> BytecodeCompiler<'a> {
                     return false;
                 };
                 self.emit(Insn::Move(slot, value));
+                if is_string && !self.expr_has_string_type_static(expr) {
+                    self.emit(Insn::StrOp(slot, StrOpKind::ToStr, Box::new(vec![slot])));
+                }
                 // §6.8, §6.12.1: `longint t = r;` rounds a real initializer.
                 if matches!(kind, Some(LocalKind::Int { .. })) {
                     self.emit_real_to_int_fit(slot, expr, width);
@@ -1934,6 +1971,11 @@ impl<'a> BytecodeCompiler<'a> {
         }
         self.local_var_regs.insert(name.clone(), (slot, width));
         self.record_local_packed_type(slot, data_type);
+        if let Some(fields) = self.packed_formal_layout(data_type, width) {
+            self.local_var_struct.insert(name.clone(), (slot, fields));
+        } else {
+            self.local_var_struct.remove(name);
+        }
         self.decl_local_regs.insert(name.clone());
         true
     }
@@ -2001,6 +2043,9 @@ impl<'a> BytecodeCompiler<'a> {
                     return false;
                 };
                 self.emit(Insn::Move(slot, v));
+                if is_string && !self.expr_has_string_type_static(e) {
+                    self.emit(Insn::StrOp(slot, StrOpKind::ToStr, Box::new(vec![slot])));
+                }
                 // §6.8, §6.12.1: `longint t = r;` rounds a real initializer.
                 if matches!(kind, Some(LocalKind::Int { .. })) {
                     self.emit_real_to_int_fit(slot, e, w);
@@ -2021,7 +2066,7 @@ impl<'a> BytecodeCompiler<'a> {
             self.local_var_is_string.insert(d.name.name.clone());
         }
         if let Some(ew) = self.decl_elem_width(data_type) {
-            if ew > 0 && w > ew && w % ew == 0 {
+            if ew > 0 && w >= ew && w % ew == 0 {
                 if self.decl_outer_dim_unnormalized(data_type) {
                     self.bail("Expr_Call_packed_outer_dim");
                     return false;
@@ -2035,6 +2080,12 @@ impl<'a> BytecodeCompiler<'a> {
         }
         self.local_var_regs.insert(d.name.name.clone(), (slot, w));
         self.record_local_packed_type(slot, data_type);
+        if let Some(fields) = self.packed_formal_layout(data_type, w) {
+            self.local_var_struct
+                .insert(d.name.name.clone(), (slot, fields));
+        } else {
+            self.local_var_struct.remove(&d.name.name);
+        }
         true
     }
 
@@ -2199,6 +2250,7 @@ impl<'a> BytecodeCompiler<'a> {
 
         // Evaluate input actuals in the CALLER's scope, before any binding.
         let mut binds: Vec<(String, (RegId, u32))> = Vec::with_capacity(ports.len());
+        let mut struct_binds: Vec<(String, (RegId, Vec<(String, FormalMember)>))> = Vec::new();
         let mut out_writes: Vec<(Expression, RegId, u32)> = Vec::new();
         let mut ok = true;
         let mut string_formals: Vec<String> = Vec::new();
@@ -2263,6 +2315,9 @@ impl<'a> BytecodeCompiler<'a> {
             if is_string {
                 string_formals.push(p.name.name.clone());
             }
+            if let Some(fields) = self.packed_formal_layout(eff_dt, w) {
+                struct_binds.push((p.name.name.clone(), (slot, fields)));
+            }
             binds.push((p.name.name.clone(), (slot, w)));
         }
 
@@ -2275,6 +2330,7 @@ impl<'a> BytecodeCompiler<'a> {
             let saved_local_strings = std::mem::take(&mut self.local_var_is_string);
             let saved_local_reals = std::mem::take(&mut self.local_var_is_real);
             let saved_local_elems = std::mem::take(&mut self.local_var_elem);
+            let saved_local_structs = std::mem::take(&mut self.local_var_struct);
             let saved_local_arrays = std::mem::take(&mut self.local_var_array);
             let saved_banks = std::mem::take(&mut self.local_array_regs);
             let saved_consts = std::mem::take(&mut self.local_const_vars);
@@ -2298,6 +2354,13 @@ impl<'a> BytecodeCompiler<'a> {
             self.inline_foreign += foreign as u32;
             // Formals shadow for the body only. The qualified spellings cover
             // elaboration's instance-rewritten bodies, same as pure calls.
+            for (n, sb) in struct_binds {
+                if let Some(pfx) = &qpfx {
+                    self.local_var_struct
+                        .insert(format!("{pfx}.{n}"), sb.clone());
+                }
+                self.local_var_struct.insert(n, sb);
+            }
             for (n, b) in &binds {
                 if let Some(pfx) = &qpfx {
                     self.local_var_regs.insert(format!("{pfx}.{n}"), *b);
@@ -2358,6 +2421,7 @@ impl<'a> BytecodeCompiler<'a> {
             self.local_var_is_string = saved_local_strings;
             self.local_var_is_real = saved_local_reals;
             self.local_var_elem = saved_local_elems;
+            self.local_var_struct = saved_local_structs;
             self.local_var_array = saved_local_arrays;
             self.local_array_regs = saved_banks;
             self.local_const_vars = saved_consts;
@@ -2830,5 +2894,149 @@ impl<'a> BytecodeCompiler<'a> {
             ExprKind::Call { args, .. } => args.iter().any(sub),
             _ => false,
         }
+    }
+
+    /// §13.5.2 (#1867): conservatively check whether a `ref` actual in a call
+    /// could alias another writable actual (`ref`/`output`/`inout`) or have its
+    /// index/select mutated by another writable actual during an inlined call.
+    fn ref_actuals_may_overlap(
+        ports: &[crate::ast::decl::FunctionPort],
+        args: &[Expression],
+    ) -> bool {
+        fn actual_root_and_selects<'a>(
+            mut e: &'a Expression,
+            selects: &mut Vec<&'a Expression>,
+        ) -> Option<&'a str> {
+            loop {
+                match &e.kind {
+                    ExprKind::Paren(inner) => e = inner,
+                    ExprKind::Index { expr, index } => {
+                        selects.push(index);
+                        e = expr;
+                    }
+                    ExprKind::RangeSelect {
+                        expr, left, right, ..
+                    } => {
+                        selects.push(left);
+                        selects.push(right);
+                        e = expr;
+                    }
+                    ExprKind::MemberAccess { expr, .. } => e = expr,
+                    ExprKind::Ident(h) if !h.path.is_empty() => {
+                        for seg in &h.path {
+                            for s in &seg.selects {
+                                selects.push(s);
+                            }
+                        }
+                        return Some(h.path[0].name.name.as_str());
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        fn expr_mentions_any(e: &Expression, names: &HashSet<&str>) -> bool {
+            match &e.kind {
+                ExprKind::Ident(h) => {
+                    h.path.iter().any(|seg| {
+                        names.contains(seg.name.name.as_str())
+                            || seg.selects.iter().any(|s| expr_mentions_any(s, names))
+                    })
+                }
+                ExprKind::Paren(i) | ExprKind::Unary { operand: i, .. } => {
+                    expr_mentions_any(i, names)
+                }
+                ExprKind::Binary { left, right, .. } | ExprKind::Range(left, right) => {
+                    expr_mentions_any(left, names) || expr_mentions_any(right, names)
+                }
+                ExprKind::Conditional {
+                    condition,
+                    then_expr,
+                    else_expr,
+                } => {
+                    expr_mentions_any(condition, names)
+                        || expr_mentions_any(then_expr, names)
+                        || expr_mentions_any(else_expr, names)
+                }
+                ExprKind::Index { expr, index } => {
+                    expr_mentions_any(expr, names) || expr_mentions_any(index, names)
+                }
+                ExprKind::RangeSelect {
+                    expr, left, right, ..
+                } => {
+                    expr_mentions_any(expr, names)
+                        || expr_mentions_any(left, names)
+                        || expr_mentions_any(right, names)
+                }
+                ExprKind::MemberAccess { expr, .. } => expr_mentions_any(expr, names),
+                ExprKind::Concatenation(xs) => xs.iter().any(|x| expr_mentions_any(x, names)),
+                ExprKind::Replication { count, exprs } => {
+                    expr_mentions_any(count, names)
+                        || exprs.iter().any(|x| expr_mentions_any(x, names))
+                }
+                ExprKind::SystemCall { args, .. } => args.iter().any(|x| expr_mentions_any(x, names)),
+                ExprKind::Number(_) | ExprKind::StringLiteral(_) | ExprKind::Null | ExprKind::Dollar => false,
+                _ => true,
+            }
+        }
+
+        // Bind positional / named actuals to ports.
+        let mut bound: Vec<Option<&Expression>> = vec![None; ports.len()];
+        let mut pos = 0usize;
+        for a in args {
+            if let ExprKind::NamedArg { name, expr } = &a.kind {
+                if let Some(idx) = ports.iter().position(|p| p.name.name == name.name) {
+                    bound[idx] = expr.as_deref();
+                }
+            } else {
+                if pos < ports.len() {
+                    bound[pos] = Some(a);
+                }
+                pos += 1;
+            }
+        }
+
+        let mut writable_roots: Vec<(bool, &str)> = Vec::new();
+        let mut ref_selects: Vec<&Expression> = Vec::new();
+        for (port, actual) in ports.iter().zip(bound.iter()) {
+            let is_ref = port.direction == PortDirection::Ref;
+            let is_writable = matches!(
+                port.direction,
+                PortDirection::Ref | PortDirection::Output | PortDirection::Inout
+            );
+            if !is_writable {
+                continue;
+            }
+            let Some(actual) = actual else {
+                if is_ref {
+                    return true;
+                }
+                continue;
+            };
+            let mut sels = Vec::new();
+            let Some(root) = actual_root_and_selects(actual, &mut sels) else {
+                return true;
+            };
+            if is_ref {
+                ref_selects.extend(sels);
+            }
+            writable_roots.push((is_ref, root));
+        }
+
+        let mut all_writable: HashSet<&str> = HashSet::default();
+        let mut ref_roots: HashSet<&str> = HashSet::default();
+        for &(is_ref, root) in &writable_roots {
+            if is_ref {
+                if all_writable.contains(root) {
+                    return true;
+                }
+                ref_roots.insert(root);
+            } else if ref_roots.contains(root) {
+                return true;
+            }
+            all_writable.insert(root);
+        }
+        ref_selects
+            .iter()
+            .any(|s| expr_mentions_any(s, &all_writable))
     }
 }

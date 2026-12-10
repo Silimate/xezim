@@ -55,6 +55,9 @@ impl Simulator {
     #[inline]
     /// JIT bridge: the X/Z plane of a signal (see `xezim_jit_load_signal_xz`).
     pub(crate) fn jit_load_signal_xz(&self, id: usize) -> u64 {
+        if is_packed_id(id) {
+            return self.packed.raw(id).1;
+        }
         if id >= self.signal_table.len() {
             return 0;
         }
@@ -70,6 +73,13 @@ impl Simulator {
         xz_bits: u64,
         width: u32,
     ) {
+        if is_packed_id(id) {
+            let sig_w = self.packed.width(id);
+            let w = if width == 0 { sig_w } else { width };
+            let mask = if w >= 64 { u64::MAX } else { (1u64 << w) - 1 };
+            self.packed_store(id, val_bits & mask, xz_bits & mask);
+            return;
+        }
         if id >= self.signal_table.len() {
             return;
         }
@@ -106,6 +116,13 @@ impl Simulator {
     }
 
     pub(crate) fn jit_store_signal(&mut self, id: usize, val_bits: u64, width: u32) {
+        if is_packed_id(id) {
+            let sig_w = self.packed.width(id);
+            let w = if width == 0 { sig_w } else { width };
+            let mask = if w >= 64 { u64::MAX } else { (1u64 << w) - 1 };
+            self.packed_store(id, val_bits & mask, 0);
+            return;
+        }
         if id >= self.signal_table.len() {
             return;
         }
@@ -137,6 +154,13 @@ impl Simulator {
         xz_bits: u64,
         width: u32,
     ) {
+        if is_packed_id(id) {
+            let sig_w = self.packed.width(id);
+            let w = if width == 0 { sig_w } else { width };
+            let mask = if w >= 64 { u64::MAX } else { (1u64 << w) - 1 };
+            self.queue_packed_nba(id, val_bits & mask, xz_bits & mask);
+            return;
+        }
         if id >= self.signal_table.len() {
             return;
         }
@@ -180,6 +204,13 @@ impl Simulator {
     }
 
     pub(crate) fn jit_schedule_nba(&mut self, id: usize, val_bits: u64, width: u32) {
+        if is_packed_id(id) {
+            let sig_w = self.packed.width(id);
+            let w = if width == 0 { sig_w } else { width };
+            let mask = if w >= 64 { u64::MAX } else { (1u64 << w) - 1 };
+            self.queue_packed_nba(id, val_bits & mask, 0);
+            return;
+        }
         if id >= self.signal_table.len() {
             return;
         }
@@ -205,6 +236,12 @@ impl Simulator {
     /// the per-call cost (HashMap insert + Vec push) remains.
     #[inline]
     pub(crate) fn jit_schedule_nba_fast(&mut self, id: usize, val_bits: u64) {
+        if is_packed_id(id) {
+            let sig_w = self.packed.width(id);
+            let mask = if sig_w >= 64 { u64::MAX } else { (1u64 << sig_w) - 1 };
+            self.queue_packed_nba(id, val_bits & mask, 0);
+            return;
+        }
         let sig_w = self.signal_widths[id];
         let mut val = Value::from_u64(val_bits, sig_w);
         val.is_signed = self.signal_signed[id];
@@ -229,6 +266,25 @@ impl Simulator {
         val_bits: u64,
         xz_bits: u64,
     ) {
+        if is_packed_id(id) {
+            let (low, high) = if hi >= lo { (lo, hi) } else { (hi, lo) };
+            let cell_w = self.packed.width(id);
+            if oob_write_discard(high as i64, low as i64, cell_w) {
+                return;
+            }
+            let high_eff = high.min(cell_w.saturating_sub(1));
+            let (mut cv, mut cx) = match self.packed_nba.iter().find(|(i, _, _)| *i == id) {
+                Some(&(_, v, x)) => (v, x),
+                None => {
+                    let (v, x, _) = self.packed.raw(id);
+                    (v, x)
+                }
+            };
+            cv = splice_bits(cv, val_bits, low, high_eff);
+            cx = splice_bits(cx, xz_bits, low, high_eff);
+            self.queue_packed_nba(id, cv, cx);
+            return;
+        }
         if id >= self.signal_table.len() {
             return;
         }
@@ -268,6 +324,12 @@ impl Simulator {
     /// JIT bridge: schedule non-blocking assignment to a dynamic bit-index.
     #[inline]
     pub(crate) fn jit_schedule_nba_bit(&mut self, id: usize, idx: usize, v: u64, x: u64) {
+        if is_packed_id(id) {
+            if let Ok(b) = u32::try_from(idx) {
+                self.jit_schedule_nba_range(id, b, b, v & 1, x & 1);
+            }
+            return;
+        }
         if id >= self.signal_table.len() {
             return;
         }
@@ -298,9 +360,22 @@ impl Simulator {
         id: usize,
         hi: u32,
         lo: u32,
-        val_bits: u64,
-        xz_bits: u64,
+        mut val_bits: u64,
+        mut xz_bits: u64,
     ) {
+        if is_packed_id(id) {
+            let (low, high) = if hi >= lo { (lo, hi) } else { (hi, lo) };
+            let cell_w = self.packed.width(id);
+            if oob_write_discard(high as i64, low as i64, cell_w) {
+                return;
+            }
+            let high_eff = high.min(cell_w.saturating_sub(1));
+            let (mut cv, mut cx, _) = self.packed.raw(id);
+            cv = splice_bits(cv, val_bits, low, high_eff);
+            cx = splice_bits(cx, xz_bits, low, high_eff);
+            self.packed_store(id, cv, cx);
+            return;
+        }
         if id >= self.signal_table.len() {
             return;
         }
@@ -309,6 +384,11 @@ impl Simulator {
         // VM's `BlockingAssignRange` does.
         if !self.forced_signals.is_empty() && self.forced_signals.contains_key(&id) {
             return;
+        }
+        // §6.11.1/§6.11.2: 2-state signals drop X/Z -> 0 on partial writes too.
+        if xz_bits != 0 && self.signal_two_state.get(id).copied().unwrap_or(false) {
+            val_bits &= !xz_bits;
+            xz_bits = 0;
         }
         let (low, high) = if hi >= lo { (lo, hi) } else { (hi, lo) };
         let w = high - low + 1;
@@ -464,13 +544,32 @@ impl Simulator {
         if is_packed_id(id) {
             return self.packed_store_value(id, val);
         }
-        let width = self.signal_widths[id];
-        let mut resized = val.resize(width);
-        // §6.11.1/§10.7: a 2-state destination drops X/Z on every write.
-        if self.signal_two_state.get(id).copied().unwrap_or(false) && resized.has_xz() {
-            resized = resized.to_two_state();
-        }
-        resized.is_signed = self.signal_signed[id];
+        let resized = if self.signal_real.get(id).copied().unwrap_or(false) || val.is_real {
+            self.fit_value_to_signal(id, val)
+        } else {
+            let width = self.signal_widths[id];
+            // §6.16: a string cell keeps a text longer than its placeholder
+            // width, as the interpreter's `store_named_cell` does.
+            if val.width > width
+                && width == super::string_members::STRING_CELL_WIDTH
+                && self.signal_is_string.get(id).copied().unwrap_or(false)
+            {
+                let changed = self.signal_table[id] != *val;
+                if changed {
+                    write_sig!(self, id, val.clone());
+                    self.table_modified = true;
+                    self.mark_dirty_id(id);
+                }
+                return changed;
+            }
+            let mut resized = val.resize(width);
+            // §6.11.1/§10.7: a 2-state destination drops X/Z on every write.
+            if self.signal_two_state.get(id).copied().unwrap_or(false) && resized.has_xz() {
+                resized = resized.to_two_state();
+            }
+            resized.is_signed = self.signal_signed[id];
+            resized
+        };
         let changed = self.signal_table[id] != resized;
         if changed {
             write_sig!(self, id, resized);
@@ -484,21 +583,7 @@ impl Simulator {
     #[inline]
     pub(super) fn fast_signal_write(&mut self, name: &str, val: Value) -> bool {
         if let Some(&id) = self.signal_name_to_id.get(name) {
-            let width = self.signal_widths[id];
-            let mut resized = val.resize(width);
-            if self.signal_two_state.get(id).copied().unwrap_or(false) && resized.has_xz() {
-                resized = resized.to_two_state();
-            }
-            resized.is_signed = self.signal_signed[id];
-            let changed = self.signal_table[id] != resized;
-            if changed {
-                write_sig!(self, id, resized);
-                self.table_modified = true;
-                // Avoid a second signal_name_to_id lookup via mark_dirty(name)
-                // — we already resolved id above.
-                self.mark_dirty_id(id);
-            }
-            changed
+            self.fast_signal_write_id(id, &val)
         } else if let Some(id) = resolve_array_elem_id(name, &self.array_first_id)
             .or_else(|| resolve_nd_array_elem_id(name, &self.array_nd_first_id))
         {
@@ -507,38 +592,25 @@ impl Simulator {
             // every $readmemh element falls into the slow path that runs
             // sync_table_to_hashmap (O(num_signals) per call), which on E902
             // ballooned simulation memory past 6 GB.
-            if is_packed_id(id) {
-                return self.packed_store_value(id, &val);
-            }
-            let width = self.signal_widths[id];
-            let mut resized = val.resize(width);
-            if self.signal_two_state.get(id).copied().unwrap_or(false) && resized.has_xz() {
-                resized = resized.to_two_state();
-            }
-            resized.is_signed = self.signal_signed[id];
-            let changed = self.signal_table[id] != resized;
-            if changed {
-                write_sig!(self, id, resized);
-                self.table_modified = true;
-                self.mark_dirty_id(id);
-            }
-            changed
+            self.fast_signal_write_id(id, &val)
         } else {
             // Fallback
             self.sync_table_to_hashmap();
             let width = self
-                .widths
-                .get(name)
-                .copied()
+                .width_get(name)
                 .filter(|w| *w > 0)
                 .unwrap_or(val.width);
-            let mut resized = val.resize(width);
+            let mut resized = if self.name_is_shortreal(name) {
+                Value::from_f64(val.to_f64() as f32 as f64)
+            } else {
+                val.resize(width)
+            };
             resized.is_signed = self.signed_signals.contains(name);
-            let changed = self.signals.get(name).is_none_or(|p| *p != resized);
+            let changed = self.sig_get(name).is_none_or(|p| *p != resized);
             if changed {
                 self.mark_dirty(name);
             }
-            self.signals.insert(name.to_string(), resized);
+            self.sig_insert(name.to_string(), resized);
             changed
         }
     }
@@ -554,7 +626,7 @@ impl Simulator {
         if let Some(&id) = self.signal_name_to_id.get(name) {
             return Some(self.signal_table[id].clone());
         }
-        self.signals.get(name).cloned()
+        self.sig_get(name).cloned()
     }
 
     /// Look up declared width by signal name.
@@ -563,7 +635,7 @@ impl Simulator {
         if let Some(&id) = self.signal_name_to_id.get(name) {
             return Some(self.signal_widths[id]);
         }
-        self.widths.get(name).copied()
+        self.width_get(name)
     }
 
     /// Whether the named signal is signed.
@@ -1089,7 +1161,7 @@ impl Simulator {
             let live_cls = self
                 .heap
                 .get(self.this_stack.last().copied().flatten().unwrap_or(0))
-                .and_then(|o| o.as_ref().map(|i| i.class_name.clone()))
+                .and_then(|o| o.as_ref().map(|i| i.class_name.to_string()))
                 .or_else(|| self.class_context_stack.last().and_then(|c| c.clone()));
             // The vif property is the RECEIVER (`vif` in `vif.data`), not the
             // member being read.
@@ -1144,7 +1216,7 @@ impl Simulator {
         };
         fn this_cls(sim: &mut Simulator) -> Option<(usize, String)> {
             let h = sim.this_stack.last().copied().flatten()?;
-            let cls = sim.heap.get(h)?.as_ref()?.class_name.clone();
+            let cls = sim.heap.get(h)?.as_ref()?.class_name.to_string();
             Some((h, cls))
         }
         let (handle, cls) = match base {
@@ -1173,7 +1245,7 @@ impl Simulator {
                         if h == 0 {
                             return None;
                         }
-                        (Some(h), self.heap.get(h)?.as_ref()?.class_name.clone())
+                        (Some(h), self.heap.get(h)?.as_ref()?.class_name.to_string())
                     }
                 }
                 _ => return None,
@@ -1282,7 +1354,7 @@ impl Simulator {
         }
         let n = self.resolve_hier_name(h);
         let n = n.as_ref();
-        if let Some(t) = self.module.arrays.get(n) {
+        if let Some(t) = self.array_bounds_opt(n) {
             return bits.is_none().then_some(t.2);
         }
         let id = *self.signal_name_to_id.get(n)?;
@@ -1291,8 +1363,8 @@ impl Simulator {
             && !self.module.packed_full_dims.contains_key(n)
             && !self.module.arrays_2d.contains_key(n)
             && !self.module.arrays_nd.contains_key(n)
-            && !self.module.dynamic_arrays.contains(n)
-            && !self.module.associative_arrays.contains_key(n)
+            && !self.has_dynamic_array(n)
+            && !self.has_assoc_entry(n)
             && !self.string_signals.contains(n);
         if !vector {
             return None;

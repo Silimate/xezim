@@ -616,6 +616,10 @@ pub(crate) struct Csp {
     /// and are decided first: the last open term is then fixed by the
     /// equality instead of guessed against a set of allowed sums.
     carries: Vec<(usize, usize, Vec<usize>)>,
+    /// All carry/quotient pairs `(sv, kv, terms)` created by `LinCx::carry`
+    /// and `LinCx::quotient`, so `solve ... before` ordering on any term
+    /// variable also orders its quotient/remainder/carry variables.
+    carry_deps: Vec<(usize, usize, Vec<usize>)>,
     /// Parallel to `carries`: the sum each pair stands for, at its `(w, s)`.
     /// The same sum read by several relations (`lo <= a.sum()` and
     /// `a.sum() <= hi`, the two halves of an `inside` range with rand
@@ -1264,7 +1268,7 @@ mod state_collection_tests {
             .find_map(|(h, o)| {
                 o.as_ref()
                     .filter(|o| o.class_name.ends_with("txn"))
-                    .map(|o| (h, o.class_name.clone()))
+                    .map(|o| (h, o.class_name.to_string()))
             })
             .unwrap();
         let constraints: Vec<_> = sim.module.classes[&class_name]

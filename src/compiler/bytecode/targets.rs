@@ -1250,10 +1250,11 @@ impl<'a> BytecodeCompiler<'a> {
                 let Some(this) = self.method_this_reg else {
                     return false;
                 };
+                let hint = self.member_slot_hint(self.method_class.as_deref(), bare);
                 self.emit(Insn::StoreClassMember(
                     this,
                     val_reg,
-                    bare.to_string().into_boxed_str(),
+                    Box::new(ClassMemberRef::new(bare, hint)),
                 ));
                 return true;
             }
@@ -1275,10 +1276,12 @@ impl<'a> BytecodeCompiler<'a> {
                     None => return false,
                 },
             };
+            let recv_cls = self.method_handle_chain_class(base);
+            let hint = self.member_slot_hint(recv_cls.as_deref(), &member.name);
             self.emit(Insn::StoreClassMember(
                 handle_reg,
                 val_reg,
-                member.name.clone().into_boxed_str(),
+                Box::new(ClassMemberRef::new(member.name.as_str(), hint)),
             ));
             return true;
         }
@@ -1816,6 +1819,39 @@ impl<'a> BytecodeCompiler<'a> {
             return false;
         }
         let val_reg = self.two_state_select_value(lhs, val_reg);
+        // class-perf D.5: a struct-member STORE through a bare unpacked-struct
+        // instance property of `this` (`p.a = e`) lowers to a
+        // `ClassMemberRef::struct_cell` store of the unslotted `<p.a>` cell —
+        // mirroring the interpreter's `ClassAggRef::Unpacked` write
+        // (`fit_member_cell` = `resize_for_assign(w)`), not `fit_class_prop`
+        // (no is_signed overwrite / real conversion).
+        if self.method_mode
+            && let ExprKind::MemberAccess { expr: base, member } = &lhs.kind
+            && let ExprKind::Ident(h) = &base.kind
+            && h.root.is_none()
+            && h.path.len() == 1
+            && h.path[0].selects.is_empty()
+        {
+            let p = h.path[0].name.name.as_str();
+            let key = format!("{}.{}", p, member.name);
+            if let Some(this_reg) = self.method_this_reg
+                && !self.local_var_regs.contains_key(p)
+                && let Some((w, signed)) = self.method_admission.as_ref().and_then(|facts| {
+                    facts
+                        .instance_struct_cell_widths
+                        .get(self.method_class.as_deref().unwrap_or(""))
+                        .and_then(|m| m.get(&key))
+                        .copied()
+                })
+            {
+                self.emit(Insn::StoreClassMember(
+                    this_reg,
+                    val_reg,
+                    Box::new(ClassMemberRef::struct_cell(key, w, signed)),
+                ));
+                return true;
+            }
+        }
         // class-perf method-mode: `this.<member> = e` / `<classlocal>.<member> = e`
         // is an OBJECT-field store off the heap.
         if self.method_mode
@@ -1846,10 +1882,12 @@ impl<'a> BytecodeCompiler<'a> {
                 self.bail("method_member_noload");
                 return false;
             }
+            let recv_cls = self.method_handle_chain_class(base);
+            let hint = self.member_slot_hint(recv_cls.as_deref(), &member.name);
             self.emit(Insn::StoreClassMember(
                 handle_reg,
                 val_reg,
-                member.name.clone().into_boxed_str(),
+                Box::new(ClassMemberRef::new(member.name.as_str(), hint)),
             ));
             return true;
         }
@@ -1913,6 +1951,9 @@ impl<'a> BytecodeCompiler<'a> {
                                 self.bail("local_elem_idx");
                                 return false;
                             };
+                            let valid = self.local_lane_in_bounds(idx_reg, yw / ew);
+                            let skip = self.insns.len();
+                            self.emit(Insn::BranchIfFalse(valid, 0));
                             let ew_reg = self.alloc_reg();
                             self.emit(Insn::LoadConst(
                                 ew_reg,
@@ -1947,37 +1988,30 @@ impl<'a> BytecodeCompiler<'a> {
                             self.emit(Insn::BitOr(merged, cleared, vsh));
                             self.emit(Insn::Move(yreg, merged));
                             self.emit(Insn::Resize(yreg, yw));
+                            self.insns[skip] = Insn::BranchIfFalse(valid, self.insns.len() as u32);
                             return true;
                         }
                     }
                 }
             }
         }
-        // Register-bank local array element (constant index only).
+        // Register-bank local array element (constant or dynamic index).
         if let ExprKind::Index { expr, index } = &lhs.kind {
             if let ExprKind::Ident(h) = &expr.kind {
                 if h.root.is_none() && h.path.len() == 1 && h.path[0].selects.is_empty() {
-                    if let Some(&LocalArrayBank {
-                        base,
-                        width: ew,
-                        len,
-                        lo,
-                        ..
-                    }) = self.local_array_regs.get(&h.path[0].name.name)
-                    {
-                        let Some(iv) = self.fold_const(index).and_then(|v| v.to_u64()) else {
-                            self.bail("local_array_dyn_index");
-                            return false;
-                        };
-                        let slot = (iv as i64) - lo;
-                        if slot < 0 || slot as usize >= len {
-                            self.bail("local_array_oob");
-                            return false;
+                    if let Some(&bank) = self.local_array_regs.get(&h.path[0].name.name) {
+                        if let Some(iv) = self.fold_const(index).and_then(|v| v.to_u64()) {
+                            let slot = (iv as i64) - bank.lo;
+                            if slot < 0 || slot as usize >= bank.len {
+                                self.bail("local_array_oob");
+                                return false;
+                            }
+                            let dst = bank.base + slot as RegId;
+                            self.emit(Insn::Move(dst, val_reg));
+                            self.emit(Insn::Resize(dst, bank.width));
+                            return true;
                         }
-                        let dst = base + slot as RegId;
-                        self.emit(Insn::Move(dst, val_reg));
-                        self.emit(Insn::Resize(dst, ew));
-                        return true;
+                        return self.compile_local_bank_write(bank, index, val_reg);
                     }
                 }
             }
@@ -2004,6 +2038,57 @@ impl<'a> BytecodeCompiler<'a> {
                     self.emit(Insn::Resize(dst, w));
                     self.emit_local_fit(dst);
                 }
+                return true;
+            }
+        }
+        // Member write into a register-backed packed-struct local, formal, or return variable
+        // (`s.field = v`, `s.inner.field = v`, whether parsed as `MemberAccess` or dotted `Ident`).
+        if let Some((slot, m)) = self.formal_struct_member(lhs) {
+            let (off, mw, two_state) = (m.off, m.width, m.two_state);
+            let fields_w = self
+                .local_kinds
+                .get(&slot)
+                .and_then(|k| match k {
+                    LocalKind::Int { width, .. } => Some(*width),
+                    _ => None,
+                })
+                .or_else(|| {
+                    self.local_var_regs
+                        .values()
+                        .find_map(|&(r, w)| (r == slot && w > 0).then_some(w))
+                })
+                .unwrap_or(0);
+            if mw > 0 && fields_w >= off + mw {
+                let vex = self.alloc_reg();
+                self.emit(Insn::Move(vex, val_reg));
+                self.emit(Insn::Resize(vex, mw));
+                if two_state {
+                    self.emit(Insn::DropXz(vex));
+                }
+                self.emit(Insn::ClearSigned(vex));
+                self.emit(Insn::Resize(vex, fields_w));
+                let sh = self.alloc_reg();
+                self.emit(Insn::LoadConst(
+                    sh,
+                    Box::new(Value::from_u64(off as u64, 32)),
+                ));
+                let vsh = self.alloc_reg();
+                self.emit(Insn::Shl(vsh, vex, sh));
+                let mut mask = Value::from_u64(0, fields_w);
+                for b in 0..mw {
+                    mask.set_bit((off + b) as usize, xezim_core::value::LogicBit::One);
+                }
+                let mreg = self.alloc_reg();
+                self.emit(Insn::LoadConst(mreg, Box::new(mask)));
+                let inv = self.alloc_reg();
+                self.emit(Insn::BitNot(inv, mreg));
+                let cleared = self.alloc_reg();
+                self.emit(Insn::BitAnd(cleared, slot, inv));
+                let merged = self.alloc_reg();
+                self.emit(Insn::BitOr(merged, cleared, vsh));
+                self.emit(Insn::Move(slot, merged));
+                self.emit(Insn::Resize(slot, fields_w));
+                self.emit_local_fit(slot);
                 return true;
             }
         }
@@ -2136,10 +2221,11 @@ impl<'a> BytecodeCompiler<'a> {
                             self.bail("blocking_target");
                             return false;
                         };
+                        let hint = self.member_slot_hint(self.method_class.as_deref(), bare);
                         self.emit(Insn::StoreClassMember(
                             this,
                             val_reg,
-                            bare.to_string().into_boxed_str(),
+                            Box::new(ClassMemberRef::new(bare, hint)),
                         ));
                         return true;
                     }
@@ -2164,10 +2250,30 @@ impl<'a> BytecodeCompiler<'a> {
                     }
                     // Any other class-scope name (a collection member,
                     // static or not) must not fall through to a same-named
-                    // module signal, as on the bare read path.
+                    // module signal, as on the bare read path — unless it is
+                    // a plain loadable instance property, which lowers to a
+                    // runtime-resolved StoreClassMember (mirror of the read
+                    // admission above).
                     if !self.local_var_regs.contains_key(bare)
                         && self.class_shadow_names.contains(bare)
                     {
+                        if self.member_safe_names.contains(bare) {
+                            self.emit(Insn::StoreClassMember(
+                                self.method_this_reg.expect("this in method_mode"),
+                                val_reg,
+                                Box::new(ClassMemberRef::lexical(
+                                    bare,
+                                    self.member_slot_hint(
+                                        self.method_class.as_deref(),
+                                        bare,
+                                    ),
+                                    self.method_class
+                                        .clone()
+                                        .expect("method_class in method_mode"),
+                                )),
+                            ));
+                            return true;
+                        }
                         self.bail("method_class_shadow");
                         return false;
                     }

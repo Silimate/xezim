@@ -74,8 +74,8 @@ impl AssocKeyTy {
 }
 
 /// An `int` array index (§7.12.1, §7.12.4).
-fn int_index(i: usize) -> Value {
-    let mut v = Value::from_u64(i as u64, 32);
+fn int_index_i64(i: i64) -> Value {
+    let mut v = Value::from_u64((i as u64) & 0xFFFF_FFFF, 32);
     v.is_signed = true;
     v
 }
@@ -83,14 +83,14 @@ fn int_index(i: usize) -> Value {
 /// The select of a picked element: its stored key, or its index.
 pub(super) enum Sel<'a> {
     Key(&'a str),
-    Pos(usize),
+    Idx(i64),
 }
 
 impl std::fmt::Display for Sel<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Sel::Key(k) => f.write_str(k),
-            Sel::Pos(p) => write!(f, "{}", p),
+            Sel::Idx(p) => write!(f, "{}", p),
         }
     }
 }
@@ -99,6 +99,7 @@ impl std::fmt::Display for Sel<'_> {
 /// array's index order, or in the key list of an associative array.
 pub(super) struct LocatorPicks {
     assoc: Option<(Arc<Vec<String>>, AssocKeyTy)>,
+    fixed: Option<(i64, i64, bool)>,
     picks: Vec<usize>,
 }
 
@@ -107,11 +108,20 @@ impl LocatorPicks {
         self.picks.len()
     }
 
+    #[inline]
+    fn idx_at(&self, pos: usize) -> i64 {
+        match self.fixed {
+            Some((_lo, hi, true)) => hi - pos as i64,
+            Some((lo, _hi, false)) => lo + pos as i64,
+            None => pos as i64,
+        }
+    }
+
     pub(super) fn sel(&self, i: usize) -> Sel<'_> {
         let p = self.picks[i];
         match &self.assoc {
             Some((k, _)) => Sel::Key(&k[p]),
-            None => Sel::Pos(p),
+            None => Sel::Idx(self.idx_at(p)),
         }
     }
 
@@ -120,7 +130,7 @@ impl LocatorPicks {
         let p = self.picks[i];
         match &self.assoc {
             Some((k, ty)) => ty.value(&k[p]),
-            None => int_index(p),
+            None => int_index_i64(self.idx_at(p)),
         }
     }
 }
@@ -128,19 +138,27 @@ impl LocatorPicks {
 /// §7.12.1, §7.12.2: the ordering keys of `sort`/`rsort`, `min`/`max` and
 /// `unique`, one per element: each value (the element, or its `with`
 /// expression) compared as its type compares it, at its full width, signed
-/// or unsigned, a `real` as a real. A 64-bit key kept only the low word of a
-/// wider element and read a signed one as unsigned. An x/z bit counts as 0,
-/// so the order is total.
+/// or unsigned, a `real` as a real, or a `string` lexicographically.
+/// An x/z bit counts as 0 for total ordering (`min`/`max`/`sort`/`rsort`).
 pub(super) enum OrderKeys {
     /// Every value fits 128 bits: the value mapped to an order-preserving
     /// unsigned integer.
     Narrow(Vec<u128>),
     /// Wider values: the words of the mapped value, most significant first.
     Wide(Vec<Box<[u64]>>),
+    /// String values: byte slices in lexicographical order (§11.4.8).
+    Str(Vec<Vec<u8>>),
 }
 
 impl OrderKeys {
     pub(super) fn of(vals: &[Value]) -> OrderKeys {
+        Self::of_typed(vals, false)
+    }
+
+    pub(super) fn of_typed(vals: &[Value], is_str: bool) -> OrderKeys {
+        if is_str {
+            return OrderKeys::Str(vals.iter().map(|v| v.sv_string_bytes()).collect());
+        }
         if vals.iter().any(|v| v.is_real) {
             // IEEE 754 total order of the real value.
             return OrderKeys::Narrow(
@@ -203,21 +221,40 @@ impl OrderKeys {
         match self {
             OrderKeys::Narrow(k) => k[i].cmp(&k[j]),
             OrderKeys::Wide(k) => k[i].cmp(&k[j]),
+            OrderKeys::Str(k) => k[i].cmp(&k[j]),
         }
     }
 
-    /// The positions whose value has not occurred before (`unique`).
-    pub(super) fn first_of_each(&self) -> Vec<usize> {
-        match self {
-            OrderKeys::Narrow(k) => {
-                let mut seen: HashSet<u128> = HashSet::default();
-                (0..k.len()).filter(|&i| seen.insert(k[i])).collect()
-            }
-            OrderKeys::Wide(k) => {
-                let mut seen: HashSet<&[u64]> = HashSet::default();
-                (0..k.len()).filter(|&i| seen.insert(&k[i])).collect()
+    /// The positions whose value has not occurred before (`unique`),
+    /// preserving 4-state X/Z distinction (`===` semantics, §7.12.1).
+    pub(super) fn first_of_each_4state(vals: &[Value], is_str: bool) -> Vec<usize> {
+        if is_str {
+            let mut seen: HashSet<Vec<u8>> = HashSet::default();
+            return (0..vals.len())
+                .filter(|&i| seen.insert(vals[i].sv_string_bytes()))
+                .collect();
+        }
+        if vals.iter().any(|v| v.is_real) {
+            let mut seen: HashSet<u64> = HashSet::default();
+            return (0..vals.len())
+                .filter(|&i| seen.insert(vals[i].to_f64().to_bits()))
+                .collect();
+        }
+        let max_w = vals.iter().map(|v| v.width).max().unwrap_or(0);
+        if max_w <= 64 && vals.iter().all(|v| !v.has_xz()) {
+            let mut seen: HashSet<u128> = HashSet::default();
+            return (0..vals.len())
+                .filter(|&i| seen.insert(Self::narrow(&vals[i])))
+                .collect();
+        }
+        let mut picked: Vec<usize> = Vec::new();
+        for i in 0..vals.len() {
+            let vi = &vals[i];
+            if !picked.iter().any(|&p| vals[p].case_eq(vi).is_true()) {
+                picked.push(i);
             }
         }
+        picked
     }
 }
 
@@ -260,6 +297,20 @@ impl Simulator {
             } else {
                 None
             };
+            let grow_extra = !full
+                && self.parse_class_extra_seq(name).is_some_and(|(h, rel, ew, ..)| {
+                    if self.extra_seq_rows_external(h, rel) {
+                        if let Some(inst) = self.heap[h].as_deref_mut() {
+                            let seq = inst.extra_seq_coll_or_default(rel);
+                            if seq.len() <= size as usize {
+                                seq.resize(size as usize + 1, Value::zero(ew.max(1)));
+                            }
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                });
             if index < end && (full || !self.queue_shift_fast(name, index, end, true)) {
                 for i in (index..end).rev() {
                     self.queue_move_elem(name, i, i + 1);
@@ -274,6 +325,9 @@ impl Simulator {
             if self.queue_elem_ids.contains_key(name) {
                 let final_len = if full { size } else { size + 1 };
                 self.qref_track_insert(name, index as usize, final_len as usize);
+            }
+            if grow_extra {
+                return;
             }
         }
         self.set_queue_size(name, size + 1);
@@ -351,7 +405,7 @@ impl Simulator {
         }
         // Bare module/local/static-owned name: `module.arrays` records the
         // element width as the 3rd tuple member.
-        self.module.arrays.get(name).map(|t| t.2)
+        self.array_bounds_opt(name).map(|t| t.2)
     }
 
     /// One element pair of an unpacked-array comparison, compared as VALUES
@@ -420,12 +474,9 @@ impl Simulator {
             return Some(PatCmp::Unequal);
         }
         // Width for default values when an element is unset.
-        let w = self
-            .module
-            .arrays
-            .get(&ln)
+        let w = self.array_bounds_opt(&ln)
             .map(|t| t.2)
-            .or_else(|| self.module.arrays.get(&rn).map(|t| t.2))
+            .or_else(|| self.array_bounds_opt(&rn).map(|t| t.2))
             .unwrap_or(32);
         let ew = self
             .coll_elem_width(&ln)
@@ -482,7 +533,7 @@ impl Simulator {
                 let bare = seg.name.name.as_str();
                 if seg.selects.is_empty() {
                     if let Some(uq) = self.dyn_name_lookup(bare).filter(|uq| *uq != bare) {
-                        if self.module.dynamic_arrays.contains(uq) {
+                        if self.has_dynamic_array(uq) {
                             return Some(uq.to_string());
                         }
                     }
@@ -497,10 +548,10 @@ impl Simulator {
                 false
             } else {
                 match h.path.as_slice() {
-                    [seg] => self.module.dynamic_arrays.contains(seg.name.name.as_str()),
+                    [seg] => self.has_dynamic_array(seg.name.name.as_str()),
                     _ => {
                         let n = Self::resolve_hier_name_static(h, &self.module);
-                        self.module.dynamic_arrays.contains(&n)
+                        self.has_dynamic_array(&n)
                     }
                 }
             };
@@ -530,7 +581,7 @@ impl Simulator {
                 && let Some(uq) = self
                     .dyn_name_lookup(seg.name.name.as_str())
                     .filter(|uq| *uq != seg.name.name.as_str())
-                && self.module.associative_arrays.contains_key(uq)
+                && self.has_assoc_entry(uq)
             {
                 return Some(uq.to_string());
             }
@@ -542,13 +593,10 @@ impl Simulator {
             // The registration test is a lookup; the shadowing probe runs
             // only for a registered name.
             let registered = match h.path.as_slice() {
-                [seg] => self
-                    .module
-                    .associative_arrays
-                    .contains_key(seg.name.name.as_str()),
+                [seg] => self.has_assoc_entry(seg.name.name.as_str()),
                 _ => {
                     let n = Self::resolve_hier_name_static(h, &self.module);
-                    self.module.associative_arrays.contains_key(&n)
+                    self.has_assoc_entry(&n)
                 }
             } && !self.ident_shadowed_by_non_collection(h);
             if registered {
@@ -660,8 +708,8 @@ impl Simulator {
         if lsize != rsize {
             return Some(PatCmp::Unequal);
         }
-        let l_desc = self.module.descending_arrays.contains(&ln);
-        let r_desc = self.module.descending_arrays.contains(&rn);
+        let l_desc = self.is_descending_array(&ln);
+        let r_desc = self.is_descending_array(&rn);
         let ew = self
             .coll_elem_width(&ln)
             .or_else(|| self.coll_elem_width(&rn));
@@ -701,7 +749,7 @@ impl Simulator {
         right: &Expression,
         mode: PatternCmpMode,
     ) -> Option<PatCmp> {
-        if self.module.arrays_2d.is_empty() && self.module.arrays_nd.is_empty() {
+        if !self.has_any_arrays_2d_or_nd() {
             return None;
         }
         let (Some((lb, ls, l_nd)), Some((rb, rs, r_nd))) =
@@ -793,7 +841,7 @@ impl Simulator {
                 .collect()
         } else {
             let (name, lo, hi) = self.fixed_array_operand(arr)?;
-            let order: Vec<i64> = if self.module.descending_arrays.contains(&name) {
+            let order: Vec<i64> = if self.is_descending_array(&name) {
                 (lo..=hi).rev().collect()
             } else {
                 (lo..=hi).collect()
@@ -885,7 +933,7 @@ impl Simulator {
                 return None;
             }
             if let Some((n, lo, hi)) = me.fixed_array_operand(e) {
-                let idx = if me.module.descending_arrays.contains(&n) {
+                let idx = if me.is_descending_array(&n) {
                     (lo..=hi).rev().collect()
                 } else {
                     (lo..=hi).collect()
@@ -927,7 +975,7 @@ impl Simulator {
                     } else {
                         me.module.var_decl_types.remove(k);
                     }
-                    let w = me.module.arrays.get(&src).map_or(32, |t| t.2);
+                    let w = me.array_bounds_opt(&src).map_or(32, |t| t.2);
                     me.module.arrays.insert(k.to_string(), (0, -1, w));
                     me.module.dynamic_arrays.insert(k.to_string());
                     me.copy_whole_queue(k, &src);
@@ -1148,7 +1196,7 @@ impl Simulator {
         let fixed = fixed.or_else(|| match &x.kind {
             ExprKind::Ident(h) if h.path.iter().all(|s| s.selects.is_empty()) => {
                 let n = self.resolve_hier_name(h).to_string();
-                (self.module.arrays_2d.contains_key(&n) || self.module.arrays_nd.contains_key(&n))
+                self.has_array_2d_or_nd(&n)
                     .then(|| self.foreach_dims(&n).map(|d| (n, d)))
                     .flatten()
             }
@@ -1160,14 +1208,12 @@ impl Simulator {
                 _ => dims,
             };
             let descending: Vec<bool> = match self
-                .module
-                .unpacked_decl_dims
-                .get(&name)
+                .unpacked_decl_dims_opt(&name)
                 .filter(|d| d.len() == dims.len())
             {
                 Some(decl) => decl.iter().map(|&(l, r)| l > r).collect(),
                 None => (0..dims.len())
-                    .map(|k| k == 0 && self.module.descending_arrays.contains(&name))
+                    .map(|k| k == 0 && self.is_descending_array(&name))
                     .collect(),
             };
             return Some(self.pattern_cmp_dims(x, &dims, &descending, items, mode));
@@ -1513,7 +1559,7 @@ impl Simulator {
                         .heap
                         .get(handle)
                         .and_then(|o| o.as_ref())
-                        .map(|i| i.class_name.clone())
+                        .map(|i| i.class_name.to_string())
                     && let Some((dt, unpacked)) = self.class_property_decl_type(&cn, &prop)
                     && unpacked.is_empty()
                     && let Some(su) = self.resolve_tagged_su(&dt)
@@ -2144,15 +2190,20 @@ impl Simulator {
     /// lock and granted arbitration no driver asked for).
     pub(super) fn resolve_locator_storage(&self, name: &str) -> String {
         let registered = |s: &Self, n: &str| {
-            s.module.arrays.contains_key(n)
-                || s.module.arrays_2d.contains_key(n)
-                || s.module.arrays_nd.contains_key(n)
-                || s.module.dynamic_arrays.contains(n)
+            s.has_array_entry(n)
+                || s.has_array_2d_or_nd(n)
+                || s.has_dynamic_array(n)
                 || s.is_associative_array(n)
         };
         // §8.10: inside a method a bare name that is a collection property
         // of `this` names the object's store, ahead of a module or package
-        // collection registered under the same bare name.
+        // collection registered under the same bare name. A subroutine-local
+        // collection (`local_dyn`) shadows the module/package one first.
+        if !name.contains('.')
+            && let Some(r) = self.dyn_name_lookup(name)
+        {
+            return r.to_string();
+        }
         if registered(self, name) {
             if !name.contains('.')
                 && self.this_stack.last().copied().flatten().is_some()
@@ -2163,9 +2214,6 @@ impl Simulator {
             return name.to_string();
         }
         if !name.contains('.') {
-            if let Some(r) = self.dyn_name_lookup(name) {
-                return r.to_string();
-            }
             if let Some(r) = self.instance_assoc_member(name) {
                 return r;
             }
@@ -2185,7 +2233,7 @@ impl Simulator {
                 .heap
                 .get(handle)
                 .and_then(|o| o.as_ref())
-                .and_then(|i| i.properties.get(*seg))
+                .and_then(|i| i.read_prop(*seg))
                 .and_then(|v| v.to_u64())
                 .unwrap_or(0) as usize;
             if next == 0 {
@@ -2197,29 +2245,96 @@ impl Simulator {
             .unwrap_or_else(|| name.to_string())
     }
 
+    /// The declared top-level bounds `(lo, hi, descending)` of a fixed unpacked
+    /// array (1-D or multi-D), or `None` for a queue, dynamic, or associative array.
+    pub(super) fn fixed_array_top_bounds(&self, name: &str) -> Option<(i64, i64, bool)> {
+        if self.module.dynamic_arrays.contains(name) || self.is_associative_array(name) {
+            return None;
+        }
+        if let Some((dims, _)) = self.unpacked_decl_shape(name)
+            && let Some(&(l, r)) = dims.first()
+        {
+            let desc = l > r
+                || (l == r && self.is_descending_array(name));
+            return Some((l.min(r), l.max(r), desc));
+        }
+        if let Some(&(lo, hi, _)) = self.module.arrays.get(name) {
+            let desc = self.is_descending_array(name);
+            return Some((lo.min(hi), lo.max(hi), desc));
+        }
+        if let Some(((l, r), _, _)) = self.array_2d_opt(name) {
+            let desc = self
+                .unpacked_decl_dims_opt(name)
+                .and_then(|d| d.first())
+                .is_some_and(|&(dl, dr)| dl > dr);
+            return Some((l.min(r), l.max(r), desc));
+        }
+        if let Some((dims, _)) = self.array_nd_opt(name)
+            && let Some(&(l, r)) = dims.first()
+        {
+            let desc = self
+                .unpacked_decl_dims_opt(name)
+                .and_then(|d| d.first())
+                .is_some_and(|&(dl, dr)| dl > dr);
+            return Some((l.min(r), l.max(r), desc));
+        }
+        None
+    }
+
+    /// Suffixes for dimensions `1..` of a multi-dimensional fixed array `name`
+    /// (`[0]`, `[1]`, ... for 2-D), or `None` when `name` is 1-D.
+    pub(super) fn fixed_array_row_suffixes(&self, name: &str) -> Option<Vec<String>> {
+        if let Some((a, b, _)) = self.array_2d_opt(name) {
+            return Some(self.nd_ordered_suffixes(name, &[a, b], 1));
+        }
+        if let Some((shape, _)) = self.array_nd_opt(name)
+            && shape.len() >= 2
+        {
+            return Some(self.nd_ordered_suffixes(name, shape, 1));
+        }
+        None
+    }
+
     /// The next fixed dimension of an array or selected row (§7.12.3).
-    fn fixed_reduction_dimension<'n>(&self, name: &'n str) -> Option<(&'n str, (i64, i64), bool)> {
+    pub(super) fn fixed_reduction_dimension<'n>(
+        &self,
+        name: &'n str,
+    ) -> Option<(&'n str, (i64, i64), bool)> {
+        self.fixed_reduction_dimension_dir(name)
+            .map(|(root, bounds, rows, _desc)| (root, bounds, rows))
+    }
+
+    fn fixed_reduction_dimension_dir<'n>(
+        &self,
+        name: &'n str,
+    ) -> Option<(&'n str, (i64, i64), bool, bool)> {
         let mut root = name;
         let mut depth = 0;
         loop {
-            let shape = if let Some(&(outer, inner, _)) = self.module.arrays_2d.get(root) {
+            let shape = if let Some((outer, inner, _)) = self.array_2d_opt(root) {
                 Some(([outer, inner].get(depth).copied()?, depth == 0))
-            } else if let Some((dims, _)) = self.module.arrays_nd.get(root) {
+            } else if let Some((dims, _)) = self.array_nd_opt(root) {
                 Some((*dims.get(depth)?, depth + 1 < dims.len()))
             } else if depth == 0 {
-                self.module
-                    .arrays
-                    .get(root)
-                    .map(|&(lo, hi, _)| ((lo, hi), false))
+                self.array_bounds_opt(root)
+                    .map(|(lo, hi, _)| ((lo, hi), false))
             } else {
                 None
             };
             if let Some((bounds, rows)) = shape {
-                if depth == 0 && self.module.dynamic_arrays.contains(root) {
-                    return Some((root, (0, self.get_queue_size(root) as i64 - 1), rows));
+                if depth == 0 && self.has_dynamic_array(root) {
+                    return Some((root, (0, self.get_queue_size(root) as i64 - 1), rows, false));
                 }
                 let (left, right) = bounds;
-                return Some((root, (left.min(right), left.max(right)), rows));
+                let desc = self
+                    .unpacked_decl_dims_opt(root)
+                    .and_then(|d| d.get(depth))
+                    .map(|&(dl, dr)| dl > dr)
+                    .unwrap_or_else(|| {
+                        left > right
+                            || (depth == 0 && self.is_descending_array(root))
+                    });
+                return Some((root, (left.min(right), left.max(right)), rows, desc));
             }
             let (parent, index) = root.strip_suffix(']')?.rsplit_once('[')?;
             index.parse::<i64>().ok()?;
@@ -2236,8 +2351,12 @@ impl Simulator {
                 .into_iter()
                 .map(|k| format!("{}[{}]", obj, k))
                 .collect()
-        } else if let Some((_, (lo, hi), _)) = self.fixed_reduction_dimension(obj) {
-            (lo..=hi).map(|i| format!("{obj}[{i}]")).collect()
+        } else if let Some((_, (lo, hi), _, desc)) = self.fixed_reduction_dimension_dir(obj) {
+            if desc {
+                (lo..=hi).rev().map(|i| format!("{obj}[{i}]")).collect()
+            } else {
+                (lo..=hi).map(|i| format!("{obj}[{i}]")).collect()
+            }
         } else {
             (0..self.get_queue_size(obj))
                 .map(|i| format!("{}[{}]", obj, i))
@@ -2248,8 +2367,9 @@ impl Simulator {
     /// Does `name` store a collection a `with`-clause reduction or sort can
     /// walk? A `<handle>#<member>` class collection counts.
     pub(super) fn is_with_receiver_storage(&self, name: &str) -> bool {
-        self.module.arrays.contains_key(name)
-            || self.module.dynamic_arrays.contains(name)
+        self.has_array_entry(name)
+            || self.has_array_2d_or_nd(name)
+            || self.has_dynamic_array(name)
             || name.contains('#')
             || self.is_associative_array(name)
     }
@@ -2262,15 +2382,20 @@ impl Simulator {
 
     pub(super) fn reduction_row_alias(&self, name: &str) -> Option<&str> {
         let row = self.item_alias.as_deref()?;
-        if name != "item" && name != self.locator_iter {
+        if name != self.locator_iter {
             return None;
         }
         self.fixed_reduction_dimension(row)?;
         Some(row)
     }
 
-    pub(super) fn reduction_iterator_method(&self, func: &Expression) -> Option<Value> {
-        self.item_alias.as_ref()?;
+    /// Check if `func` (and `args`) is a §7.12.4 iterator `.index([dim])` call
+    /// or bare `.index` member access, or a reduction method on a row iterator.
+    pub(super) fn reduction_iterator_method_with_args(
+        &mut self,
+        func: &Expression,
+        args: &[Expression],
+    ) -> Option<Value> {
         let (receiver, method) = match &func.kind {
             ExprKind::Ident(h) if h.root.is_none() => {
                 let [receiver, method] = h.path.as_slice() else {
@@ -2295,6 +2420,86 @@ impl Simulator {
             }
             _ => return None,
         };
+        if !self.with_iter_indices.is_empty() && args.len() <= 1 {
+            if let Some(pos) = self
+                .with_iter_indices
+                .iter()
+                .rposition(|(it, custom_idx, _, _)| {
+                    it == receiver
+                        && (custom_idx.as_deref() == Some(method.as_str()) || method == "index")
+                })
+            {
+                let default_ix = self.with_iter_indices[pos].2.clone();
+                if let Some(dim_arg) = args.first() {
+                    let dv = self.eval_expr(dim_arg);
+                    if let Some(d) = dv.to_i64()
+                        && d >= 1
+                    {
+                        let d_idx = (d - 1) as usize;
+                        if d_idx == 0 {
+                            return Some(default_ix);
+                        }
+                        if let Some((_, _, v, _)) = self.with_iter_indices.get(d_idx) {
+                            return Some(v.clone());
+                        }
+                    }
+                }
+                return Some(default_ix);
+            }
+        }
+        if !args.is_empty() {
+            return None;
+        }
+        self.item_alias.as_ref()?;
+        let op = BuiltinM::classify(method);
+        if !Self::is_array_reduction(op) {
+            return None;
+        }
+        let row = self.reduction_row_alias(receiver)?.to_string();
+        let (_, _, contains_rows) = self.fixed_reduction_dimension(&row)?;
+        (!contains_rows).then(|| self.reduce_array(&row, op))
+    }
+
+    pub(super) fn reduction_iterator_method(&self, func: &Expression) -> Option<Value> {
+        let (receiver, method) = match &func.kind {
+            ExprKind::Ident(h) if h.root.is_none() => {
+                let [receiver, method] = h.path.as_slice() else {
+                    return None;
+                };
+                if !receiver.selects.is_empty() || !method.selects.is_empty() {
+                    return None;
+                }
+                (&receiver.name.name, &method.name.name)
+            }
+            ExprKind::MemberAccess { expr, member } => {
+                let ExprKind::Ident(h) = &expr.kind else {
+                    return None;
+                };
+                let [receiver] = h.path.as_slice() else {
+                    return None;
+                };
+                if h.root.is_some() || !receiver.selects.is_empty() {
+                    return None;
+                }
+                (&receiver.name.name, &member.name)
+            }
+            _ => return None,
+        };
+        if !self.with_iter_indices.is_empty() {
+            if let Some((_, _, ix, _)) =
+                self.with_iter_indices
+                    .iter()
+                    .rev()
+                    .find(|(it, custom_idx, _, has_idx_field)| {
+                        it == receiver
+                            && (custom_idx.as_deref() == Some(method.as_str())
+                                || (method == "index" && !*has_idx_field))
+                    })
+            {
+                return Some(ix.clone());
+            }
+        }
+        self.item_alias.as_ref()?;
         let op = BuiltinM::classify(method);
         if !Self::is_array_reduction(op) {
             return None;
@@ -2304,9 +2509,23 @@ impl Simulator {
         (!contains_rows).then(|| self.reduce_array(row, op))
     }
 
-    /// `(array, method, filter)` when `e` is a locator call on an array/queue,
-    /// with or without a `with (...)` clause. `q.min()` parses as a Call, while
-    /// `q.min` (no parens) parses as a 2-segment identifier.
+    /// Clean up any intermediate `@locator#N` temporaries created during
+    /// chained locator evaluation.
+    pub(super) fn cleanup_chained_locator_temps(&mut self) {
+        if self.chained_locator_temps.is_empty() {
+            return;
+        }
+        let temps = std::mem::take(&mut self.chained_locator_temps);
+        for t in temps {
+            self.cleanup_dyn_storage(&t);
+        }
+    }
+
+    /// `(array, method, filter, iter_name)` when `e` is a locator call on an
+    /// array/queue, with or without a `with (...)` clause. `q.min()` parses as
+    /// a Call, while `q.min` (no parens) parses as a 2-segment identifier.
+    /// If a 2nd index argument `find(it, idx)` is present, `iter_name` encodes
+    /// `"it\x00idx"`.
     pub(super) fn locator_call(
         &mut self,
         e: &Expression,
@@ -2320,18 +2539,26 @@ impl Simulator {
             ExprKind::WithClause { expr, filter } => (expr.as_ref(), Some((**filter).clone())),
             _ => (e, None),
         };
-        // A custom iterator name from `find(x) with (x > 3)` — the first Call
-        // argument. Without capturing it the filter's `x` is unbound and the
-        // method wrongly returns an empty result.
+        // A custom iterator name from `find(x) with (x > 3)` (and optional 2nd
+        // index argument `find(x, idx)`).
         let mut iter_name: Option<String> = None;
         let target = match &inner.kind {
             ExprKind::Call { func, args } => {
-                if let Some(a0) = args.first() {
-                    if let ExprKind::Ident(h) = &a0.kind {
-                        if h.path.len() == 1 && h.path[0].selects.is_empty() {
-                            iter_name = Some(h.path[0].name.name.clone());
-                        }
+                if let Some(a0) = args.first()
+                    && let ExprKind::Ident(h) = &a0.kind
+                    && h.path.len() == 1
+                    && h.path[0].selects.is_empty()
+                {
+                    let mut nm = h.path[0].name.name.clone();
+                    if let Some(a1) = args.get(1)
+                        && let ExprKind::Ident(h1) = &a1.kind
+                        && h1.path.len() == 1
+                        && h1.path[0].selects.is_empty()
+                    {
+                        nm.push('\x00');
+                        nm.push_str(&h1.path[0].name.name);
                     }
+                    iter_name = Some(nm);
                 }
                 func.as_ref()
             }
@@ -2354,6 +2581,21 @@ impl Simulator {
             ExprKind::MemberAccess { expr, member } => {
                 let arr = match flatten_dotted(self, expr) {
                     Some(a) => a,
+                    // Chained locator receiver: `a.find(x) with (...).unique()`
+                    None if Self::is_locator_method(&member.name)
+                        && Self::ends_in_locator(expr) =>
+                    {
+                        let (inner_arr, inner_m, inner_f, inner_it) = self.locator_call(expr)?;
+                        let picks = self.locator_indices_named(
+                            &inner_arr,
+                            &inner_m,
+                            inner_f.as_ref(),
+                            inner_it.as_deref(),
+                        );
+                        let tmp = self.materialize_locator_temp(&inner_arr, &inner_m, &picks);
+                        self.chained_locator_temps.push(tmp.clone());
+                        tmp
+                    }
                     // A receiver reached through selects — a struct's
                     // dynamic member (`fa[1].q`), an element of a fixed
                     // array of queues (`q3[1]`, `s.sp[2]`), a row of a
@@ -2372,22 +2614,44 @@ impl Simulator {
             ExprKind::Ident(h)
                 if h.path.len() >= 2 && h.path.iter().all(|s| s.selects.is_empty()) =>
             {
-                // §26.3: `P::q.max()` names the package queue `q`, stored
-                // under its bare name (see `flat_member_name`).
-                let skip = usize::from(
-                    h.path.len() >= 3
-                        && self.module.packages.contains(&h.path[0].name.name)
-                        && !self
-                            .signal_name_to_id
-                            .contains_key(h.path[0].name.name.as_str())
-                        && !self.signals.contains_key(&h.path[0].name.name),
-                );
-                let base = h.path[skip..h.path.len() - 1]
-                    .iter()
-                    .map(|s| s.name.name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(".");
-                (base, h.path.last().unwrap().name.name.clone())
+                // Chained parenless locators (`a.unique.min`): if the segment
+                // before the last is itself a locator method, evaluate the prefix!
+                if h.path.len() >= 3
+                    && Self::is_locator_method(&h.path[h.path.len() - 1].name.name)
+                    && Self::is_locator_method(&h.path[h.path.len() - 2].name.name)
+                {
+                    let mut prefix = h.clone();
+                    let last_m = prefix.path.pop().unwrap().name.name;
+                    let prefix_expr = Expression::new(ExprKind::Ident(prefix), e.span);
+                    let (inner_arr, inner_m, inner_f, inner_it) =
+                        self.locator_call(&prefix_expr)?;
+                    let picks = self.locator_indices_named(
+                        &inner_arr,
+                        &inner_m,
+                        inner_f.as_ref(),
+                        inner_it.as_deref(),
+                    );
+                    let tmp = self.materialize_locator_temp(&inner_arr, &inner_m, &picks);
+                    self.chained_locator_temps.push(tmp.clone());
+                    (tmp, last_m)
+                } else {
+                    // §26.3: `P::q.max()` names the package queue `q`, stored
+                    // under its bare name (see `flat_member_name`).
+                    let skip = usize::from(
+                        h.path.len() >= 3
+                            && self.module.packages.contains(&h.path[0].name.name)
+                            && !self
+                                .signal_name_to_id
+                                .contains_key(h.path[0].name.name.as_str())
+                            && !self.sig_contains_key(&h.path[0].name.name),
+                    );
+                    let base = h.path[skip..h.path.len() - 1]
+                        .iter()
+                        .map(|s| s.name.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(".");
+                    (base, h.path.last().unwrap().name.name.clone())
+                }
             }
             _ => return None,
         };
@@ -2398,8 +2662,9 @@ impl Simulator {
         // A `<handle>#member` / `@local#N` result is already verified as a
         // collection by its resolver; anything else must be registered.
         if arr.contains('#')
-            || self.module.arrays.contains_key(&arr)
-            || self.module.dynamic_arrays.contains(&arr)
+            || self.has_array_entry(&arr)
+            || self.has_array_2d_or_nd(&arr)
+            || self.has_dynamic_array(&arr)
             || self.is_associative_array(&arr)
         {
             Some((arr, mname, filter, iter_name))
@@ -2408,13 +2673,24 @@ impl Simulator {
         }
     }
 
+    pub(super) fn split_iter_and_idx(raw: Option<&str>) -> (Option<&str>, Option<&str>) {
+        match raw {
+            Some(s) => match s.split_once('\x00') {
+                Some((it, ix)) => (Some(it), Some(ix)),
+                None => (Some(s), None),
+            },
+            None => (None, None),
+        }
+    }
+
     pub(super) fn locator_indices_named(
         &mut self,
         arr: &str,
         method: &str,
         filter: Option<&Expression>,
-        iter_name: Option<&str>,
+        raw_iter_name: Option<&str>,
     ) -> LocatorPicks {
+        let (iter_name, idx_arg) = Self::split_iter_and_idx(raw_iter_name);
         // §7.12.1: an associative array is searched in first()/next() key
         // order (§7.9); picks index that key list.
         let assoc = self.is_associative_array(arr).then(|| {
@@ -2423,38 +2699,24 @@ impl Simulator {
                 self.assoc_key_ty(arr),
             )
         });
-        let size = match &assoc {
-            Some((k, _)) => k.len(),
-            None => self.get_queue_size(arr) as usize,
+        let fixed = if assoc.is_none() {
+            self.fixed_array_top_bounds(arr)
+        } else {
+            None
+        };
+        let size = match (&assoc, fixed) {
+            (Some((k, _)), _) => k.len(),
+            (None, Some((lo, hi, _))) => (hi - lo + 1).max(0) as usize,
+            (None, None) => self.get_queue_size(arr) as usize,
         };
         if size == 0 {
             return LocatorPicks {
                 assoc,
+                fixed,
                 picks: Vec::new(),
             };
         }
         let elem_su = self.queue_elem_struct(arr);
-        let pushed_frame = if self.local_stack.is_empty() {
-            self.push_local_frame(HashMap::default());
-            true
-        } else {
-            false
-        };
-        let saved_item = self.local_stack.last().and_then(|f| f.get("item").cloned());
-        let saved_index = self
-            .local_stack
-            .last()
-            .and_then(|f| f.get("item.index").cloned());
-        let iter_index = iter_name
-            .filter(|nm| *nm != "item")
-            .map(|nm| format!("{}.index", nm));
-        let saved_alias = self.item_alias.take();
-        let saved_iter = self.locator_iter.clone();
-        self.locator_iter = iter_name.unwrap_or("item").to_string();
-        let with_class = self.bind_with_iter_class(arr, iter_name);
-
-        // §7.12/§7.2.1: a PACKED-struct element binds its fields too, so
-        // `find with (item.lo > 2)` slices them out of `item`.
         let pfields = if elem_su.is_none() {
             self.coll_packed_elem_fields(arr)
         } else {
@@ -2464,124 +2726,256 @@ impl Simulator {
             .as_ref()
             .map(|f| self.coll_packed_elem_field_signs(arr, f))
             .unwrap_or_default();
-        // min/max/unique order by value (`OrderKeys`); the find forms test
-        // the truth of the `with` expression only.
+        let has_idx_field = elem_su.as_ref().is_some_and(|su| {
+            su.members
+                .iter()
+                .any(|m| m.declarators.iter().any(|d| d.name.name == "index"))
+        }) || pfields
+            .as_ref()
+            .is_some_and(|fs| fs.iter().any(|(f, _, _)| f == "index"));
+
+        let it = iter_name.unwrap_or("item");
+        let idx_m = idx_arg.unwrap_or("index");
+        let it_index_key = format!("{}.{}", it, idx_m);
+        let default_index_key = (idx_arg.is_some() && !has_idx_field)
+            .then(|| format!("{}.index", it));
+        let pfield_keys: Vec<String> = pfields
+            .as_ref()
+            .map(|fs| fs.iter().map(|(fname, _, _)| format!("{}.{}", it, fname)).collect())
+            .unwrap_or_default();
+
+        let pushed_frame = if self.local_stack.is_empty() {
+            self.push_local_frame(HashMap::default());
+            true
+        } else {
+            false
+        };
+        let saved_it = self.local_stack.last().and_then(|f| f.get(it).cloned());
+        let saved_it_index = self
+            .local_stack
+            .last()
+            .and_then(|f| f.get(&it_index_key).cloned());
+        let saved_default_index = default_index_key
+            .as_ref()
+            .and_then(|k| self.local_stack.last()?.get(k).cloned());
+        let saved_bare_idx = idx_arg.and_then(|k| self.local_stack.last()?.get(k).cloned());
+
+        let saved_alias = self.item_alias.take();
+        let saved_iter = std::mem::replace(&mut self.locator_iter, it.to_string());
+        let with_class = self.bind_with_iter_class(arr, iter_name);
+        self.with_iter_indices.push((
+            it.to_string(),
+            idx_arg.map(str::to_string),
+            Value::zero(32),
+            has_idx_field,
+        ));
+
+        let is_first = matches!(method, "find_first" | "find_first_index");
+        let is_last = matches!(method, "find_last" | "find_last_index");
         let keyed = matches!(method, "min" | "max" | "unique" | "unique_index");
         let mut keys: Vec<Value> = Vec::with_capacity(if keyed { size } else { 0 });
-        let mut truth: Vec<bool> = Vec::with_capacity(size);
-        for i in 0..size {
-            let elem = match &assoc {
-                Some((k, _)) => format!("{}[{}]", arr, k[i]),
-                None => format!("{}[{}]", arr, i),
+        let mut picked_direct: Vec<usize> = Vec::new();
+
+        let mut elem_buf = String::with_capacity(arr.len() + 16);
+        let bind_and_eval = |sim: &mut Self, i: usize, elem_buf: &mut String| -> (Value, Option<Value>) {
+            let decl_idx = match fixed {
+                Some((_lo, hi, true)) => hi - i as i64,
+                Some((lo, _hi, false)) => lo + i as i64,
+                None => i as i64,
             };
-            if elem_su.is_some() {
-                self.item_alias = Some(elem.clone());
-            }
-            let v = if assoc.is_some() {
-                self.assoc_get_by_canon(arr, &assoc.as_ref().unwrap().0[i])
-                    .unwrap_or_else(|| Value::zero(32))
-            } else {
-                self.get_signal_value_by_name(&elem)
-                    .unwrap_or_else(|| Value::zero(32))
-            };
-            // §7.12.4: `item.index` (or `<iterator>.index`) is the
-            // element's index, an int, or an associative array's key.
-            let ix = match &assoc {
-                Some((k, ty)) => ty.value(&k[i]),
-                None => int_index(i),
-            };
-            if let Some(f) = self.local_stack.last_mut() {
-                f.insert("item".to_string(), v.clone());
-                f.insert("item.index".to_string(), ix.clone());
-                if let Some(nm) = iter_name {
-                    if nm != "item" {
-                        f.insert(nm.to_string(), v.clone());
-                    }
-                }
-                if let Some(k) = &iter_index {
-                    f.insert(k.clone(), ix);
-                }
-                if let Some(fields) = &pfields {
-                    let it = iter_name.unwrap_or("item");
-                    for (k, (fname, off, w)) in fields.iter().enumerate() {
-                        let mut slice = v.range_select((off + w - 1) as usize, *off as usize);
-                        slice.is_signed = psigns.get(k).copied().unwrap_or(false);
-                        f.insert(format!("{}.{}", it, fname), slice);
-                    }
-                }
-            }
-            match filter {
-                Some(f) => {
-                    let fv = self.eval_expr(f);
-                    truth.push(fv.is_true());
-                    if keyed {
-                        keys.push(fv);
-                    }
+            elem_buf.clear();
+            match &assoc {
+                Some((k, _)) => {
+                    let _ = std::fmt::Write::write_fmt(elem_buf, format_args!("{}[{}]", arr, k[i]));
                 }
                 None => {
-                    truth.push(true);
-                    if keyed {
-                        keys.push(v);
+                    let _ = std::fmt::Write::write_fmt(elem_buf, format_args!("{}[{}]", arr, decl_idx));
+                }
+            }
+            if elem_su.is_some() {
+                sim.item_alias = Some(elem_buf.clone());
+            }
+            let v = if let Some((k, _)) = &assoc {
+                sim.assoc_get_by_canon(arr, &k[i])
+                    .unwrap_or_else(|| Value::zero(32))
+            } else {
+                sim.get_signal_value_by_name(elem_buf)
+                    .unwrap_or_else(|| Value::zero(32))
+            };
+            let ix = match &assoc {
+                Some((k, ty)) => ty.value(&k[i]),
+                None => int_index_i64(decl_idx),
+            };
+            if let Some(top) = sim.with_iter_indices.last_mut() {
+                top.2 = ix.clone();
+            }
+            if let Some(f) = sim.local_stack.last_mut() {
+                if let Some(slot) = f.get_mut(it) {
+                    *slot = v.clone();
+                } else {
+                    f.insert(it.to_string(), v.clone());
+                }
+                if idx_arg.is_some() || !has_idx_field {
+                    if let Some(slot) = f.get_mut(&it_index_key) {
+                        *slot = ix.clone();
+                    } else {
+                        f.insert(it_index_key.clone(), ix.clone());
+                    }
+                }
+                if let Some(def_k) = &default_index_key {
+                    if let Some(slot) = f.get_mut(def_k) {
+                        *slot = ix.clone();
+                    } else {
+                        f.insert(def_k.clone(), ix.clone());
+                    }
+                }
+                if let Some(bare_ix) = idx_arg {
+                    if let Some(slot) = f.get_mut(bare_ix) {
+                        *slot = ix;
+                    } else {
+                        f.insert(bare_ix.to_string(), ix);
+                    }
+                }
+                if let Some(fields) = &pfields {
+                    for (k, (_, off, w)) in fields.iter().enumerate() {
+                        let mut slice = v.range_select((off + w - 1) as usize, *off as usize);
+                        slice.is_signed = psigns.get(k).copied().unwrap_or(false);
+                        if let Some(slot) = f.get_mut(&pfield_keys[k]) {
+                            *slot = slice;
+                        } else {
+                            f.insert(pfield_keys[k].clone(), slice);
+                        }
+                    }
+                }
+            }
+            let fv = filter.map(|f| sim.eval_expr(f));
+            (v, fv)
+        };
+
+        // Short-circuit `find_first*` (forward) and `find_last*` (reverse) on first match.
+        if is_first {
+            for i in 0..size {
+                let (_v, fv) = bind_and_eval(self, i, &mut elem_buf);
+                if fv.is_none_or(|v| v.is_true()) {
+                    picked_direct.push(i);
+                    break;
+                }
+            }
+        } else if is_last {
+            for i in (0..size).rev() {
+                let (_v, fv) = bind_and_eval(self, i, &mut elem_buf);
+                if fv.is_none_or(|v| v.is_true()) {
+                    picked_direct.push(i);
+                    break;
+                }
+            }
+        } else {
+            for i in 0..size {
+                let (v, fv) = bind_and_eval(self, i, &mut elem_buf);
+                match fv {
+                    Some(fv) => {
+                        if !keyed && fv.is_true() {
+                            picked_direct.push(i);
+                        }
+                        if keyed {
+                            keys.push(fv);
+                        }
+                    }
+                    None => {
+                        if !keyed {
+                            picked_direct.push(i);
+                        }
+                        if keyed {
+                            keys.push(v);
+                        }
                     }
                 }
             }
         }
 
-        if let (Some(fields), Some(f)) = (&pfields, self.local_stack.last_mut()) {
-            let it = iter_name.unwrap_or("item");
-            for (fname, _, _) in fields {
-                f.remove(&format!("{}.{}", it, fname));
+        self.with_iter_indices.pop();
+        if let Some(f) = self.local_stack.last_mut() {
+            for pk in &pfield_keys {
+                f.remove(pk);
+            }
+            match saved_it {
+                Some(v) => {
+                    f.insert(it.to_string(), v);
+                }
+                None => {
+                    f.remove(it);
+                }
+            }
+            match saved_it_index {
+                Some(v) => {
+                    f.insert(it_index_key, v);
+                }
+                None => {
+                    f.remove(&it_index_key);
+                }
+            }
+            if let Some(def_k) = default_index_key {
+                match saved_default_index {
+                    Some(v) => {
+                        f.insert(def_k, v);
+                    }
+                    None => {
+                        f.remove(&def_k);
+                    }
+                }
+            }
+            if let Some(bare_ix) = idx_arg {
+                match saved_bare_idx {
+                    Some(v) => {
+                        f.insert(bare_ix.to_string(), v);
+                    }
+                    None => {
+                        f.remove(bare_ix);
+                    }
+                }
             }
         }
         self.item_alias = saved_alias;
         self.locator_iter = saved_iter;
         self.unbind_with_iter_class(with_class);
-        if let Some(f) = self.local_stack.last_mut() {
-            match saved_item {
-                Some(v) => {
-                    f.insert("item".to_string(), v);
-                }
-                None => {
-                    f.remove("item");
-                }
-            }
-            match saved_index {
-                Some(v) => {
-                    f.insert("item.index".to_string(), v);
-                }
-                None => {
-                    f.remove("item.index");
-                }
-            }
-            if let Some(k) = &iter_index {
-                f.remove(k);
-            }
-        }
         if pushed_frame {
             self.pop_local_frame();
         }
 
+        let is_str = if keyed {
+            match filter {
+                Some(f) => {
+                    let bare_elem = matches!(&f.kind, ExprKind::Ident(h)
+                        if h.path.len() == 1 && h.path[0].name.name == it);
+                    self.expr_is_string_valued(f)
+                        || (bare_elem
+                            && (self.is_string_collection(arr)
+                                || self.class_coll_holds_strings(arr)))
+                        || self.sort_key_is_string(arr, f, iter_name)
+                }
+                None => self.is_string_collection(arr) || self.class_coll_holds_strings(arr),
+            }
+        } else {
+            false
+        };
+
         let picked: Vec<usize> = match method {
-            "find" | "find_index" => (0..size).filter(|&i| truth[i]).collect(),
-            "find_first" | "find_first_index" => {
-                (0..size).find(|&i| truth[i]).into_iter().collect()
-            }
-            "find_last" | "find_last_index" => {
-                (0..size).rev().find(|&i| truth[i]).into_iter().collect()
-            }
+            "find" | "find_index" | "find_first" | "find_first_index" | "find_last"
+            | "find_last_index" => picked_direct,
             "min" => {
-                let k = OrderKeys::of(&keys);
+                let k = OrderKeys::of_typed(&keys, is_str);
                 (0..size).min_by(|&i, &j| k.cmp(i, j)).into_iter().collect()
             }
             "max" => {
-                let k = OrderKeys::of(&keys);
+                let k = OrderKeys::of_typed(&keys, is_str);
                 (0..size).max_by(|&i, &j| k.cmp(i, j)).into_iter().collect()
             }
-            "unique" | "unique_index" => OrderKeys::of(&keys).first_of_each(),
+            "unique" | "unique_index" => OrderKeys::first_of_each_4state(&keys, is_str),
             _ => Vec::new(),
         };
         LocatorPicks {
             assoc,
+            fixed,
             picks: picked,
         }
     }
@@ -2606,6 +3000,9 @@ impl Simulator {
             }
         }
         self.set_queue_size(dst, picks.len() as u64);
+        if !dst.starts_with("@locator#") {
+            self.cleanup_chained_locator_temps();
+        }
     }
 
     /// §7.12.1: a locator used inside an expression owns its result only
@@ -2618,8 +3015,55 @@ impl Simulator {
     ) -> String {
         let tmp = format!("@locator#{}", self.next_dyn_id);
         self.next_dyn_id += 1;
+        let index_form = method.ends_with("_index");
+        let (ew, signed) = if index_form {
+            if self.is_associative_array(arr) {
+                match self.assoc_key_ty(arr) {
+                    AssocKeyTy::Str => (8, false),
+                    AssocKeyTy::Int { width, signed } => (width.max(1), signed),
+                }
+            } else {
+                (32, true)
+            }
+        } else {
+            self.array_elem_sign_width(arr)
+        };
+        self.module.dynamic_arrays.insert(tmp.clone());
+        self.module.arrays.insert(tmp.clone(), (0, -1, ew));
+        if signed {
+            self.signed_signals.insert(tmp.clone());
+        }
+        if index_form {
+            if self.is_associative_array(arr) && self.is_string_keyed_array(arr) {
+                self.string_signals.insert(tmp.clone());
+            } else {
+                let dt = crate::ast::types::DataType::IntegerAtom {
+                    kind: crate::ast::types::IntegerAtomType::Int,
+                    signing: Some(if signed {
+                        crate::ast::types::Signing::Signed
+                    } else {
+                        crate::ast::types::Signing::Unsigned
+                    }),
+                    span: crate::ast::Span::new(0, 0),
+                };
+                self.module.var_decl_types.insert(tmp.clone(), dt);
+            }
+        } else {
+            if self.is_string_collection(arr) || self.class_coll_holds_strings(arr) {
+                self.string_signals.insert(tmp.clone());
+            }
+            if let Some(dt) = self.coll_elem_decl_type(arr) {
+                self.module.var_decl_types.insert(tmp.clone(), dt);
+            }
+            if let Some(fields) = self.module.packed_struct_fields.get(arr).cloned() {
+                self.module.packed_struct_fields.insert(tmp.clone(), fields);
+            }
+            if let Some(cls) = self.module.array_elem_class.get(arr).cloned() {
+                self.module.array_elem_class.insert(tmp.clone(), cls);
+            }
+        }
         self.materialize_locator(&tmp, arr, method, picks);
-        if !method.ends_with("_index") {
+        if !index_form {
             let mut rows = Vec::new();
             if let Some(su) = self.queue_elem_struct(arr) {
                 let members = self.struct_coll_suffixes(&su);
@@ -2629,16 +3073,388 @@ impl Simulator {
             } else {
                 for i in 0..picks.len() {
                     let row = format!("{tmp}[{i}]");
-                    if self.module.associative_arrays.contains_key(&row) {
+                    if self.has_assoc_entry(&row) {
                         rows.push(row);
                     }
                 }
             }
             if !rows.is_empty() {
-                class_metadata!(self.local_coll_elems, insert(tmp.clone(), rows));
+                self.local_coll_elems.insert(tmp.clone(), rows);
             }
         }
+        self.cleanup_chained_locator_temps();
         tmp
+    }
+
+    /// IEEE 1800-2023 §7.12.5: evaluate `lvalue = arr.map([iter[, idx]]) with (expr)`.
+    /// Supports queues, dynamic arrays, non-zero/descending fixed arrays, and
+    /// associative arrays as both source and destination, including type-changing
+    /// maps (`int` -> `string`, etc.), without hiding enclosing subroutine locals.
+    pub(super) fn eval_array_map(&mut self, lvalue: &Expression, rvalue: &Expression) -> bool {
+        let mut e = rvalue;
+        while let ExprKind::Paren(inner) = &e.kind {
+            e = inner;
+        }
+        let ExprKind::WithClause { expr: inner, filter } = &e.kind else {
+            return false;
+        };
+        let mut raw_iter: Option<String> = None;
+        let target = match &inner.kind {
+            ExprKind::Call { func, args } => {
+                if let Some(a0) = args.first()
+                    && let ExprKind::Ident(h) = &a0.kind
+                    && h.path.len() == 1
+                    && h.path[0].selects.is_empty()
+                {
+                    let mut nm = h.path[0].name.name.clone();
+                    if let Some(a1) = args.get(1)
+                        && let ExprKind::Ident(h1) = &a1.kind
+                        && h1.path.len() == 1
+                        && h1.path[0].selects.is_empty()
+                    {
+                        nm.push('\x00');
+                        nm.push_str(&h1.path[0].name.name);
+                    }
+                    raw_iter = Some(nm);
+                }
+                func.as_ref()
+            }
+            _ => inner.as_ref(),
+        };
+        fn flatten_dotted(sim: &Simulator, e: &Expression) -> Option<String> {
+            match &e.kind {
+                ExprKind::Ident(h) if h.path.iter().all(|s| s.selects.is_empty()) => {
+                    Some(sim.resolve_hier_name(h).into_owned())
+                }
+                ExprKind::MemberAccess { expr, member } => {
+                    Some(format!("{}.{}", flatten_dotted(sim, expr)?, member.name))
+                }
+                _ => None,
+            }
+        }
+        let arr_raw = match &target.kind {
+            ExprKind::MemberAccess { expr, member } if member.name == "map" => {
+                match flatten_dotted(self, expr) {
+                    Some(a) => a,
+                    None if Self::ends_in_locator(expr) => {
+                        let Some((inner_arr, inner_m, inner_f, inner_it)) =
+                            self.locator_call(expr)
+                        else {
+                            return false;
+                        };
+                        let picks = self.locator_indices_named(
+                            &inner_arr,
+                            &inner_m,
+                            inner_f.as_ref(),
+                            inner_it.as_deref(),
+                        );
+                        let tmp = self.materialize_locator_temp(&inner_arr, &inner_m, &picks);
+                        self.chained_locator_temps.push(tmp.clone());
+                        tmp
+                    }
+                    None => {
+                        let Some(a) = self
+                            .expr_assoc_name(expr)
+                            .or_else(|| self.coll_elem_expr_key(expr))
+                            .or_else(|| self.flat_member_name(expr))
+                        else {
+                            return false;
+                        };
+                        a
+                    }
+                }
+            }
+            ExprKind::Ident(h)
+                if h.path.len() >= 2
+                    && h.path.iter().all(|s| s.selects.is_empty())
+                    && h.path.last().is_some_and(|s| s.name.name == "map") =>
+            {
+                let skip = usize::from(
+                    h.path.len() >= 3
+                        && self.module.packages.contains(&h.path[0].name.name)
+                        && !self
+                            .signal_name_to_id
+                            .contains_key(h.path[0].name.name.as_str())
+                        && !self.signals.contains_key(&h.path[0].name.name),
+                );
+                h.path[skip..h.path.len() - 1]
+                    .iter()
+                    .map(|s| s.name.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(".")
+            }
+            _ => return false,
+        };
+        let arr = self.resolve_locator_storage(&arr_raw);
+        if !(arr.contains('#')
+            || self.module.arrays.contains_key(&arr)
+            || self.has_array_2d_or_nd(&arr)
+            || self.module.dynamic_arrays.contains(&arr)
+            || self.is_associative_array(&arr))
+        {
+            self.cleanup_chained_locator_temps();
+            return false;
+        }
+        let dst = match &lvalue.kind {
+            ExprKind::Ident(lhier) => self.resolve_locator_storage(&self.resolve_hier_name(lhier)),
+            _ => match self
+                .expr_assoc_name(lvalue)
+                .or_else(|| self.coll_elem_expr_key(lvalue))
+                .or_else(|| self.flat_member_name(lvalue))
+            {
+                Some(d) => self.resolve_locator_storage(&d),
+                None => {
+                    self.cleanup_chained_locator_temps();
+                    return false;
+                }
+            },
+        };
+
+        let (iter_name, idx_arg) = Self::split_iter_and_idx(raw_iter.as_deref());
+        let assoc = self.is_associative_array(&arr).then(|| {
+            (
+                self.assoc_top_level_keys_shared(&arr),
+                self.assoc_key_ty(&arr),
+            )
+        });
+        let fixed = if assoc.is_none() {
+            self.fixed_array_top_bounds(&arr)
+        } else {
+            None
+        };
+        let size = match (&assoc, fixed) {
+            (Some((k, _)), _) => k.len(),
+            (None, Some((lo, hi, _))) => (hi - lo + 1).max(0) as usize,
+            (None, None) => self.get_queue_size(&arr) as usize,
+        };
+
+        let elem_su = self.queue_elem_struct(&arr);
+        let pfields = if elem_su.is_none() {
+            self.coll_packed_elem_fields(&arr)
+        } else {
+            None
+        };
+        let psigns = pfields
+            .as_ref()
+            .map(|f| self.coll_packed_elem_field_signs(&arr, f))
+            .unwrap_or_default();
+        let has_idx_field = elem_su.as_ref().is_some_and(|su| {
+            su.members
+                .iter()
+                .any(|m| m.declarators.iter().any(|d| d.name.name == "index"))
+        }) || pfields
+            .as_ref()
+            .is_some_and(|fs| fs.iter().any(|(f, _, _)| f == "index"));
+
+        let it = iter_name.unwrap_or("item");
+        let idx_m = idx_arg.unwrap_or("index");
+        let it_index_key = format!("{}.{}", it, idx_m);
+        let default_index_key =
+            (idx_arg.is_some() && !has_idx_field).then(|| format!("{}.index", it));
+        let pfield_keys: Vec<String> = pfields
+            .as_ref()
+            .map(|fs| {
+                fs.iter()
+                    .map(|(fname, _, _)| format!("{}.{}", it, fname))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let pushed_frame = if self.local_stack.is_empty() {
+            self.push_local_frame(HashMap::default());
+            true
+        } else {
+            false
+        };
+        let saved_it = self.local_stack.last().and_then(|f| f.get(it).cloned());
+        let saved_it_index = self
+            .local_stack
+            .last()
+            .and_then(|f| f.get(&it_index_key).cloned());
+        let saved_default_index = default_index_key
+            .as_ref()
+            .and_then(|k| self.local_stack.last()?.get(k).cloned());
+        let saved_bare_idx = idx_arg.and_then(|k| self.local_stack.last()?.get(k).cloned());
+
+        let saved_alias = self.item_alias.take();
+        let saved_iter = std::mem::replace(&mut self.locator_iter, it.to_string());
+        let with_class = self.bind_with_iter_class(&arr, iter_name);
+        self.with_iter_indices.push((
+            it.to_string(),
+            idx_arg.map(str::to_string),
+            Value::zero(32),
+            has_idx_field,
+        ));
+
+        let mut results: Vec<Value> = Vec::with_capacity(size);
+        let mut elem_buf = String::with_capacity(arr.len() + 16);
+        for i in 0..size {
+            let decl_idx = match fixed {
+                Some((_lo, hi, true)) => hi - i as i64,
+                Some((lo, _hi, false)) => lo + i as i64,
+                None => i as i64,
+            };
+            elem_buf.clear();
+            match &assoc {
+                Some((k, _)) => {
+                    let _ =
+                        std::fmt::Write::write_fmt(&mut elem_buf, format_args!("{}[{}]", arr, k[i]));
+                }
+                None => {
+                    let _ = std::fmt::Write::write_fmt(
+                        &mut elem_buf,
+                        format_args!("{}[{}]", arr, decl_idx),
+                    );
+                }
+            }
+            if elem_su.is_some() {
+                self.item_alias = Some(elem_buf.clone());
+            }
+            let v = if let Some((k, _)) = &assoc {
+                self.assoc_get_by_canon(&arr, &k[i])
+                    .unwrap_or_else(|| Value::zero(32))
+            } else {
+                self.get_signal_value_by_name(&elem_buf)
+                    .unwrap_or_else(|| Value::zero(32))
+            };
+            let ix = match &assoc {
+                Some((k, ty)) => ty.value(&k[i]),
+                None => int_index_i64(decl_idx),
+            };
+            if let Some(top) = self.with_iter_indices.last_mut() {
+                top.2 = ix.clone();
+            }
+            if let Some(f) = self.local_stack.last_mut() {
+                if let Some(slot) = f.get_mut(it) {
+                    *slot = v.clone();
+                } else {
+                    f.insert(it.to_string(), v.clone());
+                }
+                if idx_arg.is_some() || !has_idx_field {
+                    if let Some(slot) = f.get_mut(&it_index_key) {
+                        *slot = ix.clone();
+                    } else {
+                        f.insert(it_index_key.clone(), ix.clone());
+                    }
+                }
+                if let Some(def_k) = &default_index_key {
+                    if let Some(slot) = f.get_mut(def_k) {
+                        *slot = ix.clone();
+                    } else {
+                        f.insert(def_k.clone(), ix.clone());
+                    }
+                }
+                if let Some(bare_ix) = idx_arg {
+                    if let Some(slot) = f.get_mut(bare_ix) {
+                        *slot = ix;
+                    } else {
+                        f.insert(bare_ix.to_string(), ix);
+                    }
+                }
+                if let Some(fields) = &pfields {
+                    for (k, (_, off, w)) in fields.iter().enumerate() {
+                        let mut slice = v.range_select((off + w - 1) as usize, *off as usize);
+                        slice.is_signed = psigns.get(k).copied().unwrap_or(false);
+                        if let Some(slot) = f.get_mut(&pfield_keys[k]) {
+                            *slot = slice;
+                        } else {
+                            f.insert(pfield_keys[k].clone(), slice);
+                        }
+                    }
+                }
+            }
+            results.push(self.eval_expr(filter));
+        }
+
+        self.with_iter_indices.pop();
+        if let Some(f) = self.local_stack.last_mut() {
+            for pk in &pfield_keys {
+                f.remove(pk);
+            }
+            match saved_it {
+                Some(v) => {
+                    f.insert(it.to_string(), v);
+                }
+                None => {
+                    f.remove(it);
+                }
+            }
+            match saved_it_index {
+                Some(v) => {
+                    f.insert(it_index_key, v);
+                }
+                None => {
+                    f.remove(&it_index_key);
+                }
+            }
+            if let Some(def_k) = default_index_key {
+                match saved_default_index {
+                    Some(v) => {
+                        f.insert(def_k, v);
+                    }
+                    None => {
+                        f.remove(&def_k);
+                    }
+                }
+            }
+            if let Some(bare_ix) = idx_arg {
+                match saved_bare_idx {
+                    Some(v) => {
+                        f.insert(bare_ix.to_string(), v);
+                    }
+                    None => {
+                        f.remove(bare_ix);
+                    }
+                }
+            }
+        }
+        self.item_alias = saved_alias;
+        self.locator_iter = saved_iter;
+        self.unbind_with_iter_class(with_class);
+        if pushed_frame {
+            self.pop_local_frame();
+        }
+        self.cleanup_chained_locator_temps();
+
+        // Store the mapped values into destination `dst`.
+        if self.is_associative_array(&dst) {
+            self.assoc_clear(&dst, false);
+            if let Some((keys, _)) = &assoc {
+                for (i, v) in results.into_iter().enumerate() {
+                    self.set_signal_value_by_name(&format!("{}[{}]", dst, keys[i]), v);
+                }
+            } else {
+                for (i, v) in results.into_iter().enumerate() {
+                    self.set_signal_value_by_name(&format!("{}[{}]", dst, i), v);
+                }
+            }
+        } else if let Some((dlo, dhi, d_desc)) = self.fixed_array_top_bounds(&dst) {
+            let cap = (dhi - dlo + 1).max(0) as usize;
+            let dst_is_str = self.is_string_collection(&dst) || self.class_coll_holds_strings(&dst);
+            let dst_is_real = self.coll_elem_is_real(&dst);
+            let (dw, dsigned) = self.array_elem_sign_width(&dst);
+            for (i, mut v) in results.into_iter().take(cap).enumerate() {
+                let d_idx = if d_desc { dhi - i as i64 } else { dlo + i as i64 };
+                if !dst_is_str && !dst_is_real && !v.is_real {
+                    v = v.resize(dw);
+                    v.is_signed = dsigned;
+                } else if dst_is_real && !v.is_real {
+                    v = Value::from_f64(v.to_f64());
+                }
+                self.set_signal_value_by_name(&format!("{}[{}]", dst, d_idx), v);
+            }
+        } else {
+            let old_size = self.get_queue_size(&dst) as usize;
+            let new_size = results.len();
+            for (i, v) in results.into_iter().enumerate() {
+                self.set_signal_value_by_name(&format!("{}[{}]", dst, i), v);
+            }
+            if new_size < old_size {
+                self.signals.truncate_sequence(&dst, new_size as u64);
+            }
+            self.set_queue_size(&dst, new_size as u64);
+        }
+        true
     }
 
     /// Will `sort_with` order by the STRING text of each element's key?
@@ -2694,8 +3510,11 @@ impl Simulator {
         };
         h.parse::<usize>()
             .ok()
-            .and_then(|h| self.heap.get(h)?.as_ref())
-            .is_some_and(|o| self.class_prop_is_string(&o.class_name, m))
+            .and_then(|h| self.heap.get(h)?.as_ref().map(|o| (h, o)))
+            .is_some_and(|(h, o)| {
+                self.class_prop_is_string(&o.class_name, m)
+                    || self.class_prop_param_is_string(h, m)
+            })
     }
 
     /// Is `prop` on `cls` (or an ancestor) a STRING-typed class property?
@@ -2705,7 +3524,9 @@ impl Simulator {
         let mut cur = Some(cls.to_string());
         while let Some(cname) = cur {
             if let Some(cd) = self.module.classes.get(&cname) {
-                if cd.string_properties.contains(prop) {
+                if cd.string_properties.contains(prop)
+                    || self.class_prop_typedef_is_string(cd, prop)
+                {
                     return true;
                 }
                 cur = cd.extends.clone();
@@ -2802,18 +3623,18 @@ impl Simulator {
             return Some(kt);
         }
         let (h, member) = arr.split_once('#')?;
-        let mut cur = self
+        let mut cur: &str = self
             .heap
             .get(h.parse::<usize>().ok()?)?
             .as_ref()?
             .class_name
-            .clone();
+            .as_str();
         for _ in 0..16 {
-            let cd = self.module.classes.get(&cur)?;
+            let cd = self.module.classes.get(cur)?;
             if let Some(kt) = cd.assoc_key_types.get(member) {
                 return Some(kt.clone());
             }
-            cur = cd.extends.clone()?;
+            cur = cd.extends.as_deref()?;
         }
         None
     }
@@ -2868,7 +3689,7 @@ impl Simulator {
             .heap
             .get(handle)
             .and_then(|o| o.as_ref())
-            .map(|i| i.class_name.clone());
+            .map(|i| i.class_name.to_string());
         let mut seen: HashSet<String> = HashSet::default();
         while let Some(cn) = cur {
             if !seen.insert(cn.clone()) {
@@ -2909,52 +3730,18 @@ impl Simulator {
         arr: &str,
         method: &str,
         filter: &Expression,
-        iter: Option<&str>,
+        raw_iter: Option<&str>,
     ) {
-        let size = self.get_queue_size(arr) as usize;
+        let (iter, idx_arg) = Self::split_iter_and_idx(raw_iter);
+        let fixed = self.fixed_array_top_bounds(arr);
+        let size = match fixed {
+            Some((lo, hi, _)) => (hi - lo + 1).max(0) as usize,
+            None => self.get_queue_size(arr) as usize,
+        };
         if size == 0 {
             return;
         }
         let elem_su = self.queue_elem_struct(arr);
-        let pushed_frame = if self.local_stack.is_empty() {
-            self.push_local_frame(HashMap::default());
-            true
-        } else {
-            false
-        };
-        let saved_item = self.local_stack.last().and_then(|f| f.get("item").cloned());
-        let saved_alias = self.item_alias.take();
-        let saved_iter = self.locator_iter.clone();
-        self.locator_iter = iter.unwrap_or("item").to_string();
-        let with_class = self.bind_with_iter_class(arr, iter);
-
-        // §7.12.2: `q.sort/.rsort with (item.expr)` sorts by the value of the
-        // filter expression. When that expression is STRING-valued (e.g.
-        // `succ_q.sort with (item.get_full_name())` in the UVM phase hopper),
-        // the key's correct ordering is the CHARACTER-LEXICOGRAPHIC order
-        // (SV `<` on strings §11.4.8), NOT the little-endian byte-packed i64
-        // that `to_i64` would yield — the numeric encoding of "uvm" sorts
-        // before "common.run" even though the string compares after. Detect
-        // a string-typed filter and sort on the rendered text.
-        //
-        // A bare `item`, or the declared iterator, has the SAME type as the
-        // collection element, so sorting a string collection with `(item)`
-        // is also lexicographic even though `expr_is_string_valued` can't
-        // resolve the loop-local's declared type.
-        let bare_elem = match &filter.kind {
-            ExprKind::Ident(h) if h.path.len() == 1 => {
-                let nm = &h.path[0].name.name;
-                nm == "item" || iter.is_some_and(|it| nm == it)
-            }
-            _ => false,
-        };
-        let str_keys = self.expr_is_string_valued(filter)
-            || (bare_elem && self.is_string_collection(arr))
-            || self.sort_key_is_string(arr, filter, iter);
-        // §7.12.2, §7.2.1: a PACKED-struct element binds its members, as for
-        // the locators and reductions, so `with (item.rank)` slices them out
-        // of `item`. Unbound, the member read 0 for every element and the
-        // stable sort kept the queue as it was.
         let pfields = if elem_su.is_none() {
             self.coll_packed_elem_fields(arr)
         } else {
@@ -2964,80 +3751,183 @@ impl Simulator {
             .as_ref()
             .map(|f| self.coll_packed_elem_field_signs(arr, f))
             .unwrap_or_default();
+        let has_idx_field = elem_su.as_ref().is_some_and(|su| {
+            su.members
+                .iter()
+                .any(|m| m.declarators.iter().any(|d| d.name.name == "index"))
+        }) || pfields
+            .as_ref()
+            .is_some_and(|fs| fs.iter().any(|(f, _, _)| f == "index"));
+
         let it = iter.unwrap_or("item");
+        let idx_m = idx_arg.unwrap_or("index");
+        let it_index_key = format!("{}.{}", it, idx_m);
+        let default_index_key =
+            (idx_arg.is_some() && !has_idx_field).then(|| format!("{}.index", it));
+        let pfield_keys: Vec<String> = pfields
+            .as_ref()
+            .map(|fs| {
+                fs.iter()
+                    .map(|(fname, _, _)| format!("{}.{}", it, fname))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let pushed_frame = if self.local_stack.is_empty() {
+            self.push_local_frame(HashMap::default());
+            true
+        } else {
+            false
+        };
+        let saved_it = self.local_stack.last().and_then(|f| f.get(it).cloned());
+        let saved_it_index = self
+            .local_stack
+            .last()
+            .and_then(|f| f.get(&it_index_key).cloned());
+        let saved_default_index = default_index_key
+            .as_ref()
+            .and_then(|k| self.local_stack.last()?.get(k).cloned());
+        let saved_bare_idx = idx_arg.and_then(|k| self.local_stack.last()?.get(k).cloned());
+
+        let saved_alias = self.item_alias.take();
+        let saved_iter = std::mem::replace(&mut self.locator_iter, it.to_string());
+        let with_class = self.bind_with_iter_class(arr, iter);
+        self.with_iter_indices.push((
+            it.to_string(),
+            idx_arg.map(str::to_string),
+            Value::zero(32),
+            has_idx_field,
+        ));
+
+        let bare_elem = match &filter.kind {
+            ExprKind::Ident(h) if h.path.len() == 1 => h.path[0].name.name == it,
+            _ => false,
+        };
+        let str_keys = self.expr_is_string_valued(filter)
+            || (bare_elem && (self.is_string_collection(arr) || self.class_coll_holds_strings(arr)))
+            || self.sort_key_is_string(arr, filter, iter);
+
         let mut keys: Vec<Value> = Vec::with_capacity(size);
-        let mut skeys: Vec<String> = Vec::with_capacity(size);
+        let mut elem_buf = String::with_capacity(arr.len() + 16);
         for i in 0..size {
-            let elem = format!("{}[{}]", arr, i);
+            let decl_idx = match fixed {
+                Some((_lo, hi, true)) => hi - i as i64,
+                Some((lo, _hi, false)) => lo + i as i64,
+                None => i as i64,
+            };
+            elem_buf.clear();
+            let _ = std::fmt::Write::write_fmt(&mut elem_buf, format_args!("{}[{}]", arr, decl_idx));
             if elem_su.is_some() {
-                self.item_alias = Some(elem.clone());
+                self.item_alias = Some(elem_buf.clone());
             }
             let v = self
-                .get_signal_value_by_name(&elem)
+                .get_signal_value_by_name(&elem_buf)
                 .unwrap_or_else(|| Value::zero(32));
+            let ix = int_index_i64(decl_idx);
+            if let Some(top) = self.with_iter_indices.last_mut() {
+                top.2 = ix.clone();
+            }
             if let Some(f) = self.local_stack.last_mut() {
-                if let Some(fields) = &pfields {
-                    for (k, (fname, off, w)) in fields.iter().enumerate() {
-                        let mut slice = v.range_select((off + w - 1) as usize, *off as usize);
-                        slice.is_signed = psigns.get(k).copied().unwrap_or(false);
-                        f.insert(format!("{}.{}", it, fname), slice);
+                if let Some(slot) = f.get_mut(it) {
+                    *slot = v.clone();
+                } else {
+                    f.insert(it.to_string(), v.clone());
+                }
+                if idx_arg.is_some() || !has_idx_field {
+                    if let Some(slot) = f.get_mut(&it_index_key) {
+                        *slot = ix.clone();
+                    } else {
+                        f.insert(it_index_key.clone(), ix.clone());
                     }
                 }
-                if let Some(nm) = iter {
-                    f.insert(nm.to_string(), v.clone());
+                if let Some(def_k) = &default_index_key {
+                    if let Some(slot) = f.get_mut(def_k) {
+                        *slot = ix.clone();
+                    } else {
+                        f.insert(def_k.clone(), ix.clone());
+                    }
                 }
-                f.insert("item".to_string(), v);
+                if let Some(bare_ix) = idx_arg {
+                    if let Some(slot) = f.get_mut(bare_ix) {
+                        *slot = ix;
+                    } else {
+                        f.insert(bare_ix.to_string(), ix);
+                    }
+                }
+                if let Some(fields) = &pfields {
+                    for (k, (_, off, w)) in fields.iter().enumerate() {
+                        let mut slice = v.range_select((off + w - 1) as usize, *off as usize);
+                        slice.is_signed = psigns.get(k).copied().unwrap_or(false);
+                        if let Some(slot) = f.get_mut(&pfield_keys[k]) {
+                            *slot = slice;
+                        } else {
+                            f.insert(pfield_keys[k].clone(), slice);
+                        }
+                    }
+                }
             }
             let kv = self.eval_expr(filter);
-            if str_keys {
-                skeys.push(kv.to_sv_string());
-            } else {
-                keys.push(kv);
-            }
-        }
-        if let (Some(fields), Some(f)) = (&pfields, self.local_stack.last_mut()) {
-            for (fname, _, _) in fields {
-                f.remove(&format!("{}.{}", it, fname));
-            }
+            keys.push(kv);
         }
 
+        self.with_iter_indices.pop();
+        if let Some(f) = self.local_stack.last_mut() {
+            for pk in &pfield_keys {
+                f.remove(pk);
+            }
+            match saved_it {
+                Some(v) => {
+                    f.insert(it.to_string(), v);
+                }
+                None => {
+                    f.remove(it);
+                }
+            }
+            match saved_it_index {
+                Some(v) => {
+                    f.insert(it_index_key, v);
+                }
+                None => {
+                    f.remove(&it_index_key);
+                }
+            }
+            if let Some(def_k) = default_index_key {
+                match saved_default_index {
+                    Some(v) => {
+                        f.insert(def_k, v);
+                    }
+                    None => {
+                        f.remove(&def_k);
+                    }
+                }
+            }
+            if let Some(bare_ix) = idx_arg {
+                match saved_bare_idx {
+                    Some(v) => {
+                        f.insert(bare_ix.to_string(), v);
+                    }
+                    None => {
+                        f.remove(bare_ix);
+                    }
+                }
+            }
+        }
         self.item_alias = saved_alias;
         self.locator_iter = saved_iter;
         self.unbind_with_iter_class(with_class);
-        if let Some(f) = self.local_stack.last_mut() {
-            if let Some(nm) = iter {
-                f.remove(nm);
-            }
-            match saved_item {
-                Some(v) => {
-                    f.insert("item".to_string(), v);
-                }
-                None => {
-                    f.remove("item");
-                }
-            }
-        }
         if pushed_frame {
             self.pop_local_frame();
         }
 
         let mut order: Vec<usize> = (0..size).collect();
-        let keys = OrderKeys::of(&keys);
+        let keys = OrderKeys::of_typed(&keys, str_keys);
         match method {
             // `sort_by` is stable, so equal keys keep their order.
             "sort" => {
-                if str_keys {
-                    order.sort_by(|&i, &j| skeys[i].cmp(&skeys[j]));
-                } else {
-                    order.sort_by(|&i, &j| keys.cmp(i, j));
-                }
+                order.sort_by(|&i, &j| keys.cmp(i, j));
             }
             "rsort" => {
-                if str_keys {
-                    order.sort_by(|&i, &j| skeys[j].cmp(&skeys[i]));
-                } else {
-                    order.sort_by(|&i, &j| keys.cmp(j, i));
-                }
+                order.sort_by(|&i, &j| keys.cmp(j, i));
             }
             // `unique` is a LOCATOR (§7.12.1): it returns a queue and must not
             // reorder or shrink the source. Handled by the locator path.
@@ -3045,15 +3935,6 @@ impl Simulator {
         }
 
         self.queue_permute(arr, &order);
-
-        // `unique` may shrink the queue; sort/rsort preserve its length.
-        let new_size = order.len() as u64;
-        if new_size != size as u64 {
-            self.set_queue_size(arr, new_size);
-            for i in new_size..size as u64 {
-                self.signals.remove(&format!("{}[{}]", arr, i));
-            }
-        }
     }
 
     /// `vals` in ascending (or, `reverse`, descending) order of their values
@@ -3109,17 +3990,11 @@ impl Simulator {
         }
         let class = self.coll_elem_class(arr)?;
         let frame = self.local_type_stack.last_mut()?;
-        Some(
-            std::iter::once("item")
-                .chain(iter.filter(|nm| *nm != "item"))
-                .map(|nm| {
-                    (
-                        nm.to_string(),
-                        frame.0.insert(nm.to_string(), class.clone()),
-                    )
-                })
-                .collect(),
-        )
+        let it = iter.unwrap_or("item");
+        Some(vec![(
+            it.to_string(),
+            frame.0.insert(it.to_string(), class),
+        )])
     }
 
     pub(super) fn unbind_with_iter_class(&mut self, saved: Option<Vec<(String, Option<String>)>>) {
@@ -3170,6 +4045,16 @@ impl Simulator {
         result
     }
 
+    fn empty_reduction_default(&self, root: &str, width: u32, signed: bool) -> Value {
+        if self.coll_elem_is_real(root) {
+            Value::from_f64(0.0)
+        } else {
+            let mut value = Value::zero(width);
+            value.is_signed = signed;
+            value
+        }
+    }
+
     fn reduce_array(&self, name: &str, op: BuiltinM) -> Value {
         let root = self
             .fixed_reduction_dimension(name)
@@ -3201,7 +4086,7 @@ impl Simulator {
             });
         };
         if self.is_associative_array(name) {
-            if let Some(table) = self.assoc_tables.get(name)
+            if let Some(table) = self.assoc_table(name)
                 && !table.entries.is_empty()
             {
                 for entry in table.entries.values() {
@@ -3214,11 +4099,8 @@ impl Simulator {
                         step(&mut acc, value);
                     }
                 }
-                return acc.unwrap_or_else(|| {
-                    let mut value = Value::from_u64(identity, width);
-                    value.is_signed = signed;
-                    value
-                });
+                return acc
+                    .unwrap_or_else(|| self.empty_reduction_default(root, width, signed));
             }
         }
         for ename in self.reduction_elem_names(name) {
@@ -3227,11 +4109,7 @@ impl Simulator {
             };
             step(&mut acc, value);
         }
-        acc.unwrap_or_else(|| {
-            let mut value = Value::from_u64(identity, width);
-            value.is_signed = signed;
-            value
-        })
+        acc.unwrap_or_else(|| self.empty_reduction_default(root, width, signed))
     }
 
     pub(super) fn reduce_with(
@@ -3239,8 +4117,9 @@ impl Simulator {
         arr: &str,
         method: &str,
         filter: &Expression,
-        iter: Option<&str>,
+        raw_iter: Option<&str>,
     ) -> Value {
+        let (iter, idx_arg) = Self::split_iter_and_idx(raw_iter);
         // §7.8 / §7.12.3: an associative array reduces over its populated
         // keys in key order, and `item.index` is the key.
         let assoc = self.is_associative_array(arr).then(|| {
@@ -3249,67 +4128,97 @@ impl Simulator {
                 self.assoc_key_ty(arr),
             )
         });
-        let fixed = self.fixed_reduction_dimension(arr);
+        let fixed = self.fixed_reduction_dimension_dir(arr);
         let size = match &assoc {
             Some((k, _)) => k.len() as u64,
             None => fixed.map_or_else(
                 || self.get_queue_size(arr),
-                |(_, (lo, hi), _)| hi.saturating_sub(lo).saturating_add(1).max(0) as u64,
+                |(_, (lo, hi), _, _)| hi.saturating_sub(lo).saturating_add(1).max(0) as u64,
             ),
         };
-        let first = fixed.map_or(0, |(_, (lo, _), _)| lo);
-        let alias_elements =
-            fixed.is_some_and(|(_, _, rows)| rows) || self.queue_elem_struct(arr).is_some();
+        let elem_su = self.queue_elem_struct(arr);
+        let alias_elements = fixed.is_some_and(|(_, _, rows, _)| rows) || elem_su.is_some();
+        let pfields = self.coll_packed_elem_fields(arr);
+        let psigns = pfields
+            .as_ref()
+            .map(|f| self.coll_packed_elem_field_signs(arr, f))
+            .unwrap_or_default();
+        let has_idx_field = elem_su.as_ref().is_some_and(|su| {
+            su.members
+                .iter()
+                .any(|m| m.declarators.iter().any(|d| d.name.name == "index"))
+        }) || pfields
+            .as_ref()
+            .is_some_and(|fs| fs.iter().any(|(f, _, _)| f == "index"));
+
+        let it = iter.unwrap_or("item");
+        let idx_m = idx_arg.unwrap_or("index");
+        let it_index_key = format!("{}.{}", it, idx_m);
+        let default_index_key =
+            (idx_arg.is_some() && !has_idx_field).then(|| format!("{}.index", it));
+        let pfield_keys: Vec<String> = pfields
+            .as_ref()
+            .map(|fs| {
+                fs.iter()
+                    .map(|(fname, _, _)| format!("{}.{}", it, fname))
+                    .collect()
+            })
+            .unwrap_or_default();
+
         let saved_alias = self.item_alias.take();
-        let saved_iter =
-            std::mem::replace(&mut self.locator_iter, iter.unwrap_or("item").to_string());
-        // Ensure a local frame exists so `item` has somewhere to live.
-        // Initial-block-scope calls (no enclosing function) reach here
-        // with an empty local_stack, which previously silenced every
-        // `item` insert and made the filter eval as 0.
+        let saved_iter = std::mem::replace(&mut self.locator_iter, it.to_string());
         let pushed_frame = if self.local_stack.is_empty() {
             self.push_local_frame(HashMap::default());
             true
         } else {
             false
         };
-        let saved_item = self.local_stack.last().and_then(|f| f.get("item").cloned());
-        let saved_index = self
+        let saved_it = self.local_stack.last().and_then(|f| f.get(it).cloned());
+        let saved_it_index = self
             .local_stack
             .last()
-            .and_then(|f| f.get("item.index").cloned());
-        let iter_index = iter.map(|nm| format!("{}.index", nm));
-        let saved_named = iter.and_then(|name| self.local_stack.last()?.get(name).cloned());
-        let saved_named_index = iter_index
+            .and_then(|f| f.get(&it_index_key).cloned());
+        let saved_default_index = default_index_key
             .as_ref()
-            .and_then(|name| self.local_stack.last()?.get(name).cloned());
+            .and_then(|k| self.local_stack.last()?.get(k).cloned());
+        let saved_bare_idx = idx_arg.and_then(|k| self.local_stack.last()?.get(k).cloned());
+
         let with_class = self.bind_with_iter_class(arr, iter);
-        // §7.12.3/§7.2.1: a packed-struct element binds its fields, as for
-        // the locators: `sum() with (item.code)` read 0 for every element.
-        let pfields = self.coll_packed_elem_fields(arr);
-        let psigns = pfields
-            .as_ref()
-            .map(|f| self.coll_packed_elem_field_signs(arr, f))
-            .unwrap_or_default();
+        self.with_iter_indices.push((
+            it.to_string(),
+            idx_arg.map(str::to_string),
+            Value::zero(32),
+            has_idx_field,
+        ));
         let op = BuiltinM::classify(method);
         let mut acc: Option<Value> = None;
+        let mut elem_buf = String::with_capacity(arr.len() + 16);
         for i in 0..size {
             let key = assoc.as_ref().map(|(k, ty)| (k[i as usize].as_str(), *ty));
-            let index = first + i as i64;
-            let elem_name = match key {
-                Some((k, _)) => format!("{arr}[{k}]"),
-                None => format!("{arr}[{index}]"),
+            let index = match fixed {
+                Some((_, (_lo, hi), _, true)) => hi - i as i64,
+                Some((_, (lo, _hi), _, false)) => lo + i as i64,
+                None => i as i64,
             };
-            let elem = if assoc.is_some() {
-                let k = assoc.as_ref().unwrap().0[i as usize].as_str();
+            elem_buf.clear();
+            match key {
+                Some((k, _)) => {
+                    let _ = std::fmt::Write::write_fmt(&mut elem_buf, format_args!("{arr}[{k}]"));
+                }
+                None => {
+                    let _ =
+                        std::fmt::Write::write_fmt(&mut elem_buf, format_args!("{arr}[{index}]"));
+                }
+            }
+            let elem = if let Some((k, _)) = key {
                 self.assoc_get_by_canon(arr, k)
                     .unwrap_or_else(|| Value::zero(32))
             } else {
-                self.get_signal_value_by_name(&elem_name)
+                self.get_signal_value_by_name(&elem_buf)
                     .unwrap_or_else(|| Value::zero(32))
             };
             if alias_elements {
-                self.item_alias = Some(elem_name);
+                self.item_alias = Some(elem_buf.clone());
             }
             // §7.12.4: `item.index` is the element's index (an int), or the
             // key of an associative array.
@@ -3317,23 +4226,47 @@ impl Simulator {
                 Some((k, ty)) => ty.value(k),
                 None => Self::signed_loop_val(index),
             };
+            if let Some(top) = self.with_iter_indices.last_mut() {
+                top.2 = ix.clone();
+            }
             if let Some(f) = self.local_stack.last_mut() {
-                if let Some(nm) = iter {
-                    f.insert(nm.to_string(), elem.clone());
+                if let Some(slot) = f.get_mut(it) {
+                    *slot = elem.clone();
+                } else {
+                    f.insert(it.to_string(), elem.clone());
                 }
-                if let Some(k) = &iter_index {
-                    f.insert(k.clone(), ix.clone());
-                }
-                if let Some(fields) = &pfields {
-                    let it = iter.unwrap_or("item");
-                    for (k, (fname, off, w)) in fields.iter().enumerate() {
-                        let mut slice = elem.range_select((off + w - 1) as usize, *off as usize);
-                        slice.is_signed = psigns.get(k).copied().unwrap_or(false);
-                        f.insert(format!("{}.{}", it, fname), slice);
+                if idx_arg.is_some() || !has_idx_field {
+                    if let Some(slot) = f.get_mut(&it_index_key) {
+                        *slot = ix.clone();
+                    } else {
+                        f.insert(it_index_key.clone(), ix.clone());
                     }
                 }
-                f.insert("item".to_string(), elem);
-                f.insert("item.index".to_string(), ix);
+                if let Some(def_k) = &default_index_key {
+                    if let Some(slot) = f.get_mut(def_k) {
+                        *slot = ix.clone();
+                    } else {
+                        f.insert(def_k.clone(), ix.clone());
+                    }
+                }
+                if let Some(bare_ix) = idx_arg {
+                    if let Some(slot) = f.get_mut(bare_ix) {
+                        *slot = ix;
+                    } else {
+                        f.insert(bare_ix.to_string(), ix);
+                    }
+                }
+                if let Some(fields) = &pfields {
+                    for (k, (_, off, w)) in fields.iter().enumerate() {
+                        let mut slice = elem.range_select((off + w - 1) as usize, *off as usize);
+                        slice.is_signed = psigns.get(k).copied().unwrap_or(false);
+                        if let Some(slot) = f.get_mut(&pfield_keys[k]) {
+                            *slot = slice;
+                        } else {
+                            f.insert(pfield_keys[k].clone(), slice);
+                        }
+                    }
+                }
             }
             let value = self.eval_expr(filter);
             acc = Some(match acc {
@@ -3341,48 +4274,102 @@ impl Simulator {
                 None => value,
             });
         }
+        // §7.12.3: when reducing an empty array with a `with` clause, the
+        // result is 0 of the `with` expression's self-determined type/width.
+        let empty_default = if acc.is_none() {
+            let root = fixed.map_or(arr, |(root, ..)| root);
+            let (ew, esigned) = self.array_elem_sign_width(root);
+            let dummy = if self.coll_elem_is_real(root) {
+                Value::from_f64(0.0)
+            } else {
+                let mut v = Value::zero(ew);
+                v.is_signed = esigned;
+                v
+            };
+            if Self::cond_expr_is_effect_free(filter, false) {
+                if let Some(f) = self.local_stack.last_mut() {
+                    f.insert(it.to_string(), dummy.clone());
+                    if idx_arg.is_some() || !has_idx_field {
+                        f.insert(it_index_key.clone(), Value::zero(32));
+                    }
+                    if let Some(def_k) = &default_index_key {
+                        f.insert(def_k.clone(), Value::zero(32));
+                    }
+                    if let Some(bare_ix) = idx_arg {
+                        f.insert(bare_ix.to_string(), Value::zero(32));
+                    }
+                    if let Some(fields) = &pfields {
+                        for (k, (_, _, w)) in fields.iter().enumerate() {
+                            let mut slice = Value::zero(*w);
+                            slice.is_signed = psigns.get(k).copied().unwrap_or(false);
+                            f.insert(pfield_keys[k].clone(), slice);
+                        }
+                    }
+                }
+                let probe = self.eval_expr(filter);
+                Some(if probe.is_real {
+                    Value::from_f64(0.0)
+                } else {
+                    let mut z = Value::zero(probe.width.max(1));
+                    z.is_signed = probe.is_signed;
+                    z
+                })
+            } else {
+                Some(if dummy.is_real {
+                    Value::from_f64(0.0)
+                } else {
+                    dummy
+                })
+            }
+        } else {
+            None
+        };
+
+        self.with_iter_indices.pop();
         self.item_alias = saved_alias;
         self.locator_iter = saved_iter;
-        if let (Some(fields), Some(f)) = (&pfields, self.local_stack.last_mut()) {
-            let it = iter.unwrap_or("item");
-            for (fname, _, _) in fields {
-                f.remove(&format!("{}.{}", it, fname));
+        if let Some(f) = self.local_stack.last_mut() {
+            for pk in &pfield_keys {
+                f.remove(pk);
+            }
+            match saved_it {
+                Some(v) => {
+                    f.insert(it.to_string(), v);
+                }
+                None => {
+                    f.remove(it);
+                }
+            }
+            match saved_it_index {
+                Some(v) => {
+                    f.insert(it_index_key, v);
+                }
+                None => {
+                    f.remove(&it_index_key);
+                }
+            }
+            if let Some(def_k) = default_index_key {
+                match saved_default_index {
+                    Some(v) => {
+                        f.insert(def_k, v);
+                    }
+                    None => {
+                        f.remove(&def_k);
+                    }
+                }
+            }
+            if let Some(bare_ix) = idx_arg {
+                match saved_bare_idx {
+                    Some(v) => {
+                        f.insert(bare_ix.to_string(), v);
+                    }
+                    None => {
+                        f.remove(bare_ix);
+                    }
+                }
             }
         }
         self.unbind_with_iter_class(with_class);
-        // Restore the prior `item` binding (if any); drop the iterator's.
-        if let Some(f) = self.local_stack.last_mut() {
-            if let Some(nm) = iter {
-                if let Some(value) = saved_named {
-                    f.insert(nm.to_string(), value);
-                } else {
-                    f.remove(nm);
-                }
-            }
-            if let Some(k) = &iter_index {
-                if let Some(value) = saved_named_index {
-                    f.insert(k.clone(), value);
-                } else {
-                    f.remove(k);
-                }
-            }
-            match saved_item {
-                Some(v) => {
-                    f.insert("item".to_string(), v);
-                }
-                None => {
-                    f.remove("item");
-                }
-            }
-            match saved_index {
-                Some(v) => {
-                    f.insert("item.index".to_string(), v);
-                }
-                None => {
-                    f.remove("item.index");
-                }
-            }
-        }
         if pushed_frame {
             self.pop_local_frame();
         }
@@ -3393,7 +4380,7 @@ impl Simulator {
                 value
             }
             Some(value) => value,
-            None => Value::zero(32),
+            None => empty_default.unwrap_or_else(|| Value::zero(32)),
         }
     }
 
@@ -3486,6 +4473,7 @@ impl Simulator {
         arg: &Expression,
         queue_data_type: &crate::ast::types::DataType,
         dir: PortDirection,
+        elem_width_override: Option<u32>,
     ) -> Option<(String, String)> {
         use crate::ast::types::UnpackedDimension;
         self.meta_note(pname);
@@ -3503,6 +4491,7 @@ impl Simulator {
                 &selected,
                 queue_data_type,
                 dir,
+                elem_width_override,
             );
         }
         // A queue literal / assignment pattern (`{"a", "b"}` or `'{...}`) passed
@@ -3520,10 +4509,7 @@ impl Simulator {
         // unpacked struct writes member leaves (and the writeback copies them
         // back) — without it a `ref rec_t items[$]` came back with the right
         // SIZE and every member blank.
-        class_metadata!(
-            self.module.var_decl_types,
-            insert(pname.to_string(), queue_data_type.clone())
-        );
+        self.module.var_decl_types.insert(pname.to_string(), queue_data_type.clone());
         let resolved_dt = Self::resolve_type_ref(queue_data_type, &self.module.typedef_types);
         if let crate::ast::types::DataType::Struct(su) = resolved_dt {
             if !su.packed {
@@ -3531,10 +4517,7 @@ impl Simulator {
                 // recover per-field `is_real` (real fields) via struct_field_layout.
                 if let crate::ast::types::DataType::TypeReference { name: tn, .. } = queue_data_type
                 {
-                    class_metadata!(
-                        self.var_typedef_types,
-                        insert(pname.to_string(), tn.name.name.clone())
-                    );
+                    self.var_typedef_types.insert(pname.to_string(), tn.name.name.clone());
                 }
                 // Collect struct fields with cumulative offsets. SV packs
                 // struct members with the LAST member at the LSB.
@@ -3551,19 +4534,16 @@ impl Simulator {
                         offset += fw;
                     }
                 }
-                class_metadata!(
-                    self.module.packed_struct_fields,
-                    insert(pname.to_string(), fields)
-                );
+                self.module.packed_struct_fields.insert(pname.to_string(), fields);
             }
         }
         if let Some(parts) = literal_elems {
             let key = self.formal_dyn_key(pname, queue_data_type);
-            let width = self
-                .declared_collection_elem_width(queue_data_type)
+            let width = elem_width_override
+                .or_else(|| self.declared_collection_elem_width(queue_data_type))
                 .unwrap_or(32);
-            class_metadata!(self.module.arrays, insert(key.clone(), (0, -1, width)));
-            class_metadata!(self.module.dynamic_arrays, insert(key.clone()));
+            self.module.arrays.insert(key.clone(), (0, -1, width));
+            self.module.dynamic_arrays.insert(key.clone());
             // §10.10: a queue or array operand of `{..}` contributes all of
             // its elements (`{jal}`, `{q, X}`).
             if matches!(arg.kind, ExprKind::Concatenation(_))
@@ -3602,11 +4582,11 @@ impl Simulator {
         }
         if let Some((vals, w)) = self.collection_slice_values(arg) {
             let key = self.formal_dyn_key(pname, queue_data_type);
-            let w = self
-                .declared_collection_elem_width(queue_data_type)
+            let w = elem_width_override
+                .or_else(|| self.declared_collection_elem_width(queue_data_type))
                 .unwrap_or(w);
-            class_metadata!(self.module.arrays, insert(key.clone(), (0, -1, w)));
-            class_metadata!(self.module.dynamic_arrays, insert(key.clone()));
+            self.module.arrays.insert(key.clone(), (0, -1, w));
+            self.module.dynamic_arrays.insert(key.clone());
             let n = vals.len() as u64;
             for (j, v) in vals.into_iter().enumerate() {
                 self.set_signal_value_by_name(&format!("{}[{}]", key, j), v);
@@ -3629,8 +4609,8 @@ impl Simulator {
         {
             let key = self.formal_dyn_key(pname, queue_data_type);
             self.register_formal_shape(&key, dims);
-            class_metadata!(self.module.arrays, insert(key.clone(), (0, -1, 32)));
-            class_metadata!(self.module.dynamic_arrays, insert(key.clone()));
+            self.module.arrays.insert(key.clone(), (0, -1, 32));
+            self.module.dynamic_arrays.insert(key.clone());
             self.vif_tokens_stored = true;
             for (j, inst) in insts.iter().enumerate() {
                 self.set_signal_value_by_name(
@@ -3647,11 +4627,11 @@ impl Simulator {
             self.map_formal_dyn(pname, &cname);
             return Some((cname, String::new()));
         }
-        let caller_fixed = (!self.module.dynamic_arrays.contains(&*cname)
-            && !self.module.associative_arrays.contains_key(&*cname))
-        .then(|| self.module.arrays.get(&*cname).copied())
+        let caller_fixed = (!self.has_dynamic_array(&*cname)
+            && !self.has_assoc_entry(&*cname))
+        .then(|| self.array_bounds_opt(&*cname))
         .flatten()
-        .map(|(lo, hi, w)| (lo, hi, w, self.module.descending_arrays.contains(&*cname)));
+        .map(|(lo, hi, w)| (lo, hi, w, self.is_descending_array(&*cname)));
         let size = if matches!(dir, PortDirection::Output) {
             0
         } else if let Some((clo, chi, _, _)) = caller_fixed {
@@ -3661,10 +4641,10 @@ impl Simulator {
         };
         let w = caller_fixed
             .map(|(_, _, cw, _)| cw)
-            .or_else(|| self.module.arrays.get(&*cname).map(|t| t.2))
+            .or_else(|| self.array_bounds_opt(&*cname).map(|t| t.2))
             .unwrap_or(32);
-        let w = self
-            .declared_collection_elem_width(queue_data_type)
+        let w = elem_width_override
+            .or_else(|| self.declared_collection_elem_width(queue_data_type))
             .unwrap_or(w);
         let key = self.formal_dyn_key(pname, queue_data_type);
         self.register_formal_shape(&key, dims);
@@ -3696,8 +4676,8 @@ impl Simulator {
                 })
                 .collect()
         };
-        class_metadata!(self.module.arrays, insert(key.clone(), (0, -1, w)));
-        class_metadata!(self.module.dynamic_arrays, insert(key.clone()));
+        self.module.arrays.insert(key.clone(), (0, -1, w));
+        self.module.dynamic_arrays.insert(key.clone());
         if let Some(su) = &elem_struct {
             for j in 0..size {
                 let cidx = caller_elem_idx(j);
@@ -3713,7 +4693,7 @@ impl Simulator {
         if cname != key {
             for j in 0..size {
                 let srow = format!("{cname}[{j}]");
-                if self.module.dynamic_arrays.contains(&srow) {
+                if self.has_dynamic_array(&srow) {
                     let drow = format!("{key}[{j}]");
                     self.register_dyn_row_like(&drow, &srow);
                     self.copy_dyn_tree(&drow, &srow);
@@ -3771,7 +4751,7 @@ impl Simulator {
                 | DataType::Enum(_)
         );
         if !plain {
-            class_metadata!(self.module.var_decl_types, insert(key.clone(), dt.clone()));
+            self.module.var_decl_types.insert(key.clone(), dt.clone());
         }
         if let Some(dims) = super::elaborate::packed_full_dims_chained(
             dt,
@@ -3780,20 +4760,14 @@ impl Simulator {
         )
         .filter(|dims| dims.len() > 1)
         {
-            class_metadata!(self.module.packed_full_dims, insert(key.clone(), dims));
+            self.module.packed_full_dims.insert(key.clone(), dims);
             if let Some(width) = self.ast_decl_elem_width(dt) {
-                class_metadata!(
-                    self.module.packed_signal_elem_widths,
-                    insert(key.clone(), width)
-                );
+                self.module.packed_signal_elem_widths.insert(key.clone(), width);
             }
         }
         if let crate::ast::types::DataType::TypeReference { name: tn, .. } = dt {
             if self.module.classes.contains_key(&tn.name.name) {
-                class_metadata!(
-                    self.module.array_elem_class,
-                    insert(key.clone(), tn.name.name.clone())
-                );
+                self.module.array_elem_class.insert(key.clone(), tn.name.name.clone());
             }
         }
         key
@@ -3886,7 +4860,7 @@ impl Simulator {
         let arg = Self::unparen(arg);
         if matches!(arg.kind, ExprKind::Call { .. }) {
             return self.collection_call_actual(arg).filter(|name| {
-                self.module.arrays.contains_key(name) || self.module.dynamic_arrays.contains(name)
+                self.has_array_entry(name) || self.has_dynamic_array(name)
             });
         }
         // §13.5.2 (#854): resolve selected rows through one path, which
@@ -3894,12 +4868,12 @@ impl Simulator {
         // Repeated probes would consume an actual's selectors again.
         if matches!(&arg.kind, ExprKind::Index { .. }) {
             let name = self.indexed_coll_name_gated(arg)?;
-            let is_collection = self.module.arrays.contains_key(&name)
-                || self.module.dynamic_arrays.contains(&name)
+            let is_collection = self.has_array_entry(&name)
+                || self.has_dynamic_array(&name)
                 || (alloc_row
                     && self.declared_dim(&name).is_some()
                     && self.ensure_row(&name)
-                    && self.module.dynamic_arrays.contains(&name));
+                    && self.has_dynamic_array(&name));
             return is_collection.then_some(name);
         }
         // §7.8, §13.5.2: a queue or dynamic-array member of an unpacked
@@ -3935,7 +4909,7 @@ impl Simulator {
             }
             _ => None,
         };
-        if let Some(n) = indexed.filter(|n| self.module.dynamic_arrays.contains(n)) {
+        if let Some(n) = indexed.filter(|n| self.has_dynamic_array(n)) {
             return Some(n);
         }
         let cname = match &arg.kind {
@@ -3986,6 +4960,14 @@ impl Simulator {
                 self.handle_collection_name(handle, &leaf)?
             }
             ExprKind::MemberAccess { expr, member } => {
+                // Only a name some class declares as a collection can name
+                // one here; anything else is answered before the receiver is
+                // evaluated, which for a struct receiver (`s.m0`, a
+                // method-local or a property) packed the whole struct to
+                // learn it was no handle (§7.2, §8.4).
+                if !self.coll_member_possible(&member.name) {
+                    return None;
+                }
                 // Actuals are evaluated in the caller, including selected
                 // handles in local/formal collections (`q[i].data`).
                 let handle = self.eval_live_object_receiver(expr)?;
@@ -3993,8 +4975,8 @@ impl Simulator {
             }
             _ => return None,
         };
-        if !self.module.arrays.contains_key(&*cname)
-            && !self.module.dynamic_arrays.contains(&*cname)
+        if !self.has_array_entry(&*cname)
+            && !self.has_dynamic_array(&*cname)
         {
             return None;
         }
@@ -4052,7 +5034,7 @@ impl Simulator {
                 })
             }),
         }?;
-        let (lo_a, hi_a, w, is_class_queue) = if let Some(&t) = self.module.arrays.get(&*name) {
+        let (lo_a, hi_a, w, is_class_queue) = if let Some(t) = self.array_bounds_opt(&*name) {
             (t.0, t.1, t.2, false)
         } else if self.class_queue_prop(&name) {
             (0, -1, 32, true)
@@ -4078,7 +5060,7 @@ impl Simulator {
             _ => return Some((name, Vec::new(), w)),
         };
         let lo_b = if is_dyn { 0 } else { lo_a };
-        let descending = !is_dyn && self.module.descending_arrays.contains(&name);
+        let descending = !is_dyn && self.is_descending_array(&name);
         let (lo, hi) = if descending && *kind == RangeKind::Constant {
             (to, from)
         } else {
@@ -4115,28 +5097,30 @@ impl Simulator {
         }).collect()
     }
 
-    /// §13.5.2: stage a queue FORMAL's contents under a fresh temporary
-    /// name so the caller's shadowed storage can be restored BEFORE the
-    /// ref/output writeback is applied.
-    ///
-    /// Both orders are wrong without this: writing back first lets the
-    /// callee-frame restore of a same-named LOCAL overwrite the result
-    /// (UVM's nested `get_full_hdl_path`, whose callee declares its own
-    /// `parent_paths`), while restoring first discards the callee's formal
-    /// before it can be read. Capture, restore, then apply.
+    /// §13.5.2: stage a queue FORMAL's contents so the caller's shadowed
+    /// storage can be restored BEFORE the ref/output writeback is applied.
+    /// When `param` is already a per-call `@param#id` key, detach it from the
+    /// expiring `formal_dyn` frame so it survives `pop_and_restore_queue_frame`
+    /// in place with zero element copies.
     pub(super) fn stage_queue_param(&mut self, param: &str) -> String {
+        if param.starts_with('@') {
+            if let Some(formals) = self.formal_dyn.last_mut() {
+                formals.retain(|(_, k)| k != param);
+            }
+            return param.to_string();
+        }
         let id = self.next_dyn_id;
         self.next_dyn_id += 1;
         let tmp = format!("@wb#{}", id);
         let sz_key = format!("{}.size", param);
         let pre = format!("{}[", param);
-        let mut moved_keys: Vec<String> = self.signals.keys_with_elem_prefix(&pre);
-        if self.signals.contains_key(&sz_key) {
+        let mut moved_keys: Vec<String> = self.sig_keys_with_elem_prefix(&pre);
+        if self.sig_contains_key(&sz_key) {
             moved_keys.push(sz_key.clone());
         }
         let moved: Vec<(String, Value)> = moved_keys
             .iter()
-            .filter_map(|k| self.signals.get(k).map(|v| (k, v)))
+            .filter_map(|k| self.sig_get(k).map(|v| (k, v)))
             .map(|(k, v)| {
                 let nk = if **k == sz_key {
                     format!("{}.size", tmp)
@@ -4147,26 +5131,26 @@ impl Simulator {
             })
             .collect();
         for (k, v) in moved {
-            self.signals.insert(k, v);
+            self.sig_insert(k, v);
         }
         // The size may live in the compact table rather than `signals`.
         let sz = self.get_queue_size(param);
-        if let Some(e) = self.module.arrays.get(param).copied() {
-            class_metadata!(self.module.arrays, insert(tmp.clone(), e));
+        if let Some(e) = self.array_bounds_opt(param) {
+            self.module.arrays.insert(tmp.clone(), e);
         }
-        if self.module.dynamic_arrays.contains(param) {
-            class_metadata!(self.module.dynamic_arrays, insert(tmp.clone()));
+        if self.has_dynamic_array(param) {
+            self.module.dynamic_arrays.insert(tmp.clone());
         }
         if let Some(dt) = self.module.var_decl_types.get(param).cloned() {
-            class_metadata!(self.module.var_decl_types, insert(tmp.clone(), dt));
+            self.module.var_decl_types.insert(tmp.clone(), dt);
         }
         for j in 0..sz {
             let (d, s2) = (format!("{}[{}]", tmp, j), format!("{}[{}]", param, j));
-            if self.signals.contains_key(&d) {
+            if self.sig_contains_key(&d) {
                 continue;
             }
             if let Some(v) = self.get_signal_value_by_name(&s2) {
-                self.signals.insert(d, v);
+                self.sig_insert(d, v);
             }
         }
         self.set_queue_size(&tmp, sz);
@@ -4186,14 +5170,14 @@ impl Simulator {
             return;
         }
         let size = self.get_queue_size(param);
-        let w = self.module.arrays.get(param).map(|t| t.2).unwrap_or(32);
+        let w = self.array_bounds_opt(param).map(|t| t.2).unwrap_or(32);
         // §7.7: when the actual is a fixed-size array (`output int d[]`
         // passed `f_off[5:2]`), validate runtime size compatibility and write
         // back elements in left-to-right order WITHOUT overwriting the caller's
         // fixed-array metadata or bounds.
-        if !self.module.dynamic_arrays.contains(caller)
-            && !self.module.associative_arrays.contains_key(caller)
-            && let Some(&(clo, chi, _)) = self.module.arrays.get(caller)
+        if !self.has_dynamic_array(caller)
+            && !self.has_assoc_entry(caller)
+            && let Some((clo, chi, _)) = self.array_bounds_opt(caller)
         {
             let cap = (chi - clo + 1).max(0) as u64;
             if size != cap {
@@ -4206,7 +5190,7 @@ impl Simulator {
                 );
                 return;
             }
-            let c_desc = self.module.descending_arrays.contains(caller);
+            let c_desc = self.is_descending_array(caller);
             let elem_su = self
                 .p_elem_type(param)
                 .or_else(|| self.p_elem_type(caller))
@@ -4228,12 +5212,12 @@ impl Simulator {
                     .unwrap_or_else(|| Value::zero(w))
             })
             .collect();
-        let stale: Vec<String> = self.signals.keys_with_elem_prefix(&format!("{}[", caller));
+        let stale: Vec<String> = self.sig_keys_with_elem_prefix(&format!("{}[", caller));
         for k in stale {
-            self.signals.remove(&k);
+            self.sig_remove(&k);
         }
-        class_metadata!(self.module.arrays, insert(caller.to_string(), (0, -1, w)));
-        class_metadata!(self.module.dynamic_arrays, insert(caller.to_string()));
+        self.module.arrays.insert(caller.to_string(), (0, -1, w));
+        self.module.dynamic_arrays.insert(caller.to_string());
         // §7.2: an element of an UNPACKED-struct queue is a set of member
         // leaves, not one value — copying `q[j]` alone moved nothing, so a
         // `ref pkt_t q[$]` came back with the right SIZE and every member
@@ -4299,7 +5283,15 @@ impl Simulator {
                 }
             }
         }
-        self.eval_expr(arg)
+        let v = self.eval_expr(arg);
+        if self.is_string_collection(container_name)
+            && !v.is_real
+            && !self.operand_has_string_type(arg)
+        {
+            v.sv_string_strip_nul()
+        } else {
+            v
+        }
     }
 
     /// §7.12.3: a reduction's result has the ELEMENT type — width AND
@@ -4323,13 +5315,10 @@ impl Simulator {
                 return (w.max(1), signed);
             }
         }
-        let w = self
-            .module
-            .arrays
-            .get(obj)
-            .map(|&(_, _, w)| w)
-            .or_else(|| self.module.arrays_2d.get(obj).map(|&(_, _, w)| w))
-            .or_else(|| self.module.arrays_nd.get(obj).map(|(_, w)| *w))
+        let w = self.array_bounds_opt(obj)
+            .map(|(_, _, w)| w)
+            .or_else(|| self.array_2d_opt(obj).map(|(_, _, w)| w))
+            .or_else(|| self.array_nd_opt(obj).map(|(_, w)| w))
             .or_else(|| {
                 self.get_signal_value_by_name(&format!("{}[0]", obj))
                     .map(|v| v.width)
@@ -4340,27 +5329,10 @@ impl Simulator {
             .module
             .var_decl_types
             .get(obj)
-            .map(|dt| {
-                use crate::ast::types::{DataType, IntegerAtomType, Signing};
-                match dt {
-                    DataType::IntegerAtom { kind, signing, .. } => {
-                        !matches!(signing, Some(Signing::Unsigned))
-                            && matches!(
-                                kind,
-                                IntegerAtomType::Byte
-                                    | IntegerAtomType::ShortInt
-                                    | IntegerAtomType::Int
-                                    | IntegerAtomType::LongInt
-                                    | IntegerAtomType::Integer
-                            )
-                    }
-                    DataType::IntegerVector { signing, .. } => {
-                        matches!(signing, Some(Signing::Signed))
-                    }
-                    _ => false,
-                }
+            .is_some_and(|dt| {
+                super::elaborate::is_type_signed_resolved(dt, &self.module.typedef_types)
             })
-            .unwrap_or(false)
+            || self.signed_signals.contains(obj)
             || self.signed_class_coll(obj);
         (w, signed)
     }
@@ -4370,19 +5342,519 @@ impl Simulator {
     /// `signed_class_colls`).
     #[inline]
     pub(super) fn signed_class_coll(&self, coll: &str) -> bool {
-        !self.signed_class_colls.is_empty() && self.signed_class_colls.contains(coll)
+        (!self.signed_class_colls.is_empty() && self.signed_class_colls.contains(coll))
+            || self
+                .parse_class_seq_slot(coll)
+                .is_some_and(|(_, _, _, _, is_signed, _)| is_signed)
+            || self
+                .parse_class_extra_seq(coll)
+                .is_some_and(|(_, _, _, _, is_signed, _)| is_signed)
+            || (self.has_extra_class_colls
+                && self.parse_owned_class_rel(coll).is_some_and(|(h, rel)| {
+                    self.heap
+                        .get(h)
+                        .and_then(|o| o.as_deref())
+                        .and_then(|i| i.extra_fixed_scalar(rel))
+                        .is_some_and(|ec| ec.is_signed)
+                }))
     }
 
     /// §6.11.1: an element stored into a signed-element class collection
     /// takes the element type's width and signedness, not the rvalue's.
     #[inline(never)]
     pub(super) fn fit_signed_class_coll_elem(&self, coll: &str, val: Value) -> Value {
-        let mut v = match self.module.arrays.get(coll) {
-            Some(&(_, _, w)) if w > 0 && w != val.width => val.resize(w),
+        let mut v = match self.array_bounds_opt(coll) {
+            Some((_, _, w)) if w > 0 && w != val.width => val.resize(w),
             _ => val,
         };
         v.is_signed = true;
         v
+    }
+
+    /// Direct value-based execution for `Insn::CallCollMethod` in bytecode VM.
+    /// Avoids allocating synthetic AST `Expression` literals for `size`, `num`,
+    /// `exists`, `delete` (0 and 1 arg), `first`, `last`, `next`, `prev`, and
+    /// scalar queue `push_back`, `push_front`, `pop_front`, `pop_back`, `insert`.
+    /// Returns `None` when the receiver or element shape requires the full
+    /// expression-based fallback (`eval_builtin_method` / `exec_method_call`).
+    pub(super) fn try_exec_coll_method_values(
+        &mut self,
+        raw_name: &str,
+        mname: &str,
+        base: usize,
+        n_args: usize,
+    ) -> Option<Value> {
+        let bm = BuiltinM::classify(mname);
+        if bm == BuiltinM::Other {
+            return None;
+        }
+        let resolved = self.spec_static_coll_key(raw_name);
+        let obj_name: &str = &resolved;
+        // If `obj_name` is a bare name that could collide with a class handle,
+        // class static, enum, or mailbox/semaphore, defer to the full path.
+        if !obj_name
+            .as_bytes()
+            .iter()
+            .any(|&b| matches!(b, b'#' | b'.' | b'[' | b':'))
+            && !obj_name.starts_with('@')
+        {
+            if self.bare_receiver_is_class_handle(obj_name)
+                || self.module.classes.contains_key(obj_name)
+                || self.var_typedef_types.contains_key(obj_name)
+                || self.module.enum_members.contains_key(obj_name)
+            {
+                return None;
+            }
+        }
+        if matches!(bm, BuiltinM::Num)
+            && let Some(handle) = self.resolve_container_handle(obj_name)
+            && (self.mailboxes.contains_key(&handle) || self.semaphores.contains_key(&handle))
+        {
+            return None;
+        }
+        // Check if `obj_name` is actually a class handle whose class declares a method `mname`.
+        if matches!(
+            bm,
+            BuiltinM::PushBack
+                | BuiltinM::PushFront
+                | BuiltinM::PopFront
+                | BuiltinM::PopBack
+                | BuiltinM::Insert
+                | BuiltinM::Size
+                | BuiltinM::Delete
+                | BuiltinM::First
+                | BuiltinM::Last
+        ) && !obj_name.contains('#')
+        {
+            if let Some(h) = self
+                .get_local_signal_or_static(obj_name)
+                .and_then(|v| v.to_u64())
+                .filter(|&h| h != 0)
+            {
+                if let Some(cn) = self
+                    .heap
+                    .get(h as usize)
+                    .and_then(|o| o.as_ref())
+                    .map(|i| i.class_name.clone())
+                    && self.class_has_method(&cn, mname)
+                {
+                    return None;
+                }
+            }
+        }
+
+        match (bm, n_args) {
+            (BuiltinM::Size | BuiltinM::Len, 0) => {
+                if self.is_associative_array(obj_name) {
+                    return Some(Self::int_count(self.assoc_len(obj_name) as u64));
+                }
+                if let Some(v) = self.sig_get(&Self::name_with_suffix(obj_name, ".size")) {
+                    return Some(Self::int_count(v.to_u64().unwrap_or(0)));
+                }
+                if self.has_dynamic_array(obj_name) {
+                    return Some(Self::int_count(self.get_queue_size(obj_name)));
+                }
+                if let Some((lo, hi, _)) = self.array_bounds_opt(obj_name) {
+                    return Some(Self::int_count((hi - lo + 1) as u64));
+                }
+                if self.class_queue_prop(obj_name) {
+                    return Some(Self::int_count(self.get_queue_size(obj_name)));
+                }
+                None
+            }
+            (BuiltinM::Num, 0) => {
+                if self.is_associative_array(obj_name) {
+                    return Some(Self::int_count(self.assoc_len(obj_name) as u64));
+                }
+                Some(Self::int_count(
+                    self.assoc_top_level_keys_shared(obj_name).len() as u64,
+                ))
+            }
+            (BuiltinM::Exists, 1) => {
+                let kv = self
+                    .vm_regs
+                    .get(base)
+                    .cloned()
+                    .unwrap_or_else(|| Value::zero(32));
+                if self.is_associative_array(obj_name) {
+                    if self.assoc_struct_key_type(obj_name).is_some() {
+                        return None;
+                    }
+                    let Some(key) = self.assoc_key_from_val(obj_name, &kv) else {
+                        return Some(Value::from_u64(0, 1));
+                    };
+                    if self
+                        .assoc_table(obj_name)
+                        .is_some_and(|t| t.entries.contains_key(&key))
+                    {
+                        return Some(Value::from_u64(1, 1));
+                    }
+                    let elem_name = Self::name_with_key(obj_name, &key.to_canon_string());
+                    if self.sig_contains_key(&elem_name)
+                        || self.signal_name_to_id.contains_key(elem_name.as_str())
+                        || self.has_dynamic_array(&elem_name)
+                    {
+                        return Some(Value::from_u64(1, 1));
+                    }
+                    let found = self.sig_contains_key(&Self::name_with_suffix(&elem_name, ".size"))
+                        || self.sig_any_key_with_prefix(&Self::name_with_suffix(&elem_name, "["))
+                        || self.sig_any_key_with_prefix(&Self::name_with_suffix(&elem_name, "."));
+                    return Some(Value::from_u64(found as u64, 1));
+                }
+                let key = self.assoc_key_str(obj_name, &kv);
+                let elem_name = Self::name_with_key(obj_name, &key);
+                if self.sig_contains_key(&elem_name)
+                    || self.signal_name_to_id.contains_key(elem_name.as_str())
+                    || self.has_dynamic_array(&elem_name)
+                {
+                    return Some(Value::from_u64(1, 1));
+                }
+                if self
+                    .assoc_elem_decl_type(obj_name)
+                    .is_some_and(|dt| !self.assoc_elem_typedef_is_array(obj_name, dt))
+                    && !self
+                        .coll_shape_at(obj_name)
+                        .is_some_and(|(shape, depth)| shape.dims.get(depth + 1).is_some())
+                {
+                    return Some(Value::from_u64(0, 1));
+                }
+                let found = self.sig_contains_key(&Self::name_with_suffix(&elem_name, ".size"))
+                    || self.sig_any_key_with_prefix(&Self::name_with_suffix(&elem_name, "["))
+                    || self.sig_any_key_with_prefix(&Self::name_with_suffix(&elem_name, "."));
+                Some(Value::from_u64(found as u64, 1))
+            }
+            (BuiltinM::Delete, 0 | 1) => {
+                if n_args == 0
+                    && self.dynamic_assoc_dims.contains_key(obj_name)
+                    && self.has_dynamic_array(obj_name)
+                {
+                    self.clear_dynamic_assoc_rows(obj_name, 0);
+                    self.set_queue_size(obj_name, 0);
+                    return Some(Value::zero(32));
+                }
+                if self.is_associative_array(obj_name) {
+                    if n_args == 1 {
+                        if self.assoc_struct_key_type(obj_name).is_some() {
+                            return None;
+                        }
+                        let kv = self
+                            .vm_regs
+                            .get(base)
+                            .cloned()
+                            .unwrap_or_else(|| Value::zero(32));
+                        if let Some(key) = self.assoc_key_from_val(obj_name, &kv) {
+                            self.assoc_delete_key(obj_name, &key);
+                        }
+                    } else {
+                        self.assoc_clear(obj_name, false);
+                    }
+                    return Some(Value::zero(32));
+                }
+                if self.has_array_entry(obj_name)
+                    || self.has_dynamic_array(obj_name)
+                    || self.class_queue_prop(obj_name)
+                    || (obj_name.contains("::")
+                        && self.sig_contains_key(&Self::name_with_suffix(obj_name, ".size")))
+                {
+                    if n_args == 1 {
+                        let iv = self
+                            .vm_regs
+                            .get(base)
+                            .cloned()
+                            .unwrap_or_else(|| Value::zero(32));
+                        let cur_size = self.get_queue_size(obj_name) as usize;
+                        if !iv.has_xz()
+                            && let Some(idx_i) = iv.to_i64()
+                            && idx_i >= 0
+                            && (idx_i as usize) < cur_size
+                        {
+                            let idx = idx_i as usize;
+                            if self.queue_elem_ids.contains_key(obj_name) {
+                                let detached_v = self.queue_elem_value(obj_name, idx_i);
+                                self.qref_track_remove(obj_name, idx, detached_v);
+                            }
+                            if !self.queue_shift_fast(obj_name, idx as u64, cur_size as u64, false)
+                            {
+                                for i in idx..cur_size - 1 {
+                                    self.queue_move_elem(obj_name, (i + 1) as u64, i as u64);
+                                }
+                            }
+                            self.set_queue_size(obj_name, (cur_size - 1) as u64);
+                        }
+                    } else {
+                        if self.queue_elem_ids.contains_key(obj_name) {
+                            self.detach_all_qrefs(obj_name);
+                        }
+                        self.clear_dynamic_assoc_rows(obj_name, 0);
+                        self.set_queue_size(obj_name, 0);
+                    }
+                    return Some(Value::zero(32));
+                }
+                None
+            }
+            (BuiltinM::PopFront, 0) => {
+                let cur_size = self.get_queue_size(obj_name);
+                if cur_size > 0 {
+                    let val = self.queue_elem_value(obj_name, 0);
+                    if self.queue_elem_ids.contains_key(obj_name) {
+                        self.qref_track_remove(obj_name, 0, val.clone());
+                    }
+                    if !self.queue_shift_fast(obj_name, 0, cur_size, false) {
+                        for i in 1..cur_size {
+                            self.queue_move_elem(obj_name, i, i - 1);
+                        }
+                    }
+                    self.set_queue_size(obj_name, cur_size - 1);
+                    return Some(val);
+                }
+                Some(
+                    self.coll_missing_elem_value(obj_name)
+                        .or_else(|| {
+                            self.is_string_collection(obj_name)
+                                .then(|| Value::from_string(""))
+                        })
+                        .unwrap_or_else(|| Value::zero(32)),
+                )
+            }
+            (BuiltinM::PopBack, 0) => {
+                let cur_size = self.get_queue_size(obj_name);
+                if cur_size > 0 {
+                    let val = self.queue_elem_value(obj_name, cur_size as i64 - 1);
+                    if self.queue_elem_ids.contains_key(obj_name) {
+                        self.qref_track_remove(obj_name, (cur_size - 1) as usize, val.clone());
+                    }
+                    self.set_queue_size(obj_name, cur_size - 1);
+                    return Some(val);
+                }
+                Some(
+                    self.coll_missing_elem_value(obj_name)
+                        .or_else(|| {
+                            self.is_string_collection(obj_name)
+                                .then(|| Value::from_string(""))
+                        })
+                        .unwrap_or_else(|| Value::zero(32)),
+                )
+            }
+            (BuiltinM::PushBack | BuiltinM::PushFront, 1) | (BuiltinM::Insert, 2) => {
+                // Only fast-path scalar queue elements (not unpacked structs or nested collections).
+                if self.has_array_2d(obj_name)
+                    || self.queue_elem_struct(obj_name).is_some()
+                    || (self.has_coll_rows
+                        && self
+                            .coll_shape_at(obj_name)
+                            .is_some_and(|(shape, depth)| depth + 1 < shape.dims.len()))
+                    || (obj_name.ends_with(']') && self.is_declared_row(obj_name))
+                {
+                    return None;
+                }
+                let cur_size = self.get_queue_size(obj_name);
+                let (index, mut val) = if bm == BuiltinM::Insert {
+                    let iv = self
+                        .vm_regs
+                        .get(base)
+                        .cloned()
+                        .unwrap_or_else(|| Value::zero(32));
+                    let idx = match iv.to_u64() {
+                        Some(i)
+                            if !iv.has_xz()
+                                && !(iv.is_signed && iv.to_i64().is_some_and(|v| v < 0))
+                                && i <= cur_size =>
+                        {
+                            i
+                        }
+                        _ => return Some(Value::zero(32)),
+                    };
+                    let v = self
+                        .vm_regs
+                        .get(base + 1)
+                        .cloned()
+                        .unwrap_or_else(|| Value::zero(32));
+                    (idx, v)
+                } else {
+                    let v = self
+                        .vm_regs
+                        .get(base)
+                        .cloned()
+                        .unwrap_or_else(|| Value::zero(32));
+                    let idx = if bm == BuiltinM::PushBack {
+                        cur_size
+                    } else {
+                        0
+                    };
+                    (idx, v)
+                };
+                let full = self
+                    .queue_max_size_for(obj_name)
+                    .is_some_and(|max| cur_size >= u64::from(max));
+                if index > cur_size {
+                    return Some(Value::zero(32));
+                }
+                if !(full && index == cur_size) {
+                    let end = cur_size - u64::from(full);
+                    if val.is_fill && !val.is_real {
+                        if self.coll_elem_is_real(obj_name) {
+                            val = Value::from_f64(val.to_f64());
+                        } else if let Some((_, _, w)) = self.array_bounds_opt(obj_name)
+                            && w > 0
+                        {
+                            val = val.resize(w);
+                        }
+                    }
+                    let val = self.fit_coll_store_elem(obj_name, val);
+                    if index < end
+                        && (full || !self.queue_shift_fast(obj_name, index, end, true))
+                    {
+                        for i in (index..end).rev() {
+                            self.queue_move_elem(obj_name, i, i + 1);
+                        }
+                    }
+                    let slot = Self::name_with_index(obj_name, index as i64);
+                    self.set_signal_value_by_name(&slot, val);
+                    if self.queue_elem_ids.contains_key(obj_name) {
+                        let final_len = if full { cur_size } else { cur_size + 1 };
+                        self.qref_track_insert(obj_name, index as usize, final_len as usize);
+                    }
+                }
+                self.set_queue_size(obj_name, cur_size + 1);
+                Some(Value::zero(32))
+            }
+            (BuiltinM::First | BuiltinM::Last | BuiltinM::Next | BuiltinM::Prev, 1)
+                if self.is_associative_array(obj_name) =>
+            {
+                if self.assoc_struct_key_type(obj_name).is_some() {
+                    return None;
+                }
+                let index_type = self.assoc_index_width_for(obj_name);
+                let is_str = self.is_string_keyed_array(obj_name);
+                let is_wild = self.is_wildcard_assoc_array(obj_name);
+                let cur_val = self
+                    .vm_regs
+                    .get(base)
+                    .cloned()
+                    .unwrap_or_else(|| Value::zero(32));
+                let arg_w = cur_val.width.max(1);
+                let table_has_keys = self
+                    .assoc_tables
+                    .get(obj_name)
+                    .is_some_and(|t| !t.entries.is_empty());
+                if table_has_keys {
+                    let found_key = if bm == BuiltinM::First {
+                        self.assoc_tables
+                            .get(obj_name)
+                            .and_then(|t| t.entries.keys().next().cloned())
+                    } else if bm == BuiltinM::Last {
+                        self.assoc_tables
+                            .get(obj_name)
+                            .and_then(|t| t.entries.keys().next_back().cloned())
+                    } else {
+                        let Some(cur_key) = self.assoc_key_from_val(obj_name, &cur_val) else {
+                            return Some(Value::zero(32));
+                        };
+                        self.assoc_tables.get(obj_name).and_then(|t| {
+                            use std::ops::Bound;
+                            if bm == BuiltinM::Next {
+                                t.entries
+                                    .range((Bound::Excluded(&cur_key), Bound::Unbounded))
+                                    .next()
+                                    .map(|(k, _)| k.clone())
+                            } else {
+                                t.entries
+                                    .range((Bound::Unbounded, Bound::Excluded(&cur_key)))
+                                    .next_back()
+                                    .map(|(k, _)| k.clone())
+                            }
+                        })
+                    };
+                    if let Some(found) = found_key {
+                        let mut status = 1i64;
+                        if !is_str && !is_wild && index_type.is_some_and(|(kw, _)| arg_w < kw) {
+                            status = -1;
+                        }
+                        let (_, ks) = index_type.unwrap_or((
+                            arg_w,
+                            matches!(
+                                found,
+                                super::assoc_store::AssocKey::Int64(_)
+                                    | super::assoc_store::AssocKey::WideSigned { .. }
+                            ),
+                        ));
+                        let mut new_v = found.to_value(arg_w, ks);
+                        if !is_str {
+                            new_v.is_signed = cur_val.is_signed;
+                        }
+                        if let Some(slot) = self.vm_regs.get_mut(base) {
+                            *slot = new_v;
+                        }
+                        return Some(Self::signed_loop_val(status));
+                    }
+                    return Some(Value::zero(32));
+                }
+                let keys = self.assoc_top_level_keys_shared(obj_name);
+                if keys.is_empty() {
+                    return Some(Value::zero(32));
+                }
+                let wide = index_type.filter(|&(kw, _)| kw > 64 && !is_str);
+                let all_numeric =
+                    wide.is_none() && !is_str && keys.iter().all(|k| k.parse::<i128>().is_ok());
+                let result_key = if bm == BuiltinM::First {
+                    Some(keys[0].clone())
+                } else if bm == BuiltinM::Last {
+                    Some(keys[keys.len() - 1].clone())
+                } else {
+                    let (cur_num, cur_str) = if all_numeric {
+                        (
+                            self.assoc_key_str(obj_name, &cur_val).parse::<i128>().ok(),
+                            String::new(),
+                        )
+                    } else if wide.is_some() {
+                        (None, self.assoc_key_str(obj_name, &cur_val))
+                    } else {
+                        (None, cur_val.to_sv_string())
+                    };
+                    let order = |k: &str| {
+                        if all_numeric {
+                            k.parse::<i128>().ok().cmp(&cur_num)
+                        } else if wide.is_some() {
+                            k.cmp(cur_str.as_str())
+                        } else {
+                            (*decode_name_key(k)).cmp(cur_str.as_str())
+                        }
+                    };
+                    let found = if bm == BuiltinM::Next {
+                        keys.iter().find(|k| order(k).is_gt())
+                    } else {
+                        keys.iter().rev().find(|k| order(k).is_lt())
+                    };
+                    found.cloned()
+                };
+                if let Some(key) = result_key {
+                    let mut status = 1i64;
+                    if (all_numeric || wide.is_some())
+                        && index_type.is_some_and(|(kw, _)| arg_w < kw)
+                    {
+                        status = -1;
+                    }
+                    let new_v = if let Some((kw, _)) = wide {
+                        let mut v = Value::from_str_radix(&key, 16, kw).resize(arg_w);
+                        v.is_signed = cur_val.is_signed;
+                        v
+                    } else if all_numeric {
+                        let key_int = key.parse::<i128>().unwrap_or(0);
+                        let mut v = Value::from_u64(key_int as u64, arg_w);
+                        v.is_signed = cur_val.is_signed;
+                        v
+                    } else {
+                        Self::name_key_value(&key)
+                    };
+                    if let Some(slot) = self.vm_regs.get_mut(base) {
+                        *slot = new_v;
+                    }
+                    return Some(Self::signed_loop_val(status));
+                }
+                Some(Value::zero(32))
+            }
+            _ => None,
+        }
     }
 
     pub(super) fn eval_builtin_method(
@@ -4479,9 +5951,9 @@ impl Simulator {
                     // running frame or of `this` is not the module-level
                     // collection of that name (`str.len()` on a `string
                     // str` formal beside a module `string str[$]`).
-                    None if (self.module.dynamic_arrays.contains(obj_name)
-                        || self.module.arrays.contains_key(obj_name)
-                        || self.module.associative_arrays.contains_key(obj_name))
+                    None if (self.has_dynamic_array(obj_name)
+                        || self.has_array_entry(obj_name)
+                        || self.has_assoc_entry(obj_name))
                         && self.scalar_hides_module_coll(obj_name) =>
                     {
                         return None;
@@ -4512,7 +5984,7 @@ impl Simulator {
         if ((matches!(bm, BuiltinM::First | BuiltinM::Last | BuiltinM::Num) && args.is_empty())
             || (matches!(bm, BuiltinM::Next | BuiltinM::Prev) && args.len() <= 1))
             && !self.is_associative_array(obj_name)
-            && !self.module.dynamic_arrays.contains(obj_name)
+            && !self.has_dynamic_array(obj_name)
         {
             let step_n: u64 = if matches!(bm, BuiltinM::Next | BuiltinM::Prev) {
                 args.first()
@@ -4642,11 +6114,19 @@ impl Simulator {
             }
         }
         if bm == BuiltinM::Size || bm == BuiltinM::Len {
+            if let Some((h, slot, ..)) = self.parse_class_seq_slot(obj_name) {
+                let len = self.heap[h].as_deref().map_or(0, |i| i.seq_len(slot) as u64);
+                return Some(Self::int_count(len));
+            }
+            if let Some((h, rel, ..)) = self.parse_class_extra_seq(obj_name) {
+                let len = self.heap[h].as_deref().map_or(0, |i| i.extra_seq_len(rel) as u64);
+                return Some(Self::int_count(len));
+            }
             // An associative array's size() == num(): count populated keys.
             if self.is_associative_array(obj_name) {
                 return Some(Self::int_count(self.assoc_len(obj_name) as u64));
             }
-            if let Some(v) = self.signals.get(&Self::name_with_suffix(obj_name, ".size")) {
+            if let Some(v) = self.sig_get(&Self::name_with_suffix(obj_name, ".size")) {
                 return Some(Self::int_count(v.to_u64().unwrap_or(0)));
             }
             // Dynamic-array/queue size may live in the compact signal table
@@ -4656,7 +6136,7 @@ impl Simulator {
             // NOT fall through to the `arrays` bounds, which are a (0, 63)
             // registration placeholder, not a length (a fresh module-scope
             // queue read size()==64).
-            if self.module.dynamic_arrays.contains(obj_name) {
+            if self.has_dynamic_array(obj_name) {
                 if let Some(v) =
                     self.get_signal_value_by_name(&Self::name_with_suffix(obj_name, ".size"))
                 {
@@ -4664,7 +6144,7 @@ impl Simulator {
                 }
                 return Some(Self::int_count(0));
             }
-            if let Some((lo, hi, _)) = self.module.arrays.get(obj_name) {
+            if let Some((lo, hi, _)) = self.array_bounds_opt(obj_name) {
                 return Some(Self::int_count((hi - lo + 1) as u64));
             }
             // Fallback for strings (value may be a frame-local/parameter).
@@ -4675,7 +6155,7 @@ impl Simulator {
                 .or_else(|| self.get_signal_value_by_name(obj_name));
 
             if let Some(base) = base_val {
-                return Some(Self::int_count(base.sv_string_bytes().len() as u64));
+                return Some(Self::int_count(base.sv_string_len() as u64));
             }
             return Some(Self::int_count(0));
         }
@@ -4685,15 +6165,13 @@ impl Simulator {
         // wildcards were never detected.
         if bm == BuiltinM::Getc {
             if let Some(idx_arg) = args.first() {
-                let idx = self.eval_expr(idx_arg).to_u64().unwrap_or(0) as usize;
-                // Byte indexing, not UTF-8: a char above 0x7F is one SV byte.
-                let b = self
-                    .get_local_signal_or_static(obj_name)
-                    .map(|v| v.sv_string_bytes())
-                    .unwrap_or_default()
-                    .get(idx)
-                    .copied()
-                    .unwrap_or(0);
+                let idx = Self::sv_int_arg(&self.eval_expr(idx_arg));
+                let b = if idx >= 0 {
+                    self.get_local_signal_or_static(obj_name)
+                        .map_or(0, |v| v.sv_string_getc(idx as usize))
+                } else {
+                    0
+                };
                 return Some(Self::sv_byte(b));
             }
             return Some(Value::zero(8));
@@ -4701,26 +6179,12 @@ impl Simulator {
         if bm == BuiltinM::Substr {
             if let Some(first) = args.first() {
                 if let Some(second) = args.get(1) {
-                    let start = self.eval_expr(first).to_u64().unwrap_or(0) as usize;
-                    let end = self.eval_expr(second).to_u64().unwrap_or(0) as usize;
-
-                    let base_val = self.get_local_signal_or_static(obj_name);
-
-                    if let Some(base) = base_val {
-                        let mut highest_bit = 0;
-                        for i in (0..base.width as usize).rev() {
-                            if base.get_bit(i) != LogicBit::Zero {
-                                highest_bit = i;
-                                break;
-                            }
-                        }
-                        let actual_len = highest_bit.div_ceil(8);
-                        if actual_len > 0 && start < actual_len && end < actual_len && start <= end
-                        {
-                            let l = (actual_len - 1 - start) * 8 + 7;
-                            let r = (actual_len - 1 - end) * 8;
-                            return Some(base.range_select(l, r));
-                        }
+                    let start = Self::sv_int_arg(&self.eval_expr(first));
+                    let end = Self::sv_int_arg(&self.eval_expr(second));
+                    if start >= 0 && end >= start
+                        && let Some(base) = self.get_local_signal_or_static(obj_name)
+                    {
+                        return Some(base.sv_string_slice(start as usize, end as usize));
                     }
                 }
             }
@@ -4759,7 +6223,7 @@ impl Simulator {
                     .heap
                     .get(h as usize)
                     .and_then(|o| o.as_ref())
-                    .map(|i| i.class_name.clone());
+                    .map(|i| i.class_name.to_string());
                 if let Some(cn) = cn {
                     if self.class_has_method(&cn, mname) {
                         return None;
@@ -4841,58 +6305,70 @@ impl Simulator {
                     .unwrap_or_else(|| Value::zero(32)),
             );
         }
-        if bm == BuiltinM::Sort {
-            let cur_size = self.get_queue_size(obj_name) as usize;
-            if cur_size > 0 {
+        if bm == BuiltinM::Sort || bm == BuiltinM::Rsort {
+            let reverse = bm == BuiltinM::Rsort;
+            let fixed = self.fixed_array_top_bounds(obj_name);
+            let cur_size = match fixed {
+                Some((lo, hi, _)) => (hi - lo + 1).max(0) as usize,
+                None => self.get_queue_size(obj_name) as usize,
+            };
+            if cur_size > 1 {
+                let idx_at = |pos: usize| -> i64 {
+                    match fixed {
+                        Some((_lo, hi, true)) => hi - pos as i64,
+                        Some((lo, _hi, false)) => lo + pos as i64,
+                        None => pos as i64,
+                    }
+                };
                 // §7.12.2 + §11.4.8: a STRING element collection sorts
                 // lexicographically, not by its little-endian packed-byte
                 // integer ("uvm" would sort before "common.run").
-                let is_str = self.is_string_collection(obj_name);
-                let mut elements = Vec::new();
+                let is_str = self.is_string_collection(obj_name)
+                    || self.class_coll_holds_strings(obj_name);
+                let mut elements = Vec::with_capacity(cur_size);
+                let mut key_buf = String::with_capacity(obj_name.len() + 16);
                 for i in 0..cur_size {
-                    if let Some(v) = self.get_signal_value_by_name(&format!("{}[{}]", obj_name, i))
-                    {
+                    key_buf.clear();
+                    let _ = std::fmt::Write::write_fmt(
+                        &mut key_buf,
+                        format_args!("{}[{}]", obj_name, idx_at(i)),
+                    );
+                    if let Some(v) = self.get_signal_value_by_name(&key_buf) {
                         elements.push(v);
                     }
                 }
                 if is_str {
-                    elements.sort_by(|a, b| a.to_sv_string().cmp(&b.to_sv_string()));
-                } else {
-                    elements = Self::sorted_by_order_keys(elements, false);
-                }
-                for (i, v) in elements.into_iter().enumerate() {
-                    self.set_signal_value_by_name(&format!("{}[{}]", obj_name, i), v);
-                }
-            }
-            return Some(Value::zero(32));
-        }
-        if bm == BuiltinM::Rsort {
-            let cur_size = self.get_queue_size(obj_name) as usize;
-            if cur_size > 0 {
-                let is_str = self.is_string_collection(obj_name);
-                let mut elements = Vec::new();
-                for i in 0..cur_size {
-                    if let Some(v) = self.get_signal_value_by_name(&format!("{}[{}]", obj_name, i))
-                    {
-                        elements.push(v);
+                    let keys = OrderKeys::of_typed(&elements, true);
+                    let mut order: Vec<usize> = (0..elements.len()).collect();
+                    if reverse {
+                        order.sort_by(|&i, &j| keys.cmp(j, i));
+                    } else {
+                        order.sort_by(|&i, &j| keys.cmp(i, j));
                     }
-                }
-                if is_str {
-                    elements.sort_by(|a, b| b.to_sv_string().cmp(&a.to_sv_string()));
+                    let mut slots: Vec<Option<Value>> =
+                        elements.into_iter().map(Some).collect();
+                    elements = order.into_iter().filter_map(|i| slots[i].take()).collect();
                 } else {
-                    elements = Self::sorted_by_order_keys(elements, true);
+                    elements = Self::sorted_by_order_keys(elements, reverse);
                 }
                 for (i, v) in elements.into_iter().enumerate() {
-                    self.set_signal_value_by_name(&format!("{}[{}]", obj_name, i), v);
+                    key_buf.clear();
+                    let _ = std::fmt::Write::write_fmt(
+                        &mut key_buf,
+                        format_args!("{}[{}]", obj_name, idx_at(i)),
+                    );
+                    self.set_signal_value_by_name(&key_buf, v);
                 }
             }
             return Some(Value::zero(32));
         }
         if bm == BuiltinM::Reverse {
-            let cur_size = self.get_queue_size(obj_name) as usize;
-            if cur_size > 0 {
-                let order: Vec<usize> = (0..cur_size).rev().collect();
-                self.queue_permute(obj_name, &order);
+            let cur_size = match self.fixed_array_top_bounds(obj_name) {
+                Some((lo, hi, _)) => (hi - lo + 1).max(0) as usize,
+                None => self.get_queue_size(obj_name) as usize,
+            };
+            if cur_size > 1 {
+                self.queue_reverse_in_place(obj_name, cur_size);
             }
             return Some(Value::zero(32));
         }
@@ -4900,7 +6376,10 @@ impl Simulator {
         // the simulator's PRNG so seeded runs are reproducible.
         if bm == BuiltinM::Shuffle {
             use rand::Rng;
-            let cur_size = self.get_queue_size(obj_name) as usize;
+            let cur_size = match self.fixed_array_top_bounds(obj_name) {
+                Some((lo, hi, _)) => (hi - lo + 1).max(0) as usize,
+                None => self.get_queue_size(obj_name) as usize,
+            };
             if cur_size > 1 {
                 let mut order: Vec<usize> = (0..cur_size).collect();
                 // Fisher-Yates over the index order, then move the elements.
@@ -4952,83 +6431,49 @@ impl Simulator {
         if Self::is_array_reduction(bm) {
             return Some(self.reduce_array(obj_name, bm));
         }
-        if bm == BuiltinM::Min {
-            let cur_size = self.get_queue_size(obj_name) as usize;
-            let mut min_val: Option<Value> = None;
-            for i in 0..cur_size {
-                if let Some(v) = self.get_signal_value_by_name(&format!("{}[{}]", obj_name, i)) {
-                    let signed = self.array_elem_sign_width(obj_name).1;
-                    let lt = if signed {
-                        v.to_i64().unwrap_or(i64::MAX)
-                            < min_val
-                                .as_ref()
-                                .and_then(|m| m.to_i64())
-                                .unwrap_or(i64::MAX)
-                    } else {
-                        // The first element has nothing to compare against
-                        // (`min_val` is None): it was an unconditional unwrap
-                        // that panicked on every unsigned collection.
-                        v.to_u64().unwrap_or(u64::MAX)
-                            < min_val
-                                .as_ref()
-                                .and_then(|m| m.to_u64())
-                                .unwrap_or(u64::MAX)
-                    };
-                    if min_val.is_none() || lt {
-                        min_val = Some(v);
-                    }
+        if bm == BuiltinM::Min || bm == BuiltinM::Max {
+            let fixed = self.fixed_array_top_bounds(obj_name);
+            let cur_size = match fixed {
+                Some((lo, hi, _)) => (hi - lo + 1).max(0) as usize,
+                None => self.get_queue_size(obj_name) as usize,
+            };
+            let idx_at = |pos: usize| -> i64 {
+                match fixed {
+                    Some((_lo, hi, true)) => hi - pos as i64,
+                    Some((lo, _hi, false)) => lo + pos as i64,
+                    None => pos as i64,
                 }
-            }
-            return Some(min_val.unwrap_or(Value::zero(32)));
-        }
-        if bm == BuiltinM::Max {
-            let cur_size = self.get_queue_size(obj_name) as usize;
-            let mut max_val: Option<Value> = None;
+            };
+            let is_str =
+                self.is_string_collection(obj_name) || self.class_coll_holds_strings(obj_name);
+            let mut vals = Vec::with_capacity(cur_size);
+            let mut key_buf = String::with_capacity(obj_name.len() + 16);
             for i in 0..cur_size {
-                if let Some(v) = self.get_signal_value_by_name(&format!("{}[{}]", obj_name, i)) {
-                    let signed = self.array_elem_sign_width(obj_name).1;
-                    let gt = if signed {
-                        v.to_i64().unwrap_or(i64::MIN)
-                            > max_val
-                                .as_ref()
-                                .and_then(|m| m.to_i64())
-                                .unwrap_or(i64::MIN)
-                    } else {
-                        v.to_u64().unwrap_or(0)
-                            > max_val.as_ref().and_then(|m| m.to_u64()).unwrap_or(0)
-                    };
-                    if max_val.is_none() || gt {
-                        max_val = Some(v);
-                    }
-                }
-            }
-            return Some(max_val.unwrap_or(Value::zero(32)));
-        }
-        if bm == BuiltinM::Unique {
-            // §7.12.1: a locator method RETURNS a queue; it must not modify the
-            // source. `r = q.unique()` is handled by the locator path in
-            // BlockingAssign; a bare `q.unique();` is simply a no-op.
-            return Some(Value::zero(32));
-        }
-        if bm == BuiltinM::UniqueIndex {
-            let cur_size = self.get_queue_size(obj_name) as usize;
-            let mut seen = std::collections::HashSet::new();
-            let mut indices = Vec::new();
-            for i in 0..cur_size {
-                if let Some(v) = self.get_signal_value_by_name(&format!("{}[{}]", obj_name, i)) {
-                    let key = v.to_u64().unwrap_or(0);
-                    if seen.insert(key) {
-                        indices.push(i as u64);
-                    }
-                }
-            }
-            for (i, idx) in indices.iter().enumerate() {
-                self.set_signal_value_by_name(
-                    &format!("{}[{}]", obj_name, i),
-                    Value::from_u64(*idx, 32),
+                key_buf.clear();
+                let _ = std::fmt::Write::write_fmt(
+                    &mut key_buf,
+                    format_args!("{}[{}]", obj_name, idx_at(i)),
                 );
+                if let Some(v) = self.get_signal_value_by_name(&key_buf) {
+                    vals.push(v);
+                }
             }
-            self.set_queue_size(obj_name, indices.len() as u64);
+            if vals.is_empty() {
+                return Some(Value::zero(32));
+            }
+            let keys = OrderKeys::of_typed(&vals, is_str);
+            let pick = if bm == BuiltinM::Min {
+                (0..vals.len()).min_by(|&i, &j| keys.cmp(i, j))
+            } else {
+                (0..vals.len()).max_by(|&i, &j| keys.cmp(i, j))
+            };
+            return Some(pick.map_or_else(|| Value::zero(32), |i| vals.swap_remove(i)));
+        }
+        if bm == BuiltinM::Unique || bm == BuiltinM::UniqueIndex {
+            // §7.12.1: a locator method RETURNS a queue; it must not modify the
+            // source. `r = q.unique()` / `r = q.unique_index()` is handled by the
+            // locator path in BlockingAssign; a bare call (`void'(q.unique_index())`)
+            // is a no-op.
             return Some(Value::zero(32));
         }
         if (bm == BuiltinM::Find
@@ -5037,9 +6482,9 @@ impl Simulator {
             || bm == BuiltinM::FindIndex
             || bm == BuiltinM::FindFirstIndex
             || bm == BuiltinM::FindLastIndex)
-            && (self.module.arrays.contains_key(obj_name)
+            && (self.has_array_entry(obj_name)
                 || self.is_associative_array(obj_name)
-                || self.module.dynamic_arrays.contains(obj_name))
+                || self.has_dynamic_array(obj_name))
         {
             let cur_size = self.get_queue_size(obj_name) as usize;
             let mut results = Vec::new();
@@ -5089,36 +6534,29 @@ impl Simulator {
                         return Some(Value::from_u64(0, 1));
                     };
                     if self
-                        .assoc_tables
-                        .get(obj_name)
+                        .assoc_table(obj_name)
                         .is_some_and(|t| t.entries.contains_key(&key))
                     {
                         return Some(Value::from_u64(1, 1));
                     }
                     let elem_name = Self::name_with_key(obj_name, &key.to_canon_string());
-                    if self.signals.contains_key(&elem_name)
+                    if self.sig_contains_key(&elem_name)
                         || self.signal_name_to_id.contains_key(elem_name.as_str())
-                        || self.module.dynamic_arrays.contains(&elem_name)
+                        || self.has_dynamic_array(&elem_name)
                     {
                         return Some(Value::from_u64(1, 1));
                     }
-                    let found = self
-                        .signals
-                        .contains_key(&Self::name_with_suffix(&elem_name, ".size"))
-                        || self
-                            .signals
-                            .any_key_with_prefix(&Self::name_with_suffix(&elem_name, "["))
-                        || self
-                            .signals
-                            .any_key_with_prefix(&Self::name_with_suffix(&elem_name, "."));
+                    let found = self.sig_contains_key(&Self::name_with_suffix(&elem_name, ".size"))
+                        || self.sig_any_key_with_prefix(&Self::name_with_suffix(&elem_name, "["))
+                        || self.sig_any_key_with_prefix(&Self::name_with_suffix(&elem_name, "."));
                     return Some(Value::from_u64(found as u64, 1));
                 }
                 let kv = self.eval_expr(arg);
                 let key = self.assoc_key_str(obj_name, &kv);
                 let elem_name = Self::name_with_key(obj_name, &key);
-                if self.signals.contains_key(&elem_name)
+                if self.sig_contains_key(&elem_name)
                     || self.signal_name_to_id.contains_key(elem_name.as_str())
-                    || self.module.dynamic_arrays.contains(&elem_name)
+                    || self.has_dynamic_array(&elem_name)
                 {
                     return Some(Value::from_u64(1, 1));
                 }
@@ -5131,22 +6569,16 @@ impl Simulator {
                 {
                     return Some(Value::from_u64(0, 1));
                 }
-                let found = self
-                    .signals
-                    .contains_key(&Self::name_with_suffix(&elem_name, ".size"))
-                    || self
-                        .signals
-                        .any_key_with_prefix(&Self::name_with_suffix(&elem_name, "["))
-                    || self
-                        .signals
-                        .any_key_with_prefix(&Self::name_with_suffix(&elem_name, "."));
+                let found = self.sig_contains_key(&Self::name_with_suffix(&elem_name, ".size"))
+                    || self.sig_any_key_with_prefix(&Self::name_with_suffix(&elem_name, "["))
+                    || self.sig_any_key_with_prefix(&Self::name_with_suffix(&elem_name, "."));
                 return Some(Value::from_u64(found as u64, 1));
             }
         }
         if bm == BuiltinM::Delete {
             if args.is_empty()
                 && self.dynamic_assoc_dims.contains_key(obj_name)
-                && self.module.dynamic_arrays.contains(obj_name)
+                && self.has_dynamic_array(obj_name)
             {
                 self.clear_dynamic_assoc_rows(obj_name, 0);
                 self.set_queue_size(obj_name, 0);
@@ -5164,12 +6596,10 @@ impl Simulator {
             }
             // §7.10.2.3: a queue keyed per specialization (`C#int::q`,
             // §8.25) is known by its size shadow alone.
-            if self.module.arrays.contains_key(obj_name)
-                || self.module.dynamic_arrays.contains(obj_name)
+            if self.has_array_entry(obj_name)
+                || self.has_dynamic_array(obj_name)
                 || (obj_name.contains("::")
-                    && self
-                        .signals
-                        .contains_key(&Self::name_with_suffix(obj_name, ".size")))
+                    && self.sig_contains_key(&Self::name_with_suffix(obj_name, ".size")))
             {
                 if let Some(arg) = args.first() {
                     let iv = self.eval_expr(arg);
@@ -5213,23 +6643,20 @@ impl Simulator {
             let is_str = self.is_string_keyed_array(obj_name);
             let is_wild = self.is_wildcard_assoc_array(obj_name);
             let table_has_keys = self
-                .assoc_tables
-                .get(obj_name)
+                .assoc_table(obj_name)
                 .is_some_and(|t| !t.entries.is_empty());
             if table_has_keys {
                 let found_key = if bm == BuiltinM::First {
-                    self.assoc_tables
-                        .get(obj_name)
+                    self.assoc_table(obj_name)
                         .and_then(|t| t.entries.keys().next().cloned())
                 } else if bm == BuiltinM::Last {
-                    self.assoc_tables
-                        .get(obj_name)
+                    self.assoc_table(obj_name)
                         .and_then(|t| t.entries.keys().next_back().cloned())
                 } else if let Some(arg) = args.first() {
                     let Some(cur_key) = self.eval_assoc_key(obj_name, arg) else {
                         return Some(Value::zero(32));
                     };
-                    self.assoc_tables.get(obj_name).and_then(|t| {
+                    self.assoc_table(obj_name).and_then(|t| {
                         use std::ops::Bound;
                         if bm == BuiltinM::Next {
                             t.entries

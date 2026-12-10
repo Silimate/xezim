@@ -2003,7 +2003,7 @@ impl<'a> Builder<'a> {
             // An unpacked array has no whole-array signal: its storage is its
             // first element.
             let arr = if id == usize::MAX {
-                sim.module.arrays.get(flat.as_str()).copied()
+                sim.array_bounds_opt(flat.as_str())
             } else {
                 None
             };
@@ -2542,7 +2542,7 @@ impl<'a> Builder<'a> {
             return self.sig_of(flat);
         }
         let sim = self.sim;
-        if let Some(&(lo, _, _)) = sim.module.arrays.get(flat) {
+        if let Some((lo, _, _)) = sim.array_bounds_opt(flat) {
             return self.sig_of(&format!("{}[{}]", flat, lo));
         }
         // First element of each dimension.
@@ -4551,10 +4551,7 @@ fn dyn_bounds(m: &VpiModel, sim: &Simulator, o: u32) -> Option<(i64, i64)> {
     };
     match m.tdescs[v.td as usize].unpacked.first() {
         Some(UDim::Dynamic | UDim::Queue) => {
-            let n = sim
-                .signals
-                .get(&format!("{}.size", v.flat))
-                .and_then(|x| x.to_u64())
+            let n = sim.seq_size_opt(&v.flat)
                 .unwrap_or(0) as i64;
             Some((0, n - 1))
         }
@@ -4659,7 +4656,14 @@ pub(super) fn obj_handle(m: &mut VpiModel, sim: &mut Simulator, o: u32) -> VpiHa
             h.direction = v.dir;
             h
         }
-        OData::Param { sig: Some(id), .. } => VpiHandle::signal(*id, ty, &name, &full),
+        OData::Param { sig, .. } => {
+            let mut h = match sig {
+                Some(id) => VpiHandle::signal(*id, ty, &name, &full),
+                None => plain_obj_handle(m, o),
+            };
+            h.is_param = true;
+            h
+        }
         OData::Port(p) => {
             let low_sig = match p.low {
                 NONE => None,
@@ -4960,6 +4964,39 @@ pub(super) fn obj_instance_def(sim: &mut Simulator, obj: usize) -> Option<String
     .flatten()
 }
 
+/// §38.34: scaled delays use the declaring scope, including for selects.
+pub(super) fn put_timeunit(sim: &mut Simulator, h: &VpiHandle) -> i32 {
+    with_model(sim, |m, sim| {
+        let mut name = h.full_name.as_str();
+        let scope = loop {
+            match m.by_name.get(name) {
+                Some(&MRef::Obj(o)) => break m.objs[o as usize].scope,
+                Some(&MRef::Scope(s)) => break s,
+                None => {}
+            }
+            name = split_select(name)
+                .map(|(base, _)| base)
+                .or_else(|| name.rsplit_once('.').map(|(parent, _)| parent))?;
+        };
+        let inst = m.instance_of(scope);
+        let def = &m.scopes.get(inst as usize)?.def_name;
+        sim.module
+            .module_timescale_exp
+            .get(def)
+            .map(|&(unit, _)| unit)
+    })
+    .flatten()
+    .unwrap_or_else(|| {
+        let name = vpi_strip_top(sim, &h.full_name);
+        let scope = name.rsplit_once('.').map_or("", |(scope, _)| scope);
+        sim.scopes_to_instance(scope)
+            .find_map(|path| sim.instance_by_path(path))
+            .map_or(sim.module.timeunit_exp, |inst| {
+                sim.reported_timescale_exp(&inst.def_name).0
+            })
+    })
+}
+
 /// A bit or element handle (`w[3]`, `mem[1]`): its base object and index.
 fn split_select(full: &str) -> Option<(&str, i64)> {
     let s = full.strip_suffix(']')?;
@@ -5124,6 +5161,7 @@ fn select_chain(
         &format!("{}[{}]", leaf, idx),
         &format!("{}[{}]", elem_full, idx),
     );
+    h.is_param = matches!(m.objs[o as usize].d, OData::Param { .. });
     h.kind = VpiKind::Slice;
     h.lsb = phys as u32;
     h.width = 1;
@@ -5151,10 +5189,7 @@ fn element_handle(
                 }
             }
             UDim::Dynamic | UDim::Queue => {
-                let size = sim
-                    .signals
-                    .get(&format!("{}.size", fname))
-                    .and_then(|v| v.to_u64())
+                let size = sim.seq_size_opt(&fname)
                     .unwrap_or(0) as i64;
                 if *i < 0 || *i >= size {
                     return None;
@@ -5170,6 +5205,7 @@ fn element_handle(
     let mut et = t.clone();
     et.unpacked = rest.to_vec();
     let net = matches!(&m.objs[o as usize].d, OData::Var(v) if v.net_type != 0);
+    let is_param = matches!(m.objs[o as usize].d, OData::Param { .. });
     if !rest.is_empty() {
         // A sub-array.
         let id = {
@@ -5194,6 +5230,7 @@ fn element_handle(
             &vname,
         );
         h.kind = VpiKind::Memory;
+        h.is_param = is_param;
         h.width = fixed_count(&et).unwrap_or(0);
         return Some(h);
     }
@@ -5205,7 +5242,7 @@ fn element_handle(
     let id = match sim.signal_name_to_id.get(fname.as_str()) {
         Some(&id) => id,
         None if is_dyn_like
-            && (sim.signals.contains_key(&fname)
+            && (sim.sig_contains_key(&fname)
                 || sim.get_signal_value_by_name(&fname).is_some()) =>
         {
             usize::MAX
@@ -5217,7 +5254,9 @@ fn element_handle(
     } else {
         m.var_type_code(&et)
     };
-    Some(VpiHandle::signal(id, ty, &leaf, &vname))
+    let mut h = VpiHandle::signal(id, ty, &leaf, &vname);
+    h.is_param = is_param;
+    Some(h)
 }
 
 /// `vpi_handle_by_index` on a model array or generate scope array.
@@ -5982,10 +6021,7 @@ fn obj_iter(
                     }
                 }
                 UDim::Dynamic | UDim::Queue => {
-                    let n = sim
-                        .signals
-                        .get(&format!("{}.size", flat))
-                        .and_then(|x| x.to_u64())
+                    let n = sim.seq_size_opt(&flat)
                         .unwrap_or(0) as i64;
                     (0..n).collect()
                 }
@@ -6402,9 +6438,7 @@ fn obj_get(
                         if array {
                             match t.unpacked.first() {
                                 Some(UDim::Dynamic | UDim::Queue) => {
-                                    sim.signals
-                                        .get(&format!("{}.size", v.flat))
-                                        .and_then(|x| x.to_u64())
+                                    sim.seq_size_opt(&v.flat)
                                         .unwrap_or(0) as c_int
                                 }
                                 Some(UDim::Assoc) => sim.assoc_len(&v.flat) as c_int,
@@ -6416,7 +6450,7 @@ fn obj_get(
                             // Characters, not the storage's bits.
                             v.sig
                                 .and_then(|id| sim.signal_table.get(id))
-                                .map(|x| x.sv_string_bytes().len() as c_int)
+                                .map(|x| x.sv_string_len() as c_int)
                                 .unwrap_or(0)
                         } else if h.kind == VpiKind::Slice {
                             h.width as c_int
@@ -6821,10 +6855,40 @@ pub(super) fn get_value(sim: &mut Simulator, h: &VpiHandle, vp: &mut s_vpi_value
     Some(ok)
 }
 
+/// A handle to a parameter or to a select or member of one (§37.28), however
+/// it was made: the object model marks its own handles, and a handle from the
+/// signal table is one when its name, or a name it selects from, is a
+/// parameter's.
+pub(super) fn handle_is_param(sim: &Simulator, h: &VpiHandle) -> bool {
+    if h.is_param || h.type_code == c::PARAMETER {
+        return true;
+    }
+    let mut name = vpi_strip_top(sim, &h.full_name);
+    while !name.is_empty() {
+        if sim.module.parameters.contains_key(name) {
+            return true;
+        }
+        // Names in one scope are unique, so a parameter that prefixes the
+        // name holds the object: drop a trailing select, then a member.
+        name = match name.strip_suffix(']').and_then(|s| s.rfind('[')) {
+            Some(open) => &name[..open],
+            None => match name.rsplit_once('.') {
+                Some((base, _)) => base,
+                None => break,
+            },
+        };
+    }
+    false
+}
+
 /// `vpi_put_value` on an object that cannot be written: true after
 /// reporting the error.
-pub(super) fn put_value_rejected(h: &VpiHandle) -> bool {
-    if matches!(h.kind, VpiKind::Obj | VpiKind::Scope) || h.type_code == c::NAMED_EVENT {
+pub(super) fn put_value_rejected(sim: &Simulator, h: &VpiHandle) -> bool {
+    // §38.34 excludes parameters, even when backed by a writable signal slot.
+    if handle_is_param(sim, h)
+        || matches!(h.kind, VpiKind::Obj | VpiKind::Scope)
+        || h.type_code == c::NAMED_EVENT
+    {
         vpi_error(
             vpi::ERROR,
             format!(

@@ -270,6 +270,565 @@ impl Simulator {
         Some(format!("'{{{}}}", parts.join(", ")))
     }
 
+    /// Fold packed dimension expressions in `dims` to integer literals under
+    /// `env` when they cannot be evaluated without class parameters.
+    fn fold_packed_dims_env(
+        dims: &[crate::ast::types::PackedDimension],
+        env: &super::elaborate::ParamEnv,
+        changed: &mut bool,
+    ) -> Vec<crate::ast::types::PackedDimension> {
+        let num = |v: i64, span: crate::ast::Span| {
+            let lit = Expression::new(
+                ExprKind::Number(crate::ast::expr::NumberLiteral::Integer {
+                    size: None,
+                    signed: false,
+                    base: crate::ast::expr::NumberBase::Decimal,
+                    value: v.unsigned_abs().to_string(),
+                    cached_val: crate::ast::cache::LiteralCache::new(None),
+                }),
+                span,
+            );
+            if v < 0 {
+                Box::new(Expression::new(
+                    ExprKind::Unary {
+                        op: crate::ast::expr::UnaryOp::Minus,
+                        operand: Box::new(lit),
+                    },
+                    span,
+                ))
+            } else {
+                Box::new(lit)
+            }
+        };
+        dims.iter()
+            .map(|d| match d {
+                crate::ast::types::PackedDimension::Range { left, right, span } => {
+                    if crate::elaborate::const_eval_i64_with_params(left, None).is_some()
+                        && crate::elaborate::const_eval_i64_with_params(right, None).is_some()
+                    {
+                        return d.clone();
+                    }
+                    if let (Some(l), Some(r)) = (
+                        crate::elaborate::const_eval_i64_with_params_env(left, Some(env)),
+                        crate::elaborate::const_eval_i64_with_params_env(right, Some(env)),
+                    ) {
+                        *changed = true;
+                        crate::ast::types::PackedDimension::Range {
+                            left: num(l, *span),
+                            right: num(r, *span),
+                            span: *span,
+                        }
+                    } else {
+                        d.clone()
+                    }
+                }
+                _ => d.clone(),
+            })
+            .collect()
+    }
+
+    /// Recursively rewrite packed ranges (and class type-parameter members) of
+    /// `su` under `env`, returning the folded struct/union and whether any
+    /// member type or dimension changed.
+    pub(super) fn fold_struct_dims(
+        &self,
+        su: &crate::ast::types::StructUnionType,
+        env: &super::elaborate::ParamEnv,
+    ) -> (crate::ast::types::StructUnionType, bool) {
+        let mut changed = false;
+        let mut out = su.clone();
+        out.dimensions = Self::fold_packed_dims_env(&su.dimensions, env, &mut changed);
+        for m in &mut out.members {
+            m.data_type = self.fold_member_dt_env(&m.data_type, env, &mut changed);
+        }
+        (out, changed)
+    }
+
+    pub(super) fn fold_member_dt_env(
+        &self,
+        dt: &DataType,
+        env: &super::elaborate::ParamEnv,
+        changed: &mut bool,
+    ) -> DataType {
+        match dt {
+            DataType::IntegerVector {
+                kind,
+                signing,
+                dimensions,
+                span,
+            } => DataType::IntegerVector {
+                kind: *kind,
+                signing: *signing,
+                dimensions: Self::fold_packed_dims_env(dimensions, env, changed),
+                span: *span,
+            },
+            DataType::Implicit {
+                signing,
+                dimensions,
+                span,
+            } => DataType::Implicit {
+                signing: *signing,
+                dimensions: Self::fold_packed_dims_env(dimensions, env, changed),
+                span: *span,
+            },
+            DataType::TypeReference {
+                name,
+                dimensions,
+                type_args,
+                span,
+            } => {
+                if dimensions.is_empty()
+                    && type_args.is_empty()
+                    && !name.has_scope()
+                    && let Some(concrete) = self.local_type_param_concrete(dt)
+                    && let Some(bound) = self
+                        .bound_typedef_dt(&concrete)
+                        .or_else(|| self.bound_type_dt(&concrete))
+                {
+                    *changed = true;
+                    return self.fold_member_dt_env(&bound, env, changed);
+                }
+                DataType::TypeReference {
+                    name: name.clone(),
+                    dimensions: Self::fold_packed_dims_env(dimensions, env, changed),
+                    type_args: type_args.clone(),
+                    span: *span,
+                }
+            }
+            DataType::Struct(inner) if inner.packed => {
+                let (folded, inner_changed) = self.fold_struct_dims(inner, env);
+                if inner_changed {
+                    *changed = true;
+                }
+                DataType::Struct(folded)
+            }
+            _ => dt.clone(),
+        }
+    }
+
+    /// §21.2.1.7, §8.25, §6.18 (#1764): render a packed struct/union value
+    /// whose declared type comes from a class typedef or contains ranges sized
+    /// by a class parameter or constant, using the executing specialization's
+    /// bound parameter values.
+    pub(super) fn render_p_class_sized_struct(
+        &mut self,
+        dt: &DataType,
+        v: &Value,
+    ) -> Option<String> {
+        let (folded_su, w) = self.p_class_sized_struct(dt)?;
+        if w > 0 && w == v.width {
+            return Some(self.render_p_packed(v, &folded_su));
+        }
+        None
+    }
+
+    /// §21.2.1.7, §8.25 (#1842): an element or member of packed struct type
+    /// `dt` (resolved to `su`) stored at `name`, folded under the
+    /// specialization of the object that owns the storage (`<h>#member`, a
+    /// class property read from any scope) or else of the executing class,
+    /// when the class's parameters size it and the stored value has the
+    /// folded width — an element of a queue or array of a class typedef
+    /// printed with the typedef's unsized ranges.
+    fn render_p_class_sized_elem(
+        &mut self,
+        name: &str,
+        dt: &DataType,
+        su: &crate::ast::types::StructUnionType,
+        v: &Value,
+    ) -> Option<String> {
+        if !su.packed {
+            return None;
+        }
+        if let Some(h) = self.p_storage_owner(name) {
+            return self.render_p_owned_value(h, v, dt);
+        }
+        if !matches!(self.class_context_stack.last(), Some(Some(_))) {
+            return None;
+        }
+        let (folded, w) = self.p_class_sized_struct(dt)?;
+        (w == v.width).then(|| self.render_p_packed(v, &folded))
+    }
+
+    /// The object that owns instance-scoped storage `name` (`<h>#member…`)
+    /// when it is not the executing object.
+    fn p_storage_owner(&self, name: &str) -> Option<usize> {
+        let (h, _) = name.split_once('#')?;
+        let h: usize = h.parse().ok()?;
+        self.heap.get(h)?.as_ref()?;
+        (self.this_stack.last().copied().flatten() != Some(h)).then_some(h)
+    }
+
+    /// Run `f` with object `h` as the executing object: its class, its
+    /// specialization and `this`.
+    fn with_object_ctx<R>(&mut self, h: usize, f: impl FnOnce(&mut Self) -> R) -> Option<R> {
+        let (cls, spec) = {
+            let inst = self.heap.get(h)?.as_ref()?;
+            (inst.class_name.to_string(), inst.spec().cloned())
+        };
+        let saved_spec = std::mem::replace(&mut self.current_spec, spec);
+        self.class_context_stack.push(Some(cls));
+        self.this_stack.push(Some(h));
+        let r = f(self);
+        self.this_stack.pop();
+        self.class_context_stack.pop();
+        self.current_spec = saved_spec;
+        Some(r)
+    }
+
+    /// §21.2.1.7, §8.25 (#1842): `v`, of declared type `dt`, stored in
+    /// object `h`: a packed struct sized by that object's class parameters
+    /// prints at its specialized widths. `None` for any other type, or when
+    /// `v` does not have the folded width.
+    fn render_p_owned_value(&mut self, h: usize, v: &Value, dt: &DataType) -> Option<String> {
+        self.with_object_ctx(h, |sim| {
+            let (folded, w) = sim.p_class_sized_struct(dt)?;
+            (w == v.width).then(|| sim.render_p_packed(v, &folded))
+        })?
+    }
+
+    /// §21.2.1.7, §8.25 (#1842): `%p` of an element or member select of a
+    /// class property, from any scope (`b.pa[1]`, `b.po.inner`,
+    /// `h.b.pq[0]`, `pa[1]` in a method): a packed struct sized by the
+    /// owning object's class parameters prints at that specialization's
+    /// widths. `None` (nothing evaluated) for any other operand.
+    pub(super) fn render_p_class_prop_path(&mut self, arg: &Expression) -> Option<String> {
+        if self.no_class_objects() || Self::expr_contains_call(arg) {
+            return None;
+        }
+        // The operand as `(name, selects)` links, outermost first.
+        fn links<'e>(e: &'e Expression, out: &mut Vec<(&'e str, Vec<&'e Expression>)>) -> bool {
+            match &e.kind {
+                ExprKind::Ident(h) => {
+                    for seg in &h.path {
+                        out.push((seg.name.name.as_str(), seg.selects.iter().collect()));
+                    }
+                    true
+                }
+                ExprKind::This => {
+                    out.push(("this", Vec::new()));
+                    true
+                }
+                ExprKind::MemberAccess { expr, member } => {
+                    links(expr, out) && {
+                        out.push((member.name.as_str(), Vec::new()));
+                        true
+                    }
+                }
+                ExprKind::Index { expr, index } => {
+                    links(expr, out)
+                        && match out.last_mut() {
+                            Some(last) => {
+                                last.1.push(index);
+                                true
+                            }
+                            None => false,
+                        }
+                }
+                _ => false,
+            }
+        }
+        let mut chain = Vec::new();
+        if !links(arg, &mut chain) || chain.len() < 2 && chain.first()?.1.is_empty() {
+            return None;
+        }
+        // The owning object and the link naming its property: the longest
+        // select-free prefix that evaluates to an object declaring the next
+        // link, rooted at `this`, a class-typed variable, or (in a method)
+        // a bare property of the executing object.
+        let this = self
+            .this_stack
+            .last()
+            .copied()
+            .flatten()
+            .filter(|&h| h != 0);
+        let root = chain[0].0;
+        let root_is_handle = root == "this"
+            || (chain[0].1.is_empty()
+                && !self
+                    .local_stack
+                    .last()
+                    .is_some_and(|l| l.contains_key(root))
+                && self.class_of_var(root).is_some());
+        let mut owner: Option<(usize, usize)> = None;
+        if root_is_handle {
+            for k in (1..chain.len()).rev() {
+                if chain[..k].iter().any(|(_, sel)| !sel.is_empty()) {
+                    continue;
+                }
+                let prefix = if k == 1 && root == "this" {
+                    Expression::new(ExprKind::This, arg.span)
+                } else {
+                    let names: Vec<&str> = chain[..k].iter().map(|(n, _)| *n).collect();
+                    let mut e = super::vpi_model::ident_expr(names[0]);
+                    for n in &names[1..] {
+                        e = Expression::new(
+                            ExprKind::MemberAccess {
+                                expr: Box::new(e),
+                                member: crate::ast::Identifier {
+                                    name: n.to_string(),
+                                    span: arg.span,
+                                },
+                            },
+                            arg.span,
+                        );
+                    }
+                    e
+                };
+                let Some(h) = self.eval_expr(&prefix).to_u64().map(|h| h as usize) else {
+                    continue;
+                };
+                if h != 0 && self.class_prop_declarer(h, chain[k].0).is_some() {
+                    owner = Some((h, k));
+                    break;
+                }
+            }
+        } else if let Some(h) = this
+            && !self
+                .local_stack
+                .last()
+                .is_some_and(|l| l.contains_key(root))
+            && self.class_prop_declarer(h, root).is_some()
+        {
+            owner = Some((h, 0));
+        }
+        let (h, k) = owner?;
+        let prop = chain[k].0;
+        let cd = self.class_prop_declarer(h, prop)?;
+        if cd.static_properties.contains(prop) {
+            return None;
+        }
+        let mut dt = cd.property_types.get(prop)?.clone();
+        // An element of a collection property has the declared element
+        // type; the whole collection takes the collection paths.
+        let is_coll = cd.array_properties.contains_key(prop)
+            || cd.array_nd_properties.contains_key(prop)
+            || cd.queue_properties.contains_key(prop)
+            || cd.assoc_properties.contains_key(prop);
+        let sels = chain[k].1.len();
+        if (is_coll && sels != 1) || (!is_coll && sels != 0) {
+            return None;
+        }
+        let rest: Vec<&str> = chain[k + 1..]
+            .iter()
+            .map(|(n, sel)| sel.is_empty().then_some(*n))
+            .collect::<Option<_>>()?;
+        if !is_coll && rest.is_empty() {
+            return None;
+        }
+        let folded = self.with_object_ctx(h, |sim| {
+            for member in &rest {
+                let su = sim.p_struct_of(&dt)?;
+                dt = su
+                    .members
+                    .iter()
+                    .find(|m| {
+                        m.declarators
+                            .iter()
+                            .any(|d| d.name.name == *member && d.dimensions.is_empty())
+                    })?
+                    .data_type
+                    .clone();
+            }
+            sim.p_class_sized_struct(&dt)
+        })??;
+        let v = self.eval_expr(arg);
+        if v.width != folded.1 {
+            return Some(Self::render_p_value(&v, false));
+        }
+        self.with_object_ctx(h, |sim| sim.render_p_packed(&v, &folded.0))
+    }
+
+    /// The packed struct/union `dt` denotes in the executing class context,
+    /// its ranges folded under the active specialization, with its width;
+    /// `None` unless it comes from a class typedef or has a range the
+    /// class's parameters size (#1764).
+    pub(super) fn p_class_sized_struct(
+        &mut self,
+        dt: &DataType,
+    ) -> Option<(crate::ast::types::StructUnionType, u32)> {
+        let ctx = self.class_context_stack.last().cloned().flatten()?;
+        let (declaring_class, resolved_dt, from_class_typedef) = match dt {
+            DataType::TypeReference {
+                name, dimensions, ..
+            } if dimensions.is_empty() && !name.has_scope() => {
+                if let Some((owner, target)) =
+                    self.class_typedef_target_chain(&ctx, &name.name.name)
+                {
+                    (owner.to_string(), target.clone(), true)
+                } else {
+                    (ctx, self.resolve_dt(dt), false)
+                }
+            }
+            _ => (ctx, dt.clone(), false),
+        };
+        let DataType::Struct(su) = resolved_dt else {
+            return None;
+        };
+        if !su.packed {
+            return None;
+        }
+        let top = self.class_param_overlay(&declaring_class);
+        let env = super::elaborate::ParamEnv::Overlay {
+            base: &self.module.parameters,
+            top: &top,
+        };
+        let (folded_su, changed) = self.fold_struct_dims(&su, &env);
+        if !from_class_typedef && !changed {
+            return None;
+        }
+        let folded_dt = DataType::Struct(folded_su);
+        let w = super::elaborate::resolve_type_width(
+            &folded_dt,
+            Some(&self.module.parameters),
+            Some(&self.module.typedefs),
+        );
+        let DataType::Struct(folded_su) = folded_dt else {
+            return None;
+        };
+        Some((folded_su, w))
+    }
+
+    /// §21.2.1.7, §8.25 (#1842): `%p` of a call of a class method that
+    /// returns a packed struct/union whose type depends on the class's
+    /// parameters, printed from any scope (`b.get()`, `C#(5)::make()`): the
+    /// type is folded under the receiver object's specialization, or the
+    /// named one for a static call. The call runs once; `None` (nothing
+    /// evaluated) when the operand is not such a call.
+    pub(super) fn render_p_class_call_sized_struct(&mut self, arg: &Expression) -> Option<String> {
+        let ExprKind::Call { func, .. } = &arg.kind else {
+            return None;
+        };
+        if self.module.classes.is_empty() {
+            return None;
+        }
+        // The receiver: an object (class, its specialization, handle), or a
+        // class scope for a static call. Only a side-effect-free receiver
+        // (a name or `this`) is evaluated here.
+        let class_scope = |sim: &Self, n: &str| {
+            sim.module.classes.contains_key(n)
+                && !sim.local_stack.last().is_some_and(|l| l.contains_key(n))
+                && !sim.signal_name_to_id.contains_key(n)
+        };
+        let (recv, method): (Expression, String) = match &func.kind {
+            ExprKind::MemberAccess { expr, member } => ((**expr).clone(), member.name.clone()),
+            ExprKind::Ident(h)
+                if h.path.len() >= 2 && h.path.iter().all(|s| s.selects.is_empty()) =>
+            {
+                let mut base = h.clone();
+                let last = base.path.pop()?;
+                base.cached_signal_id = crate::ast::cache::SignalCache::new(None);
+                base.cached_resolved_name = crate::ast::cache::NameCache::new();
+                (
+                    Expression::new(ExprKind::Ident(base), func.span),
+                    last.name.name,
+                )
+            }
+            _ => return None,
+        };
+        let (cls, spec, handle) = match &recv.kind {
+            ExprKind::Specialization { .. } => {
+                let spec = self
+                    .resolve_call_spec_params(Self::extract_call_spec(&recv), &self.current_spec)?;
+                (spec.0.clone(), Some(spec), None)
+            }
+            ExprKind::Ident(h)
+                if h.path.len() == 1
+                    && h.path[0].selects.is_empty()
+                    && class_scope(self, &h.path[0].name.name) =>
+            {
+                (h.path[0].name.name.clone(), None, None)
+            }
+            // A typedef of a specialization (`typedef box #(6) b6_t;`).
+            ExprKind::Ident(h)
+                if h.path.len() == 1
+                    && h.path[0].selects.is_empty()
+                    && !self
+                        .signal_name_to_id
+                        .contains_key(h.path[0].name.name.as_str())
+                    && !self
+                        .local_stack
+                        .last()
+                        .is_some_and(|l| l.contains_key(&h.path[0].name.name))
+                    && let Some(spec) = self.scope_prefix_spec(&h.path[0].name.name) =>
+            {
+                (spec.0.clone(), Some(spec), None)
+            }
+            ExprKind::Ident(_) | ExprKind::This => {
+                let h = self.eval_expr(&recv).to_u64()? as usize;
+                let inst = self.heap.get(h)?.as_ref()?;
+                (inst.class_name.to_string(), inst.spec().cloned(), Some(h))
+            }
+            _ => return None,
+        };
+        let ret = self.class_method_return_type(&cls, &method)?;
+        if !matches!(&ret, DataType::TypeReference { .. } | DataType::Struct(_)) {
+            return None;
+        }
+        let saved_spec = std::mem::replace(&mut self.current_spec, spec.clone());
+        self.class_context_stack.push(Some(cls.clone()));
+        self.this_stack.push(handle);
+        let folded = self.p_class_sized_struct(&ret);
+        self.this_stack.pop();
+        self.class_context_stack.pop();
+        self.current_spec = saved_spec;
+        folded.as_ref()?;
+        let v = self.eval_expr(arg);
+        let saved_spec = std::mem::replace(&mut self.current_spec, spec);
+        self.class_context_stack.push(Some(cls));
+        self.this_stack.push(handle);
+        let rendered = self.render_p_class_sized_struct(&ret, &v);
+        self.this_stack.pop();
+        self.class_context_stack.pop();
+        self.current_spec = saved_spec;
+        Some(rendered.unwrap_or_else(|| Self::render_p_value(&v, false)))
+    }
+
+    /// §21.2.1.7, §8.25, §6.18 (#1764): render a packed struct/union CLASS
+    /// property (read bare, through `this`, or through a handle from any scope)
+    /// under the owning object's specialization values.
+    pub(super) fn render_p_class_prop_sized_struct(&mut self, arg: &Expression) -> Option<String> {
+        if self.no_class_objects() {
+            return None;
+        }
+        let (handle, prop) = self.class_prop_receiver(arg)?;
+        let (inst_class, inst_spec, prop_val) = {
+            let inst = self.heap.get(handle)?.as_ref()?;
+            (
+                inst.class_name.to_string(),
+                inst.spec().cloned(),
+                inst.read_prop(&prop).cloned()?,
+            )
+        };
+        // Walk the instance's class hierarchy to find the declaring class and
+        // declared type of `prop`.
+        let mut cur = Some(inst_class.as_str());
+        let mut found: Option<(String, DataType)> = None;
+        let mut guard = 0;
+        while let Some(cn) = cur {
+            guard += 1;
+            if guard > 64 {
+                break;
+            }
+            let Some(cd) = self.module.classes.get(cn) else {
+                break;
+            };
+            if let Some(dt) = cd.property_types.get(&prop) {
+                found = Some((cn.to_string(), dt.clone()));
+                break;
+            }
+            cur = cd.extends.as_deref();
+        }
+        let (_decl_cn, prop_dt) = found?;
+        let saved_spec = std::mem::replace(&mut self.current_spec, inst_spec);
+        self.class_context_stack.push(Some(inst_class));
+        self.this_stack.push(Some(handle));
+        let rendered = self.render_p_class_sized_struct(&prop_dt, &prop_val);
+        self.this_stack.pop();
+        self.class_context_stack.pop();
+        self.current_spec = saved_spec;
+        rendered
+    }
+
     /// Render a packed struct's members by slicing `v`. The FIRST declared
     /// member occupies the most-significant bits (LRM §7.2.1), so offsets are
     /// assigned from the last member up.
@@ -377,9 +936,9 @@ impl Simulator {
                     // `var_decl_types` entry, so recurse through `render_p_var`
                     // when the element is a registered collection; otherwise
                     // it renders as the scalar element type.
-                    if self.module.dynamic_arrays.contains(&elem)
-                        || self.module.associative_arrays.contains_key(&elem)
-                        || self.module.arrays.contains_key(&elem)
+                    if self.has_dynamic_array(&elem)
+                        || self.has_assoc_entry(&elem)
+                        || self.has_array_entry(&elem)
                     {
                         if let Some(nested) = self.render_p_var(&elem) {
                             return nested;
@@ -396,7 +955,7 @@ impl Simulator {
     pub(super) fn render_p_typed(&mut self, name: &str, dt: &DataType) -> String {
         if let Some((base, rest)) = name.rsplit_once('[')
             && rest.ends_with(']')
-            && let Some(table) = self.assoc_tables.get(base)
+            && let Some(table) = self.assoc_table(base)
         {
             let canon = &rest[..rest.len() - 1];
             if let Some(super::assoc_store::AssocEntry::Scalar(v)) = table
@@ -409,6 +968,9 @@ impl Simulator {
                 let resolved = self.resolve_dt(dt);
                 if matches!(resolved, DataType::Struct(ref su) if su.packed) {
                     if let DataType::Struct(su) = resolved {
+                        if let Some(s) = self.render_p_class_sized_elem(base, dt, &su, &v) {
+                            return s;
+                        }
                         return self.render_p_packed(&v, &su);
                     }
                 }
@@ -448,6 +1010,9 @@ impl Simulator {
                     let v = self
                         .get_signal_value_by_name(name)
                         .unwrap_or_else(|| Value::zero(1));
+                    if let Some(s) = self.render_p_class_sized_elem(name, dt, &su, &v) {
+                        return s;
+                    }
                     return self.render_p_packed(&v, &su);
                 }
                 self.p_top_level = false;
@@ -591,8 +1156,49 @@ impl Simulator {
                 {
                     return Some(dt.clone());
                 }
-                None
+                // §7.2.1 (#1842): a member select of a struct variable
+                // (`v.inner`) has the member's declared type.
+                let (head, rest) = base.split_once('.')?;
+                let mut dt = self.p_decl_type(&super::vpi_model::ident_expr(head))?;
+                for member in rest.split('.') {
+                    let su = self.p_struct_of(&dt)?;
+                    dt = su
+                        .members
+                        .iter()
+                        .find(|m| {
+                            m.declarators
+                                .iter()
+                                .any(|d| d.name.name == member && d.dimensions.is_empty())
+                        })?
+                        .data_type
+                        .clone();
+                }
+                Some(dt)
             }
+        }
+    }
+
+    /// The struct or union `dt` names, a typedef of the executing class
+    /// included.
+    fn p_struct_of(&self, dt: &DataType) -> Option<crate::ast::types::StructUnionType> {
+        if let DataType::TypeReference {
+            name, dimensions, ..
+        } = dt
+        {
+            if !dimensions.is_empty() {
+                return None;
+            }
+            if !name.has_scope()
+                && let Some(Some(ctx)) = self.class_context_stack.last()
+                && let Some((_, DataType::Struct(su))) =
+                    self.class_typedef_target_chain(ctx, &name.name.name)
+            {
+                return Some(su.clone());
+            }
+        }
+        match self.resolve_dt_ref(dt) {
+            DataType::Struct(su) => Some(su.clone()),
+            _ => None,
         }
     }
 
@@ -679,11 +1285,10 @@ impl Simulator {
         let Some(flat) = self.flat_member_name(arg) else {
             return false;
         };
-        self.module.dynamic_arrays.contains(&flat)
-            || self.module.associative_arrays.contains_key(&flat)
-            || self.module.arrays.contains_key(&flat)
-            || self.module.arrays_2d.contains_key(&flat)
-            || self.module.arrays_nd.contains_key(&flat)
+        self.has_dynamic_array(&flat)
+            || self.has_assoc_entry(&flat)
+            || self.has_array_entry(&flat)
+            || self.has_array_2d_or_nd(&flat)
     }
 
     /// A declared type by its (possibly package-qualified) name.
@@ -832,9 +1437,9 @@ impl Simulator {
                 .and_then(|(h, _)| h.split_once('#'))
                 .map(|(b, sig)| (b.to_string(), sig.to_string()));
             let bound = inst
-                .and_then(|i| i.type_bindings.get(&t).cloned())
+                .and_then(|i| i.type_bindings().get(&t).cloned())
                 .or_else(|| {
-                    let spec = inst.and_then(|i| i.spec.clone())?;
+                    let spec = inst.and_then(|i| i.spec().cloned())?;
                     self.resolve_type_param_with(&t, &Some(spec))
                 })
                 .or_else(|| self.resolve_type_param_binding(&t))
@@ -959,7 +1564,7 @@ impl Simulator {
             .heap
             .get(handle)
             .and_then(|o| o.as_ref())
-            .and_then(|i| i.properties.get(key))
+            .and_then(|i| i.read_prop(key))
             .cloned();
         if Self::dt_is_class_handle(dt, &self.module)
             && v.as_ref().is_none_or(|v| v.to_u64().unwrap_or(0) == 0)
@@ -1033,12 +1638,12 @@ impl Simulator {
             return su.map(|su| self.render_p_class_prop_struct(handle, prop, &su));
         }
         let scoped = format!("{}#{}", handle, prop);
-        let dims: Vec<(i64, i64)> = if let Some(&(lo, hi, _)) = self.module.arrays.get(&scoped) {
+        let dims: Vec<(i64, i64)> = if let Some((lo, hi, _)) = self.array_bounds_opt(&scoped) {
             vec![(lo, hi)]
-        } else if let Some(&(d1, d2, _)) = self.module.arrays_2d.get(&scoped) {
+        } else if let Some((d1, d2, _)) = self.array_2d_opt(&scoped) {
             vec![d1, d2]
-        } else if let Some((sh, _)) = self.module.arrays_nd.get(&scoped) {
-            sh.clone()
+        } else if let Some((sh, _)) = self.array_nd_opt(&scoped) {
+            sh.to_vec()
         } else {
             return None;
         };
@@ -1046,7 +1651,7 @@ impl Simulator {
             return None;
         }
         // §21.2.1.7: each dimension lists its elements left bound first.
-        let dims = match self.module.unpacked_decl_dims.get(&scoped) {
+        let dims = match self.unpacked_decl_dims_opt(&scoped) {
             Some(dd) if dd.len() == dims.len() => dd.to_vec(),
             _ => dims,
         };
@@ -1090,10 +1695,10 @@ impl Simulator {
         let (handle, property) = self.class_prop_receiver(&base)?;
         let mut storage = format!("{handle}#{property}");
         let dt = self.class_member_coll_type(&storage)?.clone();
-        let mut bounds = if let Some(&(a, b, _)) = self.module.arrays_2d.get(&storage) {
+        let mut bounds = if let Some((a, b, _)) = self.array_2d_opt(&storage) {
             vec![a, b]
         } else {
-            self.module.arrays_nd.get(&storage)?.0.clone()
+            self.array_nd_opt(&storage)?.0.to_vec()
         };
         if indices.len() >= bounds.len() {
             return None;
@@ -1104,7 +1709,7 @@ impl Simulator {
             let start = bounds.len() - dims.len();
             bounds[start..].copy_from_slice(&dims);
         }
-        let dynamic = self.module.dynamic_arrays.contains(&storage);
+        let dynamic = self.has_dynamic_array(&storage);
         for (depth, index) in indices.iter().enumerate() {
             let sequence_index = depth == 0 && dynamic;
             let bounds = if sequence_index {
@@ -1272,7 +1877,9 @@ impl Simulator {
                     let v = self
                         .get_signal_value_by_name(&format!("{}#{}{}", handle, prop, sfx))
                         .unwrap_or_else(|| Value::new(1));
-                    self.render_p_value_typed(&v, dt)
+                    // §8.25 (#1842): at the owning object's specialization.
+                    self.render_p_owned_value(handle, &v, dt)
+                        .unwrap_or_else(|| self.render_p_value_typed(&v, dt))
                 }
             };
         };
@@ -1310,7 +1917,7 @@ impl Simulator {
         let inst = self.heap.get(handle)?.as_ref()?;
         // Walk the inheritance chain, then emit base-first.
         let mut chain: Vec<String> = Vec::new();
-        let mut cur = Some(inst.class_name.clone());
+        let mut cur = Some(inst.class_name.to_string());
         while let Some(c) = cur {
             if chain.contains(&c) {
                 break; // defensive: cyclic extends
@@ -1325,8 +1932,10 @@ impl Simulator {
             if let Some(k) = self.module.classes.get(c) {
                 for p in &k.property_order {
                     if seen.insert(p.clone()) {
-                        let is_str = k.string_properties.contains(p);
-                        if let Some(v) = inst.properties.get(p) {
+                        let is_str = k.string_properties.contains(p)
+                            || self.class_prop_typedef_is_string(k, p)
+                            || self.class_prop_param_is_string(handle, p);
+                        if let Some(v) = inst.read_prop(p) {
                             out.push((p.clone(), Some(v.clone()), is_str));
                         } else if k.queue_properties.contains_key(p)
                             || k.assoc_properties.contains_key(p)
@@ -1404,9 +2013,9 @@ impl Simulator {
             return false;
         }
         let vname = &h.path[0].name.name;
-        if self.module.arrays.contains_key(vname)
-            || self.module.dynamic_arrays.contains(vname)
-            || self.module.associative_arrays.contains_key(vname)
+        if self.has_array_entry(vname)
+            || self.has_dynamic_array(vname)
+            || self.has_assoc_entry(vname)
         {
             return false;
         }
@@ -1427,9 +2036,9 @@ impl Simulator {
         // An ARRAY of structs is not a struct: `%p` must print it as an element
         // list, and scope-randomize handles it via the array path. Never treat
         // it as a single aggregate here.
-        if self.module.arrays.contains_key(&vname)
-            || self.module.dynamic_arrays.contains(&vname)
-            || self.module.associative_arrays.contains_key(&vname)
+        if self.has_array_entry(&vname)
+            || self.has_dynamic_array(&vname)
+            || self.has_assoc_entry(&vname)
         {
             return None;
         }
@@ -1578,10 +2187,7 @@ impl Simulator {
             // members — `var_decl_types[nm]` is already the element type.
             if let Some(nm) = self.array_operand_name(a) {
                 let size = self.get_queue_size(&nm);
-                let w = self
-                    .module
-                    .arrays
-                    .get(&nm)
+                let w = self.array_bounds_opt(&nm)
                     .map(|t| t.2)
                     .unwrap_or(32)
                     .max(1);
@@ -1619,14 +2225,7 @@ impl Simulator {
             if let ExprKind::Ident(h) = &a.kind {
                 if h.path.iter().all(|s| s.selects.is_empty()) {
                     let nm = self.resolve_hier_name(h).into_owned();
-                    let shape: Option<(Vec<(i64, i64)>, u32)> =
-                        if let Some((sh, w)) = self.module.arrays_nd.get(&nm) {
-                            Some((sh.clone(), *w))
-                        } else if let Some(&(d1, d2, w)) = self.module.arrays_2d.get(&nm) {
-                            Some((vec![d1, d2], w))
-                        } else {
-                            None
-                        };
+                    let shape = self.array_any_nd_opt(&nm);
                     if let Some((shape, w)) = shape {
                         let w = w.max(1);
                         let mut suffixes: Vec<String> = vec![String::new()];

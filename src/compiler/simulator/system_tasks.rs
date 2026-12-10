@@ -4,6 +4,13 @@ use super::*;
 #[allow(unused_imports)]
 use crate::{log_eprintln as eprintln, log_println as println};
 
+/// Resolved declared-type node for the `#1830` string-select chain walker.
+enum StringChainTy {
+    String,
+    Class(String),
+    Struct(crate::ast::types::StructUnionType),
+}
+
 impl Simulator {
     pub(super) fn exec_expr_stmt(&mut self, expr: &Expression) {
         match &expr.kind {
@@ -438,7 +445,7 @@ impl Simulator {
                 // handle masquerade as the sibling type.
                 if args.len() >= 2 {
                     let v = self.eval_expr(&args[1]);
-                    if self.cast_type_ok(&args[0], &v) {
+                    if self.cast_type_ok(&args[0], Some(&args[1]), &v) {
                         self.assign_value(&args[0], &v);
                     } else {
                         let m = format!(
@@ -617,10 +624,14 @@ impl Simulator {
             // initial blocks run in the reactive region of the same event
             // loop), so plain `$finish` semantics are the accurate mapping.
             "$finish" | "$stop" | "$exit" => {
-                // xezim has no interactive mode: `$stop` ends the run like
-                // `$finish`, reported to VPI as cbEnterInteractive.
-                if name == "$stop" && self.vpi_cb_mask != 0 {
-                    self.vpi_note_stop();
+                // §20.2: xezim has no interactive mode; `$stop` ends the batch
+                // run, reports cbEnterInteractive to VPI, and marks `saw_stop`
+                // so the CLI distinguishes it from `$finish`.
+                if name == "$stop" {
+                    self.saw_stop = true;
+                    if self.vpi_cb_mask != 0 {
+                        self.vpi_note_stop();
+                    }
                 }
                 if std::env::var("XEZIM_TRACE_FINISH").is_ok() {
                     let bt = std::backtrace::Backtrace::force_capture();
@@ -1131,16 +1142,17 @@ impl Simulator {
                     "Warning: $getpattern ignored — pattern loading is not supported",
                 );
             }
-            // §20.14 $countdrivers in statement position (function form lives
-            // in the expression dispatcher; both warn once and yield 0).
+            // §20.14 (#1839) `$countdrivers` in statement position populates
+            // its optional output arguments identically to the function form.
             "$countdrivers" => {
-                self.warn_system_task_once(
-                    name,
-                    "Warning: $countdrivers is not modeled — returning 0",
-                );
+                let _ = self.eval_countdrivers(args);
             }
-            "$key" | "$nokey" | "$log" | "$nolog" | "$input" | "$scope" | "$showscopes"
-            | "$showvars" | "$list" => {
+            // §21.2 / IEEE 1364 §17.5 (#1839): scope & variable inspection tasks.
+            "$scope" => self.exec_scope_task(args),
+            "$showscopes" => self.exec_showscopes_task(args),
+            "$showvars" => self.exec_showvars_task(args),
+            "$list" => self.exec_list_task(args),
+            "$key" | "$nokey" | "$log" | "$nolog" | "$input" => {
                 let msg = format!("Warning: {} ignored — interactive task not supported", name);
                 self.warn_system_task_once(name, &msg);
             }
@@ -1501,6 +1513,35 @@ impl Simulator {
         )
     }
 
+    /// The declaring scope's unit exponent of a `$time` or `$stime` read
+    /// rewritten for a package, class or compilation-unit subroutine
+    /// (`$__xz_time_at(u)`, §3.14.2.3) that `e` computes from.
+    fn scoped_time_unit(e: &Expression) -> Option<i32> {
+        match &e.kind {
+            ExprKind::SystemCall { name, args }
+                if matches!(name.as_str(), "$__xz_time_at" | "$__xz_stime_at")
+                    && args.len() == 1 =>
+            {
+                match &args[0].kind {
+                    ExprKind::Number(NumberLiteral::Real(u)) => Some(*u as i32),
+                    _ => None,
+                }
+            }
+            ExprKind::Paren(inner) | ExprKind::Unary { operand: inner, .. } => {
+                Self::scoped_time_unit(inner)
+            }
+            ExprKind::Binary { left, right, .. } => {
+                Self::scoped_time_unit(left).or_else(|| Self::scoped_time_unit(right))
+            }
+            ExprKind::Conditional {
+                then_expr,
+                else_expr,
+                ..
+            } => Self::scoped_time_unit(then_expr).or_else(|| Self::scoped_time_unit(else_expr)),
+            _ => None,
+        }
+    }
+
     pub(super) fn format_args(&mut self, args: &[Expression], tn: &str) -> String {
         if args.is_empty() {
             return String::new();
@@ -1596,9 +1637,14 @@ impl Simulator {
             ExprKind::StringLiteral(_) => true,
             // `{a, b, ...}`: a string concatenation if any operand is a string.
             ExprKind::Concatenation(parts) => parts.iter().any(|p| self.expr_is_string_valued(p)),
-            ExprKind::SystemCall { name, .. } => {
-                matches!(name.as_str(), "$sformatf" | "$psprintf")
-            }
+            ExprKind::SystemCall { name, args } => match name.as_str() {
+                "$sformatf" | "$psprintf" => true,
+                "$__xz_type_cast" | "$__xz_named_cast" => self.cast_arg_is_string(args),
+                _ => false,
+            },
+            ExprKind::Replication { exprs, .. } => exprs
+                .iter()
+                .any(|p| !matches!(p.kind, ExprKind::StringLiteral(_)) && self.expr_is_string_valued(p)),
             ExprKind::Paren(inner) => self.expr_is_string_valued(inner),
             ExprKind::Conditional {
                 then_expr,
@@ -1719,16 +1765,19 @@ impl Simulator {
         let Some(dt) = self.module.var_decl_types.get(&h.path[0].name.name) else {
             return false;
         };
-        let mut cur = self.resolve_dt(&dt.clone());
+        // Walked by borrow: this runs for every operand and assignment, and
+        // a copy of the declared struct cost it time in the struct's size
+        // (§7.2).
+        let mut cur = self.resolve_dt_ref(dt);
         for seg in &h.path[1..] {
-            let DataType::Struct(su) = &cur else {
+            let DataType::Struct(su) = cur else {
                 return false;
             };
             let next = su.members.iter().find_map(|m| {
                 m.declarators
                     .iter()
                     .any(|d| d.name.name == seg.name.name)
-                    .then(|| self.resolve_dt(&m.data_type))
+                    .then(|| self.resolve_dt_ref(&m.data_type))
             });
             match next {
                 Some(t) => cur = t,
@@ -1807,7 +1856,29 @@ impl Simulator {
                 }
             }
         };
-        if !through_select && (self.module.classes.is_empty() || !class_rooted()) {
+        // §6.16, §7.2: a dotted chain whose leaf some struct declares
+        // `string` (`h.p.name`, `this.p.name`, a bare `p.name` in a method)
+        // may run through a class property that holds the struct; only the
+        // walk below reads a property's declared type.
+        let leaf_string_member = || {
+            !self.string_member_names.is_empty()
+                && match &e.kind {
+                    ExprKind::MemberAccess { member, .. } => {
+                        self.string_member_names.contains_key(member.name.as_str())
+                    }
+                    ExprKind::Ident(h) => {
+                        h.path.len() >= 2
+                            && h.path.last().is_some_and(|s| {
+                                s.selects.is_empty()
+                                    && self.string_member_names.contains_key(s.name.name.as_str())
+                            })
+                    }
+                    _ => false,
+                }
+        };
+        if !through_select
+            && (self.module.classes.is_empty() || !(leaf_string_member() || class_rooted()))
+        {
             return false;
         }
         // Steps outermost first: `Some(member)` or `None` for a select.
@@ -1846,79 +1917,109 @@ impl Simulator {
             }
         };
         steps.reverse();
-        enum Ty {
-            Dt(DataType),
-            Class(String),
+        // A class step carries the live object when one is known, so a
+        // property typed by a class type parameter (`T p;`) takes that
+        // object's binding (§8.25).
+        // Types are borrowed from the design: this walk runs for operands
+        // and assignments, and a copy of a struct type cost it time in the
+        // struct's size (§7.2).
+        enum Ty<'a> {
+            Dt(&'a DataType),
+            Class(String, Option<usize>),
         }
-        let this_class = self
-            .this_stack
-            .last()
-            .copied()
-            .flatten()
+        let this_handle = self.this_stack.last().copied().flatten();
+        let this_class = this_handle
             .and_then(|h| self.heap.get(h).and_then(|o| o.as_ref()))
             .map(|i| i.class_name.clone());
-        let class_prop = |cn: &str, prop: &str| -> Option<Ty> {
+        let class_prop = |cn: &str, obj: Option<usize>, prop: &str| {
             let mut cur = Some(cn.to_string());
             while let Some(c) = cur {
                 let cd = self.module.classes.get(&c)?;
                 if let Some(dt) = cd.property_types.get(prop) {
-                    let dt = match dt {
-                        DataType::TypeReference { name, .. } => cd
-                            .typedef_targets
-                            .get(&name.name.name)
-                            .cloned()
-                            .unwrap_or_else(|| dt.clone()),
-                        other => other.clone(),
+                    let dt: &DataType = match dt {
+                        DataType::TypeReference { name, .. } => {
+                            match cd.typedef_targets.get(&name.name.name) {
+                                Some(t) => t,
+                                None if cd.type_param_names.contains(&name.name.name) => obj
+                                    .and_then(|h| self.class_prop_type_name(h, prop))
+                                    .and_then(|t| self.module.typedef_types.get(t.as_str()))
+                                    .unwrap_or(dt),
+                                None => dt,
+                            }
+                        }
+                        other => other,
                     };
-                    return Some(Ty::Dt(self.resolve_dt(&dt)));
+                    return Some(Ty::Dt(self.resolve_dt_ref(dt)));
                 }
                 cur = cd.extends.clone();
             }
             None
         };
-        let as_class = |t: Ty| -> Ty {
-            match t {
-                Ty::Dt(DataType::TypeReference { ref name, .. })
-                    if self.module.classes.contains_key(&name.name.name) =>
-                {
-                    Ty::Class(name.name.name.clone())
-                }
-                t => t,
+        let as_class = |t, obj: Option<usize>| match t {
+            Ty::Dt(DataType::TypeReference { name, .. })
+                if self.module.classes.contains_key(&name.name.name) =>
+            {
+                Ty::Class(name.name.name.clone(), obj)
+            }
+            t => t,
+        };
+        let live_class = |h: Option<usize>, declared: &str| -> (String, Option<usize>) {
+            match h.and_then(|h| {
+                self.heap
+                    .get(h)?
+                    .as_ref()
+                    .map(|i| (i.class_name.clone(), h))
+            }) {
+                Some((cn, h)) => (cn.to_string(), Some(h)),
+                None => (declared.to_string(), None),
             }
         };
         let mut ty = match root {
-            None if spec_root.is_some() => Ty::Class(spec_root.unwrap_or_default()),
-            None | Some("this") => Ty::Class(match &this_class {
-                Some(c) => c.clone(),
-                None => return false,
-            }),
+            None if spec_root.is_some() => Ty::Class(spec_root.unwrap_or_default(), None),
+            None | Some("this") => Ty::Class(
+                match &this_class {
+                    Some(c) => c.to_string(),
+                    None => return false,
+                },
+                this_handle,
+            ),
             Some(n) => {
-                let is_local = self.local_stack.last().is_some_and(|f| {
-                    f.keys().any(|k| {
-                        k.strip_prefix(n)
-                            .is_some_and(|r| r.is_empty() || r.starts_with(['.', '[']))
+                // A method local shadows a property of the same name. The
+                // frame is scanned only when such a property exists: it holds
+                // a key per member of every local struct, so the scan cost a
+                // member read time in the struct's size (§7.2).
+                let is_local = || {
+                    self.local_stack.last().is_some_and(|f| {
+                        f.keys().any(|k| {
+                            k.strip_prefix(n)
+                                .is_some_and(|r| r.is_empty() || r.starts_with(['.', '[']))
+                        })
                     })
-                });
-                let prop = if is_local {
-                    None
-                } else {
-                    this_class.as_deref().and_then(|c| class_prop(c, n))
                 };
+                let prop = this_class
+                    .as_deref()
+                    .and_then(|c| class_prop(c, this_handle, n))
+                    .filter(|_| !is_local())
+                    .map(|t| {
+                        let obj = this_handle.and_then(|h| self.member_handle(h, n));
+                        as_class(t, obj)
+                    });
                 match prop {
                     Some(t) => t,
                     None => {
                         if let Some(dt) = self.module.var_decl_types.get(n) {
-                            Ty::Dt(self.resolve_dt(dt))
+                            Ty::Dt(self.resolve_dt_ref(dt))
                         } else if let Some(cn) = self.var_class_types.get(n) {
-                            Ty::Class(cn.clone())
+                            let (cn, h) = live_class(self.peek_local_handle(n), cn);
+                            Ty::Class(cn, h)
                         } else if self.module.classes.contains_key(n) {
                             // §8.9: `Cls::q[i].name`.
-                            Ty::Class(n.to_string())
+                            Ty::Class(n.to_string(), None)
                         } else if self.class_member_names().scope_prefixes.contains(n)
                             && let Some((base, _)) = self.resolve_class_scope_prefix(n)
                         {
                             // §8.25: `alias_t::q[i].name`.
-                            Ty::Class(base)
+                            Ty::Class(base, None)
                         } else {
                             return false;
                         }
@@ -1926,7 +2027,15 @@ impl Simulator {
                 }
             }
         };
-        ty = as_class(ty);
+        ty = as_class(ty, None);
+        // A handle variable declared with a class type (`PT#(st_t) hp;`)
+        // follows its live object, whose bindings type its properties.
+        if let (Ty::Class(cn, None), Some(n)) = (&ty, root)
+            && !self.module.classes.contains_key(n)
+            && let (cn, Some(h)) = live_class(self.peek_local_handle(n), cn)
+        {
+            ty = Ty::Class(cn, Some(h));
+        }
         // Unpacked dimensions of the member just stepped into, still to be
         // consumed by selects. A root's dimensions are not recorded, so a
         // select on it is an element select unless the root is a string.
@@ -1936,7 +2045,7 @@ impl Simulator {
                 None => {
                     if dims_left > 0 {
                         dims_left -= 1;
-                    } else if !matches!(ty, Ty::Class(_) | Ty::Dt(DataType::Struct(_))) {
+                    } else if !matches!(ty, Ty::Class(..) | Ty::Dt(DataType::Struct(_))) {
                         return false;
                     }
                 }
@@ -1944,9 +2053,13 @@ impl Simulator {
                     if dims_left > 0 {
                         return false;
                     }
+                    let mut obj = None;
                     ty = match ty {
-                        Ty::Class(cn) => match class_prop(&cn, m) {
-                            Some(t) => t,
+                        Ty::Class(cn, h) => match class_prop(&cn, h, m) {
+                            Some(t) => {
+                                obj = h.and_then(|h| self.member_handle(h, m));
+                                t
+                            }
                             None => return false,
                         },
                         Ty::Dt(DataType::Struct(su)) => {
@@ -1954,16 +2067,20 @@ impl Simulator {
                                 mm.declarators
                                     .iter()
                                     .find(|d| d.name.name == m)
-                                    .map(|d| (mm.data_type.clone(), d.dimensions.len()))
+                                    .map(|d| (&mm.data_type, d.dimensions.len()))
                             }) else {
                                 return false;
                             };
                             dims_left = n;
-                            Ty::Dt(self.resolve_dt(&mdt))
+                            Ty::Dt(self.resolve_dt_ref(mdt))
                         }
                         _ => return false,
                     };
-                    ty = as_class(ty);
+                    ty = as_class(ty, obj);
+                    if let Ty::Class(cn, Some(h)) = ty {
+                        let (cn, h) = live_class(Some(h), &cn);
+                        ty = Ty::Class(cn, h);
+                    }
                 }
             }
         }
@@ -1988,16 +2105,17 @@ impl Simulator {
         let Some(dt) = self.module.var_decl_types.get(head) else {
             return false;
         };
-        let mut cur = self.resolve_dt(&dt.clone());
+        // Walked by borrow, as `local_struct_member_is_string` (§7.2).
+        let mut cur = self.resolve_dt_ref(dt);
         for seg in segs.chain(std::iter::once(member)) {
-            let DataType::Struct(su) = &cur else {
+            let DataType::Struct(su) = cur else {
                 return false;
             };
             let next = su.members.iter().find_map(|m| {
                 m.declarators
                     .iter()
                     .any(|d| d.name.name == seg)
-                    .then(|| self.resolve_dt(&m.data_type))
+                    .then(|| self.resolve_dt_ref(&m.data_type))
             });
             match next {
                 Some(t) => cur = t,
@@ -2050,7 +2168,9 @@ impl Simulator {
                     // (`n.h.tag`, `this.h.tag`): `%s` padded the string to
                     // its container width because only a one-level
                     // receiver was resolved.
-                    ExprKind::Ident(_) | ExprKind::MemberAccess { .. } => {
+                    ExprKind::Ident(_)
+                    | ExprKind::MemberAccess { .. }
+                    | ExprKind::Index { .. } => {
                         self.eval_handle_expr(recv)
                     }
                     _ => None,
@@ -2084,13 +2204,16 @@ impl Simulator {
             // (including a string collection, for `%s` diagnostics, and the
             // element-index case in expr_is_string_valued) reached from
             // module scope via `h.q` was invisible to string_classification.
-            ExprKind::Ident(hier) if hier.path.len() == 2 => {
+            ExprKind::Ident(hier) if hier.path.len() == 2 && hier.path[0].selects.is_empty() => {
                 let h = self.peek_local_handle(&hier.path[0].name.name);
                 (h, hier.path[1].name.name.clone())
             }
-            // §8.5: `a.b.<prop>` flattened into one identifier.
-            ExprKind::Ident(hier) if hier.path.iter().all(|s| s.selects.is_empty()) => {
-                let prefix = Expression::new(ExprKind::Ident(hier_prefix(hier)), expr.span);
+            // §8.5: `a.b.<prop>` or `ha[1].<prop>` flattened into one identifier.
+            ExprKind::Ident(hier)
+                if hier.path.len() >= 2
+                    && hier.path.last().is_some_and(|s| s.selects.is_empty()) =>
+            {
+                let prefix = Self::hier_receiver_expr(hier, expr.span);
                 (
                     self.eval_handle_expr(&prefix),
                     hier.path.last().unwrap().name.name.clone(),
@@ -2109,13 +2232,23 @@ impl Simulator {
                     None => return false,
                 }
             }
+            // Static class property `C::prop` (no object handle).
+            None if matches!(&expr.kind, ExprKind::Ident(h) if h.path.len() == 2 && h.path[0].selects.is_empty() && self.module.classes.contains_key(&h.path[0].name.name)) =>
+            {
+                let ExprKind::Ident(h) = &expr.kind else {
+                    unreachable!()
+                };
+                &h.path[0].name.name
+            }
             None => return false,
         };
         // Does a class on the inheritance chain declare `prop` as a string
-        // property?
+        // property (directly, through a typedef, or via a type parameter bound
+        // to `string` on this object, #1793)?
         self.class_string_props_of(class_name)
             .iter()
             .any(|p| *p == prop)
+            || handle_opt.is_some_and(|h| self.class_prop_param_is_string(h, &prop))
     }
 
     /// §6.16 / §7.4: is `expr`, the receiver of a select `expr[i]`, a SCALAR
@@ -2126,6 +2259,298 @@ impl Simulator {
     /// Anything else — a string collection (`c.b.q`, `this.b.aa`), a partial
     /// element of a multi-dimensional one (`s2[1]`), a receiver whose shape
     /// is unknown — is not: a select on it writes a whole element.
+    /// §6.16, §6.16.3 (#1829): whether `expr` in `expr[i]` designates a
+    /// scalar `string` class property reached through a handle, `this`, a
+    /// chain, a class scope (`C::st`), or a selected element of a class
+    /// string-collection property (`h.q[k]`, `this.q[k]`). Gated by one
+    /// `string_props` hash probe so ordinary dotted array reads pay O(1).
+    pub(super) fn string_prop_char_receiver(&mut self, expr: &Expression) -> bool {
+        let mut root = expr;
+        let mut selects = 0usize;
+        while let ExprKind::Index { expr: base, .. } = &root.kind {
+            selects += 1;
+            root = base;
+        }
+        let leaf: &str = match &root.kind {
+            ExprKind::MemberAccess { member, .. } => member.name.as_str(),
+            ExprKind::Ident(h) if h.path.len() >= 2 => {
+                let last = h.path.last().unwrap();
+                selects += last.selects.len();
+                last.name.name.as_str()
+            }
+            ExprKind::Ident(h)
+                if h.path.len() == 1
+                    && (self.this_stack.last().copied().flatten().is_some()
+                        || self.class_context_stack.last().is_some_and(Option::is_some)) =>
+            {
+                selects += h.path[0].selects.len();
+                h.path[0].name.name.as_str()
+            }
+            _ => return false,
+        };
+        let is_str_prop = !self.module.classes.is_empty()
+            && self.class_member_names().string_props.contains(leaf);
+        let is_str_member = self.string_member_names.contains_key(leaf);
+        if !is_str_prop && !is_str_member {
+            return false;
+        }
+        let norm = match &expr.kind {
+            ExprKind::Ident(h) if h.path.last().is_some_and(|s| !s.selects.is_empty()) => {
+                std::borrow::Cow::Owned(Self::hier_select_chain(h, expr.span))
+            }
+            _ => std::borrow::Cow::Borrowed(expr),
+        };
+        let _ = selects;
+        let is_bare_ident =
+            matches!(&norm.kind, ExprKind::Ident(h) if h.path.len() == 1 && h.path[0].selects.is_empty());
+        // §6.16, §6.16.3, §7.2, §13.4 (#1830): walk the declared-type chain
+        // for struct members, call-rooted chains (`get().n.t`, `mkst().name`,
+        // `Box::mk().n.t`, `get_inner().t`), and indexed struct arrays/queues
+        // (`h.parr[1].name`, `h.q[0].name`, `h.sa[1].names[1]`). A bare
+        // one-segment local/property identifier uses `string_char_receiver_is_scalar`
+        // so renamed local collections (`local_dyn`) are never misclassified.
+        if !is_bare_ident && self.string_chain_scalar(&norm) {
+            return true;
+        }
+        if is_str_prop {
+            return self.string_char_receiver_is_scalar(&norm);
+        }
+        false
+    }
+
+    /// §6.16, §6.16.3, §7.2, §13.4 (#1830): whether `expr` evaluates to a
+    /// scalar `string` reached through a chain of class properties, unpacked
+    /// struct members, unpacked array/collection selects, and/or call return
+    /// types (walking declarations without evaluating any call).
+    fn string_chain_scalar(&mut self, expr: &Expression) -> bool {
+        matches!(self.string_chain_ty(expr), Some((StringChainTy::String, 0)))
+    }
+
+    fn string_chain_ty(&mut self, expr: &Expression) -> Option<(StringChainTy, usize)> {
+        match &expr.kind {
+            ExprKind::Paren(inner) => self.string_chain_ty(inner),
+            ExprKind::This => {
+                let cls = self
+                    .this_stack
+                    .last()
+                    .copied()
+                    .flatten()
+                    .and_then(|hd| {
+                        self.heap
+                            .get(hd)
+                            .and_then(|c| c.as_ref())
+                            .map(|i| i.class_name.to_string())
+                    })
+                    .or_else(|| self.class_context_stack.last().cloned().flatten())?;
+                Some((StringChainTy::Class(cls), 0))
+            }
+            ExprKind::Index { expr: base, .. } => {
+                let (ty, dims) = self.string_chain_ty(base)?;
+                dims.checked_sub(1).map(|d| (ty, d))
+            }
+            ExprKind::Call { .. } => {
+                let dt = self.call_return_datatype(expr)?;
+                self.chain_ty_of(&dt, 0)
+            }
+            ExprKind::MemberAccess { expr: recv, member } => {
+                let (base_ty, dims) = self.string_chain_ty(recv)?;
+                if dims != 0 {
+                    return None;
+                }
+                self.chain_member(base_ty, &member.name)
+            }
+            ExprKind::Ident(h) => {
+                let first = h.path.first()?;
+                let (mut ty, mut dims) = self.chain_root(&first.name.name)?;
+                dims = dims.checked_sub(first.selects.len())?;
+                for seg in &h.path[1..] {
+                    if dims != 0 {
+                        return None;
+                    }
+                    (ty, dims) = self.chain_member(ty, &seg.name.name)?;
+                    dims = dims.checked_sub(seg.selects.len())?;
+                }
+                Some((ty, dims))
+            }
+            _ => None,
+        }
+    }
+
+    fn chain_ty_of(&self, dt: &DataType, extra_dims: usize) -> Option<(StringChainTy, usize)> {
+        let td_dims = match dt {
+            DataType::TypeReference { name, .. } => self
+                .typedef_unpacked_dims_of(&name.name.name)
+                .map(|d| d.len())
+                .unwrap_or(0),
+            _ => 0,
+        };
+        let dims = extra_dims + td_dims;
+        if self.dt_is_string(dt) {
+            return Some((StringChainTy::String, dims));
+        }
+        if let Some(su) = self.unpacked_struct_of(dt) {
+            return Some((StringChainTy::Struct(su), dims));
+        }
+        if let DataType::TypeReference { name, .. } = self.resolve_dt_ref(dt) {
+            if let Some(cls) = self.class_through_typedefs(&name.name.name) {
+                return Some((StringChainTy::Class(cls), dims));
+            }
+        }
+        None
+    }
+
+    fn chain_root(&self, name: &str) -> Option<(StringChainTy, usize)> {
+        // 1. Class property of the running method's class (unless shadowed by a local).
+        if !self.method_local_shadows(name) {
+            let cls = self
+                .this_stack
+                .last()
+                .copied()
+                .flatten()
+                .and_then(|hd| {
+                    self.heap
+                        .get(hd)
+                        .and_then(|c| c.as_ref())
+                        .map(|i| i.class_name.to_string())
+                })
+                .or_else(|| self.class_context_stack.last().cloned().flatten());
+            if let Some(c) = cls {
+                if let Some(res) = self.class_prop_chain_ty(&c, name) {
+                    return Some(res);
+                }
+            }
+        }
+        // 2. Frame-local class handle (formal/local) or live handle in local_stack.
+        if let Some(cls) = self.local_class_type_of(name) {
+            let dims = self.unpacked_dims_of(name);
+            return Some((StringChainTy::Class(cls), dims));
+        }
+        if let Some(hd) = self.peek_local_handle(name).filter(|&h| h != 0) {
+            if let Some(inst) = self.heap.get(hd).and_then(|c| c.as_ref()) {
+                return Some((StringChainTy::Class(inst.class_name.to_string()), 0));
+            }
+        }
+        // 3. Module / scoped / local variable declared type (respecting
+        //    per-call `local_dyn` renames for local/formal collections).
+        let dyn_key = self.dyn_name_lookup(name);
+        let scoped = self.hint_scoped(name);
+        let store_name = dyn_key
+            .or_else(|| {
+                scoped
+                    .as_deref()
+                    .filter(|s| self.module.var_decl_types.contains_key(*s))
+            })
+            .unwrap_or(name);
+        let dt_opt = self
+            .module
+            .var_decl_types
+            .get(store_name)
+            .or_else(|| self.module.var_decl_types.get(name));
+        if let Some(dt) = dt_opt {
+            let dims = if self.has_queue_var(store_name)
+                || self.has_dynamic_array(store_name)
+                || self.has_assoc_entry(store_name)
+            {
+                1
+            } else {
+                self.unpacked_dims_of(store_name)
+            };
+            if let Some(res) = self.chain_ty_of(dt, dims) {
+                return Some(res);
+            }
+        }
+        // 4. Live class handle in module signals (e.g. class handle var).
+        if let Some(v) = self.get_signal_value_by_name(store_name) {
+            if let Some(hd) = v.to_u64().map(|h| h as usize).filter(|&h| h != 0) {
+                if let Some(inst) = self.heap.get(hd).and_then(|c| c.as_ref()) {
+                    return Some((StringChainTy::Class(inst.class_name.to_string()), 0));
+                }
+            }
+        }
+        // 5. Class name itself (static property `C::prop`).
+        if self.module.classes.contains_key(name) {
+            return Some((StringChainTy::Class(name.to_string()), 0));
+        }
+        None
+    }
+
+    fn chain_member(&self, base: StringChainTy, member: &str) -> Option<(StringChainTy, usize)> {
+        match base {
+            StringChainTy::String => None,
+            StringChainTy::Struct(su) => {
+                let m = su
+                    .members
+                    .iter()
+                    .find(|m| m.declarators.iter().any(|d| d.name.name == member))?;
+                let d = m.declarators.iter().find(|d| d.name.name == member)?;
+                self.chain_ty_of(&m.data_type, d.dimensions.len())
+            }
+            StringChainTy::Class(cls) => self.class_prop_chain_ty(&cls, member),
+        }
+    }
+
+    fn class_prop_chain_ty(&self, cls: &str, prop: &str) -> Option<(StringChainTy, usize)> {
+        let mut cur: Option<&str> = Some(cls);
+        for _ in 0..64 {
+            let c = cur?;
+            let cd = self
+                .module
+                .classes
+                .get(c)
+                .or_else(|| self.module.classes.get(c.split('#').next().unwrap_or(c)))?;
+            let static_coll = cd.static_collections.iter().any(|(n, ..)| n == prop);
+            let static_fixed = cd.static_fixed_arrays.iter().any(|(n, ..)| n == prop);
+            let has_prop = cd.property_types.contains_key(prop)
+                || cd.properties.contains_key(prop)
+                || cd.static_properties.contains(prop)
+                || static_coll
+                || static_fixed;
+            if has_prop {
+                let dims = if let Some((d, _, _)) = cd.array_of_coll_properties.get(prop) {
+                    d.len() + 1
+                } else if let Some(d) = cd.param_sized_props.get(prop) {
+                    d.len()
+                } else if let Some((d, _)) = cd.array_nd_properties.get(prop) {
+                    d.len()
+                } else if cd.array_properties.contains_key(prop)
+                    || cd.queue_properties.contains_key(prop)
+                    || cd.assoc_properties.contains_key(prop)
+                    || static_coll
+                    || static_fixed
+                {
+                    1
+                } else {
+                    0
+                };
+                if cd.string_properties.contains(prop)
+                    || self.class_prop_typedef_is_string(cd, prop)
+                {
+                    return Some((StringChainTy::String, dims));
+                }
+                if let Some(dt) = cd.property_types.get(prop) {
+                    if let Some(res) = self.chain_ty_of(dt, dims) {
+                        return Some(res);
+                    }
+                }
+                if let Some(sig) = cd.properties.get(prop) {
+                    if let Some(tn) = sig.type_name.as_deref() {
+                        if let Some(c2) = self.class_through_typedefs(tn) {
+                            return Some((StringChainTy::Class(c2), dims));
+                        }
+                        if let Some(dt) = self.module.typedef_types.get(tn) {
+                            if let Some(res) = self.chain_ty_of(dt, dims) {
+                                return Some(res);
+                            }
+                        }
+                    }
+                }
+                return None;
+            }
+            cur = cd.extends.as_deref();
+        }
+        None
+    }
+
     pub(super) fn string_char_receiver_is_scalar(&mut self, expr: &Expression) -> bool {
         let mut selects = 0usize;
         let mut root = expr;
@@ -2152,15 +2577,114 @@ impl Simulator {
         true
     }
 
+    pub(super) fn cast_arg_is_string(&self, args: &[Expression]) -> bool {
+        let Some(arg) = args.first() else {
+            return false;
+        };
+        let is_str_dt = |dt: &DataType| -> bool {
+            matches!(
+                self.resolve_dt_ref(dt),
+                DataType::Simple {
+                    kind: crate::ast::types::SimpleType::String,
+                    ..
+                }
+            )
+        };
+        match &arg.kind {
+            ExprKind::TypeLiteral(dt) => is_str_dt(dt),
+            ExprKind::Ident(h)
+                if h.root.is_none() && h.path.len() == 1 && h.path[0].selects.is_empty() =>
+            {
+                self.module
+                    .typedef_types
+                    .get(&h.path[0].name.name)
+                    .is_some_and(is_str_dt)
+            }
+            _ => false,
+        }
+    }
+
+    /// True when `lvalue` targets a scalar `string` variable/property/member
+    /// or an element of a `string` collection (excluding character selects
+    /// `s[i]` and whole collection objects `q` / `arr`).
+    pub(super) fn lvalue_is_string_target(&mut self, lvalue: &Expression) -> bool {
+        let unp = Self::unparen(lvalue);
+        if !self.operand_has_string_type(unp) {
+            return false;
+        }
+        let mut selects = 0usize;
+        let mut root = unp;
+        while let ExprKind::Index { expr: base, .. } = &root.kind {
+            selects += 1;
+            root = base;
+        }
+        let mut probe_expr = None;
+        let inline_selects = match &root.kind {
+            ExprKind::Ident(h)
+                if h.path.last().is_some_and(|seg| !seg.selects.is_empty()) =>
+            {
+                let mut h2 = h.clone();
+                let n = h2.path.last_mut().map(|seg| {
+                    let k = seg.selects.len();
+                    seg.selects.clear();
+                    k
+                }).unwrap_or(0);
+                probe_expr = Some(Expression::new(ExprKind::Ident(h2), root.span));
+                n
+            }
+            _ => 0,
+        };
+        let total_selects = selects + inline_selects;
+        let probe_ref = probe_expr.as_ref().unwrap_or(root);
+        if let Some((is_string, dims, var_root)) = self.string_receiver_shape(probe_ref) {
+            if !is_string || total_selects != dims {
+                return false;
+            }
+            if var_root && total_selects > 0 {
+                if let Some(fm) = self.flat_member_name(unp)
+                    && self.is_collection_store(&fm)
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if total_selects == 0
+            && let ExprKind::Ident(h) = &root.kind
+            && self.is_collection_store(&self.resolve_hier_name(h))
+        {
+            return false;
+        }
+        true
+    }
+
+    /// §6.16: strip NUL bytes when assigning/binding a non-`string`-typed
+    /// expression (string literal or integral) into a `string` target, while
+    /// preserving any `%u`/`%z` NUL bytes already inside a `string`-typed value.
+    pub(super) fn fit_rhs_for_string_target(
+        &mut self,
+        lvalue: &Expression,
+        rvalue: &Expression,
+        val: Value,
+    ) -> Value {
+        if !val.is_real
+            && !self.operand_has_string_type(rvalue)
+            && self.lvalue_is_string_target(lvalue)
+        {
+            val.sv_string_strip_nul()
+        } else {
+            val
+        }
+    }
+
     /// Is `name` the storage name of a collection (fixed, dynamic,
     /// associative array or queue)?
     pub(super) fn is_collection_store(&self, name: &str) -> bool {
-        self.module.queue_vars.contains(name)
-            || self.module.dynamic_arrays.contains(name)
-            || self.module.associative_arrays.contains_key(name)
-            || self.module.arrays.contains_key(name)
-            || self.module.arrays_2d.contains_key(name)
-            || self.module.arrays_nd.contains_key(name)
+        self.has_queue_var(name)
+            || self.has_dynamic_array(name)
+            || self.has_assoc_entry(name)
+            || self.has_array_entry(name)
+            || self.has_array_2d_or_nd(name)
     }
 
     /// The shape of the variable or property `root` (a select-free name) as
@@ -2221,11 +2745,17 @@ impl Simulator {
                             .heap
                             .get(hd)
                             .and_then(|c| c.as_ref())
-                            .map(|i| i.class_name.clone()),
+                            .map(|i| i.class_name.to_string()),
                         None => self.class_context_stack.last().cloned().flatten(),
                     };
                     if let Some(c) = cls {
-                        if let Some((s, d)) = self.class_prop_string_shape(&c, name) {
+                        if let Some((mut s, d)) = self.class_prop_string_shape(&c, name) {
+                            if !s
+                                && let Some(hd) = self.this_stack.last().copied().flatten()
+                                && self.class_prop_param_is_string(hd, name)
+                            {
+                                s = true;
+                            }
                             return Some((s, d, false));
                         }
                     }
@@ -2285,7 +2815,11 @@ impl Simulator {
     ) -> Option<(bool, usize)> {
         if let Some(hd) = self.eval_handle_expr(recv).filter(|&hd| hd != 0) {
             let cls = self.heap.get(hd)?.as_ref()?.class_name.as_str();
-            return self.class_prop_string_shape(cls, prop);
+            let (mut is_str, dims) = self.class_prop_string_shape(cls, prop)?;
+            if !is_str && self.class_prop_param_is_string(hd, prop) {
+                is_str = true;
+            }
+            return Some((is_str, dims));
         }
         match &recv.kind {
             ExprKind::Ident(rh)
@@ -2328,7 +2862,11 @@ impl Simulator {
                 } else {
                     0
                 };
-                return Some((cd.string_properties.contains(prop), dims));
+                return Some((
+                    cd.string_properties.contains(prop)
+                        || self.class_prop_typedef_is_string(cd, prop),
+                    dims,
+                ));
             }
             cur = cd.extends.as_deref();
         }
@@ -2362,9 +2900,9 @@ impl Simulator {
             || bare.is_some_and(|b| self.string_signals.contains(b))
             || decl_is_string(n)
             || bare.is_some_and(|b| b != n && decl_is_string(b));
-        let dims = if self.module.queue_vars.contains(n)
-            || self.module.dynamic_arrays.contains(n)
-            || self.module.associative_arrays.contains_key(n)
+        let dims = if self.has_queue_var(n)
+            || self.has_dynamic_array(n)
+            || self.has_assoc_entry(n)
         {
             1
         } else {
@@ -2412,6 +2950,9 @@ impl Simulator {
                 return None;
             }
         }
+        if Self::operand_chain_effect_free(root) && self.expr_assoc_name(root).is_some() {
+            return None;
+        }
         Some((true, 0, true))
     }
 
@@ -2432,7 +2973,7 @@ impl Simulator {
                 let key = self
                     .shadowed_prop_key(name, false)
                     .unwrap_or_else(|| name.to_string());
-                if let Some(v) = inst.properties.get(&key) {
+                if let Some(v) = inst.read_prop(&key) {
                     return v.to_u64().map(|h| h as usize);
                 }
                 if self.class_declares_property(&inst.class_name, name) {
@@ -2449,8 +2990,7 @@ impl Simulator {
             return self.signal_table[id].to_u64().map(|h| h as usize);
         }
         // Fallback to the signal map (initial/always-block locals).
-        self.signals
-            .get(name)
+        self.sig_get(name)
             .and_then(|v| v.to_u64().map(|h| h as usize))
     }
 
@@ -2581,7 +3121,7 @@ impl Simulator {
         self.heap
             .get(handle)
             .and_then(|o| o.as_ref())
-            .map(|inst| inst.class_name.clone())
+            .map(|inst| inst.class_name.to_string())
     }
 
     /// Format a string and report how many of `args` the format
@@ -2712,14 +3252,11 @@ impl Simulator {
                                     // §3.14.2.3: a read in a package, class
                                     // or compilation-unit subroutine is in
                                     // the declaring scope's unit, which the
-                                    // display then scales from.
-                                    ExprKind::SystemCall { name, args: unit }
-                                        if matches!(
-                                            name.as_str(),
-                                            "$__xz_time_at" | "$__xz_stime_at"
-                                        ) && unit.len() == 1 =>
-                                    {
-                                        let unit_exp = self.eval_expr(&unit[0]).to_f64() as i32;
+                                    // display then scales from, also inside
+                                    // parentheses or arithmetic (#1689).
+                                    _ if Self::scoped_time_unit(&args[ai]).is_some() => {
+                                        let unit_exp =
+                                            Self::scoped_time_unit(&args[ai]).unwrap_or(0);
                                         let value = self.eval_expr(&args[ai]);
                                         self.format_time_parts_in(&value, unit_exp)
                                     }
@@ -2812,23 +3349,50 @@ impl Simulator {
                                             let v = self.eval_expr(arg);
                                             // A packed-struct or enum formal or
                                             // local renders from its declared type.
-                                            if let Some(dt) = self.p_decl_type(arg)
-                                                && (matches!(self.resolve_dt(&dt), DataType::Struct(su) if su.packed)
+                                            if let Some(dt) = self.p_decl_type(arg) {
+                                                if let Some(core) =
+                                                    self.render_p_class_sized_struct(&dt, &v)
+                                                {
+                                                    result.push_str(&core);
+                                                    continue;
+                                                }
+                                                if (matches!(self.resolve_dt(&dt), DataType::Struct(su) if su.packed)
                                                     || self.p_enum_label(&Value::zero(1), &dt).is_some())
-                                                && super::elaborate::resolve_type_width(
-                                                    &dt,
-                                                    Some(&self.module.parameters),
-                                                    Some(&self.module.typedefs),
-                                                ) == v.width
-                                            {
-                                                let core = self.render_p_value_typed(&v, &dt);
-                                                result.push_str(&core);
-                                                continue;
+                                                    && super::elaborate::resolve_type_width(
+                                                        &dt,
+                                                        Some(&self.module.parameters),
+                                                        Some(&self.module.typedefs),
+                                                    ) == v.width
+                                                {
+                                                    let core = self.render_p_value_typed(&v, &dt);
+                                                    result.push_str(&core);
+                                                    continue;
+                                                }
                                             }
                                             let core = Self::render_p_value(&v, is_str);
                                             result.push_str(&core);
                                             continue;
                                         }
+                                    }
+                                }
+                                // §21.2.1.7, §8.25 (#1842): a method call
+                                // returning a packed struct sized by its
+                                // class's parameters, from any scope.
+                                if let Some(core) = self.render_p_class_call_sized_struct(arg) {
+                                    result.push_str(&core);
+                                    continue;
+                                }
+                                // §21.2.1.7, §8.25 (#1842): an element or
+                                // member select of a class property, from any
+                                // scope, at the owning object's widths.
+                                if matches!(
+                                    arg.kind,
+                                    ExprKind::Index { .. } | ExprKind::MemberAccess { .. }
+                                ) || matches!(&arg.kind, ExprKind::Ident(h) if h.path.len() > 1)
+                                {
+                                    if let Some(core) = self.render_p_class_prop_path(arg) {
+                                        result.push_str(&core);
+                                        continue;
                                     }
                                 }
                                 // §21.2.1.7, §13.4.1: a call returning an
@@ -3077,7 +3641,7 @@ impl Simulator {
                                         .heap
                                         .get(handle)
                                         .and_then(|o| o.as_ref())
-                                        .and_then(|i| i.properties.get(&prop))
+                                        .and_then(|i| i.read_prop(&prop))
                                         .cloned()
                                     {
                                         result.push_str(&Self::render_p_value(&v, true));
@@ -3103,6 +3667,16 @@ impl Simulator {
                                         continue;
                                     }
                                 }
+                                // §21.2.1.7, §8.25, §6.18 (#1764): a packed
+                                // struct/union class property sized by a class
+                                // parameter or constant renders under the
+                                // owning object's specialization values.
+                                if !self.p_operand_is_collection(arg)
+                                    && let Some(s) = self.render_p_class_prop_sized_struct(arg)
+                                {
+                                    result.push_str(&s);
+                                    continue;
+                                }
                                 // §21.2.1.7: a PACKED struct, union or enum
                                 // operand the name-based paths do not type —
                                 // a class property (handle, `this`, bare,
@@ -3115,7 +3689,27 @@ impl Simulator {
                                 if !self.p_operand_is_collection(arg)
                                     && let Some(dt) = self.p_decl_type(arg)
                                     && let resolved = self.resolve_dt(&dt)
-                                    && (matches!(&resolved, DataType::Struct(su) if su.packed)
+                                    && let in_class_packed = (matches!(
+                                        self.class_context_stack.last(),
+                                        Some(Some(_))
+                                    ) && match &dt {
+                                        DataType::TypeReference {
+                                            name, dimensions, ..
+                                        } if dimensions.is_empty() && !name.has_scope() => self
+                                            .class_context_stack
+                                            .last()
+                                            .and_then(|c| c.as_deref())
+                                            .and_then(|c| {
+                                                self.class_typedef_target_chain(c, &name.name.name)
+                                            })
+                                            .is_some_and(
+                                                |(_, t)| matches!(t, DataType::Struct(su) if su.packed),
+                                            ),
+                                        DataType::Struct(su) => su.packed,
+                                        _ => false,
+                                    })
+                                    && (in_class_packed
+                                        || matches!(&resolved, DataType::Struct(su) if su.packed)
                                         || self.p_enum_label(&Value::zero(1), &dt).is_some()
                                         || matches!(&dt, DataType::TypeReference { name, .. }
                                             if self.module.enum_members.contains_key(&name.qualified())
@@ -3139,6 +3733,10 @@ impl Simulator {
                                         continue;
                                     }
                                     let v = self.eval_expr(arg);
+                                    if let Some(s) = self.render_p_class_sized_struct(&dt, &v) {
+                                        result.push_str(&s);
+                                        continue;
+                                    }
                                     if v.width == w || w == 0 {
                                         let s = self.render_p_value_typed(&v, &dt);
                                         result.push_str(&s);
@@ -3269,16 +3867,13 @@ impl Simulator {
                                     if matches!(kind, RangeKind::Constant) {
                                         if let ExprKind::Ident(h) = &expr.kind {
                                             let nm = self.resolve_hier_name(h);
-                                            let is_coll = self.module.arrays.contains_key(&*nm)
-                                                || self.module.dynamic_arrays.contains(&*nm);
+                                            let is_coll = self.has_array_entry(&*nm)
+                                                || self.has_dynamic_array(&*nm);
                                             if is_coll {
                                                 let is_dyn =
-                                                    self.module.dynamic_arrays.contains(&*nm);
-                                                let (arr_lo, arr_hi) = self
-                                                    .module
-                                                    .arrays
-                                                    .get(&*nm)
-                                                    .map(|&(lo, hi, _)| (lo, hi))
+                                                    self.has_dynamic_array(&*nm);
+                                                let (arr_lo, arr_hi) = self.array_bounds_opt(&*nm)
+                                                    .map(|(lo, hi, _)| (lo, hi))
                                                     .unwrap_or((0, 0));
                                                 // `$` in the slice resolves to the
                                                 // last valid index (size-1 for a
@@ -3351,7 +3946,7 @@ impl Simulator {
                                             .heap
                                             .get(h)
                                             .and_then(|o| o.as_ref())
-                                            .map(|i| i.class_name.clone());
+                                            .map(|i| i.class_name.to_string());
                                         let mut range: Option<(i64, i64)> = None;
                                         let mut guard = 0;
                                         while let Some(c) = cur {
@@ -3851,5 +4446,492 @@ impl Simulator {
                 self.child_finished(pid);
             }
         }
+    }
+
+    /// Check whether any process, task, or function in the design invokes
+    /// `$countdrivers` so `comb_compilation` only retains driver ASTs on demand.
+    pub(super) fn design_uses_countdrivers(&self) -> bool {
+        fn expr_has(e: &Expression) -> bool {
+            match &e.kind {
+                ExprKind::SystemCall { name, args } => {
+                    name == "$countdrivers" || args.iter().any(expr_has)
+                }
+                ExprKind::Paren(inner)
+                | ExprKind::Unary { operand: inner, .. }
+                | ExprKind::MemberAccess { expr: inner, .. } => expr_has(inner),
+                ExprKind::Index { expr, index } => expr_has(expr) || expr_has(index),
+                ExprKind::RangeSelect {
+                    expr, left, right, ..
+                } => expr_has(expr) || expr_has(left) || expr_has(right),
+                ExprKind::Binary { left, right, .. } => expr_has(left) || expr_has(right),
+                ExprKind::Conditional {
+                    condition,
+                    then_expr,
+                    else_expr,
+                } => expr_has(condition) || expr_has(then_expr) || expr_has(else_expr),
+                ExprKind::Concatenation(parts) => parts.iter().any(expr_has),
+                ExprKind::Replication { count, exprs } => {
+                    expr_has(count) || exprs.iter().any(expr_has)
+                }
+                ExprKind::Call { func, args } => expr_has(func) || args.iter().any(expr_has),
+                _ => false,
+            }
+        }
+        fn stmt_has(s: &Statement) -> bool {
+            match &s.kind {
+                StatementKind::Expr(e) => expr_has(e),
+                StatementKind::BlockingAssign { lvalue, rvalue, .. }
+                | StatementKind::NonblockingAssign { lvalue, rvalue, .. } => {
+                    expr_has(lvalue) || expr_has(rvalue)
+                }
+                StatementKind::SeqBlock { stmts, .. } | StatementKind::ParBlock { stmts, .. } => {
+                    stmts.iter().any(stmt_has)
+                }
+                StatementKind::If {
+                    condition,
+                    then_stmt,
+                    else_stmt,
+                    ..
+                } => {
+                    expr_has(condition)
+                        || stmt_has(then_stmt)
+                        || else_stmt.as_deref().is_some_and(stmt_has)
+                }
+                StatementKind::For {
+                    condition,
+                    step,
+                    body,
+                    ..
+                } => {
+                    condition.as_ref().is_some_and(expr_has)
+                        || step.iter().any(expr_has)
+                        || stmt_has(body)
+                }
+                StatementKind::While { condition, body }
+                | StatementKind::DoWhile { condition, body } => {
+                    expr_has(condition) || stmt_has(body)
+                }
+                StatementKind::Repeat { count, body } => expr_has(count) || stmt_has(body),
+                StatementKind::Forever { body } | StatementKind::Foreach { body, .. } => {
+                    stmt_has(body)
+                }
+                StatementKind::TimingControl { stmt, .. } | StatementKind::Wait { stmt, .. } => {
+                    stmt_has(stmt)
+                }
+                StatementKind::Case { expr, items, .. } => {
+                    expr_has(expr)
+                        || items
+                            .iter()
+                            .any(|it| it.patterns.iter().any(expr_has) || stmt_has(&it.stmt))
+                }
+                StatementKind::Return(Some(e)) => expr_has(e),
+                StatementKind::VarDecl { declarators, .. } => declarators
+                    .iter()
+                    .any(|d| d.init.as_deref().is_some_and(expr_has)),
+                _ => false,
+            }
+        }
+        self.module.initial_blocks.iter().any(|b| stmt_has(&b.stmt))
+            || self.module.final_blocks.iter().any(|b| stmt_has(&b.stmt))
+            || self.module.always_blocks.iter().any(|a| stmt_has(&a.stmt))
+            || self
+                .module
+                .functions
+                .values()
+                .any(|f| f.items.iter().any(stmt_has))
+            || self
+                .module
+                .tasks
+                .values()
+                .any(|t| t.items.iter().any(stmt_has))
+    }
+
+    pub(super) fn collect_wres_driver_exprs(e: &Expression, out: &mut Vec<Expression>) {
+        match &e.kind {
+            ExprKind::Paren(inner) => Self::collect_wres_driver_exprs(inner, out),
+            ExprKind::SystemCall { name, args }
+                if matches!(
+                    name.as_str(),
+                    "$__wres" | "$__wres_tri" | "$__wres_pull" | "$__wand" | "$__wor"
+                ) =>
+            {
+                for a in args {
+                    Self::collect_wres_driver_exprs(a, out);
+                }
+            }
+            _ => out.push(e.clone()),
+        }
+    }
+
+    /// §20.14 (#1839): `$countdrivers(net [, net_is_forced [, number_of_01x_drivers
+    /// [, number_of_0_drivers [, number_of_1_drivers [, number_of_x_drivers]]]]])`.
+    /// Inspects the net's resolved continuous-assignment drivers (flattening
+    /// `$__wres*` / `$__wand` / `$__wor` trees) and retained combinational
+    /// writer counts (`comb_writer_counts`), writes any supplied output
+    /// arguments, and returns 1 if more than one active 0/1/x driver exists.
+    pub(super) fn eval_countdrivers(&mut self, args: &[Expression]) -> Value {
+        let Some(net_arg) = args.first() else {
+            return Value::zero(1);
+        };
+        let (base_expr, bit_idx): (&Expression, Option<i64>) = match &net_arg.kind {
+            ExprKind::Index { expr, index } => {
+                let iv = self.eval_expr(index);
+                (expr.as_ref(), (!iv.has_xz()).then(|| iv.to_i64()).flatten())
+            }
+            _ => (net_arg, None),
+        };
+        let raw_name: Option<String> = match &base_expr.kind {
+            ExprKind::Ident(h) if h.path.iter().all(|s| s.selects.is_empty()) => {
+                Some(self.resolve_hier_name(h).into_owned())
+            }
+            _ => self.flat_member_name(base_expr),
+        };
+        let Some(raw_name) = raw_name else {
+            return Value::zero(1);
+        };
+        let top_prefix = format!("{}.", self.module.name);
+        let stripped = raw_name
+            .strip_prefix(&top_prefix)
+            .unwrap_or(&raw_name)
+            .to_string();
+        let resolved_name = if self.signal_name_to_id.contains_key(stripped.as_str()) {
+            stripped
+        } else if let Some(scoped) = self.hint_scoped(&stripped)
+            && self.signal_name_to_id.contains_key(scoped.as_str())
+        {
+            scoped
+        } else {
+            stripped
+        };
+        let canon_name = self
+            .module
+            .alias_canon
+            .get(&resolved_name)
+            .cloned()
+            .unwrap_or_else(|| resolved_name.clone());
+        let sig_id = self
+            .signal_name_to_id
+            .get(canon_name.as_str())
+            .or_else(|| self.signal_name_to_id.get(resolved_name.as_str()))
+            .copied();
+
+        let forced = sig_id.is_some_and(|id| self.forced_signals.contains_key(&id));
+        let driver_exprs: Vec<(Expression, Option<usize>)> = sig_id
+            .and_then(|id| self.net_driver_exprs.get(&id))
+            .map(|list| {
+                list.iter()
+                    .filter_map(|(d, lhs_bit)| match (bit_idx, lhs_bit) {
+                        (Some(want), Some(lb)) => (*lb == want).then(|| (d.clone(), Some(0))),
+                        (Some(want), None) => {
+                            usize::try_from(want).ok().map(|b| (d.clone(), Some(b)))
+                        }
+                        (None, Some(_)) => Some((d.clone(), Some(0))),
+                        (None, None) => Some((d.clone(), None)),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut n0: u32 = 0;
+        let mut n1: u32 = 0;
+        let mut nx: u32 = 0;
+        let mut n01x: u32 = 0;
+
+        if !driver_exprs.is_empty() {
+            for (d, sel_bit) in driver_exprs {
+                let dv = self.eval_expr(&d);
+                let bpos = sel_bit.unwrap_or(0);
+                let bit = if bpos < dv.width as usize {
+                    dv.get_bit(bpos)
+                } else {
+                    LogicBit::Z
+                };
+                match bit {
+                    LogicBit::Zero => {
+                        n0 += 1;
+                        n01x += 1;
+                    }
+                    LogicBit::One => {
+                        n1 += 1;
+                        n01x += 1;
+                    }
+                    LogicBit::X => {
+                        nx += 1;
+                        n01x += 1;
+                    }
+                    LogicBit::Z => {}
+                }
+            }
+        } else if let Some(id) = sig_id {
+            let wc = self.comb_writer_counts.get(&id).copied().unwrap_or(0);
+            if wc > 0 {
+                let cur = &self.signal_table[id];
+                let bpos = bit_idx.and_then(|b| usize::try_from(b).ok()).unwrap_or(0);
+                let bit = if bpos < cur.width as usize {
+                    cur.get_bit(bpos)
+                } else {
+                    LogicBit::Z
+                };
+                match bit {
+                    LogicBit::Zero => {
+                        n0 += wc;
+                        n01x += wc;
+                    }
+                    LogicBit::One => {
+                        n1 += wc;
+                        n01x += wc;
+                    }
+                    LogicBit::X => {
+                        nx += wc;
+                        n01x += wc;
+                    }
+                    LogicBit::Z => {}
+                }
+            }
+        }
+
+        let assign_opt = |sim: &mut Self, idx: usize, v: u32| {
+            if let Some(a) = args.get(idx)
+                && !matches!(a.kind, ExprKind::Empty)
+            {
+                sim.assign_value(a, &Value::from_u64(v as u64, 32));
+            }
+        };
+        assign_opt(self, 1, u32::from(forced));
+        assign_opt(self, 2, n01x);
+        assign_opt(self, 3, n0);
+        assign_opt(self, 4, n1);
+        assign_opt(self, 5, nx);
+
+        Value::from_u64(u64::from(n01x > 1), 1)
+    }
+
+    fn current_interactive_scope_rel(&self) -> String {
+        if let Some(ref s) = self.interactive_scope {
+            return s.clone();
+        }
+        self.process_scope_hint
+            .get(&self.current_pid)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn resolve_scope_arg_rel(&mut self, arg: &Expression) -> Option<String> {
+        let raw = match &arg.kind {
+            ExprKind::Ident(h) if h.path.iter().all(|s| s.selects.is_empty()) => {
+                self.resolve_hier_name(h).into_owned()
+            }
+            ExprKind::StringLiteral(s) => s.clone(),
+            _ => return None,
+        };
+        let top = &self.module.name;
+        if raw == *top || raw.is_empty() {
+            return Some(String::new());
+        }
+        let top_prefix = format!("{top}.");
+        let cand = raw.strip_prefix(&top_prefix).unwrap_or(&raw);
+        if self.module.instances.iter().any(|i| i.path == cand) {
+            return Some(cand.to_string());
+        }
+        let cur = self.current_interactive_scope_rel();
+        if !cur.is_empty() {
+            let nested = format!("{cur}.{cand}");
+            if self.module.instances.iter().any(|i| i.path == nested) {
+                return Some(nested);
+            }
+        }
+        None
+    }
+
+    fn full_scope_display(&self, rel: &str) -> String {
+        if rel.is_empty() {
+            self.module.name.clone()
+        } else {
+            format!("{}.{}", self.module.name, rel)
+        }
+    }
+
+    /// §21.2 / IEEE 1364 §17.5 (#1839): `$scope(hierarchical_name)` sets the
+    /// current interactive scope for `$showscopes`, `$showvars`, and `$list`.
+    fn exec_scope_task(&mut self, args: &[Expression]) {
+        if let Some(arg) = args.first()
+            && let Some(rel) = self.resolve_scope_arg_rel(arg)
+        {
+            self.interactive_scope = Some(rel);
+        }
+    }
+
+    /// §21.2.3 (#1839): `$showscopes` / `$showscopes(n)` lists child scopes
+    /// (or all descendant scopes when `n != 0`) below the current scope.
+    fn exec_showscopes_task(&mut self, args: &[Expression]) {
+        let recursive = args
+            .first()
+            .map(|a| self.eval_expr(a).to_i64().unwrap_or(0) != 0)
+            .unwrap_or(false);
+        let cur_rel = self.current_interactive_scope_rel();
+        let cur_full = self.full_scope_display(&cur_rel);
+        let mut lines: Vec<(String, String)> = Vec::new();
+        if recursive {
+            let cur_def = if cur_rel.is_empty() {
+                self.module.name.clone()
+            } else {
+                self.module
+                    .instances
+                    .iter()
+                    .find(|i| i.path == cur_rel)
+                    .map(|i| i.def_name.to_string())
+                    .unwrap_or_else(|| self.module.name.clone())
+            };
+            lines.push((cur_full.clone(), format!("module {} {}", cur_def, cur_full)));
+        }
+        let prefix = if cur_rel.is_empty() {
+            String::new()
+        } else {
+            format!("{cur_rel}.")
+        };
+        for inst in &self.module.instances {
+            let matches = if recursive {
+                cur_rel.is_empty() || inst.path.starts_with(&prefix)
+            } else {
+                inst.parent == cur_rel
+            };
+            if matches {
+                let full = self.full_scope_display(&inst.path);
+                lines.push((
+                    full.clone(),
+                    format!("module {} {}", inst.def_name, full),
+                ));
+            }
+        }
+        lines.sort_by(|a, b| a.0.cmp(&b.0));
+        for (_, line) in lines {
+            self.record_output(line.clone());
+            self.stdout_writeln(&line);
+        }
+    }
+
+    fn dump_scope_vars(&mut self, scope_rel: &str) {
+        let prefix = if scope_rel.is_empty() {
+            String::new()
+        } else {
+            format!("{scope_rel}.")
+        };
+        let mut rows: Vec<(String, String)> = Vec::new();
+        let n = self.signal_table.len();
+        for id in 0..n {
+            let nm = self.name_for_id(id);
+            if nm.starts_with("__") || nm.contains(".__") {
+                continue;
+            }
+            let local_tail = if prefix.is_empty() {
+                if nm.contains('.') {
+                    continue;
+                }
+                nm
+            } else {
+                let Some(rest) = nm.strip_prefix(&prefix) else {
+                    continue;
+                };
+                if rest.contains('.') {
+                    continue;
+                }
+                rest
+            };
+            let kind = if self.module.nets.contains(nm) {
+                "wire"
+            } else {
+                "reg"
+            };
+            let val = &self.signal_table[id];
+            let w = val.width;
+            let full = self.full_scope_display(nm);
+            let vstr = if val.is_real {
+                format!("{}", val.to_f64())
+            } else if w <= 1 {
+                val.to_bin_string()
+            } else {
+                format!("{}'b{}", w, val.to_bin_string())
+            };
+            let line = if w > 1 {
+                format!("{} ({} [{}:0]) = {}", full, kind, w - 1, vstr)
+            } else {
+                format!("{} ({}) = {}", full, kind, vstr)
+            };
+            rows.push((local_tail.to_string(), line));
+        }
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        for (_, line) in rows {
+            self.record_output(line.clone());
+            self.stdout_writeln(&line);
+        }
+    }
+
+    /// §21.2.1 (#1839): `$showvars` / `$showvars(list_of_variables_or_scopes)`
+    /// prints the current value of every signal in the current scope, or of
+    /// each specified variable or scope subtree.
+    fn exec_showvars_task(&mut self, args: &[Expression]) {
+        if args.is_empty() {
+            let scope_rel = self.current_interactive_scope_rel();
+            self.dump_scope_vars(&scope_rel);
+            return;
+        }
+        for arg in args {
+            if let Some(rel) = self.resolve_scope_arg_rel(arg) {
+                self.dump_scope_vars(&rel);
+                continue;
+            }
+            let name = match &arg.kind {
+                ExprKind::Ident(h) => self.resolve_hier_name(h).into_owned(),
+                _ => self.flat_member_name(arg).unwrap_or_default(),
+            };
+            let val = self.eval_expr(arg);
+            let kind = if self.module.nets.contains(name.as_str()) {
+                "wire"
+            } else {
+                "reg"
+            };
+            let w = val.width;
+            let vstr = if val.is_real {
+                format!("{}", val.to_f64())
+            } else if w <= 1 {
+                val.to_bin_string()
+            } else {
+                format!("{}'b{}", w, val.to_bin_string())
+            };
+            let full = self.full_scope_display(
+                name.strip_prefix(&format!("{}.", self.module.name))
+                    .unwrap_or(&name),
+            );
+            let line = if w > 1 {
+                format!("{} ({} [{}:0]) = {}", full, kind, w - 1, vstr)
+            } else {
+                format!("{} ({}) = {}", full, kind, vstr)
+            };
+            self.record_output(line.clone());
+            self.stdout_writeln(&line);
+        }
+    }
+
+    /// IEEE 1364 §17.5 (#1839): `$list` / `$list(scope)` prints the module
+    /// definition and scope summary for the current or named scope.
+    fn exec_list_task(&mut self, args: &[Expression]) {
+        let rel = args
+            .first()
+            .and_then(|a| self.resolve_scope_arg_rel(a))
+            .unwrap_or_else(|| self.current_interactive_scope_rel());
+        let full = self.full_scope_display(&rel);
+        let def = if rel.is_empty() {
+            self.module.name.clone()
+        } else {
+            self.module
+                .instances
+                .iter()
+                .find(|i| i.path == rel)
+                .map(|i| i.def_name.to_string())
+                .unwrap_or_else(|| self.module.name.clone())
+        };
+        let line = format!("module {} ({})", def, full);
+        self.record_output(line.clone());
+        self.stdout_writeln(&line);
     }
 }

@@ -27,20 +27,49 @@ impl Simulator {
         (self.aggregate_type_work[0].get(), self.aggregate_type_work[1].get())
     }
 
+    /// Deterministic specialization-caching work counters:
+    /// (runtime lexer/parser calls in `fold_const_spec_text`,
+    ///  uncached `canonicalize_spec_sig` calls,
+    ///  design-wide `handle_member_types` clones).
+    pub fn spec_opt_work_counters(&self) -> (u64, u64, u64) {
+        (
+            self.spec_opt_work[0].get(),
+            self.spec_opt_work[1].get(),
+            self.spec_opt_work[2].get(),
+        )
+    }
+
     /// Deterministic §23.10 work: the parameter-table rows read or copied to
     /// size declarations in their instance scopes.
     pub fn decl_param_rows(&self) -> u64 {
         self.decl_param_rows.get()
     }
 
+    /// Deterministic §8.25 work (#1734): total parameter-table rows cloned by
+    /// whole-table copies of `self.module.parameters`.
+    pub fn param_table_rows_copied(&self) -> u64 {
+        self.param_table_rows_copied.get()
+    }
+
+    /// Clone `self.module.parameters` while recording the table size in
+    /// [`Self::param_table_rows_copied`].
+    pub(super) fn copy_param_table(&self) -> HashMap<String, Value> {
+        self.param_table_rows_copied.set(
+            self.param_table_rows_copied
+                .get()
+                .saturating_add(self.module.parameters.len() as u64),
+        );
+        self.module.parameters.clone()
+    }
+
     pub fn get_signal(&self, name: &str) -> Option<&Value> {
         if let Some(&id) = self.signal_name_to_id.get(name) {
             return Some(&self.signal_table[id]);
         }
-        if !self.assoc_tables.is_empty()
+        if self.has_any_assoc_tables()
             && name.ends_with(']')
             && let Some((base, rest)) = name.rsplit_once('[')
-            && let Some(table) = self.assoc_tables.get(base)
+            && let Some(table) = self.assoc_table(base)
         {
             let canon = &rest[..rest.len() - 1];
             if let Some((_, super::assoc_store::AssocEntry::Scalar(v))) = table
@@ -51,7 +80,7 @@ impl Simulator {
                 return Some(v);
             }
         }
-        self.signals.get(name)
+        self.sig_get(name)
     }
 
     /// Read a signal or unpacked array cell by name, returning an owned `Value`
@@ -73,17 +102,21 @@ impl Simulator {
                 self.signal_table[id].clone()
             });
         }
-        if !self.assoc_tables.is_empty()
+        if self.has_any_assoc_tables()
             && name.ends_with(']')
             && let Some((base, rest)) = name.rsplit_once('[')
-            && self.assoc_tables.contains_key(base)
+            && self.assoc_table_contains(base)
         {
             let canon = &rest[..rest.len() - 1];
             if let Some(v) = self.assoc_get_by_canon(base, canon) {
                 return Some(v);
             }
         }
-        self.signals.get(name).cloned()
+        if let Some((h, slot)) = self.parse_class_seq_size(name) {
+            let len = self.heap[h].as_deref().map_or(0, |i| i.seq_len(slot) as u64);
+            return Some(Self::int_count(len));
+        }
+        self.sig_get(name).cloned()
     }
 
     // ---- assertion + coverage accessors (for regression tests + tools) ----
@@ -165,10 +198,10 @@ impl Simulator {
             return;
         }
         if let Some(w) = self.widths.get(name) {
-            self.signals.insert(name.to_string(), val.resize(*w));
+            self.sig_insert(name.to_string(), val.resize(*w));
         } else {
             self.widths.insert(name.to_string(), val.width);
-            self.signals.insert(name.to_string(), val);
+            self.sig_insert(name.to_string(), val);
         }
     }
 }

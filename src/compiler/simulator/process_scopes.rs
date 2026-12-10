@@ -1707,6 +1707,67 @@ impl Simulator {
         !decls.is_empty()
     }
 
+    /// Does `e` reference `process::self()` or `std::process::self()`, which
+    /// requires a running process handle (§9.7)?
+    fn expr_uses_process_self(e: &Expression) -> bool {
+        fn ends_with_process(expr: &Expression) -> bool {
+            match &expr.kind {
+                ExprKind::Ident(h) => h.path.last().is_some_and(|s| s.name.name == "process"),
+                ExprKind::MemberAccess { member, .. } => member.name == "process",
+                _ => false,
+            }
+        }
+        match &e.kind {
+            ExprKind::Ident(h) => {
+                h.path
+                    .windows(2)
+                    .any(|w| w[0].name.name == "process" && w[1].name.name == "self")
+                    || h.path
+                        .iter()
+                        .any(|seg| seg.selects.iter().any(Self::expr_uses_process_self))
+            }
+            ExprKind::MemberAccess { expr, member } => {
+                (member.name == "self" && ends_with_process(expr))
+                    || Self::expr_uses_process_self(expr)
+            }
+            ExprKind::Call { func, args } => {
+                Self::expr_uses_process_self(func)
+                    || args.iter().any(Self::expr_uses_process_self)
+            }
+            ExprKind::Paren(x) | ExprKind::Unary { operand: x, .. } => {
+                Self::expr_uses_process_self(x)
+            }
+            ExprKind::Binary { left, right, .. } => {
+                Self::expr_uses_process_self(left) || Self::expr_uses_process_self(right)
+            }
+            ExprKind::Conditional {
+                condition,
+                then_expr,
+                else_expr,
+            } => {
+                Self::expr_uses_process_self(condition)
+                    || Self::expr_uses_process_self(then_expr)
+                    || Self::expr_uses_process_self(else_expr)
+            }
+            ExprKind::Concatenation(xs) => xs.iter().any(Self::expr_uses_process_self),
+            ExprKind::Replication { count, exprs } => {
+                Self::expr_uses_process_self(count)
+                    || exprs.iter().any(Self::expr_uses_process_self)
+            }
+            ExprKind::Index { expr, index } => {
+                Self::expr_uses_process_self(expr) || Self::expr_uses_process_self(index)
+            }
+            ExprKind::RangeSelect {
+                expr, left, right, ..
+            } => {
+                Self::expr_uses_process_self(expr)
+                    || Self::expr_uses_process_self(left)
+                    || Self::expr_uses_process_self(right)
+            }
+            _ => false,
+        }
+    }
+
     /// Is `e` built from literals and variable reads alone (no call)?
     pub(super) fn init_is_plain(e: &Expression) -> bool {
         match &e.kind {
@@ -1779,13 +1840,15 @@ impl Simulator {
                 // `static`.
                 let explicit = matches!(lifetime, Some(crate::ast::types::Lifetime::Static));
                 if !matches!(lifetime, Some(crate::ast::types::Lifetime::Automatic)) {
-                    // An initializer that calls something (`process::self()`,
-                    // `new`) runs where the block first reaches it.
+                    // §6.21 (#1760): hoist explicit static initializers
+                    // (including function calls and `new`) to run before any
+                    // `initial` or `always` procedure starts; only
+                    // `process::self()` requires an active process handle.
                     let ds: Vec<VarDeclarator> = declarators
                         .iter()
                         .filter(|d| match &d.init {
                             None => true,
-                            Some(e) => explicit && Self::init_is_plain(e),
+                            Some(e) => explicit && !Self::expr_uses_process_self(e),
                         })
                         .cloned()
                         .collect();
@@ -2070,6 +2133,23 @@ impl Simulator {
         }
     }
 
+    /// Cached `Arc<[Statement]>` form of `pc.pushed_body(body, resume_at)`
+    /// (`#delay body` / `@(ev) body` / `wait(cond) body`): shares a single
+    /// 1-element continuation frame in `blocking_cont_cache` instead of
+    /// deep-cloning `body` on every suspension (#1719).
+    pub(super) fn pushed_body_cached(
+        &mut self,
+        pc: &ProcCont,
+        body: &Statement,
+        resume_at: usize,
+    ) -> ProcCont {
+        if matches!(body.kind, StatementKind::Null) {
+            return pc.pushed_body(body, resume_at);
+        }
+        let frame = self.blocking_cont_frame(&pc.stmts, body, 11, std::slice::from_ref(body));
+        pc.pushed_frame(frame, resume_at)
+    }
+
     /// §6.21: open the scope of a block whose statements are `stmts`. Its
     /// declarations land in the enclosing call frame under their bare names
     /// (and collections in `local_dyn`), so record what they will shadow.
@@ -2167,11 +2247,11 @@ impl Simulator {
                 }
                 let type_changes = match self.module.var_decl_types.get(nm) {
                     Some(old) => !Self::dt_trivially_equal(old, data_type),
-                    None => self.widths.contains_key(nm),
+                    None => self.width_contains_key(nm),
                 };
                 if type_changes {
                     sv.declarations.push(DeclShadow {
-                        width: self.widths.get(nm).copied(),
+                        width: self.width_get(nm),
                         signed: self.signed_signals.contains(nm),
                         real: self.real_signals.contains(nm),
                         string: self.string_signals.contains(nm),
@@ -3349,7 +3429,9 @@ impl Simulator {
                         let cached = self.forever_sens_cache.get(&key).cloned();
                         let (resolved, is_clk_ev) = match cached {
                             Some(c) => c,
-                            None if self.event_needs_indexed_class_waiter(event) => {
+                            None if self.event_needs_indexed_class_waiter(event)
+                                || self.event_control_event_key(event).is_some() =>
+                            {
                                 (Vec::new(), false)
                             }
                             None => {
@@ -3578,7 +3660,7 @@ impl Simulator {
         // source spelling (`list.contents`). Resolve that store before
         // looking up the last index, including for a class-handle formal.
         if let Some(n) = self.expr_assoc_name(base) {
-            if self.module.dynamic_arrays.contains(&n) {
+            if self.has_dynamic_array(&n) {
                 return Some(self.get_queue_size(&n) as i64 - 1);
             }
         }
@@ -3586,10 +3668,10 @@ impl Simulator {
             ExprKind::Ident(h) => Some(self.resolve_hier_name(h)),
             _ => self.flat_member_name(base).map(std::borrow::Cow::Owned),
         }?;
-        if self.module.dynamic_arrays.contains(&*n) {
+        if self.has_dynamic_array(&*n) {
             Some(self.get_queue_size(&n) as i64 - 1)
         } else {
-            self.module.arrays.get(&*n).map(|&(_, hi, _)| hi)
+            self.array_bounds_opt(&*n).map(|(_, hi, _)| hi)
         }
     }
 
@@ -4061,7 +4143,7 @@ impl Simulator {
                 .flatten()
                 .and_then(|h| self.heap.get(h))
                 .and_then(|o| o.as_ref())
-                .is_some_and(|o| o.properties.contains_key(name))
+                .is_some_and(|o| o.contains_prop(name))
     }
 
     /// §8.4: in a method, a target rooted at a property of `this` (`s.f <=
@@ -4077,7 +4159,7 @@ impl Simulator {
                 .last()
                 .copied()
                 .flatten()
-                .and_then(|th| self.heap.get(th)?.as_ref().map(|i| i.class_name.clone()))
+                .and_then(|th| self.heap.get(th)?.as_ref().map(|i| i.class_name.to_string()))
                 .is_some_and(|cn| self.class_vif_decl(&cn, name).is_some())
     }
 
@@ -4170,12 +4252,12 @@ impl Simulator {
                     // `module.arrays`, which is why assoc was always correct).
                     // Static arrays keep the fast path: their element ids ARE
                     // what comb readers depend on.
-                    if self.module.dynamic_arrays.contains(&*name)
-                        || self.module.queue_vars.contains(&*name)
+                    if self.has_dynamic_array(&*name)
+                        || self.has_queue_var(&*name)
                     {
                         return None;
                     }
-                    if self.module.arrays.contains_key(&*name) {
+                    if self.has_array_entry(&*name) {
                         // `$` here is the collection's last index (§11.4.12);
                         // without the bound it evaluates to u64::MAX and the
                         // element lookup misses, silently dropping the write.
@@ -4256,7 +4338,7 @@ impl Simulator {
                                 .heap
                                 .get(this_h)
                                 .and_then(|o| o.as_ref())
-                                .map(|i| i.class_name.clone());
+                                .map(|i| i.class_name.to_string());
                             let is_vif = cls_name
                                 .as_ref()
                                 .is_some_and(|cn| self.class_vif_decl(cn, prop).is_some());
@@ -4298,9 +4380,9 @@ impl Simulator {
                         let name = self.resolve_hier_name(h).into_owned();
                         let scoped = self.hint_scoped(&name);
                         [Some(name), scoped].into_iter().flatten().any(|n| {
-                            self.module.dynamic_arrays.contains(&n)
-                                || self.module.queue_vars.contains(&n)
-                                || self.module.associative_arrays.contains_key(&n)
+                            self.has_dynamic_array(&n)
+                                || self.has_queue_var(&n)
+                                || self.has_assoc_entry(&n)
                         })
                     }
                     _ => true,
@@ -4387,6 +4469,7 @@ impl Simulator {
                 static_key: key,
                 static_slice: Some((dst as u32, src as u32, len as u32)),
                 this_handle: None,
+                class_context: None,
             },
             delay,
         );
@@ -4412,10 +4495,10 @@ impl Simulator {
             return false;
         }
         let name = self.resolve_hier_name(hier);
-        if self.module.arrays.contains_key(&*name)
-            || self.module.queue_vars.contains(&*name)
-            || self.module.dynamic_arrays.contains(&*name)
-            || self.module.associative_arrays.contains_key(&*name)
+        if self.has_array_entry(&*name)
+            || self.has_queue_var(&*name)
+            || self.has_dynamic_array(&*name)
+            || self.has_assoc_entry(&*name)
         {
             return false;
         }
@@ -4446,7 +4529,10 @@ impl Simulator {
         if low.saturating_add(elem_width as usize) > self.signal_widths[id] as usize {
             return true;
         }
-        let piece = val.resize_for_assign(elem_width);
+        let mut piece = val.resize_for_assign(elem_width);
+        if self.signal_two_state.get(id).copied().unwrap_or(false) && piece.has_xz() {
+            piece = piece.to_two_state();
+        }
         if let Some(entry_index) = self.nba_fast_index.get(id) {
             self.nba_fast[entry_index]
                 .value
@@ -4498,7 +4584,13 @@ impl Simulator {
                 if let Some(h) = entry.this_handle {
                     self.this_stack.push(Some(h));
                 }
+                if let Some(ref cls) = entry.class_context {
+                    self.class_context_stack.push(Some(cls.clone()));
+                }
                 self.partial_nba_signal_ids(lhs, &mut ids);
+                if entry.class_context.is_some() {
+                    self.class_context_stack.pop();
+                }
                 if entry.this_handle.is_some() {
                     self.this_stack.pop();
                 }
@@ -4707,7 +4799,7 @@ impl Simulator {
                 .heap
                 .get(this_h)
                 .and_then(|o| o.as_ref())
-                .map(|i| i.class_name.clone());
+                .map(|i| i.class_name.to_string());
             if cls_name
                 .as_ref()
                 .is_some_and(|cn| self.class_vif_decl(cn, head).is_some())
@@ -4865,6 +4957,9 @@ impl Simulator {
                 if let Some(h) = entry.this_handle {
                     self.this_stack.push(Some(h));
                 }
+                if let Some(ref cls) = entry.class_context {
+                    self.class_context_stack.push(Some(cls.clone()));
+                }
                 // The frame declares the root's class (its declared one, else
                 // the object's own), so a member write resolves without
                 // whichever call frame the event loop still holds (#613).
@@ -4873,7 +4968,7 @@ impl Simulator {
                         val.to_u64()
                             .and_then(|h| self.heap.get(h as usize))
                             .and_then(|o| o.as_ref())
-                            .map(|o| o.class_name.clone())
+                            .map(|o| o.class_name.to_string())
                     });
                     let mut frame: HashMap<String, Value> = HashMap::default();
                     let mut types = self.take_pooled_types();
@@ -4905,6 +5000,9 @@ impl Simulator {
                 if pushed_root {
                     self.pop_local_frame();
                 }
+                if entry.class_context.is_some() {
+                    self.class_context_stack.pop();
+                }
                 if entry.this_handle.is_some() {
                     self.this_stack.pop();
                 }
@@ -4916,7 +5014,11 @@ impl Simulator {
         if !self.pending_nba_triggers.is_empty() {
             let evs = std::mem::take(&mut self.pending_nba_triggers);
             for ev in evs {
-                self.fire_named_event(&ev);
+                if let Some(canon) = ev.strip_prefix('\x05') {
+                    self.fire_canon_event(canon);
+                } else {
+                    self.fire_named_event(&ev);
+                }
             }
         }
         if !self.pending_nba_instance_triggers.is_empty() {
@@ -4936,7 +5038,8 @@ impl Simulator {
     pub(super) fn fit_value_to_signal(&self, id: usize, val: &Value) -> Value {
         let width = self.signal_widths[id];
         if self.signal_real[id] {
-            let mut r = if self.shortreal_signals.contains(&id) {
+            let mut r = if !self.shortreal_signals.is_empty() && self.shortreal_signals.contains(&id)
+            {
                 Value::from_f64(val.to_f64() as f32 as f64)
             } else if val.is_real {
                 val.clone()
@@ -4957,6 +5060,16 @@ impl Simulator {
         // placeholder. Resizing to it truncates from the TOP, which for a
         // packed string means losing the FRONT of the text.
         if self.signal_is_string.get(id).copied().unwrap_or(false) && !val.is_real {
+            return val.clone();
+        }
+        // So does a `string` member cell of an unpacked struct.
+        if width == super::string_members::STRING_CELL_WIDTH
+            && val.width > width
+            && self
+                .id_to_name
+                .get(id)
+                .is_some_and(|n| self.member_text_overflows(n, width, val))
+        {
             return val.clone();
         }
         let mut v = if val.is_real {
@@ -5137,16 +5250,23 @@ impl Simulator {
     /// A driver that evaluates to zero delay belongs to Active (§4.4.2).
     /// Deliver its edges before an inactive continuation or NBA can observe
     /// the old net or change the values an edge-sensitive process samples.
-    pub(super) fn drain_active_driver_updates(&mut self) {
-        if self.delayed_updates.is_empty() {
-            return;
+    /// Current-slot VPI puts (§38.34) also mature before Inactive.
+    /// Returns whether a VPI put matured.
+    pub(super) fn drain_active_delayed_updates(&mut self) -> bool {
+        if self.delayed_updates.is_empty() && self.vpi_puts.is_empty() {
+            return false;
         }
         let was_in_edge_cont = self.in_edge_cont;
         self.in_edge_cont = true;
-        if self.apply_due_delayed_now() {
+        let vpi_applied = !self.vpi_puts.is_empty() && self.apply_due_vpi_puts();
+        if vpi_applied {
+            self.settle_combinatorial();
+        }
+        if self.apply_due_delayed_now() || vpi_applied {
             self.drain_edge_exec_rescan();
         }
         self.in_edge_cont = was_in_edge_cont;
+        vpi_applied
     }
 
     /// Get the next time a delayed update is due (for time advancement).
@@ -5165,12 +5285,16 @@ impl Simulator {
         }
     }
 
-    /// Next scheduler-visible timer: a VPI simulation-time callback (see
-    /// `next_vpi_cb_time`) or a time-based timing-check deadline.
+    /// Next scheduler-visible deadline from VPI or a timing check.
     pub(super) fn next_timer_time(&self) -> Option<u64> {
-        match (self.next_vpi_cb_time(), self.next_timing_timer()) {
+        let timer = match (self.next_vpi_cb_time(), self.next_timing_timer()) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
+        };
+        if self.vpi_puts.is_empty() {
+            timer
+        } else {
+            timer.into_iter().chain(self.next_vpi_put_time()).min()
         }
     }
 

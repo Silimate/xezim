@@ -216,170 +216,62 @@ impl<V> ClassSlotMap<V> {
     }
 }
 
-/// The metadata tables that accept owned collection names. This list
-/// drives both direct teardown lookups and reconstruction on restore.
-macro_rules! class_metadata_fields {
-    ($visit:ident) => {
-        $visit! {
-            ModuleArrays => module.arrays; keys,
-            ModuleArrays2d => module.arrays_2d; keys,
-            ModuleArraysNd => module.arrays_nd; keys,
-            ModuleAssociativeArrays => module.associative_arrays; keys,
-            ModuleAssocElemWidths => module.assoc_elem_widths; keys,
-            ModuleAssocIndexWidths => module.assoc_index_widths; keys,
-            ModuleAssocKeyStructTypes => module.assoc_key_struct_types; keys,
-            ModuleAssocKeyTypeNames => module.assoc_key_type_names; keys,
-            ModuleAssocDefaults => module.assoc_defaults; keys,
-            ModuleWildcardAssocArrays => module.wildcard_assoc_arrays; iter,
-            ModuleQueueMaxSizes => module.queue_max_sizes; keys,
-            ModuleVarDeclTypes => module.var_decl_types; keys,
-            ModulePackedFullDims => module.packed_full_dims; keys,
-            ModulePackedStructFields => module.packed_struct_fields; keys,
-            ModulePackedSignalElemWidths => module.packed_signal_elem_widths; keys,
-            ModuleCollShapes => module.coll_shapes; keys,
-            ModuleArrayElemClass => module.array_elem_class; keys,
-            ModuleUnpackedDeclDims => module.unpacked_decl_dims; keys,
-            ModuleAscendingPacked => module.ascending_packed; keys,
-            ModuleStructMembers => module.struct_members; keys,
-            ModuleClassTypeArgs => module.class_type_args; keys,
-            ModuleDynamicArrays => module.dynamic_arrays; iter,
-            ModuleDescendingArrays => module.descending_arrays; iter,
-            ModuleQueueVars => module.queue_vars; iter,
-            ModuleStringSignals => module.string_signals; iter,
-            ModuleTwoStateSignals => module.two_state_signals; iter,
-            VarClassTypes => var_class_types; keys,
-            VarTypedefTypes => var_typedef_types; keys,
-            VarContainerTypes => var_container_types; keys,
-            VarTypeArgs => var_type_args; keys,
-            ClassAssocDefaults => class_assoc_defaults; keys,
-            DynamicAssocDims => dynamic_assoc_dims; keys,
-            LocalCollShapes => local_coll_shapes; keys,
-            LocalCollElems => local_coll_elems; keys,
-            ActiveUnionTag => active_union_tag; keys,
-            TaggedUnionStrings => tagged_union_strings; keys,
-            AssocTables => assoc_tables; keys,
-            QueueElemIds => queue_elem_ids; keys,
-            MixedLocalTwoState => mixed_local_two_state; keys,
-            RandRanges => rand_ranges; keys,
-            RandElemRanges => rand_elem_ranges; keys,
-            StaticStructHolders => static_struct_holders; keys,
-            SignedSignals => signed_signals; iter,
-            StringSignals => string_signals; iter,
-            RealSignals => real_signals; iter,
-            MultiDimArrayNames => multi_dim_array_names; iter,
-            ArrayLocalPackedDims => array_local_packed_dims; iter,
-            AssocElemColls => assoc_elem_colls; iter,
-            SignedClassColls => signed_class_colls; iter,
-            MixedPackedVars => mixed_packed_vars; iter,
-            StaticStructNames => static_struct_names; iter,
-        }
+/// Every global table that can hold metadata of an owned collection row
+/// (`<handle>#...`, `@...`), as `maps!(...)` and `sets!(...)` invocations.
+macro_rules! owned_metadata_tables {
+    ($maps:ident, $sets:ident) => {
+        $maps!(
+            module.arrays,
+            module.arrays_2d,
+            module.arrays_nd,
+            module.associative_arrays,
+            module.assoc_elem_widths,
+            module.assoc_index_widths,
+            module.assoc_key_struct_types,
+            module.assoc_key_type_names,
+            module.assoc_defaults,
+            module.queue_max_sizes,
+            module.var_decl_types,
+            module.packed_full_dims,
+            module.packed_struct_fields,
+            module.packed_signal_elem_widths,
+            module.array_elem_class,
+            module.unpacked_decl_dims,
+            module.struct_members,
+            var_class_types,
+            var_typedef_types,
+            var_container_types,
+            var_type_args,
+            class_assoc_defaults,
+            dynamic_assoc_dims,
+            local_coll_shapes,
+            local_coll_elems,
+            active_union_tag,
+            tagged_union_strings,
+            assoc_tables,
+            queue_elem_ids,
+            mixed_local_two_state,
+        );
+        $sets!(
+            module.wildcard_assoc_arrays,
+            module.dynamic_arrays,
+            module.descending_arrays,
+            module.queue_vars,
+            module.string_signals,
+            module.two_state_signals,
+            signed_signals,
+            string_signals,
+            real_signals,
+            multi_dim_array_names,
+            array_local_packed_dims,
+            assoc_elem_colls,
+            signed_class_colls,
+            mixed_packed_vars,
+        );
     };
-}
-
-macro_rules! define_metadata_fields {
-    ($($kind:ident => $($field:ident).+; $iter:ident,)*) => {
-        #[derive(Clone, Copy)]
-        pub(super) enum ClassMetadataField {
-            $($kind,)*
-        }
-    };
-}
-
-class_metadata_fields!(define_metadata_fields);
-
-impl ClassMetadataField {
-    #[allow(non_upper_case_globals)]
-    pub(super) const fn named(path: &str) -> Self {
-        macro_rules! visit {
-            ($($kind:ident => $first:ident$(.$field:ident)*; $iter:ident,)*) => {{
-                $(const $kind: &[u8] = concat!(
-                    stringify!($first) $(, ".", stringify!($field))*
-                ).as_bytes();)*
-                match path.as_bytes() {
-                    $($kind => Self::$kind,)*
-                    _ => panic!("class metadata field is not registered"),
-                }
-            }};
-        }
-        class_metadata_fields!(visit)
-    }
-
-    fn bit(self) -> u64 {
-        1u64 << self as u64
-    }
-}
-
-#[derive(Default)]
-pub(super) struct ClassMetadataKeys {
-    /// Each per-owner name has one bit for each table that holds it.
-    owners: HashMap<StorageOwner, HashMap<String, u64>>,
-}
-
-impl ClassMetadataKeys {
-    pub(super) fn record<K: AsRef<str>>(&mut self, field: ClassMetadataField, key: K) -> K {
-        let name = key.as_ref();
-        if let Some(owner) = StorageOwner::of(name) {
-            let names = self.owners.entry(owner).or_default();
-            if let Some(bits) = names.get_mut(name) {
-                *bits |= field.bit();
-            } else {
-                names.insert(name.to_owned(), field.bit());
-            }
-        }
-        key
-    }
-
-    pub(super) fn forget<K: AsRef<str>>(&mut self, field: ClassMetadataField, key: K) -> K {
-        let name = key.as_ref();
-        if let Some(owner) = StorageOwner::of(name)
-            && let std::collections::hash_map::Entry::Occupied(mut entry) = self.owners.entry(owner)
-        {
-            let names = entry.get_mut();
-            if let Some(bits) = names.get_mut(name) {
-                *bits &= !field.bit();
-                if *bits == 0 {
-                    names.remove(name);
-                }
-            }
-            if names.is_empty() {
-                entry.remove();
-            }
-        }
-        key
-    }
 }
 
 impl Simulator {
-    /// The index is derived from the restored tables, so old checkpoints
-    /// keep the same representation.
-    pub(super) fn rebuild_class_metadata_keys(&mut self) {
-        self.class_metadata_keys = self.collect_class_metadata_keys();
-    }
-
-    #[cfg(test)]
-    pub(super) fn class_metadata_keys_are_current(&self) -> bool {
-        self.class_metadata_keys.owners == self.collect_class_metadata_keys().owners
-    }
-
-    pub(super) fn release_owned_metadata(&mut self, owner: StorageOwner) {
-        if let Some(names) = self.class_metadata_keys.owners.remove(&owner) {
-            self.remove_indexed_metadata(names);
-        }
-    }
-
-    fn remove_indexed_metadata(&mut self, names: impl IntoIterator<Item = (String, u64)>) {
-        for (name, bits) in names {
-            macro_rules! remove {
-                ($($kind:ident => $first:ident$(.$field:ident)*; $iter:ident,)*) => {
-                    $(if bits & ClassMetadataField::$kind.bit() != 0 {
-                        self.$first$(.$field)*.remove(name.as_str());
-                    })*
-                };
-            }
-            class_metadata_fields!(remove);
-        }
-    }
-
     /// Drop every runtime registration underneath a deleted associative row.
     pub(super) fn release_owned_collection_rows(
         &mut self,
@@ -388,39 +280,143 @@ impl Simulator {
     ) {
         self.signals.release_matching_storage(owner, &discard);
         self.widths.release_matching_storage(owner, &discard);
-        let Some(names) = self.class_metadata_keys.owners.get_mut(&owner) else {
-            return;
-        };
-        let removed: Vec<_> = names.extract_if(|name, _| discard(name)).collect();
-        if names.is_empty() {
-            self.class_metadata_keys.owners.remove(&owner);
-        }
-        self.remove_indexed_metadata(removed);
+        self.prune_owned_metadata(&discard);
     }
 
-    pub(super) fn replace_rand_ranges(&mut self, ranges: HashMap<String, Vec<(i128, i128)>>) {
-        for name in self.rand_ranges.keys() {
-            self.class_metadata_keys
-                .forget(ClassMetadataField::RandRanges, name);
-        }
-        for name in ranges.keys() {
-            self.class_metadata_keys
-                .record(ClassMetadataField::RandRanges, name);
-        }
-        self.rand_ranges = ranges;
-    }
-
-    fn collect_class_metadata_keys(&self) -> ClassMetadataKeys {
-        let mut index = ClassMetadataKeys::default();
-        macro_rules! visit {
-            ($($kind:ident => $first:ident$(.$field:ident)*; $iter:ident,)*) => {
-                $(for name in self.$first$(.$field)*.$iter() {
-                    index.record(ClassMetadataField::$kind, name);
+    pub(super) fn prune_owned_metadata(&mut self, mut discard: impl FnMut(&str) -> bool) {
+        macro_rules! prune_maps {
+            ($($first:ident$(.$field:ident)*),* $(,)?) => {
+                $(if !self.$first$(.$field)*.is_empty() {
+                    self.$first$(.$field)*.retain(|k, _| !discard(k));
                 })*
             };
         }
-        class_metadata_fields!(visit);
-        index
+        macro_rules! prune_sets {
+            ($($first:ident$(.$field:ident)*),* $(,)?) => {
+                $(if !self.$first$(.$field)*.is_empty() {
+                    self.$first$(.$field)*.retain(|k| !discard(k));
+                })*
+            };
+        }
+        owned_metadata_tables!(prune_maps, prune_sets);
+    }
+
+    /// Remove exactly `names` from every table `prune_owned_metadata`
+    /// scans: a hash removal per name and table, in time proportional to
+    /// the rows released rather than to the design.
+    pub(super) fn forget_owned_metadata_names(&mut self, names: &[String]) {
+        macro_rules! forget_maps {
+            ($($first:ident$(.$field:ident)*),* $(,)?) => {
+                $(if !self.$first$(.$field)*.is_empty() {
+                    for n in names {
+                        self.$first$(.$field)*.remove(n.as_str());
+                    }
+                })*
+            };
+        }
+        owned_metadata_tables!(forget_maps, forget_maps);
+    }
+
+    /// Debug check that a release by name left no metadata `discard` names.
+    #[cfg(debug_assertions)]
+    pub(super) fn debug_assert_owned_metadata_released(&self, discard: impl Fn(&str) -> bool) {
+        macro_rules! check_maps {
+            ($($first:ident$(.$field:ident)*),* $(,)?) => {
+                $(for k in self.$first$(.$field)*.keys() {
+                    assert!(
+                        !discard(k),
+                        "stale owned metadata {k:?} in {}",
+                        stringify!($first$(.$field)*)
+                    );
+                })*
+            };
+        }
+        macro_rules! check_sets {
+            ($($first:ident$(.$field:ident)*),* $(,)?) => {
+                $(for k in self.$first$(.$field)*.iter() {
+                    assert!(
+                        !discard(k),
+                        "stale owned metadata {k:?} in {}",
+                        stringify!($first$(.$field)*)
+                    );
+                })*
+            };
+        }
+        owned_metadata_tables!(check_maps, check_sets);
+    }
+
+    /// `root` and every row nested under it through associative compound
+    /// entries (`m[k]`, `m[k][j]`) or, below a dynamic array of associative
+    /// arrays, its live rows (`d[i]`), when those names are all the metadata
+    /// the rows can own: the collection `root` belongs to is a private local
+    /// declared with integral elements and associative dimensions (the
+    /// outermost may be dynamic). `None` for any other collection, whose
+    /// rows may own metadata under names this walk does not list.
+    pub(super) fn nested_assoc_row_names(&self, root: &str) -> Option<Vec<String>> {
+        use crate::ast::types::{DataType, UnpackedDimension};
+        let base = root.split_once('[').map_or(root, |(b, _)| b);
+        let integral = |n: &str| {
+            self.module.var_decl_types.get(n).is_some_and(|dt| {
+                matches!(
+                    self.resolve_dt_ref(dt),
+                    DataType::IntegerVector { .. } | DataType::IntegerAtom { .. }
+                )
+            })
+        };
+        if !base.starts_with('@')
+            || !integral(base)
+            || !self.local_coll_shapes.get(base).is_some_and(|s| {
+                s.dims.iter().enumerate().all(|(i, d)| {
+                    matches!(d, super::Dim::Assoc(_)) || (i == 0 && matches!(d, super::Dim::Dyn))
+                })
+            })
+        {
+            return None;
+        }
+        let mut out = Vec::new();
+        let mut work = vec![root.to_string()];
+        while let Some(n) = work.pop() {
+            let assoc_tail = self.dynamic_assoc_dims.get(&n).map(|t| {
+                t.iter()
+                    .all(|d| matches!(d, UnpackedDimension::Associative { .. }))
+            });
+            let dyn_root = assoc_tail.is_some() && self.has_dynamic_array(&n);
+            if out.len() >= 4096
+                || assoc_tail == Some(false)
+                || self.local_coll_shapes.get(&n).is_some_and(|s| {
+                    !s.dims.iter().enumerate().all(|(i, d)| {
+                        matches!(d, super::Dim::Assoc(_))
+                            || (i == 0 && dyn_root && matches!(d, super::Dim::Dyn))
+                    })
+                })
+                || self.local_coll_elems.contains_key(&n)
+                || self.assoc_elem_colls.contains(&n)
+                || self.module.arrays_2d.contains_key(&n)
+                || self.module.arrays_nd.contains_key(&n)
+                || (self.module.var_decl_types.contains_key(&n) && !integral(&n))
+            {
+                return None;
+            }
+            if dyn_root {
+                let size = self.get_queue_size(&n);
+                if size > 4096 {
+                    return None;
+                }
+                work.extend((0..size).map(|i| format!("{n}[{i}]")));
+            }
+            if let Some(t) = self.assoc_tables.get(&n) {
+                for e in t.entries.values() {
+                    if let super::assoc_store::AssocEntry::Compound(p) = e {
+                        if !Self::dyn_key_within(p, &n) {
+                            return None;
+                        }
+                        work.push(p.clone());
+                    }
+                }
+            }
+            out.push(n);
+        }
+        Some(out)
     }
 }
 
@@ -436,7 +432,8 @@ impl Simulator {
         let grown_signals = self
             .signals
             .len()
-            .saturating_sub(self.class_gc_live_signals);
+            .saturating_sub(self.class_gc_live_signals)
+            .saturating_add(self.class_gc_coll_elems);
         // A collection traces the previous survivors and the slots allocated
         // since, not every slot ever allocated, so its cost follows the live
         // objects plus the new ones and a fixed threshold stays linear over a
@@ -460,11 +457,8 @@ impl Simulator {
         // threshold like the allocation count does, not retry the root trace
         // at every time advance.
         self.class_gc_live_signals = self.signals.len();
-        let objects: Vec<usize> = self
-            .class_gc_survivors
-            .iter()
-            .copied()
-            .chain(self.class_gc_scan_from.max(1)..self.heap.len())
+        self.class_gc_coll_elems = 0;
+        let objects: Vec<usize> = (1..self.heap.len())
             .filter(|&h| self.heap[h].is_some())
             .collect();
         // No object, nothing to release: skip the trace of every root.
@@ -474,12 +468,12 @@ impl Simulator {
         let Ok(marked) = self.class_heap_mark() else {
             return;
         };
-        self.class_gc_scan_from = self.heap.len();
         let (live, dead_list): (Vec<usize>, Vec<usize>) =
             objects.into_iter().partition(|&h| marked.get(h));
         let released = self.release_class_storage(&dead_list);
         self.class_gc_live = live.len();
         self.class_gc_live_signals = self.signals.len();
+        self.class_gc_coll_elems = 0;
         self.class_gc_survivors = live;
         self.class_gc_released += released;
         self.class_gc_runs += 1;
@@ -536,7 +530,6 @@ impl Simulator {
             static_local_vars,
             join_waiters,
             await_waiters,
-            vm_regs,
             vm_ret_vals,
             foreach_arena,
             ts_regs,
@@ -614,6 +607,7 @@ impl Simulator {
             method_receiver_cache,
             cond_waiter_conditions,
         );
+        self.vm_regs.trace_active(&mut trace)?;
         for (_, value) in self.vc_saved.values() {
             trace.trace(value)?;
         }
@@ -807,15 +801,84 @@ impl Simulator {
     /// index used by sweep locates their sparse keys and dense runs.
     fn class_heap_mark(&self) -> Result<super::heap_trace::SlotBits, TraceError> {
         let mut trace = self.trace_class_runtime_roots()?;
+        let mut owner_assoc_defaults: HashMap<usize, Vec<&str>> = HashMap::default();
+        for name in self.class_assoc_defaults.keys() {
+            if let Some(h) = Self::class_storage_owner(name) {
+                owner_assoc_defaults.entry(h).or_default().push(name.as_str());
+            }
+        }
+        let mut owner_assoc_tables: HashMap<usize, Vec<&str>> = HashMap::default();
+        for name in self.assoc_tables.keys() {
+            if let Some(h) = Self::class_storage_owner(name) {
+                owner_assoc_tables.entry(h).or_default().push(name.as_str());
+            }
+        }
         let mut todo = Vec::new();
         trace.append_candidates(&mut todo);
         while let Some(handle) = todo.pop() {
             let Some(object) = self.heap.get(handle).and_then(Option::as_ref) else {
                 continue;
             };
-            for (property, value) in object.properties.iter() {
+            for (property, value) in object.iter_props() {
                 if !self.class_property_has_no_handles(handle, property) {
                     trace.trace_value(value)?;
+                }
+            }
+            if let (Some(layout), Some(colls)) =
+                (object.layout.as_deref(), object.collections.as_deref())
+            {
+                for (slot, coll) in colls.slots.iter().enumerate() {
+                    match coll {
+                        ObjectCollection::Empty => {}
+                        ObjectCollection::Assoc(table) => {
+                            if !table.entries.is_empty() || table.evaluated_default.is_some() {
+                                let name = format!("{handle}#{}", layout.coll_slots[slot].name);
+                                self.trace_assoc_table(&mut trace, &name, table)?;
+                            }
+                        }
+                        ObjectCollection::Seq(elems) => {
+                            if !elems.is_empty() {
+                                let name = format!("{handle}#{}", layout.coll_slots[slot].name);
+                                self.trace_named_storage(&mut trace, &name, elems.iter())?;
+                            }
+                        }
+                        ObjectCollection::Fixed { elems, .. } => {
+                            if !elems.is_empty() {
+                                let name = format!("{handle}#{}", layout.coll_slots[slot].name);
+                                self.trace_named_storage(&mut trace, &name, elems.iter())?;
+                            }
+                        }
+                        ObjectCollection::SparseFixed(_) => {}
+                    }
+                }
+            }
+            // Struct/aggregate-nested collections live per-object in `extra`;
+            // a shell instance (layout None) can still hold them, and their
+            // keys must be traced so a nested class handle survives GC.
+            if let Some(colls) = object.collections.as_deref() {
+                for (rel, ec) in &colls.extra {
+                    match &ec.data {
+                        ObjectCollection::Empty => {}
+                        ObjectCollection::Assoc(table) => {
+                            if !table.entries.is_empty() || table.evaluated_default.is_some() {
+                                let name = format!("{handle}#{rel}");
+                                self.trace_assoc_table_with_meta(&mut trace, &name, table, Some(ec))?;
+                            }
+                        }
+                        ObjectCollection::Seq(elems) => {
+                            if !elems.is_empty() && !ec.rows_external {
+                                let name = format!("{handle}#{rel}");
+                                self.trace_named_storage(&mut trace, &name, elems.iter())?;
+                            }
+                        }
+                        ObjectCollection::Fixed { elems, .. } => {
+                            if !elems.is_empty() {
+                                let name = format!("{handle}#{rel}");
+                                self.trace_named_storage(&mut trace, &name, elems.iter())?;
+                            }
+                        }
+                        ObjectCollection::SparseFixed(_) => {}
+                    }
                 }
             }
             if let Some(values) = self.mailboxes.get(&handle) {
@@ -835,16 +898,16 @@ impl Simulator {
             for (name, values) in runs {
                 self.trace_named_storage(&mut trace, name, values)?;
             }
-            if let Some(names) = self.class_metadata_keys.owners.get(&owner) {
-                for (name, bits) in names {
-                    if bits & ClassMetadataField::ClassAssocDefaults.bit() != 0
-                        && let Some(value) = self.class_assoc_defaults.get(name)
-                    {
+            if let Some(names) = owner_assoc_defaults.get(&handle) {
+                for name in names {
+                    if let Some(value) = self.class_assoc_defaults.get(*name) {
                         self.trace_named_storage(&mut trace, name, std::iter::once(value))?;
                     }
-                    if bits & ClassMetadataField::AssocTables.bit() != 0
-                        && let Some(table) = self.assoc_tables.get(name)
-                    {
+                }
+            }
+            if let Some(names) = owner_assoc_tables.get(&handle) {
+                for name in names {
+                    if let Some(table) = self.assoc_tables.get(*name) {
                         self.trace_assoc_table(&mut trace, name, table)?;
                     }
                 }
@@ -861,6 +924,20 @@ impl Simulator {
         if let Some(owner) = self.live_storage_owner(parent) {
             let (_, member) = parent.split_once('#')?;
             if member.contains(['[', '.']) {
+                if let Some(object) = self.heap[owner].as_ref()
+                    && let Some((_, string_key, key_is_class, assoc_index_width)) =
+                        object.extra_assoc_meta(member)
+                {
+                    if string_key {
+                        return Some(false);
+                    }
+                    if key_is_class {
+                        return Some(true);
+                    }
+                    if assoc_index_width.is_some() {
+                        return Some(false);
+                    }
+                }
                 return named_type
                     .filter(|name| !self.class_member_names().params.contains(*name))
                     .and_then(|name| self.module.classes.contains_key(name).then_some(true));
@@ -885,7 +962,7 @@ impl Simulator {
                         return self.module.classes.contains_key(key_type).then_some(true);
                     }
                     let concrete = Self::carried_type_binding(
-                        &object.type_bindings,
+                        object.type_bindings(),
                         &chain,
                         chain.len() - 1,
                         key_type,
@@ -937,8 +1014,8 @@ impl Simulator {
             let scalar = match dim {
                 Some(Dim::Assoc(KeyKind::Unknown | KeyKind::Typed(_))) => false,
                 Some(_) => true,
-                None => match self.module.associative_arrays.get(parent) {
-                    Some(&string_keyed) => {
+                None => match self.assoc_string_keyed_opt(parent) {
+                    Some(string_keyed) => {
                         string_keyed
                             || self.live_storage_owner(parent).is_none()
                                 && !parent.contains("::")
@@ -946,9 +1023,9 @@ impl Simulator {
                                 && !self.module.assoc_key_type_names.contains_key(parent)
                     }
                     None => {
-                        self.module.dynamic_arrays.contains(parent)
-                            || self.module.queue_vars.contains(parent)
-                            || self.module.arrays.contains_key(parent)
+                        self.has_dynamic_array(parent)
+                            || self.has_queue_var(parent)
+                            || self.has_array_entry(parent)
                             || self.module.arrays_nd.contains_key(parent)
                             || self.module.arrays_2d.contains_key(parent)
                     }
@@ -996,6 +1073,19 @@ impl Simulator {
         name: &str,
         table: &super::assoc_store::AssocTable,
     ) -> Result<(), TraceError> {
+        self.trace_assoc_table_with_meta(trace, name, table, None)
+    }
+
+    /// Like [`trace_assoc_table`], but for a per-object struct/aggregate-nested
+    /// associative collection whose string-key / class-key metadata lives on
+    /// the instance's `extra` map instead of the global module tables.
+    fn trace_assoc_table_with_meta(
+        &self,
+        trace: &mut HandleTrace,
+        name: &str,
+        table: &super::assoc_store::AssocTable,
+        extra: Option<&super::class_state::ExtraCollection>,
+    ) -> Result<(), TraceError> {
         self.trace_storage_name(trace, name);
         let trace_vals = if let Some(owner) = self.live_storage_owner(name) {
             !self.class_property_has_no_handles(owner, name.split_once('#').unwrap().1)
@@ -1008,30 +1098,50 @@ impl Simulator {
         let dim = self
             .coll_shape_at(name)
             .and_then(|(shape, depth)| shape.dims.get(depth));
-        let scalar_key = match dim {
-            Some(Dim::Assoc(KeyKind::Unknown | KeyKind::Typed(_))) => false,
-            Some(_) => true,
-            None => match self.module.associative_arrays.get(name) {
-                Some(&string_keyed) => {
-                    string_keyed
-                        || self.live_storage_owner(name).is_none()
-                            && !name.contains("::")
-                            && self.module.assoc_index_widths.contains_key(name)
-                            && !self.module.assoc_key_type_names.contains_key(name)
-                }
-                None => false,
-            },
+        let scalar_key = if let Some(ec) = extra {
+            let Some(kind) = &ec.kind else { return Ok(()) };
+            if !matches!(kind, super::class_state::StructCollKind::Assoc) {
+                return Ok(());
+            }
+            // Mirrors the module path: integer/string-keyed assocs do not
+            // trace their keys; typed (class) keys do.
+            if ec.string_key {
+                true
+            } else if ec.key_is_class {
+                false
+            } else {
+                true
+            }
+        } else {
+            match dim {
+                Some(Dim::Assoc(KeyKind::Unknown | KeyKind::Typed(_))) => false,
+                Some(_) => true,
+                None => match self.assoc_string_keyed_opt(name) {
+                    Some(string_keyed) => {
+                        string_keyed
+                            || self.live_storage_owner(name).is_none()
+                                && !name.contains("::")
+                                && self.module.assoc_index_widths.contains_key(name)
+                                && !self.module.assoc_key_type_names.contains_key(name)
+                    }
+                    None => false,
+                },
+            }
         };
         let trace_keys = if scalar_key {
             false
         } else {
-            let named_type = match dim {
-                Some(Dim::Assoc(KeyKind::Typed(tn))) => Some(tn.as_str()),
-                _ => None,
-            };
-            match self.trace_known_class_key(name, named_type) {
-                Some(is_class) => is_class,
-                None => self.assoc_key_is_class(name),
+            if let Some(ec) = extra {
+                ec.key_is_class
+            } else {
+                let named_type = match dim {
+                    Some(Dim::Assoc(KeyKind::Typed(tn))) => Some(tn.as_str()),
+                    _ => None,
+                };
+                match self.trace_known_class_key(name, named_type) {
+                    Some(is_class) => is_class,
+                    None => self.assoc_key_is_class(name),
+                }
             }
         };
         for (k, entry) in &table.entries {
@@ -1078,8 +1188,8 @@ impl Simulator {
         let Some(base) = name.strip_suffix(".size") else {
             return false;
         };
-        self.module.dynamic_arrays.contains(base)
-            || self.module.queue_vars.contains(base)
+        self.has_dynamic_array(base)
+            || self.has_queue_var(base)
             || self.coll_shape_at(base).is_some_and(|(shape, depth)| {
                 matches!(shape.dims.get(depth), Some(Dim::Dyn | Dim::Queue))
             })
@@ -1146,7 +1256,7 @@ impl Simulator {
                             cursor = def.extends.as_deref();
                         }
                         return Self::carried_type_binding(
-                            &object.type_bindings,
+                            object.type_bindings(),
                             &chain,
                             depth,
                             param,
@@ -1209,9 +1319,9 @@ impl Simulator {
             let owner = StorageOwner::Class(handle);
             self.signals.release_storage_owner(owner);
             self.widths.release_storage_owner(owner);
-            self.release_owned_metadata(owner);
             self.release_mailbox_storage(handle);
         }
+        self.prune_owned_metadata(|k| Self::class_storage_owner(k).is_some_and(&dead_handle));
         macro_rules! handles {
             ($($field:ident),* $(,)?) => {
                 $(if !self.$field.is_empty() {
@@ -1230,8 +1340,41 @@ impl Simulator {
             pending_class_initializers,
             prop_vif_bindings
         );
+        // Registries keyed by `(class handle, name)`: prune the swept handles
+        // so a recycled handle never inherits a dead object's randc counter / dist
+        // state (it is stored by handle, not by name, and is otherwise persistent).
+        if !self.randc_wide.is_empty() {
+            self.randc_wide.retain(|&(h, _), _| !dead_handle(h));
+        }
+        if !self.randc_wide_pending.is_empty() {
+            self.randc_wide_pending.retain(|&(h, _), _| !dead_handle(h));
+        }
+        if !self.dist_picked_once.is_empty() {
+            self.dist_picked_once.retain(|&(h, _)| !dead_handle(h));
+        }
         let mut affected_event_ids = HashSet::default();
+        let mut cleared_weak_refs = false;
         for &owner in dead_list {
+            // §8.30: if a weak_reference instance itself is swept, unlink it from its referent.
+            if let Some(referent) = self.weak_references.remove(&owner)
+                && referent != 0
+                && let Some(list) = self.weak_ref_by_referent.get_mut(&referent)
+            {
+                list.retain(|&h| h != owner);
+                if list.is_empty() {
+                    self.weak_ref_by_referent.remove(&referent);
+                }
+            }
+            // §8.29 / §8.30: if a referent object is swept, clear all weak_references pointing to it.
+            if let Some(wr_handles) = self.weak_ref_by_referent.remove(&owner) {
+                for wr_h in wr_handles {
+                    if let Some(slot) = self.weak_references.get_mut(&wr_h) {
+                        *slot = 0;
+                        cleared_weak_refs = true;
+                    }
+                }
+            }
+            self.weak_ref_ids.remove(&owner);
             self.virtual_iface_bindings.remove_owner(owner, |_, _| {});
             self.randc_used.remove_owner(owner, |_, _| {});
             self.randc_pending.remove_owner(owner, |_, _| {});
@@ -1248,13 +1391,30 @@ impl Simulator {
                 }
             }
         }
+        if !self.event_aliases.is_empty() {
+            self.event_aliases.retain(|k, _| {
+                !Self::parse_instance_event_slot_key(k)
+                    .is_some_and(|(h, _)| h != 0 && dead_handle(h))
+            });
+        }
+        let obj_slots = &self.event_obj_slots;
+        let now = self.time;
+        self.event_triggered_time.prune_dead_instance_stamps(
+            &dead_handle,
+            |oid| obj_slots.contains_key(&oid),
+            now,
+        );
         let mut released = 0;
         for &handle in dead_list {
             if self.heap.get_mut(handle).and_then(Option::take).is_some() {
                 released += 1;
+                self.heap.reclaim(handle);
             }
         }
         self.heap.release_empty_pages(dead_list);
+        if cleared_weak_refs && !self.condition_waiters.is_empty() {
+            self.promote_true_ungated_waiters();
+        }
         released
     }
 }

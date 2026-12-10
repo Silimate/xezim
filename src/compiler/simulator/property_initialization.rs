@@ -10,9 +10,9 @@ impl Simulator {
         run: impl FnOnce(&mut Self) -> R,
     ) -> R {
         let spec = self.heap.get(handle).and_then(|o| o.as_ref()).map(|o| {
-            o.spec.clone().unwrap_or_else(|| {
+            o.spec().cloned().unwrap_or_else(|| {
                 (
-                    o.class_name.clone(),
+                    o.class_name.to_string(),
                     self.canonicalize_spec_sig(&o.class_name, ""),
                 )
             })
@@ -29,7 +29,9 @@ impl Simulator {
         self.method_local_base.push(self.local_stack.len() - 1);
         let saved_dyn = std::mem::take(&mut self.local_dyn);
         let saved_formal = std::mem::take(&mut self.formal_dyn);
+        let saved_return_value = self.return_value.take();
         let result = run(self);
+        self.return_value = saved_return_value;
         self.local_dyn = saved_dyn;
         self.formal_dyn = saved_formal;
         self.method_local_base.pop();
@@ -169,7 +171,7 @@ impl Simulator {
                     .heap
                     .get(handle)
                     .and_then(|o| o.as_ref())
-                    .is_some_and(|i| i.properties.contains_key(q.as_str()));
+                    .is_some_and(|i| i.contains_prop(q.as_str()));
                 let slot = if shadowed { q.clone() } else { pname.clone() };
                 self.inst_key_scratch = q;
                 slot
@@ -181,7 +183,7 @@ impl Simulator {
             // left the array empty.
             if let Some((n_expr, src_expr)) = Self::sized_new_parts(init) {
                 let scoped = format!("{}#{}", handle, pname);
-                if self.module.dynamic_arrays.contains(scoped.as_str()) {
+                if self.has_dynamic_array(scoped.as_str()) {
                     self.fill_sized_new(&scoped, n_expr, src_expr);
                     continue;
                 }
@@ -211,7 +213,7 @@ impl Simulator {
                 // key count (§15.3.1) or the mailbox bound (§15.4.1).
                 let ch = self.alloc_builtin_container(kind, ctor_args);
                 if let Some(Some(inst)) = self.heap.get_mut(handle) {
-                    inst.properties.insert(slot, Value::from_u64(ch as u64, 32));
+                    inst.write_prop(&slot, Value::from_u64(ch as u64, 32));
                 }
                 continue;
             }
@@ -236,7 +238,7 @@ impl Simulator {
                         let value = self.instantiate_class(&cd2, ctor_args);
                         self.current_spec = saved;
                         if let Some(Some(inst)) = self.heap.get_mut(handle) {
-                            inst.properties.insert(slot, value);
+                            inst.write_prop(&slot, value);
                         }
                         continue;
                     }
@@ -254,7 +256,7 @@ impl Simulator {
                             let v = self.instantiate_class(&cd2, ctor_args);
                             self.current_spec = saved_spec;
                             if let Some(Some(inst)) = self.heap.get_mut(handle) {
-                                inst.properties.insert(slot, v);
+                                inst.write_prop(&slot, v);
                             }
                             continue;
                         }
@@ -278,7 +280,7 @@ impl Simulator {
                                 ta.as_deref(),
                             );
                             if let Some(Some(inst)) = self.heap.get_mut(handle) {
-                                inst.properties.insert(slot, v);
+                                inst.write_prop(&slot, v);
                             }
                             continue;
                         }
@@ -309,7 +311,7 @@ impl Simulator {
                 let mut q = std::mem::take(&mut self.inst_key_scratch);
                 q.clear();
                 let _ = write!(q, "{}#{}", handle, pname);
-                let hit = self.module.dynamic_arrays.contains(q.as_str());
+                let hit = self.has_dynamic_array(q.as_str());
                 self.inst_key_scratch = q;
                 hit
             };
@@ -467,7 +469,7 @@ impl Simulator {
                     let prop_dt = cdef.property_types.get(&pname).cloned();
                     let elem_dt = self.class_prop_elem_type(cdef, &pname).cloned();
                     let is_str = self.is_string_collection(&scoped);
-                    let default_w = self.module.arrays.get(&scoped).map(|a| a.2).unwrap_or(0);
+                    let default_w = self.array_bounds_opt(&scoped).map(|a| a.2).unwrap_or(0);
                     let elems = match prop_dt.as_ref() {
                         Some(dt) => self.pattern_elems_for_type(items, &indices, dt),
                         None => self.pattern_elems(items, &indices),
@@ -481,9 +483,14 @@ impl Simulator {
                             en.truncate(prefix_len);
                             Self::push_i64(&mut en, indices[k]);
                             en.push(']');
-                            let w = self.widths.get(&en).copied().unwrap_or(default_w);
+                            let w = self.width_get(&en).unwrap_or(default_w);
                             let mut v = if is_str {
-                                self.eval_expr(e)
+                                let v = self.eval_expr(e);
+                                if !v.is_real && !self.operand_has_string_type(e) {
+                                    v.sv_string_strip_nul()
+                                } else {
+                                    v
+                                }
                             } else if let Some(dt) = elem_dt.as_ref() {
                                 self.eval_pattern_leaf_value(dt, e, (w > 0).then_some(w))
                             } else if w > 0 {
@@ -531,12 +538,27 @@ impl Simulator {
             // §7.9.11/§8.7: an associative-array property initializer
             // (`int m[string] = '{"a": 1}`) fills the instance's own
             // entries; evaluated whole it became one scalar nobody reads.
-            if matches!(init.kind, ExprKind::AssignmentPattern(_))
-                && cdef.assoc_properties.contains_key(&pname)
-            {
+            // §7.9.9: so does another associative array (`= other`, a row
+            // `= m[k]` of a multidimensional one, a call returning one).
+            if cdef.assoc_properties.contains_key(&pname) {
                 let scoped = format!("{}#{}", handle, pname);
-                if self.is_associative_array(&scoped) {
-                    self.assign_whole_coll(&scoped, None, init);
+                if matches!(init.kind, ExprKind::AssignmentPattern(_)) {
+                    if self.is_associative_array(&scoped) {
+                        self.assign_whole_coll(&scoped, None, init);
+                        continue;
+                    }
+                } else if matches!(
+                    init.kind,
+                    ExprKind::Ident(_) | ExprKind::MemberAccess { .. } | ExprKind::Index { .. }
+                ) && self.is_associative_array(&scoped)
+                    && self.assign_whole_coll(&scoped, None, init)
+                {
+                    continue;
+                }
+            }
+            if self.class_prop_declared_event(handle, &slot) {
+                let lv = Self::hier_ident_expr(Self::iface_path_segs(&slot, init.span), init.span);
+                if self.bind_instance_event_assign(&lv, init) {
                     continue;
                 }
             }
@@ -570,12 +592,42 @@ impl Simulator {
         }
         let width = self.heap_prop_width(handle, pname);
         self.construct_init_depth += 1;
+        let is_str = decl_ty
+            .as_ref()
+            .is_some_and(|dt| {
+                matches!(
+                    self.resolve_dt_ref(dt),
+                    DataType::Simple {
+                        kind: crate::ast::types::SimpleType::String,
+                        ..
+                    }
+                )
+            })
+            || self
+                .heap
+                .get(handle)
+                .and_then(|o| o.as_ref())
+                .map(|inst| inst.class_name.clone())
+                .and_then(|cls| self.class_property_decl_type(&cls, pname))
+                .is_some_and(|(dt, unpacked)| {
+                    unpacked.is_empty()
+                        && matches!(
+                            self.resolve_dt_ref(&dt),
+                            DataType::Simple {
+                                kind: crate::ast::types::SimpleType::String,
+                                ..
+                            }
+                        )
+                });
         let typed = decl_ty.and_then(|dt| self.eval_in_packed_type(init, &dt));
-        let value = match (typed, width) {
+        let mut value = match (typed, width) {
             (Some(v), _) => v,
             (None, Some(width)) => self.eval_expr_ctx(init, width),
             (None, None) => self.eval_expr(init),
         };
+        if is_str && !value.is_real && !self.operand_has_string_type(init) {
+            value = value.sv_string_strip_nul();
+        }
         self.construct_init_depth -= 1;
         let value = if real {
             Value::from_f64(value.to_f64())
@@ -586,7 +638,7 @@ impl Simulator {
         };
         let value = self.fit_class_prop(handle, pname, &value);
         if let Some(Some(inst)) = self.heap.get_mut(handle) {
-            inst.properties.insert(pname.to_string(), value);
+            inst.write_prop(&pname, value);
         }
     }
 }

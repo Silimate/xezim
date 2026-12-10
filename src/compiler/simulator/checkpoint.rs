@@ -56,8 +56,17 @@ use serde::ser::{SerializeSeq, Serializer};
 // §7.2-§7.10: Simulator::assoc_tables, ::queue_elem_ids, ::detached_qref_vals, ::next_qref_id,
 // ::mixed_local_two_state, ::tagged_union_strings, ::packed_seg_deps / ::packed_seg_dirty /
 // ::dirty_packed_segs and 2-D, N-D and wide packed-memory cells.
+// §38.34: Simulator::vpi_puts and ::vpi_put_seq, the pending delayed VPI puts.
+// §8.3–§8.12: ClassInstance serializes slotted fields and per-object collections directly.
+// §23.6 (#1745): FormalMetaParts::struct_members saves a procedure's ordered struct-member names.
+// §9.7 (#1718): Simulator::finished_process_children retains descendants of finished processes.
+// §7.2, §12.7.3 (#1814, #1815, #1816): ClassMemberNames::struct_members.
+// §8.30: Simulator::weak_references, ::weak_ref_by_referent, ::weak_ref_ids, ::next_weak_ref_id.
+// §7.4, §7.8, §7.10, §8.29 (#1714): ClassInstance::collections is ClassCollections (per-object
+// extra collections, ObjectCollection::SparseFixed); Simulator::has_extra_class_colls and
+// ::has_extra_fixed_scalar.
 // Downstream assertion counts and coverage state accompany upstream's scheduler state.
-const MAGIC: &[u8; 8] = b"XZCKPT\x00\x2a";
+const MAGIC: &[u8; 8] = b"XZCKPT\x00\x30";
 
 #[derive(Default)]
 struct Session {
@@ -878,6 +887,49 @@ impl Simulator {
         refill_in_place(&mut self.signal_inline_bits, kept, "signal_inline_bits")
     }
 
+    /// Reattach `ClassLayout` to every restored live class instance that was
+    /// built from an `InstTemplate`, restoring slot-indexed `fields` and
+    /// `collections` access without touching `properties`.
+    fn reattach_class_layouts(&mut self) {
+        let len = self.heap.len();
+        for handle in 0..len {
+            let Some((cn, fields_len, colls_len)) =
+                self.heap.get(handle).and_then(|o| o.as_deref()).map(|i| {
+                    (
+                        i.class_name.to_string(),
+                        i.fields.len(),
+                        i.collections.as_deref().map(|c| c.slots.len()),
+                    )
+                })
+            else {
+                continue;
+            };
+            let mut chain: Vec<Arc<crate::compiler::elaborate::ElaboratedClass>> = Vec::new();
+            let mut cur: Option<&str> = Some(cn.as_str());
+            while let Some(name) = cur {
+                if chain.len() >= 64 {
+                    break;
+                }
+                let Some(cd) = self.module.classes.get(name) else {
+                    break;
+                };
+                chain.push(Arc::clone(cd));
+                cur = cd.extends.as_deref();
+            }
+            if chain.is_empty() {
+                continue;
+            }
+            let tpl = self.inst_template(&chain);
+            if tpl.property_seed_keys.is_none()
+                && fields_len == tpl.layout.keys.len()
+                && colls_len.is_none_or(|n| n == 0 || n == tpl.layout.coll_slots.len())
+                && let Some(Some(inst)) = self.heap.get_mut(handle)
+            {
+                inst.layout = Some(std::rc::Rc::clone(&tpl.layout));
+            }
+        }
+    }
+
     /// Write a checkpoint of the state at the end of the current slot.
     pub(super) fn checkpoint_save(&mut self, path: &str) -> Result<(), String> {
         use std::io::Write as _;
@@ -986,7 +1038,9 @@ impl Simulator {
             // they are refilled in place rather than replaced.
             let inline_bits = std::mem::take(&mut self.signal_inline_bits);
             let has_xz = std::mem::take(&mut self.signal_has_xz);
+            let vpi_put_seq = self.vpi_put_seq;
             self.checkpoint_decode_state(&mut fields)?;
+            self.restore_vpi_puts(vpi_put_seq);
             self.restore_class_width_ranges();
             // Resolve backend choices against this run's available native slots.
             // Keep two-state islands, which carry their portable instructions.
@@ -1010,6 +1064,8 @@ impl Simulator {
                 .map_err(|_| "static_local_first: wrong length".to_string())?;
             let (_, b) = fields.pop_front().ok_or("the checkpoint ends early")?;
             keep_shared(&mut self.module.classes, dec(&b)?);
+            self.reattach_class_layouts();
+            self.class_gc_coll_elems = 0;
             let (_, b) = fields.pop_front().ok_or("the checkpoint ends early")?;
             let toggle: Option<code_cov::Toggle> = dec(&b)?;
             if let Some(cov) = self.code_cov.as_mut() {
@@ -1031,7 +1087,6 @@ impl Simulator {
             Ok(())
         })?;
         self.signals.rebuild_owner_index();
-        self.rebuild_class_metadata_keys();
         self.rebuild_mailbox_put_index();
         self.reopen_files(file.files)?;
         self.unresolved_force_count = self.active_force_exprs.iter()
@@ -1078,8 +1133,14 @@ impl Simulator {
         self.task_decl_cache.clear();
         self.class_method_cache.borrow_mut().clear();
         self.class_prop_struct_cache.borrow_mut().clear();
+        self.class_bits_plain = vec![(0, 0, 0); super::class_stream_bits::PLAIN_BITS_SLOTS];
         self.class_packed_layout_cache.borrow_mut().clear();
         self.class_value_param_names.borrow_mut().clear();
+        self.decl_type_memo.clear();
+        self.decl_type_memo_gen = self.type_tables_gen;
+        *self.elem_struct_memo.borrow_mut() = (self.type_tables_gen, HashMap::default());
+        self.type_clone_rows_count.set(0);
+        self.param_table_rows_copied.set(0);
         self.aggregate_type_generation.set(self.type_tables_gen);
         for count in &self.aggregate_type_work {
             count.set(0);
@@ -1445,6 +1506,7 @@ checkpoint_state!(
     file_writes_pending,
     finished,
     finished_pids,
+    finished_process_children,
     flop_last_fire,
     fn_decl_cache,
     fn_pure_cache,
@@ -1480,6 +1542,8 @@ checkpoint_state!(
     growth_trace_next,
     has_method_cache,
     has_coll_rows,
+    has_extra_class_colls,
+    has_extra_fixed_scalar,
     has_modclass,
     heap,
     hint_key_scratch,
@@ -1555,6 +1619,7 @@ checkpoint_state!(
     next_event_obj_id,
     next_pid,
     next_sync_wake,
+    next_weak_ref_id,
     nonstatic_scope_reported,
     nonvirtual_target_cache,
     null_call_reported,
@@ -1671,6 +1736,7 @@ checkpoint_state!(
     sampled_watch_site,
     sampled_watches,
     saw_fatal,
+    saw_stop,
     sdf_delays,
     select_store_copies,
     semaphore_get_waiters,
@@ -1790,6 +1856,8 @@ checkpoint_state!(
     vm_direct_calls,
     vm_regs,
     vpi_slot_started,
+    vpi_puts,
+    vpi_put_seq,
     wake_rank_buf,
     warn_x_count,
     warn_x_drivers,
@@ -1797,6 +1865,9 @@ checkpoint_state!(
     warned_assoc_index,
     warned_delay_spikes,
     warned_system_tasks,
+    weak_ref_by_referent,
+    weak_ref_ids,
+    weak_references,
     widths,
     module.array_elem_class,
     module.arrays,

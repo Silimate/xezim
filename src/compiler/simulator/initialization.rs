@@ -28,9 +28,9 @@ impl Simulator {
         let mut name_bytes = 0usize;
         for inst in self.heap.iter().flatten() {
             objs += 1;
-            props += inst.properties.len();
-            key_bytes += inst.properties.keys().map(|k| k.len()).sum::<usize>();
-            name_bytes += inst.class_name.len() + inst.creation_scope.len();
+            props += inst.prop_keys().len();
+            key_bytes += inst.unslotted_key_bytes();
+            name_bytes += inst.class_name.len() + inst.creation_scope().len();
         }
         format!(
             "class heap: {} slots, {} live objects, {} properties ({:.1} MB of property-name bytes, {:.1} MB of class/scope name bytes)",
@@ -102,6 +102,288 @@ impl Simulator {
     ///
     /// Republish each class-local typedef under its bare name. `or_insert`
     /// semantics: a module/package type of the same name always wins.
+    /// IEEE 1800-2023 §6.18, §7.2.1, §8.25 (#1753): inline class-local typedef
+    /// member types inside each class's packed struct/union typedefs.
+    ///
+    /// `resolve_type_width` and `flatten_struct_fields` resolve a named member
+    /// type from the design-wide typedef tables, which were populated once per
+    /// bare typedef name before any class specialization or class constant was
+    /// bound (`logic [W-1:0]` is 1 bit wide there). Replacing a packed
+    /// struct/union member that names another typedef of the class (or of an
+    /// ancestor via `extends`, following typedef aliases) with that typedef's
+    /// packed struct/union or packed vector definition—with any packed
+    /// dimensions written on the member kept outermost—lets sizing and layout
+    /// walk the member ranges under the executing specialization's parameters.
+    /// Enums, class handles, type parameters, scoped references and unpacked
+    /// structs keep their names. Only `class.typedef_targets` is rewritten;
+    /// `module.typedef_types` is left intact.
+    pub(super) fn inline_class_member_typedefs(module: &mut ElaboratedModule) {
+        fn lookup_class_typedef<'a>(
+            classes: &'a HashMap<String, std::sync::Arc<crate::elaborate::ElaboratedClass>>,
+            start_class: &'a str,
+            name: &str,
+        ) -> Option<(&'a str, &'a DataType)> {
+            let mut cur = Some(start_class);
+            let mut depth = 0usize;
+            while let Some(cn) = cur {
+                if depth >= 64 {
+                    break;
+                }
+                depth += 1;
+                let cd = classes.get(cn)?;
+                if cd.type_param_names.iter().any(|tp| tp == name) {
+                    return None;
+                }
+                if let Some(dt) = cd.typedef_targets.get(name) {
+                    return Some((cn, dt));
+                }
+                cur = cd.extends.as_deref();
+            }
+            None
+        }
+
+        fn inline_packed_struct(
+            classes: &HashMap<String, std::sync::Arc<crate::elaborate::ElaboratedClass>>,
+            owner: &str,
+            su: &crate::ast::types::StructUnionType,
+            depth: u32,
+        ) -> (crate::ast::types::StructUnionType, bool) {
+            let mut changed = false;
+            let mut out = su.clone();
+            for member in &mut out.members {
+                if let Some(repl) = inline_member_dt(classes, owner, &member.data_type, depth) {
+                    member.data_type = repl;
+                    changed = true;
+                }
+            }
+            (out, changed)
+        }
+
+        fn resolve_class_typedef_inlined(
+            classes: &HashMap<String, std::sync::Arc<crate::elaborate::ElaboratedClass>>,
+            start_class: &str,
+            name: &str,
+            outer_dims: &[crate::ast::types::PackedDimension],
+            depth: u32,
+        ) -> Option<DataType> {
+            if depth >= 16 {
+                return None;
+            }
+            let (mut owner, mut target) = lookup_class_typedef(classes, start_class, name)?;
+            let mut dims: Vec<crate::ast::types::PackedDimension> = outer_dims.to_vec();
+            for _ in 0..16 {
+                let DataType::TypeReference {
+                    name: next_name,
+                    dimensions: next_dims,
+                    type_args,
+                    ..
+                } = target
+                else {
+                    break;
+                };
+                if !type_args.is_empty() || next_name.has_scope() {
+                    break;
+                }
+                match lookup_class_typedef(classes, owner, &next_name.name.name) {
+                    Some((next_owner, next_dt)) => {
+                        dims.extend(next_dims.iter().cloned());
+                        owner = next_owner;
+                        target = next_dt;
+                    }
+                    None => break,
+                }
+            }
+            match target {
+                DataType::Struct(su) if su.packed => {
+                    let (mut inlined, _) = inline_packed_struct(classes, owner, su, depth + 1);
+                    if !dims.is_empty() {
+                        dims.extend(inlined.dimensions);
+                        inlined.dimensions = dims;
+                    }
+                    Some(DataType::Struct(inlined))
+                }
+                DataType::IntegerVector {
+                    kind,
+                    signing,
+                    dimensions,
+                    span,
+                } => {
+                    let mut merged = dims;
+                    merged.extend(dimensions.iter().cloned());
+                    Some(DataType::IntegerVector {
+                        kind: *kind,
+                        signing: *signing,
+                        dimensions: merged,
+                        span: *span,
+                    })
+                }
+                DataType::Implicit {
+                    signing,
+                    dimensions,
+                    span,
+                } => {
+                    let mut merged = dims;
+                    merged.extend(dimensions.iter().cloned());
+                    Some(DataType::Implicit {
+                        signing: *signing,
+                        dimensions: merged,
+                        span: *span,
+                    })
+                }
+                _ => None,
+            }
+        }
+
+        fn inline_member_dt(
+            classes: &HashMap<String, std::sync::Arc<crate::elaborate::ElaboratedClass>>,
+            owner: &str,
+            dt: &DataType,
+            depth: u32,
+        ) -> Option<DataType> {
+            if depth >= 16 {
+                return None;
+            }
+            match dt {
+                DataType::TypeReference {
+                    name,
+                    dimensions,
+                    type_args,
+                    ..
+                } if type_args.is_empty()
+                    && (!name.has_scope() || names_own_specialization(classes, owner, name)) =>
+                {
+                    resolve_class_typedef_inlined(classes, owner, &name.name.name, dimensions, depth)
+                }
+                DataType::Struct(su) if su.packed => {
+                    let (out, changed) = inline_packed_struct(classes, owner, su, depth + 1);
+                    changed.then_some(DataType::Struct(out))
+                }
+                _ => None,
+            }
+        }
+
+        /// §8.25.1: `box#(W)::item_t` written in `box #(W)` names the type of
+        /// the class's own specialization: every value parameter of `owner`
+        /// passed by its own name, positionally or by name, and nothing else.
+        fn names_own_specialization(
+            classes: &HashMap<String, std::sync::Arc<crate::elaborate::ElaboratedClass>>,
+            owner: &str,
+            name: &crate::ast::types::TypeName,
+        ) -> bool {
+            let [scope] = name.scopes.as_slice() else {
+                return false;
+            };
+            if scope.name.name != owner {
+                return false;
+            }
+            let Some(cd) = classes.get(owner) else {
+                return false;
+            };
+            if cd.param_order.is_empty()
+                || cd.param_order.len() != scope.type_args.len()
+                || cd
+                    .param_order
+                    .iter()
+                    .any(|p| cd.type_param_names.contains(p))
+            {
+                return false;
+            }
+            let reads = |e: &Expression, p: &str| {
+                matches!(&e.kind, ExprKind::Ident(h)
+                    if h.root.is_none() && h.path.len() == 1 && h.path[0].selects.is_empty()
+                        && h.path[0].name.name == p)
+            };
+            let named = scope
+                .type_args
+                .iter()
+                .all(|a| matches!(a.kind, ExprKind::NamedArg { .. }));
+            scope
+                .type_args
+                .iter()
+                .enumerate()
+                .all(|(i, a)| match &a.kind {
+                    ExprKind::NamedArg {
+                        name: pn,
+                        expr: Some(inner),
+                    } => named && cd.param_order.contains(&pn.name) && reads(inner, &pn.name),
+                    ExprKind::NamedArg { .. } => false,
+                    _ => !named && reads(a, &cd.param_order[i]),
+                })
+        }
+
+        let mut classes: Vec<String> = module.classes.keys().cloned().collect();
+        classes.sort();
+        // §8.25.1: a property declared with the class's own specialization
+        // (`box#(W)::item_t q[$];` in `box #(W)`) has the type the bare name
+        // does; every property path follows the bare name through the class's
+        // typedefs, and a scoped one stopped at the default specialization's.
+        let mut prop_updates: Vec<(String, Vec<(String, DataType)>)> = Vec::new();
+        for cn in &classes {
+            let Some(cd) = module.classes.get(cn) else {
+                continue;
+            };
+            let mut per_class: Vec<(String, DataType)> = Vec::new();
+            for (prop, dt) in &cd.property_types {
+                if let DataType::TypeReference {
+                    name, type_args, ..
+                } = dt
+                    && type_args.is_empty()
+                    && name.has_scope()
+                    && names_own_specialization(&module.classes, cn, name)
+                    && lookup_class_typedef(&module.classes, cn, &name.name.name).is_some()
+                {
+                    let mut bare = dt.clone();
+                    if let DataType::TypeReference { name, .. } = &mut bare {
+                        name.scopes.clear();
+                    }
+                    per_class.push((prop.clone(), bare));
+                }
+            }
+            if !per_class.is_empty() {
+                per_class.sort_by(|a, b| a.0.cmp(&b.0));
+                prop_updates.push((cn.clone(), per_class));
+            }
+        }
+        for (cn, per_class) in prop_updates {
+            if let Some(cd) = module.classes.get_mut(&cn) {
+                let cd_mut = std::sync::Arc::make_mut(cd);
+                for (prop, dt) in per_class {
+                    cd_mut.property_types.insert(prop, dt);
+                }
+            }
+        }
+        let mut updates: Vec<(String, Vec<(String, DataType)>)> = Vec::new();
+        for cn in &classes {
+            let Some(cd) = module.classes.get(cn) else {
+                continue;
+            };
+            let mut per_class: Vec<(String, DataType)> = Vec::new();
+            let mut tnames: Vec<&String> = cd.typedef_targets.keys().collect();
+            tnames.sort();
+            for tn in tnames {
+                if let Some(DataType::Struct(su)) = cd.typedef_targets.get(tn)
+                    && su.packed
+                {
+                    let (inlined, changed) = inline_packed_struct(&module.classes, cn, su, 0);
+                    if changed {
+                        per_class.push((tn.clone(), DataType::Struct(inlined)));
+                    }
+                }
+            }
+            if !per_class.is_empty() {
+                updates.push((cn.clone(), per_class));
+            }
+        }
+        for (cn, per_class) in updates {
+            if let Some(cd) = module.classes.get_mut(&cn) {
+                let cd_mut = std::sync::Arc::make_mut(cd);
+                for (tn, dt) in per_class {
+                    cd_mut.typedef_targets.insert(tn, dt);
+                }
+            }
+        }
+    }
+
     pub(super) fn hoist_class_local_typedefs(module: &mut ElaboratedModule) {
         // Class iteration order is not source order, so collect first and apply
         // deterministically (by class name) — two classes may declare a
@@ -282,14 +564,18 @@ impl Simulator {
                 module.typedef_types.insert(k, nd);
             }
         }
-        let mut keys: Vec<String> = module.var_decl_types.keys().cloned().collect();
-        keys.sort();
-        for k in keys {
-            if let Some(dt) = module.var_decl_types.get(&k)
-                && let Some(nd) = Self::inline_member_coll_dt(module, "", dt, 0)
-            {
-                module.var_decl_types.insert(k, nd);
-            }
+        let mut cache = HashMap::default();
+        let updates: Vec<(String, std::rc::Rc<DataType>)> = module
+            .var_decl_types
+            .as_map()
+            .iter()
+            .filter_map(|(k, dt)| {
+                Self::inline_member_coll_dt_rc(module, "", dt, &mut cache)
+                    .map(|nd| (k.to_string(), nd))
+            })
+            .collect();
+        for (k, nd) in updates {
+            module.var_decl_types.insert_shared(k, nd);
         }
         let mut classes: Vec<String> = module.classes.keys().cloned().collect();
         classes.sort();
@@ -368,6 +654,24 @@ impl Simulator {
             }
         }
         out.map(DataType::Struct)
+    }
+
+    /// Memoized wrapper around [`inline_member_coll_dt`] keyed by `Rc::as_ptr`
+    /// for identical `start` scopes. Callers must ensure cached `Rc<DataType>`
+    /// keys remain alive for the cache's lifetime.
+    fn inline_member_coll_dt_rc(
+        module: &ElaboratedModule,
+        start: &str,
+        dt: &std::rc::Rc<DataType>,
+        cache: &mut HashMap<*const DataType, Option<std::rc::Rc<DataType>>>,
+    ) -> Option<std::rc::Rc<DataType>> {
+        let key = std::rc::Rc::as_ptr(dt);
+        if let Some(hit) = cache.get(&key) {
+            return hit.clone();
+        }
+        let res = Self::inline_member_coll_dt(module, start, dt, 0).map(std::rc::Rc::new);
+        cache.insert(key, res.clone());
+        res
     }
 
     /// The ELEMENT type a dimensioned typedef names (its `typedef_types` /
@@ -1367,7 +1671,7 @@ impl Simulator {
         let mut repl_cache: HashMap<String, Vec<(i64, i64)>> = HashMap::default();
         let mut writer_index: Option<edgesel_writers::WriterIndex> = None;
         let mut new_assigns: Vec<super::elaborate::ContinuousAssignment> = Vec::new();
-        let mut new_signals: Vec<(String, u32)> = Vec::new();
+        let mut new_signals: Vec<(String, u32, Value)> = Vec::new();
         let dbg = std::env::var_os("XEZIM_DUMP_EDGE_SENS").is_some();
         // #7 keeps child always blocks PENDING (un-rewritten) until
         // classification — but the select-on-port shape this pass fixes is
@@ -1500,7 +1804,21 @@ impl Simulator {
                             span,
                         );
                         let alias = allocate_edge_alias();
-                        new_signals.push((alias.clone(), width));
+                        // §9.4.2, §6.8 (#1717): seed the synthetic alias from
+                        // the base signal's initial value rather than `'x`, so
+                        // `ab_t sab = 0; always @(sab.a)` does not fire
+                        // spuriously at t=0 when the alias assign settles.
+                        let init_val = module
+                            .signals
+                            .get(vector.as_str())
+                            .map(|s| {
+                                s.value.to_value().range_select(
+                                    (off as usize) + (width as usize) - 1,
+                                    off as usize,
+                                )
+                            })
+                            .unwrap_or_else(|| Value::new(width));
+                        new_signals.push((alias.clone(), width, init_val));
                         new_assigns.push(super::elaborate::ContinuousAssignment::plain(
                             mk_ident(&alias, span),
                             rhs,
@@ -1653,7 +1971,30 @@ impl Simulator {
                 }
                 let alias = aliases.entry(canon).or_insert_with(|| {
                     let alias = allocate_edge_alias();
-                    new_signals.push((alias.clone(), 1));
+                    // §9.4.2, §6.8 (#1717): seed single-bit alias from the
+                    // base signal's initial bit when known, avoiding a
+                    // spurious t=0 edge from `'x`.
+                    let init_val = if idxs.len() == 1
+                        && let Some(sig) = module.signals.get(resolved.as_str())
+                    {
+                        let lsb = module
+                            .packed_full_dims
+                            .get(resolved.as_str())
+                            .and_then(|d| d.last().copied())
+                            .map(|(l, r)| l.min(r))
+                            .unwrap_or(0);
+                        let bit_idx = idxs[0] - lsb;
+                        if bit_idx >= 0 && (bit_idx as u32) < sig.width {
+                            let mut v = Value::zero(1);
+                            v.set_bit(0, sig.value.to_value().get_bit(bit_idx as usize));
+                            v
+                        } else {
+                            Value::new(1)
+                        }
+                    } else {
+                        Value::new(1)
+                    };
+                    new_signals.push((alias.clone(), 1, init_val));
                     new_assigns.push(super::elaborate::ContinuousAssignment::plain(
                         mk_ident(&alias, span),
                         rhs,
@@ -1672,7 +2013,7 @@ impl Simulator {
                 }
             }
         }
-        for (name, width) in new_signals {
+        for (name, width, init_val) in new_signals {
             module.signals.insert(
                 name.clone(),
                 Signal {
@@ -1682,7 +2023,7 @@ impl Simulator {
                     is_real: false,
                     is_const: false,
                     direction: None,
-                    value: Value::new(width).into(),
+                    value: init_val.into(),
                     type_name: None,
                 },
             );
@@ -2366,6 +2707,10 @@ impl Simulator {
         for block in &mut module.always_blocks {
             Self::rename_instance_locals(&mut block.stmt, &block.scope);
         }
+        // §9.2.3: so are final procedures.
+        for block in &mut module.final_blocks {
+            Self::rename_instance_locals(&mut block.stmt, &block.scope);
+        }
         // §24.3: a program's initial blocks are processes of its instance too.
         for block in &mut module.program_initial_blocks {
             Self::rename_instance_locals(&mut block.stmt, &block.scope);
@@ -2423,6 +2768,7 @@ impl Simulator {
                 (!generic_local).then(|| dt.clone())
             })
             .collect();
+        Self::inline_class_member_typedefs(&mut module);
         Self::hoist_class_local_typedefs(&mut module);
         // §6.18/§7.2.1: struct members typed by a collection typedef take
         // the direct `elem m[$]` form every struct-collection path reads.
@@ -3331,10 +3677,9 @@ impl Simulator {
                             .and_then(|ty| module.typedef_types.get(ty.as_str()))
                     });
                     if sig.type_name.as_deref().map(String::as_str) == Some("shortreal")
-                        || declared.is_some_and(|dt| matches!(
-                            super::elaborate::resolve_typedef_chain(dt, &module.typedef_types),
-                            DataType::Real { kind: crate::ast::types::RealType::ShortReal, .. }
-                        ))
+                        || declared.is_some_and(|dt| {
+                            super::elaborate::is_type_shortreal_resolved(dt, &module.typedef_types)
+                        })
                     {
                         shortreal_signals.insert(id);
                         val = Value::from_f64(val.to_f64() as f32 as f64);
@@ -3879,11 +4224,51 @@ impl Simulator {
                 // right). Everything keying on per-element `signal_real`
                 // needs this — same shape as the §6.11.1 signedness loop.
                 if super::elaborate::is_type_real_resolved(dt, &module.typedef_types) {
+                    let is_shortreal =
+                        super::elaborate::is_type_shortreal_resolved(dt, &module.typedef_types);
                     for id in first_id..signal_table.len() {
                         // §6.8, Table 6-7: real/shortreal cells start at real
                         // 0.0; the value tag must agree with the metadata.
                         signal_table[id] = Value::from_f64(0.0);
                         signal_real_vec[id] = true;
+                        if is_shortreal {
+                            shortreal_signals.insert(id);
+                        }
+                    }
+                } else if matches!(
+                    super::elaborate::resolve_typedef_chain(dt, &module.typedef_types),
+                    crate::ast::types::DataType::Simple {
+                        kind: crate::ast::types::SimpleType::String,
+                        ..
+                    }
+                ) {
+                    for id in first_id..signal_table.len() {
+                        signal_table[id] = Value::zero(0);
+                    }
+                }
+            }
+            if !module.interconnect_elem_types.is_empty()
+                && module.interconnect_nets.contains(base.as_str())
+            {
+                for idx in lo..=hi {
+                    elem_name_buf.clear();
+                    elem_name_buf.push_str(base);
+                    elem_name_buf.push('[');
+                    Self::push_i64(&mut elem_name_buf, idx);
+                    elem_name_buf.push(']');
+                    if let Some(&(ew, is_real, _)) =
+                        module.interconnect_elem_types.get(elem_name_buf.as_str())
+                    {
+                        let elem_id = first_id + (idx - lo) as usize;
+                        if elem_id < signal_table.len() {
+                            signal_widths_vec[elem_id] = ew;
+                            signal_real_vec[elem_id] = is_real;
+                            signal_table[elem_id] = if is_real {
+                                Value::from_f64(0.0)
+                            } else {
+                                Value::all_z(ew)
+                            };
+                        }
                     }
                 }
             }
@@ -4114,12 +4499,31 @@ impl Simulator {
                     signal_signed_vec[id] = true;
                 }
             }
+            // Element REALNESS inheritance — see the 1-D loop.
             if elem_dt.is_some_and(|dt| {
                 super::elaborate::is_type_real_resolved(dt, &module.typedef_types)
             }) {
+                let is_shortreal = elem_dt.is_some_and(|dt| {
+                    super::elaborate::is_type_shortreal_resolved(dt, &module.typedef_types)
+                });
                 for id in first_id..signal_table.len() {
                     signal_table[id] = Value::from_f64(0.0);
                     signal_real_vec[id] = true;
+                    if is_shortreal {
+                        shortreal_signals.insert(id);
+                    }
+                }
+            } else if let Some(dt) = module.var_decl_types.get(base)
+                && matches!(
+                    super::elaborate::resolve_typedef_chain(dt, &module.typedef_types),
+                    crate::ast::types::DataType::Simple {
+                        kind: crate::ast::types::SimpleType::String,
+                        ..
+                    }
+                )
+            {
+                for id in first_id..signal_table.len() {
+                    signal_table[id] = Value::zero(0);
                 }
             }
         }
@@ -4221,12 +4625,31 @@ impl Simulator {
                     signal_signed_vec[id] = true;
                 }
             }
+            // Element REALNESS inheritance — see the 1-D loop.
             if elem_dt.is_some_and(|dt| {
                 super::elaborate::is_type_real_resolved(dt, &module.typedef_types)
             }) {
+                let is_shortreal = elem_dt.is_some_and(|dt| {
+                    super::elaborate::is_type_shortreal_resolved(dt, &module.typedef_types)
+                });
                 for id in first_id..signal_table.len() {
                     signal_table[id] = Value::from_f64(0.0);
                     signal_real_vec[id] = true;
+                    if is_shortreal {
+                        shortreal_signals.insert(id);
+                    }
+                }
+            } else if let Some(dt) = module.var_decl_types.get(base)
+                && matches!(
+                    super::elaborate::resolve_typedef_chain(dt, &module.typedef_types),
+                    crate::ast::types::DataType::Simple {
+                        kind: crate::ast::types::SimpleType::String,
+                        ..
+                    }
+                )
+            {
+                for id in first_id..signal_table.len() {
+                    signal_table[id] = Value::zero(0);
                 }
             }
         }
@@ -4771,6 +5194,9 @@ impl Simulator {
             real_signals,
             multi_dim_array_names,
             forced_signals: HashMap::default(),
+            comb_writer_counts: HashMap::default(),
+            net_driver_exprs: HashMap::default(),
+            interactive_scope: None,
             annex_n_seed: 0,
             has_coll_rows: false,
             partial_forces: HashMap::default(),
@@ -4794,6 +5220,7 @@ impl Simulator {
             class_prop_struct_cache: std::cell::RefCell::new(HashMap::default()),
             class_packed_layout_cache: std::cell::RefCell::new(HashMap::default()),
             aggregate_type_work: Default::default(),
+            spec_opt_work: Default::default(),
             decl_param_rows: Default::default(),
             aggregate_type_generation: Default::default(),
             class_value_param_names: std::cell::RefCell::new(HashMap::default()),
@@ -4836,6 +5263,7 @@ impl Simulator {
             signal_signed: signal_signed_vec,
             signal_real: signal_real_vec,
             unpacked_struct_leaves: HashMap::default(),
+            string_member_names: HashMap::default(),
             unpacked_struct_sens: HashMap::default(),
             signal_two_state,
             signal_gate_driven,
@@ -4859,6 +5287,7 @@ impl Simulator {
             output: Vec::new(),
             capture_output: true,
             finished: false,
+            saw_stop: false,
             saw_fatal: false,
             fatal_finish_number: None,
             error_count: 0,
@@ -4889,6 +5318,8 @@ impl Simulator {
             sva_preponed: HashMap::default(),
             sva_preponed_names: HashMap::default(),
             sva_preponed_slot: None,
+            sva_preponed_sites: 0,
+            sva_edge_counts: [0; 3],
             sva_owed: false,
             sva_abort_step: false,
             sva_post_nba_busy: false,
@@ -5030,9 +5461,11 @@ impl Simulator {
             local_meta_claims: Vec::new(),
             class_gc_live: 0,
             class_gc_live_signals: 0,
+            class_gc_coll_elems: 0,
             class_gc_released: 0,
             class_gc_runs: 0,
-            class_metadata_keys: Default::default(),
+            has_extra_class_colls: false,
+            has_extra_fixed_scalar: false,
             virtual_iface_bindings: Default::default(),
             static_vif_bindings: HashMap::default(),
             static_vif_names: HashSet::default(),
@@ -5051,6 +5484,8 @@ impl Simulator {
             last_vif_return: None,
             item_alias: None,
             locator_iter: "item".to_string(),
+            with_iter_indices: Vec::new(),
+            chained_locator_temps: Vec::new(),
             dist_picked_once: HashSet::default(),
             dist_geometry_memo: std::cell::RefCell::new(HashMap::default()),
             dist_dealt: Vec::new(),
@@ -5157,6 +5592,10 @@ impl Simulator {
             randc_wide_pending: HashMap::default(),
             dist_decks: Default::default(),
             semaphores: HashMap::default(),
+            weak_references: HashMap::default(),
+            weak_ref_by_referent: HashMap::default(),
+            weak_ref_ids: HashMap::default(),
+            next_weak_ref_id: 1,
             cg_heap: vec![None],
             assertion_stats: HashMap::default(),
             assert_insts: Vec::new(),
@@ -5185,6 +5624,7 @@ impl Simulator {
             cg_this: None,
             join_waiters: Vec::new(),
             process_parents: HashMap::default(),
+            finished_process_children: HashMap::default(),
             adopted_pids: HashSet::default(),
             process_contexts: HashMap::default(),
             process_scope_hint: HashMap::default(),
@@ -5213,6 +5653,7 @@ impl Simulator {
             }),
             timescale_scope_override: None,
             pending_ret_collection: None,
+            pending_call_static_class: None,
             vm_ret_coll: None,
             vm_ret_vals: None,
             fn_ret_collection_stack: Vec::new(),
@@ -5270,6 +5711,7 @@ impl Simulator {
             spec_clone_origin: HashMap::default(),
             dep_typedefs: HashSet::default(),
             inst_templates: std::cell::RefCell::new(HashMap::default()),
+            next_class_id: std::cell::Cell::new(1),
             inst_key_scratch: String::new(),
             settling: false,
             in_edge_block: false,
@@ -5339,7 +5781,10 @@ impl Simulator {
             edge_block_needs_hint: Vec::new(),
             edge_block_light: Vec::new(),
             edge_block_insn_len: Vec::new(),
-            vm_regs: Vec::new(),
+            vm_regs: Default::default(),
+            vm_light_class: None,
+            pending_vm_value_args: None,
+            vm_val_args_pool: Vec::new(),
             foreach_arena: Vec::new(),
             vm_regs_pool: Vec::new(),
             clock_generators: Vec::new(),
@@ -5401,6 +5846,11 @@ impl Simulator {
             typed_pattern_seq: 0,
             enum_recv_cache: HashMap::default(),
             enum_recv_cache_gen: 0,
+            decl_type_memo: HashMap::default(),
+            decl_type_memo_gen: 0,
+            elem_struct_memo: std::cell::RefCell::new((0, HashMap::default())),
+            type_clone_rows_count: std::cell::Cell::new(0),
+            param_table_rows_copied: std::cell::Cell::new(0),
             slice_arg_targets: HashMap::default(),
             slice_arg_seq: 0,
             t0_delay_deferred: HashSet::default(),
@@ -5428,6 +5878,7 @@ impl Simulator {
             hint_key_scratch: std::cell::RefCell::new(String::new()),
             decl_param_scope_cache: std::cell::RefCell::default(),
             spec_frag_fold_cache: RefCell::new(HashMap::default()),
+            spec_expr_parse_cache: RefCell::new(HashMap::default()),
             param_leaf_names: std::cell::OnceCell::new(),
             unpacked_typedef_reps: std::cell::OnceCell::new(),
             unpacked_typedef_names: std::cell::OnceCell::new(),
@@ -5437,6 +5888,7 @@ impl Simulator {
             struct_root_names_built: false,
             multidim_members: None,
             struct_capable_prop_names: std::cell::OnceCell::new(),
+            struct_typed_member_names: std::cell::OnceCell::new(),
             struct_coll_member_prop_names: std::cell::OnceCell::new(),
             indexed_coll_roots: std::cell::OnceCell::new(),
             indexed_coll_mask: std::cell::Cell::new(0),
@@ -5450,12 +5902,16 @@ impl Simulator {
             pending_struct_coll_wb: Vec::new(),
             pending_ret_struct: None,
             class_member_names_cell: std::cell::OnceCell::new(),
+            class_bits_plain: vec![(0, 0, 0); super::class_stream_bits::PLAIN_BITS_SLOTS],
             method_def_cache: std::cell::RefCell::new(HashMap::default()),
+            method_slot_ids: std::cell::RefCell::new(HashMap::default()),
+            class_vtables: HashMap::default(),
             string_keyed_member_cache: std::cell::RefCell::new(HashMap::default()),
             nonvirtual_target_cache: std::cell::RefCell::new(HashMap::default()),
             class_is_a_cache: std::cell::RefCell::new(HashMap::default()),
+            class_meta: std::cell::RefCell::new(Default::default()),
             interface_resolve_cache: std::cell::RefCell::new(HashMap::default()),
-            spec_sig_cache: std::cell::RefCell::new(HashMap::default()),
+            spec_sig_cache: std::cell::RefCell::new(Default::default()),
             has_any_array_nd_properties: std::cell::Cell::new(None),
             has_method_cache: std::cell::RefCell::new(HashMap::default()),
             covergroup_leaf_names: std::cell::OnceCell::new(),
@@ -5960,6 +6416,9 @@ impl Simulator {
             vpi_assert_on: false,
             vpi_cb_mask: 0,
             vpi_slot_started: u64::MAX,
+            vpi_puts: BTreeMap::new(),
+            vpi_put_targets: BTreeSet::new(),
+            vpi_put_seq: 0,
             stdout_unsynced: false,
             vpi_self_ptr: std::ptr::null_mut(),
             file_handles: HashMap::default(),
@@ -6018,6 +6477,7 @@ impl Simulator {
             comb_direct_eval: false,
         };
         sim.unpacked_struct_leaves = sim.build_unpacked_struct_leaves();
+        sim.string_member_names = sim.build_string_member_names();
         sim.has_coll_rows = !sim.module.coll_shapes.is_empty()
             || sim
                 .module

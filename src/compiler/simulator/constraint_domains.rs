@@ -246,15 +246,15 @@ impl Simulator {
                     if cd.name == decl || self.class_origin(&cd.name) == decl {
                         let k = n - 1;
                         if k == 0 {
-                            if let Some(b) = inst.type_bindings.get(tn) {
+                            if let Some(b) = inst.type_bindings().get(tn) {
                                 return Some(b.clone());
                             }
                             break;
                         }
                         if let Some(b) =
-                            Self::carried_type_binding(&inst.type_bindings, chain, k, tn)
+                            Self::carried_type_binding(inst.type_bindings(), chain, k, tn)
                         {
-                            if inst.type_bindings.get(&b).is_none()
+                            if inst.type_bindings().get(&b).is_none()
                                 && chain[0].type_param_names.iter().any(|t| *t == b)
                             {
                                 return None;
@@ -282,12 +282,125 @@ impl Simulator {
         })
     }
 
+    /// Follow a class-local typedef alias chain (`typedef bit [W-1:0] vec_t;
+    /// typedef vec_t word_t;`, §6.18) starting in `start`, returning the
+    /// declaring class and the resolved target `DataType`.
+    pub(super) fn class_typedef_target_chain<'a>(
+        &'a self,
+        start: &'a str,
+        name: &str,
+    ) -> Option<(&'a str, &'a DataType)> {
+        let (mut owner, mut target) = self.class_local_typedef_decl(start, name)?;
+        for _ in 0..16 {
+            let DataType::TypeReference {
+                name, dimensions, ..
+            } = target
+            else {
+                break;
+            };
+            if !dimensions.is_empty() || name.has_scope() {
+                break;
+            }
+            match self.class_local_typedef_decl(owner, &name.name.name) {
+                Some((next_owner, next)) => {
+                    owner = next_owner;
+                    target = next;
+                }
+                None => break,
+            }
+        }
+        Some((owner, target))
+    }
+
+    /// Active class value-parameter overlay for `declaring_class` (§8.25):
+    /// the active specialization's values (remapped through `extends` when
+    /// `declaring_class` is an ancestor), filled in with defaults and class
+    /// localparams walking up `declaring_class`'s hierarchy.
+    pub(super) fn class_param_overlay(&mut self, declaring_class: &str) -> HashMap<String, Value> {
+        let Some(ctx) = self.class_context_stack.last().cloned().flatten() else {
+            return HashMap::default();
+        };
+        let mut spec = match &self.current_spec {
+            Some((b, _)) if *b == ctx || self.class_extends(&ctx, b) => self.current_spec.clone(),
+            _ => self.inherited_param_spec(&ctx),
+        };
+        // §6.18/§8.25: an inherited typedef's dimensions use the
+        // declaring specialization, including an expression in extends.
+        if let Some((base, signature)) = &spec
+            && base != declaring_class
+            && let Some(sig) = self.ancestor_spec(base, signature, declaring_class)
+        {
+            spec = Some((declaring_class.to_string(), sig));
+        }
+        let saved = std::mem::replace(&mut self.current_spec, spec);
+        let from_spec = self.class_spec_value_params();
+        self.current_spec = saved;
+        // The class's own values, stacked on the design parameters rather
+        // than copied over them: this runs on every call of a method with
+        // such a formal.
+        let mut top = from_spec.unwrap_or_default();
+        let mut cur = Some(declaring_class.to_string());
+        let mut guard = 0;
+        while let Some(cn) = cur {
+            guard += 1;
+            if guard > 64 {
+                break;
+            }
+            let Some(cd) = self.module.classes.get(&cn) else {
+                break;
+            };
+            for (pname, pdefault) in &cd.param_defaults {
+                if top.contains_key(pname) || self.module.parameters.contains_key(pname) {
+                    continue;
+                }
+                let env = super::elaborate::ParamEnv::Overlay {
+                    base: &self.module.parameters,
+                    top: &top,
+                };
+                if let Some(v) = pdefault
+                    .as_ref()
+                    .and_then(|e| crate::elaborate::const_eval_i64_with_params_env(e, Some(&env)))
+                {
+                    top.insert(pname.clone(), Value::from_u64(v as u64, 32));
+                }
+            }
+            cur = cd.extends.clone();
+        }
+        top
+    }
+
     /// Width of `dt` — a packed range sized by a class VALUE parameter
     /// (`function bit [W-1:0] f();`) — inside a method of the executing
     /// class with no object, i.e. a static method (§8.25): the active
     /// specialization's values, else those the class binds through its
     /// `extends`, else the declared defaults. `None` for any other type,
     /// or outside a class.
+    /// §7.4.1, §8.25: the element width of `T [..]` where `T` is a typedef
+    /// of the executing class (or an ancestor), under this specialization.
+    pub(super) fn class_typedef_array_elem_width(&mut self, dt: &DataType) -> Option<u32> {
+        let DataType::TypeReference {
+            name,
+            dimensions,
+            type_args,
+            span,
+        } = dt
+        else {
+            return None;
+        };
+        if dimensions.is_empty() || !type_args.is_empty() || name.has_scope() {
+            return None;
+        }
+        let ctx = self.class_context_stack.last().cloned().flatten()?;
+        self.class_typedef_target_chain(&ctx, &name.name.name)?;
+        let elem = DataType::TypeReference {
+            name: name.clone(),
+            dimensions: Vec::new(),
+            type_args: Vec::new(),
+            span: *span,
+        };
+        self.class_param_sized_width(&elem)
+    }
+
     pub(super) fn class_param_sized_width(&mut self, dt: &DataType) -> Option<u32> {
         // Outside a class (every RTL function call) there is nothing to do.
         if !matches!(self.class_context_stack.last(), Some(Some(_))) {
@@ -296,6 +409,29 @@ impl Simulator {
         // A typedef of the class (`typedef bit [W-1:0] vec_t;`) stands for
         // the type it names, and so does a class typedef of such a typedef
         // (`typedef vec_t word_t;`, §6.18).
+        // §7.4.1: `item_t [1:0] la;` is a packed array of the class typedef:
+        // the typedef's width under this specialization times the elements.
+        if let DataType::TypeReference { dimensions, .. } = dt
+            && !dimensions.is_empty()
+        {
+            let w = self.class_typedef_array_elem_width(dt)?;
+            let ctx = self.class_context_stack.last().cloned().flatten()?;
+            let top = self.class_param_overlay(&ctx);
+            let env = super::elaborate::ParamEnv::Overlay {
+                base: &self.module.parameters,
+                top: &top,
+            };
+            let mut n: u64 = 1;
+            for d in dimensions {
+                let crate::ast::types::PackedDimension::Range { left, right, .. } = d else {
+                    return None;
+                };
+                let l = crate::elaborate::const_eval_i64_with_params_env(left, Some(&env))?;
+                let r = crate::elaborate::const_eval_i64_with_params_env(right, Some(&env))?;
+                n = n.checked_mul(l.abs_diff(r) + 1)?;
+            }
+            return u32::try_from(u64::from(w).checked_mul(n)?).ok();
+        }
         let local;
         let mut declaring_class = self.class_context_stack.last().cloned().flatten()?;
         let is_class_typedef = matches!(dt, DataType::TypeReference { .. });
@@ -303,28 +439,11 @@ impl Simulator {
             DataType::TypeReference {
                 name, dimensions, ..
             } if dimensions.is_empty() && !name.has_scope() => {
-                let (mut owner, mut target) =
-                    self.class_local_typedef_decl(&declaring_class, &name.name.name)?;
-                for _ in 0..16 {
-                    let DataType::TypeReference {
-                        name, dimensions, ..
-                    } = target
-                    else {
-                        break;
-                    };
-                    if !dimensions.is_empty() || name.has_scope() {
-                        break;
-                    }
-                    match self.class_local_typedef_decl(owner, &name.name.name) {
-                        Some((next_owner, next)) => {
-                            owner = next_owner;
-                            target = next;
-                        }
-                        None => break,
-                    }
-                }
-                declaring_class = owner.to_string();
+                let (owner, target) =
+                    self.class_typedef_target_chain(&declaring_class, &name.name.name)?;
+                let next_class = owner.to_string();
                 local = target.clone();
+                declaring_class = next_class;
                 &local
             }
             _ => dt,
@@ -354,53 +473,7 @@ impl Simulator {
         {
             return is_class_typedef.then(|| resolve_type_width(dt, None, None));
         }
-        let ctx = self.class_context_stack.last().cloned().flatten()?;
-        let mut spec = match &self.current_spec {
-            Some((b, _)) if *b == ctx || self.class_extends(&ctx, b) => self.current_spec.clone(),
-            _ => self.inherited_param_spec(&ctx),
-        };
-        // §6.18/§8.25: an inherited typedef's dimensions use the
-        // declaring specialization, including an expression in extends.
-        if let Some((base, signature)) = &spec
-            && *base != declaring_class
-            && let Some(sig) = self.ancestor_spec(base, signature, &declaring_class)
-        {
-            spec = Some((declaring_class.clone(), sig));
-        }
-        let saved = std::mem::replace(&mut self.current_spec, spec);
-        let from_spec = self.class_spec_value_params();
-        self.current_spec = saved;
-        // The class's own values, stacked on the design parameters rather
-        // than copied over them: this runs on every call of a method with
-        // such a formal.
-        let mut top = from_spec.unwrap_or_default();
-        let mut cur = Some(declaring_class);
-        let mut guard = 0;
-        while let Some(cn) = cur {
-            guard += 1;
-            if guard > 64 {
-                break;
-            }
-            let Some(cd) = self.module.classes.get(&cn) else {
-                break;
-            };
-            for (pname, pdefault) in &cd.param_defaults {
-                if top.contains_key(pname) || self.module.parameters.contains_key(pname) {
-                    continue;
-                }
-                let env = super::elaborate::ParamEnv::Overlay {
-                    base: &self.module.parameters,
-                    top: &top,
-                };
-                if let Some(v) = pdefault
-                    .as_ref()
-                    .and_then(|e| crate::elaborate::const_eval_i64_with_params_env(e, Some(&env)))
-                {
-                    top.insert(pname.clone(), Value::from_u64(v as u64, 32));
-                }
-            }
-            cur = cd.extends.clone();
-        }
+        let top = self.class_param_overlay(&declaring_class);
         let env = super::elaborate::ParamEnv::Overlay {
             base: &self.module.parameters,
             top: &top,
@@ -586,7 +659,7 @@ impl Simulator {
                 // collection pipeline; only a PACKED scalar property (or
                 // plain state vector) takes this path.
                 let cls = match self.heap.get(handle).and_then(|o| o.as_ref()) {
-                    Some(i) => i.class_name.clone(),
+                    Some(i) => i.class_name.to_string(),
                     None => return,
                 };
                 let is_fixed_array = self
@@ -601,7 +674,7 @@ impl Simulator {
                     .heap
                     .get(handle)
                     .and_then(|o| o.as_ref())
-                    .and_then(|i| i.properties.get(&base))
+                    .and_then(|i| i.read_prop(&base))
                     .map(|v| v.width)
                 {
                     Some(w) if w > 1 => w,
@@ -732,14 +805,14 @@ impl Simulator {
     /// Set bit `bit` of instance property `prop` to `on`.
     pub(super) fn write_prop_bit(&mut self, handle: usize, prop: &str, bit: u32, on: bool) {
         if let Some(Some(inst)) = self.heap.get_mut(handle) {
-            if let Some(cur) = inst.properties.get(prop) {
+            if let Some(cur) = inst.read_prop(prop) {
                 let mut v = cur.clone();
                 if (bit as usize) < v.width as usize {
                     v.set_bit(
                         bit as usize,
                         if on { LogicBit::One } else { LogicBit::Zero },
                     );
-                    inst.properties.insert(prop.to_string(), v);
+                    inst.write_prop(&prop, v);
                 }
             }
         }
@@ -773,12 +846,18 @@ impl Simulator {
         }
         let static_of = match self.heap.get(handle) {
             Some(Some(inst)) if self.member_is_static_prop(&inst.class_name, name) => {
-                Some((inst.class_name.clone(), inst.spec.clone()))
+                Some((inst.class_name.to_string(), inst.spec().cloned()))
             }
             _ => None,
         };
         if let Some((cn, spec)) = static_of {
             if let Some(key) = self.static_prop_key_spec(&cn, name, spec.as_ref()) {
+                // §5.7.1: an unsized fill takes the static cell's width.
+                let val = if val.is_fill {
+                    self.fit_static_cell(&key, name, val)
+                } else {
+                    val
+                };
                 let changed = self.class_statics.get(&key) != Some(&val);
                 if changed {
                     self.class_statics.insert(key, val);
@@ -793,8 +872,8 @@ impl Simulator {
     /// `name`; true when the value changed.
     fn store_instance_prop(&mut self, handle: usize, name: &str, val: Value) -> bool {
         if let Some(Some(inst)) = self.heap.get_mut(handle) {
-            if inst.properties.get(name).is_none_or(|cur| *cur != val) {
-                inst.properties.insert(name.to_string(), val);
+            if inst.read_prop(name).is_none_or(|cur| *cur != val) {
+                inst.write_prop(&name, val);
                 return true;
             }
         }
@@ -1761,7 +1840,7 @@ impl Simulator {
             .heap
             .get(handle)
             .and_then(|o| o.as_ref())
-            .map(|i| i.class_name.clone());
+            .map(|i| i.class_name.to_string());
         let mut guard = 0;
         while let Some(cname) = cur {
             guard += 1;
@@ -1910,7 +1989,7 @@ impl Simulator {
                 .heap
                 .get(handle)
                 .and_then(|o| o.as_ref())
-                .and_then(|i| i.properties.get(&name))
+                .and_then(|i| i.read_prop(&name))
                 .cloned()
             else {
                 continue;
@@ -1927,7 +2006,7 @@ impl Simulator {
                 let mut pv = Value::from_u64(*probe, width);
                 pv.is_signed = signed;
                 if let Some(Some(inst)) = self.heap.get_mut(handle) {
-                    inst.properties.insert(name.clone(), pv);
+                    inst.write_prop(&name, pv);
                 }
                 let (Some((lv, ..)), Some((rv, ..))) =
                     (self.exact_int(left), self.exact_int(right))
@@ -1939,7 +2018,7 @@ impl Simulator {
             }
             // Restore before deciding — a probe must never leak.
             if let Some(Some(inst)) = self.heap.get_mut(handle) {
-                inst.properties.insert(name.clone(), orig.clone());
+                inst.write_prop(&name, orig.clone());
             }
             if !ok {
                 continue;
@@ -2182,7 +2261,7 @@ impl Simulator {
                 .heap
                 .get(handle)
                 .and_then(|o| o.as_ref())
-                .and_then(|i| i.properties.get(name))
+                .and_then(|i| i.read_prop(name))
                 .cloned(),
             RelTarget::Member(t) => self.read_rand_member(t),
         };
@@ -2341,7 +2420,7 @@ impl Simulator {
                     self.heap
                         .get(handle)
                         .and_then(|o| o.as_ref())
-                        .and_then(|inst| inst.properties.get(n))
+                        .and_then(|inst| inst.read_prop(n))
                         .and_then(|v| v.to_u64()),
                     *w,
                 ),
@@ -2393,7 +2472,7 @@ impl Simulator {
             _ => return false,
         };
         let cn = match self.heap.get(handle).and_then(|o| o.as_ref()) {
-            Some(inst) => inst.class_name.clone(),
+            Some(inst) => inst.class_name.to_string(),
             None => return false,
         };
         let mut cur = Some(cn);
@@ -2465,10 +2544,7 @@ impl Simulator {
         // Any array-shaped rand property (packed, fixed, or dynamic).
         if self.class_prop_packed_dims(handle, &name).is_some()
             || self.fixed_foreach_dims(handle, &name).is_some()
-            || self
-                .module
-                .dynamic_arrays
-                .contains(&format!("{}#{}", handle, name))
+            || self.has_dynamic_array(&format!("{}#{}", handle, name))
         {
             return Some((name, suffix));
         }
@@ -3280,7 +3356,7 @@ impl Simulator {
                         self.body_inside_ranges(body, &arr_name, &mut ranges);
                         let scoped_key = format!("{}#{}{}", handle, arr_name, suffix);
                         let elem_name = format!("{}{}", arr_name, suffix);
-                        let saved = self.signals.get(&scoped_key).cloned();
+                        let saved = self.sig_get(&scoped_key).cloned();
                         let signed = self.class_prop_signed_of(handle, &arr_name);
                         let mut ok = false;
                         // 24 draws: a satisfiable body (parity, bit tests)
@@ -3305,11 +3381,11 @@ impl Simulator {
                                 Value::from_u64(v as u64, elem_w)
                             };
                             cand.is_signed = signed;
-                            self.signals.insert(scoped_key.clone(), cand.clone());
+                            self.sig_insert(scoped_key.clone(), cand.clone());
                             // The unscoped form only for a module-level array
                             // of that name (#519 B3: a bare copy minted for a
                             // class property took a later object's write).
-                            if self.module.arrays.contains_key(&arr_name)
+                            if self.has_array_entry(&arr_name)
                                 || self.signal_name_to_id.contains_key(elem_name.as_str())
                             {
                                 self.set_signal_value_by_name(&elem_name, cand);
@@ -3322,8 +3398,8 @@ impl Simulator {
                         }
                         if !ok {
                             if let Some(sv) = saved {
-                                self.signals.insert(scoped_key.clone(), sv.clone());
-                                if self.module.arrays.contains_key(&arr_name)
+                                self.sig_insert(scoped_key.clone(), sv.clone());
+                                if self.has_array_entry(&arr_name)
                                     || self.signal_name_to_id.contains_key(elem_name.as_str())
                                 {
                                     self.set_signal_value_by_name(&elem_name, sv);
@@ -3372,7 +3448,7 @@ impl Simulator {
                     .heap
                     .get(handle)
                     .and_then(|x| x.as_ref())
-                    .map(|i| i.class_name.clone())
+                    .map(|i| i.class_name.to_string())
                 {
                     Some(c) => c,
                     None => return false,
@@ -3407,10 +3483,9 @@ impl Simulator {
                 // Read the elements (scoped per-instance key first — where
                 // exec_randomize writes the baseline — then unscoped).
                 let read_elem = |s: &Self, sfx: &str| -> Option<Value> {
-                    s.signals
-                        .get(&format!("{}#{}{}", handle, prop, sfx))
+                    s.sig_get(&format!("{}#{}{}", handle, prop, sfx))
                         .cloned()
-                        .or_else(|| s.signals.get(&format!("{}{}", prop, sfx)).cloned())
+                        .or_else(|| s.sig_get(&format!("{}{}", prop, sfx)).cloned())
                 };
                 let enum_pool: Vec<u64> = self
                     .prop_enum_type(handle, &prop)
@@ -3451,8 +3526,7 @@ impl Simulator {
                     if let Some(p) = pick {
                         used.insert(p);
                         let v = Value::from_u64(p, w);
-                        self.signals
-                            .insert(format!("{}#{}{}", handle, prop, sfx), v.clone());
+                        self.sig_insert(format!("{}#{}{}", handle, prop, sfx), v.clone());
                         self.set_signal_value_by_name(&format!("{}{}", prop, sfx), v);
                         changed = true;
                     }
@@ -3560,7 +3634,7 @@ impl Simulator {
                         return false;
                     }
                     self.class_elem_store(handle, arr_name, idx, p.clone());
-                    if self.module.arrays.contains_key(arr_name)
+                    if self.has_array_entry(arr_name)
                         || self.signal_name_to_id.contains_key(elem_name.as_str())
                     {
                         self.set_signal_value_by_name(&elem_name, p);
@@ -3617,7 +3691,7 @@ impl Simulator {
                         // bare `a[i]` that a later method's `a[i] = v` of
                         // another object then wrote instead of its own
                         // element (#519 B3).
-                        if self.module.arrays.contains_key(arr_name)
+                        if self.has_array_entry(arr_name)
                             || self.signal_name_to_id.contains_key(elem_name.as_str())
                         {
                             self.set_signal_value_by_name(&elem_name, picked);
@@ -3694,7 +3768,7 @@ impl Simulator {
                     let w = cur.as_ref().map(|v| v.width).unwrap_or(32).max(1);
                     let write_elem = |s: &mut Self, v: Value| {
                         s.class_elem_store(handle, arr_name, idx, v.clone());
-                        if s.module.arrays.contains_key(arr_name)
+                        if s.has_array_entry(arr_name)
                             || s.signal_name_to_id.contains_key(elem_name.as_str())
                         {
                             s.set_signal_value_by_name(&elem_name, v);
@@ -4313,7 +4387,7 @@ impl Simulator {
         // mismatch (same save/restore discipline as generate-and-test).
         let saved = cur;
         self.class_elem_store(handle, arr_name, idx, v.clone());
-        if self.module.arrays.contains_key(arr_name)
+        if self.has_array_entry(arr_name)
             || self.signal_name_to_id.contains_key(elem_name.as_str())
         {
             self.set_signal_value_by_name(&elem_name, v.clone());
@@ -4324,7 +4398,7 @@ impl Simulator {
         // The model and the evaluator disagree for this element: put
         // the saved value back and step aside entirely.
         self.class_elem_store(handle, arr_name, idx, saved.clone());
-        if self.module.arrays.contains_key(arr_name)
+        if self.has_array_entry(arr_name)
             || self.signal_name_to_id.contains_key(elem_name.as_str())
         {
             self.set_signal_value_by_name(&elem_name, saved);
@@ -4691,7 +4765,7 @@ impl Simulator {
         // walk misses on every one of those and only reaches the `signals`
         // HashMap at the end. Read the map directly.
         let scoped_key = format!("{}#{}{}", handle, arr_name, idx);
-        if let Some(v) = self.signals.get(&scoped_key).cloned() {
+        if let Some(v) = self.sig_get(&scoped_key).cloned() {
             if *XZ_VERIFY {
                 let slow = self.get_signal_value_by_name(&scoped_key);
                 // A real check: the switch is meant for release builds too.
@@ -4725,13 +4799,12 @@ impl Simulator {
                 nv.set_bit(lsb as usize + i, piece.get_bit(i));
             }
             if let Some(Some(inst)) = self.heap.get_mut(handle) {
-                inst.properties.insert(arr_name.to_string(), nv);
+                inst.write_prop(&arr_name, nv);
             }
             return;
         }
         v.is_signed = self.class_prop_signed_of(handle, arr_name);
-        self.signals
-            .insert(format!("{}#{}{}", handle, arr_name, idx), v);
+        self.sig_insert(format!("{}#{}{}", handle, arr_name, idx), v);
     }
 
     /// §18.5.8 over a MEMBER of a struct property (`foreach (u.arr[i])`):
@@ -4824,7 +4897,7 @@ impl Simulator {
         // Dynamic arrays and queues of a referenced configuration object
         // have runtime bounds; they are not fixed or packed properties.
         if let [last] = rest {
-            let mut cn = self.heap.get(h)?.as_ref()?.class_name.clone();
+            let mut cn = self.heap.get(h)?.as_ref()?.class_name.to_string();
             loop {
                 let cd = self.module.classes.get(&cn)?;
                 if cd.queue_properties.contains_key(last) {
@@ -4996,7 +5069,7 @@ impl Simulator {
             .heap
             .get(handle)
             .and_then(|x| x.as_ref())
-            .map(|i| i.class_name.clone())?;
+            .map(|i| i.class_name.to_string())?;
         loop {
             let cd = self.module.classes.get(&cn)?;
             if let Some(&(lo, hi, w)) = cd.array_properties.get(arr_name) {
@@ -5141,7 +5214,7 @@ impl Simulator {
             .heap
             .get(handle)
             .and_then(|o| o.as_ref())
-            .map(|i| i.class_name.clone());
+            .map(|i| i.class_name.to_string());
         while let Some(cn) = cur {
             let cd = self.module.classes.get(&cn)?;
             if cd.assoc_properties.contains_key(name)
@@ -5327,10 +5400,6 @@ impl Simulator {
         props: &[String],
         constraints: &[ClassConstraint],
     ) {
-        for name in self.rand_elem_ranges.keys() {
-            self.class_metadata_keys
-                .forget(super::heap_gc::ClassMetadataField::RandElemRanges, name);
-        }
         self.rand_elem_ranges.clear();
         for p in props {
             let mut out = Vec::new();
@@ -5340,7 +5409,7 @@ impl Simulator {
                 }
             }
             if !out.is_empty() {
-                class_metadata!(self.rand_elem_ranges, insert(p.clone(), out));
+                self.rand_elem_ranges.insert(p.clone(), out);
             }
         }
     }

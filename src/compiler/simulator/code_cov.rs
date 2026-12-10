@@ -1451,7 +1451,7 @@ struct Word {
     bx: u64,
 }
 
-/// Per-bit rise/fall counts of the tracked signals.
+/// Per-bit rise/fall counts and time-at-1 / time-at-X/Z of the tracked signals.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct Toggle {
     /// Signal id -> tracked index, `u32::MAX` when not tracked.
@@ -1460,11 +1460,17 @@ pub(crate) struct Toggle {
     width: Vec<u32>,
     /// First word of each tracked signal in `words`.
     word0: Vec<u32>,
-    /// First bit of each tracked signal in `rise` / `fall`.
+    /// First bit of each tracked signal in `rise` / `fall` / `t1` / `tx`.
     bit0: Vec<u32>,
     words: Vec<Word>,
     rise: Vec<u32>,
     fall: Vec<u32>,
+    /// Accumulated simulated time each bit spent at logic `1` before the
+    /// current word's `at` timestamp (#1795).
+    t1: Vec<u64>,
+    /// Accumulated simulated time each bit spent at `x` or `z` before the
+    /// current word's `at` timestamp (#1795).
+    tx: Vec<u64>,
     /// (scope, name within the scope, tracked index, data type); aliases of
     /// one signal share the tracked index.
     names: Vec<(u32, String, u32, TypeName)>,
@@ -1484,6 +1490,27 @@ enum Tie {
 }
 
 impl Toggle {
+    /// Credit elapsed duration `dt` to `t1` (for bits at `1`) and `tx` (for
+    /// bits at `x`/`z`) across one 64-bit word starting at `base`.
+    #[inline]
+    fn add_time(t1: &mut [u64], tx: &mut [u64], base: usize, v: u64, x: u64, dt: u64) {
+        if dt == 0 {
+            return;
+        }
+        let mut ones = v & !x;
+        while ones != 0 {
+            let b = ones.trailing_zeros() as usize;
+            t1[base + b] = t1[base + b].saturating_add(dt);
+            ones &= ones - 1;
+        }
+        let mut unk = x;
+        while unk != 0 {
+            let b = unk.trailing_zeros() as usize;
+            tx[base + b] = tx[base + b].saturating_add(dt);
+            unk &= unk - 1;
+        }
+    }
+
     /// Sample word `word` of tracked signal `k` at time `now`. A slot can be
     /// sampled more than once (every tick flushes, and so does the end of
     /// the slot); the counts hold the change from the end of the previous
@@ -1503,11 +1530,14 @@ impl Toggle {
             self.resample(w, base, pv, px);
             return;
         }
-        // The slot's first change: the previous sample is the value at the
-        // end of the previous slot.
+        // The slot's first change: the previous sample held over
+        // `[prev_time, now)`, so credit its time at 1 and at X/Z (#1795).
+        let prev_time = if s.at == u64::MAX { 0 } else { s.at };
+        let dt = now.saturating_sub(prev_time);
         s.at = now;
         s.bv = pv;
         s.bx = px;
+        Self::add_time(&mut self.t1, &mut self.tx, base, pv, px, dt);
         let known = !(x | px);
         let mut rise = v & !pv & known;
         let mut fall = pv & !v & known;
@@ -3499,6 +3529,8 @@ struct ToggleRow {
     ty: &'static str,
     rise: Vec<u32>,
     fall: Vec<u32>,
+    t1: Vec<u64>,
+    tx: Vec<u64>,
     /// The bits `--no-toggle-tied` leaves out (indexed like `rise`); empty
     /// without it.
     tied: Vec<bool>,
@@ -3840,12 +3872,16 @@ impl Report {
                             (true, false) => {
                                 t.rise[b] = r.rise[b];
                                 t.fall[b] = r.fall[b];
+                                t.t1[b] = r.t1[b];
+                                t.tx[b] = r.tx[b];
                                 t.tied[b] = false;
                             }
                             (false, true) => {}
                             _ => {
                                 t.rise[b] = t.rise[b].saturating_add(r.rise[b]);
                                 t.fall[b] = t.fall[b].saturating_add(r.fall[b]);
+                                t.t1[b] = t.t1[b].saturating_add(r.t1[b]);
+                                t.tx[b] = t.tx[b].saturating_add(r.tx[b]);
                             }
                         }
                     }
@@ -3926,7 +3962,13 @@ impl Report {
         }
         if kinds & KIND_TOGGLE != 0 {
             out.push_str(&format!("{}\"toggles\": [", indent));
-            let list = |v: &[u32]| {
+            let list32 = |v: &[u32]| {
+                v.iter()
+                    .map(|c| c.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let list64 = |v: &[u64]| {
                 v.iter()
                     .map(|c| c.to_string())
                     .collect::<Vec<_>>()
@@ -3937,17 +3979,19 @@ impl Report {
                     .filter(|&b| r.tied(b as usize))
                     .collect();
                 out.push_str(&format!(
-                    "{}{{\"signal\": \"{}\", \"width\": {}, \"type\": \"{}\", \"rise\": [{}], \"fall\": [{}]{}}}",
+                    "{}{{\"signal\": \"{}\", \"width\": {}, \"type\": \"{}\", \"rise\": [{}], \"fall\": [{}], \"t1\": [{}], \"tx\": [{}]{}}}",
                     if i == 0 { "" } else { ", " },
                     json_escape(&r.name),
                     r.rise.len(),
                     r.ty,
-                    list(&r.rise),
-                    list(&r.fall),
+                    list32(&r.rise),
+                    list32(&r.fall),
+                    list64(&r.t1),
+                    list64(&r.tx),
                     if tied.is_empty() {
                         String::new()
                     } else {
-                        format!(", \"tied\": [{}]", list(&tied))
+                        format!(", \"tied\": [{}]", list32(&tied))
                     }
                 ));
             }
@@ -6236,6 +6280,8 @@ impl Simulator {
             words: Vec::new(),
             rise: Vec::new(),
             fall: Vec::new(),
+            t1: Vec::new(),
+            tx: Vec::new(),
             names: Vec::new(),
             tied: Vec::new(),
         };
@@ -6295,6 +6341,8 @@ impl Simulator {
                 }
                 t.rise.resize(t.rise.len() + width as usize, 0);
                 t.fall.resize(t.fall.len() + width as usize, 0);
+                t.t1.resize(t.t1.len() + width as usize, 0);
+                t.tx.resize(t.tx.len() + width as usize, 0);
                 if !ties.is_empty() {
                     t.tied.resize(t.rise.len() - width as usize, false);
                     match ties.get(&id) {
@@ -6440,14 +6488,28 @@ impl Simulator {
             }
         }
         if let Some(t) = &cov.toggle {
+            let end_time = self.time;
             for (sc, name, k, TypeName(ty)) in &t.names {
                 let k = *k as usize;
                 let (b, w) = (t.bit0[k] as usize, t.width[k] as usize);
+                let mut t1 = t.t1[b..b + w].to_vec();
+                let mut tx = t.tx[b..b + w].to_vec();
+                // Credit the final interval `[last_change, end_time)` (#1795).
+                let word0 = t.word0[k] as usize;
+                let words = w.div_ceil(64);
+                for wi in 0..words {
+                    let s = t.words[word0 + wi];
+                    let prev_time = if s.at == u64::MAX { 0 } else { s.at };
+                    let dt = end_time.saturating_sub(prev_time);
+                    Toggle::add_time(&mut t1, &mut tx, wi * 64, s.v, s.x, dt);
+                }
                 reports[*sc as usize].toggles.push(ToggleRow {
                     name: name.clone(),
                     ty,
                     rise: t.rise[b..b + w].to_vec(),
                     fall: t.fall[b..b + w].to_vec(),
+                    t1,
+                    tx,
                     tied: t.tied.get(b..b + w).map(<[bool]>::to_vec).unwrap_or_default(),
                 });
             }
@@ -6526,6 +6588,7 @@ impl Simulator {
         }
         let mut json = String::new();
         json.push_str("  \"code_coverage\": {\n");
+        json.push_str(&format!("    \"sim_time\": {},\n", self.time));
         json.push_str(&format!(
             "    \"kinds\": [{}],\n",
             kind_names

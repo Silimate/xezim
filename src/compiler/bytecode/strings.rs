@@ -3,55 +3,6 @@
 use super::*;
 
 impl<'a> BytecodeCompiler<'a> {
-    /// Static-only heuristic: does this expression CLEARLY produce a string?
-    /// Used to bail string-concat to the interpreter (which has byte-level
-    /// concat semantics). We can only see syntactic clues at compile time —
-    /// the full `string_signals` set lives on the simulator, not the
-    /// bytecode compiler. A string-literal operand is always a string; a
-    /// `$sformatf` / `$psprintf` call returns a string, as does a
-    /// `string'(x)` cast (§6.24.3) and a function-LOCAL `string` variable
-    /// (`out` in {out, string'(c)}). Other bare idents whose declared type
-    /// we don't have here remain false — those cases get folded into the
-    /// bit-vector concat path, which is the existing behavior. The
-    /// interpreter side's special-case is what carries the LRM-correct
-    /// path when the compiler can't see the type.
-    pub(super) fn expr_is_string_concat_operand(&self, e: &Expression) -> bool {
-        match &e.kind {
-            ExprKind::StringLiteral(_) => true,
-            ExprKind::Paren(inner) => self.expr_is_string_concat_operand(inner),
-            ExprKind::Concatenation(parts) => {
-                parts.iter().any(|p| self.expr_is_string_concat_operand(p))
-            }
-            ExprKind::SystemCall { name, args } => match name.as_str() {
-                "$sformatf" | "$psprintf" => true,
-                // §6.24.3: `string'(x)` compiles to a string value (ToStr),
-                // so it is a string operand of an §11.4.12 concat.
-                "$__xz_type_cast" | "$__xz_named_cast" => self.cast_arg_targets_string(args),
-                _ => false,
-            },
-            ExprKind::Ident(h) => {
-                if self.local_var_is_string.contains(&Self::hier_raw_name(h)) {
-                    return true;
-                }
-                if let Some(set) = self.string_signals {
-                    let last = h.path.last().map(|s| s.name.name.as_str()).unwrap_or("");
-                    if set.contains(last) {
-                        return true;
-                    }
-                    // Try scope-qualified form too.
-                    if let Some(scope) = &self.scope_hint {
-                        let q = format!("{}.{}", scope, last);
-                        if set.contains(&q) {
-                            return true;
-                        }
-                    }
-                }
-                false
-            }
-            _ => false,
-        }
-    }
-
     /// Is this expression statically known to produce a STRING value?
     /// (Literal, `string` signal, `string`-bound formal, or a nested
     /// `$sformatf`.) Conservative: false means "unknown", not "packed".
@@ -62,6 +13,17 @@ impl<'a> BytecodeCompiler<'a> {
             ExprKind::Paren(inner) => self.expr_has_string_type_static(inner),
             ExprKind::Concatenation(parts) => {
                 parts.iter().any(|e| self.expr_has_string_type_static(e))
+            }
+            ExprKind::Replication { exprs, .. } => {
+                exprs.iter().any(|e| self.expr_has_string_type_static(e))
+            }
+            ExprKind::Conditional {
+                then_expr,
+                else_expr,
+                ..
+            } => {
+                self.expr_has_string_type_static(then_expr)
+                    || self.expr_has_string_type_static(else_expr)
             }
             _ => self.expr_is_string_static(e),
         }
@@ -596,5 +558,308 @@ impl<'a> BytecodeCompiler<'a> {
             }
             _ => false,
         }
+    }
+
+    /// §6.16, §6.16.3 (#1792): resolve `hier` the same way `lookup_signal_id`
+    /// does and report `(signal_id, exact_in_string_signals)`.
+    fn resolve_string_signal_id(&self, hier: &HierarchicalIdentifier) -> Option<(usize, bool)> {
+        let set = self.string_signals?;
+        if let Some(key) = self.own_pkg_key(hier) {
+            let id = self.signal_name_to_id.get(key.as_str()).copied()?;
+            return Some((id, set.contains(key.as_str())));
+        }
+        let raw = Self::hier_raw_cow(hier);
+        let raw: &str = &raw;
+        if !self.for_loop_var_ids.is_empty() && hier.path.len() == 1 && !raw.contains('.') {
+            if let Some(&id) = self.for_loop_var_ids.get(raw) {
+                return Some((id, set.contains(raw)));
+            }
+        }
+        let rooted = hier.root.is_some();
+        if !raw.contains('.') && !rooted {
+            if let Some(scope) = &self.scope_hint {
+                let q = format!("{}.{}", scope, raw);
+                if let Some(&id) = self.signal_name_to_id.get(q.as_str()) {
+                    return Some((id, set.contains(q.as_str())));
+                }
+            }
+        }
+        if let Some(&id) = self.signal_name_to_id.get(raw) {
+            return Some((id, set.contains(raw)));
+        }
+        if !rooted {
+            if let Some(scope) = &self.scope_hint {
+                let q = format!("{}.{}", scope, raw);
+                if let Some(&id) = self.signal_name_to_id.get(q.as_str()) {
+                    return Some((id, set.contains(q.as_str())));
+                }
+            }
+        }
+        if let Some(top) = &self.top_module_name {
+            if let Some(stripped) = raw
+                .strip_prefix(top.as_str())
+                .and_then(|rest| rest.strip_prefix('.'))
+            {
+                if let Some(&id) = self.signal_name_to_id.get(stripped) {
+                    return Some((id, set.contains(stripped)));
+                }
+            }
+        }
+        None
+    }
+
+    /// §6.16, §6.16.3 (#1792): classify the base of `base[index]` when it
+    /// resolves to a design `string` variable:
+    /// - `Some(true)`: the resolved signal itself is in `string_signals` and
+    ///   uses a 1024-bit string container (safe to emit `StrOpKind::GetC`).
+    /// - `Some(false)`: a 1024-bit signal whose last segment matches
+    ///   `string_signals` (may be a string or a colliding 1024-bit vector;
+    ///   fall back to the interpreter for this select).
+    /// - `None`: not a design string variable (ordinary bit/element select).
+    pub(super) fn module_string_select_base(&self, base: &Expression) -> Option<bool> {
+        let ExprKind::Ident(hier) = &base.kind else {
+            return None;
+        };
+        if !hier.path.iter().all(|s| s.selects.is_empty()) {
+            return None;
+        }
+        if hier.path.len() == 1 {
+            let nm = hier.path[0].name.name.as_str();
+            if self.local_var_regs.contains_key(nm)
+                || (self.method_mode && self.bare_member_names.contains(nm))
+            {
+                return None;
+            }
+        }
+        if self.is_assoc_target(hier)
+            || self.lookup_array_name(hier).is_some()
+            || self.packed_elem_width_of(hier).is_some()
+        {
+            return None;
+        }
+        let Some(set) = self.string_signals else {
+            let sig_id = self.lookup_signal_id(hier)?;
+            if self.signal_widths.get(sig_id).copied() == Some(1024) {
+                return Some(false);
+            }
+            return None;
+        };
+        let (sig_id, exact) = self.resolve_string_signal_id(hier)?;
+        if self.signal_widths.get(sig_id).copied() != Some(1024) {
+            return None;
+        }
+        if exact {
+            return Some(true);
+        }
+        if hier
+            .path
+            .last()
+            .is_some_and(|s| set.contains(s.name.name.as_str()))
+        {
+            return Some(false);
+        }
+        None
+    }
+
+    /// §6.16, §6.16.3, §7.4 (#1827): classify `base` in `base[index]` when
+    /// `base` is an indexed element of an unpacked array/collection of strings
+    /// (1 or 2 `Index` levels over an `Ident`):
+    /// - `Some(true)`: known string-array element (safe to emit `StrOpKind::GetC`).
+    /// - `Some(false)`: ambiguous (bare-segment match or missing string registry;
+    ///   fall back to the interpreter for this select).
+    /// - `None`: not a string-array element.
+    pub(super) fn string_array_elem_select_base(&self, base: &Expression) -> Option<bool> {
+        let mut root = base;
+        let mut depth = 0usize;
+        while let ExprKind::Index { expr: inner, .. } = &root.kind {
+            root = inner;
+            depth += 1;
+            if depth > 2 {
+                return None;
+            }
+        }
+        if depth == 0 {
+            return None;
+        }
+        let ExprKind::Ident(hier) = &root.kind else {
+            return None;
+        };
+        if !hier.path.iter().all(|s| s.selects.is_empty()) {
+            return None;
+        }
+        if depth == 1 && hier.path.len() == 1 {
+            let nm = hier.path[0].name.name.as_str();
+            if let Some(bank) = self.local_array_regs.get(nm) {
+                return matches!(bank.element, Some(LocalKind::Str)).then_some(true);
+            }
+            if self.local_coll_names.contains(nm) {
+                return self.local_coll_strings.contains(nm).then_some(true);
+            }
+            if self.local_var_regs.contains_key(nm)
+                || (self.method_mode && self.bare_member_names.contains(nm))
+            {
+                return None;
+            }
+        }
+        if self.is_assoc_target(hier) || self.packed_elem_width_of(hier).is_some() {
+            return None;
+        }
+        let (key, elem_w) = if depth == 1 {
+            if self.arrays_2d_entry(hier).is_some() {
+                return None;
+            }
+            let key = self.lookup_array_name(hier)?;
+            if self.is_dynamic_collection(&key) {
+                return None;
+            }
+            let elem_w = self
+                .array_first_id
+                .and_then(|m| m.get(key.as_str()))
+                .and_then(|&(first, _, _)| self.signal_widths.get(first).copied())
+                .or_else(|| self.arrays.get(&key).map(|&(_, _, w)| w))?;
+            (key, elem_w)
+        } else {
+            let (key, (_, _, elem_w)) = self.arrays_2d_entry(hier)?;
+            if self.is_dynamic_collection(&key) {
+                return None;
+            }
+            (key, elem_w)
+        };
+        if elem_w != 1024 {
+            return None;
+        }
+        let Some(set) = self.string_signals else {
+            return Some(false);
+        };
+        if set.contains(key.as_str()) {
+            return Some(true);
+        }
+        if hier
+            .path
+            .last()
+            .is_some_and(|s| set.contains(s.name.name.as_str()))
+        {
+            return Some(false);
+        }
+        None
+    }
+
+    /// §6.16, §6.16.3 (#1829): whether `base` in `base[index]` inside a
+    /// compiled class method is a scalar `string` class property (`this.s`,
+    /// `o.s`, `a.b.s`, or an unshadowed bare member `s`).
+    pub(super) fn string_member_select_base(&self, base: &Expression) -> bool {
+        if !self.method_mode {
+            return false;
+        }
+        match &base.kind {
+            ExprKind::MemberAccess { .. } => self.expr_is_string_static(base),
+            ExprKind::Ident(h)
+                if h.path.len() >= 2 && h.path.iter().all(|s| s.selects.is_empty()) =>
+            {
+                self.expr_is_string_static(base)
+            }
+            ExprKind::Ident(h)
+                if h.path.len() == 1
+                    && h.path[0].selects.is_empty()
+                    && !self.local_var_regs.contains_key(h.path[0].name.name.as_str())
+                    && self.bare_member_names.contains(h.path[0].name.name.as_str()) =>
+            {
+                self.expr_is_string_static(base)
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn lvalue_is_string_target_static(&self, mut lhs: &Expression) -> bool {
+        while let ExprKind::Paren(inner) = &lhs.kind {
+            lhs = inner;
+        }
+        match &lhs.kind {
+            ExprKind::Ident(h)
+                if h.root.is_none() && h.path.len() == 1 && h.path[0].selects.is_empty() =>
+            {
+                let bare = h.path[0].name.name.as_str();
+                if self.local_var_regs.contains_key(bare) {
+                    return self.local_var_is_string.contains(bare);
+                }
+                if self.method_mode && self.string_member_names.contains(bare) {
+                    return !self.member_string_coll(lhs);
+                }
+                self.lookup_signal_id(h).is_some()
+                    && self.signal_is_string_name(h)
+                    && self.lookup_array_name(h).is_none()
+            }
+            ExprKind::Ident(h) => {
+                if self.method_mode
+                    && h.root.is_none()
+                    && h.path.len() == 2
+                    && h.path.iter().all(|s| s.selects.is_empty())
+                {
+                    return self.dotted_string_member(
+                        &Self::dotted_head_expr(h),
+                        &h.path[1].name.name,
+                    );
+                }
+                self.lookup_signal_id(h).is_some()
+                    && self.signal_is_string_name(h)
+                    && h.path.last().is_some_and(|s| s.selects.is_empty())
+                    && self.lookup_array_name(h).is_none()
+            }
+            ExprKind::MemberAccess { expr: base, member } if self.method_mode => {
+                self.dotted_string_member(base, &member.name)
+            }
+            _ => false,
+        }
+    }
+
+    /// §6.16, §6.16.3 (#1829): whether `base` in `base[index]` inside a
+    /// compiled class method is a selected element of a string-collection
+    /// property or local (`q[k]`, `this.q[k]`, `o.q[k]`, `lq[k]`), which
+    /// declines to the interpreter so character selection reads the byte
+    /// rather than a bit.
+    pub(super) fn member_string_coll_elem_base(&self, base: &Expression) -> bool {
+        if !self.method_mode {
+            return false;
+        }
+        let ExprKind::Index { expr: coll, .. } = &base.kind else {
+            return false;
+        };
+        if self.local_string_coll(coll)
+            || self.member_string_coll(coll)
+            || self.foreign_string_coll_member(coll).is_some()
+        {
+            return true;
+        }
+        // `this.q[k][i]` or same-class `other.q[k][i]`: `dotted_string_coll`
+        // excludes `method_class`, so check `member_coll_strings` and
+        // `instance_string_colls` directly for any admitted handle chain.
+        let (recv, member) = match &coll.kind {
+            ExprKind::MemberAccess { expr: b, member } => {
+                (std::borrow::Cow::Borrowed(b.as_ref()), member.name.as_str())
+            }
+            ExprKind::Ident(h)
+                if h.root.is_none()
+                    && h.path.len() == 2
+                    && h.path.iter().all(|s| s.selects.is_empty()) =>
+            {
+                (
+                    std::borrow::Cow::Owned(Self::dotted_head_expr(h)),
+                    h.path[1].name.name.as_str(),
+                )
+            }
+            _ => return false,
+        };
+        if matches!(recv.kind, ExprKind::This) && self.member_coll_strings.contains(member) {
+            return true;
+        }
+        self.method_handle_chain_ok(&recv)
+            && self.method_handle_chain_class(&recv).is_some_and(|class| {
+                self.method_admission.as_ref().is_some_and(|admission| {
+                    admission
+                        .instance_string_colls
+                        .get(&class)
+                        .is_some_and(|colls| colls.contains(member))
+                })
+            })
     }
 }

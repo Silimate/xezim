@@ -41,7 +41,7 @@ use libffi::middle::{Arg, Cif, CodePtr, Type};
 use libloading::Library;
 use rand::SeedableRng;
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::{CStr, CString};
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -201,6 +201,7 @@ thread_local! {}
 // Dotted collection methods take the owning object's handle (§7.10, §8.10).
 // Lower flattened collection calls with the receiver class's collection types.
 // Collection counts carry their int result width into compiled expressions.
+// Chapter 6 data-type lowering (enums, shortreal, strings, events, typedefs, parameterized types, UDNs).
 // §7.2-§7.11: unpacked-structure calls, patterns and equality, folded array queries and 2-D
 // packed-memory elements compile to new instruction sequences.
 // §7.5, §7.10, §11.4.2, §11.5.1: dynamic-array and queue element stores lower to
@@ -211,8 +212,61 @@ thread_local! {}
 // variable drops x/z first (#1725); §6.18: a forward-declared class resolves as a class in every
 // typedef lookup, so its formals, locals and element stores compile as those of a class declared
 // once (#1722).
+// §6.21: `LoadStaticLocal`/`StoreStaticLocal` join the instruction set, so a process block whose
+// static locals carry a value compiles, and a local a later void call's output writes first is a
+// temporary (#1649).
+// §8.25, §6.18: a local or formal of a type named through a class specialization takes the
+// width its arguments give with the design's constants, and a class typedef that names another
+// typedef of the class is as wide as that typedef (#1755, #1768). §7.2.2, §8.5: a property of
+// unpacked struct type named through a typedef or a type parameter, and an element of a
+// collection of unpacked structs, are no longer admitted as one heap slot or collection element
+// slot, so statements that name them run on the interpreter (#1763). §8.25, §10.9.2: an
+// assignment-pattern or based-literal class specialization argument evaluates under its
+// parameter's type, and a member of a struct-typed class value parameter or class localparam
+// reads its value (#1704).
+// §7.4.1, §11.5.1 (#1749): singleton packed lanes keep their width; multi-dim packed free functions decline.
+// §6.16, §6.16.3, §6.18, §8.25 (#1792, #1793): design string character selects emit GetC at 8 bits;
+// typedef-of-string and type-parameter-bound-to-string class properties join string members.
+// §8.25, §10.9 (#1704): project struct-typed class parameter members and static-fn returns.
+// §6.18, §7.2.1, §8.25, §13.5: a property, local, formal or return value of a packed struct or
+// vector named through a class specialization is that specialization's type; a packed-struct
+// formal takes the struct's width, and an unsized fill stored into a static packed-struct
+// property the property's width (§5.7.1). §6.16, §13.5.2: a string written back through a method
+// formal into a compiled method's local keeps its whole text. §8.25, §23.9: a bare name, or a
+// select chain on a member array or packed property, in a method no longer compiles to a
+// same-named module or compilation-unit variable. §20.6.2, §11.4.14.1: `$bits` of a class-typed
+// variable or a dynamically sized aggregate, and a stream of a class handle or of an
+// associative array or collection of collections, are left to the run time.
+// §6.12, §6.16, §6.16.3, §7.2, §8.25 (#1810, #1824, #1829): whole-struct array element copies
+// decline to the interpreter; type-parameter locals/formals bound to string/real keep their bound
+// type; character selects on string class properties emit GetC at 8 bits and string-collection
+// elements decline to the interpreter.
+// §7.12, §8.3-§8.30, Ch6 (PR #1724, #1776, #1648): array manip bytecode/JIT coverage, slot-indexed
+// ClassObject, VTables, shadowed bare member admission, `this` reg reservation, std::weak_reference,
+// and Ch6 data types (enums, 2-state/shortreal/lifetimes, strings, events, typedefs, UDNs).
+// §7.2.1, §7.4, §8.25, §8.25.1 (#1840): a collection of, or a method local named through the
+// class's own specialization as, a struct typedef sized by a class value parameter is laid out
+// with the object's values; §6.18, §20.6.2 (#1841): a class struct typedef whose member is
+// another typedef of the class is laid out with that typedef inlined; §6.20.2, §25.9 (#1843): a
+// virtual interface type is keyed by its folded parameter values; §8.13, §8.25.1 (#1844): a base
+// class's type parameter binds to a type named through a specialization in an extends clause;
+// §8.9, §10.4.2 (#1846): a nonblocking assignment to a static class array element is sized by
+// the class's store; #1810: wire array_first_id / array_nd_first_id into compiled free functions;
+// #1867: ref formal inlining gate; #1879: ArrayOperand::Dense carries elem_two_state.
+// §16.3, §16.4 (#1855): immediate and deferred assertions of an instance carry its file;
+// §7.2.1, §11.5.1 (core #341): parameters folded from constant-function selects.
+// §6.11.3, §7.2, §8.25 (#1714): ClassMemberRef::agg_width/agg_signed, a compiled struct-member
+// property store, and a string type-parameter return kept whole.
 // Downstream scheduling, coverage and collection behavior merged with the above.
-const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_3193;
+const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_31a2;
+
+/// Rows of `Simulator::elem_struct_memo`: object class -> member -> (the
+/// specialization's value parameters, the struct laid out with them).
+type ElemStructMemo = HashMap<String, HashMap<String, ElemStructRows>>;
+type ElemStructRows = Vec<(
+    Vec<(String, Value)>,
+    std::rc::Rc<crate::ast::types::StructUnionType>,
+)>;
 
 /// Depth at which `run_process_stmts` loop handlers switch from recursing to
 /// trampolining via the event queue. ~2.9KB/frame overflows an 8MB stack near
@@ -607,29 +661,21 @@ macro_rules! write_sig {
 // §11.4.3, §6.11.2: a constant power folds by Table 11-4, and a select store into a 2-state
 // variable drops x/z first (#1725); §6.21: an always block's local named like a task's local or
 // formal has storage of its own (#1727).
+// §4.4, §4.7: a combinational cycle is broken after the cycles that feed it, at an entry a
+// change enters it through (#1728); §6.21: static process-block locals keep their value through
+// `LoadStaticLocal`/`StoreStaticLocal` (#1649); §9.2.3, §27.6: final procedures keep their
+// generate scope (#1651); §7.4.1, §11.5.1 (#1749): singleton packed lanes keep their width and
+// lane indices are bounds-checked before scaling; §6.16.3 (#1792): design string character selects emit GetC.
+// §20.6.2, §11.4.14.1: `$bits` of a class-typed variable or a dynamically sized aggregate, and
+// a stream of a class handle, an associative array or a collection of collections, are left to
+// the run time; §7.4.5, §8.9: multi-dimensional static class arrays are one store of elements;
+// #1867/#1877/#1879: ref formal inlining gate, explicit `always @ sig` routing, and 2-state array OOB.
+// §7.6, §10.3, §10.7 (#1865): a row driven by a whole 1-D or same-shape N-D unpacked array is
+// expanded per element; §9.4.2 (#1878): a block that reads its clock as data stays out of the
+// edge-engine skip; §16.3 (#1855): instance assertions report their own file.
+// §6.11.3, §7.2 (#1714): StoreClassMember's ClassMemberRef carries agg_width/agg_signed.
 // Downstream scheduling, coverage and collection behavior merged with the above.
-const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMB092";
-
-// Register the actual names written to each table, including dynamically
-// created associative rows and metadata with no corresponding signal value.
-macro_rules! class_metadata {
-    ($sim:ident.$first:ident$(.$table:ident)*, $op:ident($key:expr $(, $arg:expr)* $(,)?)) => {{
-        const FIELD: crate::compiler::simulator::heap_gc::ClassMetadataField =
-            crate::compiler::simulator::heap_gc::ClassMetadataField::named(
-                concat!(stringify!($first) $(, ".", stringify!($table))*),
-            );
-        $sim.$first$(.$table)*.$op(class_metadata!(@key $sim, FIELD, $op, $key) $(, $arg)*)
-    }};
-    (@key $sim:ident, $field:ident, remove, $key:expr) => {
-        $sim.class_metadata_keys.forget($field, $key)
-    };
-    (@key $sim:ident, $field:ident, remove_entry, $key:expr) => {
-        $sim.class_metadata_keys.forget($field, $key)
-    };
-    (@key $sim:ident, $field:ident, $op:ident, $key:expr) => {
-        $sim.class_metadata_keys.record($field, $key)
-    };
-}
+const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMB099";
 
 mod aggregate_assignments;
 mod pattern_array_items;
@@ -649,6 +695,8 @@ mod class_access;
 mod class_members;
 mod class_methods;
 mod class_specialization;
+mod class_stream_bits;
+mod dyn_aggregate_bits;
 mod class_array_constants;
 mod property_initialization;
 mod clocking;
@@ -698,6 +746,7 @@ mod signal_width_table;
 pub use signal_width_table::SignalWidths;
 mod statement_assignments;
 mod statements;
+mod string_members;
 mod system_tasks;
 mod time0_effects;
 mod two_state;
@@ -775,6 +824,18 @@ pub struct Simulator {
     vpi_port_directions: HashMap<Arc<str>, PortDirection>,
     /// Signals currently under force/release control (LRM §9.3.1).
     forced_signals: HashMap<usize, Value>,
+    /// Per-signal combinational writer counts retained from `writers_by_sig`
+    /// in `comb_compilation` for `$countdrivers` (§20.14, #1839).
+    #[serde(skip)]
+    pub(super) comb_writer_counts: HashMap<usize, u32>,
+    /// Per-net flattened driver expressions `(expr, bit_sel_opt)` captured in
+    /// `comb_compilation` only when the design calls `$countdrivers` (§20.14, #1839).
+    #[serde(skip)]
+    pub(super) net_driver_exprs: HashMap<usize, Vec<(Expression, Option<i64>)>>,
+    /// Current scope selected by `$scope` for `$showscopes`/`$showvars`/`$list`
+    /// (§21.2, #1839).
+    #[serde(skip)]
+    pub(super) interactive_scope: Option<String>,
     /// Annex N seed of a no-seed `$random` (§20.15.1); starts at 0.
     annex_n_seed: i32,
     /// Whether any collection of collections is declared (a recorded
@@ -890,6 +951,12 @@ pub struct Simulator {
     class_packed_layout_cache: std::cell::RefCell<HashMap<usize, ClassPackedLayouts>>,
     #[serde(skip)]
     aggregate_type_work: [std::cell::Cell<u64>; 2],
+    /// Deterministic specialization caching work counters:
+    /// `[0]` = runtime Lexer+Parser calls in `fold_const_spec_text`,
+    /// `[1]` = uncached `canonicalize_spec_sig` evaluations,
+    /// `[2]` = design-wide `handle_member_types` map clones.
+    #[serde(skip)]
+    spec_opt_work: [std::cell::Cell<u64>; 3],
     /// Parameter-table rows `decl_param_scope` and its lookups have read or
     /// copied (`Simulator::decl_param_rows`).
     #[serde(skip)]
@@ -1064,6 +1131,10 @@ pub struct Simulator {
     /// §7.2 unpacked-struct variables for the bytecode compiler's member-wise
     /// struct copy (`BytecodeCompiler::set_unpacked_structs`).
     unpacked_struct_leaves: super::bytecode::UnpackedStructLeaves,
+    /// §6.16, §7.2: member names some unpacked struct declares `string`, each
+    /// with whether another struct declares the name with another type (see
+    /// `string_members.rs`). Built at setup from the design's types.
+    string_member_names: HashMap<String, bool>,
     /// Every signal under each unpacked-struct variable, by the variable's
     /// name (`build_unpacked_struct_sens`): what a whole-struct read depends on.
     unpacked_struct_sens: HashMap<String, Vec<usize>>,
@@ -1225,6 +1296,9 @@ pub struct Simulator {
     pub output: Vec<SimOutput>,
     capture_output: bool,
     pub finished: bool,
+    /// §20.2: `$stop` (or `vpi_control(vpiStop)`) ended the batch run rather
+    /// than `$finish`.
+    pub saw_stop: bool,
     /// §20.10: a `$fatal` executed, or the run ended on a run-time error
     /// (`abort_run`) — the run must not exit 0.
     pub saw_fatal: bool,
@@ -1321,6 +1395,14 @@ pub struct Simulator {
     /// runs once per slot (§4.4.2.1), so the later deltas of a slot (a VPI
     /// write from cbReadWriteSynch reopening the Active region) keep it.
     sva_preponed_slot: Option<u64>,
+    /// The number of sites whose cells `sva_preponed` holds an entry for;
+    /// a site registered since adds its own at the next slot. Derived, not
+    /// saved: a restored run takes every site's cells again.
+    sva_preponed_sites: usize,
+    /// Assertion edge pass work (`[PROF] sva_site_visits=… sva_event_evals=…
+    /// sva_guard_evals=…`): the sites visited, those whose clock events were
+    /// evaluated, and the `disable iff` guards evaluated (#1654).
+    sva_edge_counts: [u64; 3],
     /// A site's clock event is recorded (`fired`) and not evaluated yet.
     sva_owed: bool,
     /// §16.12.14: `sva_advance` runs in a time step without a tick of the
@@ -1731,10 +1813,20 @@ pub struct Simulator {
     class_gc_scan_from: usize,
     class_gc_live: usize,
     class_gc_live_signals: usize,
+    /// Materialized per-object collection elements allocated since the last GC
+    /// cycle, counted alongside `signals.len()` for payload-driven collection.
+    class_gc_coll_elems: usize,
     class_gc_released: usize,
     class_gc_runs: usize,
-    #[serde(skip)]
-    class_metadata_keys: heap_gc::ClassMetadataKeys,
+    /// Set once any class instance holds a struct/aggregate-nested collection
+    /// in its per-object `extra` map. Cheap guard for the `parse_class_extra_coll`
+    /// fast path so class-only designs with no nested collections pay one
+    /// boolean test. Serialized so the fast path stays correct after restore.
+    has_extra_class_colls: bool,
+    /// Set once any class instance holds a `StructCollKind::FixedScalar` N-D
+    /// unpacked array in its per-object `extra` map. Keeps `has_any_arrays_2d`
+    /// and N-D scalar lookups off the hot path when no `FixedScalar` exists.
+    has_extra_fixed_scalar: bool,
     /// LRM §25.8 virtual-interface bindings.
     /// Key: `(class_instance_handle, property_name)`.
     /// Value: `(bound_iface_inst_name, modport_opt)`. The modport is
@@ -1825,6 +1917,12 @@ pub struct Simulator {
     /// dereference through the aliased element path. Defaults to `item` when
     /// the user wrote no explicit iterator.
     locator_iter: String,
+    /// Active §7.12 iterator index bindings `(iter_name, custom_idx_name, current_index, has_index_field)`.
+    #[serde(skip)]
+    with_iter_indices: Vec<(String, Option<String>, Value, bool)>,
+    /// Temporary `@locator#N` collections created for chained §7.12 receivers.
+    #[serde(skip)]
+    chained_locator_temps: Vec<String>,
     /// LRM §18.5.4 dist-pick-once tracking (per-randomize scope). Records
     /// `(handle, prop_name)` pairs for which a weighted `dist` constraint
     /// has already drawn one sample in the current randomize call. The
@@ -2105,6 +2203,14 @@ pub struct Simulator {
     dist_decks: heap_gc::ClassSlotMap<DistSchedules>,
     /// Built-in semaphores (handle -> current count)
     semaphores: HashMap<usize, i64>,
+    /// §8.30: Built-in `std::weak_reference#(T)` instances (wr_handle -> referent_handle; 0 = cleared/null).
+    weak_references: HashMap<usize, usize>,
+    /// §8.30: Reverse index from referent_handle -> weak_reference instance handles.
+    weak_ref_by_referent: HashMap<usize, Vec<usize>>,
+    /// §8.30.5: Per-referent deterministic unique nonzero `longint` id (referent_handle -> id).
+    weak_ref_ids: HashMap<usize, i64>,
+    /// §8.30.5: Monotonic counter for `weak_ref_ids` (starts at 1).
+    next_weak_ref_id: i64,
     /// Covergroup instance heap (index 0 is null).
     cg_heap: Vec<Option<CovergroupInstance>>,
     /// Running tallies for every distinct `assert`/`assume`/`cover` source
@@ -2210,6 +2316,10 @@ pub struct Simulator {
     join_waiters: Vec<JoinWaiter>,
     /// Map from child PID -> parent PID
     process_parents: HashMap<usize, usize>,
+    /// §9.7 (#1718): original children of an already-finished process whose
+    /// `process_parents` entries were re-parented up to a grandparent, so
+    /// `p.kill()` on the finished process still terminates its live descendants.
+    finished_process_children: HashMap<usize, Vec<usize>>,
     /// Processes handed up to a grandparent in `process_parents` because
     /// their own parent finished. They stay its descendants for `disable
     /// fork` (§9.6.3), but are not its immediate children for `wait fork`
@@ -2270,6 +2380,9 @@ pub struct Simulator {
     /// return arrays/queues). The caller's assign-from-call consumes it with
     /// a whole-collection copy; a plain value return leaves it None.
     pending_ret_collection: Option<String>,
+    /// Static receiver class of an in-flight virtual method call so omitted
+    /// default arguments evaluate using the static handle type (§8.20).
+    pending_call_static_class: Option<String>,
     /// The collection the last compiled call instruction got back through
     /// `pending_ret_collection` (None for a plain value return). Only the
     /// `AssignPendingColl` that may follow the call reads it.
@@ -2634,6 +2747,8 @@ pub struct Simulator {
     inst_key_scratch: String,
     /// Instantiation templates by leaf class name (see `InstTemplate`).
     inst_templates: std::cell::RefCell<HashMap<String, std::rc::Rc<InstTemplate>>>,
+    /// Monotonic dense class-layout id counter (`ClassId`).
+    next_class_id: std::cell::Cell<u32>,
     /// §18.11: when `obj.randomize(a, b)` names a MEMBER SUBSET, only those
     /// properties are solved; every other rand member keeps its current value
     /// and acts as state. Empty/None means the ordinary whole-object form.
@@ -2782,14 +2897,14 @@ pub struct Simulator {
     #[serde(skip)]
     comb_tpl_fns: Vec<Option<(super::aot::AotTplFn, u32, u32)>>,
     #[cfg(feature = "jit")]
-    comb_tpl_map_blob: Vec<u32>,
+    comb_tpl_map_blob: Vec<u64>,
     /// Template-mode native EDGE-block fns, same layout as `comb_tpl_fns`.
     /// Checked before `jit_fns` in the edge fast path.
     #[cfg(feature = "jit")]
     #[serde(skip)]
     edge_tpl_fns: Vec<Option<(super::aot::AotTplFn, u32, u32)>>,
     #[cfg(feature = "jit")]
-    edge_tpl_map_blob: Vec<u32>,
+    edge_tpl_map_blob: Vec<u64>,
     /// Consecutive X/Z-bail strikes per entry (retires the fn past a limit).
     #[cfg(feature = "jit")]
     comb_jit_strikes: Vec<u8>,
@@ -2869,8 +2984,18 @@ pub struct Simulator {
     /// Flat copy of each compiled edge block's instruction count so the hot
     /// dispatch loop doesn't chase the `Option<CompiledBlock>` header.
     edge_block_insn_len: Vec<u32>,
-    /// VM register file (reusable across executions to avoid allocation).
-    vm_regs: Vec<Value>,
+    /// VM register file (contiguous reusable stack across compiled calls).
+    vm_regs: class_state::VmRegStack,
+    /// Active defining class name when the current direct VM frame omitted
+    /// auxiliary interpreter frames (`is_light_vm`), materialized lazily on AST fallback.
+    #[serde(skip)]
+    vm_light_class: Option<std::rc::Rc<String>>,
+    /// Staged positional register values passed directly from VM to AST methods.
+    #[serde(skip)]
+    pending_vm_value_args: Option<Vec<Value>>,
+    /// Recycled buffers for `pending_vm_value_args`.
+    #[serde(skip)]
+    vm_val_args_pool: Vec<Vec<Value>>,
     /// class-perf Step 9d: foreach key arenas for compiled methods — slot
     /// i holds the materialized key `Value`s plus the per-slot position
     /// cursor of the i-th (compile-time numbered) `foreach` in the
@@ -3050,11 +3175,33 @@ pub struct Simulator {
     #[serde(skip)]
     typed_pattern_seq: u64,
     /// §6.19.5: the enumeration a type name denotes, for method receivers
-    /// (`enum_receivers`), valid for `type_tables_gen` of the second field.
+    /// (`enum_receivers`), keyed by enclosing class context (`""` outside any
+    /// class), valid for `type_tables_gen` of the second field.
     #[serde(skip)]
-    enum_recv_cache: HashMap<String, Option<std::rc::Rc<enum_receivers::EnumRecvType>>>,
+    enum_recv_cache: HashMap<String, HashMap<String, Option<std::rc::Rc<enum_receivers::EnumRecvType>>>>,
     #[serde(skip)]
     enum_recv_cache_gen: u64,
+    /// §7.2.1, §7.4, §8.25 (#1756): memo of specialized declared types for
+    /// class-local typedefs used in collection-element selects, valid for
+    /// `type_tables_gen == decl_type_memo_gen`.
+    #[serde(skip)]
+    decl_type_memo: HashMap<String, HashMap<String, Vec<class_state::DeclTypeMemoEntry>>>,
+    #[serde(skip)]
+    decl_type_memo_gen: u64,
+    /// §7.2.1, §8.25 (#1840): the element struct of a collection property,
+    /// laid out with an object's value parameters (`packed_struct_elem_type`),
+    /// by object class, then member, then the specialization's parameter
+    /// values; valid for `type_tables_gen` of the first field.
+    #[serde(skip)]
+    elem_struct_memo: std::cell::RefCell<(u64, ElemStructMemo)>,
+    /// §7.2, §7.4.5, §11.4.11 (#1765): count of struct members copied by the
+    /// owning declared-type lookups of the assignment and typing paths.
+    #[serde(skip)]
+    type_clone_rows_count: std::cell::Cell<u64>,
+    /// §6.18, §7.2.1, §8.25 (#1734): parameter-table rows copied whenever a
+    /// path clones `self.module.parameters`.
+    #[serde(skip)]
+    param_table_rows_copied: std::cell::Cell<u64>,
     /// §13.5: the slice actuals of the `output`, `inout` and `ref` array
     /// formals of the calls running now, by caller key (`bind_slice_array_arg`):
     /// each formal index and the slice element it copies back to.
@@ -3072,8 +3219,11 @@ pub struct Simulator {
     /// Prepared frames for loops that suspend once per iteration.
     suspended_loop_frames: HashMap<usize, HashMap<(usize, usize), Arc<[Statement]>>>,
     /// Bytecode cached for non-suspending process loops after their enclosing
-    /// local frame is known.
-    process_loop_bytecode: HashMap<(usize, usize, usize), Option<super::bytecode::CompiledBlock>>,
+    /// local frame is known. Stored behind `Arc` so execution borrows via a
+    /// refcount bump instead of removing and re-inserting the `HashMap` entry
+    /// on every iteration (#1719).
+    process_loop_bytecode:
+        HashMap<(usize, usize, usize), Option<Arc<super::bytecode::CompiledBlock>>>,
     /// Processes owning an entry in the four per-process execution caches
     /// (`process_loop_bytecode`, `process_cond_bytecode`, `forever_cont_cache`,
     /// `forever_sens_cache`), so releasing one that owns none skips the scan.
@@ -3090,7 +3240,7 @@ pub struct Simulator {
     /// unobservable.
     process_cond_bytecode: HashMap<
         (usize, usize, usize),
-        Option<(super::bytecode::CompiledBlock, super::bytecode::RegId, u8)>,
+        Option<(Arc<super::bytecode::CompiledBlock>, super::bytecode::RegId, u8)>,
     >,
     /// SV-2023: PIDs killed by `disable fork` — skip dispatch on these.
     killed_pids: HashSet<usize>,
@@ -3167,6 +3317,11 @@ pub struct Simulator {
     /// (`2 + 2` -> `4`, `'h4` -> `4`), or None when the text is not a
     /// constant integer expression (see `fold_const_spec_frag`).
     spec_frag_fold_cache: RefCell<HashMap<String, Option<String>>>,
+    /// Memoized parsed ASTs for `fold_const_spec_text`, keyed by expression
+    /// text so repeated evaluations across scopes/specializations never
+    /// re-parse the same expression string.
+    #[serde(skip)]
+    spec_expr_parse_cache: RefCell<HashMap<String, Option<crate::ast::expr::Expression>>>,
     /// The leaf name of every design parameter key (`LP` of `tb.LP`), built
     /// on first use: the gate before a scoped parameter lookup.
     #[serde(skip)]
@@ -3194,6 +3349,9 @@ pub struct Simulator {
     /// See `struct_prop_name_possible`.
     #[serde(skip)]
     struct_capable_prop_names: std::cell::OnceCell<HashSet<String>>,
+    /// See `struct_member_name_possible`.
+    #[serde(skip)]
+    struct_typed_member_names: std::cell::OnceCell<HashSet<String>>,
     /// Member names that appear as dynamic/queue/associative members of a
     /// struct type a class property (or a type-parameter binding, which can
     /// only name a typedef) can resolve to — the cheap gate in front of
@@ -3242,15 +3400,27 @@ pub struct Simulator {
     /// See `class_member_names`.
     #[serde(skip)]
     class_member_names_cell: std::cell::OnceCell<ClassMemberNames>,
+    /// `$bits` operands known to be neither class-typed nor dynamically
+    /// sized (§20.6.2), see `special_bits_operand`: a direct-mapped table of
+    /// (operand expression address, its name's address, its name's length).
+    /// Addresses of the design's own expressions; cleared on a checkpoint
+    /// restore.
+    #[serde(skip)]
+    class_bits_plain: Vec<(usize, usize, usize)>,
     /// See `nonvirtual_target_class`.
     #[allow(clippy::type_complexity)]
     nonvirtual_target_cache: std::cell::RefCell<HashMap<String, HashMap<String, Option<String>>>>,
     /// `class_is_a` answer cache: (derived, base) -> bool.
     class_is_a_cache: std::cell::RefCell<HashMap<(String, String), bool>>,
+    /// O(1) Cohen's display + sorted interface ID table for `$cast` / `class_is_a`.
+    #[serde(skip)]
+    class_meta: std::cell::RefCell<class_meta::ClassMetaTable>,
     /// `resolve_interface_port` answer cache: raw name -> bound string.
     interface_resolve_cache: std::cell::RefCell<HashMap<String, Option<String>>>,
-    /// `canonicalize_spec_sig` cache: (class_name, sig) -> canonical signature.
-    spec_sig_cache: std::cell::RefCell<HashMap<(String, String), String>>,
+    /// `canonicalize_spec_sig` cache: memoized both outside class context and
+    /// inside class methods keyed by active lexical specialization context.
+    #[serde(skip)]
+    spec_sig_cache: std::cell::RefCell<class_specialization::SpecSigCache>,
     /// Whether any class definition in the design has an N-D array property.
     has_any_array_nd_properties: std::cell::Cell<Option<bool>>,
     /// `class_has_method` answers by class then method (see there).
@@ -3261,6 +3431,12 @@ pub struct Simulator {
     /// See `method_defining_class`.
     #[allow(clippy::type_complexity)]
     method_def_cache: std::cell::RefCell<HashMap<String, HashMap<String, Option<MethodDef>>>>,
+    /// Dense method-name slot ids for VTable dispatch (`u16::MAX` slots max).
+    #[serde(skip)]
+    method_slot_ids: std::cell::RefCell<HashMap<String, u16>>,
+    /// Per-`(ClassId, SpecId, vslot)` virtual method table (compact flat entries).
+    #[serde(skip)]
+    class_vtables: HashMap<(u32, u32, u16), VTableSlot>,
     /// Every covergroup key and its leaf after the last `::` or `.` (see
     /// `covergroup_def_for`).
     #[serde(skip)]
@@ -4762,6 +4938,10 @@ pub struct Simulator {
     /// Time of the last slot whose start (cbNextSimTime, cbAtStartOfSimTime)
     /// has been processed; u64::MAX before the first.
     vpi_slot_started: u64,
+    vpi_puts: BTreeMap<(u64, u64), vpi_value::PendingPut>,
+    // Indexed by target for delay-policy cancellation. Rebuilt on restore.
+    vpi_put_targets: BTreeSet<(vpi_value::PutTarget, (u64, u64))>,
+    vpi_put_seq: u64,
     /// `$display` output written since the stdout sink was last synced, so a
     /// VPI callback's own output can be ordered after it cheaply.
     stdout_unsynced: bool,
@@ -5085,6 +5265,7 @@ mod object_heap;
 
 mod builtins;
 mod call_frames;
+mod class_meta;
 mod class_state;
 mod comb_network;
 mod coverage_state;

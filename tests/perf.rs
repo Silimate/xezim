@@ -83,6 +83,9 @@ mod timing_check_conditions;
 mod struct_formal_member_calls;
 #[path = "perf/static_local_select_cover.rs"]
 mod static_local_select_cover;
+
+#[path = "perf/static_block_cells_1649.rs"]
+mod static_block_cells_1649;
 #[path = "perf/local_select_width_chain.rs"]
 mod local_select_width_chain;
 
@@ -99,3 +102,11 @@ mod scoped_package_calls;
 
 #[path = "perf/queue_capture_loop.rs"]
 mod queue_capture_loop;
+#[path = "perf/sva_idle_sites.rs"]
+mod sva_idle_sites;
+#[path = "perf/class_spec_caching.rs"]
+mod class_spec_caching;
+#[path = "perf/struct_operand_type_probe.rs"]
+mod struct_operand_type_probe;
+#[path = "perf/struct_member_read_copies.rs"]
+mod struct_member_read_copies;

@@ -111,7 +111,7 @@ impl Simulator {
                         .filter(|&x| x != 0)
                         .and_then(|x| self.heap.get(x))
                         .and_then(|o| o.as_ref())
-                        .map(|i| i.class_name.clone())
+                        .map(|i| i.class_name.to_string())
                     {
                         if let Some(t) =
                             self.class_prop_type_named(&cn, &hier.path[n - 1].name.name)
@@ -138,7 +138,7 @@ impl Simulator {
                                 .heap
                                 .get(h)
                                 .and_then(|o| o.as_ref())
-                                .map(|i| i.class_name.clone())
+                                .map(|i| i.class_name.to_string())
                             {
                                 if let Some(t) = self.class_prop_type_named(&cn, field) {
                                     return Some(t);
@@ -154,7 +154,7 @@ impl Simulator {
                 // `C obj;` shadowed `T obj;` inside a parameterized class
                 // method, so `obj = new(...)` constructed `C` instead of `T`.
                 let in_any_frame = hier.path.len() == 1
-                    && self
+                    && (self
                         .method_local_base
                         .last()
                         .map(|&base| {
@@ -174,7 +174,15 @@ impl Simulator {
                                 .iter()
                                 .rev()
                                 .any(|m| m.contains_key(&*name))
-                        });
+                        })
+                        // §13.5.2 (#1867): an aliased `ref` formal whose actual
+                        // has the same name had its value slot dropped from
+                        // `local_stack` so plain reads/writes reach the actual,
+                        // while its declared type still lives in `local_type_stack`.
+                        || self
+                            .ref_alias_stack
+                            .last()
+                            .is_some_and(|m| m.contains_key(&*name)));
                 if in_any_frame {
                     // The frame overlay first: `var_class_types` is one flat
                     // map, so while another process is suspended in a
@@ -368,7 +376,7 @@ impl Simulator {
                     // for `Base#(myitem)`), not a null/empty handle.
                     if let Some(h) = self.this_stack.last().copied().flatten() {
                         if let Some(inst) = self.heap.get(h).and_then(|o| o.as_ref()) {
-                            let this_cn = inst.class_name.clone();
+                            let this_cn = inst.class_name.to_string();
                             let base = self
                                 .extract_spec_from_string(&this_cn)
                                 .map(|(b, _)| b)
@@ -415,7 +423,7 @@ impl Simulator {
                 if matches!(base.kind, ExprKind::This) {
                     if let Some(Some(h)) = self.this_stack.last().copied() {
                         if let Some(Some(inst)) = self.heap.get(h) {
-                            let cn = inst.class_name.clone();
+                            let cn = inst.class_name.to_string();
                             return self.class_prop_type_named(&cn, &member.name);
                         }
                     }
@@ -432,7 +440,7 @@ impl Simulator {
                         let handle = self.eval_ident_handle(bname).unwrap_or(0);
                         if handle != 0 {
                             if let Some(Some(inst)) = self.heap.get(handle) {
-                                let cn = inst.class_name.clone();
+                                let cn = inst.class_name.to_string();
                                 return self.class_prop_type_named(&cn, &member.name);
                             }
                         }
@@ -499,9 +507,8 @@ impl Simulator {
                             return Some(t);
                         }
                     }
-                    let dt_opt = self.module.typedef_types.get(&base_type).cloned();
-                    if let Some(dt) = dt_opt {
-                        let resolved = Self::resolve_type_ref(&dt, &self.module.typedef_types);
+                    if let Some(dt) = self.module.typedef_types.get(&base_type) {
+                        let resolved = Self::resolve_type_ref_borrowed(dt, &self.module.typedef_types);
                         if let DataType::Struct(su) = resolved {
                             for m in &su.members {
                                 for d in &m.declarators {
@@ -510,7 +517,7 @@ impl Simulator {
                                             return Some(name.name.name.clone());
                                         }
                                         if let DataType::TypeReference { name, .. } =
-                                            self.resolve_dt(&m.data_type)
+                                            self.resolve_dt_ref(&m.data_type)
                                         {
                                             return Some(name.name.name.clone());
                                         }
@@ -744,7 +751,7 @@ impl Simulator {
                 .flatten()
                 .and_then(|h| self.heap.get(h))
                 .and_then(|o| o.as_ref())
-                .and_then(|i| i.spec.clone())
+                .and_then(|i| i.spec().cloned())
                 .filter(|(b, _)| *b == cls)
                 .map(|(_, s)| s);
             return Some(self.class_spec_typename(&cls, sig.as_deref()));
@@ -1278,7 +1285,7 @@ impl Simulator {
             return Some(Expression::new(ExprKind::Ident(sh), span));
         }
         let qkey = format!("{}::{}", target, m);
-        if !inst.properties.contains_key(qkey.as_str()) {
+        if !inst.contains_prop(qkey.as_str()) {
             return None;
         }
         Some(Expression::new(
@@ -1440,7 +1447,7 @@ impl Simulator {
                     } else {
                         None
                     };
-                    if let Some(v) = inst.properties.get(shadowed.as_deref().unwrap_or(name)) {
+                    if let Some(v) = inst.read_prop(shadowed.as_deref().unwrap_or(name)) {
                         return v.to_u64().map(|h| h as usize);
                     }
                 }
@@ -1458,7 +1465,7 @@ impl Simulator {
         }
         // Module-scope / procedural-block locals live in the legacy
         // `signals` map (no signal id).
-        if let Some(v) = self.signals.get(name) {
+        if let Some(v) = self.sig_get(name) {
             return v.to_u64().map(|h| h as usize);
         }
         None

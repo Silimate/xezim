@@ -784,6 +784,11 @@ pub(super) struct SampledWatch {
     /// tick before the first one. Known only for a watch registered before
     /// the run starts.
     pub(super) default: Option<Value>,
+    // silimate: a $past nested in a $past operand is clocked by the assertion
+    /// The concurrent assertion that clocks this watch, if any.
+    #[serde(default)]
+    pub(super) site: Option<usize>,
+    // /silimate
 }
 
 /// One `assert` / `assume` / `cover` statement in one instance, with the

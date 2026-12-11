@@ -2114,6 +2114,7 @@ impl Simulator {
             slot_val: None,
             slot_time: None,
             default,
+            site: clock_site,
         });
         let mut sample_ids = Vec::new();
         self.collect_sva_signal_ids(operand, &mut sample_ids);
@@ -2167,6 +2168,18 @@ impl Simulator {
             for (sid, v) in &mut saved {
                 std::mem::swap(&mut self.signal_table[*sid], v);
             }
+            // silimate: a $past nested in a $past operand is clocked by the assertion
+            // §16.9.3: a sampled-value call in the operand (`$past(m[$past(i)])`)
+            // takes its clock from the same assertion, so evaluate the operand in
+            // that assertion's context, as its body is.
+            let site = self.sampled_watches[i].site;
+            let prev_site = self.active_sva_site;
+            let prev_scope = site.map(|s| {
+                self.active_sva_site = Some(s);
+                self.activation_scope
+                    .replace(Some(self.sva_sites[s].scope.clone()))
+            });
+            // /silimate
             let gate = self.sampled_watches[i].gate.clone();
             let deferred_gate = self.sampled_watches[i].action_gate && gate.is_some();
             let qualifies =
@@ -2177,6 +2190,12 @@ impl Simulator {
             } else {
                 None
             };
+            // silimate: a $past nested in a $past operand is clocked by the assertion
+            if let Some(scope) = prev_scope {
+                self.active_sva_site = prev_site;
+                *self.activation_scope.borrow_mut() = scope;
+            }
+            // /silimate
             for (sid, v) in saved.into_iter().rev() {
                 self.signal_table[sid] = v;
             }

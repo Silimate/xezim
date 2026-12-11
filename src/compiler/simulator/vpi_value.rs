@@ -691,9 +691,17 @@ pub extern "C" fn vpi_put_value(
         };
 
         // silimate: cbStartOfSimulation writes become default sampled values
-        if let Some(w) = sim.start_of_simulation_writes.as_mut() {
+        if sim.start_of_simulation_writes.is_some() {
             let part = (h.kind == VpiKind::Slice).then_some((h.lsb as usize, h.width as usize));
-            w.push((sig_id, part));
+            // A deposit also writes the nets a port joins to this one (see `deposit`).
+            let peers = (flags != vpi::FORCE_FLAG && !sim.forced_signals.contains_key(&sig_id))
+                .then(|| vpi_api::port_net_peers(sim, sig_id))
+                .flatten()
+                .unwrap_or_default();
+            if let Some(w) = sim.start_of_simulation_writes.as_mut() {
+                w.push((sig_id, part));
+                w.extend(peers.iter().copied().filter(|&id| id != sig_id).map(|id| (id, part)));
+            }
         }
         // A word of a packed-arena memory has no signal-table slot.
         if flags != vpi::FORCE_FLAG {
@@ -746,6 +754,24 @@ fn deposit(sim: &mut Simulator, sig_id: usize, value: Value) {
         sim.cell_write(sig_id, &value);
         return;
     }
+    // silimate: a VPI deposit on a port-connected net lands on every net the port joins
+    // A forced net ignores the deposit (§10.6.2), on every one of its names.
+    let peers = (!sim.forced_signals.contains_key(&sig_id))
+        .then(|| vpi_api::port_net_peers(sim, sig_id))
+        .flatten()
+        .unwrap_or_default();
+    // Value-change callbacks wait until every name holds the new value.
+    let cbs = (!peers.is_empty()).then(|| std::mem::take(&mut sim.dpi_value_change_cbs));
+    for id in peers.iter().copied().filter(|&id| id != sig_id) {
+        write_sig!(sim, id, value.clone());
+        sim.ctl_note_external_write(id);
+        sim.after_signal_write(id);
+        if id < sim.dirty_signals.len() && !sim.dirty_signals[id] {
+            sim.dirty_signals[id] = true;
+            sim.dirty_list.push(id);
+        }
+    }
+    // /silimate
     // Normal write - write_sig! will skip if signal is forced
     write_sig!(sim, sig_id, value);
     sim.ctl_note_external_write(sig_id);
@@ -761,4 +787,12 @@ fn deposit(sim: &mut Simulator, sig_id: usize, value: Value) {
         sim.dirty_list.push(sig_id);
     }
     sim.dirty_any = true;
+    // silimate: report the change on every name of the net at once
+    if let Some(cbs) = cbs {
+        sim.dpi_value_change_cbs = cbs;
+        for &id in peers.iter() {
+            vpi_cb::vpi_vc_written(sim.vpi_self_ptr, id);
+        }
+    }
+    // /silimate
 }

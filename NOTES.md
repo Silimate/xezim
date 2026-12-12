@@ -23,6 +23,15 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   `Scope: top.f` and counted every instance under `top`. Fork patch over
   upstream's `AssertImm` lowering (upstream #1949); drop when upstream
   fixes it.
+* An immediate assertion whose predicate calls an impure function runs that
+  function once per evaluation again (§16.3); the instructions compiled for
+  a predicate the lowering rejects are dropped. A predicate that writes
+  (`this.count++`) is not lowered, so it does not run while the assertion is
+  off (§20.12). Fork patches over upstream's `AssertImm` lowering.
+* A write through an associative element's packed dimensions with an index
+  outside its own dimension (`m[0][1][-1][7:0] = v`, `[3:0]` in the middle)
+  does nothing (§7.4.6). It wrote a neighbouring element's bits. Fork patch
+  over upstream's #1907 part-select store.
 * The no-delay VPI puts due in a time slot (how cocotb applies its writes,
   its Python `Clock`s among them) all land before a value-change routine
   watching them runs (§38.34). A coroutine woken by one clock's edge that

@@ -4549,13 +4549,10 @@ impl Simulator {
         // so only the tally and the report are skipped. The named-block
         // chain (§21.2.1.7) names the scope the control identity and the
         // failure report print, exactly as the interpreter's `%m` would.
-        let mut pushed = 0usize;
-        if self.assert_ctl_on || !passed {
-            for n in data.scope.iter() {
-                self.m_scope_stack.push(n.to_string());
-                pushed += 1;
-            }
-        }
+        // silimate: the per-instance tally reads `%m`, so push the chain on every evaluation
+        let pushed = data.scope.len();
+        self.m_scope_stack.extend(data.scope.iter().map(|n| n.to_string()));
+        // /silimate
         let ctl = if self.assert_ctl_on {
             let st = self.assert_ctl_state(&self.imm_assert_ident(a));
             if !st.enabled() {
@@ -4574,22 +4571,9 @@ impl Simulator {
             AssertionKind::Assume => 1,
             AssertionKind::Cover => 2,
         };
-        let src = self.current_src_file();
-        let stat_key = Self::assert_stat_key(a.span.start as usize, src);
-        self.note_assert_label(stat_key, data.label.as_deref());
-        let entry = self.assertion_stats.entry(stat_key).or_insert_with(|| {
-            super::sva_state::AssertionStat {
-                kind: kind_tag,
-                loc: Some((src, a.span.start as usize)),
-                pass_count: 0,
-                fail_count: 0,
-            }
-        });
-        if passed {
-            entry.pass_count += 1;
-        } else {
-            entry.fail_count += 1;
-        }
+        // silimate: count in the instance's `assert_insts` entry as the interpreter's arm does
+        self.imm_assert_tally(a, kind_tag, passed, data.label.as_deref());
+        // /silimate
         if !passed && kind_tag != 2 && ctl.fail_action() {
             // §16.3: with no `else` clause a failure calls `$error` (a cover
             // has no failure action).

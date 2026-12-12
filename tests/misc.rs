@@ -81,6 +81,8 @@ mod code_coverage;
 mod coverage_rules;
 #[path = "misc/comb_regvar_loop_fallback.rs"]
 mod comb_regvar_loop_fallback;
+#[path = "misc/compiled_write_path_gates.rs"]
+mod compiled_write_path_gates;
 #[path = "misc/compliance_tests.rs"]
 mod compliance_tests;
 #[path = "misc/const_chain_fold.rs"]

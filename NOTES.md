@@ -21,7 +21,8 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   when the caller inlines that body, so it reports and counts under the
   subroutine's own scope (§21.2.1.7). An inlined `u0.f()` reported
   `Scope: top.f` and counted every instance under `top`. Fork patch over
-  upstream's `AssertImm` lowering; drop when upstream fixes it.
+  upstream's `AssertImm` lowering (upstream #1949); drop when upstream
+  fixes it.
 * The no-delay VPI puts due in a time slot (how cocotb applies its writes,
   its Python `Clock`s among them) all land before a value-change routine
   watching them runs (§38.34). A coroutine woken by one clock's edge that

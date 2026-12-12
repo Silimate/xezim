@@ -69,7 +69,7 @@ use serde::ser::{SerializeSeq, Serializer};
 // silimate: a $past nested in a $past operand is clocked by the assertion
 // §16.9.3: SampledWatch::site.
 // /silimate
-const MAGIC: &[u8; 8] = b"XZCKPT\x00\x31";
+const MAGIC: &[u8; 8] = b"XZCKPT\x00\x32";
 
 #[derive(Default)]
 struct Session {

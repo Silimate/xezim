@@ -4529,4 +4529,58 @@ impl Simulator {
             _ => {}
         }
     }
+
+    /// `Insn::AssertImm` (#1920): an immediate `assert`/`assume`/`cover`
+    /// whose predicate the bytecode compiler already evaluated into a
+    /// register. Mirrors the interpreter's `StatementKind::Assertion` arm
+    /// exactly — the §20.12 control state, the §16.5 site tally and the
+    /// §16.3 default `$error` on failure — minus the predicate evaluation.
+    /// Out of line so the executors' hot loops stay as they are without
+    /// assertions (the `cov_count` precedent).
+    #[inline(never)]
+    pub(super) fn vm_assert_imm(&mut self, pred: &Value, data: &super::bytecode::AssertImmData) {
+        use crate::ast::stmt::{AssertionKind, StatementKind};
+        let StatementKind::Assertion(a) = &data.stmt.kind else {
+            return;
+        };
+        let passed = pred.is_true();
+        // §20.12: an assertion that is off is not evaluated. The predicate
+        // was computed by pure register insns (the compiler gates on that),
+        // so only the tally and the report are skipped. The named-block
+        // chain (§21.2.1.7) names the scope the control identity and the
+        // failure report print, exactly as the interpreter's `%m` would.
+        // silimate: the per-instance tally reads `%m`, so push the chain on every evaluation
+        let pushed = data.scope.len();
+        self.m_scope_stack.extend(data.scope.iter().map(|n| n.to_string()));
+        // /silimate
+        let ctl = if self.assert_ctl_on {
+            let st = self.assert_ctl_state(&self.imm_assert_ident(a));
+            if !st.enabled() {
+                for _ in 0..pushed {
+                    self.m_scope_stack.pop();
+                }
+                return;
+            }
+            st
+        } else {
+            Default::default()
+        };
+        // Track per-site tallies for end-of-sim summary + JSON DB.
+        let kind_tag: u8 = match a.kind {
+            AssertionKind::Assert => 0,
+            AssertionKind::Assume => 1,
+            AssertionKind::Cover => 2,
+        };
+        // silimate: count in the instance's `assert_insts` entry as the interpreter's arm does
+        self.imm_assert_tally(a, kind_tag, passed, data.label.as_deref());
+        // /silimate
+        if !passed && kind_tag != 2 && ctl.fail_action() {
+            // §16.3: with no `else` clause a failure calls `$error` (a cover
+            // has no failure action).
+            self.emit_severity_text("Error", ASSERT_DEFAULT_ERROR);
+        }
+        for _ in 0..pushed {
+            self.m_scope_stack.pop();
+        }
+    }
 }

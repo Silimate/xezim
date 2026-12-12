@@ -2670,6 +2670,16 @@ impl<'a> BytecodeCompiler<'a> {
                 // subroutine's own call, where an assertion reports and counts under its declaring scope
                 let lowerable = lowerable && self.inlining_stack.is_empty();
                 // /silimate
+                // silimate: a predicate that writes runs ahead of the §20.12 check, so it keeps the fallback
+                let mut writes = false;
+                crate::type_lint::visit_expr(&a.expr, &mut |e| {
+                    writes |= matches!(&e.kind, ExprKind::AssignExpr { .. } | ExprKind::Unary {
+                        op: UnaryOp::PreIncr | UnaryOp::PostIncr | UnaryOp::PreDecr | UnaryOp::PostDecr,
+                        ..
+                    });
+                });
+                let lowerable = lowerable && !writes;
+                // /silimate
                 if lowerable {
                     // The register-backed locals the statement names, when
                     // the fb machinery is live: only the two-state bridge
@@ -2682,6 +2692,9 @@ impl<'a> BytecodeCompiler<'a> {
                     };
                     if let Some(carried) = carried {
                         let mark = self.insns.len();
+                        // silimate: rewind a rejected predicate, which would otherwise run again ahead of the fallback
+                        let regs = self.next_reg;
+                        // /silimate
                         if let Some(pred) = self.compile_expr(&a.expr, 0)
                             && !self.insns[mark..]
                                 .iter()
@@ -2704,6 +2717,10 @@ impl<'a> BytecodeCompiler<'a> {
                             self.emit(Insn::AssertImm(pred, data));
                             return true;
                         }
+                        // silimate: rewind a rejected predicate
+                        self.truncate_insns(mark);
+                        self.next_reg = regs;
+                        // /silimate
                     }
                 }
                 self.bail_reason = Some("Assertion");

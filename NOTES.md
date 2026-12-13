@@ -32,6 +32,12 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   outside its own dimension (`m[0][1][-1][7:0] = v`, `[3:0]` in the middle)
   does nothing (§7.4.6). It wrote a neighbouring element's bits. Fork patch
   over upstream's #1907 part-select store.
+* An instance array connected to an actual that adds its own unpacked
+  dimension to a typedef's (`row_t bus [0:1]` with
+  `typedef logic [7:0] row_t [0:1]`, formal `input row_t p`) hands each
+  instance its own row again (§7.4.2, §23.3.3.5). Each instance got whole
+  rows of `bus`. Fork patch over upstream core #365's typedef shape lookup;
+  drop when upstream fixes it.
 * The no-delay VPI puts due in a time slot (how cocotb applies its writes,
   its Python `Clock`s among them) all land before a value-change routine
   watching them runs (§38.34). A coroutine woken by one clock's edge that
@@ -449,6 +455,7 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+- An array of instances binds the slice of a 2-D port actual that belongs to each element again: the splitter's shape lookups did not resolve a typedef, so a packed dimension list inherited through one (`goop_t [0:3][0:3]`, a `slab_t`, the dims inside the typedef, enum and struct bases, unpacked dims from `un_arr_t`, a typedef'd row formal) looked shapeless and the whole actual went to every cup — only one row of the output was ever driven — and a non-ANSI port list yielded no formal widths at all, so an unpacked actual behind it read back x (§7.4, §23.2.2.1, §23.3.2, §23.3.3.5, #1940)
 - A part-select written past an associative array's key (`m[1][3:2] = 16'h1122`) creates the absent element and fills its unwritten bits with the element type's own default — `x` for a 4-state element, `0` for a 2-state one — where the write was dropped or silently 0-filled: a collection local hid a same-named class property, a typedef of a packed aggregate read as a class-handle collection, a lone or non-zero-based packed dimension of the element type (`typedef bit [7:4] noodle_t; typedef noodle_t map_t [int];`) resolved to no dimension at all, and a nonblocking part-select write to a subroutine-local collection committed through the wrong storage (§7.4.1, §7.8.6, §8.4, §10.4, #1907)
 - A block whose body branches on its clock's level (`always @(cen or clk) if (clk === 1'b1 && last_clk === 1'b0) ...`) runs on every clock event again; the edge engine skipped a fire as redundant after another input of the sensitivity list changed, and the memory write in the body was lost (§9.4.2, #1878, contributed by davekeeshan)
 - A row of a multi-dimensional unpacked array driven by a whole unpacked array of the same shape (`assign dst[1] = src;`, with a one- or multi-dimensional `src`) drives each element of the row, pairing elements by position in every dimension; the row read x (§7.6, §10.3, §10.7, #1865, contributed by kkkkkkul)
@@ -1023,6 +1030,12 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 - A compiled class method writes a member of an unpacked struct property (`p.a = e`) without leaving compiled code, about 40% fewer instructions on a loop of such writes (#1714, contributed by Thomasb81)
 
 **Command line**
+
+- `--tee` keeps the transcript of a run that terminates its own process
+  group (`kill(0, SIGTERM)` from a VPI routine): the drain helper is forked
+  with the terminal signals blocked and never unblocks them, where a group
+  termination could kill it in the window between `fork()` and its signal
+  ignores taking effect, leaving the log empty (§21.2, #1950).
 
 - `--compile -o` without a DPI or VPI library or C file no longer keeps
   each net driver's own value in the image; `--vpi-net-drivers` asks for it.

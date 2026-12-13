@@ -32,6 +32,12 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   outside its own dimension (`m[0][1][-1][7:0] = v`, `[3:0]` in the middle)
   does nothing (§7.4.6). It wrote a neighbouring element's bits. Fork patch
   over upstream's #1907 part-select store.
+* An instance array connected to an actual that adds its own unpacked
+  dimension to a typedef's (`row_t bus [0:1]` with
+  `typedef logic [7:0] row_t [0:1]`, formal `input row_t p`) hands each
+  instance its own row again (§7.4.2, §23.3.3.5). Each instance got whole
+  rows of `bus`. Fork patch over upstream core #365's typedef shape lookup;
+  drop when upstream fixes it.
 * The no-delay VPI puts due in a time slot (how cocotb applies its writes,
   its Python `Clock`s among them) all land before a value-change routine
   watching them runs (§38.34). A coroutine woken by one clock's edge that

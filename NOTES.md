@@ -14,6 +14,24 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* A bare immediate assertion in a compiled block counts in its instance's
+  `assertion_instances` entry again (§16.14.3). Upstream's `AssertImm`
+  lowering tallied only the summed `assertions` entry.
+* An immediate assertion in a function or task body is no longer lowered
+  when the caller inlines that body, so it reports and counts under the
+  subroutine's own scope (§21.2.1.7). An inlined `u0.f()` reported
+  `Scope: top.f` and counted every instance under `top`. Fork patch over
+  upstream's `AssertImm` lowering (upstream #1949); drop when upstream
+  fixes it.
+* An immediate assertion whose predicate calls an impure function runs that
+  function once per evaluation again (§16.3); the instructions compiled for
+  a predicate the lowering rejects are dropped. A predicate that writes
+  (`this.count++`) is not lowered, so it does not run while the assertion is
+  off (§20.12). Fork patches over upstream's `AssertImm` lowering.
+* A write through an associative element's packed dimensions with an index
+  outside its own dimension (`m[0][1][-1][7:0] = v`, `[3:0]` in the middle)
+  does nothing (§7.4.6). It wrote a neighbouring element's bits. Fork patch
+  over upstream's #1907 part-select store.
 * The no-delay VPI puts due in a time slot (how cocotb applies its writes,
   its Python `Clock`s among them) all land before a value-change routine
   watching them runs (§38.34). A coroutine woken by one clock's edge that
@@ -431,6 +449,7 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+- A part-select written past an associative array's key (`m[1][3:2] = 16'h1122`) creates the absent element and fills its unwritten bits with the element type's own default — `x` for a 4-state element, `0` for a 2-state one — where the write was dropped or silently 0-filled: a collection local hid a same-named class property, a typedef of a packed aggregate read as a class-handle collection, a lone or non-zero-based packed dimension of the element type (`typedef bit [7:4] noodle_t; typedef noodle_t map_t [int];`) resolved to no dimension at all, and a nonblocking part-select write to a subroutine-local collection committed through the wrong storage (§7.4.1, §7.8.6, §8.4, §10.4, #1907)
 - A block whose body branches on its clock's level (`always @(cen or clk) if (clk === 1'b1 && last_clk === 1'b0) ...`) runs on every clock event again; the edge engine skipped a fire as redundant after another input of the sensitivity list changed, and the memory write in the body was lost (§9.4.2, #1878, contributed by davekeeshan)
 - A row of a multi-dimensional unpacked array driven by a whole unpacked array of the same shape (`assign dst[1] = src;`, with a one- or multi-dimensional `src`) drives each element of the row, pairing elements by position in every dimension; the row read x (§7.6, §10.3, §10.7, #1865, contributed by kkkkkkul)
 - An immediate or deferred `assert`/`cover` in an edge-triggered `always` or an `always_comb` of a module in another file is reported in `xezim_cov.json` at its own file and line, where it took the file of the process that ran last (§16.3, §16.4, #1855, contributed by shabbarvejlani)
@@ -895,6 +914,21 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 - A class object's queue, dynamic, associative and fixed array properties, and the collections inside its struct properties, are stored with the object and released with it. A shallow copy (`b = new a`) owns its own nested rows, so a `delete` or write through the copy no longer reached the source's rows (`int v[][int][string]`, `st.d[0]`); `$bits` and streaming of an associative member of a struct property (`$bits(o.st.aa)`) use its entries; and a compiled method whose return type is a type parameter bound to `string` returns the whole string, not its last four bytes (§7.2, §7.8, §7.10, §8.12, §8.25, §11.4.14, §20.6.2, #1714, contributed by Thomasb81)
 
 **Performance**
+
+- An initial block that enables a task holding the timed stimulus loop — the `run()` shape of a clocked testbench — now compiles to a process FSM by default instead of running on the AST interpreter, which paid per-write name resolution for every stimulus assignment: the admission counts a delay-only stimulus task the block calls (the task form of the free-running delay loop), a `for (int i = ...)` whose body suspends takes the register-backed loop path in FSM mode, and `void'($value$plusargs(...))` — a parenthesized system call — is recognized as a system-task fallback. The compiled-path baseline of the #1920 benchmark (a task-driven clocked probe) drops from 19.8 to 5.3 µs per iteration, with identical tallies (§9.2.2.1, §9.4.2, §12.7.1, #1920)
+- A process-FSM wake no longer clones its whole register frame in and out of the register stack when a base window is parked there: `push_vec_frame` exchanges buffers with the FSM's register vec — the displaced window rides in that vec and returns at the pop — and the edge-block and fast-delay interpreter paths restore the window length they resized in place. On the same #1920 benchmark the clone traffic (two 941-register copies per wake plus chunk juggling) was most of the run (§9.4.2)
+- A bare immediate `assert`/`assume`/`cover` — no action blocks — now lowers
+  to bytecode instead of demoting its whole statement to the AST interpreter:
+  the predicate compiles to a register and a dedicated opcode keeps the
+  per-site pass/fail tally and, on failure, prints the default `$error`
+  report inside the statement's named-block scope, exactly as the interpreter
+  did; a package function whose body holds one now compiles and inlines into
+  its callers. On the #1920 benchmark the asserting regions drop to the
+  baseline's cost — assert/assume/cover 114.9 → 5.5 µs per iteration,
+  comb+assert 201.3 → 10.5, fn+assert 25.0 → 14.0 — with identical tallies
+  (§16.3, §16.5, §20.12, #1920)
+
+- The procedural assignment path no longer runs the virtual-interface binding probes, or the pre-memo name probes of every bare name, in a design that cannot use them: `try_bind_virtual_iface` and `bind_vif_member` answer before their declared-type lookup and the frame / heap alias scans when the design declares no interface, and `resolve_hier_name` answers from its per-node memo ahead of the renamed-local and package-ambiguity probes when no dynamic-array frame is live and the leaf cannot be an ambiguous package name — a two-bits-per-name filter over that set, built once at construction, rejects the leaf without hashing it. Removes 2.2–2.5% of the instructions of a plain single-clock driver / DUT loop, measured over 200k iterations (§25.9, §26.3)
 
 - A read of one member of an unpacked struct that is an element of an array or queue (`garr[1].m0`, `gq[2].m0`), a method-local variable (`l.m0`) or a class property (`p.m0`) no longer copies or lists the whole struct type on each execution: its cost no longer grows with the number of members (exponents 0.63, 0.63, 0.80 and 0.84 down to 0.10, 0.10, 0.00 and 0.00 between 16 and 1,024 members) (§7.2, §7.4, §11.4.11, #1845)
 - The string-operand checks added to every assignment and `?:` operand read a struct member's declared type in place, and scan a method's locals only when a class property of the name exists: a member read of a 1,024-member struct no longer copies the struct type (exponents about 0.7 down to 0.1 or less) (§6.16, §7.2, #1845)

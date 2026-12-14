@@ -17,6 +17,10 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 * A bare immediate assertion in a compiled block counts in its instance's
   `assertion_instances` entry again (§16.14.3). Upstream's `AssertImm`
   lowering tallied only the summed `assertions` entry.
+* A variable that a nested block declares with the name of an enclosing
+  block's `localparam` is writable again (§6.20.1). Upstream's block-scope
+  constant check refused the write. Fork patch over upstream core c5c48df;
+  drop when upstream fixes it (aionhw/xezim-core#389).
 * The no-delay VPI puts due in a time slot (how cocotb applies its writes,
   its Python `Clock`s among them) all land before a value-change routine
   watching them runs (§38.34). A coroutine woken by one clock's edge that

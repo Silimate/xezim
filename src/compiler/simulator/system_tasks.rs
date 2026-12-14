@@ -113,11 +113,37 @@ impl Simulator {
             }
             ExprKind::Unary { op, operand } => match op {
                 UnaryOp::PreIncr | UnaryOp::PostIncr => {
+                    // §11.4.2: an inc/dec lvalue's index expression is
+                    // evaluated once for the read and the write together, not
+                    // once per. Fold side-effecting indices before both.
+                    let own;
+                    let operand: &Expression = match Self::lvalue_has_incdec_index(operand)
+                        .then(|| self.rewrite_lvalue_index_side_effects(operand))
+                        .flatten()
+                    {
+                        Some(f) => {
+                            own = f;
+                            &own
+                        }
+                        None => operand,
+                    };
                     let v = self.eval_expr(operand);
                     let nv = v.add(&Self::inc_dec_step(&v));
                     self.assign_value(operand, &nv);
                 }
                 UnaryOp::PreDecr | UnaryOp::PostDecr => {
+                    // §11.4.2, index evaluated once across read and write.
+                    let own;
+                    let operand: &Expression = match Self::lvalue_has_incdec_index(operand)
+                        .then(|| self.rewrite_lvalue_index_side_effects(operand))
+                        .flatten()
+                    {
+                        Some(f) => {
+                            own = f;
+                            &own
+                        }
+                        None => operand,
+                    };
                     let v = self.eval_expr(operand);
                     let nv = v.sub(&Self::inc_dec_step(&v));
                     self.assign_value(operand, &nv);
@@ -619,10 +645,12 @@ impl Simulator {
                 self.monitor_arg_prev = None; // force immediate print
                 self.check_monitor();
             }
-            // §20.2 `$exit` waits for all program blocks to finish and then
-            // behaves as `$finish`. xezim models program blocks loosely (their
-            // initial blocks run in the reactive region of the same event
-            // loop), so plain `$finish` semantics are the accurate mapping.
+            // §24.7 `$exit` ends the calling program only: its processes (and
+            // their descendants) terminate, the other programs run on, and
+            // the run ends by the implicit `$finish` once every program has
+            // exited. Outside a program there is nothing to end, so it
+            // behaves as `$finish`.
+            "$exit" if self.program_exit(self.current_pid) => {}
             "$finish" | "$stop" | "$exit" => {
                 // §20.2: xezim has no interactive mode; `$stop` ends the batch
                 // run, reports cbEnterInteractive to VPI, and marks `saw_stop`
@@ -1132,10 +1160,9 @@ impl Simulator {
                         .push(super::checkpoint::CheckpointOp::Save(path));
                 }
             }
-            "$sreadmemb" | "$sreadmemh" => {
-                let msg = format!("Warning: {} ignored — memory left unchanged", name);
-                self.warn_system_task_once(name, &msg);
-            }
+            // Annex D: the data come from the string arguments.
+            "$sreadmemb" => self.sread_memory(args, 2),
+            "$sreadmemh" => self.sread_memory(args, 16),
             "$getpattern" => {
                 self.warn_system_task_once(
                     name,

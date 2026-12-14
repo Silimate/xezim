@@ -5450,7 +5450,7 @@ impl Simulator {
             .collect();
         let mut net = vec![false; n];
         for (e, k) in self.comb_entries.iter().zip(&kinds) {
-            for &w in e.cold.write_signal_ids.iter().filter(|&&w| w < n) {
+            for w in e.cold.write_signal_ids.iter().map(|&w| w as usize).filter(|&w| w < n) {
                 match k {
                     Some(false) => net[w] = true,
                     Some(true) => {
@@ -5466,7 +5466,7 @@ impl Simulator {
         // rounds.
         let mut steps: Vec<(u32, u32)> = vec![(0, 0); n];
         for (e, k) in self.comb_entries.iter().zip(&kinds) {
-            for &w in e.cold.write_signal_ids.iter().filter(|_| k.is_some()) {
+            for w in e.cold.write_signal_ids.iter().map(|&w| w as usize).filter(|_| k.is_some()) {
                 if w < n {
                     steps[w].0 = u32::MAX;
                 }
@@ -5483,8 +5483,9 @@ impl Simulator {
                     .cold
                     .read_signal_ids
                     .iter()
-                    .filter(|&&r| r < n && !writes.contains(&r))
+                    .filter(|&&r| (r as usize) < n && !writes.contains(&r))
                     .map(|&r| {
+                        let r = r as usize;
                         let d = if process { 2 } else { u32::from(!net[r]) };
                         (steps[r].0, steps[r].1, d)
                     })
@@ -5493,8 +5494,8 @@ impl Simulator {
                     .cold
                     .read_signal_ids
                     .iter()
-                    .all(|&r| r < n && top[r]);
-                for &w in writes.iter().filter(|&&w| w < n) {
+                    .all(|&r| (r as usize) < n && top[r as usize]);
+                for w in writes.iter().map(|&w| w as usize).filter(|&w| w < n) {
                     let soon = |r: &(u32, u32, u32)| {
                         if loose[w] && inputs && !process {
                             0

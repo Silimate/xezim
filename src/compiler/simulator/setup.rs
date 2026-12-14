@@ -1429,10 +1429,12 @@ impl Simulator {
                     || Self::stmt_contains_event_control(inner)
             }
             // §9.4.5 `lhs = @(e) rhs` waits like an `@(e)` statement.
+            // A multi-term `or`/`iff` control is the same (`#1717`).
             StatementKind::BlockingAssign { rvalue, .. } => matches!(
                 &rvalue.kind,
                 ExprKind::SystemCall { name, .. }
                     if name == crate::intra_delay::INTRA_EVENT_MARKER
+                        || name == crate::intra_delay::INTRA_EVENT_LIST_MARKER
             ),
             StatementKind::SeqBlock { stmts, .. } | StatementKind::ParBlock { stmts, .. } => {
                 stmts.iter().any(Self::stmt_contains_event_control)
@@ -1985,22 +1987,50 @@ impl Simulator {
     }
 
     fn leading_event(stmt: &Statement) -> Option<&EventControl> {
+        // §9.2.2.4: block-item declarations (`int x;` / `localparam` / typedef)
+        // before the leading event control do not disqualify it — the event
+        // control is found past the declarations.
+        fn is_block_decl(s: &Statement) -> bool {
+            matches!(
+                s.kind,
+                StatementKind::VarDecl { .. }
+                    | StatementKind::ParamDecl { .. }
+                    | StatementKind::Typedef(_)
+            )
+        }
         match &stmt.kind {
             StatementKind::TimingControl {
                 control: TimingControl::Event(event),
                 ..
             } => Some(event),
-            StatementKind::SeqBlock { stmts, .. } => stmts.first().and_then(Self::leading_event),
+            StatementKind::SeqBlock { stmts, .. } => {
+                stmts.iter().find(|s| !is_block_decl(s)).and_then(Self::leading_event)
+            }
             _ => None,
         }
     }
 
     fn early_event_head<'a>(&self, mut stmt: &'a Statement) -> Option<&'a EventControl> {
+        fn is_block_decl(s: &Statement) -> bool {
+            matches!(
+                s.kind,
+                StatementKind::VarDecl { .. }
+                    | StatementKind::ParamDecl { .. }
+                    | StatementKind::Typedef(_)
+            )
+        }
         loop {
             match &stmt.kind {
                 StatementKind::SeqBlock { stmts, .. } => {
-                    let (first, rest) = stmts.split_first()?;
-                    if rest.iter().any(|s| self.stmt_needs_process_context(s, 0)) {
+                    let first = match stmts.iter().find(|s| !is_block_decl(s)) {
+                        Some(f) => f,
+                        None => return None,
+                    };
+                    let rest_non_decl = stmts
+                        .iter()
+                        .skip_while(|s| is_block_decl(s))
+                        .nth(1);
+                    if rest_non_decl.is_some_and(|s| self.stmt_needs_process_context(s, 0)) {
                         return None;
                     }
                     stmt = first;
@@ -2579,12 +2609,16 @@ impl Simulator {
                     ),
                     None => (body, None),
                 };
+                let pid = self.next_pid;
+                self.next_pid += 1;
+                self.mark_always_block_pid(pid);
                 Arc::make_mut(&mut self.edge_blocks).push(EdgeSensitiveBlock {
                     resolved_sensitivities: resolved,
                     stmt,
                     lazy,
                     kind: ab.kind,
                     scope: ab.scope,
+                    pid,
                 });
                 return None;
             }
@@ -2796,6 +2830,41 @@ impl Simulator {
         Some(ab)
     }
 
+    fn stmt_contains_proc_suspend(stmt: &Statement) -> bool {
+        match &stmt.kind {
+            StatementKind::Expr(e) => Self::expr_is_proc_suspend(e),
+            StatementKind::TimingControl { stmt: inner, .. } => {
+                Self::stmt_contains_proc_suspend(inner)
+            }
+            StatementKind::SeqBlock { stmts, .. } | StatementKind::ParBlock { stmts, .. } => {
+                stmts.iter().any(Self::stmt_contains_proc_suspend)
+            }
+            StatementKind::If {
+                then_stmt,
+                else_stmt,
+                ..
+            } => {
+                Self::stmt_contains_proc_suspend(then_stmt)
+                    || else_stmt
+                        .as_ref()
+                        .is_some_and(|e| Self::stmt_contains_proc_suspend(e))
+            }
+            StatementKind::Case { items, .. } => {
+                items.iter().any(|it| Self::stmt_contains_proc_suspend(&it.stmt))
+            }
+            StatementKind::RandCase { items } => items
+                .iter()
+                .any(|(_, s)| Self::stmt_contains_proc_suspend(s)),
+            StatementKind::For { body, .. }
+            | StatementKind::While { body, .. }
+            | StatementKind::DoWhile { body, .. }
+            | StatementKind::Repeat { body, .. }
+            | StatementKind::Forever { body }
+            | StatementKind::Foreach { body, .. } => Self::stmt_contains_proc_suspend(body),
+            _ => false,
+        }
+    }
+
     /// Roadmap 11-12: compile an `always` body (waits included) into a
     /// process FSM. Returns true when the whole tree compiled with no
     /// fallback and at least one wait point; the pid is scheduled with the
@@ -2808,6 +2877,9 @@ impl Simulator {
         is_always: bool,
         origin: &'static str,
     ) -> bool {
+        if Self::stmt_contains_proc_suspend(stmt) {
+            return false;
+        }
         use super::bytecode::{BytecodeCompiler, Insn};
         let scope_hint = if scope.is_empty() {
             None
@@ -3204,7 +3276,7 @@ impl Simulator {
         let pending = std::mem::take(&mut self.module.pending_always);
         let mut remaining = Vec::new();
         for ab in blocks.into_iter() {
-            self.hoist_static_decls(&ab.stmt, &ab.scope);
+            self.hoist_static_decls_deferred(&ab.stmt, &ab.scope);
             if let Some(rest) = self.classify_always_block_noting_start(ab, None) {
                 remaining.push(rest);
             }
@@ -3214,14 +3286,14 @@ impl Simulator {
                 DeferredAlways::Eager(ab) => (ab, None),
                 DeferredAlways::Lazy { lazy, .. } => (lazy.materialize(), Some(lazy)),
             };
-            self.hoist_static_decls(&ab.stmt, &ab.scope);
+            self.hoist_static_decls_deferred(&ab.stmt, &ab.scope);
             if let Some(rest) = self.classify_always_block_noting_start(ab, lazy) {
                 remaining.push(rest);
             }
         }
         for p in pending {
             let ab = Self::materialize_pending_always(p);
-            self.hoist_static_decls(&ab.stmt, &ab.scope);
+            self.hoist_static_decls_deferred(&ab.stmt, &ab.scope);
             if let Some(rest) = self.classify_always_block_noting_start(ab, None) {
                 remaining.push(rest);
             }
@@ -3731,7 +3803,7 @@ impl Simulator {
             e.cold
                 .write_signal_ids
                 .first()
-                .and_then(|&id| self.name_opt(id))
+                .and_then(|&id| self.name_opt(id as usize))
                 .and_then(|n| n.rsplit_once('.').map(|(p, _)| p.to_string()))
                 .unwrap_or_default()
         };
@@ -4097,6 +4169,7 @@ impl Simulator {
         let mut writers_all: HashMap<usize, Vec<usize>> = HashMap::default();
         for (e, ent) in self.comb_entries.iter().enumerate() {
             for &w in &ent.cold.write_signal_ids {
+                let w = w as usize;
                 if writer.insert(w, e).is_some() {
                     multi.insert(w);
                 }
@@ -4179,7 +4252,7 @@ impl Simulator {
                 | CombItem::UdpBatch { .. }
                 | CombItem::TimingCheck { .. }
                 | CombItem::Noop => return None,
-                _ => ent.cold.read_signal_ids.clone(),
+                _ => ent.cold.read_signal_ids.iter().map(|&x| x as usize).collect(),
             };
             // A non-clock output (an ICG enable latch reads the clock too)
             // must not become a tree net: only an edge signal, or a
@@ -4361,6 +4434,7 @@ impl Simulator {
                         .read_signal_ids
                         .iter()
                         .map(|&r| {
+                            let r = r as usize;
                             let t = if r < n_sig && is_gen[r] {
                                 "GEN"
                             } else if memo.get(&r).copied().flatten().is_some() {
@@ -4393,7 +4467,7 @@ impl Simulator {
                         .cold
                         .read_signal_ids
                         .iter()
-                        .copied()
+                        .map(|&r| r as usize)
                         .find(|&r| {
                             r < n_sig
                                 && (is_gen[r]
@@ -4402,7 +4476,7 @@ impl Simulator {
                         })
                         .or_else(|| {
                             if ent.cold.read_signal_ids.len() == 1 {
-                                Some(ent.cold.read_signal_ids[0])
+                                Some(ent.cold.read_signal_ids[0] as usize)
                             } else {
                                 None
                             }
@@ -4542,7 +4616,7 @@ impl Simulator {
             ) {
                 // generic path: the full single-entry evaluator on a taken entry vector
                 let entries = std::mem::take(&mut self.comb_entries);
-                let dsts: Vec<usize> = entries[e].cold.write_signal_ids.clone();
+                let dsts: Vec<usize> = entries[e].cold.write_signal_ids.iter().map(|&x| x as usize).collect();
                 let before: Vec<(u64, u64)> = dsts
                     .iter()
                     .map(|&d| self.signal_table[d].raw_bits())
@@ -4616,6 +4690,7 @@ impl Simulator {
                     let Some(&src) = self.comb_entries[e].cold.read_signal_ids.first() else {
                         continue;
                     };
+                    let src = src as usize;
                     let (sv, sx) = self.signal_table[src].raw_bits();
                     let (dv, dx) = self.signal_table[dst].raw_bits();
                     if self.signal_widths[dst] <= 64
@@ -4742,6 +4817,7 @@ impl Simulator {
                             w.push((*sg as usize, (*lo).min(*hi), (*lo).max(*hi)))
                         }
                         Insn::BlockingAssign(sg, _, _)
+                        | Insn::BlockingAssignDelayed(sg, _, _)
                         | Insn::NbaAssign(sg, _, _)
                         | Insn::NbaAssignConst(sg, _, _)
                         | Insn::BlockingAssignString(sg, _)
@@ -4761,9 +4837,10 @@ impl Simulator {
                 }
                 // signals the scan did not see stay whole
                 for &sid in &entry.cold.read_signal_ids {
-                    r.entry(sid).or_insert(whole);
+                    r.entry(sid as usize).or_insert(whole);
                 }
                 for &sid in &entry.cold.write_signal_ids {
+                    let sid = sid as usize;
                     if !w.iter().any(|x| x.0 == sid) {
                         w.push((sid, 0, u32::MAX));
                     }
@@ -4775,10 +4852,10 @@ impl Simulator {
             r.clear();
             w.clear();
             for &sid in &entry.cold.read_signal_ids {
-                r.insert(sid, whole);
+                r.insert(sid as usize, whole);
             }
             for &sid in &entry.cold.write_signal_ids {
-                w.push((sid, 0, u32::MAX));
+                w.push((sid as usize, 0, u32::MAX));
             }
         }
         (r, w)

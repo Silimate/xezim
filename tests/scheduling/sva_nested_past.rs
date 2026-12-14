@@ -11,10 +11,6 @@
 //! the second tick that read a real cell where the inner `$past` should give
 //! its default (x), which fails an `===` check against x.
 //!
-//! Verilator 5.038 passes the `a_idx` checks (checked with `$display` actions;
-//! it rejects `p++` in an action block). It is two-state, so it can't check
-//! `a_x`.
-
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -73,8 +69,10 @@ endmodule
     text.push_str(&String::from_utf8_lossy(&output.stderr));
     assert!(output.status.success(), "run failed:\n{text}");
     assert!(!text.contains("FAIL x"), "{text}");
+    // There are ten clock edges. The first two fail the antecedent
+    // `cyc >= 2`, so only eight edges exercise the nested sample.
     assert!(
-        text.contains("c1 pass=10 fail=0 c3 pass=10 fail=0"),
+        text.contains("c1 pass=8 fail=0 c3 pass=8 fail=0"),
         "{text}"
     );
 }

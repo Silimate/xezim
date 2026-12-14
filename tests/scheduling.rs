@@ -77,6 +77,8 @@ mod c910_settle_miri;
 mod case_wait_in_task;
 #[path = "scheduling/class_method_delay_timeunit.rs"]
 mod class_method_delay_timeunit;
+#[path = "scheduling/class_concat_event.rs"]
+mod class_concat_event;
 #[path = "scheduling/clock_gate_fanout.rs"]
 mod clock_gate_fanout;
 #[path = "scheduling/clock_t0_variable_delay_phase.rs"]
@@ -190,6 +192,8 @@ mod intra_assignment_array_capture;
 mod intra_assignment_delay;
 #[path = "scheduling/intra_assignment_event_identifier.rs"]
 mod intra_assignment_event_identifier;
+#[path = "scheduling/intra_event_list_multiterm.rs"]
+mod intra_event_list_multiterm;
 #[path = "scheduling/intra_delay_assignment_pattern.rs"]
 mod intra_delay_assignment_pattern;
 #[path = "scheduling/intra_delay_unpacked_array_shapes.rs"]
@@ -689,3 +693,14 @@ mod sva_idle_guard_exactness;
 
 #[path = "scheduling/procedural_timing_controls_1717.rs"]
 mod procedural_timing_controls_1717;
+#[path = "scheduling/pending_intra_write_checkpoint.rs"]
+mod pending_intra_write_checkpoint;
+
+#[path = "scheduling/checker_event_formal_edge_actual.rs"]
+mod checker_event_formal_edge_actual;
+
+#[path = "scheduling/first_match_match_items.rs"]
+mod first_match_match_items;
+
+#[path = "scheduling/program_exit_24_7.rs"]
+mod program_exit_24_7;

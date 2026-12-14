@@ -197,10 +197,11 @@ fn per_instance_entries_count_vacuous_successes_apart() {
         !json.contains("\"instance\": \"top.u_idle\", \"name\": \"a_imm\""),
         "{json}"
     );
-    // The summed entries keep counting a vacuous success as a pass.
+    // The summed entries count a vacuous success as a pass only while vacuous
+    // pass actions are enabled (§16.14.8, upstream #1885).
     assert!(
         json.contains(
-            "\"line\": 21, \"span_start\": 649, \"kind\": \"assert\", \"pass\": 10, \"fail\": 0}"
+            "\"line\": 21, \"span_start\": 649, \"kind\": \"assert\", \"pass\": 0, \"fail\": 0}"
         ),
         "{json}"
     );

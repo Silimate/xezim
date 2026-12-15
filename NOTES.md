@@ -32,6 +32,11 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   the per-bit SDF delays only to a driver without a delay of its own, as fork
   main did. Fork patch over upstream 648702754; drop when upstream fixes it
   (aionhw/xezim#2033).
+* A constant function in a package that calls another of the package's
+  functions by its bare name folds through the package's function, even where
+  the instance declares one of the same name (§26.3). Upstream's resolution in
+  the calling module's scope took the instance's. Fork patch over upstream core
+  5f5ed5d; drop when upstream fixes it (aionhw/xezim-core#407).
 * The no-delay VPI puts due in a time slot (how cocotb applies its writes,
   its Python `Clock`s among them) all land before a value-change routine
   watching them runs (§38.34). A coroutine woken by one clock's edge that

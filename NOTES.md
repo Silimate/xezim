@@ -26,6 +26,17 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   `f.push_back(7)` or `return {7}` in a `q_t[$:3]` function returned four
   elements. Fork patch over upstream ecfb1aef3; drop when upstream fixes it
   (aionhw/xezim#2004).
+* A continuous assignment with its own delay that drives a port an SDF file
+  annotates bit by bit keeps that delay (§10.3.3, §32.4.4). Upstream's
+  receiver-bit path moved the unannotated bits with no delay; the fork applies
+  the per-bit SDF delays only to a driver without a delay of its own, as fork
+  main did. Fork patch over upstream 648702754; drop when upstream fixes it
+  (aionhw/xezim#2033).
+* A constant function in a package that calls another of the package's
+  functions by its bare name folds through the package's function, even where
+  the instance declares one of the same name (§26.3). Upstream's resolution in
+  the calling module's scope took the instance's. Fork patch over upstream core
+  5f5ed5d; drop when upstream fixes it (aionhw/xezim-core#407).
 * The no-delay VPI puts due in a time slot (how cocotb applies its writes,
   its Python `Clock`s among them) all land before a value-change routine
   watching them runs (§38.34). A coroutine woken by one clock's edge that
@@ -437,6 +448,62 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+- Apply independent SDF interconnect delays to selected receiver-port bits
+  (§32.4.4, #1944).
+- Marshal DPI byte and shortint scalars at their declared C widths and
+  validate opaque scope handles against the active simulation (§35.5.6, #1933).
+- Keep registered VPI routines and their callsite user data within the
+  simulation that loaded them (§38.33, #1932).
+
+- Keep relational operand signedness when folding select indices and widths
+  (§11.6.1, §11.8.1, #1921).
+- Apply synchronous drives to members of packed-struct clockvars, including
+  renamed clockvars and writes through virtual interfaces (§7.2, §14.16, #1968).
+- Use private temporary build directories for AOT and DPI output, and enable
+  profiling without mutating the process environment (#1938, #1939).
+- Copy class handles through type-parameter formals using the receiver's
+  specialization (§8.25, §13.5.1, #1899).
+- Reject blocking controls in final procedures and preserve array parameter
+  bounds and assignment-pattern type keys (§9.2.3, §10.9.1, §10.10, #1715,
+  aionhw/xezim-core#392, aionhw/xezim-core#394).
+- Fold packed assignment patterns in constant functions and retain the
+  declared clockvar name when an interface input connects to another signal
+  (§10.9.2, §13.4.3, §14.3, #1900, xezim-core#347).
+- Diagnose undeclared interface members in port connections and undeclared
+  clocking inputs (§14.3, §23.8, #1896).
+- Propagate disjoint bit constraints over packed random vectors, including
+  vectors wider than 64 bits (§11.4.8, §18.6.1, #1898).
+- Resolve class types in package subroutine formals and format string
+  results of package functions as text (§6.22.1, §21.2.1, §26.3, #1909, #1910).
+- Evaluate the first index of a multidimensional associative-array read
+  once (§7.8.1, §11.4.2, #1870).
+- Select characters from string-returning calls and preserve fixed class-array
+  row reads in compiled comparisons (§6.16.3, §7.4.5, #1824, #1891).
+- Solve equality counts over random arrays, including a randomly chosen value
+  to count (§7.12.3, §18.6.1, #1889).
+- Report an explicit finish from a `final` procedure even when the event
+  queue drained on its own (§9.2.3, #1715).
+- Bind cached randomization solutions to the current object's fixed arrays,
+  solve sums over index windows, and recognize one-hot integer constraints
+  (§7.12.3, §11.4.8, §18.6.1, #1887, #1888, #1890).
+- Read coverpoint and cross options through a covergroup instance (§19.7).
+- Honor array slices in uniqueness constraints and include object-array
+  members selected by a random index in the joint solve (§18.5.5, §18.5.9).
+- Apply VPI deposits across port-connected nets and honor a force through
+  either name (§23.3.3.7, §38.34).
+- Inherit parameter defaults and port declarations from extern prototypes
+  for wildcard module and interface headers (§23.5).
+- Preserve declared widths and signed wide constants when folding package
+  and compilation-unit typedefs (§6.20.2, §11.4.12).
+- Take the else branch for unknown conditions and end a do-while when
+  its condition is unknown (§12.4, §12.7.5).
+- Use the inlined callee's own packed layout and preserve sampled
+  clocking input struct members (§7.2, §13.4, §14.13).
+- Recognize parameter-sized unpacked dimensions in assignment checks and
+  subroutine formals (§7.4.2, §13.5).
+- Resolve constant-function calls and implicit generate port connections
+  in their declaring scopes, size struct member queries, and preserve
+  element widths in packed parameter part-selects (§7.4.6, §13.4.3, §20.6.2, §23.9).
 - `force` of a member of a packed-struct net (`force w.a = 1`, `force w.hdr.v = 3'b101`, a member of an interface net included) holds those bits against the net's drivers and leaves the other members to them, like a part-select of the net; `release` hands the member back to its drivers at once. The force was a plain write that the next driver change overwrote, and a release kept the forced value (§7.2.1, §10.6.2)
 - Read memory data directly from strings with `$sreadmemb` and `$sreadmemh` (Annex D).
 - A member of an unpacked-struct argument or local of the calling subroutine in an inline constraint (`it.randomize() with { it.a == rw.addr; }`) reads the caller's value; it read 0, so the constraint pinned the rand variable to 0. A class method's argument, one typed by a class type parameter, a `ref` argument, a module function's argument and a function local were all affected; a packed struct and an initial-block local were right (§18.7)
@@ -924,6 +991,9 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 - A class object's queue, dynamic, associative and fixed array properties, and the collections inside its struct properties, are stored with the object and released with it. A shallow copy (`b = new a`) owns its own nested rows, so a `delete` or write through the copy no longer reached the source's rows (`int v[][int][string]`, `st.d[0]`); `$bits` and streaming of an associative member of a struct property (`$bits(o.st.aa)`) use its entries; and a compiled method whose return type is a type parameter bound to `string` returns the whole string, not its last four bytes (§7.2, §7.8, §7.10, §8.12, §8.25, §11.4.14, §20.6.2, #1714, contributed by Thomasb81)
 
 **Performance**
+
+- Skip allocation in the multidimensional associative lookup for ordinary
+  single-index reads (§7.8.1, #1778).
 
 - Pending delayed updates (path, wire, gate and continuous-assignment delays) keep a count per net and a bound on the earliest due time, so scheduling, cancelling and the check for a due update no longer scan every pending update of the design while none of the net's is pending or none is due. A 20,000-cell gate-level netlist with SDF IOPATH and INTERCONNECT delays and new inputs every cycle runs in 3.5x fewer instructions; `[PROF] delayed_queue_visits` counts the pending updates examined (§10.3.3, §28.16, §30.4, #1871)
 - The AST continuous-assignment evaluator (`eval_ast_comb_entry`) no longer calls `Instant::now()` on every evaluation when profiling is off: the two per-eval timers are gated behind `profile_timing`, so a non-`XEZIM_PROFILE_TIMING` run stops paying the clock reads on the AST fallback path. The CA and always-block counters (`[PROF] settle_ca/…settle_ab`) still accumulate under profiling; only the timing capture is skipped otherwise (§10.3.3, #1871 Part 2.3)

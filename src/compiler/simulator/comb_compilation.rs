@@ -1672,20 +1672,6 @@ impl Simulator {
                 } else {
                     let f = raw_ca.as_full().expect("promoted to Full above");
                     let m = &self.module;
-                    let is_other_array = |n: &str| {
-                        m.dynamic_arrays.contains(n)
-                            || m.queue_vars.contains(n)
-                            || m.associative_arrays.contains_key(n)
-                    };
-                    let concat_tables = crate::compiler::elaborate::UnpackedArrayTables {
-                        arrays: &m.arrays,
-                        arrays_2d: &m.arrays_2d,
-                        arrays_nd: &m.arrays_nd,
-                        descending: &m.descending_arrays,
-                        decl_dims: &m.unpacked_decl_dims,
-                        params: &m.parameters,
-                        other_array: &is_other_array,
-                    };
                     m.whole_array_driver_parts(&f.lhs, &f.rhs, f.delay, &m.unpacked_decl_dims)
                         .or_else(|| {
                             crate::compiler::elaborate::whole_array_row_assign_parts(
@@ -1719,12 +1705,11 @@ impl Simulator {
                             )
                         })
                         .or_else(|| {
-                            crate::compiler::elaborate::concat_array_assign_parts(
-                                &f.lhs,
-                                &f.rhs,
-                                f.delay,
-                                &concat_tables,
-                            )
+                            m.with_unpacked_array_tables(|tables| {
+                                crate::compiler::elaborate::concat_array_assign_parts(
+                                    &f.lhs, &f.rhs, f.delay, tables,
+                                )
+                            })
                         })
                 };
                 match expanded {
@@ -2456,6 +2441,9 @@ impl Simulator {
             // §30.7, §32.9: a zero-delay specify path can acquire a runtime
             // SDF delay. Keep its driver on the path that also cancels a
             // pending update when the input pulse ends before it matures.
+            // Runtime SDF can independently delay each bit of an input
+            // port. Its port connection must retain the delay-aware evaluator.
+            let annotatable_vector_input = wids.iter().any(|&id| self.is_annotatable_vector_port(id));
             let annotatable_path = self.preserve_sdf_wiring
                 && self.module_paths.as_ref().is_some_and(|paths| {
                     wids.iter().any(|&id| paths.is_path_net(id))
@@ -2478,6 +2466,7 @@ impl Simulator {
                 && !select_target
                 && delay_target.is_none()
                 && !annotatable_path
+                && !annotatable_vector_input
                 && !packed_array_copy
                 && wids.len() == 1
                 && lhs_is_bare_ident
@@ -2561,7 +2550,7 @@ impl Simulator {
                         delay_exprs: cont_delay_exprs,
                     }
                 }
-            } else if has_transition_delay || packed_array_copy || annotatable_path {
+            } else if has_transition_delay || packed_array_copy || annotatable_path || annotatable_vector_input {
                 let cont_delay_exprs = ca.take_delay_exprs();
                 CombItem::ContAssign {
                     lhs: Box::new(ca.lhs),

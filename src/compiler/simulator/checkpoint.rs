@@ -66,8 +66,9 @@ use serde::ser::{SerializeSeq, Serializer};
 // extra collections, ObjectCollection::SparseFixed); Simulator::has_extra_class_colls and
 // ::has_extra_fixed_scalar.
 // §16.9.3: SampledWatch retains the assertion that clocks nested samples.
+// §32.4.4: SDF receiver-bit interconnect delays.
 // Downstream assertion counts and coverage state accompany upstream's scheduler state.
-const MAGIC: &[u8; 8] = b"XZCKPT\x00\x33";
+const MAGIC: &[u8; 8] = b"XZCKPT\x00\x34";
 
 #[derive(Default)]
 struct Session {
@@ -1784,6 +1785,7 @@ checkpoint_state!(
     saw_stop,
     scope_hint_ids,
     sdf_delays,
+    sdf_interconnect_bits,
     select_store_copies,
     semaphore_get_waiters,
     semaphores,

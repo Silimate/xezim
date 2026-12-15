@@ -1457,7 +1457,10 @@ impl Simulator {
                                 .as_ref()
                                 .and_then(|dt| self.ret_queue_max_size(dt))
                             {
-                                self.set_queue_size(RET_SNAP, u64::from(max));
+                                // silimate: cap at the bound; a shorter return keeps its own length
+                                let len = self.get_queue_size(RET_SNAP).min(u64::from(max));
+                                self.set_queue_size(RET_SNAP, len);
+                                // /silimate
                             }
                             self.pending_ret_collection = Some(RET_SNAP.to_string());
                         }

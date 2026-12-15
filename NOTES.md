@@ -21,6 +21,11 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   block's `localparam` is writable again (§6.20.1). Upstream's block-scope
   constant check refused the write. Fork patch over upstream core c5c48df;
   drop when upstream fixes it (aionhw/xezim-core#389).
+* A function returning a bounded queue keeps the length of a shorter return
+  (§7.10.5): upstream's #1875 cap set the size to the bound, so
+  `f.push_back(7)` or `return {7}` in a `q_t[$:3]` function returned four
+  elements. Fork patch over upstream ecfb1aef3; drop when upstream fixes it
+  (aionhw/xezim#2004).
 * The no-delay VPI puts due in a time slot (how cocotb applies its writes,
   its Python `Clock`s among them) all land before a value-change routine
   watching them runs (§38.34). A coroutine woken by one clock's edge that

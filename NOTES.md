@@ -26,6 +26,12 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   `f.push_back(7)` or `return {7}` in a `q_t[$:3]` function returned four
   elements. Fork patch over upstream ecfb1aef3; drop when upstream fixes it
   (aionhw/xezim#2004).
+* A continuous assignment with its own delay that drives a port an SDF file
+  annotates bit by bit keeps that delay (§10.3.3, §32.4.4). Upstream's
+  receiver-bit path moved the unannotated bits with no delay; the fork applies
+  the per-bit SDF delays only to a driver without a delay of its own, as fork
+  main did. Fork patch over upstream 648702754; drop when upstream fixes it
+  (aionhw/xezim#2033).
 * The no-delay VPI puts due in a time slot (how cocotb applies its writes,
   its Python `Clock`s among them) all land before a value-change routine
   watching them runs (§38.34). A coroutine woken by one clock's edge that

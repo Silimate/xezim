@@ -190,8 +190,8 @@ endmodule",
     assert_line(&msgs, "size=4 k1=00000011 k32=00001100 k33=00000001 k34=00000001");
 }
 
-/// §7.4.6: an index past the key outside its own dimension makes the write
-/// do nothing; it does not land on a neighbouring element's bits.
+/// #1956, §7.4.6: an index past the key outside its own dimension makes the
+/// write do nothing; it does not land on a neighbouring element's bits.
 #[test]
 fn out_of_range_index_past_the_key_writes_nothing() {
     let msgs = messages(

@@ -601,6 +601,12 @@ impl Simulator {
                         }
                     }
                 }
+                // §19.7: `g.cp.option.weight` — an option of a coverpoint or cross.
+                if hier.path.len() >= 4 && Self::cg_option_ident_field(hier).is_some() {
+                    if let Some(v) = self.cg_item_option_read(hier) {
+                        return v;
+                    }
+                }
                 // §26.3: a PACKAGE-scoped reference (`P::s.x` = [P, s, x])
                 // reads exactly like the bare `s.x` — the prefix carries no
                 // hierarchy at runtime, but every shape-keyed branch below
@@ -3065,6 +3071,29 @@ impl Simulator {
                 inner.replicate(n as usize)
             }
             ExprKind::Index { expr, index } => {
+                // §7.8.1, §11.4.2: probing whether an associative row is
+                // a queue must not consume the first key's side effects.
+                if self.has_any_assoc_arrays()
+                    && let ExprKind::Index { expr: root, index: first } = &expr.kind
+                    && !Self::cond_expr_is_effect_free(first, false)
+                    && self.assoc_array_storage_name(root).is_some()
+                {
+                    let row = Expression::new(
+                        ExprKind::Index {
+                            expr: root.clone(),
+                            index: Box::new(self.capture_index_literal(first, root)),
+                        },
+                        expr.span,
+                    );
+                    let frozen = Expression::new(
+                        ExprKind::Index {
+                            expr: Box::new(row),
+                            index: index.clone(),
+                        },
+                        whole.span,
+                    );
+                    return self.eval_expr_ctx_inner(&frozen, ctx_width, unsigned_context);
+                }
                 // §7.4.1/§11.5.1: a bit of a vector the call frame holds, at
                 // the bit its declared range labels; it hides a design
                 // variable of its name.
@@ -3077,7 +3106,8 @@ impl Simulator {
                 // `this.s[i]`, `C::st[i]`, `h.q[k][i]`, `h.parr[1].name[0]`,
                 // `get().n.t[1]`, `mkst().name[1]` returns signed `byte` (0 out
                 // of range), not bit `i` of the 1024-bit container.
-                if (!self.module.classes.is_empty() || !self.string_member_names.is_empty())
+                let string_call = matches!(&Self::unparen(expr).kind, ExprKind::Call { .. });
+                if (string_call || !self.module.classes.is_empty() || !self.string_member_names.is_empty())
                     && self.string_prop_char_receiver(expr)
                 {
                     let s = self.eval_expr(expr);

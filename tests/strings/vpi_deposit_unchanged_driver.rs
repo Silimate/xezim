@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const DEPOSIT_C: &str = r#"
+#include <stddef.h>
 #include "vpi_user.h"
 
 static void deposit(const char *path, s_vpi_value *value) {
@@ -25,7 +26,15 @@ void deposit_bits(const char *path) {
     deposit(path, &value);
 }
 
-// silimate: a VPI deposit on a port-connected net lands on every net the port joins
+void deposit_delayed_bits(const char *path) {
+    s_vpi_vecval bits = { .aval = 0x4a, .bval = 0 };
+    s_vpi_value value = { .format = vpiVectorVal, .value.vector = &bits };
+    s_vpi_time delay = { .type = vpiScaledRealTime, .real = 2.0 };
+    vpiHandle net = vpi_handle_by_name((PLI_BYTE8 *)path, NULL);
+    vpi_put_value(net, &value, &delay, vpiInertialDelay);
+    vpi_free_object(net);
+}
+
 void force_bits(const char *path) {
     s_vpi_vecval bits = { .aval = 0x33, .bval = 0 };
     s_vpi_value value = { .format = vpiVectorVal, .value.vector = &bits };
@@ -56,7 +65,6 @@ void watch(const char *path, const char *other) {
     };
     vpi_register_cb(&cb);
 }
-// /silimate
 "#;
 
 const CONDITIONAL_REAL: &str = r#"
@@ -383,7 +391,6 @@ fn image_compiled_without_net_drivers_reevaluates_the_driver() {
     );
 }
 
-// silimate: a VPI deposit on a port-connected net lands on every net the port joins
 const PORT_NETS: &str = r#"
 `timescale 1ns/1ps
 module child(input logic clk, output wire [7:0] o);
@@ -452,15 +459,23 @@ module top;
   import "DPI-C" context function void force_bits(input string path);
   import "DPI-C" context function void watch(input string path, input string other);
   logic clk = 0;
-  wire [7:0] n, f;
+  wire [7:0] n, f, peer_forced;
+  logic [31:0] before_deposit;
   child u(.clk(clk), .o(n));
   child v(.clk(clk), .o(f));
+  child w(.clk(clk), .o(peer_forced));
   initial begin
     watch("top.u.o", "top.n");
     #1 deposit_bits("top.n");
     force_bits("top.f");
+    force_bits("top.w.o");
+    #1 before_deposit = {f, v.o, peer_forced, w.o};
     deposit_bits("top.f");
-    #1 $display("T|forced %h %b", f, v.o === 8'h4a);
+    deposit_bits("top.v.o");
+    deposit_bits("top.peer_forced");
+    deposit_bits("top.w.o");
+    #1 $display("T|forced %b %b %b", f === 8'h33, w.o === 8'h33,
+               {f, v.o, peer_forced, w.o} === before_deposit);
     $finish;
   end
 endmodule
@@ -471,6 +486,35 @@ endmodule
 /// net (`f`) ignores a deposit on all of its names (`v.o`).
 #[test]
 fn deposit_on_a_port_connected_net_is_one_event() {
-    check_deposit(PORT_NET_EVENTS, &["callback 4a 4a", "forced 33 0"]);
+    check_deposit(PORT_NET_EVENTS, &["callback 4a 4a", "forced 1 1 1"]);
 }
-// /silimate
+
+/// §38.34: apply a scheduled deposit to both names when its delay expires.
+#[test]
+fn delayed_deposit_reaches_the_port_connected_net() {
+    check_deposit(
+        r#"
+`timescale 1ns/1ps
+module child(input logic clk, output wire [7:0] o);
+  logic [7:0] r;
+  assign o = r;
+  always @(posedge clk) r <= 8'h11;
+endmodule
+module top;
+  import "DPI-C" context function void deposit_delayed_bits(input string path);
+  logic clk = 0;
+  wire [7:0] n;
+  child u(.clk(clk), .o(n));
+  initial begin
+    #1 deposit_delayed_bits("top.n");
+    #1 $display("T|queued %h %h", n, u.o);
+    #2 $display("T|landed %h %h", n, u.o);
+    clk = 1;
+    #1 $display("T|driver changed %h %h", n, u.o);
+    $finish;
+  end
+endmodule
+"#,
+        &["queued xx xx", "landed 4a 4a", "driver changed 11 11"],
+    );
+}

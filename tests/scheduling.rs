@@ -292,6 +292,8 @@ mod suspending_loop_depth_and_continue;
 mod sva_delay_operand_forms;
 #[path = "scheduling/sva_multiclock_delay_then_clock.rs"]
 mod sva_multiclock_delay_then_clock;
+#[path = "scheduling/multiclock_sequence.rs"]
+mod multiclock_sequence;
 #[path = "scheduling/sva_time0_default_samples.rs"]
 mod sva_time0_default_samples;
 #[path = "scheduling/task_body_delay_scaling.rs"]
@@ -704,3 +706,8 @@ mod first_match_match_items;
 
 #[path = "scheduling/program_exit_24_7.rs"]
 mod program_exit_24_7;
+
+#[path = "scheduling/sequence_triggered_matched.rs"]
+mod sequence_triggered_matched;
+#[path = "scheduling/clocking_block_property.rs"]
+mod clocking_block_property;

@@ -293,6 +293,12 @@ impl Simulator {
                         || (cd.properties.get(*name).is_some_and(|s| s.is_const)
                             && !cd.property_order.contains(*name))
                 }).cloned());
+                constant_arrays.extend(
+                    cd.param_order
+                        .iter()
+                        .filter(|name| self.class_param_typedef_unpacked_bounds(cd, name).is_some())
+                        .cloned(),
+                );
                 constant_arrays.extend(cd.static_fixed_arrays.iter().map(|(name, ..)| name.clone()));
                 static_methods.extend(cd.static_methods.iter().cloned());
                 params.extend(cd.type_param_names.iter().cloned());
@@ -1564,7 +1570,6 @@ impl Simulator {
                 };
                 Some(RetPlan {
                     is_string,
-                    decl_string: Self::is_string_data_type(rt),
                     dyn_ret,
                     unpacked: self.unpacked_struct_of(rt),
                     width: self.specialized_decl_width(rt).unwrap_or_else(|| {
@@ -1714,6 +1719,44 @@ impl Simulator {
         self.this_stack.pop();
         self.restore_spec_pooled(saved);
         w
+    }
+
+    /// §8.25: whether the method's return type, which may be a CLASS TYPE
+    /// PARAMETER (`function T get();`), resolves to a class handle in THIS
+    /// receiver's specialization. Unlike the type-param resolution done once
+    /// at `build_method_call_plan` (which has no receiver yet), this resolves
+    /// against the live receiver instance, so `T` bound to `item` in a
+    /// `box#(item)` specialization yields a null-seeded handle return on every
+    /// call, and `T` bound to an integral type does not.
+    pub(super) fn method_return_type_is_class_handle(
+        &mut self,
+        handle: usize,
+        cname: &str,
+        dt: &DataType,
+    ) -> bool {
+        // Only a class-scoped (`T`, a class type parameter) reference can be
+        // bound by the specialization; a direct class name is already handled
+        // by `rp.two_state` via the plan's `class` field.
+        let DataType::TypeReference { name, .. } = dt else {
+            return false;
+        };
+        if name.has_scope()
+            || self.module.classes.contains_key(&name.name.name)
+            || self.module.typedef_types.contains_key(&name.name.name)
+        {
+            return false;
+        }
+        let saved = self.seed_callee_spec_from_instance(handle, cname);
+        self.this_stack.push(Some(handle));
+        self.class_context_stack.push(Some(cname.to_string()));
+        let concrete = self.local_type_param_concrete(dt);
+        self.class_context_stack.pop();
+        self.this_stack.pop();
+        self.restore_spec_pooled(saved);
+        concrete
+            .as_deref()
+            .is_some_and(|c| self.module.classes.contains_key(c.trim()))
+            && !self.module.interfaces.contains(concrete.as_deref().unwrap().trim())
     }
 
     pub(super) fn seed_callee_spec_from_instance(
@@ -3242,7 +3285,7 @@ impl Simulator {
                     } else if let (ClassMethodKind::Function(f), Some(rp)) =
                         (&method.kind, plan.ret.as_ref())
                     {
-                        if rp.decl_string {
+                        if ret_is_string {
                             Value::from_string("")
                         } else {
                             // Size the implicit return cell to the declared
@@ -3277,8 +3320,21 @@ impl Simulator {
                             }
                             // §13.4.1: type default — x for 4-state (see
                             // the module-function twin above).
+                            // §8.25: a return type that is a CLASS TYPE
+                            // PARAMETER (`function T get();`) is a handle of
+                            // the concrete bound class in THIS receiver's
+                            // specialization, so it starts null — a path that
+                            // falls off the end (UVM's `find_wrapper_by_name`
+                            // does this for an unknown name) must yield null,
+                            // not x.
                             if rp.real {
                                 Value::from_f64(0.0)
+                            } else if self.method_return_type_is_class_handle(
+                                handle,
+                                cname,
+                                &f.return_type,
+                            ) {
+                                Value::zero(rw)
                             } else if rp.two_state {
                                 Value::zero(rw)
                             } else {
@@ -3290,7 +3346,7 @@ impl Simulator {
                     };
                     if let Some(rp) = plan.ret.as_ref()
                         && rp.class.is_none()
-                        && !rp.decl_string
+                        && !ret_is_string
                         && !rp.collection
                     {
                         init.is_signed = rp.signed;
@@ -3771,14 +3827,9 @@ impl Simulator {
                             }
                         }
                     }
-                    let string_ret = match &method.kind {
-                        ClassMethodKind::Function(f)
-                            if plan.ret.as_ref().is_some_and(|r| r.decl_string) =>
-                        {
-                            Some(f.name.name.name.as_str())
-                        }
-                        _ => None,
-                    };
+                    // §8.25, §13.4.1: the implicit result variable has
+                    // the specialization's resolved type, like the result.
+                    let string_ret = fn_ret_name.filter(|_| ret_is_string);
                     let string_frame = self.method_string_frame_begin(
                         cname,
                         ports,

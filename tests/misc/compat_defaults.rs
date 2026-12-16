@@ -1,10 +1,7 @@
-//! `--compat` (or `XEZIM_COMPAT=1`): what commercial simulators do by default,
-//! in one flag, for flows written for them. It is exactly
-//! `--max-time none --relax-implicit-static --relax-driver-conflicts
-//! --error-exit`, except that an explicit `--max-time` (or a `-do` run time)
-//! still sets the run length. Also `--max-time none` / `0`, which lifts the
-//! default 100 ms cap: the run goes until `$finish` or no events remain, as
-//! on the reference simulator.
+//! `--compat` (or `XEZIM_COMPAT=1`): other simulators' defaults in one flag,
+//! for flows written for them. It is `-do "run -all" --relax-implicit-static
+//! --relax-driver-conflicts --error-exit`, except that an explicit
+//! `--max-time` (or a `-do` run time) still sets the run length.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -24,6 +21,7 @@ fn run(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> (i32, String, String)
         .env_remove("XEZIM_ALLOW_IMPLICIT_STATIC")
         .env_remove("XEZIM_RELAX_DRIVER_CONFLICTS")
         .envs(env.iter().copied())
+        .arg("--no-cache")
         .args(args)
         .output()
         .expect("run xezim");
@@ -37,11 +35,6 @@ fn run(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> (i32, String, String)
 /// `q` is written by an `always_ff` and by an `initial` block (§9.2.2.4),
 /// `n` is an implicitly static variable with an initializer in a static
 /// function (§6.21), and `$finish` comes at 150 ms, past the default cap.
-/// The reference simulator reports both as suppressible errors; with them
-/// suppressed it runs to `$finish` and prints `late t=150000030 q=3
-/// count=1`. (A second call returns 2 there, as §6.21 requires. xezim's
-/// relaxed initializer runs on every call, a separate bug, so the test
-/// calls once.)
 const LENIENT: &str = "\
 module tb;
   logic clk = 0;
@@ -64,6 +57,8 @@ endmodule
 
 const LATE: &str = "late t=150000030 q=3 count=1";
 
+/// §6.5, §6.21, §9.2.2: `--compat`, on the command line, in an args file or
+/// from the environment, is the four switches together.
 #[test]
 fn compat_is_the_four_switches() {
     let d = scratch("four");
@@ -78,9 +73,9 @@ fn compat_is_the_four_switches() {
             "--relax-implicit-static",
             "--relax-driver-conflicts",
             "--error-exit",
-            "--max-time",
-            "none",
             "tb.sv",
+            "-do",
+            "run -all",
         ],
         &[],
     );
@@ -149,41 +144,5 @@ fn compat_keeps_an_explicit_run_length() {
     let (code, out, err) = run(&d, &["--compat", "tb.sv", "-do", "run -all"], &[]);
     assert_eq!(code, 0, "{}", err);
     assert!(out.contains(LATE), "{}", out);
-    let _ = std::fs::remove_dir_all(&d);
-}
-
-/// Bare `--max-time 0` and `--max-time none` lift the default 100 ms cap; zero
-/// with a unit is refused; a negative value is still refused.
-#[test]
-fn max_time_none_runs_to_finish() {
-    let d = scratch("none");
-    std::fs::write(
-        d.join("tb.sv"),
-        "module tb; initial begin #150ms $display(\"L t=%0t\", $time); $finish; end endmodule\n",
-    )
-    .unwrap();
-    let (code, capped, _) = run(&d, &["tb.sv"], &[]);
-    assert_eq!(code, 0);
-    assert!(!capped.contains("L t="), "{}", capped);
-    let (code, all, err) = run(&d, &["tb.sv", "-do", "run -all"], &[]);
-    assert_eq!(code, 0, "{}", err);
-    assert!(all.contains("L t=150000000\n"), "{}", all);
-    for v in ["none", "NONE", "0"] {
-        let (code, out, err) = run(&d, &["tb.sv", "--max-time", v], &[]);
-        assert_eq!((code, out.as_str()), (0, all.as_str()), "{}: {}", v, err);
-        let (code, out, _) = run(&d, &[&format!("--max-time={}", v), "tb.sv"], &[]);
-        assert_eq!((code, out.as_str()), (0, all.as_str()), "={}", v);
-    }
-    for v in ["0ns", "0fs", "0s"] {
-        let (code, _, err) = run(&d, &["tb.sv", "--max-time", v], &[]);
-        assert_eq!(code, 1, "{}: {}", v, err);
-        assert!(err.contains("must be positive"), "{}: {}", v, err);
-        let (code, _, err) = run(&d, &[&format!("--max-time={}", v), "tb.sv"], &[]);
-        assert_eq!(code, 1, "={}: {}", v, err);
-        assert!(err.contains("must be positive"), "={}: {}", v, err);
-    }
-    let (code, _, err) = run(&d, &["tb.sv", "--max-time", "-5"], &[]);
-    assert_eq!(code, 1);
-    assert!(err.contains("0/none"), "{}", err);
     let _ = std::fs::remove_dir_all(&d);
 }

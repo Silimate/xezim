@@ -1671,8 +1671,7 @@ fn compatible_spellings() {
 /// `-covworkdir <dir>`, `-covscope <name>` and `-covtest <name>` put the
 /// results file in `<dir>/<scope>/<test>/` (defaults `cov_work`, `scope`,
 /// `test`), creating it, instead of the current directory. XEZIM_COV_DB
-/// still names the file when it is set. `-covoverwrite` changes nothing:
-/// the file is always replaced.
+/// still names the file when it is set.
 #[test]
 fn coverage_work_area() {
     let d = scratch("workarea");
@@ -1690,15 +1689,13 @@ fn coverage_work_area() {
         let out = cmd.output().expect("run xezim");
         assert!(
             out.status.success(),
-            "{}",
+            "{:?}: {}",
+            args,
             String::from_utf8_lossy(&out.stderr)
         );
     };
     let read = |p: &str| std::fs::read_to_string(d.join(p)).unwrap_or_default();
-    go(
-        &["-coverage", "all", "-covtest", "t1", "-covoverwrite"],
-        None,
-    );
+    go(&["-coverage", "all", "-covtest", "t1"], None);
     assert!(read("cov_work/scope/t1/xezim_cov.json").contains("\"code_coverage\""));
     assert!(!d.join("xezim_cov.json").exists());
     go(
@@ -1715,8 +1712,8 @@ fn coverage_work_area() {
         None,
     );
     assert!(read("cw/s/t2/xezim_cov.json").contains("\"kinds\": [\"toggle\"]"));
-    go(&["-coverage", "-covscope", "s3"], None);
-    assert!(d.join("cov_work/s3/test/xezim_cov.json").exists());
+    go(&["-coverage", "B", "-coverage", "-covscope", "s3"], None);
+    assert!(read("cov_work/s3/test/xezim_cov.json").contains("\"toggle\""));
     go(
         &["-coverage", "all", "-covtest", "t4"],
         Some(d.join("env.json")),

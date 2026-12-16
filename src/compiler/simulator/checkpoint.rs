@@ -67,8 +67,12 @@ use serde::ser::{SerializeSeq, Serializer};
 // ::has_extra_fixed_scalar.
 // §16.9.3: SampledWatch retains the assertion that clocks nested samples.
 // §32.4.4: SDF receiver-bit interconnect delays.
+// §16.13: SvaClockedSite::sub_clocks, SvaNfa::clk and SvaEdge::Sync (multiclocked sequences).
+// §16.13.6: SvaClockedSite::seq_endpoint (a sequence's end-point record) and ::seq_reads.
+// §38.34: PendingPut::sticky and active sticky deposits.
+// §6.21: block scopes retain reference-formal bindings hidden by local declarations.
 // Downstream assertion counts and coverage state accompany upstream's scheduler state.
-const MAGIC: &[u8; 8] = b"XZCKPT\x00\x34";
+const MAGIC: &[u8; 8] = b"XZCKPT\x00\x37";
 
 #[derive(Default)]
 struct Session {
@@ -1907,6 +1911,7 @@ checkpoint_state!(
     vm_regs,
     vpi_slot_started,
     vpi_puts,
+    sticky_net_deposits,
     vpi_put_seq,
     wake_rank_buf,
     warn_x_count,

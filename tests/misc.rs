@@ -19,6 +19,8 @@ mod process_kill_finished;
 mod process_state_enum;
 #[path = "misc/always_timing_lint_forms.rs"]
 mod always_timing_lint_forms;
+#[path = "misc/language_and_upf_regressions.rs"]
+mod language_and_upf_regressions;
 #[path = "misc/batch20_standalone_fixes.rs"]
 mod batch20_standalone_fixes;
 #[path = "misc/stop_batch_exit_and_message.rs"]
@@ -79,6 +81,8 @@ mod child_decl_init_and_wide_rand;
 mod cli_files;
 #[path = "misc/cli_max_time_units.rs"]
 mod cli_max_time_units;
+#[path = "misc/cli_version.rs"]
+mod cli_version;
 #[path = "misc/max_time_end_time.rs"]
 mod max_time_end_time;
 #[path = "misc/command_file_runtime_argv.rs"]
@@ -773,3 +777,6 @@ mod proc_fsm_general_initial;
 
 #[path = "misc/sreadmem_strings.rs"]
 mod sreadmem_strings;
+
+#[path = "misc/timing_scope_issue_regressions.rs"]
+mod timing_scope_issue_regressions;

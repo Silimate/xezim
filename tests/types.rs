@@ -45,6 +45,8 @@ mod assoc_of_queue_enumeration;
 mod bits_builtin_type_in_instance;
 #[path = "types/bits_of_signal_in_const_expr.rs"]
 mod bits_of_signal_in_const_expr;
+#[path = "types/bits_of_struct_port_member_selects.rs"]
+mod bits_of_struct_port_member_selects;
 #[path = "types/bits_of_type_operands.rs"]
 mod bits_of_type_operands;
 #[path = "types/bits_of_type_param_expr.rs"]
@@ -127,6 +129,8 @@ mod dollar_lvalue_and_assoc_width;
 mod duplicate_typedef;
 #[path = "types/enum_base_and_packed_members.rs"]
 mod enum_base_and_packed_members;
+#[path = "types/package_enum_concat_param_width.rs"]
+mod package_enum_concat_param_width;
 #[path = "types/enum_cross_cast_assignment.rs"]
 mod enum_cross_cast_assignment;
 #[path = "types/dynamic_aggregate_bits.rs"]
@@ -914,6 +918,8 @@ mod typename_typedef_packed_dims;
 mod imported_constant_dimension_type_collision;
 #[path = "types/param_named_dimension_assign.rs"]
 mod param_named_dimension_assign;
+#[path = "types/packed_param_part_select_elements.rs"]
+mod packed_param_part_select_elements;
 
 #[path = "types/class_scope_type_param_member_typedef.rs"]
 mod class_scope_type_param_member_typedef;
@@ -1036,3 +1042,7 @@ mod package_wildcard_struct_member_write;
 
 #[path = "types/block_local_param_dims.rs"]
 mod block_local_param_dims;
+#[path = "types/self_determined_ternary_mixed_signed_width.rs"]
+mod self_determined_ternary_mixed_signed_width;
+#[path = "types/narrow_signed_index_negative_lsb.rs"]
+mod narrow_signed_index_negative_lsb;

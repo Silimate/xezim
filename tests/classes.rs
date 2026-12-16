@@ -183,6 +183,8 @@ mod randomize_assoc_keys_joint_solve;
 mod randomize_failure_diag;
 #[path = "classes/randomize_signed_struct_members.rs"]
 mod randomize_signed_struct_members;
+#[path = "classes/randomize_scaled_wrapped_relation.rs"]
+mod randomize_scaled_wrapped_relation;
 #[path = "classes/randomize_unsigned_reads_and_products.rs"]
 mod randomize_unsigned_reads_and_products;
 #[path = "classes/static_fixed_array_storage.rs"]
@@ -382,6 +384,8 @@ mod constraint_foreach_conditional;
 mod constraint_funcs_aggregates;
 #[path = "classes/constraint_inline_caller_scope.rs"]
 mod constraint_inline_caller_scope;
+#[path = "classes/multi_dim_element_wide_compare.rs"]
+mod multi_dim_element_wide_compare;
 #[path = "classes/constraint_inline_enclosing_scope.rs"]
 mod constraint_inline_enclosing_scope;
 #[path = "classes/constraint_inside_rand_bound.rs"]
@@ -1658,6 +1662,8 @@ mod fixed_scalar_nd;
 #[path = "classes/implicit_return_null.rs"]
 mod implicit_return_null;
 
+#[path = "classes/class_type_param_return_null.rs"]
+mod class_type_param_return_null;
 #[path = "classes/property_named_like_class_receiver.rs"]
 mod property_named_like_class_receiver;
 

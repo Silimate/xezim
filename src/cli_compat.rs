@@ -13,9 +13,9 @@ use std::path::{Path, PathBuf};
 /// State collected from these spellings that outlives the token that set it.
 #[derive(Default)]
 pub(crate) struct CompatArgs {
-    /// `--compat`: the defaults of commercial simulators (no time cap,
-    /// conflicting drivers and implicitly static initializers accepted with
-    /// a warning, a failing exit status after `$error`). Applied in main.rs.
+    /// `--compat`: other simulators' defaults (no time cap, conflicting
+    /// drivers and implicitly static initializers accepted with a warning,
+    /// a failing exit status after `$error`). Applied in main.rs.
     pub compat_mode: bool,
     /// `-g`/`-G` overrides in command-line order: (module named by a
     /// `/top/NAME` path, parameter name, value text, `-G`).
@@ -44,9 +44,6 @@ pub(crate) struct CompatArgs {
     pub uvm: bool,
     /// `--fst-scope-file` files named inside args files (src/cli_files.rs).
     pub fst_scope_files: Vec<String>,
-    /// `-sv_seed`/`-svseed`/`-seed`, the last one given. A simulator option,
-    /// not a plusarg: it never reaches `$test$plusargs` or VPI's argv.
-    pub seed: Option<String>,
     /// `--wave-suppress-file` files named inside args files: the waveform
     /// exclusion list, one entry per line.
     pub wave_suppress_files: Vec<String>,
@@ -55,6 +52,18 @@ pub(crate) struct CompatArgs {
     /// among the design files (src/dpi_sources.rs), split on whitespace.
     pub dpi_cflags: Vec<String>,
     pub dpi_ldflags: Vec<String>,
+    /// Last valid seed in argument order and whether it came from a plusarg.
+    pub rng_seed: Option<(String, bool)>,
+}
+
+impl CompatArgs {
+    pub fn note_seed_plusarg(&mut self, arg: &str) {
+        if let Some(seed) = arg.strip_prefix("+seed=").map(str::trim)
+            && (seed.eq_ignore_ascii_case("random") || seed.parse::<u64>().is_ok())
+        {
+            self.rng_seed = Some((seed.to_owned(), true));
+        }
+    }
 }
 
 /// The code coverage `+cover[=<letters>]` and `-coverage [<types>]` ask
@@ -198,16 +207,19 @@ pub(crate) fn handle_flag(
             .ok_or_else(|| format!("{} requires an argument", t))
     };
     // The seed spellings, `<flag> <n>` or `<flag>=<n>`. Here, ahead of the
-    // glued `-s<top>`, in both parsers. The RNG's seed. It is not handed on as
-    // a `+seed=` plusarg: other simulators keep these out of the plusargs a
-    // testbench or a VPI client sees, and cocotb reads `+seed=random` as a seed
-    // and fails.
+    // glued `-s<top>`, in both parsers.
     if let Some((flag, glued)) = seed_flag(t) {
         let (seed, used) = match glued {
             Some(v) => (v.to_string(), 1),
             None => (value()?, 2),
         };
-        cx.seed = Some(check_seed(flag, seed)?);
+        if !seed.eq_ignore_ascii_case("random") && seed.parse::<u64>().is_err() {
+            return Err(format!(
+                "{} wants a non-negative integer or 'random', got '{}'",
+                flag, seed
+            ));
+        }
+        cx.rng_seed = Some((seed, false));
         return Ok(used);
     }
     match t {
@@ -223,27 +235,6 @@ pub(crate) fn handle_flag(
         // optimizer, GUI or 32-bit mode.
         "-mfcu" | "-quiet" | "-64" | "-32" | "-nologo" | "-batch" => Ok(1),
         _ if t.starts_with("-mfcu=") || is_pass_through_args(t) => Ok(1),
-        // No license to queue for, and no elaborated snapshot to rerun
-        // (`-R`): every run compiles the sources it is given.
-        "-licqueue" | "-R" => Ok(1),
-        // The library and scratch directories of a tool that keeps them:
-        // xezim writes neither.
-        "-xmlibdirname" | "-cds_implicit_tmpdir" => {
-            value()?;
-            Ok(2)
-        }
-        // A cap on the number of errors before the tool gives up: xezim
-        // reports compile errors and stops, and never stops a simulation on
-        // an error count.
-        "-errormax" => {
-            value()?;
-            Ok(2)
-        }
-        // `--compat`; see `CompatArgs::compat_mode`.
-        "--compat" => {
-            cx.compat_mode = true;
-            Ok(1)
-        }
         // Design visibility for debug: xezim keeps every object visible.
         // Assertions and covergroups are always compiled and evaluated.
         "+acc" | "+fcover" | "-sva" | "-assertdebug" => Ok(1),
@@ -252,6 +243,24 @@ pub(crate) fn handle_flag(
             value()?;
             Ok(2)
         }
+        // No license to queue for, and no elaborated snapshot to rerun
+        // (`-R`): every run compiles the sources it is given. Here, ahead of
+        // the glued `-l<file>`, which read `-licqueue` as `-l icqueue`.
+        "-licqueue" | "-R" => Ok(1),
+        // xezim reports compile errors and stops, and never stops a
+        // simulation on an error count.
+        "-errormax" => {
+            value()?;
+            Ok(2)
+        }
+        // The library and scratch directories of a tool that keeps them:
+        // xezim writes neither.
+        "-xmlibdirname" | "-cds_implicit_tmpdir" => {
+            value()?;
+            Ok(2)
+        }
+        // xezim replaces its results file on every run.
+        "-covoverwrite" => Ok(1),
         // Code coverage; see `cover_request`.
         "+cover" => {
             cx.cover = Some(String::new());
@@ -269,13 +278,9 @@ pub(crate) fn handle_flag(
                 .get(i + 1)
                 .filter(|n| !Path::new(n.as_str()).exists() && !base.join(n.as_str()).exists())
                 .and_then(|n| coverage_types(n).map(|k| (n.clone(), k)));
-            match types {
-                Some(types) => {
-                    cx.coverage_types = Some(types);
-                    Ok(2)
-                }
-                None => Ok(1),
-            }
+            let used = if types.is_some() { 2 } else { 1 };
+            cx.coverage_types = types;
+            Ok(used)
         }
         "-covworkdir" => {
             cx.cov_workdir = Some(value()?);
@@ -289,10 +294,13 @@ pub(crate) fn handle_flag(
             cx.cov_test = Some(value()?);
             Ok(2)
         }
-        // xezim replaces its results file on every run.
-        "-covoverwrite" => Ok(1),
         "-uvm" | "--uvm" => {
             cx.uvm = true;
+            Ok(1)
+        }
+        // `--compat`; see `CompatArgs::compat_mode`.
+        "--compat" => {
+            cx.compat_mode = true;
             Ok(1)
         }
         "-wlf" => {
@@ -404,17 +412,6 @@ pub(crate) fn handle_flag(
         }
         _ => Ok(0),
     }
-}
-
-/// A seed option's value: a non-negative integer or `random`.
-fn check_seed(flag: &str, seed: String) -> Result<String, String> {
-    if seed.eq_ignore_ascii_case("random") || seed.parse::<u64>().is_ok() {
-        return Ok(seed);
-    }
-    Err(format!(
-        "{} wants a non-negative integer or 'random', got '{}'",
-        flag, seed
-    ))
 }
 
 /// `-<step>args=<list>`: arguments handed through to a separate optimizer

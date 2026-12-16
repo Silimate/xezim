@@ -1219,11 +1219,45 @@ impl Simulator {
         self.after_signal_write_inner(id, true, changed)
     }
 
+    /// `XEZIM_DEPOSIT_STICKY` (§38.34): re-fill the `z` bits a driver put on a
+    /// pad with the deposited level, so the pad holds what the testbench drove
+    /// on the bits the design leaves tri-stated. Strong 0/1 driver bits always
+    /// win. Runs on the stored value because every commit path — whole-vector
+    /// `write_sig!`, gate lanes, fused bit writes, inline-bits — ends here,
+    /// and one `is_empty` branch is all the default build pays.
+    #[inline(always)]
+    fn apply_sticky_deposit_to_signal(&mut self, id: usize) -> bool {
+        if self.sticky_net_deposits.is_empty() {
+            return false;
+        }
+        let Some(dep) = self.sticky_net_deposits.get(&id) else {
+            return false;
+        };
+        let current = &self.signal_table[id];
+        if dep.is_real || current.is_real || self.forced_signals.contains_key(&id) {
+            return false;
+        }
+        let merged = current.wire_resolve_pull(dep);
+        if merged == *current {
+            return false;
+        }
+        if self.sticky_dbg {
+            eprintln!(
+                "[sticky-merge] id={} driver={} deposit={} -> {} t={}",
+                id, current, dep, merged, self.time
+            );
+        }
+        self.signal_table[id] = merged;
+        self.sync_mirror(id);
+        true
+    }
+
     #[inline(always)]
     fn after_signal_write_inner(&mut self, id: usize, premirrored: bool, changed: u64) {
         if id >= self.signal_table.len() {
             return;
         }
+        let changed = if self.apply_sticky_deposit_to_signal(id) { u64::MAX } else { changed };
         if self.fast_quiet_obs
             && self.active_force_exprs.is_empty()
             && self.proc_assign_exprs.is_empty()
@@ -2447,7 +2481,21 @@ impl Simulator {
     /// one (from 0). A formal's state comes from the elaborator (its own net
     /// is gone); an identity net shares its source's, the collapse requires
     /// that. `name` is spelled as the key that resolved it.
+    fn has_implicit_time0_driver(&self, name: &str) -> bool {
+        use super::elaborate::ResolvedNetKind;
+        matches!(
+            self.module.resolved_net_kinds.get(name),
+            Some(ResolvedNetKind::Supply0 | ResolvedNetKind::Supply1
+                | ResolvedNetKind::Tri0 | ResolvedNetKind::Tri1)
+        )
+    }
+
     pub(super) fn alias_t0_kind(&self, name: &str, id: usize) -> u8 {
+        if self.time == 0
+            && self.name_opt(id).is_some_and(|name| self.has_implicit_time0_driver(name))
+        {
+            return 3;
+        }
         if self.collapsed_port_children.is_empty() || !self.collapsed_port_children.contains(name) {
             return 0;
         }
@@ -2461,18 +2509,19 @@ impl Simulator {
     /// The value an alias of kind `kind` (see `alias_t0_kind`) holds before
     /// its time-0 update, for a `w`-bit signal (raw v, x).
     fn alias_t0_prev(kind: u8, w: u32) -> (u64, u64) {
-        if kind == 2 {
-            (0, 0)
-        } else {
-            (0, if w >= 64 { u64::MAX } else { (1u64 << w) - 1 })
+        let mask = if w >= 64 { u64::MAX } else { (1u64 << w) - 1 };
+        match kind {
+            2 => (0, 0),
+            3 => Value::all_z(w).raw_bits(),
+            _ => (0, mask),
         }
     }
 
     fn alias_t0_prev_wide(kind: u8, w: u32) -> Value {
-        if kind == 2 {
-            Value::zero(w)
-        } else {
-            Value::all_x(w)
+        match kind {
+            2 => Value::zero(w),
+            3 => Value::all_z(w),
+            _ => Value::all_x(w),
         }
     }
 
@@ -2487,7 +2536,10 @@ impl Simulator {
     /// (§6.8). A source the settle changed already delivers its own edge
     /// to every reader.
     pub(super) fn record_time0_port_edges(&mut self) {
-        if self.module.input_port_actuals.is_empty() && self.collapsed_port_children.is_empty() {
+        if self.module.input_port_actuals.is_empty()
+            && self.collapsed_port_children.is_empty()
+            && self.module.resolved_net_kinds.is_empty()
+        {
             return;
         }
         let top = format!("{}.", self.module.name);
@@ -2552,7 +2604,14 @@ impl Simulator {
         let mut aliases: Vec<(usize, (u64, u64))> = Vec::new();
         let mut wide_aliases: Vec<(usize, Value)> = Vec::new();
         let mut seen_alias_ids: HashSet<usize> = HashSet::default();
-        for name in &self.collapsed_port_children {
+        // §6.6.3, §6.6.5: pull and supply nets already hold the implicit
+        // driver's value in the initial signal table. Deliver their first
+        // drive to listeners in the same slot as other structural updates.
+        let implicit = self.module.resolved_net_kinds.keys()
+            .filter(|name| self.has_implicit_time0_driver(name))
+            .map(|name| (name, true));
+        let collapsed = self.collapsed_port_children.iter().map(|name| (name, false));
+        for (name, implicit_drive) in implicit.chain(collapsed) {
             let Some(&id) = self.signal_name_to_id.get(name.as_str()) else {
                 continue;
             };
@@ -2563,12 +2622,27 @@ impl Simulator {
             if w == 0 {
                 continue;
             }
+            // A signal watched only by a suspendable process may have no
+            // edge-block snapshot. Its implicit driver still has a defined
+            // first transition from high impedance.
             if w <= 64 {
-                if let Some(cur) = narrow_settled(self, id, w) {
+                let value = if implicit_drive {
+                    Some(self.term_raw_bits(id))
+                } else {
+                    narrow_settled(self, id, w)
+                };
+                if let Some(cur) = value {
                     aliases.push((id, cur));
                 }
-            } else if let Some(cur_w) = wide_settled(self, id, w) {
-                wide_aliases.push((id, cur_w));
+            } else {
+                let value = if implicit_drive {
+                    self.term_wide_value(id)
+                } else {
+                    wide_settled(self, id, w)
+                };
+                if let Some(cur) = value {
+                    wide_aliases.push((id, cur));
+                }
             }
         }
         if ports.is_empty()

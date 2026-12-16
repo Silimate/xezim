@@ -470,8 +470,9 @@ pub(crate) fn bare_top_name(arg: &str, libs: &[String]) -> Option<String> {
 
 // silimate: an unknown option's value is skipped with it, not read as a source file or top
 /// The value an option xezim does not know appears to take: the next token,
-/// unless it is an option, a plusarg, an existing file or a source file's
-/// name. Another tool's `-cachedir <dir>` then costs a warning, not the run.
+/// unless it is an option, a plusarg, an existing file (as given or beside
+/// `base`, as args-file paths resolve) or a source file's name. Another
+/// tool's `-cachedir <dir>` then costs a warning, not the run.
 /// `<option>=<value>` carries its own.
 pub(crate) fn unknown_option_value<'a>(
     opt: &str,
@@ -492,6 +493,7 @@ pub(crate) fn unknown_option_value<'a>(
     next.filter(|n| {
         !opt.contains('=')
             && !n.starts_with(['-', '+'])
+            && !Path::new(n.as_str()).is_file()
             && !base.join(n.as_str()).is_file()
             && !source(n.as_str())
     })

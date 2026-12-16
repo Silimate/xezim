@@ -499,6 +499,23 @@ fn unknown_options_skip_their_values() {
         err
     );
     assert!(err.contains("ignored unrecognized option '-quick' in"), "{}", err);
+    // An args file's path resolves in the working directory too.
+    std::fs::write(d.join("tbx"), RANDOM).unwrap();
+    std::fs::create_dir_all(d.join("cfg")).unwrap();
+    std::fs::write(d.join("cfg/files.f"), "-quick tbx\n").unwrap();
+    assert_eq!(ok_stdout(&d, &["-f", "cfg/files.f", "+seed=3"]), native);
+    // `-mode=1` carries its value, so the top name after it stays a top.
+    std::fs::write(
+        d.join("other.sv"),
+        "module other;\n  initial $display(\"other\");\nendmodule\n",
+    )
+    .unwrap();
+    assert!(ok_stdout(&d, &["tb.sv", "other.sv", "+seed=3"]).contains("other"));
+    let top = ok_stdout(&d, &["tb.sv", "other.sv", "-s", "tb", "+seed=3"]);
+    assert!(!top.contains("other"), "{}", top);
+    assert_eq!(ok_stdout(&d, &["tb.sv", "other.sv", "-mode=1", "tb", "+seed=3"]), top);
+    std::fs::write(d.join("top.f"), "tb.sv other.sv\n-mode=1 tb\n").unwrap();
+    assert_eq!(ok_stdout(&d, &["-f", "top.f", "+seed=3"]), top);
 }
 
 /// `-define` and `-incdir` are `-D` and `-I`, on the command line and in

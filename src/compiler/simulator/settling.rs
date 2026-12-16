@@ -1050,6 +1050,10 @@ impl Simulator {
                     && lhs_id.is_some_and(|id| self.is_annotatable_vector_port(id));
                 if let Some(id) = lhs_id
                     && self.time > 0
+                    // silimate: a driver with its own HDL delay keeps it; the per-bit path drops it
+                    && *explicit_delay == 0
+                    && runtime.is_none()
+                    // /silimate
                     && self.has_sdf_interconnect_bits(id)
                 {
                     let value = self.fit_value_to_signal(id, &val);

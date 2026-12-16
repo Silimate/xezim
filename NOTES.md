@@ -10,6 +10,14 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* A continuous assignment with its own delay that drives a port an SDF file
+  annotates bit by bit keeps that delay (§10.3.3, §32.4.4). Upstream's
+  receiver-bit path moves the unannotated bits with no delay; the fork applies
+  the per-bit SDF delays only to a driver without a delay of its own. Upstream
+  closed aionhw/xezim#2033 without a change.
+* Given both, `-sv_seed` seeds the RNG over `+seed=` whatever their order, as
+  other simulators do; the plusarg is left to the testbench. Upstream takes
+  the last one given.
 * A bare immediate assertion in a compiled block counts in its instance's
   `assertion_instances` entry again (§16.14.3). Upstream's `AssertImm`
   lowering tallied only the summed `assertions` entry.

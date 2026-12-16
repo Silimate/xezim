@@ -253,12 +253,6 @@ pub(crate) fn handle_flag(
             value()?;
             Ok(2)
         }
-        // The library and scratch directories of a tool that keeps them:
-        // xezim writes neither.
-        "-xmlibdirname" | "-cds_implicit_tmpdir" => {
-            value()?;
-            Ok(2)
-        }
         // xezim replaces its results file on every run.
         "-covoverwrite" => Ok(1),
         // Code coverage; see `cover_request`.
@@ -473,6 +467,36 @@ pub(crate) fn bare_top_name(arg: &str, libs: &[String]) -> Option<String> {
     let known_lib = lib == "work" || libs.iter().any(|l| l == lib);
     (known_lib && is_identifier(unit)).then(|| unit.to_string())
 }
+
+// silimate: an unknown option's value is skipped with it, not read as a source file or top
+/// The value an option xezim does not know appears to take: the next token,
+/// unless it is an option, a plusarg, an existing file or a source file's
+/// name. Another tool's `-cachedir <dir>` then costs a warning, not the run.
+/// `<option>=<value>` carries its own.
+pub(crate) fn unknown_option_value<'a>(
+    opt: &str,
+    next: Option<&'a String>,
+    base: &Path,
+) -> Option<&'a String> {
+    let source = |n: &str| {
+        xezim::dpi_sources::foreign_kind(n).is_some()
+            || Path::new(n)
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| {
+                    ["v", "sv", "vh", "svh", "sva", "vlib"]
+                        .iter()
+                        .any(|x| e.eq_ignore_ascii_case(x))
+                })
+    };
+    next.filter(|n| {
+        !opt.contains('=')
+            && !n.starts_with(['-', '+'])
+            && !base.join(n.as_str()).is_file()
+            && !source(n.as_str())
+    })
+}
+// /silimate
 
 fn is_identifier(s: &str) -> bool {
     let mut chars = s.chars();

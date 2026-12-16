@@ -207,7 +207,7 @@ xezim -sv +define+UVM_NO_DPI+DEPTH=4 +incdir+tb+rtl -F files.f -work work \
 | `-covworkdir <dir>`, `-covscope <name>`, `-covtest <name>` | The results file goes in `<dir>/<scope>/<test>/xezim_cov.json` (defaults `cov_work`, `scope`, `test`), created if missing, instead of `./xezim_cov.json`. `XEZIM_COV_DB` still wins |
 | `-sv` | Read `.v` files as SystemVerilog too. Every file is parsed as SystemVerilog either way; the one difference is a variable declaration assignment such as `reg clk = 1'b0;` in a `.v` file. Without `-sv` it is a Verilog `initial` assignment (IEEE 1364-2005 §6.2.1), so `clk` changes from x at time 0 and the processes waiting on it wake; with `-sv` it sets the value before time 0 with no event (IEEE 1800-2023 §6.8), as in a `.sv` file. This applies to module-level `reg`, `integer` and `time` variables |
 | `-mfcu`, `-quiet`, `-64`, `-32`, `-batch`, `-nologo`, `+acc[=…]`, `-access <spec>`, `+access+<spec>`, `-<step>args=…` (arguments for a separate optimization step), `-suppress <ids>`, `-nowarn <id>`, `+fcover`, `-sva`, `-assertdebug` | Accepted, no effect: all files share one compilation unit, every object stays visible, assertions and covergroups are always evaluated |
-| `-covoverwrite`, `-licqueue`, `-R`, `-errormax <n>`, `-xmlibdirname <dir>`, `-cds_implicit_tmpdir <dir>` | Accepted, no effect: xezim always replaces its results file, needs no license, keeps no snapshot, library or scratch directory (every run compiles its sources) and never stops a simulation on an error count |
+| `-covoverwrite`, `-licqueue`, `-R`, `-errormax <n>` | Accepted, no effect: xezim always replaces its results file, needs no license, keeps no snapshot (every run compiles its sources) and never stops a simulation on an error count |
 | `-sfcu`, `-t <res>`, `-wlf <file>` | Accepted with a warning: xezim always uses one compilation unit and the finest precision declared in the design, and does not write that waveform file (`--fst` / `--wave` dump waveforms) |
 
 Where a spelling means something else in xezim, xezim's meaning is kept:
@@ -216,6 +216,14 @@ file. The glued forms `-s<top>`, `-l<file>` and `-f<file>` lose to the
 spellings above (`-sv`, `-sv_seed`, `-svseed`, `-seed`, `-suppress`,
 `-lib`, `-logfile`, `-file`); use `-s <top>` / `-l <file>` / `-f <file>` with a space for such
 names.
+
+Any other option xezim does not know, on the command line or in an args
+file, is skipped with a warning, together with the value it appears to take:
+the next token, unless that is an option, a plusarg, an existing file or a
+source file's name (`.v`, `.sv`, `.vh`, `.svh`, `.sva`, `.vlib`, or a C/C++
+source, object or library). A directory another tool's option names then costs
+a warning, not the run. A bare top name right after such an option is read as
+its value; name the top with `-s <top>` there.
 
 ### Other simulators' defaults: `--compat`
 

@@ -7005,7 +7005,6 @@ impl Simulator {
                         v
                     );
                 }
-                chosen
             }
         }
         let cli_seed = take_cli_rng_seed();

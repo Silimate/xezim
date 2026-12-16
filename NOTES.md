@@ -10,9 +10,6 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
-* Given both, `-sv_seed` seeds the RNG over `+seed=` whatever their order, as
-  other simulators do; the plusarg is left to the testbench. Upstream takes
-  the last one given.
 * A bare immediate assertion in a compiled block counts in its instance's
   `assertion_instances` entry again (§16.14.3). Upstream's `AssertImm`
   lowering tallied only the summed `assertions` entry.

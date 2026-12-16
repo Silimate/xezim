@@ -58,10 +58,6 @@ pub(crate) struct CompatArgs {
 
 impl CompatArgs {
     pub fn note_seed_plusarg(&mut self, arg: &str) {
-        // silimate: `-sv_seed` wins over `+seed=` whatever their order, as other simulators do
-        if self.rng_seed.as_ref().is_some_and(|s| !s.1) {
-            return;
-        }
         if let Some(seed) = arg.strip_prefix("+seed=").map(str::trim)
             && (seed.eq_ignore_ascii_case("random") || seed.parse::<u64>().is_ok())
         {

@@ -156,20 +156,6 @@ fn seed_plusarg_stays_a_plusarg() {
     assert_eq!(line(&replay, "RAND|"), line(&out, "RAND|"));
 }
 
-/// Given both, the option seeds the RNG and the plusarg is left to the
-/// testbench, as on the reference simulator.
-#[test]
-fn seed_option_wins_over_seed_plusarg() {
-    let (d, so) = setup("both");
-    let (both, _) = run(&d, &so, "tb.sv", &["-sv_seed", "7", "+seed=123"]);
-    let (opt, _) = run(&d, &so, "tb.sv", &["-sv_seed", "7"]);
-    let (plus, _) = run(&d, &so, "tb.sv", &["+seed=123"]);
-    assert_eq!(line(&both, "RAND|"), line(&opt, "RAND|"));
-    assert_ne!(line(&both, "RAND|"), line(&plus, "RAND|"));
-    assert_eq!(vpi_plusargs(&both), ["+seed=123"]);
-    assert_eq!(line(&both, "SV_VALUE|"), "SV_VALUE|123");
-}
-
 /// A design saved with `--compile` and run later takes the option the same way.
 #[test]
 fn seed_option_on_a_compiled_design() {

@@ -8,24 +8,11 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 ### Unreleased (Silimate fork)
 
-- Delayed nonblocking assignments from the same process now take effect in
-  execution order when they mature together (§4.6). A default assignment
-  could previously overwrite a later conditional assignment to the same signal.
-
 **Correctness**
 
 * A bare immediate assertion in a compiled block counts in its instance's
   `assertion_instances` entry again (§16.14.3). Upstream's `AssertImm`
   lowering tallied only the summed `assertions` entry.
-* A variable that a nested block declares with the name of an enclosing
-  block's `localparam` is writable again (§6.20.1). Upstream's block-scope
-  constant check refused the write. Fork patch over upstream core c5c48df;
-  drop when upstream fixes it (aionhw/xezim-core#389).
-* A function returning a bounded queue keeps the length of a shorter return
-  (§7.10.5): upstream's #1875 cap set the size to the bound, so
-  `f.push_back(7)` or `return {7}` in a `q_t[$:3]` function returned four
-  elements. Fork patch over upstream ecfb1aef3; drop when upstream fixes it
-  (aionhw/xezim#2004).
 * A continuous assignment with its own delay that drives a port an SDF file
   annotates bit by bit keeps that delay (§10.3.3, §32.4.4). Upstream's
   receiver-bit path moved the unannotated bits with no delay; the fork applies
@@ -42,117 +29,17 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   watching them runs (§38.34). A coroutine woken by one clock's edge that
   then waited for another clock's edge in the same slot resumed at once
   instead of a period later.
-* An input port connected to a bit of a concatenation (`.b(b[i])` with
-  `{1'b0, y}` in the parent's place) takes the select as its value again,
-  with the port's width (§11.4.12, §11.8.1). It kept its own net, so code
-  coverage counted it as a term of the child's expressions even where it
-  reads a constant bit.
-* A method argument or result declared with a class's packed typedef keeps
-  its width when a class constant sizes the range, including when a derived
-  class inherits the typedef. The Coral RVV model's 128-bit ALU arguments
-  were truncated to one bit. Compiled methods also preserve the full argument
-  when a statement such as `$display` reads it before a direct return. (#474)
-* An imported package enum member hides a same-named compilation-unit
-  parameter in class methods and constant expressions. (#475)
-* A factory-created object in a module instance retains its specialized
-  type parameters. The Coral RVV model now uses the selected 16- and
-  32-bit operand widths in its ALU handlers. (#477)
-* An `always_comb` or `always @*` block that writes a member of an element
-  of a packed array of packed structs (`r[0].data.id[i] |= ...`) writes that
-  array, and the member it writes is not part of its sensitivity
-  (§9.2.2.2.1). No write was recorded for a member below an index, so the
-  block counted as writing nothing and stayed sensitive to the whole array.
-  Two such blocks building different elements woke each other and exhausted
-  the settle limit in every time slot. A read of a member the block does not
-  write (`r[1].tag`) still wakes it. (#464)
-* A deferred assertion (`assert #0`, `assert final`) counts its outcome in
-  the results file when its report matures. A report flushed because its
-  process resumed in the same time slot, or because its `always_comb` ran
-  again, ran no action and now counts as no attempt (§16.4.2); it counted as
-  a failure, so an assertion that never reported one read as failing.
-* The `always_comb` copies of a generate loop keep their own deferred
-  reports. A report replaced the pending report of another copy with the
-  same assertion statement, so that copy's action did not run, and a
-  failure there printed nothing.
-* A deferred assertion (`assert #0`, `assert final`) report matures only
-  after the time slot's leftover cbNBASynch and cbReadWriteSynch routines
-  have run (§4.5, §16.4.1). cocotb applies its writes from a
-  cbReadWriteSynch it registers inside another one, so an `always_comb`'s
-  time-0 failure on x inputs matured before the writes re-ran the block and
-  flushed it. (#432)
-* An `always_comb` or `always @*` block woken by another process's blocking
-  writes runs once that process suspends, after the continuous assignments it
-  reads have been updated, as the continuous assignments themselves already
-  did (§4.5, §9.2.2.2). It ran after each write instead, seeing values that
-  never coexist (the first write new, the second and the assignment's output
-  old), so an immediate assertion in it failed up to twice per time step.
 * A level-sensitive `always` block that writes no signal (an immediate
-  assertion, a `$display`) runs once the settle has converged, on the
-  settled values (§4.5, §9.2.2.2). Inside a carry chain that the settle
-  orders as a cycle, it had run once per carry step and asserted on
-  intermediate sums. (#433)
-* The processes a clock edge wakes run before the slot's NBA region
-  (§4.4.2, §4.5). A testbench process that resumed from a delay at the
-  edge's time and wrote with `<=` (`#20 x <= v;` landing on a posedge), or
-  an intra-assignment delay maturing then, had its value seen by that
-  edge's flops and waiters, so a DUT captured its input one cycle early.
-  (#436)
-* `wait (c) @(posedge clk);` resumes the process at the edge after `c`
-  holds (§9.7.4). The event control the `wait` guards had been run where it
-  could not suspend, so the process never resumed. (#437)
-* A variable declared in a for-init hides the task's or function's own
-  variable of the same name (§6.21, §12.7.1). In a task with an unassigned
-  `integer j;`, `for (integer j = 0; j < n; j++)` read the task's `j` (x)
-  and ran no iteration, with or without a timing control in the body. A
-  later initializer (`k = j`) also reads the loop's `j` now. (#438)
-* A task's static variable keeps its value across calls when a nested block
-  hides it inside a block that declares its own static. The hidden variable
-  had been put back out of order, and the outer block's exit dropped it.
-  (#438)
+  assertion, a `$display`) runs once the rest of the settle converges, also
+  when the settle uses its last allowed pass: it runs in one pass past the
+  limit, and a design with one stays on the serial settle, the only one
+  that holds it (§4.5, §9.2.2.2). Upstream holds it (#1500) but dropped it
+  at the limit: aionhw/xezim#2036, offered in aionhw/xezim#2057.
 * A value a VPI client writes from cbStartOfSimulation (cocotb's
   `Immediate`) is in place before the time-0 slot, so it is the default
   sampled value a time-0 assertion attempt and a `$past` at the first tick
   read, as on the reference simulator (§16.5.1, §38.36.3). A write to some
   bits of a vector sets only those bits' defaults.
-* A concurrent assertion reads a whole unpacked array it names
-  (`v inside {m}`, `m == '{...}`) at its cells' sampled values, as it does
-  the operands of an assignment pattern (§16.5.1). It had read them after
-  the edge's NBA region. (#434)
-* `$past`, `$stable` and `$changed` track every cell of a whole
-  fixed-size unpacked-array operand (§16.9.3). `$stable(mem)` had always
-  held, `$changed(mem)` never had, and `mem == $past(mem)` compared against
-  a constant. That is still so for an array with a negative bound
-  (`mem[-2:-1]`) and for a large memory in the packed arena (more than
-  100,000 cells; see `XEZIM_PACKED_MEM`). (#435)
-* A procedural concurrent assertion, or a deferred assertion, that an
-  `always` procedure reaches after a delay or an event control reports
-  (§16.4.2, §16.14.6). Its process had dropped its pending instances on
-  every interpreter entry, including same-time continuations and the loop
-  back to its event control. They are now flushed only where the process
-  resumes. An instance's attempt starts at its clock's event in the time
-  step where it matures, if there is one, and otherwise at the next event.
-  A delay that moves time on waits for the next tick, and a `#0` keeps the
-  tick of the edge that woke the procedure. At the time-0 edge, such an
-  attempt reads the default sampled values (§16.5.1). (#450)
-* A process that an edge or a named event resumed, and that then forks,
-  starts the fork's children before the time step's NBA region (§4.4.2.2,
-  §4.5, §9.3.2). So do the children a child forks after a `#0`, since the
-  Active and Inactive regions alternate until both are empty. The children
-  had started after the NBAs, so a child waiting for an edge one of those
-  NBAs makes never saw it. (#455)
-* A process on a clock that a continuous assignment copies
-  (`assign c2 = clk;`, `@(posedge c2)`) runs at the edge, before the NBAs
-  its peers on `clk` queue there (§4.4.2.2, §4.5, §10.3). It ran after
-  those NBAs, and read their new values, while a level-sensitive `wait` was
-  pending anywhere or when a delayed nonblocking assignment fell due at the
-  edge. A `wait` on the copy itself resumed only after them too. (#458)
-* An `always` block that starts with an event control waits there before
-  any `initial` block writes, as on the reference simulator and Icarus
-  Verilog (§9.2), when the control has no `iff` and nothing after it waits
-  on an event again (a `wait`, another event control, or one in a called
-  task or joined `fork`). `initial clk = 0; always @(clk) #10 clk = ~clk;`
-  starts its clock wherever the two blocks sit in the source; the time-0
-  change was missed when the `initial` block ran first.
 * In a `.v` file, a variable declaration assignment (`reg clk = 1'b0;`) is
   an `initial` assignment at time 0 (IEEE 1364-2005 §6.2.1), so the
   variable changes from x then and the processes waiting on it wake, as on
@@ -162,13 +49,6 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   never started. A runtime initializer in a `.v` file
   (`reg m = $test$plusargs("MODE");`) runs at time 0 with the others, and a
   `--compile -o` artifact keeps the `-sv` choice it was compiled with.
-* An input port reads with its own declared signedness when it is
-  connected to a concatenation, a select or a net of the other signedness
-  (§23.3.3.7, §11.8.1): `input logic signed [12:0] e_i` connected to
-  `{c[11], c}` reads -27, not 8165, so `a_i - e_i` and `e_i < 0` are
-  signed in the module. A net driven by `assign` from a variable of the
-  other signedness keeps its own too. lowRISC Muntjac's FPU returned 1e-8
-  for `fadd.s pi + 1e-8`. (Silimate/xezim#352)
 * An instance that leaves an interface port unconnected (absent from a
   named list, `.p()`, or an empty ordered slot) is an elaboration error
   naming the port and the instance, as on Verilator and the reference
@@ -177,33 +57,15 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   `--relax-unconnected-interface-port` (or
   `XEZIM_RELAX_UNCONNECTED_INTERFACE_PORT=1`) keeps that behavior, with a
   warning. (Silimate/xezim#340)
-* A write to a member of a packed struct nested in an element of an
-  unpacked-array class property (`inst[i].arch.vl = v`) lands in the element,
-  as a write to a member of the element itself (`inst[i].op = v`) did
-  (§7.2.1). The nested write was dropped, so the element kept its old value,
-  also through `this`, an object handle, a queue or a dynamic array. (#468)
 * The results file lists every assertion statement per instance in
   `assertion_instances`: the instance path, the label (or the reference
   simulator's name for an unlabeled statement), kind, file and line, and the
   attempts, nonvacuous passes, vacuous passes, failures, disabled attempts and
   cover matches (§16.14.3). The summed `assertions` list is unchanged.
-* Vacuity follows §16.14.8 through nested properties: `a |-> (c |-> b)`
-  succeeds vacuously while `c` is false, so it runs no pass action and a
-  `cover` of it does not match, and `p or q` with a sequence operand is never
-  vacuous.
-* Braces nested in an unpacked array concatenation are a vector or string
-  concatenation, one element of the target (§10.10.3): `q = {q, {pc, insn}}`
-  on a queue of 64-bit elements appends one element, as on the reference
-  simulator. xezim spliced the braced operands as separate elements, which
-  gave CHERIoT Ibex's testbench spurious `dii_if` errors. Braces around a
-  queue or unpacked array operand, which no vector concatenation can hold,
-  still splice. A selected queue (`rows[0] = {rows[0], {pc, insn}}`) follows
-  the same rule, and each operand of an unpacked array concatenation
-  assigned to a queue or array is evaluated once: `q = {q, f()}` called `f`
-  twice, and `q = {m[i++]}` advanced `i` more than once. (Silimate/xezim#336)
 * An assertion in a task or function declared in another module or in a
   package reports that module's or package's file and line in the results
   file; it had the calling process's file and a wrong line.
+  Upstream: aionhw/xezim#2034, offered in aionhw/xezim#2053.
 * `-sv_seed <n|random>` (also `-svseed` and `-seed`) seeds the RNG without
   adding a `+seed=` plusarg, as other simulators do. `$test$plusargs`,
   `$value$plusargs` and the argv from `vpi_get_vlog_info` no longer see it, so
@@ -213,6 +75,7 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   (§21.6, §38.17). The seed line the run prints (`[xezim] seed: <n>`, or
   `[xezim] random seed: <n> (replay with -sv_seed <n>)` for `random`) names
   the option the seed came from. (Silimate/xezim#2)
+  Upstream: aionhw/xezim#2035, offered in aionhw/xezim#2054.
 * Code coverage leaves out what a constant condition rules out in an
   instance, as the reference simulator does: a `case` whose selector and
   items are constants, an `if` chain or `?:` on parameters, genvars or ports
@@ -258,90 +121,6 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   and the covered terms on 18. The items in code that a constant condition
   rules out are left out, like its statements and arms. Off by default; a run
   without it compiles and runs as before. (#48)
-* An `always @*` whose statement starts with a delay or a `wait`
-  (`always @(*) #10 clk <= ~clk;`, the clock generator of the ADI HDL
-  testbenches) waits at `@*` for what that statement reads, as §9.4.2.2
-  says. Its inferred sensitivity came out empty, so the block ran as
-  combinational logic without its event control and spun in delta cycles at
-  one timestamp. A block that suspends is also woken by a nonblocking update
-  of a variable it writes, which lands after it is back at `@*`; a blocking
-  write it makes as it runs still wakes nothing. (Silimate/xezim#303)
-* In a module below the top, a write to a member of an element of a packed
-  array of structs (`b_o.dw[0].value <= d` on an output port,
-  `s2.e[0].dw[1].value <= d` on a variable) lands in the variable, which stayed
-  x, and a member of a packed-struct net (`wire t_t n; ... n.a`) reads the net
-  and wakes its readers, which kept a stale value (§7.2, §7.4.2, §6.7.1).
-  (#347, #348)
-* A part-select bounded by `$clog2` of a constant (`a[$clog2(N)-1:3]`), as in
-  a port connection read by the child's clocked blocks, selects the declared
-  bits. Compiled code did not fold the `$clog2`, and its select with unfolded
-  bounds took the labels as physical bit positions, so on `input [11:2] a`
-  the upper bits read x (§11.5.1, §20.8.1). A bound that does not fold, such
-  as a constant function, on a packed multidimensional base now selects whole
-  elements. (#332)
-* In a compiled method, a compare of two elements of a method-local queue or
-  dynamic array (`a[0] == a[1]`, a sort's `a[j] > a[j+1]`) compares the whole
-  elements. The element read counted as one bit wide, so the compare saw only
-  the lowest bits: `'{3, 1}` compared equal, and a bubble sort in a function
-  left its array unsorted (#421).
-* A `$root` name that selects a member after an element select
-  (`$root.tb.objs[1].v` through a queue of class handles, `$root.tb.qs[i].a`
-  through a queue of packed structs) reads and sizes like the same name
-  without `$root` (§23.6). It read 0, and in an expression it counted as one
-  bit wide. (#425)
-* An event control on a member of an element of an unpacked array of packed
-  structs (`@(sa[1].a)`, also inside a larger expression such as
-  `@(sa[1].a ^ b)`) waits on that member's value (§9.4.2, §7.2.1). It watched
-  nothing: a procedural wait never woke (in a task with an automatic index it
-  returned at once), and an `always` block missed changes or woke on every
-  change of the element. (#439)
-* In a queue of fixed-size arrays, `$` in the row select reads the last row
-  (`k.q[$][1]`, `mq[$][1]`), which read x, and a one-variable `foreach` over
-  a class-property queue or dynamic array of rows visits its current rows
-  instead of a 64-row buffer whose extra rows read x (§7.10.1, §12.7.3).
-  (#446)
-* `pop_front()` and `pop_back()` on a queue of fixed-size arrays return the
-  removed row (§7.10.2.4, §7.10.2.5): in `%p`, an assignment to a fixed-size
-  or dynamic array, a slice or a row of a 2-D array, an equality, an actual
-  argument and `return q.pop_front();`. They returned 0, so the target read
-  `'{0, 0}`. (#447)
-* A member read through an element select whose index has a side effect
-  (`objs[i++].v`, `qs[i++].a`, `objs[next()].v`) evaluates the index once
-  (§11.4.2, §13.4). The lookups that find the element, and the width probes
-  of a comparison or an arithmetic operator above the read, each evaluated it
-  again, so `i++` ran up to thirteen times and the read returned another
-  element's member. (#445)
-* A bare enum member that `$unit` or a module declares reads its own value
-  when a package that the scope does not import declares a member of the same
-  name (§26.3, §6.19). The package registered last won the name, so the Coral
-  NPU RVV backend decoder read its UVM testbench package's `EEW8 = 8`, which
-  the RTL's 3-bit `EEW_e` truncates to `EEW_NONE`, and discarded every
-  instruction. (#471)
-* `super.m()` in a task of a class declared in a module that the top
-  instantiates runs the parent class's `m` (§8.15). The blocking-task
-  inliner took the call for one through the object itself and ran the
-  override again, so a UVM component whose `run_phase` calls
-  `super.run_phase(phase)` recursed at time 0 until the stall check stopped
-  the run. (#462)
-* A static dynamic array, queue or associative array property of a class
-  holds its initializer (`static sew_e set[] = '{SEW8, SEW16};`) before any
-  initial procedure runs (§8.9, §6.8). It started empty, so `Cls::set.size()`
-  read 0 and a constraint `v inside {set}` had no solution; a parameterized
-  class's static collections still start empty. In a queue or dynamic-array
-  initializer, of a static or an instance property, an `N{...}` item gives
-  N copies of its items (`'{2{1, 2}}` is four elements), each operand
-  evaluated once (§10.9.1, §11.4.12.1); it gave one element. (#466)
-
-**Performance**
-
-* A select into a packed declaration of an instantiated module (`par[1].d`
-  with `s_t [N-1:0] par`) finds the instance's parameters by name in the
-  design-wide table, instead of scanning that table for every scope it had
-  not seen and keeping a copy of each scope's parameters (§23.10). On a
-  design with many such instances the time-0 settle was quadratic in the
-  design's size, and its memory grew with the copies: a SoC with a million
-  continuous assignments did not settle in 45 minutes, growing from 18 to
-  35 GB. (#415)
 
 **Usability**
 
@@ -377,11 +156,14 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   simulators with one flag: no time cap, `--relax-implicit-static`,
   `--relax-driver-conflicts` and `--error-exit`. An explicit `--max-time`
   or `-do` run time still sets the run length.
+  Offered upstream in aionhw/xezim#2056.
 * `--max-time none` (or `0`) lifts the 100 ms cap, so the run goes until
   `$finish` or no events remain, as with `-do "run -all"`. The default is
   unchanged: a design that never finishes still stops.
+  Offered upstream in aionhw/xezim#2055.
 * `--version` and `-version` print the version and git revision, as `-V`
   does, and exit 0.
+  Offered upstream in aionhw/xezim#2055.
 * More of other simulators' options run as-is: `-define`, `-incdir` and
   `-top` (same as `-D`, `-I`, `-s`), `-coverage <types>` (`all`, or `B`,
   `T`, `U`, `E`, `F` joined by `:`), `-covworkdir`/`-covscope`/`-covtest`
@@ -390,6 +172,8 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   `-errormax`, `-xmlibdirname` and `-cds_implicit_tmpdir`. Their values used
   to be read as source files or top names, and `-licqueue` as `-l icqueue`,
   which sent the transcript to a file named `icqueue`.
+  Offered upstream in aionhw/xezim#2058, except `-xmlibdirname` and
+  `-cds_implicit_tmpdir` (`-top` is upstream already).
 * Code coverage counting rules, each its own option and off by default,
   inferred from CVDP's coverage targets. On its target-100 designs, enum
   toggles, generate-block toggles and a constant expression term were bins
@@ -417,21 +201,6 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   `xezim_cov.json` gains a `type`, the data type the signal was declared with
   (`logic`, `int`, `enum`, ...), so a report can filter on it (§6.11).
   See docs/coverage-guide.md.
-
-**Performance**
-
-* A member select through constant element selects of a packed struct
-  (`st.e[1].dw[0].value <= d`, `x = st.e[1].dw[0].value`) compiles to one
-  static bit range of the container instead of running in the interpreter
-  (§7.2, §7.4.2). (#356)
-* A read of a packed-struct member below the first level
-  (`hwif_out.REG.field.value`, `decoded_reg_strb.rf.trig_r`) compiles to one
-  range select of the root variable instead of running in the interpreter,
-  as a write to it already did (§7.2). Register blocks read their field
-  storage this way in every flop and read-back mux. (#356)
-* A dotted call (`u_a.c_fn()`) finds whether its prefix names an instance
-  in the sorted instance index instead of scanning every instance (§35.5.3).
-  (#356)
 
 **Maintenance**
 

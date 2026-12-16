@@ -13,28 +13,11 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 * A bare immediate assertion in a compiled block counts in its instance's
   `assertion_instances` entry again (§16.14.3). Upstream's `AssertImm`
   lowering tallied only the summed `assertions` entry.
-* A continuous assignment with its own delay that drives a port an SDF file
-  annotates bit by bit keeps that delay (§10.3.3, §32.4.4). Upstream's
-  receiver-bit path moved the unannotated bits with no delay; the fork applies
-  the per-bit SDF delays only to a driver without a delay of its own, as fork
-  main did. Fork patch over upstream 648702754; drop when upstream fixes it
-  (aionhw/xezim#2033).
-* A constant function in a package that calls another of the package's
-  functions by its bare name folds through the package's function, even where
-  the instance declares one of the same name (§26.3). Upstream's resolution in
-  the calling module's scope took the instance's. Fork patch over upstream core
-  5f5ed5d; drop when upstream fixes it (aionhw/xezim-core#407).
 * The no-delay VPI puts due in a time slot (how cocotb applies its writes,
   its Python `Clock`s among them) all land before a value-change routine
   watching them runs (§38.34). A coroutine woken by one clock's edge that
   then waited for another clock's edge in the same slot resumed at once
   instead of a period later.
-* A level-sensitive `always` block that writes no signal (an immediate
-  assertion, a `$display`) runs once the rest of the settle converges, also
-  when the settle uses its last allowed pass: it runs in one pass past the
-  limit, and a design with one stays on the serial settle, the only one
-  that holds it (§4.5, §9.2.2.2). Upstream holds it (#1500) but dropped it
-  at the limit: aionhw/xezim#2036, offered in aionhw/xezim#2057.
 * A value a VPI client writes from cbStartOfSimulation (cocotb's
   `Immediate`) is in place before the time-0 slot, so it is the default
   sampled value a time-0 assertion attempt and a `$past` at the first tick
@@ -62,20 +45,6 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   simulator's name for an unlabeled statement), kind, file and line, and the
   attempts, nonvacuous passes, vacuous passes, failures, disabled attempts and
   cover matches (§16.14.3). The summed `assertions` list is unchanged.
-* An assertion in a task or function declared in another module or in a
-  package reports that module's or package's file and line in the results
-  file; it had the calling process's file and a wrong line.
-  Upstream: aionhw/xezim#2034, offered in aionhw/xezim#2053.
-* `-sv_seed <n|random>` (also `-svseed` and `-seed`) seeds the RNG without
-  adding a `+seed=` plusarg, as other simulators do. `$test$plusargs`,
-  `$value$plusargs` and the argv from `vpi_get_vlog_info` no longer see it, so
-  a cocotb test run with `-sv_seed random` starts instead of failing to parse
-  `+seed=random` as its seed. If both are given, `-sv_seed` wins over
-  `+seed=`. A `+seed=` you write is still a plusarg, and still seeds the RNG
-  (§21.6, §38.17). The seed line the run prints (`[xezim] seed: <n>`, or
-  `[xezim] random seed: <n> (replay with -sv_seed <n>)` for `random`) names
-  the option the seed came from. (Silimate/xezim#2)
-  Upstream: aionhw/xezim#2035, offered in aionhw/xezim#2054.
 * Code coverage leaves out what a constant condition rules out in an
   instance, as the reference simulator does: a `case` whose selector and
   items are constants, an `if` chain or `?:` on parameters, genvars or ports
@@ -152,28 +121,10 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   Recognition, state sets, transitions, lines and counts follow the reference
   simulator; on the CVDP agentic designs both find the same 16 FSMs with the
   same bins. It costs nothing when off. See docs/coverage-guide.md, "FSMs".
-* `--compat` (or `XEZIM_COMPAT=1`) runs a flow written for commercial
-  simulators with one flag: no time cap, `--relax-implicit-static`,
-  `--relax-driver-conflicts` and `--error-exit`. An explicit `--max-time`
-  or `-do` run time still sets the run length.
-  Offered upstream in aionhw/xezim#2056.
-* `--max-time none` (or `0`) lifts the 100 ms cap, so the run goes until
-  `$finish` or no events remain, as with `-do "run -all"`. The default is
-  unchanged: a design that never finishes still stops.
-  Offered upstream in aionhw/xezim#2055.
-* `--version` and `-version` print the version and git revision, as `-V`
-  does, and exit 0.
-  Offered upstream in aionhw/xezim#2055.
-* More of other simulators' options run as-is: `-define`, `-incdir` and
-  `-top` (same as `-D`, `-I`, `-s`), `-coverage <types>` (`all`, or `B`,
-  `T`, `U`, `E`, `F` joined by `:`), `-covworkdir`/`-covscope`/`-covtest`
-  (the results file goes in `<dir>/<scope>/<test>/`), and, with no effect,
-  `-covoverwrite`, `-licqueue`, `-R`, `-access`, `+access+`, `-nowarn`,
-  `-errormax`, `-xmlibdirname` and `-cds_implicit_tmpdir`. Their values used
-  to be read as source files or top names, and `-licqueue` as `-l icqueue`,
-  which sent the transcript to a file named `icqueue`.
-  Offered upstream in aionhw/xezim#2058, except `-xmlibdirname` and
-  `-cds_implicit_tmpdir` (`-top` is upstream already).
+* `-xmlibdirname <dir>` and `-cds_implicit_tmpdir <dir>` are accepted with no
+  effect: xezim keeps no library or scratch directory. Their values used to
+  be read as source files. `-coverage`'s `E` and `F`, and `+cover`'s `c`,
+  `e` and `f`, select condition, expression and FSM coverage.
 * Code coverage counting rules, each its own option and off by default,
   inferred from CVDP's coverage targets. On its target-100 designs, enum
   toggles, generate-block toggles and a constant expression term were bins

@@ -514,8 +514,8 @@ fn print_usage() {
     eprintln!("                   `initial` assignment (IEEE 1364-2005 §6.2.1)");
     eprintln!("  -mfcu, -quiet, -64, -batch, -nologo, +acc[=..], -access <spec>,");
     eprintln!("  +access+<spec>, -<step>args=.., -suppress <ids>, -nowarn <id>, +fcover,");
-    eprintln!("  -sva, -assertdebug, -covoverwrite, -licqueue, -R, -errormax <n>,");
-    eprintln!("  -xmlibdirname <dir>, -cds_implicit_tmpdir <dir>  Accepted, no effect");
+    eprintln!("  -sva, -assertdebug, -covoverwrite, -licqueue, -R,");
+    eprintln!("  -errormax <n>    Accepted, no effect");
     eprintln!("  -sfcu, -t <res>, -wlf <file>  Accepted with a warning (one compilation unit;");
     eprintln!("                   finest precision; waveforms come from --fst/--wave)");
 }
@@ -1339,10 +1339,21 @@ fn process_command_file(
                     // it silently — a customer args file lost its
                     // `--module-timescale=` (timescale silently defaulted) and
                     // nearly its seed to exactly that.
-                    eprintln!(
-                        "[xezim][warning] ignored unrecognized option '{}' in args file '{}'",
-                        t, path
-                    );
+                    // silimate: the value it appears to take goes with it
+                    match cli_compat::unknown_option_value(t, toks.get(i + 1), base) {
+                        Some(v) => {
+                            eprintln!(
+                                "[xezim][warning] ignored unrecognized option '{}' and its value '{}' in args file '{}'",
+                                t, v, path
+                            );
+                            i += 1;
+                        }
+                        None => eprintln!(
+                            "[xezim][warning] ignored unrecognized option '{}' in args file '{}'",
+                            t, path
+                        ),
+                    }
+                    // /silimate
                 }
                 // A design-unit name that is not a file (relative to the
                 // args file) names a top, as on the command line (#601).
@@ -3520,7 +3531,18 @@ fn run_main() -> i32 {
                 module_timescale_args.push(arg["--timescale=".len()..].to_string());
             }
             _ if arg.starts_with('-') => {
-                eprintln!("Warning: unknown flag '{}' (ignored)", arg);
+                // silimate: the value it appears to take goes with it
+                match cli_compat::unknown_option_value(arg, args.get(i + 1), Path::new("")) {
+                    Some(v) => {
+                        eprintln!(
+                            "Warning: unknown flag '{}' (ignored, with its value '{}')",
+                            arg, v
+                        );
+                        i += 1;
+                    }
+                    None => eprintln!("Warning: unknown flag '{}' (ignored)", arg),
+                }
+                // /silimate
             }
             // A design-unit name that is not a file names a top, as `-s` does.
             _ => match cli_compat::bare_top_name(arg, &compat.libs) {

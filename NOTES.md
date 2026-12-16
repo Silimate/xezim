@@ -126,10 +126,13 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   Recognition, state sets, transitions, lines and counts follow the reference
   simulator; on the CVDP agentic designs both find the same 16 FSMs with the
   same bins. It costs nothing when off. See docs/coverage-guide.md, "FSMs".
-* `-xmlibdirname <dir>` and `-cds_implicit_tmpdir <dir>` are accepted with no
-  effect: xezim keeps no library or scratch directory. Their values used to
-  be read as source files. `-coverage`'s `E` and `F`, and `+cover`'s `c`,
-  `e` and `f`, select condition, expression and FSM coverage.
+* An option xezim does not know is skipped with a warning together with the
+  value it appears to take: the next token, unless that is an option, a
+  plusarg, an existing file or a source file's name. That value used to be
+  read as a source file or a top name, so another tool's option naming a
+  directory failed the run.
+* `-coverage`'s `E` and `F`, and `+cover`'s `c`, `e` and `f`, select
+  condition, expression and FSM coverage.
 * Code coverage counting rules, each its own option and off by default,
   inferred from CVDP's coverage targets. On its target-100 designs, enum
   toggles, generate-block toggles and a constant expression term were bins

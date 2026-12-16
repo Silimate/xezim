@@ -428,8 +428,7 @@ fn defines_incdirs_and_args_files() {
 
 /// Options that change nothing in xezim are accepted silently, with their
 /// values: coverage overwrite, license queueing, rerunning a snapshot, debug
-/// access, message suppression, an error cap and library or scratch
-/// directories. The run is the same as
+/// access, message suppression and an error cap. The run is the same as
 /// without them, no value is read as a source file or a top name, and
 /// `-licqueue` is not the glued `-l icqueue`, which sent the transcript to a
 /// file named `icqueue`.
@@ -449,10 +448,6 @@ fn accepted_without_effect() {
         "W123",
         "-errormax",
         "15",
-        "-xmlibdirname",
-        "xlib",
-        "-cds_implicit_tmpdir",
-        "tmpd",
     ];
     let mut args = ignored.to_vec();
     args.extend(["tb.sv", "+seed=3"]);
@@ -461,6 +456,66 @@ fn accepted_without_effect() {
     assert!(!d.join("icqueue").exists());
     std::fs::write(d.join("files.f"), format!("{}\ntb.sv\n", ignored.join(" "))).unwrap();
     assert_eq!(ok_stdout(&d, &["-f", "files.f", "+seed=3"]), native);
+}
+
+/// An option xezim does not know is skipped with a warning, together with the
+/// value it appears to take: the next token, unless that is an option, a
+/// plusarg, an existing file or a source file's name. A directory another
+/// tool keeps (`-cachedir xlib`, existing or not) is not read as a source file.
+#[test]
+fn unknown_options_skip_their_values() {
+    let d = scratch("unknown");
+    std::fs::write(d.join("tb.sv"), RANDOM).unwrap();
+    std::fs::create_dir_all(d.join("run")).unwrap();
+    let native = ok_stdout(&d, &["tb.sv", "+seed=3"]);
+    let args = [
+        "-cachedir",
+        "xlib",
+        "-workdir",
+        "run",
+        "-quick",
+        "tb.sv",
+        "-mode=1",
+        "+seed=3",
+        "-trace",
+    ];
+    let (code, out, err) = run_in(&d, &args);
+    assert_eq!((code, out.as_str()), (0, native.as_str()), "{}", err);
+    for w in [
+        "unknown flag '-cachedir' (ignored, with its value 'xlib')",
+        "unknown flag '-workdir' (ignored, with its value 'run')",
+        "unknown flag '-quick' (ignored)\n",
+        "unknown flag '-mode=1' (ignored)\n",
+        "unknown flag '-trace' (ignored)\n",
+    ] {
+        assert!(err.contains(w), "{}: {}", w, err);
+    }
+    std::fs::write(d.join("files.f"), "-cachedir xlib -quick\ntb.sv\n").unwrap();
+    let (code, out, err) = run_in(&d, &["-f", "files.f", "+seed=3"]);
+    assert_eq!((code, out.as_str()), (0, native.as_str()), "{}", err);
+    assert!(
+        err.contains("ignored unrecognized option '-cachedir' and its value 'xlib'"),
+        "{}",
+        err
+    );
+    assert!(err.contains("ignored unrecognized option '-quick' in"), "{}", err);
+    // An args file's path resolves in the working directory too.
+    std::fs::write(d.join("tbx"), RANDOM).unwrap();
+    std::fs::create_dir_all(d.join("cfg")).unwrap();
+    std::fs::write(d.join("cfg/files.f"), "-quick tbx\n").unwrap();
+    assert_eq!(ok_stdout(&d, &["-f", "cfg/files.f", "+seed=3"]), native);
+    // `-mode=1` carries its value, so the top name after it stays a top.
+    std::fs::write(
+        d.join("other.sv"),
+        "module other;\n  initial $display(\"other\");\nendmodule\n",
+    )
+    .unwrap();
+    assert!(ok_stdout(&d, &["tb.sv", "other.sv", "+seed=3"]).contains("other"));
+    let top = ok_stdout(&d, &["tb.sv", "other.sv", "-s", "tb", "+seed=3"]);
+    assert!(!top.contains("other"), "{}", top);
+    assert_eq!(ok_stdout(&d, &["tb.sv", "other.sv", "-mode=1", "tb", "+seed=3"]), top);
+    std::fs::write(d.join("top.f"), "tb.sv other.sv\n-mode=1 tb\n").unwrap();
+    assert_eq!(ok_stdout(&d, &["-f", "top.f", "+seed=3"]), top);
 }
 
 /// `-define` and `-incdir` are `-D` and `-I`, on the command line and in

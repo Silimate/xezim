@@ -10,6 +10,11 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* A design with a level-sensitive `always` block that writes nothing (an
+  immediate assertion, a `$display`) takes the serial settle under
+  `XEZIM_BSP_SETTLE=1`, the only settle that holds such a block until the
+  rest converges (§4.5, §9.2.2.2). Upstream's held observers (#2036) run
+  through the level-BSP settle, which can show them a loop's unsettled values.
 * A bare immediate assertion in a compiled block counts in its instance's
   `assertion_instances` entry again (§16.14.3). Upstream's `AssertImm`
   lowering tallied only the summed `assertions` entry.

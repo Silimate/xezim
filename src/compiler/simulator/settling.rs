@@ -126,7 +126,13 @@ impl Simulator {
     }
 
     pub(super) fn settle_dispatch(&mut self) {
-        if self.has_udp
+        // silimate: the parallel settle paths do not hold observers until convergence
+        if !self.settling && self.comb_observer.len() != self.comb_entries.len() {
+            self.build_comb_observer();
+        }
+        if self.comb_has_observer
+            // /silimate
+            || self.has_udp
             || self.has_timing_checks
             || self.proc_settle_defer
             || !self.deferred_proc_entries.is_empty()

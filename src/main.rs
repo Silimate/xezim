@@ -205,7 +205,7 @@ fn print_usage() {
     eprintln!("  --compile        Parse + elaborate, report diagnostics (no simulation)");
     eprintln!("  --simulate       Parse + elaborate + simulate (default)");
     eprintln!("Options:");
-    eprintln!("  -V, --version    Print the version and git revision and exit (-version too)");
+    eprintln!("  -V, --version, -version  Print version and exit");
     eprintln!("  -I <dir>         Add directory to include search path");
     eprintln!("  -D <name>[=val]  Define a macro");
     eprintln!("  -uvm, --uvm      Add the UVM library named by XEZIM_UVM_DIR (its src include");
@@ -245,10 +245,10 @@ fn print_usage() {
                    an always_comb/always_latch/always_ff variable written by
                    another process; §6.5, §9.2.2) as a warning instead of an
                    error. Also enabled by XEZIM_RELAX_DRIVER_CONFLICTS=1.
-  --compat         Commercial simulators' defaults in one flag: no time cap
-                   (an explicit --max-time still sets one), --relax-implicit-
-                   static, --relax-driver-conflicts and --error-exit. Also
-                   enabled by XEZIM_COMPAT=1."
+  --compat         Other simulators' defaults in one flag: no time cap (an
+                   explicit --max-time or -do run time still sets one),
+                   --relax-implicit-static, --relax-driver-conflicts and
+                   --error-exit. Also enabled by XEZIM_COMPAT=1."
     );
     for f in xezim::relax_flags() {
         eprintln!("  --relax-{}  Accept, with a warning: {}.", f.name, f.help);
@@ -489,10 +489,8 @@ fn print_usage() {
     );
     eprintln!("                   (instance values still win); -g/<top>/NAME=VAL: one module only");
     eprintln!("  -GNAME=VAL       Same, and it also replaces instance and defparam values");
-    eprintln!("  -sv_seed <n|random>  Seed the RNG like +seed=<n|random> (and wins over it),");
-    eprintln!("                   but add no +seed= plusarg ($test$plusargs and VPI argv");
-    eprintln!("                   don't see it). -svseed, -seed and the =<n> forms");
-    eprintln!("                   (-sv_seed=5) are the same, on the command line or in -f files");
+    eprintln!("  -sv_seed <n|random>  Set the RNG seed without adding a plusarg; aliases -svseed, -seed and the");
+    eprintln!("                   =<n> forms (-sv_seed=5), on the command line or in -f files");
     eprintln!("  -sv_lib <name>, -sv_root <dir>  DPI library <dir>/<name>.so (see --dpi-lib)");
     eprintln!("  -CFLAGS \"<args>\", -LDFLAGS \"<args>\"  Extra compiler / linker arguments");
     eprintln!("                   for the DPI C/C++ sources (-ccflags, -ldflags are the same)");
@@ -603,38 +601,30 @@ fn parse_timescale_value(d: &str) -> Result<(i32, i32), String> {
 /// `1ms`, `2s` (case-insensitive; `us` or `µs`). Returns nanoseconds.
 /// A customer run set `--max-time 30000000` intending picoseconds under a
 /// 1ps timescale and got 30 ms — the unit was invisible and unspellable.
-/// `none` or `0` (in any unit) lifts the cap, as `-do "run -all"` does: the
-/// run goes until `$finish` or no events remain.
+/// `none` or a bare `0` lifts the cap, as `-do "run -all"` does: the run
+/// goes until `$finish` or no events remain. Zero with a unit stays an error.
 fn parse_max_time(raw: &str) -> Result<u64, String> {
     let t = raw.trim();
     let lower = t.to_ascii_lowercase();
     if lower == "none" {
         return Ok(RUN_ALL_NS);
     }
-    let mut bare_unit = true;
     let (num_str, factor_ns): (&str, f64) = if let Some(n) = lower
         .strip_suffix("fs")
         .filter(|n| n.trim().parse::<f64>().is_ok())
     {
-        bare_unit = false;
         (n, 1e-6)
     } else if let Some(n) = lower.strip_suffix("ps") {
-        bare_unit = false;
         (n, 1e-3)
     } else if let Some(n) = lower.strip_suffix("ns") {
-        bare_unit = false;
         (n, 1.0)
     } else if let Some(n) = lower.strip_suffix("µs") {
-        bare_unit = false;
         (n, 1e3)
     } else if let Some(n) = lower.strip_suffix("us") {
-        bare_unit = false;
         (n, 1e3)
     } else if let Some(n) = lower.strip_suffix("ms") {
-        bare_unit = false;
         (n, 1e6)
     } else if let Some(n) = lower.strip_suffix('s') {
-        bare_unit = false;
         (n, 1e9)
     } else {
         (lower.as_str(), 1.0)
@@ -645,19 +635,11 @@ fn parse_max_time(raw: &str) -> Result<u64, String> {
             raw
         )
     })?;
-    if num == 0.0 && bare_unit {
+    if num == 0.0 && num_str == lower {
         return Ok(RUN_ALL_NS);
     }
     if !(num > 0.0) {
-        let msg = if bare_unit {
-            format!(
-                "--max-time must be positive (or 0/none for no cap), got '{}'",
-                raw
-            )
-        } else {
-            format!("--max-time must be positive, got '{}'", raw)
-        };
-        return Err(msg);
+        return Err(format!("--max-time must be positive, got '{}'", raw));
     }
     // Keep integer femtoseconds exact above f64's 53-bit mantissa. Rounding
     // to whole ns happens once, after the unit conversion (#1113).
@@ -862,7 +844,9 @@ fn handle_gls_flag(flag: &str) -> bool {
         }
         // Path delays are what xezim already uses when a specify block is
         // present — recognized, no behavior change.
-        "+delay_mode_path" | "-delay_mode_path" => {}
+        "+delay_mode_path" | "-delay_mode_path" => {
+            xezim::compiler::simulator::set_delay_mode(0);
+        }
         "+no_notifier" => xezim::compiler::simulator::set_no_notifier(true),
         "+no_tchk_msg" => xezim::compiler::simulator::set_no_tchk_msg(true),
         // Negative limits are always honored; the rest have no xezim analogue.
@@ -1347,6 +1331,7 @@ fn process_command_file(
                     top_modules.push(t[2..].to_string());
                 }
                 _ if t.starts_with('+') => {
+                    compat.note_seed_plusarg(t);
                     plusargs.push(t.to_string());
                 }
                 _ if t.starts_with('-') => {
@@ -2277,7 +2262,7 @@ fn main() {
     if env::args().len() == 1
         || matches!(
             env::args().nth(1).as_deref(),
-            Some("-V" | "-h" | "--help" | "--show-env-avail")
+            Some("-V" | "--version" | "-version" | "-h" | "--help" | "--show-env-avail")
         )
     {
         std::process::exit(run_main());
@@ -2527,10 +2512,6 @@ fn run_main() -> i32 {
         match arg.as_str() {
             "-h" | "--help" => {
                 print_usage();
-                std::process::exit(0);
-            }
-            "-V" | "--version" | "-version" => {
-                print_version();
                 std::process::exit(0);
             }
             "--show-env-avail" => {
@@ -2826,6 +2807,7 @@ fn run_main() -> i32 {
                     xezim::compiler::simulator::set_warn_x_limit(n);
                 }
                 direct_plusarg_positions.push(i);
+                compat.note_seed_plusarg(arg);
                 plusargs.push(arg.clone());
             }
             // `-v <file>` — a library FILE (traditional library semantics): its
@@ -2885,6 +2867,10 @@ fn run_main() -> i32 {
             }
             "--no-strict-top" => {
                 xezim::set_strict_top(false);
+            }
+            "-V" | "--version" | "-version" => {
+                print_version();
+                std::process::exit(0);
             }
             "--preprocess" => {
                 if mode_explicit && mode != Mode::Preprocess {
@@ -3546,12 +3532,12 @@ fn run_main() -> i32 {
         }
         i += 1;
     }
-    // `--compat` (or XEZIM_COMPAT=1): what commercial simulators do by
-    // default, so a flow written for one runs with one flag. The run goes
-    // until `$finish` or no events remain (an explicit `--max-time` or a
-    // `-do "run <time>"` still sets the length), implicitly static
-    // initializers (§6.21) and conflicting variable drivers (§6.5, §9.2.2)
-    // are warnings, and an `$error` fails the run, as those flows expect.
+    // `--compat` (or XEZIM_COMPAT=1): other simulators' defaults, so a flow
+    // written for one runs with one flag. The run goes until `$finish` or
+    // no events remain (an explicit `--max-time` or a `-do "run <time>"`
+    // still sets the length), implicitly static initializers (§6.21) and
+    // conflicting variable drivers (§6.5, §9.2.2) are warnings, and an
+    // `$error` fails the run (§20.10).
     if compat.compat_mode || env::var("XEZIM_COMPAT").is_ok_and(|v| v == "1") {
         xezim_core::elaborate::set_relax_implicit_static(true);
         xezim_core::elaborate::set_relax_driver_conflicts(true);
@@ -3563,8 +3549,8 @@ fn run_main() -> i32 {
     // `--sv2017`/`--sv2023`, or a `-sv*compat` flag here or in an args file.
     let sv2023_mode = sv_parser::is_sv2023();
     dpi_libs.extend(cli_compat::resolve_sv_libs(&compat));
-    // `-sv_seed`: seeds the RNG without becoming a plusarg.
-    xezim::compiler::simulator::set_sv_seed(compat.seed.as_deref());
+    xezim::compiler::simulator::set_cli_rng_seed(compat.rng_seed.take());
+
     if !compat.param_overrides.is_empty() {
         xezim_core::set_param_overrides(
             compat
@@ -3779,8 +3765,8 @@ fn run_main() -> i32 {
                 e
             );
         }
-        // SAFETY: argument handling runs single-threaded, before any
-        // simulator thread exists.
+        // SAFETY: still argument handling: the simulator has started no
+        // thread, and the memory watchdog never reads the environment.
         unsafe { env::set_var("XEZIM_COV_DB", &db) };
     }
 
@@ -4103,6 +4089,15 @@ suppressed but the explicit SDF annotation still applies."
             if head.len() == 8 && head[..7] == xezim::XEZIM_BYTECODE_MAGIC[..7] {
                 match xezim::read_compiled(sf) {
                     Ok(Some(elab)) => {
+                        use xezim::compiler::simulator as simulation;
+                        if simulation::configured_delay_mode().is_none()
+                            && let Some(mode) = elab.artifact_delay_mode
+                        {
+                            simulation::set_delay_mode(mode);
+                        }
+                        if elab.artifact_nospecify {
+                            simulation::set_nospecify(true);
+                        }
                         if !elab.adopted_libs.is_empty() {
                             xezim_core::restore_adopted_libs(&elab.adopted_libs);
                         }
@@ -4558,6 +4553,9 @@ suppressed but the explicit SDF annotation still applies."
                     }
                     xezim_core::scope_tree::clear();
                     xezim_core::release_free_memory();
+                    elab.artifact_delay_mode =
+                        xezim::compiler::simulator::configured_delay_mode();
+                    elab.artifact_nospecify = nospecify;
                     match xezim::write_compiled(&elab, out) {
                         Ok(()) => println!("Wrote compiled artifact to {}", out),
                         Err(e) => {

@@ -126,11 +126,12 @@ impl Simulator {
     }
 
     pub(super) fn settle_dispatch(&mut self) {
-        // The parallel settle paths do not hold observers until convergence.
+        // silimate: the parallel settle paths do not hold observers until convergence
         if !self.settling && self.comb_observer.len() != self.comb_entries.len() {
             self.build_comb_observer();
         }
         if self.comb_has_observer
+            // /silimate
             || self.has_udp
             || self.has_timing_checks
             || self.proc_settle_defer
@@ -1055,10 +1056,6 @@ impl Simulator {
                     && lhs_id.is_some_and(|id| self.is_annotatable_vector_port(id));
                 if let Some(id) = lhs_id
                     && self.time > 0
-                    // silimate: a driver with its own HDL delay keeps it; the per-bit path drops it
-                    && *explicit_delay == 0
-                    && runtime.is_none()
-                    // /silimate
                     && self.has_sdf_interconnect_bits(id)
                 {
                     let value = self.fit_value_to_signal(id, &val);
@@ -1890,7 +1887,6 @@ impl Simulator {
         }
     }
 
-
     pub(super) fn settle_combinatorial_inner(&mut self) {
         if !self.ts_sleep.is_empty() {
             self.ts_wake_sleepers();
@@ -2544,10 +2540,10 @@ impl Simulator {
         // pre-eval value would otherwise re-trigger each other forever.
         let mut net_snap: Vec<(usize, Value)> = Vec::new();
 
-        for _iteration in 0..=limit {
-            if _iteration == limit && !obs_pass_next {
-                break;
-            }
+        // A converged batch can spend its last propagation pass before its
+        // read-only observers run. Let that observer pass complete.
+        while total_iters < limit || obs_pass_next {
+            let _iteration = total_iters;
             total_iters += 1;
             let mut evaluated_any = false;
             let obs_pass = std::mem::take(&mut obs_pass_next);

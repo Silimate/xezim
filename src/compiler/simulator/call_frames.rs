@@ -144,7 +144,6 @@ pub(super) struct RetPlan {
     /// tables).
     pub(super) is_string: Option<bool>,
     /// The declared type is `string` (declaration only).
-    pub(super) decl_string: bool,
     /// `dyn_ret_type` of the call path (declaration only).
     pub(super) dyn_ret: Option<DataType>,
     /// `unpacked_struct_of` (type tables).
@@ -292,6 +291,7 @@ pub(super) struct BlockScopeSave {
     pub(super) string_kinds: Vec<(String, Option<bool>)>,
     /// Virtual-interface aliases hidden by this block.
     pub(super) vif_aliases: Vec<(String, Option<String>)>,
+    pub(super) ref_shadowed: Vec<RefBindingShadow>,
     /// A suspend-aware for/foreach loop closes its variable scope at the same sentinel.
     pub(super) loop_vars: Vec<LoopVarSnapshot>,
     pub(super) owns_loop_frame: bool,
@@ -310,6 +310,15 @@ pub(super) struct BlockScopeSave {
     /// Legacy checkpoint slot. Collection captures now track which
     /// declarations outlive the block.
     pub(super) pid_mark: usize,
+}
+
+/// Reference-formal routing hidden by a block-local declaration.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(super) struct RefBindingShadow {
+    pub(super) name: String,
+    pub(super) binding: Option<Expression>,
+    pub(super) alias: Option<String>,
+    pub(super) identity: bool,
 }
 
 /// Deferred teardown for an inlined blocking task/method call: the work

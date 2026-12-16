@@ -276,8 +276,12 @@ thread_local! {}
 // §6.16.3, §7.4.5 (#1824, #1891): resolve the result type of a call and
 // preserve the unpacked rank of fixed class arrays before indexing.
 // §11.8.1 (#1921): constant select conditions retain relational operand signedness.
+// Fall back for expression increments whose lvalue indices have side effects.
+// §6.20.2: class parameters can resolve to fixed unpacked arrays.
+// §11.5.1, §11.6.1: widen signed select labels and conditional arms.
+// §11.6.1: use the element width after all unpacked dimensions are indexed.
 // Downstream scheduling, coverage and collection behavior merged with the above.
-const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_31a9;
+const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_31ad;
 
 /// Rows of `Simulator::elem_struct_memo`: object class -> member -> (the
 /// specialization's value parameters, the struct laid out with them).
@@ -895,6 +899,12 @@ pub struct Simulator {
     /// `unresolved_force_count` for the assign layer).
     proc_assign_refresh_done_gen: u64,
     unresolved_proc_assign_count: usize,
+    /// `XEZIM_DEPOSIT_STICKY`: nets carrying a VPI deposit that outlives the
+    /// design's own driver updates, kept as a pull-strength contribution.
+    sticky_net_deposits: HashMap<usize, Value>,
+    /// `XEZIM_DEPOSIT_STICKY_DEBUG`: report each sticky deposit and merge.
+    #[serde(skip)]
+    sticky_dbg: bool,
     /// Per-signal combinational writer counts retained from `writers_by_sig`
     /// in `comb_compilation` for `$countdrivers` (§20.14, #1839).
     #[serde(skip)]
@@ -1471,6 +1481,12 @@ pub struct Simulator {
     /// to wake `@(seq)` waiters (parked on the backing signal) in-slot.
     #[serde(skip)]
     seq_monitor_wake: bool,
+    /// §16.13.6: the last name component of each named sequence whose
+    /// `triggered` / `matched` can be tracked (clocked, no formal arguments),
+    /// so a read of any other `x.triggered` is turned away before any work.
+    /// Derived from the design at setup.
+    #[serde(skip)]
+    seq_endpoint_leaves: HashSet<String>,
     /// §16.10: the local variables of the attempt thread being evaluated,
     /// read through slot markers (see `sva_bind_locals`).
     sva_lv: Vec<Value>,
@@ -1518,6 +1534,14 @@ pub struct Simulator {
     sva_edge_counts: [u64; 3],
     /// A site's clock event is recorded (`fired`) and not evaluated yet.
     sva_owed: bool,
+    /// §16.13: while a multiclocked site steps its attempts, the clocks
+    /// that ticked (bit `k` for clock `k`); all ones otherwise.
+    #[serde(skip)]
+    sva_clk_mask: u64,
+    /// §16.13: while a multiclocked site compiles, its clocks (0 the
+    /// leading one, whose events the site holds).
+    #[serde(skip)]
+    sva_mc_clocks: Option<Vec<Vec<crate::ast::stmt::EventExpr>>>,
     /// §16.12.14: `sva_advance` runs in a time step without a tick of the
     /// site, so only asynchronous abort conditions are checked and nothing
     /// else advances (`sva_abort_step_site`).
@@ -3180,6 +3204,8 @@ pub struct Simulator {
     t0_decl_init_pids: HashSet<usize>,
     /// Upstream time-0 event heads, kept beside the downstream event-led set.
     t0_event_heads: HashSet<usize>,
+    /// Simple, leading always event controls armed before the t=0 settle.
+    t0_structural_wait_heads: HashSet<usize>,
     /// Time-0 activation index of each process queued at time 0, consulted
     /// by `clock_rank_on_pop` until the first drain settles the generators.
     t0_pid_ord: HashMap<usize, usize>,

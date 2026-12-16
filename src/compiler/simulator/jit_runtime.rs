@@ -1102,6 +1102,52 @@ impl Simulator {
                 }
             }
         }
+        // §11.6.1: every unpacked dimension must be consumed before
+        // the expression has the width of one packed element.
+        if matches!(expr.kind, ExprKind::Index { .. }) {
+            let mut base = expr;
+            let mut depth = 0;
+            while let ExprKind::Index { expr, .. } = &base.kind {
+                base = Self::peel_parens(expr);
+                depth += 1;
+            }
+            if depth >= 2 {
+                let local = match &base.kind {
+                    ExprKind::Ident(h) if h.root.is_none() && h.path.len() == 1 => self
+                        .local_stack
+                        .last()
+                        .is_some_and(|m| m.contains_key(&h.path[0].name.name)),
+                    _ => false,
+                };
+                if !local {
+                    let name = if let Some((handle, prop)) = self.class_prop_receiver(base) {
+                        format!("{handle}#{prop}")
+                    } else if let ExprKind::Ident(hier) = &base.kind {
+                        self.resolve_hier_name(hier).into_owned()
+                    } else {
+                        String::new()
+                    };
+                    if !name.is_empty() {
+                        if depth == 2 && let Some((_, _, width)) = self.array_2d_opt(&name) {
+                            return Some(width);
+                        }
+                        if let Some((dims, width)) = self.array_nd_opt(&name)
+                            .or_else(|| self.extra_fixed_dims_for(&name))
+                            && dims.len() == depth
+                        {
+                            return Some(width);
+                        }
+                    }
+                    if let Some((class, prop, _, _)) = self.declared_prop_chain_type(base)
+                        && let Some(decl) = self.module.classes.get(&class)
+                        && let Some((dims, width)) = decl.static_nd_arrays.get(&prop)
+                        && dims.len() == depth
+                    {
+                        return Some(*width);
+                    }
+                }
+            }
+        }
         // (b) `base[i]` / `base[a:b]`: the element width of the collection
         //     that `base` names.
         if let ExprKind::Index { expr: base, .. } | ExprKind::RangeSelect { expr: base, .. } =

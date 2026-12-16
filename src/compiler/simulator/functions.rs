@@ -685,10 +685,28 @@ impl Simulator {
             // without assigning it (UVM's `find_wrapper_by_name` does this for
             // an unknown name) must yield null, not x: `h == null` is then 1.
             Value::zero(ret_w)
-        } else if match &ret_tp {
-            Some((_, c)) => self.concrete_type_two_state(c),
-            None => super::elaborate::is_type_two_state(&fd.return_type),
-        } {
+        } else if let Some((_, c)) = &ret_tp {
+            // §6.18 / §8.25: a method whose return type is a CLASS TYPE
+            // PARAMETER (`function T get();` with `T` bound to a class in the
+            // specialization) returns a handle of the concrete class, which
+            // also starts null. `dt_is_class_handle` above saw only a
+            // class-scoped `T` (a `TypeReference`, so not itself a class);
+            // resolve the bound class here and seed null the same way (the
+            // UVM `find_wrapper_by_name` path — a `function T find()` that
+            // falls off the end — must yield a null handle, not x).
+            let base = c
+                .strip_suffix(" unsigned")
+                .or_else(|| c.strip_suffix(" signed"))
+                .unwrap_or(c)
+                .trim_end();
+            if Self::dt_name_is_class_handle(base, &self.module) {
+                Value::zero(ret_w)
+            } else if self.concrete_type_two_state(c) {
+                Value::zero(ret_w)
+            } else {
+                Value::new(ret_w)
+            }
+        } else if super::elaborate::is_type_two_state(&fd.return_type) {
             Value::zero(ret_w)
         } else {
             Value::new(ret_w)
@@ -1059,15 +1077,13 @@ impl Simulator {
                     // §7.10.5: a bounded-queue function return is truncated
                     // at the value boundary (a whole-queue copy would keep
                     // the bound). The reserved store is a plain queue, so
-                    // clamp its size here; `copy_whole_queue` reads that
-                    // size, so the caller sees the bound, not the overflow
-                    // (#1875).
+                    // cap its size at the bound here; `copy_whole_queue` reads
+                    // that size, so the caller sees the bound, not the
+                    // overflow (#1875), and a shorter queue keeps its length.
                     self.copy_whole_queue(RET_SNAP, &n);
                     if let Some(max) = self.queue_max_size_for(&n) {
-                        // silimate: cap at the bound; a shorter return keeps its own length
                         let len = self.get_queue_size(RET_SNAP).min(u64::from(max));
                         self.set_queue_size(RET_SNAP, len);
-                        // /silimate
                     }
                     self.pending_ret_collection = Some(RET_SNAP.to_string());
                 }

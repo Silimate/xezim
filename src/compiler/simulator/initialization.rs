@@ -2684,6 +2684,9 @@ impl Simulator {
         // §32.4.4: keep receiver wire identities even in compiled artifacts
         // without source maps, if a runtime SDF annotation can execute.
         let preserve_sdf_wiring = startup_tasks.sdf;
+        if preserve_sdf_wiring {
+            xezim_core::elaborate::stage_delayed_sdf_inputs(&mut module);
+        }
         let share_task_frames = !checkpoint_requested;
         // The simulator counts ticks of `module.tick_s` (the finest timescale
         // precision; 1 ns by default). Delays were pre-scaled to ticks at
@@ -5439,6 +5442,8 @@ impl Simulator {
             real_signals,
             multi_dim_array_names,
             forced_signals: HashMap::default(),
+            sticky_net_deposits: HashMap::default(),
+            sticky_dbg: std::env::var_os("XEZIM_DEPOSIT_STICKY_DEBUG").is_some(),
             comb_writer_counts: HashMap::default(),
             net_driver_exprs: HashMap::default(),
             interactive_scope: None,
@@ -5567,6 +5572,7 @@ impl Simulator {
             seq_monitor_names: std::collections::HashMap::new(),
             seq_monitor_fired: Vec::new(),
             seq_monitor_wake: false,
+            seq_endpoint_leaves: HashSet::default(),
             sva_lv: Vec::new(),
             sva_lv_types: Vec::new(),
             sva_proc_pending: Vec::new(),
@@ -5578,6 +5584,8 @@ impl Simulator {
             sva_preponed_sites: 0,
             sva_edge_counts: [0; 3],
             sva_owed: false,
+            sva_clk_mask: u64::MAX,
+            sva_mc_clocks: None,
             sva_abort_step: false,
             sva_post_nba_busy: false,
             vpi_slot_maturing: false,
@@ -6056,6 +6064,7 @@ impl Simulator {
             t0_event_led: HashSet::default(),
             t0_decl_init_pids: HashSet::default(),
             t0_event_heads: HashSet::default(),
+            t0_structural_wait_heads: HashSet::default(),
             t0_pid_ord: HashMap::default(),
             fast_delay_always: HashMap::default(),
             lazy_initial: HashMap::default(),
@@ -6981,50 +6990,44 @@ impl Simulator {
         // Seeding. The default is SvRng::DEFAULT_SEED — a run is reproducible
         // unless it asks not to be, so a failing random test can be re-run
         // bit-for-bit. `+seed=<n>` selects another stream; `+seed=random` draws
-        // one from system entropy. The run's seed is printed on stdout, so the
-        // output and the `-l` log name it: a seed you cannot see is a run you
-        // cannot replay. `-sv_seed` (see `set_sv_seed`) seeds the same way
-        // without being a plusarg, and wins over `+seed=`; of several
-        // `+seed=`, the last one counts.
-        let chosen = match configured_sv_seed() {
-            Some(v) => Self::parse_seed(&v, "-sv_seed "),
-            None => {
-                let mut chosen = None;
-                for a in &self.plusargs {
-                    if let Some(v) = a.strip_prefix("seed=").or_else(|| a.strip_prefix("+seed=")) {
-                        chosen = Self::parse_seed(v, "+seed=").or(chosen);
-                    }
+        // one from system entropy. The last seed given is the run's, and it is
+        // printed on stdout, so the output and the `-l` log name it: a seed
+        // you cannot see is a run you cannot replay.
+        let mut chosen = None;
+        for a in &self.plusargs {
+            if let Some(v) = a.strip_prefix("seed=").or_else(|| a.strip_prefix("+seed=")) {
+                let v = v.trim();
+                if v.eq_ignore_ascii_case("random") || v.parse::<u64>().is_ok() {
+                    chosen = Some(v);
+                } else {
+                    eprintln!(
+                        "[xezim][warning] ignoring malformed +seed={} (want an integer or 'random')",
+                        v
+                    );
                 }
-                chosen
             }
-        };
-        if let Some((seed, random, flag)) = chosen {
+        }
+        let cli_seed = take_cli_rng_seed();
+        if let Some((value, plusarg)) = cli_seed.as_ref().map(|(seed, plusarg)| (seed.as_str(), *plusarg))
+            .or_else(|| chosen.map(|seed| (seed, true)))
+        {
+            let random = value.eq_ignore_ascii_case("random");
+            let seed = if random {
+                use rand::Rng;
+                rand::rngs::StdRng::from_entropy().r#gen::<u64>()
+            } else if let Ok(seed) = value.parse::<u64>() {
+                seed
+            } else {
+                return;
+            };
             self.rng = SvRng::from_seed(seed);
             self.run_seed = Some(seed);
             if random {
-                println!("[xezim] random seed: {} (replay with {}{})", seed, flag, seed);
+                let flag = if plusarg { "+seed=" } else { "-sv_seed " };
+                println!("[xezim] random seed: {seed} (replay with {flag}{seed})");
             } else {
                 println!("[xezim] seed: {}", seed);
             }
-        }
-    }
-
-    /// The seed `<flag><v>` names: an integer, or `random` for one drawn from
-    /// entropy (and then `true`, so the caller prints it for a replay). A
-    /// malformed value is warned about and gives none.
-    fn parse_seed(v: &str, flag: &'static str) -> Option<(u64, bool, &'static str)> {
-        let v = v.trim();
-        if v.eq_ignore_ascii_case("random") {
-            use rand::Rng;
-            Some((rand::rngs::StdRng::from_entropy().r#gen::<u64>(), true, flag))
-        } else if let Ok(seed) = v.parse::<u64>() {
-            Some((seed, false, flag))
-        } else {
-            eprintln!(
-                "[xezim][warning] ignoring malformed {}{} (want an integer or 'random')",
-                flag, v
-            );
-            None
         }
     }
 

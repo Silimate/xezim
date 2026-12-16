@@ -41,8 +41,11 @@ endmodule
         .expect("run xezim");
     let text = String::from_utf8_lossy(&out.stdout);
     let lines: Vec<_> = text.lines().filter(|l| l.starts_with("T|")).collect();
-    // The unannotated bits 4 and 5 change 5 ps after `v`, not with it.
-    assert_eq!(lines.first().copied(), Some("T| 5 ps a=000"), "{text}");
-    assert!(!lines.iter().any(|l| l.starts_with("T| 100 ps")), "{text}");
-    assert!(lines.contains(&"T| 105 ps a=111") || lines.contains(&"T| 105 ps a=110"), "{text}");
+    // The unannotated bits 4 and 5 change 5 ps after `v`, not with it; bit 6
+    // adds its 30 ps interconnect delay.
+    assert_eq!(
+        lines,
+        ["T| 5 ps a=00x", "T| 35 ps a=000", "T| 105 ps a=110", "T| 135 ps a=111"],
+        "{text}"
+    );
 }

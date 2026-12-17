@@ -5326,8 +5326,15 @@ impl Simulator {
                 }
                 vals
             }
+            // silimate: braces around a queue operand splice it here too (§10.10.3)
             (ExprKind::Concatenation(parts), _) => {
-                self.unpacked_concat_operand_values(parts.iter().collect(), expand_rows, None)
+                let mut operands = Vec::with_capacity(parts.len());
+                if expand_rows {
+                    self.splice_array_braces(parts, &mut operands);
+                } else {
+                    operands.extend(parts);
+                }
+                self.unpacked_concat_operand_values(operands, expand_rows, None)
             }
             _ => return,
         };

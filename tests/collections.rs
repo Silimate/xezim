@@ -108,6 +108,8 @@ mod noparen_array_methods;
 mod pp_queue_slice;
 #[path = "collections/member_queue_slice.rs"]
 mod member_queue_slice;
+#[path = "collections/queue_initializer_braces.rs"]
+mod queue_initializer_braces;
 #[path = "collections/packed_pattern_compare.rs"]
 mod packed_pattern_compare;
 #[path = "collections/property_queue_and_context.rs"]

@@ -58,20 +58,22 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   array operand splice it (`q3 = {0, {q, 9}}`), in a class property's
   initializer too. Other nested braces are one element, also when the
   target is a selected queue (`rows[0] = {rows[0], {pc, insn}}` appends one
-  element, §10.10.3). With upstream's code in place of the fork's, the
-  tests for these cases fail. (Silimate/xezim#336)
+  element, §10.10.3). Upstream's code fails the tests for the operand
+  order, the single evaluation, the splice and the selected queue.
+  (Silimate/xezim#336)
 * `get_randstate()` on an object saves the object's unfinished `dist`
   schedules with its generator, so taking it doesn't restart them: the
   object's next `randomize()` calls draw what they would have drawn, and
   `set_randstate` with that string, on the object or on another, replays
-  them (§18.5.4, §18.14.2). The string keeps its plain form when no
-  schedule is in progress. On an object that has no stream of its own,
-  `get_randstate()` returns the state of the stream it would draw from,
-  without drawing a number or giving the object a stream, so taking it
-  changes no later `$urandom` or `randomize()` result.
+  them (§18.5.4, §18.14.2); upstream's restarted them. The string keeps its
+  plain form when no schedule is in progress. On an object that has no
+  stream of its own, `get_randstate()` returns the state of the stream it
+  would draw from, without drawing a number or giving the object a stream,
+  so taking it changes no later `$urandom` or `randomize()` result;
+  upstream's drew one.
 * A combinational block whose statement runs in the interpreter (one the
   compiler declines) keeps the settle's deferral of continuous assignments
-  when it makes a blocking write (§4.5). The write cleared it, so the
+  when it makes a blocking write (§4.5). Upstream's write cleared it, so the
   continuous assignments after the block saw a writing process's writes
   one at a time, values that never coexist, and expression coverage
   counted them.

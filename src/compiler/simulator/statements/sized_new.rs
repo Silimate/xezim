@@ -89,19 +89,6 @@ impl Simulator {
                 }
                 continue;
             }
-            // A slice of a queue or array, however it is reached (`q[a:b]`,
-            // `obj.q[1:$]`, `this.q[i+:2]`, `get_obj().q[0:1]`), contributes
-            // the elements it selects (§7.4.6, §7.10.1). A slice of a
-            // fixed-size array named directly (`a1[i+:2]`) is left to the
-            // branches below, which read an element past either end as the
-            // element default (§7.4.6) where this would drop it.
-            if let ExprKind::RangeSelect { expr: sbase, .. } = &expr.kind
-                && !self.names_fixed_array(sbase)
-                && let Some((vals, _)) = self.collection_slice_values(expr)
-            {
-                all_vals.extend(vals);
-                continue;
-            }
             // §10.10.1: a typed unpacked-array assignment pattern
             // (`AI3'{5, 6, 7}`) contributes its element values in order, as
             // an array operand's elements do. Holding it in pattern storage
@@ -154,21 +141,6 @@ impl Simulator {
             all_vals.push(self.eval_expr(expr));
         }
         all_vals
-    }
-
-    /// Whether `base` is a name of a fixed-size unpacked array (`a1`, a row
-    /// `s3[1]`): no queue or dynamic array, and nothing reached through a
-    /// handle or a call. Decided without evaluating anything.
-    fn names_fixed_array(&mut self, base: &Expression) -> bool {
-        let ExprKind::Ident(h) = &Self::unparen(base).kind else {
-            return false;
-        };
-        if self.ident_shadowed_by_non_collection(h) {
-            return false;
-        }
-        let n = self.resolve_hier_name(h).into_owned();
-        let n = n.split('[').next().unwrap_or(&n).to_string();
-        self.has_array_entry(&n) && !self.has_dynamic_array(&n)
     }
 
     /// `e` with each index expression that has a side effect evaluated now,

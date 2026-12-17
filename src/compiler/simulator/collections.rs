@@ -3953,8 +3953,6 @@ impl Simulator {
                 // keeps the element type's width and signedness, not the
                 // rvalue's (`p.dyn[1] = 8'hff` stores the byte -1).
                 let val = if base == "__xz_ret_coll__" {
-                    // A return snapshot carries the callee's values. Its registered
-                    // consumer type may still belong to the preceding call.
                     // §13.4.1: the shared snapshot holds values already converted by
                     // the callee. Its consumer metadata may describe an earlier call.
                     val

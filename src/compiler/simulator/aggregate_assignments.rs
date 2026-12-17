@@ -1211,19 +1211,6 @@ impl Simulator {
                 }
                 true
             }
-            // §7.4.6, §7.10.1: a slice of a queue or array (`obj.q[1:$]`),
-            // read in full before the target is written.
-            ExprKind::RangeSelect { .. } if !is_assoc => {
-                let Some((vals, _)) = self.collection_slice_values(e) else {
-                    return false;
-                };
-                self.set_queue_size(name, vals.len() as u64);
-                for (i, v) in vals.into_iter().enumerate() {
-                    let v = self.fit_queue_push_elem(name, v);
-                    self.set_signal_value_by_name(&format!("{}[{}]", name, i), v);
-                }
-                true
-            }
             // §7.5.1, §8.7: `new[n]` / `new[n](src)` parse as calls of
             // `new` (see `sized_new_parts`). A collection target makes them
             // the dynamic-array constructor, which the caller's sized-new
@@ -5274,6 +5261,8 @@ impl Simulator {
         elem_type: Option<DataType>,
     ) {
         let width = self.array_bounds_opt(scoped_q).map_or(32, |a| a.2);
+        // silimate: a row operand of a queue whose element type is a typedef'd
+        // fixed-size array stays one element (§10.10)
         let expand_rows = self.concat_has_non_array_elements(scoped_q)
             && !elem_type
                 .as_ref()
@@ -5289,19 +5278,15 @@ impl Simulator {
         w: u32,
         expand_rows: bool,
     ) {
-        let pattern_value = |sim: &mut Self, expr: &Expression| match elem_type {
-            Some(dt) => sim.eval_pattern_leaf_value(dt, expr, Some(w)),
-            None => sim.eval_expr(expr),
-        };
         // §7.10.1: both the pattern form `'{1,2,3}` and the queue
         // concatenation form `{1,2,3}` initialize element-wise.
-        let vals: Vec<Value> = match &self.unpacked_pattern(init).kind {
+        let vals: Vec<Value> = match (&self.unpacked_pattern(init).kind, elem_type) {
             // §10.9.1: a positional `N{...}` item stands for its items
             // repeated N times (`'{3{5}}` is three elements). §11.4.12.1:
             // each operand is evaluated exactly once, even for N = 0, and
             // its value is copied, as a runtime assignment of the pattern
             // does (`'{3{f()}}` calls `f` once).
-            ExprKind::AssignmentPattern(items) => {
+            (ExprKind::AssignmentPattern(items), None) => {
                 let mut vals = Vec::with_capacity(items.len());
                 for it in items {
                     match it {
@@ -5309,32 +5294,43 @@ impl Simulator {
                             ExprKind::Replication { count, exprs } => {
                                 let n = self.eval_expr(count).to_u64().unwrap_or(0) as usize;
                                 let once: Vec<Value> =
-                                    exprs.iter().map(|x| pattern_value(self, x)).collect();
+                                    exprs.iter().map(|x| self.eval_expr(x)).collect();
                                 for _ in 0..n {
                                     vals.extend(once.iter().cloned());
                                 }
                             }
-                            _ => vals.push(pattern_value(self, e)),
+                            _ => vals.push(self.eval_expr(e)),
                         },
-                        _ => vals.push(pattern_value(self, it.expr())),
+                        _ => vals.push(self.eval_expr(it.expr())),
                     }
                 }
                 vals
             }
-            // §10.10.3: a nested packed concatenation contributes one element.
-            ExprKind::Concatenation(parts) => {
-                let mut operands = Vec::with_capacity(parts.len());
-                if expand_rows {
-                    self.splice_array_braces(parts, &mut operands);
-                } else {
-                    operands.extend(parts);
+            (ExprKind::AssignmentPattern(items), Some(dt)) => {
+                let mut vals = Vec::with_capacity(items.len());
+                for item in items {
+                    if let AssignmentPatternItem::Ordered(e) = item
+                        && let ExprKind::Replication { count, exprs } = &e.kind
+                    {
+                        let n = self.eval_expr(count).to_u64().unwrap_or(0);
+                        let once: Vec<_> = exprs
+                            .iter()
+                            .map(|e| self.eval_pattern_leaf_value(dt, e, Some(w)))
+                            .collect();
+                        for _ in 0..n {
+                            vals.extend(once.iter().cloned());
+                        }
+                    } else {
+                        vals.push(self.eval_pattern_leaf_value(dt, item.expr(), Some(w)));
+                    }
                 }
-                self.unpacked_concat_operand_values(operands, expand_rows, None)
+                vals
+            }
+            (ExprKind::Concatenation(parts), _) => {
+                self.unpacked_concat_operand_values(parts.iter().collect(), expand_rows, None)
             }
             _ => return,
         };
-        // Concatenation operands are self-determined, then assigned to the
-        // destination element type. A return snapshot has no type of its own.
         let integral = elem_type.and_then(|dt| self.integral_queue_type(dt, w));
         let n = vals.len();
         for (i, v) in vals.into_iter().enumerate() {

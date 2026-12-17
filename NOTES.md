@@ -23,15 +23,8 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   sampled value a time-0 assertion attempt and a `$past` at the first tick
   read, as on the reference simulator (§16.5.1, §38.36.3). A write to some
   bits of a vector sets only those bits' defaults.
-* In a `.v` file, a variable declaration assignment (`reg clk = 1'b0;`) is
-  an `initial` assignment at time 0 (IEEE 1364-2005 §6.2.1), so the
-  variable changes from x then and the processes waiting on it wake, as on
-  the reference simulator. In a `.sv` file, or with `-sv`, it still sets
-  the value before time 0 with no event (§6.8). The clock of the Analog
-  Devices HDL testbenches (`reg clk = 1'b0; always @(*) #10 clk <= ~clk;`)
-  never started. A runtime initializer in a `.v` file
-  (`reg m = $test$plusargs("MODE");`) runs at time 0 with the others, and a
-  `--compile -o` artifact keeps the `-sv` choice it was compiled with.
+* `--verilog-2005-initializers` (IEEE 1364-2005 §6.2.1) is on by default,
+  and `-sv` turns it off.
 * An instance that leaves an interface port unconnected (absent from a
   named list, `.p()`, or an empty ordered slot) is an elaboration error
   naming the port and the instance, as on Verilator and the reference

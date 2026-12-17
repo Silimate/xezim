@@ -217,6 +217,28 @@ fn systemverilog_declaration_assignment_is_not_an_event() {
     assert_lines(&run_file("v_with_sv", "t.v", DECL_INIT, &["-sv"]), &want);
 }
 
+/// `--verilog-2005-initializers` is on by default, and `-sv` turns it off
+/// wherever the two are given, an args file included.
+#[test]
+fn sv_turns_off_verilog_2005_initializers_in_any_order() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("time0_startup");
+    std::fs::create_dir_all(&dir).unwrap();
+    let opts = dir.join("sv.f");
+    std::fs::write(&opts, "-sv\n").unwrap();
+    let opts = opts.to_str().unwrap();
+    let flag = "--verilog-2005-initializers";
+    let v = ["n1=100 n2=100 n3=1", "any_a=0 neg_a=0 pos_b=0 any_v=0"];
+    let sv = ["n1=0 n2=0 n3=0", "any_a=x neg_a=x pos_b=x any_v=x"];
+    for (case, args, want) in [
+        ("flag", &[flag][..], v),
+        ("sv_first", &["-sv", flag][..], sv),
+        ("sv_last", &[flag, "-sv"][..], sv),
+        ("sv_in_file", &["-f", opts, flag][..], sv),
+    ] {
+        assert_lines(&run_file(case, "t.v", DECL_INIT, args), &want);
+    }
+}
+
 /// The declaration assignments run before every `initial` block, which
 /// sees their values, and an `initial` assignment to the same variable
 /// lands after them.

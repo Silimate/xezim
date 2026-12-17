@@ -1564,13 +1564,7 @@ impl Simulator {
         // `static int s = b + 1;` observes module-level `int b = a + 5;` before
         // time 0 (`capture_sampled_defaults`, edge snapshots, and process start)
         // without generating a time-0 event (#1716).
-        // IEEE 1364-2005 §6.2.1: a Verilog declaration assignment is the
-        // exception, a time-0 update after the always processes that arm
-        // first, so those blocks stay in `static_init_blocks` for the scheduler.
-        let (verilog_decls, mut pre_inits): (Vec<_>, Vec<_>) =
-            std::mem::take(&mut self.module.static_init_blocks)
-                .into_iter()
-                .partition(|ib| Self::verilog_decl_block(&ib.stmt).is_some());
+        let mut pre_inits = std::mem::take(&mut self.module.static_init_blocks);
         pre_inits.extend(
             self.module
                 .initial_blocks
@@ -1601,7 +1595,6 @@ impl Simulator {
             self.module.initial_blocks = init_blocks;
         }
         pre_inits.extend(std::mem::take(&mut self.module.static_init_blocks));
-        self.module.static_init_blocks = verilog_decls;
         self.exec_pre_time0_init_blocks(pre_inits, false);
         // §10.5/§8.9: class static property initializers (call-based, `= new`,
         // and plain expressions like `static int sc = pk::p2 + 1;`) must run
@@ -1895,59 +1888,9 @@ impl Simulator {
         for ib in early.iter() {
             self.hoist_static_decls(&ib.stmt, &ib.scope);
         }
-        // Static/package-global initializers must run before any `initial`
-        // block (and the lazy-prefix pending ones) so package globals are
-        // populated before user code reads them. Schedule them first so they
-        // receive the lowest pids (the time-0 queue runs lower pids first).
-        let mut decl_blocks: Vec<super::elaborate::InitialBlock> = Vec::new();
-        for ib in std::mem::take(&mut self.module.static_init_blocks) {
-            if Self::verilog_decl_block(&ib.stmt).is_some() {
-                decl_blocks.push(ib);
-                continue;
-            }
-            let span = ib.stmt.span;
-            let stmts = match ib.stmt.kind {
-                StatementKind::SeqBlock { stmts, .. } => stmts,
-                other => vec![Statement::new(other, span)].into(),
-            };
-            let pid = self.next_pid;
-            self.next_pid += 1;
-            // §6.21: an instance-scoped static initializer (deferred by
-            // `defer_static_syscall_inits`) needs the same name-resolution
-            // hint initial blocks get, so bare names, module-level function
-            // calls and `%m` resolve in the DECLARING instance's scope.
-            if !ib.scope.is_empty() {
-                self.process_scope_hint.insert(pid, ib.scope);
-            }
-            self.process_origin
-                .insert(pid, (span, "static initializer"));
-            self.event_queue.schedule(0, pid, stmts.into_vec().into());
-        }
-        // IEEE 1364-2005 §6.2.1: the declaration assignments of Verilog
-        // variables (see `seal_verilog_decl_inits`): the literal values as
-        // one process, then each runtime initializer in its order. They run
-        // after the `always` processes that arm first (`t0_decl_init_pids`).
-        decl_blocks.sort_by_key(|ib| {
-            Self::verilog_decl_block(&ib.stmt) != Some(super::VERILOG_DECL_INIT_MARKER)
-        });
-        for ib in decl_blocks {
-            let span = ib.stmt.span;
-            let StatementKind::SeqBlock { mut stmts, .. } = ib.stmt.kind else {
-                continue;
-            };
-            stmts.remove(0);
-            if stmts.is_empty() {
-                continue;
-            }
-            let pid = self.next_pid;
-            self.next_pid += 1;
-            if !ib.scope.is_empty() {
-                self.process_scope_hint.insert(pid, ib.scope);
-            }
-            self.process_origin
-                .insert(pid, (span, "declaration assignment"));
-            self.t0_decl_init_pids.insert(pid);
-            self.event_queue.schedule(0, pid, stmts.into_vec().into());
+        let late_statics = std::mem::take(&mut self.module.static_init_blocks);
+        if !late_statics.is_empty() {
+            self.exec_pre_time0_init_blocks(late_statics, true);
         }
         // §16.5/§16.14: declarative concurrent assertions exist before
         // Active processes run, including an initial clock's time-zero edge.

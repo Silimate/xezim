@@ -21,10 +21,6 @@ static SIM_DEBUG_ENABLED: AtomicBool = AtomicBool::new(false);
 /// `--dump-timescales`: print every module's timescale before the run starts.
 static DUMP_TIMESCALES: AtomicBool = AtomicBool::new(false);
 
-/// `-sv`: compile every source file as SystemVerilog, `.v` files included
-/// (see `Simulator::seal_verilog_decl_inits`).
-static SV_ALL_FILES: AtomicBool = AtomicBool::new(false);
-
 static DPI_LIB_PATHS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
 
 pub fn set_sim_debug(enabled: bool) {
@@ -39,18 +35,6 @@ pub fn set_dump_timescales(enabled: bool) {
 #[inline]
 pub(super) fn dump_timescales_enabled() -> bool {
     DUMP_TIMESCALES.load(Ordering::Relaxed)
-}
-
-/// `-sv`: read `.v` files as SystemVerilog too. Without it a `.v` file is
-/// Verilog (IEEE 1364-2005), where a variable declaration assignment is an
-/// `initial` assignment (§6.2.1), as in the reference simulator.
-pub fn set_sv_all_files(enabled: bool) {
-    SV_ALL_FILES.store(enabled, Ordering::Relaxed);
-}
-
-#[inline]
-pub(super) fn sv_all_files() -> bool {
-    SV_ALL_FILES.load(Ordering::Relaxed)
 }
 
 #[inline]

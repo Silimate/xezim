@@ -255,6 +255,8 @@ fn print_usage() {
         eprintln!("                   Also enabled by {}=1.", f.env);
     }
     eprintln!("  --verilog-2005-initializers  Run .v module variable declaration assignments at time zero.");
+    // silimate: the fork defaults to Verilog-2005 initializers for .v files
+    eprintln!("                   On by default; -sv turns it off.");
     eprintln!("  --keywords <ver> Keyword set outside `begin_keywords` regions (§22.14):");
     eprintln!("                   1364-1995 ... 1800-2023, each also with -noconfig.");
     eprintln!("                   Also XEZIM_KEYWORDS=<ver>.");
@@ -508,10 +510,10 @@ fn print_usage() {
     eprintln!("                   expr, T = toggle, F = fsm; U adds nothing");
     eprintln!("  -covworkdir <dir>, -covscope <name>, -covtest <name>  Write the results to");
     eprintln!("                   <dir>/<scope>/<test>/xezim_cov.json (cov_work/scope/test)");
-    eprintln!("  -sv              Read .v files as SystemVerilog too: a variable declaration");
-    eprintln!("                   assignment there (`reg clk = 0;`) sets the value before");
-    eprintln!("                   time 0 with no event (§6.8), instead of being a time-0");
-    eprintln!("                   `initial` assignment (IEEE 1364-2005 §6.2.1)");
+    eprintln!("  -sv              Read .v files as SystemVerilog too: turn off");
+    eprintln!("                   --verilog-2005-initializers, given before or after it, so a");
+    eprintln!("                   declaration assignment (`reg clk = 0;`) sets the value");
+    eprintln!("                   before time 0 with no event (§6.8)");
     eprintln!("  -mfcu, -quiet, -64, -batch, -nologo, +acc[=..], -access <spec>,");
     eprintln!("  +access+<spec>, -<step>args=.., -suppress <ids>, -nowarn <id>, +fcover,");
     eprintln!("  -sva, -assertdebug, -covoverwrite, -licqueue, -R,");
@@ -2373,6 +2375,9 @@ fn run_main() -> i32 {
     // valid -2017 code stays valid; pass `--sv2017` to opt back to the
     // older grammar where a new keyword or syntax form gets in the way.
     sv_parser::set_sv2023(true);
+    // silimate: the fork defaults to Verilog-2005 initializers for .v files
+    xezim_core::elaborate::set_verilog_2005_initializers(true);
+    // /silimate
 
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
@@ -4553,10 +4558,6 @@ suppressed but the explicit SDF annotation still applies."
                 // system functions as time-0 assignments (issue #26).
                 xezim::defer_static_syscall_inits(&_defs, &mut elab);
                 if let Some(ref out) = _output_file {
-                    // The language choice (`-sv`) is part of the design: a
-                    // `.v` file's declaration assignments become time-0
-                    // processes now, and the loaded artifact keeps them.
-                    xezim::compiler::Simulator::seal_verilog_decl_inits(&mut elab);
                     // Release the parsed AST, scope trees, and (unless
                     // `--keep-source-maps` was requested, #1838) preprocessed
                     // texts/line maps/adopted-lib records before streaming the

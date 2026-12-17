@@ -54,6 +54,8 @@ pub(crate) struct CompatArgs {
     pub dpi_ldflags: Vec<String>,
     /// Last valid seed in argument order and whether it came from a plusarg.
     pub rng_seed: Option<(String, bool)>,
+    // silimate: `-sv` was given, so `--verilog-2005-initializers` stays off
+    sv: bool,
 }
 
 impl CompatArgs {
@@ -223,13 +225,14 @@ pub(crate) fn handle_flag(
         return Ok(used);
     }
     match t {
-        // `-sv` reads `.v` files as SystemVerilog too: a variable declaration
-        // assignment in one sets the value before time 0 (IEEE 1800-2023
-        // §6.8) instead of assigning it at time 0 (IEEE 1364-2005 §6.2.1).
+        // silimate: `-sv` turns `--verilog-2005-initializers` off, given before or after it
         "-sv" => {
-            xezim::compiler::simulator::set_sv_all_files(true);
+            xezim_core::elaborate::set_verilog_2005_initializers(false);
+            cx.sv = true;
             Ok(1)
         }
+        "--verilog-2005-initializers" if cx.sv => Ok(1),
+        // /silimate
         // Every file already shares one compilation unit (macros and `$unit`
         // declarations carry across files), and there is no separate
         // optimizer, GUI or 32-bit mode.

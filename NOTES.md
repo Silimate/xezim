@@ -10,17 +10,6 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
-* Upstream regressions on main until upstream takes their fixes
-  (aionhw/xezim#2077): a design without an array of instances no longer
-  runs the instance-array member folding, which folded
-  `$root.top.s.e[0].a[0]` and same-named scopes onto the wrong storage
-  (aionhw/xezim#2081); a package parameter that a package re-exports with
-  `export *::*` reads its value in an importing module again, and a
-  package parameter used as an unpacked dimension is checked against an
-  assigned array's length again (core). Upstream #2078, which fixes the
-  class aggregate and struct-array constraint regressions, is
-  cherry-picked ahead of the next sync.
-
 * A design with a level-sensitive `always` block that writes nothing (an
   immediate assertion, a `$display`) takes the serial settle under
   `XEZIM_BSP_SETTLE=1`, the only settle that holds such a block until the
@@ -196,6 +185,9 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+- Evaluate Accellera UVM 2020.3.2 through its SystemVerilog functions,
+  factories, sequence methods and enumerations. Resolve package-qualified
+  typedefs and forward class references in virtual method signatures.
 - Keep property and sequence declarations in clocking blocks and use their declared clock (core #435, #2067).
 - Annotate SDF PORT, NETDELAY and DEVICE delays and report skipped constructs (core #438, #2072).
 - Resolve relative and absolute UPF names and support power-domain updates (core #436).

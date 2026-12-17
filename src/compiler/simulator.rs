@@ -3196,14 +3196,9 @@ pub struct Simulator {
     /// Pids of `initial` blocks that cannot suspend (no timing control,
     /// no blocking call); see `order_time0_processes`.
     t0_timing_free: HashSet<usize>,
-    /// Pids of `always` processes whose statement starts with an event
-    /// control: they wait there before any `initial` block runs (see
-    /// `order_time0_processes`).
-    t0_event_led: HashSet<usize>,
     /// The time-0 processes of the Verilog variable declaration assignments
     /// (`seal_verilog_decl_inits`).
     t0_decl_init_pids: HashSet<usize>,
-    /// Upstream time-0 event heads, kept beside the downstream event-led set.
     t0_event_heads: HashSet<usize>,
     /// Simple, leading always event controls armed before the t=0 settle.
     t0_structural_wait_heads: HashSet<usize>,
@@ -5466,7 +5461,6 @@ mod class_heap_lifetime_tests;
 #[cfg(test)]
 mod clocks_only_scan_tests;
 
-
 #[cfg(test)]
 mod signal_map_tests;
 
@@ -5510,3 +5504,4 @@ use sva_state::*;
 pub use vpi_entry::*;
 pub(crate) use word_ops::*;
 use write_tracking::*;
+

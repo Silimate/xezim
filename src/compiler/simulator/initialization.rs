@@ -6061,7 +6061,6 @@ impl Simulator {
             clock_generators: Vec::new(),
             clock_gen_src: Vec::new(),
             t0_timing_free: HashSet::default(),
-            t0_event_led: HashSet::default(),
             t0_decl_init_pids: HashSet::default(),
             t0_event_heads: HashSet::default(),
             t0_structural_wait_heads: HashSet::default(),

@@ -3176,7 +3176,7 @@ impl Simulator {
             } => {
                 if let TimingControl::Event(event) = control {
                     let sens = if matches!(event, EventControl::Star | EventControl::ParenStar) {
-                        self.star_sens_from_body(body, self.stmt_is_blocking(body))
+                        self.star_sens_from_body(body)
                     } else {
                         self.event_to_sens(event)
                     };
@@ -3222,7 +3222,7 @@ impl Simulator {
                                         },
                                         stmt.span,
                                     );
-                                    self.star_sens_from_body(&rest, self.stmt_is_blocking(&rest))
+                                    self.star_sens_from_body(&rest)
                                 } else {
                                     self.event_to_sens(event)
                                 };
@@ -3348,8 +3348,8 @@ impl Simulator {
     }
 
     /// §9.4.2.2 — the inferred sensitivity of `@*` / `@(*)`: every signal READ
-    /// by the statement it guards, minus, unless `suspends`, the ones that
-    /// statement writes.
+    /// by the statement it guards, minus the ones that statement writes (a
+    /// variable assigned by the block is not part of its own sensitivity).
     ///
     /// `event_to_sens` yields an EMPTY list for Star, and the process path
     /// then took the "just execute body" fallthrough — so an `always @(*)`
@@ -3357,16 +3357,7 @@ impl Simulator {
     /// combinational body (it re-runs and settles), but with any timing
     /// control in the body (`always @(*) begin #0; ... end`) it became an
     /// infinite delta-cycle loop that never let time advance.
-    ///
-    /// `suspends`: the statement runs as a process, which waits at `@*` only
-    /// between activations. Its own blocking writes happen while it runs and
-    /// cannot wake it (a waiter compares against its value at arm time), so
-    /// the whole §9.4.2.2 list applies, written variables included: the
-    /// nonblocking update of `always @(*) #10 clk <= ~clk;` lands after the
-    /// block re-arms and is what wakes it for the next half period. The
-    /// comb-settle path re-runs a block on any change of its inputs, its own
-    /// writes included, so for that path they stay out.
-    pub(super) fn star_sens_from_body(&self, body: &Statement, suspends: bool) -> Vec<Sensitivity> {
+    pub(super) fn star_sens_from_body(&self, body: &Statement) -> Vec<Sensitivity> {
         let mut reads: HashSet<String> = HashSet::default();
         let mut writes: HashSet<String> = HashSet::default();
         // Registration usually runs with the hint unset (the process body
@@ -3402,7 +3393,7 @@ impl Simulator {
             // §9.2.2.2.1: exclude reads of variables this block writes —
             // at MEMBER granularity too (same rule as the comb-entry path),
             // or the base fallback below would re-introduce the self-dep.
-            if !suspends && Self::self_written_read(r, &reads, &writes, &whole) {
+            if Self::self_written_read(r, &reads, &writes, &whole) {
                 continue;
             }
             // Prefer the instance-scoped name when one exists, mirroring the
@@ -4345,11 +4336,7 @@ impl Simulator {
                     // Not inside a class method: there the operands are
                     // reached through handles (`vif.data[0]`), which only
                     // the waiting process can evaluate.
-                    // A term that reads a member of an array element
-                    // (`@(sa[1].a)`, `@(sa[1].a ^ b)`) is one too
-                    // (`unpacked_elem_member_term`).
-                    let selects = (Self::event_expr_needs_value_wait(&ee.expr)
-                        || self.unpacked_elem_member_term(&ee.expr))
+                    let selects = Self::event_expr_needs_value_wait(&ee.expr)
                         && self.this_stack.last().copied().flatten().is_none()
                         && !self.event_member_of_class_handle(&ee.expr);
                     let value_expr = Self::peel_parens(&ee.expr);
@@ -5494,65 +5481,6 @@ impl Simulator {
         };
         idx.reverse();
         Some((h, idx))
-    }
-
-    /// §9.4.2, §7.2.1: whether event term `e` reads, anywhere in it, a
-    /// member of an element of a fixed-size unpacked array (`@(sa[1].a)`,
-    /// `@(posedge sa[i].in.clk)`, `@(m[1][0].hi[1])`, `@(sa[1].a ^ b)`). The
-    /// element is one signal, and a packed-struct member is some of its bits,
-    /// so like a select the term is an event on its value: it watches the
-    /// element the index names now, and fires only when the value moves.
-    /// Without this the member access collected no operand: a procedural
-    /// wait armed on nothing and never woke, and an `always` block on it
-    /// missed changes or woke on another member's.
-    pub(super) fn unpacked_elem_member_term(&self, e: &Expression) -> bool {
-        match &e.kind {
-            ExprKind::MemberAccess { expr, .. } => {
-                let mut base = &**expr;
-                while let ExprKind::Paren(x) | ExprKind::MemberAccess { expr: x, .. } = &base.kind
-                {
-                    base = x;
-                }
-                if let Some((h, idx)) = Self::index_chain(base) {
-                    let d = self.unpacked_dims_of(&self.resolve_hier_name(h));
-                    if d > 0 && idx.len() >= d {
-                        return true;
-                    }
-                }
-                self.unpacked_elem_member_term(expr)
-            }
-            ExprKind::NamedArg { expr: Some(x), .. }
-            | ExprKind::Paren(x)
-            | ExprKind::Unary { operand: x, .. } => self.unpacked_elem_member_term(x),
-            ExprKind::Index { expr, index } => {
-                self.unpacked_elem_member_term(expr) || self.unpacked_elem_member_term(index)
-            }
-            ExprKind::RangeSelect {
-                expr, left, right, ..
-            } => {
-                self.unpacked_elem_member_term(expr)
-                    || self.unpacked_elem_member_term(left)
-                    || self.unpacked_elem_member_term(right)
-            }
-            ExprKind::Binary { left, right, .. } => {
-                self.unpacked_elem_member_term(left) || self.unpacked_elem_member_term(right)
-            }
-            ExprKind::Conditional {
-                condition,
-                then_expr,
-                else_expr,
-            } => {
-                self.unpacked_elem_member_term(condition)
-                    || self.unpacked_elem_member_term(then_expr)
-                    || self.unpacked_elem_member_term(else_expr)
-            }
-            ExprKind::Call { args: parts, .. }
-            | ExprKind::SystemCall { args: parts, .. }
-            | ExprKind::Concatenation(parts) => {
-                parts.iter().any(|p| self.unpacked_elem_member_term(p))
-            }
-            _ => false,
-        }
     }
 
     /// Does `e` select an element of an unpacked array (at any depth)?

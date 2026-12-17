@@ -24,7 +24,7 @@ pub(super) struct DeferredReport {
     pub(super) class_context: Option<String>,
     /// §20.12: what an assertion control selects the assertion by.
     pub(super) ctl: CtlIdent,
-    // silimate: count a deferred assertion when its report matures, not when it is queued
+    // silimate: a deferred report counts in its instance's `assertion_instances` entry
     /// The assertion's `assert_insts` entry and kind tag (0 assert, 1 assume,
     /// 2 cover). Its outcome is counted there when the report matures; a
     /// flushed or killed report counts as no attempt (§16.4.2, §20.12).
@@ -456,28 +456,25 @@ pub(super) enum SvaOutcome {
     /// A vacuous success (§16.14.8), including an implication whose
     /// antecedent never matched or whose consequents all passed vacuously.
     Vacuous,
-    /// A failure, never vacuous: the reference simulator counts `not p` of a
-    /// failing `p` as a nonvacuous success, whatever made `p` fail.
     Fail,
 }
 
+// silimate: helpers for the fork's early `or` settle (`sva_known_nonvacuous`)
 impl SvaOutcome {
-    pub(super) fn holds(self) -> bool {
-        self != SvaOutcome::Fail
-    }
-
     pub(super) fn nonvacuous(self) -> bool {
         self != SvaOutcome::Vacuous
     }
 
-    pub(super) fn of(holds: bool, nonvacuous: bool) -> Self {
-        match (holds, nonvacuous) {
-            (true, true) => SvaOutcome::Pass,
-            (true, false) => SvaOutcome::Vacuous,
-            (false, _) => SvaOutcome::Fail,
+    /// A success, nonvacuous or not.
+    pub(super) fn held(nonvacuous: bool) -> Self {
+        if nonvacuous {
+            SvaOutcome::Pass
+        } else {
+            SvaOutcome::Vacuous
         }
     }
 }
+// /silimate
 
 /// Per-attempt evaluation state mirroring `SvaNode`.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]

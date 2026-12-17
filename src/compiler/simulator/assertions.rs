@@ -2193,11 +2193,11 @@ impl Simulator {
                     None
                 }
             }
-            // §16.14.8: `not p` succeeds when `p` fails, which is never
-            // vacuous; it fails when `p` holds, vacuously or not.
-            (SvaNode::Not(inner), SvaState::Not(ist)) => self
-                .sva_advance(inner, ist)
-                .map(|r| SvaOutcome::of(!r.holds(), r.nonvacuous())),
+            (SvaNode::Not(inner), SvaState::Not(ist)) => match self.sva_advance(inner, ist) {
+                Some(SvaOutcome::Fail) => Some(SvaOutcome::Pass),
+                Some(_) => Some(SvaOutcome::Fail),
+                None => None,
+            },
             (
                 SvaNode::Impl {
                     ante,
@@ -2362,8 +2362,6 @@ impl Simulator {
                     None
                 }
             }
-            // §16.14.8: `p and q` / `p or q` is nonvacuous iff `p` or `q`
-            // is.
             (SvaNode::And(na, nb), SvaState::And { a, b, ra, rb }) => {
                 if ra.is_none() {
                     *ra = self.sva_advance(na, a);
@@ -2371,12 +2369,17 @@ impl Simulator {
                 if rb.is_none() {
                     *rb = self.sva_advance(nb, b);
                 }
+                if *ra == Some(SvaOutcome::Fail) || *rb == Some(SvaOutcome::Fail) {
+                    return Some(SvaOutcome::Fail);
+                }
                 match (*ra, *rb) {
-                    (Some(x), Some(y)) => Some(SvaOutcome::of(
-                        x.holds() && y.holds(),
-                        x.nonvacuous() || y.nonvacuous(),
-                    )),
-                    (Some(x), None) | (None, Some(x)) if !x.holds() => Some(SvaOutcome::Fail),
+                    (Some(x), Some(y)) => {
+                        Some(if x == SvaOutcome::Vacuous && y == SvaOutcome::Vacuous {
+                            SvaOutcome::Vacuous
+                        } else {
+                            SvaOutcome::Pass
+                        })
+                    }
                     _ => None,
                 }
             }
@@ -2424,12 +2427,12 @@ impl Simulator {
                     // §16.14.8 would wait for the pending operand, whose later
                     // nonvacuous result could change the vacuity; the fork
                     // keeps the early settle on purpose.
-                    (Some(SvaOutcome::Vacuous), None) => {
-                        Some(SvaOutcome::of(true, Self::sva_known_nonvacuous(nb, b)))
-                    }
-                    (None, Some(SvaOutcome::Vacuous)) => {
-                        Some(SvaOutcome::of(true, Self::sva_known_nonvacuous(na, a)))
-                    }
+                    (Some(SvaOutcome::Vacuous), None) => Some(SvaOutcome::held(
+                        Self::sva_known_nonvacuous(nb, b),
+                    )),
+                    (None, Some(SvaOutcome::Vacuous)) => Some(SvaOutcome::held(
+                        Self::sva_known_nonvacuous(na, a),
+                    )),
                     _ => None,
                 }
             }

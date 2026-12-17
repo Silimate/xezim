@@ -786,6 +786,7 @@ pub extern "C" fn vpi_put_value(
         if sim.vpi_cb_mask != 0 {
             sim.vpi_notify_override(vpi_cb::CB_FORCE, Some(sig_id));
         }
+
         std::ptr::null_mut()
     })
     .unwrap_or(std::ptr::null_mut())

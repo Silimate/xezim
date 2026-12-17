@@ -57,7 +57,6 @@ impl Simulator {
         }
     }
 
-    // silimate: overlapping and whole drives of one output that mature together merge per bit
     /// §14.16.2: when synchronous drives of one output mature in the same
     /// time step, "the last value is the only value driven". Each drive is a
     /// nonblocking update of the bits it selects, or of the whole output, so
@@ -299,7 +298,6 @@ impl Simulator {
         }
         range
     }
-    // /silimate
 
     /// §14.3: the element signals (`net[i]`, with `i`) of clockvar net `net`
     /// when it is a one-dimensional unpacked array, which has no signal under
@@ -1129,7 +1127,7 @@ impl Simulator {
         self.imm_assert_count(i, kind, passed);
     }
 
-    // silimate: count a deferred assertion when its report matures, not when it is queued
+    // silimate: an immediate or deferred outcome also counts in its instance's `assertion_instances` entry
     /// Count one outcome of `assert_insts[i]`, an immediate or deferred
     /// assertion of kind tag `kind`, there and in its statement's
     /// `assertion_stats` entry.
@@ -1155,12 +1153,12 @@ impl Simulator {
     }
     // /silimate
 
-    /// §16.4: record a deferred assertion's outcome; its action block runs
+    /// §16.4: queue a deferred assertion's report; its action block runs
     /// when the report matures. Arguments of a subroutine-call action are
     /// evaluated now, as §16.4 requires. The outcome is counted only when
-    /// the report matures: a report flushed because its process resumed in
-    /// the same time slot (§16.4.2), superseded by a re-execution of its
-    /// `always_comb`, or killed (§20.12) is no attempt.
+    /// the report matures (`mature_deferred_asserts`): a report flushed
+    /// because its process resumed in the same time slot (§16.4.2), or
+    /// superseded by a re-execution of its `always_comb`, is no attempt.
     pub(super) fn queue_deferred_assert(
         &mut self,
         a: &crate::ast::stmt::AssertionStatement,
@@ -1173,7 +1171,7 @@ impl Simulator {
             crate::ast::stmt::AssertionKind::Assume => 1,
             crate::ast::stmt::AssertionKind::Cover => 2,
         };
-        // silimate: count a deferred assertion when its report matures, not when it is queued
+        // silimate: the report counts in its instance's `assertion_instances` entry
         let inst = self.imm_assert_inst(a, kind_tag);
         let key = self.assert_insts[inst].key;
         self.note_assert_label(key, label);
@@ -1191,13 +1189,8 @@ impl Simulator {
         };
         // A re-executed assertion of the same activation (an always_comb
         // evaluated twice in one slot) supersedes its earlier report.
-        // silimate: supersede by assertion instance, not by span and name hint
-        // The copies of a generate loop share the span, and the name hint
-        // can be just the block's label in all of them, so only the instance
-        // tells them apart. The hint can also differ between two executions
-        // of one copy, which must still supersede.
-        self.deferred_asserts.retain(|d| !(d.pid == pid && d.inst == inst));
-        // /silimate
+        self.deferred_asserts
+            .retain(|d| !(d.pid == pid && d.span == a.span && d.comb_scope == comb_scope));
         let action = if passed { &a.action } else { &a.else_action };
         let action = action.as_deref().map(|st| self.capture_deferred_action(st));
         // §16.3: a failure without an `else` clause calls `$error` (a cover
@@ -1274,12 +1267,11 @@ impl Simulator {
     pub(super) fn mature_deferred_asserts(&mut self) {
         let mut pending = std::mem::take(&mut self.deferred_asserts);
         pending.sort_by_key(|d| d.kind == crate::ast::stmt::DeferredAssertion::Final);
-        // silimate: count a deferred assertion when its report matures, not when it is queued
-        // The `#0` reports mature together in the Observed region and the
-        // `final` ones in the Postponed region, before any of their actions
-        // run (§16.4): each group is counted on reaching its region, so a
+        // §16.4: the `#0` reports mature together in the Observed region and
+        // the `final` ones in the Postponed region, before any of their
+        // actions run, so each group is counted on reaching its region and a
         // `$finish` in one report's action leaves the others counted. A
-        // region `$finish` kept the slot from reaching matures nothing.
+        // region a `$finish` kept the slot from reaching matures nothing.
         let at = pending
             .iter()
             .position(|d| d.kind == crate::ast::stmt::DeferredAssertion::Final)
@@ -1293,10 +1285,8 @@ impl Simulator {
             }
             self.run_deferred_actions(group);
         }
-        // /silimate
     }
 
-    // silimate: deferred assertion reports mature after the slot's leftover cbReadWriteSynch
     /// The pending `#0` reports alone (Observed region), counted before any
     /// of their actions run; the `final` ones wait for the Postponed region.
     pub(super) fn mature_deferred_observed(&mut self) {
@@ -1311,7 +1301,6 @@ impl Simulator {
         }
         self.run_deferred_actions(zero);
     }
-    // /silimate
 
     /// The actions of matured deferred reports (see `mature_deferred_asserts`).
     fn run_deferred_actions(&mut self, group: Vec<DeferredReport>) {

@@ -267,7 +267,6 @@ impl Simulator {
             .skip(skip)
             .map(|m| m.start_time)
             .collect();
-        // /silimate
         for start in starts {
             self.vpi_assert_fire(i, CB_STEP_SUCCESS, start);
         }

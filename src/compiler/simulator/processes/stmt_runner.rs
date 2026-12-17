@@ -2975,7 +2975,7 @@ impl Simulator {
                     }
                     let is_star = matches!(event, EventControl::Star | EventControl::ParenStar);
                     let sens = if is_star {
-                        self.star_sens_from_body(body, true)
+                        self.star_sens_from_body(body)
                     } else {
                         self.event_to_sens(event)
                     };
@@ -3019,7 +3019,7 @@ impl Simulator {
         }
         let is_star = matches!(event, EventControl::Star | EventControl::ParenStar);
         let sens = if is_star {
-            self.star_sens_from_body(body, true)
+            self.star_sens_from_body(body)
         } else {
             self.event_to_sens(event)
         };

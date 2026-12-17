@@ -3673,7 +3673,7 @@ impl Simulator {
                             }
                             None => {
                                 let sens = if is_star {
-                                    self.star_sens_from_body(tbody, true)
+                                    self.star_sens_from_body(tbody)
                                 } else {
                                     self.event_to_sens(event)
                                 };

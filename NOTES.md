@@ -50,6 +50,33 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   simulator's name for an unlabeled statement), kind, file and line, and the
   attempts, nonvacuous passes, vacuous passes, failures, disabled attempts and
   cover matches (§16.14.3). The summed `assertions` list is unchanged.
+* An unpacked array concatenation assigned to a queue or array reads each
+  operand before it evaluates the next, and evaluates each operand once
+  (§10.10, §11.3.2): `q = {bump().v, bump().v}` stores the value each call
+  left, `q = {get().data}` calls `get` once, `q = {q, f()}` calls `f` once,
+  and `q = {m[i++]}` advances `i` once. Braces around a queue or unpacked
+  array operand splice it (`q3 = {0, {q, 9}}`), in a class property's
+  initializer too. Other nested braces are one element, also when the
+  target is a selected queue (`rows[0] = {rows[0], {pc, insn}}` appends one
+  element, §10.10.3). Upstream's code fails the tests for the operand
+  order, the single evaluation, the splice and the selected queue.
+  (Silimate/xezim#336)
+* `get_randstate()` on an object saves the object's unfinished `dist`
+  schedules with its generator, so taking it doesn't restart them: the
+  object's next `randomize()` calls draw what they would have drawn, and
+  `set_randstate` with that string, on the object or on another, replays
+  them (§18.5.4, §18.14.2); upstream's restarted them. The string keeps its
+  plain form when no schedule is in progress. On an object that has no
+  stream of its own, `get_randstate()` returns the state of the stream it
+  would draw from, without drawing a number or giving the object a stream,
+  so taking it changes no later `$urandom` or `randomize()` result;
+  upstream's drew one.
+* A combinational block whose statement runs in the interpreter (one the
+  compiler declines) keeps the settle's deferral of continuous assignments
+  when it makes a blocking write (§4.5). Upstream's write cleared it, so the
+  continuous assignments after the block saw a writing process's writes
+  one at a time, values that never coexist, and expression coverage
+  counted them.
 * Code coverage leaves out what a constant condition rules out in an
   instance, as the reference simulator does: a `case` whose selector and
   items are constants, an `if` chain or `?:` on parameters, genvars or ports

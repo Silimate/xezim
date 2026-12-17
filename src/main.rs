@@ -255,6 +255,8 @@ fn print_usage() {
         eprintln!("                   Also enabled by {}=1.", f.env);
     }
     eprintln!("  --verilog-2005-initializers  Run .v module variable declaration assignments at time zero.");
+    eprintln!("                   -sv reads .v files as SystemVerilog, which this leaves alone.");
+    eprintln!("                   Also enabled by XEZIM_VERILOG_2005_INITIALIZERS=1.");
     eprintln!("  --keywords <ver> Keyword set outside `begin_keywords` regions (§22.14):");
     eprintln!("                   1364-1995 ... 1800-2023, each also with -noconfig.");
     eprintln!("                   Also XEZIM_KEYWORDS=<ver>.");
@@ -3424,6 +3426,14 @@ fn run_main() -> i32 {
         if !max_time_explicit {
             max_time = RUN_ALL_NS;
         }
+    }
+    // IEEE 1364-2005 §6.2.1: `.v` declaration assignments as time-0
+    // updates, unless `-sv` reads `.v` files as SystemVerilog too.
+    if env::var("XEZIM_VERILOG_2005_INITIALIZERS").is_ok_and(|v| v == "1") {
+        xezim_core::elaborate::set_verilog_2005_initializers(true);
+    }
+    if compat.sv {
+        xezim_core::elaborate::set_verilog_2005_initializers(false);
     }
     // `--sv2017`/`--sv2023`, or a `-sv*compat` flag here or in an args file.
     let sv2023_mode = sv_parser::is_sv2023();

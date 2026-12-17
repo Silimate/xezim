@@ -1087,6 +1087,10 @@ pub static ENV_VARS: &[(&str, &str)] = &[
         "JIT: shadow-verify the inline-bits mirror against Values",
     ),
     (
+        "XEZIM_VERILOG_2005_INITIALIZERS",
+        "Same as --verilog-2005-initializers: .v declaration assignments are time-0 updates (IEEE 1364-2005 §6.2.1; 1 enables)",
+    ),
+    (
         "XEZIM_VIRTUAL_NAME_MIN_CELLS",
         "Names: arrays of at least this many cells get virtual element names (default 257; 0 = all)",
     ),

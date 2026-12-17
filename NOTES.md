@@ -12,6 +12,10 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 - Accept version aliases, uncapped runs, compatibility defaults, and additional coverage and preprocessor options (#2055, #2056, #2058).
 - Add an experimental VUnit adapter for Verilog and SystemVerilog (#2073).
+- `XEZIM_VERILOG_2005_INITIALIZERS=1` is the same as
+  `--verilog-2005-initializers`, and `-sv` reads `.v` files as SystemVerilog,
+  so the switch leaves their declaration assignments alone (IEEE 1364-2005
+  §6.2.1, #1545).
 
 **Performance**
 

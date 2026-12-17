@@ -77,7 +77,7 @@ how to use them together, see the [user guide](user-guide.md).
 | `--relax-nul-bytes` | Read a NUL byte in the source as white space (§5.3), with a warning — for sources written against tools that accept it |
 | `--relax-cross-hier-item` | Accept a hierarchical reference as a cross item (`cross vif.mode, cp;`) and in `binsof(hier)` in a cross bin select (§19.6.1), with an implicit coverpoint (§19.6), with a warning — for sources written against tools that accept it |
 | `--relax-use-before-decl` | Accept a reference to module data before its declaration (§6.5), including in call arguments, with a warning naming the module and data |
-| `--verilog-2005-initializers` | Treat module variable declaration assignments in `.v` inputs as time-zero procedures (IEEE 1364-2005 §6.2.1). Without this flag, variable declaration initialization uses SystemVerilog semantics. |
+| `--verilog-2005-initializers` | Treat module variable declaration assignments in `.v` inputs as time-zero procedures (IEEE 1364-2005 §6.2.1). Without this flag, variable declaration initialization uses SystemVerilog semantics. `-sv` reads `.v` inputs as SystemVerilog, which this flag then leaves alone. A `--compile -o` artifact keeps the choice it was compiled with. Same as `XEZIM_VERILOG_2005_INITIALIZERS=1` |
 | `--keywords <ver>` | Keyword set outside `` `begin_keywords `` regions (§22.14): `1364-1995`, `1364-2001`, `1364-2005`, `1800-2005` … `1800-2023`, each also with `-noconfig`; an explicit region still wins |
 | `--no-config-keywords` | Read the ten configuration keywords (`instance`, `cell`, `use`, `library`, …) as names outside `` `begin_keywords `` regions |
 | `--error-exit` | Exit nonzero if any `$error` was reported (`$fatal` always does) |
@@ -133,6 +133,7 @@ unless noted.
 | `XEZIM_RELAX_USE_BEFORE_DECL=1` | Same as `--relax-use-before-decl` |
 | `XEZIM_KEYWORDS=<ver>` | Same as `--keywords <ver>` |
 | `XEZIM_NO_CONFIG_KEYWORDS=1` | Same as `--no-config-keywords` |
+| `XEZIM_VERILOG_2005_INITIALIZERS=1` | Same as `--verilog-2005-initializers` |
 | `XEZIM_PROFILE_REPORT=1` | Same as `--profile` |
 | `XEZIM_VERBOSE=1` | Same as `--verbose` (for scripts that grep `[PHASE]`/`[PROF]` lines without adding a flag) |
 | `XEZIM_CODE_COVERAGE=<kinds>` | Same as `--code-coverage=<kinds>`; the flag wins |
@@ -184,7 +185,8 @@ xezim -sv +define+UVM_NO_DPI+DEPTH=4 +incdir+tb+rtl -F files.f -work work \
 | `+cover`, `+cover=<letters>`, `-coverage` | Code coverage (`--code-coverage`): `s`, `b` and `t` select statement, branch and toggle coverage; the bare forms select all three. Other letters (`c`, `e`, `f`, `x`) are ignored with one warning |
 | `-coverage <types>` | Code coverage of the types listed: `all` (or `A`), or `B` (block: statement and branch), `T` (toggle), `U` (functional: covergroups and assertions, always collected), `E` (expression) and `F` (FSM) joined by `:`, in either case. xezim has no expression or FSM coverage, so `E` and `F` are ignored with one warning. The value is taken only when it is such a list and not a file; a `+cover=<letters>` wins |
 | `-covworkdir <dir>`, `-covscope <name>`, `-covtest <name>` | The results file goes in `<dir>/<scope>/<test>/xezim_cov.json` (defaults `cov_work`, `scope`, `test`), created if missing, instead of `./xezim_cov.json`. `XEZIM_COV_DB` still wins |
-| `-sv`, `-mfcu`, `-quiet`, `-64`, `-32`, `-batch`, `-nologo`, `+acc[=…]`, `-<step>args=…` (arguments for a separate optimization step), `-suppress <ids>`, `-nowarn <ids>`, `-access <spec>`, `+access+…`, `-licqueue`, `-R`, `-errormax <n>`, `-covoverwrite`, `+fcover`, `-sva`, `-assertdebug` | Accepted, no effect: SystemVerilog is always on, all files share one compilation unit, every object stays visible, assertions and covergroups are always evaluated, every run compiles its sources and replaces its results file, and no run stops on an error count |
+| `-sv` | SystemVerilog is always on. `-sv` also reads `.v` files as SystemVerilog, so `--verilog-2005-initializers` leaves their declaration assignments alone |
+| `-mfcu`, `-quiet`, `-64`, `-32`, `-batch`, `-nologo`, `+acc[=…]`, `-<step>args=…` (arguments for a separate optimization step), `-suppress <ids>`, `-nowarn <ids>`, `-access <spec>`, `+access+…`, `-licqueue`, `-R`, `-errormax <n>`, `-covoverwrite`, `+fcover`, `-sva`, `-assertdebug` | Accepted, no effect: all files share one compilation unit, every object stays visible, assertions and covergroups are always evaluated, every run compiles its sources and replaces its results file, and no run stops on an error count |
 | `-sfcu`, `-t <res>`, `-wlf <file>` | Accepted with a warning: xezim always uses one compilation unit and the finest precision declared in the design, and does not write that waveform file (`--fst` / `--wave` dump waveforms) |
 
 Where a spelling means something else in xezim, xezim's meaning is kept:

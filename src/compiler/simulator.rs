@@ -281,7 +281,8 @@ thread_local! {}
 // §11.5.1, §11.6.1: widen signed select labels and conditional arms.
 // §11.6.1: use the element width after all unpacked dimensions are indexed.
 // Downstream scheduling, coverage and collection behavior merged with the above.
-const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_31ad;
+// §23.3.1, §27.5: fold instance-array member paths only when an instance sits in one.
+const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_31b1;
 
 /// Rows of `Simulator::elem_struct_memo`: object class -> member -> (the
 /// specialization's value parameters, the struct laid out with them).

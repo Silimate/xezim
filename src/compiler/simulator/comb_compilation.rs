@@ -724,7 +724,6 @@ impl Simulator {
     pub(super) fn has_indexed_scopes(&self) -> bool {
         *self
             .indexed_scopes
-            // silimate: drop when upstream merges aionhw/xezim#2081
             .get_or_init(|| self.module.instances.iter().any(|i| i.path.contains('[')))
     }
 

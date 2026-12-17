@@ -2,6 +2,10 @@
 
 use super::*;
 
+/// An object variable's `dist` schedules: for each weight signature, the
+/// dealt item indices and the next slot. See `deal_dist_item`.
+pub(super) type DistSchedules = Vec<(u64, Vec<usize>, usize)>;
+
 /// A random stream (IEEE 1800-2023 §18.14 "Random stability").
 ///
 /// §18.14 requires every *object* and every *process* to own an independent,

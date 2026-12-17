@@ -4513,11 +4513,32 @@ impl Simulator {
     }
 
     /// §18.5.4, §18.13: the `dist` schedules of an object are dealt from its
-    /// stream, so they start over whenever the stream is seeded, captured or
-    /// restored. The draws that follow are then a function of that stream
-    /// state alone, and a reseed or `set_randstate` repeats them.
+    /// stream, so they start over whenever the stream is seeded. The draws
+    /// that follow are then a function of the seed alone, and a reseed
+    /// repeats them. `set_randstate` puts back the schedules its state holds.
     fn restart_dist_schedules(&mut self, handle: usize) {
         self.dist_decks.remove_owner(handle, |_, _| {});
+    }
+
+    /// §18.13.4, §18.14.2: an object's random state, as `get_randstate`
+    /// returns it. That is the stream the object draws from (the calling
+    /// process's while it has none of its own) and its unfinished `dist`
+    /// schedules, which the stream alone cannot reproduce. Taking it draws
+    /// nothing. Without schedules it is the stream's 16 hex digits.
+    fn object_randstate(&mut self, handle: usize) -> String {
+        let rng = self
+            .obj_rng
+            .get(&handle)
+            .copied()
+            .unwrap_or_else(|| *self.cur_rng());
+        let state = rng.to_state_string();
+        // By variable name, so the same state gives the same string.
+        let schedules: BTreeMap<_, _> = self.dist_decks.owned(handle).collect();
+        if schedules.is_empty() {
+            return state;
+        }
+        let json = serde_json::to_string(&schedules).expect("dist schedules serialize");
+        format!("{state}:dist1:{json}")
     }
 
     /// §18.14 `srandom` / `get_randstate` / `set_randstate` on a *process*
@@ -4557,30 +4578,22 @@ impl Simulator {
                 }
                 Some(Value::zero(32))
             }
-            // §18.14.2: serialise the stream state. The stream must exist from
-            // now on (otherwise there would be nothing for set_randstate to
-            // restore), so materialise it lazily off the default RNG.
+            // §18.13.4: a copy of the object's state. Taking it changes
+            // nothing the object draws next.
+            "get_randstate" if !is_process => Some(Value::from_string(&self.object_randstate(key))),
+            // §18.14.2: serialise a process's stream state. The stream must
+            // exist from now on (otherwise there would be nothing for
+            // set_randstate to restore), so materialise it lazily off the
+            // default RNG.
             "get_randstate" => {
-                let existing = if is_process {
-                    self.proc_rng.get(&key).copied()
-                } else {
-                    self.obj_rng.get(&key).copied()
-                };
-                let s = match existing {
+                let s = match self.proc_rng.get(&key).copied() {
                     Some(s) => s,
                     None => {
                         let fresh = SvRng::from_seed(rand::RngCore::next_u64(&mut self.rng));
-                        if is_process {
-                            self.proc_rng.insert(key, fresh);
-                        } else {
-                            self.obj_rng.insert(key, fresh);
-                        }
+                        self.proc_rng.insert(key, fresh);
                         fresh
                     }
                 };
-                if !is_process {
-                    self.restart_dist_schedules(key);
-                }
                 Some(Value::from_string(&s.to_state_string()))
             }
             // §18.14.2: restore a previously captured state — the stream then
@@ -4590,12 +4603,28 @@ impl Simulator {
                     .first()
                     .map(|a| self.eval_expr(a).to_sv_string())
                     .unwrap_or_default();
-                let s = SvRng::from_state_string(&st);
+                // An object's state carries its `dist` schedules after the
+                // stream (see `object_randstate`).
+                let (state, schedules) = st
+                    .split_once(":dist1:")
+                    .filter(|(state, _)| {
+                        state.len() == 16 && state.bytes().all(|b| b.is_ascii_hexdigit())
+                    })
+                    .and_then(|(state, json)| {
+                        let schedules: BTreeMap<String, DistSchedules> =
+                            serde_json::from_str(json).ok()?;
+                        Some((state, schedules))
+                    })
+                    .unwrap_or_else(|| (st.as_str(), BTreeMap::new()));
+                let s = SvRng::from_state_string(state);
                 if is_process {
                     self.proc_rng.insert(key, s);
                 } else {
                     self.obj_rng.insert(key, s);
                     self.restart_dist_schedules(key);
+                    for (name, deals) in schedules {
+                        self.dist_decks.insert((key, name), deals);
+                    }
                 }
                 Some(Value::zero(32))
             }

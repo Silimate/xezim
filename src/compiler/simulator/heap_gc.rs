@@ -180,6 +180,15 @@ impl<V> ClassSlotMap<V> {
         self.slots.get_mut(key)
     }
 
+    /// The slots of `owner`, by name.
+    pub(super) fn owned(&self, owner: usize) -> impl Iterator<Item = (&str, &V)> {
+        let names = self.names.get(&owner).into_iter().flatten();
+        names.filter_map(move |name| {
+            let value = self.slots.get(&(owner, name.clone()))?;
+            Some((name.as_str(), value))
+        })
+    }
+
     pub(super) fn iter_mut(&mut self) -> impl Iterator<Item = (&(usize, String), &mut V)> {
         self.slots.iter_mut()
     }

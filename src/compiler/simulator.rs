@@ -2344,7 +2344,7 @@ pub struct Simulator {
     /// §18.5.4/§18.10 dist schedules, keyed by (instance handle, variable):
     /// one (weight signature, item schedule, next slot) per weight set. See
     /// `pick_dist_value`.
-    dist_decks: heap_gc::ClassSlotMap<Vec<(u64, Vec<usize>, usize)>>,
+    dist_decks: heap_gc::ClassSlotMap<DistSchedules>,
     /// Built-in semaphores (handle -> current count)
     semaphores: HashMap<usize, i64>,
     /// §8.30: Built-in `std::weak_reference#(T)` instances (wr_handle -> referent_handle; 0 = cleared/null).
@@ -2821,8 +2821,8 @@ pub struct Simulator {
     /// scheduling order of the other threads.
     proc_rng: HashMap<usize, SvRng>,
     /// §18.14.1/§18.14.2 per-OBJECT random stream, keyed by class handle.
-    /// Populated lazily by `obj.srandom(seed)` / `obj.set_randstate(s)` /
-    /// `obj.get_randstate()`; `randomize()` on such an object draws from it, so
+    /// Populated lazily by `obj.srandom(seed)` / `obj.set_randstate(s)`;
+    /// `randomize()` on such an object draws from it, so
     /// the object's sequence is unaffected by any thread reseeding and vice
     /// versa.
     obj_rng: HashMap<usize, SvRng>,

@@ -26,6 +26,11 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+- Keep an object's later `randomize()` results unchanged by a
+  `get_randstate()` call, which no longer restarts the object's `dist`
+  schedules or gives an unseeded object a stream of its own. The state string
+  carries the unfinished schedules, so `set_randstate()` replays them
+  (§18.13.4, §18.13.5, #2105).
 - Apply default distribution weights to values outside the listed ranges,
   including unsigned 64-bit properties (core #457, #2088).
 - Apply pull strength to strong values passed by resistive MOS switches

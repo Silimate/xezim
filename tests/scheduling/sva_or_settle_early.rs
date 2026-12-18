@@ -89,26 +89,23 @@ fn want(runs: &[(&str, &[u32])]) -> Vec<String> {
     want
 }
 
-/// By default each attempt from an edge where `a` is 1 waits for the
-/// pending operand: in `later` it succeeds nonvacuously at 15 (from 5) and
-/// vacuously at 35 (from 25), in `known` nonvacuously at the next edge, and
-/// in `open` it is never reported. The attempts from 15 and 35 are vacuous
-/// at once.
+// silimate: the fork turns --sva-or-settle-early on by default
+/// The fork turns the option on by default: a run without it settles each
+/// attempt at its first edge, as a run with the option does.
 #[test]
-fn or_waits_for_a_pending_operand_by_default() {
+fn or_settles_beside_a_pending_operand_by_default() {
     assert_eq!(
         run("off", &[], &[]),
         want(&[
-            ("nv_later", &[15]),
-            ("all_later", &[15, 15, 35, 35]),
-            ("c_later", &[15]),
-            ("all_open", &[15, 35]),
-            ("nv_known", &[15, 35]),
-            ("all_known", &[15, 15, 35, 35]),
-            ("c_known", &[15, 35]),
+            ("all_later", &[5, 15, 25, 35]),
+            ("all_open", &[5, 15, 25, 35]),
+            ("nv_known", &[5, 25]),
+            ("all_known", &[5, 15, 25, 35]),
+            ("c_known", &[5, 25]),
         ])
     );
 }
+// /silimate
 
 /// With the option every attempt settles at its first edge: in `later` and
 /// `open` as a vacuous success, as the pending antecedent has not matched,

@@ -48,13 +48,15 @@ fn run(name: &str, flags: &[&str], env: &[(&str, &str)]) -> String {
     text
 }
 
-/// Default: `ta`'s `initial` runs before `tb`'s `always` has armed, so `tb`
-/// misses the time-0 change of `ta.go`.
+// silimate: the fork turns --time0-arm-all-roots-first on by default
+/// The fork turns the option on by default: `tb`'s `always @(ta.go)` arms
+/// before `ta`'s `initial` writes it, as with the flag.
 #[test]
-fn later_top_misses_earlier_tops_time0_write_by_default() {
+fn later_top_sees_earlier_tops_time0_write_by_default() {
     let text = run("default", &[], &[]);
-    assert!(text.contains("seen=0"), "{text}");
+    assert!(text.contains("seen=1"), "{text}");
 }
+// /silimate
 
 /// The flag arms `tb`'s `always @(ta.go)` before `ta`'s `initial` writes it.
 #[test]

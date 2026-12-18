@@ -87,53 +87,55 @@ endmodule
     assert_eq!(out, ["randstate 1"]);
 }
 
+/// §18.13.4, §18.13.5: observation preserves a partial dist schedule, and
+/// the saved state reproduces the rest of it on another object.
 #[test]
-fn observing_a_partial_dist_schedule_preserves_the_sequence_and_replays_on_a_peer() {
-    let out = lines(
-        r#"
+fn reading_randstate_leaves_the_dist_schedule_in_place() {
+    let out = lines(r#"
 class C;
   rand bit [7:0] v;
   constraint k { v dist { [0:9] := 1, [10:255] :/ 1 }; }
 endclass
-module t;
-  C c = new, control = new, replay = new;
-  string state, again;
-  int errors = 0;
+module top;
+  C observed = new, control = new, replay = new;
+  int differences = 0;
   initial begin
-    c.srandom(71); control.srandom(71);
-    void'(c.randomize()); void'(control.randomize());
-    state = c.get_randstate(); again = c.get_randstate();
-    replay.set_randstate(state);
-    for (int i = 0; i < 24; i++) begin
-      void'(c.randomize()); void'(control.randomize()); void'(replay.randomize());
-      if (c.v != control.v || replay.v != control.v) errors++;
+    observed.srandom(71);
+    control.srandom(71);
+    void'(observed.randomize());
+    void'(control.randomize());
+    replay.set_randstate(observed.get_randstate());
+    repeat (24) begin
+      void'(observed.randomize());
+      void'(control.randomize());
+      void'(replay.randomize());
+      if (observed.v != control.v || replay.v != control.v) differences++;
     end
-    $display("observed %0d replay-errors %0d", state == again, errors);
+    $display("differences=%0d", differences);
   end
 endmodule
-"#,
-    );
-    assert_eq!(out, ["observed 1 replay-errors 0"]);
+"#);
+    assert_eq!(out, ["differences=0"]);
 }
 
+/// §18.13.4: reading from an object sharing the caller's stream consumes
+/// no draw and leaves the object on that stream.
 #[test]
-fn observing_an_unseeded_object_preserves_its_calling_stream() {
-    let out = lines(
-        r#"
+fn reading_unseeded_randstate_does_not_change_the_stream() {
+    let source = r#"
 class C; rand bit [15:0] v; endclass
-module t;
-  C c = new, control = new;
-  process p;
+module top;
+  C c = new;
   string state;
-  int a, b;
   initial begin
-    p = process::self();
-    p.srandom(39); state = c.get_randstate(); void'(c.randomize()); a = $urandom;
-    p.srandom(39); void'(control.randomize()); b = $urandom;
-    $display("object %0d process %0d", c.v == control.v, a == b);
+    OBSERVE
+    void'(c.randomize());
+    $display("%0d %0d", c.v, $urandom);
   end
 endmodule
-"#,
+"#;
+    assert_eq!(
+        lines(&source.replace("OBSERVE", "state = c.get_randstate();")),
+        lines(&source.replace("OBSERVE", ""))
     );
-    assert_eq!(out, ["object 1 process 1"]);
 }

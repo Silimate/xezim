@@ -12,17 +12,6 @@ enum FlatPathDims<'a> {
     },
 }
 
-/// Owned contents of an associative operand before another operand or a
-/// destination write can change its source.
-pub(super) struct AssocElement {
-    string_keys: bool,
-    width: Option<u32>,
-    entries: Vec<(String, Value)>,
-    default: Option<Expression>,
-    class_default: Option<Value>,
-    table: Option<super::assoc_store::AssocTable>,
-}
-
 impl Simulator {
     /// Spread a whole-value pattern over a fixed unpacked array property.
     /// Per-instance array elements live under an instance-scoped storage name,
@@ -1195,6 +1184,9 @@ impl Simulator {
                 true
             }
             ExprKind::Concatenation(exprs) if !is_assoc => {
+                if self.assign_fixed_rows_concat(name, exprs) {
+                    return true;
+                }
                 if self.assign_struct_concat(name, exprs.iter().collect()) {
                     return true;
                 }
@@ -1443,27 +1435,6 @@ impl Simulator {
         self.is_associative_array(&name).then_some(name)
     }
 
-    pub(super) fn read_assoc_element(&self, src: &str) -> AssocElement {
-        // §7.9.9: a member leaf such as src[k].x belongs to the entry too.
-        let entries = self
-            .signals
-            .keys_with_elem_prefix(&format!("{src}["))
-            .into_iter()
-            .filter_map(|key| {
-                let value = self.signals.get(&key)?.clone();
-                Some((key[src.len()..].to_string(), value))
-            })
-            .collect();
-        AssocElement {
-            string_keys: self.is_string_keyed_array(src),
-            width: self.module.assoc_elem_widths.get(src).copied(),
-            entries,
-            default: self.module.assoc_defaults.get(src).cloned(),
-            class_default: self.class_assoc_defaults.get(src).cloned(),
-            table: self.assoc_tables.get(src).cloned(),
-        }
-    }
-
     pub(super) fn copy_assoc_entries(&mut self, dst: &str, src: &str) {
         self.assoc_clear(dst, true);
         // Propagate key/element metadata onto `dst` when `dst` is a snapshot/nested element.
@@ -1700,63 +1671,6 @@ impl Simulator {
             if !(self.has_extra_class_colls && self.parse_class_extra_coll(&dk).is_some()) {
                 class_metadata!(self.module.arrays, insert(dk, v));
             }
-        }
-        if sig_any || table_any {
-            self.mark_struct_coll_owner_present(dst);
-        }
-    }
-
-    fn write_assoc_entries(&mut self, dst: &str, snapshot: AssocElement) {
-        self.assoc_clear(dst, true);
-        let entries: Vec<_> = snapshot
-            .entries
-            .into_iter()
-            .map(|(suffix, value)| (format!("{dst}{suffix}"), value))
-            .collect();
-        let sig_any = !entries.is_empty();
-        // §7.4.5: each copied row is a collection of its own; create it as
-        // declared (creating empties it, so before its cells land).
-        for (k, _) in &entries {
-            if let Some(row) = k.strip_suffix(".size")
-                && self.is_declared_row(row)
-            {
-                self.ensure_row(row);
-            }
-        }
-        for (k, v) in entries {
-            self.signals.insert(k, v);
-        }
-        if let Some(d) = snapshot.default {
-            self.module.assoc_defaults.insert(dst.to_string(), d);
-        }
-        if let Some(d) = snapshot.class_default {
-            self.class_assoc_defaults.insert(dst.to_string(), d);
-        }
-        let mut table_any = false;
-        if let Some(src_table) = snapshot.table {
-            let mut dst_entries = std::collections::BTreeMap::new();
-            table_any = !src_table.entries.is_empty();
-            for (ak, entry) in src_table.entries {
-                match entry {
-                    super::assoc_store::AssocEntry::Scalar(v) => {
-                        dst_entries.insert(ak, super::assoc_store::AssocEntry::Scalar(v));
-                    }
-                    super::assoc_store::AssocEntry::Compound(_) => {
-                        let dst_prefix = format!("{dst}[{}]", ak.to_canon_string());
-                        if !self.signals.contains_key(&dst_prefix) {
-                            self.signals.insert(dst_prefix.clone(), Value::zero(1));
-                        }
-                        dst_entries.insert(ak, super::assoc_store::AssocEntry::Compound(dst_prefix));
-                    }
-                }
-            }
-            self.assoc_tables.insert(
-                dst.to_string(),
-                super::assoc_store::AssocTable {
-                    entries: dst_entries,
-                    evaluated_default: src_table.evaluated_default,
-                },
-            );
         }
         if sig_any || table_any {
             self.mark_struct_coll_owner_present(dst);
@@ -4221,16 +4135,6 @@ impl Simulator {
         self.copy_assoc_entries(elem, src);
     }
 
-    pub(super) fn write_assoc_element(&mut self, elem: &str, snapshot: AssocElement) {
-        self.module
-            .associative_arrays
-            .insert(elem.to_string(), snapshot.string_keys);
-        if let Some(width) = snapshot.width {
-            self.module.assoc_elem_widths.insert(elem.to_string(), width);
-        }
-        self.write_assoc_entries(elem, snapshot);
-    }
-
     /// §7.2.1: copy the unpacked struct class property `key` of object `h`
     /// (`prop`, or a nested `prop.inner`) onto the flat struct storage `dst`
     /// member by member: a leaf from the object's cell, each element of a
@@ -5261,12 +5165,7 @@ impl Simulator {
         elem_type: Option<DataType>,
     ) {
         let width = self.array_bounds_opt(scoped_q).map_or(32, |a| a.2);
-        // silimate: a row operand of a queue whose element type is a typedef'd
-        // fixed-size array stays one element (§10.10)
-        let expand_rows = self.concat_has_non_array_elements(scoped_q)
-            && !elem_type
-                .as_ref()
-                .is_some_and(|dt| self.concat_element_type_is_array(dt));
+        let expand_rows = self.concat_has_non_array_elements(scoped_q);
         self.store_queue_literal(scoped_q, init, elem_type.as_ref(), width, expand_rows);
     }
 
@@ -5278,6 +5177,11 @@ impl Simulator {
         w: u32,
         expand_rows: bool,
     ) {
+        if let ExprKind::Concatenation(parts) = &Self::unparen(init).kind
+            && self.assign_fixed_rows_concat(scoped_q, parts)
+        {
+            return;
+        }
         // §7.10.1: both the pattern form `'{1,2,3}` and the queue
         // concatenation form `{1,2,3}` initialize element-wise.
         let vals: Vec<Value> = match (&self.unpacked_pattern(init).kind, elem_type) {
@@ -5326,15 +5230,8 @@ impl Simulator {
                 }
                 vals
             }
-            // silimate: braces around a queue operand splice it here too (§10.10.3)
             (ExprKind::Concatenation(parts), _) => {
-                let mut operands = Vec::with_capacity(parts.len());
-                if expand_rows {
-                    self.splice_array_braces(parts, &mut operands);
-                } else {
-                    operands.extend(parts);
-                }
-                self.unpacked_concat_operand_values(operands, expand_rows, None)
+                self.unpacked_concat_operand_values(parts.iter().collect(), expand_rows, None)
             }
             _ => return,
         };
@@ -7917,6 +7814,93 @@ impl Simulator {
             _ => vec![false; dims.len()],
         };
         Some((dims, descending))
+    }
+
+    /// §10.10, §7.10.4: a fixed array matching the destination's element is
+    /// one row. A collection of such rows contributes each row in order.
+    /// Snapshot all cells before changing the destination, including for
+    /// `q = {q, row}`.
+    pub(super) fn assign_fixed_rows_concat(&mut self, dest: &str, parts: &[Expression]) -> bool {
+        let Some((shape, descending)) = self.coll_fixed_row_dims(dest) else {
+            return false;
+        };
+        if self.is_associative_array(dest)
+            || self.queue_elem_struct(dest).is_some()
+            || parts.iter().any(|p| {
+                !matches!(
+                    Self::unparen(p).kind,
+                    ExprKind::Ident(_) | ExprKind::MemberAccess { .. } | ExprKind::Index { .. }
+                )
+            })
+        {
+            return false;
+        }
+        let dest_suffix = Self::fixed_row_suffixes(&shape, &descending);
+        let cells = dest_suffix.len();
+        let mut rows = Vec::new();
+        for part in parts {
+            let part = Self::unparen(part);
+            let part_rows = if let Some(source) = self.array_operand_name(part)
+                && self.has_dynamic_array(&source)
+                && let Some((dims, desc)) = self.coll_fixed_row_dims(&source)
+                && dims.len() == shape.len()
+                && dims
+                    .iter()
+                    .zip(&shape)
+                    .all(|(&(a, b), &(c, d))| b - a == d - c)
+            {
+                let suffixes = Self::fixed_row_suffixes(&dims, &desc);
+                let mut result = Vec::new();
+                for i in 0..self.get_queue_size(&source) {
+                    let base = format!("{source}[{i}]");
+                    result.push(self.concat_fixed_row_values(&base, &suffixes));
+                }
+                Some(result)
+            } else if let Some((source, suffixes, _)) = self.nd_array_operand(part)
+                && let Some(rank) = suffixes.first().and_then(|s| Self::select_count(s))
+                && ((rank == shape.len() && suffixes.len() == cells)
+                    || (rank == shape.len() + 1 && suffixes.len() % cells == 0))
+            {
+                Some(
+                    suffixes
+                        .chunks_exact(cells)
+                        .map(|row| self.concat_fixed_row_values(&source, row))
+                        .collect(),
+                )
+            } else {
+                None
+            };
+            let Some(part_rows) = part_rows else {
+                crate::log_eprintln(
+                    "[xezim][warning] array concatenation operand does not match the collection's row type (IEEE 1800-2023 §10.10)",
+                );
+                return true;
+            };
+            rows.extend(part_rows);
+        }
+        let count = self.bounded_write_len(dest, rows.len());
+        self.set_queue_size(dest, count as u64);
+        for (i, row) in rows.into_iter().take(count).enumerate() {
+            for (suffix, value) in dest_suffix.iter().zip(row) {
+                let fitted = self.fit_queue_push_elem(dest, value);
+                let key = format!("{dest}[{i}]{suffix}");
+                self.write_pattern_leaf(&key, fitted);
+            }
+        }
+        true
+    }
+
+    fn concat_fixed_row_values(&self, source: &str, suffixes: &[String]) -> Vec<Value> {
+        let width = self
+            .array_bounds_opt(source)
+            .map_or(32, |(_, _, width)| width);
+        suffixes
+            .iter()
+            .map(|suffix| {
+                self.get_local_or_signal(&format!("{source}{suffix}"))
+                    .unwrap_or_else(|| Value::new(width))
+            })
+            .collect()
     }
 
     /// §7.4.5, §10.9.1: one item of a pattern written to a whole queue,

@@ -1098,6 +1098,7 @@ impl Simulator {
                     *lvalue = Expression::new(
                         ExprKind::Ident(HierarchicalIdentifier {
                             root: None,
+                            module_scoped: false,
                             path: vec![crate::ast::expr::HierPathSegment {
                                 name: crate::ast::Identifier {
                                     name: q.clone(),
@@ -1284,9 +1285,7 @@ impl Simulator {
     /// shows up in enum encodings.
     pub(super) fn const_expr_u64(e: &Expression, params: &HashMap<String, Value>) -> Option<u64> {
         match &e.kind {
-            ExprKind::Number(NumberLiteral::Integer {
-                size,
-                signed,
+            ExprKind::Number(num @ NumberLiteral::Integer {
                 base,
                 value,
                 cached_val,
@@ -1298,7 +1297,10 @@ impl Simulator {
                     NumberBase::Hex => 16,
                     NumberBase::Decimal => 10,
                 };
-                let w = size.unwrap_or_else(|| Value::unsized_integer_width(value, r, *signed));
+                // §5.7.1 self-determined literal width from the shared oracle
+                // (Part 3.2 ConstEnv consolidation) — identical to
+                // `Value::unsized_integer_width` for unsized literals.
+                let w = super::elaborate::number_literal_width(num);
                 if let Some((vb, xz, cw)) = cached_val.get() {
                     if cw == w {
                         return Value::from_inline(vb, xz, w).to_u64();
@@ -1747,6 +1749,7 @@ impl Simulator {
             Expression::new(
                 ExprKind::Ident(HierarchicalIdentifier {
                     root: None,
+                    module_scoped: false,
                     path: vec![HierPathSegment {
                         name: crate::ast::Identifier {
                             name: name.to_string(),
@@ -3078,6 +3081,7 @@ impl Simulator {
                 Expression::new(
                     ExprKind::Ident(crate::ast::expr::HierarchicalIdentifier {
                         root: None,
+                        module_scoped: false,
                         path: vec![crate::ast::expr::HierPathSegment {
                             name: crate::ast::Identifier {
                                 name: nm.to_string(),
@@ -5484,6 +5488,7 @@ impl Simulator {
             may_bind_static_vif: true,
             static_vif_array_names: HashSet::default(),
             recv_call_memo: Vec::new(),
+            let_call_chain: Vec::new(),
             vif_tokens_stored: false,
             tb_cache: task_suspend::CycleMemo::default(),
             ts: task_suspend::TsState::default(),
@@ -5573,6 +5578,8 @@ impl Simulator {
             queue_frame_saves: Vec::new(),
             mailboxes: HashMap::default(),
             mbx_msg_seq: 0,
+            typed_mailboxes: HashSet::default(),
+            mbx_msg_kinds: HashMap::default(),
             mbx_free_ids: Vec::new(),
             mbx_patterns: HashMap::default(),
             mailbox_bound: HashMap::default(),
@@ -6441,8 +6448,8 @@ impl Simulator {
             vpi_puts: BTreeMap::new(),
             vpi_put_targets: BTreeSet::new(),
             vpi_put_seq: 0,
+            vpi_committing_put_batch: false,
             stdout_unsynced: false,
-            vpi_self_ptr: std::ptr::null_mut(),
             file_handles: HashMap::default(),
             checkpoint_ops: Vec::new(),
             checkpoint_requested,
@@ -6708,14 +6715,11 @@ impl Simulator {
         let vpi_paths = configured_vpi_libs();
         if !vpi_paths.is_empty() {
             let self_ptr = &mut sim as *mut Simulator;
-            ACTIVE_SIMULATOR.with(|cell| cell.set(self_ptr));
-            let prev_global =
-                GLOBAL_ACTIVE_SIMULATOR.swap(self_ptr, std::sync::atomic::Ordering::AcqRel);
+            let active_sim = ActiveSimGuard::enter(self_ptr);
             let mut libs = std::mem::take(&mut sim.dpi_libraries);
             vpi_run_startup_routines(&mut libs, &vpi_paths);
             sim.dpi_libraries = libs;
-            ACTIVE_SIMULATOR.with(|cell| cell.set(std::ptr::null_mut()));
-            GLOBAL_ACTIVE_SIMULATOR.store(prev_global, std::sync::atomic::Ordering::Release);
+            drop(active_sim);
         }
         sim
     }
@@ -6774,41 +6778,30 @@ impl Simulator {
         self.prepared_comb_cache_path = path;
     }
 
-    /// Store the full CLI invocation (binary name + args + plusargs)
-    /// for `vpi_get_vlog_info` to hand back to VPI/DPI callers. The strings
-    /// are duplicated into `CString`s so the raw `*mut c_char` pointers in
-    /// `vpi_argv` remain valid for the simulator's lifetime across multiple
-    /// argument query calls.
+    /// Store NUL-terminated writable argument buffers for the VPI `argv`.
+    /// They stay allocated until the next call to `set_args`.
     pub fn set_args(&mut self, argv: &[String]) {
-        self.vpi_arg_cstrings.clear();
         self.vpi_argv.clear();
-        // Empty argv still needs at least argv[0] = "xezim" so VPI/DPI
-        // tool-info queries (which read product + argv[0]) don't blow
-        // up. If the caller passed an empty list we still want a
-        // sensible default.
+        self.vpi_arg_cstrings.clear();
         if argv.is_empty() {
-            let c = CString::new("xezim").unwrap_or_default();
-            self.vpi_argv.push(c.as_ptr() as *mut libc::c_char);
-            self.vpi_arg_cstrings.push(c);
-            sim_dbg_eprintln!("[VPI] set_args: defaulted to ['xezim']");
-            return;
+            self.vpi_arg_cstrings.push(b"xezim\0".to_vec());
+        } else {
+            self.vpi_arg_cstrings.extend(argv.iter().map(|arg| {
+                let mut bytes = arg
+                    .as_bytes()
+                    .split(|&c| c == 0)
+                    .next()
+                    .unwrap_or_default()
+                    .to_vec();
+                bytes.push(0);
+                bytes
+            }));
         }
-        for s in argv {
-            match CString::new(s.as_str()) {
-                Ok(c) => {
-                    self.vpi_argv.push(c.as_ptr() as *mut libc::c_char);
-                    self.vpi_arg_cstrings.push(c);
-                }
-                Err(_) => {
-                    // Embedded NUL — replace with empty string and push
-                    // a copy with the NUL truncated.
-                    let truncated = s.split('\0').next().unwrap_or("");
-                    let c = CString::new(truncated).unwrap_or_default();
-                    self.vpi_argv.push(c.as_ptr() as *mut libc::c_char);
-                    self.vpi_arg_cstrings.push(c);
-                }
-            }
-        }
+        self.vpi_argv.extend(
+            self.vpi_arg_cstrings
+                .iter_mut()
+                .map(|arg| arg.as_mut_ptr().cast::<libc::c_char>()),
+        );
         sim_dbg_eprintln!(
             "[VPI] set_args: {} entries (argv0={:?})",
             self.vpi_argv.len(),

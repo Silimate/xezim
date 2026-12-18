@@ -1973,40 +1973,14 @@ impl Simulator {
                     if clocked.is_none() {
                         clocked = match &resolved_expr.kind {
                             ExprKind::SvaClocked { events, body } => {
-                                Some((events.clone(), (**body).clone()))
+                                let mut events = events.clone();
+                                self.sva_resolve_inferred_events(
+                                    &mut events, a.inferred_clock.as_deref(), a.span,
+                                );
+                                Some((events, (**body).clone()))
                             }
-                            _ if a.inferred_clock.is_some() => Some((
-                                vec![a.inferred_clock.as_deref().unwrap().clone()],
-                                resolved_expr.clone(),
-                            )),
-                            _ => match self.clocking_meta.get("__xz_default_clocking") {
-                                Some((clk, _)) => {
-                                    let edge = match self
-                                        .clocking_edge
-                                        .get("__xz_default_clocking")
-                                    {
-                                        Some(EdgeKind::Negedge) => Edge::Negedge,
-                                        _ => Edge::Posedge,
-                                    };
-                                    let event = EventExpr {
-                                        expr: Self::hier_ident_expr(
-                                            vec![HierPathSegment {
-                                                name: crate::ast::Identifier {
-                                                    name: clk.clone(),
-                                                    span: a.span,
-                                                },
-                                                selects: Vec::new(),
-                                            }],
-                                            a.span,
-                                        ),
-                                        edge: Some(edge),
-                                        iff: None,
-                                        span: a.span,
-                                    };
-                                    Some((vec![event], resolved_expr.clone()))
-                                }
-                                None => None,
-                            },
+                            _ => self.sva_assertion_clock(a.inferred_clock.as_deref(), a.span)
+                                .map(|event| (vec![event], resolved_expr.clone())),
                         };
                     }
                     if let Some((events, body)) = clocked {
@@ -2761,6 +2735,22 @@ impl Simulator {
             }
             return;
         }
+        // §10.9 / §10.4.2: read every value before posting the writes.
+        // Use the ordinary NBA path so ordering and lvalue capture match
+        // individual assignments.
+        if let ExprKind::AssignmentPattern(items) = &lvalue.kind {
+            let values = self.resolve_lhs_pattern_rhs_values(rvalue, items.len());
+            let d = intra_d.unwrap_or_else(|| delay.map(|e| self.eval_delay_ticks(e)).unwrap_or(0));
+            for (item, value) in items.iter().zip(values) {
+                if let AssignmentPatternItem::Ordered(target) = item {
+                    let folded = Self::lvalue_has_incdec_index(target)
+                        .then(|| self.rewrite_lvalue_index_side_effects(target))
+                        .flatten();
+                    self.exec_nba_leaf_direct(folded.as_ref().unwrap_or(target), value, d);
+                }
+            }
+            return;
+        }
         // §10.10 / §10.4.2: capture all array operands now; replace
         // the collection only when this entry reaches the NBA region.
         if let Some(elements) = self.capture_array_rhs(lvalue, rvalue) {
@@ -3008,6 +2998,7 @@ impl Simulator {
                         Expression::new(
                             ExprKind::Ident(crate::ast::expr::HierarchicalIdentifier {
                                 root: None,
+                                module_scoped: false,
                                 path: vec![crate::ast::expr::HierPathSegment {
                                     name: crate::ast::Identifier {
                                         name: drive_net.clone(),

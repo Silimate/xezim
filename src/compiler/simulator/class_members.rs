@@ -139,6 +139,7 @@ impl Simulator {
             let class_ref = Expression::new(
                 ExprKind::Ident(HierarchicalIdentifier {
                     root: None,
+                    module_scoped: false,
                     path: vec![HierPathSegment {
                         name: crate::ast::Identifier {
                             name: spec.0.clone(),
@@ -181,6 +182,7 @@ impl Simulator {
         let flat_root = Expression::new(
             ExprKind::Ident(HierarchicalIdentifier {
                 root: None,
+                module_scoped: false,
                 path: vec![seg(&spec.0), seg(member)],
                 span: root.span,
                 cached_signal_id: crate::ast::cache::SignalCache::new(None),
@@ -1749,10 +1751,8 @@ impl Simulator {
                 // collection on it. Without this, both the WRITE
                 // (`f().member[k] = v`) and the READ (`f().member.exists(k)`)
                 // resolved `member` to nothing, so writes were silently
-                // dropped and reads came back empty. A literal base is the
-                // handle such a call returned, made once already
-                // (`freeze_handle_receiver`, §11.3.2).
-                ExprKind::Call { .. } | ExprKind::Number(_) => {
+                // dropped and reads came back empty.
+                ExprKind::Call { .. } => {
                     let h = self.eval_expr(base).to_u64().unwrap_or(0) as usize;
                     if h != 0 {
                         self.handle_collection_name(h, &member.name)
@@ -1850,6 +1850,7 @@ impl Simulator {
                     let arr_ident = Expression::new(
                         ExprKind::Ident(HierarchicalIdentifier {
                             root: h.root.clone(),
+                            module_scoped: h.module_scoped,
                             path: vec![HierPathSegment {
                                 name: h.path[0].name.clone(),
                                 selects: Vec::new(),
@@ -2157,16 +2158,25 @@ impl Simulator {
     #[cold]
     #[inline(never)]
     pub(super) fn assoc_row_operand(&mut self, e: &Expression) -> Option<String> {
-        let ExprKind::Index { expr: base, .. } = &e.kind else {
-            return None;
-        };
-        if !self.has_coll_rows {
+        let name = self.assoc_subcollection_operand(e, |dim| matches!(dim, Dim::Assoc(_)))?;
+        self.is_associative_array(&name).then_some(name)
+    }
+
+    /// Resolve an indexed associative operand only after its declaration
+    /// shows a collection of the requested kind at that depth.
+    pub(super) fn assoc_subcollection_operand(
+        &mut self,
+        e: &Expression,
+        kind: impl FnOnce(&Dim) -> bool,
+    ) -> Option<String> {
+        if !self.has_coll_rows || !matches!(e.kind, ExprKind::Index { .. }) {
             return None;
         }
-        let (mut root, mut depth) = (base.as_ref(), 1);
-        while let ExprKind::Index { expr, .. } = &root.kind {
+        let mut selectors = Vec::new();
+        let mut root = e;
+        while let ExprKind::Index { expr, index } = &root.kind {
+            selectors.push(index.as_ref());
             root = expr;
-            depth += 1;
         }
         let root_name = match &root.kind {
             ExprKind::Ident(h) if h.path.len() == 1 && h.path[0].selects.is_empty() => {
@@ -2195,12 +2205,32 @@ impl Simulator {
             }
             _ => return None,
         };
-        let shape = self.root_coll_shape(&root_name)?;
-        if !matches!(shape.dims.get(depth), Some(Dim::Assoc(_))) {
+        // A unique class static uses its bare storage name. Its declaration
+        // shape still belongs to the class, including each index's key type.
+        let shape = self
+            .root_coll_shape(&root_name)
+            .or_else(|| match &root.kind {
+                ExprKind::MemberAccess { expr, member } => match &expr.kind {
+                    ExprKind::Ident(h) if h.path.len() == 1 && h.path[0].selects.is_empty() => {
+                        self.class_prop_shape(&h.path[0].name.name, &member.name)
+                    }
+                    _ => None,
+                },
+                ExprKind::Ident(h) if h.path.len() == 2 && h.path[0].selects.is_empty() => {
+                    self.class_prop_shape(&h.path[0].name.name, &h.path[1].name.name)
+                }
+                _ => None,
+            })?;
+        if !shape.dims.get(selectors.len()).is_some_and(kind) {
             return None;
         }
-        let name = self.nested_index_name(e)?;
-        self.is_associative_array(&name).then_some(name)
+        let mut name = root_name.clone();
+        for index in selectors.into_iter().rev() {
+            let value = self.eval_expr(index);
+            let key = self.nested_level_key(&name, &root_name, &value);
+            name = Self::name_with_key(&name, &key);
+        }
+        Some(name)
     }
 
     /// §7.9.9: `a = m[k]`, `m[k] = a`, `m[j] = m[k]` — a whole associative
@@ -5476,7 +5506,8 @@ impl Simulator {
             return None;
         }
         if let Some(kind) = self.builtin_container_kind(prefix) {
-            let h = self.alloc_builtin_container(kind, args);
+            let typed = prefix.contains('#');
+            let h = self.alloc_typed_container(kind, args, typed);
             return Some(Value::from_u64(h as u64, 32));
         }
         let (cls, spec) = self.resolve_class_scope_prefix(prefix)?;
@@ -6051,6 +6082,7 @@ impl Simulator {
                     return Some(Expression::new(
                         ExprKind::Ident(HierarchicalIdentifier {
                             root: None,
+                            module_scoped: false,
                             path,
                             span,
                             cached_signal_id: crate::ast::cache::SignalCache::new(None),

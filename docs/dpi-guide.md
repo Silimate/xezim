@@ -620,7 +620,10 @@ module, else in simulation ticks.
 A value written from `cbStartOfSimulation` is evaluated in the time-0 step,
 even when nothing else happens at time 0. Waveform dumps and toggle coverage
 record each write in the step it was made in, the end-of-step callbacks'
-included.
+included. With `--vpi-start-sampled-defaults`, on by default, it is the
+default sampled value of the bits it wrote (§16.5.1), which an assertion
+attempt at a time-0 clock edge reads; a write from the time-0
+`cbReadWriteSynch` is not.
 
 xezim has no statement objects, so `cbStmt` takes a scope and reports that
 scope as `obj`, and `cbForce`/`cbRelease`/`cbAssign`/`cbDeassign` registered

@@ -194,6 +194,19 @@ pub fn parse_constant_mode(spec: &str) -> Result<bool, String> {
 const TOGGLE_INTEGER_TYPES: [&str; 5] = ["byte", "shortint", "int", "longint", "integer"];
 
 static CONFIG: Mutex<Option<CodeCoverage>> = Mutex::new(None);
+static DB_PATH: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// Set the coverage work area's output file before starting simulation.
+pub fn set_coverage_db_path(path: std::path::PathBuf) {
+    let _ = DB_PATH.set(path);
+}
+
+pub(super) fn coverage_db_path() -> std::path::PathBuf {
+    std::env::var_os("XEZIM_COV_DB")
+        .map(std::path::PathBuf::from)
+        .or_else(|| DB_PATH.get().cloned())
+        .unwrap_or_else(|| "xezim_cov.json".into())
+}
 
 /// Select code coverage for the simulators built after this call; `None` or
 /// no kinds turns it off.

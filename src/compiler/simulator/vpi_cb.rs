@@ -6,6 +6,8 @@
 //! `VpiHandle` of kind `Callback` that carries that id, so `vpi_get(vpiType)`,
 //! `vpi_free_object` and `vpi_compare_objects` treat it like any other object.
 //! Freeing the handle does not remove the callback; `vpi_remove_cb` does both.
+//! The handle of a one-shot is released once its routine has returned, as a
+//! client such as cocotb registers millions and never frees them.
 //!
 //! Hooks in the scheduler and the interpreter are gated on `vpi_cb_mask`, which
 //! has bit `r` set while a callback of reason `r` is registered, so a run with
@@ -162,6 +164,8 @@ pub(super) struct VpiCbEntry {
     one_shot: bool,
     /// Registered by xezim itself (the UVM HDL polling service).
     internal: bool,
+    /// The handle ID `vpi_register_cb` returned for a one-shot, else 0.
+    handle: usize,
 }
 
 /// Deferred notifications, fired at the next checkpoint so they see the state
@@ -200,6 +204,16 @@ pub(super) struct VpiCbState {
     /// The statement the process loop just reported to cbStmt, so the
     /// `exec_statement` it falls through to does not report it again.
     stmt_reported: usize,
+}
+
+impl Drop for VpiCbState {
+    fn drop(&mut self) {
+        for entry in self.entries.values() {
+            if entry.handle != 0 {
+                VpiHandle::take_raw(std::ptr::without_provenance_mut(entry.handle));
+            }
+        }
+    }
 }
 
 impl VpiCbState {
@@ -290,10 +304,9 @@ impl Fire<'_> {
 
 thread_local! {
     static CB_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-    // silimate: set while a no-delay put made earlier in the slot lands.
-    static HOLD_VC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Inside a cbPLIError routine: its own VPI errors do not re-enter it.
     static IN_PLI_ERROR_CB: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PENDING_PLI_ERROR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Storage `vpi_get_cb_info` hands back for `time` and `value`.
     static CB_INFO_TIME: std::cell::RefCell<s_vpi_time> =
         const { std::cell::RefCell::new(s_vpi_time { type_: 2, high: 0, low: 0, real: 0.0 }) };
@@ -303,14 +316,20 @@ thread_local! {
 
 struct CallbackContext {
     previous_simulator: *mut Simulator,
+    previous_borrowed: bool,
     previous_depth: u32,
 }
 
 impl CallbackContext {
     fn enter(simulator: *mut Simulator, depth: u32) -> Self {
         let previous_simulator = ACTIVE_SIMULATOR.with(|cell| cell.replace(simulator));
+        let previous_borrowed = ACTIVE_SIM_BORROWED.with(|cell| cell.replace(false));
         CB_DEPTH.with(|cell| cell.set(depth + 1));
-        Self { previous_simulator, previous_depth: depth }
+        Self {
+            previous_simulator,
+            previous_borrowed,
+            previous_depth: depth,
+        }
     }
 }
 
@@ -318,6 +337,7 @@ impl Drop for CallbackContext {
     fn drop(&mut self) {
         CB_DEPTH.with(|cell| cell.set(self.previous_depth));
         ACTIVE_SIMULATOR.with(|cell| cell.set(self.previous_simulator));
+        ACTIVE_SIM_BORROWED.with(|cell| cell.set(self.previous_borrowed));
     }
 }
 
@@ -454,26 +474,19 @@ fn vpi_cb_invoke(sp: *mut Simulator, id: u64, f: &Fire) -> bool {
     sim.vpi_sync_output();
     {
         let _context = CallbackContext::enter(sp, depth);
-        type CbFn = extern "C" fn(*mut s_cb_data) -> c_int;
+        type CbFn = unsafe extern "C" fn(*mut s_cb_data) -> c_int;
         // SAFETY: the VPI client registered this routine with the callback ABI.
         let routine: CbFn = unsafe { std::mem::transmute(rtn as *const ()) };
-        routine(&mut cb_data);
+        unsafe { routine(&mut cb_data) };
     }
     if one_shot {
-        // The handle stays valid (the client frees it); the entry goes.
-        unsafe { &mut *sp }.vpi_cb.entries.remove(&id);
+        // Both the entry and the handle go: a client does not have to free
+        // the handle of a callback that has fired.
+        if let Some(e) = unsafe { &mut *sp }.vpi_cb.entries.remove(&id) {
+            VpiHandle::take_raw(std::ptr::without_provenance_mut(e.handle));
+        }
     }
     true
-}
-
-/// The simulator the calling VPI routine runs under, or NULL.
-fn active_sim_ptr() -> *mut Simulator {
-    let p = ACTIVE_SIMULATOR.with(|c| c.get());
-    if p.is_null() {
-        GLOBAL_ACTIVE_SIMULATOR.load(std::sync::atomic::Ordering::Acquire)
-    } else {
-        p
-    }
 }
 
 /// A `vpiSimTime` / `vpiScaledRealTime` record as a tick count, scaled by the
@@ -491,7 +504,7 @@ pub(super) fn time_to_ticks(t: &s_vpi_time, ticks_per_unit: f64) -> u64 {
 /// timeunit, else (NULL or any other object) the simulation's, which is the
 /// tick. Matches `vpi_get(vpiTimeUnit, obj)`.
 pub(super) fn ticks_per_unit_of(sim: &Simulator, obj: *mut c_void) -> f64 {
-    let def = unsafe { vpi_deref(obj) }
+    let def = vpi_lookup(obj)
         .filter(|h| h.kind == VpiKind::Module)
         .map(|h| h.def_name.clone());
     match def {
@@ -566,6 +579,9 @@ impl Simulator {
         let Some(e) = self.vpi_cb.entries.remove(&id) else {
             return false;
         };
+        if e.handle != 0 {
+            VpiHandle::take_raw(std::ptr::without_provenance_mut(e.handle));
+        }
         if let Some(set) = timed_set_of(e.reason) {
             self.vpi_cb.set(set).remove(&(e.due, id));
         } else if let Some(l) = self.vpi_cb.lists.get_mut(&e.reason) {
@@ -619,6 +635,7 @@ impl Simulator {
             live: true,
             one_shot: false,
             internal: true,
+            handle: 0,
         });
     }
 
@@ -1089,6 +1106,15 @@ impl Simulator {
         fired
     }
 
+    pub(super) fn vpi_vc_after_put_batch(&mut self) {
+        if !self.dpi_value_change_cbs.is_empty()
+            && CB_DEPTH.with(|depth| depth.get()) == 0
+            && vpi_is_active(self)
+        {
+            self.vpi_vc_poll();
+        }
+    }
+
     /// Report watched word `k` of callback `id` if it changed.
     fn vpi_vc_check(&mut self, id: u64, k: usize) -> bool {
         let (cur, index, type_code) = {
@@ -1192,6 +1218,7 @@ impl Simulator {
             );
         }
         if !temp.is_null() {
+            // SAFETY: `temp` was created above via `into_raw()` and is not aliased.
             vpi_free_object(temp);
         }
     }
@@ -1288,6 +1315,7 @@ impl Simulator {
                         );
                     }
                     if !temp.is_null() {
+                        // SAFETY: `temp` was created above via `into_raw()` and is not aliased.
                         vpi_free_object(temp);
                     }
                 }
@@ -1453,28 +1481,29 @@ impl Simulator {
 /// cbPLIError: a VPI routine reported an error (which `vpi_chk_error` returns
 /// inside the routine, and still returns to the caller afterwards).
 pub(super) fn vpi_notify_pli_error() {
-    let sp = active_sim_ptr();
-    if sp.is_null() || IN_PLI_ERROR_CB.with(|c| c.get()) {
+    if ACTIVE_SIMULATOR.with(|c| c.get().is_null()) || IN_PLI_ERROR_CB.with(|c| c.get()) {
         return;
     }
-    let sim = unsafe { &mut *sp };
-    if sim.vpi_cb_mask & m(CB_PLI_ERROR) == 0 {
+    if ACTIVE_SIM_BORROWED.with(|c| c.get()) {
+        PENDING_PLI_ERROR.with(|c| c.set(true));
         return;
     }
-    let saved = VPI_LAST_ERROR.with(|c| c.borrow().clone());
-    IN_PLI_ERROR_CB.with(|c| c.set(true));
-    sim.vpi_fire_action(CB_PLI_ERROR, &Fire::NONE);
-    IN_PLI_ERROR_CB.with(|c| c.set(false));
-    VPI_LAST_ERROR.with(|c| *c.borrow_mut() = saved);
+    try_active_sim("cbPLIError", |sim| {
+        if sim.vpi_cb_mask & m(CB_PLI_ERROR) == 0 {
+            return;
+        }
+        let saved = VPI_LAST_ERROR.with(|c| c.borrow().clone());
+        IN_PLI_ERROR_CB.with(|c| c.set(true));
+        sim.vpi_fire_action(CB_PLI_ERROR, &Fire::NONE);
+        IN_PLI_ERROR_CB.with(|c| c.set(false));
+        VPI_LAST_ERROR.with(|c| *c.borrow_mut() = saved);
+    });
 }
 
-// silimate: cocotb applies a timestep's writes as one batch of no-delay
-// inertial puts; the reference simulator lands them all before the
-// routines watching them run.
-/// Hold (or release) the synchronous reports of `vpi_vc_written`, returning
-/// the previous setting.
-pub(super) fn hold_value_changes(on: bool) -> bool {
-    HOLD_VC.with(|h| h.replace(on))
+pub(super) fn vpi_flush_pli_error() {
+    if PENDING_PLI_ERROR.with(|c| c.replace(false)) {
+        vpi_notify_pli_error();
+    }
 }
 
 /// `write_sig!` wrote a watched signal: report the change now, so the
@@ -1485,11 +1514,10 @@ pub(super) fn hold_value_changes(on: bool) -> bool {
 /// another one runs aborts cocotb 1.x ("calling up again").
 #[cold]
 #[inline(never)]
-pub(super) fn vpi_vc_written(sp: *mut Simulator, sig: usize) {
-    if sp.is_null() || CB_DEPTH.with(|d| d.get()) > 0 || HOLD_VC.with(|h| h.get()) {
+pub(super) fn vpi_vc_written(sim: &mut Simulator, sig: usize) {
+    if sim.vpi_committing_put_batch || CB_DEPTH.with(|d| d.get()) > 0 || !vpi_is_active(sim) {
         return;
     }
-    let sim = unsafe { &mut *sp };
     let ids = sim
         .dpi_value_change_cbs
         .get(&sig)
@@ -1509,7 +1537,7 @@ pub(super) fn vpi_vc_written(sp: *mut Simulator, sig: usize) {
             _ => continue,
         };
         for k in ks {
-            unsafe { &mut *sp }.vpi_vc_check(id, k);
+            sim.vpi_vc_check(id, k);
         }
     }
 }
@@ -1569,7 +1597,7 @@ fn vpi_watch_target(sim: &Simulator, h: &VpiHandle) -> Result<CbTarget, String> 
 /// Register a callback (§38.36). Returns a callback handle, or NULL (with a
 /// `vpi_chk_error` diagnostic) when the request cannot be honoured.
 #[unsafe(no_mangle)]
-pub extern "C" fn vpi_register_cb(cb_p: *mut s_cb_data) -> *mut c_void {
+pub unsafe extern "C" fn vpi_register_cb(cb_p: *mut s_cb_data) -> *mut c_void {
     let fail = |msg: String| -> *mut c_void {
         vpi_error(
             vpi::ERROR,
@@ -1595,9 +1623,9 @@ pub extern "C" fn vpi_register_cb(cb_p: *mut s_cb_data) -> *mut c_void {
     } else {
         Some(unsafe { (*d.value).format })
     };
-    let obj_h = unsafe { vpi_deref(d.obj) };
+    let obj_h = vpi_lookup(d.obj);
 
-    let r = try_active_sim("vpi_register_cb", |sim| -> Result<u64, String> {
+    let r = try_active_sim("vpi_register_cb", |sim| -> Result<*mut c_void, String> {
         let now = sim.time;
         let tpu = ticks_per_unit_of(sim, d.obj);
         let mut e = VpiCbEntry {
@@ -1616,6 +1644,7 @@ pub extern "C" fn vpi_register_cb(cb_p: *mut s_cb_data) -> *mut c_void {
             live: true,
             one_shot: is_one_shot(reason),
             internal: false,
+            handle: 0,
         };
         // The time format a value / statement callback reports with.
         let event_time_type = || -> Result<c_int, String> {
@@ -1627,7 +1656,7 @@ pub extern "C" fn vpi_register_cb(cb_p: *mut s_cb_data) -> *mut c_void {
         };
         match reason {
             CB_VALUE_CHANGE => {
-                let h = obj_h.ok_or("cbValueChange needs an obj")?;
+                let h = obj_h.as_deref().ok_or("cbValueChange needs an obj")?;
                 e.target = vpi_watch_target(sim, h)?;
                 e.time_type = event_time_type()?;
                 // A NULL value struct reads as vpiIntVal (compatibility).
@@ -1638,7 +1667,7 @@ pub extern "C" fn vpi_register_cb(cb_p: *mut s_cb_data) -> *mut c_void {
                 e.value_format = fmt;
             }
             CB_STMT => {
-                let h = obj_h.ok_or("cbStmt needs a scope obj")?;
+                let h = obj_h.as_deref().ok_or("cbStmt needs a scope obj")?;
                 if h.kind != VpiKind::Module {
                     return Err(
                         "cbStmt needs a module (scope) obj; xezim has no statement objects".into(),
@@ -1672,7 +1701,7 @@ pub extern "C" fn vpi_register_cb(cb_p: *mut s_cb_data) -> *mut c_void {
                 e.value_format = fmt;
             }
             CB_DISABLE => {
-                let h = obj_h.ok_or("cbDisable needs an obj")?;
+                let h = obj_h.as_deref().ok_or("cbDisable needs an obj")?;
                 e.target = match h.kind {
                     // The call's enclosing named blocks and subroutines, in
                     // the process that made it.
@@ -1783,14 +1812,22 @@ pub extern "C" fn vpi_register_cb(cb_p: *mut s_cb_data) -> *mut c_void {
                 return Err(format!("reason {} is not supported", other));
             }
         }
-        Ok(sim.vpi_cb_insert(e))
+        let one_shot = e.one_shot;
+        let id = sim.vpi_cb_insert(e);
+        let mut h = VpiHandle::signal(id as usize, VPI_CALLBACK, "", "");
+        h.kind = VpiKind::Callback;
+        let raw = if one_shot { h.into_raw_one_shot() } else { h.into_raw() };
+        if raw.is_null() {
+            sim.vpi_cb_delete(id);
+            return Err("could not allocate a callback handle".into());
+        }
+        if one_shot && let Some(e) = sim.vpi_cb.entries.get_mut(&id) {
+            e.handle = raw.addr();
+        }
+        Ok(raw)
     });
     match r {
-        Some(Ok(id)) => {
-            let mut h = VpiHandle::signal(id as usize, VPI_CALLBACK, "", "");
-            h.kind = VpiKind::Callback;
-            h.into_raw()
-        }
+        Some(Ok(handle)) => handle,
         Some(Err(msg)) => fail(format!("reason {}: {}", reason, msg)),
         None => std::ptr::null_mut(),
     }
@@ -1798,7 +1835,7 @@ pub extern "C" fn vpi_register_cb(cb_p: *mut s_cb_data) -> *mut c_void {
 
 /// The callback id a `vpi_register_cb` handle carries.
 fn cb_id_of(handle: *mut c_void) -> Option<u64> {
-    unsafe { vpi_deref(handle) }
+    vpi_lookup(handle)
         .filter(|h| h.kind == VpiKind::Callback)
         .map(|h| h.signal_id as u64)
 }
@@ -1808,7 +1845,7 @@ fn cb_id_of(handle: *mut c_void) -> Option<u64> {
 /// registered), valid until the next call. Returns 1, or 0 for a handle
 /// that is not a registered callback — including a one-shot that has fired.
 #[unsafe(no_mangle)]
-pub extern "C" fn vpi_get_cb_info(cb_obj: *mut c_void, cb_data_p: *mut s_cb_data) -> c_int {
+pub unsafe extern "C" fn vpi_get_cb_info(cb_obj: *mut c_void, cb_data_p: *mut s_cb_data) -> c_int {
     if cb_data_p.is_null() {
         vpi_error(vpi::ERROR, "vpi_get_cb_info: NULL cb_data_p".into());
         return 0;
@@ -1856,23 +1893,26 @@ pub extern "C" fn vpi_get_cb_info(cb_obj: *mut c_void, cb_data_p: *mut s_cb_data
 
 /// Remove a callback and free its handle (§38.35). Works from inside any
 /// callback routine, including the callback's own. Removing a one-shot that
-/// has already fired just frees the handle. Returns 1, or 0 when `cb_obj` is
-/// not a callback handle.
+/// has already fired does nothing, as its handle is already released. Returns
+/// 1, or 0 when `cb_obj` is not a callback handle.
 #[unsafe(no_mangle)]
 pub extern "C" fn vpi_remove_cb(cb_obj: *mut c_void) -> c_int {
     let Some(id) = cb_id_of(cb_obj) else {
+        if is_one_shot_id(cb_obj) {
+            return 1;
+        }
         vpi_error(vpi::ERROR, "vpi_remove_cb: not a callback handle".into());
         return 0;
     };
-    let sp = active_sim_ptr();
-    if !sp.is_null() {
-        let sim = unsafe { &mut *sp };
+    if !ACTIVE_SIMULATOR.with(|c| c.get().is_null()) && try_active_sim("vpi_remove_cb", |sim| {
         // An assertion callback (Clause 39.4.2, `vpi_assert.rs`).
         if id & vpi_assert::CB_ID_BASE != 0 {
             sim.vpi_assert_remove_cb(id);
         } else if sim.vpi_cb.entries.get(&id).is_some_and(|e| !e.internal) {
             sim.vpi_cb_delete(id);
         }
+    }).is_none() {
+        return 0;
     }
     vpi_free_object(cb_obj);
     1
@@ -1888,7 +1928,7 @@ pub extern "C" fn vpi_remove_cb(cb_obj: *mut c_void) -> c_int {
 /// cbInteractiveScopeChange. vpiReset is refused: xezim cannot rewind a
 /// simulation.
 #[unsafe(no_mangle)]
-pub extern "C" fn xezim_vpi_control(operation: c_int, _arg: c_int, handle: *mut c_void) -> c_int {
+pub unsafe extern "C" fn xezim_vpi_control(operation: c_int, _arg: c_int, handle: *mut c_void) -> c_int {
     match operation {
         vpi::STOP | vpi::FINISH => try_active_sim("vpi_control", |sim| {
             sim.flush_file_writes();
@@ -1908,7 +1948,7 @@ pub extern "C" fn xezim_vpi_control(operation: c_int, _arg: c_int, handle: *mut 
             0
         }
         SET_INTERACTIVE_SCOPE => {
-            let ok = unsafe { vpi_deref(handle) }.is_some_and(|h| h.kind == VpiKind::Module);
+            let ok = vpi_lookup(handle).is_some_and(|h| h.kind == VpiKind::Module);
             if !ok {
                 vpi_error(
                     vpi::ERROR,
@@ -1936,5 +1976,35 @@ pub extern "C" fn xezim_vpi_control(operation: c_int, _arg: c_int, handle: *mut 
             );
             0
         }
+    }
+}
+
+#[cfg(test)]
+mod pending_one_shot_tests {
+    use super::*;
+
+    #[test]
+    fn a_pending_callback_handle_is_released_with_its_simulator() {
+        unsafe extern "C" fn callback(_: *mut s_cb_data) -> c_int { 0 }
+
+        let handle = {
+            let mut sim = crate::simulate("module top; endmodule", 0).expect("elaborate");
+            let _active = ActiveSimGuard::enter(&mut sim as *mut Simulator);
+            let mut time = s_vpi_time { type_: vpi::SIM_TIME, low: 100, high: 0, real: 0.0 };
+            let mut registration = s_cb_data {
+                reason: CB_AFTER_DELAY,
+                cb_rtn: callback as *const () as *mut c_void,
+                obj: std::ptr::null_mut(),
+                time: &mut time,
+                value: std::ptr::null_mut(),
+                index: 0,
+                user_data: std::ptr::null_mut(),
+            };
+            let handle = unsafe { vpi_register_cb(&mut registration) };
+            assert!(vpi_lookup(handle).is_some());
+            handle
+        };
+        assert!(vpi_lookup(handle).is_none());
+        assert_eq!(vpi_free_object(handle), 1);
     }
 }

@@ -4181,6 +4181,7 @@ fn top_declares(n: &str, elab: &ElaboratedModule) -> bool {
         || elab.dynamic_arrays.contains(n)
         || elab.queue_vars.contains(n)
         || elab.interfaces.contains(n)
+        || elab.lets.contains_key(n)
         || elab.packages.contains(n)
 }
 

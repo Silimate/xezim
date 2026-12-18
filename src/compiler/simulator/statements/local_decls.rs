@@ -416,7 +416,8 @@ impl Simulator {
                 if let (Some(kind), Some(call_args)) =
                     (self.builtin_container_kind(cn), is_new.as_ref())
                 {
-                    let handle = self.alloc_builtin_container(kind, call_args);
+                    let typed = self.mailbox_decl_is_typed(data_type);
+                    let handle = self.alloc_typed_container(kind, call_args, typed);
                     produced = Some(Value::from_u64(handle as u64, 32));
                 }
             }
@@ -688,6 +689,7 @@ impl Simulator {
                 let lvalue = crate::ast::expr::Expression::new(
                     crate::ast::expr::ExprKind::Ident(crate::ast::expr::HierarchicalIdentifier {
                         root: None,
+                        module_scoped: false,
                         path: vec![crate::ast::expr::HierPathSegment {
                             name: d.name.clone(),
                             selects: Vec::new(),
@@ -2755,6 +2757,7 @@ impl Simulator {
                         let id = Expression::new(
                             ExprKind::Ident(crate::ast::expr::HierarchicalIdentifier {
                                 root: None,
+                                module_scoped: false,
                                 path: vec![crate::ast::expr::HierPathSegment {
                                     name: name.name.clone(),
                                     selects: Vec::new(),
@@ -2803,6 +2806,7 @@ impl Simulator {
         let lv = crate::ast::expr::Expression::new(
             crate::ast::expr::ExprKind::Ident(crate::ast::expr::HierarchicalIdentifier {
                 root: None,
+                module_scoped: false,
                 path: vec![crate::ast::expr::HierPathSegment {
                     name: crate::ast::Identifier {
                         name: d.name.name.clone(),

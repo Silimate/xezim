@@ -377,38 +377,88 @@ pub(super) fn vpi_radix_string(v: &Value, bits_per_digit: usize) -> String {
     s
 }
 
-// Thread-local pointer to the current simulator instance.
-// Set during DPI import calls so VPI C callbacks can access it.
+// Thread-local pointer and reentrancy tracking for the current simulator
+// instance. Installed around foreign calls via `ActiveSimGuard` /
+// `CallbackContext`, so VPI C callbacks and DPI imports can access it.
 thread_local! {
     pub(super) static ACTIVE_SIMULATOR: std::cell::Cell<*mut Simulator> = const { std::cell::Cell::new(std::ptr::null_mut()) };
+    /// True while a VPI/DPI entrypoint (`try_active_sim`) holds an active
+    /// `&mut Simulator` derived from `ACTIVE_SIMULATOR`. Guards against
+    /// overlapping sibling `&mut Simulator` borrows.
+    pub(super) static ACTIVE_SIM_BORROWED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Current DPI scope set by `svSetScope` and read by `svGetScope`.
     /// An opaque ID in the active simulator, or null if no scope is active.
     pub(super) static ACTIVE_SCOPE: std::cell::Cell<*mut libc::c_void> = const { std::cell::Cell::new(std::ptr::null_mut()) };
 }
 
-/// Restore the calling simulation after a nested foreign routine.
-pub(super) struct ActiveSimGuard(*mut Simulator);
+/// Disjoint monotonic ID sequences keep expired one-shot callbacks
+/// recognizable without retaining a record for each completed callback.
+static NEXT_VPI_HANDLE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+static NEXT_ONE_SHOT_HANDLE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+const ONE_SHOT_ID: usize = 1;
+
+pub(super) fn is_one_shot_id(handle: *mut libc::c_void) -> bool {
+    let id = handle.addr();
+    id & ONE_SHOT_ID != 0
+        && (1..NEXT_ONE_SHOT_HANDLE.load(std::sync::atomic::Ordering::Relaxed))
+            .contains(&(id >> 1))
+}
+
+/// The C ABI carries opaque IDs. Keeping an owned reference from lookup
+/// through use makes removal independent of any in-flight readers.
+fn live_vpi_handles() -> &'static Mutex<HashMap<usize, Arc<VpiHandle>>> {
+    static LIVE_VPI_HANDLES: OnceLock<Mutex<HashMap<usize, Arc<VpiHandle>>>> = OnceLock::new();
+    LIVE_VPI_HANDLES.get_or_init(|| Mutex::new(HashMap::default()))
+}
+
+/// Immediate notifications belong to the active invocation, never to
+/// a subsequently moved or returned simulator.
+pub(super) fn vpi_is_active(sim: &Simulator) -> bool {
+    ACTIVE_SIMULATOR.with(|active| std::ptr::eq(active.get().cast_const(), sim))
+}
+
+/// Restore the calling simulation and borrow state after a nested foreign routine.
+pub(super) struct ActiveSimGuard {
+    prev_sim: *mut Simulator,
+    prev_borrowed: bool,
+}
 
 impl ActiveSimGuard {
     pub(super) fn enter(simulator: *mut Simulator) -> Self {
-        Self(ACTIVE_SIMULATOR.with(|cell| cell.replace(simulator)))
+        let prev_sim = ACTIVE_SIMULATOR.with(|cell| cell.replace(simulator));
+        let prev_borrowed = ACTIVE_SIM_BORROWED.with(|b| b.replace(false));
+        Self {
+            prev_sim,
+            prev_borrowed,
+        }
     }
 }
 
 impl Drop for ActiveSimGuard {
     fn drop(&mut self) {
-        ACTIVE_SIMULATOR.with(|cell| cell.set(self.0));
+        ACTIVE_SIMULATOR.with(|cell| cell.set(self.prev_sim));
+        ACTIVE_SIM_BORROWED.with(|b| b.set(self.prev_borrowed));
     }
 }
 
-/// Process-wide fallback for VPI callers that execute on a different thread
-/// than the one that installed `ACTIVE_SIMULATOR` in TLS.
-pub(super) static GLOBAL_ACTIVE_SIMULATOR: std::sync::atomic::AtomicPtr<Simulator> =
-    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+/// RAII guard marking `ACTIVE_SIM_BORROWED` while `try_active_sim` holds a
+/// live `&mut Simulator`.
+struct SimBorrowGuard;
 
-/// What a `vpiHandle` points at. `vpiHandle` is `void *` to C, so this is
-/// entirely private; every entry point checks `kind` before using the
-/// fields that only some kinds populate.
+impl SimBorrowGuard {
+    fn enter() -> Self {
+        ACTIVE_SIM_BORROWED.with(|b| b.set(true));
+        Self
+    }
+}
+
+impl Drop for SimBorrowGuard {
+    fn drop(&mut self) {
+        ACTIVE_SIM_BORROWED.with(|b| b.set(false));
+    }
+}
+
+/// The kind of object associated with an opaque VPI handle.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum VpiKind {
     /// A module port (§37.16): its own object, with `vpiDirection`; the
@@ -531,7 +581,42 @@ impl VpiHandle {
     }
 
     pub(super) fn into_raw(self) -> *mut libc::c_void {
-        Box::into_raw(Box::new(self)) as *mut libc::c_void
+        self.register(&NEXT_VPI_HANDLE, 0)
+    }
+
+    /// Register the handle of a one-shot callback. xezim releases it when the
+    /// callback has fired; its ID stays recognizable (see [`is_one_shot_id`]).
+    pub(super) fn into_raw_one_shot(self) -> *mut libc::c_void {
+        self.register(&NEXT_ONE_SHOT_HANDLE, ONE_SHOT_ID)
+    }
+
+    fn register(
+        self,
+        counter: &std::sync::atomic::AtomicUsize,
+        tag: usize,
+    ) -> *mut libc::c_void {
+        use std::sync::atomic::Ordering;
+        let Ok(mut handles) = live_vpi_handles().lock() else {
+            return std::ptr::null_mut();
+        };
+        let Ok(sequence) = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
+            (id <= usize::MAX >> 1).then(|| id + 1)
+        }) else {
+            return std::ptr::null_mut();
+        };
+        let id = (sequence << 1) | tag;
+        handles.insert(id, Arc::new(self));
+        std::ptr::without_provenance_mut(id)
+    }
+
+    /// Unregister an ID; readers that already looked it up keep their values.
+    pub(super) fn take_raw(handle: *mut libc::c_void) -> Option<Arc<VpiHandle>> {
+        live_vpi_handles().lock().ok()?.remove(&handle.addr())
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_live(handle: *mut libc::c_void) -> bool {
+        vpi_lookup(handle).is_some()
     }
 
     /// A read-only `$systf` argument that is not signal-backed.
@@ -581,19 +666,9 @@ impl VpiHandle {
     }
 }
 
-/// Borrow a handle, returning None for NULL.
-///
-/// # Safety
-/// `handle` must be NULL or a pointer returned by one of the VPI handle
-/// constructors and not yet freed.
-pub(super) unsafe fn vpi_deref<'a>(handle: *mut libc::c_void) -> Option<&'a VpiHandle> {
-    unsafe {
-        if handle.is_null() {
-            None
-        } else {
-            Some(&*(handle as *const VpiHandle))
-        }
-    }
+/// Look up an opaque handle and retain its object until the caller is done.
+pub(super) fn vpi_lookup(handle: *mut libc::c_void) -> Option<Arc<VpiHandle>> {
+    live_vpi_handles().lock().ok()?.get(&handle.addr()).cloned()
 }
 
 /// The `$systf` invocation currently on the stack. `vpi_handle(vpiSysTfCall,
@@ -760,10 +835,7 @@ pub(super) fn try_active_sim<F, R>(who: &str, f: F) -> Option<R>
 where
     F: FnOnce(&mut Simulator) -> R,
 {
-    let mut sim_ptr = ACTIVE_SIMULATOR.with(|cell| cell.get());
-    if sim_ptr.is_null() {
-        sim_ptr = GLOBAL_ACTIVE_SIMULATOR.load(std::sync::atomic::Ordering::Acquire);
-    }
+    let sim_ptr = ACTIVE_SIMULATOR.with(|cell| cell.get());
     if sim_ptr.is_null() {
         eprintln!(
             "[VPI] {}: no active simulator (call from outside a DPI context)",
@@ -771,7 +843,18 @@ where
         );
         return None;
     }
-    Some(f(unsafe { &mut *sim_ptr }))
+    if ACTIVE_SIM_BORROWED.with(|b| b.get()) {
+        eprintln!(
+            "[VPI] {}: reentrant access while simulator is already mutably borrowed",
+            who
+        );
+        return None;
+    }
+    let borrow = SimBorrowGuard::enter();
+    let result = f(unsafe { &mut *sim_ptr });
+    drop(borrow);
+    super::vpi_cb::vpi_flush_pli_error();
+    Some(result)
 }
 
 /// The `vpi_get(vpiType)` code for a signal, from its DECLARED type.
@@ -882,8 +965,8 @@ pub(super) fn vpi_strip_top<'a>(sim: &Simulator, name: &'a str) -> &'a str {
     name
 }
 
-/// A module handle for `inst_idx` (-1 = the top module).
-fn vpi_module_handle(sim: &Simulator, inst_idx: isize) -> *mut libc::c_void {
+/// Construct a module handle value for `inst_idx` (-1 = the top module).
+fn vpi_module_handle_val(sim: &Simulator, inst_idx: isize) -> VpiHandle {
     let (name, full, def) = if inst_idx < 0 {
         (
             sim.module.name.clone(),
@@ -921,7 +1004,11 @@ fn vpi_module_handle(sim: &Simulator, inst_idx: isize) -> *mut libc::c_void {
         value: None,
         frame: 0,
     }
-    .into_raw()
+}
+
+/// A module handle for `inst_idx` (-1 = the top module).
+fn vpi_module_handle(sim: &Simulator, inst_idx: isize) -> *mut libc::c_void {
+    vpi_module_handle_val(sim, inst_idx).into_raw()
 }
 
 /// The design-relative path of a module handle ("" for the top module).
@@ -1024,7 +1111,7 @@ pub unsafe extern "C" fn __xezim_dpi_export_dispatch(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn vpi_handle_by_name(
+pub(crate) extern "C" fn vpi_handle_by_name(
     name: *mut libc::c_char,
     scope: *mut libc::c_void,
 ) -> *mut libc::c_void {
@@ -1039,7 +1126,7 @@ pub extern "C" fn vpi_handle_by_name(
     try_active_sim("vpi_handle_by_name", |sim| {
         // VPI object model (vpi_model.rs): every declared object, scope and
         // generate block by its full name, or relative to `scope`.
-        if let Some(h) = vpi_model::handle_by_name(sim, &full_name, unsafe { vpi_deref(scope) }) {
+        if let Some(h) = vpi_model::handle_by_name(sim, &full_name, vpi_lookup(scope).as_deref()) {
             return h;
         }
         // The top module itself, and any instance in the hierarchy.
@@ -1117,9 +1204,10 @@ pub extern "C" fn vpi_handle_by_index(
     handle: *mut libc::c_void,
     index: libc::c_int,
 ) -> *mut libc::c_void {
-    let Some(h) = (unsafe { vpi_deref(handle) }) else {
+    let Some(h) = vpi_lookup(handle) else {
         return std::ptr::null_mut();
     };
+    let h = h.as_ref();
     // VPI object model (vpi_model.rs): arrays, sub-arrays and generate
     // scope arrays.
     if let Some(r) = try_active_sim("vpi_handle_by_index", |sim| {
@@ -1193,16 +1281,26 @@ pub extern "C" fn vpi_handle(type_: libc::c_int, refh: *mut libc::c_void) -> *mu
         return vpi_api::user_systf_of_call(refh);
     }
     try_active_sim("vpi_handle", |sim| {
+        let reference = vpi_lookup(refh);
+        if type_ == vpi::SCOPE
+            && !sim.root_is_multi_top()
+            && let Some(h) = reference.as_deref()
+            && let Some(name) = vpi_model::flat_integral(sim, h)
+            && !name.contains(['.', ':'])
+        {
+            return vpi_module_handle(sim, -1);
+        }
         // VPI object model (vpi_model.rs): the one-to-one relations.
-        if let Some(r) = vpi_model::handle(sim, type_, unsafe { vpi_deref(refh) }) {
+        if let Some(r) = vpi_model::handle(sim, type_, reference.as_deref()) {
             return r;
         }
         if type_ != vpi::SCOPE {
             return std::ptr::null_mut();
         }
-        let Some(h) = (unsafe { vpi_deref(refh) }) else {
+        let Some(h) = reference else {
             return vpi_module_handle(sim, -1);
         };
+        let h = h.as_ref();
         match h.kind {
             // The scope containing a module is its parent.
             VpiKind::Module => {
@@ -1295,7 +1393,7 @@ pub extern "C" fn vpi_iterate(type_: libc::c_int, refh: *mut libc::c_void) -> *m
     const TCHK: libc::c_int = 61;
     if type_ == MOD_PATH || type_ == TCHK {
         if let Some(r) = try_active_sim("vpi_iterate", |sim| {
-            vpi_model::iterate(sim, type_, unsafe { vpi_deref(refh) })
+            vpi_model::iterate(sim, type_, vpi_lookup(refh).as_deref())
         })
         .flatten()
         {
@@ -1308,9 +1406,10 @@ pub extern "C" fn vpi_iterate(type_: libc::c_int, refh: *mut libc::c_void) -> *m
     // The arguments of a $systf call. Handled before the design traversal
     // below because it needs no simulator, only the call frame.
     if type_ == vpi::ARGUMENT {
-        let Some(h) = (unsafe { vpi_deref(refh) }) else {
+        let Some(h) = vpi_lookup(refh) else {
             return std::ptr::null_mut();
         };
+        let h = h.as_ref();
         if h.kind != VpiKind::SysTfCall {
             return std::ptr::null_mut();
         }
@@ -1323,15 +1422,15 @@ pub extern "C" fn vpi_iterate(type_: libc::c_int, refh: *mut libc::c_void) -> *m
         return vpi_make_iterator(items);
     }
     try_active_sim("vpi_iterate", |sim| {
-        let scope_h = unsafe { vpi_deref(refh) };
+        let scope_h = vpi_lookup(refh);
         // VPI object model (vpi_model.rs): the one-to-many relations.
-        if let Some(r) = vpi_model::iterate(sim, type_, scope_h) {
+        if let Some(r) = vpi_model::iterate(sim, type_, scope_h.as_deref()) {
             return r;
         }
 
         // A NULL reference means "the whole design": the only top-level
         // module is the one we elaborated.
-        let scope_path = match scope_h {
+        let scope_path = match scope_h.as_deref() {
             None => {
                 if type_ == vpi::MODULE || type_ == vpi::INSTANCE {
                     // Under the multi-top wrapper the tops are its children.
@@ -1345,9 +1444,7 @@ pub extern "C" fn vpi_iterate(type_: libc::c_int, refh: *mut libc::c_void) -> *m
                     };
                     let items = tops
                         .into_iter()
-                        .map(|i| unsafe {
-                            *Box::from_raw(vpi_module_handle(sim, i) as *mut VpiHandle)
-                        })
+                        .map(|i| vpi_module_handle_val(sim, i))
                         .collect();
                     return vpi_make_iterator(items);
                 }
@@ -1365,9 +1462,7 @@ pub extern "C" fn vpi_iterate(type_: libc::c_int, refh: *mut libc::c_void) -> *m
                 .iter()
                 .enumerate()
                 .filter(|(_, i)| i.parent == scope_path)
-                .map(|(idx, _)| unsafe {
-                    *Box::from_raw(vpi_module_handle(sim, idx as isize) as *mut VpiHandle)
-                })
+                .map(|(idx, _)| vpi_module_handle_val(sim, idx as isize))
                 .collect();
             return vpi_make_iterator(items);
         }
@@ -1458,19 +1553,23 @@ pub(super) fn vpi_make_iterator(items: Vec<VpiHandle>) -> *mut libc::c_void {
 /// IEEE 1800-2017 §38.32.
 #[unsafe(no_mangle)]
 pub extern "C" fn vpi_scan(iter: *mut libc::c_void) -> *mut libc::c_void {
-    if iter.is_null() {
+    let Ok(mut handles) = live_vpi_handles().lock() else {
         return std::ptr::null_mut();
-    }
-    let h = unsafe { &mut *(iter as *mut VpiHandle) };
+    };
+    let Some(h) = handles.get_mut(&iter.addr()) else {
+        return std::ptr::null_mut();
+    };
     if h.kind != VpiKind::Iterator {
         return std::ptr::null_mut();
     }
     if h.pos >= h.items.len() {
-        drop(unsafe { Box::from_raw(iter as *mut VpiHandle) });
+        handles.remove(&iter.addr());
         return std::ptr::null_mut();
     }
+    let h = Arc::make_mut(h);
     let next = h.items[h.pos].clone();
     h.pos += 1;
+    drop(handles);
     next.into_raw()
 }
 
@@ -1517,9 +1616,10 @@ pub extern "C" fn vpi_get_str(
     property: libc::c_int,
     handle: *mut libc::c_void,
 ) -> *mut libc::c_char {
-    let Some(h) = (unsafe { vpi_deref(handle) }) else {
+    let Some(h) = vpi_lookup(handle) else {
         return std::ptr::null_mut();
     };
+    let h = h.as_ref();
     // VPI object model (vpi_model.rs): names, files and type names.
     let model = match vpi_model::get_str_static(property, h) {
         Some(r) => Some(r),
@@ -1578,7 +1678,7 @@ pub extern "C" fn vpi_get_str(
 
 /// Register a system task or function implemented in a VPI module.
 #[unsafe(no_mangle)]
-pub extern "C" fn vpi_register_systf(data: *mut s_vpi_systf_data) -> *mut libc::c_void {
+pub(crate) extern "C" fn vpi_register_systf(data: *mut s_vpi_systf_data) -> *mut libc::c_void {
     if data.is_null() {
         return std::ptr::null_mut();
     }
@@ -1773,7 +1873,7 @@ pub struct s_vpi_error_info {
 /// `error_info_p` may be NULL — callers often use `vpi_chk_error(NULL)` purely
 /// as a "did anything fail?" probe.
 #[unsafe(no_mangle)]
-pub extern "C" fn vpi_chk_error(error_info_p: *mut s_vpi_error_info) -> libc::c_int {
+pub(crate) extern "C" fn vpi_chk_error(error_info_p: *mut s_vpi_error_info) -> libc::c_int {
     let taken = VPI_LAST_ERROR.with(|c| c.borrow_mut().take());
     let Some((level, msg)) = taken else { return 0 };
     if !error_info_p.is_null() {
@@ -1808,7 +1908,7 @@ fn vpi_err_scratch(s: &str) -> *mut libc::c_char {
 
 /// Load each `--vpi-lib` and run its `vlog_startup_routines`, the standard
 /// entry point for a VPI module (IEEE 1800-2017 §38.2).
-pub fn vpi_run_startup_routines(libs: &mut Vec<Library>, paths: &[String]) {
+pub(crate) fn vpi_run_startup_routines(libs: &mut Vec<Library>, paths: &[String]) {
     for path in paths {
         // SAFETY: loading a dynamic library is inherently unsafe; the handle
         // is kept alive for the simulator's lifetime.
@@ -1858,11 +1958,11 @@ pub extern "C" fn vpi_free_object(handle: *mut libc::c_void) -> libc::c_int {
     // every free reported failure even though the handle was released — which
     // is what made cocotb log "Attempting to free root iterator failed!" after
     // a perfectly good root scan.
-    if handle.is_null() {
-        return 0;
+    if VpiHandle::take_raw(handle).is_some() || is_one_shot_id(handle) {
+        1
+    } else {
+        0
     }
-    drop(unsafe { Box::from_raw(handle as *mut VpiHandle) });
-    1
 }
 
 /// Get a VPI property value. Returns `vpiUndefined` (-1) for a property
@@ -1880,7 +1980,7 @@ pub extern "C" fn vpi_get(property: libc::c_int, handle: *mut libc::c_void) -> l
         // A module handle answers with that module's own timeunit /
         // timeprecision (#206); NULL, or any other object, with the
         // simulation's — the finest precision in the design.
-        let module_def = unsafe { vpi_deref(handle) }
+        let module_def = vpi_lookup(handle)
             .filter(|h| h.kind == VpiKind::Module)
             .map(|h| h.def_name.clone());
         let exp = try_active_sim("vpi_get", |sim| match &module_def {
@@ -1896,9 +1996,10 @@ pub extern "C" fn vpi_get(property: libc::c_int, handle: *mut libc::c_void) -> l
         });
         return exp.unwrap_or(vpi::UNDEFINED);
     }
-    let Some(h) = (unsafe { vpi_deref(handle) }) else {
+    let Some(h) = vpi_lookup(handle) else {
         return vpi::UNDEFINED;
     };
+    let h = h.as_ref();
     if let VpiKind::SchedEvent(key) = h.kind {
         return match property {
             vpi::TYPE => vpi::SCHED_EVENT,
@@ -2019,14 +2120,14 @@ pub(super) fn vpi_str_scratch(s: &str) -> *mut libc::c_char {
 /// - `vpiSimTime`: fill `high`/`low` and also mirror into `real`
 /// - `vpiScaledRealTime`: fill `real` and also mirror into `high`/`low`
 #[unsafe(no_mangle)]
-pub extern "C" fn vpi_get_time(object: *mut libc::c_void, time_p: *mut s_vpi_time) {
+pub(crate) extern "C" fn vpi_get_time(object: *mut libc::c_void, time_p: *mut s_vpi_time) {
     if time_p.is_null() {
         return;
     }
 
     let now = try_active_sim("vpi_get_time", |sim| {
         if !sim.vpi_puts.is_empty()
-            && let Some(h) = unsafe { vpi_deref(object) }
+            && let Some(h) = vpi_lookup(object)
             && let VpiKind::SchedEvent(key) = h.kind
             && sim.vpi_puts.contains_key(&key)
         {
@@ -2066,7 +2167,7 @@ pub extern "C" fn vpi_get_time(object: *mut libc::c_void, time_p: *mut s_vpi_tim
 //
 // `info_p` must be allocated by the caller; we fill it in place.
 #[unsafe(no_mangle)]
-pub extern "C" fn vpi_get_vlog_info(info_p: *mut s_vpi_vlog_info) -> libc::c_int {
+pub(crate) extern "C" fn vpi_get_vlog_info(info_p: *mut s_vpi_vlog_info) -> libc::c_int {
     if info_p.is_null() {
         return 0;
     }
@@ -2092,6 +2193,7 @@ pub extern "C" fn vpi_get_vlog_info(info_p: *mut s_vpi_vlog_info) -> libc::c_int
 //
 // Used by VPI code paths; semantically equivalent to `vpi_free_object`.
 // We just delegate to the existing free function.
+/// Release a VPI handle; semantically equivalent to [`vpi_free_object`].
 #[unsafe(no_mangle)]
 pub extern "C" fn vpi_release_handle(handle: *mut libc::c_void) -> libc::c_int {
     vpi_free_object(handle)
@@ -2118,7 +2220,7 @@ pub extern "C" fn svDpiVersion() -> *const libc::c_char {
 // with a new opaque ID — synthetic scopes work for round-tripping
 // through `svGetNameFromScope`.
 #[unsafe(no_mangle)]
-pub extern "C" fn svGetScopeFromName(name: *const libc::c_char) -> *mut libc::c_void {
+pub(crate) extern "C" fn svGetScopeFromName(name: *const libc::c_char) -> *mut libc::c_void {
     if name.is_null() {
         return std::ptr::null_mut();
     }
@@ -2211,7 +2313,10 @@ fn dpi_scope_timescale(sim: &Simulator, scope: *mut libc::c_void) -> Option<(i32
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn svGetTimeUnit(scope: *mut libc::c_void, time_unit: *mut i32) -> libc::c_int {
+pub(crate) extern "C" fn svGetTimeUnit(
+    scope: *mut libc::c_void,
+    time_unit: *mut i32,
+) -> libc::c_int {
     if time_unit.is_null() {
         return -1;
     }
@@ -2225,7 +2330,7 @@ pub extern "C" fn svGetTimeUnit(scope: *mut libc::c_void, time_unit: *mut i32) -
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn svGetTimePrecision(
+pub(crate) extern "C" fn svGetTimePrecision(
     scope: *mut libc::c_void,
     time_precision: *mut i32,
 ) -> libc::c_int {
@@ -2245,7 +2350,7 @@ pub extern "C" fn svGetTimePrecision(
 /// fills `high`/`low` with simulation ticks, `vpiScaledRealTime` fills
 /// `real` in the scope's time unit.
 #[unsafe(no_mangle)]
-pub extern "C" fn svGetTime(scope: *mut libc::c_void, time: *mut s_vpi_time) -> libc::c_int {
+pub(crate) extern "C" fn svGetTime(scope: *mut libc::c_void, time: *mut s_vpi_time) -> libc::c_int {
     if time.is_null() {
         return -1;
     }
@@ -2274,7 +2379,7 @@ pub extern "C" fn svGetTime(scope: *mut libc::c_void, time: *mut s_vpi_time) -> 
 // formats the text and hands the file channels to xezim_vpi_mcd_write.
 
 #[unsafe(no_mangle)]
-pub extern "C" fn vpi_mcd_open(name: *const libc::c_char) -> u32 {
+pub(crate) extern "C" fn vpi_mcd_open(name: *const libc::c_char) -> u32 {
     if name.is_null() {
         return 0;
     }
@@ -2342,7 +2447,7 @@ pub extern "C" fn vpi_mcd_name(cd: u32) -> *mut libc::c_char {
 /// Backend of `vpi_mcd_printf` for the file channels in `mcd` (the shim
 /// prints bit 0 itself, next to `vpi_printf`).
 #[unsafe(no_mangle)]
-pub extern "C" fn xezim_vpi_mcd_write(
+pub(crate) extern "C" fn xezim_vpi_mcd_write(
     mcd: u32,
     buf: *const libc::c_char,
     len: libc::c_int,
@@ -2379,7 +2484,7 @@ pub extern "C" fn vpi_compare_objects(a: *mut libc::c_void, b: *mut libc::c_void
     if a == b {
         return 1;
     }
-    let (Some(x), Some(y)) = (unsafe { vpi_deref(a) }, unsafe { vpi_deref(b) }) else {
+    let (Some(x), Some(y)) = (vpi_lookup(a), vpi_lookup(b)) else {
         return 0;
     };
     if x.kind == VpiKind::Iterator {
@@ -2399,4 +2504,40 @@ pub extern "C" fn vpi_compare_objects(a: *mut libc::c_void, b: *mut libc::c_void
 #[unsafe(no_mangle)]
 pub extern "C" fn vpi_get64(property: libc::c_int, handle: *mut libc::c_void) -> i64 {
     i64::from(vpi_get(property, handle))
+}
+
+#[cfg(test)]
+mod vpi_safety_tests {
+    use super::*;
+
+    #[test]
+    fn vpi_handle_rejects_double_free_and_stale_deref() {
+        let raw = VpiHandle::constant(Value::from_u64(42, 32)).into_raw();
+        assert!(VpiHandle::is_live(raw));
+        let handle = vpi_lookup(raw).unwrap();
+        assert_eq!(vpi_free_object(raw), 1);
+        assert_eq!(handle.value.as_ref().and_then(Value::to_u64), Some(42));
+        assert!(!VpiHandle::is_live(raw));
+        assert!(vpi_lookup(raw).is_none());
+        assert_eq!(vpi_free_object(raw), 0);
+        assert!(vpi_scan(raw).is_null());
+    }
+
+    #[test]
+    fn try_active_sim_rejects_reentrant_borrow_and_guard_restores_state() {
+        let mut sim = crate::simulate("module tb; endmodule", 0).expect("elaborate");
+        let sim_ptr = &mut sim as *mut Simulator;
+        let _active = ActiveSimGuard::enter(sim_ptr);
+        let outer = try_active_sim("outer", |sim| {
+            let nested = try_active_sim("nested", |_| 123);
+            assert!(nested.is_none());
+            // A nested foreign call installing ActiveSimGuard resets borrow tracking.
+            let _nested_guard = ActiveSimGuard::enter(sim as *mut Simulator);
+            assert_eq!(try_active_sim("foreign_reentry", |_| 456), Some(456));
+            789
+        });
+        assert_eq!(outer, Some(789));
+        // After outer finishes, SimBorrowGuard has cleared ACTIVE_SIM_BORROWED.
+        assert_eq!(try_active_sim("after", |_| 1), Some(1));
+    }
 }

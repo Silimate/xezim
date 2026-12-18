@@ -659,6 +659,7 @@ impl Simulator {
         Expression::new(
             ExprKind::Ident(crate::ast::expr::HierarchicalIdentifier {
                 root: None,
+                module_scoped: false,
                 path: vec![crate::ast::expr::HierPathSegment {
                     name: crate::ast::Identifier { name: flat, span },
                     selects: Vec::new(),
@@ -707,6 +708,7 @@ impl Simulator {
         }
         let hier = crate::ast::expr::HierarchicalIdentifier {
             root: None,
+            module_scoped: false,
             path,
             span: e.span,
             cached_signal_id: crate::ast::cache::SignalCache::new(None),
@@ -889,6 +891,7 @@ impl Simulator {
         }
         let hier = crate::ast::expr::HierarchicalIdentifier {
             root: None,
+            module_scoped: false,
             path,
             span: member.span,
             cached_signal_id: crate::ast::cache::SignalCache::new(None),
@@ -1767,6 +1770,7 @@ impl Simulator {
                             c.lhs = Expression::new(
                                 ExprKind::Ident(crate::ast::expr::HierarchicalIdentifier {
                                     root: None,
+                                    module_scoped: false,
                                     path: vec![crate::ast::expr::HierPathSegment {
                                         name: crate::ast::Identifier {
                                             name: n,
@@ -1808,6 +1812,7 @@ impl Simulator {
                         ca.lhs = Expression::new(
                             ExprKind::Ident(crate::ast::expr::HierarchicalIdentifier {
                                 root: None,
+                                module_scoped: false,
                                 path: vec![crate::ast::expr::HierPathSegment {
                                     name: crate::ast::Identifier { name: leaf, span },
                                     selects: Vec::new(),
@@ -2987,6 +2992,7 @@ impl Simulator {
                     // settle activity happened to occur).
                     let hier = HierarchicalIdentifier {
                         root: None,
+                        module_scoped: false,
                         path: r
                             .split('.')
                             .map(|seg| HierPathSegment {
@@ -3342,6 +3348,7 @@ impl Simulator {
                         let span = crate::ast::Span::dummy();
                         let ident = crate::ast::expr::HierarchicalIdentifier {
                             root: None,
+                            module_scoped: false,
                             path: vec![crate::ast::expr::HierPathSegment {
                                 name: crate::ast::Identifier {
                                     name: r.clone(),
@@ -3658,15 +3665,9 @@ impl Simulator {
             // Store successors as a compact CSR adjacency list. The previous
             // `Vec<Vec<usize>>` paid a Vec header for every comb entry and
             // produced many small allocations on large flattened designs.
-            // A single net with thousands of combinational writers is never real
-            // RTL (one driver per net is the norm). It arises when a parameter
-            // underflows so a `for i: assign bus[i] = …` generate-loop's index
-            // select collapses — `bus` clamped to 1 bit makes every `bus[i]`
-            // alias the SAME signal id, yielding W writers on one net and a
-            // W × R dependency-edge explosion (black-parrot's lru_decode.mask_o:
-            // 10000 × 20000 = 200 M edges → 1.6 GB → OOM). Cap the predecessor
-            // fan-in from any such degenerate net; its entries still converge via
-            // the unresolved-read re-fire path, just without precise topo order.
+            // Bound direct dependency edges for nets whose many writers
+            // also read the net. Independent readers can still retain all
+            // their predecessors through a join node below.
             const MAX_WRITERS_PER_NET: usize = 1024;
             // A net with W writers and R readers contributes W × R
             // writer -> reader edges. A vector written bit by bit and read
@@ -3708,8 +3709,9 @@ impl Simulator {
                     }
                 }
                 for (key, (w, r)) in counts {
-                    if (2..=MAX_WRITERS_PER_NET).contains(&w)
-                        && w.saturating_mul(r) >= TOPO_JOIN_MIN_EDGES
+                    if w >= 2 && r != 0
+                        && (w > MAX_WRITERS_PER_NET
+                            || w.saturating_mul(r) >= TOPO_JOIN_MIN_EDGES)
                     {
                         join_of.insert(key, u32::MAX);
                     }
@@ -3751,20 +3753,6 @@ impl Simulator {
                         continue;
                     }
                     if let Some(writers) = writers_by_sig.get(&sid) {
-                        if writers.len() > MAX_WRITERS_PER_NET {
-                            if !capped_warned {
-                                capped_warned = true;
-                                std::eprintln!(
-                                    "[xezim][warning] net sid={} has {} combinational \
-                                    writers (> {}); skipping its dependency edges — likely a \
-                                    parameter-underflow generate-loop artifact",
-                                    sid,
-                                    writers.len(),
-                                    MAX_WRITERS_PER_NET
-                                );
-                            }
-                            continue;
-                        }
                         if let Some(slot) = join_of.get_mut(&NetKey(sid)) {
                             if !is_writer(writers, b) {
                                 if *slot == u32::MAX {
@@ -3789,6 +3777,19 @@ impl Simulator {
                                 }
                                 continue;
                             }
+                        }
+                        if writers.len() > MAX_WRITERS_PER_NET {
+                            if !capped_warned {
+                                capped_warned = true;
+                                std::eprintln!(
+                                    "[xezim][warning] net sid={} has {} combinational \
+                                    writers (> {}); skipping direct dependency edges",
+                                    sid,
+                                    writers.len(),
+                                    MAX_WRITERS_PER_NET
+                                );
+                            }
+                            continue;
                         }
                         for &a in writers {
                             if a == b {
@@ -3905,7 +3906,8 @@ impl Simulator {
                         // through which a change enters a cycle.
                         let outside_reads: Vec<u32> = entries
                             .iter()
-                            .map(|e| {
+                            .enumerate()
+                            .map(|(reader, e)| {
                                 let read = &e.cold.read_signal_ids;
                                 read.iter()
                                     .filter(|&&sid| {
@@ -3913,7 +3915,10 @@ impl Simulator {
                                         sid < num_signals
                                             && writers_by_sig
                                                 .get(&sid)
-                                                .is_none_or(|w| w.len() > MAX_WRITERS_PER_NET)
+                                                .is_none_or(|w| {
+                                                    w.len() > MAX_WRITERS_PER_NET
+                                                        && (!topo_join_on || is_writer(w, reader))
+                                                })
                                     })
                                     .count() as u32
                             })

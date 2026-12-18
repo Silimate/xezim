@@ -1329,19 +1329,20 @@ impl Simulator {
         }
     }
 
-    /// §16.5.1: a value a VPI client writes from cbStartOfSimulation is in
-    /// place before the time-0 slot begins, so it is the default sampled
-    /// value, as on the reference simulator (cocotb writes its first values
-    /// there with `Immediate`). `before` holds the values of the signals with
-    /// a default sampled value from before the routines ran; `wrote`, the
-    /// cells the routines wrote, with the bits written (`None`: all).
+    /// `--vpi-start-sampled-defaults` (§16.5.1): a value a VPI routine
+    /// writes from cbStartOfSimulation is in place before the time-0 slot
+    /// begins, as a declaration initializer is, so it becomes the default
+    /// sampled value (cocotb writes with `Immediate` there). `before` holds
+    /// the values of the signals with a default sampled value from before
+    /// the routines ran; `wrote`, the cells they wrote, with the bits
+    /// written (`None`: all).
     pub(super) fn adopt_start_of_simulation_writes(
         &mut self,
         before: Vec<(usize, Value)>,
-        wrote: &[(usize, Option<(usize, usize)>)],
+        wrote: &[(usize, Option<(u32, u32)>)],
     ) {
         // Per cell, the parts written, or `None` once the whole cell was.
-        let mut parts: HashMap<usize, Option<Vec<(usize, usize)>>> = HashMap::default();
+        let mut parts: HashMap<usize, Option<Vec<(u32, u32)>>> = HashMap::default();
         for &(id, part) in wrote {
             let e = parts.entry(id).or_insert_with(|| Some(Vec::new()));
             match (e.as_mut(), part) {
@@ -1355,26 +1356,22 @@ impl Simulator {
                 continue;
             };
             let new = match parts.get(&id) {
-                Some(None) => Some(live.clone()),
+                Some(None) => live.clone(),
                 // A write to some bits leaves the others' defaults alone: the
-                // settle may have driven them since.
+                // time-0 settle may have driven them since.
                 Some(Some(ps)) => {
                     let mut d = self.sampled_defaults.get(&id).cloned().unwrap_or(old);
                     for &(lsb, width) in ps {
-                        for i in lsb..lsb + width {
-                            d.set_bit_code(i, live.get_bit_code(i));
-                        }
+                        d.copy_bits_from(lsb as usize, live, lsb as usize, width as usize);
                     }
-                    Some(d)
+                    d
                 }
                 // Changed through another VPI routine.
-                None if *live != old => Some(live.clone()),
-                None => None,
+                None if *live != old => live.clone(),
+                None => continue,
             };
-            if let Some(v) = new {
-                self.set_sampled_default(id, v);
-                adopted.push(id);
-            }
+            self.set_sampled_default(id, new);
+            adopted.push(id);
         }
         self.refresh_expr_defaults(&adopted);
     }
@@ -2003,6 +2000,7 @@ impl Simulator {
         let edge = match edge_code {
             1 => EdgeKind::Posedge,
             2 => EdgeKind::Negedge,
+            3 => EdgeKind::LsbEdge,
             _ => EdgeKind::AnyEdge,
         };
         let sig_id = match &operand.kind {
@@ -2041,11 +2039,13 @@ impl Simulator {
                 // registers its watches after the time-0 settle (a net reads
                 // its driver's value by then), and one in a procedure after
                 // the procedure's earlier writes.
-                // Kept in `sampled_defaults` too when registered before the
-                // time-0 settle, so its time-0 sample and a startup write to
-                // it (`adopt_start_of_simulation_writes`) reach this watch.
                 Some(sid) => {
+                    // `--vpi-start-sampled-defaults`: kept in
+                    // `sampled_defaults` too when registered before the
+                    // time-0 settle, so a startup write to it reaches this
+                    // watch (`adopt_start_of_simulation_writes`).
                     if !self.time0_settled
+                        && vpi_start_sampled_defaults()
                         && !self.sampled_defaults.contains_key(&sid)
                         && let Some(v) = self.signal_table.get(sid)
                     {

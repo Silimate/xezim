@@ -4,11 +4,6 @@ use super::*;
 #[allow(unused_imports)]
 use crate::{log_eprintln as eprintln, log_println as println};
 
-enum ConcatElement {
-    Scalar(Value),
-    Assoc(Box<super::aggregate_assignments::AssocElement>),
-}
-
 impl Simulator {
     pub(super) fn eval_number(&self, num: &NumberLiteral) -> Value {
         match num {
@@ -1005,108 +1000,73 @@ impl Simulator {
         check_rows: bool,
         first_row: Option<(&'e Expression, super::unpacked_slices::UnpackedLayout<'e>)>,
     ) {
+        if self.assign_fixed_rows_concat(lname, exprs) {
+            return;
+        }
         let is_dyn = self.has_dynamic_array(lname) || self.class_queue_prop(lname);
-        // §10.10.3: every item of an unpacked array concatenation has a
-        // self-determined type and the concatenation as a whole has none, so
-        // they do not nest. A braced item is a vector or string concatenation
-        // (§11.4.12), one element of its own type: `q = {q, {pc, insn}}` on a
-        // queue of 64-bit elements appends ONE element, and
-        // `SQ = {S1, SQ, {"element 3 is ", S2}}` appends the string
-        // "element 3 is S2" (the §10.10.3 example). A braced item that holds a
-        // queue or unpacked array is no vector concatenation (illegal either
-        // way); it still splices its operands, as it always has, when the
-        // element type is not itself an array (for a multi-dimensional target
-        // an inner brace is one sub-array element). Assignment patterns
-        // `'{...}` are handled separately.
         let elem_is_scalar = self.foreach_dims(lname).is_none_or(|d| d.len() == 1);
-        let items: Vec<&Expression> = if elem_is_scalar {
-            let mut v = Vec::new();
-            self.splice_array_braces(exprs, &mut v);
-            v
+        let items: Vec<_> = exprs.iter().collect();
+        // §10.10 / §7.8: in a queue (or array) of ASSOCIATIVE
+        // arrays, an associative operand (`q = {src}`) is one
+        // whole element: its entries are copied into it.
+        // Evaluated as one value, the element kept no entries.
+        let assoc_srcs: Vec<Option<String>> = if self
+            .coll_shape_at(lname)
+            .is_some_and(|(shape, d)| matches!(shape.dims.get(d + 1), Some(Dim::Assoc(_))))
+        {
+            items.iter().map(|e| self.assoc_value_operand(e)).collect()
         } else {
-            exprs.iter().collect()
+            Vec::new()
         };
+        if assoc_srcs.iter().any(Option::is_some) {
+            let lo = self.array_bounds_opt(lname).map_or(0, |t| t.0);
+            for (i, (e, src)) in items.iter().zip(assoc_srcs).enumerate() {
+                let elem = format!("{}[{}]", lname, lo + i as i64);
+                match src {
+                    Some(src) => self.store_assoc_elem(&elem, &src),
+                    None => {
+                        let v = self.eval_expr(e);
+                        self.set_signal_value_by_name(&elem, v);
+                    }
+                }
+            }
+            if is_dyn {
+                self.set_queue_size(lname, items.len() as u64);
+            }
+            return;
+        }
+        // Expand queue/array elements in concat (e.g. q = {q, 4})
+        let (lo, hi, _w) = self.array_bounds_opt(lname)
+            .unwrap_or((0, -1, 32));
+        let descending = self.is_descending_array(lname);
         // §15.5/§25.7: an event or virtual-interface array element is a bind
         // through `event_aliases` / a vif token, not a numeric signal value.
         // `eq = {e1, e2}` was silent because the aliases were never set, and
         // `vq = {i1, null, i2}` wrote no vif tokens (#1875).
         if self.is_event_collection(lname) || self.is_vif_collection(lname) {
-            let (lo, hi, _w) = self.array_bounds_opt(lname).unwrap_or((0, -1, 32));
-            let descending = self.is_descending_array(lname);
             self.assign_unpacked_concat_handles(lname, &items, lo, hi, descending);
             return;
         }
         let expand_rows = check_rows && elem_is_scalar && self.concat_has_non_array_elements(lname);
-        let may_hold_assoc = self.has_any_assoc_arrays()
-            && self.coll_shape_at(lname).is_none_or(|(shape, depth)| {
-                matches!(shape.dims.get(depth + 1), Some(Dim::Assoc(_)))
-            });
-        // §10.10 / §11.3.2: capture each operand before evaluating the next.
-        // Two receivers can return the same handle and change its fields, and
-        // an associative source can alias a row that the destination replaces.
-        if may_hold_assoc {
-            let mut values = Vec::new();
-            for e in items {
-                let frozen = if Self::cond_expr_is_effect_free(e, false) {
-                    None
-                } else {
-                    self.freeze_side_effect_indices(e)
-                };
-                let expr = frozen.as_ref().unwrap_or(e);
-                if let Some(src) = self.assoc_value_operand(expr) {
-                    values.push(ConcatElement::Assoc(Box::new(
-                        self.read_assoc_element(&src),
-                    )));
-                } else {
-                    values.extend(
-                        self.unpacked_concat_operand_values(vec![expr], expand_rows, None)
-                            .into_iter()
-                            .map(ConcatElement::Scalar),
-                    );
-                }
-            }
-            self.store_concat_elements(lname, is_dyn, values.into_iter());
-        } else {
-            let values = self.unpacked_concat_operand_values(items, expand_rows, first_row);
-            self.store_concat_elements(
-                lname,
-                is_dyn,
-                values.into_iter().map(ConcatElement::Scalar),
-            );
-        }
-    }
-
-    fn store_concat_elements(
-        &mut self,
-        lname: &str,
-        is_dyn: bool,
-        values: impl ExactSizeIterator<Item = ConcatElement>,
-    ) {
-        let (lo, hi, _w) = self.array_bounds_opt(lname).unwrap_or((0, -1, 32));
+        let all_vals = self.unpacked_concat_operand_values(items, expand_rows, first_row);
         // §7.10.5: drop elements above a bounding queue's bound before
         // writing, so out-of-bound cells never land in signals (#1875).
-        let write_n = usize::try_from(self.bounded_write_len(lname, values.len()))
-            .unwrap_or(values.len());
-        let descending = self.is_descending_array(lname);
-        for (i, v) in values.take(write_n).enumerate() {
+        let write_n = usize::try_from(self.bounded_write_len(lname, all_vals.len()))
+            .unwrap_or(all_vals.len());
+        for (i, v) in all_vals.into_iter().take(write_n).enumerate() {
             let idx = if descending { hi - i as i64 } else { lo + i as i64 };
             // Dynamic arrays/queues grow to fit; only fixed
             // arrays are bounded by their declared range.
             if !is_dyn && (idx < lo || idx > hi) {
                 break;
             }
-            let dst = format!("{lname}[{idx}]");
-            match v {
-                ConcatElement::Assoc(snapshot) => self.write_assoc_element(&dst, *snapshot),
-                ConcatElement::Scalar(value) => {
-                    let value = if is_dyn {
-                        self.fit_queue_push_elem(lname, value)
-                    } else {
-                        value
-                    };
-                    self.set_signal_value_by_name(&dst, value);
-                }
-            }
+            // §10.10: each item is an element-typed value.
+            let v = if is_dyn {
+                self.fit_queue_push_elem(lname, v)
+            } else {
+                v
+            };
+            self.set_signal_value_by_name(&format!("{}[{}]", lname, idx), v);
         }
         if is_dyn {
             self.set_queue_size(lname, write_n as u64);
@@ -2605,6 +2565,15 @@ impl Simulator {
         }
         // §10.10, §7.6: so does an unpacked concatenation written to a row or
         // to a fixed-array structure member, from the target's left bound.
+        if self.has_coll_rows
+            && let ExprKind::Concatenation(parts) = &rvalue.kind
+            && matches!(lvalue.kind, ExprKind::Ident(_))
+            && let Some(dest) = self.pending_coll_dst(lvalue)
+            && self.assign_fixed_rows_concat(&dest, parts)
+        {
+            self.settle_after_proc_write();
+            return;
+        }
         if matches!(rvalue.kind, ExprKind::Concatenation(_))
             && self.assign_unpacked_concat_elems(lvalue, rvalue)
         {
@@ -3133,7 +3102,7 @@ impl Simulator {
                         ExprKind::Call { args, .. } => args,
                         _ => &[],
                     };
-                    let handle = self.alloc_builtin_container(kind, cargs);
+                    let handle = self.alloc_lvalue_container(kind, cargs, lvalue);
                     self.assign_value(lvalue, &Value::from_u64(handle as u64, 32));
                     self.settle_after_proc_write();
                     return;
@@ -4537,7 +4506,7 @@ impl Simulator {
             // the argument-carrying form is handled by the container arm
             // below, which only sees `new(...)` calls.
             if let Some(kind) = self.lvalue_container_kind(lvalue) {
-                let handle = self.alloc_builtin_container(kind, ctor_args);
+                let handle = self.alloc_lvalue_container(kind, ctor_args, lvalue);
                 self.assign_value(lvalue, &Value::from_u64(handle as u64, 32).resize(w));
                 self.settle_after_proc_write();
                 return;
@@ -4860,16 +4829,10 @@ impl Simulator {
         // constructs too rather than reading a name.
         let typed_ctor = Self::typed_ctor_call(rvalue)
             .and_then(|(prefix, args)| self.construct_typed_ctor(prefix, args));
-        // §10.10: an unpacked array concatenation assigned to a queue or
-        // array is evaluated item by item below. Evaluating it here as one
-        // value first ran every operand an extra time: a call twice,
-        // `m[i++]` twice.
         let val = if first_row.is_some() {
             Value::zero(w)
         } else if let Some(v) = typed_ctor {
             v
-        } else if self.is_unpacked_concat_assign(lvalue, rvalue) {
-            Value::zero(1)
         } else if let ExprKind::Call { func, args } = &rvalue.kind {
             if let ExprKind::Ident(hier) = &func.kind {
                 let method_name = hier.path.last().unwrap().name.name.as_str();
@@ -4885,7 +4848,7 @@ impl Simulator {
                     // misreports (it returns the enclosing class name for
                     // a property, or None for an untracked local).
                     if let Some(kind) = self.lvalue_container_kind(lvalue) {
-                        let handle = self.alloc_builtin_container(kind, args);
+                        let handle = self.alloc_lvalue_container(kind, args, lvalue);
                         self.assign_value(lvalue, &Value::from_u64(handle as u64, 32).resize(w));
                         self.settle_after_proc_write();
                         return;
@@ -4950,7 +4913,7 @@ impl Simulator {
                     });
                     if let Some(tname) = type_name {
                         if matches!(tname.as_str(), "semaphore" | "mailbox" | "weak_reference") {
-                            let handle = self.alloc_builtin_container(&tname, args);
+                            let handle = self.alloc_lvalue_container(&tname, args, lvalue);
                             Value::from_u64(handle as u64, 32)
                         } else if let Some(class_def) = self.module.classes.get(&tname).cloned() {
                             let lname_opt = if let ExprKind::Ident(lh) = &lvalue.kind {
@@ -5541,76 +5504,6 @@ impl Simulator {
         self.settle_after_proc_write();
     }
 
-    /// §10.10.3: the items of an unpacked array concatenation, with each
-    /// braced item that holds a queue or unpacked array operand replaced by
-    /// its operands. Every other braced item is a vector or string
-    /// concatenation, one element.
-    pub(super) fn splice_array_braces<'a>(
-        &mut self,
-        exprs: &'a [Expression],
-        out: &mut Vec<&'a Expression>,
-    ) {
-        for e in exprs {
-            match &e.kind {
-                ExprKind::Concatenation(inner) if self.braces_hold_array(inner) => {
-                    self.splice_array_braces(inner, out)
-                }
-                _ => out.push(e),
-            }
-        }
-    }
-
-    /// Whether `lvalue = rvalue` is an unpacked array concatenation assigned
-    /// to a queue or array: a concatenation whose target the whole-array
-    /// branch of [`exec_stmt_blocking_assign_body`] takes (a variable in
-    /// `module.arrays`, or a class queue or dynamic-array member). Mirrors
-    /// that branch's target lookup.
-    fn is_unpacked_concat_assign(&mut self, lvalue: &Expression, rvalue: &Expression) -> bool {
-        if !matches!(rvalue.kind, ExprKind::Concatenation(_)) {
-            return false;
-        }
-        let ExprKind::Ident(lhier) = &lvalue.kind else {
-            return false;
-        };
-        if !self.ident_shadowed_by_non_collection(lhier) {
-            let n = self.resolve_hier_name(lhier).into_owned();
-            let n = self.instance_assoc_member(&n).unwrap_or(n);
-            if self.has_array_entry(&n) {
-                return true;
-            }
-        }
-        self.expr_assoc_name(lvalue)
-            .is_some_and(|n| self.class_queue_prop(&n))
-    }
-
-    /// Whether a braced list holds, at any depth, an operand that is a
-    /// queue or unpacked array, a slice of one, or a call returning one:
-    /// an operand no vector concatenation can take (§11.4.12). Decided
-    /// without running anything: an operand with a side effect
-    /// (`m[i++]`, a call that is not a collection) is taken for a vector
-    /// operand, so it is evaluated once, with the braces.
-    fn braces_hold_array(&mut self, exprs: &[Expression]) -> bool {
-        exprs.iter().any(|e| match &e.kind {
-            ExprKind::Concatenation(inner) => self.braces_hold_array(inner),
-            ExprKind::Call { func, .. } => self.call_returns_collection(func),
-            ExprKind::RangeSelect { expr: base, .. } => match &base.kind {
-                ExprKind::Ident(h) => {
-                    let n = self.resolve_hier_name(h).into_owned();
-                    let n = self.instance_assoc_member(&n).unwrap_or(n);
-                    self.has_array_entry(&n)
-                }
-                _ => false,
-            },
-            _ if !Self::cond_expr_is_effect_free(e, false) => false,
-            _ => {
-                self.array_operand_name(e).is_some()
-                    || self
-                        .nested_index_name(e)
-                        .is_some_and(|n| self.has_dynamic_array(&n))
-            }
-        })
-    }
-
     /// IEEE 1800-2023 §10.9: destructure `rvalue` into an untyped positional
     /// LHS assignment pattern `'{l1, l2, ...} = rvalue`. Captures all RHS
     /// element/member values before writing any LHS target.
@@ -5650,7 +5543,7 @@ impl Simulator {
     /// 4. Packed struct (member declaration order).
     /// 5. Typed RHS assignment pattern (positional items in order).
     /// 6. Packed scalar/vector (sliced MSB-to-LSB into `n` chunks).
-    fn resolve_lhs_pattern_rhs_values(
+    pub(in crate::compiler::simulator) fn resolve_lhs_pattern_rhs_values(
         &mut self,
         rvalue: &Expression,
         n: usize,

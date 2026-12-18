@@ -13,16 +13,11 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 * A bare immediate assertion in a compiled block counts in its instance's
   `assertion_instances` entry again (§16.14.3). Upstream's `AssertImm`
   lowering tallied only the summed `assertions` entry.
-* The no-delay VPI puts due in a time slot (how cocotb applies its writes,
-  its Python `Clock`s among them) all land before a value-change routine
-  watching them runs (§38.34). A coroutine woken by one clock's edge that
-  then waited for another clock's edge in the same slot resumed at once
-  instead of a period later.
-* A value a VPI client writes from cbStartOfSimulation (cocotb's
-  `Immediate`) is in place before the time-0 slot, so it is the default
-  sampled value a time-0 assertion attempt and a `$past` at the first tick
-  read, as on the reference simulator (§16.5.1, §38.36.3). A write to some
-  bits of a vector sets only those bits' defaults.
+* `--vpi-start-sampled-defaults` is on by default: a value a VPI client
+  writes from cbStartOfSimulation (cocotb's `Immediate`) is the default
+  sampled value of the bits it wrote, which a time-0 assertion attempt and a
+  `$past` at the first tick read, as on the reference simulator (§16.5.1,
+  §38.36.3).
 * `--verilog-2005-initializers` is on by default: a `.v` file's declaration
   assignments run at time 0 (IEEE 1364-2005 §6.2.1). `-sv` turns it off.
 * An instance that leaves an interface port unconnected (absent from a
@@ -38,27 +33,6 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   simulator's name for an unlabeled statement), kind, file and line, and the
   attempts, nonvacuous passes, vacuous passes, failures, disabled attempts and
   cover matches (§16.14.3). The summed `assertions` list is unchanged.
-* An unpacked array concatenation assigned to a queue or array reads each
-  operand before it evaluates the next, and evaluates each operand once
-  (§10.10, §11.3.2): `q = {bump().v, bump().v}` stores the value each call
-  left, `q = {get().data}` calls `get` once, `q = {q, f()}` calls `f` once,
-  and `q = {m[i++]}` advances `i` once. Braces around a queue or unpacked
-  array operand splice it (`q3 = {0, {q, 9}}`), in a class property's
-  initializer too. Other nested braces are one element, also when the
-  target is a selected queue (`rows[0] = {rows[0], {pc, insn}}` appends one
-  element, §10.10.3). Upstream's code fails the tests for the operand
-  order, the single evaluation, the splice and the selected queue.
-  (Silimate/xezim#336)
-* `get_randstate()` on an object saves the object's unfinished `dist`
-  schedules with its generator, so taking it doesn't restart them: the
-  object's next `randomize()` calls draw what they would have drawn, and
-  `set_randstate` with that string, on the object or on another, replays
-  them (§18.5.4, §18.14.2); upstream's restarted them. The string keeps its
-  plain form when no schedule is in progress. On an object that has no
-  stream of its own, `get_randstate()` returns the state of the stream it
-  would draw from, without drawing a number or giving the object a stream,
-  so taking it changes no later `$urandom` or `randomize()` result;
-  upstream's drew one.
 * A combinational block whose statement runs in the interpreter (one the
   compiler declines) keeps the settle's deferral of continuous assignments
   when it makes a blocking write (§4.5). Upstream's write cleared it, so the
@@ -193,12 +167,60 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 - Accept version aliases, uncapped runs, compatibility defaults, and additional coverage and preprocessor options (#2055, #2056, #2058).
 - Add an experimental VUnit adapter for Verilog and SystemVerilog (#2073).
+- `--vpi-start-sampled-defaults` (`XEZIM_VPI_START_SAMPLED_DEFAULTS=1`) makes
+  a value a VPI routine writes from `cbStartOfSimulation`, such as cocotb's
+  `Immediate` write, the default sampled value of the bits it wrote, so an
+  assertion attempt at a time-0 clock edge reads it (§16.5.1, #2109). Off by default.
 
 **Performance**
 
+- Release the handle of a one-shot VPI callback when it has fired. A client
+  that never frees them, such as cocotb, no longer grows by about 290 bytes
+  per callback (§38.36, #2094).
 - Skip blocks of delayed updates with no due entries and index single pending updates (#2068).
+- Answer common VPI queries about directly declared integral signals from
+  elaborated metadata without building the whole-design object model (#1723).
+- Retain combinational ordering for independent readers of nets with more than
+  1,024 writers without adding an edge for every writer-reader pair (#1837).
 
 **Correctness**
+
+- Retain mailbox message types through `try_get` and `try_peek` and preserve the pending message on a mismatch (§15.4, #2092).
+- Preserve full rows through unpacked array concatenation, evaluate selectors and receivers once, and diagnose unpacked operands nested in packed braces (§10.10, #2098, #2107).
+- Keep DPI buffers live through native calls and run the library simulator on its calling thread. Pass VPI write notification through the live simulator borrow (#2099, #2101, #2102).
+- Limit artifact and checkpoint decoding, contain restored output paths, and stage checkpoint, cache, DPI and waveform files in exclusive directories (#2103).
+- Commit a batch of zero-delay inertial VPI puts before invoking its value-change callbacks (§38.34, #2106).
+
+- Preserve unpacked array types in virtual overrides and identify the first
+  static-task ref formal in declaration order (core #455, #449).
+- Keep nested global clocking and block-local names in their own scopes.
+  Check ref uses through expressions inside detached forks (core #445, #444, #448).
+- Treat input defaults as connection defaults. Evaluate and delay a
+  strength-marked concatenation driver once for all its leaves (core #450, #447).
+- Schedule writes to positional assignment-pattern targets as NBAs (#2076).
+- Capture object random state without consuming a draw or resetting its
+  distribution schedule (#2105).
+- Validate DPI export names and respect the UVM HDL formal width in the
+  bundled DPI driver (#2104).
+- Set the coverage work-area path without changing the process environment (#2100).
+- Keep read-only level-sensitive blocks in the observer pass when the
+  levelized settle is requested (#2108).
+
+- Apply default distribution weights to values outside the listed ranges,
+  including unsigned 64-bit properties (core #457, #2088).
+- Apply pull strength to strong values passed by resistive MOS switches
+  (core #459, #2089).
+- Preserve queued mailbox message types when a bounded put suspends (#2093).
+- Apply UPF power-down corruption to generated storage and instance arrays
+  (core #460).
+
+- Preserve clock filters in defaulted properties and sample past global-clock
+  functions on the declared event (core #453, #2082, #2086).
+- Delay procedural module outputs across port connections, preserve wide random
+  checker initializers, and expand delay-directive macro arguments (core #440,
+  #442, #2070, #2074).
+- Keep VPI object handles valid for in-flight calls and reject simulator access
+  outside its owning thread (#2079).
 
 - Evaluate Accellera UVM 2020.3.2 through its SystemVerilog functions,
   factories, sequence methods and enumerations. Resolve package-qualified
@@ -300,6 +322,9 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   validate opaque scope handles against the active simulation (§35.5.6, #1933).
 - Keep registered VPI routines and their callsite user data within the
   simulation that loaded them (§38.33, #1932).
+- Apply a module path delay to an `output reg` port through the net its
+  port connection drives (§30.4, #2069).
+- Handle empty-matching repetitions beside sequence delays (§16.9.2.1, #2064).
 
 - Keep relational operand signedness when folding select indices and widths
   (§11.6.1, §11.8.1, #1921).

@@ -175,6 +175,8 @@ mod vpi_sva_sampling;
 mod vpi_sva_start_writes;
 #[path = "strings/vpi_sva_time0.rs"]
 mod vpi_sva_time0;
+#[path = "strings/vpi_start_sampled_defaults.rs"]
+mod vpi_start_sampled_defaults;
 #[path = "strings/vpi_typed_port_kinds.rs"]
 mod vpi_typed_port_kinds;
 #[path = "strings/wide_string2num.rs"]
@@ -229,3 +231,9 @@ mod batch21_dpi_typedef_arrays;
 
 #[path = "strings/batch22_dpi_fixes.rs"]
 mod batch22_dpi_fixes;
+
+#[path = "strings/vpi_handle_safety.rs"]
+mod vpi_handle_safety;
+
+#[path = "strings/simulation_stack.rs"]
+mod simulation_stack;

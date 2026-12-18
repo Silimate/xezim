@@ -27,12 +27,10 @@ impl PutTarget {
 pub(super) struct PendingPut {
     target: PutTarget,
     value: Value,
-    // silimate: made with no delay (see `apply_due_vpi_puts`).
-    #[serde(default)]
-    now: bool,
     /// `XEZIM_DEPOSIT_STICKY`: this put is a deposit onto an `inout`/net, so
     /// the applied value stays as a pull-strength contribution.
     sticky: bool,
+    batch_with_zero_delay_puts: bool,
 }
 
 impl Simulator {
@@ -58,31 +56,37 @@ impl Simulator {
         let mut applied = false;
         let first_new = self.vpi_put_seq;
         let mut rearmed = 0;
-        let held = vpi_cb::hold_value_changes(false);
         while !self.finished && !self.zero_delay_defer_pending && self.vpi_put_due() {
-            // A deposit can invoke VPI callbacks that change the pending queue.
-            let (
-                key,
-                PendingPut {
-                    target,
-                    value,
-                    now,
-                    sticky,
-                },
-            ) = self.vpi_puts.pop_first().unwrap();
-            self.vpi_put_targets.remove(&(target, key));
-            // A callback can keep the drain busy without returning to the
-            // scheduler's stall guard. Count its re-puts, not the initial batch.
+            let (key, put) = self.vpi_puts.pop_first().unwrap();
+            self.vpi_put_targets.remove(&(put.target, key));
+            // Callbacks may schedule another pass at the same time.
             if key.1 >= first_new && !self.continue_vpi_put_pass(&mut rearmed) {
                 break;
             }
-            // silimate: the no-delay puts due now (§38.34) land before a
-            // value-change routine runs, as a routine's own writes do;
-            // the caller's settle reports them.
-            vpi_cb::hold_value_changes(held || now);
-            applied |= deposit_target(self, target, value, sticky);
+            if !put.batch_with_zero_delay_puts {
+                applied |= deposit_target(self, put.target, put.value, put.sticky);
+                continue;
+            }
+
+            // A synchronisation callback can enqueue several zero-delay inertial
+            // deposits at once. Commit that group before invoking any watcher.
+            self.vpi_committing_put_batch = true;
+            applied |= deposit_target(self, put.target, put.value, put.sticky);
+            while self
+                .vpi_puts
+                .first_key_value()
+                .is_some_and(|(next, put)| next.0 == key.0 && put.batch_with_zero_delay_puts)
+            {
+                let (key, put) = self.vpi_puts.pop_first().unwrap();
+                self.vpi_put_targets.remove(&(put.target, key));
+                if key.1 >= first_new && !self.continue_vpi_put_pass(&mut rearmed) {
+                    break;
+                }
+                applied |= deposit_target(self, put.target, put.value, put.sticky);
+            }
+            self.vpi_committing_put_batch = false;
+            self.vpi_vc_after_put_batch();
         }
-        vpi_cb::hold_value_changes(held);
         applied
     }
 
@@ -131,17 +135,23 @@ fn put_due_time(sim: &mut Simulator, h: &VpiHandle, time: &s_vpi_time) -> Option
 /// `vpiVectorVal` was among the ignored ones, which is the format
 /// HDL backdoor read routines use: `vpi_get_value` returned success having
 /// written nothing into the caller's buffer.
+/// Read a VPI object's value (§38.16).
+///
+/// # Safety
+/// `handle` must be NULL or a live `VpiHandle` pointer; `value_p` must be
+/// NULL or point to a writable `s_vpi_value`.
 #[unsafe(no_mangle)]
-pub extern "C" fn vpi_get_value(handle: *mut libc::c_void, value_p: *mut s_vpi_value) {
+pub unsafe extern "C" fn vpi_get_value(handle: *mut libc::c_void, value_p: *mut s_vpi_value) {
     if value_p.is_null() {
         return;
     }
     let vp = unsafe { &mut *value_p };
-    let Some(h) = (unsafe { vpi_deref(handle) }) else {
+    let Some(h) = vpi_lookup(handle) else {
         vpi_error(vpi::ERROR, "vpi_get_value: null handle".into());
         vp.format = vpi::SUPPRESS_VAL;
         return;
     };
+    let h = h.as_ref();
     // VPI object model (vpi_model.rs): expressions, constants, and the
     // objects that have no value.
     if matches!(h.kind, VpiKind::Obj | VpiKind::Scope) || h.type_code == vpi_model::c::NAMED_EVENT {
@@ -325,8 +335,12 @@ pub(super) fn fill_vpi_value(
 }
 
 /// Write, force, release or schedule a deposit via VPI (§38.34).
+///
+/// # Safety
+/// `handle` must be NULL or a live `VpiHandle` pointer; `value_p` and
+/// `time_p` must be NULL or valid pointers for the requested operation.
 #[unsafe(no_mangle)]
-pub extern "C" fn vpi_put_value(
+pub unsafe extern "C" fn vpi_put_value(
     handle: *mut libc::c_void,
     value_p: *mut s_vpi_value,
     time_p: *mut s_vpi_time,
@@ -348,92 +362,90 @@ pub extern "C" fn vpi_put_value(
     // Depositing into the call handle sets a system function's return value
     // (IEEE 1800-2017 §38.33). Handled before the simulator lookup because it
     // touches only the call frame.
-    {
-        let Some(h) = (unsafe { vpi_deref(handle) }) else {
-            return std::ptr::null_mut();
-        };
-        if flags == vpi::CANCEL_EVENT {
-            if let VpiKind::SchedEvent(key) = h.kind {
-                let _ = try_active_sim("vpi_put_value", |sim| {
-                    if let Some(put) = sim.vpi_puts.remove(&key) {
-                        sim.vpi_put_targets.remove(&(put.target, key));
-                    }
-                });
-                vpi_free_object(handle);
-            } else {
-                vpi_error(vpi::ERROR, "vpi_put_value: expected a vpiSchedEvent".into());
-            }
-            return std::ptr::null_mut();
-        }
-        if h.kind == VpiKind::SysTfCall {
-            if delayed {
-                vpi_error(
-                    vpi::ERROR,
-                    "vpi_put_value: a $systf return value cannot be delayed".into(),
-                );
-                return std::ptr::null_mut();
-            }
-            if value_p.is_null() {
-                vpi_error(
-                    vpi::ERROR,
-                    "vpi_put_value: null value on a $systf call".into(),
-                );
-                return std::ptr::null_mut();
-            }
-            let w = h.width.max(1);
-            let vp = unsafe { &*value_p };
-            let v = match vp.format {
-                vpi::INT_VAL => Value::from_u64(unsafe { vp.value.integer } as i64 as u64, w),
-                vpi::REAL_VAL => Value::from_f64(unsafe { vp.value.real }),
-                vpi::VECTOR_VAL => {
-                    let ptr = unsafe { vp.value.vector };
-                    if ptr.is_null() {
-                        vpi_error(
-                            vpi::ERROR,
-                            "vpi_put_value: null vector on a $systf call".into(),
-                        );
-                        return std::ptr::null_mut();
-                    }
-                    let words = (w as usize).div_ceil(32);
-                    vecval_to_value(unsafe { std::slice::from_raw_parts(ptr, words) }, w, false)
-                }
-                other => {
-                    vpi_error(
-                        vpi::ERROR,
-                        format!(
-                            "vpi_put_value: format {} unsupported on a $systf call",
-                            other
-                        ),
-                    );
-                    return std::ptr::null_mut();
-                }
-            };
-            let frame = h.frame;
-            VPI_SYSTF_STACK.with(|st| {
-                if let Some(f) = st.borrow_mut().get_mut(frame) {
-                    if f.tf_type == vpi::SYS_FUNC {
-                        f.ret = Some(v);
-                    } else {
-                        vpi_error(
-                            vpi::ERROR,
-                            "vpi_put_value: a $systf TASK has no return value".into(),
-                        );
-                    }
+    let Some(h) = vpi_lookup(handle) else {
+        return std::ptr::null_mut();
+    };
+    let h = h.as_ref();
+    if flags == vpi::CANCEL_EVENT {
+        if let VpiKind::SchedEvent(key) = h.kind {
+            let _ = try_active_sim("vpi_put_value", |sim| {
+                if let Some(put) = sim.vpi_puts.remove(&key) {
+                    sim.vpi_put_targets.remove(&(put.target, key));
                 }
             });
-            return std::ptr::null_mut();
+            vpi_free_object(handle);
+        } else {
+            vpi_error(vpi::ERROR, "vpi_put_value: expected a vpiSchedEvent".into());
         }
-        if h.kind == VpiKind::Constant {
+        return std::ptr::null_mut();
+    }
+    if h.kind == VpiKind::SysTfCall {
+        if delayed {
             vpi_error(
                 vpi::ERROR,
-                "vpi_put_value: a vpiConstant argument is read-only".into(),
+                "vpi_put_value: a $systf return value cannot be delayed".into(),
             );
             return std::ptr::null_mut();
         }
+        if value_p.is_null() {
+            vpi_error(
+                vpi::ERROR,
+                "vpi_put_value: null value on a $systf call".into(),
+            );
+            return std::ptr::null_mut();
+        }
+        let w = h.width.max(1);
+        let vp = unsafe { &*value_p };
+        let v = match vp.format {
+            vpi::INT_VAL => Value::from_u64(unsafe { vp.value.integer } as i64 as u64, w),
+            vpi::REAL_VAL => Value::from_f64(unsafe { vp.value.real }),
+            vpi::VECTOR_VAL => {
+                let ptr = unsafe { vp.value.vector };
+                if ptr.is_null() {
+                    vpi_error(
+                        vpi::ERROR,
+                        "vpi_put_value: null vector on a $systf call".into(),
+                    );
+                    return std::ptr::null_mut();
+                }
+                let words = (w as usize).div_ceil(32);
+                vecval_to_value(unsafe { std::slice::from_raw_parts(ptr, words) }, w, false)
+            }
+            other => {
+                vpi_error(
+                    vpi::ERROR,
+                    format!(
+                        "vpi_put_value: format {} unsupported on a $systf call",
+                        other
+                    ),
+                );
+                return std::ptr::null_mut();
+            }
+        };
+        let frame = h.frame;
+        VPI_SYSTF_STACK.with(|st| {
+            if let Some(f) = st.borrow_mut().get_mut(frame) {
+                if f.tf_type == vpi::SYS_FUNC {
+                    f.ret = Some(v);
+                } else {
+                    vpi_error(
+                        vpi::ERROR,
+                        "vpi_put_value: a $systf TASK has no return value".into(),
+                    );
+                }
+            }
+        });
+        return std::ptr::null_mut();
+    }
+    if h.kind == VpiKind::Constant {
+        vpi_error(
+            vpi::ERROR,
+            "vpi_put_value: a vpiConstant argument is read-only".into(),
+        );
+        return std::ptr::null_mut();
     }
 
     try_active_sim("vpi_put_value", |sim| {
-        let h = unsafe { &*(handle as *const VpiHandle) };
         // VPI object model (vpi_model.rs): objects with no writable value.
         if vpi_model::put_value_rejected(sim, h) {
             return std::ptr::null_mut();
@@ -708,13 +720,15 @@ pub extern "C" fn vpi_put_value(
             let key = (due, sim.vpi_put_seq);
             sim.vpi_put_seq += 1;
             sim.vpi_put_targets.insert((target, key));
-            let now = due == sim.time;
-            sim.vpi_puts.insert(key, PendingPut {
-                target,
-                value,
-                now,
-                sticky,
-            });
+            sim.vpi_puts.insert(
+                key,
+                PendingPut {
+                    target,
+                    value,
+                    sticky,
+                    batch_with_zero_delay_puts: flags == vpi::INERTIAL_DELAY && due == sim.time,
+                },
+            );
             if return_event {
                 let mut event = VpiHandle::signal(0, vpi::SCHED_EVENT, "", "");
                 event.kind = VpiKind::SchedEvent(key);
@@ -723,21 +737,6 @@ pub extern "C" fn vpi_put_value(
             return std::ptr::null_mut();
         }
 
-        // silimate: cbStartOfSimulation writes become default sampled values
-        if sim.start_of_simulation_writes.is_some() {
-            let part = (h.kind == VpiKind::Slice).then_some((h.lsb as usize, h.width as usize));
-            // A deposit also writes the nets a port joins to this one, unless one of them is
-            // forced (see `deposit`).
-            let peers = (flags != vpi::FORCE_FLAG)
-                .then(|| vpi_api::port_net_peers(sim, sig_id))
-                .flatten()
-                .filter(|p| !p.iter().any(|id| sim.forced_signals.contains_key(id)))
-                .unwrap_or_default();
-            if let Some(w) = sim.start_of_simulation_writes.as_mut() {
-                w.push((sig_id, part));
-                w.extend(peers.iter().copied().filter(|&id| id != sig_id).map(|id| (id, part)));
-            }
-        }
         if flags != vpi::FORCE_FLAG {
             if sim.sticky_dbg {
                 eprintln!(
@@ -780,6 +779,10 @@ pub extern "C" fn vpi_put_value(
                 sim.signal_inline_bits[sig_id] = [v, x];
             }
             sim.after_signal_write(sig_id);
+            // `--vpi-start-sampled-defaults`: a write before the time-0 slot.
+            if let Some(w) = sim.start_of_simulation_writes.as_mut() {
+                w.push((sig_id, target.slice));
+            }
         }
         sim.ctl_note_external_write(sig_id);
         // §38.36.1 cbForce.
@@ -851,11 +854,15 @@ fn deposit_target(sim: &mut Simulator, target: PutTarget, value: Value, sticky: 
             sim.dirty_list.push(id);
         }
     }
+    // `--vpi-start-sampled-defaults`: a write before the time-0 slot.
+    if let Some(w) = sim.start_of_simulation_writes.as_mut() {
+        w.extend(targets.iter().map(|&id| (id, target.slice)));
+    }
     sim.dirty_any = true;
     if let Some(callbacks) = callbacks {
         sim.dpi_value_change_cbs = callbacks;
         for &id in targets {
-            vpi_cb::vpi_vc_written(sim.vpi_self_ptr, id);
+            vpi_cb::vpi_vc_written(sim, id);
         }
     }
     true

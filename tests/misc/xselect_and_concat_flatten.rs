@@ -434,9 +434,18 @@ fn dollar_index_in_operand_is_the_selected_queue_last_index() {
 #[ignore = "open: in an unpacked array concatenation operand, objs[$ - f()].v calls f twice and $root.tb.qq[$][i] reads 0 (§7.10.1, §11.3.2)"]
 fn dollar_index_in_call_and_root_path_operands() {
     let wrong = dollar_wrong(&[
-        ("pass_i", "{objs[$ - next_off()].v} reads objs[0].v, with one call"),
-        ("pass_k", "{$root.tb.qq[$][2], $root.tb.qq[$-1][0]} is '{9, 10}"),
-        ("pass_l", "{$root.tb.qq[$ - next_off()][1]} is '{20}, with one call"),
+        (
+            "pass_i",
+            "{objs[$ - next_off()].v} reads objs[0].v, with one call",
+        ),
+        (
+            "pass_k",
+            "{$root.tb.qq[$][2], $root.tb.qq[$-1][0]} is '{9, 10}",
+        ),
+        (
+            "pass_l",
+            "{$root.tb.qq[$ - next_off()][1]} is '{20}, with one call",
+        ),
     ]);
     assert!(wrong.is_empty(), "wrong: {wrong:#?}");
 }

@@ -2111,6 +2111,7 @@ impl Simulator {
                 Expression::new(
                     ExprKind::Ident(HierarchicalIdentifier {
                         root: None,
+                        module_scoped: false,
                         path: vec![HierPathSegment {
                             name: crate::ast::Identifier {
                                 name: v.to_string(),

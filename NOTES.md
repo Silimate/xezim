@@ -113,9 +113,9 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 * A static variable initializer in a module instance's `initial` block that
   writes a module variable (`static int s = init();` where `init` sets `v`)
   updates the continuous assignments and `always_comb` blocks that read the
-  variable before time 0, as in the top module (§6.21, §10.3.2). Upstream's
+  variable before time 0, as in the top module (§6.21, §10.3.2). Upstream's code
   left them at the old value until the variable changed again. A fork patch:
-  drop it when aionhw/xezim#TBD lands.
+  drop it when aionhw/xezim#2219 lands.
 
 **Usability**
 

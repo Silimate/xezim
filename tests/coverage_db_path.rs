@@ -13,6 +13,8 @@ fn successive_library_simulations_write_distinct_coverage_databases() {
     set_code_coverage(Some(CodeCoverage {
         kinds: KIND_STATEMENT,
         scopes: Vec::new(),
+        // silimate: the fork's other coverage options take their defaults
+        ..Default::default()
     }));
     set_coverage_db_path(first.clone());
     xezim::simulate("module top; initial #1 $finish; endmodule", 20).expect("first run");

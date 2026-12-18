@@ -103,7 +103,8 @@ endmodule
     )
     .unwrap();
 
-    let outputs: Vec<_> = [&[][..], &["--verilog-2005-initializers"][..]]
+    // silimate: the fork turns --verilog-2005-initializers on by default, and -sv turns it off
+    let outputs: Vec<_> = [&["-sv"][..], &[][..]]
         .iter()
         .map(|flags| {
             Command::new(env!("CARGO_BIN_EXE_xezim"))

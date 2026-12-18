@@ -100,7 +100,7 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   Upstream's code refused an integer put to `mailbox #(real)`, a real or enum
   put to `mailbox #(int)` and a string literal put to a packed mailbox: the
   call returned -1 and the message stayed in the box. A fork patch: drop it
-  when aionhw/xezim#TBD lands.
+  when aionhw/xezim#2230 lands.
 
 **Usability**
 

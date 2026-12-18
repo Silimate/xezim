@@ -285,7 +285,8 @@ thread_local! {}
 // §8.25, §13.5: honor typedef targets and evaluate arguments once.
 // §23.3.1, §27.5: fold instance-array member paths only when an instance sits in one.
 // Downstream scheduling, coverage and collection behavior merged with the above.
-const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_31b2;
+// IEEE 1364-2005 §6.2.1: Verilog declaration assignments come from --verilog-2005-initializers.
+const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_31b3;
 
 /// Rows of `Simulator::elem_struct_memo`: object class -> member -> (the
 /// specialization's value parameters, the struct laid out with them).
@@ -342,13 +343,6 @@ const VIF_VALUE_MARKER: &str = "$__xz_vif_value";
 /// Ends a deferred declaration initializer: `(<target>, ...)` records the
 /// values it gave as their default sampled values (see `sampled_defaults`).
 const SAMPLED_DEFAULT_MARKER: &str = "$__xz_sampled_default";
-/// Opens a static initializer that holds Verilog declaration assignments
-/// (IEEE 1364-2005 §6.2.1), which `compile` runs at time 0 after the
-/// `always` processes have armed (see `Simulator::seal_verilog_decl_inits`).
-/// The literal values' block opens with this marker; a runtime
-/// initializer's block opens with `VERILOG_DECL_RUNTIME_MARKER`.
-const VERILOG_DECL_INIT_MARKER: &str = "$__xz_verilog_decl_init";
-const VERILOG_DECL_RUNTIME_MARKER: &str = "$__xz_verilog_decl_runtime";
 /// A signal of a concurrent assertion resolved at registration: `(<id>)`
 /// reads `signal_table[id]` (see `sva_resolve_signals`).
 const SVA_SIG_MARKER: &str = "$__xz_sva_sig";
@@ -3185,9 +3179,6 @@ pub struct Simulator {
     /// Pids of `initial` blocks that cannot suspend (no timing control,
     /// no blocking call); see `order_time0_processes`.
     t0_timing_free: HashSet<usize>,
-    /// The time-0 processes of the Verilog variable declaration assignments
-    /// (`seal_verilog_decl_inits`).
-    t0_decl_init_pids: HashSet<usize>,
     t0_event_heads: HashSet<usize>,
     /// Simple, leading always event controls armed before the t=0 settle.
     t0_structural_wait_heads: HashSet<usize>,

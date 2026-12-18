@@ -23,15 +23,8 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   sampled value a time-0 assertion attempt and a `$past` at the first tick
   read, as on the reference simulator (§16.5.1, §38.36.3). A write to some
   bits of a vector sets only those bits' defaults.
-* In a `.v` file, a variable declaration assignment (`reg clk = 1'b0;`) is
-  an `initial` assignment at time 0 (IEEE 1364-2005 §6.2.1), so the
-  variable changes from x then and the processes waiting on it wake, as on
-  the reference simulator. In a `.sv` file, or with `-sv`, it still sets
-  the value before time 0 with no event (§6.8). The clock of the Analog
-  Devices HDL testbenches (`reg clk = 1'b0; always @(*) #10 clk <= ~clk;`)
-  never started. A runtime initializer in a `.v` file
-  (`reg m = $test$plusargs("MODE");`) runs at time 0 with the others, and a
-  `--compile -o` artifact keeps the `-sv` choice it was compiled with.
+* `--verilog-2005-initializers` is on by default: a `.v` file's declaration
+  assignments run at time 0 (IEEE 1364-2005 §6.2.1). `-sv` turns it off.
 * An instance that leaves an interface port unconnected (absent from a
   named list, `.p()`, or an empty ordered slot) is an elaboration error
   naming the port and the instance, as on Verilator and the reference
@@ -117,6 +110,12 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   and the covered terms on 18. The items in code that a constant condition
   rules out are left out, like its statements and arms. Off by default; a run
   without it compiles and runs as before. (#48)
+* A static variable initializer in a module instance's `initial` block that
+  writes a module variable (`static int s = init();` where `init` sets `v`)
+  updates the continuous assignments and `always_comb` blocks that read the
+  variable before time 0, as in the top module (§6.21, §10.3.2). Upstream's code
+  left them at the old value until the variable changed again. A fork patch:
+  drop it when aionhw/xezim#2219 lands.
 
 **Usability**
 

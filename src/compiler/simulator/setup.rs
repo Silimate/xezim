@@ -738,9 +738,8 @@ impl Simulator {
     /// run first. Clock
     /// generators take their slot in the same order (`ClockGen::t0_rank`).
     ///
-    /// The Verilog declaration assignments (`t0_decl_init_pids`) run after
-    /// the event-headed `always` processes of every root, which only arm
-    /// their waits, and before every other process.
+    /// The event-headed `always` processes of every root, which only arm
+    /// their waits, run before the other processes of any root.
     pub(super) fn order_time0_processes(&mut self) {
         let pids = self.event_queue.slot_pids(0);
         let (rank, gen_ranks) = {
@@ -810,10 +809,10 @@ impl Simulator {
                 };
                 placed.push((pid, info));
             }
+            // silimate: every root's event-headed always processes arm before any root's others
             type Key = (u8, usize, Vec<usize>, Vec<usize>, usize);
             let key_of = |i: usize, pid: usize, info: &Option<(usize, Vec<usize>, bool)>| -> Key {
                 match info {
-                    _ if self.t0_decl_init_pids.contains(&pid) => (2, 0, Vec::new(), Vec::new(), i),
                     None => (0, 0, Vec::new(), Vec::new(), i),
                     Some((root, pos, _)) if self.t0_event_heads.contains(&pid) => {
                         (1, *root, pos.clone(), pos.clone(), i)
@@ -824,7 +823,7 @@ impl Simulator {
                         } else {
                             pos.clone()
                         };
-                        (3, *root, at, pos.clone(), i)
+                        (2, *root, at, pos.clone(), i)
                     }
                 }
             };
@@ -839,7 +838,7 @@ impl Simulator {
                 .iter()
                 .map(|(gi, scope, span)| {
                     let (root, pos) = position(scope, *span);
-                    let k: Key = (3, root, pos.clone(), pos, usize::MAX);
+                    let k: Key = (2, root, pos.clone(), pos, usize::MAX);
                     (*gi, keyed.partition_point(|(kk, _)| *kk < k))
                 })
                 .collect();

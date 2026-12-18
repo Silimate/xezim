@@ -26,7 +26,7 @@ pub(super) struct DeferredReport {
     /// 2 cover). Its outcome is counted there when the report matures; a
     /// flushed or killed report counts as no attempt (§16.4.2, §20.12).
     pub(super) inst: usize,
-    pub(super) tag: u8,
+    pub(super) stat_kind: u8,
     // /silimate
 }
 

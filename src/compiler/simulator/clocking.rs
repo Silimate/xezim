@@ -1200,7 +1200,7 @@ impl Simulator {
             class_context: self.class_context_stack.last().cloned().flatten(),
             ctl,
             inst,
-            tag: kind_tag,
+            stat_kind: kind_tag,
         });
     }
 
@@ -1406,7 +1406,7 @@ impl Simulator {
         let pending = std::mem::take(&mut self.deferred_asserts);
         if !self.finished {
             for report in &pending {
-                self.imm_assert_count(report.inst, report.tag, report.passed);
+                self.imm_assert_count(report.inst, report.stat_kind, report.passed);
             }
         }
         self.run_deferred_actions(pending);
@@ -1424,7 +1424,7 @@ impl Simulator {
         }
         if !self.finished {
             for d in &zero {
-                self.imm_assert_count(d.inst, d.tag, d.passed);
+                self.imm_assert_count(d.inst, d.stat_kind, d.passed);
             }
         }
         self.run_deferred_actions(zero);

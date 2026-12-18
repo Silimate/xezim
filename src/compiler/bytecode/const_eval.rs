@@ -485,7 +485,9 @@ impl<'a> BytecodeCompiler<'a> {
                     };
                     return Some(r as u32);
                 }
-                let r = self.fold_const(operand)?;
+                // silimate: fold the whole reduction, not its operand; drop with the upstream fix
+                let r = self.fold_const(e)?;
+                // /silimate
                 // fold_const rejects values with X/Z, so the reduction result is
                 // a clean 0/1.
                 u32::try_from(r.to_u64()?).ok()

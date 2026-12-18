@@ -287,7 +287,8 @@ thread_local! {}
 // Downstream scheduling, coverage and collection behavior merged with the above.
 // IEEE 1364-2005 §6.2.1: Verilog declaration assignments come from --verilog-2005-initializers.
 // Upstream mailbox types, array concatenation, assignment scheduling and declaration scopes.
-const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_31b4;
+// §11.4.9: a constant reduction in a select or replication count folds to its result.
+const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_31b5;
 
 /// Rows of `Simulator::elem_struct_memo`: object class -> member -> (the
 /// specialization's value parameters, the struct laid out with them).

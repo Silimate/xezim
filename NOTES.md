@@ -90,6 +90,11 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   variable before time 0, as in the top module (§6.21, §10.3.2). Upstream's
   left them at the old value until the variable changed again. A fork patch:
   drop it when aionhw/xezim#TBD lands.
+* A constant reduction used as a select index, part-select width or
+  replication count in a continuous assignment or `always_comb` folds to its
+  one-bit result (§11.4.9): `data[|4'b0010]` reads `data[1]`. Upstream's
+  folded the operand and read `data[2]`. A fork patch: drop it when
+  aionhw/xezim#TBD lands.
 
 **Usability**
 

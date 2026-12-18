@@ -1569,10 +1569,13 @@ impl Simulator {
         }
     }
 
-    /// Is the evaluation `st` of `node`, still running, already known to be
-    /// nonvacuous (§16.14.8)? A sequence's always is; an implication's once a
-    /// consequent evaluation that is has started.
-    pub(super) fn sva_known_nonvacuous(node: &SvaNode, st: &SvaState) -> bool {
+    /// `--sva-or-settle-early`: is the evaluation `st` of `node`, still
+    /// running, already known to be nonvacuous (§16.14.8)? A sequence's
+    /// always is; an implication's once an antecedent match has queued a
+    /// consequent whose evaluation is. Unlike `sva_attempt_nonvacuous`, a
+    /// consequent still waiting for its first tick counts, and so does any
+    /// other operator.
+    fn sva_known_nonvacuous(node: &SvaNode, st: &SvaState) -> bool {
         match (node, st) {
             (SvaNode::Not(n), SvaState::Not(s)) => Self::sva_known_nonvacuous(n, s),
             (
@@ -2501,7 +2504,9 @@ impl Simulator {
                 // Otherwise the `or` succeeds unless both operands fail, and
                 // it is nonvacuous if either operand's attempt is nonvacuous
                 // (a failing but nonvacuous operand still makes the `or`
-                // nonvacuous when it succeeds).
+                // nonvacuous when it succeeds). Do not decide on a vacuous
+                // success while an operand is still pending: a later
+                // nonvacuous result would change the vacuity.
                 match (*ra, *rb) {
                     (Some(_), Some(_)) => {
                         let fails = *ra == Some(SvaOutcome::Fail) && *rb == Some(SvaOutcome::Fail);
@@ -2515,18 +2520,16 @@ impl Simulator {
                             SvaOutcome::Vacuous
                         })
                     }
-                    // Fork only: an operand that held vacuously settles the
-                    // `or` at once beside one still pending, nonvacuous only if
-                    // the pending operand's evaluation is already known to be.
-                    // §16.14.8 would wait for the pending operand, whose later
-                    // nonvacuous result could change the vacuity; the fork
-                    // keeps the early settle on purpose.
-                    (Some(SvaOutcome::Vacuous), None) => Some(SvaOutcome::held(
-                        Self::sva_known_nonvacuous(nb, b),
-                    )),
-                    (None, Some(SvaOutcome::Vacuous)) => Some(SvaOutcome::held(
-                        Self::sva_known_nonvacuous(na, a),
-                    )),
+                    // `--sva-or-settle-early`: an operand that held vacuously
+                    // settles the `or` at once beside one still pending,
+                    // nonvacuous only if the pending operand's evaluation is
+                    // already known to be.
+                    (Some(SvaOutcome::Vacuous), None) if sva_or_settle_early() => {
+                        Some(SvaOutcome::held(Self::sva_known_nonvacuous(nb, b)))
+                    }
+                    (None, Some(SvaOutcome::Vacuous)) if sva_or_settle_early() => {
+                        Some(SvaOutcome::held(Self::sva_known_nonvacuous(na, a)))
+                    }
                     _ => None,
                 }
             }
@@ -4091,6 +4094,13 @@ impl Simulator {
                 }
             }
             ExprKind::TypedPattern { pattern, .. } => self.collect_sva_signal_ids(pattern, out),
+            // §16.10, §16.5.1: the right-hand side of a match item's local
+            // variable assignment (`(in_en, v = d)`) reads sampled values
+            // like every other expression of the assertion.
+            ExprKind::AssignExpr { lvalue, rvalue } => {
+                self.collect_sva_signal_ids(lvalue, out);
+                self.collect_sva_signal_ids(rvalue, out);
+            }
             _ => {}
         }
     }

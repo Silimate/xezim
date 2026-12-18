@@ -37,8 +37,6 @@ mod ansi_net_port_procedural_assign;
 mod argument_binding;
 #[path = "misc/artifact_compression_modes.rs"]
 mod artifact_compression_modes;
-#[path = "misc/assertion_instances.rs"]
-mod assertion_instances;
 #[path = "misc/assign_z_passthrough.rs"]
 mod assign_z_passthrough;
 #[path = "misc/assignment_compatibility.rs"]
@@ -91,8 +89,6 @@ mod command_file_runtime_argv;
 mod clocked_loop_case_nest_compiled;
 #[path = "misc/code_coverage.rs"]
 mod code_coverage;
-#[path = "misc/coverage_rules.rs"]
-mod coverage_rules;
 #[path = "misc/comb_regvar_loop_fallback.rs"]
 mod comb_regvar_loop_fallback;
 #[path = "misc/compiled_write_path_gates.rs"]
@@ -143,8 +139,6 @@ mod force_release_semantics;
 mod foreach_loop_variable_count;
 #[path = "misc/forever_break_continue.rs"]
 mod forever_break_continue;
-#[path = "misc/fsm_coverage.rs"]
-mod fsm_coverage;
 #[path = "misc/function_return_bit_select.rs"]
 mod function_return_bit_select;
 #[path = "misc/gate_terminal_counts.rs"]
@@ -678,8 +672,6 @@ mod prepared_scope_memory_721;
 
 #[path = "misc/read_before_decl_819.rs"]
 mod read_before_decl_819;
-#[path = "misc/relax_untyped_output_port.rs"]
-mod relax_untyped_output_port;
 
 #[path = "misc/nonvhdl_issue_regressions.rs"]
 mod nonvhdl_issue_regressions;
@@ -732,13 +724,6 @@ mod deferred_assertion_counts;
 
 #[path = "misc/stringify_macro_chain.rs"]
 mod stringify_macro_chain;
-#[path = "misc/continuous_assign_time_scope.rs"]
-mod continuous_assign_time_scope;
-#[path = "misc/relax_wildcard_import_conflict.rs"]
-mod relax_wildcard_import_conflict;
-
-#[path = "misc/release_lock.rs"]
-mod release_lock;
 
 #[path = "misc/default_nettype_1635.rs"]
 mod default_nettype_1635;
@@ -780,3 +765,27 @@ mod sreadmem_strings;
 
 #[path = "misc/timing_scope_issue_regressions.rs"]
 mod timing_scope_issue_regressions;
+#[path = "misc/part_select_cast_bounds_lhs.rs"]
+mod part_select_cast_bounds_lhs;
+
+#[path = "misc/elided_port_task_local_no_warning.rs"]
+mod elided_port_task_local_no_warning;
+
+#[path = "misc/percent_t_default_units.rs"]
+mod percent_t_default_units;
+#[path = "misc/sdf_receiver_bits_hdl_delay.rs"]
+mod sdf_receiver_bits_hdl_delay;
+#[path = "misc/continuous_assign_time_scope.rs"]
+mod continuous_assign_time_scope;
+#[path = "misc/assertion_instances.rs"]
+mod assertion_instances;
+#[path = "misc/coverage_rules.rs"]
+mod coverage_rules;
+#[path = "misc/fsm_coverage.rs"]
+mod fsm_coverage;
+#[path = "misc/relax_untyped_output_port.rs"]
+mod relax_untyped_output_port;
+#[path = "misc/relax_wildcard_import_conflict.rs"]
+mod relax_wildcard_import_conflict;
+#[path = "misc/release_lock.rs"]
+mod release_lock;

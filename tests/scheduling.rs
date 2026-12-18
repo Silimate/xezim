@@ -11,10 +11,6 @@
 //! plain `mod x;` beside itself, not into `tests/<group>/`. To add a test,
 //! drop the file in this group's directory and add one entry here.
 
-#[path = "scheduling/comb_whole_struct_read_sensitivity.rs"]
-mod comb_whole_struct_read_sensitivity;
-#[path = "scheduling/function_callee_read_beside_formal.rs"]
-mod function_callee_read_beside_formal;
 #[path = "scheduling/concurrent_struct_formal_geometry.rs"]
 mod concurrent_struct_formal_geometry;
 #[path = "scheduling/always_comb_mutual_default_settle.rs"]
@@ -175,9 +171,6 @@ mod fork_join_none_await_context;
 mod fork_var_activation_isolation;
 #[path = "scheduling/fork_var_sharing.rs"]
 mod fork_var_sharing;
-// silimate: fork children an edge-woken process starts run before the NBA region
-#[path = "scheduling/fork_children_before_nba.rs"]
-mod fork_children_before_nba;
 #[path = "scheduling/forked_package_task_suspends.rs"]
 mod forked_package_task_suspends;
 #[path = "scheduling/gap_fixes_scoping_and_nba.rs"]
@@ -236,9 +229,6 @@ mod nba_leak_waiter_active_region;
 mod nba_region_join_none_order;
 #[path = "scheduling/nba_region_not_flushed_mid_edge.rs"]
 mod nba_region_not_flushed_mid_edge;
-// silimate: a condition-waiter drain's settle and writes reach the full edge pass
-#[path = "scheduling/settle_edges_before_nba.rs"]
-mod settle_edges_before_nba;
 #[path = "scheduling/null_mailbox_and_stall_location.rs"]
 mod null_mailbox_and_stall_location;
 #[path = "scheduling/oracle_timing_semantics.rs"]
@@ -280,8 +270,6 @@ mod shared_task_frames;
 mod specify_delays_and_event_list;
 #[path = "scheduling/star_sensitivity_and_implicit_port_net.rs"]
 mod star_sensitivity_and_implicit_port_net;
-#[path = "scheduling/star_suspending_body.rs"]
-mod star_suspending_body;
 #[path = "scheduling/static_local_nba_per_instance.rs"]
 mod static_local_nba_per_instance;
 #[path = "scheduling/struct_member_read_sensitivity.rs"]
@@ -302,8 +290,6 @@ mod task_body_delay_scaling;
 mod task_delay_stimulus_fsm;
 #[path = "scheduling/time0_process_order.rs"]
 mod time0_process_order;
-#[path = "scheduling/time0_startup.rs"]
-mod time0_startup;
 #[path = "scheduling/timing_check_delayed_nets_singlelimit.rs"]
 mod timing_check_delayed_nets_singlelimit;
 #[path = "scheduling/typeparam_pool_wait.rs"]
@@ -354,8 +340,6 @@ mod comb_packed_element_sensitivity;
 mod comb_sens_param_range;
 #[path = "scheduling/comb_self_member_sensitivity.rs"]
 mod comb_self_member_sensitivity;
-#[path = "scheduling/comb_indexed_member_writes.rs"]
-mod comb_indexed_member_writes;
 #[path = "scheduling/delay_always_compound_body.rs"]
 mod delay_always_compound_body;
 #[path = "scheduling/delayed_struct_array_member.rs"] mod delayed_struct_array_member;
@@ -488,6 +472,8 @@ mod or_vacuity_508;
 
 #[path = "scheduling/or_settles_early_533.rs"]
 mod or_settles_early_533;
+#[path = "scheduling/sva_or_settle_early.rs"]
+mod sva_or_settle_early;
 
 #[path = "scheduling/until_folding_510.rs"]
 mod until_folding_510;
@@ -559,8 +545,6 @@ mod fork_child_hidden_locals_943;
 mod unpacked_struct_copy_chain;
 #[path = "scheduling/unpacked_struct_array_sens.rs"]
 mod unpacked_struct_array_sens;
-#[path = "scheduling/packed_struct_elem_member_event.rs"]
-mod packed_struct_elem_member_event;
 
 #[path = "scheduling/clocking_edge_regressions.rs"]
 mod clocking_edge_regressions;
@@ -629,11 +613,6 @@ mod for_init_hides_static;
 mod intra_delay_array_items;
 #[path = "scheduling/review_intra_delay_array_items.rs"]
 mod review_intra_delay_array_items;
-#[path = "scheduling/level_always_waits_for_writer.rs"]
-mod level_always_waits_for_writer;
-// silimate: a level-sensitive block that writes nothing runs once the settle converges
-#[path = "scheduling/observer_runs_after_settle.rs"]
-mod observer_runs_after_settle;
 #[path = "scheduling/time0_effect_entries_1314.rs"]
 mod time0_effect_entries_1314;
 #[path = "scheduling/sva_default_actuals_1309.rs"]
@@ -645,12 +624,20 @@ mod indexed_member_event;
 
 #[path = "scheduling/variable_assign_delay.rs"]
 mod variable_assign_delay;
+#[path = "scheduling/packed_struct_elem_member_event.rs"]
+mod packed_struct_elem_member_event;
 #[path = "scheduling/clocking_overlapping_drives.rs"]
 mod clocking_overlapping_drives;
 #[path = "scheduling/frame_local_event_selects.rs"]
 mod frame_local_event_selects;
 #[path = "scheduling/clocking_select_drive_bits.rs"]
 mod clocking_select_drive_bits;
+#[path = "scheduling/fork_children_before_nba.rs"]
+mod fork_children_before_nba;
+#[path = "scheduling/settle_edges_before_nba.rs"]
+mod settle_edges_before_nba;
+#[path = "scheduling/level_always_waits_for_writer.rs"]
+mod level_always_waits_for_writer;
 #[path = "scheduling/review_sva_whole_array_shapes.rs"]
 mod review_sva_whole_array_shapes;
 #[path = "scheduling/review_foreach_hides_static.rs"]
@@ -659,6 +646,9 @@ mod review_foreach_hides_static;
 mod forced_partial_stores;
 #[path = "scheduling/array_write_feedback.rs"]
 mod array_write_feedback;
+
+#[path = "scheduling/comb_indexed_member_writes.rs"]
+mod comb_indexed_member_writes;
 
 #[path = "scheduling/delayed_unpacked_array_drive.rs"]
 mod delayed_unpacked_array_drive;
@@ -723,3 +713,49 @@ mod global_clocking_sampled_functions;
 
 #[path = "scheduling/checker_free_variable.rs"]
 mod checker_free_variable;
+#[path = "scheduling/always_comb_time0_no_events.rs"]
+mod always_comb_time0_no_events;
+
+#[path = "scheduling/release_always_comb_variable_holds.rs"]
+mod release_always_comb_variable_holds;
+
+#[path = "scheduling/final_block_m_scope.rs"]
+mod final_block_m_scope;
+
+#[path = "scheduling/vif_operator_event_expr.rs"]
+mod vif_operator_event_expr;
+
+#[path = "scheduling/semaphore_put_after_wait_wakeup.rs"]
+mod semaphore_put_after_wait_wakeup;
+
+#[path = "scheduling/armed_shadow_wide_read.rs"]
+mod armed_shadow_wide_read;
+
+#[path = "scheduling/sva_local_var_sampled_rhs.rs"]
+mod sva_local_var_sampled_rhs;
+
+#[path = "scheduling/event_alias_decl_init.rs"]
+mod event_alias_decl_init;
+
+#[path = "scheduling/always_own_write_no_retrigger.rs"]
+mod always_own_write_no_retrigger;
+
+#[path = "scheduling/program_zero_delay_reinactive.rs"]
+mod program_zero_delay_reinactive;
+
+#[path = "scheduling/time0_arm_all_roots_first.rs"]
+mod time0_arm_all_roots_first;
+#[path = "scheduling/comb_whole_struct_read_sensitivity.rs"]
+mod comb_whole_struct_read_sensitivity;
+#[path = "scheduling/function_callee_read_beside_formal.rs"]
+mod function_callee_read_beside_formal;
+#[path = "scheduling/observer_runs_after_settle.rs"]
+mod observer_runs_after_settle;
+#[path = "scheduling/star_suspending_body.rs"]
+mod star_suspending_body;
+#[path = "scheduling/lazy_initial_order.rs"]
+mod lazy_initial_order;
+#[path = "scheduling/lazy_initial_unrolled_1056.rs"]
+mod lazy_initial_unrolled_1056;
+#[path = "scheduling/time0_startup.rs"]
+mod time0_startup;

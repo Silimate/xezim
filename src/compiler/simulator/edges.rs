@@ -2467,6 +2467,14 @@ impl Simulator {
         let scan_stats = self.edge_scan_stats;
         let clktree_probe = self.clktree_probe;
         let batch_prefilter = armed_prefilter && !stats_on && !iff_active;
+        // §9.4.2: in the §9.2 rescan, a position written by one process only
+        // must not wake that process's own edge block — it was executing,
+        // not waiting on its event control, when the change happened.
+        let rescan_writers: &[usize] = if self.in_edge_rescan && detect_subset.is_some() {
+            &self.edge_exec_writer
+        } else {
+            &[]
+        };
         // Accumulated in registers and folded back after the loop — a `self`
         // counter incremented in the body is another store LLVM has to order
         // against the table loads.
@@ -2674,6 +2682,10 @@ impl Simulator {
             let mut woke_any = false;
             // Per-sid prefilter: only signals with a registered bit-select
             // sensitivity pay the (sid, block) tuple-hash below.
+            let self_writer = rescan_writers
+                .get(pos)
+                .copied()
+                .unwrap_or(EDGE_EXEC_WRITER_MANY);
             let sid_bitsel = bitsel_active
                 && bitsel_sid_bits
                     .get(sid >> 6)
@@ -2700,7 +2712,10 @@ impl Simulator {
                                 event_bits::wide_select_changed(bits, &signal_table[sid], previous)
                             }
                         };
+                    let own_write = self_writer != EDGE_EXEC_WRITER_MANY
+                        && blocks.get(block_idx).is_some_and(|b| b.pid == self_writer);
                     if bitsel_ok
+                        && !own_write
                         && block_idx < triggered_bitmap.len()
                         && !(iff_active && iff_denied[block_idx])
                     {
@@ -2740,7 +2755,10 @@ impl Simulator {
                 }};
             }
             if fires_pos {
-                if batch_prefilter && !fanout.posedge_batches.is_empty() {
+                if batch_prefilter
+                    && self_writer == EDGE_EXEC_WRITER_MANY
+                    && !fanout.posedge_batches.is_empty()
+                {
                     prefiltered += EdgeBatch::enqueue(
                         &fanout.posedge_batches,
                         fanout.posedge.len(),
@@ -2755,7 +2773,10 @@ impl Simulator {
                 }
             }
             if fires_neg {
-                if batch_prefilter && !fanout.negedge_batches.is_empty() {
+                if batch_prefilter
+                    && self_writer == EDGE_EXEC_WRITER_MANY
+                    && !fanout.negedge_batches.is_empty()
+                {
                     prefiltered += EdgeBatch::enqueue(
                         &fanout.negedge_batches,
                         fanout.negedge.len(),
@@ -2844,7 +2865,12 @@ impl Simulator {
                     // the canonical write hooks.
                     self.edge_block_armed[bi] &= !EDGE_ARMED;
                     if !was_armed {
-                        if self.armed_edge_shadow {
+                        // A block whose read snapshot is not valid (a read
+                        // wider than 64 bits is never snapshotted) has
+                        // nothing to cross-check: skip it as the default
+                        // mode does instead of comparing against stale
+                        // snapshot slots.
+                        if self.armed_edge_shadow && self.edge_block_snap_valid[bi] {
                             // `start`/`end` are read HERE rather than above:
                             // the dominant arm is the un-armed fast skip
                             // below, which never needs the block's read span,
@@ -3644,6 +3670,17 @@ impl Simulator {
                     );
                 }
                 let saved_pid = std::mem::replace(&mut self.current_pid, block_pid);
+                // §16.4.2 (#1997): an edge-triggered always block re-entering
+                // its body is a process RESUMPTION — a flush point. Pending
+                // deferred reports of THIS block from an earlier activation
+                // in the same time slot are dropped. (The edge-block
+                // executor bypasses run_scheduled_process_inner, where the
+                // flush otherwise lives; parallel-eligible blocks are pure —
+                // no StmtFallback — so they can never queue a deferred
+                // report and need no flush on their serial path above.)
+                // No-op on a first activation: nothing of THIS pid is
+                // pending yet, and pids are per-process.
+                self.flush_deferred_asserts(block_pid);
                 if needs_hint {
                     // §6.21: an AST fallback belongs to this always process,
                     // not to a suspended task that caused edge dispatch.

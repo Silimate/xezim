@@ -337,8 +337,6 @@ mod streaming_and_typedef_array_width;
 mod struct_copy_and_queue_ops;
 #[path = "types/struct_member_array_of_structs_copy.rs"]
 mod struct_member_array_of_structs_copy;
-#[path = "types/submodule_struct_array_member_writes.rs"]
-mod submodule_struct_array_member_writes;
 #[path = "types/struct_member_typedef_element_dims.rs"]
 mod struct_member_typedef_element_dims;
 #[path = "types/typedef_unpacked_array_member.rs"] mod typedef_unpacked_array_member;
@@ -933,8 +931,6 @@ mod shortreal_storage_1463;
 mod nested_member_typedef_sign;
 #[path = "types/negative_packed_element_read.rs"]
 mod negative_packed_element_read;
-#[path = "types/unit_member_vs_unimported_package.rs"]
-mod unit_member_vs_unimported_package;
 
 #[path = "types/nested_two_state_packed_member.rs"]
 mod nested_two_state_packed_member;
@@ -945,6 +941,8 @@ mod packed_package_field_net_width;
 #[path = "types/transitive_packed_typedef_width.rs"]
 mod transitive_packed_typedef_width;
 
+#[path = "types/unit_member_vs_unimported_package.rs"]
+mod unit_member_vs_unimported_package;
 
 #[path = "types/unit_parameter_over_hidden_enum.rs"]
 mod unit_parameter_over_hidden_enum;
@@ -1046,3 +1044,10 @@ mod block_local_param_dims;
 mod self_determined_ternary_mixed_signed_width;
 #[path = "types/narrow_signed_index_negative_lsb.rs"]
 mod narrow_signed_index_negative_lsb;
+#[path = "types/packed_struct_local_member_store.rs"]
+mod packed_struct_local_member_store;
+
+#[path = "types/nested_string_concat_param.rs"]
+mod nested_string_concat_param;
+#[path = "types/submodule_struct_array_member_writes.rs"]
+mod submodule_struct_array_member_writes;

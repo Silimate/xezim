@@ -1579,6 +1579,9 @@ impl Simulator {
             }
             StatementKind::Disable(target) => {
                 let name = crate::ast::stmt::disable_name(target);
+                if self.disable_deferred_assertion(target) {
+                    return;
+                }
                 let fork_target = self.named_fork_target(target);
                 // §38.36.1 cbDisable, reported once the disable took effect.
                 if self.vpi_cb_mask & vpi_cb::m(vpi_cb::CB_DISABLE) != 0 {
@@ -2600,11 +2603,13 @@ impl Simulator {
         // interface (`cfg.vif.data`, `d.a.cfg.vif.cb.data`) targets
         // the bound instance. Resolved NOW, while the owner handles
         // and `this` are live: the commit runs later in a context
-        // where neither is.
+        // where neither is. §23.6, §7.10.1: `$root.top.a[i][k]`
+        // takes its select chain (`name_select_chain`).
         let lvalue_vif;
         let lvalue: &Expression = match self
             .vif_rebase_expr(lvalue)
             .or_else(|| self.inst_array_member_canon(lvalue))
+            .or_else(|| self.name_select_chain(lvalue))
         {
             Some(r) => {
                 lvalue_vif = r;

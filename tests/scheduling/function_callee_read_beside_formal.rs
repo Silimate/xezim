@@ -4,9 +4,6 @@
 //! module's `x`, and `f`'s formal `x` is another variable. Removing the frame
 //! names after merging the callees' reads dropped the module `x`, so neither
 //! the block nor the continuous assign re-ran when it changed.
-//!
-//! Fork patch over upstream's frame-name filter (9b1301eb); drop it when
-//! upstream filters before merging callee reads.
 
 use xezim::simulate;
 

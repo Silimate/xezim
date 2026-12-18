@@ -68,7 +68,6 @@ endmodule
     assert_eq!(lines, ["T|nonnull=1"]);
 }
 
-// silimate: an instance static initializer's writes reach its nets; drop with the upstream fix
 /// §6.21, §10.3.2: the same initializer in a module instance's `initial`
 /// block. Its write to a module variable reaches the continuous assignment
 /// and the `always_comb` that read the variable, as in the top module.
@@ -105,4 +104,3 @@ endmodule
         .collect();
     assert_eq!(lines, ["T|s=7 v=42 o=42 c=43", "T|top o=42"]);
 }
-// /silimate

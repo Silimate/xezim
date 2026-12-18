@@ -737,6 +737,9 @@ impl Simulator {
     /// processes arm before the ordinary start batch. Static initializers
     /// run first. Clock
     /// generators take their slot in the same order (`ClockGen::t0_rank`).
+    ///
+    /// The event-headed `always` processes of every root, which only arm
+    /// their waits, run before the other processes of any root.
     pub(super) fn order_time0_processes(&mut self) {
         let pids = self.event_queue.slot_pids(0);
         let (rank, gen_ranks) = {
@@ -806,17 +809,21 @@ impl Simulator {
                 };
                 placed.push((pid, info));
             }
-            type Key = (u8, usize, bool, Vec<usize>, Vec<usize>, usize);
+            // silimate: every root's event-headed always processes arm before any root's others
+            type Key = (u8, usize, Vec<usize>, Vec<usize>, usize);
             let key_of = |i: usize, pid: usize, info: &Option<(usize, Vec<usize>, bool)>| -> Key {
                 match info {
-                    None => (0, 0, false, Vec::new(), Vec::new(), i),
+                    None => (0, 0, Vec::new(), Vec::new(), i),
+                    Some((root, pos, _)) if self.t0_event_heads.contains(&pid) => {
+                        (1, *root, pos.clone(), pos.clone(), i)
+                    }
                     Some((root, pos, grouped)) => {
                         let at = if *grouped {
                             anchor[root].clone()
                         } else {
                             pos.clone()
                         };
-                        (1, *root, !self.t0_event_heads.contains(&pid), at, pos.clone(), i)
+                        (2, *root, at, pos.clone(), i)
                     }
                 }
             };
@@ -831,7 +838,7 @@ impl Simulator {
                 .iter()
                 .map(|(gi, scope, span)| {
                     let (root, pos) = position(scope, *span);
-                    let k: Key = (1, root, true, pos.clone(), pos, usize::MAX);
+                    let k: Key = (2, root, pos.clone(), pos, usize::MAX);
                     (*gi, keyed.partition_point(|(kk, _)| *kk < k))
                 })
                 .collect();

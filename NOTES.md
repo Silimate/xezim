@@ -23,8 +23,8 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   sampled value a time-0 assertion attempt and a `$past` at the first tick
   read, as on the reference simulator (§16.5.1, §38.36.3). A write to some
   bits of a vector sets only those bits' defaults.
-* `--verilog-2005-initializers` (IEEE 1364-2005 §6.2.1) is on by default,
-  and `-sv` turns it off.
+* `--verilog-2005-initializers` is on by default: a `.v` file's declaration
+  assignments run at time 0 (IEEE 1364-2005 §6.2.1). `-sv` turns it off.
 * An instance that leaves an interface port unconnected (absent from a
   named list, `.p()`, or an empty ordered slot) is an elaboration error
   naming the port and the instance, as on Verilator and the reference

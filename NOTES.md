@@ -95,6 +95,12 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   one-bit result (§11.4.9): `data[|4'b0010]` reads `data[1]`. Upstream's code
   folded the operand and read `data[2]`. A fork patch: drop it when
   aionhw/xezim#2221 lands.
+* `try_get` and `try_peek` on a parameterized mailbox deliver its message
+  whatever the type of the `put` argument it was converted from (§15.4.9).
+  Upstream's code refused an integer put to `mailbox #(real)`, a real or enum
+  put to `mailbox #(int)` and a string literal put to a packed mailbox: the
+  call returned -1 and the message stayed in the box. A fork patch: drop it
+  when aionhw/xezim#TBD lands.
 
 **Usability**
 

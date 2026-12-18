@@ -177,6 +177,14 @@ impl Simulator {
     /// §15.4.6, §15.4.8: whether the front message of `handle`'s box is of
     /// a type `dest` cannot take.
     pub(super) fn mbx_front_mismatch(&mut self, handle: usize, dest: &Expression) -> bool {
+        // silimate: a parameterized mailbox's message takes the mailbox type; drop with the upstream fix
+        // §15.4.9: `put` converts its argument to a parameterized mailbox's
+        // type, and a mismatch with that type is a compile-time error, so
+        // `try_get` and `try_peek` never refuse its message.
+        if self.typed_mailboxes.contains(&handle) {
+            return false;
+        }
+        // /silimate
         let Some(queue) = self.mailboxes.get(&handle) else {
             return false;
         };

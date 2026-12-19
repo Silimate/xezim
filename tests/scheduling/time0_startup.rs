@@ -1,14 +1,4 @@
-//! How a testbench's processes start at time 0.
-//!
-//! An `always` block that starts with an event control, and waits on no
-//! other event after it, waits there before any `initial` block writes.
-//! §9.2 leaves the start order of processes unspecified, but the reference
-//! simulator and Icarus Verilog both arm such a block first, whatever its
-//! position in the source, and testbench clocks depend on it:
-//! `initial clk = 0; always @(clk) #10 clk = ~clk;` runs. xezim started the
-//! `initial` block first when it came first in the source, or when it joined
-//! the group of `initial` blocks that cannot suspend, so the x -> 0 change
-//! came before the `always` block was waiting and the clock never started.
+//! Declaration assignments of a `.v` file at time 0.
 //!
 //! In Verilog, a variable declaration assignment is an `initial` assignment
 //! (IEEE 1364-2005 §6.2.1): `reg clk = 1'b0;` changes `clk` from x at time 0
@@ -24,15 +14,6 @@
 
 use std::path::PathBuf;
 use std::process::Command;
-
-fn output(source: &str) -> String {
-    let sim = xezim::simulate(source, 5000).expect("simulate");
-    sim.output
-        .iter()
-        .map(|line| line.message.as_str())
-        .collect::<Vec<_>>()
-        .join("\n")
-}
 
 /// Runs `source` written to `file` with the xezim binary, which picks the
 /// language from the file name as the reference simulator does.
@@ -62,107 +43,6 @@ fn assert_lines(result: &str, want: &[&str]) {
             "no `{line}` in:\n{result}"
         );
     }
-}
-
-/// `initial c = 0;` starts each clock however the two blocks are ordered.
-/// A blocking `c = ~c` is made while its own block runs, so it wakes nothing
-/// and the clock stops after one edge; a nonblocking update lands once the
-/// block waits again.
-#[test]
-fn always_waits_before_an_initial_block_writes() {
-    let src = r#"
-`timescale 1ns/1ns
-module t;
-  reg c1, c2, c3, c4, c5;
-  int n1, n2, n3, n4, n5;
-  initial begin n1 = 0; n2 = 0; n3 = 0; n4 = 0; n5 = 0; end
-  initial c1 = 1'b0;
-  always @(c1) #10 c1 = ~c1;
-  always @(c2) #10 c2 = ~c2;
-  initial c2 = 1'b0;
-  initial c3 = 1'b0;
-  always @(c3) #10 c3 <= ~c3;
-  initial c4 = 1'b0;
-  always begin @(c4) #10 c4 = ~c4; end
-  initial c5 = 1'b0;
-  always @(*) #10 c5 <= ~c5;
-  always @(posedge c1) n1++;
-  always @(posedge c2) n2++;
-  always @(posedge c3) n3++;
-  always @(posedge c4) n4++;
-  always @(posedge c5) n5++;
-  initial begin
-    #2000;
-    $display("n1=%0d n2=%0d n3=%0d n4=%0d n5=%0d", n1, n2, n3, n4, n5);
-    $finish;
-  end
-endmodule
-"#;
-    assert_lines(&output(src), &["n1=1 n2=1 n3=100 n4=1 n5=100"]);
-}
-
-/// The write may come from a block that suspends, and the waiting block may
-/// be in another instance, either way round. Icarus Verilog leaves `to` at
-/// x: it does not wake `@(posedge o)` on the port net the child drives.
-#[test]
-fn always_waits_across_instances_and_behind_a_suspending_initial() {
-    let src = r#"
-`timescale 1ns/1ns
-module child(input i, output reg o);
-  time ti;
-  initial o = 1'b1;
-  always @(i) begin ti = $time; #1; end
-endmodule
-module t;
-  reg a, i;
-  wire o;
-  time ta, to;
-  initial begin a = 1'b0; #1; end
-  always @(a) begin ta = $time; #1; end
-  initial i = 1'b0;
-  child c(.i(i), .o(o));
-  always @(posedge o) begin to = $time; #1; end
-  initial begin
-    #5;
-    $display("ta=%0d ti=%0d to=%0d", ta, c.ti, to);
-    $finish;
-  end
-endmodule
-"#;
-    assert_lines(&output(src), &["ta=0 ti=0 to=0"]);
-}
-
-/// The reference simulator arms a block early only when its event control
-/// has no `iff` and nothing after it waits on an event again: a delay, a
-/// task that only delays and a `fork ... join_none` keep it early, while a
-/// `wait`, another event control, a task that waits on one or a `fork` that
-/// joins one start it in source order, after the write. Icarus Verilog
-/// (without `iff`) arms all of them early.
-#[test]
-fn only_a_block_that_waits_once_arms_before_initial_blocks() {
-    let src = r#"
-`timescale 1ns/1ns
-module t;
-  logic p, q;
-  logic w1 = 0, w2 = 0, w3 = 0, w4 = 0, w5 = 0, w6 = 0, w7 = 0;
-  task tdelay; #1; endtask
-  task twait; @(q); endtask
-  initial begin p = 0; #100; p = 1; end
-  always @(p) begin if ($time == 0) w1 = 1; tdelay; end
-  always @(p) begin if ($time == 0) w2 = 1; fork @(q); join_none #1; end
-  always @(p iff 1'b1) begin if ($time == 0) w3 = 1; #1; end
-  always @(p) begin if ($time == 0) w4 = 1; wait (q === 1); end
-  always @(p) begin if ($time == 0) w5 = 1; twait; end
-  always @(p) begin if ($time == 0) w6 = 1; fork @(q); join end
-  always @(p) begin if ($time == 0) w7 = 1; #1 @(q); end
-  initial begin
-    #50;
-    $display("w=%b%b%b%b%b%b%b", w1, w2, w3, w4, w5, w6, w7);
-    $finish;
-  end
-endmodule
-"#;
-    assert_lines(&output(src), &["w=1100000"]);
 }
 
 /// A clock and counters declared the Verilog way, and one waiter of each

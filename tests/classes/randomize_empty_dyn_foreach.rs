@@ -4,9 +4,6 @@
 //! `(0, size - 1)`, and the loop over a multi-dimensional array sorted those
 //! bounds, so an empty one walked -1 and 0 and the constant-false body made
 //! `std::randomize` fail.
-//!
-//! Fork patch over upstream's dynamic-row solve (6539b4a4, 270b39de); drop it
-//! when upstream skips empty dynamic dimensions in the loop.
 
 use xezim::simulate;
 

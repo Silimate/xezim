@@ -37,12 +37,6 @@ mod byte_array_elem_signed_bytecode_store;
 mod block_local_shadows_enclosing;
 #[path = "classes/blocking_task_super_dispatch.rs"]
 mod blocking_task_super_dispatch;
-#[path = "classes/blocking_task_super_nested_module.rs"]
-mod blocking_task_super_nested_module;
-#[path = "classes/static_collection_initializers.rs"]
-mod static_collection_initializers;
-#[path = "classes/nested_member_elem_write.rs"]
-mod nested_member_elem_write;
 #[path = "classes/forward_class_dyn_array_element_new.rs"]
 mod forward_class_dyn_array_element_new;
 #[path = "classes/global_class_assert_else_block_local.rs"]
@@ -91,12 +85,8 @@ mod class_param_string_ref_formal_key_walk;
 mod class_queue_struct_prop_copy;
 #[path = "classes/class_property_x_default.rs"]
 mod class_property_x_default;
-#[path = "classes/compiled_super_hidden_method_width.rs"]
-mod compiled_super_hidden_method_width;
 #[path = "classes/issue320_harness_mwe.rs"]
 mod issue320_harness_mwe;
-#[path = "classes/randomize_empty_dyn_foreach.rs"]
-mod randomize_empty_dyn_foreach;
 #[path = "classes/struct_member_assoc_bits.rs"]
 mod struct_member_assoc_bits;
 #[path = "classes/struct_member_cell_admission.rs"]
@@ -836,6 +826,8 @@ mod enum_local_shadows_flat_maps;
 mod field_init_once_in_order;
 #[path = "classes/formal_class_type_frame_scoped.rs"]
 mod formal_class_type_frame_scoped;
+#[path = "classes/formal_meta_displaces_local_type.rs"]
+mod formal_meta_displaces_local_type;
 #[path = "classes/handle_chain_read_in_instance_task.rs"]
 mod handle_chain_read_in_instance_task;
 #[path = "classes/heap_id_collision_member_access.rs"]
@@ -1423,9 +1415,6 @@ mod vif_formal_name_clash_1297;
 mod review_writeback_actual_forms;
 #[path = "classes/class_constraint_sharing_721.rs"]
 mod class_constraint_sharing_721;
-// silimate: compares of method-local collection elements keep the element width
-#[path = "classes/compiled_method_local_coll_compare.rs"]
-mod compiled_method_local_coll_compare;
 #[path = "classes/class_struct_array_member_patterns.rs"]
 mod class_struct_array_member_patterns;
 #[path = "classes/multidim_property_pattern_init.rs"]
@@ -1442,19 +1431,23 @@ mod rand_srandom_reseed_repeats;
 mod review_rand_srandom_streams;
 #[path = "classes/class_row_replication_once.rs"]
 mod class_row_replication_once;
-#[path = "classes/inherited_packed_typedef_width.rs"]
-mod inherited_packed_typedef_width;
-#[path = "classes/factory_specialization_in_child.rs"]
-mod factory_specialization_in_child;
 #[path = "classes/randomize_signed_modulo_elements.rs"]
 mod randomize_signed_modulo_elements;
 
+#[path = "classes/inherited_packed_typedef_width.rs"]
+mod inherited_packed_typedef_width;
 
 #[path = "classes/waiting_vif_formal_name_reuse_1478.rs"]
 mod waiting_vif_formal_name_reuse_1478;
 
+#[path = "classes/blocking_task_super_nested_module.rs"]
+mod blocking_task_super_nested_module;
 
+#[path = "classes/static_collection_initializers.rs"]
+mod static_collection_initializers;
 
+#[path = "classes/nested_member_elem_write.rs"]
+mod nested_member_elem_write;
 
 #[path = "classes/imported_enum_over_unit_parameter.rs"]
 mod imported_enum_over_unit_parameter;
@@ -1462,6 +1455,8 @@ mod imported_enum_over_unit_parameter;
 #[path = "classes/property_pattern_element_context.rs"]
 mod property_pattern_element_context;
 
+#[path = "classes/factory_specialization_in_child.rs"]
+mod factory_specialization_in_child;
 
 #[path = "classes/class_collection_member_index_write.rs"]
 mod class_collection_member_index_write;
@@ -1507,6 +1502,8 @@ mod typed_new_legality;
 mod ch8_legality_checks;
 #[path = "classes/lrm_ch8_inheritance_ctor_cast.rs"]
 mod lrm_ch8_inheritance_ctor_cast;
+#[path = "classes/super_new_in_begin_block.rs"]
+mod super_new_in_begin_block;
 #[path = "classes/lrm_ch8_encap_virtual_scope.rs"]
 mod lrm_ch8_encap_virtual_scope;
 #[path = "classes/lrm_ch8_vtable_cast_perf.rs"]
@@ -1683,3 +1680,42 @@ mod constraint_unique_slice_row;
 
 #[path = "classes/rand_object_array_variable_index.rs"]
 mod rand_object_array_variable_index;
+#[path = "classes/callee_property_hides_caller_local_collection.rs"]
+mod callee_property_hides_caller_local_collection;
+
+#[path = "classes/class_scope_const_spec_arg.rs"]
+mod class_scope_const_spec_arg;
+
+#[path = "classes/constraint_function_call_state_value.rs"]
+mod constraint_function_call_state_value;
+
+#[path = "classes/soft_dropped_with_conditional_bound.rs"]
+mod soft_dropped_with_conditional_bound;
+
+#[path = "classes/struct_formal_hides_same_named_property.rs"]
+mod struct_formal_hides_same_named_property;
+
+#[path = "classes/static_call_null_property_two_tops.rs"]
+mod static_call_null_property_two_tops;
+
+#[path = "classes/new_into_array_of_instance_typedef.rs"]
+mod new_into_array_of_instance_typedef;
+
+#[path = "classes/class_param_shadows_module_param_width.rs"]
+mod class_param_shadows_module_param_width;
+
+#[path = "classes/rand_disjunction_unrelated_block.rs"]
+mod rand_disjunction_unrelated_block;
+
+#[path = "classes/typedef_spec_design_param_arg.rs"]
+mod typedef_spec_design_param_arg;
+#[path = "classes/typedef_spec_bits_arg.rs"]
+mod typedef_spec_bits_arg;
+#[path = "classes/typedef_spec_time_arg.rs"]
+mod typedef_spec_time_arg;
+#[path = "classes/compiled_method_local_coll_compare.rs"]
+mod compiled_method_local_coll_compare;
+#[path = "classes/compiled_super_hidden_method_width.rs"]
+mod compiled_super_hidden_method_width;
+#[path = "classes/randomize_empty_dyn_foreach.rs"]
+mod randomize_empty_dyn_foreach;

@@ -11,7 +11,6 @@
 //!
 //! Every generator is started by an x -> 0 assignment at time 5, which is an
 //! event in any language mode (a declaration initializer is not, §6.8).
-//! Expected values agree with the reference simulator and Icarus Verilog.
 
 fn output(source: &str) -> String {
     let sim = xezim::simulate(source, 5000).expect("simulate");

@@ -96,12 +96,8 @@ endmodule"#,
     );
 }
 
-// §16.14.8 would have the attempt from 5 wait for the right operand and
-// succeed nonvacuously at 15. This fork settles an `or` as soon as one
-// operand holds vacuously beside one not yet known to be nonvacuous, on
-// purpose, so every attempt here is a vacuous success.
 #[test]
-fn or_settles_beside_an_operand_not_yet_nonvacuous() {
+fn or_waits_for_an_operand_that_may_still_be_nonvacuous() {
     let got = lines(
         r#"module top;
   logic clk = 0, a = 1, c = 0, never = 0;
@@ -109,8 +105,9 @@ fn or_settles_beside_an_operand_not_yet_nonvacuous() {
   always #5 clk = ~clk;  // rising edges at 5, 15, 25, 35
   initial $assertvacuousoff;
   // At 5 the left operand holds vacuously while the right operand's
-  // antecedent `a ##1 c` is still matching, so the attempt settles vacuous
-  // there. The attempt from 25, whose antecedent fails at 35, is vacuous too.
+  // antecedent `a ##1 c` is still matching. It matches at 15, which makes
+  // that attempt nonvacuous, so it succeeds there. The attempt from 25,
+  // whose antecedent fails at 35, is vacuous.
   a_or: assert property (@(posedge clk) (never |-> 1) or ((a ##1 c) |-> 1))
     begin passes++; $display("T_or|P %0t", $time); end
     else fails++;
@@ -124,5 +121,5 @@ fn or_settles_beside_an_operand_not_yet_nonvacuous() {
   final $display("T_tot|or %0d/%0d", passes, fails);
 endmodule"#,
     );
-    assert_eq!(got, ["T_tot|or 0/0"]);
+    assert_eq!(got, ["T_or|P 15", "T_tot|or 1/0"]);
 }

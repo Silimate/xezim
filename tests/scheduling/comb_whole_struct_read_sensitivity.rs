@@ -3,9 +3,6 @@
 //! member is excluded, and `out = s` reads every member. Dropping the base
 //! along with the self-written member left `out` stale when another process
 //! changed `s.b`.
-//!
-//! Fork patch over upstream's self-written member rule (1c913764); drop it
-//! when upstream keeps whole-value reads.
 
 use xezim::simulate;
 

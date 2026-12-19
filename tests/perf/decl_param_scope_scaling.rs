@@ -5,7 +5,7 @@
 //! Finding one scope's parameters scanned the whole design-wide table, which
 //! holds every instance's parameters, so the time-0 settle of a design with
 //! many such instances was quadratic in its size: a million continuous
-//! assignments did not settle in 45 minutes (Silimate/xezim#415). The
+//! assignments did not settle in 45 minutes (#1563). The
 //! deterministic work counter `decl_param_rows` must grow with the number of
 //! instances, not with instances times the table. Each leaf's `W` differs
 //! from its neighbour's and from the top's `W`; the answer checks that every

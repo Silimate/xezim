@@ -431,7 +431,6 @@ fn dollar_index_in_operand_is_the_selected_queue_last_index() {
 /// yet: a call in an object array index runs twice, and a `$` select
 /// inside a `$root` path reads zeros.
 #[test]
-#[ignore = "open: in an unpacked array concatenation operand, objs[$ - f()].v calls f twice and $root.tb.qq[$][i] reads 0 (§7.10.1, §11.3.2)"]
 fn dollar_index_in_call_and_root_path_operands() {
     let wrong = dollar_wrong(&[
         (
@@ -458,7 +457,6 @@ fn dollar_index_in_call_and_root_path_operands() {
 /// and a selected queue) with an associative array in scope, and a call
 /// whose return type is a typedef of the class.
 #[test]
-#[ignore = "open: in an unpacked array concatenation operand, get_obj().m calls get_obj more than once when m is a packed struct member or a queue in another class (§11.3.2)"]
 fn call_receiver_operand_is_called_once() {
     const SRC: &str = r#"
 module tb;

@@ -15,8 +15,7 @@
 //! A packed-struct NET in an inlined instance had no layout at all, so a
 //! member read (`n.a`) never woke its readers and a member write was lost.
 //!
-//! Expected values are Verilator's (5.046); the reference simulator prints
-//! PASS for the first test as well.
+//! Expected values are Verilator 5.046's.
 
 use xezim::simulate;
 

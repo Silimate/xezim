@@ -3,10 +3,6 @@
 //! calls, the parent's `m`, even when the defining class hides `m` with a
 //! different formal width. The probe runs 1500x to clear the compile
 //! threshold under `XEZIM_FALLBACK_SITES=1`, which proves the body compiled.
-//!
-//! Fork patch over upstream's compiled super-call widths (1c50e25d), which
-//! took the defining class's `m`; drop it when upstream resolves the widths
-//! along the parent chain.
 
 use std::path::Path;
 use std::process::Command;
@@ -38,9 +34,7 @@ fn compiled_super_call_takes_the_parent_formal_width() {
 
 /// The persisted compiled-method cache (`XEZIM_METHOD_CACHE`) serves the
 /// same parent-width lowering: a cold run stores the compiled `D.probe`, a
-/// warm run reuses it, and both pass. The fork's cache salt
-/// (`METHOD_CACHE_FORK_SALT`) keeps entries written before this patch, with
-/// the derived class's widths, from being reused.
+/// warm run reuses it, and both pass.
 #[test]
 fn cached_compiled_super_call_takes_the_parent_formal_width() {
     let test_file = Path::new(env!("CARGO_MANIFEST_DIR"))

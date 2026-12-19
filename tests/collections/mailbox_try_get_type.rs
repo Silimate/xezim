@@ -234,7 +234,6 @@ endmodule
     assert_eq!(out, ["R typed PASS"]);
 }
 
-// silimate: a parameterized mailbox's message takes the mailbox type; drop with the upstream fix
 /// §15.4.9: `put` converts its argument to a parameterized mailbox's type,
 /// so `try_get` and `try_peek` deliver an integer put to `mailbox #(real)`,
 /// a real or enum put to `mailbox #(int)` and a string literal put to a
@@ -286,4 +285,3 @@ endmodule
         ]
     );
 }
-// /silimate

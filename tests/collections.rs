@@ -108,10 +108,6 @@ mod nested_assoc_row_copy;
 mod noparen_array_methods;
 #[path = "collections/pp_queue_slice.rs"]
 mod pp_queue_slice;
-#[path = "collections/member_queue_slice.rs"]
-mod member_queue_slice;
-#[path = "collections/queue_initializer_braces.rs"]
-mod queue_initializer_braces;
 #[path = "collections/packed_pattern_compare.rs"]
 mod packed_pattern_compare;
 #[path = "collections/property_queue_and_context.rs"]
@@ -471,3 +467,20 @@ mod stream_unpack_range_past_stream;
 
 #[path = "collections/unpacked_concat_neighbours.rs"]
 mod unpacked_concat_neighbours;
+#[path = "collections/push_back_function_queue_into_queue_of_queues.rs"]
+mod push_back_function_queue_into_queue_of_queues;
+
+#[path = "collections/local_queue_of_queues_row_argument.rs"]
+mod local_queue_of_queues_row_argument;
+
+#[path = "collections/struct_formal_array_member_to_dynamic.rs"]
+mod struct_formal_array_member_to_dynamic;
+
+#[path = "collections/function_return_2d_unpacked.rs"]
+mod function_return_2d_unpacked;
+#[path = "collections/bounded_queue_short_return.rs"]
+mod bounded_queue_short_return;
+#[path = "collections/queue_initializer_braces.rs"]
+mod queue_initializer_braces;
+#[path = "collections/member_queue_slice.rs"]
+mod member_queue_slice;

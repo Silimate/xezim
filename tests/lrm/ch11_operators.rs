@@ -93,7 +93,6 @@ endmodule
     );
 }
 
-// silimate: constant reductions in selects; drop with the upstream fix
 // §11.4.9: a constant reduction used as a select index, a part-select width
 // or a replication count folds to its one-bit result, not to its operand, in
 // a continuous assignment and in `always_comb` (`data[|4'b0010]` is
@@ -124,7 +123,6 @@ endmodule
         &[],
     );
 }
-// /silimate
 
 // §11.5.1: a const parameter part-select that runs past the declared high
 // bound keeps its in-range low bits and reads x in the overrun bits — it must

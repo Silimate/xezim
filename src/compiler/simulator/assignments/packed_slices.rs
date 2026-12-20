@@ -32,6 +32,45 @@ impl Simulator {
         None
     }
 
+    /// §7.2.1, §7.4.1, §11.5.1: the container bits a select of a packed-struct
+    /// member drives (`s.f[2]`, `s.r.f[3:1]`, `s.m[1][0]`), as `(signal, low
+    /// bit, width)`. `None` for any other target and for a select outside the
+    /// member's declared range.
+    pub(in crate::compiler::simulator) fn packed_member_select_bits(
+        &mut self,
+        lvalue: &Expression,
+    ) -> Option<(usize, u32, u32)> {
+        let mut selects = Vec::new();
+        let mut member = lvalue;
+        while let ExprKind::Index { expr, .. } | ExprKind::RangeSelect { expr, .. } = &member.kind {
+            selects.push(member);
+            member = expr;
+        }
+        if selects.is_empty() {
+            return None;
+        }
+        let (container, lo, width) = self.packed_struct_member_slice(member)?;
+        let flat = self.flat_member_name(member)?;
+        let dt = self.p_elem_type(&flat)?;
+        let mut steps = Vec::with_capacity(selects.len());
+        for select in selects.into_iter().rev() {
+            steps.push(match &select.kind {
+                ExprKind::Index { index, .. } => MemberSel::Index(self.eval_expr(index).to_i64()?),
+                ExprKind::RangeSelect {
+                    left, right, kind, ..
+                } => MemberSel::Range {
+                    kind: *kind,
+                    l: self.eval_expr(left).to_i64()?,
+                    r: self.eval_expr(right).to_i64()?,
+                },
+                _ => return None,
+            });
+        }
+        let dims = self.packed_select_dims(&dt, width)?;
+        let (off, w) = Self::packed_dims_slice(&dims, width, &steps)?;
+        Some((self.resolve_signal_id(&container)?, lo + off, w))
+    }
+
     /// Resolve a class-property assignment target: `obj.prop` (a
     /// handle-valued name), `this.prop` / `super.prop`, or a bare `prop`
     /// inside a method. Returns the heap handle and the property's storage

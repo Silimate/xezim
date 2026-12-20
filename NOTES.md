@@ -10,6 +10,10 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* A continuous assignment to a nested packed-struct member (`assign s.r.resp =
+  v;`), or a delayed one to any member or a select of one (`assign #1 s.f[2] =
+  v;`), drives the member's bits. It drove a top-level signal with the
+  member's name, or nothing (§7.2.1, §10.3).
 * A bare immediate assertion in a compiled block counts in its instance's
   `assertion_instances` entry again (§16.14.3). Upstream's `AssertImm`
   lowering tallied only the summed `assertions` entry.

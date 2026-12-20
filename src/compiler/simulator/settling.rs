@@ -1205,6 +1205,7 @@ impl Simulator {
         let slice = self
             .packed_struct_member_slice(lhs)
             .and_then(|(name, lo, width)| Some((self.resolve_signal_id(&name)?, lo, width)))
+            .or_else(|| self.packed_member_select_bits(lhs))
             .or_else(|| self.drive_select_bits(lhs).map(|(id, lo, width, _)| (id, lo, width)));
         if let Some((id, lo, width)) = slice {
             let value = value.resize(width);

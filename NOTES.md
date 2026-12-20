@@ -92,13 +92,18 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   and the covered terms on 18. The items in code that a constant condition
   rules out are left out, like its statements and arms. Off by default; a run
   without it compiles and runs as before. (#48)
+* A `foreach` over a packed property of a parameterized class iterates the
+  range its class parameter gives, also when the module declares a constant
+  of the same name (§8.25, §23.9, §12.7.3). With `localparam W = 3` in the
+  module, `foreach (v[i])` over `bit [W-1:0] v` in `class c #(int W = 16)`
+  ran 3 times.
 
 **Performance**
 
 * `std::randomize(v)` no longer scans every signal name of the design on each
   call (§18.12), and a class property whose range may name a class parameter
   copies the module's parameter table once per specialization, not once per
-  object (§8.25). Both took most of the start-up of a large UVM testbench.
+  object (§8.25).
 
 **Usability**
 

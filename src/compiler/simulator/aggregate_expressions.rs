@@ -18,6 +18,7 @@ pub(super) struct ClassParamDimsKey {
     class: String,
     prop: String,
     bindings: Vec<Option<String>>,
+    collection: bool,
     min_dims: usize,
     /// A procedural `typedef` may change what the property's type names.
     type_tables_gen: u64,
@@ -149,9 +150,7 @@ impl Simulator {
     /// unpacked members (their index selects the element whose packed
     /// dimensions are asked for here) nor skip the type-query fallback for
     /// queue/associative ones (a `bit [7:0] row [$]` element is still a
-    /// packed vector). Uncached: the memo is keyed by the minimum-dimension
-    /// count, and this walk's answers for `min_dims == 1` differ from
-    /// [`class_prop_packed_dims_min1`]'s.
+    /// packed vector), so its answers are not in that function's memo.
     pub(super) fn class_prop_elem_packed_dims(
         &self,
         handle: usize,
@@ -166,47 +165,17 @@ impl Simulator {
         while let Some(c) = cur {
             let cd = self.module.classes.get(&c)?;
             if let Some(dt) = cd.property_types.get(prop) {
-                let bound = self.bind_type_params_in(dt, &|n| self.obj_type_param(handle, &c, n));
+                let bindings = std::cell::RefCell::new(Vec::new());
+                let bound = self.bind_type_params_in(dt, &|n| {
+                    let binding = self.obj_type_param(handle, &c, n);
+                    bindings.borrow_mut().push(binding.clone());
+                    binding
+                });
                 let bdt = bound.as_ref().unwrap_or(dt);
-                if let Some(dims) = super::elaborate::packed_full_dims_chained(
-                    bdt,
-                    &self.module.parameters,
-                    &self.module.typedef_types,
-                ) {
-                    return Some(dims);
-                }
-                let q = super::elaborate::type_query_dims_of(
-                    bdt,
-                    Some(&self.module.parameters),
-                    Some(&self.module.typedefs),
-                    Some(&self.module.typedef_types),
-                );
-                if !q.dims.is_empty() {
-                    return Some(q.dims);
-                }
-                // #1331: the element's packed range may be written with a
-                // class VALUE parameter (`class c #(int W = 8); bit [W-1:0]
-                // row [4]`), which the module table cannot resolve. Retry with
-                // the object's class parameters overlaid — both walks above
-                // already failed, so this only answers members whose bounds
-                // were previously unresolvable.
-                if let Some(ext) = self.class_param_extended(handle, &c) {
-                    if let Some(dims) = super::elaborate::packed_full_dims_chained(
-                        bdt,
-                        &ext,
-                        &self.module.typedef_types,
-                    ) {
-                        return Some(dims);
-                    }
-                    let q = super::elaborate::type_query_dims_of(
-                        bdt,
-                        Some(&ext),
-                        Some(&self.module.typedefs),
-                        Some(&self.module.typedef_types),
-                    );
-                    if !q.dims.is_empty() {
-                        return Some(q.dims);
-                    }
+                let bindings = bindings.into_inner();
+                let dims = self.prop_type_packed_dims(handle, &c, prop, bdt, bindings, false, 1);
+                if dims.is_some() {
+                    return dims;
                 }
                 // §7.4.1: a packed ARRAY of packed structs element
                 // (`cand_t [0:2] rows [4]`): the array dimensions alone.
@@ -221,28 +190,11 @@ impl Simulator {
         None
     }
 
-    /// §12.7.3 / #1331: the module parameter table EXTENDED with
-    /// the class VALUE parameters in scope for `class` as seen from
-    /// `handle`'s object. `class row_param #(int W = 16); bit [W-1:0] row;`
-    /// declares `W` on the CLASS, and the packed-range walkers hand
-    /// `const_eval_i64_with_params` the MODULE table, so the bound never
-    /// resolves, the walk reports no dimensions, and a `foreach (row[i])`
-    /// over the member ran exactly one iteration — while the same `foreach`
-    /// over a literal `[15:0]` member, and a counted `for` over this one,
-    /// were both fine. The specialization is the INSTANCE's
-    /// (`ClassInstance::spec`): the object decides whether `W` is 16 or 8,
-    /// not the lexical context, so an `#(8)` object is not sized from the
-    /// `#(16)` default. The executing method's lexical spec is the fallback
-    /// for objects constructed without a captured spec. Same
-    /// argument-then-default walk as `class_parameter_value`, keyed by the
-    /// object instead of the lexical scope.
-    fn class_param_extended(&self, handle: usize, class: &str) -> Option<HashMap<String, Value>> {
-        let (base, sig) = self.object_value_spec(handle)?;
-        self.class_param_table(&base, &sig, class)
-    }
-
     /// §8.25: the specialization the object `handle` takes its value
-    /// parameters from (see [`Self::class_param_extended`]).
+    /// parameters from. It is the INSTANCE's (`ClassInstance::spec`), not the
+    /// lexical context's: an `#(8)` object is not sized from the `#(16)`
+    /// default. The executing method's lexical spec is the fallback for
+    /// objects constructed without a captured spec.
     fn object_value_spec(&self, handle: usize) -> Option<(String, String)> {
         let inst = self.heap.get(handle)?.as_ref()?;
         let leaf = inst.class_name.to_string();
@@ -253,7 +205,11 @@ impl Simulator {
         Some(spec.unwrap_or_else(|| (leaf, String::new())))
     }
 
-    /// [`Self::class_param_extended`] for the specialization `base #(sig)`.
+    /// §12.7.3 / #1331: the module parameter table EXTENDED with the class
+    /// VALUE parameters in scope for `class` in the specialization
+    /// `base #(sig)`. `class row_param #(int W = 16); bit [W-1:0] row;`
+    /// declares `W` on the CLASS, so the module table alone cannot resolve
+    /// the range. Same argument-then-default walk as `class_parameter_value`.
     fn class_param_table(
         &self,
         base: &str,
@@ -369,66 +325,18 @@ impl Simulator {
                     binding
                 });
                 let bdt = bound.as_ref().unwrap_or(dt);
-                if let Some(dims) = super::elaborate::packed_full_dims_chained(
-                    bdt,
-                    &self.module.parameters,
-                    &self.module.typedef_types,
-                ) {
-                    return if dims.len() >= min_dims {
-                        Some(dims)
-                    } else {
-                        None
-                    };
-                }
-                // §12.7.3: `packed_full_dims_chained` reports None for a
-                // LONE packed dimension (an ordinary vector, per the
-                // bit-range convention in its own comment), but a
-                // procedural `foreach (row[i])` over `bit [15:0] row`
-                // iterates that dimension's declared range. The §20.7
-                // type-query walk reports a lone dimension — and an atom's
-                // implicit one (`int`, `byte`) — without that convention,
-                // so take whatever it finds when it meets the caller's
-                // minimum. A property with an UNPACKED dimension never
-                // gets this fallback: its single-variable `foreach`
-                // iterates the COLLECTION (queue, dynamic, associative),
-                // which the collection arms own; `array_properties` and
-                // `array_nd_properties` already returned above.
-                if !cd.queue_properties.contains_key(prop)
-                    && !cd.assoc_properties.contains_key(prop)
-                {
-                    let q = super::elaborate::type_query_dims_of(
-                        bdt,
-                        Some(&self.module.parameters),
-                        Some(&self.module.typedefs),
-                        Some(&self.module.typedef_types),
-                    );
-                    if q.dims.len() >= min_dims {
-                        return Some(q.dims);
-                    }
-                }
-                // #1331: the range may be written with a class VALUE
-                // parameter (`class row_param #(int W = 16); bit [W-1:0]
-                // row;`), which the module table alone cannot resolve — both
-                // walks above came back empty for such a member, and the
-                // `foreach (row[i])` that asks this question then fell back to
-                // a single iteration. Retry with the object's own class
-                // parameters overlaid, so `#(8)` and `#(16)` objects of one
-                // class each get their declared width.
+                // A property with an UNPACKED dimension (queue, dynamic,
+                // associative) takes no lone dimension: its single-variable
+                // `foreach` iterates the COLLECTION, which the collection arms
+                // own; `array_properties` and `array_nd_properties` already
+                // returned above.
                 let collection = cd.queue_properties.contains_key(prop)
                     || cd.assoc_properties.contains_key(prop);
-                if let Some((base, sig)) = self.object_value_spec(handle) {
-                    let key = ClassParamDimsKey {
-                        base,
-                        sig,
-                        class: c.clone(),
-                        prop: prop.to_string(),
-                        bindings: bindings.into_inner(),
-                        min_dims,
-                        type_tables_gen: self.type_tables_gen,
-                    };
-                    if let Some(dims) = self.class_param_packed_dims(key, bdt, collection) {
-                        return Some(dims);
-                    }
+                let bindings = bindings.into_inner();
+                let dims = self
+                    .prop_type_packed_dims(handle, &c, prop, bdt, bindings, collection, min_dims);
+                if dims.is_some() {
+                    return dims;
                 }
                 // §7.4.1: a packed ARRAY of packed structs (`cand_t [0:2] a`):
                 // the array dimensions alone — the struct is the element, so
@@ -444,44 +352,84 @@ impl Simulator {
         None
     }
 
-    /// The packed dimensions of a property of type `dt` whose range names a
-    /// class value parameter (#1331), when there are at least
-    /// `key.min_dims`. The walk copies the module's whole parameter table, so
-    /// each specialization does it once, not each object.
-    fn class_param_packed_dims(
+    /// The packed dimensions of the type `dt` of property `prop`, declared by
+    /// `class`, when there are at least `min_dims`. A class with parameters
+    /// resolves the ranges in its own specialization, where a parameter hides
+    /// a module constant of its name (§8.25, §23.9, #1331). That copies the
+    /// module's whole parameter table, so each specialization does it once,
+    /// not each object.
+    #[allow(clippy::too_many_arguments)]
+    fn prop_type_packed_dims(
         &self,
-        key: ClassParamDimsKey,
+        handle: usize,
+        class: &str,
+        prop: &str,
         dt: &DataType,
+        bindings: Vec<Option<String>>,
         collection: bool,
+        min_dims: usize,
     ) -> Option<Vec<(i64, i64)>> {
+        let parameterized = self.class_parameter_scopes(class).iter().any(|scope| {
+            let class = self.module.classes.get(*scope);
+            class.is_some_and(|c| !c.param_order.is_empty() || !c.param_defaults.is_empty())
+        });
+        if !parameterized {
+            return self.packed_dims_in(dt, &self.module.parameters, collection, min_dims);
+        }
+        let (base, sig) = self.object_value_spec(handle)?;
+        let key = ClassParamDimsKey {
+            base,
+            sig,
+            class: class.to_string(),
+            prop: prop.to_string(),
+            bindings,
+            collection,
+            min_dims,
+            type_tables_gen: self.type_tables_gen,
+        };
         if let Some(known) = self.class_param_dims_memo.borrow().get(&key) {
             return known.clone();
         }
-        let enough = |dims: &Vec<(i64, i64)>| dims.len() >= key.min_dims;
         let dims = self
-            .class_param_table(&key.base, &key.sig, &key.class)
-            .and_then(|params| {
-                super::elaborate::packed_full_dims_chained(dt, &params, &self.module.typedef_types)
-                    .filter(enough)
-                    .or_else(|| {
-                        if collection {
-                            return None;
-                        }
-                        let query = super::elaborate::type_query_dims_of(
-                            dt,
-                            Some(&params),
-                            Some(&self.module.typedefs),
-                            Some(&self.module.typedef_types),
-                        );
-                        Some(query.dims).filter(enough)
-                    })
-            });
+            .class_param_table(&key.base, &key.sig, class)
+            .and_then(|params| self.packed_dims_in(dt, &params, collection, min_dims));
         let mut memo = self.class_param_dims_memo.borrow_mut();
         if memo.len() >= CLASS_PROP_MEMO_CAP {
             memo.clear();
         }
         memo.insert(key, dims.clone());
         dims
+    }
+
+    /// The packed dimensions of `dt`, its ranges read with `params`, when there
+    /// are at least `min_dims`. §12.7.3: `packed_full_dims_chained` reports
+    /// None for a LONE packed dimension (an ordinary vector, per the bit-range
+    /// convention in its own comment), but a procedural `foreach (row[i])` over
+    /// `bit [15:0] row` iterates that dimension's declared range. The §20.7
+    /// type-query walk reports a lone dimension, and an atom's implicit one
+    /// (`int`, `byte`), without that convention.
+    fn packed_dims_in(
+        &self,
+        dt: &DataType,
+        params: &HashMap<String, Value>,
+        collection: bool,
+        min_dims: usize,
+    ) -> Option<Vec<(i64, i64)>> {
+        let enough = |dims: &Vec<(i64, i64)>| dims.len() >= min_dims;
+        super::elaborate::packed_full_dims_chained(dt, params, &self.module.typedef_types)
+            .filter(enough)
+            .or_else(|| {
+                if collection {
+                    return None;
+                }
+                let query = super::elaborate::type_query_dims_of(
+                    dt,
+                    Some(params),
+                    Some(&self.module.typedefs),
+                    Some(&self.module.typedef_types),
+                );
+                Some(query.dims).filter(enough)
+            })
     }
 
     /// If `expr` is an index chain `root[i]...[k]` whose root names a class

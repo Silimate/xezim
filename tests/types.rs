@@ -193,6 +193,8 @@ mod local_localparam_width;
 mod local_packed_struct_alias;
 #[path = "types/logical_shift_self_width.rs"]
 mod logical_shift_self_width;
+#[path = "types/loop_variable_from_x.rs"]
+mod loop_variable_from_x;
 #[path = "types/lrm_audit_bitstream_casts.rs"]
 mod lrm_audit_bitstream_casts;
 #[path = "types/lrm_audit_procedural_locals.rs"]

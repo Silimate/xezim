@@ -19,13 +19,17 @@ use xezim_core::ast::decl::{
 };
 use xezim_core::ast::module::ModuleDeclaration;
 use xezim_core::ast::expr::{
-    AssignmentPatternItem, ExprKind, Expression, NumberBase, NumberLiteral, RangeKind,
+    AssignmentPatternItem, ExprKind, Expression, HierPathSegment, HierarchicalIdentifier, NumberBase,
+    NumberLiteral, RangeKind,
 };
 use xezim_core::ast::stmt::{ForInit, Statement, StatementKind, VarDeclarator};
 use xezim_core::ast::types::{
     DataType, EnumType, IntegerAtomType, PackedDimension, PortDirection, Signing, UnpackedDimension,
 };
 use xezim_core::elaborate::{ElaboratedModule, ParamEnv, ParamLookup};
+
+mod disable_scopes;
+use disable_scopes::DisableScopes;
 
 /// The elaboration's parameter table type (`ElaboratedModule::parameters`).
 type ParamMap = xezim_core::hasher::HashMap<String, Value>;
@@ -293,8 +297,9 @@ pub fn lint_design(defs: &[&SourceDefinition], elab: &ElaboratedModule) -> LintR
     check_undeclared_type_names(defs, elab, &pkg_names, declared, &mut errs);
     check_nettype_partial_drivers(defs, elab, &mut errs);
     check_named_block_refs(defs, &mut errs);
-    check_disable_targets(defs, &mut errs);
-    check_disable_of_repeated_label(defs, &mut errs);
+    let disable_scopes = DisableScopes::new(defs);
+    check_disable_targets(defs, &disable_scopes, &mut errs);
+    check_disable_of_repeated_label(&disable_scopes, &mut errs);
     check_forward_typedefs(defs, elab, &mut errs);
     check_unspecialized_class_scopes(defs, &mut errs);
     check_process_restrictions(defs, &global, &mut errs);
@@ -1727,25 +1732,30 @@ fn for_each_stmt_expr(stmt: &Statement, f: &mut dyn FnMut(&Expression)) {
 /// Visit every statement node, recursing into blocks, loops and branches.
 fn for_each_stmt(stmt: &Statement, f: &mut dyn FnMut(&Statement)) {
     f(stmt);
+    for_each_child_stmt(stmt, &mut |s| for_each_stmt(s, f));
+}
+
+/// Visit the statements directly inside `stmt`.
+fn for_each_child_stmt<'a>(stmt: &'a Statement, f: &mut dyn FnMut(&'a Statement)) {
     match &stmt.kind {
         StatementKind::If {
             then_stmt,
             else_stmt,
             ..
         } => {
-            for_each_stmt(then_stmt, f);
+            f(then_stmt);
             if let Some(e) = else_stmt {
-                for_each_stmt(e, f);
+                f(e);
             }
         }
         StatementKind::Case { items, .. } => {
             for it in items {
-                for_each_stmt(&it.stmt, f);
+                f(&it.stmt);
             }
         }
         StatementKind::RandCase { items } => {
             for (_, st) in items {
-                for_each_stmt(st, f);
+                f(st);
             }
         }
         StatementKind::For { body, .. }
@@ -1755,9 +1765,9 @@ fn for_each_stmt(stmt: &Statement, f: &mut dyn FnMut(&Statement)) {
         | StatementKind::Repeat { body, .. }
         | StatementKind::Forever { body }
         | StatementKind::TimingControl { stmt: body, .. }
-        | StatementKind::Wait { stmt: body, .. } => for_each_stmt(body, f),
+        | StatementKind::Wait { stmt: body, .. } => f(body),
         StatementKind::SeqBlock { stmts, .. } | StatementKind::ParBlock { stmts, .. } => {
-            stmts.iter().for_each(|s| for_each_stmt(s, f));
+            stmts.iter().for_each(|s| f(s));
         }
         _ => {}
     }
@@ -3366,6 +3376,18 @@ fn check_named_block_refs(defs: &[&SourceDefinition], errs: &mut Vec<String>) {
 // a data object.
 // ---------------------------------------------------------------------------
 
+/// §9.3.4: whether an unnamed block of `stmts` is a scope of its own.
+fn block_declares(stmts: &[Statement]) -> bool {
+    stmts.iter().any(|s| {
+        matches!(
+            s.kind,
+            StatementKind::VarDecl { .. }
+                | StatementKind::ParamDecl { .. }
+                | StatementKind::Typedef(_)
+        )
+    })
+}
+
 /// §9.6.2: "The `disable` statement can be used to disable named blocks within
 /// a function, but cannot be used to disable functions." A variable/net/port
 /// is likewise not a valid `disable` target.
@@ -3375,10 +3397,12 @@ fn check_named_block_refs(defs: &[&SourceDefinition], errs: &mut Vec<String>) {
 /// hierarchical block path, so they are left alone here (the walk stops after
 /// the first segment the same way the named-block ref check does).
 ///
-/// Conservative: blocked by scope. A variable shadowed by a block label does
-/// not trigger, because only names that resolve at definition level are in the
-/// set this function consults.
-fn check_disable_targets(defs: &[&SourceDefinition], errs: &mut Vec<String>) {
+/// A name that a block label in scope hides is left alone (§23.9).
+fn check_disable_targets(
+    defs: &[&SourceDefinition],
+    scopes: &DisableScopes,
+    errs: &mut Vec<String>,
+) {
     // Function names and data-object (variable/net/port/param) names that a
     // single-segment `disable` could wrongly name.
     let mut functions: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -3493,9 +3517,12 @@ fn check_disable_targets(defs: &[&SourceDefinition], errs: &mut Vec<String>) {
     if functions.is_empty() && data.is_empty() {
         return;
     }
+    let blocks = scopes.naming_a_block();
     for st in &stmts {
         for_each_stmt(st, &mut |s| {
-            if let StatementKind::Disable(h) = &s.kind {
+            if let StatementKind::Disable(h) = &s.kind
+                && !blocks.contains(&std::ptr::from_ref(h))
+            {
                 // Only a plain single-segment, unqualified target: hierarchical
                 // block paths are valid `disable` targets and not checked here.
                 if h.root.is_none() && h.path.len() == 1 {
@@ -3526,156 +3553,14 @@ fn check_disable_targets(defs: &[&SourceDefinition], errs: &mut Vec<String>) {
 }
 
 /// §9.6.2, §23.8: a `disable` is matched to a running block by its label
-/// alone, so where a process nests a block in another of the same label
-/// (`begin : a begin : a`) a `disable` that may mean either is refused: it
-/// would end the wrong one. `disable a` in a block `a` that holds no other
-/// `a` can only mean that block.
-fn check_disable_of_repeated_label(defs: &[&SourceDefinition], errs: &mut Vec<String>) {
-    fn label(s: &Statement) -> Option<(&str, &[Statement])> {
-        match &s.kind {
-            StatementKind::SeqBlock { name: Some(n), stmts }
-            | StatementKind::ParBlock { name: Some(n), stmts, .. } => Some((&n.name, stmts)),
-            _ => None,
-        }
-    }
-    fn holds(stmts: &[Statement], name: &str) -> bool {
-        let mut found = false;
-        for s in stmts {
-            for_each_stmt(s, &mut |s| found |= label(s).is_some_and(|(n, _)| n == name));
-        }
-        found
-    }
-    fn bodies<'a>(items: &'a [ModuleItem], out: &mut Vec<&'a Statement>) {
-        for it in items {
-            match it {
-                ModuleItem::InitialConstruct(i) => out.push(&i.stmt),
-                ModuleItem::AlwaysConstruct(a) => out.push(&a.stmt),
-                ModuleItem::FinalConstruct(f) => out.push(&f.stmt),
-                ModuleItem::FunctionDeclaration(f) => out.extend(f.items.iter()),
-                ModuleItem::TaskDeclaration(t) => out.extend(t.items.iter()),
-                ModuleItem::ClassDeclaration(c) => methods(c, out),
-                ModuleItem::GenerateRegion(g) => bodies(&g.items, out),
-                ModuleItem::GenerateIf(g) => g.branches.iter().for_each(|(_, b)| bodies(b, out)),
-                ModuleItem::GenerateFor(g) => bodies(&g.items, out),
-                ModuleItem::GenerateCase(g) => g.arms.iter().for_each(|a| bodies(&a.items, out)),
-                _ => {}
-            }
-        }
-    }
-    fn methods<'a>(c: &'a ClassDeclaration, out: &mut Vec<&'a Statement>) {
-        for it in &c.items {
-            match it {
-                ClassItem::Method(m) => match &m.kind {
-                    ClassMethodKind::Function(f) => out.extend(f.items.iter()),
-                    ClassMethodKind::Task(t) => out.extend(t.items.iter()),
-                    _ => {}
-                },
-                ClassItem::Class(c) => methods(c, out),
-                _ => {}
-            }
-        }
-    }
-    // Each definition's items and the statements it holds.
-    let units: Vec<(&[ModuleItem], Vec<&Statement>)> = defs
-        .iter()
-        .map(|def| {
-            let mut out = Vec::new();
-            let items = match def {
-                SourceDefinition::Module(m) => m.items.as_slice(),
-                SourceDefinition::Interface(m) => m.items.as_slice(),
-                SourceDefinition::Program(m) => m.items.as_slice(),
-                SourceDefinition::Class(c) => {
-                    methods(c, &mut out);
-                    &[]
-                }
-                SourceDefinition::Package(p) => {
-                    use xezim_core::ast::decl::PackageItem;
-                    for it in &p.items {
-                        match it {
-                            PackageItem::Class(c) => methods(c, &mut out),
-                            PackageItem::Function(f) => out.extend(f.items.iter()),
-                            PackageItem::Task(t) => out.extend(t.items.iter()),
-                            _ => {}
-                        }
-                    }
-                    &[]
-                }
-                _ => &[],
-            };
-            bodies(items, &mut out);
-            (items, out)
-        })
-        .collect();
-    // The labels a process of each definition repeats.
-    let repeated: Vec<HashSet<String>> = units
-        .iter()
-        .map(|(items, _)| {
-            let mut out = HashSet::new();
-            for it in *items {
-                let st = match it {
-                    ModuleItem::InitialConstruct(i) => &i.stmt,
-                    ModuleItem::AlwaysConstruct(a) => &a.stmt,
-                    ModuleItem::FinalConstruct(f) => &f.stmt,
-                    _ => continue,
-                };
-                for_each_stmt(st, &mut |s| {
-                    if let Some((n, stmts)) = label(s)
-                        && holds(stmts, n)
-                    {
-                        out.insert(n.to_string());
-                    }
-                });
-            }
-            out
-        })
-        .collect();
-    if repeated.iter().all(HashSet::is_empty) {
-        return;
-    }
-    for ((_, stmts), own) in units.iter().zip(&repeated) {
-        // The `disable a` statements of a block `a` that holds no other `a`.
-        let mut clear: HashSet<usize> = HashSet::new();
-        for st in stmts {
-            for_each_stmt(st, &mut |s| {
-                let Some((n, inner)) = label(s).filter(|(n, inner)| !holds(inner, n)) else {
-                    return;
-                };
-                for s in inner {
-                    for_each_stmt(s, &mut |s| {
-                        if let StatementKind::Disable(h) = &s.kind
-                            && h.root.is_none()
-                            && h.path.len() == 1
-                            && h.path[0].name.name == n
-                        {
-                            clear.insert(std::ptr::from_ref(s) as usize);
-                        }
-                    });
-                }
-            });
-        }
-        for st in stmts {
-            for_each_stmt(st, &mut |s| {
-                let StatementKind::Disable(h) = &s.kind else {
-                    return;
-                };
-                let name = xezim_core::ast::stmt::disable_name(h);
-                // A path may lead to a block of any definition.
-                let ambiguous = if h.path.len() == 1 {
-                    own.contains(name)
-                } else {
-                    repeated.iter().any(|r| r.contains(name))
-                };
-                if ambiguous && !clear.contains(&(std::ptr::from_ref(s) as usize)) {
-                    let msg = format!(
-                        "`disable` of '{name}' is not supported here: a block of that label \
-                         holds another one (IEEE 1800-2023 §9.6.2, §23.8)"
-                    );
-                    if !errs.contains(&msg) {
-                        errs.push(msg);
-                    }
-                }
-            });
-        }
+/// alone, so one that would end the wrong of two nested blocks of one label
+/// (`begin : a begin : a`) is refused.
+fn check_disable_of_repeated_label(scopes: &DisableScopes, errs: &mut Vec<String>) {
+    for name in scopes.ambiguous() {
+        errs.push(format!(
+            "`disable` of '{name}' is not supported here: a block of that label holds \
+             another one (IEEE 1800-2023 §9.6.2, §23.8)"
+        ));
     }
 }
 
@@ -5985,15 +5870,8 @@ fn check_proc_block_name_collisions(items: &[ModuleItem], errs: &mut Vec<String>
                 // is an unnamed one that declares something, so a label in it
                 // may repeat any enclosing name, the block's own included.
                 // Any other unnamed block's labels go to the enclosing scope.
-                let declares = stmts.iter().any(|s| {
-                    matches!(
-                        s.kind,
-                        StatementKind::VarDecl { .. }
-                            | StatementKind::ParamDecl { .. }
-                            | StatementKind::Typedef(_)
-                    )
-                });
-                let (mut inner_visible, mut inner_labels) = if name.is_some() || declares {
+                let is_scope = name.is_some() || block_declares(stmts);
+                let (mut inner_visible, mut inner_labels) = if is_scope {
                     Default::default()
                 } else {
                     (visible.clone(), labels.clone())

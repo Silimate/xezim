@@ -6,7 +6,6 @@ fn run(objects: usize) -> (Vec<String>, u64) {
     let source = format!(
         r#"
 module top;
-  localparam int W = 3;
   class vec #(int W = 8);
     bit [W-1:0] v;
     bit [1:0][W-1:0] pair;

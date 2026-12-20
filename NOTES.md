@@ -10,6 +10,10 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* The loop variable of a `foreach` over an array of class handles is an `int`
+  (§12.7.3), so `a[k] = new(k)` constructs; it made a shallow copy of an
+  unrelated object. A loop variable that hides a handle of the same name no
+  longer takes that handle's class (§12.7.1).
 * A bare immediate assertion in a compiled block counts in its instance's
   `assertion_instances` entry again (§16.14.3). Upstream's `AssertImm`
   lowering tallied only the summed `assertions` entry.

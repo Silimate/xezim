@@ -5871,13 +5871,14 @@ fn check_proc_block_name_collisions(items: &[ModuleItem], errs: &mut Vec<String>
                 // may repeat any enclosing name, the block's own included.
                 // Any other unnamed block's labels go to the enclosing scope.
                 let is_scope = name.is_some() || block_declares(stmts);
-                let (mut inner_visible, mut inner_labels) = if is_scope {
-                    Default::default()
+                let mut own: (HashSet<String>, HashSet<String>) = Default::default();
+                let (visible, labels) = if is_scope {
+                    (&mut own.0, &mut own.1)
                 } else {
-                    (visible.clone(), labels.clone())
+                    (visible, labels)
                 };
                 for s in stmts.iter() {
-                    walk_stmt(s, &mut inner_visible, &mut inner_labels, errs);
+                    walk_stmt(s, visible, labels, errs);
                 }
             }
             StatementKind::VarDecl { declarators, .. }
@@ -5923,17 +5924,18 @@ fn check_proc_block_name_collisions(items: &[ModuleItem], errs: &mut Vec<String>
             StatementKind::For { init, body, .. } => {
                 // §12.7.1: a loop that declares its variables is a scope.
                 let declares = init.iter().any(|i| matches!(i, ForInit::VarDecl { .. }));
-                let (mut loop_visible, mut loop_labels) = if declares {
-                    Default::default()
+                let mut own: (HashSet<String>, HashSet<String>) = Default::default();
+                let (visible, labels) = if declares {
+                    (&mut own.0, &mut own.1)
                 } else {
-                    (visible.clone(), labels.clone())
+                    (visible, labels)
                 };
                 for ini in init {
                     if let ForInit::VarDecl { name, .. } = ini {
-                        loop_visible.insert(name.name.clone());
+                        visible.insert(name.name.clone());
                     }
                 }
-                walk_stmt(body, &mut loop_visible, &mut loop_labels, errs);
+                walk_stmt(body, visible, labels, errs);
             }
             StatementKind::Foreach { vars, body, .. } => {
                 // §12.7.3: a foreach loop declares its variables, so it is a
@@ -5947,9 +5949,7 @@ fn check_proc_block_name_collisions(items: &[ModuleItem], errs: &mut Vec<String>
             | StatementKind::Repeat { body, .. }
             | StatementKind::Forever { body }
             | StatementKind::ForeverTail { body } => {
-                let mut loop_visible = visible.clone();
-                let mut loop_labels = labels.clone();
-                walk_stmt(body, &mut loop_visible, &mut loop_labels, errs);
+                walk_stmt(body, visible, labels, errs);
             }
             StatementKind::TimingControl { stmt, .. } | StatementKind::Wait { stmt, .. } => {
                 walk_stmt(stmt, visible, labels, errs);

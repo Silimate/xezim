@@ -86,6 +86,9 @@ impl<'a> DisableScopes<'a> {
         self.items(items, root);
     }
 
+    /// Add what `items` declare to the scope `at`. Every branch of a
+    /// conditional generate is kept, as which one exists is only known after
+    /// elaboration; `descend` then follows all that share a label.
     fn items(&mut self, items: &'a [ModuleItem], at: usize) {
         for it in items {
             match it {

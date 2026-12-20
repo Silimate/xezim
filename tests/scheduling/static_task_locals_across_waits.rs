@@ -85,6 +85,41 @@ endmodule
     );
 }
 
+/// Whatever its type: a handle, string, struct or virtual interface local is
+/// one variable too.
+#[test]
+fn overlapping_calls_share_static_locals_of_every_type() {
+    let body = r#"
+interface ifc; int v; endinterface
+module top;
+  class item; int n; function new(int n); this.n = n; endfunction endclass
+  typedef int num_t;
+  typedef struct { int a; string s; } rec_t;
+  typedef enum { E0, E1, E2 } en_t;
+  item store[3];
+  ifc i1(); ifc i2();
+  LIFE
+    item h; string s; rec_t r; en_t e; num_t n; virtual ifc v; event ev;
+    h = store[x]; s = $sformatf("s%0d", x); r.a = x; r.s = s; n = x;
+    e = en_t'(x);
+    if (x == 1) v = i1; else v = i2;
+    #3 $display("T|%0d %s %0d %s %0d %0d %0d", h.n, s, r.a, r.s, e, n, v.v);
+  endtask
+  initial begin
+    foreach (store[k]) store[k] = new(k);
+    i1.v = 1; i2.v = 2;
+    fork t(1); #1 t(2); join
+  end
+endmodule
+"#;
+    for (life, want) in [
+        ("task t(input int x);", ["T|2 s2 2 s2 2 2 2", "T|2 s2 2 s2 2 2 2"]),
+        ("task automatic t(input int x);", ["T|1 s1 1 s1 1 1 1", "T|2 s2 2 s2 2 2 2"]),
+    ] {
+        assert_eq!(lines(&body.replace("LIFE", life)), want, "{life}");
+    }
+}
+
 #[test]
 fn same_named_locals_of_two_blocks_stay_apart() {
     for lifetime in ["", "static"] {

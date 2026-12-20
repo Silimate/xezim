@@ -57,11 +57,19 @@ fn braces_of_the_wrong_shape_are_still_rejected() {
         ("int a = {};", "'{ }' may only be used"),
         ("c a = {};", "'{ }' may only be used"),
         ("c a[2] = {};", "has 0 elements"),
+        ("process a = {};", "'{ }' may only be used"),
+        ("process a[2] = {};", "has 0 elements"),
+        ("virtual ifc a = {};", "'{ }' may only be used"),
+        ("virtual ifc a[2] = {};", "has 0 elements"),
+        ("virtual ifc a[int] = {};", "an associative array cannot"),
         ("int a[2] = {1, 2, 3};", "has 3 elements"),
         ("int a[int] = {1, 2};", "an associative array cannot"),
     ] {
         let src =
-            format!("module top; class c; endclass initial begin automatic {decl} end endmodule");
+            format!(
+                "interface ifc; endinterface module top; class c; endclass \
+                 initial begin automatic {decl} end endmodule"
+            );
         let err = simulate(&src, 10)
             .err()
             .unwrap_or_else(|| panic!("`{decl}` was accepted"));

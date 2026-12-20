@@ -136,9 +136,13 @@ impl Simulator {
             if self.comb_observer.len() != self.comb_entries.len() {
                 self.build_comb_observer();
             }
-            // BSP has no observer pass. Shadow mode also cannot replay
-            // source-level observers because their side effects are visible.
-            if self.comb_has_observer {
+            if self.comb_self_exempt.len() != self.comb_entries.len() {
+                self.build_comb_self_exempt();
+            }
+            // BSP has no observer pass, and no second run of a self-latching
+            // block. Shadow mode also cannot replay source-level observers
+            // because their side effects are visible.
+            if self.comb_has_observer || !self.self_latch.is_empty() {
                 self.settle_combinatorial_inner();
             } else if self.bsp_shadow {
                 self.settle_combinatorial_bsp_shadow();
@@ -2014,6 +2018,16 @@ impl Simulator {
             triggered[eidx] = false;
         }
         next_list.clear();
+        // Before the deferred signals below are marked again: a deferring
+        // settle has noted the ones that did change.
+        let has_self_latch = !self.self_latch.is_empty();
+        if has_self_latch {
+            for &id in &self.dirty_list {
+                if self.dirty_signals[id] {
+                    self.self_latch.note_change(id);
+                }
+            }
+        }
         // #35: a FULL settle first re-dirties the source signals of the
         // entries a deferring (post-proc-write) settle skipped, so they
         // re-trigger through the ordinary dependency walk below.
@@ -2114,6 +2128,7 @@ impl Simulator {
         // changes (`trigger_deps!`). `defer_listed` of them are in
         // `deferred_proc_entries` already.
         let defer_mode = self.proc_settle_defer;
+        let note_changes = defer_mode || has_self_latch;
         let mut defer_changed = std::mem::take(&mut self.defer_changed);
         defer_changed.clear();
         let mut defer_listed = 0usize;
@@ -2219,6 +2234,9 @@ impl Simulator {
             }
             self.gate_queue = gate_queue;
             self.gate_queued = gate_queued;
+            if has_self_latch && !defer_mode {
+                self.self_latch.end_settle();
+            }
             self.settling = false;
             return;
         }
@@ -2357,7 +2375,6 @@ impl Simulator {
         // an immediate assertion in it failed on values that never coexist.
         let has_obs = self.comb_has_observer;
         let has_mux_guard = !self.mux_guard_by_entry.is_empty();
-        let has_self_latch = !self.self_latch_last.is_empty();
         let has_clock_tree = !tree_sig.is_empty();
         // Hoist observer and deferral checks out of the clean settle loop.
         let fast_no_guard = !self.proc_settle_defer
@@ -2407,8 +2424,13 @@ impl Simulator {
                 let __tid: usize = $id;
                 let __chg: u64 = $chg;
                 n_writes += 1;
-                if defer_mode && __chg != 0 {
-                    defer_changed.push(__tid);
+                if note_changes && __chg != 0 {
+                    if defer_mode {
+                        defer_changed.push(__tid);
+                    }
+                    if has_self_latch {
+                        self.self_latch.note_change(__tid);
+                    }
                 }
                 if __tid + 1 < dep_offsets.len() {
                     // SAFETY: `__tid + 1 < dep_offsets.len()` was just tested;
@@ -2850,8 +2872,8 @@ impl Simulator {
                         continue;
                     }
                     if has_self_latch
-                        && !entries[eidx].cold.self_latch.is_empty()
-                        && self.self_latch_runs_twice(eidx, &entries[eidx].cold.self_latch)
+                        && let Some(latch) = &entries[eidx].cold.self_latch
+                        && self.self_latch_runs_twice(eidx, &latch.inputs)
                     {
                         triggered[eidx] = true;
                         next_list.push(eidx);
@@ -3918,6 +3940,9 @@ impl Simulator {
         }
         self.leave_private_regs(caller_regs);
         self.fast_quiet_obs = false;
+        if has_self_latch && !defer_mode {
+            self.self_latch.end_settle();
+        }
         self.settling = false;
     }
 

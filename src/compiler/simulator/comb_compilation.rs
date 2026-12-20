@@ -2077,7 +2077,7 @@ impl Simulator {
                             read_packed_segs: Vec::new(),
                             read_sig_ranges: Vec::new(),
                             always_pid: None,
-                            self_latch: Vec::new(),
+                            self_latch: None,
                         }),
                         has_unresolved_reads: false,
                         defer_at_time0: false,
@@ -3170,7 +3170,7 @@ impl Simulator {
                     read_packed_segs,
                     read_sig_ranges,
                     always_pid: None,
-                    self_latch: Vec::new(),
+                    self_latch: None,
                 }),
                 has_unresolved_reads,
                 defer_at_time0: false,
@@ -3587,7 +3587,7 @@ impl Simulator {
                 rids.shrink_to_fit();
                 wids.shrink_to_fit();
                 alias_t0_reads.shrink_to_fit();
-                let self_latch = self_latch::self_latch_inputs(&rids, &latch_ids);
+                let self_latch = self_latch::self_latch_of(&rids, &latch_ids);
                 let always_pid = next_always_pid;
                 next_always_pid += 1;
                 new_always_pids.push(always_pid);
@@ -4035,8 +4035,8 @@ impl Simulator {
                 );
             }
         }
-        self_latch::set_self_latch_depths(&mut entries);
         entries.extend(deferred_udp_entries);
+        self_latch::set_self_latch_cone(&mut entries);
 
         // Collapse replicated exact-width copies with a common source into a
         // single worklist entry. Only single-writer destinations qualify: a
@@ -4482,9 +4482,11 @@ impl Simulator {
             let n = entries.len();
             // An entry with unresolved reads re-runs every settle pass; the
             // merged entry would drop that flag for its absorbed members.
+            let latch_cone = self_latch::self_latch_cone_signals(&entries);
             let mergeable = |e: &CombEntry| {
                 !e.has_unresolved_reads
-                    && e.cold.self_latch.is_empty()
+                    && e.cold.self_latch.is_none()
+                    && !e.cold.write_signal_ids.iter().any(|w| latch_cone.contains(w))
                     && matches!(
                         e.item,
                         CombItem::CompiledContAssign { .. } | CombItem::CompiledAlwaysBlock { .. }
@@ -6236,7 +6238,7 @@ impl Simulator {
                 };
                 let ok = c.is_some()
                     && !e.has_unresolved_reads
-                    && e.cold.self_latch.is_empty()
+                    && e.cold.self_latch.is_none()
                     && !e.cold.read_signal_ids.is_empty()
                     && e.cold
                         .write_signal_ids

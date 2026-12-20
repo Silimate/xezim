@@ -6,7 +6,8 @@
 //! runs twice and the second run reads the new `q`. The settle loop runs an
 //! entry once, after all its inputs have settled, and left `d` on the old `q`.
 //! Such an entry runs a second time when the source of an overwritten
-//! variable changed two or more combinational levels before its last input.
+//! variable changed two or more combinational levels before its last input,
+//! counted along the signals that did change.
 //! When nothing arrives that late, the block runs once, and `c = b; b = a;`
 //! stays one change behind, as written.
 
@@ -17,11 +18,16 @@ use super::*;
 /// One signal in the sensitivity of a self-latching entry.
 #[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub(super) struct SelfLatchInput {
-    pub(super) id: u32,
-    /// Combinational entries between the signal and a register.
-    pub(super) depth: u32,
+    id: u32,
     /// An overwritten variable takes its new value from this signal.
-    pub(super) source: bool,
+    source: bool,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(super) struct SelfLatch {
+    pub(super) inputs: Vec<SelfLatchInput>,
+    /// In the first self-latching entry only (`set_self_latch_cone`).
+    cone: Vec<ConeEntry>,
 }
 
 /// Inputs above this count keep the single run.
@@ -191,8 +197,11 @@ struct BodyScan {
     /// Reads of a variable no earlier statement writes.
     exposed: Vec<Var>,
     writes: Vec<Var>,
-    /// Right-hand reads of each write to a variable in `exposed`.
-    overwrites: Vec<Vec<Var>>,
+    /// Each write to a variable in `exposed`: its right-hand reads, and what
+    /// decides whether and where it happens (conditions, selectors, indices).
+    overwrites: Vec<(Vec<Var>, Vec<Var>)>,
+    /// Reads of the conditions around the current statement.
+    steer: Vec<Var>,
 }
 
 impl BodyScan {
@@ -223,28 +232,35 @@ impl BodyScan {
                 else_stmt,
                 ..
             } => {
-                self.reads(condition, written)?;
+                let outer = self.steer.len();
+                let reads = self.reads(condition, written)?;
+                self.steer.extend(reads);
                 let mut other = written.clone();
                 self.stmt(then_stmt, written)?;
                 if let Some(e) = else_stmt {
                     self.stmt(e, &mut other)?;
                     written.extend(other);
                 }
+                self.steer.truncate(outer);
             }
             StatementKind::Case { expr, items, .. } => {
-                self.reads(expr, written)?;
+                let outer = self.steer.len();
+                let reads = self.reads(expr, written)?;
+                self.steer.extend(reads);
                 let before = written.clone();
                 for it in items {
                     if it.pattern.is_some() || it.guard.is_some() {
                         return None;
                     }
                     for p in &it.patterns {
-                        self.reads(p, &before)?;
+                        let reads = self.reads(p, &before)?;
+                        self.steer.extend(reads);
                     }
                     let mut own = before.clone();
                     self.stmt(&it.stmt, &mut own)?;
                     written.extend(own.split_off(before.len()));
                 }
+                self.steer.truncate(outer);
             }
             StatementKind::BlockingAssign { lvalue, rvalue } => {
                 let reads = self.reads(rvalue, written)?;
@@ -256,14 +272,15 @@ impl BodyScan {
                     }
                     let mut index_reads = Vec::new();
                     select_base_reads(t, &mut index_reads)?;
-                    for r in index_reads {
-                        if !written.iter().any(|w| w.overlaps(&r)) {
-                            self.exposed.push(r);
+                    for r in &index_reads {
+                        if !written.iter().any(|w| w.overlaps(r)) {
+                            self.exposed.push(r.clone());
                         }
                     }
                     let target = Var::of(t)?;
                     if self.exposed.iter().any(|r| r.overlaps(&target)) {
-                        self.overwrites.push(reads.clone());
+                        index_reads.extend_from_slice(&self.steer);
+                        self.overwrites.push((reads.clone(), index_reads));
                     }
                     self.writes.push(target.clone());
                     written.push(target);
@@ -277,19 +294,17 @@ impl BodyScan {
 
 /// The names the overwritten variables of `body` take their new values from.
 /// Empty when the body overwrites nothing it has read, when a new value
-/// depends on the block's own writes (`t = q + 1; q = t;` would count twice),
-/// or when a second run could show in any other way.
+/// depends on the block's own writes (`t = q + 1; q = t;` would count twice,
+/// `case (st) 0: st = a; 1: st = b;` would take two steps), or when a second
+/// run could show in any other way.
 pub(super) fn self_latch_sources(body: &Statement) -> Vec<String> {
     let mut scan = BodyScan::default();
     if scan.stmt(body, &mut Vec::new()).is_none() || scan.overwrites.is_empty() {
         return Vec::new();
     }
     let mut out: Vec<String> = Vec::new();
-    for reads in &scan.overwrites {
-        if reads
-            .iter()
-            .any(|r| scan.writes.iter().any(|w| w.overlaps(r)))
-        {
+    for (reads, steer) in &scan.overwrites {
+        if (reads.iter().chain(steer)).any(|r| scan.writes.iter().any(|w| w.overlaps(r))) {
             return Vec::new();
         }
         for r in reads {
@@ -327,82 +342,239 @@ fn is_wiring(item: &CombItem) -> bool {
     }
 }
 
-/// Fill in the depths of every self-latching entry's inputs. `entries` is in
-/// writer-before-reader order, and each entry still stands for one construct.
-pub(super) fn set_self_latch_depths(entries: &mut [CombEntry]) {
-    if entries.iter().all(|e| e.cold.self_latch.is_empty()) {
+/// A comb entry that feeds a self-latching block, as it was before fusion.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(super) struct ConeEntry {
+    reads: Vec<u32>,
+    writes: Vec<u32>,
+    wiring: bool,
+    /// Also reads an array that `reads` leaves out.
+    array: bool,
+}
+
+/// Give the first self-latching entry the logic behind the inputs of all of
+/// them. Runs before the fusion passes, while each entry is one construct.
+pub(super) fn set_self_latch_cone(entries: &mut [CombEntry]) {
+    let Some(first) = entries.iter().position(|e| e.cold.self_latch.is_some()) else {
         return;
+    };
+    let mut writers: HashMap<u32, Vec<usize>> = HashMap::default();
+    for (i, e) in entries.iter().enumerate() {
+        // A delayed assignment changes its net in a settle of its own.
+        let delayed = match &e.item {
+            CombItem::ContAssign {
+                delay, delay_exprs, ..
+            } => *delay != 0 || delay_exprs.is_some(),
+            CombItem::NetDelay { .. } => true,
+            _ => false,
+        };
+        if !delayed {
+            for &id in &e.cold.write_signal_ids {
+                writers.entry(id).or_default().push(i);
+            }
+        }
     }
-    let mut depth: HashMap<u32, u32> = HashMap::default();
-    for e in entries.iter_mut() {
-        let reads = e.cold.read_signal_ids.iter();
-        let deepest = reads.filter_map(|id| depth.get(id)).max().copied();
-        for i in &mut e.cold.self_latch {
-            i.depth = depth.get(&i.id).copied().unwrap_or(0);
+    let mut todo: Vec<u32> = (entries.iter())
+        .filter_map(|e| e.cold.self_latch.as_ref())
+        .flat_map(|l| l.inputs.iter().map(|i| i.id))
+        .collect();
+    let mut cone = Vec::new();
+    let mut listed: HashSet<usize> = HashSet::default();
+    while let Some(id) = todo.pop() {
+        for i in writers.remove(&id).unwrap_or_default() {
+            if !listed.insert(i) {
+                continue;
+            }
+            let cold = &entries[i].cold;
+            cone.push(ConeEntry {
+                reads: cold.read_signal_ids.clone(),
+                writes: cold.write_signal_ids.clone(),
+                wiring: is_wiring(&entries[i].item),
+                array: !cold.read_packed_segs.is_empty() || !cold.read_sig_ranges.is_empty(),
+            });
+            todo.extend(&cold.read_signal_ids);
         }
-        let own = deepest.unwrap_or(0) + u32::from(!is_wiring(&e.item));
-        for &id in &e.cold.write_signal_ids {
-            let d = depth.entry(id).or_insert(0);
-            *d = own.max(*d);
-        }
+    }
+    if let Some(l) = &mut entries[first].cold.self_latch {
+        l.cone = cone;
     }
 }
 
-/// `SelfLatchInput`s for an entry with the sensitivity `reads`.
-pub(super) fn self_latch_inputs(reads: &[usize], sources: &[usize]) -> Vec<SelfLatchInput> {
-    if sources.is_empty() || reads.len() > MAX_INPUTS || reads.iter().any(|&id| is_packed_id(id)) {
-        return Vec::new();
-    }
-    reads
-        .iter()
-        .map(|&id| SelfLatchInput {
-            id: signal_id_u32(id),
-            depth: 0,
-            source: sources.contains(&id),
-        })
+/// The signals the logic behind self-latching blocks writes. Chain fusion
+/// hides the changes of the ones it absorbs.
+pub(super) fn self_latch_cone_signals(entries: &[CombEntry]) -> HashSet<u32> {
+    (entries.iter())
+        .filter_map(|e| e.cold.self_latch.as_ref())
+        .flat_map(|l| l.cone.iter().flat_map(|c| &c.writes))
+        .copied()
         .collect()
 }
 
+/// What a self-latching entry carries; `None` when it has no second run.
+pub(super) fn self_latch_of(reads: &[usize], sources: &[usize]) -> Option<Box<SelfLatch>> {
+    if sources.is_empty() || reads.len() > MAX_INPUTS || reads.iter().any(|&id| is_packed_id(id)) {
+        return None;
+    }
+    let inputs = (reads.iter())
+        .map(|&id| SelfLatchInput {
+            id: signal_id_u32(id),
+            source: sources.contains(&id),
+        })
+        .collect();
+    Some(Box::new(SelfLatch {
+        inputs,
+        cone: Vec::new(),
+    }))
+}
+
+/// Run-time state for the self-latching entries. Empty in a design without one.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub(super) struct SelfLatchState {
+    /// Per comb entry, the input values at its last run.
+    last: Vec<Vec<Value>>,
+    cone: Vec<ConeEntry>,
+    /// `cone` entries by the signal they write.
+    writers: HashMap<u32, Vec<u32>>,
+    /// The settle in progress, or the next one. A settle that defers
+    /// processes counts as part of the full one after it.
+    settle: u64,
+    /// Per signal, the settle of its last change.
+    changed: Vec<u64>,
+    /// Per signal, the settle its level was worked out in, and the level.
+    levels: HashMap<u32, (u64, u32)>,
+}
+
+impl SelfLatchState {
+    pub(super) fn is_empty(&self) -> bool {
+        self.last.is_empty()
+    }
+
+    #[inline]
+    pub(super) fn note_change(&mut self, id: usize) {
+        if let Some(c) = self.changed.get_mut(id) {
+            *c = self.settle;
+        }
+    }
+
+    pub(super) fn end_settle(&mut self) {
+        self.settle += 1;
+    }
+
+    fn changed_now(&self, id: u32) -> bool {
+        self.changed.get(id as usize) == Some(&self.settle)
+    }
+
+    /// Logic levels the change of `id` came through in this settle: the
+    /// longest path of changed signals behind it. A signal that nothing
+    /// changed drives (a register, a process output) is at level 0.
+    fn levels(&mut self, id: u32) -> u32 {
+        let known = |s: &Self, id: u32| match s.levels.get(&id) {
+            Some(&(settle, n)) if settle == s.settle => Some(n),
+            _ => None,
+        };
+        // Explicit stack: a carry chain is thousands of gates deep. The flag
+        // says the signals behind the entry have been visited.
+        let mut stack = vec![(id, false)];
+        while let Some((id, visited)) = stack.pop() {
+            if !visited && known(self, id).is_some() {
+                continue;
+            }
+            let writers = self.writers.get(&id).map_or(&[][..], |w| w);
+            if !visited {
+                // A signal on a loop counts as level 0 for the others on it.
+                self.levels.insert(id, (self.settle, 0));
+                stack.push((id, true));
+                for &w in writers {
+                    for &r in &self.cone[w as usize].reads {
+                        if self.changed_now(r) && known(self, r).is_none() {
+                            stack.push((r, false));
+                        }
+                    }
+                }
+                continue;
+            }
+            let mut n = 0;
+            for &w in writers {
+                let e = &self.cone[w as usize];
+                let reads = e.reads.iter().filter(|&&r| self.changed_now(r));
+                let behind = reads.filter_map(|&r| known(self, r)).max();
+                if let Some(behind) = behind.or(e.array.then_some(0)) {
+                    n = n.max(behind + u32::from(!e.wiring));
+                }
+            }
+            self.levels.insert(id, (self.settle, n));
+        }
+        known(self, id).unwrap_or(0)
+    }
+}
+
 impl Simulator {
-    /// Per comb entry, the input values at its last run; empty for an entry
-    /// that isn't self-latching, and altogether when no entry is.
-    pub(super) fn build_self_latch_last(&mut self) {
-        self.self_latch_last.clear();
+    pub(super) fn build_self_latch(&mut self) {
+        self.self_latch = SelfLatchState::default();
         if self
             .comb_entries
             .iter()
-            .any(|e| !e.cold.self_latch.is_empty())
+            .all(|e| e.cold.self_latch.is_none())
         {
-            let values = |e: &CombEntry| {
-                (e.cold.self_latch.iter())
-                    .map(|i| self.signal_table[i.id as usize].clone())
-                    .collect()
-            };
-            self.self_latch_last = self.comb_entries.iter().map(values).collect();
+            return;
         }
+        let values = |e: &CombEntry| {
+            (e.cold.self_latch.iter())
+                .flat_map(|l| &l.inputs)
+                .map(|i| self.signal_table[i.id as usize].clone())
+                .collect()
+        };
+        let mut s = SelfLatchState {
+            last: self.comb_entries.iter().map(values).collect(),
+            settle: 1,
+            changed: vec![0; self.signal_table.len()],
+            ..Default::default()
+        };
+        for l in self
+            .comb_entries
+            .iter()
+            .filter_map(|e| e.cold.self_latch.as_ref())
+        {
+            for e in &l.cone {
+                let i = signal_id_u32(s.cone.len());
+                for &w in &e.writes {
+                    s.writers.entry(w).or_default().push(i);
+                }
+                s.cone.push(e.clone());
+            }
+        }
+        self.self_latch = s;
     }
 
     /// The entry is about to run: must it run again afterwards? Keeps the
     /// input values for the next call.
     pub(super) fn self_latch_runs_twice(&mut self, eidx: usize, inputs: &[SelfLatchInput]) -> bool {
-        let Some(last) = self.self_latch_last.get_mut(eidx) else {
+        let Some(last) = self.self_latch.last.get_mut(eidx) else {
             return false;
         };
-        let mut source = None;
-        let mut deepest = 0;
+        let mut moved: Vec<SelfLatchInput> = Vec::new();
         for (i, old) in inputs.iter().zip(last) {
             let now = &self.signal_table[i.id as usize];
             if old != now {
                 old.clone_from(now);
-                deepest = deepest.max(i.depth);
-                if i.source {
-                    source = Some(source.map_or(i.depth, |d: u32| d.min(i.depth)));
-                }
+                moved.push(*i);
+            }
+        }
+        if moved.len() < 2 || !moved.iter().any(|i| i.source) {
+            return false;
+        }
+        let mut source = None;
+        let mut deepest = 0;
+        for i in moved {
+            let n = self.self_latch.levels(i.id);
+            deepest = deepest.max(n);
+            if i.source {
+                source = Some(source.map_or(n, |s: u32| s.min(n)));
             }
         }
         // The source wakes the block while the first level behind a register
         // is already waiting to run, so that level is settled when the block
         // gets its turn. Anything deeper comes later and wakes it again.
-        source.is_some_and(|d| d + 1 < deepest)
+        source.is_some_and(|n| n + 1 < deepest)
     }
 }

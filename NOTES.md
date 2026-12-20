@@ -10,6 +10,9 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* `@*` keeps a signal that only a dead branch of the block writes (§9.4.2.2).
+  `if (i == 0) m[0] = a; else m[i] = b | m[i-1];` in a generate loop left
+  `m[0]` out of iteration 1, so `m[1]` missed its changes.
 * A bare immediate assertion in a compiled block counts in its instance's
   `assertion_instances` entry again (§16.14.3). Upstream's `AssertImm`
   lowering tallied only the summed `assertions` entry.

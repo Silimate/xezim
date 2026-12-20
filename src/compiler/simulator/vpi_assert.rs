@@ -333,7 +333,6 @@ impl Simulator {
         // `$display` output made so far comes first.
         self.vpi_sync_output();
         let now = self.time;
-        let sp = self as *mut Simulator;
         for (id, rtn, user_data) in calls {
             // Removed by an earlier routine of this report.
             let live = self
@@ -350,9 +349,13 @@ impl Simulator {
                 attempt_start_time: sim_time(start),
             };
             self.vpi_assert.depth += 1;
+            let worker = self.vpi_worker_context();
+            let sp = self as *mut Simulator;
             {
                 let _sim_guard = ActiveSimGuard::enter(sp);
-                let _loan = SimLoan::new(sp);
+                // SAFETY: the simulator stays parked until the routine
+                // returns and reentry takes the loan guard.
+                let _loan = unsafe { SimLoan::new(sp, worker) };
                 // SAFETY: `rtn` was registered via `unsafe extern "C" fn
                 // vpi_register_assertion_cb` and verified non-null; `self` is
                 // not accessed directly while `_sim_guard` is live.
@@ -367,6 +370,7 @@ impl Simulator {
                     );
                 }
             }
+            self.vpi_drain_worker_cb_requests();
             self.vpi_assert.depth -= 1;
         }
     }
@@ -765,13 +769,9 @@ pub unsafe extern "C" fn xezim_vpi_control_assertion(
             "step control {step} not supported (only vpiAssertionClockSteps)"
         ));
     }
-    let time = if matches!(op, OP_KILL | OP_ENABLE_STEP | OP_DISABLE_STEP) && !time_p.is_null() {
-        let ty = unsafe { std::ptr::read_unaligned(time_p as *const c_int) };
-        if ty == vpi::SIM_TIME || ty == vpi::SCALED_REAL_TIME {
-            Some(unsafe { std::ptr::read_unaligned(time_p) })
-        } else {
-            None
-        }
+    let time = if matches!(op, OP_KILL | OP_ENABLE_STEP | OP_DISABLE_STEP) {
+        (unsafe { s_vpi_time::read_request(time_p) })
+            .filter(|t| matches!(t.type_, vpi::SIM_TIME | vpi::SCALED_REAL_TIME))
     } else {
         None
     };

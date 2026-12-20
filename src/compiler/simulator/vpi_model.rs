@@ -4946,6 +4946,7 @@ fn eval_obj(m: &VpiModel, sim: &mut Simulator, o: u32) -> Option<Value> {
     match &m.objs[o as usize].d {
         OData::Expr(ed) => {
             let e = flatten_expr(m, ed.scope, &ed.expr);
+            sim.vpi_drain_worker_cb_requests();
             Some(sim.eval_expr(&e))
         }
         OData::PrimTerm { expr, .. }
@@ -5589,6 +5590,7 @@ fn obj_rel(
             e = *inner;
         }
         let eval_int = |m: &VpiModel, sim: &mut Simulator, x: &Expression| -> Option<VpiHandle> {
+            sim.vpi_drain_worker_cb_requests();
             let v = sim.eval_expr(&flatten_expr(m, scope, x));
             v.to_i64().map(int_const)
         };
@@ -6298,22 +6300,26 @@ fn op_type(e: &Expression) -> c_int {
     }
 }
 
-/// Integer properties. For a model scope or object every property is
-/// answered here (`vpiUndefined` when it does not apply); for other handles
-/// `None` leaves the call to the flat-table code.
 /// §37.3: definition metadata remains available in a compiled design.
-pub(super) fn default_net_type(sim: &Simulator, instance: isize) -> Option<c_int> {
-    let kind = if instance < 0 {
-        sim.module.default_net_type
-    } else {
-        let def = &sim.module.instances.get(instance as usize)?.def_name;
-        sim.module
+pub(super) fn definition_net_type(module: &ElaboratedModule, def: Option<&str>) -> c_int {
+    let kind = match def {
+        None => module.default_net_type,
+        Some(def) => module
             .default_net_types
-            .get(def.as_str())
+            .get(def)
             .copied()
-            .unwrap_or(Some(NetType::Wire))
+            .unwrap_or(Some(NetType::Wire)),
     };
-    Some(kind.map_or(c::NONE_NET, Builder::net_type_code))
+    kind.map_or(c::NONE_NET, Builder::net_type_code)
+}
+
+pub(super) fn default_net_type(module: &ElaboratedModule, instance: isize) -> Option<c_int> {
+    let def = if instance < 0 {
+        None
+    } else {
+        Some(module.instances.get(instance as usize)?.def_name.as_str())
+    };
+    Some(definition_net_type(module, def))
 }
 
 /// The properties answered without the simulator: the location of a
@@ -6967,12 +6973,19 @@ pub(super) fn get_value(sim: &mut Simulator, h: &VpiHandle, vp: &mut s_vpi_value
 /// signal table is one when its name, or a name it selects from, is a
 /// parameter's.
 pub(super) fn handle_is_param(sim: &Simulator, h: &VpiHandle) -> bool {
+    handle_names_param(h, vpi_strip_top(sim, &h.full_name), &sim.module.parameters)
+}
+
+pub(super) fn handle_names_param(
+    h: &VpiHandle,
+    mut name: &str,
+    parameters: &HashMap<String, Value>,
+) -> bool {
     if h.is_param || h.type_code == c::PARAMETER {
         return true;
     }
-    let mut name = vpi_strip_top(sim, &h.full_name);
     while !name.is_empty() {
-        if sim.module.parameters.contains_key(name) {
+        if parameters.contains_key(name) {
             return true;
         }
         // Names in one scope are unique, so a parameter that prefixes the

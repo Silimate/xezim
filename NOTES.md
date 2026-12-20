@@ -28,6 +28,19 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   modules, the event-headed `always` blocks of every top arm before any
   top's other time-0 processes, so an `always @(e)` in one top sees an
   `initial` block in another top write `e` at time 0 (§4.7, §9.2).
+* `{}` is accepted as the initial or default value of a queue or dynamic
+  array of `process` or virtual interfaces (§7.10.4, §10.10.1): the type lint
+  took an element type it does not model for a scalar.
+* A missing associative-array element of a class property reads null when the
+  elements are class handles (§7.8.6, §8.4). It read a 1-bit x, so a handle
+  passed `inout` into a new element was cut to one bit and came back null or
+  as another object.
+* A local of a static task or function that waits or forks is one variable
+  (§6.21, §13.3.1): a thread that outlives the call, and an overlapping call,
+  share it. Same-named static locals of two blocks of one subroutine have a
+  variable each.
+* A variable may be named in its own initializer in a module's process
+  (`for (e_t e = e.first(); ...)`, §6.19.6, §12.7.1).
 * A queued VPI write, as cocotb makes, wakes the first process of a design
   that waits on it (§9.4.2). Upstream took the write for that process's own,
   so with no `initial` block the first `always @(posedge clk)` never ran. A

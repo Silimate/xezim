@@ -154,6 +154,127 @@ endmodule
     );
 }
 
+/// §9.3.4, §23.9: a named block is a scope of its own, and so is an unnamed
+/// block that declares something, so a label inside one may repeat a name of
+/// an enclosing scope, the block's own label included.
+#[test]
+fn nested_scope_may_reuse_an_enclosing_name() {
+    let src = r#"
+module top;
+  int c, n;
+  int arr[2];
+  integer i;
+  initial begin
+    begin : a
+      int q;
+      q = 1;
+      begin : a
+        int q;
+        q = 5;
+      end
+      $display("R|label %0d", q);
+    end
+    begin : mux
+      for (i = 0; i < 3; i = i + 1) begin : mux
+        n = n + 1;
+      end
+      $display("R|loop %0d", n);
+    end
+    begin : v
+      int v;
+      v = 3;
+      $display("R|variable %0d", v);
+    end
+    begin : outer
+      begin : c
+        int z;
+        z = 2;
+        $display("R|module variable %0d", z);
+      end
+    end
+    for (int k = 0; k < 1; k++) begin : c
+      $display("R|for %0d", k);
+    end
+    foreach (arr[k]) begin : c
+      n = n + 1;
+    end
+    $display("R|foreach %0d", n);
+    begin
+      typedef logic [3:0] nibble;
+      begin : c
+        nibble z;
+        z = 6;
+        $display("R|typedef %0d", z);
+      end
+    end
+    begin : f
+      fork : f
+        #1;
+      join
+      $display("R|fork %0t", $time);
+    end
+  end
+  initial begin
+    int local_decl;
+    #2;
+    begin : c
+      local_decl = 4;
+    end
+    $display("R|declaring block %0d", local_decl);
+  end
+endmodule
+"#;
+    let d = scratch("nested_scope_label");
+    std::fs::write(d.join("tb.sv"), src).unwrap();
+    let out = Command::new(xezim())
+        .current_dir(&d)
+        .args(["--no-cache", "-s", "top", "tb.sv"])
+        .output()
+        .expect("run xezim");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let trace: Vec<&str> = stdout.lines().filter(|l| l.starts_with("R|")).collect();
+    assert_eq!(
+        trace,
+        [
+            "R|label 1",
+            "R|loop 3",
+            "R|variable 3",
+            "R|module variable 2",
+            "R|for 0",
+            "R|foreach 5",
+            "R|typedef 6",
+            "R|fork 1",
+            "R|declaring block 4",
+        ]
+    );
+}
+
+/// A label still may not repeat a name of the scope it is declared in, which
+/// for a block that declares nothing is the enclosing one.
+#[test]
+fn label_repeating_a_name_of_its_own_scope_is_rejected() {
+    for (tag, body, name) in [
+        ("named_siblings", "begin : t begin : d int z; end begin : d int y; end end", "d"),
+        ("local_variable", "begin : t int d; begin : d int z; end end", "d"),
+        ("module_variable", "begin : c int z; end", "c"),
+        ("loop_variable", "foreach (a[k]) begin : k int z; end", "k"),
+    ] {
+        let src = format!("module top;\n  int c, a[2];\n  initial {body}\nendmodule\n");
+        let e = run_expect_err(tag, &src);
+        assert!(
+            e.contains(&format!(
+                "'{name}' already exists; must not be redefined as a named block"
+            )),
+            "{tag}: {e}"
+        );
+    }
+}
+
 #[test]
 fn variable_shadowing_outer_variable_still_legal() {
     // A block-local variable with the same name as an enclosing variable is

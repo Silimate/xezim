@@ -74,9 +74,10 @@ use serde::ser::{SerializeSeq, Serializer};
 // §15.4: Expanded type records for queued and parked mailbox messages.
 // §38.34: PendingPut retains zero-delay inertial batch membership.
 // §16.4: deferred reports retain their process and action scope.
+// §9.6.2: task frames and adopted forks retain their fork origins.
 // Downstream assertion counts and coverage state accompany upstream's scheduler state.
 // §9.4.2.2: CombEntryCold::self_latch.
-const MAGIC: &[u8; 8] = b"XZCKPT\x00\x3b";
+const MAGIC: &[u8; 8] = b"XZCKPT\x00\x3c";
 
 #[derive(Default)]
 struct Session {
@@ -1170,8 +1171,10 @@ impl Simulator {
             let inline_bits = std::mem::take(&mut self.signal_inline_bits);
             let has_xz = std::mem::take(&mut self.signal_has_xz);
             let vpi_put_seq = self.vpi_put_seq;
-            self.checkpoint_decode_state(&mut fields)?;
-            self.restore_vpi_puts(vpi_put_seq);
+            let vpi_puts = self.vpi_puts.clone();
+            let decoded = self.checkpoint_decode_state(&mut fields);
+            self.restore_vpi_puts(vpi_put_seq, vpi_puts);
+            decoded?;
             self.restore_class_width_ranges();
             // Resolve backend choices against this run's available native slots.
             // Keep two-state islands, which carry their portable instructions.
@@ -1461,7 +1464,7 @@ checkpoint_state!(
     active_task_pids,
     active_union_tag,
     tagged_union_strings,
-    adopted_pids,
+    adopted_fork_origins,
     always_inactive_any,
     always_pid_bits,
     annex_n_seed,

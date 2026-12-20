@@ -38,6 +38,8 @@ const MAX_INPUTS: usize = 256;
 struct Var {
     base: String,
     index: Option<i64>,
+    /// Names only some bits, members or elements of it, or an unknown one.
+    part: bool,
 }
 
 impl Var {
@@ -46,42 +48,66 @@ impl Var {
             ExprKind::Paren(e) => Self::of(e),
             ExprKind::Ident(h) => {
                 let base: Vec<&str> = h.path.iter().map(|s| s.name.name.as_str()).collect();
-                let index = match h.path.last()?.selects.first() {
-                    Some(s) => literal_index(s),
-                    None => None,
-                };
+                let mut selects = h.path.iter().flat_map(|s| &s.selects);
+                let index = h.path.last()?.selects.first().and_then(literal_index);
+                let first = selects.next();
                 Some(Self {
                     base: base.join("."),
                     index,
+                    part: selects.next().is_some() || first.is_some() && index.is_none(),
                 })
             }
             ExprKind::Index { expr, index } => {
                 let mut v = Self::of(expr)?;
+                v.part = true;
                 if let ExprKind::Ident(h) = &expr.kind
                     && h.path.iter().all(|s| s.selects.is_empty())
                 {
                     v.index = literal_index(index);
+                    v.part = v.index.is_none();
                 }
                 Some(v)
             }
             ExprKind::RangeSelect { expr, .. } | ExprKind::MemberAccess { expr, .. } => {
-                Self::of(expr)
+                Some(Self {
+                    part: true,
+                    ..Self::of(expr)?
+                })
             }
             _ => None,
         }
     }
 
+    /// Does a write of `self` leave nothing of `other` as it was?
+    fn covers(&self, other: &Self) -> bool {
+        !self.part
+            && match self.index {
+                None => within(&other.base, &self.base),
+                Some(_) => self.base == other.base && self.index == other.index,
+            }
+    }
+
     fn overlaps(&self, other: &Self) -> bool {
-        let within = |a: &str, b: &str| {
-            a.strip_prefix(b)
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
-        };
         (within(&self.base, &other.base) || within(&other.base, &self.base))
             && match (self.index, other.index) {
                 (Some(a), Some(b)) => a == b,
                 _ => true,
             }
     }
+}
+
+/// Is `a` the name `b`, or a member of it?
+fn within(a: &str, b: &str) -> bool {
+    a.strip_prefix(b)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+}
+
+/// The writes of two branches that happen whichever one runs.
+fn common_writes(a: &[Var], b: &[Var]) -> Vec<Var> {
+    let covered = |v: &&Var, by: &[Var]| by.iter().any(|w| w.covers(v));
+    let of_a = a.iter().filter(|v| covered(v, b));
+    let of_b = b.iter().filter(|v| covered(v, a));
+    of_a.chain(of_b).cloned().collect()
 }
 
 fn literal_index(e: &Expression) -> Option<i64> {
@@ -194,7 +220,7 @@ fn select_base_reads(e: &Expression, out: &mut Vec<Var>) -> Option<()> {
 
 #[derive(Default)]
 struct BodyScan {
-    /// Reads of a variable no earlier statement writes.
+    /// Reads of a variable that may still hold a value of the run before.
     exposed: Vec<Var>,
     writes: Vec<Var>,
     /// Each write to a variable in `exposed`: its right-hand reads, and what
@@ -209,15 +235,15 @@ impl BodyScan {
         let mut reads = Vec::new();
         expr_reads(e, &mut reads)?;
         for r in &reads {
-            if !written.iter().any(|w| w.overlaps(r)) {
+            if !written.iter().any(|w| w.covers(r)) {
                 self.exposed.push(r.clone());
             }
         }
         Some(reads)
     }
 
-    /// Scan `st`, with `written` the variables written before it. `None` for a
-    /// statement whose second run could show.
+    /// Scan `st`, with `written` the variables that every path to it writes.
+    /// `None` for a statement whose second run could show.
     fn stmt(&mut self, st: &Statement, written: &mut Vec<Var>) -> Option<()> {
         match &st.kind {
             StatementKind::Null => {}
@@ -235,12 +261,15 @@ impl BodyScan {
                 let outer = self.steer.len();
                 let reads = self.reads(condition, written)?;
                 self.steer.extend(reads);
+                let before = written.len();
                 let mut other = written.clone();
                 self.stmt(then_stmt, written)?;
                 if let Some(e) = else_stmt {
                     self.stmt(e, &mut other)?;
-                    written.extend(other);
                 }
+                let both = common_writes(&written[before..], &other[before..]);
+                written.truncate(before);
+                written.extend(both);
                 self.steer.truncate(outer);
             }
             StatementKind::Case { expr, items, .. } => {
@@ -248,6 +277,7 @@ impl BodyScan {
                 let reads = self.reads(expr, written)?;
                 self.steer.extend(reads);
                 let before = written.clone();
+                let mut all: Option<Vec<Var>> = None;
                 for it in items {
                     if it.pattern.is_some() || it.guard.is_some() {
                         return None;
@@ -258,7 +288,12 @@ impl BodyScan {
                     }
                     let mut own = before.clone();
                     self.stmt(&it.stmt, &mut own)?;
-                    written.extend(own.split_off(before.len()));
+                    let own = own.split_off(before.len());
+                    all = Some(all.map_or_else(|| own.clone(), |a| common_writes(&a, &own)));
+                }
+                // Without a `default`, a value may match no item.
+                if items.iter().any(|it| it.is_default) {
+                    written.extend(all.unwrap_or_default());
                 }
                 self.steer.truncate(outer);
             }
@@ -273,7 +308,7 @@ impl BodyScan {
                     let mut index_reads = Vec::new();
                     select_base_reads(t, &mut index_reads)?;
                     for r in &index_reads {
-                        if !written.iter().any(|w| w.overlaps(r)) {
+                        if !written.iter().any(|w| w.covers(r)) {
                             self.exposed.push(r.clone());
                         }
                     }

@@ -4486,7 +4486,11 @@ impl Simulator {
             let mergeable = |e: &CombEntry| {
                 !e.has_unresolved_reads
                     && e.cold.self_latch.is_none()
-                    && !e.cold.write_signal_ids.iter().any(|w| latch_cone.contains(w))
+                    && !e
+                        .cold
+                        .write_signal_ids
+                        .iter()
+                        .any(|w| latch_cone.contains(w))
                     && matches!(
                         e.item,
                         CombItem::CompiledContAssign { .. } | CombItem::CompiledAlwaysBlock { .. }

@@ -5397,7 +5397,9 @@ impl Simulator {
                     || self.expr_reads_frame_local(then_expr)
                     || self.expr_reads_frame_local(else_expr)
             }
-            ExprKind::Concatenation(parts) => parts.iter().any(|p| self.expr_reads_frame_local(p)),
+            ExprKind::Concatenation(parts) | ExprKind::Replication { exprs: parts, .. } => {
+                parts.iter().any(|p| self.expr_reads_frame_local(p))
+            }
             _ => false,
         }
     }
@@ -5454,7 +5456,7 @@ impl Simulator {
                 self.freeze_frame_locals(then_expr);
                 self.freeze_frame_locals(else_expr);
             }
-            ExprKind::Concatenation(parts) => {
+            ExprKind::Concatenation(parts) | ExprKind::Replication { exprs: parts, .. } => {
                 for p in parts {
                     self.freeze_frame_locals(p);
                 }
@@ -5601,7 +5603,9 @@ impl Simulator {
                     || self.expr_selects_array_cell(then_expr)
                     || self.expr_selects_array_cell(else_expr)
             }
-            ExprKind::Concatenation(parts) => parts.iter().any(|p| self.expr_selects_array_cell(p)),
+            ExprKind::Concatenation(parts) | ExprKind::Replication { exprs: parts, .. } => {
+                parts.iter().any(|p| self.expr_selects_array_cell(p))
+            }
             _ => false,
         }
     }
@@ -5672,7 +5676,8 @@ impl Simulator {
             }
             ExprKind::Call { args: parts, .. }
             | ExprKind::SystemCall { args: parts, .. }
-            | ExprKind::Concatenation(parts) => {
+            | ExprKind::Concatenation(parts)
+            | ExprKind::Replication { exprs: parts, .. } => {
                 for p in parts {
                     self.collect_selected_cells(p, out);
                 }
@@ -5898,7 +5903,7 @@ impl Simulator {
                     Self::collect_condition_read_names(a, out);
                 }
             }
-            ExprKind::Concatenation(parts) => {
+            ExprKind::Concatenation(parts) | ExprKind::Replication { exprs: parts, .. } => {
                 for p in parts {
                     Self::collect_condition_read_names(p, out);
                 }

@@ -108,8 +108,7 @@ endmodule
 }
 
 /// A flop clocked by a bit of a replicated clock samples with the flops on the
-/// clock itself, a clock that starts at 1 makes no edge at time 0 for a
-/// clocked flop with an asynchronous reset, and a replicated reset resets.
+/// clock itself, and a replicated reset resets.
 #[test]
 fn a_replicated_clock_keeps_step_with_its_source() {
     let got = lines(
@@ -143,4 +142,49 @@ endmodule
             "0000"
         ]
     );
+}
+
+/// A replicated clock that starts at 1 makes no edge at time 0, also for a flop
+/// with an asynchronous reset that stays inactive.
+#[test]
+fn a_replicated_clock_that_starts_high_makes_no_edge_at_time_0() {
+    let got = lines(
+        r#"
+module rst(input [1:0] rn, ck, output reg [1:0] q = 0, p = 0); genvar g;
+  for (g = 0; g < 2; g++) always_ff @(posedge ck[g] or negedge rn[g]) if (!rn[g]) q[g] <= 0; else q[g] <= 1;
+  for (g = 0; g < 2; g++) always_ff @(posedge ck[g]) p[g] <= 1;
+endmodule
+module top; logic clk = 1, rst_n = 1; wire [1:0] q, p;
+  rst r(.rn({2{rst_n}}), .ck({2{clk}}), .q(q), .p(p));
+  initial begin
+    #1 $display("T|%b %b", q, p); #1 clk = 0; #1 $display("T|%b %b", q, p);
+    clk = 1; #1 $display("T|%b %b", q, p); $finish;
+  end
+endmodule
+"#,
+    );
+    assert_eq!(got, ["00 00", "00 00", "11 11"]);
+}
+
+/// §9.4.2: a wait on a replicated array element wakes when that element
+/// changes, and not for its neighbours.
+#[test]
+fn waits_on_a_replicated_array_element() {
+    let got = lines(
+        r#"
+module top; reg mem [0:3]; integer i = 1, p = 0, q = 0, r = 0, j;
+  initial forever begin @(posedge {2{mem[i]}}); p = p + 1; end
+  initial forever begin @({2{mem[i]}}); q = q + 1; end
+  always @(posedge {2{mem[2]}}) r = r + 1;
+  initial begin
+    for (j = 0; j < 4; j++) mem[j] = 0;
+    #1 p = 0; q = 0; r = 0;
+    #1 mem[1] = 1; #1 mem[1] = 0; #1 mem[1] = 1; mem[2] = 1; #1 mem[3] = 1;
+    #1 $display("T|%0d %0d %0d", p, q, r);
+    i = 3; #1 mem[3] = 0; #1 mem[3] = 1; #1 $display("T|%0d %0d %0d", p, q, r); $finish;
+  end
+endmodule
+"#,
+    );
+    assert_eq!(got, ["2 3 1", "3 5 1"]);
 }

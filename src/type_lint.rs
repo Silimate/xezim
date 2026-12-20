@@ -3029,6 +3029,12 @@ impl<'a> Ck<'a> {
     /// known (dynamic/queue/parameterized) makes the count fail open rather
     /// than reject.
     fn uac_arity_check(&mut self, lt: &Ty, rhs: &Expression) {
+        // A type the lint does not model (§9.7 `process`, §25.9 `virtual
+        // ifc`) drops its unpacked dimensions too (`with_resolved_dims`), so
+        // the target may be a queue.
+        if *lt == Ty::Unknown {
+            return;
+        }
         match &lt {
             Ty::Unpacked { dims, .. } => match dims.first() {
                 Some(Dim::Queue) | Some(Dim::Dynamic) => {}

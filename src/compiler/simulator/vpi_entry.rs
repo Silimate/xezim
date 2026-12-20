@@ -1,7 +1,9 @@
 //! VPI and DPI C entry points: constants, handles, iteration, values, scopes, time and
 //! multichannel descriptors.
 
+use super::vpi_put_queue::{VpiPutQueue, VpiScheduledEvent};
 use super::*;
+use std::sync::atomic::AtomicPtr;
 
 // ============================================================================
 // VPI (Verification Procedural Interface) Support
@@ -203,6 +205,39 @@ pub struct s_vpi_time {
     pub(super) real: libc::c_double,
 }
 
+impl s_vpi_time {
+    /// Snapshot a C request whose inactive fields need not be initialized.
+    ///
+    /// # Safety
+    /// A non-null pointer must have an initialized type and active payload.
+    pub(super) unsafe fn read_request(ptr: *const Self) -> Option<Self> {
+        if ptr.is_null() {
+            return None;
+        }
+        let type_ = unsafe { std::ptr::addr_of!((*ptr).type_).read_unaligned() };
+        Some(unsafe { Self::read_payload(ptr, type_) })
+    }
+
+    /// Delay arrays supply the type separately from each slot.
+    ///
+    /// # Safety
+    /// The pointer must be readable for the fields selected by `type_`.
+    pub(super) unsafe fn read_payload(ptr: *const Self, type_: libc::c_int) -> Self {
+        let mut time = Self { type_, high: 0, low: 0, real: 0.0 };
+        match type_ {
+            vpi::SIM_TIME => unsafe {
+                time.high = std::ptr::addr_of!((*ptr).high).read_unaligned();
+                time.low = std::ptr::addr_of!((*ptr).low).read_unaligned();
+            },
+            vpi::SCALED_REAL_TIME => unsafe {
+                time.real = std::ptr::addr_of!((*ptr).real).read_unaligned();
+            },
+            _ => {}
+        }
+        time
+    }
+}
+
 // Scratch storage handed back to C by `vpi_get_value` for the formats
 // whose value is a pointer (vectors, strings, time). IEEE 1800-2017
 // §38.16 lets the simulator own this memory and only guarantees it
@@ -386,6 +421,8 @@ thread_local! {
     /// `&mut Simulator` derived from `ACTIVE_SIMULATOR`. Guards against
     /// overlapping sibling `&mut Simulator` borrows.
     pub(super) static ACTIVE_SIM_BORROWED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Set through nested C callbacks entered by a VPI borrower on a worker.
+    static ACTIVE_SIM_FOREIGN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Current DPI scope set by `svSetScope` and read by `svGetScope`.
     /// An opaque ID in the active simulator, or null if no scope is active.
     pub(super) static ACTIVE_SCOPE: std::cell::Cell<*mut libc::c_void> = const { std::cell::Cell::new(std::ptr::null_mut()) };
@@ -443,18 +480,22 @@ impl Drop for ActiveSimGuard {
 
 /// RAII guard marking `ACTIVE_SIM_BORROWED` while `try_active_sim` holds a
 /// live `&mut Simulator`.
-struct SimBorrowGuard;
+struct SimBorrowGuard {
+    previous_foreign: bool,
+}
 
 impl SimBorrowGuard {
-    fn enter() -> Self {
+    fn enter(foreign: bool) -> Self {
         ACTIVE_SIM_BORROWED.with(|b| b.set(true));
-        Self
+        let previous_foreign = ACTIVE_SIM_FOREIGN.with(|b| b.replace(foreign || b.get()));
+        Self { previous_foreign }
     }
 }
 
 impl Drop for SimBorrowGuard {
     fn drop(&mut self) {
         ACTIVE_SIM_BORROWED.with(|b| b.set(false));
+        ACTIVE_SIM_FOREIGN.with(|b| b.set(self.previous_foreign));
     }
 }
 
@@ -465,13 +506,24 @@ impl Drop for SimBorrowGuard {
 struct Loan {
     id: u64,
     sim: usize,
+    pointer: AtomicPtr<Simulator>,
+    systf: Option<Arc<VpiSystfFrame>>,
+    worker: VpiWorkerContext,
     /// The thread that holds a `&mut Simulator` under this loan, if any.
     user: Option<std::thread::ThreadId>,
+}
+
+impl Loan {
+    fn simulator(&self) -> *mut Simulator {
+        self.pointer.load(Ordering::Relaxed)
+    }
 }
 
 /// The loans of every simulator in the process, innermost last.
 static LOANS: Mutex<Vec<Loan>> = Mutex::new(Vec::new());
 static LOAN_FREED: std::sync::Condvar = std::sync::Condvar::new();
+// Read and update with the registry locked.
+static PHASE_WAITERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 fn loans() -> std::sync::MutexGuard<'static, Vec<Loan>> {
     LOANS.lock().unwrap_or_else(|e| e.into_inner())
@@ -488,17 +540,79 @@ fn wait_for_loan(
 /// never runs while one is in progress.
 pub(super) struct SimLoan(u64);
 
+pub(super) struct VpiWorkerContext {
+    systfs: Arc<Mutex<vpi_api::VpiSystfState>>,
+    pub(super) metadata: Arc<vpi_worker_metadata::VpiWorkerMetadata>,
+    argc: libc::c_int,
+    // This is the C argv table, which stays valid until set_args replaces it.
+    // Workers only return its address to C. They never dereference it in Rust.
+    argv: std::sync::atomic::AtomicPtr<*mut libc::c_char>,
+    pub(super) owner: u64,
+    puts: VpiPutQueue,
+    pub(super) cb_requests: Arc<vpi_cb::VpiCbRequests>,
+}
+
+impl Simulator {
+    pub(super) fn vpi_worker_context(&mut self) -> VpiWorkerContext {
+        if self.vpi_worker_metadata.is_none() {
+            self.vpi_worker_metadata =
+                Some(Arc::new(vpi_worker_metadata::VpiWorkerMetadata::new(self)));
+        }
+        let (argc, argv) = self.vpi_arg_table();
+        let metadata = self.vpi_worker_metadata.as_ref().unwrap();
+        // An embedding may set the public time field between runs.
+        metadata.set_tick(self.time);
+        metadata.set_started_slot(self.vpi_slot_started);
+        metadata.set_read_only(self.vpi_in_read_only());
+        VpiWorkerContext {
+            systfs: Arc::clone(&self.vpi_systfs),
+            metadata: Arc::clone(metadata),
+            argc,
+            argv: std::sync::atomic::AtomicPtr::new(argv),
+            owner: self.vpi_model_id,
+            puts: self.vpi_puts.clone(),
+            cb_requests: Arc::clone(&self.vpi_cb.worker_requests),
+        }
+    }
+
+    fn vpi_arg_table(&mut self) -> (libc::c_int, *mut *mut libc::c_char) {
+        let argv = if self.vpi_argv.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            self.vpi_argv.as_mut_ptr()
+        };
+        (self.vpi_argv.len() as libc::c_int, argv)
+    }
+}
+
 impl SimLoan {
-    pub(super) fn new(simulator: *mut Simulator) -> Self {
+    /// # Safety
+    /// The simulator must remain at this address until the loan is dropped.
+    /// While C is running, simulator access must go through `LoanUse` or
+    /// through the typed worker accessors protected by the loan registry.
+    pub(super) unsafe fn new(simulator: *mut Simulator, worker: VpiWorkerContext) -> Self {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        loans().push(Loan {
+        let systf = ACTIVE_SYSTF.with(|frame| frame.borrow().clone());
+        let mut held = loans();
+        let systf = systf.or_else(|| {
+            held.iter()
+                .rfind(|loan| loan.sim == simulator.addr())
+                .and_then(|loan| loan.systf.clone())
+        });
+        held.push(Loan {
             id,
             sim: simulator.addr(),
+            pointer: AtomicPtr::new(simulator),
+            systf,
+            worker,
             user: None,
         });
-        // Keeps the pointer usable by a thread that only knows its address.
-        simulator.expose_provenance();
+        // A nested C callback can park a simulator whose outer invocation
+        // is still executing a Rust VPI or DPI operation.
+        if PHASE_WAITERS.load(Ordering::Relaxed) != 0 {
+            LOAN_FREED.notify_all();
+        }
         Self(id)
     }
 }
@@ -514,6 +628,9 @@ impl Drop for SimLoan {
                 .any(|l| l.sim == sim && l.user.is_some_and(|u| u != me));
             if held[k].user.is_none() && !other_using_sim {
                 held.remove(k);
+                if PHASE_WAITERS.load(Ordering::Relaxed) != 0 {
+                    LOAN_FREED.notify_all();
+                }
                 break;
             }
             held = wait_for_loan(held);
@@ -526,23 +643,22 @@ struct LoanUse(u64);
 
 impl LoanUse {
     /// For the thread that runs `simulator`. `None` when there is nothing to
-    /// exclude: it is not lent, or this thread has the use of it already.
+    /// exclude in the innermost callback. A reentry from a nested C
+    /// callback marks that callback busy even if an outer borrow is active.
     fn own(simulator: *mut Simulator) -> Option<Self> {
         let me = std::thread::current().id();
         let sim = simulator.addr();
         let mut held = loans();
         loop {
-            if !held.iter().any(|l| l.sim == sim) {
-                return None;
-            }
-            if held.iter().any(|l| l.sim == sim && l.user == Some(me)) {
+            let index = held.iter().rposition(|l| l.sim == sim)?;
+            if held[index].user == Some(me) {
                 return None;
             }
             if !held
                 .iter()
                 .any(|l| l.sim == sim && l.user.is_some_and(|u| u != me))
             {
-                let loan = held.iter_mut().rfind(|l| l.sim == sim)?;
+                let loan = &mut held[index];
                 loan.user = Some(me);
                 return Some(Self(loan.id));
             }
@@ -560,7 +676,7 @@ impl LoanUse {
             if !held.iter().any(|l| l.sim == sim && l.user.is_some()) {
                 let loan = held.last_mut()?;
                 loan.user = Some(me);
-                return Some((Self(loan.id), std::ptr::with_exposed_provenance_mut(sim)));
+                return Some((Self(loan.id), loan.simulator()));
             }
             held = wait_for_loan(held);
         }
@@ -626,7 +742,7 @@ pub(super) enum VpiKind {
     /// `Simulator::vpi_cb` (see `vpi_cb.rs`).
     Callback,
     /// A delayed `vpi_put_value` event's (due tick, sequence ID).
-    SchedEvent((u64, u64)),
+    SchedEvent(VpiScheduledEvent),
     /// A scope of the object model that is not an instance: a package, a
     /// generate scope, a named block, a task or a function. `signal_id` is
     /// its index in the model (see `vpi_model.rs`).
@@ -668,9 +784,9 @@ pub(super) struct VpiHandle {
     pos: usize,
     /// Constant only: the argument's value, captured at call time.
     pub(super) value: Option<Value>,
-    /// SysTfCall only: depth of the frame in `VPI_SYSTF_STACK`, so a handle
-    /// held across a nested `$systf` call still names its own frame.
+    /// SysTfCall only: identity of the invocation, including across nesting.
     pub(super) frame: usize,
+    pub(super) callback: Option<Arc<vpi_cb::VpiCbRegistration>>,
 }
 
 impl VpiHandle {
@@ -691,6 +807,7 @@ impl VpiHandle {
             pos: 0,
             value: None,
             frame: 0,
+            callback: None,
         }
     }
 
@@ -765,10 +882,11 @@ impl VpiHandle {
             pos: 0,
             value: Some(v),
             frame: 0,
+            callback: None,
         }
     }
 
-    /// The `$systf` call at `frame` (an index into `VPI_SYSTF_STACK`).
+    /// The `$systf` call with identity `frame`.
     fn systf_call(frame: usize, name: &str, is_func: bool, ret_width: u32) -> Self {
         VpiHandle {
             kind: VpiKind::SysTfCall,
@@ -790,6 +908,7 @@ impl VpiHandle {
             pos: 0,
             value: None,
             frame,
+            callback: None,
         }
     }
 }
@@ -802,18 +921,20 @@ pub(super) fn vpi_lookup(handle: *mut libc::c_void) -> Option<Arc<VpiHandle>> {
 /// The `$systf` invocation currently on the stack. `vpi_handle(vpiSysTfCall,
 /// NULL)` names the innermost one; `vpi_iterate(vpiArgument, ..)` walks its
 /// arguments; `vpi_put_value` on it sets a system function's return value.
-pub(super) struct VpiSystfFrame {
+struct VpiSystfFrame {
+    id: usize,
+    parent: Option<Arc<Self>>,
     /// The `$name`, as `vpi_get_str(vpiName, ..)` reports it.
     name: String,
     /// Argument objects, resolved once at call time. A signal-backed argument
     /// is writable (an `output` argument); the rest are `Constant`.
     args: Vec<VpiHandle>,
     /// Return value deposited by `vpi_put_value` on the call handle.
-    pub(super) ret: Option<Value>,
+    ret: Mutex<SystfReturn>,
     /// Width the return value is resized to.
     ret_width: u32,
     /// vpiSysTask or vpiSysFunc.
-    pub(super) tf_type: libc::c_int,
+    tf_type: libc::c_int,
     /// `sysfunctype`, for a function.
     func_type: libc::c_int,
     /// The call site (see `vpi_api::systf_site`): what `vpi_put_userdata`
@@ -821,13 +942,242 @@ pub(super) struct VpiSystfFrame {
     site: usize,
 }
 
-// Innermost frame last: a `$systf` may invoke another.
+enum SystfReturn {
+    Running(Option<Value>),
+    Finished,
+}
+
 thread_local! {
-    pub(super) static VPI_SYSTF_STACK: std::cell::RefCell<Vec<VpiSystfFrame>> =
-        const { std::cell::RefCell::new(Vec::new()) };
+    static ACTIVE_SYSTF: std::cell::RefCell<Option<Arc<VpiSystfFrame>>> =
+        const { std::cell::RefCell::new(None) };
     /// The last diagnostic, for `vpi_chk_error`. Cleared once reported.
     pub(super) static VPI_LAST_ERROR: std::cell::RefCell<Option<(libc::c_int, String)>> =
         const { std::cell::RefCell::new(None) };
+}
+
+fn with_worker_loan<R>(f: impl FnOnce(&Loan) -> R) -> Option<R> {
+    let active = ACTIVE_SIMULATOR.with(|cell| cell.get());
+    if !active.is_null() && !ACTIVE_SIM_FOREIGN.with(|cell| cell.get()) {
+        return None;
+    }
+    let held = loans();
+    let sim = if active.is_null() {
+        single_lent_sim(&held)?
+    } else {
+        active.addr()
+    };
+    held.iter().rfind(|loan| loan.sim == sim).map(f)
+}
+
+fn current_systf() -> Option<Arc<VpiSystfFrame>> {
+    ACTIVE_SYSTF
+        .with(|slot| slot.borrow().clone())
+        .or_else(|| with_worker_loan(|loan| loan.systf.clone()).flatten())
+}
+
+/// The system task and function registry is shared independently of the HDL
+/// runtime. Worker operations hold the loan registry lock through the update
+/// so it completes before the loan retires. The closure must never call out
+/// to C or re-enter VPI.
+pub(super) fn with_vpi_systfs<R>(
+    who: &str,
+    f: impl FnOnce(&mut vpi_api::VpiSystfState) -> R,
+) -> Option<R> {
+    if ACTIVE_SIMULATOR.with(|cell| !cell.get().is_null())
+        && !ACTIVE_SIM_FOREIGN.with(|cell| cell.get())
+    {
+        return try_active_sim(who, |sim| {
+            f(&mut sim.vpi_systfs.lock().unwrap_or_else(|err| err.into_inner()))
+        });
+    }
+    let result = with_worker_loan(|loan| {
+        f(&mut loan
+            .worker
+            .systfs
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()))
+    });
+    if result.is_none() {
+        report_inactive_vpi(who);
+    }
+    result
+}
+
+pub(super) fn with_vpi_worker_state<R>(
+    who: &str,
+    worker: impl FnOnce(&VpiWorkerContext) -> R,
+    owner: impl FnOnce(&mut Simulator) -> R,
+) -> Option<R> {
+    if ACTIVE_SIMULATOR.with(|cell| !cell.get().is_null())
+        && !ACTIVE_SIM_FOREIGN.with(|cell| cell.get())
+    {
+        return try_active_sim(who, owner);
+    }
+    let result = try_vpi_worker_state(worker);
+    if result.is_none() {
+        report_inactive_vpi(who);
+    }
+    result
+}
+
+pub(super) fn try_vpi_worker_state<R>(f: impl FnOnce(&VpiWorkerContext) -> R) -> Option<R> {
+    with_worker_loan(|loan| f(&loan.worker))
+}
+
+/// A same-slot registration uses the clock and phase only while the
+/// innermost C callback is parked. The registry lock keeps that callback
+/// parked through validation and enqueueing.
+pub(super) fn try_vpi_worker_phase<R>(f: impl FnOnce(&VpiWorkerContext) -> R) -> Option<R> {
+    with_parked_worker_loan(|loan| f(&loan.worker))
+}
+
+fn with_parked_worker_loan<R>(f: impl FnOnce(&Loan) -> R) -> Option<R> {
+    let active = ACTIVE_SIMULATOR.with(|cell| cell.get());
+    if !active.is_null() && !ACTIVE_SIM_FOREIGN.with(|cell| cell.get()) {
+        return None;
+    }
+    let mut held = loans();
+    let sim = if active.is_null() {
+        single_lent_sim(&held)?
+    } else {
+        active.addr()
+    };
+    loop {
+        if active.is_null() && single_lent_sim(&held) != Some(sim) {
+            return None;
+        }
+        let loan = held.iter().rfind(|loan| loan.sim == sim)?;
+        match loan.user {
+            None => return Some(f(loan)),
+            Some(thread) if thread == std::thread::current().id() => return None,
+            Some(_) => {
+                PHASE_WAITERS.fetch_add(1, Ordering::Relaxed);
+                held = wait_for_loan(held);
+                PHASE_WAITERS.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// Borrow one Sync field while the native callback is parked. The caller
+/// must hold the loan registry lock and project from the loan's simulator.
+unsafe fn parked_field<T: Sync>(_loan: &Loan, field: *const T) -> &T {
+    unsafe { &*field }
+}
+
+/// Read a stable signal while a native callback is parked. Return owned
+/// data before releasing the registry lock so no HDL reference can escape.
+pub(super) fn try_vpi_worker_cell(id: usize) -> Option<(Option<Value>, u64)> {
+    with_parked_worker_loan(|loan| {
+        let sim = loan.simulator();
+        // SAFETY: loan retirement and mutable reentry both require the
+        // registry lock, which remains held for this entire closure.
+        let value = unsafe {
+            let signals = parked_field(loan, std::ptr::addr_of!((*sim).signal_table));
+            let packed = parked_field(loan, std::ptr::addr_of!((*sim).packed));
+            vpi_api::stored_cell_value(signals, packed, id)
+        };
+        (value, loan.worker.metadata.tick())
+    })
+}
+
+/// Lend only the queue's sequence counter and the target's declared shape
+/// during a tick-based delayed write. The scheduler applies the write.
+pub(super) fn try_vpi_worker_delay<R>(
+    h: &VpiHandle,
+    f: impl FnOnce(vpi_value::VpiDelayedPut<'_>, (u32, bool, bool), bool) -> R,
+) -> Option<R> {
+    with_parked_worker_loan(|loan| {
+        let sim = loan.simulator();
+        // SAFETY: the registry lock excludes all other access to these
+        // fields while the callback is parked. Only the sequence is mutated.
+        let (width, signed, real, sequence) = unsafe {
+            let parameters = parked_field(loan, std::ptr::addr_of!((*sim).module.parameters));
+            let top = parked_field(loan, std::ptr::addr_of!((*sim).module.name));
+            let name = vpi_strip_top_name(top, &h.full_name);
+            if vpi_model::handle_names_param(h, name, parameters) {
+                return None;
+            }
+            let id = h.signal_id;
+            let (width, signed, real) = if is_packed_id(id) {
+                let packed = parked_field(loan, std::ptr::addr_of!((*sim).packed));
+                packed.locate(id)?;
+                (packed.width(id), packed.is_signed(id), false)
+            } else {
+                let widths = parked_field(loan, std::ptr::addr_of!((*sim).signal_widths));
+                let signed = parked_field(loan, std::ptr::addr_of!((*sim).signal_signed));
+                let real = parked_field(loan, std::ptr::addr_of!((*sim).signal_real));
+                (
+                    *widths.get(id)?,
+                    signed.get(id) == Some(&true),
+                    real.get(id) == Some(&true),
+                )
+            };
+            let sequence = &mut *std::ptr::addr_of_mut!((*sim).vpi_put_seq);
+            (width, signed, real, sequence)
+        };
+        Some(f(
+            vpi_value::VpiDelayedPut {
+                queue: &loan.worker.puts,
+                sequence,
+                owner: loan.worker.owner,
+                now: loan.worker.metadata.tick(),
+            },
+            (width, signed, real),
+            loan.worker.metadata.read_only(),
+        ))
+    })
+    .flatten()
+}
+
+pub(super) fn vpi_cancel_scheduled_event(event: VpiScheduledEvent) -> Option<bool> {
+    with_vpi_worker_state(
+        "vpi_put_value",
+        |worker| event.cancel(worker.owner, &worker.puts),
+        |sim| event.cancel(sim.vpi_model_id, &sim.vpi_puts),
+    )
+}
+
+fn systf_frame(id: usize) -> Option<Arc<VpiSystfFrame>> {
+    let mut current = current_systf();
+    while let Some(frame) = current {
+        if frame.id == id {
+            return Some(frame);
+        }
+        current = frame.parent.clone();
+    }
+    None
+}
+
+pub(super) fn vpi_put_systf_return(id: usize, value: Value) {
+    let Some(frame) = systf_frame(id) else {
+        return;
+    };
+    if frame.tf_type != vpi::SYS_FUNC {
+        vpi_error(
+            vpi::ERROR,
+            "vpi_put_value: a $systf TASK has no return value".into(),
+        );
+        return;
+    }
+    let mut ret = frame.ret.lock().unwrap_or_else(|err| err.into_inner());
+    if let SystfReturn::Running(result) = &mut *ret {
+        *result = Some(value);
+    }
+}
+
+struct ActiveSystf(Option<Arc<VpiSystfFrame>>);
+
+impl ActiveSystf {
+    fn enter(frame: Arc<VpiSystfFrame>) -> Self {
+        Self(ACTIVE_SYSTF.with(|slot| slot.replace(Some(frame))))
+    }
+}
+
+impl Drop for ActiveSystf {
+    fn drop(&mut self) {
+        ACTIVE_SYSTF.with(|slot| slot.replace(self.0.take()));
+    }
 }
 
 /// Record a diagnostic so `vpi_chk_error` can report it, and echo it to stderr.
@@ -974,16 +1324,13 @@ where
             let result = {
                 let _in_use = in_use;
                 let _active = ActiveSimGuard::enter(sim_ptr);
-                let _borrow = SimBorrowGuard::enter();
+                let _borrow = SimBorrowGuard::enter(true);
                 f(unsafe { &mut *sim_ptr })
             };
             super::vpi_cb::vpi_flush_pli_error();
             return Some(result);
         }
-        eprintln!(
-            "[VPI] {}: no active simulator (call from outside a DPI context)",
-            who
-        );
+        report_inactive_vpi(who);
         return None;
     }
     if ACTIVE_SIM_BORROWED.with(|b| b.get()) {
@@ -994,12 +1341,33 @@ where
         return None;
     }
     let in_use = LoanUse::own(sim_ptr);
-    let borrow = SimBorrowGuard::enter();
-    let result = f(unsafe { &mut *sim_ptr });
+    let borrow = SimBorrowGuard::enter(false);
+    let sim = unsafe { &mut *sim_ptr };
+    sim.vpi_drain_worker_cb_requests();
+    let result = f(sim);
     drop(borrow);
     drop(in_use);
     super::vpi_cb::vpi_flush_pli_error();
     Some(result)
+}
+
+fn report_inactive_vpi(who: &str) {
+    eprintln!(
+        "[VPI] {}: no active simulator (call from outside a DPI context)",
+        who
+    );
+}
+
+/// DPI scopes and imported task fibers belong to the simulator's OS thread.
+/// A VPI loan can make a worker's active pointer non-null during a callback.
+pub(super) fn try_active_dpi<F, R>(who: &str, f: F) -> Option<R>
+where
+    F: FnOnce(&mut Simulator) -> R,
+{
+    if ACTIVE_SIM_FOREIGN.with(|b| b.get()) || ACTIVE_SIMULATOR.with(|s| s.get().is_null()) {
+        return None;
+    }
+    try_active_sim(who, f)
 }
 
 /// The `vpi_get(vpiType)` code for a signal, from its DECLARED type.
@@ -1098,7 +1466,10 @@ pub(super) fn vpi_full_name(sim: &Simulator, name: &str) -> String {
 /// are stored relative to the top module, but VPI callers write the full
 /// path.
 pub(super) fn vpi_strip_top<'a>(sim: &Simulator, name: &'a str) -> &'a str {
-    let top = sim.module.name.as_str();
+    vpi_strip_top_name(&sim.module.name, name)
+}
+
+fn vpi_strip_top_name<'a>(top: &str, name: &'a str) -> &'a str {
     if let Some(rest) = name.strip_prefix(top) {
         if let Some(rest) = rest.strip_prefix('.') {
             return rest;
@@ -1148,6 +1519,7 @@ fn vpi_module_handle_val(sim: &Simulator, inst_idx: isize) -> VpiHandle {
         pos: 0,
         value: None,
         frame: 0,
+        callback: None,
     }
 }
 
@@ -1194,17 +1566,22 @@ fn vpi_slice_of(sim: &Simulator, name: &str) -> Option<VpiHandle> {
         pos: 0,
         value: None,
         frame: 0,
+        callback: None,
     })
 }
 
 /// Read a slice out of its parent signal.
 pub(super) fn vpi_slice_read(sim: &Simulator, h: &VpiHandle) -> Option<Value> {
-    let parent = &vpi_api::cell_value(sim, h.signal_id)?;
+    let parent = vpi_api::cell_value(sim, h.signal_id)?;
+    Some(vpi_slice_value(&parent, h))
+}
+
+pub(super) fn vpi_slice_value(parent: &Value, h: &VpiHandle) -> Value {
     let mut v = Value::zero(h.width);
     for i in 0..h.width as usize {
         v.set_bit_code(i, parent.get_bit_code(h.lsb as usize + i));
     }
-    Some(v)
+    v
 }
 
 /// Write a slice back into its parent signal.
@@ -1245,7 +1622,7 @@ pub unsafe extern "C" fn __xezim_dpi_export_dispatch(
     n: libc::c_longlong,
     a: *const libc::c_longlong,
 ) -> libc::c_longlong {
-    try_active_sim("__xezim_dpi_export_dispatch", |sim| {
+    try_active_dpi("__xezim_dpi_export_dispatch", |sim| {
         if n < 0 {
             // An export C cannot call (`load_dpi_export_trampoline`).
             return sim.run_dpi_export_unmodelled(id as usize) as libc::c_longlong;
@@ -1340,6 +1717,7 @@ fn vpi_memory_of(sim: &Simulator, name: &str) -> Option<VpiHandle> {
         pos: 0,
         value: None,
         frame: 0,
+        callback: None,
     })
 }
 
@@ -1399,28 +1777,21 @@ pub extern "C" fn vpi_handle(type_: libc::c_int, refh: *mut libc::c_void) -> *mu
     // The currently executing $systf. A `NULL` reference is the idiomatic
     // spelling; the standard also allows passing the call handle itself.
     if type_ == vpi::SYS_TF_CALL {
-        return VPI_SYSTF_STACK.with(|st| {
-            let st = st.borrow();
-            match st.last() {
-                Some(f) => {
-                    let mut h = VpiHandle::systf_call(
-                        st.len() - 1,
-                        &f.name,
-                        f.tf_type == vpi::SYS_FUNC,
-                        f.ret_width,
-                    );
-                    h.signal_id = f.site;
-                    h.into_raw()
-                }
-                None => {
-                    vpi_error(
-                        vpi::ERROR,
-                        "vpi_handle(vpiSysTfCall): no $systf is executing".to_string(),
-                    );
-                    std::ptr::null_mut()
-                }
-            }
-        });
+        let Some(frame) = current_systf() else {
+            vpi_error(
+                vpi::ERROR,
+                "vpi_handle(vpiSysTfCall): no $systf is executing".into(),
+            );
+            return std::ptr::null_mut();
+        };
+        let mut h = VpiHandle::systf_call(
+            frame.id,
+            &frame.name,
+            frame.tf_type == vpi::SYS_FUNC,
+            frame.ret_width,
+        );
+        h.signal_id = frame.site;
+        return h.into_raw();
     }
     if type_ == vpi_api::vc::USER_SYSTF {
         return vpi_api::user_systf_of_call(refh);
@@ -1558,12 +1929,9 @@ pub extern "C" fn vpi_iterate(type_: libc::c_int, refh: *mut libc::c_void) -> *m
         if h.kind != VpiKind::SysTfCall {
             return std::ptr::null_mut();
         }
-        let items = VPI_SYSTF_STACK.with(|st| {
-            st.borrow()
-                .get(h.frame)
-                .map(|f| f.args.clone())
-                .unwrap_or_default()
-        });
+        let items = systf_frame(h.frame)
+            .map(|f| f.args.clone())
+            .unwrap_or_default();
         return vpi_make_iterator(items);
     }
     try_active_sim("vpi_iterate", |sim| {
@@ -1689,6 +2057,7 @@ pub(super) fn vpi_make_iterator(items: Vec<VpiHandle>) -> *mut libc::c_void {
         pos: 0,
         value: None,
         frame: 0,
+        callback: None,
     }
     .into_raw()
 }
@@ -1770,7 +2139,7 @@ pub extern "C" fn vpi_get_str(
         Some(r) => Some(r),
         None if !matches!(
             h.kind,
-            VpiKind::SysTfCall | VpiKind::Constant | VpiKind::Iterator
+            VpiKind::SysTfCall | VpiKind::UserSystf | VpiKind::Constant | VpiKind::Iterator
         ) =>
         {
             try_active_sim("vpi_get_str", |sim| vpi_model::get_str(sim, property, h)).flatten()
@@ -1864,8 +2233,8 @@ pub(crate) extern "C" fn vpi_register_systf(data: *mut s_vpi_systf_data) -> *mut
         tf_type: d.type_,
         func_type: d.sysfunctype,
     };
-    try_active_sim("vpi_register_systf", |sim| {
-        vpi_api::register_systf(sim, &name, entry);
+    with_vpi_systfs("vpi_register_systf", |state| {
+        vpi_api::register_systf(state, &name, entry);
         vpi_api::user_systf_handle(&name).into_raw()
     })
     .unwrap_or(std::ptr::null_mut())
@@ -1902,7 +2271,7 @@ impl Simulator {
         args: &[Expression],
         span: crate::ast::Span,
     ) -> Option<Value> {
-        let entry = self.vpi_systfs.entries.get(name).copied()?;
+        let entry = self.vpi_systf_entry(name)?;
         // The call instance this invocation belongs to (its user data lives
         // there, and its compiletf runs once).
         let (site, first_call) = vpi_api::systf_site(self, name, span);
@@ -1919,22 +2288,28 @@ impl Simulator {
         // evaluates expressions, which can itself invoke a nested $systf.
         let arg_handles: Vec<VpiHandle> = args.iter().map(|a| self.vpi_arg_handle(a)).collect();
 
-        VPI_SYSTF_STACK.with(|st| {
-            st.borrow_mut().push(VpiSystfFrame {
-                name: name.to_string(),
-                args: arg_handles,
-                ret: None,
-                ret_width,
-                tf_type: entry.tf_type,
-                func_type: entry.func_type,
-                site,
-            })
+        static NEXT_FRAME: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+        let frame = Arc::new(VpiSystfFrame {
+            id: NEXT_FRAME.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            parent: ACTIVE_SYSTF.with(|slot| slot.borrow().clone()),
+            name: name.to_string(),
+            args: arg_handles,
+            ret: Mutex::new(SystfReturn::Running(None)),
+            ret_width,
+            tf_type: entry.tf_type,
+            func_type: entry.func_type,
+            site,
         });
+        let active_frame = ActiveSystf::enter(Arc::clone(&frame));
 
         // Foreign code may read what the design wrote to a file.
         self.flush_file_writes();
-        let _active = ActiveSimGuard::enter(self);
-        let loan = SimLoan::new(self);
+        let worker = self.vpi_worker_context();
+        let sim = std::ptr::from_mut(self);
+        let _active = ActiveSimGuard::enter(sim);
+        // SAFETY: self is parked at sim until this loan is dropped, and
+        // foreign entry points take the loan guard before borrowing it.
+        let loan = unsafe { SimLoan::new(sim, worker) };
         type TfFn = extern "C" fn(*mut libc::c_char) -> libc::c_int;
         // compiletf runs once per call instance, just before that instance's
         // first calltf: xezim has no separate compile phase to run it in.
@@ -1945,16 +2320,22 @@ impl Simulator {
         let f: TfFn = unsafe { std::mem::transmute(entry.calltf as *const ()) };
         f(entry.user_data as *mut libc::c_char);
         drop(loan);
+        drop(active_frame);
+        self.vpi_drain_worker_cb_requests();
 
-        let frame = VPI_SYSTF_STACK.with(|st| st.borrow_mut().pop());
+        let result = std::mem::replace(
+            &mut *frame.ret.lock().unwrap_or_else(|err| err.into_inner()),
+            SystfReturn::Finished,
+        );
         if !is_func {
             return None;
         }
         // A function that never deposited a value returns 0, as the LRM's own
         // system functions do.
-        let mut v = frame
-            .and_then(|f| f.ret)
-            .unwrap_or_else(|| Value::zero(ret_width.max(1)));
+        let mut v = match result {
+            SystfReturn::Running(Some(value)) => value,
+            _ => Value::zero(ret_width.max(1)),
+        };
         if entry.func_type == vpi::REAL_FUNC {
             v.is_real = true;
         } else if entry.func_type == vpi::SIZED_SIGNED_FUNC {
@@ -1964,34 +2345,38 @@ impl Simulator {
     }
 
     pub(super) fn vpi_systf_registered(&self, name: &str) -> bool {
-        self.vpi_systfs.entries.contains_key(name)
+        self.vpi_systf_entry(name).is_some()
     }
 
     pub(super) fn vpi_sysfunc_ret_width(&self, name: &str) -> u32 {
-        self.vpi_systfs
-            .entries
-            .get(name)
-            .map(vpi_sysfunc_width)
-            .unwrap_or(32)
+        self.vpi_systf_entry(name)
+            .map_or(32, |entry| vpi_sysfunc_width(&entry))
     }
 
     pub(super) fn vpi_systf_is_func(&self, name: &str) -> bool {
+        self.vpi_systf_entry(name)
+            .is_some_and(|entry| entry.tf_type == vpi::SYS_FUNC)
+    }
+
+    fn vpi_systf_entry(&self, name: &str) -> Option<VpiSystf> {
         self.vpi_systfs
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
             .entries
             .get(name)
-            .is_some_and(|entry| entry.tf_type == vpi::SYS_FUNC)
+            .copied()
     }
 }
 
 pub fn vpi_systf_registered(name: &str) -> bool {
     ACTIVE_SIMULATOR.with(|cell| !cell.get().is_null())
-        && try_active_sim("vpi_systf_registered", |sim| sim.vpi_systf_registered(name))
+        && with_vpi_systfs("vpi_systf_registered", |state| state.entries.contains_key(name))
             .unwrap_or(false)
 }
 
 pub fn vpi_sysfunc_ret_width(name: &str) -> u32 {
-    let entry = try_active_sim("vpi_sysfunc_ret_width", |sim| {
-        sim.vpi_systfs.entries.get(name).copied()
+    let entry = with_vpi_systfs("vpi_sysfunc_ret_width", |state| {
+        state.entries.get(name).copied()
     })
     .flatten();
     entry.map_or(32, |entry| vpi_sysfunc_width(&entry))
@@ -1999,7 +2384,10 @@ pub fn vpi_sysfunc_ret_width(name: &str) -> u32 {
 
 pub fn vpi_systf_is_func(name: &str) -> bool {
     ACTIVE_SIMULATOR.with(|cell| !cell.get().is_null())
-        && try_active_sim("vpi_systf_is_func", |sim| sim.vpi_systf_is_func(name)).unwrap_or(false)
+        && with_vpi_systfs("vpi_systf_is_func", |state| {
+            state.entries.get(name).is_some_and(|entry| entry.tf_type == vpi::SYS_FUNC)
+        })
+        .unwrap_or(false)
 }
 
 /// Mirror of `s_vpi_error_info` (IEEE 1800-2017 §38.4).
@@ -2130,36 +2518,44 @@ pub extern "C" fn vpi_get(property: libc::c_int, handle: *mut libc::c_void) -> l
         let module_def = vpi_lookup(handle)
             .filter(|h| h.kind == VpiKind::Module)
             .map(|h| h.def_name.clone());
-        let exp = try_active_sim("vpi_get", |sim| match &module_def {
-            Some(def) => {
-                let (unit, prec) = sim.reported_timescale_exp(def);
-                if property == vpi::TIME_UNIT {
-                    unit
-                } else {
-                    prec
+        let exponents = with_vpi_worker_state(
+            "vpi_get",
+            |worker| worker.metadata.timescale(module_def.as_deref()),
+            |sim| match &module_def {
+                Some(def) => sim.reported_timescale_exp(def),
+                None => {
+                    let exp = secs_to_exp(sim.module.tick_s);
+                    (exp, exp)
                 }
-            }
-            None => secs_to_exp(sim.module.tick_s),
-        });
-        return exp.unwrap_or(vpi::UNDEFINED);
+            },
+        );
+        return exponents
+            .map(|(unit, prec)| if property == vpi::TIME_UNIT { unit } else { prec })
+            .unwrap_or(vpi::UNDEFINED);
     }
     let Some(h) = vpi_lookup(handle) else {
         return vpi::UNDEFINED;
     };
     let h = h.as_ref();
-    if let VpiKind::SchedEvent(key) = h.kind {
+    if let VpiKind::SchedEvent(event) = h.kind {
         return match property {
             vpi::TYPE => vpi::SCHED_EVENT,
-            vpi::SCHEDULED => try_active_sim("vpi_get", |sim| sim.vpi_puts.contains_key(&key))
-                .unwrap_or(false) as libc::c_int,
+            vpi::SCHEDULED => with_vpi_worker_state(
+                "vpi_get",
+                |worker| event.is_pending(worker.owner, &worker.puts),
+                |sim| event.is_pending(sim.vpi_model_id, &sim.vpi_puts),
+            )
+            .unwrap_or(false) as libc::c_int,
             _ => vpi::UNDEFINED,
         };
     }
     // §37.3: this property is available for source and compiled designs.
     if property == vpi::DEF_NET_TYPE && h.kind == VpiKind::Module {
-        return try_active_sim("vpi_get", |sim| {
-            vpi_model::default_net_type(sim, h.inst_idx)
-        })
+        return with_vpi_worker_state(
+            "vpi_get",
+            |worker| worker.metadata.default_net_type(h.inst_idx),
+            |sim| vpi_model::default_net_type(&sim.module, h.inst_idx),
+        )
         .flatten()
         .unwrap_or(vpi::UNDEFINED);
     }
@@ -2169,7 +2565,7 @@ pub extern "C" fn vpi_get(property: libc::c_int, handle: *mut libc::c_void) -> l
         Some(v) => Some(v),
         None if !matches!(
             h.kind,
-            VpiKind::SysTfCall | VpiKind::Constant | VpiKind::Iterator
+            VpiKind::SysTfCall | VpiKind::UserSystf | VpiKind::Constant | VpiKind::Iterator
         ) =>
         {
             try_active_sim("vpi_get", |sim| vpi_model::get(sim, property, h)).flatten()
@@ -2194,8 +2590,8 @@ pub extern "C" fn vpi_get(property: libc::c_int, handle: *mut libc::c_void) -> l
     if h.kind == VpiKind::SysTfCall {
         return match property {
             vpi::SIZE => h.width as libc::c_int,
-            vpi::FUNC_TYPE => VPI_SYSTF_STACK
-                .with(|st| st.borrow().get(h.frame).map(|f| f.func_type))
+            vpi::FUNC_TYPE => systf_frame(h.frame)
+                .map(|f| f.func_type)
                 .unwrap_or(vpi::UNDEFINED),
             _ => vpi::UNDEFINED,
         };
@@ -2272,26 +2668,43 @@ pub(crate) extern "C" fn vpi_get_time(object: *mut libc::c_void, time_p: *mut s_
         return;
     }
 
-    let now = try_active_sim("vpi_get_time", |sim| {
-        if !sim.vpi_puts.is_empty()
-            && let Some(h) = vpi_lookup(object)
-            && let VpiKind::SchedEvent(key) = h.kind
-            && sim.vpi_puts.contains_key(&key)
-        {
-            return key.0;
-        }
-        sim.time
-    })
+    let event = if object.is_null() {
+        None
+    } else {
+        vpi_lookup(object).and_then(|h| match h.kind {
+            VpiKind::SchedEvent(event) => Some(event),
+            _ => None,
+        })
+    };
+    let now = with_vpi_worker_state(
+        "vpi_get_time",
+        |worker| {
+            let tick = || worker.metadata.tick();
+            match event {
+                Some(event) => event.time_or(worker.owner, &worker.puts, tick),
+                None => tick(),
+            }
+        },
+        |sim| {
+            event.map_or(sim.time, |event| {
+                event.time_or(sim.vpi_model_id, &sim.vpi_puts, || sim.time)
+            })
+        },
+    )
     .unwrap_or(0);
-    let tp = unsafe { &mut *time_p };
-    match tp.type_ {
-        vpi::SCALED_REAL_TIME | vpi::SIM_TIME | vpi::SUPPRESS_TIME => {}
-        _ => tp.type_ = vpi::SIM_TIME,
+    let requested = unsafe { std::ptr::addr_of!((*time_p).type_).read_unaligned() };
+    let type_ = match requested {
+        vpi::SCALED_REAL_TIME | vpi::SIM_TIME | vpi::SUPPRESS_TIME => requested,
+        _ => vpi::SIM_TIME,
+    };
+    unsafe {
+        time_p.write_unaligned(s_vpi_time {
+            type_,
+            high: (now >> 32) as u32,
+            low: now as u32,
+            real: now as f64,
+        });
     }
-
-    tp.high = (now >> 32) as u32;
-    tp.low = (now & 0xFFFF_FFFF) as u32;
-    tp.real = now as f64;
 }
 
 // ============================================================================
@@ -2309,8 +2722,8 @@ pub(crate) extern "C" fn vpi_get_time(object: *mut libc::c_void, time_p: *mut s_
 // --- vpi_get_vlog_info ------------------------------------------------------
 //
 // VPI callers call this once at startup to discover the tool name + version.
-// We hand back the argv passed via Simulator::set_args (the CString pointers
-// stay valid for the simulator lifetime) and a static product/version string.
+// We hand back the argv stored by Simulator::set_args and static product and
+// version strings. The argv table stays valid until set_args replaces it.
 //
 // `info_p` must be allocated by the caller; we fill it in place.
 #[unsafe(no_mangle)]
@@ -2318,22 +2731,22 @@ pub(crate) extern "C" fn vpi_get_vlog_info(info_p: *mut s_vpi_vlog_info) -> libc
     if info_p.is_null() {
         return 0;
     }
-    let info = unsafe { &mut *info_p };
-    info.argc = 0;
-    info.argv = std::ptr::null_mut();
-    info.product = b"xezim\0".as_ptr() as *mut libc::c_char;
-    // The crate version, so this never drifts from the binary again. The
-    // NUL is appended by concat! since env! is a &'static str.
-    info.version = concat!(env!("CARGO_PKG_VERSION"), "\0").as_ptr() as *mut libc::c_char;
-
-    try_active_sim("vpi_get_vlog_info", |sim| {
-        info.argc = sim.vpi_argv.len() as libc::c_int;
-        if !sim.vpi_argv.is_empty() {
-            info.argv = sim.vpi_argv.as_mut_ptr();
-        }
-        1
-    })
-    .unwrap_or(0)
+    let args = with_vpi_worker_state(
+        "vpi_get_vlog_info",
+        |worker| (worker.argc, worker.argv.load(Ordering::Relaxed)),
+        Simulator::vpi_arg_table,
+    );
+    let (argc, argv) = args.unwrap_or((0, std::ptr::null_mut()));
+    // The caller may pass an uninitialized C output record.
+    unsafe {
+        info_p.write(s_vpi_vlog_info {
+            argc,
+            argv,
+            product: c"xezim".as_ptr().cast_mut(),
+            version: concat!(env!("CARGO_PKG_VERSION"), "\0").as_ptr() as *mut libc::c_char,
+        });
+    }
+    i32::from(args.is_some())
 }
 
 // --- vpi_release_handle -----------------------------------------------------
@@ -2376,7 +2789,7 @@ pub(crate) extern "C" fn svGetScopeFromName(name: *const libc::c_char) -> *mut l
         .trim()
         .to_string();
 
-    try_active_sim("svGetScopeFromName", |sim| {
+    try_active_dpi("svGetScopeFromName", |sim| {
         sim.dpi_scopes.get_or_insert(&name_str)
     })
     .unwrap_or(std::ptr::null_mut())
@@ -2388,7 +2801,7 @@ pub(crate) extern "C" fn svGetScopeFromName(name: *const libc::c_char) -> *mut l
 // through this when emitting diagnostics.
 #[unsafe(no_mangle)]
 pub extern "C" fn svGetNameFromScope(scope: *mut libc::c_void) -> *const libc::c_char {
-    try_active_sim("svGetNameFromScope", |sim| {
+    try_active_dpi("svGetNameFromScope", |sim| {
         let Some(name) = sim.dpi_scopes.name(scope) else {
             return std::ptr::null();
         };
@@ -2426,7 +2839,7 @@ pub extern "C" fn svGetScope() -> *mut libc::c_void {
 #[unsafe(no_mangle)]
 pub extern "C" fn svSetScope(scope: *mut libc::c_void) -> *mut libc::c_void {
     if !scope.is_null()
-        && try_active_sim("svSetScope", |sim| sim.dpi_scopes.name(scope).is_some()) != Some(true)
+        && try_active_dpi("svSetScope", |sim| sim.dpi_scopes.name(scope).is_some()) != Some(true)
     {
         return std::ptr::null_mut();
     }
@@ -2467,7 +2880,7 @@ pub(crate) extern "C" fn svGetTimeUnit(
     if time_unit.is_null() {
         return -1;
     }
-    match try_active_sim("svGetTimeUnit", |sim| dpi_scope_timescale(sim, scope)).flatten() {
+    match try_active_dpi("svGetTimeUnit", |sim| dpi_scope_timescale(sim, scope)).flatten() {
         Some((u, _)) => {
             unsafe { *time_unit = u };
             0
@@ -2484,7 +2897,7 @@ pub(crate) extern "C" fn svGetTimePrecision(
     if time_precision.is_null() {
         return -1;
     }
-    match try_active_sim("svGetTimePrecision", |sim| dpi_scope_timescale(sim, scope)).flatten() {
+    match try_active_dpi("svGetTimePrecision", |sim| dpi_scope_timescale(sim, scope)).flatten() {
         Some((_, p)) => {
             unsafe { *time_precision = p };
             0
@@ -2501,19 +2914,23 @@ pub(crate) extern "C" fn svGetTime(scope: *mut libc::c_void, time: *mut s_vpi_ti
     if time.is_null() {
         return -1;
     }
-    let Some((ticks, tick_s, unit)) = try_active_sim("svGetTime", |sim| {
+    let Some((ticks, tick_s, unit)) = try_active_dpi("svGetTime", |sim| {
         dpi_scope_timescale(sim, scope).map(|(unit, _)| (sim.time, sim.module.tick_s, unit))
     })
     .flatten() else {
         return -1;
     };
-    let t = unsafe { &mut *time };
-    if t.type_ == vpi::SCALED_REAL_TIME {
-        t.real = ticks as f64 * tick_s / 10f64.powi(unit);
+    let type_ = unsafe { std::ptr::addr_of!((*time).type_).read_unaligned() };
+    if type_ == vpi::SCALED_REAL_TIME {
+        unsafe {
+            std::ptr::addr_of_mut!((*time).real).write_unaligned(ticks as f64 * tick_s / 10f64.powi(unit));
+        }
     } else {
-        t.type_ = vpi::SIM_TIME;
-        t.high = (ticks >> 32) as u32;
-        t.low = (ticks & 0xFFFF_FFFF) as u32;
+        unsafe {
+            std::ptr::addr_of_mut!((*time).type_).write_unaligned(vpi::SIM_TIME);
+            std::ptr::addr_of_mut!((*time).high).write_unaligned((ticks >> 32) as u32);
+            std::ptr::addr_of_mut!((*time).low).write_unaligned(ticks as u32);
+        }
     }
     0
 }
@@ -2657,6 +3074,159 @@ pub extern "C" fn vpi_get64(property: libc::c_int, handle: *mut libc::c_void) ->
 mod vpi_safety_tests {
     use super::*;
 
+    /// A parked nested callback lets workers read values and metadata and
+    /// report errors while its outer callback holds a borrow (§38).
+    #[test]
+    fn worker_can_read_metadata_of_a_parked_nested_callback() {
+        let mut sim = crate::simulate(
+            "`default_nettype none\nmodule child; endmodule\n\
+             `default_nettype tri0\nmodule top; child u(); logic [7:0] sample; endmodule",
+            0,
+        )
+        .unwrap();
+        sim.set_args(&["xezim".into(), "+worker_metadata".into()]);
+        let top = vpi_module_handle(&sim, -1).addr();
+        let child = vpi_module_handle(&sim, 0).addr();
+        let signal_id = *sim.signal_name_to_id.get("sample").unwrap();
+        let mut slice = VpiHandle::signal(signal_id, vpi::REG, "sample[7:4]", "top.sample[7:4]");
+        slice.kind = VpiKind::Slice;
+        slice.lsb = 4;
+        slice.width = 4;
+        let slice = slice.into_raw().addr();
+        let packed_id = sim.packed.admit(1, 32, false, false, (31, 0)).unwrap();
+        let packed = VpiHandle::signal(packed_id, vpi::REG, "packed[0]", "top.packed[0]")
+            .into_raw()
+            .addr();
+        let worker_context = sim.vpi_worker_context();
+        let sim_ptr = std::ptr::from_mut(&mut sim);
+        // SAFETY: sim stays parked until the loan is dropped. The owner
+        // takes the loan guard before touching it.
+        let outer = unsafe { SimLoan::new(sim_ptr, worker_context) };
+        let outer_use = LoanUse::own(sim_ptr).unwrap();
+
+        // SAFETY: outer_use excludes other borrows during these updates.
+        let sim_access = unsafe { &mut *sim_ptr };
+        sim_access.set_sim_time(11);
+        sim_access.vpi_mark_slot_started();
+        sim_access.signal_table[signal_id] = Value::from_u64(0xa5, 8);
+        let worker_context = sim_access.vpi_worker_context();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let phase = try_vpi_worker_phase(|worker| {
+                let tick = worker.metadata.tick();
+                (tick, worker.metadata.slot_started(tick))
+            });
+            let mut info = s_vpi_vlog_info {
+                argc: 0,
+                argv: std::ptr::null_mut(),
+                product: std::ptr::null_mut(),
+                version: std::ptr::null_mut(),
+            };
+            let success = vpi_get_vlog_info(&mut info);
+            let arg = (success == 1 && info.argc == 2 && !info.argv.is_null())
+                .then(|| unsafe { std::ffi::CStr::from_ptr(*info.argv.add(1)).to_owned() });
+            let net_type =
+                |handle| vpi_get(vpi::DEF_NET_TYPE, std::ptr::without_provenance_mut(handle));
+            let read_int = |handle| {
+                let mut value = s_vpi_value {
+                    format: vpi::INT_VAL,
+                    value: s_vpi_value_union { integer: 0 },
+                };
+                unsafe {
+                    vpi_get_value(std::ptr::without_provenance_mut(handle), &mut value);
+                    (value.format == vpi::INT_VAL).then(|| value.value.integer)
+                }
+            };
+            vpi_error(vpi::ERROR, "parked worker diagnostic".into());
+            let error = vpi_chk_error(std::ptr::null_mut());
+            let (mut value, mut delay) = (
+                s_vpi_value {
+                    format: vpi::INT_VAL,
+                    value: s_vpi_value_union { integer: 6 },
+                },
+                s_vpi_time {
+                    type_: vpi::SIM_TIME,
+                    high: 0,
+                    low: 4,
+                    real: 0.0,
+                },
+            );
+            let event = unsafe {
+                vpi_put_value(
+                    std::ptr::without_provenance_mut(packed),
+                    &mut value,
+                    &mut delay,
+                    vpi::INERTIAL_DELAY | vpi::RETURN_EVENT,
+                )
+            };
+            let pending = vpi_get(vpi::SCHEDULED, event);
+            vpi_get_time(event, &mut delay);
+            unsafe {
+                vpi_put_value(
+                    event,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    vpi::CANCEL_EVENT,
+                );
+            }
+            sender
+                .send((
+                    phase,
+                    arg,
+                    net_type(top),
+                    net_type(child),
+                    error,
+                    read_int(slice),
+                    read_int(packed),
+                    (pending, delay.low),
+                ))
+                .unwrap();
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let held = loans();
+            if PHASE_WAITERS.load(Ordering::Relaxed) != 0 {
+                break;
+            }
+            drop(held);
+            assert!(
+                std::time::Instant::now() < deadline,
+                "worker did not wait for the phase"
+            );
+            std::thread::yield_now();
+        }
+        // SAFETY: the simulator is parked during the nested loan, and
+        // reentry takes the loan guard.
+        let nested = unsafe { SimLoan::new(sim_ptr, worker_context) };
+        // This borrow must mark the inner invocation, even while the same
+        // thread still holds its outer borrow.
+        let nested_use = LoanUse::own(sim_ptr).unwrap();
+        drop(nested_use);
+
+        let result = receiver.recv_timeout(std::time::Duration::from_secs(5));
+        drop(nested);
+        drop(outer_use);
+        drop(outer);
+        worker.join().unwrap();
+        vpi_free_object(std::ptr::without_provenance_mut(top));
+        vpi_free_object(std::ptr::without_provenance_mut(child));
+        vpi_free_object(std::ptr::without_provenance_mut(slice));
+        vpi_free_object(std::ptr::without_provenance_mut(packed));
+        assert_eq!(
+            result.unwrap(),
+            (
+                Some((11, true)),
+                Some(c"+worker_metadata".to_owned()),
+                vpi_model::c::TRI0,
+                vpi_model::c::NONE_NET,
+                vpi::ERROR,
+                Some(10),
+                Some(31),
+                (1, 15),
+            )
+        );
+    }
+
     #[test]
     fn vpi_handle_rejects_double_free_and_stale_deref() {
         let raw = VpiHandle::constant(Value::from_u64(42, 32)).into_raw();
@@ -2686,5 +3256,31 @@ mod vpi_safety_tests {
         assert_eq!(outer, Some(789));
         // After outer finishes, SimBorrowGuard has cleared ACTIVE_SIM_BORROWED.
         assert_eq!(try_active_sim("after", |_| 1), Some(1));
+    }
+
+    #[test]
+    fn vpi_time_request_uses_only_the_selected_payload() {
+        let mut time = s_vpi_time { type_: vpi::SIM_TIME, high: 1, low: 2, real: 3.5 };
+        let ticks = unsafe { s_vpi_time::read_request(&time) }.unwrap();
+        assert_eq!((ticks.type_, ticks.high, ticks.low, ticks.real), (vpi::SIM_TIME, 1, 2, 0.0));
+        time.type_ = vpi::SCALED_REAL_TIME;
+        let scaled = unsafe { s_vpi_time::read_request(&time) }.unwrap();
+        assert_eq!(
+            (scaled.type_, scaled.high, scaled.low, scaled.real),
+            (vpi::SCALED_REAL_TIME, 0, 0, 3.5),
+        );
+    }
+
+    #[test]
+    fn nested_vpi_callback_keeps_worker_out_of_dpi_context() {
+        let mut sim = crate::simulate("module tb; endmodule", 0).expect("elaborate");
+        let ptr = &mut sim as *mut Simulator;
+        let _active = ActiveSimGuard::enter(ptr);
+        {
+            let _worker = SimBorrowGuard::enter(true);
+            let _nested = ActiveSimGuard::enter(ptr);
+            assert_eq!(try_active_dpi("worker", |_| 42), None);
+        }
+        assert_eq!(try_active_dpi("owner", |_| 42), Some(42));
     }
 }

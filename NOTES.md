@@ -28,10 +28,6 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   modules, the event-headed `always` blocks of every top arm before any
   top's other time-0 processes, so an `always @(e)` in one top sees an
   `initial` block in another top write `e` at time 0 (§4.7, §9.2).
-* A queued VPI write, as cocotb makes, wakes the first process of a design
-  that waits on it (§9.4.2). Upstream took the write for that process's own,
-  so with no `initial` block the first `always @(posedge clk)` never ran. A
-  fork patch: drop it when aionhw/xezim#2269 is fixed.
 * An instance that leaves an interface port unconnected (absent from a
   named list, `.p()`, or an empty ordered slot) is an elaboration error
   naming the port and the instance, as on Verilator and the reference
@@ -175,6 +171,76 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 ### Unreleased
 
+**Correctness**
+
+- Wake an edge-triggered block on a VPI deposit that matures in the
+  Active region, such as a zero-delay `vpiInertialDelay` write from
+  `cbReadWriteSynch` (cocotb's default writes). Such a write was taken for
+  the block's own write, so `always_ff @(posedge clk or negedge rst_n)`
+  driven over VPI stayed X (§9.4.2, §38.34, #2265; regression in 0.11.8).
+- Keep `$unsigned` on signed bitwise results so a wider assignment zero-extends
+  the value, including when one operand is a signed constant (§11.8.1).
+- Apply scoped UPF files independently to every selected instance. Resolve
+  supply connections across instance boundaries and preserve distinct supply
+  names.
+- Resolve power-switch states from their individual inputs and controls,
+  including partial power and error states. Respect the isolation supply
+  and clamp the selected output lanes.
+- Restore saved retention values and honor explicit exclusions from
+  retention.
+- Use the full shift count and zero-fill unsigned arithmetic right shifts in
+  the Cranelift JIT (§11.4.10, #2258, #2263).
+- Run calls with writable formals once in audited conditions (§12.4, §13.5, #2252).
+- Snapshot only the initialized time words in VPI array writes (§38.35, #2255).
+- Declare supply nets and ports in the scope of their named power domain
+  (IEEE 1801 §6.20, #2253).
+- Stop the named task activation when `disable` uses an instance path,
+  then resume its caller (§9.6.2, §25.7.4, #2259).
+- Keep forks the caller started before entering a disabled task, including
+  descendants adopted while the task ran (§9.6.2).
+- Read only the selected payload of a C time record and initialize VPI
+  time and delay outputs directly (§38.10, §38.34, §38.36).
+- Let a VPI worker inspect the active system task or function's arguments
+  and set the function result while the invoking routine waits (§38.33).
+- Answer worker VPI time, timescale and scheduled-event queries from shared
+  timing state, without borrowing the simulator (§38.13, §38.34, §38.35).
+- Let VPI workers cancel delayed writes through the scheduler's shared
+  queue. Scheduled-event handles are scoped to their simulation (§38.34).
+- Let VPI workers inspect and remove callback registrations through owned
+  metadata and a shared callback queue (§38.35, §38.36).
+- Accept positive object-free `cbAfterDelay` requests from VPI workers
+  through the callback queue (§38.36.2).
+- Extend the worker callback queue to future timed callbacks, next-time
+  callbacks and registrations that only need handle metadata (§38.36).
+- Validate same-slot timer registrations from workers against the published
+  slot-start and read-only phase (§38.36.2).
+- Answer VPI worker queries for the simulator arguments and module default
+  net types from the callback context (§37.3, Clause 38).
+- Record worker VPI errors directly when no `cbPLIError` callback is registered
+  (§38.36.3).
+- Read signal slots, slices and packed memory words from parked callbacks
+  through shared signal storage (§38.16).
+- Queue worker VPI deposits specified in simulation ticks directly through
+  the delayed-write scheduler (§38.34).
+
+**Performance**
+
+- Visit each type-wide bind target once per directive and resolution pass,
+  even when a local bind is declared in many instances (§23.11, #721).
+
+### 0.11.8 — power-aware simulation, scheduling, and SystemVerilog conformance (December 2026)
+
+UPF power-down resets unretained collections on every transition. Class
+array bounds follow each specialization, and interface task exports support
+`extern forkjoin`. SDF annotation handles more delay constructs and applies
+runtime scale and log arguments. The simulator also reduces delayed-update
+work and supports VPI calls from a worker thread during a callback.
+
+Recompile `.xez` and `.xzc` designs saved with earlier releases. A
+`-v` or `-y` library file starts with command-line defines. Use
+`--carry-src-macros` if it needs macros from source files, and
+`--carry-lib-macros` if it needs macros from earlier library files.
+
 **Command line**
 
 - Accept version aliases, uncapped runs, compatibility defaults, and additional coverage and preprocessor options (#2055, #2056, #2058).
@@ -207,6 +273,13 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+- Use the object's specialized bounds and declared order for fixed unpacked
+  class properties, including fixed arrays of queues and array queries
+  (§7.4.2, §8.25, §20.7, core #504).
+- Empty unretained queues, dynamic arrays and associative arrays on each UPF
+  power-down, including rows in fixed arrays (IEEE 1801 §4.4, #2234).
+- Run every exported definition of an `extern forkjoin` interface task
+  (§25.7.4, core #518).
 - Settle writes from an instance's static initializers before time zero
   (§6.21, §10.3.2, #2218).
 - Fold constant reductions to their single-bit result in compiled selects

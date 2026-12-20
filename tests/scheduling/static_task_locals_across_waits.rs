@@ -223,3 +223,24 @@ endmodule
     );
     assert_eq!(out, ["T|body 1", "T|first 5", "T|second 7", "T|path 7"]);
 }
+
+/// The same in a process: the block's `k` hides the process's, and its path
+/// reads its own.
+#[test]
+fn fork_block_statics_of_a_process_are_apart() {
+    let out = lines(
+        r#"
+module top;
+  initial begin
+    int k;
+    k = 1;
+    fork int k; begin k = 5; #1; end join
+    $display("T|%0d", k);
+    fork : g int k; begin k = 9; #1 $display("T|in %0d", k); end join
+    $display("T|%0d %0d", k, g.k);
+  end
+endmodule
+"#,
+    );
+    assert_eq!(out, ["T|1", "T|in 9", "T|1 9"]);
+}

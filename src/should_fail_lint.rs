@@ -5795,13 +5795,12 @@ fn check_proc_block_name_collisions(items: &[ModuleItem], errs: &mut Vec<String>
         }
     }
 
-    /// Walk one statement at the current scope. `visible` is every name
-    /// (variables, parameters, block labels, subroutines — anything a named
-    /// block may not shadow, §9.3.1); `labels` holds the block labels among
-    /// the visible set, checked when a variable declaration would shadow a
-    /// labelled block (also illegal). A variable that merely shadows an outer
-    /// *variable* is legal. Each block / loop body descends into a fresh scope
-    /// that still sees the enclosing names.
+    /// Walk one statement at the current scope. `visible` is every name the
+    /// scope declares (variables, parameters, block labels, subroutines —
+    /// anything a block label in it may not repeat, §9.3.1); `labels` holds
+    /// the block labels among them, checked when a variable declaration would
+    /// repeat one (also illegal). A name of an enclosing scope may be
+    /// redeclared, so a block that is a scope starts with both sets empty.
     fn walk_stmt(
         st: &Statement,
         visible: &mut HashSet<String>,
@@ -5822,10 +5821,23 @@ fn check_proc_block_name_collisions(items: &[ModuleItem], errs: &mut Vec<String>
                         labels.insert(n.name.clone());
                     }
                 }
-                // The block body is its own scope, but still sees the
-                // enclosing names (lexical scoping).
-                let mut inner_visible = visible.clone();
-                let mut inner_labels = labels.clone();
+                // §9.3.4, §23.9: a named block is a scope of its own, and so
+                // is an unnamed one that declares something, so a label in it
+                // may repeat any enclosing name, the block's own included.
+                // Any other unnamed block's labels go to the enclosing scope.
+                let declares = stmts.iter().any(|s| {
+                    matches!(
+                        s.kind,
+                        StatementKind::VarDecl { .. }
+                            | StatementKind::ParamDecl { .. }
+                            | StatementKind::Typedef(_)
+                    )
+                });
+                let (mut inner_visible, mut inner_labels) = if name.is_some() || declares {
+                    Default::default()
+                } else {
+                    (visible.clone(), labels.clone())
+                };
                 for s in stmts.iter() {
                     walk_stmt(s, &mut inner_visible, &mut inner_labels, errs);
                 }
@@ -5861,8 +5873,13 @@ fn check_proc_block_name_collisions(items: &[ModuleItem], errs: &mut Vec<String>
                 }
             }
             StatementKind::For { init, body, .. } => {
-                let mut loop_visible = visible.clone();
-                let mut loop_labels = labels.clone();
+                // §12.7.1: a loop that declares its variables is a scope.
+                let declares = init.iter().any(|i| matches!(i, ForInit::VarDecl { .. }));
+                let (mut loop_visible, mut loop_labels) = if declares {
+                    Default::default()
+                } else {
+                    (visible.clone(), labels.clone())
+                };
                 for ini in init {
                     if let ForInit::VarDecl { name, .. } = ini {
                         loop_visible.insert(name.name.clone());
@@ -5870,8 +5887,14 @@ fn check_proc_block_name_collisions(items: &[ModuleItem], errs: &mut Vec<String>
                 }
                 walk_stmt(body, &mut loop_visible, &mut loop_labels, errs);
             }
-            StatementKind::Foreach { body, .. }
-            | StatementKind::While { body, .. }
+            StatementKind::Foreach { vars, body, .. } => {
+                // §12.7.3: a foreach loop declares its variables, so it is a
+                // scope as well.
+                let mut loop_visible: HashSet<String> =
+                    vars.iter().flatten().map(|v| v.name.clone()).collect();
+                walk_stmt(body, &mut loop_visible, &mut HashSet::new(), errs);
+            }
+            StatementKind::While { body, .. }
             | StatementKind::DoWhile { body, .. }
             | StatementKind::Repeat { body, .. }
             | StatementKind::Forever { body }

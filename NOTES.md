@@ -10,6 +10,9 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* A block label may repeat a name of an enclosing scope when the block it is
+  declared in is a scope itself: `begin : mux` in a loop of `begin : mux` was
+  rejected with "already exists" (§9.3.4, §23.9).
 * A bare immediate assertion in a compiled block counts in its instance's
   `assertion_instances` entry again (§16.14.3). Upstream's `AssertImm`
   lowering tallied only the summed `assertions` entry.

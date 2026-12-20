@@ -311,6 +311,8 @@ endmodule
     for (tag, inner, middle, rest) in [
         ("outer_by_path", "disable top.a;", "", ""),
         ("inner_by_path", "disable top.a.a;", "", ""),
+        ("randcase", "randcase 1: disable top.a; endcase", "", ""),
+        ("class_method", "", "", "class c; task t; disable top.a; endtask endclass"),
         ("beside_the_inner", "", "disable a;", ""),
         ("other_process", "", "", "initial disable a;"),
         ("task", "", "", "task t; disable a; endtask"),

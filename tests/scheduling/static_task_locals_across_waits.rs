@@ -198,3 +198,28 @@ endmodule
         ]
     );
 }
+
+/// §9.3.2, §6.21: a fork block is a scope, so its variable is apart from a
+/// same-named one of the task body or of another fork block.
+#[test]
+fn fork_block_statics_are_apart() {
+    let out = lines(
+        r#"
+module top;
+  task body;
+    int k;
+    k = 1;
+    fork int k; begin k = 5; #1; end join
+    $display("T|body %0d", k);
+  endtask
+  task two;
+    fork int k; begin k = 5; #3 $display("T|first %0d", k); end join_none
+    fork : f int k; begin #1 k = 7; #3 $display("T|second %0d", k); end join_none
+    wait fork;
+  endtask
+  initial begin body; two; $display("T|path %0d", two.f.k); end
+endmodule
+"#,
+    );
+    assert_eq!(out, ["T|body 1", "T|first 5", "T|second 7", "T|path 7"]);
+}

@@ -180,3 +180,42 @@ endmodule
 "#;
     assert_eq!(run("locals", src), ["6 1 6 1"]);
 }
+
+/// A dead branch's reads stay apart from the bits a live write covers, and
+/// its own variables stay out beside a nonblocking write or a delay too.
+#[test]
+fn dead_reads_and_locals_beside_live_writes() {
+    let src = r#"module tb;
+  integer k = 0, r1 = 0, r2 = 0, r3 = 0, s1, s2, s3;
+  reg [7:0] v = 0; reg [3:0] a = 5, sink, o1, w, p, o2, q, o3;
+  always @(*) begin
+    if (0) sink = v[7:4];
+    v[3:0] = a; o1 = v[3:0]; r1 = r1 + 1;
+  end
+  always @(*) begin
+    if (0) begin : d
+      integer k;
+      k = a; o2 = k;
+    end
+    w <= a; p = w; r2 = r2 + 1;
+  end
+  always @(*) begin
+    if (0) begin : e
+      integer k;
+      k = a; o3 = k;
+    end
+    #0 q = a; r3 = r3 + 1;
+  end
+  initial begin
+    #1 a = 6;
+    #1 s1 = r1; s2 = r2; s3 = r3;
+    #1 v[7:4] = 3;
+    #1 k = 1;
+    #1 k = 2;
+    #1 $display("R|%0d %0d %0d %0h %0d %0d", r1 - s1, r2 - s2, r3 - s3, v, p, q);
+    $finish;
+  end
+endmodule
+"#;
+    assert_eq!(run("beside", src), ["1 0 0 36 6 6"]);
+}

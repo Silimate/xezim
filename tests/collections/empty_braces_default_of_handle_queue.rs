@@ -65,11 +65,10 @@ fn braces_of_the_wrong_shape_are_still_rejected() {
         ("int a[2] = {1, 2, 3};", "has 3 elements"),
         ("int a[int] = {1, 2};", "an associative array cannot"),
     ] {
-        let src =
-            format!(
-                "interface ifc; endinterface module top; class c; endclass \
+        let src = format!(
+            "interface ifc; endinterface module top; class c; endclass \
                  initial begin automatic {decl} end endmodule"
-            );
+        );
         let err = simulate(&src, 10)
             .err()
             .unwrap_or_else(|| panic!("`{decl}` was accepted"));

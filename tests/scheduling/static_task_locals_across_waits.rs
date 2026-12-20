@@ -113,8 +113,14 @@ module top;
 endmodule
 "#;
     for (life, want) in [
-        ("task t(input int x);", ["T|2 s2 2 s2 2 2 2", "T|2 s2 2 s2 2 2 2"]),
-        ("task automatic t(input int x);", ["T|1 s1 1 s1 1 1 1", "T|2 s2 2 s2 2 2 2"]),
+        (
+            "task t(input int x);",
+            ["T|2 s2 2 s2 2 2 2", "T|2 s2 2 s2 2 2 2"],
+        ),
+        (
+            "task automatic t(input int x);",
+            ["T|1 s1 1 s1 1 1 1", "T|2 s2 2 s2 2 2 2"],
+        ),
     ] {
         assert_eq!(lines(&body.replace("LIFE", life)), want, "{life}");
     }

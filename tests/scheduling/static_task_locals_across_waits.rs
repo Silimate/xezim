@@ -85,45 +85,107 @@ endmodule
     );
 }
 
-/// Whatever its type: a handle, string, struct or virtual interface local is
-/// one variable too.
+/// Whatever its numeric type: a typedef, an enum, a real, a packed struct or a
+/// vector local is one variable too.
 #[test]
-fn overlapping_calls_share_static_locals_of_every_type() {
+fn overlapping_calls_share_static_locals_of_every_numeric_type() {
     let body = r#"
-interface ifc; int v; endinterface
 module top;
-  class item; int n; function new(int n); this.n = n; endfunction endclass
   typedef int num_t;
-  typedef struct { int a; string s; } rec_t;
   typedef enum { E0, E1, E2 } en_t;
-  item store[3];
-  ifc i1(); ifc i2();
+  typedef struct packed { logic [3:0] a; logic [3:0] b; } pk_t;
   LIFE
-    item h; string s; rec_t r; en_t e; num_t n; virtual ifc v; event ev;
-    h = store[x]; s = $sformatf("s%0d", x); r.a = x; r.s = s; n = x;
-    e = en_t'(x);
-    if (x == 1) v = i1; else v = i2;
-    #3 $display("T|%0d %s %0d %s %0d %0d %0d", h.n, s, r.a, r.s, e, n, v.v);
+    num_t n; en_t e; real r; pk_t p; logic [7:0] v;
+    n = x; e = en_t'(x); r = x; p.a = x; p.b = x; v = x;
+    #3 $display("T|%0d %0d %0.0f %0d %0d %0d", n, e, r, p.a, p.b, v);
   endtask
-  initial begin
-    foreach (store[k]) store[k] = new(k);
-    i1.v = 1; i2.v = 2;
-    fork t(1); #1 t(2); join
-  end
+  initial begin fork t(1); #1 t(2); join end
+endmodule
+"#;
+    for (life, want) in [
+        ("task t(input int x);", ["T|2 2 2 2 2 2"; 2]),
+        (
+            "task automatic t(input int x);",
+            ["T|1 1 1 1 1 1", "T|2 2 2 2 2 2"],
+        ),
+    ] {
+        assert_eq!(lines(&body.replace("LIFE", life)), want, "{life}");
+    }
+}
+
+/// A string or class handle is shared the same way: each process that goes on
+/// after a wait reads what the other call last wrote.
+#[test]
+fn overlapping_calls_share_static_strings_and_handles() {
+    let body = r#"
+module top;
+  class item;
+    int n; function new(int n); this.n = n; endfunction
+    function int get(); return n; endfunction
+  endclass
+  item st[3];
+  task leaf; #3; endtask
+  LIFE
+    item h; string s; item k;
+    h = st[x]; s = $sformatf("s%0d", x); k = new(x);
+    #3 $display("T|%0d %0d %0d %s %0d", h.n, h.get(), h == st[2], s, s == "s2");
+    if (x == 1) s = "xyz";
+    k.n = k.n + 10 * x;
+    leaf; $display("T|%s %0d %0d", s, s.len(), k.n);
+    if (x == 1) h = null;
+    #3 $display("T|%0d", h == null);
+  endtask
+  initial begin foreach (st[i]) st[i] = new(i); fork t(1); #1 t(2); join end
 endmodule
 "#;
     for (life, want) in [
         (
             "task t(input int x);",
-            ["T|2 s2 2 s2 2 2 2", "T|2 s2 2 s2 2 2 2"],
+            [
+                "T|2 2 1 s2 1",
+                "T|2 2 1 xyz 0",
+                "T|xyz 3 32",
+                "T|xyz 3 32",
+                "T|1",
+                "T|1",
+            ],
         ),
         (
             "task automatic t(input int x);",
-            ["T|1 s1 1 s1 1 1 1", "T|2 s2 2 s2 2 2 2"],
+            [
+                "T|1 1 0 s1 0",
+                "T|2 2 1 s2 1",
+                "T|xyz 3 11",
+                "T|s2 2 22",
+                "T|1",
+                "T|0",
+            ],
         ),
     ] {
         assert_eq!(lines(&body.replace("LIFE", life)), want, "{life}");
     }
+}
+
+/// They keep their value from one call to the next, and a thread that outlives
+/// the call writes the variable the next call reads.
+#[test]
+fn static_strings_and_handles_outlive_their_call() {
+    let out = lines(
+        r#"
+module top;
+  class item; int n; function new(int n); this.n = n; endfunction endclass
+  task t(input int x);
+    string s; item h;
+    if (x > 1) $display("T|%s %0d", s, h.n);
+    s = $sformatf("s%0d", x); h = new(x);
+    #1;
+    if (x == 2) fork begin #1 s = "late"; h = new(9); end join_none
+  endtask
+  initial begin t(1); t(2); #5 t(3); end
+endmodule
+"#,
+    );
+    assert_eq!(out, ["T|s1 1", "T|late 9"]);
 }
 
 #[test]

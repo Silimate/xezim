@@ -66,8 +66,8 @@ fn braces_of_the_wrong_shape_are_still_rejected() {
         ("int a[int] = {1, 2};", "an associative array cannot"),
     ] {
         let src = format!(
-            "interface ifc; endinterface module top; class c; endclass \
-                 initial begin automatic {decl} end endmodule"
+            "interface ifc; endinterface module automatic top; class c; endclass \
+                 initial begin {decl} end endmodule"
         );
         let err = simulate(&src, 10)
             .err()

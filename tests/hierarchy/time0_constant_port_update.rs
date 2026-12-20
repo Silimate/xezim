@@ -85,6 +85,30 @@ endmodule
 }
 
 #[test]
+fn select_of_a_concatenated_port_sees_its_first_update() {
+    let src = r#"
+module m (input [1:0] v, input [79:0] w);
+  bit sel = 0;
+  int one = 0, wide = 0, rising = 0, sum = 0;
+  always @(v[sel]) one = one + 1;
+  always @(w[sel+:70]) wide = wide + 1;
+  always @(posedge v[sel]) rising = rising + 1;
+  always @(v[sel] ^ sel) sum = sum + 1;
+endmodule
+module top;
+  reg r = 0, u;
+  m known ({1'b1, r}, {{79{r}}, 1'b1});
+  m unknown ({1'b1, u}, {80{u}});
+  initial begin
+    #1 $display("T|%0d %0d %0d %0d", known.one, known.wide, known.rising, known.sum);
+    $display("T|%0d %0d %0d %0d", unknown.one, unknown.wide, unknown.rising, unknown.sum);
+  end
+endmodule
+"#;
+    assert_eq!(lines(src), ["T|1 1 0 1", "T|0 0 0 0"]);
+}
+
+#[test]
 fn replication_event_follows_its_operand() {
     let src = r#"
 module top;

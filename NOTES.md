@@ -38,7 +38,8 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 * A local of a static task or function that waits or forks is one variable
   (§6.21, §13.3.1): a thread that outlives the call, and an overlapping call,
   share it. Same-named static locals of two blocks of one subroutine have a
-  variable each.
+  variable each, and so does a variable a `fork` block declares (§9.3.2),
+  which took the place of a same-named one around it.
 * A queued VPI write, as cocotb makes, wakes the first process of a design
   that waits on it (§9.4.2). Upstream took the write for that process's own,
   so with no `initial` block the first `always @(posedge clk)` never ran. A

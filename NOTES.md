@@ -10,6 +10,9 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* `node b = new(a);` runs the constructor also where `a` is a handle of the
+  same class (§8.7); in a declaration it made a shallow copy of `a`, as only
+  `new a` does (§8.12).
 * The loop variable of a `foreach` over an array of class handles is an `int`
   (§12.7.3), so `a[k] = new(k)` constructs; it made a shallow copy of an
   unrelated object. A loop variable that hides a handle of the same name no

@@ -24,6 +24,10 @@ module tb;
 
 /// Six clocks of `body`, printing `show` (a `$display` argument list).
 fn run(tag: &str, body: &str, show: &str) -> Vec<String> {
+    run_env(tag, body, show, &[])
+}
+
+fn run_env(tag: &str, body: &str, show: &str, env: &[(&str, &str)]) -> Vec<String> {
     let src = format!(
         "{HEAD}{body}
   initial begin
@@ -44,6 +48,7 @@ endmodule
     let out = Command::new(env!("CARGO_BIN_EXE_xezim"))
         .current_dir(&dir)
         .args(["--no-cache", "-s", "tb", "tb.sv"])
+        .envs(env.iter().copied())
         .output()
         .expect("run xezim");
     let text = String::from_utf8_lossy(&out.stdout).to_string();
@@ -144,4 +149,47 @@ fn a_count_through_a_temporary_runs_once() {
         run("count", body, "\"%0d\", q"),
         ["1", "2", "3", "4", "5", "6"]
     );
+}
+
+/// A state the block steers by: a second run would take a second step.
+#[test]
+fn a_state_steered_by_itself_steps_once() {
+    let body = "reg [7:0] st = 0, a = 0; always @(posedge clk) a <= a + 1;
+  always @(a or w3) begin
+    case (st) 0: st = a; 1: st = a + w3; 2: st = a; default: st = 0; endcase
+  end";
+    assert_eq!(
+        run("fsm", body, "\"%0d\", st"),
+        ["1", "2", "3", "0", "5", "0"]
+    );
+    let body = "reg [7:0] st = 0, a = 0; always @(posedge clk) a <= a + 1;
+  always @(a or w3) begin if (st == 1) st = a + 8; else st = a; end";
+    assert_eq!(
+        run("fsm_if", body, "\"%0d\", st"),
+        ["1", "10", "3", "4", "5", "6"]
+    );
+}
+
+/// `w` sits behind four gates, but its change comes from the register at the
+/// last one, together with `aq`.
+#[test]
+fn a_deep_gate_that_changes_early_runs_the_block_once() {
+    let body = "reg k1 = 0, on = 1; reg [7:0] aq = 8'h11, x = 8'h40, q, d;
+  wire a1 = on & one, a2 = a1 & one, a3 = a2 & one, w = a3 & k1;
+  always @(*) begin d = w ? x : q; q = aq; end
+  always @(posedge clk) begin k1 <= ~k1; aq <= d + 1; x <= x + 1; end";
+    assert_eq!(
+        run("last_gate", body, "\"%h %h\", aq, d"),
+        ["xx 41", "42 xx", "xx 43", "44 xx", "xx 45", "46 xx"]
+    );
+}
+
+#[test]
+fn the_level_parallel_settle_runs_the_block_again() {
+    let body = "reg [7:0] aq = 8'h11, q, d; always @(posedge clk) aq <= d;
+  always @(*) begin d = w2 ? in : q; q = aq; end";
+    for mode in ["XEZIM_BSP_SETTLE", "XEZIM_BSP_SHADOW"] {
+        let got = run_env(mode, body, "\"%h %h\", aq, d", &[(mode, "1")]);
+        assert_eq!(got, HELD, "{mode}");
+    }
 }

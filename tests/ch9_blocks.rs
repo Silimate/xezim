@@ -267,6 +267,11 @@ fn label_repeating_a_name_of_its_own_scope_is_rejected() {
         ("module_variable", "begin : c int z; end", "c"),
         ("loop_variable", "foreach (a[k]) begin : k int z; end", "k"),
         ("local_type", "begin typedef int d; begin : d int z; end end", "d"),
+        // §9.3.4: an unnamed block or loop that declares nothing is no scope.
+        ("unnamed_block", "begin : d begin begin : d end end begin : d end end", "d"),
+        ("unnamed_fork", "begin fork begin : d end join begin : d end end", "d"),
+        ("loops", "begin repeat (1) begin : d end while (c) begin : d end end", "d"),
+        ("for_loop", "begin for (c = 0; c < 1; c++) begin : d end begin : d end end", "d"),
     ] {
         let src = format!("module top;\n  int c, a[2];\n  initial {body}\nendmodule\n");
         let e = run_expect_err(tag, &src);

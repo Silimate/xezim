@@ -188,6 +188,34 @@ endmodule
     assert_eq!(out, ["T|s1 1", "T|late 9"]);
 }
 
+/// A task that calls itself has one string too: the innermost call's writes
+/// survive its waits and reach the calls around it.
+#[test]
+fn recursive_calls_share_a_static_string() {
+    let out = lines(
+        r#"
+module top;
+  task t(input int d);
+    string s;
+    s = $sformatf("d%0d", d);
+    if (d < 2) begin
+      t(d + 1); $display("T|back %s", s);
+      #1 $display("T|back %s", s);
+    end else begin
+      #1 $display("T|in %s", s);
+      s = "chg";
+      #1 $display("T|in %s", s);
+    end
+  endtask
+  initial t(0);
+endmodule
+"#,
+    );
+    let back = ["T|back chg"; 4];
+    assert_eq!(out[..2], ["T|in d2", "T|in chg"]);
+    assert_eq!(out[2..], back);
+}
+
 #[test]
 fn same_named_locals_of_two_blocks_stay_apart() {
     for lifetime in ["", "static"] {

@@ -4197,7 +4197,7 @@ impl Simulator {
             return None;
         }
         let elem = width / count;
-        if elem > 1 {
+        if elem > 1 || matches!(cur, DT::Struct(_)) {
             out.push((i64::from(elem) - 1, 0));
         }
         Some(out)

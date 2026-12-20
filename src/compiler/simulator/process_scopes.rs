@@ -1055,6 +1055,16 @@ impl Simulator {
         }
     }
 
+    /// Can one cell hold a variable of type `dt`? Not an unpacked struct, which
+    /// is stored by member, nor a virtual interface, which is an alias.
+    fn static_cell_holds(dt: &DataType) -> bool {
+        match dt {
+            DataType::Struct(su) => su.packed,
+            DataType::Interface { .. } => false,
+            _ => true,
+        }
+    }
+
     pub(super) fn mark_static_locals(items: &mut [Statement], tasks: &HashSet<String>) {
         let mut nba_names = HashSet::default();
         for stmt in items.iter() {
@@ -1077,7 +1087,8 @@ impl Simulator {
                             d.init.is_none()
                                 && (!d.dimensions.is_empty()
                                     || nba_names.contains(&d.name.name)
-                                    || rest.iter().any(|s| Self::stmt_suspends(s, tasks))
+                                    || (Self::static_cell_holds(data_type)
+                                        && rest.iter().any(|s| Self::stmt_suspends(s, tasks)))
                                     || (matches!(
                                         data_type,
                                         DataType::IntegerAtom { .. }

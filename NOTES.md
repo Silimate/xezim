@@ -12,7 +12,8 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 * `node b = new(a);` runs the constructor also where `a` is a handle of the
   same class (§8.7); in a declaration it made a shallow copy of `a`, as only
-  `new a` does (§8.12).
+  `new a` does (§8.12). A constructor whose first formal is a number or string
+  cannot take `a`, and there it still copies.
 * The loop variable of a `foreach` over an array of class handles is an `int`
   (§12.7.3), so `a[k] = new(k)` constructs; it made a shallow copy of an
   unrelated object. A loop variable that hides a handle of the same name no
@@ -44,7 +45,7 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   as another object.
 * A local of a static task or function that waits or forks is one variable
   (§6.21, §13.3.1): a thread that outlives the call, and an overlapping call,
-  share it. Same-named static locals of two blocks of one subroutine have a
+  share it, a string or class handle as well as a number. Same-named static locals of two blocks of one subroutine have a
   variable each, and so does a variable a `fork` block declares (§9.3.2),
   which took the place of a same-named one around it.
 * A 2-state `for` loop variable takes an x or z bit of its initial value as 0

@@ -3679,6 +3679,10 @@ impl Simulator {
                             ExprKind::Call { args, .. } => args,
                             _ => &[],
                         };
+                        if let Some(h) = self.copy_for_handle_new(&cn, ctor_args) {
+                            self.assign_value(lvalue, &h);
+                            return;
+                        }
                         if let Some(cd) = self.module.classes.get(&cn).cloned() {
                             // The collection's element may be a
                             // DIRECTLY parameterized class
@@ -4977,6 +4981,14 @@ impl Simulator {
                     // real `new` runs. Plain class names are unchanged.
                     let type_name =
                         type_name.map(|tn| self.resolve_type_param_binding(&tn).unwrap_or(tn));
+                    if let Some(h) = type_name
+                        .as_deref()
+                        .and_then(|cn| self.copy_for_handle_new(cn, args))
+                    {
+                        self.assign_value(lvalue, &h.resize(w));
+                        self.settle_after_proc_write();
+                        return;
+                    }
                     // §8.25: `o.h = new()`, `h` declared by a type parameter:
                     // the active specialization is not `o`'s (outside the
                     // class, or inside another specialization), so the name

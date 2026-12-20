@@ -5710,6 +5710,7 @@ impl Simulator {
             hoisted_static_subroutines,
             static_local_first: [false; 256],
             static_local_keys: HashSet::default(),
+            static_frame_copies: false,
             static_local_syncs: Vec::new(),
             in_const_param_eval: false,
             return_value: None,

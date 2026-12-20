@@ -3963,6 +3963,36 @@ impl Simulator {
         }
     }
 
+    /// §6.21: bring the frame copies of the open calls' `static` locals and
+    /// their shared cells together where the process stops (`park`) or goes on:
+    /// another activation may read or write the variable in between. A string
+    /// is stored on the way out, as its writes reach the frame copy alone.
+    pub(super) fn sync_static_frames(&mut self, park: bool) {
+        let depth = self.local_stack.len();
+        let calls = self.static_local_syncs.iter().rev();
+        for (i, ((_, syncs), frame)) in calls.zip(self.local_stack.iter_mut().rev()).enumerate() {
+            // See `static_cell_sync`: a compiled method's register is newer.
+            let fallback = self.fb_frame_depths.contains(&(depth - 1 - i));
+            for (name, key) in syncs {
+                let Some(copy) = frame.get(name) else {
+                    continue;
+                };
+                if park {
+                    if !self.static_local_keys.contains(key)
+                        && self.static_local_vars.get(key) != Some(copy)
+                    {
+                        self.static_local_vars.insert(key.clone(), copy.clone());
+                    }
+                } else if !fallback
+                    && let Some(v) = self.static_local_vars.get(key)
+                    && v != copy
+                {
+                    frame.make_mut().insert(name.clone(), v.clone());
+                }
+            }
+        }
+    }
+
     /// A `static_local_syncs` frame name: a pooled buffer holding `name`.
     pub(super) fn sync_frame_name(&mut self, name: &str) -> String {
         let mut s = self.sync_name_pool.pop().unwrap_or_default();

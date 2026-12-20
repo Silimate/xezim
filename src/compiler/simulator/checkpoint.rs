@@ -1944,6 +1944,7 @@ checkpoint_state!(
     static_cell_width_cache,
     static_constraint_disabled,
     static_fn_ret,
+    static_frame_copies,
     static_local_keys,
     static_local_names,
     static_local_syncs,

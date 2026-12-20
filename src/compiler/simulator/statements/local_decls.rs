@@ -435,8 +435,9 @@ impl Simulator {
             }
             if let Some(class_def) = self.module.classes.get(cn).cloned() {
                 if let Some(call_args) = is_new {
-                    // §8.7: `new(h)` constructs even for a handle `h` of this
-                    // class; `new h` (§8.12) is a node of its own.
+                    if produced.is_none() {
+                        produced = self.copy_for_handle_new(cn, &call_args);
+                    }
                     if produced.is_none() {
                         // Pass the declared type's `#(...)` args
                         // (e.g. `resource#(int) r = new()`) so
@@ -2351,6 +2352,15 @@ impl Simulator {
                 if let Some((_n, syncs)) = self.static_local_syncs.last_mut() {
                     syncs.push((nm.clone(), key.clone()));
                 }
+                // Member, method and string reads use the frame copy.
+                self.static_frame_copies = self.static_frame_copies
+                    || !matches!(
+                        self.resolve_dt_ref(data_type),
+                        DataType::IntegerAtom { .. }
+                            | DataType::IntegerVector { .. }
+                            | DataType::Real { .. }
+                            | DataType::Enum(_)
+                    );
                 // Route to the live shared cell only for scalar
                 // integral/real statics (the re-entrant/recursive
                 // case this fixes). Strings and other aggregates keep

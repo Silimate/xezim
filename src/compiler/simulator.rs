@@ -2808,6 +2808,9 @@ pub struct Simulator {
     /// subroutine's same-named (plain/automatic) local is never wrongly
     /// shared.
     static_local_keys: HashSet<String>,
+    /// Was a `static` local declared that some reads take from the frame copy
+    /// (a string, class handle or packed struct)? See `sync_static_frames`.
+    static_frame_copies: bool,
     /// True while evaluating elaboration-time constant (local)parameter
     /// initializers that call user functions. Each such constant-function call
     /// is independent (§13.4.3), so `static` locals must NOT share the runtime

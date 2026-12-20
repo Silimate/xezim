@@ -236,6 +236,7 @@ impl Simulator {
             if self.finished {
                 break;
             }
+            self.vpi_drain_worker_cb_requests();
             if interrupt_requested() {
                 self.take_interrupt();
                 break;
@@ -296,7 +297,7 @@ impl Simulator {
                     self.dump_slot_end();
                 }
                 put_passes = 0;
-                self.time = nt;
+                self.set_sim_time(nt);
                 publish_sim_time(nt);
                 if let Some(sink) = self.stdout_sink.as_mut() {
                     sink.flush_if_stale();
@@ -306,7 +307,7 @@ impl Simulator {
                         self.dirty_any = true;
                         vpi_fired = true;
                     }
-                    self.vpi_slot_started = self.time;
+                    self.vpi_mark_slot_started();
                 }
             }
             // Commit delayed updates whose target time matches first —

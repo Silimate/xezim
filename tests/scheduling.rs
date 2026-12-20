@@ -761,3 +761,5 @@ mod lazy_initial_unrolled_1056;
 mod time0_startup;
 #[path = "scheduling/star_dead_branch_writes.rs"]
 mod star_dead_branch_writes;
+#[path = "scheduling/process_condition_effects.rs"]
+mod process_condition_effects;

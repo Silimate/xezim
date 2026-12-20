@@ -722,7 +722,8 @@ macro_rules! write_sig {
 // §7.4.2, §10.3.2: continuous assignments retain the storage of nested struct array members.
 // §11.4.9: a constant reduction in a select or replication count folds to its result.
 // Downstream scheduling, coverage and collection behavior merged with the above.
-const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMB105";
+// §9.4.2.2: CombEntryCold::self_latch.
+const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMB106";
 
 // Register the actual names written to each table, including dynamically
 // created associative rows and metadata with no corresponding signal value.
@@ -810,6 +811,7 @@ mod process_control;
 mod process_scopes;
 mod processes;
 mod profiling;
+mod self_latch;
 mod sensitivity;
 mod settling;
 mod setup;
@@ -4339,6 +4341,9 @@ pub struct Simulator {
     /// re-queue it. Other drivers of the vector still do. Rebuilt with the
     /// levels and whenever its length differs from `comb_entries`.
     comb_self_exempt: Vec<bool>,
+    /// Input values of each self-latching entry at its last run
+    /// (`build_self_latch_last`).
+    self_latch_last: Vec<Vec<Value>>,
     /// Per comb entry: a level-sensitive `always` whose writes no other
     /// entry reads (an observer, `always @* assert (...)`), which the settle
     /// runs only once every other entry has converged (`build_comb_observer`).

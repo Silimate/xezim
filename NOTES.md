@@ -10,6 +10,9 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* An `@*` block that reads a variable and then overwrites it (`d = sel ? in :
+  q; q = aq;`) runs again when a later input arrives through logic (§4.4,
+  §9.4.2.2). It ran once per settle and left `d` on the old `q`.
 * A bare immediate assertion in a compiled block counts in its instance's
   `assertion_instances` entry again (§16.14.3). Upstream's `AssertImm`
   lowering tallied only the summed `assertions` entry.

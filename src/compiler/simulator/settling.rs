@@ -2357,12 +2357,14 @@ impl Simulator {
         // an immediate assertion in it failed on values that never coexist.
         let has_obs = self.comb_has_observer;
         let has_mux_guard = !self.mux_guard_by_entry.is_empty();
+        let has_self_latch = !self.self_latch_last.is_empty();
         let has_clock_tree = !tree_sig.is_empty();
         // Hoist observer and deferral checks out of the clean settle loop.
         let fast_no_guard = !self.proc_settle_defer
             && !has_obs
             && !self.in_pre_process_settle
             && !has_mux_guard
+            && !has_self_latch
             && !diag_on;
         // Latch clean-settle fast path for `after_signal_write_inner`: avoids
         // checking 8 global observer flags on every signal write (~1.7B/run).
@@ -2846,6 +2848,13 @@ impl Simulator {
                     {
                         mux_skipped += 1;
                         continue;
+                    }
+                    if has_self_latch
+                        && !entries[eidx].cold.self_latch.is_empty()
+                        && self.self_latch_runs_twice(eidx, &entries[eidx].cold.self_latch)
+                    {
+                        triggered[eidx] = true;
+                        next_list.push(eidx);
                     }
                 }
                 evaluated_any = true;

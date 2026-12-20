@@ -743,6 +743,9 @@ pub(super) struct CombEntryCold {
     /// Unique §9.7 process id for `AlwaysBlock` / `CompiledAlwaysBlock` entries.
     #[serde(default)]
     pub(super) always_pid: Option<usize>,
+    /// The inputs of a block that overwrites a variable it has read; empty
+    /// for any other entry (`self_latch`).
+    pub(super) self_latch: Vec<self_latch::SelfLatchInput>,
 }
 
 /// One `comb_dep_edges` element: a dependent entry and the bits of the

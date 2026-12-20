@@ -75,7 +75,8 @@ use serde::ser::{SerializeSeq, Serializer};
 // §38.34: PendingPut retains zero-delay inertial batch membership.
 // §16.4: deferred reports retain their process and action scope.
 // Downstream assertion counts and coverage state accompany upstream's scheduler state.
-const MAGIC: &[u8; 8] = b"XZCKPT\x00\x3a";
+// §9.4.2.2: CombEntryCold::self_latch.
+const MAGIC: &[u8; 8] = b"XZCKPT\x00\x3b";
 
 #[derive(Default)]
 struct Session {

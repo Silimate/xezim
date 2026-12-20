@@ -93,6 +93,13 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   rules out are left out, like its statements and arms. Off by default; a run
   without it compiles and runs as before. (#48)
 
+**Performance**
+
+* `std::randomize(v)` no longer scans every signal name of the design on each
+  call (§18.12), and a class property whose range may name a class parameter
+  copies the module's parameter table once per specialization, not once per
+  object (§8.25). Both took most of the start-up of a large UVM testbench.
+
 **Usability**
 
 * A name that two wildcard-imported packages both declare, which §26.3

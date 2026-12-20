@@ -8,6 +8,21 @@ use crate::{log_eprintln as eprintln, log_println as println};
 /// dropped and rebuilt.
 pub(super) const CLASS_PROP_MEMO_CAP: usize = 1 << 16;
 
+/// What the parameter-dependent packed dimensions of a class property depend
+/// on: the object's specialization, the declaring class and the types bound
+/// to its type parameters.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct ClassParamDimsKey {
+    base: String,
+    sig: String,
+    class: String,
+    prop: String,
+    bindings: Vec<Option<String>>,
+    min_dims: usize,
+    /// A procedural `typedef` may change what the property's type names.
+    type_tables_gen: u64,
+}
+
 /// §23.10: the parameters a declaration in an instance scope sees, read
 /// through the design-wide table: a name `X` is the innermost enclosing
 /// scope's `<scope>.X`, else the table's own `X`. These are the bindings the
@@ -222,13 +237,29 @@ impl Simulator {
     /// argument-then-default walk as `class_parameter_value`, keyed by the
     /// object instead of the lexical scope.
     fn class_param_extended(&self, handle: usize, class: &str) -> Option<HashMap<String, Value>> {
+        let (base, sig) = self.object_value_spec(handle)?;
+        self.class_param_table(&base, &sig, class)
+    }
+
+    /// §8.25: the specialization the object `handle` takes its value
+    /// parameters from (see [`Self::class_param_extended`]).
+    fn object_value_spec(&self, handle: usize) -> Option<(String, String)> {
         let inst = self.heap.get(handle)?.as_ref()?;
         let leaf = inst.class_name.to_string();
         let spec = inst.spec().cloned().or_else(|| {
             let lex = self.lexical_value_spec()?;
             (lex.0 == leaf).then_some(lex)
         });
-        let (base, sig) = spec.unwrap_or_else(|| (leaf.clone(), String::new()));
+        Some(spec.unwrap_or_else(|| (leaf, String::new())))
+    }
+
+    /// [`Self::class_param_extended`] for the specialization `base #(sig)`.
+    fn class_param_table(
+        &self,
+        base: &str,
+        sig: &str,
+        class: &str,
+    ) -> Option<HashMap<String, Value>> {
         let arg_value = |arg: &str| -> Option<Value> { self.eval_spec_number(arg, true) };
         let mut params = self.copy_param_table();
         let mut scopes = self.class_parameter_scopes(class);
@@ -236,9 +267,9 @@ impl Simulator {
         for scope in scopes {
             let def = self.module.classes.get(scope)?;
             let scope_sig = if scope == base {
-                sig.clone()
+                sig.to_string()
             } else {
-                self.ancestor_spec(&base, &sig, scope).unwrap_or_default()
+                self.ancestor_spec(base, sig, scope).unwrap_or_default()
             };
             let args = Self::split_spec_args(&scope_sig);
             // A class parameter SHADOWS a same-named module constant rather
@@ -331,7 +362,12 @@ impl Simulator {
                 // (`rand T w;`, T = `logic [8:0][7:0]`) has the dimensions
                 // of the type this object binds to it; the declared `T`
                 // has none, so `o.w[1] = 7` wrote nothing (#576).
-                let bound = self.bind_type_params_in(dt, &|n| self.obj_type_param(handle, &c, n));
+                let bindings = std::cell::RefCell::new(Vec::new());
+                let bound = self.bind_type_params_in(dt, &|n| {
+                    let binding = self.obj_type_param(handle, &c, n);
+                    bindings.borrow_mut().push(binding.clone());
+                    binding
+                });
                 let bdt = bound.as_ref().unwrap_or(dt);
                 if let Some(dims) = super::elaborate::packed_full_dims_chained(
                     bdt,
@@ -378,28 +414,20 @@ impl Simulator {
                 // a single iteration. Retry with the object's own class
                 // parameters overlaid, so `#(8)` and `#(16)` objects of one
                 // class each get their declared width.
-                if let Some(ext) = self.class_param_extended(handle, &c) {
-                    if let Some(dims) = super::elaborate::packed_full_dims_chained(
-                        bdt,
-                        &ext,
-                        &self.module.typedef_types,
-                    ) {
-                        if dims.len() >= min_dims {
-                            return Some(dims);
-                        }
-                    }
-                    if !cd.queue_properties.contains_key(prop)
-                        && !cd.assoc_properties.contains_key(prop)
-                    {
-                        let q = super::elaborate::type_query_dims_of(
-                            bdt,
-                            Some(&ext),
-                            Some(&self.module.typedefs),
-                            Some(&self.module.typedef_types),
-                        );
-                        if q.dims.len() >= min_dims {
-                            return Some(q.dims);
-                        }
+                let collection = cd.queue_properties.contains_key(prop)
+                    || cd.assoc_properties.contains_key(prop);
+                if let Some((base, sig)) = self.object_value_spec(handle) {
+                    let key = ClassParamDimsKey {
+                        base,
+                        sig,
+                        class: c.clone(),
+                        prop: prop.to_string(),
+                        bindings: bindings.into_inner(),
+                        min_dims,
+                        type_tables_gen: self.type_tables_gen,
+                    };
+                    if let Some(dims) = self.class_param_packed_dims(key, bdt, collection) {
+                        return Some(dims);
                     }
                 }
                 // §7.4.1: a packed ARRAY of packed structs (`cand_t [0:2] a`):
@@ -414,6 +442,46 @@ impl Simulator {
             cur = cd.extends.clone();
         }
         None
+    }
+
+    /// The packed dimensions of a property of type `dt` whose range names a
+    /// class value parameter (#1331), when there are at least
+    /// `key.min_dims`. The walk copies the module's whole parameter table, so
+    /// each specialization does it once, not each object.
+    fn class_param_packed_dims(
+        &self,
+        key: ClassParamDimsKey,
+        dt: &DataType,
+        collection: bool,
+    ) -> Option<Vec<(i64, i64)>> {
+        if let Some(known) = self.class_param_dims_memo.borrow().get(&key) {
+            return known.clone();
+        }
+        let enough = |dims: &Vec<(i64, i64)>| dims.len() >= key.min_dims;
+        let dims = self
+            .class_param_table(&key.base, &key.sig, &key.class)
+            .and_then(|params| {
+                super::elaborate::packed_full_dims_chained(dt, &params, &self.module.typedef_types)
+                    .filter(enough)
+                    .or_else(|| {
+                        if collection {
+                            return None;
+                        }
+                        let query = super::elaborate::type_query_dims_of(
+                            dt,
+                            Some(&params),
+                            Some(&self.module.typedefs),
+                            Some(&self.module.typedef_types),
+                        );
+                        Some(query.dims).filter(enough)
+                    })
+            });
+        let mut memo = self.class_param_dims_memo.borrow_mut();
+        if memo.len() >= CLASS_PROP_MEMO_CAP {
+            memo.clear();
+        }
+        memo.insert(key, dims.clone());
+        dims
     }
 
     /// If `expr` is an index chain `root[i]...[k]` whose root names a class

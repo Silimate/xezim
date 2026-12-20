@@ -92,6 +92,10 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   and the covered terms on 18. The items in code that a constant condition
   rules out are left out, like its statements and arms. Off by default; a run
   without it compiles and runs as before. (#48)
+* An object that takes a collected object's handle no longer reads its packed
+  properties with the old object's dimensions or signedness (§7.4.1, §8.4).
+  Before, `b.d[1]` could return the wrong slice after about 20,000
+  allocations.
 
 **Usability**
 

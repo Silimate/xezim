@@ -73,6 +73,10 @@ impl Simulator {
                     for k in kids {
                         self.proc_kill(k);
                     }
+                } else if !self.killed_pids.contains(&pid) {
+                    for k in self.task_fork_children(pid, &x) {
+                        self.proc_kill(k);
+                    }
                 }
             } else {
                 self.disable_target = None;
@@ -92,15 +96,12 @@ impl Simulator {
         let Some(c) = self.task_cleanup.pop() else {
             return;
         };
-        let tname = c.task_name.clone();
         let target = self.disable_target.clone();
+        let consumed = target.as_deref().is_some_and(|name| {
+            c.matches_disable(name)
+                && !self.task_cleanup.iter().any(|frame| frame.matches_disable(name))
+        });
         self.unwind_task_frame(c);
-        let consumed = match (tname.as_deref(), target.as_deref()) {
-            (Some(tn), Some(t)) => {
-                t == tn || Self::block_name_matches(t, tn.rsplit('.').next().unwrap_or(tn))
-            }
-            _ => false,
-        };
         if consumed && !self.killed_pids.contains(&self.current_pid) {
             self.disable_target = None;
             self.break_flag = false;
@@ -158,6 +159,35 @@ impl Simulator {
             .collect();
         kids.sort_unstable();
         kids
+    }
+
+    /// Direct children and adopted descendants whose original fork happened
+    /// after the task was enabled. IDs are handed out in allocation order.
+    pub(super) fn fork_children_since(&self, pid: usize, first: usize) -> Vec<usize> {
+        let mut kids: Vec<_> = self
+            .parent_children
+            .get(&pid)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|k| self.adopted_fork_origins.get(k).copied().unwrap_or(*k) >= first)
+            .collect();
+        kids.sort_unstable();
+        kids
+    }
+
+    fn task_fork_children(&self, pid: usize, name: &str) -> Vec<usize> {
+        let frames = if pid == self.current_pid {
+            &self.task_cleanup
+        } else if let Some(ctx) = self.process_contexts.get(&pid) {
+            &ctx.task_cleanup
+        } else {
+            return Vec::new();
+        };
+        frames
+            .iter()
+            .find(|frame| frame.matches_disable(name))
+            .map_or_else(Vec::new, |f| self.fork_children_since(pid, f.first_fork_pid))
     }
 
     /// The continuation process `pid` is parked on, if it is parked.
@@ -265,6 +295,71 @@ impl Simulator {
             let key = format!("{scope}.{path}");
             if self.fork_block_children.contains_key(&key) { return Some(key); }
             scope = scope.rsplit_once('.')?.0;
+        }
+    }
+
+    /// §9.6.2, §23.6: the elaborated task a hierarchical `disable` target
+    /// names (`disable u.t`, `disable b.t`, `disable u1.port.t`). Tasks are
+    /// keyed by their instance path, so the target's last name alone (`t`)
+    /// does not find the running activation. The path is tried under the
+    /// disabling process's scope, from the innermost outward, then as given
+    /// (without a leading top-module or `$root` name).
+    pub(super) fn disable_task_key(
+        &self,
+        target: &crate::ast::expr::HierarchicalIdentifier,
+    ) -> Option<String> {
+        if target.path.len() < 2 {
+            return None;
+        }
+        let mut path = String::new();
+        for (i, seg) in target.path.iter().enumerate() {
+            if i > 0 {
+                path.push('.');
+            }
+            path.push_str(&seg.name.name);
+            for sel in &seg.selects {
+                use std::fmt::Write as _;
+                let index = crate::elaborate::const_eval_i64_with_params(
+                    sel,
+                    Some(&self.module.parameters),
+                )?;
+                let _ = write!(path, "[{index}]");
+            }
+        }
+        let top = format!("{}.", self.module.name);
+        if let Some(path) = path.strip_prefix("$root.").or_else(|| {
+            matches!(target.root, Some(crate::ast::expr::HierRoot::Root)).then_some(path.as_str())
+        }) {
+            let key = path.strip_prefix(&top).unwrap_or(path);
+            return self.module.tasks.contains_key(key).then(|| key.to_owned());
+        }
+        let hint = if target.root.is_some() {
+            ""
+        } else {
+            self.process_scope_hint
+                .get(&self.current_pid)
+                .map(String::as_str)
+                .unwrap_or("")
+        };
+        let mut scope = if hint == self.module.name {
+            ""
+        } else {
+            hint.strip_prefix(&top).unwrap_or(hint)
+        };
+        loop {
+            let key = if scope.is_empty() {
+                path.clone()
+            } else {
+                format!("{scope}.{path}")
+            };
+            if self.module.tasks.contains_key(&key) {
+                return Some(key);
+            }
+            if scope.is_empty() {
+                let key = path.strip_prefix(&top)?;
+                return self.module.tasks.contains_key(key).then(|| key.to_owned());
+            }
+            scope = scope.rfind('.').map_or("", |i| &scope[..i]);
         }
     }
 
@@ -516,13 +611,7 @@ impl Simulator {
                 continue;
             }
             let kids: Vec<usize> = if task_owner {
-                let mut v: Vec<usize> = self
-                    .parent_children
-                    .get(&a)
-                    .cloned()
-                    .unwrap_or_default();
-                v.sort_unstable();
-                v
+                self.task_fork_children(a, x)
             } else {
                 self.children_forked_in(a, x)
             };
@@ -548,32 +637,20 @@ impl Simulator {
     /// §9.6.2: `disable <task>` on an independent CALLER currently executing
     /// the task must unwind the task invocation and resume the caller after
     /// the task-enabling statement, and terminate the fork children the task
-    /// spawned -- not kill the whole caller process. Kill `pid`'s fork
-    /// descendants, then unpark `pid` and post a block-disable (`name`) so its
+    /// spawned. Unpark `pid`, kill the descendants forked within this task
+    /// and post a block-disable (`name`) so its
     /// task frame unwinds when it next runs and control resumes after the
     /// call.
-    pub(super) fn disable_remote_unpark(&mut self, pid: usize, name: &str, qualified: bool) {
-        // A path-qualified task target (`disable g_a.t`) cannot be matched to
-        // one specific activation when a same-named task (g_b.t) runs nested
-        // inside it — the frames only record the leaf task name. The precise
-        // caller-resume unwind could pop the WRONG (inner) activation and
-        // leave the outer one running. Fall back to terminating the whole
-        // executing process, which still terminates all activity of the task.
-        if qualified {
-            self.proc_kill(pid);
-            return;
-        }
-        let mut kids: Vec<usize> = self.collect_fork_descendants(pid).into_iter().collect();
-        kids.sort_unstable();
-        for &k in &kids {
-            self.proc_kill(k);
-        }
+    pub(super) fn disable_remote_unpark(&mut self, pid: usize, name: &str) {
         let Some(cont) = self.take_parked_cont(pid) else {
             // Not parkable (already scheduled as the curent runner): fall back
             // to killing it so the disable still takes effect.
             self.proc_kill(pid);
             return;
         };
+        for k in self.task_fork_children(pid, name) {
+            self.proc_kill(k);
+        }
         self.pending_block_disable.insert(pid, name.to_string());
         self.event_queue.schedule(self.time, pid, cont);
     }
@@ -5824,6 +5901,8 @@ impl Simulator {
         if !self.delayed_updates.may_be_due(self.time) {
             return false;
         }
+        // Matured assignments are scheduler writes (§9.4.2).
+        let was_no_writer = std::mem::replace(&mut self.edge_exec_no_writer, true);
         let mut applied = false;
         let mut from = 0;
         while let Some((_, id, mut val, mask)) =
@@ -5852,6 +5931,7 @@ impl Simulator {
         if self.delayed_updates.is_empty() {
             self.delayed_slice_chains = false;
         }
+        self.edge_exec_no_writer = was_no_writer;
         applied
     }
 

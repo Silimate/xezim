@@ -1067,7 +1067,7 @@ impl Simulator {
                         // blocks advance while we're sleeping in a task.
                         self.run_events_until(target);
                         if self.time < target {
-                            self.time = target;
+                            self.set_sim_time(target);
                             publish_sim_time(target);
                         }
                         // Full active→inactive→NBA traversal at the new
@@ -1658,30 +1658,39 @@ impl Simulator {
                 // those invocations. (Approximation: the whole executing
                 // process is terminated — exact for the common `fork
                 // task_a; task_b; join` + `disable task_b` shape.)
-                if let Some(pids) = self.active_task_pids.get(name).cloned() {
+                // A hierarchical target (`disable u.t`) names the task by
+                // its instance path, under which its activations register.
+                let task_key = self.disable_task_key(target);
+                let task_name = task_key
+                    .as_deref()
+                    .or_else(|| (target.path.len() == 1).then_some(name));
+                if let Some(name) = task_name
+                    && let Some(pids) = self.active_task_pids.get(name).cloned()
+                {
                     // The disabling process is itself an active activation of
                     // the task (§#19 self-disable): it must unwind its own
                     // call too, not just terminate the other activations.
                     let self_runs_task = pids.contains(&self.current_pid);
-                    // An ANCESTOR executing the task (the disabling process was
-                    // forked inside it) is unwound out of the call instead —
-                    // see `disable_remote_block`.
-                    let mut to_kill: HashSet<usize> = pids
-                        .into_iter()
-                        .filter(|&p| {
-                            p != self.current_pid
-                                && !self.killed_pids.contains(&p)
-                                && !self.is_fork_ancestor(p, self.current_pid)
-                        })
-                        .collect();
+                    // If a child disables its ancestor's task, unwind that
+                    // activation using its resolved name too. The child is
+                    // among the task's descendants and may be killed.
+                    let mut ancestors = Vec::new();
+                    let mut to_kill = HashSet::default();
+                    for pid in pids {
+                        if pid == self.current_pid || self.killed_pids.contains(&pid) {
+                            continue;
+                        }
+                        if self.is_fork_ancestor(pid, self.current_pid) {
+                            ancestors.push(pid);
+                        } else {
+                            to_kill.insert(pid);
+                        }
+                    }
                     // §35.9: an EXPORTED task that is the target returns 0 to
                     // its C caller, and the process carries on in the C code.
                     let handled = !self.dpi_tasks.is_empty()
                         && self.dpi_disable_exported_task(name, &mut to_kill);
-                    if to_kill.is_empty() && handled {
-                        return;
-                    }
-                    if !to_kill.is_empty() || self_runs_task {
+                    if handled || !to_kill.is_empty() || !ancestors.is_empty() || self_runs_task {
                         // §9.6.2: `disable <task>` terminates the task's
                         // activity, but the CALLING process RESUMES at the
                         // statement after the task-enabling statement -- it is
@@ -1690,17 +1699,14 @@ impl Simulator {
                         // (and their descendants), then unpark it and post a
                         // block-disable so its task frame's ScopePop unwinds
                         // and control resumes after the call.
-                        //
-                        // A HIERARCHICALLY-QUALIFIED task name (`disable
-                        // g_a.t`) cannot be matched to one activation when a
-                        // same-named task (g_b.t) is nested inside — the
-                        // frames only carry a dotted name, and the graceful
-                        // unwind can pop the wrong inner frame. For those we
-                        // fall back to terminating the whole executing
-                        // process, which still stops all activity of the call.
-                        let qualified = name.contains('.');
                         for &pid in &to_kill {
-                            self.disable_remote_unpark(pid, name, qualified);
+                            self.disable_remote_unpark(pid, name);
+                        }
+                        ancestors.sort_unstable();
+                        for pid in ancestors {
+                            if !self.killed_pids.contains(&pid) {
+                                self.disable_remote_unpark(pid, name);
+                            }
                         }
                         // Unwind the calling process's OWN activation of the
                         // task so it resumes after the task-enabling statement
@@ -1708,7 +1714,10 @@ impl Simulator {
                         // activation, and the disable originates in its body,
                         // so the top task frame to unwind is its own — even
                         // for a qualified name `disable a.t`.
-                        if self_runs_task {
+                        if self.killed_pids.contains(&self.current_pid) {
+                            self.disable_target = Some(name.to_string());
+                            self.break_flag = true;
+                        } else if self_runs_task {
                             self.disable_target = Some(name.to_string());
                             self.break_flag = true;
                             self.disable_check_pending = true;

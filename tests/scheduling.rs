@@ -761,3 +761,5 @@ mod lazy_initial_unrolled_1056;
 mod time0_startup;
 #[path = "scheduling/static_task_locals_across_waits.rs"]
 mod static_task_locals_across_waits;
+#[path = "scheduling/process_condition_effects.rs"]
+mod process_condition_effects;

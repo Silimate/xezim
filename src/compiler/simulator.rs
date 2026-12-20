@@ -285,10 +285,11 @@ thread_local! {}
 // §8.25, §13.5: honor typedef targets and evaluate arguments once.
 // §23.3.1, §27.5: fold instance-array member paths only when an instance sits in one.
 // §11.4.9: a constant reduction in a select or replication count folds to its result.
+// §11.8.1: retain unsigned conversions on signed bitwise results.
 // Downstream scheduling, coverage and collection behavior merged with the above.
 // IEEE 1364-2005 §6.2.1: Verilog declaration assignments come from --verilog-2005-initializers.
 // §6.21, §13.3.1: locals of static subroutines that wait or fork are static cells.
-const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_31b7;
+const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_31b8;
 
 /// Rows of `Simulator::elem_struct_memo`: object class -> member -> (the
 /// specialization's value parameters, the struct laid out with them).
@@ -508,11 +509,16 @@ macro_rules! write_sig_done {
                 if !$self.edge_exec_seen[__ep] {
                     $self.edge_exec_seen[__ep] = true;
                     $self.edge_exec_wrote.push(__ep);
+                    let __pid = if $self.edge_exec_no_writer {
+                        EDGE_EXEC_WRITER_MANY
+                    } else {
+                        $self.current_pid
+                    };
                     if let Some(__w) = $self.edge_exec_writer.get_mut(__ep) {
-                        *__w = $self.current_pid;
+                        *__w = __pid;
                     }
                 } else if let Some(__w) = $self.edge_exec_writer.get_mut(__ep) {
-                    if *__w != $self.current_pid {
+                    if $self.edge_exec_no_writer || *__w != $self.current_pid {
                         *__w = EDGE_EXEC_WRITER_MANY;
                     }
                 }
@@ -854,7 +860,9 @@ mod ts_x;
 mod typename;
 mod uvm_dpi;
 mod vpi_api;
+mod vpi_put_queue;
 mod vpi_value;
+mod vpi_worker_metadata;
 use vpi_value::fill_vpi_value;
 pub use vpi_value::{vpi_get_value, vpi_put_value};
 mod vpi_assert;
@@ -2503,8 +2511,9 @@ pub struct Simulator {
     /// Processes handed up to a grandparent in `process_parents` because
     /// their own parent finished. They stay its descendants for `disable
     /// fork` (§9.6.3), but are not its immediate children for `wait fork`
-    /// (§9.6.1).
-    adopted_pids: HashSet<usize>,
+    /// (§9.6.1). The value is the original direct child of the new parent,
+    /// used to tell whether a surviving descendant was forked in a task.
+    adopted_fork_origins: HashMap<usize, usize>,
     /// Per-process execution context for scheduled class/task processes.
     process_contexts: HashMap<usize, ProcessContext>,
     /// Instance scope (e.g. `"TB.p1"`) for a scheduled process, set from the
@@ -4698,6 +4707,10 @@ pub struct Simulator {
     /// while its process waits, so the rescan must not wake the edge block
     /// that made the write itself (it was running, not waiting).
     edge_exec_writer: Vec<usize>,
+    /// Set while writes that no process makes are applied (matured VPI puts
+    /// and delayed updates, `drain_active_delayed_updates`): `current_pid` is
+    /// then stale, so such a write must not count as any block's own write.
+    edge_exec_no_writer: bool,
     /// Nesting depth of a scheduled PROCESS activation. §4.5: a blocking write
     /// schedules the blocks sensitive to it in the ACTIVE region; the writing
     /// process keeps running until it suspends, and only then do they execute.
@@ -5167,7 +5180,10 @@ pub struct Simulator {
     #[serde(skip)]
     vpi_cb: Box<vpi_cb::VpiCbState>,
     #[serde(skip)]
-    vpi_systfs: vpi_api::VpiSystfState,
+    vpi_systfs: Arc<Mutex<vpi_api::VpiSystfState>>,
+    /// Published lazily when a foreign VPI routine can accept worker calls.
+    #[serde(skip)]
+    vpi_worker_metadata: Option<Arc<vpi_worker_metadata::VpiWorkerMetadata>>,
     /// Assertion callback registry (IEEE 1800-2017 Clause 39,
     /// `vpi_assert.rs`). Untouched unless a VPI client registers assertion
     /// callbacks.
@@ -5184,9 +5200,7 @@ pub struct Simulator {
     /// Time of the last slot whose start (cbNextSimTime, cbAtStartOfSimTime)
     /// has been processed; u64::MAX before the first.
     vpi_slot_started: u64,
-    vpi_puts: BTreeMap<(u64, u64), vpi_value::PendingPut>,
-    // Indexed by target for delay-policy cancellation. Rebuilt on restore.
-    vpi_put_targets: BTreeSet<(vpi_value::PutTarget, (u64, u64))>,
+    vpi_puts: vpi_put_queue::VpiPutQueue,
     vpi_put_seq: u64,
     vpi_committing_put_batch: bool,
     /// `$display` output written since the stdout sink was last synced, so a
@@ -5406,7 +5420,7 @@ pub struct Simulator {
 impl Drop for Simulator {
     fn drop(&mut self) {
         // Release registration records before the owning C libraries unload.
-        self.vpi_systfs = vpi_api::VpiSystfState::default();
+        self.vpi_systfs = Default::default();
     }
 }
 

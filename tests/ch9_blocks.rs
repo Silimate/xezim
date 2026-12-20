@@ -263,6 +263,7 @@ fn label_repeating_a_name_of_its_own_scope_is_rejected() {
         ("local_variable", "begin : t int d; begin : d int z; end end", "d"),
         ("module_variable", "begin : c int z; end", "c"),
         ("loop_variable", "foreach (a[k]) begin : k int z; end", "k"),
+        ("local_type", "begin typedef int d; begin : d int z; end end", "d"),
     ] {
         let src = format!("module top;\n  int c, a[2];\n  initial {body}\nendmodule\n");
         let e = run_expect_err(tag, &src);
@@ -272,6 +273,56 @@ fn label_repeating_a_name_of_its_own_scope_is_rejected() {
             )),
             "{tag}: {e}"
         );
+    }
+}
+
+/// §9.6.2, §23.8: `disable a` inside a block `a` that holds no other `a`
+/// ends that block. Where it may mean either of two nested blocks of one
+/// label it is refused, as ending the wrong one would go unnoticed.
+#[test]
+fn disable_of_a_repeated_label() {
+    let src = r#"
+module top;
+  initial begin
+    begin : a
+      begin : a
+        #1 $display("R|inner");
+        disable a;
+        $display("R|skipped");
+      end
+      $display("R|outer");
+    end
+    $display("R|after");
+  end
+endmodule
+"#;
+    let d = scratch("disable_repeated_label");
+    std::fs::write(d.join("tb.sv"), src).unwrap();
+    let out = Command::new(xezim())
+        .current_dir(&d)
+        .args(["--no-cache", "-s", "top", "tb.sv"])
+        .output()
+        .expect("run xezim");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let trace: Vec<&str> = stdout.lines().filter(|l| l.starts_with("R|")).collect();
+    assert_eq!(trace, ["R|inner", "R|outer", "R|after"]);
+
+    let nested = "initial begin begin : a begin : a #1; INNER end MIDDLE end end";
+    for (tag, inner, middle, rest) in [
+        ("outer_by_path", "disable top.a;", "", ""),
+        ("inner_by_path", "disable top.a.a;", "", ""),
+        ("beside_the_inner", "", "disable a;", ""),
+        ("other_process", "", "", "initial disable a;"),
+        ("task", "", "", "task t; disable a; endtask"),
+        ("other_module", "", "", "sub u();"),
+    ] {
+        let process = nested.replace("INNER", inner).replace("MIDDLE", middle);
+        let src = format!(
+            "module sub; initial {}; endmodule\nmodule top;\n  {process}\n  {rest}\nendmodule\n",
+            if tag == "other_module" { "disable top.a" } else { "" }
+        );
+        let e = run_expect_err(tag, &src);
+        assert!(e.contains("`disable` of 'a' is not supported here"), "{tag}: {e}");
     }
 }
 

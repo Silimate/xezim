@@ -759,3 +759,5 @@ mod lazy_initial_order;
 mod lazy_initial_unrolled_1056;
 #[path = "scheduling/time0_startup.rs"]
 mod time0_startup;
+#[path = "scheduling/static_task_locals_across_waits.rs"]
+mod static_task_locals_across_waits;

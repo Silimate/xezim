@@ -10,6 +10,10 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* `always @(port)` runs at time 0 again for a `tri0`/`tri1` input tied to 0
+  and for an input connected to a concatenation (§23.3.3, §6.6.3). A block
+  that copies such a port, as vendor memory models do, kept x for the run.
+  `@({2{r}})` follows `r` (§9.4.2).
 * A bare immediate assertion in a compiled block counts in its instance's
   `assertion_instances` entry again (§16.14.3). Upstream's `AssertImm`
   lowering tallied only the summed `assertions` entry.

@@ -92,6 +92,13 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   and the covered terms on 18. The items in code that a constant condition
   rules out are left out, like its statements and arms. Off by default; a run
   without it compiles and runs as before. (#48)
+* Releasing one of several continuous copies of a clock (`assign a = clk;
+  assign b = clk;`, `force a`, then `release a`) no longer costs the other
+  copies an edge (§10.6.2, §9.4.2). The edge scan reads a group of copies'
+  edge from its first member and was turned off only while something was
+  forced; after the release the released copy's previous value was still the
+  forced one, so `b` missed the next one or two changes of `clk`. The scan
+  now waits until the copies agree again.
 
 **Usability**
 

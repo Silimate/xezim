@@ -123,6 +123,23 @@ pub(super) struct ImplicitReadOrigins {
     packed: HashMap<String, PackedAccesses>,
 }
 
+impl ImplicitReadOrigins {
+    /// These reads, beside the writes of `live`: the same body without its
+    /// dead branches, whose reads count and whose writes do not.
+    fn with_writes_of(mut self, live: Self) -> Self {
+        self.whole_writes = live.whole_writes;
+        for access in self.packed.values_mut() {
+            access.writes.clear();
+        }
+        for (name, access) in live.packed {
+            let own = self.packed.entry(name).or_default();
+            own.width = access.width;
+            own.writes = access.writes;
+        }
+        self
+    }
+}
+
 #[derive(Default)]
 struct PackedAccesses {
     width: u64,
@@ -3391,6 +3408,9 @@ impl Simulator {
         // which iteration 0 drives. Its reads still count (§9.4.2.2).
         let live = Self::without_dead_branches(body);
         STAR_DEAD_WRITE.with(|c| c.set(false));
+        // A dead branch's own variables are no signals of the module, so they
+        // stay out even when a signal has the same name.
+        let mut dead_locals: HashSet<String> = HashSet::default();
         if let Some(live) = &live {
             let mut live_writes: HashSet<String> = HashSet::default();
             let live_whole = Self::collect_stmt_reads_whole(
@@ -3399,18 +3419,19 @@ impl Simulator {
                 &mut HashSet::default(),
                 &mut live_writes,
             );
-            // A dead branch's own variables are no signals of the module, so
-            // they stay out even when a signal has the same name.
-            let mut locals = HashSet::default();
-            Self::collect_local_decl_names(body, &mut locals);
-            live_writes.extend(writes.intersection(&locals).cloned());
-            let dead_write = reads.iter().any(|r| {
-                Self::self_written_read(r, &reads, &writes, &whole)
-                    && !Self::self_written_read(r, &reads, &live_writes, &live_whole)
-            });
+            Self::collect_local_decl_names(body, &mut dead_locals);
+            dead_locals.retain(|n| writes.contains(n) && !live_writes.contains(n));
+            live_writes.extend(dead_locals.iter().cloned());
+            let excluded: Vec<&String> = reads
+                .iter()
+                .filter(|r| Self::self_written_read(r, &reads, &writes, &whole))
+                .collect();
+            whole = whole.with_writes_of(live_whole);
+            let dead_write = excluded
+                .iter()
+                .any(|r| !Self::self_written_read(r, &reads, &live_writes, &whole));
             STAR_DEAD_WRITE.with(|c| c.set(dead_write));
             writes = live_writes;
-            whole = live_whole;
         }
         let body_suspends = self.stmt_is_blocking(body)
             || Self::stmt_contains_delay_control(body)
@@ -3419,11 +3440,13 @@ impl Simulator {
         // Only the variables the body writes that cannot wake it at `@*`
         // leave the list below (`star_excluded_writes`).
         let (writes, whole) = Self::star_excluded_writes(
+            body,
             live.as_ref().unwrap_or(body),
             &self.module,
             &reads,
             writes,
             whole,
+            &dead_locals,
             body_suspends,
         );
         SKIP_FN_BODY_READS.with(|c| c.set(skip));
@@ -3625,12 +3648,18 @@ impl Simulator {
     /// variable must wake it. `take_star_kept_own_write` then reports that
     /// the list keeps one of the block's own writes. (`always_comb` leaves out
     /// every variable it writes, §9.2.2.2.1(b), and does not come here.)
+    ///
+    /// `writes` and the writes in `whole` are those of `live`, `body` without
+    /// its dead branches, plus `dead_locals`, the variables those declare.
+    #[allow(clippy::too_many_arguments)]
     fn star_excluded_writes(
         body: &Statement,
+        live: &Statement,
         module: &ElaboratedModule,
         reads: &HashSet<String>,
         writes: HashSet<String>,
         whole: ImplicitReadOrigins,
+        dead_locals: &HashSet<String>,
         body_suspends: bool,
     ) -> (HashSet<String>, ImplicitReadOrigins) {
         STAR_KEPT_OWN_WRITE.with(|c| c.set(false));
@@ -3646,23 +3675,28 @@ impl Simulator {
         // Collect again only when the body has a nonblocking write and reads
         // one of its own writes; otherwise check whether blocking-write
         // exclusion leaves any surviving read.
-        let (w2, o2, kept) = if NBA_SEEN.with(|c| c.get())
-            && reads
+        let own: Vec<&String> = if NBA_SEEN.with(|c| c.get()) {
+            reads
                 .iter()
-                .any(|r| Self::self_written_read(r, reads, &writes, &whole))
-        {
+                .filter(|r| Self::self_written_read(r, reads, &writes, &whole))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let (w2, o2, kept) = if !own.is_empty() {
             let mut r2: HashSet<String> = HashSet::default();
             let mut w2: HashSet<String> = HashSet::default();
             NBA_TARGETS.with(|c| *c.borrow_mut() = Some(HashSet::default()));
-            let o2 = Self::collect_stmt_reads_whole(body, module, &mut r2, &mut w2);
+            let o2 = Self::collect_stmt_reads_whole(live, module, &mut r2, &mut w2);
             let nba = NBA_TARGETS
                 .with(|c| c.borrow_mut().take())
                 .unwrap_or_default();
             w2.retain(|w| !nba.contains(w));
-            let kept = reads.iter().any(|r| {
-                Self::self_written_read(r, reads, &writes, &whole)
-                    && !Self::self_written_read(r, reads, &w2, &o2)
-            });
+            w2.extend(dead_locals.iter().cloned());
+            let o2 = whole.with_writes_of(o2);
+            let kept = own
+                .iter()
+                .any(|r| !Self::self_written_read(r, reads, &w2, &o2));
             (w2, o2, kept)
         } else {
             (writes, whole, false)

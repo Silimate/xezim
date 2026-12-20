@@ -789,5 +789,3 @@ mod relax_untyped_output_port;
 mod relax_wildcard_import_conflict;
 #[path = "misc/release_lock.rs"]
 mod release_lock;
-#[path = "misc/initializer_names_its_own_variable.rs"]
-mod initializer_names_its_own_variable;

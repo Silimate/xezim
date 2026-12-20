@@ -39,8 +39,6 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   (§6.21, §13.3.1): a thread that outlives the call, and an overlapping call,
   share it. Same-named static locals of two blocks of one subroutine have a
   variable each.
-* A variable may be named in its own initializer in a module's process
-  (`for (e_t e = e.first(); ...)`, §6.19.6, §12.7.1).
 * A queued VPI write, as cocotb makes, wakes the first process of a design
   that waits on it (§9.4.2). Upstream took the write for that process's own,
   so with no `initial` block the first `always @(posedge clk)` never ran. A

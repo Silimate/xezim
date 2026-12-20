@@ -29,24 +29,31 @@ endmodule
 module top;
   child #(.N(2)) u0();
   child #(.N(6)) u1();
-  initial #2 $display("T|%0d %0d %h %h", u0.sum, u1.sum, u0.r.q, u1.r.q);
+  for (genvar g = 0; g < 2; g++) begin : c
+    child #(.N(2 + 4 * g)) u();
+  end
+  initial begin
+    #2 $display("T|%0d %0d %h %h", u0.sum, u1.sum, u0.r.q, u1.r.q);
+    $display("T|%0d %0d %h %h", c[0].u.sum, c[1].u.sum, c[0].u.r.q, c[1].u.r.q);
+  end
 endmodule
 "#
     )
 }
 
-fn run(rounds: usize) -> (String, u64) {
+/// The line printed for the named instances, and for those in the loop.
+fn run(rounds: usize) -> (Vec<String>, u64) {
     let sim = xezim::simulate(&design(rounds), 100).expect("simulate failed");
-    let mut lines = sim.output.iter().map(|o| o.message.clone());
-    let line = lines.find(|l| l.starts_with("T|")).expect("no result");
-    (line, sim.type_clone_rows())
+    let lines = sim.output.iter().map(|o| o.message.clone());
+    let lines = lines.filter(|l| l.starts_with("T|")).collect();
+    (lines, sim.type_clone_rows())
 }
 
 #[test]
 fn packed_members_of_an_instance_are_laid_out_once() {
     let (_, rows2) = run(2);
-    let (line80, rows80) = run(80);
-    assert_eq!(line80, "T|1860 6660 c04fc04e fc4ffc4e");
+    let (lines80, rows80) = run(80);
+    assert_eq!(lines80, ["T|1860 6660 c04fc04e fc4ffc4e"; 2]);
     let delta = rows80.saturating_sub(rows2);
     assert!(
         delta <= 200,

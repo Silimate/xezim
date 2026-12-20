@@ -96,6 +96,10 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   and the covered terms on 18. The items in code that a constant condition
   rules out are left out, like its statements and arms. Off by default; a run
   without it compiles and runs as before. (#48)
+* An edge or a change of a replication, or of a select of one, wakes its block:
+  a port connected to `{2{clk}}` leaves `{2{clk}}[0]` in the child's
+  `posedge ck[0]`, which waited on nothing, so the child's flops stayed x
+  (§9.4.2, §11.4.12.1).
 
 **Usability**
 

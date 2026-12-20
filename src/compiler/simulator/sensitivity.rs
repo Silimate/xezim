@@ -3827,7 +3827,8 @@ impl Simulator {
             }
             ExprKind::Call { args: parts, .. }
             | ExprKind::SystemCall { args: parts, .. }
-            | ExprKind::Concatenation(parts) => {
+            | ExprKind::Concatenation(parts)
+            | ExprKind::Replication { exprs: parts, .. } => {
                 for p in parts {
                     Self::collect_select_operands(p, out);
                 }
@@ -4224,7 +4225,8 @@ impl Simulator {
                 // §9.4.2: call arguments are operands of an explicit event.
                 ExprKind::Call { args: parts, .. }
                 | ExprKind::SystemCall { args: parts, .. }
-                | ExprKind::Concatenation(parts) => {
+                | ExprKind::Concatenation(parts)
+                | ExprKind::Replication { exprs: parts, .. } => {
                     for p in parts {
                         collect_ident_names(p, out);
                     }

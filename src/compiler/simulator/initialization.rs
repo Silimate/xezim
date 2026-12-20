@@ -5829,7 +5829,8 @@ impl Simulator {
             fsm_suspend: None,
             fsm_precision_diff: 0,
             event_queue: TimingWheel::new(),
-            next_pid: 0,
+            // silimate: 0 is `current_pid` while no process runs (a VPI put), so no process has it
+            next_pid: 1,
             current_pid: 0,
             always_pid_bits: Vec::new(),
             always_inactive_any: false,

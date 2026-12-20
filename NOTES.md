@@ -28,6 +28,10 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   modules, the event-headed `always` blocks of every top arm before any
   top's other time-0 processes, so an `always @(e)` in one top sees an
   `initial` block in another top write `e` at time 0 (§4.7, §9.2).
+* A queued VPI write, as cocotb makes, wakes the first process of a design
+  that waits on it (§9.4.2). Upstream took the write for that process's own,
+  so with no `initial` block the first `always @(posedge clk)` never ran. A
+  fork patch: drop it when aionhw/xezim#2269 is fixed.
 * An instance that leaves an interface port unconnected (absent from a
   named list, `.p()`, or an empty ordered slot) is an elaboration error
   naming the port and the instance, as on Verilator and the reference

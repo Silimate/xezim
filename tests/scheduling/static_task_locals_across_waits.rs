@@ -216,6 +216,37 @@ endmodule
     assert_eq!(out[2..], back);
 }
 
+/// §6.21, §8.10: `run` of one class calls `run` of another. Each method has a
+/// `static` string of its own, though the names are the same.
+#[test]
+fn same_named_methods_of_two_classes_keep_their_static_strings_apart() {
+    let out = lines(
+        r#"
+module top;
+  class b;
+    static task run(input int d);
+      static string s;
+      s = $sformatf("b%0d", d);
+      #1 $display("T|%s", s);
+    endtask
+  endclass
+  class a;
+    static task run(input int d);
+      static string s;
+      s = $sformatf("a%0d", d);
+      b::run(d);
+      $display("T|%s", s);
+      #1 $display("T|%s", s);
+    endtask
+  endclass
+  initial begin a::run(1); a::run(2); end
+endmodule
+"#,
+    );
+    let expected = ["T|b1", "T|a1", "T|a1", "T|b2", "T|a2", "T|a2"];
+    assert_eq!(out, expected);
+}
+
 #[test]
 fn same_named_locals_of_two_blocks_stay_apart() {
     for lifetime in ["", "static"] {

@@ -1743,6 +1743,11 @@ fn for_each_stmt(stmt: &Statement, f: &mut dyn FnMut(&Statement)) {
                 for_each_stmt(&it.stmt, f);
             }
         }
+        StatementKind::RandCase { items } => {
+            for (_, st) in items {
+                for_each_stmt(st, f);
+            }
+        }
         StatementKind::For { body, .. }
         | StatementKind::Foreach { body, .. }
         | StatementKind::While { body, .. }
@@ -3548,6 +3553,7 @@ fn check_disable_of_repeated_label(defs: &[&SourceDefinition], errs: &mut Vec<St
                 ModuleItem::FinalConstruct(f) => out.push(&f.stmt),
                 ModuleItem::FunctionDeclaration(f) => out.extend(f.items.iter()),
                 ModuleItem::TaskDeclaration(t) => out.extend(t.items.iter()),
+                ModuleItem::ClassDeclaration(c) => methods(c, out),
                 ModuleItem::GenerateRegion(g) => bodies(&g.items, out),
                 ModuleItem::GenerateIf(g) => g.branches.iter().for_each(|(_, b)| bodies(b, out)),
                 ModuleItem::GenerateFor(g) => bodies(&g.items, out),
@@ -3556,19 +3562,54 @@ fn check_disable_of_repeated_label(defs: &[&SourceDefinition], errs: &mut Vec<St
             }
         }
     }
-    let units: Vec<&[ModuleItem]> = defs
+    fn methods<'a>(c: &'a ClassDeclaration, out: &mut Vec<&'a Statement>) {
+        for it in &c.items {
+            match it {
+                ClassItem::Method(m) => match &m.kind {
+                    ClassMethodKind::Function(f) => out.extend(f.items.iter()),
+                    ClassMethodKind::Task(t) => out.extend(t.items.iter()),
+                    _ => {}
+                },
+                ClassItem::Class(c) => methods(c, out),
+                _ => {}
+            }
+        }
+    }
+    // Each definition's items and the statements it holds.
+    let units: Vec<(&[ModuleItem], Vec<&Statement>)> = defs
         .iter()
-        .filter_map(|def| match def {
-            SourceDefinition::Module(m) => Some(m.items.as_slice()),
-            SourceDefinition::Interface(m) => Some(m.items.as_slice()),
-            SourceDefinition::Program(m) => Some(m.items.as_slice()),
-            _ => None,
+        .map(|def| {
+            let mut out = Vec::new();
+            let items = match def {
+                SourceDefinition::Module(m) => m.items.as_slice(),
+                SourceDefinition::Interface(m) => m.items.as_slice(),
+                SourceDefinition::Program(m) => m.items.as_slice(),
+                SourceDefinition::Class(c) => {
+                    methods(c, &mut out);
+                    &[]
+                }
+                SourceDefinition::Package(p) => {
+                    use xezim_core::ast::decl::PackageItem;
+                    for it in &p.items {
+                        match it {
+                            PackageItem::Class(c) => methods(c, &mut out),
+                            PackageItem::Function(f) => out.extend(f.items.iter()),
+                            PackageItem::Task(t) => out.extend(t.items.iter()),
+                            _ => {}
+                        }
+                    }
+                    &[]
+                }
+                _ => &[],
+            };
+            bodies(items, &mut out);
+            (items, out)
         })
         .collect();
     // The labels a process of each definition repeats.
     let repeated: Vec<HashSet<String>> = units
         .iter()
-        .map(|items| {
+        .map(|(items, _)| {
             let mut out = HashSet::new();
             for it in *items {
                 let st = match it {
@@ -3591,12 +3632,10 @@ fn check_disable_of_repeated_label(defs: &[&SourceDefinition], errs: &mut Vec<St
     if repeated.iter().all(HashSet::is_empty) {
         return;
     }
-    for (items, own) in units.iter().zip(&repeated) {
-        let mut stmts = Vec::new();
-        bodies(items, &mut stmts);
+    for ((_, stmts), own) in units.iter().zip(&repeated) {
         // The `disable a` statements of a block `a` that holds no other `a`.
         let mut clear: HashSet<usize> = HashSet::new();
-        for st in &stmts {
+        for st in stmts {
             for_each_stmt(st, &mut |s| {
                 let Some((n, inner)) = label(s).filter(|(n, inner)| !holds(inner, n)) else {
                     return;
@@ -3614,7 +3653,7 @@ fn check_disable_of_repeated_label(defs: &[&SourceDefinition], errs: &mut Vec<St
                 }
             });
         }
-        for st in &stmts {
+        for st in stmts {
             for_each_stmt(st, &mut |s| {
                 let StatementKind::Disable(h) = &s.kind else {
                     return;

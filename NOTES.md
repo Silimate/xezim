@@ -92,6 +92,13 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   and the covered terms on 18. The items in code that a constant condition
   rules out are left out, like its statements and arms. Off by default; a run
   without it compiles and runs as before. (#48)
+* A packed multi-dimensional variable declared in a compiled `always` block
+  or a task (`logic [7:0][3:0] t; y = t[2];`) selects whole elements: `t[2]`
+  read bit 2. A part-select of such a variable, a function's included
+  (`t[3:2]`, `t[i +: 2]`, `t3[1][3:0]`), selects elements too, as does an
+  element select below the outer dimension of an array of packed structs
+  (`sb[1][i]`). A function's array of packed structs declared `[4:1]` read
+  its elements as if declared `[3:0]` (§7.4.1, §11.5.1).
 
 **Usability**
 

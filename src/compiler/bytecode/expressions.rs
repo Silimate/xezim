@@ -1500,6 +1500,11 @@ impl<'a> BytecodeCompiler<'a> {
                 }
                 self.truncate_insns(member_start);
                 self.next_reg = member_reg;
+                if let Some(dest) = self.compile_local_struct_elem_chain(expr, index) {
+                    return Some(dest);
+                }
+                self.truncate_insns(member_start);
+                self.next_reg = member_reg;
                 if let Some(dest) = self.compile_packed_member_index(expr, index) {
                     return Some(dest);
                 }
@@ -1970,6 +1975,15 @@ impl<'a> BytecodeCompiler<'a> {
             ExprKind::RangeSelect { expr, .. } if self.formal_member_elem_range(expr) => {
                 self.bail("formal_member_elem_range");
                 None
+            }
+            ExprKind::RangeSelect {
+                expr,
+                left,
+                right,
+                kind,
+                ..
+            } if self.local_packed_range_shape(expr).is_some() => {
+                self.compile_local_packed_range(expr, left, right, *kind)
             }
             ExprKind::RangeSelect {
                 expr,

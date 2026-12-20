@@ -759,3 +759,5 @@ mod lazy_initial_order;
 mod lazy_initial_unrolled_1056;
 #[path = "scheduling/time0_startup.rs"]
 mod time0_startup;
+#[path = "scheduling/star_dead_branch_writes.rs"]
+mod star_dead_branch_writes;

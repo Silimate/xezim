@@ -40,6 +40,8 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   share it. Same-named static locals of two blocks of one subroutine have a
   variable each, and so does a variable a `fork` block declares (§9.3.2),
   which took the place of a same-named one around it.
+* A 2-state `for` loop variable takes an x or z bit of its initial value as 0
+  (§6.11.2). `for (int i = r; i < 2; i++)` with `r` still x never ran.
 * A queued VPI write, as cocotb makes, wakes the first process of a design
   that waits on it (§9.4.2). Upstream took the write for that process's own,
   so with no `initial` block the first `always @(posedge clk)` never ran. A

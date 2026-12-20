@@ -275,3 +275,49 @@ endmodule
         ["00110101 1100", "01010101 1100", "01010011 1010", "10 0 1"]
     );
 }
+
+/// §11.5.1: a select partly outside the member writes the bits inside it, and
+/// one that is wholly outside or has an unknown index writes nothing. A packed
+/// struct of one bit can be selected as `[0]` (§7.2.1).
+#[test]
+fn delayed_selects_at_the_edges_of_a_member() {
+    let src = r#"
+module tb;
+  typedef struct packed { logic b; } one_t;
+  typedef struct packed { one_t r; logic [3:0] f; logic [0:3] g; logic [1:0][3:0] m; } s_t;
+  s_t d, x, y;
+  logic [2:0] k = 1; logic [1:0] j = 'x; logic [3:0] v = 4'b1011;
+  assign #1 d.r[0] = v[0];
+  assign #1 d.f[k +: 4] = v;
+  assign #1 d.g[k +: 4] = v;
+  assign #1 d.m[k[0]][3 -: 2] = v[1:0];
+  assign #1 x.f[j] = 1'b1;
+  assign #1 x.g[2 +: 4] = v;
+  assign #1 x.f[7:6] = v[1:0];
+  assign #1 x.m[2][1:0] = v[1:0];
+  assign #1 y.f[2 +: 4] = v;
+  assign #1 y.g[3 -: 6] = {v[1:0], v};
+  assign #1 y.f[1 -: 4] = v;
+  assign #1 {y.m[1][2 +: 4], y.r[0]} = {v, 1'b0};
+  initial begin
+    #3 $display("R|%b_%b_%b_%b", d.r, d.f, d.g, d.m);
+    $display("R|%b_%b_%b_%b", x.r, x.f, x.g, x.m);
+    $display("R|%b_%b_%b_%b", y.r, y.f, y.g, y.m);
+    v = 4'b0110; #3 $display("R|%b_%b_%b_%b", d.r, d.f, d.g, d.m);
+    $display("R|%b_%b_%b_%b", x.r, x.f, x.g, x.m);
+    $display("R|%b_%b_%b_%b", y.r, y.f, y.g, y.m);
+  end
+endmodule
+"#;
+    assert_eq!(
+        run("edges", src),
+        [
+            "1_011x_x101_11xxxxxx",
+            "x_xxxx_xx10_xxxxxxxx",
+            "0_1110_1011_11xxxxxx",
+            "0_110x_x011_10xxxxxx",
+            "x_xxxx_xx01_xxxxxxxx",
+            "0_1001_0110_10xxxxxx",
+        ]
+    );
+}

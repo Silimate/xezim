@@ -164,7 +164,8 @@ pub(super) fn systf_site(sim: &mut Simulator, name: &str, span: crate::ast::Span
         span.end as usize,
         scope,
     );
-    let table = &mut sim.vpi_systfs.sites;
+    let mut state = sim.vpi_systfs.lock().unwrap_or_else(|err| err.into_inner());
+    let table = &mut state.sites;
     let next = table.sites.len();
     let idx = *table.index.entry(key).or_insert(next);
     if idx == next {
@@ -178,8 +179,7 @@ pub(super) fn systf_site(sim: &mut Simulator, name: &str, span: crate::ast::Span
     (idx, first)
 }
 
-pub(super) fn register_systf(sim: &mut Simulator, name: &str, entry: VpiSystf) {
-    let state = &mut sim.vpi_systfs;
+pub(super) fn register_systf(state: &mut VpiSystfState, name: &str, entry: VpiSystf) {
     if state.entries.insert(name.to_owned(), entry).is_none() {
         let c = std::ffi::CString::new(name).unwrap_or_default();
         state.registered.push((name.to_owned(), c));
@@ -194,7 +194,7 @@ fn systf_registrations_and_call_sites_belong_to_one_simulation() {
     let name = "$per_simulation";
     let span = crate::ast::Span::new(0, 1);
     register_systf(
-        &mut first,
+        &mut first.vpi_systfs.lock().unwrap(),
         name,
         VpiSystf {
             calltf: 0,
@@ -231,8 +231,8 @@ pub(super) fn user_systf_of_call(refh: *mut c_void) -> *mut c_void {
     };
     let h = h.as_ref();
     if h.kind != VpiKind::SysTfCall
-        || !try_active_sim("vpi_handle(vpiUserSystf)", |sim| {
-            sim.vpi_systf_registered(&h.name)
+        || !with_vpi_systfs("vpi_handle(vpiUserSystf)", |state| {
+            state.entries.contains_key(&h.name)
         })
         .unwrap_or(false)
     {
@@ -269,8 +269,8 @@ pub extern "C" fn vpi_put_userdata(obj: *mut c_void, userdata: *mut c_void) -> c
     let Some(site) = systf_call_site(obj, "vpi_put_userdata") else {
         return 0;
     };
-    try_active_sim("vpi_put_userdata", |sim| {
-        match sim.vpi_systfs.sites.sites.get_mut(site) {
+    with_vpi_systfs("vpi_put_userdata", |state| {
+        match state.sites.sites.get_mut(site) {
             Some(s) => {
                 s.userdata = userdata as usize;
                 1
@@ -288,9 +288,8 @@ pub extern "C" fn vpi_get_userdata(obj: *mut c_void) -> *mut c_void {
     let Some(site) = systf_call_site(obj, "vpi_get_userdata") else {
         return std::ptr::null_mut();
     };
-    try_active_sim("vpi_get_userdata", |sim| {
-        sim.vpi_systfs
-            .sites
+    with_vpi_systfs("vpi_get_userdata", |state| {
+        state.sites
             .sites
             .get(site)
             .map_or(std::ptr::null_mut(), |s| s.userdata as *mut c_void)
@@ -322,10 +321,9 @@ pub unsafe extern "C" fn vpi_get_systf_info(obj: *mut c_void, data: *mut s_vpi_s
             return;
         }
     };
-    let Some((entry, tfname)) = try_active_sim("vpi_get_systf_info", |sim| {
-        let entry = sim.vpi_systfs.entries.get(&name).copied()?;
-        let tfname = sim
-            .vpi_systfs
+    let Some((entry, tfname)) = with_vpi_systfs("vpi_get_systf_info", |state| {
+        let entry = state.entries.get(&name).copied()?;
+        let tfname = state
             .registered
             .iter()
             .find(|(n, _)| *n == name)
@@ -339,14 +337,17 @@ pub unsafe extern "C" fn vpi_get_systf_info(obj: *mut c_void, data: *mut s_vpi_s
         );
         return;
     };
-    let d = unsafe { &mut *data };
-    d.type_ = entry.tf_type;
-    d.sysfunctype = entry.func_type;
-    d.tfname = tfname;
-    d.calltf = entry.calltf as *mut c_void;
-    d.compiletf = entry.compiletf as *mut c_void;
-    d.sizetf = entry.sizetf as *mut c_void;
-    d.user_data = entry.user_data as *mut libc::c_char;
+    unsafe {
+        data.write(s_vpi_systf_data {
+            type_: entry.tf_type,
+            sysfunctype: entry.func_type,
+            tfname,
+            calltf: entry.calltf as *mut c_void,
+            compiletf: entry.compiletf as *mut c_void,
+            sizetf: entry.sizetf as *mut c_void,
+            user_data: entry.user_data as *mut libc::c_char,
+        });
+    }
 }
 
 /// `vpi_iterate` for the relations this module adds: `vpiUserSystf` (from
@@ -363,9 +364,9 @@ pub(super) fn iterate_extra(type_: c_int, refh: *mut c_void) -> Option<*mut c_vo
                 return Some(std::ptr::null_mut());
             }
             Some(
-                try_active_sim("vpi_iterate(vpiUserSystf)", |sim| {
+                with_vpi_systfs("vpi_iterate(vpiUserSystf)", |state| {
                     vpi_make_iterator(
-                        sim.vpi_systfs
+                        state
                             .registered
                             .iter()
                             .map(|(name, _)| user_systf_handle(name))
@@ -555,10 +556,14 @@ pub(super) fn get_property(property: c_int, h: &VpiHandle) -> Option<c_int> {
 /// The value of a signal or a packed-arena memory word; `None` for an id
 /// that is neither.
 pub(super) fn cell_value(sim: &Simulator, id: usize) -> Option<Value> {
+    stored_cell_value(&sim.signal_table, &sim.packed, id)
+}
+
+pub(super) fn stored_cell_value(signals: &[Value], packed: &PackedMem, id: usize) -> Option<Value> {
     if is_packed_id(id) {
-        sim.packed.locate(id).is_some().then(|| sim.packed.read(id))
+        packed.locate(id).is_some().then(|| packed.read(id))
     } else {
-        sim.signal_table.get(id).cloned()
+        signals.get(id).cloned()
     }
 }
 
@@ -1106,14 +1111,7 @@ pub(super) fn decode_extra_put(
 /// §6.12.2 for `vpi_put_value`: an integral value put to a real object
 /// converts to real; a real put to an integral object rounds to an integer
 /// (without this the real's IEEE bits landed in the integral signal).
-pub(super) fn fit_put_value(
-    sim: &Simulator,
-    h: &VpiHandle,
-    value: Value,
-    w: u32,
-    is_signed: bool,
-) -> Value {
-    let dest_real = h.kind != VpiKind::Slice && cell_real(sim, h.signal_id);
+pub(super) fn fit_put_value(value: Value, w: u32, is_signed: bool, dest_real: bool) -> Value {
     if dest_real && !value.is_real {
         return Value::from_f64(if value.is_signed {
             value.to_i64().unwrap_or(0) as f64
@@ -1668,15 +1666,20 @@ pub extern "C" fn vpi_get_value_array(
         );
         return;
     }
-    let av = unsafe { &mut *arrayvalue_p };
     let result = (|| -> Result<(), String> {
         let h = vpi_lookup(obj).ok_or_else(|| "null handle".to_string())?;
         let h = h.as_ref();
-        let format = av.format as c_int;
-        let user_alloc = av.flags & vc::USER_ALLOC_FLAG != 0;
-        if user_alloc && av.value.is_null() {
-            return Err("vpiUserAllocFlag with a null value buffer".into());
-        }
+        let format = unsafe { std::ptr::addr_of!((*arrayvalue_p).format).read_unaligned() } as c_int;
+        let flags = unsafe { std::ptr::addr_of!((*arrayvalue_p).flags).read_unaligned() };
+        let user_buffer = if flags & vc::USER_ALLOC_FLAG != 0 {
+            let dst = unsafe { std::ptr::addr_of!((*arrayvalue_p).value).read_unaligned() };
+            if dst.is_null() {
+                return Err("vpiUserAllocFlag with a null value buffer".into());
+            }
+            Some(dst.cast::<u8>())
+        } else {
+            None
+        };
         let fill = try_active_sim("vpi_get_value_array", |sim| -> Result<Vec<u8>, String> {
             let (_, ids, kind, w) = array_section(sim, h, index_p, num)?;
             if !array_format_ok(format, kind, false) {
@@ -1699,24 +1702,26 @@ pub extern "C" fn vpi_get_value_array(
             Ok(out)
         })
         .ok_or_else(|| "no active simulator".to_string())??;
-        let dst = if user_alloc {
-            av.value as *mut u8
-        } else {
+        let dst = user_buffer.unwrap_or_else(|| {
             ARRAY_SCRATCH.with(|c| {
                 let mut buf = c.borrow_mut();
                 buf.clear();
                 buf.resize(fill.len().div_ceil(8).max(1), 0);
                 buf.as_mut_ptr() as *mut u8
             })
-        };
+        });
         unsafe { std::ptr::copy_nonoverlapping(fill.as_ptr(), dst, fill.len()) };
-        av.value = dst as *mut c_void;
+        unsafe {
+            std::ptr::addr_of_mut!((*arrayvalue_p).value).write_unaligned(dst.cast::<c_void>());
+        }
         Ok(())
     })();
     if let Err(msg) = result {
         vpi_error(vpi::ERROR, format!("vpi_get_value_array: {}", msg));
         // §38.16: a NULL value pointer is how the caller learns of the error.
-        av.value = std::ptr::null_mut();
+        unsafe {
+            std::ptr::addr_of_mut!((*arrayvalue_p).value).write_unaligned(std::ptr::null_mut());
+        }
     }
 }
 
@@ -1737,13 +1742,16 @@ fn encode_array_elem(v: &Value, format: c_int, dst: &mut [u8]) {
         vc::SHORT_REAL_VAL => dst.copy_from_slice(&(v.to_f64() as f32).to_ne_bytes()),
         vpi::TIME_VAL => {
             let t = v.to_u64().unwrap_or(0);
-            let tv = s_vpi_time {
-                type_: vpi::SIM_TIME,
-                high: (t >> 32) as u32,
-                low: t as u32,
-                real: t as f64,
-            };
-            unsafe { std::ptr::write_unaligned(dst.as_mut_ptr() as *mut s_vpi_time, tv) };
+            // This slot is a byte buffer. Write the C fields without
+            // replacing its initialized padding with struct padding.
+            let type_ = std::mem::offset_of!(s_vpi_time, type_);
+            let high = std::mem::offset_of!(s_vpi_time, high);
+            let low = std::mem::offset_of!(s_vpi_time, low);
+            let real = std::mem::offset_of!(s_vpi_time, real);
+            dst[type_..type_ + 4].copy_from_slice(&vpi::SIM_TIME.to_ne_bytes());
+            dst[high..high + 4].copy_from_slice(&((t >> 32) as u32).to_ne_bytes());
+            dst[low..low + 4].copy_from_slice(&(t as u32).to_ne_bytes());
+            dst[real..real + 8].copy_from_slice(&(t as f64).to_ne_bytes());
         }
         vpi::VECTOR_VAL => {
             let mut words: Vec<s_vpi_vecval> = Vec::new();
@@ -1804,6 +1812,32 @@ fn decode_array_elem(src: &[u8], format: c_int, w: u32, is_signed: bool, two_sta
     }
 }
 
+/// Snapshot a TIME_VAL array without reading inactive C fields or padding.
+///
+/// SAFETY: `src` covers `size` bytes of time slots, with the high and low
+/// words initialized in each slot. The caller checks the buffer size.
+unsafe fn snapshot_time_slots(src: *const u8, size: usize) -> Vec<u8> {
+    let mut copy = vec![0; size];
+    let stride = std::mem::size_of::<s_vpi_time>();
+    for (slot, dest) in copy.chunks_exact_mut(stride).enumerate() {
+        for offset in [
+            std::mem::offset_of!(s_vpi_time, high),
+            std::mem::offset_of!(s_vpi_time, low),
+        ] {
+            // The two words are initialized even when the rest of the
+            // caller's s_vpi_time slot is not.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    src.add(slot * stride + offset),
+                    dest.as_mut_ptr().add(offset),
+                    std::mem::size_of::<u32>(),
+                );
+            }
+        }
+    }
+    copy
+}
+
 /// §38.35: write `num` consecutive elements of a static unpacked array.
 #[unsafe(no_mangle)]
 pub extern "C" fn vpi_put_value_array(
@@ -1833,6 +1867,7 @@ pub extern "C" fn vpi_put_value_array(
         let one_value = av.flags & vc::ONE_VALUE != 0;
         let quiet = av.flags & vc::PROPAGATE_OFF != 0;
         try_active_sim("vpi_put_value_array", |sim| -> Result<(), String> {
+            sim.vpi_drain_worker_cb_requests();
             // §38.35 permits only variable and net arrays.
             if vpi_model::handle_is_param(sim, h) {
                 return Err("parameter arrays cannot be written".into());
@@ -1852,7 +1887,11 @@ pub extern "C" fn vpi_put_value_array(
                 .ok_or_else(|| "value array buffer size overflow".to_string())?;
             // Copy out of `av.value` before `deposit()` can fire synchronous
             // C `cbValueChange` callbacks that may mutate the caller's buffer.
-            let src = unsafe { std::slice::from_raw_parts(av.value as *const u8, total) }.to_vec();
+            let src = if format == vpi::TIME_VAL {
+                unsafe { snapshot_time_slots(av.value.cast(), total) }
+            } else {
+                unsafe { std::slice::from_raw_parts(av.value.cast::<u8>(), total) }.to_vec()
+            };
             let real = matches!(kind, ElemKind::Real | ElemKind::ShortReal);
             for (k, &id) in ids.iter().enumerate() {
                 let slot = if one_value { 0 } else { k };
@@ -2310,6 +2349,11 @@ fn delay_call(
     if d.no_of_delays <= 0 {
         return Err(format!("no_of_delays {}", d.no_of_delays));
     }
+    if (d.no_of_delays as usize)
+        > isize::MAX as usize / std::mem::size_of::<s_vpi_time>() / slots_per_delay(d)
+    {
+        return Err("delay array size overflow".into());
+    }
     if d.time_type != vpi::SIM_TIME && d.time_type != vpi::SCALED_REAL_TIME {
         return Err("time_type must be vpiSimTime or vpiScaledRealTime".into());
     }
@@ -2344,11 +2388,11 @@ pub extern "C" fn vpi_get_delays(obj: *mut c_void, delay_p: *mut s_vpi_delay) {
         let n = d.no_of_delays as usize;
         let vals = read_delays(sim, &o, n)?;
         let per = slots_per_delay(d);
-        let da = unsafe { std::slice::from_raw_parts_mut(d.da, n * per) };
         for (k, &v) in vals.iter().enumerate() {
             let t = ticks_to_time(v, d.time_type, unit, tick_s);
-            for s in &mut da[k * per..(k + 1) * per] {
-                *s = t;
+            for slot in k * per..(k + 1) * per {
+                // `vpi_get_delays` is allowed to initialize the array.
+                unsafe { d.da.add(slot).write_unaligned(t) };
             }
         }
         Ok(())
@@ -2378,8 +2422,8 @@ pub extern "C" fn vpi_put_delays(obj: *mut c_void, delay_p: *mut s_vpi_delay) {
     let r = try_active_sim("vpi_put_delays", |sim| -> Result<(), String> {
         let (o, unit, tick_s) = delay_call(sim, obj, d)?;
         let n = d.no_of_delays as usize;
+        let current = read_delays(sim, &o, n)?;
         let per = slots_per_delay(d);
-        let da = unsafe { std::slice::from_raw_parts(d.da, n * per) };
         // Which of min/typ/max the simulation runs with.
         let pick = match sim.sdf_select {
             Some(crate::compiler::sdf::DelaySelect::Min) => 0,
@@ -2389,8 +2433,11 @@ pub extern "C" fn vpi_put_delays(obj: *mut c_void, delay_p: *mut s_vpi_delay) {
         let mtm = d.mtm_flag != 0;
         let mut vals = Vec::with_capacity(n);
         for k in 0..n {
-            let slot = &da[k * per..(k + 1) * per];
-            let at = |i: usize| time_to_ticks(&slot[i], d.time_type, unit, tick_s);
+            let at = |i: usize| {
+                let slot = unsafe { d.da.add(k * per + i) };
+                let time = unsafe { s_vpi_time::read_payload(slot, d.time_type) };
+                time_to_ticks(&time, d.time_type, unit, tick_s)
+            };
             let delay = if mtm { at(pick) } else { at(0) };
             if d.pulsere_flag != 0 {
                 let (reject, error) = if mtm {
@@ -2409,13 +2456,9 @@ pub extern "C" fn vpi_put_delays(obj: *mut c_void, delay_p: *mut s_vpi_delay) {
             vals.push(delay);
         }
         if d.append_flag != 0 {
-            let cur = read_delays(sim, &o, n)?;
-            for (v, c) in vals.iter_mut().zip(cur) {
-                *v += c;
+            for (v, c) in vals.iter_mut().zip(current) {
+                *v = v.checked_add(c).ok_or("appended delay is out of range")?;
             }
-        } else {
-            // Validate the count against the object before writing.
-            read_delays(sim, &o, n)?;
         }
         write_delays(sim, &o, &vals)
     });
@@ -2543,7 +2586,9 @@ mod tests {
             std::ptr::addr_of_mut!((*base).high).write_unaligned(0x1234_5678);
             std::ptr::addr_of_mut!((*base).low).write_unaligned(0x9abc_def0);
         }
-        let v = decode_array_elem(&raw, vpi::TIME_VAL, 64, false, true);
+        let snapshot = unsafe { snapshot_time_slots(raw.as_ptr(), raw.len()) };
+        assert_eq!(&snapshot[..std::mem::size_of::<u32>()], &[0; 4]);
+        let v = decode_array_elem(&snapshot, vpi::TIME_VAL, 64, false, true);
         assert_eq!(v.to_u64(), Some(0x1234_5678_9abc_def0));
     }
 }

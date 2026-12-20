@@ -8,6 +8,13 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 ### Unreleased (Silimate fork)
 
+**Performance**
+
+* A member of a packed struct in an instance with parameters is laid out once
+  per variable (§7.2.1, §23.10). Interpreted code sized and copied the whole
+  struct type on every access, and with a class object alive evaluated the
+  value it selects from once more per member level.
+
 **Correctness**
 
 * A bare immediate assertion in a compiled block counts in its instance's

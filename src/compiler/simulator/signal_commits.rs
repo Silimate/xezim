@@ -2894,11 +2894,13 @@ impl Simulator {
 
     /// §23.3.3, §9.4.2: the time-0 update of input ports connected to a
     /// concatenation. The elaborator writes the actual into the instance, so
-    /// `@(a)` waits on the expression `{1'b1, k}`. Put the port's value before
-    /// the update back as the baseline of such terms in always procedures,
-    /// unless the sources have moved since. Returns whether any term was found.
+    /// `@(a)` waits on the expression `{1'b1, k}` and `@(a[i])` on a select of
+    /// it. Put the value before the update back as the baseline of such terms
+    /// in always procedures, unless the sources have moved since. Returns
+    /// whether any term changed.
     #[cold]
     fn rearm_time0_expr_ports(&mut self, ports: Vec<(String, Expression, Value, Value)>) -> bool {
+        use super::elaborate::for_each_sub_expr_mut;
         let top = format!("{}.", self.module.name);
         let mut by_inst: HashMap<&str, Vec<(crate::ast::Span, &Value)>> = HashMap::default();
         for (inst, actual, prev, cur) in &ports {
@@ -2908,6 +2910,7 @@ impl Simulator {
             }
         }
         let mut rearm: Vec<(u64, usize, usize, Value)> = Vec::new();
+        let mut waiting = Vec::new();
         for (wi, w) in self.event_waiters.iter_seq() {
             if w.is_clocking
                 || w.value_ctx.is_none()
@@ -2923,12 +2926,31 @@ impl Simulator {
                 continue;
             };
             for (k, s) in w.resolved_sensitivities.iter().enumerate() {
-                if let Some(e) = &s.value_of
-                    && s.iff.is_none()
-                    && let Some((_, prev)) = terms.iter().find(|(span, _)| *span == e.span)
-                {
-                    rearm.push((wi, k, s.signal_id, (*prev).clone()));
+                let Some(e) = s.value_of.as_deref().filter(|_| s.iff.is_none()) else {
+                    continue;
+                };
+                // `@(v[i])` selects from the actual: put the port's value
+                // before the update in its place.
+                let mut before = e.clone();
+                let mut found = false;
+                for_each_sub_expr_mut(&mut before, &mut |sub| {
+                    if let Some((_, prev)) = terms.iter().find(|(span, _)| *span == sub.span) {
+                        *sub = Self::literal_of(prev, sub.span);
+                        found = true;
+                    }
+                });
+                if found {
+                    let scope = w.value_ctx.as_ref().and_then(|c| c.scope.clone());
+                    waiting.push((wi, k, s.signal_id, scope, before, e.clone()));
                 }
+            }
+        }
+        for (wi, k, id, scope, before, now) in waiting {
+            let hint = self.name_resolve_hint.replace(scope);
+            let (prev, cur) = (self.eval_expr(&before), self.eval_expr(&now));
+            self.name_resolve_hint.replace(hint);
+            if prev != cur {
+                rearm.push((wi, k, id, prev));
             }
         }
         let found = !rearm.is_empty();

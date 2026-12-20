@@ -2373,7 +2373,8 @@ impl Simulator {
                     Self::rename_nested_shadowed(s, claims, enc, n, tag, depth + 1, scope, labels);
             };
         match &mut stmt.kind {
-            StatementKind::SeqBlock { stmts, name } => {
+            StatementKind::SeqBlock { stmts, name }
+            | StatementKind::ParBlock { stmts, name, .. } => {
                 let label_mark = labels.len();
                 if let Some(l) = name {
                     labels.push(l.name.clone());
@@ -2408,6 +2409,18 @@ impl Simulator {
                     // named-block path, after the instance path in an
                     // instance's process (unique per instance) — and an
                     // unnamed block's are salted.
+                    // A fork block's own variables (§9.3.2) are renamed the
+                    // same way, as those of a `begin` block.
+                    let fork = match &mut stmt.kind {
+                        StatementKind::ParBlock { stmts, name, .. } => {
+                            let block = StatementKind::SeqBlock {
+                                name: name.take(),
+                                stmts: std::mem::take(stmts),
+                            };
+                            Some(std::mem::replace(&mut stmt.kind, block))
+                        }
+                        _ => None,
+                    };
                     let label = match &mut stmt.kind {
                         StatementKind::SeqBlock { name: Some(l), .. } if labeled => {
                             let mut path = labels.join(".");
@@ -2431,16 +2444,17 @@ impl Simulator {
                     {
                         n.name = l;
                     }
-                }
-                labels.truncate(label_mark);
-            }
-            StatementKind::ParBlock { stmts, name, .. } => {
-                let label_mark = labels.len();
-                if let Some(l) = name {
-                    labels.push(l.name.clone());
-                }
-                for c in stmts.iter_mut() {
-                    walk(c, enclosing, labels, &mut any);
+                    if let Some(mut kind) = fork {
+                        if let (
+                            StatementKind::ParBlock { stmts, name, .. },
+                            StatementKind::SeqBlock { stmts: s, name: n },
+                        ) = (&mut kind, &mut stmt.kind)
+                        {
+                            *stmts = std::mem::take(s);
+                            *name = n.take();
+                        }
+                        stmt.kind = kind;
+                    }
                 }
                 labels.truncate(label_mark);
             }

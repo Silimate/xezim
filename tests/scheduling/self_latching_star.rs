@@ -193,3 +193,89 @@ fn the_level_parallel_settle_runs_the_block_again() {
         assert_eq!(got, HELD, "{mode}");
     }
 }
+
+/// A count that a write on only some paths, or of only some bits, comes before
+/// still carries over from the last run.
+#[test]
+fn a_count_behind_a_partial_write_steps_once() {
+    for (tag, first) in [
+        ("if", "if (off) n = 0;"),
+        ("one_branch", "if (off) n = 0; else x = 0;"),
+        ("case", "case (off) 1'b1: n = 0; endcase"),
+        ("bits", "n[7:6] = 0;"),
+    ] {
+        let body = format!(
+            "reg [7:0] aq = 8'h11, q, d, n = 0, t, x; reg off = 0; always @(posedge clk) aq <= d;
+  always @(*) begin {first} t = n + 1; n = t; d = w2 ? in : q; q = aq; end"
+        );
+        assert_eq!(
+            run(&format!("count_{tag}"), &body, "\"%0d\", n"),
+            ["2", "3", "4", "5", "6", "7"],
+            "{tag}"
+        );
+    }
+}
+
+/// A temporary that every path writes first carries nothing over.
+#[test]
+fn a_temporary_written_on_every_path_allows_the_second_run() {
+    for (tag, pick) in [
+        ("if", "if (w2) t = in; else t = q;"),
+        ("case", "case (w2) 1'b1: t = in; default: t = q; endcase"),
+    ] {
+        let body = format!(
+            "reg [7:0] aq = 8'h11, q, d, t; always @(posedge clk) aq <= d;
+  always @(*) begin {pick} d = t; q = aq; end"
+        );
+        assert_eq!(
+            run(&format!("temporary_{tag}"), &body, "\"%h %h\", aq, d"),
+            HELD,
+            "{tag}"
+        );
+    }
+}
+
+/// §20.2: the input values of a block's last run belong to a checkpoint. The
+/// clock after the save changes `aq` to the value it had when `$restart` ran.
+#[test]
+fn a_restart_goes_back_to_the_inputs_of_the_saved_run() {
+    let dir = std::env::temp_dir().join(format!("xezim_self_latch_restart_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = format!(
+        "{HEAD}  reg [7:0] aq = 8'h11, q, d; always @(posedge clk) aq <= d;
+  always @(*) begin d = w2 ? in : q; q = aq; end
+  integer f;
+  initial begin
+    for (k = 0; k < 6; k = k + 1) begin
+      #1 clk = 1;
+      #1 $display(\"R|%h %h\", aq, d);
+      clk = 0;
+      if (k == 3) #1 $save(\"s.ckpt\");
+      if (k == 4) begin
+        f = $fopen(\"again\", \"r\");
+        if (f == 0) begin
+          f = $fopen(\"again\", \"w\");
+          $fclose(f);
+          $restart(\"s.ckpt\");
+        end
+      end
+    end
+    $finish;
+  end
+endmodule
+"
+    );
+    std::fs::write(dir.join("tb.sv"), src).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_xezim"))
+        .current_dir(&dir)
+        .args(["--no-cache", "-s", "tb", "tb.sv"])
+        .output()
+        .expect("run xezim");
+    let text = String::from_utf8_lossy(&out.stdout);
+    let got: Vec<&str> = text.lines().filter_map(|l| l.strip_prefix("R|")).collect();
+    let mut expected = HELD.to_vec();
+    expected.insert(5, HELD[4]);
+    assert_eq!(got, expected, "{}", String::from_utf8_lossy(&out.stderr));
+    let _ = std::fs::remove_dir_all(&dir);
+}

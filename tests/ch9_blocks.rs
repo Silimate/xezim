@@ -380,9 +380,13 @@ fn disable_beside_unrelated_repeated_labels() {
         ("instance", "leaf b();"),
         ("generate", "if (1) begin : b initial begin : a #1; disable top.b.a; $display(\"R|no\"); end end"),
     ] {
+        let leaf = if tag == "instance" {
+            "module leaf; initial begin : a #1; disable top.b.a; $display(\"R|no\"); end endmodule"
+        } else {
+            ""
+        };
         let src = format!(
-            "module other; initial begin : a begin : a end end endmodule\n\
-             module leaf; initial begin : a #1; disable top.b.a; $display(\"R|no\"); end endmodule\n\
+            "module other; initial begin : a begin : a end end endmodule\n{leaf}\n\
              module top; other o();\n  {body}\n  initial #2 $display(\"R|end\");\nendmodule\n"
         );
         assert_eq!(trace(tag, &src), ["end"], "{tag}");

@@ -1000,18 +1000,18 @@ impl Simulator {
                             d.init.is_none()
                                 && (!d.dimensions.is_empty()
                                     || nba_names.contains(&d.name.name)
+                                    || rest.iter().any(|s| Self::stmt_suspends(s, tasks))
                                     || (matches!(
                                         data_type,
                                         DataType::IntegerAtom { .. }
                                             | DataType::IntegerVector { .. }
                                             | DataType::Real { .. }
                                     )
-                                        && (rest.iter().any(|s| Self::stmt_suspends(s, tasks))
-                                            || super::bytecode::BytecodeCompiler::static_local_carries(
-                                                &d.name.name,
-                                                Some(&*data_type),
-                                                rest,
-                                            ))))
+                                        && super::bytecode::BytecodeCompiler::static_local_carries(
+                                            &d.name.name,
+                                            Some(&*data_type),
+                                            rest,
+                                        )))
                         })
                     {
                         *lifetime = Some(crate::ast::types::Lifetime::Static);

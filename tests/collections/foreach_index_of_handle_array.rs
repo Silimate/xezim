@@ -16,21 +16,25 @@ module top;
     item s[3];
     function void fill; foreach (s[k]) s[k] = new(k); endfunction
     task slow; foreach (s[k]) begin #1 s[k] = new(k); end endtask
-    function void hidden; item k; k = new(9); foreach (s[k]) s[k] = new(k); show(k.n); endfunction
+    function void hidden;
+      item k, c; k = new(9);
+      foreach (s[k]) s[k] = new(k);
+      c = new k; show(c.n);
+    endfunction
     task hidden_slow;
-      item k; k = new(9);
+      item k, c; k = new(9);
       foreach (s[k]) begin #1 s[k] = new(k); end
-      show(k.n);
+      c = new k; show(c.n);
     endtask
     function void in_for;
-      item k; k = new(9);
+      item k, c; k = new(9);
       for (int k = 0; k < 3; k++) s[k] = new(k);
-      show(k.n);
+      c = new k; show(c.n);
     endfunction
     task in_for_slow;
-      item k; k = new(9);
+      item k, c; k = new(9);
       for (int k = 0; k < 3; k++) begin #1 s[k] = new(k); end
-      show(k.n);
+      c = new k; show(c.n);
     endtask
     function void show(int k); $display("T|%0d: %0d %0d %0d", k, s[0].n, s[1].n, s[2].n); endfunction
   endclass
@@ -114,13 +118,11 @@ fn a_hidden_handle_keeps_its_type_and_value() {
             let out = lines(&format!(
                 r#"begin
                   automatic item k = new(9);
-                  automatic item c;
                   {head} begin {wait} fixed[k] = new(k); end
-                  c = new k;
-                  $display("T|%0d %0d %0d %0d %0d", k.n, c.n, fixed[0].n, fixed[1].n, fixed[2].n);
+                  $display("T|%0d %0d %0d %0d", k.n, fixed[0].n, fixed[1].n, fixed[2].n);
                 end"#
             ));
-            assert_eq!(out, ["T|9 9 0 1 2"], "{head} {wait}");
+            assert_eq!(out, ["T|9 0 1 2"], "{head} {wait}");
         }
     }
 }
@@ -154,11 +156,10 @@ fn a_suspended_loop_leaves_another_process_alone() {
           end
           begin
             automatic item k = new(4);
-            automatic item c;
-            #3 c = new k;
-            $display("T|%0d", c.n);
+            #3 k.n++;
+            $display("T|%0d", k.n);
           end
         join"#,
     );
-    assert_eq!(out, ["T|4", "T|9 2"]);
+    assert_eq!(out, ["T|5", "T|9 2"]);
 }

@@ -1,0 +1,147 @@
+//! IEEE 1800-2023 §9.4.2.2, §4.4: an `@*` block that reads a variable and
+//! then overwrites it (`d = sel ? in : q; q = aq;`) depends on how often it
+//! runs. When `sel` follows the clock edge through logic, its change comes
+//! after `aq`'s and wakes the block again; that run reads the new `q`.
+
+use std::process::Command;
+
+const HEAD: &str =
+    "module ff #(parameter W = 8)(input clk, input [0:W-1] din, output [0:W-1] dout);
+  reg [0:W-1] int_dout;
+  always @(posedge clk) int_dout <= din;
+  assign dout = int_dout;
+endmodule
+module latch(input [7:0] in, input [7:0] aq, input s, output reg [7:0] d);
+  reg [7:0] q;
+  always @(*) begin d = s ? in : q; q = aq; end
+endmodule
+module tb;
+  reg clk = 0; integer k;
+  reg [7:0] in = 8'h40; reg s = 1, one = 1;
+  always @(posedge clk) begin s <= (k % 4) == 3; in <= in + 1; end
+  wire w1 = s & one, w2 = w1 & one, w3 = w2 & one;
+";
+
+/// Six clocks of `body`, printing `show` (a `$display` argument list).
+fn run(tag: &str, body: &str, show: &str) -> Vec<String> {
+    let src = format!(
+        "{HEAD}{body}
+  initial begin
+    for (k = 0; k < 6; k = k + 1) begin
+      #1 clk = 1;
+      #1 $display(\"R|\", {show});
+      clk = 0;
+    end
+    $finish;
+  end
+endmodule
+"
+    );
+    let dir = std::env::temp_dir().join(format!("xezim_self_latch_{tag}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("tb.sv"), src).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_xezim"))
+        .current_dir(&dir)
+        .args(["--no-cache", "-s", "tb", "tb.sv"])
+        .output()
+        .expect("run xezim");
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let _ = std::fs::remove_dir_all(&dir);
+    text.lines()
+        .filter_map(|l| l.strip_prefix("R|").map(str::to_string))
+        .collect()
+}
+
+/// `d` holds `aq` until the select is up again.
+const HELD: [&str; 6] = ["40 40", "40 40", "40 40", "40 44", "44 44", "44 44"];
+
+#[test]
+fn a_later_select_runs_the_block_again() {
+    let show = "\"%h %h\", aq, d";
+    for (tag, body) in [
+        (
+            "scalar",
+            "reg [7:0] aq = 8'h11, q, d; always @(posedge clk) aq <= d;
+  always @(*) begin d = w2 ? in : q; q = aq; end",
+        ),
+        (
+            "if",
+            "reg [7:0] aq = 8'h11, q, d; always @(posedge clk) aq <= d;
+  always @(*) begin if (w2) d = in; else d = q; if (one) q = aq; end",
+        ),
+        (
+            "case",
+            "reg [7:0] aq = 8'h11, q, d; always @(posedge clk) aq <= d;
+  always @(*) begin case (w3) 1'b1: d = in; default: d = q; endcase q = aq; end",
+        ),
+        (
+            "through_ports",
+            "wire [7:0] d, aq; ff f(clk, d, aq); latch l(in, aq, w3, d);",
+        ),
+        (
+            "array_element",
+            "wire [7:0] aq; reg [7:0] q[0:1], d; ff f(clk, d, aq);
+  always @(*) begin d = w2 ? in : q[1]; q[1] = aq; end",
+        ),
+    ] {
+        assert_eq!(run(tag, body, show), HELD, "{tag}");
+    }
+}
+
+/// The shape of a generated instruction buffer: each entry keeps its slice of
+/// one wide register.
+#[test]
+fn a_generated_buffer_holds_its_entries() {
+    let body = "wire [0:15] aq; reg [0:15] ad; ff #(16) f(clk, ad, aq);
+  reg [7:0] q[0:1], d[0:1]; genvar i;
+  generate for (i = 0; i < 2; i = i + 1) begin : g
+    always @(*) begin
+      if (i == 0) d[0] = w2 ? in : q[0];
+      if (i > 0) d[i] = w3 ? in + 1 : q[i];
+      ad[i*8:(i+1)*8-1] = d[i];
+      q[i] = aq[i*8:(i+1)*8-1];
+    end
+  end endgenerate";
+    assert_eq!(
+        run("buffer", body, "\"%h %h %h\", aq, d[0], d[1]"),
+        [
+            "4041 40 41",
+            "4041 40 41",
+            "4041 40 41",
+            "4041 44 45",
+            "4445 44 45",
+            "4445 44 45"
+        ]
+    );
+}
+
+/// With nothing arriving after the overwritten variable's source, the block
+/// runs once and its own write doesn't wake it.
+#[test]
+fn a_single_wake_keeps_the_old_value() {
+    let lag = "reg [7:0] p = 1, b = 0, c = 0; always @(posedge clk) p <= p + 1;
+  always @(*) begin c = b; b = p; end";
+    assert_eq!(
+        run("lag", lag, "\"%0d %0d\", p, c"),
+        ["2 0", "3 2", "4 3", "5 4", "6 5", "7 6"]
+    );
+    let late_source = "reg [7:0] r = 1, q = 0, d; always @(posedge clk) r <= r + 1;
+  wire [7:0] x1 = r ^ {8{one}}, x2 = x1 ^ {8{one}}, aq = x2 + 8'd0;
+  always @(*) begin d = q + w1; q = aq; end";
+    assert_eq!(
+        run("late_source", late_source, "\"%0d %0d\", aq, d"),
+        ["2 1", "3 2", "4 3", "5 5", "6 5", "7 6"]
+    );
+}
+
+/// A count through a temporary advances once per change of its input.
+#[test]
+fn a_count_through_a_temporary_runs_once() {
+    let body = "reg [7:0] q = 0, t, p = 0; always @(posedge clk) p <= p + 1;
+  always @(p) begin t = q + 1; q = t; end";
+    assert_eq!(
+        run("count", body, "\"%0d\", q"),
+        ["1", "2", "3", "4", "5", "6"]
+    );
+}

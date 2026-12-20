@@ -4010,16 +4010,6 @@ impl Simulator {
     /// close this call's sync frame. Called before `local_stack` is popped.
     pub(super) fn sync_static_locals(&mut self) {
         if let Some((name, syncs)) = self.static_local_syncs.pop() {
-            // The nearest open call of the same subroutine, as a distance from
-            // the frame about to be popped: its copies are out of date.
-            let outer = self
-                .static_local_syncs
-                .iter()
-                .rposition(|(n, _)| *n == name)
-                .map(|i| self.static_local_syncs.len() - i);
-            if self.sync_name_pool.len() < 64 {
-                self.sync_name_pool.push(name);
-            }
             for (local_name, key) in syncs {
                 // Live-sourced statics keep `static_local_vars` authoritative
                 // (literal write-through + read-through); writing back the
@@ -4029,6 +4019,15 @@ impl Simulator {
                     continue;
                 }
                 if let Some(v) = self.frame_get(&local_name).cloned() {
+                    // The nearest open call that shares the variable, as a
+                    // distance from the frame about to be popped: its copy is
+                    // out of date. The shared cell tells it from a variable
+                    // of a same-named method in another class.
+                    let calls = &self.static_local_syncs;
+                    let outer = calls
+                        .iter()
+                        .rposition(|(n, s)| *n == name && s.iter().any(|(_, k)| *k == key))
+                        .map(|i| calls.len() - i);
                     let depth = self.local_stack.len();
                     if let Some(copy) = outer
                         .and_then(|up| depth.checked_sub(1 + up))
@@ -4039,6 +4038,9 @@ impl Simulator {
                     }
                     self.static_local_vars.insert(key, v);
                 }
+            }
+            if self.sync_name_pool.len() < 64 {
+                self.sync_name_pool.push(name);
             }
         }
     }

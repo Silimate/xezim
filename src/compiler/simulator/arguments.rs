@@ -3966,9 +3966,11 @@ impl Simulator {
     /// §6.21: bring the frame copies of the open calls' `static` locals and
     /// their shared cells together where the process stops (`park`) or goes on:
     /// another activation may read or write the variable in between. A string
-    /// is stored on the way out, as its writes reach the frame copy alone.
+    /// is stored on the way out, as its writes reach the frame copy alone: the
+    /// innermost copy, where a subroutine called itself.
     pub(super) fn sync_static_frames(&mut self, park: bool) {
         let depth = self.local_stack.len();
+        let mut stored: Vec<&str> = Vec::new();
         let calls = self.static_local_syncs.iter().rev();
         for (i, ((_, syncs), frame)) in calls.zip(self.local_stack.iter_mut().rev()).enumerate() {
             // See `static_cell_sync`: a compiled method's register is newer.
@@ -3978,9 +3980,11 @@ impl Simulator {
                     continue;
                 };
                 if park {
-                    if !self.static_local_keys.contains(key)
-                        && self.static_local_vars.get(key) != Some(copy)
-                    {
+                    if self.static_local_keys.contains(key) || stored.contains(&key.as_str()) {
+                        continue;
+                    }
+                    stored.push(key);
+                    if self.static_local_vars.get(key) != Some(copy) {
                         self.static_local_vars.insert(key.clone(), copy.clone());
                     }
                 } else if !fallback
@@ -4006,6 +4010,13 @@ impl Simulator {
     /// close this call's sync frame. Called before `local_stack` is popped.
     pub(super) fn sync_static_locals(&mut self) {
         if let Some((name, syncs)) = self.static_local_syncs.pop() {
+            // The nearest open call of the same subroutine, as a distance from
+            // the frame about to be popped: its copies are out of date.
+            let outer = self
+                .static_local_syncs
+                .iter()
+                .rposition(|(n, _)| *n == name)
+                .map(|i| self.static_local_syncs.len() - i);
             if self.sync_name_pool.len() < 64 {
                 self.sync_name_pool.push(name);
             }
@@ -4017,8 +4028,16 @@ impl Simulator {
                 if self.static_local_names.contains(&local_name) {
                     continue;
                 }
-                if let Some(v) = self.frame_get(&local_name) {
-                    self.static_local_vars.insert(key, v.clone());
+                if let Some(v) = self.frame_get(&local_name).cloned() {
+                    let depth = self.local_stack.len();
+                    if let Some(copy) = outer
+                        .and_then(|up| depth.checked_sub(1 + up))
+                        .and_then(|i| self.local_stack.get_mut(i))
+                        .filter(|f| f.contains_key(&local_name))
+                    {
+                        copy.make_mut().insert(local_name, v.clone());
+                    }
+                    self.static_local_vars.insert(key, v);
                 }
             }
         }

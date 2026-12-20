@@ -294,6 +294,7 @@ pub fn lint_design(defs: &[&SourceDefinition], elab: &ElaboratedModule) -> LintR
     check_nettype_partial_drivers(defs, elab, &mut errs);
     check_named_block_refs(defs, &mut errs);
     check_disable_targets(defs, &mut errs);
+    check_disable_of_repeated_label(defs, &mut errs);
     check_forward_typedefs(defs, elab, &mut errs);
     check_unspecialized_class_scopes(defs, &mut errs);
     check_process_restrictions(defs, &global, &mut errs);
@@ -3519,6 +3520,126 @@ fn check_disable_targets(defs: &[&SourceDefinition], errs: &mut Vec<String>) {
     }
 }
 
+/// §9.6.2, §23.8: a `disable` is matched to a running block by its label
+/// alone, so where a process nests a block in another of the same label
+/// (`begin : a begin : a`) a `disable` that may mean either is refused: it
+/// would end the wrong one. `disable a` in a block `a` that holds no other
+/// `a` can only mean that block.
+fn check_disable_of_repeated_label(defs: &[&SourceDefinition], errs: &mut Vec<String>) {
+    fn label(s: &Statement) -> Option<(&str, &[Statement])> {
+        match &s.kind {
+            StatementKind::SeqBlock { name: Some(n), stmts }
+            | StatementKind::ParBlock { name: Some(n), stmts, .. } => Some((&n.name, stmts)),
+            _ => None,
+        }
+    }
+    fn holds(stmts: &[Statement], name: &str) -> bool {
+        let mut found = false;
+        for s in stmts {
+            for_each_stmt(s, &mut |s| found |= label(s).is_some_and(|(n, _)| n == name));
+        }
+        found
+    }
+    fn bodies<'a>(items: &'a [ModuleItem], out: &mut Vec<&'a Statement>) {
+        for it in items {
+            match it {
+                ModuleItem::InitialConstruct(i) => out.push(&i.stmt),
+                ModuleItem::AlwaysConstruct(a) => out.push(&a.stmt),
+                ModuleItem::FinalConstruct(f) => out.push(&f.stmt),
+                ModuleItem::FunctionDeclaration(f) => out.extend(f.items.iter()),
+                ModuleItem::TaskDeclaration(t) => out.extend(t.items.iter()),
+                ModuleItem::GenerateRegion(g) => bodies(&g.items, out),
+                ModuleItem::GenerateIf(g) => g.branches.iter().for_each(|(_, b)| bodies(b, out)),
+                ModuleItem::GenerateFor(g) => bodies(&g.items, out),
+                ModuleItem::GenerateCase(g) => g.arms.iter().for_each(|a| bodies(&a.items, out)),
+                _ => {}
+            }
+        }
+    }
+    let units: Vec<&[ModuleItem]> = defs
+        .iter()
+        .filter_map(|def| match def {
+            SourceDefinition::Module(m) => Some(m.items.as_slice()),
+            SourceDefinition::Interface(m) => Some(m.items.as_slice()),
+            SourceDefinition::Program(m) => Some(m.items.as_slice()),
+            _ => None,
+        })
+        .collect();
+    // The labels a process of each definition repeats.
+    let repeated: Vec<HashSet<String>> = units
+        .iter()
+        .map(|items| {
+            let mut out = HashSet::new();
+            for it in *items {
+                let st = match it {
+                    ModuleItem::InitialConstruct(i) => &i.stmt,
+                    ModuleItem::AlwaysConstruct(a) => &a.stmt,
+                    ModuleItem::FinalConstruct(f) => &f.stmt,
+                    _ => continue,
+                };
+                for_each_stmt(st, &mut |s| {
+                    if let Some((n, stmts)) = label(s)
+                        && holds(stmts, n)
+                    {
+                        out.insert(n.to_string());
+                    }
+                });
+            }
+            out
+        })
+        .collect();
+    if repeated.iter().all(HashSet::is_empty) {
+        return;
+    }
+    for (items, own) in units.iter().zip(&repeated) {
+        let mut stmts = Vec::new();
+        bodies(items, &mut stmts);
+        // The `disable a` statements of a block `a` that holds no other `a`.
+        let mut clear: HashSet<usize> = HashSet::new();
+        for st in &stmts {
+            for_each_stmt(st, &mut |s| {
+                let Some((n, inner)) = label(s).filter(|(n, inner)| !holds(inner, n)) else {
+                    return;
+                };
+                for s in inner {
+                    for_each_stmt(s, &mut |s| {
+                        if let StatementKind::Disable(h) = &s.kind
+                            && h.root.is_none()
+                            && h.path.len() == 1
+                            && h.path[0].name.name == n
+                        {
+                            clear.insert(std::ptr::from_ref(s) as usize);
+                        }
+                    });
+                }
+            });
+        }
+        for st in &stmts {
+            for_each_stmt(st, &mut |s| {
+                let StatementKind::Disable(h) = &s.kind else {
+                    return;
+                };
+                let name = xezim_core::ast::stmt::disable_name(h);
+                // A path may lead to a block of any definition.
+                let ambiguous = if h.path.len() == 1 {
+                    own.contains(name)
+                } else {
+                    repeated.iter().any(|r| r.contains(name))
+                };
+                if ambiguous && !clear.contains(&(std::ptr::from_ref(s) as usize)) {
+                    let msg = format!(
+                        "`disable` of '{name}' is not supported here: a block of that label \
+                         holds another one (IEEE 1800-2023 §9.6.2, §23.8)"
+                    );
+                    if !errs.contains(&msg) {
+                        errs.push(msg);
+                    }
+                }
+            });
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // §24.3 — constructs illegal inside a program block.
 // ---------------------------------------------------------------------------
@@ -5856,6 +5977,16 @@ fn check_proc_block_name_collisions(items: &[ModuleItem], errs: &mut Vec<String>
                     }
                     visible.insert(d.name.name.clone());
                 }
+            }
+            StatementKind::Typedef(td) => {
+                if labels.contains(&td.name.name) {
+                    errs.push(format!(
+                        "'{}' already exists; must not be redefined as a named block \
+                         (§3.13, §9.3.1)",
+                        td.name.name
+                    ));
+                }
+                visible.insert(td.name.name.clone());
             }
             StatementKind::If {
                 then_stmt,

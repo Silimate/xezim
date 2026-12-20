@@ -10,6 +10,10 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* A property's local variable keeps its value through `until`, whose second and
+  later clocks read an empty one, and `$past` in a match item reads the previous
+  clock even when nothing else in the property samples that signal (§16.10,
+  §16.12.12, §16.9.3).
 * A bare immediate assertion in a compiled block counts in its instance's
   `assertion_instances` entry again (§16.14.3). Upstream's `AssertImm`
   lowering tallied only the summed `assertions` entry.

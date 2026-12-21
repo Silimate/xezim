@@ -218,3 +218,65 @@ endmodule
         "output={text:?}"
     );
 }
+
+/// A packed member only the formal's struct has (`extra`, `logic [3:0][7:0]`)
+/// registers `row.extra` keys no cached declaration of the caller's `row`
+/// holds, so only the keys the formal noted tell the swap to clear them. The
+/// caller's selects stay its own, and once the deeper frame's return has
+/// installed the caller's local again, no `row.extra` entry is left.
+#[test]
+fn struct_formal_only_member_leaves_no_entries_after_the_swap() {
+    let src = r#"
+package only_pkg;
+  typedef struct {
+    logic [1:0][3:0] m;
+    int tag;
+  } a_t;
+  typedef struct {
+    logic [1:0][3:0] m;
+    logic [3:0][7:0] extra;
+  } b_t;
+  class c;
+    virtual function int f(b_t row);
+      return row.extra[1];
+    endfunction
+    function string walk(int depth);
+      a_t row;
+      b_t tmp;
+      string s;
+      row.m = 8'hA5;
+      row.tag = depth;
+      tmp.m = 0;
+      tmp.extra = 32'h12345678;
+      s = $sformatf("d%0d f=%h m1=%h m0=%h", depth, f(tmp), row.m[1], row.m[0]);
+      if (depth < 1) s = {s, "\n", walk(depth + 1)};
+      s = {s, $sformatf("\nd%0d after m1=%h m0=%h tag=%0d", depth, row.m[1], row.m[0], row.tag)};
+      return s;
+    endfunction
+  endclass
+endpackage
+module top;
+  import only_pkg::*;
+  initial begin
+    c o = new;
+    $display("%s", o.walk(0));
+    $finish;
+  end
+endmodule
+"#;
+    let sim = xezim::simulate(src, 1000).expect("simulate failed");
+    let msgs: Vec<&str> = sim.output.iter().map(|o| o.message.as_str()).collect();
+    let text = msgs.join("\n");
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(
+        lines,
+        [
+            "d0 f=00000056 m1=a m0=5",
+            "d1 f=00000056 m1=a m0=5",
+            "d1 after m1=a m0=5 tag=1",
+            "d0 after m1=a m0=5 tag=0",
+        ],
+        "output={text:?}"
+    );
+    assert_eq!(sim.packed_member_meta_keys("row"), ["row.m"]);
+}

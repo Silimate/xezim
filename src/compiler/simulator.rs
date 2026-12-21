@@ -3934,7 +3934,7 @@ pub struct Simulator {
     /// (`reapply_local_meta`, `[PROF] local_meta_reapplies`), the displaced
     /// declarations installed again (`[PROF] local_meta_swaps`), and the
     /// captures that scanned the tables for a struct local's `name.member`
-    /// keys (`[PROF] local_meta_scans`, one per declaration at most).
+    /// keys, a swap's included (`[PROF] local_meta_scans`).
     local_meta_reapplies: u64,
     local_meta_swaps: u64,
     local_meta_scans: u64,

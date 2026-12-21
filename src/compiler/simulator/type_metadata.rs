@@ -257,11 +257,15 @@ impl Simulator {
     /// declaration scans the tables for them; a later one (`known`, the same
     /// declaration's last capture) reads just the keys that one found, so a
     /// swap costs the local's own entries, not the size of the tables (#943).
-    fn capture_local_meta(&self, name: &str, known: Option<&LocalMeta>) -> LocalMeta {
-        let m = &self.module;
-        let members =
-            m.struct_members.contains_key(name) || m.packed_struct_fields.contains_key(name);
+    /// Every capture that scans is counted in `local_meta_scans`.
+    fn capture_local_meta(&mut self, name: &str, known: Option<&LocalMeta>) -> LocalMeta {
+        let members = self.module.struct_members.contains_key(name)
+            || self.module.packed_struct_fields.contains_key(name);
         let known = known.filter(|k| k.members == members);
+        if members && known.is_none() {
+            self.local_meta_scans += 1;
+        }
+        let m = &self.module;
         let pfx = format!("{name}.");
         fn pick_name_map<V: Clone, W>(
             map: &xezim_core::shared_names::SharedNameMap<V>,
@@ -457,9 +461,6 @@ impl Simulator {
         let at = list.iter().position(|(o, _)| *o == origin);
         let known = at.map(|i| std::mem::take(&mut list[i].1));
         let meta = self.capture_local_meta(name, known.as_ref());
-        if meta.members && known.is_none_or(|k| k.members != meta.members) {
-            self.local_meta_scans += 1;
-        }
         let list = self
             .local_meta_cache
             .get_mut(name)

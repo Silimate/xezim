@@ -103,3 +103,75 @@ fn foreach_key_type_through_member_chain() {
     ];
     assert_eq!(got, want);
 }
+
+const SHADOW_SRC: &str = r#"
+module tb;
+  typedef enum logic [7:0] { ADD, SUB, XOR, OR_OP } fu_op_e;
+  typedef enum { MemROM, MemSRAM, MemDRAM } mem_e;
+
+  class key_c;
+    int id;
+  endclass
+  class other_c;
+    int id;
+  endclass
+
+  class cfg_c;
+    string files[mem_e];
+    bit seen[key_c];
+  endclass
+
+  class user_c;
+    cfg_c cfg;
+    function void show(key_c kh);
+      // Same name as cfg's property, another key type.
+      int files[fu_op_e];
+      files[XOR] = 1;
+      foreach (cfg.files[k]) $display("T|cfg.files %0d %s", k, k.name());
+      foreach (files[k]) $display("T|local files %0d %s", k, k.name());
+      foreach (cfg.seen[o]) $display("T|cfg.seen typename %0d", $typename(o) == $typename(kh));
+    endfunction
+  endclass
+
+  // Same name as cfg's property, another key type.
+  bit seen[other_c];
+
+  initial begin
+    user_c u = new;
+    key_c kh = new;
+    other_c oh = new;
+    u.cfg = new;
+    u.cfg.files[MemROM] = "rom";
+    u.cfg.files[MemDRAM] = "dram";
+    u.cfg.seen[kh] = 1;
+    seen[oh] = 1;
+    u.show(kh);
+    foreach (u.cfg.seen[o]) $display("T|u.cfg.seen typename %0d", $typename(o) == $typename(kh));
+    foreach (seen[o]) $display("T|module seen typename %0d", $typename(o) == $typename(oh));
+  end
+endmodule
+"#;
+
+/// A local or module-scope array named like the property does not lend the
+/// loop variable its key type: `foreach (cfg.files[k])` takes the type
+/// `cfg`'s class declares for `files` (§12.7.3), while the same-named array
+/// keeps its own, for an enum key and a class key alike.
+#[test]
+fn foreach_key_type_ignores_same_named_local() {
+    let sim = simulate(SHADOW_SRC, 10).expect("simulate failed");
+    let got: Vec<String> = sim
+        .output
+        .iter()
+        .filter(|o| o.message.starts_with("T|"))
+        .map(|o| o.message.clone())
+        .collect();
+    let want = [
+        "T|cfg.files 0 MemROM",
+        "T|cfg.files 2 MemDRAM",
+        "T|local files 2 XOR",
+        "T|cfg.seen typename 1",
+        "T|u.cfg.seen typename 1",
+        "T|module seen typename 1",
+    ];
+    assert_eq!(got, want);
+}

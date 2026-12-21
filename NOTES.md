@@ -93,6 +93,17 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   rules out are left out, like its statements and arms. Off by default; a run
   without it compiles and runs as before. (#48)
 
+**Performance**
+
+* A blocking store to a member of a selected element of a packed array of
+  packed structs (`next[i].cause = v`, `next[i].n.q = v`) compiles, and so
+  does a nonblocking one through a nested member or on an ascending array: the
+  member is a bit range of the array at the element's place in the declared
+  range, and an index outside the range, or with x/z bits, writes nothing
+  (§7.4.1, §7.2.1, §7.4.6). The statement, and any loop around it, used to
+  run on the interpreter: on the core-et minion the CSR file's per-thread
+  register updates did, at every evaluation.
+
 **Usability**
 
 * A name that two wildcard-imported packages both declare, which §26.3

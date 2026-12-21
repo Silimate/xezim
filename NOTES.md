@@ -98,7 +98,10 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   (`t[3:2]`, `t[i +: 2]`, `t3[1][3:0]`), selects elements too, as does an
   element select below the outer dimension of an array of packed structs
   (`sb[1][i]`). A function's array of packed structs declared `[4:1]` read
-  its elements as if declared `[3:0]` (§7.4.1, §11.5.1).
+  its elements as if declared `[3:0]`. A negative index in a narrow signed
+  variable (`logic signed [2:0] k = -1`) read and wrote element 7 of a
+  function's packed local; an index out of range now selects nothing
+  (§7.4.1, §11.5.1).
 
 **Usability**
 

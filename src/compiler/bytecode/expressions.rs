@@ -1608,7 +1608,8 @@ impl<'a> BytecodeCompiler<'a> {
                             };
                             let dest = self.alloc_reg();
                             self.emit(Insn::LoadConst(dest, Box::new(default)));
-                            let valid = self.local_lane_in_bounds(idx_reg, width / ew);
+                            let (valid, _) =
+                                self.local_lane_in_bounds(index, idx_reg, 0, u64::from(width / ew));
                             let skip = self.insns.len();
                             self.emit(Insn::BranchIfFalse(valid, 0));
                             let ew_reg = self.alloc_reg();

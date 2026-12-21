@@ -2,18 +2,63 @@
 
 use super::*;
 
+/// A packed dimension a select takes (`BytecodeCompiler::local_select_dim`):
+/// its element count, the width of one element and whether it is written
+/// `[n-1:0]`; `None` for bits; or the bail site.
+type LocalDim = Result<Option<(i64, u32, bool)>, &'static str>;
+
 impl<'a> BytecodeCompiler<'a> {
     /// §11.5.1: a packed element has to exist before its index can be
     /// converted to a bit offset. A 32-bit offset alone can wrap to zero.
-    pub(super) fn local_lane_in_bounds(&mut self, index: RegId, lanes: u32) -> RegId {
+    /// Returns a register that is true when the run-time index `idx`,
+    /// compiled from `index`, lies in `lo..lo + lanes` (`lo <= 0`), and the
+    /// index as the offset arithmetic that follows should take it. A signed
+    /// index is first widened with its sign past its own width: compared at
+    /// its own width against an unsigned limit, a narrow signed index
+    /// (`logic signed [2:0] k = -1`) read as 7, a valid element.
+    pub(super) fn local_lane_in_bounds(
+        &mut self,
+        index: &Expression,
+        idx: RegId,
+        lo: i64,
+        lanes: u64,
+    ) -> (RegId, RegId) {
         let limit = self.alloc_reg();
-        self.emit(Insn::LoadConst(
-            limit,
-            Box::new(Value::from_u64(u64::from(lanes), 32)),
-        ));
         let valid = self.alloc_reg();
-        self.emit(Insn::Lt(valid, index, limit));
-        valid
+        if self.expr_signedness(index) == Some(false) {
+            // An unsigned index is never below `lo`.
+            let bound = lanes.saturating_add_signed(lo);
+            let w = self.expr_max_width(index).max(64);
+            self.emit(Insn::LoadConst(limit, Box::new(Value::from_u64(bound, w))));
+            self.emit(Insn::Lt(valid, idx, limit));
+            return (valid, idx);
+        }
+        // Two bits past the wider of the index and the 33 bits that `lanes`
+        // and `lo` take: the biased value of a negative index stays apart
+        // from every in-range one once it is read as unsigned.
+        let w = self.expr_max_width(index).max(33).saturating_add(2);
+        // `Resize` extends a signed index with its sign.
+        let wide = self.alloc_reg();
+        self.emit(Insn::Move(wide, idx));
+        self.emit(Insn::Resize(wide, w));
+        let biased = if lo < 0 {
+            let bias = self.alloc_reg();
+            self.emit(Insn::LoadConst(
+                bias,
+                Box::new(Value::from_u64(lo.unsigned_abs(), w)),
+            ));
+            let biased = self.alloc_reg();
+            self.emit(Insn::Add(biased, wide, bias));
+            self.emit(Insn::Resize(biased, w));
+            biased
+        } else {
+            wide
+        };
+        // A negative index is now a large unsigned one.
+        self.emit(Insn::ClearSigned(biased));
+        self.emit(Insn::LoadConst(limit, Box::new(Value::from_u64(lanes, w))));
+        self.emit(Insn::Lt(valid, biased, limit));
+        (valid, wide)
     }
 
     /// Walk a chain of `Index` nodes down to its root identifier. Returns the
@@ -493,18 +538,14 @@ impl<'a> BytecodeCompiler<'a> {
                 .contains_key(hier.path[0].name.name.as_str())
     }
 
-    /// §7.4.1, §11.5.1: a part-select `base[..]` that selects ELEMENTS of a
-    /// register-backed packed local (`logic [7:0][3:0] t;` declared in the
-    /// compiled block or an inlined subroutine): the element count of the
-    /// selected dimension, the width of one element and the local's
-    /// register, or the bail site when the compiled path cannot place it.
-    /// None when `base` is no such local, or when the part-select is of
-    /// bits. The outermost dimension is `[n-1:0]` wherever a local's element
-    /// width is recorded (each site bails otherwise).
-    pub(super) fn local_packed_range_shape(
-        &self,
-        base: &Expression,
-    ) -> Option<Result<(i64, u32, RegId), &'static str>> {
+    /// §7.4.1: the dimension that a select of `base` (`t[..]`, `t3[1][..]`)
+    /// indexes, when `base` roots in a register-backed local, with the
+    /// local's register. `Ok(None)` when the select is of bits (a vector, or
+    /// below the last dimension), else the dimension as
+    /// `packed_type_range_shape` gives it, or the bail site when the local's
+    /// type does not say. The outermost dimension is `[n-1:0]` wherever a
+    /// local's element width is recorded (each site bails otherwise).
+    fn local_select_dim(&self, base: &Expression) -> Option<(RegId, LocalDim)> {
         let mut root = base;
         let mut layers = 0usize;
         while let ExprKind::Index { expr, .. } = &root.kind {
@@ -515,59 +556,97 @@ impl<'a> BytecodeCompiler<'a> {
             return None;
         };
         let (reg, width) = self.local_var_reg_of(h)?;
-        let ew = *self
-            .local_var_elem
-            .get(h.path[0].name.name.as_str())
-            .filter(|&&ew| ew > 1)?;
+        let name = h.path[0].name.name.as_str();
+        if self.local_var_is_string.contains(name)
+            || self.local_var_is_real.contains(name)
+            || self.local_var_array.contains_key(name)
+            || self.local_array_regs.contains_key(name)
+        {
+            return None;
+        }
+        let Some(ew) = self.local_var_elem.get(name).copied().filter(|&ew| ew > 1) else {
+            return Some((reg, Ok(None)));
+        };
         if layers == 0 {
-            return Some(Ok((i64::from(width / ew), ew, reg)));
+            return Some((reg, Ok(Some((i64::from(width / ew), ew, true)))));
         }
         let Some(dt) = self.local_packed_types.get(&reg) else {
-            return Some(Err("local_packed_range_shape"));
+            return Some((reg, Err("local_packed_range_shape")));
         };
-        let shape = self.packed_type_range_shape(dt, layers, 0)?;
-        Some(shape.map(|(count, ew)| (count, ew, reg)))
+        Some((reg, self.packed_type_range_shape(dt, layers, 0)))
     }
 
-    /// The element count and width of the dimension a part-select selects
-    /// in a value of packed type `dt` after `layers` indices, as for
-    /// `local_packed_range_shape`. None for a part-select of bits.
+    /// §7.4.1, §11.5.1: a part-select `base[..]` that selects ELEMENTS of a
+    /// register-backed packed local (`logic [7:0][3:0] t;` declared in the
+    /// compiled block or an inlined subroutine): the element count of the
+    /// selected dimension, the width of one element and the local's
+    /// register, or the bail site when the compiled path cannot place it.
+    /// None when `base` is no such local, or when the part-select is of
+    /// bits.
+    pub(super) fn local_packed_range_shape(
+        &self,
+        base: &Expression,
+    ) -> Option<Result<(i64, u32, RegId), &'static str>> {
+        match self.local_select_dim(base)? {
+            (_, Ok(None)) => None,
+            (reg, Ok(Some((count, ew, true)))) => Some(Ok((count, ew, reg))),
+            (_, Ok(Some(_))) => Some(Err("local_packed_range_labels")),
+            (_, Err(site)) => Some(Err(site)),
+        }
+    }
+
+    /// §7.4.1, §11.5.1, §11.6.1: the width of one element that a select of
+    /// `base` (`base[i]`, `base[a:b]`, `base[i +: n]`) takes, when `base`
+    /// roots in a register-backed local: the element width of the dimension
+    /// it indexes, or 1 for a select of bits. The width helpers size these
+    /// selects as the compiled read takes them; sized by bits, `t[3:2]` on
+    /// `logic [7:0][3:0] t` was two bits wide in an expression and its high
+    /// bits were cut before an operator such as `**` or `>>`.
+    pub(super) fn local_select_elem_width(&self, base: &Expression) -> Option<u32> {
+        match self.local_select_dim(base)?.1 {
+            Ok(Some((_, ew, _))) => Some(ew),
+            Ok(None) => Some(1),
+            Err(_) => None,
+        }
+    }
+
+    /// The dimension a select takes in a value of packed type `dt` after
+    /// `layers` indices, as for `local_select_dim`: its element count, the
+    /// width of one element, and whether it is written `[n-1:0]`.
     fn packed_type_range_shape(
         &self,
         dt: &crate::ast::types::DataType,
         layers: usize,
         depth: u32,
-    ) -> Option<Result<(i64, u32), &'static str>> {
+    ) -> LocalDim {
         use crate::ast::types::DataType;
         let (Some(params), Some(types)) = (self.params, self.typedef_types) else {
-            return Some(Err("local_packed_range_shape"));
+            return Err("local_packed_range_shape");
         };
         // A vector's dimensions, down to its bits.
         if let Some(dims) = crate::compiler::elaborate::packed_full_dims_chained(dt, params, types)
         {
             if dims.len() <= layers + 1 {
-                return None;
+                return Ok(None);
             }
             let (l, r) = dims[layers];
-            if l < r || r != 0 {
-                return Some(Err("local_packed_range_labels"));
-            }
             let ew = dims[layers + 1..]
                 .iter()
                 .try_fold(1u64, |n, (l, r)| n.checked_mul(l.abs_diff(*r) + 1))
-                .and_then(|w| u32::try_from(w).ok());
-            return Some(ew.map(|ew| (l + 1, ew)).ok_or("local_packed_range_width"));
+                .and_then(|w| u32::try_from(w).ok())
+                .ok_or("local_packed_range_width")?;
+            return Ok(Some((l.abs_diff(r) as i64 + 1, ew, l >= r && r == 0)));
         }
         // An array of packed structs or enums (`s_t [1:0][3:0] a`): the
         // declared dimensions, then those of the type it names. Below the
-        // last of them a part-select is of a struct's or enum's bits.
+        // last of them a select is of a struct's or enum's bits.
         let DataType::TypeReference {
             name, dimensions, ..
         } = dt
         else {
             return match self.decl_elem_width(dt) {
-                Some(ew) if ew > 1 => Some(Err("local_packed_range_shape")),
-                _ => None,
+                Some(ew) if ew > 1 => Err("local_packed_range_shape"),
+                _ => Ok(None),
             };
         };
         if layers < dimensions.len() {
@@ -575,22 +654,19 @@ impl<'a> BytecodeCompiler<'a> {
             if let DataType::TypeReference { dimensions, .. } = &mut rest {
                 dimensions.drain(..layers);
             }
-            if self.decl_outer_dim_unnormalized(&rest) {
-                return Some(Err("local_packed_range_labels"));
-            }
             let width = self.decl_width(&rest);
-            return Some(
-                self.decl_elem_width(&rest)
-                    .filter(|&ew| ew > 0 && width > 0 && width % ew == 0)
-                    .map(|ew| (i64::from(width / ew), ew))
-                    .ok_or("local_packed_range_width"),
-            );
+            let ew = self
+                .decl_elem_width(&rest)
+                .filter(|&ew| ew > 0 && width > 0 && width % ew == 0)
+                .ok_or("local_packed_range_width")?;
+            let normalized = !self.decl_outer_dim_unnormalized(&rest);
+            return Ok(Some((i64::from(width / ew), ew, normalized)));
         }
         match self.typedef_entry(types, name, None) {
             Some((_, next)) if depth < 16 => {
                 self.packed_type_range_shape(next, layers - dimensions.len(), depth + 1)
             }
-            _ => Some(Err("local_packed_range_shape")),
+            _ => Err("local_packed_range_shape"),
         }
     }
 
@@ -623,14 +699,19 @@ impl<'a> BytecodeCompiler<'a> {
         if crate::compiler::elaborate::packed_full_dims_chained(&dt, params, types).is_some() {
             return None;
         }
-        let (count, ew) = match self.packed_type_range_shape(&dt, layers, 0)? {
-            Ok(shape) => shape,
+        let (count, ew) = match self.packed_type_range_shape(&dt, layers, 0) {
+            Ok(None) => return None,
+            Ok(Some((count, ew, true))) => (count, ew),
+            Ok(Some(_)) => {
+                self.bail("local_packed_range_labels");
+                return None;
+            }
             Err(site) => {
                 self.bail(site);
                 return None;
             }
         };
-        let lanes = u32::try_from(count).ok()?;
+        let lanes = u64::try_from(count).ok()?;
         let value = self.compile_expr(base, 0)?;
         let idx = self.compile_expr(index, 0)?;
         let default = if crate::compiler::elaborate::is_type_two_state_resolved(&dt, types) {
@@ -640,7 +721,7 @@ impl<'a> BytecodeCompiler<'a> {
         };
         let dest = self.alloc_reg();
         self.emit(Insn::LoadConst(dest, Box::new(default)));
-        let valid = self.local_lane_in_bounds(idx, lanes);
+        let (valid, _) = self.local_lane_in_bounds(index, idx, 0, lanes);
         let skip = self.insns.len();
         self.emit(Insn::BranchIfFalse(valid, 0));
         let ew_reg = self.alloc_reg();
@@ -708,36 +789,49 @@ impl<'a> BytecodeCompiler<'a> {
             return None;
         };
         let up = kind == RangeKind::IndexedUp;
+        let n = i64::from(width);
         if let Some(c) = self.fold_const(left).and_then(|v| v.to_i64()) {
-            let width = i64::from(width);
             return if up {
-                slice(self, c, c + width - 1)
+                slice(self, c, c.saturating_add(n - 1))
             } else {
-                slice(self, c - width + 1, c)
+                slice(self, c.saturating_sub(n - 1), c)
             };
         }
-        let idx = self.compile_expr(left, 0)?;
-        let idx = self.widen_part_select_base(left, idx);
-        // An upward range starts at the first bit of element `idx`, a
-        // downward one at its last bit.
-        let bit = self.emit_slot_bit(idx, ew, if up { 0 } else { ew - 1 });
-        self.emit(Insn::RangeSelectW(
-            dest,
-            value,
-            bit,
-            width.checked_mul(ew)?,
-            up,
-        ));
-        // §11.5.1: the elements out of range, or all of them for an x or z
-        // index, read as the default value: 0 for a 2-state local.
+        let total = width.checked_mul(ew)?;
+        // §11.5.1: an index whose elements all lie outside the dimension,
+        // or an x or z index, reads the default value: x, or 0 for a
+        // 2-state local.
         let two_state = self.local_packed_types.get(&reg).is_some_and(|dt| {
             self.typedef_types.is_some_and(|types| {
                 crate::compiler::elaborate::is_type_two_state_resolved(dt, types)
             })
         });
+        let default = if two_state {
+            Value::zero(total)
+        } else {
+            Value::new(total)
+        };
+        self.emit(Insn::LoadConst(dest, Box::new(default)));
+        // The bit offset below is 32 bits wide: it is formed only for an
+        // index that leaves at least one element in range (`-(n-1)..count`
+        // for `+:`, `0..count+n-1` for `-:`), so it cannot wrap.
+        let idx = self.compile_expr(left, 0)?;
+        let lo = if up { 1 - n } else { 0 };
+        let lanes = u64::try_from(count + n - 1).ok()?;
+        let (valid, wide) = self.local_lane_in_bounds(left, idx, lo, lanes);
+        let skip = self.insns.len();
+        self.emit(Insn::BranchIfFalse(valid, 0));
+        // An upward range starts at the first bit of element `idx`, a
+        // downward one at its last bit.
+        let bit = self.emit_slot_bit(wide, ew, if up { 0 } else { ew - 1 });
+        self.emit(Insn::Resize(bit, 32));
+        self.emit(Insn::SetSigned(bit));
+        self.emit(Insn::RangeSelectW(dest, value, bit, total, up));
+        // The elements out of range read as the default value too.
         if two_state {
             self.emit(Insn::DropXz(dest));
         }
+        self.insns[skip] = Insn::BranchIfFalse(valid, self.insns.len() as u32);
         Some(dest)
     }
 

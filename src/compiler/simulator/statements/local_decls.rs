@@ -740,6 +740,16 @@ impl Simulator {
         )
     }
 
+    /// §8.25: `cn` names a class, or a specialization of one (`C#(1)`,
+    /// what a type parameter bound to it resolves to), which is not itself
+    /// a key of `module.classes`.
+    fn class_or_specialization(&self, cn: &str) -> bool {
+        self.module.classes.contains_key(cn)
+            || cn
+                .split_once('#')
+                .is_some_and(|(base, _)| self.module.classes.contains_key(base))
+    }
+
     fn static_local_collection_key(&self, name: &str) -> Option<String> {
         if self.local_dyn.is_empty() {
             return None;
@@ -2031,7 +2041,7 @@ impl Simulator {
                             && (plain_class
                                 || class_name
                                     .as_deref()
-                                    .is_some_and(|c| self.module.classes.contains_key(c))
+                                    .is_some_and(|c| self.class_or_specialization(c))
                                 || matches!(
                                     self.resolve_dt_ref(data_type),
                                     crate::ast::types::DataType::Simple {
@@ -2191,13 +2201,8 @@ impl Simulator {
                     // `module.classes`. Accept it when its base class
                     // is real, so the var's type is recorded and
                     // `$cast`/`new` resolve the specialization later.
-                    let cn_is_class = self.module.classes.contains_key(cn)
-                        || self.module.covergroups.contains_key(cn)
-                        || (cn.contains('#')
-                            && self
-                                .module
-                                .classes
-                                .contains_key(cn.split('#').next().unwrap_or(cn)));
+                    let cn_is_class = self.class_or_specialization(cn)
+                        || self.module.covergroups.contains_key(cn);
                     if cn_is_class {
                         class_typed = true;
                         self.record_local_class_type(&d.name.name, cn);

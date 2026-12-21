@@ -282,3 +282,145 @@ fn struct_array_locals_keep_their_outer_dimension() {
     let messages: Vec<_> = sim.output.iter().map(|o| o.message.as_str()).collect();
     assert_eq!(messages, ["10 0c 0c 10 0c 190", "0e 0b 1b 1f 0b 36e"]);
 }
+
+const WIDTHS: &str = r#"module top;
+  logic [7:0][3:0] a; logic [2:0] i;
+  logic [7:0] p1, p2, p3, p4, p5, p6, p9; logic [3:0] q1, q2; logic [15:0] p7;
+  logic [5:0] p8; int b1, b2, b3, b4;
+  task automatic tk(input logic [31:0] x, input int k, output logic [7:0] r);
+    logic [3:0][7:0] c;
+    c = x;
+    r = {c[k +: 1] ** 1} + {~c[1]};
+  endtask
+  always_comb begin
+    logic [7:0][3:0] t;
+    logic [1:0][3:0][2:0] t3;
+    t = a;
+    t3 = {a, a[7:6]};
+    p1 = {t[3:2] ** 2};
+    p2 = {t[i +: 2] ** 2};
+    p3 = {~t[6 -: 2]};
+    p4 = {~t[2]};
+    p5 = {~t3[1][2]};
+    p6 = {t3[1][2:1] ** 1} + 8'd0;
+    q1 = t[3:2] >> 4;
+    q2 = t[i -: 2] >> 4;
+    p7 = {t[3:2], t[1:0]};
+    p8 = {~t3[1][2:1]};
+  end
+  always_comb begin
+    logic [7:0][3:0] t;
+    logic [1:0][3:0][2:0] t3;
+    t = a;
+    t3 = {a, a[7:6]};
+    b1 = $bits(t[3:2]);
+    b2 = $bits(t[i +: 2]);
+    b3 = $bits(t3[1][2:1]);
+    b4 = $bits(t3[1][2]);
+  end
+  always_comb tk(a, int'(i[1:0]), p9);
+  initial begin
+    a = 32'h76543210; i = 3'd5;
+    #1 $display("%h %h %h %h %h %h %h %h %h %h %h | %0d %0d %0d %0d | %h", p1, p2, p3, p4, p5, p6, q1, q2, p7, p8, p9, b1, b2, b3, b4, i);
+    a = 32'hfedcba98; i = 3'd2;
+    #1 $display("%h %h %h %h %h %h %h %h %h %h %h | %0d %0d %0d %0d | %h", p1, p2, p3, p4, p5, p6, q1, q2, p7, p8, p9, b1, b2, b3, b4, i);
+    $finish;
+  end
+endmodule"#;
+
+/// §11.6.1, §7.4.1: an element or a part-select of a packed local is as
+/// wide as the elements it selects, in an expression too. Sized as bits,
+/// `t[3:2]` was two bits wide where it is an operand, so `{t[3:2] ** 2}`
+/// and `t[3:2] >> 4` cut its high bits first and read 0. Expected values
+/// match Verilator.
+#[test]
+fn local_selects_are_as_wide_as_their_elements() {
+    let sim = simulate(WIDTHS, 1_000).expect("simulate");
+    let messages: Vec<_> = sim.output.iter().map(|o| o.message.as_str()).collect();
+    assert_eq!(
+        messages,
+        [
+            "c4 d9 9a 0d 03 24 3 5 3210 1b ff | 8 8 6 3 | 5",
+            "24 24 12 05 01 35 b a ba98 0a 21 | 8 8 6 3 | 2",
+        ],
+    );
+}
+
+const INDICES: &str = r#"typedef struct packed { logic [1:0] p; logic [2:0] q; } s_t;
+typedef struct packed { bit [1:0] p; bit [2:0] q; } s2_t;
+module top;
+  logic [7:0][3:0] a;
+  logic [31:0] i; logic signed [2:0] k; int s; logic [63:0] w;
+  logic [7:0] r1, r2, r3, r4, z1, z2, z3; logic [3:0] e1, e2, y1; logic [4:0] g1, g2, g3;
+  logic [31:0] wr;
+  always_comb begin
+    logic [7:0][3:0] t;
+    t = a;
+    r1 = t[i +: 2];
+    r2 = t[i -: 2];
+    r3 = t[s +: 2];
+    r4 = t[w +: 2];
+    e1 = t[k];
+    e2 = t[i];
+  end
+  always_comb begin
+    bit [7:0][3:0] t;
+    t = a;
+    z1 = t[i +: 2];
+    z2 = t[i -: 2];
+    z3 = t[s +: 2];
+    y1 = t[k];
+  end
+  always_comb begin
+    s_t [1:0][3:0] sb;
+    s2_t [1:0][3:0] sc;
+    s_t [1:0][7:0] sd;
+    sb = {a, a[1:0]};
+    sc = {a, a[1:0]};
+    sd = {a, a, a[3:0]};
+    g1 = sb[1][k];
+    g2 = sc[1][k];
+    g3 = sd[1][k];
+  end
+  always_comb begin
+    logic [7:0][3:0] t;
+    t = a;
+    t[k] = 4'hf;
+    wr = t;
+  end
+  task show;
+    $display("%h %h %h %h %h %h | %h %h %h %h | %h %h %h | %h", r1, r2, r3, r4, e1, e2, z1, z2, z3, y1, g1, g2, g3, wr);
+  endtask
+  initial begin
+    a = 32'h76543210;
+    i = 32'h40000000; k = -1; s = -1; w = 64'h4000_0000_0000_0001;
+    #1 show();
+    i = 32'h3fffffff; k = -3; s = 7; w = 64'hffff_ffff_ffff_ffff;
+    #1 show();
+    i = 32'd5; k = 3; s = 3; w = 64'd2;
+    #1 show();
+    $finish;
+  end
+endmodule"#;
+
+/// §11.5.1, §7.4.6: an index of a packed local that leaves the declared
+/// range selects nothing: a read gives x, or 0 for a 2-state local, and a
+/// write is ignored. A 32-bit index whose bit offset wrapped (`i * 4` for
+/// `i = 32'h40000000`) read `t[1:0]`, a 64-bit index read the elements its
+/// low bits named, and a negative index held in a narrow signed variable
+/// (`logic signed [2:0] k = -1`) read and wrote element 7. The in-range
+/// values match Verilator; the others follow the LRM, since Verilator
+/// truncates the index to the bits the range needs.
+#[test]
+fn local_selects_out_of_range_select_nothing() {
+    let sim = simulate(INDICES, 1_000).expect("simulate");
+    let messages: Vec<_> = sim.output.iter().map(|o| o.message.as_str()).collect();
+    assert_eq!(
+        messages,
+        [
+            "xx xx 0x xx x x | 00 00 00 0 | xx 00 xx | 76543210",
+            "xx xx x7 xx x x | 00 00 07 0 | xx 00 xx | 76543210",
+            "65 54 43 32 3 5 | 65 54 43 3 | 0e 0e 04 | 7654f210",
+        ],
+    );
+}

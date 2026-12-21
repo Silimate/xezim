@@ -1263,6 +1263,20 @@ impl Simulator {
                         self.csp_if(csp, left, then, Node::True, env)
                     }
                 }
+                // §11.4.7: `a <-> b` is `(a -> b) && (b -> a)`, which is
+                // `if (a) b else !b` (negated: `if (a) !b else b`). Left to
+                // the evaluator, it was judged only once every variable on
+                // both sides was fixed, so a decode table of `<->` rows
+                // (`(op == LD_W) <-> (opcode == 7'h07 && imm == ...)`) was
+                // searched blind and randomize() gave up although every row
+                // is satisfiable. As an `if` it propagates both ways.
+                BinaryOp::LogEquiv => {
+                    let c = self.csp_bool(csp, left, &env.optional_mask(), false)?;
+                    let nc = self.csp_bool(csp, left, &env.optional_mask(), true)?;
+                    let then = self.csp_bool(csp, right, &env.guarded(&c), neg)?;
+                    let els = self.csp_bool(csp, right, &env.guarded(&nc), !neg)?;
+                    self.csp_if(csp, left, then, els, env)
+                }
                 BinaryOp::Eq
                 | BinaryOp::Neq
                 | BinaryOp::CaseEq
@@ -1319,7 +1333,8 @@ impl Simulator {
                 | BinaryOp::Geq
                 | BinaryOp::LogAnd
                 | BinaryOp::LogOr
-                | BinaryOp::LogImplies => true,
+                | BinaryOp::LogImplies
+                | BinaryOp::LogEquiv => true,
                 BinaryOp::BitAnd | BinaryOp::BitOr => {
                     Self::csp_one_bit(left) && Self::csp_one_bit(right)
                 }

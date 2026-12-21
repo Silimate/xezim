@@ -92,6 +92,13 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   and the covered terms on 18. The items in code that a constant condition
   rules out are left out, like its statements and arms. Off by default; a run
   without it compiles and runs as before. (#48)
+* A `<->` constraint takes part in the joint solve and propagates both
+  ways, as `if (a) b else !b`. It was judged only once every variable on
+  both sides was fixed, so a decode table of `<->` rows (`(op == LD_W) <->
+  (opcode == LOAD && imm == 32'hCAFE_F00D)`, as a vector-unit bench's
+  transaction class writes it) was searched blind: `randomize()` ran out of
+  budget and returned 0 on every call, each failure spending the whole
+  per-call budget (§11.4.7, §18.5).
 
 **Usability**
 

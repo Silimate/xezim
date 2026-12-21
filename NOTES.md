@@ -93,6 +93,16 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   rules out are left out, like its statements and arms. Off by default; a run
   without it compiles and runs as before. (#48)
 
+**Performance**
+
+* `delete()` on a queue or dynamic array looks only at the collection's own
+  rows in the declared-type table, through its ordered index of dotted
+  names (§7.10.2.3, §7.5.3). It used to scan the whole table, one entry per
+  variable of the design, at every call, and drop that index: on the OCA SMU
+  testbench, whose bus checkers empty their queues at every clock edge of
+  reset, each `delete()` cost about the size of the design. The
+  `row_clear_keys` profile counter counts the keys the deletes visit.
+
 **Usability**
 
 * A name that two wildcard-imported packages both declare, which §26.3

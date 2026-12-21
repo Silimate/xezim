@@ -10,6 +10,13 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* An `always_comb` that writes one bit of an instance's output port and
+  reads another bit of it re-runs when that other bit changes
+  (§9.2.2.2.1). A ready chain built from one block per bit
+  (`y[j] = y[j-1] & a[j]`) counted the whole port as written by each block,
+  so each bit kept the previous bit's stale value: Coral NPU's RVV retire
+  stage then retired uops out of order, corrupted its reorder buffer and
+  hung `lsu_unit_stride_test`. Prepared comb caches are rebuilt.
 * A bare immediate assertion in a compiled block counts in its instance's
   `assertion_instances` entry again (§16.14.3). Upstream's `AssertImm`
   lowering tallied only the summed `assertions` entry.

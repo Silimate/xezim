@@ -8,7 +8,8 @@
 //! assertion reads that makes every picosecond a time slot. The failure counts
 //! are the reference simulator's; the `[PROF]` counters
 //! (`XEZIM_PROFILE_TIMING=1`) count the sites the pass visited and those whose
-//! clock events it evaluated.
+//! clock events it evaluated. The second test declares the struct in a
+//! generate block, so the members are `dom[0].clks.c0` and so on.
 use std::process::Command;
 
 const DESIGN: &str = r#"
@@ -49,8 +50,12 @@ endmodule
 
 module top;
   localparam int N = `NSITES;
-  clocks_t clks = '0;
   logic quiet = 0, en = 1, rst = 0, bad = 0;
+  int hits = 0, fails = 0, rises = 0;
+`ifdef GEN_SCOPE
+  for (genvar d = 0; d < 1; d++) begin : dom
+`endif
+  clocks_t clks = '0;
   initial forever #25 clks.c0 = ~clks.c0;   // rising edges at 25 + 50k, 35 + 70k,
   initial forever #35 clks.c1 = ~clks.c1;   // 45 + 90k and 55 + 110k ps
   initial forever #45 clks.c2 = ~clks.c2;
@@ -60,7 +65,6 @@ module top;
     #1000 bad = 1;
     #500  bad = 0;
   end
-  int hits = 0, fails = 0, rises = 0;
 
   for (genvar i = 0; i < N; i++) begin : g
     if (i % 2 == 0) begin : named
@@ -71,6 +75,9 @@ module top;
       else begin : k edge_check u (.clk_i(clks.c3), .rst, .en, .bad); end
     end
   end
+`ifdef GEN_SCOPE
+  end
+`endif
 
   initial begin
     #`STOP;
@@ -82,11 +89,21 @@ endmodule
 
 #[test]
 fn packed_member_clock_sites_cost_a_comparison_per_pass() {
-    let dir = std::env::temp_dir().join(format!("xezim_sva_member_clk_{}", std::process::id()));
+    check_member_clock_sites(DESIGN, "module");
+}
+
+#[test]
+fn generate_scoped_member_clock_sites_cost_a_comparison_per_pass() {
+    check_member_clock_sites(&format!("`define GEN_SCOPE\n{DESIGN}"), "generate");
+}
+
+fn check_member_clock_sites(design: &str, tag: &str) {
+    let dir =
+        std::env::temp_dir().join(format!("xezim_sva_member_clk_{tag}_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create temporary directory");
     let path = dir.join("design.sv");
-    std::fs::write(&path, DESIGN).expect("write design");
+    std::fs::write(&path, design).expect("write design");
     let out = Command::new(env!("CARGO_BIN_EXE_xezim"))
         .args([
             "--simulate",

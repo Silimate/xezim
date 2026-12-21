@@ -17,6 +17,8 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   key's `name()` printed a member of whichever enum held that value
   (lowRISC Mocha's log read "Initializing memory ADD" for `ChipMemROM`), and
   `$typename` of an enum or class key read `logic` (§6.19.5.6, §20.6.1).
+  The property's declared key type also wins over a local or module-scope
+  array of the same name.
 * A bare immediate assertion in a compiled block counts in its instance's
   `assertion_instances` entry again (§16.14.3). Upstream's `AssertImm`
   lowering tallied only the summed `assertions` entry.

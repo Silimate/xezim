@@ -3697,13 +3697,39 @@ impl Simulator {
         arr: &str,
         array: &Expression,
     ) -> Option<String> {
-        if let Some(cls) = self.assoc_key_class_of_arr(arr) {
-            return Some(cls);
-        }
-        let handle = match self.foreach_receiver_handle(array) {
-            Some(h) => h,
-            None => self.this_stack.last().copied().flatten()?,
+        // §12.7.3: a target reached through a handle names that object's
+        // property, so its declared key type comes first; a same-named
+        // local or module-scope array is a different collection.
+        let receiver = self.foreach_receiver_handle(array);
+        let kt = match receiver.and_then(|h| self.property_assoc_key_type(h, arr, true)) {
+            Some(kt) => kt,
+            None => {
+                if let Some(cls) = self.assoc_key_class_of_arr(arr) {
+                    return Some(cls);
+                }
+                if receiver.is_some() {
+                    return None;
+                }
+                self.property_assoc_key_type(self.this_stack.last().copied().flatten()?, arr, true)?
+            }
         };
+        let cls = if self.module.classes.contains_key(&kt) {
+            kt
+        } else {
+            self.resolve_typeref_class_name_str(&kt)?
+        };
+        self.module.classes.contains_key(&cls).then_some(cls)
+    }
+
+    /// The key type that the class of the object `handle` refers to, or a
+    /// class it extends, declares for its associative-array property `arr`
+    /// (§7.8); `statics` also consults its static properties.
+    pub(super) fn property_assoc_key_type(
+        &self,
+        handle: usize,
+        arr: &str,
+        statics: bool,
+    ) -> Option<String> {
         let mut cur = self
             .heap
             .get(handle)
@@ -3714,23 +3740,10 @@ impl Simulator {
             if !seen.insert(cn.clone()) {
                 break;
             }
-            let Some(cd) = self.module.classes.get(&cn) else {
-                break;
-            };
-            if let Some(kt) = cd
-                .assoc_key_types
-                .get(arr)
-                .or_else(|| cd.static_assoc_key_types.get(arr))
-            {
-                let cls = if self.module.classes.contains_key(kt) {
-                    kt.clone()
-                } else {
-                    match self.resolve_typeref_class_name_str(kt) {
-                        Some(c) => c,
-                        None => return None,
-                    }
-                };
-                return self.module.classes.contains_key(&cls).then_some(cls);
+            let cd = self.module.classes.get(&cn)?;
+            let statics = statics.then_some(&cd.static_assoc_key_types);
+            if let Some(kt) = cd.assoc_key_types.get(arr).or_else(|| statics?.get(arr)) {
+                return Some(kt.clone());
             }
             cur = cd.extends.clone();
         }

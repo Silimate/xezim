@@ -247,6 +247,66 @@ fn waiters_on_a_select_are_examined_when_its_signal_is_written() {
     );
 }
 
+/// 64 rows of eight flops. Each row is an array of instances whose clock
+/// port is connected to a replication, so flop `k` waits on bit `k` of
+/// `{8{clk}}` (§11.4.12.1). A toggle every nanosecond adds 4,000 passes to
+/// the clock's 80 edges.
+const REPLICATED_PORT_DESIGN: &str = r#"
+`timescale 1ns / 1ps
+module rd (input wire ck, input wire d, output logic q);
+  initial q = 1'b0;
+  always @(posedge ck) q <= d;
+endmodule
+
+module top;
+  localparam int W = 8;
+  localparam int N = 64;
+  localparam int CYC = 40;
+  logic clk = 1'b0;
+  logic tick = 1'b0;
+  logic [W-1:0] d = '0;
+  wire [N-1:0][W-1:0] q;
+  int ticks = 0;
+  always #50 clk = ~clk;
+  initial #0.5 forever #1 tick = ~tick;
+  always @(tick) ticks++;
+  for (genvar g = 0; g < N; g++) begin : g_row
+    localparam logic [W-1:0] K = g;
+    rd u_rd[W-1:0] (.ck({W{clk}}), .d(d ^ K), .q(q[g]));
+  end
+  int bad = 0, cyc = 0, sum = 0;
+  initial begin
+    for (int c = 0; c < CYC; c++) begin
+      @(negedge clk);
+      cyc++;
+      for (int g = 0; g < N; g++) begin
+        if (q[g] !== (d ^ W'(g))) bad++;
+        sum += q[g];
+      end
+      d = d + 8'd37;
+    end
+    $display("T| cyc=%0d bad=%0d sum=%0d", cyc, bad, sum);
+    $finish;
+  end
+endmodule
+"#;
+
+/// A waiter on a select of a replication is examined when the replicated
+/// signal is written (§9.4.2): the 512 flops at the 80 edges of the clock,
+/// not at each of the passes the toggle causes.
+#[test]
+fn waiters_on_a_replicated_port_are_examined_when_its_signal_is_written() {
+    let (lines, waiter_iters, _) = run(REPLICATED_PORT_DESIGN);
+    // Verilator 5.046 and Icarus 13.0 print the same line.
+    assert_eq!(lines, ["T| cyc=40 bad=0 sum=289536"]);
+    let wakeups = 512 * 80 + 4_000 + 80;
+    assert!(
+        waiter_iters <= 2 * wakeups,
+        "waiter_iters={waiter_iters}: waiters on a replicated port are examined per pass \
+         again (the clock edges account for {wakeups})"
+    );
+}
+
 /// 64 parked row processes, a named-event waiter and a clock-edge waiter,
 /// saved at 30 ns while all of them wait. The rows run once more at 37 ns
 /// and at 1041 ns; the clock ticks a hundred times in between.

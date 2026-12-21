@@ -804,19 +804,18 @@ impl<'a> BytecodeCompiler<'a> {
                 Some(Some(c)) => phys(c, c),
                 Some(None) => return Some(true),
                 None => {
-                    // A run-time index: `R - i`, at 32 bits or more so a
-                    // narrow signed index keeps its sign. A label outside
-                    // `[L:R]` or an x index lands outside the vector, and
-                    // the bit store writes nothing (§11.5.1). An index
-                    // wider than 64 bits keeps the interpreter's store.
-                    if self.lrm_self_width(index) > 64 {
+                    // A run-time index: `R - i` (`emit_label_slot`). A
+                    // label outside `[L:R]` or an x index lands outside the
+                    // vector, and the bit store writes nothing (§11.5.1). An
+                    // index `emit_label_slot` cannot map exactly keeps the
+                    // interpreter's store.
+                    if !self.label_slot_fits(dim, index) {
                         return None;
                     }
                     let Some(idx) = self.compile_expr(index, 0) else {
                         return Some(false);
                     };
-                    let idx = self.widen_part_select_base(index, idx);
-                    let bit = self.emit_packed_slot_index(Some(dim), idx);
+                    let bit = self.emit_label_slot(dim, index, idx);
                     self.emit(if nba {
                         Insn::NbaAssignBitDyn(as_sig_id(id), bit, val_reg)
                     } else {

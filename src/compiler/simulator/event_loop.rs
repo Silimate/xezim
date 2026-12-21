@@ -3520,6 +3520,11 @@ impl Simulator {
             self.local_meta_scans
         );
         chatter!(
+            "[PROF] release_noop_skips={} release_target_walks={}",
+            self.release_noop_skips,
+            self.release_target_walks
+        );
+        chatter!(
             "[PROF] edge_waiters={:.1}ms edge_cg={:.1}ms waiter_iters={}",
             self.prof_edge_waiters as f64 / 1e6,
             self.prof_edge_cg as f64 / 1e6,

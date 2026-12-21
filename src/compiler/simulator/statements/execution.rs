@@ -131,7 +131,7 @@ impl Simulator {
                     self.forced_names.insert(name.clone());
                     self.arm_force_expr_slice(name.clone(), lvalue, rvalue, slice);
                 }
-                None => {}
+                None => self.untracked_override_write = true,
             }
         } else {
             if let Some((_, Some(id))) = &target {
@@ -162,6 +162,7 @@ impl Simulator {
                 }
             } else {
                 self.assign_value(lvalue, v);
+                self.untracked_override_write = true;
             }
             self.arm_proc_assign_expr_slice(
                 target.as_ref().map(|(n, _)| n.clone()).unwrap_or_default(),
@@ -2183,7 +2184,7 @@ impl Simulator {
                                 self.forced_names.insert(name.clone());
                                 self.arm_force_expr(name.clone(), lvalue, rvalue);
                             }
-                            None => {}
+                            None => self.untracked_override_write = true,
                         }
                     } else {
                         // Procedural continuous `assign`: record in the assign
@@ -2222,6 +2223,7 @@ impl Simulator {
                             // Unsupported lvalue shape (part-select, concat,
                             // …): degrade to a plain write, as before.
                             self.assign_value(lvalue, &v);
+                            self.untracked_override_write = true;
                         }
                         self.arm_proc_assign_expr(
                             target
@@ -2251,6 +2253,15 @@ impl Simulator {
                     self.settle_after_proc_write();
                 }
                 ProceduralContinuous::Release(lvalue) | ProceduralContinuous::Deassign(lvalue) => {
+                    // §10.6.1, §10.6.2: with no override active anywhere there
+                    // is nothing to lift, so the target is not even resolved:
+                    // a testbench that releases its idle forces at every clock
+                    // spent most of its run resolving those paths.
+                    if self.overrides_idle() {
+                        self.release_noop_skips += 1;
+                        return;
+                    }
+                    self.release_target_walks += 1;
                     if self.try_release_unpacked_struct(
                         lvalue,
                         matches!(pc, ProceduralContinuous::Release(_)),

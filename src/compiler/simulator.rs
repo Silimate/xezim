@@ -3938,6 +3938,17 @@ pub struct Simulator {
     local_meta_reapplies: u64,
     local_meta_swaps: u64,
     local_meta_scans: u64,
+    /// `release`/`deassign` statements that found no override active
+    /// anywhere and returned at once (`[PROF] release_noop_skips`), and those
+    /// that resolved their target (`release_target_walks`), §10.6.
+    release_noop_skips: u64,
+    release_target_walks: u64,
+    /// A `force` or procedural `assign` whose target no override table
+    /// records (`force a[i] = 1`, a variable's bit at a run-time index)
+    /// landed as a plain write since the edge blocks were last all re-armed.
+    /// Its `release` still re-arms them all, so a `release` takes the full
+    /// path while this is set (§10.6.1, §10.6.2).
+    untracked_override_write: bool,
     /// SV-2023: blocked mailbox `get`/`peek` proxies keyed by mailbox handle.
     /// Each waiter records the suspended process pid, the destination lvalue
     /// expression to receive the value, and the post-get continuation

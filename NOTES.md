@@ -93,6 +93,14 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   rules out are left out, like its statements and arms. Off by default; a run
   without it compiles and runs as before. (#48)
 
+**Performance**
+
+* A `release` or `deassign` while no `force` and no procedural continuous
+  `assign` is active anywhere returns without resolving its target
+  (§10.6.1, §10.6.2). A testbench that releases its idle forces at every
+  clock, in hundreds of generate blocks, spent a fifth of its run
+  resolving those hierarchical member paths.
+
 **Usability**
 
 * A name that two wildcard-imported packages both declare, which §26.3

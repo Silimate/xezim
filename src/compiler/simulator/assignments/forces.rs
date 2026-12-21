@@ -551,6 +551,32 @@ impl Simulator {
         self.dirty_any = true;
     }
 
+    /// §10.6.1, §10.6.2: no `force` and no procedural continuous `assign`
+    /// is active on any signal, bit range, alias or name-keyed target, so a
+    /// `release` or `deassign` has nothing to lift: a net already holds its
+    /// drivers' value and a variable keeps its own. Nothing else can observe
+    /// the statement either: no VPI library is loaded and no VPI callback is
+    /// registered (a deposit, a cbRelease or a cbDeassign takes the full
+    /// path). A `force` or `assign` that no table records was a plain write
+    /// whose `release` re-arms every edge block (`untracked_override_write`),
+    /// so it keeps the full path too. The VPI library list is read last: the
+    /// flag beside it is one load, but it is the rarest reason.
+    pub(in crate::compiler::simulator) fn overrides_idle(&self) -> bool {
+        self.forced_signals.is_empty()
+            && self.force_active_ids.is_empty()
+            && self.partial_forces.is_empty()
+            && self.forced_names.is_empty()
+            && self.active_force_exprs.is_empty()
+            && self.proc_assign_signals.is_empty()
+            && self.proc_assign_names.is_empty()
+            && self.proc_assign_exprs.is_empty()
+            && !self.packed.any_forced()
+            && self.sticky_net_deposits.is_empty()
+            && !self.untracked_override_write
+            && self.vpi_cb_mask == 0
+            && !crate::compiler::simulator::run_options::vpi_libs_configured()
+    }
+
     /// §10.6.2 `release` / §10.6.1 `deassign` of `target` (the name and table
     /// slot `force_target` resolved, if any).
     pub(in crate::compiler::simulator) fn release_override(
@@ -649,6 +675,9 @@ impl Simulator {
         released_id: Option<usize>,
     ) {
         if self.edge_block_snap_valid.is_empty() && self.edge_block_armed.is_empty() {
+            // No edge block to re-arm: an untracked override write has
+            // nothing left to undo.
+            self.untracked_override_write = false;
             return;
         }
         let must_flood = released_id.is_none()
@@ -759,7 +788,11 @@ impl Simulator {
         }
     }
 
+    /// Re-arm every edge block. That also undoes what any untracked
+    /// override write so far broke, so a later `release` of one has nothing
+    /// more to re-arm (`untracked_override_write`).
     fn flood_edge_blocks(&mut self) {
+        self.untracked_override_write = false;
         self.edge_block_snap_valid
             .iter_mut()
             .for_each(|v| *v = false);

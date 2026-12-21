@@ -10,6 +10,13 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* A `for`, `while` or `do-while` loop that the interpreter runs goes on
+  until its condition is false (§12.7). It used to stop after 10,000,000
+  passes and carry on as if the loop had ended. Mocha's testbench zeroes its
+  128M-word DRAM model in a loop bounded by a hierarchical `$size`, so the
+  capability-tag region stayed x and the first tagged DRAM read failed
+  `DataKnown_A`. `XEZIM_LOOP_LIMIT=<n>` is now an opt-in guard: a loop still
+  running after `n` passes ends the simulation with an error naming it.
 * A bare immediate assertion in a compiled block counts in its instance's
   `assertion_instances` entry again (§16.14.3). Upstream's `AssertImm`
   lowering tallied only the summed `assertions` entry.

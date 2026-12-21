@@ -855,6 +855,38 @@ mod tests {
         );
     }
 
+    /// An element name (`u.mem[5]`) is not kept in the interface-alias cache,
+    /// which otherwise grew by one entry per element a loop wrote, for the
+    /// whole run; element names still resolve through an alias, and other
+    /// names are still cached.
+    #[test]
+    fn element_names_stay_out_of_the_interface_cache() {
+        let mut m = NameMap::default();
+        m.insert(Arc::from("u_if.d"), 0);
+        m.add_virtual_array(Arc::from("u_if.q"), 1, 0, 3);
+        let mut aliases = HashMap::default();
+        aliases.insert("u.p".to_string(), "u_if".to_string());
+        m.set_interface_aliases("top".to_string(), aliases);
+        for i in 0..1000 {
+            assert_eq!(m.get(&format!("u.mem[{i}]")), None);
+            assert_eq!(m.get(&format!("u.m2[{i}][-1]")), None);
+        }
+        assert_eq!(m.get("u.p.q[2]"), Some(&3), "an aliased element resolves");
+        assert_eq!(m.get("u.p.q[2]"), Some(&3));
+        assert_eq!(m.get("u.p.q[4]"), None, "out of range");
+        assert_eq!(m.get("u.p.d"), Some(&0));
+        assert_eq!(m.get("u.mem[01]"), None);
+        assert_eq!(m.get("u.mem[i]"), None);
+        let cache = m.interface_cache.read().unwrap();
+        let mut keys: Vec<_> = cache.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            ["u.mem[01]", "u.mem[i]", "u.p.d"],
+            "only non-element names are cached"
+        );
+    }
+
     #[test]
     fn id_names_keep_ids_aligned_across_gaps() {
         let mut n = IdNames::default();

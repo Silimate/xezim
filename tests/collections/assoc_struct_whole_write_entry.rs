@@ -1,0 +1,366 @@
+//! §7.8, §7.9: an element of an associative array of unpacked structs that a
+//! write creates is an entry of the array, like one a member write adds: a
+//! whole-struct write (a copy from a variable, a function result, a queue,
+//! array or associative element, a pattern, `foreach`, a method or another
+//! handle), a whole write below the element (`ea[k].in = v`), and a member
+//! write to an element of a row of a multidimensional array (`aa[i][j].f`).
+//! Such writes stored the element's members but no table entry, so the first
+//! member write elsewhere (`ea[k].f = v`) gave the table its first entry, and
+//! `num()`, `foreach`, `exists()` and `delete()` lost every element they had
+//! added before or after it. Keys new and old, integer and string (with
+//! brackets, dots or empty), nested and negative; class, static, module-level
+//! and local arrays. The `T|` lines are the reference simulator's.
+
+use xezim::simulate;
+
+fn t_lines(design: &str) -> Vec<String> {
+    let sim = simulate(design, 100).expect("simulate failed");
+    sim.output
+        .iter()
+        .map(|o| o.message.trim_end().to_string())
+        .filter(|m| m.starts_with("T|"))
+        .collect()
+}
+
+const PATTERN_DESIGN: &str = r#"
+typedef struct { bit expected; bit is_fatal; int max_delay; } exp_t;
+typedef struct { int id; exp_t e; } outer_t;
+class sb;
+  exp_t ea[int];
+  exp_t sa[string];
+  outer_t oa[int];
+  function void set_member(int k);
+    ea[k].expected = 1;
+  endfunction
+  function void add(string k, int d);
+    sa[k] = '{1, 0, d};
+  endfunction
+  function void dump(string tag);
+    string s = "";
+    foreach (ea[k]) s = {s, $sformatf(" %0d:%0d%0d/%0d", k, ea[k].expected, ea[k].is_fatal, ea[k].max_delay)};
+    $display("T|%s num=%0d%s", tag, ea.num(), s);
+  endfunction
+endclass
+module top;
+  sb s = new();
+  initial begin
+    s.ea[6] = '{1, 0, 1};
+    s.ea[2] = '{0, 0, 2};
+    s.ea[2].expected = 1;
+    s.dump("existing key");
+    s.set_member(9);
+    s.ea[6].is_fatal = 1;
+    s.dump("new key");
+    s.ea[4] = '{0, 1, 4};
+    s.dump("pattern after");
+    $display("T|exists 6=%0d 4=%0d 3=%0d", s.ea.exists(6), s.ea.exists(4), s.ea.exists(3));
+    s.ea.delete(2);
+    s.dump("delete");
+    s.add("a", 1);
+    s.add("b", 2);
+    s.sa["b"].max_delay = 5;
+    $display("T|sa num=%0d a=%0d b=%0d", s.sa.num(), s.sa["a"].max_delay, s.sa["b"].max_delay);
+    s.oa[1] = '{10, '{0, 0, 1}};
+    s.oa[2] = '{20, '{0, 0, 2}};
+    s.oa[2].e.expected = 1;
+    $display("T|oa num=%0d 1:%0d/%0d 2:%0d/%0d", s.oa.num(), s.oa[1].id, s.oa[1].e.expected, s.oa[2].id, s.oa[2].e.expected);
+  end
+endmodule
+"#;
+
+const PATTERN_EXPECTED: &[&str] = &[
+    "T|existing key num=2 2:10/2 6:10/1",
+    "T|new key num=3 2:10/2 6:11/1 9:10/0",
+    "T|pattern after num=4 2:10/2 4:01/4 6:11/1 9:10/0",
+    "T|exists 6=1 4=1 3=0",
+    "T|delete num=3 4:01/4 6:11/1 9:10/0",
+    "T|sa num=2 a=1 b=5",
+    "T|oa num=2 1:10/0 2:20/1",
+];
+
+#[test]
+fn pattern_added_struct_elements_survive_member_writes() {
+    assert_eq!(t_lines(PATTERN_DESIGN), PATTERN_EXPECTED);
+}
+
+/// Each array gets keys 6 and 2 from one kind of whole-struct write, a member
+/// write to key 2, then key 9 from the same kind of write.
+const WRITERS_DESIGN: &str = r#"
+`define CHK(nm, arr) begin string ks; ks = ""; foreach (arr[kk]) ks = {ks, $sformatf("%0d,", kk)}; $display("T|%s num=%0d keys=%s", nm, arr.num(), ks); end
+typedef struct { bit expected; bit is_fatal; int max_delay; } exp_t;
+class sb;
+  exp_t a1[int]; exp_t a2[int]; static exp_t st[int]; exp_t a4[int]; exp_t a5[int];
+  exp_t a6[int]; exp_t a7[int]; exp_t a8[int]; exp_t a9[int]; exp_t a10[int];
+  exp_t a12[int]; exp_t a13[int]; exp_t a14[int]; exp_t a15[int]; exp_t a16[int];
+  function exp_t mk(int d); exp_t t; t.expected = 1; t.is_fatal = 0; t.max_delay = d; return t; endfunction
+  function void put(int k, exp_t x); a12[k] = x; endfunction
+  function void putp(int k); a15[k] = '{1, 0, k}; endfunction
+  function void putm(int k); a16[k] = mk(k); endfunction
+endclass
+module top;
+  sb s = new(); sb t; sb o = new(); exp_t v; exp_t q[$]; exp_t arr[3]; exp_t ma[int]; exp_t src[int];
+  task automatic seto(output exp_t r, input int d); r.expected = 1; r.is_fatal = 0; r.max_delay = d; endtask
+  task automatic setio(inout exp_t r, input int d); r.expected = 1; r.max_delay = d; endtask
+  initial begin
+    v.expected = 1; v.is_fatal = 1; v.max_delay = 7;
+    q.push_back('{1, 0, 4}); arr[1] = '{1, 1, 5}; ma[1] = '{0, 1, 6}; src[6] = '{1, 0, 6}; src[2] = '{1, 0, 2};
+    o.a1[6] = '{1, 0, 66};
+    s.a1[6] = v; s.a1[2] = v; s.a1[2].expected = 0; s.a1[9] = v;
+    `CHK("varcopy", s.a1)
+    s.a2[6] = s.mk(3); s.a2[2] = s.mk(4); s.a2[2].expected = 0; s.a2[9] = s.mk(5);
+    `CHK("func", s.a2)
+    sb::st[6] = v; sb::st[2] = '{1, 0, 2}; sb::st[2].expected = 0; sb::st[9] = v;
+    `CHK("static", sb::st)
+    s.a4[6] = q[0]; s.a4[2] = q[0]; s.a4[2].expected = 0; s.a4[9] = q[0];
+    `CHK("queue_elem", s.a4)
+    s.a5[6] = arr[1]; s.a5[2] = arr[1]; s.a5[2].expected = 0; s.a5[9] = arr[1];
+    `CHK("array_elem", s.a5)
+    s.a6[6] = ma[1]; s.a6[2] = ma[1]; s.a6[2].expected = 0; s.a6[9] = ma[1];
+    `CHK("assoc_elem", s.a6)
+    foreach (src[i]) s.a7[i] = src[i];
+    s.a7[2].expected = 0; foreach (src[i]) s.a7[i + 10] = src[i];
+    `CHK("foreach", s.a7)
+    seto(s.a9[6], 1); seto(s.a9[2], 2); s.a9[2].expected = 0; seto(s.a9[9], 3);
+    `CHK("output_arg", s.a9)
+    setio(s.a10[6], 1); setio(s.a10[2], 2); s.a10[2].expected = 0; setio(s.a10[9], 3);
+    `CHK("inout_arg", s.a10)
+    s.put(6, v); s.put(2, v); s.a12[2].expected = 0; s.put(9, v);
+    `CHK("method_copy", s.a12)
+    t = s; t.a13[6] = v; t.a13[2] = v; s.a13[2].expected = 0; t.a13[9] = v;
+    `CHK("other_handle", s.a13)
+    s.a14[6] = o.a1[6]; s.a14[2] = o.a1[6]; s.a14[2].expected = 0; s.a14[9] = o.a1[6];
+    `CHK("class_elem", s.a14)
+    s.putp(6); s.putp(2); s.a15[2].expected = 0; s.putp(9);
+    `CHK("method_pattern", s.a15)
+    s.putm(6); s.putm(2); s.a16[2].expected = 0; s.putm(9);
+    `CHK("method_func", s.a16)
+    $display("T|vals %0d %0d %0d %0d %0d %0d %0d", s.a1[9].max_delay, s.a2[9].max_delay, s.a4[9].max_delay,
+             s.a7[12].max_delay, s.a9[9].max_delay, s.a10[9].max_delay, s.a16[9].max_delay);
+    $display("T|end");
+  end
+endmodule
+"#;
+
+const WRITERS_EXPECTED: &[&str] = &[
+    "T|varcopy num=3 keys=2,6,9,",
+    "T|func num=3 keys=2,6,9,",
+    "T|static num=3 keys=2,6,9,",
+    "T|queue_elem num=3 keys=2,6,9,",
+    "T|array_elem num=3 keys=2,6,9,",
+    "T|assoc_elem num=3 keys=2,6,9,",
+    "T|foreach num=4 keys=2,6,12,16,",
+    "T|output_arg num=3 keys=2,6,9,",
+    "T|inout_arg num=3 keys=2,6,9,",
+    "T|method_copy num=3 keys=2,6,9,",
+    "T|other_handle num=3 keys=2,6,9,",
+    "T|class_elem num=3 keys=2,6,9,",
+    "T|method_pattern num=3 keys=2,6,9,",
+    "T|method_func num=3 keys=2,6,9,",
+    "T|vals 7 5 4 2 3 3 9",
+    "T|end",
+];
+
+#[test]
+fn whole_struct_writes_add_entries_to_class_arrays() {
+    assert_eq!(t_lines(WRITERS_DESIGN), WRITERS_EXPECTED);
+}
+
+/// The same for a static class property, a module-level and a local array.
+const SCOPES_DESIGN: &str = r#"
+`define CHK(nm, arr) begin string ks; ks = ""; foreach (arr[kk]) ks = {ks, $sformatf("%0d,", kk)}; $display("T|%s num=%0d keys=%s", nm, arr.num(), ks); end
+typedef struct { bit expected; bit is_fatal; int max_delay; } exp_t;
+class sb;
+  static exp_t sp[int];
+  static function exp_t mk(int d); exp_t t; t.expected = 1; t.is_fatal = 0; t.max_delay = d; return t; endfunction
+endclass
+module top;
+  exp_t v; exp_t q[$]; exp_t m1[int]; exp_t m2[int]; exp_t m3[int]; exp_t m4[int]; exp_t m6[string];
+  function automatic exp_t mk(int d); exp_t t; t.expected = 1; t.is_fatal = 0; t.max_delay = d; return t; endfunction
+  task automatic seto(output exp_t r, input int d); r.expected = 1; r.is_fatal = 0; r.max_delay = d; endtask
+  initial begin
+    v.expected = 1; v.is_fatal = 1; v.max_delay = 7;
+    q.push_back('{1, 0, 4});
+    m1[6] = v; m1[2] = v; m1[2].expected = 0; m1[9] = v;
+    `CHK("mod_varcopy", m1)
+    m2[6] = mk(3); m2[2] = mk(4); m2[2].expected = 0; m2[9] = mk(5);
+    `CHK("mod_func", m2)
+    m3[6] = '{1, 0, 1}; m3[2] = '{1, 0, 2}; m3[2].expected = 0; m3[9] = '{1, 0, 3};
+    `CHK("mod_pattern", m3)
+    m4[6] = q[0]; m4[2] = q[0]; m4[2].expected = 0; m4[9] = q[0];
+    `CHK("mod_queue_elem", m4)
+    sb::sp[6] = '{1, 0, 1}; sb::sp[2] = '{1, 0, 2}; sb::sp[2].expected = 0; sb::sp[9] = '{1, 0, 3};
+    `CHK("static_pattern", sb::sp)
+    begin
+      exp_t l1[int];
+      l1[6] = v; l1[2] = v; l1[2].expected = 0; l1[9] = mk(1);
+      `CHK("local_varcopy", l1)
+    end
+    m6["a"] = v; m6["b"] = mk(2); m6["b"].expected = 0; m6["c"] = '{1, 0, 3};
+    $display("T|mod_str num=%0d %0d%0d%0d", m6.num(), m6.exists("a"), m6.exists("b"), m6.exists("c"));
+    $display("T|end");
+  end
+endmodule
+"#;
+
+const SCOPES_EXPECTED: &[&str] = &[
+    "T|mod_varcopy num=3 keys=2,6,9,",
+    "T|mod_func num=3 keys=2,6,9,",
+    "T|mod_pattern num=3 keys=2,6,9,",
+    "T|mod_queue_elem num=3 keys=2,6,9,",
+    "T|static_pattern num=3 keys=2,6,9,",
+    "T|local_varcopy num=3 keys=2,6,9,",
+    "T|mod_str num=3 111",
+    "T|end",
+];
+
+#[test]
+fn whole_struct_writes_add_entries_to_static_module_and_local_arrays() {
+    assert_eq!(t_lines(SCOPES_DESIGN), SCOPES_EXPECTED);
+}
+
+/// Key spellings and shapes: string keys with brackets, dots or empty, a
+/// nested array, negative keys, and refilling after `delete()`.
+const KEYS_DESIGN: &str = r#"
+typedef struct { bit expected; bit is_fatal; int max_delay; } exp_t;
+class sb;
+  exp_t ea[int]; exp_t eb[int]; exp_t ec[int]; exp_t sa[string]; exp_t sc[string]; exp_t nn[int][int]; static exp_t st[int]; exp_t el[int];
+  function exp_t mk(int d); exp_t t; t.expected = 1; t.is_fatal = 0; t.max_delay = d; return t; endfunction
+endclass
+module top;
+  sb s = new(); exp_t v; exp_t ma[int];
+  initial begin
+    v.expected = 1; v.is_fatal = 1; v.max_delay = 7;
+    s.ea[6] = v; s.ea[2] = v; s.ea[2].expected = 0;
+    $display("T|varcopy num=%0d ex6=%0d", s.ea.num(), s.ea.exists(6));
+    s.eb[6] = s.mk(3); s.eb[2] = s.mk(4); s.eb[2].expected = 0;
+    $display("T|func num=%0d ex6=%0d", s.eb.num(), s.eb.exists(6));
+    s.ec[6] = '{1,0,1}; s.ec[7] = s.ec[6]; s.ec[7].max_delay = 9;
+    $display("T|elemcopy num=%0d %0d %0d", s.ec.num(), s.ec[6].max_delay, s.ec[7].max_delay);
+    s.sa["x[1]"] = '{1,0,1}; s.sa["y"] = '{1,0,2}; s.sa["y"].expected = 0;
+    $display("T|bracket num=%0d ex=%0d", s.sa.num(), s.sa.exists("x[1]"));
+    s.sc["a.b"] = '{1,0,1}; s.sc[""] = '{1,0,3}; s.sc["y"].expected = 1;
+    $display("T|dotkey num=%0d ex=%0d e=%0d", s.sc.num(), s.sc.exists("a.b"), s.sc.exists(""));
+    s.nn[1][5] = '{1,0,1}; s.nn[1][6] = '{1,0,2}; s.nn[1][6].expected = 0; s.nn[2][5] = '{0,0,3};
+    $display("T|nested num=%0d n1=%0d ex=%0d", s.nn.num(), s.nn[1].num(), s.nn[1].exists(5));
+    sb::st[6] = '{1,0,1}; sb::st[2] = '{1,0,2}; sb::st[2].expected = 0;
+    $display("T|static num=%0d", sb::st.num());
+    ma[6] = '{1,0,1}; ma[2] = '{0,0,2}; ma[2].expected = 1;
+    $display("T|module num=%0d", ma.num());
+    s.el[-3] = '{1,0,1}; s.el[4] = '{1,0,2}; s.el[4].expected = 0; s.el.delete(); s.el[4] = '{1,0,5};
+    $display("T|neg_delete num=%0d d=%0d ex=%0d", s.el.num(), s.el[4].max_delay, s.el.exists(-3));
+  end
+endmodule
+"#;
+
+const KEYS_EXPECTED: &[&str] = &[
+    "T|varcopy num=2 ex6=1",
+    "T|func num=2 ex6=1",
+    "T|elemcopy num=2 1 9",
+    "T|bracket num=2 ex=1",
+    "T|dotkey num=3 ex=1 e=1",
+    "T|nested num=2 n1=2 ex=1",
+    "T|static num=2",
+    "T|module num=2",
+    "T|neg_delete num=1 d=5 ex=0",
+];
+
+#[test]
+fn whole_struct_writes_add_entries_across_key_kinds() {
+    assert_eq!(t_lines(KEYS_DESIGN), KEYS_EXPECTED);
+}
+
+/// Whole writes below an element (`ea[k].in = v`, `mo[k].arr[1] = v`), which
+/// leave the element's other members at their declared defaults, next to
+/// string keys with brackets, dots and quotes, nested and fixed-of-assoc
+/// arrays and queues in elements.
+const BELOW_DESIGN: &str = r##"
+typedef struct { int a; int b; } in_t; typedef struct { int id; in_t in; in_t arr[2]; } o_t;
+typedef struct { int id = 5; in_t in; } d_t;
+class c; d_t da[int]; o_t ea[int]; in_t sa[string]; in_t aa[int][int]; in_t qa[int][$]; in_t fa[2][int]; static o_t st[int];
+  function in_t mk(int k); mk.a = k; mk.b = k + 1; endfunction
+endclass
+module top;
+  c h = new(); in_t v; o_t o; string s; string keys; in_t ma[string]; o_t mo[int]; in_t rd; d_t md[int];
+  `define SK(XX) begin keys = ""; foreach (XX[k]) keys = {keys, $sformatf("<%s:%0d/%0d>", k, XX[k].a, XX[k].b)}; end
+  `define IK(XX) begin keys = ""; foreach (XX[k]) keys = {keys, $sformatf("<%0d:%0d/%0d/%0d>", k, XX[k].id, XX[k].in.a, XX[k].arr[1].b)}; end
+  initial begin
+    v.a = 3; v.b = 4; o.id = 9; o.in = v; o.arr[1] = v;
+    // nested whole-struct member writes, around a member write
+    h.ea[1].in = v; h.ea[2].id = 7; h.ea[3].in = v; h.ea[5].in = '{5, 6}; h.ea[6].in = h.mk(8); h.ea[7] = o;
+    `IK(h.ea) $display("T|ea n=%0d %s", h.ea.num(), keys);
+    // awkward string keys
+    h.sa["x[0]"] = v; h.sa["p.q"].a = 1; h.sa["y]"] = v; h.sa["[z"] = '{1, 2}; h.sa[""] = h.mk(4); h.sa["a b"] = v; h.sa["#1"] = v; h.sa["m[1].n"] = v;
+    `SK(h.sa) $display("T|sa n=%0d %s", h.sa.num(), keys);
+    s = "x[0]"; $display("T|ex %0d %0d %0d", h.sa.exists(s), h.sa.exists("x"), h.sa.exists("m[1].n")); h.sa.delete("x[0]"); h.sa.delete("m[1].n"); $display("T|del n=%0d", h.sa.num());
+    ma["x[0]"] = v; ma["p"].a = 1; ma["y]"] = v; `SK(ma) $display("T|ma n=%0d %s", ma.num(), keys);
+    // arrays of associative arrays
+    h.aa[1][2] = v; h.aa[1][3].a = 5; h.aa[1][4] = v; h.aa[2][9] = h.mk(1); h.aa[2][8].b = 1; h.aa[2][7] = '{7, 7};
+    $display("T|aa %0d %0d %0d", h.aa.num(), h.aa[1].num(), h.aa[2].num());
+    h.fa[0][5] = v; h.fa[0][6].a = 1; h.fa[0][7] = v; h.fa[1][1] = v; $display("T|fa %0d %0d", h.fa[0].num(), h.fa[1].num());
+    h.qa[3].push_back(v); h.qa[4].push_back('{1, 1}); h.qa[3].push_back(h.mk(2)); h.qa[3][0] = '{8, 8}; h.qa[3][1].a = 6; $display("T|qa %0d %0d %0d/%0d %0d/%0d", h.qa.num(), h.qa[3].size(), h.qa[3][0].a, h.qa[3][0].b, h.qa[3][1].a, h.qa[3][1].b);
+    // static, module-level, nested
+    c::st[1].in = v; c::st[2].id = 1; c::st[3] = o; $display("T|st n=%0d", c::st.num());
+    mo[1].in = v; mo[2].id = 1; mo[3] = o; mo[4].arr[1] = v; `IK(mo) $display("T|mo n=%0d %s", mo.num(), keys);
+    // the rest of an element a write below it adds keeps its declared defaults
+    h.da[1].in = v; md[1].in = v; md[2].in.a = 1;
+    $display("T|def %0d %0d %0d %0d %0d %0d", h.da[1].id, h.da[1].in.b, md[1].id, md[1].in.a, md[2].id, md.num());
+    // reads and failed copies add nothing
+    rd = h.mk(2); if (h.sa.exists("none")) rd = h.sa["none"]; $display("T|rd n=%0d ex=%0d", h.sa.num(), h.sa.exists("none"));
+    $finish;
+  end
+endmodule
+"##;
+
+const BELOW_EXPECTED: &[&str] = &[
+    "T|ea n=6 <1:0/3/0><2:7/0/0><3:0/3/0><5:0/5/0><6:0/8/0><7:9/3/4>",
+    "T|sa n=8 <:4/5><#1:3/4><[z:1/2><a b:3/4><m[1].n:3/4><p.q:1/0><x[0]:3/4><y]:3/4>",
+    "T|ex 1 0 1",
+    "T|del n=6",
+    "T|ma n=3 <p:1/0><x[0]:3/4><y]:3/4>",
+    "T|aa 2 3 3",
+    "T|fa 3 1",
+    "T|qa 2 2 8/8 6/3",
+    "T|st n=3",
+    "T|mo n=4 <1:0/3/0><2:1/0/0><3:9/3/4><4:0/0/4>",
+    "T|def 5 4 5 3 5 2",
+    "T|rd n=6 ex=0",
+];
+
+#[test]
+fn writes_below_an_element_add_entries() {
+    assert_eq!(t_lines(BELOW_DESIGN), BELOW_EXPECTED);
+}
+
+/// The rows of a two-dimensional associative array, written by patterns,
+/// copies and member writes in turn.
+const ROWS_DESIGN: &str = r#"
+typedef struct { int a; int b; } in_t;
+class c; in_t aa[int][int]; endclass
+module top;
+  c h = new(); in_t v; string ks;
+  `define K(XX) begin ks = ""; foreach (XX[k]) ks = {ks, $sformatf("%0d,", k)}; end
+  initial begin
+    v.a = 3; v.b = 4;
+    h.aa[1][2] = '{1, 2}; `K(h.aa[1]) $display("T|s1 %0d %0d %s", h.aa.num(), h.aa[1].num(), ks);
+    h.aa[1][3].a = 5;     `K(h.aa[1]) $display("T|s2 %0d %0d %s", h.aa.num(), h.aa[1].num(), ks);
+    h.aa[1][4] = '{3, 3}; `K(h.aa[1]) $display("T|s3 %0d %0d %s", h.aa.num(), h.aa[1].num(), ks);
+    h.aa[1][6] = v;       `K(h.aa[1]) $display("T|s4 %0d %0d %s", h.aa.num(), h.aa[1].num(), ks);
+    h.aa[2][9] = v;       `K(h.aa[2]) $display("T|s5 %0d %0d %s", h.aa.num(), h.aa[2].num(), ks);
+    h.aa[2][8].b = 1;     `K(h.aa[2]) $display("T|s6 %0d %0d %s", h.aa.num(), h.aa[2].num(), ks);
+  end
+endmodule
+"#;
+
+const ROWS_EXPECTED: &[&str] = &[
+    "T|s1 1 1 2,",
+    "T|s2 1 2 2,3,",
+    "T|s3 1 3 2,3,4,",
+    "T|s4 1 4 2,3,4,6,",
+    "T|s5 2 1 9,",
+    "T|s6 2 2 8,9,",
+];
+
+#[test]
+fn rows_of_a_multidimensional_array_keep_their_entries() {
+    assert_eq!(t_lines(ROWS_DESIGN), ROWS_EXPECTED);
+}

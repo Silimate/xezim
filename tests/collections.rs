@@ -482,3 +482,5 @@ mod function_return_2d_unpacked;
 mod bounded_queue_short_return;
 #[path = "collections/queue_initializer_braces.rs"]
 mod queue_initializer_braces;
+#[path = "collections/assoc_struct_whole_write_entry.rs"]
+mod assoc_struct_whole_write_entry;

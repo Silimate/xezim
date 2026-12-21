@@ -92,6 +92,20 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   and the covered terms on 18. The items in code that a constant condition
   rules out are left out, like its statements and arms. Off by default; a run
   without it compiles and runs as before. (#48)
+* A class method's `static` local of class or `string` type runs its
+  declaration initializer once, as an integral one already did (§6.21, §6.8).
+  `static C h = new;` used to construct an object on every call and drop it.
+
+**Performance**
+
+* A class method with a `static` local that has an initializer compiles to
+  bytecode (§6.21). The initializer runs on the first call that reaches the
+  declaration and is stored at once, so a recursive call sees it. A static the
+  body only reads afterwards, such as UVM's
+  `static uvm_printer_element_proxy proxy = new("proxy");` in
+  `uvm_table_printer::m_emit_element`, may sit in a body that calls out; the
+  others still need a body without calls, as a static without an initializer
+  does. Such a method used to run entirely in the interpreter.
 
 **Usability**
 

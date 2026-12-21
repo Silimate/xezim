@@ -718,7 +718,10 @@ impl Simulator {
     /// dispatcher recursed with a 7.8 KB frame per level).
     /// §6.21/§8.25: a subroutine's static cell is shared across calls of
     /// the same specialization.
-    fn static_local_storage_key(&self, name: &str) -> Option<String> {
+    pub(in crate::compiler::simulator) fn static_local_storage_key(
+        &self,
+        name: &str,
+    ) -> Option<String> {
         if self.in_const_param_eval {
             return None;
         }
@@ -2013,10 +2016,30 @@ impl Simulator {
                     && !plain
                     && self.is_virtual_iface_type(data_type);
                 let eff_w = w;
-                let saved_static = if explicit_static
+                // §6.21: a static local's initializer runs once; a later call
+                // takes the persisted value instead. That holds for a class
+                // handle and a string too: `static C h = new;` used to run
+                // the constructor again on every call, then drop the object.
+                let run_once = explicit_static
                     && d.init.is_some()
-                    && (Self::integral_dt(self.resolve_dt_ref(data_type)) || is_real_type)
-                {
+                    && (Self::integral_dt(self.resolve_dt_ref(data_type))
+                        || is_real_type
+                        || (is_scalar_decl
+                            && !is_event_decl
+                            && !struct_init_later
+                            && !vif_init_later
+                            && (plain_class
+                                || class_name
+                                    .as_deref()
+                                    .is_some_and(|c| self.module.classes.contains_key(c))
+                                || matches!(
+                                    self.resolve_dt_ref(data_type),
+                                    crate::ast::types::DataType::Simple {
+                                        kind: crate::ast::types::SimpleType::String,
+                                        ..
+                                    }
+                                ))));
+                let saved_static = if run_once {
                     self.static_local_storage_key(&d.name.name)
                         .and_then(|key| self.static_local_vars.get(&key))
                         .cloned()

@@ -158,6 +158,21 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   (`logic`, `int`, `enum`, ...), so a report can filter on it (§6.11).
   See docs/coverage-guide.md.
 
+**Performance**
+
+* A continuous assignment with one delay runs compiled when the delay is a
+  run-time expression, such as `assign #(d) y = a;` with a `real d`
+  (§10.3.3), and its target is a whole net or a constant bit- or part-select
+  of a vector. A whole-net assignment with an explicit `#N` runs compiled
+  too. Any such assignment written in the source used to run on the AST
+  interpreter, which resolved the delay variable by name and looked up its
+  module's precision on every evaluation. The compiled stores keep the
+  interpreter's rules: inertial cancellation, rounding to the module's
+  precision (§3.14.3), the delay evaluated again at each change, and zero for
+  an x or z delay. Fall and turn-off delays, a select target with a constant
+  delay, and designs read with SDF stay on the interpreter;
+  `XEZIM_DELAYED_CA_BYTECODE=0` turns the compiled stores off.
+
 **Maintenance**
 
 * Binary releases for x86_64 Linux: a `vVERSION` tag builds xezim in a pinned

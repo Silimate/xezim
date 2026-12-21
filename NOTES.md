@@ -93,6 +93,17 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   rules out are left out, like its statements and arms. Off by default; a run
   without it compiles and runs as before. (#48)
 
+**Performance**
+
+* A concurrent assertion clocked by a one-bit member of a packed struct
+  signal, such as an IP's `clk_i` bound to a clock manager's output bundle
+  (`@(posedge clocks_o.clk_main)`), compares that bit at each pass of the
+  assertion edge pass, as a one-bit clock does (§16.5, §7.2.1). The member
+  was looked up by name for every such site at every time slot, and its
+  clock event evaluated even when the bit had not moved: on OpenTitan's
+  earlgrey chip testbench, millions of lookups per nanosecond of simulated
+  time.
+
 **Usability**
 
 * A name that two wildcard-imported packages both declare, which §26.3

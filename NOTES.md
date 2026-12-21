@@ -93,6 +93,15 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   rules out are left out, like its statements and arms. Off by default; a run
   without it compiles and runs as before. (#48)
 
+**Performance**
+
+* An interpreted loop over a memory no longer adds an entry, about 120 bytes,
+  to the interface-alias name cache for each element it writes, on a design
+  with an interface port anywhere: zeroing a 128M-word memory from a
+  testbench loop bounded by `$size` grew the heap by about 16 GB and ran out
+  of memory. Element names now skip the cache and resolve again on each
+  lookup (§7.4, §25.3).
+
 **Usability**
 
 * A name that two wildcard-imported packages both declare, which §26.3

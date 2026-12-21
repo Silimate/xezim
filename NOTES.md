@@ -95,6 +95,10 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 * An x or z stored into a bit or part-select of an element of a 2-state
   unpacked array (`byte b [0:1]; b[1][j] = 1'bx`) is stored as 0, as into a
   2-state vector (§6.11.2). Compiled code kept the x.
+* A forced element of an unpacked array keeps its forced value under a store
+  to some of its bits by a run-time element index (`force a[1] = 8'h80;`
+  then `a[i][2] = 1'b1`) until it is released (§10.6.2). Compiled code
+  stored the bits.
 
 **Performance**
 

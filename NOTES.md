@@ -8,6 +8,13 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 ### Unreleased (Silimate fork)
 
+**Performance**
+
+* A bit-select or part-select read of an element of an unpacked array
+  whose elements are declared with an ascending range, or one that does
+  not start at 0 (`logic [0:7] q [4]; assign b = q[i][2];`), compiles to
+  bytecode (§7.4.1, §7.4.2, §11.5.1). It ran on the AST interpreter.
+
 **Correctness**
 
 * A bare immediate assertion in a compiled block counts in its instance's

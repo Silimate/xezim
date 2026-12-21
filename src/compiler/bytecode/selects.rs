@@ -650,13 +650,28 @@ impl<'a> BytecodeCompiler<'a> {
         if layers == 0 {
             return dims.first().copied();
         }
-        // An element of an UNPACKED array keeps the interpreter path: writes
-        // to `arr[i][label]` do not map the label there (they land at
-        // `label * width`, while every read maps it), so compiling the read
-        // alone would pair a mapped read with an unmapped write. The plain
-        // packed bases below have no such gap.
-        if self.lookup_array_name(h).is_some() || self.is_multi_dim_array(h) {
+        if self.is_multi_dim_array(h) {
             return None;
+        }
+        // §7.4.1, §7.4.2: one index into a 1-D unpacked array of plain
+        // vectors lands on an element, and the select applies to that
+        // element's one packed range (`logic [0:7] arr [4]; arr[i][2]`).
+        // Only a range whose labels need mapping is returned: a `[N-1:0]`
+        // element keeps the zero-based reading it always had. Stores into
+        // such elements stay on the interpreter (`sel_base_needs_ast`),
+        // which maps the label the same way.
+        if let Some(name) = self.lookup_array_name(h) {
+            let &[dim] = dims else {
+                return None;
+            };
+            let count = dim.0.abs_diff(dim.1) + 1;
+            let elem_w = self.arrays.get(&name)?.2;
+            let maps = dim.0 < dim.1 || dim.0.min(dim.1) != 0;
+            return (layers == 1
+                && maps
+                && count == u64::from(elem_w)
+                && self.packed_elem_width_of(h).is_none())
+            .then_some(dim);
         }
         dims.get(layers).copied()
     }

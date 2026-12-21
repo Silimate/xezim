@@ -1935,7 +1935,17 @@ impl<'a> BytecodeCompiler<'a> {
                     ExprKind::Ident(h) => self.declared_low_bound(h),
                     _ => 0,
                 };
-                if let Some(idx) = self.eval_const_expr(index) {
+                // §11.5.1: an index with an x or z bit reads x. The constant
+                // fold below takes those bits for 0, which on an element whose
+                // labels are mapped selects a real bit; the run-time select
+                // reads x.
+                let mut xz_index = false;
+                if matches!(expr.kind, ExprKind::Index { .. }) && self.sel_base_needs_ast(expr) {
+                    crate::compiler::elaborate::for_each_sub_expr(index, &mut |x| {
+                        xz_index |= self.is_xz_literal(x);
+                    });
+                }
+                if let Some(idx) = self.eval_const_expr(index).filter(|_| !xz_index) {
                     let dest = self.alloc_reg();
                     // Saturate rather than wrap: an out-of-range declared index
                     // is already x-valued, and a negative operand would read as

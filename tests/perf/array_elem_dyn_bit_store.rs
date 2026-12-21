@@ -187,3 +187,88 @@ fn unpacked_element_bit_store_with_runtime_index_stays_compiled() {
         interpreted.join("\n")
     );
 }
+
+/// §10.6.2: a forced element keeps its forced value under a store to one of
+/// its bits, by a run-time or a constant bit index with a run-time element
+/// index, until it is released; the store wakes no process waiting on the
+/// element or its bit. Covered: an element of a small array, of a
+/// 10,000-element array (one signal per element), of a 100,000-element
+/// array (the packed memory), a 100-bit element and an array in a
+/// submodule. After the release the element keeps the forced value until
+/// the next store. The values are the ones Verilator 5.046 prints for the
+/// same design with 2-element arrays in place of the large ones (it forces
+/// no array of 1,000 elements or more, and Icarus 13 forces no array word).
+#[test]
+fn forced_element_keeps_its_value_under_a_runtime_bit_store() {
+    let dir =
+        std::env::temp_dir().join(format!("xezim_elem_dyn_bit_forced_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temporary directory");
+    let path = dir.join("design.sv");
+    std::fs::write(&path, FORCED_DESIGN).expect("write design");
+    let out = Command::new(env!("CARGO_BIN_EXE_xezim"))
+        .args(["--no-cache", "-s", "top"])
+        .arg(&path)
+        .output()
+        .expect("run xezim");
+    let _ = std::fs::remove_dir_all(&dir);
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.status.success(), "simulation failed:\n{text}");
+    let lines: Vec<&str> = text.lines().filter(|l| l.starts_with("T|")).collect();
+    assert_eq!(
+        lines,
+        [
+            "T|forced a=80 c=80 bl=80 big=80 wd=0000000000000000000000080 u=80 g=80 w=0 2 2",
+            "T|tick a=80 c=80 bl=80 big=80 wd=0000000000000000000000080 u=80 g=80 w=0 2 2",
+            "T|released a=80 c=80 bl=80 big=80 wd=0000000000000000000000080 u=80 g=80 w=0 2 2",
+            "T|tick2 a=84 c=84 bl=84 big=84 wd=0100000000000000000000080 u=84 g=84 w=1 3 3",
+        ],
+        "{text}"
+    );
+}
+
+const FORCED_DESIGN: &str = r#"
+module ch(input logic clk, input int i, j);
+  logic [7:0] m [0:1];
+  initial begin m[0] = 0; m[1] = 0; end
+  always @(posedge clk) m[i][j] = 1'b1;
+endmodule
+module top;
+  logic clk = 0; int i = 1, j = 2, w = 0, w0 = 0, wc = 0;
+  logic [7:0] a [0:1], c [0:1], g;
+  logic [7:0] bl [0:9999];
+  logic [7:0] big [0:99999];
+  logic [99:0] wd [0:1];
+  ch u(clk, i, j);
+  always @(posedge clk) begin
+    a[i][j] = 1'b1; c[i][2] = 1'b1;
+    bl[i * 5000][j] = 1'b1; big[i * 50000][j] = 1'b1; wd[i][j + 90] = 1'b1;
+  end
+  always @(posedge a[1][2]) w++;
+  always @(a[1]) w0++;
+  always @(c[1]) wc++;
+  always @* g = a[1] | c[1];
+  task sh(string s);
+    $display("T|%s a=%h c=%h bl=%h big=%h wd=%h u=%h g=%h w=%0d %0d %0d",
+             s, a[1], c[1], bl[5000], big[50000], wd[1], u.m[1], g, w, w0, wc);
+  endtask
+  task tick; #1 clk = 1; #1 clk = 0; endtask
+  initial begin
+    foreach (a[k]) begin a[k] = 0; c[k] = 0; wd[k] = 0; end
+    bl[5000] = 0; big[50000] = 0;
+    #1;
+    force a[1] = 8'h80; force c[1] = 8'h80; force bl[5000] = 8'h80; force big[50000] = 8'h80;
+    force wd[1] = 100'h80; force u.m[1] = 8'h80;
+    #1 sh("forced");
+    tick; sh("tick");
+    release a[1]; release c[1]; release bl[5000]; release big[50000]; release wd[1]; release u.m[1];
+    #1 sh("released");
+    tick; sh("tick2");
+    $finish;
+  end
+endmodule
+"#;

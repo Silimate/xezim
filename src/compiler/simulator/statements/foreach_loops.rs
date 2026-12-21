@@ -388,20 +388,9 @@ impl Simulator {
             let kt = local_kt
                 .or_else(|| self.module.assoc_key_type_names.get(&arr_name).cloned())
                 .or_else(|| {
-                    // `foreach (c.data[k])`: the property's class is the
-                    // receiver's, not `this`'s.
-                    let recv = match &array.kind {
-                        ExprKind::Index { expr: b, .. } => &**b,
-                        _ => array,
-                    };
-                    let recv_handle = match &recv.kind {
-                        ExprKind::MemberAccess { expr: inner, .. } => self.eval_handle_expr(inner),
-                        ExprKind::Ident(h) if h.path.len() >= 2 => {
-                            self.eval_ident_handle(&h.path[0].name.name)
-                        }
-                        _ => None,
-                    };
-                    let handle = match recv_handle {
+                    // `foreach (c.data[k])`, `foreach (e.cfg.files[k])`:
+                    // the property's class is the receiver's, not `this`'s.
+                    let handle = match self.foreach_receiver_handle(array) {
                         Some(h) => h,
                         None => self.this_stack.last().copied().flatten()?,
                     };

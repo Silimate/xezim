@@ -10,6 +10,13 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* A `foreach` over an associative-array property reached through a chain
+  of handles (`e.cfg.files[k]`, `this.cfg.files[k]`, `objs[i].files[k]`)
+  gives the loop variable the key's type (§12.7.3). The key type was looked
+  up on the class of the chain's first handle, so it was missed: an enum
+  key's `name()` printed a member of whichever enum held that value
+  (lowRISC Mocha's log read "Initializing memory ADD" for `ChipMemROM`), and
+  `$typename` of an enum or class key read `logic` (§6.19.5.6, §20.6.1).
 * A bare immediate assertion in a compiled block counts in its instance's
   `assertion_instances` entry again (§16.14.3). Upstream's `AssertImm`
   lowering tallied only the summed `assertions` entry.

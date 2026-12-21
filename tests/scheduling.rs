@@ -761,3 +761,5 @@ mod lazy_initial_unrolled_1056;
 mod time0_startup;
 #[path = "scheduling/process_condition_effects.rs"]
 mod process_condition_effects;
+#[path = "scheduling/port_packed_comb_sensitivity.rs"]
+mod port_packed_comb_sensitivity;

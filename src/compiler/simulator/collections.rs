@@ -3562,10 +3562,13 @@ impl Simulator {
     /// struct signal (its packed-leaf branch) and that slice needs no
     /// re-stamping (an unsigned, 4-state member). `None` whenever the name
     /// could resolve any other way: a frame entry, a signal of its own, an
-    /// array element, a `<top>.` spelling, a `ref`-aliased or local base.
+    /// element select at the end, a `<top>.` spelling, a `ref`-aliased or
+    /// local base. A base in a generate scope (`gen_dom[0].clocks`) is a
+    /// module signal like any other.
     pub(super) fn packed_member_bit_cell(&self, name: &str) -> Option<(usize, u32)> {
         if !name.contains('.')
-            || name.contains(['[', '\\'])
+            || name.ends_with(']')
+            || name.contains('\\')
             || self.frame_get(name).is_some()
             || self.signal_name_to_id.contains_key(name)
             || self.sig_contains_key(name)

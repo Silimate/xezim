@@ -526,6 +526,17 @@ struct LocalArrayBank {
     element: Option<LocalKind>,
 }
 
+/// A formal declared as a packed array of a packed struct
+/// (`range_t [9:0] ranges`): its declared range, the width of one element
+/// and the element's members, which `ranges[i].m` reads as a slice of the
+/// formal's register (`compile_formal_elem_member`).
+#[derive(Clone)]
+struct FormalStructElems {
+    dim: (i64, i64),
+    elem_w: u32,
+    fields: Vec<(String, FormalMember)>,
+}
+
 /// A member of a packed-struct formal that an inlined body reads as a slice
 /// of the formal's register.
 #[derive(Clone)]
@@ -1162,6 +1173,10 @@ pub struct BytecodeCompiler<'a> {
     /// `local_var_regs`, and honored only while the name still resolves to
     /// that register.
     local_var_struct: HashMap<String, (RegId, Vec<(String, FormalMember)>)>,
+    /// Packed-array-of-packed-struct formals of an inlined subroutine: name
+    /// -> (the formal's register, its element layout). Keyed and honored
+    /// like `local_var_struct`.
+    local_var_struct_elems: HashMap<String, (RegId, FormalStructElems)>,
     /// Packed geometry follows a local's register through inlined frames.
     local_packed_types: HashMap<RegId, crate::ast::types::DataType>,
     /// Loop variables bound to COMPILE-TIME constants by the unroller. Read
@@ -1492,6 +1507,7 @@ impl<'a> BytecodeCompiler<'a> {
             unresolved_type_names: HashSet::default(),
             local_var_elem: std::collections::HashMap::new(),
             local_var_struct: HashMap::default(),
+            local_var_struct_elems: HashMap::default(),
             local_packed_types: HashMap::default(),
             cast_widths: None,
             dotted_ident_sign: HashMap::default(),

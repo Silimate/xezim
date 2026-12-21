@@ -417,6 +417,190 @@ impl<'a> BytecodeCompiler<'a> {
         })
     }
 
+    /// §7.4.1, §7.2.1: the layout of a formal declared as a packed array of
+    /// a packed struct, directly or through a typedef (`range_t [9:0]`,
+    /// `range_map_t`): one declared dimension over a struct whose members
+    /// `formal[i].m` reads. None for any other shape.
+    pub(super) fn packed_formal_elem_layout(
+        &self,
+        dt: &crate::ast::types::DataType,
+        width: u32,
+    ) -> Option<FormalStructElems> {
+        use crate::ast::types::{DataType as D, PackedDimension as P};
+        use crate::compiler::elaborate as el;
+        let params = self.params?;
+        let mut cur = dt;
+        for _ in 0..16 {
+            let D::TypeReference {
+                name,
+                dimensions,
+                type_args,
+                ..
+            } = cur
+            else {
+                return None;
+            };
+            if !type_args.is_empty() {
+                return None;
+            }
+            if dimensions.is_empty() {
+                cur = self.typedef_type_entry(name, None)?.1;
+                continue;
+            }
+            let [P::Range { left, right, .. }] = dimensions.as_slice() else {
+                return None;
+            };
+            let l = el::const_eval_i64_with_params(left, Some(params))?;
+            let r = el::const_eval_i64_with_params(right, Some(params))?;
+            let mut elem = cur.clone();
+            if let D::TypeReference { dimensions, .. } = &mut elem {
+                dimensions.clear();
+            }
+            let elem_w = self.decl_width(&elem);
+            if elem_w == 0
+                || u64::from(elem_w).checked_mul(l.abs_diff(r) + 1) != Some(u64::from(width))
+            {
+                return None;
+            }
+            let fields = self.packed_formal_layout(&elem, elem_w)?;
+            return Some(FormalStructElems {
+                dim: (l, r),
+                elem_w,
+                fields,
+            });
+        }
+        None
+    }
+
+    /// §7.4.1, §7.2.1, §11.5.1: a member of an element of a packed array of
+    /// packed structs bound to a formal (`ranges[i].first_word`,
+    /// `ranges[i].p.hi`) is a slice of the formal's register: element `i`
+    /// sits at its position in the declared range times the element width,
+    /// the member at its offset in the element, with the member's own sign.
+    /// An index outside the range, or one with an x or z bit, reads x (0 for
+    /// a 2-state struct), never a neighbouring element's bits. These reads
+    /// used to send the whole statement around them to the interpreter.
+    pub(super) fn compile_formal_elem_member(&mut self, expr: &Expression) -> Option<RegId> {
+        if self.local_var_struct_elems.is_empty() {
+            return None;
+        }
+        let mut members: Vec<&str> = Vec::new();
+        let mut cur = expr;
+        while let ExprKind::MemberAccess {
+            expr: inner,
+            member,
+        } = &cur.kind
+        {
+            members.push(&member.name);
+            cur = inner;
+        }
+        if members.is_empty() {
+            return None;
+        }
+        let (name, index): (String, &Expression) = match &cur.kind {
+            ExprKind::Index { expr: base, index } => (Self::member_chain_name(base)?, index),
+            ExprKind::Ident(hier) if hier.root.is_none() => {
+                let (last, outer) = hier.path.split_last()?;
+                let [index] = last.selects.as_slice() else {
+                    return None;
+                };
+                if outer.iter().any(|s| !s.selects.is_empty())
+                    || matches!(
+                        index.kind,
+                        ExprKind::Range(..) | ExprKind::RangeSelect { .. }
+                    )
+                {
+                    return None;
+                }
+                (Self::hier_raw_name(hier), index)
+            }
+            _ => return None,
+        };
+        members.reverse();
+        let (slot, layout) = self.local_var_struct_elems.get(&name)?;
+        if self.local_var_regs.get(&name).map(|b| b.0) != Some(*slot) {
+            return None;
+        }
+        let member = members.join(".");
+        let (_, m) = layout.fields.iter().find(|f| f.0 == member)?;
+        let (slot, (l, r), ew) = (*slot, layout.dim, layout.elem_w);
+        let (off, w, signed) = (m.off, m.width, m.signed);
+        let count = l.abs_diff(r) + 1;
+        let outside = if m.two_state {
+            Value::zero(w)
+        } else {
+            Value::new(w)
+        };
+        let dest = self.alloc_reg();
+        if let Some(label) = self.fold_const(index).and_then(|v| v.to_index()) {
+            let phys = Self::label_to_phys((l, r), label);
+            if phys < 0 || phys as u64 >= count {
+                self.emit(Insn::LoadConst(dest, Box::new(outside)));
+            } else {
+                let lo = phys as u32 * ew + off;
+                self.emit(Insn::RangeSelectConst(dest, slot, lo + w - 1, lo));
+            }
+        } else {
+            // The position, `label - lo` on a descending range and
+            // `hi - label` on an ascending one, is formed 64 bits wide with
+            // the index's own sign, so a negative or huge index cannot wrap
+            // into the range; it is checked before it scales to bits.
+            if self.expr_max_width(index) > 64 {
+                return None;
+            }
+            let i = self.compile_expr(index, 0)?;
+            let wide = self.alloc_reg();
+            self.emit(Insn::Move(wide, i));
+            self.emit(Insn::Resize(wide, 64));
+            let k = self.alloc_reg();
+            let pos = self.alloc_reg();
+            if l >= r {
+                self.emit(Insn::LoadConst(
+                    k,
+                    Box::new(Value::from_u64(l.min(r) as u64, 64)),
+                ));
+                self.emit(Insn::Sub(pos, wide, k));
+            } else {
+                self.emit(Insn::LoadConst(
+                    k,
+                    Box::new(Value::from_u64(l.max(r) as u64, 64)),
+                ));
+                self.emit(Insn::Sub(pos, k, wide));
+            }
+            self.emit(Insn::Resize(pos, 64));
+            self.emit(Insn::ClearSigned(pos));
+            let limit = self.alloc_reg();
+            self.emit(Insn::LoadConst(limit, Box::new(Value::from_u64(count, 64))));
+            let valid = self.alloc_reg();
+            self.emit(Insn::Lt(valid, pos, limit));
+            self.emit(Insn::LoadConst(dest, Box::new(outside)));
+            let skip = self.insns.len();
+            self.emit(Insn::BranchIfFalse(valid, 0));
+            let ew_reg = self.alloc_reg();
+            self.emit(Insn::LoadConst(
+                ew_reg,
+                Box::new(Value::from_u64(u64::from(ew), 64)),
+            ));
+            let lo = self.alloc_reg();
+            self.emit(Insn::Mul(lo, pos, ew_reg));
+            if off != 0 {
+                let off_reg = self.alloc_reg();
+                self.emit(Insn::LoadConst(
+                    off_reg,
+                    Box::new(Value::from_u64(u64::from(off), 64)),
+                ));
+                self.emit(Insn::Add(lo, lo, off_reg));
+            }
+            self.emit(Insn::Resize(lo, 32));
+            self.emit(Insn::RangeSelectW(dest, slot, lo, w, true));
+            self.insns[skip] = Insn::BranchIfFalse(valid, self.insns.len() as u32);
+        }
+        if signed {
+            self.emit(Insn::SetSigned(dest));
+        }
+        Some(dest)
+    }
+
     /// The dotted name of a select-free member chain (`c.p.hi`), whether it
     /// arrives as nested member accesses or folded into one identifier, as
     /// in an instance's rewritten function body.

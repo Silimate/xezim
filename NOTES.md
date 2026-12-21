@@ -93,6 +93,16 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   rules out are left out, like its statements and arms. Off by default; a run
   without it compiles and runs as before. (#48)
 
+**Performance**
+
+* A function that reads members of the elements of a packed-array-of-struct
+  formal (`map[i].valid`, `ranges[i].first_word`) inlines: each read is a
+  bit range of the formal's register at the element's place in the declared
+  range, and an index outside the range, or with x/z bits, reads x (0 for a
+  2-state struct) (§7.4.1, §7.2.1, §11.5.1). It used to fall to the
+  interpreter at every call: on the OCA SMU testbench the efuse shadow
+  registers scan their range maps this way at every clock, 19% of the run.
+
 **Usability**
 
 * A name that two wildcard-imported packages both declare, which §26.3

@@ -251,7 +251,9 @@ endmodule
 /// shorter than the delay is swallowed, a new delay value applies from the
 /// next change of the right-hand side, an x delay is zero, a real drives an
 /// integral net rounded, and bit- and part-select targets each take their
-/// own delay. Expected lines are the reference simulator's.
+/// own delay. A select's literal index keeps its own width and sign
+/// (§11.5.1, §5.7.1): `2'sb11` is -1 and `2'd5` is 1. Expected lines are
+/// the reference simulator's.
 #[test]
 fn continuous_assign_runtime_delays() {
     check(
@@ -279,6 +281,9 @@ fn continuous_assign_runtime_delays() {
             "T|slice|c|sv=0zzz10z1 rv=1_01",
             "T|slice|d|sv=0zzz10z1 rv=1_01",
             "T|slice|e|sv=1zzz10z0 rv=0_01",
+            "T|lit|a|nb=zzzzzzzz0zzz ni=zzzzzzzzz01z nd=zzzzzz10zzzz nr=zzzzzz010zzz",
+            "T|lit|b|nb=zzzzzzzz0zzz ni=zzzzzzzzz01z nd=zzzzzz10zzzz nr=zzzzzz010zzz",
+            "T|lit|c|nb=zzzzzzzz1zzz ni=zzzzzzzzz10z nd=zzzzzz01zzzz nr=zzzzzz101zzz",
         ],
         &[],
     );

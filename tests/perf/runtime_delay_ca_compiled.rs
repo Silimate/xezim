@@ -1,5 +1,6 @@
 //! §10.3.3: a continuous assignment with one run-time delay, such as
-//! `#(d)` with a `real d`, to a whole net or a constant select of a vector,
+//! `#(d)` with a `real d`, to a whole net or a constant select of a vector
+//! (a literal index read at its own width and sign, §11.5.1),
 //! and a whole-net assignment with an explicit `#N`, run as compiled
 //! bytecode (`BlockingAssignDelayedReg`, `BlockingAssignDelayedSliceReg`,
 //! `BlockingAssignDelayed`) instead of the AST interpreter, which resolved
@@ -110,6 +111,9 @@ fn runtime_delay_assignments_run_compiled() {
             "T|slice|c|sv=0zzz10z1 rv=1_01",
             "T|slice|d|sv=0zzz10z1 rv=1_01",
             "T|slice|e|sv=1zzz10z0 rv=0_01",
+            "T|lit|a|nb=zzzzzzzz0zzz ni=zzzzzzzzz01z nd=zzzzzz10zzzz nr=zzzzzz010zzz",
+            "T|lit|b|nb=zzzzzzzz0zzz ni=zzzzzzzzz01z nd=zzzzzz10zzzz nr=zzzzzz010zzz",
+            "T|lit|c|nb=zzzzzzzz1zzz ni=zzzzzzzzz10z nd=zzzzzz01zzzz nr=zzzzzz101zzz",
         ],
     );
 }

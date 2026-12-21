@@ -58,6 +58,14 @@ module rtd;
   assign #(ds) rv[0] = s;
   assign #(ds * 2) rv[2+:2] = {~s, s};
 
+  // §11.5.1, §5.7.1: a literal index has its own width and signedness:
+  // 2'sb11 is -1, 3'sb101 is -3, 2'd5 is 2'b01 and 3'sb111 is -1.
+  wire [7:-4] nb, ni, nd, nr;
+  assign #(ds) nb[2'sb11] = s;
+  assign #(ds) ni[3'sb101 +: 2] = {s, ~s};
+  assign #(ds) nd[2'd5 -: 2] = {~s, s};
+  assign #(ds) nr[3'sb001 : 3'sb111] = {s, ~s, s};
+
   initial begin
     #10 a = 1;
     #1.21 $display("T|prec|a|yc=%b yf=%b", yc, yf);
@@ -93,6 +101,10 @@ module rtd;
     #4 $display("T|slice|d|sv=%b rv=%b_%b", sv, rv[0], rv[2:3]);
     s = 0;
     #2 $display("T|slice|e|sv=%b rv=%b_%b", sv, rv[0], rv[2:3]);
+    $display("T|lit|a|nb=%b ni=%b nd=%b nr=%b", nb, ni, nd, nr);
+    s = 1;
+    #1 $display("T|lit|b|nb=%b ni=%b nd=%b nr=%b", nb, ni, nd, nr);
+    #1 $display("T|lit|c|nb=%b ni=%b nd=%b nr=%b", nb, ni, nd, nr);
     $finish;
   end
 endmodule

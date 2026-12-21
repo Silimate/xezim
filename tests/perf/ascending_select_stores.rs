@@ -6,7 +6,9 @@
 //! store a statement fallback (`blocking_sel_base_maps`,
 //! `nba_sel_base_maps`). The values below match Icarus Verilog, including
 //! the stores outside the vector and through an x index, which write
-//! nothing.
+//! nothing. Icarus rejects or crashes on a few of the constant selects
+//! outside the vector, and runs the continuous assigns that reach past its
+//! right end only in procedural form; those values follow §11.5.1.
 
 fn run(src: &str, env: (&str, &str)) -> String {
     static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -229,4 +231,191 @@ endmodule
             .any(|l| l == "m=10100100 m2=10000110 w=10100100"),
         "{text}"
     );
+}
+
+/// §11.5.1, §11.6.1: a constant index or part-select bound is
+/// self-determined, so it is taken at its own width and sign: `P7 + 3'd1`
+/// with a 3-bit `P7` of 7 wraps to label 0, `-3'd1` is label 7, `3'sb111`
+/// is -1 and `33'h1_0000_0003` is past the vector. Folding in 64-bit
+/// integers or cutting a literal to 32 bits stored those through the wrong
+/// label or not at all, in blocking, nonblocking and continuous stores.
+#[test]
+fn constant_indices_take_their_own_width() {
+    let text = run(
+        r#"
+module top;
+  localparam logic [2:0] PU = 3'd1;
+  localparam logic [2:0] P7 = 3'd7;
+  localparam bit [63:0] PW = 64'h1_0000_0003;
+  logic clk = 0;
+  logic [0:7] a0 = '0, a1 = '0, a2 = '0, a3 = '0, a4 = '0, a5 = '0, a6 = '0, a7 = '0;
+  logic [0:7] n0 = '0, n1 = '0, n2 = '0, n3 = '0;
+  wire [0:7] w0, w1, w2, w3;
+  assign w0[P7 + 3'd1] = 1'b1;
+  assign w1[-3'd1] = 1'b1;
+  assign w2[P7 + 3'd1 +: 2] = 2'b10;
+  assign w3[3'sb111] = 1'b1;
+  always @(posedge clk) begin
+    a0[P7 + 3'd1] = 1'b1;
+    a1[-3'd1] = 1'b1;
+    a2[PU - 3'd3] = 1'b1;
+    a3[3'sb111] = 1'b1;
+    a4[33'h1_0000_0003] = 1'b1;
+    a5[PW] = 1'b1;
+    a6[P7 + 3'd1 +: 2] = 2'b11;
+    a7[~3'd1 : 3'd7] = 2'b01;
+    n0[P7 + 3'd1] <= 1'b1;
+    n1[-3'd1] <= 1'b1;
+    n2[P7 * P7] <= 1'b1;
+    n3[PU - 3'd2 -: 2] <= 2'b11;
+  end
+  initial begin
+    #1 clk = 1;
+    #1 $display("k1 %b %b %b %b %b %b %b %b", a0, a1, a2, a3, a4, a5, a6, a7);
+    $display("k2 %b %b %b %b", n0, n1, n2, n3);
+    $display("k3 %b %b %b %b", w0, w1, w2, w3);
+    $finish;
+  end
+endmodule
+"#,
+        ("XEZIM_FALLBACK_SITES", "1"),
+    );
+    for want in [
+        "k1 10000000 00000001 00000010 00000000 00000000 00000000 11000000 00000001",
+        "k2 10000000 00000001 01000000 00000011",
+        "k3 1zzzzzzz zzzzzzz1 10zzzzzz zzzzzzzz",
+    ] {
+        assert!(text.lines().any(|l| l == want), "missing {want:?}:\n{text}");
+    }
+    assert!(!text.contains("[FALLBACK]"), "{text}");
+}
+
+/// §11.5.1: an index that is x writes nothing, whether it is a literal or
+/// a parameter whose value is x (`localparam logic [3:0] PX = 4'bx`), and
+/// so does an index computed from one. Reading the parameter's x bits as 0
+/// stored through label 0 or 1.
+#[test]
+fn x_valued_parameter_indices_write_nothing() {
+    let text = run(
+        r#"
+module top;
+  localparam logic [3:0] PX = 4'bx;
+  localparam int PB = 2;
+  logic clk = 0;
+  logic [0:7] a = '0, b = '0, c = '0, d = '0, e = '0, f = '0, g = '0;
+  wire [0:7] w;
+  assign w[PX] = 1'b1;
+  assign w[PB] = 1'b0;
+  always @(posedge clk) begin
+    a[PX] = 1'b1;
+    b[PX] <= 1'b1;
+    c[PX + 1] = 1'b1;
+    d[PX + 1] <= 1'b1;
+    e[PX +: 2] = 2'b11;
+    f[PX -: 2] <= 2'b11;
+    g[PB] = 1'b1;
+  end
+  initial begin
+    #1 clk = 1;
+    #1 $display("x1 %b %b %b %b %b %b %b", a, b, c, d, e, f, g);
+    $display("x2 %b", w);
+    $finish;
+  end
+endmodule
+"#,
+        ("XEZIM_FALLBACK_SITES", "1"),
+    );
+    for want in [
+        "x1 00000000 00000000 00000000 00000000 00000000 00000000 00100000",
+        "x2 zz0zzzzz",
+    ] {
+        assert!(text.lines().any(|l| l == want), "missing {want:?}:\n{text}");
+    }
+}
+
+/// §10.7, §11.5.1: a value is extended to the width of the select before
+/// the bits past the vector's right end are dropped, so a narrower signed
+/// value fills the bits that stay inside with its sign. The nonblocking
+/// store dropped the bits first, which left those labels 0.
+#[test]
+fn narrow_signed_values_past_the_right_end() {
+    let text = run(
+        r#"
+module top;
+  logic clk = 0;
+  logic signed [1:0] s2 = -2;
+  logic signed [2:0] s3 = 3'sb101;
+  logic [0:7] c = '0, d = '0, e = '0, f = '0, g = '0, h = '0;
+  wire [0:7] w0, w1;
+  assign w0[6 +: 6] = s2;
+  assign w1[7:10] = s2;
+  always @(posedge clk) begin
+    c[6 +: 6] <= s2;
+    d[7:10] <= s2;
+    e[6 +: 6] = s2;
+    f[7:10] = s2;
+    g[5 +: 4] <= s3;
+    h[6 +: 4] <= '1;
+  end
+  initial begin
+    #1 clk = 1;
+    #1 $display("e1 %b %b %b %b %b %b", c, d, e, f, g, h);
+    $display("e2 %b %b", w0, w1);
+    $finish;
+  end
+endmodule
+"#,
+        ("XEZIM_FALLBACK_SITES", "1"),
+    );
+    for want in [
+        "e1 00000011 00000001 00000011 00000001 00000110 00000011",
+        "e2 zzzzzz11 zzzzzzz1",
+    ] {
+        assert!(text.lines().any(|l| l == want), "missing {want:?}:\n{text}");
+    }
+    assert!(!text.contains("[FALLBACK]"), "{text}");
+}
+
+/// §7.4.1, §11.5.1: a run-time index into a vector whose bounds are
+/// negative (`logic [-10:-3] v`) maps its label at the index's own width.
+/// Under a `longint` index the bound was taken as an unsigned 32-bit
+/// constant and the store wrote nothing; an unsigned 32-bit index of
+/// 2^32 - 9 wrapped onto label -9.
+#[test]
+fn wide_run_time_indices_with_negative_bounds() {
+    let text = run(
+        r#"
+module top;
+  logic clk = 0;
+  longint li = -9;
+  longint lu = -2;
+  int ii = -9;
+  logic [31:0] big = 32'hFFFF_FFF7;
+  logic [-10:-3] v = '0, nv = '0, iv = '0, bv = '0;
+  logic [-3:4] u = '0, nu = '0;
+  always @(posedge clk) begin
+    v[li] = 1'b1;
+    nv[li] <= 1'b1;
+    iv[ii] = 1'b1;
+    bv[big] = 1'b1;
+    u[lu] = 1'b1;
+    nu[lu] <= 1'b1;
+  end
+  initial begin
+    #1 clk = 1;
+    #1 $display("i1 %b %b %b %b", v, nv, iv, bv);
+    $display("i2 %b %b", u, nu);
+    $finish;
+  end
+endmodule
+"#,
+        ("XEZIM_FALLBACK_SITES", "1"),
+    );
+    for want in [
+        "i1 01000000 01000000 01000000 00000000",
+        "i2 01000000 01000000",
+    ] {
+        assert!(text.lines().any(|l| l == want), "missing {want:?}:\n{text}");
+    }
+    assert!(!text.contains("[FALLBACK]"), "{text}");
 }

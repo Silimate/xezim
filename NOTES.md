@@ -93,6 +93,16 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   rules out are left out, like its statements and arms. Off by default; a run
   without it compiles and runs as before. (#48)
 
+**Performance**
+
+* A packed-struct member of an expression port actual read in the child
+  (`.w(s.b[3:0])`, which the child reads as the parent's `s.b`) compiles to
+  a bit range of the parent's variable (§23.3.3, §7.2.1). The member split
+  gave up on any parent-rooted name, so every such read went to the
+  interpreter (`ident_lookup`): 84 of the 87 such sites on the core-et
+  minion. A rooted name is found as written or without the top module's
+  prefix, never under the child's scope.
+
 **Usability**
 
 * A name that two wildcard-imported packages both declare, which §26.3

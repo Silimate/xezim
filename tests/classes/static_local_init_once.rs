@@ -1,5 +1,5 @@
 //! A class method's static local with an initializer (IEEE 1800-2023 §6.21,
-//! §6.8, §8.10, §8.25).
+//! §6.8, §8.7, §8.10, §8.25).
 //!
 //! A static variable of a subroutine is one variable shared by every call of
 //! the subroutine, and of every object for a class method (§6.21, §8.10); its
@@ -13,6 +13,12 @@
 //! run time of a UVM bench that prints transactions. And the interpreter ran
 //! the initializer of a class handle or a string again on every call, then
 //! dropped the result: `static C h = new;` constructed an object per call.
+//!
+//! A compiled method keeps a static it writes in a register and stores it on
+//! exit, so a constructor that calls the method back (§8.7) updated the
+//! stored value and the outer call then overwrote it. And a static handle
+//! whose type parameter names a specialization (`T` bound to `Spec#(1)`)
+//! still ran its constructor on every call.
 //!
 //! The design checks itself; Verilator 5.046 (`--binary --timing`) passes
 //! every check. It runs the initializers before time 0 (§6.8); xezim runs one
@@ -117,10 +123,79 @@ const SRC: &str = r##"module top;
     endfunction
   endclass
 
+  // A static the body writes, beside a `new` whose constructor calls the
+  // method back (§8.7): the inner call's update must survive the outer call.
+  typedef class Ticker;
+  class Echo;
+    function new(Ticker t, bit to_tock);
+      if (t != null) begin
+        if (to_tock) void'(t.tock(0));
+        else void'(t.tick(0));
+      end
+    endfunction
+  endclass
+  class Ticker;
+    function int tick(bit reenter);
+      static int n = 0;
+      Echo e;
+      n++;
+      if (reenter) e = new(this, 0);
+      return n;
+    endfunction
+    // The same without an initializer.
+    function int tock(bit reenter);
+      static int m;
+      Echo e;
+      m++;
+      if (reenter) e = new(this, 1);
+      return m;
+    endfunction
+  endclass
+
+  // A static handle declared through a type parameter bound to a
+  // specialization (§8.25): its constructor runs once too.
+  class Tally;
+    static int made;
+  endclass
+  class Spec #(int V = 0);
+    int serial;
+    function new();
+      Tally::made++;
+      serial = Tally::made * 10 + V;
+    endfunction
+  endclass
+  class Box #(type E = int);
+    E e;
+    int serial;
+    function new();
+      Tally::made++;
+      serial = Tally::made * 10 + 7;
+    endfunction
+  endclass
+  class Holder #(type T = int);
+    static function T make();
+      T x = new;
+      return x;
+    endfunction
+    function int get();
+      static T h = new;
+      return h.serial;
+    endfunction
+    // A call initializer.
+    function int fetch();
+      static T k = make();
+      return k.serial;
+    endfunction
+  endclass
+
   initial begin
     User a, b;
     P #(1) p1;
     P #(2) p2;
+    Ticker t;
+    Holder #(Spec #(1)) h1;
+    Holder #(Spec #(2)) h2;
+    Holder #(Box #(byte)) h3;
     int v, w, s1, s2;
     a = new;
     b = new;
@@ -160,6 +235,44 @@ const SRC: &str = r##"module top;
     check("specialization after many calls", w, 30112);
     check("function initializers ran once each", {side, side2}, {32'd1, 32'd1});
     check("constructors ran once each", Counted::made, 4);
+    t = new;
+    repeat (1000) begin
+      v = t.tick(1);
+      w = t.tick(0);
+    end
+    check("constructor callback keeps the static", {v, w}, {32'd2999, 32'd3000});
+    repeat (1000) begin
+      v = t.tock(1);
+      w = t.tock(0);
+    end
+    check("constructor callback keeps the uninitialized static", {v, w},
+          {32'd2999, 32'd3000});
+    h1 = new;
+    h2 = new;
+    h3 = new;
+    s1 = h1.get();
+    v = Tally::made;
+    repeat (3000) s2 = h1.get();
+    check("specialized handle constructed once", Tally::made - v, 0);
+    check("specialized handle kept", s2, s1);
+    check("specialized handle's class", s1 % 10, 1);
+    s1 = h1.fetch();
+    v = Tally::made;
+    repeat (3000) s2 = h1.fetch();
+    check("specialized handle from a call constructed once", Tally::made - v, 0);
+    check("specialized handle from a call kept", s2, s1);
+    s1 = h2.get();
+    v = Tally::made;
+    repeat (3000) s2 = h2.get();
+    check("other specialization's handle constructed once", Tally::made - v, 0);
+    check("other specialization's handle kept", s2, s1);
+    check("other specialization's handle's class", s1 % 10, 2);
+    s1 = h3.get();
+    v = Tally::made;
+    repeat (3000) s2 = h3.get();
+    check("type-parameterized handle constructed once", Tally::made - v, 0);
+    check("type-parameterized handle kept", s2, s1);
+    check("type-parameterized handle's class", s1 % 10, 7);
     if (errors == 0) $display("ALL PASS");
     $finish;
   end

@@ -8,6 +8,15 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 ### Unreleased (Silimate fork)
 
+**Performance**
+
+* A continuous assignment or a procedural store through a bit-select or a
+  constant part-select of a vector declared with an ascending range
+  (`logic [0:63] v; assign v[0:7] = a;`), or into a whole element of an
+  unpacked array of such vectors (`assign q[2] = d;`), compiles to
+  bytecode (§7.4.1, §11.5.1). It ran on the AST interpreter, which on a
+  core whose vectors are all `[0:N]` was most of the run.
+
 **Correctness**
 
 * A bare immediate assertion in a compiled block counts in its instance's

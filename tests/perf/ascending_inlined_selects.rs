@@ -1,0 +1,144 @@
+//! §7.4.1, §11.5.1, §13.4: a function whose formals, locals or result are
+//! declared with a range other than `[N-1:0]` (`function [0:63] fanout;
+//! input [0:7] a;`) selects their bits by the labels of that range. Such a
+//! function was never inlined (`Expr_Call_offset_range_select`), so every
+//! continuous assign calling one stayed on the AST interpreter
+//! (`contassign_ast`). The values below match Icarus Verilog, including
+//! the selects outside the ranges and through an x index, and calls from
+//! two instances of a module.
+
+fn run(src: &str, env: (&str, &str)) -> String {
+    static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "xezim_ascending_inlined_selects_{}_{}",
+        std::process::id(),
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temporary directory");
+    let path = dir.join("design.sv");
+    std::fs::write(&path, src).expect("write temporary design");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_xezim"))
+        .args(["--no-cache", "-s", "top"])
+        .arg(&path)
+        .env(env.0, env.1)
+        .output()
+        .expect("run design");
+    let _ = std::fs::remove_dir_all(&dir);
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.status.success(), "{text}");
+    text
+}
+
+/// `name=<n>` from the `[PROF] entry_hist` line; 0 when the kind is absent.
+fn entry_hist(text: &str, kind: &str) -> u64 {
+    let line = text
+        .lines()
+        .find(|l| l.starts_with("[PROF] entry_hist"))
+        .unwrap_or_else(|| panic!("missing entry_hist:\n{text}"));
+    line.split_whitespace()
+        .find_map(|tok| tok.strip_prefix(&format!("{kind}=")))
+        .map(|n| n.parse().expect("count"))
+        .unwrap_or(0)
+}
+
+/// Ascending results, formals and a local, a descending result that does
+/// not start at 0, constant, run-time and indexed part-selects of each, in
+/// functions of an instantiated module and of the top. Every assign that
+/// calls one compiles.
+#[test]
+fn calls_of_functions_with_offset_ranges_compile() {
+    let text = run(
+        r#"
+module sub (input [0:3] a, input [2:0] i, output [0:15] f, output [0:3] r, output [0:7] h);
+  function [0:15] fan;
+    input [0:3] a;
+    integer t;
+    begin
+      for (t = 0; t < 16; t = t + 1)
+        fan[t] = a[t % 4];
+    end
+  endfunction
+  function [0:3] rev;
+    input [0:3] a;
+    integer t;
+    begin
+      for (t = 0; t < 4; t = t + 1)
+        rev[t] = a[3 - t];
+    end
+  endfunction
+  function [0:7] win;
+    input [0:3] a;
+    input [2:0] i;
+    reg [0:7] tmp;
+    begin
+      tmp = {a, ~a};
+      win = 8'h00;
+      win[i +: 2] = tmp[i -: 2];
+      win[6:7] = tmp[1:2];
+      win[9] = 1'b1;
+      win[0] = tmp[i + 6];
+    end
+  endfunction
+  assign f = fan(a);
+  assign r = rev(a);
+  assign h = win(a, i);
+endmodule
+module top;
+  logic [0:3] a0, a1;
+  logic [2:0] i0, i1;
+  wire [0:15] f0, f1;
+  wire [0:3] r0, r1;
+  wire [0:7] h0, h1;
+  sub u0 (.a(a0), .i(i0), .f(f0), .r(r0), .h(h0));
+  sub u1 (.a(a1), .i(i1), .f(f1), .r(r1), .h(h1));
+  function [8:1] g;
+    input [8:1] x;
+    input [2:0] k;
+    begin
+      g = x;
+      g[1] = ~x[8];
+      g[4:2] = x[7:5];
+      g[k +: 2] = 2'b01;
+      g[k + 7 -: 2] = x[k + 2 -: 2];
+    end
+  endfunction
+  function [1:4] dec;
+    input [1:2] d;
+    integer n;
+    for (n = 1; n <= 4; n = n + 1)
+      dec[n] = ({30'b0, d} == n - 1);
+  endfunction
+  logic [7:0] xv;
+  logic [2:0] k;
+  logic [1:2] d;
+  wire [8:1] g0 = g(xv, k);
+  wire [1:4] e0 = dec(d);
+  initial begin
+    a0 = 4'b1000; a1 = 4'b0110; i0 = 3'd1; i1 = 3'd6;
+    xv = 8'b1011_0010; k = 3'd3; d = 2'd2;
+    #1 $display("s1 %b %b %b %b %b %b %b %b", f0, r0, h0, f1, r1, h1, g0, e0);
+    a0 = 4'b0011; a1 = 4'b1101; i0 = 3'd0; i1 = 3'd3;
+    xv = 8'b0110_1101; k = 3'd0; d = 2'd0;
+    #1 $display("s2 %b %b %b %b %b %b %b %b", f0, r0, h0, f1, r1, h1, g0, e0);
+    i0 = 3'bx1x; k = 3'd7; d = 2'd3;
+    #1 $display("s3 %b %b %b", h0, g0, e0);
+  end
+endmodule
+"#,
+        ("XEZIM_PROFILE_TIMING", "1"),
+    );
+    for want in [
+        "s1 1000100010001000 0001 11000000 0110011001100110 0110 x0000011 10110110 0010",
+        "s2 0011001100110011 1100 00000001 1101110111011101 1011 x0001010 00101100 1000",
+        "s3 x0000001 01101101 0001",
+    ] {
+        assert!(text.contains(want), "missing `{want}`:\n{text}");
+    }
+    assert_eq!(entry_hist(&text, "contassign_ast"), 0, "{text}");
+    assert!(entry_hist(&text, "contassign_c") > 0, "{text}");
+}

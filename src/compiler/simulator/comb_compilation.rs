@@ -45,17 +45,33 @@ impl Simulator {
         })
     }
 
-    /// §3.14.3: a delay evaluated in `scope` rounds to its module's
-    /// precision, `10^n` ticks; this is that `n`, as `eval_delay_ticks`
-    /// finds it for an interpreted continuous assignment, whose entry runs
-    /// its delays with the time scope installed (`None` is the top).
+    /// §5.7.1, §11.5.1: the value of a literal select index as
+    /// `drive_select_bits` evaluates it: at the literal's own width and
+    /// signedness, so `2'sb11` is -1 and `2'd6` is 2. None for anything else,
+    /// and for a literal with x or z bits or a value that does not fit an
+    /// `i64`, which stay on the interpreter.
+    fn const_select_index(&self, e: &Expression) -> Option<i64> {
+        match &e.kind {
+            ExprKind::Paren(inner) => self.const_select_index(inner),
+            ExprKind::Number(n @ NumberLiteral::Integer { .. }) => {
+                let v = self.eval_number(n);
+                if v.has_xz() || v.width > 64 {
+                    return None;
+                }
+                let i = v.to_i64()?;
+                (v.is_signed || i >= 0).then_some(i)
+            }
+            _ => None,
+        }
+    }
+
     /// §7.4.1, §11.5.1: the physical bits `(lo, width)` of signal `id` that
     /// the constant bit- or part-select `lhs` drives, when `id` is a plain
     /// vector: the bits the interpreter's `drive_select_bits` finds for it.
     /// None for any other select (an element of a packed array, a select of
     /// a select, a non-literal index).
     fn const_vector_select(&self, lhs: &Expression, id: usize) -> Option<(u16, u16)> {
-        let lit = |e: &Expression| Self::try_const_u64(e).and_then(|v| i64::try_from(v).ok());
+        let lit = |e: &Expression| self.const_select_index(e);
         let (base, a, b) = match &lhs.kind {
             ExprKind::Index { expr, index } => {
                 let i = lit(index)?;
@@ -94,6 +110,10 @@ impl Simulator {
         Some((u16::try_from(lo).ok()?, u16::try_from(hi - lo + 1).ok()?))
     }
 
+    /// §3.14.3: a delay evaluated in `scope` rounds to its module's
+    /// precision, `10^n` ticks; this is that `n`, as `eval_delay_ticks`
+    /// finds it for an interpreted continuous assignment, whose entry runs
+    /// its delays with the time scope installed (`None` is the top).
     fn delay_precision_diff_in(&mut self, scope: Option<&str>) -> i32 {
         let saved = self
             .timescale_scope_override

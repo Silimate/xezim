@@ -93,6 +93,16 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   rules out are left out, like its statements and arms. Off by default; a run
   without it compiles and runs as before. (#48)
 
+**Performance**
+
+* A call whose unpacked-struct formal has the name of a struct local of its
+  caller, such as UVM's `format_row(row)` under `UVM_ENABLE_DEPRECATED_API`,
+  no longer scans the design's member and packed-layout tables when the
+  caller's local gets its type data back. The scan ran on each return of a
+  frame that declares the local, so its cost grew with the design: a 3 µs
+  run of the Coral NPU RVV bench's `alu_bitlogic_test` takes 77 s instead of
+  307 s, with the same output (§6.21, §13.5).
+
 **Usability**
 
 * A name that two wildcard-imported packages both declare, which §26.3

@@ -559,6 +559,54 @@ impl Simulator {
         }
     }
 
+    /// A formal is writing the dotted key `key` under `name`. When the name's
+    /// local is displaced, record it: the swap that installs the local again
+    /// clears it without scanning the tables (`formal_displaced_keys`).
+    pub(super) fn note_formal_meta_key(&mut self, name: &str, key: &str) {
+        if self.local_meta_owner.get(name) != Some(&FORMAL_META_OWNER) {
+            return;
+        }
+        let keys = self.formal_meta_keys.entry(name.to_string()).or_default();
+        if !keys.iter().any(|k| k == key) {
+            keys.push(key.to_string());
+        }
+    }
+
+    /// Every key a formal-displaced `name` can hold besides the bare name:
+    /// those of the name's declarations the cache knows, which their first
+    /// capture found by scanning, and those formals wrote since a local was
+    /// displaced (`formal_meta_keys`). The values are not read.
+    fn formal_displaced_keys(&self, name: &str) -> LocalMeta {
+        fn add<V: Clone>(into: &mut Vec<(String, V)>, from: &[(String, V)]) {
+            for (key, value) in from {
+                if !into.iter().any(|(k, _)| k == key) {
+                    into.push((key.clone(), value.clone()));
+                }
+            }
+        }
+        let mut known = LocalMeta {
+            members: self.module.struct_members.contains_key(name)
+                || self.module.packed_struct_fields.contains_key(name),
+            ..LocalMeta::default()
+        };
+        // No struct is installed: a capture reads just the bare name.
+        if !known.members {
+            return known;
+        }
+        for (_, meta) in self.local_meta_cache.get(name).into_iter().flatten() {
+            add(&mut known.decl_types, &meta.decl_types);
+            add(&mut known.struct_members, &meta.struct_members);
+            add(&mut known.packed_fields, &meta.packed_fields);
+            add(&mut known.elem_widths, &meta.elem_widths);
+            add(&mut known.full_dims, &meta.full_dims);
+        }
+        for key in self.formal_meta_keys.get(name).into_iter().flatten() {
+            add(&mut known.elem_widths, &[(key.clone(), 0)]);
+            add(&mut known.full_dims, &[(key.clone(), Vec::new())]);
+        }
+        known
+    }
+
     /// The running process's frames may hold locals whose metadata another
     /// process's declaration displaced since: install them again, a later
     /// claim of a name (an inner frame's, or the declaration executed last in
@@ -599,9 +647,14 @@ impl Simulator {
         };
         // A formal's entries are installed (see `displace_local_meta`): they
         // belong to the formal's call, which restores its own on return, so
-        // they are only cleared here, not cached.
+        // they are only cleared here, not cached. Read only the keys they can
+        // be under (`formal_displaced_keys`), not the tables' `name.*`: a
+        // struct formal named like its caller's local (UVM's
+        // `format_row(row)`, §13.5) made every return scan the whole design.
         let out = if cur == FORMAL_META_OWNER {
-            self.capture_local_meta(name, None)
+            let known = self.formal_displaced_keys(name);
+            self.formal_meta_keys.remove(name);
+            self.capture_local_meta(name, Some(&known))
         } else {
             self.save_installed_meta(name, cur)
         };

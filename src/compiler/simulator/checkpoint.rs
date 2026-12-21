@@ -76,7 +76,8 @@ use serde::ser::{SerializeSeq, Serializer};
 // §16.4: deferred reports retain their process and action scope.
 // §9.6.2: task frames and adopted forks retain their fork origins.
 // Downstream assertion counts and coverage state accompany upstream's scheduler state.
-const MAGIC: &[u8; 8] = b"XZCKPT\x00\x3b";
+// §6.21, §13.5: Simulator::formal_meta_keys.
+const MAGIC: &[u8; 8] = b"XZCKPT\x00\x3c";
 
 #[derive(Default)]
 struct Session {
@@ -1683,6 +1684,7 @@ checkpoint_state!(
     fork_signal_captures,
     fork_spawn_cont,
     formal_dyn,
+    formal_meta_keys,
     formal_parts_pool,
     frame_gen,
     frame_pool,

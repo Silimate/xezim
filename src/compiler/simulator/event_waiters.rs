@@ -603,6 +603,10 @@ impl Simulator {
                     && Self::plain_event_expr(else_expr)
             }
             ExprKind::Concatenation(parts) => parts.iter().all(Self::plain_event_expr),
+            // §11.4.12.1: copies of its operands; the count is a constant.
+            ExprKind::Replication { count, exprs } => {
+                Self::plain_event_expr(count) && exprs.iter().all(Self::plain_event_expr)
+            }
             _ => false,
         }
     }

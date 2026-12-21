@@ -166,6 +166,15 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   (`logic`, `int`, `enum`, ...), so a report can filter on it (§6.11).
   See docs/coverage-guide.md.
 
+**Performance**
+
+* A process waiting on a replication or a select of one (`posedge ck[0]`
+  where the port is connected to `{8{clk}}`) is examined only when one of
+  its operands is written, like a process waiting on any other expression of
+  names and operators (§9.4.2, §11.4.12.1). It was examined at every
+  scheduling pass. A DDR PHY with 4,600 such flops in instance arrays had
+  every parked process examined at each pass and ran about 40 times slower.
+
 **Maintenance**
 
 * Binary releases for x86_64 Linux: a `vVERSION` tag builds xezim in a pinned

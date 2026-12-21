@@ -1,0 +1,144 @@
+//! §7.4.1, §7.4.2, §11.5.1: a bit- or part-select of an element of an
+//! unpacked array (`logic [0:7] m [4]; m[i][2]`) names a label of the
+//! element's packed range. When that range is ascending or does not start
+//! at 0 the label has to be mapped to a bit, and such reads stayed on the
+//! AST interpreter: every continuous assign reading one was an AST entry
+//! (`contassign_ast`), and every procedural statement a fallback
+//! (`bit_sel_base_maps`, `range_sel_base_maps`). The values below match
+//! Icarus Verilog, including the labels outside the range and the x index,
+//! which read x.
+
+fn run(src: &str, env: (&str, &str)) -> String {
+    static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "xezim_ascending_elem_selects_{}_{}",
+        std::process::id(),
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temporary directory");
+    let path = dir.join("design.sv");
+    std::fs::write(&path, src).expect("write temporary design");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_xezim"))
+        .args(["--no-cache", "-s", "top"])
+        .arg(&path)
+        .env(env.0, env.1)
+        .output()
+        .expect("run design");
+    let _ = std::fs::remove_dir_all(&dir);
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.status.success(), "{text}");
+    text
+}
+
+/// `name=<n>` from the `[PROF] entry_hist` line; 0 when the kind is absent.
+fn entry_hist(text: &str, kind: &str) -> u64 {
+    let line = text
+        .lines()
+        .find(|l| l.starts_with("[PROF] entry_hist"))
+        .unwrap_or_else(|| panic!("missing entry_hist:\n{text}"));
+    line.split_whitespace()
+        .find_map(|tok| tok.strip_prefix(&format!("{kind}=")))
+        .map(|n| n.parse().expect("count"))
+        .unwrap_or(0)
+}
+
+/// Continuous assigns reading constant and dynamic bits, constant
+/// part-selects and indexed part-selects of elements declared `[0:7]`,
+/// `[3:10]` and `[8:1]`, while an `always_ff` writes some of those bits.
+/// All of the assigns compile.
+#[test]
+fn continuous_reads_of_ascending_elements_compile() {
+    let text = run(
+        r#"
+module top;
+  logic       clk = 0;
+  logic [0:7] m  [0:3];
+  logic [3:10] oa [0:1];
+  logic [8:1] da [0:1];
+  integer j;
+  logic [1:0] k;
+  wire [0:3] r0 = {m[0][0], m[0][7], m[1][j], m[k][2]};
+  wire [0:3] r1 = m[1][2:5];
+  wire [0:5] r2 = {m[2][j +: 2], m[2][j -: 2], m[3][1 +: 2]};
+  wire [0:2] r3 = {oa[0][3], oa[0][10], oa[1][j+3]};
+  wire [0:3] r4 = {oa[1][4:5], oa[0][j +: 2]};
+  wire [0:3] r5 = {da[0][8], da[0][1], da[1][j], da[1][j+5]};
+  wire [0:2] r6 = {m[0][12], m[0][j+8], da[0][0]};
+  wire [0:1] r7 = {m[0][1'bx], m[k^2'bxx][0]};
+  always @(posedge clk) begin
+    m[0][j] <= ~m[0][j];
+    m[1][j +: 2] <= 2'b10;
+    oa[0][j + 3] <= 1'b0;
+    da[1][j + 1] <= 1'b0;
+  end
+  initial begin
+    m[0] = 8'b1001_0110; m[1] = 8'b0011_1010; m[2] = 8'b1100_0101; m[3] = 8'b0101_1001;
+    oa[0] = 8'b1110_0001; oa[1] = 8'b0010_1101;
+    da[0] = 8'b1000_0110; da[1] = 8'b0111_1011;
+    j = 2; k = 1;
+    #1 $display("t1 %b %b %b %b %b %b %b %b", r0, r1, r2, r3, r4, r5, r6, r7);
+    clk = 1; #1;
+    $display("t2 %b %b %b %b %b %b %b", m[0], m[1], oa[0], da[1], r0, r2, r4);
+    j = 5; k = 3; clk = 0; #1;
+    $display("t3 %b %b %b %b %b %b %b %b", r0, r1, r2, r3, r4, r5, r6, r7);
+    clk = 1; #1;
+    $display("t4 %b %b %b %b %b %b %b", m[0], m[1], oa[0], da[1], r0, r2, r4);
+    $finish;
+  end
+endmodule
+"#,
+        ("XEZIM_PROFILE_TIMING", "1"),
+    );
+    for want in [
+        "t1 1011 1110 001010 111 01x1 1011 xxx xx",
+        "t2 10110110 00101010 11000001 01111011 1011 001010 01x1",
+        "t3 1000 1010 100110 111 0100 101x xxx xx",
+        "t4 10110010 00101100 11000001 01011011 1010 100110 0100",
+    ] {
+        assert!(text.contains(want), "missing `{want}`:\n{text}");
+    }
+    assert_eq!(entry_hist(&text, "contassign_ast"), 0, "{text}");
+    assert!(entry_hist(&text, "contassign_c") > 0, "{text}");
+}
+
+/// The same reads in an `always @*` block compile, so none of its
+/// statements falls back to the interpreter.
+#[test]
+fn procedural_reads_of_ascending_elements_compile() {
+    let text = run(
+        r#"
+module top;
+  logic [0:7] m  [0:3];
+  logic [3:10] oa [0:1];
+  integer j;
+  logic [1:0] k;
+  logic [5:0] p;
+  always @* begin
+    p[5] = m[1][j];
+    p[4:3] = m[k][j +: 2];
+    p[2] = oa[1][j + 4];
+    p[1] = m[3][9];
+    p[0] = ^m[2][1:6];
+  end
+  initial begin
+    m[0] = 8'b1001_0110; m[1] = 8'b0011_1010; m[2] = 8'b1100_0101; m[3] = 8'b0101_1001;
+    oa[0] = 8'b1110_0001; oa[1] = 8'b0010_1101;
+    j = 2; k = 1;
+    #1 $display("p1 %b", p);
+    j = 5; k = 3; #1 $display("p2 %b", p);
+    m[2][3] = 1'b1; m[1][5] = 1'b0; #1 $display("p3 %b", p);
+  end
+endmodule
+"#,
+        ("XEZIM_FALLBACK_SITES", "1"),
+    );
+    for want in ["p1 1110x0", "p2 0000x0", "p3 0000x1"] {
+        assert!(text.contains(want), "missing `{want}`:\n{text}");
+    }
+    assert!(!text.contains("[FALLBACK]"), "{text}");
+}

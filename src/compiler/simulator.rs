@@ -2259,8 +2259,8 @@ pub struct Simulator {
     /// The `name.member` keys a formal's registration or restore wrote
     /// under a name whose local it displaced (see `displace_local_meta`).
     /// With the cached declarations' keys, they are every dotted key the
-    /// name can hold, so installing the local again reads just those.
-    formal_meta_keys: HashMap<String, Vec<String>>,
+    /// name can hold, so installing the local again clears just those.
+    formal_meta_keys: HashMap<String, HashSet<String>>,
     /// The frame-local declarations the running process's live frames
     /// executed, outermost first (see `MetaClaim`); part of its context.
     local_meta_claims: Vec<MetaClaim>,

@@ -8,6 +8,14 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 ### Unreleased (Silimate fork)
 
+**Performance**
+
+* A call of a function whose formals, locals or result are declared with
+  a range other than `[N-1:0]` (`function [0:63] fanout; input [0:7] a;`)
+  is inlined into compiled code, with each select of those variables
+  rewritten from range labels to bit positions (§7.4.1, §11.5.1, §13.4).
+  Such calls ran on the AST interpreter.
+
 **Correctness**
 
 * A bare immediate assertion in a compiled block counts in its instance's

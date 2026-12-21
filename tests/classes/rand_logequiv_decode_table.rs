@@ -72,6 +72,16 @@ module top;
       good += t.row_ok();
     end
     $display("any: ok=%0d good=%0d", ok, good);
+    // A `<->` as an operand of `&` or `|` (§11.4.5): the other operand pins
+    // a 32-bit field, so the item must decompose rather than be sampled.
+    ok = t.randomize() with {
+      ((vm == 1) <-> (width == 3'd6)) & (imm == 32'h0BAD_CAFE); op == OP_NONE;
+    };
+    $display("bitand: ok=%0d imm=%h iff=%0d", ok, t.imm, (t.vm == 1) == (t.width == 6));
+    ok = t.randomize() with {
+      !(((vm == 1) <-> (width == 3'd6)) | (imm != 32'h0BAD_CAFE)); op == OP_NONE;
+    };
+    $display("bitor: ok=%0d imm=%h iff=%0d", ok, t.imm, (t.vm == 1) == (t.width == 6));
     // Still infeasible when the row's field is pinned elsewhere.
     ok = t.randomize() with { op == LD_W; imm == 0; };
     $display("conflict: ok=%0d", ok);
@@ -123,9 +133,48 @@ fn biconditional_decode_table_solves() {
             "reverse: ok=1 op=ST_W",
             "negated: ok=1 imm=deadbeef",
             "any: ok=64 good=64",
+            "bitand: ok=1 imm=0badcafe iff=1",
+            "bitor: ok=1 imm=0badcafe iff=0",
             "conflict: ok=0",
             "done",
         ],
         "{out:?}"
     );
+}
+
+/// Twenty nested `<->` would cost 2**20 translations of the innermost
+/// operands; past the depth bound the item is judged whole instead, and the
+/// call still solves.
+const CHAIN_SRC: &str = r#"
+`define CHAIN (b[0] <-> (b[1] <-> (b[2] <-> (b[3] <-> (b[4] <-> (b[5] <-> (b[6] <-> \
+  (b[7] <-> (b[8] <-> (b[9] <-> (b[10] <-> (b[11] <-> (b[12] <-> (b[13] <-> (b[14] <-> \
+  (b[15] <-> (b[16] <-> (b[17] <-> (b[18] <-> (b[19] <-> b[20]))))))))))))))))))))
+class chain;
+  rand bit [20:0] b;
+  constraint c_chain { `CHAIN; }
+  function bit holds();
+    return `CHAIN;
+  endfunction
+endclass
+module top;
+  chain c;
+  int ok;
+  initial begin
+    c = new;
+    ok = 0;
+    repeat (4) ok += c.randomize() && c.holds();
+    $display("chain: ok=%0d", ok);
+  end
+endmodule
+"#;
+
+#[test]
+fn deeply_nested_biconditionals_still_solve() {
+    let out: Vec<String> = xezim::simulate(CHAIN_SRC, 1000)
+        .expect("simulate failed")
+        .output
+        .iter()
+        .map(|o| o.message.clone())
+        .collect();
+    assert_eq!(out, vec!["chain: ok=4"], "{out:?}");
 }

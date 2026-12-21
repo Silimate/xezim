@@ -158,6 +158,14 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   (`logic`, `int`, `enum`, ...), so a report can filter on it (§6.11).
   See docs/coverage-guide.md.
 
+**Performance**
+
+* A runtime `#delay` (`assign #(d) y = a;` with a real `d`) looks up the
+  time precision of its module once per scope instead of on every
+  evaluation (§3.14.3). On a mixed-signal PHY testbench whose DLL and
+  transmitter models take such delays, the lookup was about a fifth of the
+  simulation time. `[PROF] timescale_scope_walks` counts the lookups.
+
 **Maintenance**
 
 * Binary releases for x86_64 Linux: a `vVERSION` tag builds xezim in a pinned

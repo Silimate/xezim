@@ -513,3 +513,234 @@ fn signal_gated_waiters_stay_gated_across_checkpoint_restore() {
         "restored condition_waiter_rechecks={restored_rechecks}"
     );
 }
+
+/// §7.8, §7.9: waits on an associative-array property of the waiting object
+/// or on a member of one of its struct elements, as OpenTitan's scoreboard
+/// parks one `wait (expected_alert[name].expected == 1 && cfg.under_reset ==
+/// 0)` per alert. Each waiter must still wake on its kind of write: an
+/// element, `delete(key)` and `delete()`, another handle, a `ref` and an
+/// `inout` argument, a method, a forked thread, `foreach`, a struct element
+/// and a member, a reset release, and the scoreboard's loop of forever
+/// threads.
+const ASSOC_PROPERTY_DESIGN: &str = r#"
+`timescale 1ns/1ns
+typedef struct { bit expected; bit is_fatal; int max_delay; } exp_t;
+class cfg_c;
+  bit under_reset;
+endclass
+class sb;
+  cfg_c cfg = new();
+  int ia[int];
+  int ka[int];
+  int fa[int];
+  exp_t ea[int];
+  exp_t ma[int];
+  exp_t sea[string];
+  string names[$];
+  function void bump(int k);
+    ia[k]++;
+  endfunction
+  task automatic later(int k);
+    fork
+      begin #5 ia[k] = 1; end
+    join_none
+  endtask
+  task automatic watch();
+    fork
+      begin wait (ia[1] == 1); $display("T|t=%0t element", $time); end
+      begin wait (ia[4] == 0); $display("T|t=%0t delete_key", $time); end
+      begin wait (ka[3] == 0); $display("T|t=%0t delete_all", $time); end
+      begin wait (ia[7] == 1); $display("T|t=%0t other_handle", $time); end
+      begin wait (ia[8] == 1); $display("T|t=%0t ref_arg", $time); end
+      begin wait (ia[9] == 1); $display("T|t=%0t inout_arg", $time); end
+      begin wait (ia[10] == 1); $display("T|t=%0t method", $time); end
+      begin wait (ia[11] == 1); $display("T|t=%0t forked", $time); end
+      begin wait (fa[7] == 2); $display("T|t=%0t foreach", $time); end
+      begin wait (ea[3].expected == 1); $display("T|t=%0t struct_element", $time); end
+      begin wait (ea[6].expected == 0); $display("T|t=%0t delete_struct_key", $time); end
+      begin wait (ma[2].expected == 1 && cfg.under_reset == 0); $display("T|t=%0t struct_member", $time); end
+      begin wait (ma[13].is_fatal == 1); $display("T|t=%0t foreach_member", $time); end
+      begin wait (ma[14].expected == 1 && cfg.under_reset == 0); $display("T|t=%0t reset_release", $time); end
+    join_none
+    // The scoreboard shape: one forever thread per name, reading a loop-local automatic.
+    foreach (names[i]) begin
+      automatic string n = names[i];
+      fork
+        forever begin
+          wait (sea[n].expected == 1 && cfg.under_reset == 0);
+          $display("T|t=%0t loop %s max_delay=%0d", $time, n, sea[n].max_delay);
+          sea[n].expected = 0;
+        end
+      join_none
+    end
+  endtask
+endclass
+task automatic set_ref(ref int a[int]);
+  a[8] = 1;
+endtask
+function automatic void set_io(inout int a[int]);
+  a[9] = 1;
+endfunction
+module top;
+  sb s = new();
+  sb o;
+  logic clk = 0;
+  initial forever #1 clk = ~clk;
+  initial begin
+    s.ia[4] = 7;
+    s.ka[3] = 9;
+    s.ka[4] = 9;
+    s.fa[5] = 1; s.fa[6] = 1; s.fa[7] = 1;
+    s.ea[6] = '{1, 0, 1};
+    s.ma[2].max_delay = 0;
+    s.ma[13].max_delay = 2;
+    s.ma[14].max_delay = 4;
+    for (int i = 0; i < 16; i++) begin
+      s.names.push_back($sformatf("al%0d", i));
+      s.sea[$sformatf("al%0d", i)] = '{0, 0, i};
+    end
+    s.watch();
+    #10 s.ia[1] = 1;
+    #10 s.ia.delete(4);
+    #10 s.ka.delete();
+    #10 o = s; o.ia[7] = 1;
+    #10 set_ref(s.ia);
+    #10 set_io(s.ia);
+    #10 s.bump(10);
+    #10 s.later(11);
+    #10 foreach (s.fa[k]) s.fa[k] = 2;
+    #10 s.ea[3] = '{1, 0, 3};
+    #10 s.ea.delete(6);
+    #10 s.ma[2].expected = 1;
+    #10 foreach (s.ma[k]) s.ma[k].is_fatal = 1;
+    #10 s.cfg.under_reset = 1;
+    s.ma[14].expected = 1;
+    #10 s.cfg.under_reset = 0;
+    #10 s.sea[s.names[3]].expected = 1;
+    #10 s.sea[s.names[9]] = '{1, 0, 99};
+    #10 s.cfg.under_reset = 1;
+    s.sea[s.names[12]].expected = 1;
+    #10 s.cfg.under_reset = 0;
+    #100 $display("T|end");
+    $finish;
+  end
+endmodule
+"#;
+
+const ASSOC_PROPERTY_EXPECTED: &str = "\
+T|t=10 element
+T|t=20 delete_key
+T|t=30 delete_all
+T|t=40 other_handle
+T|t=50 ref_arg
+T|t=60 inout_arg
+T|t=70 method
+T|t=85 forked
+T|t=90 foreach
+T|t=100 struct_element
+T|t=110 delete_struct_key
+T|t=120 struct_member
+T|t=130 foreach_member
+T|t=150 reset_release
+T|t=160 loop al3 max_delay=3
+T|t=170 loop al9 max_delay=99
+T|t=190 loop al12 max_delay=12
+T|end";
+
+#[test]
+fn assoc_property_waits_recheck_only_on_writes() {
+    let (lines, rechecks) = run(ASSOC_PROPERTY_DESIGN);
+    assert_eq!(lines, expected(ASSOC_PROPERTY_EXPECTED));
+    // Ungated, every waiter was re-checked at every time slot (17482).
+    assert!(rechecks <= 1000, "condition_waiter_rechecks={rechecks}");
+}
+
+/// Waits on a member of a struct element of an associative-array property,
+/// each woken by one kind of whole-struct write to the element: a variable,
+/// a function result, a queue element, `foreach`, a method, a static
+/// property, an `output` and an `inout` argument, a whole-array copy,
+/// another handle, an element of another object, and an overwrite. Eight
+/// waiters on an array nothing writes stay parked.
+const WHOLE_STRUCT_DESIGN: &str = r#"
+`timescale 1ns/1ns
+typedef struct { bit expected; bit is_fatal; int max_delay; } exp_t;
+class sb;
+  exp_t w1[int]; exp_t w2[int]; exp_t w3[int]; exp_t w4[int]; exp_t w5[int];
+  exp_t w8[int]; exp_t w9[int]; exp_t w10[int]; exp_t w11[int]; exp_t w12[int];
+  exp_t w14[int]; exp_t idle[int];
+  static exp_t st[int];
+  function exp_t mk(int d); exp_t t; t.expected = 1; t.is_fatal = 0; t.max_delay = d; return t; endfunction
+  function void put5(int k, exp_t x); w5[k] = x; endfunction
+  task automatic watch();
+    fork
+      begin wait (w1[6].expected == 1); $display("T|t=%0t var_copy", $time); end
+      begin wait (w2[6].expected == 1); $display("T|t=%0t func_result", $time); end
+      begin wait (w3[6].expected == 1); $display("T|t=%0t queue_elem", $time); end
+      begin wait (w4[6].expected == 1); $display("T|t=%0t foreach_copy", $time); end
+      begin wait (w5[6].expected == 1); $display("T|t=%0t method_copy", $time); end
+      begin wait (st[6].expected == 1); $display("T|t=%0t static_copy", $time); end
+      begin wait (w8[6].expected == 1); $display("T|t=%0t output_arg", $time); end
+      begin wait (w9[6].expected == 1); $display("T|t=%0t array_copy", $time); end
+      begin wait (w10[6].expected == 1); $display("T|t=%0t other_handle", $time); end
+      begin wait (w11[6].expected == 1); $display("T|t=%0t elem_copy", $time); end
+      begin wait (w12[6].expected == 1); $display("T|t=%0t inout_arg", $time); end
+      begin wait (w14[6].expected == 1); $display("T|t=%0t overwrite", $time); end
+    join_none
+    for (int i = 0; i < 8; i++) begin
+      automatic int k = i;
+      fork wait (idle[k].expected == 1); join_none
+    end
+  endtask
+endclass
+module top;
+  logic clk = 0;
+  initial forever #1 clk = ~clk;
+  sb s = new(); sb t; sb o = new(); exp_t v; exp_t q[$]; exp_t src[int];
+  task automatic seto(output exp_t r); r.expected = 1; r.is_fatal = 0; r.max_delay = 8; endtask
+  task automatic setio(inout exp_t r); r.expected = 1; endtask
+  initial begin
+    v.expected = 1; v.is_fatal = 0; v.max_delay = 7;
+    q.push_back('{1, 0, 3}); src[6] = '{1, 0, 4};
+    o.w11[6] = '{1, 0, 11};
+    s.w14[6] = '{0, 0, 14};
+    s.watch();
+    #10 s.w1[6] = v;
+    #10 s.w2[6] = s.mk(2);
+    #10 s.w3[6] = q[0];
+    #10 foreach (src[i]) s.w4[i] = src[i];
+    #10 s.put5(6, v);
+    #10 sb::st[6] = v;
+    #10 seto(s.w8[6]);
+    #10 s.w9 = src;
+    #10 t = s; t.w10[6] = v;
+    #10 s.w11[6] = o.w11[6];
+    #10 setio(s.w12[6]);
+    #10 s.w14[6] = v;
+    #100 $display("T|end");
+    $finish;
+  end
+endmodule
+"#;
+
+const WHOLE_STRUCT_EXPECTED: &str = "\
+T|t=10 var_copy
+T|t=20 func_result
+T|t=30 queue_elem
+T|t=40 foreach_copy
+T|t=50 method_copy
+T|t=60 static_copy
+T|t=70 output_arg
+T|t=80 array_copy
+T|t=90 other_handle
+T|t=100 elem_copy
+T|t=110 inout_arg
+T|t=120 overwrite
+T|end";
+
+#[test]
+fn struct_element_waits_wake_on_whole_struct_writes() {
+    let (lines, rechecks) = run(WHOLE_STRUCT_DESIGN);
+    assert_eq!(lines, expected(WHOLE_STRUCT_EXPECTED));
+    // Ungated, every waiter was re-checked at every time slot (7791).
+    assert!(rechecks <= 1000, "condition_waiter_rechecks={rechecks}");
+}

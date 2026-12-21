@@ -922,6 +922,10 @@ impl Simulator {
         }
         let id = self.next_class_id.get();
         self.next_class_id.set(id.wrapping_add(1));
+        let coll_write_bits = coll_slots
+            .iter()
+            .map(|d| name_bit(d.name.rsplit("::").next().unwrap_or(&d.name)))
+            .collect();
         ClassLayout {
             class_id: ClassId(id),
             class_name: ClassName::new(&chain[0].name),
@@ -930,6 +934,7 @@ impl Simulator {
             write_bits,
             fits,
             coll_slots,
+            coll_write_bits,
             meta_id: std::cell::Cell::new(0),
         }
     }

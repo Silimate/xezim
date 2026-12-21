@@ -225,6 +225,11 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Performance**
 
+- A parked `wait(cond)` that reads an associative-array property of its own
+  object, or a member of one of the array's struct elements
+  (`wait (expected_alert[name].expected == 1)`), is re-checked only after a
+  write to the array (§9.4.3, §7.8). Such a wait was re-checked at every time
+  slot; OpenTitan's `cip_base_scoreboard` parks one per alert.
 - Visit each type-wide bind target once per directive and resolution pass,
   even when a local bind is declared in many instances (§23.11, #721).
 

@@ -850,13 +850,22 @@ impl<'a> BytecodeCompiler<'a> {
             return Some(true);
         }
         let val_reg = if lo < 0 {
+            // The value is extended to the select's width before its low
+            // bits are dropped, so a narrower signed value fills the bits
+            // that land inside with its sign (§10.7, §11.5.1). Only the
+            // bits up to the vector's top are kept.
+            let ext_w = u32::try_from(hi.min(sig_w - 1) - lo + 1)
+                .ok()
+                .filter(|&w| w <= 1 << 16)?;
+            let ext = self.alloc_reg();
+            self.emit(Insn::MoveResize(ext, val_reg, ext_w));
             let shifted = self.alloc_reg();
             let amt = self.alloc_reg();
             self.emit(Insn::LoadConst(
                 amt,
                 Box::new(Value::from_u64((-lo) as u64, 32)),
             ));
-            self.emit(Insn::Shr(shifted, val_reg, amt));
+            self.emit(Insn::Shr(shifted, ext, amt));
             shifted
         } else {
             val_reg

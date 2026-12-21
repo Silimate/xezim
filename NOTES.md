@@ -92,6 +92,17 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   and the covered terms on 18. The items in code that a constant condition
   rules out are left out, like its statements and arms. Off by default; a run
   without it compiles and runs as before. (#48)
+* An x or z stored into a bit or part-select of an element of a 2-state
+  unpacked array (`byte b [0:1]; b[1][j] = 1'bx`) is stored as 0, as into a
+  2-state vector (§6.11.2). Compiled code kept the x.
+
+**Performance**
+
+* A blocking store to one bit of an unpacked array element whose bit index
+  is known only at run time (`a[i][j] = v`, as in a loop that pads each
+  element bit by bit) runs as bytecode, not on the interpreter once per bit
+  (§11.5.1). An x/z, negative or too large index still writes nothing, now
+  also a wide one whose low 32 bits are in range.
 
 **Usability**
 

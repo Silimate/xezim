@@ -95,6 +95,10 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 * A class method's `static` local of class or `string` type runs its
   declaration initializer once, as an integral one already did (§6.21, §6.8).
   `static C h = new;` used to construct an object on every call and drop it.
+* A compiled class method no longer loses an update to a `static` local it
+  writes when a constructor it calls calls the method back (§6.21, §8.7); a
+  constructor call now keeps such a method on the interpreter, as any other
+  call out of it does.
 
 **Performance**
 
@@ -104,8 +108,9 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   body only reads afterwards, such as UVM's
   `static uvm_printer_element_proxy proxy = new("proxy");` in
   `uvm_table_printer::m_emit_element`, may sit in a body that calls out; the
-  others still need a body without calls, as a static without an initializer
-  does. Such a method used to run entirely in the interpreter.
+  others still need a body without calls, constructor calls included, as a
+  static without an initializer does. Such a method used to run entirely in
+  the interpreter.
 
 **Usability**
 

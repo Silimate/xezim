@@ -289,7 +289,8 @@ thread_local! {}
 // Downstream scheduling, coverage and collection behavior merged with the above.
 // IEEE 1364-2005 §6.2.1: Verilog declaration assignments come from --verilog-2005-initializers.
 // §6.21: a class method's static local with an initializer compiles; the initializer runs once.
-const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_31b8;
+// §6.21, §8.7: a constructor call keeps a method whose static local it writes on the interpreter.
+const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_31b9;
 
 /// Rows of `Simulator::elem_struct_memo`: object class -> member -> (the
 /// specialization's value parameters, the struct laid out with them).

@@ -2076,6 +2076,9 @@ impl Simulator {
         items: &[AssignmentPatternItem],
     ) {
         self.assign_pattern_into_struct_with_types(base, su, items, &[]);
+        if Self::spreads_member_wise(su) {
+            self.mark_assoc_struct_entry(base);
+        }
     }
 
     fn assign_pattern_into_struct_with_types<'a>(
@@ -3809,6 +3812,18 @@ impl Simulator {
         src: &str,
         su: &crate::ast::types::StructUnionType,
     ) {
+        self.copy_unpacked_struct_leaves(dst, src, su);
+        if Self::spreads_member_wise(su) {
+            self.mark_assoc_struct_entry(dst);
+        }
+    }
+
+    fn copy_unpacked_struct_leaves(
+        &mut self,
+        dst: &str,
+        src: &str,
+        su: &crate::ast::types::StructUnionType,
+    ) {
         for m in &su.members {
             for md in &m.declarators {
                 let dims = self.member_dims(&m.data_type, &md.dimensions);
@@ -3817,7 +3832,7 @@ impl Simulator {
                 if dims.is_empty() {
                     if let DataType::Struct(inner) = self.resolve_dt(&m.data_type) {
                         if Self::spreads_member_wise(&inner) {
-                            self.copy_unpacked_struct(&d, &sname, &inner);
+                            self.copy_unpacked_struct_leaves(&d, &sname, &inner);
                             continue;
                         }
                     }
@@ -3885,7 +3900,7 @@ impl Simulator {
                         let sfx = Self::index_suffix(&t);
                         let (di, si) = (format!("{}{}", d, sfx), format!("{}{}", sname, sfx));
                         if let Some(inner) = &elem_su {
-                            self.copy_unpacked_struct(&di, &si, inner);
+                            self.copy_unpacked_struct_leaves(&di, &si, inner);
                         } else if let Some(v) = self.struct_leaf_value(&si) {
                             let is_str = matches!(
                                 self.resolve_dt_ref(&m.data_type),

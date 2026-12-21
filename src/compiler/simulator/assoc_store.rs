@@ -2175,6 +2175,60 @@ impl Simulator {
         }
     }
 
+    /// §7.8, §7.9: a write of a whole unpacked struct to `elem`, or to
+    /// anything below an element of an associative array (`aa[k].in`,
+    /// `aa[k].arr[1]`, `aa[k][j]`), makes each enclosing element `base[key]`
+    /// of an associative array an entry of that array, as a member write does
+    /// ([`Self::init_assoc_struct_elem_defaults`]). Once a table holds an
+    /// entry, `num()`, `foreach`, `exists()` and the traversal methods read
+    /// the table and not the element leaves, so an element written whole and
+    /// left off the table was lost. The element writers that every
+    /// whole-struct write ends in call this after they write the leaves: a
+    /// copy from another struct ([`Self::copy_unpacked_struct`]), a value
+    /// spread over the leaves ([`Self::spread_into_unpacked_struct`]) and an
+    /// assignment pattern ([`Self::assign_pattern_into_struct`]). The walk
+    /// runs from the root out, so an outer entry exists before the row under
+    /// it is asked whether it is an associative array; a name with no
+    /// associative element is left alone.
+    pub(super) fn mark_assoc_struct_entry(&mut self, elem: &str) {
+        if !elem.ends_with(']') && !elem.contains("].") {
+            return;
+        }
+        let mut open = 0;
+        while let Some(i) = elem[open..].find('[').map(|p| open + p) {
+            let Some(j) = elem[i..].find(']').map(|p| i + p) else {
+                return;
+            };
+            open = j + 1;
+            let base = &elem[..i];
+            if base.is_empty()
+                || !(self.is_associative_array(base) || self.assoc_table_contains(base))
+            {
+                continue;
+            }
+            let Some(key) = self.assoc_key_from_canon(base, &elem[i + 1..j]) else {
+                continue;
+            };
+            if self
+                .assoc_table(base)
+                .is_some_and(|t| t.entries.contains_key(&key))
+            {
+                continue;
+            }
+            // A write below the element (`aa[k].in = v`) leaves its other
+            // members at their declared defaults (§7.2.1), as a member write
+            // does.
+            if elem.as_bytes().get(j + 1) == Some(&b'.')
+                && let Some(su) = self.queue_elem_struct(base)
+            {
+                let base = base.to_string();
+                self.init_assoc_struct_elem_defaults(&base, key, &elem[..=j], &su);
+            } else {
+                self.assoc_mark_compound(base, key, elem[..=j].to_string());
+            }
+        }
+    }
+
     fn assoc_delete_compound_prefix(&mut self, prefix: &str) {
         let dot = Self::name_with_suffix(prefix, ".");
         let brk = Self::name_with_suffix(prefix, "[");
@@ -2557,7 +2611,17 @@ impl Simulator {
                 let canon_elem = Self::name_with_key(&an, &key.to_canon_string());
                 return Some((canon_elem, Some((an, key)), su));
             } else {
-                None
+                // §7.8.1: an element of a row of a multidimensional array
+                // (`aa[i][j]`), a row the expression does not name: its
+                // table is the element's name up to the last select.
+                elem.strip_suffix(']')
+                    .and_then(|e| e.rsplit_once('['))
+                    .filter(|(base, _)| {
+                        self.is_associative_array(base) && !self.is_associative_array(&elem)
+                    })
+                    .and_then(|(base, canon)| {
+                        Some((base.to_string(), self.assoc_key_from_canon(base, canon)?))
+                    })
             };
             return Some((elem, top, su));
         }

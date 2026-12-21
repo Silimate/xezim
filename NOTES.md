@@ -10,6 +10,17 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* An element of an associative array of unpacked structs that a write
+  creates is an entry of the array (§7.8, §7.9): a whole-struct write
+  (`ea[k] = v`, `= f()`, `= q[i]`, `= '{...}`, through a handle, from a
+  method or `foreach`), a whole write below the element (`ea[k].in = v`,
+  `mo[k].arr[1] = v`), and a member write to an element of a row of a
+  two-dimensional array (`aa[i][j].f = v`). The first member write to any
+  element used to hide every element such a write had added from `num()`,
+  `foreach`, `exists()` and `delete()`, in class, static and module-level
+  arrays; OpenTitan's `cip_base_scoreboard` writes its expected alerts this
+  way. An element that a write below it creates keeps its other members'
+  declared defaults.
 * A bare immediate assertion in a compiled block counts in its instance's
   `assertion_instances` entry again (§16.14.3). Upstream's `AssertImm`
   lowering tallied only the summed `assertions` entry.

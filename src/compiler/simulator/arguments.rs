@@ -1650,6 +1650,9 @@ impl Simulator {
                 self.write_leaf_by_name(&leaf, mv);
             }
         }
+        if Self::spreads_member_wise(su) {
+            self.mark_assoc_struct_entry(dst);
+        }
         true
     }
 

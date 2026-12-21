@@ -789,13 +789,20 @@ impl<'a> BytecodeCompiler<'a> {
         };
         // §11.5.1: an x or z index or bound writes nothing.
         let xz = |e: &Expression| self.is_xz_literal(e);
+        // A constant label at its self-determined width and sign (§11.6.1).
+        // One that folds but lies 2^62 or more from 0 is outside any vector.
+        let label = |e: &Expression| {
+            self.fold_self_index(e)
+                .map(|c| i64::try_from(c).ok().filter(|c| c.unsigned_abs() < 1 << 62))
+        };
         let (hi, lo) = match &lhs.kind {
             ExprKind::Index { index, .. } if xz(index) => return Some(true),
             ExprKind::RangeSelect { left, right, .. } if xz(left) || xz(right) => {
                 return Some(true);
             }
-            ExprKind::Index { index, .. } => match self.eval_const_bound(index) {
-                Some(c) => phys(c, c),
+            ExprKind::Index { index, .. } => match label(index) {
+                Some(Some(c)) => phys(c, c),
+                Some(None) => return Some(true),
                 None => {
                     // A run-time index: `R - i`, at 32 bits or more so a
                     // narrow signed index keeps its sign. A label outside
@@ -821,12 +828,10 @@ impl<'a> BytecodeCompiler<'a> {
             ExprKind::RangeSelect {
                 left, right, kind, ..
             } => match kind {
-                RangeKind::Constant => {
-                    phys(self.eval_const_bound(left)?, self.eval_const_bound(right)?)
-                }
+                RangeKind::Constant => phys(label(left)??, label(right)??),
                 RangeKind::IndexedUp | RangeKind::IndexedDown => {
-                    let w = i64::from(self.eval_const_expr(right).filter(|&w| w > 0)?);
-                    let c = self.fold_const(left).and_then(|v| v.to_i64())?;
+                    let w = label(right)?.filter(|&w| w > 0)?;
+                    let c = label(left)??;
                     if *kind == RangeKind::IndexedUp {
                         phys(c, c + w - 1)
                     } else {

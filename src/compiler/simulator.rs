@@ -559,8 +559,22 @@ macro_rules! write_sig {
         // LRM §9.3.1: skip writes to forced signals. The `is_empty` guard
         // keeps the common no-force case to one branch — `contains_key`
         // hashes the id even when the map is empty, and this macro runs on
-        // EVERY signal write (measured ~2% of c906 memcpy cycles).
-        if $self.forced_signals.is_empty() || !$self.forced_signals.contains_key(&__wsig_id) {
+        // EVERY signal write (measured ~2% of c906 memcpy cycles). §10.6.2:
+        // a variable a force holds only in part (`force v.x = 1`) takes the
+        // store on its other bits (`PartialForce::pin_store`).
+        if $self.forced_signals.is_empty()
+            || match $self.forced_signals.get_mut(&__wsig_id) {
+                None => true,
+                Some(__wsig_fv) => {
+                    !$self.force_active_ids.contains(&__wsig_id)
+                        && !$self.proc_assign_signals.contains_key(&__wsig_id)
+                        && $self
+                            .partial_forces
+                            .get(&__wsig_id)
+                            .is_some_and(|__pf| __pf.pin_store(&mut __wsig_val, __wsig_fv))
+                }
+            }
+        {
             let __wsig_changed = $self.signal_table[__wsig_id] != __wsig_val;
             if __wsig_id < $self.signal_has_xz.len() {
                 $self.signal_has_xz[__wsig_id] = if __wsig_val.raw_bits().1 != 0 {

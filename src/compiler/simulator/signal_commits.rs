@@ -1270,11 +1270,55 @@ impl Simulator {
         true
     }
 
+    /// §10.6.2: put back the forced bits of `id` after a store that wrote
+    /// the table directly, past `write_sig!` (the interpreter's bit,
+    /// part-select and element stores, which report here). A signal a
+    /// force holds only in part keeps the store on its other bits; any
+    /// other forced signal keeps its forced value. One `is_empty` branch
+    /// while nothing is forced.
+    #[inline(always)]
+    fn reapply_force_to_signal(&mut self, id: usize) {
+        if !self.forced_signals.is_empty() {
+            self.reapply_force_slow(id);
+        }
+    }
+
+    #[inline(never)]
+    fn reapply_force_slow(&mut self, id: usize) {
+        // A net forced in part keeps its drivers' value on its other bits
+        // too.
+        let partly = self.partial_forces.contains_key(&id)
+            && !self.force_active_ids.contains(&id)
+            && !self.proc_assign_signals.contains_key(&id);
+        let Some(fv) = self.forced_signals.get_mut(&id) else {
+            return;
+        };
+        let cur = &mut self.signal_table[id];
+        if partly {
+            if let Some(pf) = self.partial_forces.get(&id) {
+                pf.pin(cur, fv);
+            }
+            if *fv == *cur {
+                return;
+            }
+            fv.clone_from(cur);
+        } else if *cur != *fv {
+            cur.clone_from(fv);
+        } else {
+            return;
+        }
+        if let Some(h) = self.signal_has_xz.get_mut(id) {
+            *h = u8::from(self.signal_table[id].has_xz());
+        }
+        self.sync_mirror(id);
+    }
+
     #[inline(always)]
     fn after_signal_write_inner(&mut self, id: usize, premirrored: bool, changed: u64) {
         if id >= self.signal_table.len() {
             return;
         }
+        self.reapply_force_to_signal(id);
         let changed = if self.apply_sticky_deposit_to_signal(id) { u64::MAX } else { changed };
         if self.fast_quiet_obs
             && self.active_force_exprs.is_empty()

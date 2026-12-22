@@ -229,14 +229,43 @@ pub(super) struct ActiveForceExpr {
     pub(super) slice: Option<(u32, u32, u32)>,
 }
 
-/// IEEE 1800-2023 §10.6.2: the forced bits of a net under bit/part-select
-/// `force`. `bits[i]` names the piece (forcing expression) and the bit
-/// within it that bit `i` takes; `None` bits follow the net's drivers.
+/// IEEE 1800-2023 §10.6.2: the forced bits of a net or variable under a
+/// bit-select, part-select or packed-member `force`. `bits[i]` names the
+/// piece (forcing expression) and the bit within it that bit `i` takes;
+/// `None` bits follow the net's drivers, or take the variable's stores.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct PartialForce {
     pub(super) bits: Vec<Option<(usize, u32)>>,
     /// (rvalue, select width, resolution hint) per `force` statement.
     pub(super) pieces: Vec<(Expression, u32, Option<String>)>,
+    /// The target is a variable: a store lands on its unforced bits
+    /// (`pin_store`). A net's unforced bits follow its drivers instead.
+    pub(super) variable: bool,
+}
+
+impl PartialForce {
+    /// Copy the forced bits of `forced` into `val`.
+    pub(super) fn pin(&self, val: &mut Value, forced: &Value) {
+        let w = val.width.min(forced.width) as usize;
+        for (i, b) in self.bits.iter().enumerate().take(w) {
+            if b.is_some() {
+                val.set_bit_code(i, forced.get_bit_code(i));
+            }
+        }
+    }
+
+    /// §10.6.2: a store of `val` into a variable this force holds in part.
+    /// The forced bits keep their value from `forced`, the others take the
+    /// store, and `forced` follows the stored value. False, and the store
+    /// is dropped, for a net or a value of another width.
+    pub(super) fn pin_store(&self, val: &mut Value, forced: &mut Value) -> bool {
+        if !self.variable || val.width != forced.width || val.is_real {
+            return false;
+        }
+        self.pin(val, forced);
+        forced.clone_from(val);
+        true
+    }
 }
 
 impl VcdVarKind {

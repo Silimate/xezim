@@ -779,9 +779,10 @@ impl Simulator {
     }
 
     /// IEEE 1800-2023 §10.6.2: a constant bit- or part-select of a whole
-    /// NET (`w[0]`, `w[7:6]`, `w[i +: 2]`), or a member of a packed-struct
-    /// net (`w.a`, `u.o.hdr.v`): the net's id, its base identifier
-    /// expression, and the physical (lo bit, width) selected.
+    /// net or variable (`w[0]`, `w[7:6]`, `w[i +: 2]`), a member of a
+    /// packed struct (`w.a`, `u.o.hdr.v`), or a select of such a member
+    /// (`w.a[1]`): the storage's id, its base identifier expression, and the
+    /// physical (lo bit, width) selected.
     pub(in crate::compiler::simulator) fn force_select_range(
         &mut self,
         lv: &Expression,
@@ -811,6 +812,12 @@ impl Simulator {
             }
             _ => return None,
         };
+        if let Some(sel) = self.force_member_select(base, a, b) {
+            return Some(sel);
+        }
+        if let Some(sel) = self.force_element_select(base, a, b) {
+            return Some(sel);
+        }
         let ExprKind::Ident(h) = &base.kind else {
             return None;
         };
@@ -818,8 +825,7 @@ impl Simulator {
             return None;
         }
         let name = self.resolve_hier_name(h).to_string();
-        if !self.module.nets.contains(&name)
-            || self.has_array_entry(&name)
+        if self.has_array_entry(&name)
             || self
                 .module
                 .packed_signal_elem_widths
@@ -831,7 +837,7 @@ impl Simulator {
             return None;
         }
         let id = *self.signal_name_to_id.get(name.as_str())?;
-        if is_packed_id(id) || id >= self.signal_widths.len() {
+        if is_packed_id(id) || id >= self.signal_widths.len() || !self.part_forceable(&name, id) {
             return None;
         }
         let phys = |lab: i64| -> i64 {
@@ -858,12 +864,13 @@ impl Simulator {
         Some((id, (**base).clone(), lo as u32, (hi - lo + 1) as u32))
     }
 
-    /// IEEE 1800-2023 §10.6.2: a member of a packed-struct NET
+    /// IEEE 1800-2023 §10.6.2: a member of a packed struct net or variable
     /// (`force w.a = 1`, `force u.o.hdr.v = 0`, nested members included).
-    /// The member is a contiguous run of the net's bits (§7.2.1), so it is
-    /// forced like a constant part-select: those bits take the forcing
-    /// expression and the others keep following the net's drivers. `None`
-    /// for a whole signal, a non-struct member chain or a variable.
+    /// The member is a contiguous run of the storage's bits (§7.2.1), so it
+    /// is forced like a constant part-select: those bits take the forcing
+    /// expression, and the others keep following a net's drivers or taking
+    /// a variable's stores. `None` for a whole signal or a non-struct
+    /// member chain.
     fn force_member_range(&mut self, lv: &Expression) -> Option<(usize, Expression, u32, u32)> {
         if let ExprKind::Ident(h) = &lv.kind
             && h.path.len() < 2
@@ -871,11 +878,11 @@ impl Simulator {
             return None;
         }
         let (name, lo, width) = self.packed_struct_member_slice(lv)?;
-        if width == 0 || !self.module.nets.contains(&name) || self.has_array_entry(&name) {
+        if width == 0 || self.has_array_entry(&name) {
             return None;
         }
         let id = *self.signal_name_to_id.get(name.as_str())?;
-        if is_packed_id(id) || id >= self.signal_widths.len() {
+        if is_packed_id(id) || id >= self.signal_widths.len() || !self.part_forceable(&name, id) {
             return None;
         }
         if lo.checked_add(width)? > self.signal_widths[id] {
@@ -883,6 +890,166 @@ impl Simulator {
         }
         let base = self.member_chain_base(lv, &name)?;
         Some((id, base, lo, width))
+    }
+
+    /// IEEE 1800-2023 §10.6.2: a constant bit- or part-select, labels `a`
+    /// and `b`, of a packed-struct member (`force st.x[1] = 1`): the
+    /// storage's id, its base expression, and the physical (lo bit, width)
+    /// selected. The labels follow the member's declared range (§7.4.1).
+    /// `None` for anything but a member, or a member that is itself an
+    /// array of packed elements.
+    fn force_member_select(
+        &mut self,
+        member: &Expression,
+        a: i64,
+        b: i64,
+    ) -> Option<(usize, Expression, u32, u32)> {
+        if !matches!(
+            member.kind,
+            ExprKind::MemberAccess { .. } | ExprKind::Ident(_)
+        ) {
+            return None;
+        }
+        let (id, base, mlo, mw) = self.force_member_range(member)?;
+        let key = self.flat_member_name(member)?;
+        if self
+            .module
+            .packed_signal_elem_widths
+            .get(&key)
+            .copied()
+            .unwrap_or(0)
+            > 1
+        {
+            return None;
+        }
+        let phys = |lab: i64| -> i64 {
+            match self
+                .module
+                .packed_full_dims
+                .get(&key)
+                .and_then(|d| d.first())
+            {
+                Some(&(l, r)) if l < r => r - lab,
+                Some(&(_, r)) => lab - r,
+                None => lab,
+            }
+        };
+        let (pa, pb) = (phys(a), phys(b));
+        let (lo, hi) = (pa.min(pb), pa.max(pb));
+        if lo < 0 || hi >= i64::from(mw) {
+            return None;
+        }
+        Some((id, base, mlo + lo as u32, (hi - lo + 1) as u32))
+    }
+
+    /// IEEE 1800-2023 §10.6.2: a constant bit- or part-select, labels `a`
+    /// and `b`, of an element of an unpacked array of vectors
+    /// (`force a[1][3] = 0`): the element's id, its expression, and the
+    /// physical (lo bit, width) selected. `None` for an element kept in the
+    /// packed memory (with a warning: the force is not held), of an array of
+    /// packed arrays or structs, or of an element whose range does not end
+    /// at 0.
+    fn force_element_select(
+        &mut self,
+        elem: &Expression,
+        a: i64,
+        b: i64,
+    ) -> Option<(usize, Expression, u32, u32)> {
+        let ExprKind::Index { expr: arr, .. } = &elem.kind else {
+            return None;
+        };
+        let ExprKind::Ident(h) = &arr.kind else {
+            return None;
+        };
+        if !h.path.iter().all(|s| s.selects.is_empty()) {
+            return None;
+        }
+        let arr_name = self.resolve_hier_name(h).to_string();
+        if self.module.packed_struct_fields.contains_key(&arr_name)
+            || self
+                .module
+                .packed_signal_elem_widths
+                .get(&arr_name)
+                .copied()
+                .unwrap_or(0)
+                > 1
+            || self
+                .module
+                .packed_full_dims
+                .get(&arr_name)
+                .and_then(|d| d.first())
+                .is_some_and(|&(l, r)| l < r || r != 0)
+        {
+            return None;
+        }
+        let (_, Some(id)) = self.force_target(elem)? else {
+            return None;
+        };
+        if is_packed_id(id) {
+            // The packed memory holds a force on a whole cell only.
+            self.warn_system_task_once(
+                &format!("force-part-packed:{arr_name}"),
+                &format!(
+                    "Warning: a force of part of an element of '{arr_name}' is not held: \
+                     the array is in the packed memory, which forces whole elements only \
+                     (raise XEZIM_PACKED_MEM_MIN_CELLS above its size to keep it out)"
+                ),
+            );
+            return None;
+        }
+        if id >= self.signal_widths.len() || self.signal_real[id] {
+            return None;
+        }
+        let (lo, hi) = (a.min(b), a.max(b));
+        if lo < 0 || hi >= i64::from(self.signal_widths[id]) {
+            return None;
+        }
+        Some((id, elem.clone(), lo as u32, (hi - lo + 1) as u32))
+    }
+
+    /// §10.6.2: whether a force can hold part of `name` (signal `id`) while
+    /// its other bits keep changing: a net, whose other bits follow its
+    /// drivers, or an integral variable, whose other bits take its stores.
+    /// A real or a string is forced whole.
+    fn part_forceable(&self, name: &str, id: usize) -> bool {
+        self.module.nets.contains(name)
+            || (!self.signal_real.get(id).copied().unwrap_or(true)
+                && !self.signal_is_string.get(id).copied().unwrap_or(false)
+                && self.signal_widths.get(id).is_some_and(|&w| w > 0))
+    }
+
+    /// §10.6.2: whether `id` is a variable a force holds only in part, so a
+    /// store lands on its other bits (`write_sig!` keeps the forced ones).
+    /// A whole force or a procedural `assign` on it drops the store.
+    pub(in crate::compiler::simulator) fn partly_forced_variable(&self, id: usize) -> bool {
+        self.partial_forces.get(&id).is_some_and(|pf| pf.variable)
+            && !self.force_active_ids.contains(&id)
+            && !self.proc_assign_signals.contains_key(&id)
+    }
+
+    /// Store `piece` at bit `lo` of `id`, a variable a force holds in part
+    /// (`partly_forced_variable`): its other bits take the store and the
+    /// forced ones keep their value. Bits past the signal's width are
+    /// dropped. For the stores that write the table directly.
+    pub(in crate::compiler::simulator) fn store_partly_forced(
+        &mut self,
+        id: usize,
+        lo: usize,
+        piece: &Value,
+    ) {
+        let mut v = self.signal_table[id].clone();
+        let w = v.width as usize;
+        for k in 0..(piece.width as usize).min(w.saturating_sub(lo)) {
+            v.set_bit_code(lo + k, piece.get_bit_code(k));
+        }
+        if let (Some(pf), Some(fv)) = (self.partial_forces.get(&id), self.forced_signals.get(&id)) {
+            pf.pin(&mut v, fv);
+        }
+        if v != self.signal_table[id] {
+            self.mark_dirty_id(id);
+            write_sig!(self, id, v);
+            self.table_modified = true;
+        }
     }
 
     /// The prefix of the member chain `lv` (a `MemberAccess` chain or a
@@ -920,9 +1087,10 @@ impl Simulator {
         }
     }
 
-    /// §10.6.2 `force` of a net bit/part-select: those bits take `rvalue`
-    /// (tracked like a whole-net force expression); the others keep
-    /// following the net's drivers.
+    /// §10.6.2 `force` of a bit/part-select or packed member of a net or
+    /// variable: those bits take `rvalue` (tracked like a whole-net force
+    /// expression); the others keep following the net's drivers, or taking
+    /// the variable's stores.
     pub(in crate::compiler::simulator) fn force_partial(
         &mut self,
         sel: (usize, Expression, u32, u32),
@@ -931,13 +1099,35 @@ impl Simulator {
         let (id, base, lo, width) = sel;
         let w = self.signal_widths[id] as usize;
         let hint = self.name_resolve_hint.borrow().clone();
+        let target = self.force_target(&base);
+        let variable = target
+            .as_ref()
+            .is_some_and(|(name, _)| !self.module.nets.contains(name));
+        // §10.6.2: a force of part of a signal that a force holds whole
+        // replaces that force on those bits only. Carry the whole force over
+        // as a part force on every bit, so a later release of the part
+        // leaves the other bits forced.
+        let whole = if self.force_active_ids.contains(&id) && !self.partial_forces.contains_key(&id)
+        {
+            self.force_active_ids.remove(&id);
+            Some(self.whole_force_piece(target.as_ref().map(|(n, _)| n.as_str()), id, &base))
+        } else {
+            None
+        };
         let pf = self
             .partial_forces
             .entry(id)
             .or_insert_with(|| PartialForce {
                 bits: vec![None; w],
                 pieces: Vec::new(),
+                variable,
             });
+        if let Some(piece) = whole {
+            pf.pieces.push(piece);
+            for (k, slot) in pf.bits.iter_mut().enumerate() {
+                *slot = Some((0, k as u32));
+            }
+        }
         let p = pf.pieces.len();
         pf.pieces.push((rvalue.clone(), width, hint));
         for k in 0..width {
@@ -951,6 +1141,45 @@ impl Simulator {
         // bit they covered is now driven by a later force). Drop them so
         // `pieces` stays bounded across many force/release cycles on a net.
         self.prune_partial_pieces(id);
+    }
+
+    /// The forcing expression of the whole force that holds `id` (named
+    /// `name`), as a part-force piece over all of its bits: the tracked
+    /// expression, or the forced value as a literal for a constant one.
+    fn whole_force_piece(
+        &mut self,
+        name: Option<&str>,
+        id: usize,
+        base: &Expression,
+    ) -> (Expression, u32, Option<String>) {
+        let w = self.signal_widths[id];
+        if let Some(name) = name
+            && let Some(pos) = self
+                .active_force_exprs
+                .iter()
+                .position(|e| e.key == name && !e.partial && e.slice.is_none())
+        {
+            let e = &self.active_force_exprs[pos];
+            let piece = (e.rvalue.clone(), w, e.hint.clone());
+            self.remove_active_force_expr(name);
+            return piece;
+        }
+        let cur = self
+            .forced_signals
+            .get(&id)
+            .cloned()
+            .unwrap_or_else(|| self.signal_table[id].clone());
+        let lit = Expression::new(
+            ExprKind::Number(crate::ast::expr::NumberLiteral::Integer {
+                size: Some(w),
+                signed: false,
+                base: crate::ast::expr::NumberBase::Binary,
+                value: cur.resize(w).to_bin(),
+                cached_val: Default::default(),
+            }),
+            base.span,
+        );
+        (lit, w, None)
     }
 
     /// §10.6.2 `release` of a net bit/part-select: those bits return to the
@@ -1119,6 +1348,17 @@ impl Simulator {
                     merged.set_bit(i, v.get_bit(*k as usize));
                 }
             }
+        }
+        // §7.2.1: a 2-state member of a 4-state packed struct holds no x or
+        // z, also when it is forced.
+        if !self.mixed_packed_vars.is_empty()
+            && let Some((name, _)) = self.force_target(base)
+            && let Some(mask) = self
+                .packed_struct_layouts
+                .get(name.as_str())
+                .and_then(|l| l.two_state_mask.as_ref())
+        {
+            merged.clear_xz_with_mask(mask);
         }
         if merged != self.signal_table[id] {
             self.assign_value(base, &merged);

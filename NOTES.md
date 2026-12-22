@@ -99,6 +99,20 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   to some of its bits by a run-time element index (`force a[1] = 8'h80;`
   then `a[i][2] = 1'b1`) until it is released (§10.6.2). Compiled code
   stored the bits.
+* A force of part of a variable holds (§10.6.2): a bit- or part-select of
+  a vector, a member of a packed struct (`force st.x = 2'b10;`), a bit or
+  part of a member, a member reached by a hierarchical name, and a bit or
+  part of an unpacked array element (`force a[1][3] = 1'b0;`). The forced
+  bits keep the forced value, which follows its expression, against every
+  store; the other bits take stores, and only their changes wake processes.
+  A part force over a whole force leaves the other bits forced; a 2-state
+  member holds no x or z. A release leaves the variable's value until its
+  next store. §10.6.2 bars such a target ("shall not be a bit-select or a
+  part-select of a variable"); xezim accepts it as Icarus and Verilator do.
+  Such a force used to hold only until the next store, and a part of a
+  member or of an array element not at all. An element of an array in the
+  packed memory (`XEZIM_PACKED_MEM_MIN_CELLS`) is forced whole only; a
+  force of part of one warns and is not held.
 
 **Performance**
 

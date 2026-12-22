@@ -372,7 +372,7 @@ impl<'a> BytecodeCompiler<'a> {
     }
 
     /// Bounds implied by an unsigned width or a constant-count loop.
-    fn packed_index_bounds(&mut self, expr: &Expression) -> Option<(i64, i64)> {
+    pub(super) fn packed_index_bounds(&mut self, expr: &Expression) -> Option<(i64, i64)> {
         if let Some(index) = self.fold_select_i64(expr) {
             return Some((index, index));
         }

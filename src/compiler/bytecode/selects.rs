@@ -177,10 +177,11 @@ impl<'a> BytecodeCompiler<'a> {
     /// signed index is sign-extended to the slot arithmetic's width
     /// (`emit_label_slot`): taken unsigned, a 3-bit -1 named slot 7. An
     /// index whose every value lies inside its dimension (an unsigned
-    /// `[2:0]` one on `[7:0]`) emits no check. The offset of no element is
-    /// 2^30, past any vector (`oob_range_select`, `oob_write_discard`),
-    /// rather than x: an x constant kept the block off the two-state
-    /// lowering, which instead bails at run time when such an index occurs.
+    /// `[2:0]` one on `[7:0]`, a constant-count loop's on its range) emits
+    /// no check. The offset of no element is 2^30, past any vector
+    /// (`oob_range_select`, `oob_write_discard`), rather than x: an x
+    /// constant kept the block off the two-state lowering, which instead
+    /// bails at run time when such an index occurs.
     /// `guarded` is set by a caller that has already branched around an
     /// index outside its dimension.
     /// `None` for an index wider than 64 bits or of unknown width, and for
@@ -204,15 +205,19 @@ impl<'a> BytecodeCompiler<'a> {
             if iw == 0 || iw > 64 || (iw == 64 && signed != Some(true) && lo_b < 0) {
                 return None;
             }
-            let (vmin, vmax) = match signed {
-                Some(false) => (0i128, (1i128 << iw) - 1),
-                _ => (-(1i128 << (iw - 1)), (1i128 << (iw - 1)) - 1),
+            // The values the index can take: those of a constant-count loop
+            // (`for (int j = 0; j < 4; j++)`), else those of its type.
+            let (vmin, vmax) = match self.packed_index_bounds(e) {
+                Some((a, b)) => (i128::from(a), i128::from(b)),
+                None if signed == Some(false) => (0, (1i128 << iw) - 1),
+                None => (-(1i128 << (iw - 1)), (1i128 << (iw - 1)) - 1),
             };
             let fits = i128::from(lo_b) <= vmin && vmax <= i128::from(hi_b);
             // §7.4.1: descending labels the LEFT bound most-significant, so the
-            // slot counts up from the low bound; ascending reverses it.
-            let plain = signed == Some(false) && fits;
-            wide |= !plain && (iw > 32 || lo_b < 0);
+            // slot counts up from the low bound; ascending reverses it. An
+            // index that is never negative needs no sign extension.
+            let plain = fits && (signed == Some(false) || vmin >= 0);
+            wide |= iw > 32 || (!plain && lo_b < 0);
             let slot = if plain {
                 if l >= r && lo_b == 0 {
                     idx_reg

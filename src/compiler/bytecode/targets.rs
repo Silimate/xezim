@@ -2251,14 +2251,13 @@ impl<'a> BytecodeCompiler<'a> {
             return done;
         }
         // Packed element WRITE on a register-backed local (`y[i] = v` on a
-        // `u8_vec16_t y` inside an inlined function): mask-splice with plain
-        // ALU insns — y = (y & ~(elem_mask << i*ew)) | ((v & elem_mask) << i*ew).
-        // 4-state correct via the per-bit AND/OR plane tables (constant mask
-        // bits are known, so untouched bits pass through and X in `v` lands
-        // as X). An out-of-range index shifts the mask past the register's
-        // width and the write becomes a no-op. Assumes [N-1:0] outer bounds
-        // (the packed-of-packed typedef shape); other locals have no elem
-        // entry and keep the bail-to-AST behavior.
+        // `u8_vec16_t y` inside an inlined function), below: the element's
+        // bits are spliced in (`emit_dynamic_splice`), so every other bit
+        // keeps its value, z included (§11.5.1, §6.3.1), and the value is
+        // cut to the element and widened unsigned, so a signed one fills no
+        // bits above it (§11.6.1). An index out of range writes nothing.
+        // Assumes [N-1:0] outer bounds (the packed-of-packed typedef shape);
+        // other locals have no elem entry and keep the bail-to-AST behavior.
         // Element WRITE of a register-bound LOCAL ARRAY (`row[n] = v`,
         // either parse shape).
         if !self.local_var_array.is_empty() {
@@ -2324,32 +2323,15 @@ impl<'a> BytecodeCompiler<'a> {
                             let lo_reg = self.alloc_reg();
                             self.emit(Insn::Mul(lo_reg, idx_reg, ew_reg));
                             self.emit(Insn::Resize(lo_reg, 32));
-                            // elem mask at the container's width
-                            let mask_reg = self.alloc_reg();
-                            let mut mv = if ew >= 64 {
-                                Value::from_u64(u64::MAX, 64)
-                            } else {
-                                Value::from_u64((1u64 << ew) - 1, ew)
-                            };
-                            mv = mv.resize(yw);
-                            self.emit(Insn::LoadConst(mask_reg, Box::new(mv)));
-                            let shifted_mask = self.alloc_reg();
-                            self.emit(Insn::Shl(shifted_mask, mask_reg, lo_reg));
-                            let inv = self.alloc_reg();
-                            self.emit(Insn::BitNot(inv, shifted_mask));
-                            let cleared = self.alloc_reg();
-                            self.emit(Insn::BitAnd(cleared, yreg, inv));
-                            // value: mask to elem width, widen, shift into place
+                            // The value cut to the element, unsigned: a
+                            // signed one is not sign-extended over the
+                            // elements above.
                             let vex = self.alloc_reg();
-                            self.emit(Insn::Move(vex, val_reg));
-                            self.emit(Insn::Resize(vex, ew));
-                            self.emit(Insn::Resize(vex, yw));
-                            let vsh = self.alloc_reg();
-                            self.emit(Insn::Shl(vsh, vex, lo_reg));
-                            let merged = self.alloc_reg();
-                            self.emit(Insn::BitOr(merged, cleared, vsh));
-                            self.emit(Insn::Move(yreg, merged));
+                            self.emit(Insn::MoveResize(vex, val_reg, ew));
+                            self.emit(Insn::ClearSigned(vex));
+                            self.emit_dynamic_splice(yreg, yw, (lo_reg, None), 0, ew, vex);
                             self.emit(Insn::Resize(yreg, yw));
+                            self.emit_local_fit(yreg);
                             self.insns[skip] = Insn::BranchIfFalse(valid, self.insns.len() as u32);
                             return true;
                         }

@@ -46,6 +46,13 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* A store of one element into a packed local of a compiled function
+  (`t[k] = v` on `logic [3:0][3:0][7:0] t`) keeps the other elements as
+  they are, z included, and a signed value narrower than the element fills
+  that element only (§11.5.1, §6.3.1, §11.6.1). The store merged with a
+  mask, in which `z & 1` and `z | 0` are x, and widened the value with its
+  sign first, so `t[2] = x` with `x` an 8-bit -15 set every bit of `t[3]`
+  too.
 * A bit, part or member store into a formal, local or result of an
   inlined function leaves the vector's other bits as they are, z included
   (§11.5.1, §6.3.1). It merged with a mask, `(y & keep) | (v << lo)`, in

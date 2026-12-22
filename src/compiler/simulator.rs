@@ -289,7 +289,8 @@ thread_local! {}
 // Downstream scheduling, coverage and collection behavior merged with the above.
 // IEEE 1364-2005 §6.2.1: Verilog declaration assignments come from --verilog-2005-initializers.
 // §7.4.1, §11.8.1: members of packed-array-of-struct formal elements compile as operands.
-const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_31ba;
+// §7.4.1, §12.5: selects on formal struct element members and parenthesized case selectors compile.
+const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_31bc;
 
 /// Rows of `Simulator::elem_struct_memo`: object class -> member -> (the
 /// specialization's value parameters, the struct laid out with them).
@@ -730,7 +731,8 @@ macro_rules! write_sig {
 // §11.4.9: a constant reduction in a select or replication count folds to its result.
 // Downstream scheduling, coverage and collection behavior merged with the above.
 // §7.4.1, §11.8.1: members of packed-array-of-struct formal elements compile as operands.
-const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMB108";
+// §7.4.1, §12.5: selects on formal struct element members and parenthesized case selectors compile.
+const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMB10A";
 
 // Register the actual names written to each table, including dynamically
 // created associative rows and metadata with no corresponding signal value.

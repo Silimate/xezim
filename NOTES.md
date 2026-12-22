@@ -25,6 +25,9 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 * A narrow signed run-time bit-select index keeps its sign in compiled
   code (§11.5.1): `v[s]` with a 6-bit `s` of -29 reads x. It read bit 35.
+* A bit-select of an element of an unpacked array is an unsigned operand
+  (§11.8.1): `q[i] + q[i][3]` of `logic signed [15:0] q [4]` zero-extends
+  `q[i]`. It sign-extended it.
 * A constant bit-select index takes its own width and sign in compiled
   code before it names a label (§11.5.1, §11.6.1): `v[-3]` on
   `logic [-3:12] v` reads the left bit and `d[3'd6 + 3'd4]` reads `d[2]`,

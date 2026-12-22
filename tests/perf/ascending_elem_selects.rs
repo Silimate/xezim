@@ -504,3 +504,38 @@ endmodule
     assert!(text.lines().any(|l| l == want), "missing {want:?}:\n{text}");
     assert_eq!(entry_hist(&text, "contassign_ast"), 0, "{text}");
 }
+
+/// §11.8.1: a bit-select of an element of an unpacked array is unsigned
+/// whatever the element's sign, so an operation with it is unsigned and
+/// zero-extends the element: `w2[j] + w2[j][3]` of
+/// `logic signed [15:0] w2 [0:3]` in a 40-bit context. The element kept its
+/// sign and was sign-extended. The values match Icarus Verilog 13.0 and
+/// Verilator 5.046.
+#[test]
+fn bit_selects_of_signed_elements_are_unsigned_operands() {
+    let text = run(
+        r#"
+module top;
+  logic signed [15:0] w2 [0:3];
+  logic signed [0:15] v2 [0:3];
+  int j = 1;
+  logic [2:0] k = 3'd7;
+  logic [39:0] o1, o2, o3, o4;
+  wire [39:0] o5 = w2[j] + w2[j][3];
+  always_comb begin
+    o1 = w2[j] + w2[j][k - 3'd2];
+    o2 = v2[j] + v2[j][k - 3'd2];
+    o3 = v2[j] + v2[j][3];
+    o4 = w2[j] - w2[j][15];
+  end
+  initial begin
+    w2[1] = 16'h87cd; v2[1] = 16'h87cd;
+    #1 $display("se %h %h %h %h %h", o1, o2, o3, o4, o5);
+  end
+endmodule
+"#,
+        ("XEZIM_PROFILE_TIMING", "1"),
+    );
+    let want = "se 00000087cd 00000087ce 00000087cd 00000087cc 00000087ce";
+    assert!(text.lines().any(|l| l == want), "missing {want:?}:\n{text}");
+}

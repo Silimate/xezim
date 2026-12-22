@@ -620,3 +620,41 @@ endmodule
     }
     assert_eq!(entry_hist(&text, "gate"), 7, "{text}");
 }
+
+/// §11.5.1: a bit-select whose index has an x or z bit names no bit and
+/// reads x, whether the x comes from a literal or a parameter and however
+/// the index combines it; a store through one writes nothing. Folded in 64
+/// bits, such an index read bit 0. The values match Icarus Verilog 13.0.
+#[test]
+fn x_and_z_constant_indices_read_x() {
+    let text = run(
+        r#"
+module top;
+  localparam logic [3:0] PX = 4'bx;
+  localparam logic [3:0] PZ = 4'b1z;
+  logic [7:0] d = 8'b1010_0111;
+  logic [0:7] a = 8'b1010_0111;
+  wire r1 = d[PX];
+  wire r2 = d[4'bx];
+  wire r3 = d[2'bz1];
+  wire r4 = a[PZ];
+  wire r5 = d[PX + 4'd1];
+  wire r6 = d[-PX];
+  logic p1, p2, p3;
+  logic [7:0] q1, q2;
+  logic [0:7] q3;
+  always_comb begin
+    p1 = d[PX]; p2 = a[4'bx]; p3 = d[PX + 4'd1];
+    q1 = d; q1[PX] = 1'b0;
+    q2 = d; q2[4'bz] = 1'b0; q2[PX - 1] = 1'b0;
+    q3 = a; q3[PZ] = 1'b0;
+  end
+  initial #1 $display("xi %b %b %b %b %b %b | %b %b %b | %b %b %b", r1, r2, r3, r4, r5, r6, p1, p2, p3, q1, q2, q3);
+endmodule
+"#,
+        ("XEZIM_PROFILE_TIMING", "1"),
+    );
+    let want = "xi x x x x x x | x x x | 10100111 10100111 10100111";
+    assert!(text.lines().any(|l| l == want), "missing {want:?}:\n{text}");
+    assert_eq!(entry_hist(&text, "contassign_ast"), 0, "{text}");
+}

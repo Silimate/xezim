@@ -564,8 +564,9 @@ impl Simulator {
     /// registered (a deposit, a cbRelease or a cbDeassign takes the full
     /// path). A `force` or `assign` that no table records was a plain write
     /// whose `release` re-arms every edge block (`untracked_override_write`),
-    /// so it keeps the full path too. The VPI library list is read last: the
-    /// flag beside it is one load, but it is the rarest reason.
+    /// so it keeps the full path too; that changes only how many edge blocks
+    /// run and are skipped, not a value. The VPI library list is read last:
+    /// the flag beside it is one load, but it is the rarest reason.
     pub(in crate::compiler::simulator) fn overrides_idle(&self) -> bool {
         self.forced_signals.is_empty()
             && self.force_active_ids.is_empty()

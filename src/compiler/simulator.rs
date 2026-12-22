@@ -3989,7 +3989,10 @@ pub struct Simulator {
     /// records (`force a[i] = 1`, a variable's bit at a run-time index)
     /// landed as a plain write since the edge blocks were last all re-armed.
     /// Its `release` still re-arms them all, so a `release` takes the full
-    /// path while this is set (§10.6.1, §10.6.2).
+    /// path while this is set (§10.6.1, §10.6.2). That re-arm changes no
+    /// value: a store into a skipped flop's output already wakes the flop
+    /// (§4.9.4), so in either edge gate mode only the counts of edge blocks
+    /// run and skipped depend on this flag.
     untracked_override_write: bool,
     /// SV-2023: blocked mailbox `get`/`peek` proxies keyed by mailbox handle.
     /// Each waiter records the suspended process pid, the destination lvalue

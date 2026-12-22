@@ -3008,27 +3008,31 @@ impl Simulator {
                 let id = self.resolve_ident_id(hier, scope_hint)?;
                 // §11.5.1, §11.6.1: the index is taken at its own width and
                 // sign, which `try_const_u64` does not apply: `3'sb111` is
-                // -1, not 7. A literal of any size is read here when its
-                // value fits that size and, when signed, is not negative (a
-                // genvar's value is a signed one); the range check below
-                // drops one past the vector (`33'h1_0000_0002` names no bit
-                // of a 4-bit `bus`), and `try_const_u64` one past 64 bits.
+                // -1, not 7, and names bit -1 of a `[3:-4]` vector. A
+                // literal of any size is read here when its value fits that
+                // size; the range check below drops a label the vector does
+                // not have (`33'h1_0000_0002` names no bit of a 4-bit
+                // `bus`), and `try_const_u64` a value past 64 bits.
                 let mut lit = &**index;
                 while let ExprKind::Paren(inner) = &lit.kind {
                     lit = inner;
                 }
                 let (size, signed) = match &lit.kind {
                     ExprKind::Number(NumberLiteral::Integer { signed, size, .. }) => {
-                        (size.unwrap_or(32), *signed)
+                        (size.unwrap_or(32).max(1), *signed)
                     }
                     _ => return None,
                 };
-                let bit = Self::try_const_u64(lit)?;
-                let bits = size.saturating_sub(u32::from(signed)).min(62);
-                if bit >> bits != 0 {
+                let raw = Self::try_const_u64(lit)?;
+                if size < 64 && raw >> size != 0 {
                     return None;
                 }
-                let bit = bit as i64;
+                let bit = if signed && size <= 64 && (raw >> (size - 1)) & 1 == 1 {
+                    // Sign-extend from the literal's own width.
+                    (raw | (u64::MAX << (size - 1))) as i64
+                } else {
+                    i64::try_from(raw).ok()?
+                };
                 // §7.4.1: `bit` is a DECLARED index but `BitRef` addresses a
                 // PHYSICAL bit. A descending `logic [3:1] w` keeps declared
                 // bit 1 at offset 0. An ascending `logic [0:N] v` mirrors:
@@ -3069,8 +3073,8 @@ impl Simulator {
                             .copied()
                     });
                 let phys = match dim {
-                    Some((l, r)) if l < r => r - bit,
-                    Some((l, r)) => bit - l.min(r),
+                    Some((l, r)) if l < r => r.checked_sub(bit)?,
+                    Some((l, r)) => bit.checked_sub(l.min(r))?,
                     None => bit,
                 };
                 if (0..i64::from(self.signal_widths[id])).contains(&phys) {

@@ -34,7 +34,9 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 * A UDP or timing-check terminal indexed by a literal wider than 32 bits
   (`bus[64'd1]`, `d[40'd2]`) names the bit the literal's value labels
   (§11.5.1, §11.6.1). The instance was dropped, its output left undriven,
-  and the timing check skipped.
+  and the timing check skipped. A signed literal names a negative label
+  when the range has one (`n[4'sb1111]` is `n[-1]` of `logic [3:-4] n`);
+  it was read as an unsigned value past the range and dropped likewise.
 * Under the JIT and the AOT build, a store extends a signed value narrower
   than its target by the value's sign, as the interpreter does (§10.7,
   §11.8.1). Nonblocking stores of a whole variable, a constant range and an

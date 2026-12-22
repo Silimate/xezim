@@ -39,6 +39,28 @@ impl Simulator {
         name
     }
 
+    /// The store of the multidimensional array that `base`, the root of a
+    /// select chain, names. §8.4, §8.11: `this.p` and `arr[i].p` name the
+    /// object's own store as a bare `p` does; `None` when that store does
+    /// not have the shape, or for any other kind of root.
+    pub(super) fn multidim_root_store<'h>(
+        &mut self,
+        base: &'h Expression,
+        has_shape: impl Fn(&Self, &str) -> bool,
+    ) -> Option<std::borrow::Cow<'h, str>> {
+        match &base.kind {
+            ExprKind::Ident(hier) => Some(self.multidim_array_store(hier, base, has_shape)),
+            ExprKind::MemberAccess { member, .. }
+                if !self.no_class_objects() && self.coll_member_possible(&member.name) =>
+            {
+                self.expr_assoc_name(base)
+                    .filter(|n| has_shape(self, n))
+                    .map(std::borrow::Cow::Owned)
+            }
+            _ => None,
+        }
+    }
+
     /// §8.9, §7.4.5: the shared store key of a multi-dimensional static
     /// class array named by `h` (`S` in a method of its class, `Cls::S`).
     pub(super) fn static_nd_store_key(&self, h: &HierarchicalIdentifier) -> Option<String> {
@@ -1558,8 +1580,9 @@ impl Simulator {
             Some(self.spec_static_coll_key_in_class_with(member, cn, inst.spec()))
         } else {
             // §8.9: a fixed-size static array member of the receiver's class
-            // chain names the class-qualified shared store.
-            self.static_fixed_key_in(cn, member)
+            // chain names the class-qualified shared store, of the
+            // specialization the object was built with (§8.25).
+            self.static_fixed_key_in_spec(cn, member, inst.spec())
         }
     }
 
@@ -1752,7 +1775,9 @@ impl Simulator {
                 // (`f().member[k] = v`) and the READ (`f().member.exists(k)`)
                 // resolved `member` to nothing, so writes were silently
                 // dropped and reads came back empty.
-                ExprKind::Call { .. } => {
+                // (`indexed_coll_name` holds the handle such a call returned as
+                // a number.)
+                ExprKind::Call { .. } | ExprKind::Number(_) => {
                     let h = self.eval_expr(base).to_u64().unwrap_or(0) as usize;
                     if h != 0 {
                         self.handle_collection_name(h, &member.name)

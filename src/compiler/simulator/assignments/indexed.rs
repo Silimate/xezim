@@ -926,8 +926,7 @@ impl Simulator {
                 rev_idxs.push(inner_i.as_ref());
                 cur = inner_e.as_ref();
             }
-            if let ExprKind::Ident(hier) = &cur.kind {
-                let base_name = self.multidim_array_store(hier, cur, |s, n| s.has_array_nd(n));
+            if let Some(base_name) = self.multidim_root_store(cur, |s, n| s.has_array_nd(n)) {
                 if let Some((shape, _w)) = self.array_nd_opt(&*base_name).map(|(sh, w)| (sh.to_vec(), w)) {
                     if rev_idxs.len() == shape.len() {
                         // §7.4.6: any X/Z or out-of-bounds index writes nothing.
@@ -981,7 +980,9 @@ impl Simulator {
                         }
                         return changed;
                     }
-                } else if rev_idxs.len() >= 3 {
+                } else if let ExprKind::Ident(hier) = &cur.kind
+                    && rev_idxs.len() >= 3
+                {
                     // Mixed fixed-outer + dynamic/fixed-inner (e.g., `int m23[2][][3]`).
                     let root = self.resolve_hier_name(hier);
                     for split in 1..rev_idxs.len() {
@@ -1263,8 +1264,7 @@ impl Simulator {
             index: inner_idx,
         } = &expr.kind
         {
-            if let ExprKind::Ident(hier) = &inner_expr.kind {
-                let mut name = self.multidim_array_store(hier, inner_expr, |s, n| s.has_array_2d(n));
+            if let Some(mut name) = self.multidim_root_store(inner_expr, |s, n| s.has_array_2d(n)) {
                 // A bare name written from inside a SUBMODULE — e.g. the
                 // body of a `foreach` in an `always_comb`, evaluated from
                 // the settle path where no scope hint is installed and the

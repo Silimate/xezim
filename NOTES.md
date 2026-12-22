@@ -10,6 +10,14 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* A store into an element of a class array property reaches the object
+  however the property is named (`this.p`, `h.p`, `a.b.p`, `arr[i].p`,
+  `C::p`, a parameterized class's too). A bit store to an element
+  (`this.p[i][b] = 1`, `h.q[i][b] = 1`) was lost, a concatenation target gave
+  each element one bit, and so did a mailbox `get`/`peek`, `$sscanf`,
+  `$fscanf`, `$fread` and `$value$plusargs` into one. `this.p[i][j]` of a
+  `[][2]` property now reads and writes its element (§7.4.5, §8.4, §8.11,
+  §8.25, §11.4.12, §11.5.1, §15.4, §21.3.4, §21.6).
 * A bare immediate assertion in a compiled block counts in its instance's
   `assertion_instances` entry again (§16.14.3). Upstream's `AssertImm`
   lowering tallied only the summed `assertions` entry.

@@ -3716,6 +3716,10 @@ pub struct Simulator {
         std::cell::RefCell<HashMap<(usize, String, usize), Option<Vec<(i64, i64)>>>>,
     #[serde(skip)]
     class_prop_signed_memo: std::cell::RefCell<HashMap<(usize, String), bool>>,
+    /// See `class_elem_layout`: the `type_tables_gen` the rows were built at,
+    /// and the rows.
+    #[serde(skip)]
+    class_elem_layouts: std::cell::RefCell<(u64, call_frames::ClassElemLayouts)>,
     /// Per-randomize cache of resolved `dist` geometries in foreach fast
     /// paths, keyed by the object, the constraint item (address and source
     /// span) and its item count. Cleared by each `randomize()`; only a `dist`

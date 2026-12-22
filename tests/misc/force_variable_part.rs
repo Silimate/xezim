@@ -2116,3 +2116,93 @@ endmodule
         ],
     );
 }
+
+/// §10.6.2, §11.5.1: what a part force reads of the signal it forces when
+/// an index names no bit, and through the functions it calls. An index
+/// that is x, or out of range, picks no bit: the function beside it runs
+/// once when the force runs and once per change of the index, and then
+/// once per change of the bit the index picks. A part-select partly out of
+/// range reads its bits inside the range, not the signal's other bits. A
+/// function that reads the signal in its body, also through a second
+/// function, follows it. An index read from a class property is taken
+/// again when the signal next changes. Values from the LRM: Icarus
+/// evaluates such an expression once.
+#[test]
+fn part_force_reads_no_bit_at_a_missing_index_and_follows_function_bodies() {
+    const SRC: &str = r#"
+module top;
+  class C;
+    int k = 2;
+  endclass
+  C o = new;
+  logic [3:0] d = 4'b1000, kl;
+  int ko = 9, c = 0, g = 0, m = 0, n = 0;
+  wire [3:0] wx = d, wo = d, wp = d, wb = d;
+  logic [3:0] vb = 0;
+  logic [7:0] e = 0, v = 0;
+  wire [7:0] w = e;
+  function automatic logic [1:0] f1(input logic x); c++; return c[1:0]; endfunction
+  function automatic logic [1:0] f2(input logic x); g++; return g[1:0]; endfunction
+  function automatic logic f3(input logic [3:0] x); m++; return ^x[1:0]; endfunction
+  function automatic logic rb(); return vb[3]; endfunction
+  function automatic logic hb(); n++; return rb(); endfunction
+  function automatic logic body(); return wb[3]; endfunction
+  initial begin
+    // An index that is x or out of range picks no bit.
+    force wx[1:0] = f1(wx[kl]);
+    force wo[1:0] = f2(wo[ko]);
+    // Bits 3:2 of `wp`: a change of bit 1 alone calls nothing.
+    force wp[0] = f3(wp[5:2]);
+    // Functions that read the forced signal in their bodies.
+    force wb[0] = body();
+    force vb[0] = hb();
+    // An index on a class property.
+    force w[0] = w[o.k];
+    force v[0] = v[o.k];
+    #1 $display("T|1 %b c%0d %b c%0d %b m%0d", wx, c, wo, g, wp, m);
+    kl = 3; ko = 3;
+    #1 $display("T|2 %b c%0d %b c%0d %b m%0d", wx, c, wo, g, wp, m);
+    for (int t = 3; t < 9; t++) begin
+      case (t)
+        3: d = 4'b0100;
+        4: d = 4'b1100;
+        5: d = 4'b1110;
+        6: d = 4'b0110;
+        7: d = 4'b1010;
+        default: d = 4'b0100;
+      endcase
+      vb = d;
+      #1 $display("T|%0d %b c%0d %b c%0d %b m%0d %b %b", t, wx, c, wo, g, wp, m, wb, vb);
+    end
+    o.k = 3; e = 8'b0000_1000; v = e;
+    #1 $display("T|9 %b %b", w, v);
+    o.k = 2; e = 8'b0000_0110; v = e;
+    #1 $display("T|10 %b %b", w, v);
+    o.k = 4;
+    #1;
+    e = 8'b0001_1010; v = e;
+    #1 $display("T|11 %b %b", w, v);
+    e = 8'b0000_1010; v = e;
+    #1 $display("T|12 %b %b", w, v);
+    $finish;
+  end
+endmodule
+"#;
+    check(
+        SRC,
+        &[
+            "T|1 1001 c1 1001 c1 1001 m1",
+            "T|2 1010 c2 1010 c2 1001 m1",
+            "T|3 0111 c3 0111 c3 0101 m2 0100 0100",
+            "T|4 1100 c4 1100 c4 1100 m3 1101 1101",
+            "T|5 1100 c4 1100 c4 1110 m3 1111 1111",
+            "T|6 0101 c5 0101 c5 0111 m4 0110 0110",
+            "T|7 1010 c6 1010 c6 1011 m5 1011 1011",
+            "T|8 0111 c7 0111 c7 0101 m6 0100 0100",
+            "T|9 00001001 00001001",
+            "T|10 00000111 00000111",
+            "T|11 00011011 00011011",
+            "T|12 00001010 00001010",
+        ],
+    );
+}

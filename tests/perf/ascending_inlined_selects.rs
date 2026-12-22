@@ -299,3 +299,49 @@ endmodule
         .collect();
     assert!(kept.is_empty(), "{text}");
 }
+
+/// §11.5.1, §13.4: a formal's run-time index of 64 bits selects by its whole
+/// value, and an index outside the range reads x and writes nothing. Two
+/// paths cut it to 32 bits: the width of a name in an inlined body was the
+/// width of a module signal of that name before that of the formal, so
+/// `7 - k` on a `longint k` beside a 4-bit module `k` was formed at 32 bits
+/// and 2^32 + 5 read label 2; and a bit-select of a register compared the
+/// index's low 32 bits with the width, so `v[k]` on `logic [7:0] v` read bit
+/// 5. `hi` checks the width alone: `(k - 1) >> 32` of 64'h3_0000_0002 is 3.
+/// The in-range values match Icarus Verilog 13.0, which cuts such an index
+/// to 32 bits as well.
+#[test]
+fn formal_indices_past_32_bits_select_outside_the_range() {
+    let text = run(
+        r#"
+module top;
+  logic [7:0] v; longint L; logic [3:0] k; int na = 0, nd = 0, nm = 0, nn = 0;
+  logic a1, d1; logic [7:0] m1, m2, w1;
+  function automatic logic ga(logic [0:7] v, longint k); return v[k]; endfunction
+  function automatic logic gd(logic [7:0] v, longint k); return v[k]; endfunction
+  function automatic logic [0:7] ma(logic [0:7] x, longint k, logic d); ma = x; ma[k] = d; endfunction
+  function automatic logic [7:0] md(logic [7:0] x, longint k, logic d); md = x; md[k] = d; endfunction
+  function automatic logic [7:0] hi(longint k); return (k - 1) >> 32; endfunction
+  always_comb begin a1 = ga(v, L); d1 = gd(v, L); end
+  always_comb begin m1 = ma(v, L, ~v[0]); m2 = md(v, L, ~v[0]); w1 = hi(L); end
+  initial begin
+    for (int t = 0; t < 64; t++) begin
+      v = t * 37; k = t; L = 64'h1_0000_0000 + t % 8; #1;
+      na += (a1 !== 1'bx); nd += (d1 !== 1'bx); nm += (m1 !== v); nn += (m2 !== v);
+    end
+    L = 64'h3_0000_0002; v = 8'h5a; #1;
+    $display("T wrong %0d %0d %0d %0d", na, nd, nm, nn);
+    $display("T in %b %b %b %b %h", ga(v, 64'd1), gd(v, 64'd1), ma(v, 64'd1, 1'b0) === 8'h1a,
+             md(v, 64'd1, 1'b0) === 8'h58, w1);
+    $finish;
+  end
+endmodule
+"#,
+        ("XEZIM_PROFILE_TIMING", "1"),
+    );
+    for want in ["T wrong 0 0 0 0", "T in 1 1 1 1 03"] {
+        assert!(text.lines().any(|l| l == want), "missing {want:?}:\n{text}");
+    }
+    assert!(!text.contains("[FALLBACK]"), "{text}");
+    assert!(entry_hist(&text, "alwaysblk_c") > 0, "{text}");
+}

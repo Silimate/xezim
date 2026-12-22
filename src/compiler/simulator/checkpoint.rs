@@ -76,8 +76,9 @@ use serde::ser::{SerializeSeq, Serializer};
 // §16.4: deferred reports retain their process and action scope.
 // §9.6.2: task frames and adopted forks retain their fork origins.
 // Downstream assertion counts and coverage state accompany upstream's scheduler state.
-// §10.6.2: PartialForce::variable (a part force of a variable).
-const MAGIC: &[u8; 8] = b"XZCKPT\x00\x3c";
+// §10.6.2: PartialForce::variable (a part force of a variable). 0x3f: the
+// open branches before it take 0x3c through 0x3e.
+const MAGIC: &[u8; 8] = b"XZCKPT\x00\x3f";
 
 #[derive(Default)]
 struct Session {

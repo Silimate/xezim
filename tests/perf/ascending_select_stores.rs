@@ -629,3 +629,45 @@ endmodule
     }
     assert!(!text.contains("[FALLBACK]"), "{text}");
 }
+
+/// §11.5.1: under the JIT a blocking store through a bit index past 32
+/// bits writes nothing, as in the interpreter. The range bridge it goes
+/// through cuts its bounds to 32 bits, so `w[big]` on `logic [-10:20] w`
+/// with `big` 32'hffff_fff7, a 64-bit slot of 2^32 + 1, wrote bit 1, and
+/// `c[u]` with a 33-bit `u` and `d[k3 - P4]` wrote too. The values match
+/// Icarus Verilog 13.0.
+#[cfg(feature = "jit")]
+#[test]
+fn jit_bit_stores_past_32_bit_indices_write_nothing() {
+    let text = run(
+        r#"
+module top;
+  localparam logic [31:0] P4 = 32'd4;
+  logic clk = 0;
+  longint li = -9;
+  logic [31:0] big = 32'hffff_fff7;
+  logic [32:0] u = 33'h1_ffff_fffe;
+  logic [2:0] k3 = 3'd2;
+  logic [-10:-3] v = '0, bv = '0;
+  logic [-10:20] w = '0;
+  logic [-4:3] c = '0, d = '0;
+  always @(posedge clk) begin
+    v[li] = 1'b1;
+    bv[big] = 1'b1;
+    w[big] = 1'b1;
+    c[u] = 1'b1;
+    d[k3 - P4] = 1'b1;
+  end
+  initial begin
+    #1 clk = 1;
+    #1 $display("J %b %b %b %b %b", v, bv, w, c, d);
+    $finish;
+  end
+endmodule
+"#,
+        ("XEZIM_JIT", "1"),
+    );
+    assert!(!text.contains("init failed"), "{text}");
+    let want = "J 01000000 00000000 0000000000000000000000000000000 00000000 00000000";
+    assert!(text.lines().any(|l| l == want), "{text}");
+}

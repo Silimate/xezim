@@ -2023,3 +2023,96 @@ endmodule
         ],
     );
 }
+
+/// §10.6.2: the bits a part force reads of the signal it forces. An enum
+/// method of a member (`s.e.next()`, `s.e.name()`), on a variable, a packed
+/// array element and a net, reads that member: storing it evaluates the
+/// expression again. A read that resolves to no signal (`k.x`, a class
+/// member) is not one of the signal, so the call beside it runs once per
+/// change. A select's indices are taken at their values (a parameter, an
+/// expression of one, a variable, a part-select bound), in a named argument
+/// and under `inside` too: each function runs once per change of the bit it
+/// reads, and a change of the variable index moves the bit. Values from the
+/// LRM: Icarus evaluates such an expression once.
+#[test]
+fn part_force_reads_method_receivers_and_indices_at_their_values() {
+    const SRC: &str = r#"
+module top;
+  typedef enum logic [2:0] {A = 0, B = 1, C = 3, D = 6} e_t;
+  typedef struct packed {
+    logic f;
+    e_t e;
+  } s_t;
+  class K;
+    int x = 0;
+  endclass
+  localparam P = 3;
+  s_t s1 = 0, s2 = 0;
+  s_t [1:0] ps = 0;
+  logic [2:0] d = 0;
+  wire s_t w;
+  assign w = {1'b0, d};
+  K k = new;
+  logic [3:0] v = 0, dd = 4'b1000;
+  int i = 3, n = 0;
+  int c[6];
+  function automatic logic cnt(input logic x); n++; return x; endfunction
+  function automatic logic [1:0] f(input int j, input logic x); c[j]++; return c[j][1:0]; endfunction
+  wire [3:0] w0 = dd, w1 = dd, w2 = dd, w3 = dd, w4 = dd, w5 = dd;
+  initial begin
+    foreach (c[j]) c[j] = 0;
+    // An enum method of a member of the forced signal reads that member.
+    force s1.f = (s1.e.next() == D);
+    force s2.f = (s2.e.name() == "C");
+    force ps[1].f = (ps[0].e.next() == D);
+    force w.f = (w.e.next() == D);
+    // A read that resolves to no signal is not one of the forced signal.
+    force v[0] = cnt(k.x == 0) & v[1];
+    // Indices taken at their values: a parameter, an expression of one, a
+    // named argument, `inside`, a variable and a part-select.
+    force w0[1:0] = f(0, w0[P]);
+    force w1[1:0] = f(1, w1[P-1+1]);
+    force w2[1:0] = f(.j(2), .x(w2[3]));
+    force w3[1:0] = f(3, w3[3] inside {1'b1});
+    force w4[1:0] = f(4, w4[i]);
+    force w5[1:0] = f(5, w5[3:P]);
+    #1 $display("T|1 %b %b %b %b %b n%0d", s1, s2, ps, w, v, n);
+    for (int j = 0; j < 4; j++) begin
+      s1.e = j[0] ? D : C;
+      s2.e = s1.e;
+      ps[0].e = s1.e;
+      d = s1.e;
+      v = j[0] ? 0 : 2;
+      v[3] = j[1];
+      #1 $display("T|%0d %b %b %b %b %b n%0d", j + 2, s1, s2, ps, w, v, n);
+    end
+    $display("T|6 %b %b %b %b %b %b c %0d %0d %0d %0d %0d %0d", w0, w1, w2, w3, w4, w5, c[0], c[1], c[2], c[3], c[4], c[5]);
+    dd = 4'b1100;
+    #1 $display("T|7 %b %b %b %b %b %b c %0d %0d %0d %0d %0d %0d", w0, w1, w2, w3, w4, w5, c[0], c[1], c[2], c[3], c[4], c[5]);
+    dd = 4'b0100;
+    #1 $display("T|8 %b %b %b %b %b %b c %0d %0d %0d %0d %0d %0d", w0, w1, w2, w3, w4, w5, c[0], c[1], c[2], c[3], c[4], c[5]);
+    // The variable index moves to a bit that differs: the bits read move.
+    i = 2;
+    #1 $display("T|9 %b c%0d", w4, c[4]);
+    dd = 4'b0000;
+    #1 $display("T|10 %b c%0d", w4, c[4]);
+    $finish;
+  end
+endmodule
+"#;
+    check(
+        SRC,
+        &[
+            "T|1 0000 0000 00000000 0000 0000 n1",
+            "T|2 1011 1011 10000011 1011 0011 n2",
+            "T|3 0110 0110 00000110 0110 0000 n3",
+            "T|4 1011 1011 10000011 1011 1011 n4",
+            "T|5 0110 0110 00000110 0110 1000 n5",
+            "T|6 1001 1001 1001 1001 1001 1001 c 1 1 1 1 1 1",
+            "T|7 1101 1101 1101 1101 1101 1101 c 1 1 1 1 1 1",
+            "T|8 0110 0110 0110 0110 0110 0110 c 2 2 2 2 2 2",
+            "T|9 0111 c3",
+            "T|10 0000 c4",
+        ],
+    );
+}

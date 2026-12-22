@@ -607,11 +607,7 @@ impl Simulator {
                 // A NET with no continuous driver has nothing to re-drive it
                 // after a release, so it falls back to its natural undriven
                 // value (`z`, or the 0/1 pull of a tri0/tri1) — §6.6.1/§10.6.2.
-                if !is_packed_id(id)
-                    && self.comb_writers_of(id).is_empty()
-                    && id < self.signal_default_values.len()
-                    && let Some(default) = self.signal_default_values[id].clone()
-                {
+                if let Some(default) = self.net_undriven_value(id) {
                     write_sig!(self, id, default);
                 }
                 // The net takes its drivers' value at once: the reference
@@ -640,6 +636,16 @@ impl Simulator {
         // to a one-shot re-fire of all flops.
         self.invalidate_edge_blocks_for_release(target.and_then(|(_, id)| id));
         self.dirty_any = true;
+    }
+
+    /// The value of net `id` when no continuous assignment drives it: `z`,
+    /// or the 0 or 1 of a tri0 or tri1 (§6.6.1). `None` when something
+    /// drives it, or when `id` is a variable.
+    fn net_undriven_value(&mut self, id: usize) -> Option<Value> {
+        if is_packed_id(id) || !self.comb_writers_of(id).is_empty() {
+            return None;
+        }
+        self.signal_default_values.get(id).cloned().flatten()
     }
 
     /// Re-arm edge-block snapshots that a §10.6.2 `release` may have
@@ -1995,8 +2001,15 @@ impl Simulator {
                 self.eval_comb_entry_full(entry);
             }
         }
+        // §6.6.1, §10.6.2: the bits the force leaves free of a net that
+        // nothing drives take its undriven value, as on the release of the
+        // whole net.
+        let undriven = (!variable && assigned.is_none() && stored.is_none())
+            .then(|| self.net_undriven_value(id))
+            .flatten();
         let mut merged = assigned
             .or(stored)
+            .or(undriven)
             .unwrap_or_else(|| self.signal_table[id].clone());
         for (i, b) in bits.iter().enumerate() {
             if let Some((pi, k)) = b {

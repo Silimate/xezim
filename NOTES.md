@@ -33,6 +33,14 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* A bit, part or member store into a formal, local or result of an
+  inlined function leaves the vector's other bits as they are, z included
+  (§11.5.1, §6.3.1). It merged with a mask, `(y & keep) | (v << lo)`, in
+  which `z & 1` and `z | 0` are x, so `y[k] = d` on 8'bx0z00011 gave
+  x0x0001x, and a z in the stored value became x too. The splice now moves
+  bits with selects, concatenations and shifts. On a local wide enough
+  that its doubled copy passes 64 bits it keeps the mask merge when neither
+  side holds a z.
 * A run-time index of 64 bits into a formal, local or result of an inlined
   function selects by its whole value (§11.5.1, §13.4). A name in the
   inlined body took the width of a module signal of that name before that

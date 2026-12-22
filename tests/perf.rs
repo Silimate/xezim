@@ -117,3 +117,5 @@ mod struct_member_read_copies;
 mod formal_struct_elem_member;
 #[path = "perf/formal_struct_elem_operands.rs"]
 mod formal_struct_elem_operands;
+#[path = "perf/case_paren_selector.rs"]
+mod case_paren_selector;

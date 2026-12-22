@@ -48,8 +48,8 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   (`bus[P - 1]`, `bus[W + 64'd1]`, a genvar expression). A literal past 32
   bits dropped the instance, its output undriven, and skipped the timing
   check, and so did a parameter or an expression. A negative index names
-  its label when the range has one (`n[-1]`, or `n[S]` with `S = -1`, of
-  `wire [3:-4] n`). An index that names no bit (`bus[33'h1_0000_0002]` or
+  its label when the range has one (`n[-1]`, `n[4'sb1111]`, or `n[S]` with
+  `S = -1`, of `wire [3:-4] n`). An index that names no bit (`bus[33'h1_0000_0002]` or
   `bus[3'sb111]` of a 4-bit `bus`) reads x on an input, and an output so
   selected drives nothing.
 * A bit, part or member store into a formal, local or result of an

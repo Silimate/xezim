@@ -288,7 +288,8 @@ thread_local! {}
 // §11.8.1: retain unsigned conversions on signed bitwise results.
 // Downstream scheduling, coverage and collection behavior merged with the above.
 // IEEE 1364-2005 §6.2.1: Verilog declaration assignments come from --verilog-2005-initializers.
-const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_31b7;
+// §7.4.2, §8.9, §20.7: a static class array keeps its declared bounds, so its array queries fold.
+const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_31bd;
 
 /// Rows of `Simulator::elem_struct_memo`: object class -> member -> (the
 /// specialization's value parameters, the struct laid out with them).
@@ -728,7 +729,8 @@ macro_rules! write_sig {
 // §7.4.2, §10.3.2: continuous assignments retain the storage of nested struct array members.
 // §11.4.9: a constant reduction in a select or replication count folds to its result.
 // Downstream scheduling, coverage and collection behavior merged with the above.
-const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMB105";
+// §7.4.2, §8.9, §20.7: a static class array keeps its declared bounds, so its array queries fold.
+const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMB111";
 
 // Register the actual names written to each table, including dynamically
 // created associative rows and metadata with no corresponding signal value.

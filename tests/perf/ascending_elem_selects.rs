@@ -5,8 +5,8 @@
 //! AST interpreter: every continuous assign reading one was an AST entry
 //! (`contassign_ast`), and every procedural statement a fallback
 //! (`bit_sel_base_maps`, `range_sel_base_maps`). The values below match
-//! Icarus Verilog, including the labels outside the range and the x index,
-//! which read x.
+//! Icarus Verilog 13.0, including the labels outside the range and the x
+//! index, which read x.
 
 fn run(src: &str, env: (&str, &str)) -> String {
     static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -147,9 +147,9 @@ endmodule
 /// element is taken at its own width and sign (`P7 + 3'd1` on a 3-bit `P7`
 /// of 7 is label 0, `3'sb111` is -1), an x parameter reads x, and a
 /// run-time index maps against a negative bound at its own width. Folding
-/// in 32-bit integers read the wrong bit for those. Icarus reads label -9
-/// for the unsigned index 2^32 - 9; that index is outside `[-10:-3]` and
-/// reads x.
+/// in 32-bit integers read the wrong bit for those. Icarus Verilog 13.0
+/// reads label -9 for the unsigned index 2^32 - 9; that index is outside
+/// `[-10:-3]` and reads x.
 #[test]
 fn element_select_indices_take_their_own_width() {
     let text = run(
@@ -199,9 +199,9 @@ endmodule
 /// element with negative labels a large one reads x. Taken at the index's
 /// own width, `R - i` wrapped onto a negative label when only the left
 /// bound was negative: `32'hffff_fff7` read label -9 of `[-10:20]`, and
-/// `33'h1_ffff_fffe` and `3'd2 - 32'd4` label -2 of `[-4:3]`. Icarus reads
-/// those labels too; §11.5.1 reads x outside the address range. A select
-/// of an element with a negative label keeps the interpreter
+/// `33'h1_ffff_fffe` and `3'd2 - 32'd4` label -2 of `[-4:3]`. Icarus Verilog
+/// 13.0 reads those labels too; §11.5.1 reads x outside the address range.
+/// A select of an element with a negative label keeps the interpreter
 /// (`elem_slot_exact`).
 #[test]
 fn unsigned_indices_on_elements_with_negative_labels() {
@@ -244,8 +244,8 @@ endmodule
 /// index (`33'sh1 - 33'h1_0000_0000` read bit 62), a 64-bit one
 /// (`-64'sd4 >> 1` read a byte) and a 32-bit index on an element with a
 /// negative label (`32'hffff_fffc` read label -4 of `[-1:-4]`). Icarus
-/// truncates all four to 32 bits. Signed 32-bit and narrower indices still
-/// compile.
+/// Verilog 13.0 truncates all four to 32 bits. Signed 32-bit and narrower
+/// indices still compile.
 #[test]
 fn element_slots_past_32_bits_read_x() {
     let text = run(

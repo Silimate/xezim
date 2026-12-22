@@ -526,19 +526,37 @@ impl<'a> BytecodeCompiler<'a> {
         Some((*slot, layout.dim, layout.elem_w, m, index))
     }
 
-    /// A bit, part or element select of a formal element's member whose
-    /// labels are not a plain `[w-1:0]` bit range (`ranges[i].arr[1]` on a
-    /// `logic [1:0][2:0] arr`, `ranges[i].h[4 +: 2]` on a `logic [7:4] h`).
-    /// The generic select arms would read such a member as a zero-based bit
-    /// vector, so these stay on the interpreter (§7.4.1, §11.5.1).
-    pub(super) fn formal_elem_member_select_needs_ast(&self, base: &Expression) -> bool {
-        let mut cur = base;
-        while let ExprKind::Index { expr: inner, .. } = &cur.kind {
-            cur = inner;
+    /// The member of a register-bound packed-struct formal (`c.arr`) or of
+    /// an element of a packed-array-of-struct formal (`a[i].arr`) that `expr`
+    /// names, with where its bits are. The select helpers below map labels
+    /// through the member's own `dim` and `elems` either way (§7.4.1).
+    pub(super) fn formal_member_of<'e>(
+        &self,
+        expr: &'e Expression,
+    ) -> Option<(MemberSrc<'e>, &FormalMember)> {
+        if let Some((slot, m)) = self.formal_struct_member(expr) {
+            return Some((MemberSrc::Reg(slot), m));
         }
-        self.formal_elem_member(cur).is_some_and(|(.., m, _)| {
-            m.elems.is_some() || m.dim.is_some_and(|d| d != (i64::from(m.width) - 1, 0))
-        })
+        let (.., m, _) = self.formal_elem_member(expr)?;
+        Some((MemberSrc::Elem(expr), m))
+    }
+
+    /// The member's bits, `[width-1:0]`, in a register: a slice of the
+    /// struct formal's register, or the element member read.
+    pub(super) fn compile_member_src(
+        &mut self,
+        src: MemberSrc<'_>,
+        off: u32,
+        width: u32,
+    ) -> Option<RegId> {
+        match src {
+            MemberSrc::Reg(slot) => {
+                let r = self.alloc_reg();
+                self.emit(Insn::RangeSelectConst(r, slot, off + width - 1, off));
+                Some(r)
+            }
+            MemberSrc::Elem(e) => self.compile_formal_elem_member(e),
+        }
     }
 
     /// §7.4.1, §7.2.1, §11.5.1: a member of an element of a packed array of
@@ -681,13 +699,14 @@ impl<'a> BytecodeCompiler<'a> {
         Some(dest)
     }
 
-    /// An index chain (`c.sh[i]`, `c.m3[i][j]`) on a multi-dimensional
-    /// packed-array member of a register-bound packed-struct formal: the
-    /// formal's register, the member, and the indices, outermost first.
+    /// An index chain (`c.sh[i]`, `c.m3[i][j]`, `a[k].sh[i]`) on a
+    /// multi-dimensional packed-array member of a register-bound
+    /// packed-struct formal or of an element of one: where the member's bits
+    /// are, the member, and the indices, outermost first.
     pub(super) fn formal_member_chain<'e>(
         &self,
         expr: &'e Expression,
-    ) -> Option<(RegId, &FormalMember, Vec<&'e Expression>)> {
+    ) -> Option<(MemberSrc<'e>, &FormalMember, Vec<&'e Expression>)> {
         let mut cur = expr;
         let mut idx = Vec::new();
         while let ExprKind::Index { expr: inner, index } = &cur.kind {
@@ -697,10 +716,10 @@ impl<'a> BytecodeCompiler<'a> {
         if idx.is_empty() {
             return None;
         }
-        let (slot, m) = self.formal_struct_member(cur)?;
+        let (src, m) = self.formal_member_of(cur)?;
         m.elems.as_ref()?;
         idx.reverse();
-        Some((slot, m, idx))
+        Some((src, m, idx))
     }
 
     /// §7.4.1, §11.5.1: an element (or a bit) of a packed-array member of a
@@ -714,14 +733,15 @@ impl<'a> BytecodeCompiler<'a> {
         &mut self,
         expr: &Expression,
     ) -> Option<Option<RegId>> {
-        let (slot, m, idx) = self.formal_member_chain(expr)?;
+        let (src, m, idx) = self.formal_member_chain(expr)?;
         let (off, width, two_state) = (m.off, m.width, m.two_state);
         let dims: Vec<(i64, i64)> = m.elems.as_deref()?.to_vec();
         if idx.len() > dims.len() {
             return Some(None);
         }
-        let mut cur = self.alloc_reg();
-        self.emit(Insn::RangeSelectConst(cur, slot, off + width - 1, off));
+        let Some(mut cur) = self.compile_member_src(src, off, width) else {
+            return Some(None);
+        };
         for (j, index) in idx.iter().enumerate() {
             let (l, r) = dims[j];
             let size = l.abs_diff(r) + 1;
@@ -780,8 +800,9 @@ impl<'a> BytecodeCompiler<'a> {
         Some(Some(cur))
     }
 
-    /// Is `base` of a part-select a packed-array member of a struct formal,
-    /// or an element of it above its last dimension?
+    /// Is `base` of a part-select a packed-array member of a struct formal
+    /// (or of an element of a struct-array formal), or an element of it
+    /// above its last dimension?
     pub(super) fn formal_member_elem_range(&self, base: &Expression) -> bool {
         let mut cur = base;
         let mut layers = 0usize;
@@ -789,7 +810,7 @@ impl<'a> BytecodeCompiler<'a> {
             cur = inner;
             layers += 1;
         }
-        self.formal_struct_member(cur)
+        self.formal_member_of(cur)
             .and_then(|(_, m)| m.elems.as_deref())
             .is_some_and(|dims| layers + 1 != dims.len())
     }

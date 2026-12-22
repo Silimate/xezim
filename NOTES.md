@@ -103,8 +103,9 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   interpreter at every call: a shadow register file that scans its range map
   this way at every clock spent 19% of its run there.
   Such a member is sized and typed as an operand like any member (§11.6.1,
-  §11.8.1), and a select on one whose labels are not `[w-1:0]` stays on the
-  interpreter.
+  §11.8.1), and a bit, part or element select on it is labeled by the
+  member's own declared ranges (`a[i].h[5]` on a `logic [7:4] h`,
+  `a[i].arr[j]` on a `logic [1:0][2:0] arr`) (§7.4.1, §11.5.1).
 
 **Usability**
 

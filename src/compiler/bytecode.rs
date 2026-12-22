@@ -555,6 +555,15 @@ struct FormalMember {
     two_state: bool,
 }
 
+/// Where the bits of a formal's struct member are: in the struct formal's
+/// register at the member's offset, or read from an element of a
+/// packed-array-of-struct formal (the member expression, `a[i].arr`).
+#[derive(Clone, Copy)]
+enum MemberSrc<'e> {
+    Reg(RegId),
+    Elem(&'e Expression),
+}
+
 /// `format!("{}.{}", scope, name)` without the formatting machinery: the
 /// compiler builds one such scoped key per identifier lookup.
 fn cat_dot(scope: &str, name: &str) -> String {

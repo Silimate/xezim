@@ -16,7 +16,7 @@ use std::process::Command;
 
 /// Run `file` (under tests/perf) with inline-failure and fallback reports;
 /// its `T|` lines, the functions that did not inline, and the reasons of the
-/// statements that fell back to the interpreter.
+/// process statements that fell back to the interpreter.
 fn run(file: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
     let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/perf")
@@ -43,7 +43,7 @@ fn run(file: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
         .collect();
     let fallbacks = text
         .lines()
-        .filter(|l| l.starts_with("[FALLBACK]"))
+        .filter(|l| l.starts_with("[FALLBACK] stmt"))
         .filter_map(|l| l.split_whitespace().find_map(|w| w.strip_prefix("reason=")))
         .map(str::to_string)
         .collect();
@@ -90,11 +90,10 @@ const CHAIN: &[&str] = &[
 ];
 
 /// The stores compile in functions called from continuous assignments,
-/// always_comb and a clocked block. A member of a packed struct
-/// (`s.a[x][y] = v`), a function's result variable, the functions that
-/// select an ascending or offset range, and a block's own automatic local
-/// (without an element width on file) are left to the interpreter, and
-/// still give the same values.
+/// always_comb and a clocked block, and in a block's own automatic local. A
+/// member of a packed struct (`s.a[x][y] = v`), a function's result
+/// variable and the functions that select an ascending or offset range are
+/// left to the interpreter, and still give the same values.
 #[test]
 fn stores_through_several_selects_compile() {
     let (t, mut failed, fallbacks) = run("packed_local_chain_stores.sv");
@@ -102,11 +101,13 @@ fn stores_through_several_selects_compile() {
     failed.sort();
     failed.dedup();
     assert_eq!(failed, ["build", "put_sm"], "functions that did not inline");
-    assert!(
-        fallbacks
-            .iter()
-            .all(|r| r == "Expr_Call_offset_range_select" || r == "blocking_frame_target"),
-        "statements that fell back: {fallbacks:?}"
+    let mut fallbacks = fallbacks;
+    fallbacks.sort();
+    // A call of `build` and one of the offset-range functions.
+    assert_eq!(
+        fallbacks,
+        ["Expr_Call_offset_range_select", "blocking_frame_target"],
+        "statements that fell back"
     );
 }
 
@@ -178,4 +179,31 @@ const SIGNED: &[&str] = &[
 fn a_local_signed_as_a_whole() {
     let (t, _, _) = run("packed_local_chain_stores_signed.sv");
     assert_eq!(t, SIGNED);
+}
+
+const READ_BACK: &[&str] = &[
+    "T|0 86 b9 a1 9f9f 6361 709e 0000afb9 000090e8 0000c846 9e377937",
+    "T|1 26 58 68 f33c 91c5 3c3c 0000a76e 00004726 00008d91 372ef372",
+    "T|2 42 fb b3 dada 6225 6dda 0000b32b 0000edd2 0000d9d4 daa66da6",
+    "T|3 9a 67 06 e678 7287 1818 000058dd 0000b69a 00001722 7e4de6e4",
+    "T|4 0e 0c 84 1313 92e8 6c17 00008a9d 00008e1c 0000ea62 17156015",
+    "T|5 fe 8d 1d dab5 4a4a b5b5 0000724c 0000affe 0000a9b3 b56cda56",
+    "T|6 b2 16 ee 5353 bfac 5453 0000ee0f 00004b1a 00003bf0 53845484",
+    "T|7 1a e0 23 2df1 4d0e d1d1 00005fbb 0000531a 00003744 fc8bcdc8",
+];
+
+/// §7.4.1, §11.5.1: a part-select of an element dimension (`t[x][3:2]`,
+/// `t[x][(i % 3) +: 2]`, and the read of `t[x][y][0 +: 1] ^= v`) read in a
+/// function that one of these stores now compiles selects whole elements.
+/// It read bits before element selects of packed locals were sized by
+/// element, which went unseen while the store sent such a function to the
+/// interpreter. A run-time part-select base in the store stays there.
+#[test]
+fn part_selects_read_beside_the_stores() {
+    let (t, failed, _) = run("packed_local_chain_stores_readback.sv");
+    assert_eq!(t, READ_BACK);
+    assert!(
+        failed.iter().all(|f| f == "rb4"),
+        "functions that did not inline: {failed:?}"
+    );
 }

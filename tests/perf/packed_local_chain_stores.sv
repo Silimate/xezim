@@ -5,10 +5,9 @@
 // declared locals and the function's result as targets, reads back in the
 // same loop, compound assignment, values wider, narrower and signed, a
 // 2-state local, parameter-sized dimensions, and automatic block locals.
-// A member of a packed struct, the function's result, ascending and offset
-// ranges and a block's own local are left to the interpreter. Every index
-// is in range here; the out-of-range ones are in
-// packed_local_chain_stores_4state.sv.
+// A member of a packed struct, the function's result, and ascending and
+// offset ranges are left to the interpreter. Every index is in range here;
+// the out-of-range ones are in packed_local_chain_stores_4state.sv.
 module top;
   typedef logic [3:0][2:0][7:0] cube_t;
   typedef bit [2:0][4:0] grid2_t;

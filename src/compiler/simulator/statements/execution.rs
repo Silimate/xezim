@@ -131,7 +131,11 @@ impl Simulator {
             && let Some((sel, clip)) = self.force_select_part(lvalue)
         {
             let slice = Self::clip_force_slice(slice, clip, sel.3);
+            let whole_id = self.whole_part_target(lvalue, &sel);
             self.force_partial_slice(sel, rvalue, slice, Some(whole.clone()));
+            if whole_id.is_some() && self.vpi_cb_mask != 0 {
+                self.vpi_notify_override(vpi_cb::CB_FORCE, whole_id);
+            }
             return;
         }
         let target = self.force_target(lvalue);
@@ -237,7 +241,11 @@ impl Simulator {
                 )
                 && let Some((sel, _)) = self.force_select_part(part)
             {
+                let whole_id = self.whole_part_target(part, &sel);
                 self.release_partial(sel);
+                if whole_id.is_some() && self.vpi_cb_mask != 0 {
+                    self.vpi_queue_release(vpi_cb::CB_RELEASE, whole_id);
+                }
                 continue;
             }
             let target = self.force_target(part);
@@ -275,6 +283,18 @@ impl Simulator {
                 if !force_still_active {
                     self.release_override(target.as_ref().map(|(n, id)| (n.as_str(), *id)));
                 }
+            }
+            // §38.36.1 cbRelease / cbDeassign of each member, as for a
+            // whole target.
+            if let Some((_, Some(id))) = target
+                && self.vpi_cb_mask != 0
+            {
+                let reason = if is_release {
+                    vpi_cb::CB_RELEASE
+                } else {
+                    vpi_cb::CB_DEASSIGN
+                };
+                self.vpi_queue_release(reason, Some(id));
             }
         }
         true
@@ -2158,6 +2178,8 @@ impl Simulator {
                         rvalue,
                         matches!(pc, ProceduralContinuous::Force { .. }),
                     ) {
+                        // §10.6: as after any other force (below).
+                        self.settle_after_proc_write();
                         return;
                     }
                     // §10.6.1/§10.6.2 concatenation LHS (#1873 item 2):
@@ -2205,7 +2227,18 @@ impl Simulator {
                         None
                     };
                     if let Some((sel, clip)) = partial_sel {
+                        // A whole port that a collapsed connection shares with
+                        // a variable is forced as a part force of all its
+                        // bits (`force_port_whole`): it reports cbForce and
+                        // settles as a whole force does (below).
+                        let whole_id = self.whole_part_target(lvalue, &sel);
                         self.force_partial(sel, rvalue, clip, Some(v));
+                        if whole_id.is_some() {
+                            if self.vpi_cb_mask != 0 {
+                                self.vpi_notify_override(vpi_cb::CB_FORCE, whole_id);
+                            }
+                            self.settle_after_proc_write();
+                        }
                         return;
                     }
                     let target = self.force_target(lvalue);
@@ -2351,7 +2384,12 @@ impl Simulator {
                         )
                     {
                         if let Some((sel, _)) = self.force_select_part(lvalue) {
+                            // cbRelease of a whole port, as below.
+                            let whole_id = self.whole_part_target(lvalue, &sel);
                             self.release_partial(sel);
+                            if whole_id.is_some() && self.vpi_cb_mask != 0 {
+                                self.vpi_queue_release(vpi_cb::CB_RELEASE, whole_id);
+                            }
                             return;
                         }
                     }

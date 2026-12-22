@@ -821,6 +821,21 @@ impl Simulator {
         self.force_port_whole(lv)
     }
 
+    /// The id of `lv` when it names a whole signal and `sel`, its part
+    /// force selection, holds all of its bits: a port that a collapsed
+    /// connection shares with a variable (`force_port_whole`), which reports
+    /// the callbacks of a whole force or release (§38.36.1).
+    pub(in crate::compiler::simulator) fn whole_part_target(
+        &mut self,
+        lv: &Expression,
+        sel: &(usize, Expression, u32, u32),
+    ) -> Option<usize> {
+        let (_, Some(id)) = self.force_target(lv)? else {
+            return None;
+        };
+        (id == sel.0 && sel.2 == 0 && sel.3 == self.signal_widths[id]).then_some(id)
+    }
+
     /// `force_select_range`, and for a part-select partly outside the
     /// declared range its part inside (`force_select_in_range`) with the
     /// offset of that part among the select's bits and the select's width.

@@ -155,6 +155,12 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   w} = f();` calls `f` once, and the members of a concatenation take their
   bits of that one value. It ran once per member, and again at each later
   force or release of the signal.
+* A whole force of an input port that shares its storage with the variable
+  connected to it updates the gates it drives before the next statement,
+  and its force and release report cbForce and cbRelease (§38.36.1), as for
+  any whole force; they did neither. A release of a concatenation reports
+  cbRelease for each whole member, as its force reports cbForce, and a force
+  of an unpacked struct updates the gates that read it as other forces do.
 * A release of part of a net that nothing drives (`wire [1:0] w; force w =
   2'b11; release w[0];`) gives the released bits the net's undriven value,
   z or the 0 or 1 of a tri0 or tri1, as a release of the whole net does

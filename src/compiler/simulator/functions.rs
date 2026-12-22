@@ -2753,10 +2753,19 @@ impl Simulator {
     /// (`scope_args_bound_in_ctx`, §6.20.2), and a design-scope reading would
     /// take the class default.
     pub(super) fn design_specialized_decl_type(&self, dt: &DataType) -> Option<DataType> {
+        let ctx = self.class_context_stack.last().and_then(|c| c.as_deref());
+        self.design_specialized_decl_type_in(ctx, dt)
+    }
+
+    /// `design_specialized_decl_type` of a type written in class `ctx`.
+    pub(super) fn design_specialized_decl_type_in(
+        &self,
+        ctx: Option<&str>,
+        dt: &DataType,
+    ) -> Option<DataType> {
         let DataType::TypeReference { name, .. } = dt else {
             return None;
         };
-        let ctx = self.class_context_stack.last().and_then(|c| c.as_deref());
         for scope in name.scopes.iter().filter(|s| !s.type_args.is_empty()) {
             let Some(target) = self.module.classes.get(&scope.name.name) else {
                 continue;
@@ -4083,12 +4092,13 @@ impl Simulator {
                                 .or_else(|| self.actual_context_width(port))
                                 .or_else(|| {
                                     let class = default_receiver.as_ref()?.1.as_str();
-                                    port.dimensions
-                                        .is_empty()
-                                        .then(|| {
-                                            self.typedef_formal_width(Some(class), &port.data_type)
+                                    if !port.dimensions.is_empty() {
+                                        return None;
+                                    }
+                                    self.design_sized_formal_width(class, &port.data_type)
+                                        .or_else(|| {
+                                            self.typedef_formal_width(class, &port.data_type)
                                         })
-                                        .flatten()
                                 })
                         };
                         let value = match self.formal_pattern_value(port, &args[i]) {

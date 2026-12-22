@@ -892,7 +892,7 @@ pub struct BytecodeCompiler<'a> {
     /// ACTUAL is context-determined by the callee's declared formal — with
     /// `function bit wide9(logic [8:0] v)`, the call site `wide9(a + b)`
     /// must evaluate `a + b` at 9 bits (300), not at its 8-bit self width
-    /// (44).  The inline path already gets this from `port_effective_width`;
+    /// (44).  The inline path already gets this from `decl_width_in`;
     /// the CallMethod/CallScopedMethod lowerings compile their actuals
     /// against `ctx_width = 0` and so silently truncated.  Missing entry or
     /// width 0 = keep the old self-determined behavior.
@@ -1262,6 +1262,8 @@ pub struct BytecodeCompiler<'a> {
     coll_shapes: Option<&'a HashMap<String, crate::compiler::elaborate::CollShape>>,
     descending_arrays: Option<&'a HashSet<String>>,
     packed_full_dims: Option<&'a xezim_core::shared_names::SharedSliceMap<(i64, i64)>>,
+    /// The design, for the widths that formals give their actuals.
+    module: Option<&'a elaborate::ElaboratedModule>,
     /// Declared variable types, for the type a pattern assigned to a
     /// variable takes (§10.8).
     var_decl_types: Option<&'a xezim_core::decl_types::DeclTypeMap>,
@@ -1524,6 +1526,7 @@ impl<'a> BytecodeCompiler<'a> {
             coll_shapes: None,
             descending_arrays: None,
             packed_full_dims: None,
+            module: None,
             var_decl_types: None,
             typedef_unpacked_dims: None,
             param_decl_types: None,
@@ -1784,6 +1787,10 @@ impl<'a> BytecodeCompiler<'a> {
         d: &'a xezim_core::shared_names::SharedSliceMap<(i64, i64)>,
     ) {
         self.packed_full_dims = Some(d);
+    }
+
+    pub(crate) fn set_module(&mut self, module: &'a elaborate::ElaboratedModule) {
+        self.module = Some(module);
     }
 
     pub fn set_var_decl_types(&mut self, t: &'a xezim_core::decl_types::DeclTypeMap) {

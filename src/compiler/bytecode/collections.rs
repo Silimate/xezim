@@ -816,6 +816,39 @@ impl<'a> BytecodeCompiler<'a> {
         Some(0)
     }
 
+    /// Compile the actual `a` at the width `ctx` that its formal gives it
+    /// (§13.5). `'1` fills that width (§5.7.1); a register holds it as one
+    /// bit until it is resized.
+    pub(super) fn compile_actual(
+        &mut self,
+        a: &crate::ast::expr::Expression,
+        ctx: u32,
+    ) -> Option<RegId> {
+        let r = self.compile_expr(a, ctx)?;
+        if ctx == 0 || !Self::is_fill(a) {
+            return Some(r);
+        }
+        let filled = self.alloc_reg();
+        self.emit(Insn::MoveResize(filled, r, ctx));
+        Some(filled)
+    }
+
+    /// Whether `e` is, or may select, an unbased unsized literal other than
+    /// `'0`, whose value the width doesn't change.
+    fn is_fill(e: &crate::ast::expr::Expression) -> bool {
+        use crate::ast::expr::{ExprKind, NumberLiteral};
+        match &e.kind {
+            ExprKind::Paren(x) => Self::is_fill(x),
+            ExprKind::Number(NumberLiteral::UnbasedUnsized(c)) => *c != '0',
+            ExprKind::Conditional {
+                then_expr,
+                else_expr,
+                ..
+            } => Self::is_fill(then_expr) || Self::is_fill(else_expr),
+            _ => false,
+        }
+    }
+
     pub(super) fn method_handle_chain_class(
         &self,
         expr: &crate::ast::expr::Expression,

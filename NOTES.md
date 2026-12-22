@@ -27,13 +27,15 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   default, and so does one that a static method builds into a static property
   or a method into its return variable. `$bits(T)` works in the arguments of
   `#(...)` there and in an `extends` clause. An actual is evaluated at the
-  width of a formal declared with a type name (`T x`, a typedef): with 8-bit
-  `a` and `b`, `f(a + b)` keeps its carry. Classes without parameters that
-  extend different specializations of one base don't share the compiled
-  bodies of its methods, and an element of a queue or array member is computed
-  there at the width of the object's specialization (§20.6.2, §8.7, §8.9,
-  §8.13, §8.25, §11.6.1, §11.8.2, §13.4.1, §13.5, §18.5).
-  (Silimate/xezim#619)
+  width of a formal declared with a type name (`T x`, a typedef, a packed
+  struct) or sized by a design parameter (`[W-1:0]`), of a method, a function
+  or an import: with 8-bit `a` and `b`, `f(a + b)` keeps its carry, in
+  compiled code too. A formal without a type (`input y`) is one bit. Classes
+  without parameters that extend different specializations of one base don't
+  share the compiled bodies of its methods, and an element of a queue or
+  array member is computed there at the width of the object's specialization
+  (§20.6.2, §8.7, §8.9, §8.13, §8.25, §11.6.1, §11.8.2, §13.4.1, §13.5,
+  §18.5, §35.5.6). (Silimate/xezim#619)
 * A bare immediate assertion in a compiled block counts in its instance's
   `assertion_instances` entry again (§16.14.3). Upstream's `AssertImm`
   lowering tallied only the summed `assertions` entry.

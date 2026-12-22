@@ -996,9 +996,8 @@ impl Simulator {
     }
 
     /// The formals `actual_context_width` answers for: an integral input
-    /// whose width is fixed by its declaration. The compiled call lowerings
-    /// ask the same question so compiled and interpreted calls agree.
-    pub(crate) fn actual_ctx_fixed(port: &crate::ast::decl::FunctionPort) -> bool {
+    /// whose width is fixed by its declaration.
+    pub(super) fn actual_ctx_fixed(port: &crate::ast::decl::FunctionPort) -> bool {
         Self::actual_ctx_shape(port)
             && (matches!(port.data_type, DataType::IntegerAtom { .. })
                 || Self::packed_dims_are_constant(&port.data_type))
@@ -1006,31 +1005,71 @@ impl Simulator {
 
     /// `actual_context_width` for a module- or package-scope task or
     /// function, whose formal bounds may also name a parameter
-    /// (`input [W-1:0] v`): such a bound resolves where the call binds, to
-    /// the width the bound value is then fitted to (`fit_scalar_formal_seed`),
-    /// so the actual is evaluated at that width.
+    /// (`input [W-1:0] v`) and whose type may be a typedef: the width the
+    /// bound value is then fitted to (`fit_scalar_formal_seed`).
     pub(super) fn free_actual_context_width(
         &self,
         port: &crate::ast::decl::FunctionPort,
     ) -> Option<u32> {
-        self.actual_context_width(port).or_else(|| {
-            if Self::actual_ctx_shape(port) {
-                self.scalar_formal_integral(&port.data_type)
-                    .map(|(w, _)| w)
-                    .filter(|w| *w > 0)
-            } else if port.direction == PortDirection::Input && port.dimensions.is_empty() {
-                self.typedef_formal_width(None, &port.data_type)
-            } else {
-                None
+        // No table lookup finds a width for a plain class name.
+        if self.plain_class_ref(&port.data_type).is_some() {
+            return None;
+        }
+        Self::free_formal_width(&self.module, port)
+    }
+
+    /// The rule of `free_actual_context_width`. The compiled lowerings of a
+    /// call of such a function ask it too, so that an actual has one width
+    /// whichever of the two evaluates it.
+    pub(crate) fn free_formal_width(
+        module: &ElaboratedModule,
+        port: &crate::ast::decl::FunctionPort,
+    ) -> Option<u32> {
+        if port.direction != PortDirection::Input || !port.dimensions.is_empty() {
+            return None;
+        }
+        let dt = &port.data_type;
+        let width = match dt {
+            DataType::TypeReference {
+                name, type_args, ..
+            } => {
+                if !type_args.is_empty()
+                    || super::elaborate::lookup_scoped_type(name, &module.typedef_unpacked_dims)
+                        .is_some_and(|dims| !dims.is_empty())
+                {
+                    return None;
+                }
+                if name.has_specialized_scope() {
+                    // §8.25: the arguments are constants of the design's own
+                    // scope; the bare name is the default specialization's.
+                    let st = super::elaborate::specialized_decl_type_in_design(dt, module)
+                        .filter(super::elaborate::packed_specialized_type)?;
+                    super::elaborate::resolve_type_width(
+                        &st,
+                        Some(&module.parameters),
+                        Some(&module.typedefs),
+                    )
+                } else {
+                    Self::scalar_integral_of(module, dt)
+                        .map(|(w, _)| w)
+                        .or_else(|| Self::packed_struct_width(module, dt))?
+                }
             }
-        })
+            DataType::Struct(_) => Self::packed_struct_width(module, dt)?,
+            // §13.5: `input y`, not next to a formal whose type it takes
+            // over (`input [7:0] x, y`), is a `logic`.
+            DataType::Implicit { dimensions, .. } if dimensions.is_empty() => 1,
+            _ if Self::port_is_plain_scalar(port) => Self::scalar_integral_of(module, dt)?.0,
+            _ => return None,
+        };
+        (width > 0).then_some(width)
     }
 
     /// §11.6.1, §13.5: the width that a formal declared with the type name
-    /// `dt` gives its actual, when no parameter of the method's class `cname`
+    /// `dt` gives its actual, when no parameter of the method's class `class`
     /// sizes that type. None unless it is an integral vector or a packed
     /// struct: a type parameter of the class is bound to something else then.
-    pub(super) fn typedef_formal_width(&self, cname: Option<&str>, dt: &DataType) -> Option<u32> {
+    pub(super) fn typedef_formal_width(&self, class: &str, dt: &DataType) -> Option<u32> {
         let DataType::TypeReference {
             name, type_args, ..
         } = dt
@@ -1040,9 +1079,7 @@ impl Simulator {
         if !type_args.is_empty() || self.plain_class_ref(dt).is_some() {
             return None;
         }
-        if let Some(class) = cname
-            && let Some(leaf) = super::type_width_consts::bare_type_name(dt)
-        {
+        if let Some(leaf) = super::type_width_consts::bare_type_name(dt) {
             let (owner, target) = self
                 .class_typedef_target_chain(class, leaf)
                 .unwrap_or((class, dt));
@@ -1064,10 +1101,43 @@ impl Simulator {
         {
             return None;
         }
+        if name.has_specialized_scope() {
+            return self.specialized_decl_width(Some(class), dt);
+        }
         self.scalar_formal_integral(dt)
             .map(|(w, _)| w)
             .or_else(|| self.packed_struct_formal_width(dt))
             .filter(|w| *w > 0)
+    }
+
+    /// §11.6.1, §13.5: the width of a formal of a method of `class` declared
+    /// as a vector whose bounds name parameters of the design and none of the
+    /// class (`input [W-1:0] x`), or with no type at all (`input x`, one
+    /// bit). None for any other type.
+    pub(super) fn design_sized_formal_width(&self, class: &str, dt: &DataType) -> Option<u32> {
+        let (DataType::IntegerVector { dimensions, .. } | DataType::Implicit { dimensions, .. }) =
+            dt
+        else {
+            return None;
+        };
+        if matches!(dt, DataType::Implicit { .. }) && dimensions.is_empty() {
+            return Some(1);
+        }
+        let params = Some(&self.module.parameters);
+        let folds =
+            |e: &Expression| crate::elaborate::const_eval_i64_with_params(e, params).is_some();
+        let folded = !dimensions.is_empty()
+            && dimensions.iter().all(|d| {
+                matches!(d, crate::ast::types::PackedDimension::Range { left, right, .. }
+                    if folds(left) && folds(right))
+            });
+        if !folded
+            || self.packed_dims_name_class_param(class, dimensions)
+            || self.class_type_is_param_sized(class, dt, 0)
+        {
+            return None;
+        }
+        self.scalar_formal_integral(dt).map(|(w, _)| w)
     }
 
     /// Parameter-free arithmetic bounds (including macro-expanded `[64-1:0]`)
@@ -1148,9 +1218,7 @@ impl Simulator {
                     self.named_formal(this, &class, &port.data_type)
                         .actual_width
                 }
-                (DataType::TypeReference { .. }, None) => {
-                    self.typedef_formal_width(None, &port.data_type)
-                }
+                (_, None) => self.free_actual_context_width(port),
                 // Several packed dimensions, one sized by a class parameter.
                 _ => self.class_param_sized_width(&port.data_type),
             };

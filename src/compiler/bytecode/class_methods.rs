@@ -197,7 +197,7 @@ impl<'a> BytecodeCompiler<'a> {
                         // placeholder, not a scalar containing its elements.
                         // Its selected writes need the aggregate frame binder.
                         .filter(|&i| ports[i].dimensions.is_empty())
-                        .map(|i| Self::port_effective_type(ports, i).clone())
+                        .map(|i| ports[i].data_type.clone())
                 });
                 // §8.25, §11.8.1: a vector sized by a class parameter
                 // (`[W-1:0]`) has its declared sign here, and `w` is its width

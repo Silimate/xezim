@@ -1565,7 +1565,7 @@ impl Simulator {
     /// `function bit wide9(logic [8:0] v)`, the call site `wide9(a + b)`
     /// must evaluate `a + b` at 9 bits (300), not at its 8-bit self width
     /// (44).  The inline path already binds actuals with
-    /// `port_effective_width`; the `CallMethod` / `CallScopedMethod`
+    /// `decl_width_in`; the `CallMethod` / `CallScopedMethod`
     /// lowerings have no class table in scope and compiled every actual
     /// against `ctx_width = 0`, so the widths have to be resolved here.
     ///
@@ -1667,12 +1667,15 @@ impl Simulator {
                 None => self.named_formal(handle, cname, dt),
             };
             named.actual_width
-        } else if Self::actual_ctx_fixed(port) || !Self::port_is_plain_scalar(port) {
-            None
-        } else {
+        } else if Self::actual_ctx_fixed(port) {
+            self.actual_context_width(port)
+        } else if Self::port_is_plain_scalar(port) {
             self.method_formal_param_width(handle, cname, dt)
+                .or_else(|| self.design_sized_formal_width(cname, dt))
+        } else {
+            None
         };
-        width.unwrap_or_else(|| self.scalar_formal_integral(dt).map_or(0, |(w, _)| w))
+        width.unwrap_or(0)
     }
 
     /// `MethodAdmission::actual_widths` of the methods that `class` declares.
@@ -2591,7 +2594,8 @@ impl Simulator {
                 // Collection return: the VALUE leaves via the side channel;
                 // the result register is never consumed by the caller.
                 (0u32, false)
-            } else if let Some(pair) = self.scalar_integral_in(
+            } else if let Some(pair) = Self::scalar_integral_in(
+                &self.module,
                 &_f.return_type,
                 self.method_typedef_types(),
                 self.method_typedef_widths(),
@@ -2729,6 +2733,17 @@ impl Simulator {
                     {
                         type_param_signs[formals.len()] = Some(signed);
                         param_w = Some(w);
+                    }
+                    if param_w.is_none() {
+                        // The binder narrows the actual to this width; `pw`
+                        // is the default specialization's for a type such as
+                        // `box#(8)::vec_t`.
+                        param_w = if cname.starts_with("__free_fn__") {
+                            Self::free_formal_width(&self.module, port)
+                        } else {
+                            self.specialized_decl_width(Some(cname), &port.data_type)
+                                .or_else(|| self.design_sized_formal_width(cname, &port.data_type))
+                        };
                     }
                     if let Some(w) = param_w {
                         w
@@ -4972,12 +4987,13 @@ impl Simulator {
         }
         use crate::ast::types::DataType as DT;
         let mut coerce: Vec<(Box<str>, u32, Option<bool>)> = Vec::with_capacity(fd.ports.len());
-        for port in fd.ports.iter() {
+        for (i, port) in fd.ports.iter().enumerate() {
             let dt = &port.data_type;
             let c = if self.typeref_names_class(dt) || Self::is_string_data_type(dt) {
                 (0, None)
             } else if matches!(dt, DT::TypeReference { .. }) {
                 if let Some((pw, signed)) = self.scalar_formal_integral(dt) {
+                    let pw = pre.formal_widths.get(i).copied().unwrap_or(pw);
                     (pw, Some(signed))
                 } else if self.type_is_signed_concrete(dt) {
                     (0, Some(true))
@@ -4991,6 +5007,9 @@ impl Simulator {
                     Some(&self.module.typedefs),
                 );
                 (pw.max(1), Some(super::elaborate::is_type_signed(dt)))
+            } else if let Some(&pw) = pre.formal_widths.get(i).filter(|w| **w > 0) {
+                // `[W-1:0]`, as the plan sized it.
+                (pw, Some(super::elaborate::is_type_signed(dt)))
             } else if super::elaborate::is_type_signed(dt) {
                 (0, Some(true))
             } else {
@@ -6049,7 +6068,7 @@ impl Simulator {
         if n > ports.len() {
             return false;
         }
-        let plan = self.method_call_plan(&md.method);
+        let plan = self.method_call_plan(&md.class, &md.method);
         if plan.type_gen != self.type_tables_gen || plan.ports.len() < n {
             return false;
         }
@@ -6107,6 +6126,19 @@ impl Simulator {
         if v.is_real {
             return Expression::new(
                 ExprKind::Number(NumberLiteral::Real(v.to_f64())),
+                crate::ast::Span::dummy(),
+            );
+        }
+        // §5.7.1: `'1` still has to fill the width of the formal.
+        if v.is_fill && v.width == 1 {
+            let digit = match v.get_bit(0) {
+                LogicBit::Zero => '0',
+                LogicBit::One => '1',
+                LogicBit::X => 'x',
+                LogicBit::Z => 'z',
+            };
+            return Expression::new(
+                ExprKind::Number(NumberLiteral::UnbasedUnsized(digit)),
                 crate::ast::Span::dummy(),
             );
         }

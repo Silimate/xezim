@@ -2987,7 +2987,7 @@ impl<'a> BytecodeCompiler<'a> {
             // §11.6.1, §13.5: the constructor's formal gives the actual its
             // width, as any method's does.
             let ctx = self.actual_ctx_in(callee_widths.as_ref(), i, a);
-            match ctx.and_then(|ctx| self.compile_expr(a, ctx)) {
+            match ctx.and_then(|ctx| self.compile_actual(a, ctx)) {
                 Some(r) => arg_values.push(r),
                 None => {
                     self.truncate_insns(call_start);

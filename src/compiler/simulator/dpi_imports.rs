@@ -108,11 +108,19 @@ impl Simulator {
     /// formals keep the caller value untouched (mirrors the direct integral
     /// formal handling that a raw `TypeReference` port bypassed).
     pub(super) fn scalar_formal_integral(&self, dt: &DataType) -> Option<(u32, bool)> {
-        self.scalar_integral_in(dt, &self.module.typedef_types, &self.module.typedefs)
+        Self::scalar_integral_of(&self.module, dt)
+    }
+
+    /// `scalar_formal_integral` by the tables of `module`.
+    pub(super) fn scalar_integral_of(
+        module: &ElaboratedModule,
+        dt: &DataType,
+    ) -> Option<(u32, bool)> {
+        Self::scalar_integral_in(module, dt, &module.typedef_types, &module.typedefs)
     }
 
     pub(super) fn scalar_integral_in(
-        &self,
+        module: &ElaboratedModule,
         dt: &DataType,
         types: &HashMap<String, DataType>,
         widths: &super::elaborate::TypedefTable,
@@ -139,7 +147,7 @@ impl Simulator {
         let width_type = if named_width { dt } else { resolved };
         let pw = super::elaborate::resolve_type_width(
             width_type,
-            Some(&self.module.parameters),
+            Some(&module.parameters),
             Some(widths),
         );
         if pw == 0 {
@@ -159,7 +167,7 @@ impl Simulator {
     ) -> Value {
         if value.is_real {
             value = Self::real_to_int(value.to_f64(), width);
-        } else if width != value.width {
+        } else if width != value.width || value.is_fill {
             value = value.resize_for_assign(width);
         }
         value.is_signed = signed;
@@ -188,6 +196,12 @@ impl Simulator {
             DataType::Implicit { dimensions, .. } if !dimensions.is_empty() => {
                 self.scalar_formal_integral(dt)
             }
+            // §13.5: a formal with neither a type nor one that it takes over
+            // from the formal before it is a `logic`.
+            DataType::Implicit { signing, .. } => Some((
+                1,
+                matches!(signing, Some(crate::ast::types::Signing::Signed)),
+            )),
             DataType::TypeReference {
                 name, type_args, ..
             } if type_args.is_empty()
@@ -207,7 +221,7 @@ impl Simulator {
         if let Some((width, signed)) = integral {
             if value.is_real {
                 value = Self::real_to_int(value.to_f64(), width.max(1));
-            } else if width > 0 && width != value.width {
+            } else if width > 0 && (width != value.width || value.is_fill) {
                 value = value.resize_for_assign(width);
             }
             value.is_signed = signed;
@@ -1399,7 +1413,7 @@ impl Simulator {
         e: &Expression,
         width: u32,
     ) -> Value {
-        let v = match port.and_then(|p| self.dpi_formal_ctx_width(p)) {
+        let v = match port.and_then(|p| Self::dpi_formal_ctx_width(&self.module, p)) {
             Some(w) => self.eval_expr_ctx(e, w),
             None => self.eval_expr(e),
         };
@@ -1414,25 +1428,32 @@ impl Simulator {
     /// spelled out (`actual_context_width`) or through a typedef of a
     /// fixed-width integral type (`input my_int_t v`), resolved as the
     /// import's C signature resolves it (`dpi_resolve_typedef`).
-    pub(super) fn dpi_formal_ctx_width(
-        &self,
+    /// The compiled lowering of a call of the import asks it too.
+    pub(crate) fn dpi_formal_ctx_width(
+        module: &ElaboratedModule,
         port: &crate::ast::decl::FunctionPort,
     ) -> Option<u32> {
-        if let Some(w) = self.actual_context_width(port) {
-            return Some(w);
-        }
-        let dt = Self::dpi_typedef_ctx_type(port, &self.module.typedef_types)?;
+        let typedef;
+        let dt = if Self::actual_ctx_fixed(port) {
+            &port.data_type
+        } else if let Some(resolved) = Self::dpi_typedef_ctx_type(port, &module.typedef_types) {
+            typedef = resolved;
+            &typedef
+        } else {
+            // A packed struct, or a vector that a parameter sizes.
+            return Self::free_formal_width(module, port);
+        };
         let w = super::elaborate::resolve_type_width(
-            &dt,
-            Some(&self.module.parameters),
-            Some(&self.module.typedefs),
+            dt,
+            Some(&module.parameters),
+            Some(&module.typedefs),
         );
         (w > 0).then_some(w)
     }
 
     /// The fixed-width integral type an import's typedef'd input formal
     /// (`input my_int_t v`) names, or None (see `dpi_formal_ctx_width`).
-    pub(crate) fn dpi_typedef_ctx_type(
+    fn dpi_typedef_ctx_type(
         port: &crate::ast::decl::FunctionPort,
         typedef_types: &HashMap<String, DataType>,
     ) -> Option<DataType> {

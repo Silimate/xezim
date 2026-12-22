@@ -1485,22 +1485,24 @@ impl Simulator {
         }
     }
 
-    /// The call plan of `method` (see `MethodCallPlan`).
+    /// The call plan of `method`, which `class` defines (see `MethodCallPlan`).
     pub(super) fn method_call_plan(
         &self,
+        class: &str,
         method: &Arc<crate::ast::decl::ClassMethod>,
     ) -> std::rc::Rc<MethodCallPlan> {
         let key = Arc::as_ptr(method) as usize;
         if let Some(p) = self.method_plans.borrow().get(&key) {
             return p.clone();
         }
-        let plan = std::rc::Rc::new(self.build_method_call_plan(method));
+        let plan = std::rc::Rc::new(self.build_method_call_plan(class, method));
         self.method_plans.borrow_mut().insert(key, plan.clone());
         plan
     }
 
     pub(super) fn build_method_call_plan(
         &self,
+        cname: &str,
         method: &Arc<crate::ast::decl::ClassMethod>,
     ) -> MethodCallPlan {
         use crate::ast::decl::ClassMethodKind;
@@ -1516,17 +1518,20 @@ impl Simulator {
                 let dt = &port.data_type;
                 // §8.25: a formal named through a class specialization has
                 // that specialization's width.
-                let fixed_width = self.specialized_decl_width(dt).or_else(|| {
-                    (matches!(dt, DataType::IntegerAtom { .. })
-                        || Self::packed_dims_are_constant(dt))
-                    .then(|| {
-                        super::elaborate::resolve_type_width(
-                            dt,
-                            Some(&self.module.parameters),
-                            Some(&self.module.typedefs),
-                        )
+                let fixed_width = self
+                    .specialized_decl_width(Some(cname), dt)
+                    .or_else(|| {
+                        (matches!(dt, DataType::IntegerAtom { .. })
+                            || Self::packed_dims_are_constant(dt))
+                        .then(|| {
+                            super::elaborate::resolve_type_width(
+                                dt,
+                                Some(&self.module.parameters),
+                                Some(&self.module.typedefs),
+                            )
+                        })
                     })
-                });
+                    .or_else(|| self.design_sized_formal_width(cname, dt));
                 let never_vif = match dt {
                     DataType::Interface { .. } => false,
                     DataType::TypeReference { .. } => self.plain_class_ref(dt).is_some(),
@@ -1584,13 +1589,15 @@ impl Simulator {
                     is_string,
                     dyn_ret,
                     unpacked: self.unpacked_struct_of(rt),
-                    width: self.specialized_decl_width(rt).unwrap_or_else(|| {
-                        super::elaborate::resolve_type_width(
-                            rt,
-                            Some(&self.module.parameters),
-                            Some(self.method_typedef_widths()),
-                        )
-                    }),
+                    width: self
+                        .specialized_decl_width(Some(cname), rt)
+                        .unwrap_or_else(|| {
+                            super::elaborate::resolve_type_width(
+                                rt,
+                                Some(&self.module.parameters),
+                                Some(self.method_typedef_widths()),
+                            )
+                        }),
                     signed: super::elaborate::is_type_signed(rt),
                     real: self.dt_is_real(rt),
                     // §8.4: a class handle starts as `null` (zero), so the
@@ -1691,7 +1698,8 @@ impl Simulator {
     /// §7.2.1, §13.5: the width of a formal declared with a packed struct or
     /// union type name; None for any other type.
     pub(super) fn packed_struct_formal_width(&self, dt: &DataType) -> Option<u32> {
-        if let Some(w) = self.specialized_decl_width(dt) {
+        let ctx = self.class_context_stack.last().and_then(|c| c.as_deref());
+        if let Some(w) = self.specialized_decl_width(ctx, dt) {
             return Some(w);
         }
         if let DataType::TypeReference { name, .. } = dt
@@ -1699,25 +1707,32 @@ impl Simulator {
         {
             return None;
         }
+        Self::packed_struct_width(&self.module, dt)
+    }
+
+    /// The width of `dt` when it is a packed struct or union by the tables of
+    /// `module`; None for any other type.
+    pub(super) fn packed_struct_width(module: &ElaboratedModule, dt: &DataType) -> Option<u32> {
         if !matches!(
-            super::elaborate::resolve_typedef_chain(dt, &self.module.typedef_types),
+            super::elaborate::resolve_typedef_chain(dt, &module.typedef_types),
             DataType::Struct(su) if su.packed && !su.tagged
         ) {
             return None;
         }
         let w = super::elaborate::resolve_type_width(
             dt,
-            Some(&self.module.parameters),
-            Some(&self.module.typedefs),
+            Some(&module.parameters),
+            Some(&module.typedefs),
         );
         (w > 0).then_some(w)
     }
 
     /// §8.25, §13.5: the width of a formal or return type named through a
     /// class specialization (`box#(PX)::item_t`), the specialization's
-    /// struct; the bare name is the default specialization's.
-    fn specialized_decl_width(&self, dt: &DataType) -> Option<u32> {
-        let st = self.design_specialized_decl_type(dt)?;
+    /// struct; the bare name is the default specialization's. `class`: the
+    /// class that the type is written in.
+    pub(super) fn specialized_decl_width(&self, class: Option<&str>, dt: &DataType) -> Option<u32> {
+        let st = self.design_specialized_decl_type_in(class, dt)?;
         Some(super::elaborate::resolve_type_width(
             &st,
             Some(&self.module.parameters),
@@ -1794,7 +1809,7 @@ impl Simulator {
             shape,
             actual_width: class_width
                 .or(shape.map(|(w, ..)| w))
-                .or_else(|| self.typedef_formal_width(Some(cname), dt)),
+                .or_else(|| self.typedef_formal_width(cname, dt)),
         }
     }
 
@@ -2485,7 +2500,7 @@ impl Simulator {
                         self.method_plans
                             .borrow_mut()
                             .remove(&(Arc::as_ptr(&method) as usize));
-                        let p = self.method_call_plan(&method);
+                        let p = self.method_call_plan(cname, &method);
                         if let Some(c) = found_plan.as_ref() {
                             *c.borrow_mut() = Some(p.clone());
                         }
@@ -3003,7 +3018,10 @@ impl Simulator {
                         && args.get(i).is_some_and(Self::actual_takes_context)
                     {
                         // The value itself is fitted to the type below.
-                        named.actual_width
+                        plan.ports[i]
+                            .fixed_width
+                            .filter(|w| *w > 0 && port.dimensions.is_empty())
+                            .or(named.actual_width)
                     } else {
                         None
                     };
@@ -3216,14 +3234,14 @@ impl Simulator {
                         };
                         if val.is_real {
                             val = Self::real_to_int(val.to_f64(), pw.max(1));
-                        } else if pw > 0 && pw != val.width {
+                        } else if pw > 0 && (pw != val.width || val.is_fill) {
                             val = val.resize_for_assign(pw);
                         }
                         val.is_signed = pp.signed;
                     } else if let Some(pw) = param_w {
                         if val.is_real {
                             val = Self::real_to_int(val.to_f64(), pw);
-                        } else if pw != val.width {
+                        } else if pw != val.width || val.is_fill {
                             val = val.resize_for_assign(pw);
                         }
                         val.is_signed = plan.ports[i].signed;

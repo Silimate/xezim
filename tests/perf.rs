@@ -114,3 +114,5 @@ mod struct_operand_type_probe;
 mod struct_member_read_copies;
 #[path = "perf/pkg_call_loop.rs"]
 mod pkg_call_loop;
+#[path = "perf/pkg_call_scope.rs"]
+mod pkg_call_scope;

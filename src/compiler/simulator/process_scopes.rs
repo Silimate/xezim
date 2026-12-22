@@ -684,17 +684,18 @@ impl Simulator {
             cur = inner;
         }
         let callee = match &cur.kind {
-            ExprKind::Call { func, args } => {
+            ExprKind::Call(bx_call) => {let (func, args) = (&bx_call.func, &bx_call.args);
                 if !args.is_empty() {
                     return false;
                 }
                 func.as_ref()
             }
-            ExprKind::MemberAccess { .. } | ExprKind::Ident(_) => cur,
+            ExprKind::MemberAccess(_bx_member_access) => cur,
+            ExprKind::Ident(_) => cur,
             _ => return false,
         };
         // MemberAccess form: `<recv>.<method>()`
-        if let ExprKind::MemberAccess { member, .. } = &callee.kind {
+        if let ExprKind::MemberAccess(bx_member_access1) = &callee.kind {let member = &bx_member_access1.member;
             return member.name.as_str() == method;
         }
         // Flattened Ident form: `<a.b...>.<method>()` parses as Ident([..., method])
@@ -820,17 +821,18 @@ impl Simulator {
     /// §6.21/§13.3/§13.4: a variable declared in a STATIC task or function
     /// (one neither declared nor defaulted `automatic`) is allocated once and
     /// keeps its value from one call to the next. Mark each such declaration
-    /// whose value can carry over (`static_local_carries`) explicitly
-    /// `static`, which gives it the subroutine's persistent store; the
-    /// others behave the same either way and stay as they are, so their
+    /// whose value can carry over (`static_local_carries`), or that another
+    /// activation can reach while this one waits (`stmt_suspends`),
+    /// explicitly `static`, which gives it the subroutine's persistent store;
+    /// the others behave the same either way and stay as they are, so their
     /// subroutine still compiles and inlines.
     pub(super) fn collect_nba_roots(stmt: &Statement, names: &mut HashSet<String>) {
         fn root(e: &Expression, names: &mut HashSet<String>) {
             match &e.kind {
-                ExprKind::Index { expr, .. }
-                | ExprKind::RangeSelect { expr, .. }
-                | ExprKind::MemberAccess { expr, .. }
-                | ExprKind::Paren(expr) => root(expr, names),
+                ExprKind::Index { expr, .. } => { root(expr, names) },
+            ExprKind::RangeSelect(bx_range_select) => { let expr = &bx_range_select.expr; root(expr, names) },
+            ExprKind::MemberAccess(bx_member_access2) => { let expr = &bx_member_access2.expr; root(expr, names) },
+            ExprKind::Paren(expr) => { root(expr, names) },
                 ExprKind::Ident(h) if h.root.is_none() && !h.path.is_empty() => {
                     names.insert(h.path[0].name.name.clone());
                 }
@@ -878,7 +880,193 @@ impl Simulator {
         }
     }
 
-    pub(super) fn mark_static_locals(items: &mut [Statement]) {
+    /// The leaf names of the tasks whose bodies can wait, directly or through
+    /// another task (§13.3).
+    pub(super) fn suspending_task_names(module: &ElaboratedModule) -> HashSet<String> {
+        let mut seen: HashSet<usize> = HashSet::default();
+        let mut bodies: Vec<(&str, &[Statement])> = Vec::new();
+        for (key, td) in &module.tasks {
+            if seen.insert(std::sync::Arc::as_ptr(td.items.as_arc()) as usize) {
+                bodies.push((key.rsplit(['.', ':']).next().unwrap_or(key), &td.items));
+            }
+        }
+        for cd in module.classes.values() {
+            if !seen.insert(std::sync::Arc::as_ptr(&cd.methods) as usize) {
+                continue;
+            }
+            for (name, m) in cd.methods.iter() {
+                if let crate::ast::decl::ClassMethodKind::Task(td) = &m.kind {
+                    bodies.push((name, &td.items));
+                }
+            }
+        }
+        let mut out = HashSet::default();
+        loop {
+            let before = bodies.len();
+            bodies.retain(|(name, items)| {
+                let waits = items.iter().any(|s| Self::stmt_suspends(s, &out));
+                if waits {
+                    out.insert(name.to_string());
+                }
+                !waits
+            });
+            if bodies.len() == before {
+                return out;
+            }
+        }
+    }
+
+    /// Can other code run before `s` ends, or a thread it forks still run
+    /// after it (§9.3.2, §9.4)? `tasks` names the tasks that wait.
+    fn stmt_suspends(s: &Statement, tasks: &HashSet<String>) -> bool {
+        match &s.kind {
+            StatementKind::TimingControl { .. }
+            | StatementKind::Wait { .. }
+            | StatementKind::WaitFork
+            | StatementKind::WaitOrder { .. }
+            | StatementKind::ParBlock { .. } => true,
+            StatementKind::BlockingAssign { rvalue, .. } => Self::intra_timing_suspends(rvalue),
+            StatementKind::Expr(e) => {
+                let callee = match &e.kind {
+                    ExprKind::Call(call) => &*call.func,
+                    _ => e,
+                };
+                let name = match &callee.kind {
+                    ExprKind::Ident(h) => h.path.last().map(|s| s.name.name.as_str()),
+                    ExprKind::MemberAccess(access) => Some(access.member.name.as_str()),
+                    _ => None,
+                };
+                name.is_some_and(|n| tasks.contains(n))
+                    || Self::call_is_blocking_mailbox_task(e)
+                    || Self::expr_is_proc_await(e)
+            }
+            StatementKind::SeqBlock { stmts, .. } => {
+                stmts.iter().any(|s| Self::stmt_suspends(s, tasks))
+            }
+            StatementKind::If {
+                then_stmt,
+                else_stmt,
+                ..
+            } => {
+                Self::stmt_suspends(then_stmt, tasks)
+                    || else_stmt
+                        .as_ref()
+                        .is_some_and(|e| Self::stmt_suspends(e, tasks))
+            }
+            StatementKind::Case { items, .. } => {
+                items.iter().any(|it| Self::stmt_suspends(&it.stmt, tasks))
+            }
+            StatementKind::RandCase { items } => {
+                items.iter().any(|(_, s)| Self::stmt_suspends(s, tasks))
+            }
+            StatementKind::For { body, .. }
+            | StatementKind::While { body, .. }
+            | StatementKind::DoWhile { body, .. }
+            | StatementKind::Repeat { body, .. }
+            | StatementKind::Forever { body }
+            | StatementKind::Foreach { body, .. } => Self::stmt_suspends(body, tasks),
+            _ => false,
+        }
+    }
+
+    /// The names `items` declare more than once, or that a formal has too.
+    fn names_declared_again(
+        items: &[Statement],
+        ports: &[crate::ast::decl::FunctionPort],
+    ) -> HashSet<String> {
+        let mut seen: HashSet<&str> = ports.iter().map(|p| p.name.name.as_str()).collect();
+        let mut again = HashSet::default();
+        for s in items {
+            Self::for_each_decl_name(s, &mut |nm, _| {
+                if !seen.insert(nm) {
+                    again.insert(nm.to_string());
+                }
+            });
+        }
+        again
+    }
+
+    /// §6.21: the persistent store is keyed by subroutine and variable name,
+    /// so rename the nested locals of a body that declares a static's name
+    /// twice, or a formal's. A body `hoist_subroutine_statics` took has
+    /// unique names already.
+    pub(super) fn split_same_named_statics(module: &mut ElaboratedModule) {
+        let mut memo: HashMap<usize, bool> = HashMap::default();
+        let mut clashes = |items: &crate::ast::shared_vec::SharedVec<Statement>,
+                           ports: &[crate::ast::decl::FunctionPort]| {
+            let ptr = std::sync::Arc::as_ptr(items.as_arc()) as usize;
+            *memo.entry(ptr).or_insert_with(|| {
+                let mut statics = 0usize;
+                for s in items.iter() {
+                    Self::count_static_decls(s, &mut statics);
+                }
+                statics > 0 && !Self::names_declared_again(items, ports).is_empty()
+            })
+        };
+        let tasks: Vec<String> = module
+            .tasks
+            .iter()
+            .filter(|(_, td)| clashes(&td.items, &td.ports))
+            .map(|(k, _)| k.clone())
+            .collect();
+        let functions: Vec<String> = module
+            .functions
+            .iter()
+            .filter(|(_, fd)| clashes(&fd.items, &fd.ports))
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut n = 0usize;
+        let mut split = |items: &mut crate::ast::shared_vec::SharedVec<Statement>,
+                         ports: &[crate::ast::decl::FunctionPort],
+                         routine: &str,
+                         span: crate::ast::Span| {
+            let again = Self::names_declared_again(items, ports);
+            let stmts = std::mem::take(items);
+            let mut body = Statement::new(StatementKind::SeqBlock { name: None, stmts }, span);
+            Self::rename_nested_shadowed(
+                &mut body,
+                &|nm| again.contains(nm),
+                &mut Vec::new(),
+                &mut n,
+                "psd",
+                0,
+                routine,
+                &mut Vec::new(),
+            );
+            if let StatementKind::SeqBlock { stmts, .. } = body.kind {
+                *items = stmts;
+            }
+        };
+        for key in tasks {
+            Self::materialize_deferred_task_in_place(module, &key);
+            if let Some(td) = module.tasks.get_mut(&key) {
+                crate::ast::cache::without_scope_caches(|| {
+                    split(&mut td.items, &td.ports, &key, td.span)
+                });
+            }
+        }
+        for key in functions {
+            Self::materialize_deferred_fn_in_place(module, &key);
+            if let Some(mut fd) = module.functions.get(&key).cloned() {
+                crate::ast::cache::without_scope_caches(|| {
+                    split(&mut fd.items, &fd.ports, &key, fd.span)
+                });
+                module.functions.insert(key, fd);
+            }
+        }
+    }
+
+    /// Can one cell hold a variable of type `dt`? Not an unpacked struct, which
+    /// is stored by member, nor a virtual interface, which is an alias.
+    fn static_cell_holds(dt: &DataType) -> bool {
+        match dt {
+            DataType::Struct(su) => su.packed,
+            DataType::Interface { .. } => false,
+            _ => true,
+        }
+    }
+
+    pub(super) fn mark_static_locals(items: &mut [Statement], tasks: &HashSet<String>) {
         let mut nba_names = HashSet::default();
         for stmt in items.iter() {
             Self::collect_nba_roots(stmt, &mut nba_names);
@@ -900,6 +1088,8 @@ impl Simulator {
                             d.init.is_none()
                                 && (!d.dimensions.is_empty()
                                     || nba_names.contains(&d.name.name)
+                                    || (Self::static_cell_holds(data_type)
+                                        && rest.iter().any(|s| Self::stmt_suspends(s, tasks)))
                                     || (matches!(
                                         data_type,
                                         DataType::IntegerAtom { .. }
@@ -917,21 +1107,21 @@ impl Simulator {
                     }
                 }
                 StatementKind::SeqBlock { stmts, .. } | StatementKind::ParBlock { stmts, .. } => {
-                    Self::mark_static_locals(stmts)
+                    Self::mark_static_locals(stmts, tasks)
                 }
                 StatementKind::If {
                     then_stmt,
                     else_stmt,
                     ..
                 } => {
-                    Self::mark_static_locals(std::slice::from_mut(&mut **then_stmt));
+                    Self::mark_static_locals(std::slice::from_mut(&mut **then_stmt), tasks);
                     if let Some(e) = else_stmt {
-                        Self::mark_static_locals(std::slice::from_mut(&mut **e));
+                        Self::mark_static_locals(std::slice::from_mut(&mut **e), tasks);
                     }
                 }
                 StatementKind::Case { items, .. } => {
                     for it in items.iter_mut() {
-                        Self::mark_static_locals(std::slice::from_mut(&mut it.stmt));
+                        Self::mark_static_locals(std::slice::from_mut(&mut it.stmt), tasks);
                     }
                 }
                 StatementKind::For { body, .. }
@@ -942,7 +1132,7 @@ impl Simulator {
                 | StatementKind::Foreach { body, .. }
                 | StatementKind::TimingControl { stmt: body, .. }
                 | StatementKind::Wait { stmt: body, .. } => {
-                    Self::mark_static_locals(std::slice::from_mut(&mut **body))
+                    Self::mark_static_locals(std::slice::from_mut(&mut **body), tasks)
                 }
                 _ => {}
             }
@@ -1072,7 +1262,7 @@ impl Simulator {
                 // Constraint/pattern binders stay out of the shared validator
                 // visitor; only their expression payloads enter this census.
                 match &e.kind {
-                    ExprKind::RandomizeWith { constraints, .. } => {
+                    ExprKind::RandomizeWith(bx_randomize_with) => {let constraints = &bx_randomize_with.constraints;
                         for item in constraints {
                             constraint_exprs(item, &mut |e| {
                                 collect_expr_names(e, module, routine_leaves, names)
@@ -1088,7 +1278,7 @@ impl Simulator {
                 }
                 let name = match &e.kind {
                     ExprKind::Ident(h) => Simulator::resolve_hier_name_static(h, module),
-                    ExprKind::MemberAccess { .. } => {
+                    ExprKind::MemberAccess(_bx_member_access3) => {
                         let Some(parts) = Simulator::flatten_member_path(e) else {
                             return;
                         };
@@ -1551,7 +1741,7 @@ impl Simulator {
                         ));
                         if let Some(rhs) = init_rhs {
                             let lhs = Expression::new(
-                                ExprKind::Ident(HierarchicalIdentifier {
+                                ExprKind::Ident(Box::new(HierarchicalIdentifier {
                                     root: None,
                                     module_scoped: false,
                                     path: vec![crate::ast::expr::HierPathSegment {
@@ -1562,7 +1752,7 @@ impl Simulator {
                                     cached_signal_id: crate::ast::cache::SignalCache::new(None),
                                     cached_resolved_name: crate::ast::cache::NameCache::new(),
                                     bound: crate::ast::binding::Bound::UNSET,
-                                }),
+                                })),
                                 d.span,
                             );
                             initialize.push(Statement::new(
@@ -1697,12 +1887,12 @@ impl Simulator {
                     &module.typedef_types,
                 ) {
                     Expression::new(
-                        ExprKind::Number(crate::ast::expr::NumberLiteral::Real(0.0)),
+                        ExprKind::Number(Box::new(crate::ast::expr::NumberLiteral::Real(0.0))),
                         port.span,
                     )
                 } else {
                     Expression::new(
-                        ExprKind::Number(crate::ast::expr::NumberLiteral::Integer {
+                        ExprKind::Number(Box::new(crate::ast::expr::NumberLiteral::Integer {
                             size: Some(w),
                             signed: super::elaborate::is_type_signed_resolved(
                                 &port.data_type,
@@ -1715,7 +1905,7 @@ impl Simulator {
                                 "x".repeat(w as usize)
                             },
                             cached_val: crate::ast::cache::LiteralCache::new(None),
-                        }),
+                        })),
                         port.span,
                     )
                 };
@@ -1862,9 +2052,9 @@ impl Simulator {
 
     /// Would `mark_static_locals` mark anything in `items` (read-only, so a
     /// subroutine with nothing to mark is not cloned)?
-    pub(super) fn static_locals_to_mark(items: &[Statement]) -> bool {
+    pub(super) fn static_locals_to_mark(items: &[Statement], tasks: &HashSet<String>) -> bool {
         let mut probe = items.to_vec();
-        Self::mark_static_locals(&mut probe);
+        Self::mark_static_locals(&mut probe, tasks);
         probe.iter().zip(items).any(|(a, b)| {
             let mut na = 0usize;
             let mut nb = 0usize;
@@ -1923,7 +2113,7 @@ impl Simulator {
         fn ends_with_process(expr: &Expression) -> bool {
             match &expr.kind {
                 ExprKind::Ident(h) => h.path.last().is_some_and(|s| s.name.name == "process"),
-                ExprKind::MemberAccess { member, .. } => member.name == "process",
+                ExprKind::MemberAccess(bx_member_access4) => { let member = &bx_member_access4.member; member.name == "process" },
                 _ => false,
             }
         }
@@ -1936,11 +2126,11 @@ impl Simulator {
                         .iter()
                         .any(|seg| seg.selects.iter().any(Self::expr_uses_process_self))
             }
-            ExprKind::MemberAccess { expr, member } => {
+            ExprKind::MemberAccess(bx_member_access5) => {let (expr, member) = (&bx_member_access5.expr, &bx_member_access5.member);
                 (member.name == "self" && ends_with_process(expr))
                     || Self::expr_uses_process_self(expr)
             }
-            ExprKind::Call { func, args } => {
+            ExprKind::Call(bx_call1) => {let (func, args) = (&bx_call1.func, &bx_call1.args);
                 Self::expr_uses_process_self(func)
                     || args.iter().any(Self::expr_uses_process_self)
             }
@@ -1960,16 +2150,14 @@ impl Simulator {
                     || Self::expr_uses_process_self(else_expr)
             }
             ExprKind::Concatenation(xs) => xs.iter().any(Self::expr_uses_process_self),
-            ExprKind::Replication { count, exprs } => {
+            ExprKind::Replication(bx_replication) => {let (count, exprs) = (&bx_replication.count, &bx_replication.exprs);
                 Self::expr_uses_process_self(count)
                     || exprs.iter().any(Self::expr_uses_process_self)
             }
             ExprKind::Index { expr, index } => {
                 Self::expr_uses_process_self(expr) || Self::expr_uses_process_self(index)
             }
-            ExprKind::RangeSelect {
-                expr, left, right, ..
-            } => {
+            ExprKind::RangeSelect(bx_range_select1) => {let (expr, left, right) = (&bx_range_select1.expr, &bx_range_select1.left, &bx_range_select1.right);
                 Self::expr_uses_process_self(expr)
                     || Self::expr_uses_process_self(left)
                     || Self::expr_uses_process_self(right)
@@ -2272,7 +2460,8 @@ impl Simulator {
                     Self::rename_nested_shadowed(s, claims, enc, n, tag, depth + 1, scope, labels);
             };
         match &mut stmt.kind {
-            StatementKind::SeqBlock { stmts, name } => {
+            StatementKind::SeqBlock { stmts, name }
+            | StatementKind::ParBlock { stmts, name, .. } => {
                 let label_mark = labels.len();
                 if let Some(l) = name {
                     labels.push(l.name.clone());
@@ -2307,6 +2496,18 @@ impl Simulator {
                     // named-block path, after the instance path in an
                     // instance's process (unique per instance) — and an
                     // unnamed block's are salted.
+                    // A fork block's own variables (§9.3.2) are renamed the
+                    // same way, as those of a `begin` block.
+                    let fork = match &mut stmt.kind {
+                        StatementKind::ParBlock { stmts, name, .. } => {
+                            let block = StatementKind::SeqBlock {
+                                name: name.take(),
+                                stmts: std::mem::take(stmts),
+                            };
+                            Some(std::mem::replace(&mut stmt.kind, block))
+                        }
+                        _ => None,
+                    };
                     let label = match &mut stmt.kind {
                         StatementKind::SeqBlock { name: Some(l), .. } if labeled => {
                             let mut path = labels.join(".");
@@ -2330,16 +2531,17 @@ impl Simulator {
                     {
                         n.name = l;
                     }
-                }
-                labels.truncate(label_mark);
-            }
-            StatementKind::ParBlock { stmts, name, .. } => {
-                let label_mark = labels.len();
-                if let Some(l) = name {
-                    labels.push(l.name.clone());
-                }
-                for c in stmts.iter_mut() {
-                    walk(c, enclosing, labels, &mut any);
+                    if let Some(mut kind) = fork {
+                        if let (
+                            StatementKind::ParBlock { stmts, name, .. },
+                            StatementKind::SeqBlock { stmts: s, name: n },
+                        ) = (&mut kind, &mut stmt.kind)
+                        {
+                            *stmts = std::mem::take(s);
+                            *name = n.take();
+                        }
+                        stmt.kind = kind;
+                    }
                 }
                 labels.truncate(label_mark);
             }
@@ -2871,19 +3073,17 @@ impl Simulator {
             ExprKind::Index { expr, index } => {
                 Self::expr_may_name(expr, nm) || Self::expr_may_name(index, nm)
             }
-            ExprKind::RangeSelect {
-                expr, left, right, ..
-            } => {
+            ExprKind::RangeSelect(bx_range_select2) => {let (expr, left, right) = (&bx_range_select2.expr, &bx_range_select2.left, &bx_range_select2.right);
                 Self::expr_may_name(expr, nm)
                     || Self::expr_may_name(left, nm)
                     || Self::expr_may_name(right, nm)
             }
-            ExprKind::MemberAccess { expr, .. } => Self::expr_may_name(expr, nm),
+            ExprKind::MemberAccess(bx_member_access6) => { let expr = &bx_member_access6.expr; Self::expr_may_name(expr, nm) },
             ExprKind::Concatenation(parts) => parts.iter().any(|p| Self::expr_may_name(p, nm)),
-            ExprKind::Call { func, args } => {
+            ExprKind::Call(bx_call2) => {let (func, args) = (&bx_call2.func, &bx_call2.args);
                 Self::expr_may_name(func, nm) || args.iter().any(|a| Self::expr_may_name(a, nm))
             }
-            ExprKind::SystemCall { args, .. } => args.iter().any(|a| Self::expr_may_name(a, nm)),
+            ExprKind::SystemCall(bx_system_call) => { let args = &bx_system_call.args; args.iter().any(|a| Self::expr_may_name(a, nm)) },
             _ => true,
         }
     }
@@ -3145,13 +3345,14 @@ impl Simulator {
                 }
                 // Follow user task/function calls into their bodies.
                 let callee = match &e.kind {
-                    ExprKind::Call { func, .. } => &**func,
-                    ExprKind::Ident(_) | ExprKind::MemberAccess { .. } => e,
+                    ExprKind::Call(bx_call3) => { let func = &bx_call3.func; &**func },
+                    ExprKind::Ident(_) => e,
+            ExprKind::MemberAccess(_bx_member_access7) => e,
                     _ => return false,
                 };
                 let name = match &callee.kind {
                     ExprKind::Ident(h) => h.path.last().map(|s| s.name.name.as_str()),
-                    ExprKind::MemberAccess { member, .. } => Some(member.name.as_str()),
+                    ExprKind::MemberAccess(bx_member_access8) => { let member = &bx_member_access8.member; Some(member.name.as_str()) },
                     _ => None,
                 };
                 let Some(n) = name else { return false };
@@ -3182,8 +3383,8 @@ impl Simulator {
         // a bare Ident (`task_name;` with no args), or a MemberAccess
         // (`obj.method;`). Extract the leaf callee name from any of these.
         let callee = match &expr.kind {
-            ExprKind::Call { func, .. } => &**func,
-            other_kind @ (ExprKind::Ident(_) | ExprKind::MemberAccess { .. }) => {
+            ExprKind::Call(bx_call4) => { let func = &bx_call4.func; &**func },
+            other_kind @ (ExprKind::Ident(_) | ExprKind::MemberAccess(_)) => {
                 let _ = other_kind;
                 expr
             }
@@ -3191,7 +3392,7 @@ impl Simulator {
         };
         let name = match &callee.kind {
             ExprKind::Ident(h) => h.path.last().map(|s| s.name.name.as_str()),
-            ExprKind::MemberAccess { member, .. } => Some(member.name.as_str()),
+            ExprKind::MemberAccess(bx_member_access9) => { let member = &bx_member_access9.member; Some(member.name.as_str()) },
             _ => None,
         };
         match name {
@@ -3267,14 +3468,14 @@ impl Simulator {
     /// Mailboxes implement these blocking methods intrinsically (§15.4.1).
     fn call_is_blocking_mailbox_task(expr: &Expression) -> bool {
         let func = match &expr.kind {
-            ExprKind::Call { func, .. } => func,
+            ExprKind::Call(bx_call5) => { let func = &bx_call5.func; func },
             _ => return false,
         };
         let name = match &func.kind {
             ExprKind::Ident(h) if h.path.len() > 1 => {
                 h.path.last().map(|s| s.name.name.as_str())
             }
-            ExprKind::MemberAccess { member, .. } => Some(member.name.as_str()),
+            ExprKind::MemberAccess(bx_member_access10) => { let member = &bx_member_access10.member; Some(member.name.as_str()) },
             _ => None,
         };
         matches!(name, Some("put" | "get" | "peek"))
@@ -3294,9 +3495,9 @@ impl Simulator {
         let StatementKind::Expr(expr) = &s.kind else {
             return false;
         };
-        let ExprKind::Call { func, .. } = &expr.kind else {
+        let ExprKind::Call(bx_call6) = &expr.kind else {
             return false;
-        };
+        };let func = &bx_call6.func;
         // §25.5.4/§25.9: a task of an interface or module INSTANCE, reached by
         // hierarchical path or through a virtual interface, has no class
         // receiver. The receiver name holds no object handle (a vif property
@@ -3309,11 +3510,11 @@ impl Simulator {
             // `w.m(...)` / `w.a.m(...)` — flattened multi-segment Ident.
             ExprKind::Ident(h) if h.path.len() >= 2 => {
                 let head = hier_prefix(h);
-                let recv = Expression::new(ExprKind::Ident(head), expr.span);
+                let recv = Expression::new(ExprKind::Ident(Box::new(head)), expr.span);
                 self.eval_handle_expr(&recv)
             }
             // `w.m(...)` — MemberAccess form.
-            ExprKind::MemberAccess { expr: recv, .. } => self.eval_handle_expr(recv),
+            ExprKind::MemberAccess(bx_member_access11) => { let recv = &bx_member_access11.expr; self.eval_handle_expr(recv) },
             _ => None,
         };
         if rh != Some(0) {
@@ -3326,12 +3527,12 @@ impl Simulator {
                 .map(|s| s.name.name.as_str())
                 .collect::<Vec<_>>()
                 .join("."),
-            ExprKind::MemberAccess { expr, member, .. } => format!(
+            ExprKind::MemberAccess(bx_member_access12) => { let (expr, member) = (&bx_member_access12.expr, &bx_member_access12.member); format!(
                 "{}.{}",
                 self.span_source_snippet_in(expr.span, None)
                     .unwrap_or_else(|| "<null>".to_string()),
                 member.name
-            ),
+            ) },
             _ => "<call>".to_string(),
         };
         // Mirror the property-deref path (§8.4): a null `this` deref at the TOP
@@ -3366,12 +3567,12 @@ impl Simulator {
     /// running synchronously and delta-spinning the loop.
     pub(super) fn stmt_is_mailbox_get(s: &Statement) -> bool {
         if let StatementKind::Expr(e) = &s.kind {
-            if let ExprKind::Call { func, args } = &e.kind {
+            if let ExprKind::Call(bx_call7) = &e.kind {let (func, args) = (&bx_call7.func, &bx_call7.args);
                 if args.is_empty() {
                     return false;
                 }
                 let m = match &func.kind {
-                    ExprKind::MemberAccess { member, .. } => member.name.as_str(),
+                    ExprKind::MemberAccess(bx_member_access13) => { let member = &bx_member_access13.member; member.name.as_str() },
                     ExprKind::Ident(h) if h.path.len() >= 2 => {
                         h.path.last().unwrap().name.name.as_str()
                     }
@@ -3998,15 +4199,13 @@ impl Simulator {
             ExprKind::Index { expr, index } => {
                 Self::expr_contains_dollar(index) || Self::select_mentions_dollar(expr)
             }
-            ExprKind::RangeSelect {
-                expr, left, right, ..
-            } => {
+            ExprKind::RangeSelect(bx_range_select3) => {let (expr, left, right) = (&bx_range_select3.expr, &bx_range_select3.left, &bx_range_select3.right);
                 Self::expr_contains_dollar(left)
                     || Self::expr_contains_dollar(right)
                     || Self::select_mentions_dollar(expr)
             }
             ExprKind::Paren(i) => Self::select_mentions_dollar(i),
-            ExprKind::MemberAccess { expr, .. } => Self::select_mentions_dollar(expr),
+            ExprKind::MemberAccess(bx_member_access14) => { let expr = &bx_member_access14.expr; Self::select_mentions_dollar(expr) },
             // `$root.top.q[$].f`: a select inside the path.
             ExprKind::Ident(h) => h
                 .path
@@ -4023,13 +4222,13 @@ impl Simulator {
     pub(super) fn resolve_dollar_in_lvalue(&mut self, e: &Expression) -> Expression {
         let lit = |v: i64, span| {
             Expression::new(
-                ExprKind::Number(NumberLiteral::Integer {
+                ExprKind::Number(Box::new(NumberLiteral::Integer {
                     size: Some(64),
                     signed: true,
                     base: NumberBase::Decimal,
                     value: v.to_string(),
                     cached_val: crate::ast::cache::LiteralCache::new(Some((v as u64, 0u64, 64u32))),
-                }),
+                })),
                 span,
             )
         };
@@ -4065,12 +4264,7 @@ impl Simulator {
                     e.span,
                 )
             }
-            ExprKind::RangeSelect {
-                expr,
-                kind,
-                left,
-                right,
-            } => {
+            ExprKind::RangeSelect(bx_range_select4) => {let (expr, kind, left, right) = (&bx_range_select4.expr, &bx_range_select4.kind, &bx_range_select4.left, &bx_range_select4.right);
                 let base = self.resolve_dollar_in_lvalue(expr);
                 // A range's `$` refers to the base being sliced.
                 let b = self.dollar_bound_for_base(&base);
@@ -4091,12 +4285,12 @@ impl Simulator {
                 let l = ev(left);
                 let r = ev(right);
                 Expression::new(
-                    ExprKind::RangeSelect {
+                    ExprKind::RangeSelect(Box::new(RangeSelectData {
                         expr: Box::new(base),
                         kind: *kind,
                         left: l,
                         right: r,
-                    },
+                    })),
                     e.span,
                 )
             }
@@ -4104,13 +4298,13 @@ impl Simulator {
             // a property write (`list.contents[$].flags = v`). The scan
             // above detects it; descend here too so the bound is installed
             // before the assignment paths evaluate the object handle.
-            ExprKind::MemberAccess { expr, member } => Expression::new(
-                ExprKind::MemberAccess {
+            ExprKind::MemberAccess(bx_member_access15) => { let (expr, member) = (&bx_member_access15.expr, &bx_member_access15.member); Expression::new(
+                ExprKind::MemberAccess(Box::new(MemberAccessData {
                     expr: Box::new(self.resolve_dollar_in_lvalue(expr)),
                     member: member.clone(),
-                },
+                })),
                 e.span,
-            ),
+            ) },
             ExprKind::Paren(expr) => Expression::new(
                 ExprKind::Paren(Box::new(self.resolve_dollar_in_lvalue(expr))),
                 e.span,
@@ -4129,16 +4323,17 @@ impl Simulator {
         let any = |xs: &[Expression]| xs.iter().any(one);
         match &e.kind {
             ExprKind::Dollar => true,
-            ExprKind::Index { expr, .. } | ExprKind::RangeSelect { expr, .. } => one(expr),
-            ExprKind::Paren(x)
-            | ExprKind::Unary { operand: x, .. }
-            | ExprKind::MemberAccess { expr: x, .. }
-            | ExprKind::Specialization { base: x, .. }
-            | ExprKind::Matches { expr: x, .. }
-            | ExprKind::ShallowCopy { source: x }
-            | ExprKind::TypedPattern { pattern: x, .. }
-            | ExprKind::RandomizeWith { call: x, .. }
-            | ExprKind::SvaClocked { body: x, .. } => one(x),
+            ExprKind::Index { expr, .. } => { one(expr) },
+            ExprKind::RangeSelect(bx_range_select5) => { let expr = &bx_range_select5.expr; one(expr) },
+            ExprKind::Paren(x) => { one(x) },
+            ExprKind::Unary { operand: x, .. } => { one(x) },
+            ExprKind::MemberAccess(bx_member_access16) => { let x = &bx_member_access16.expr; one(x) },
+            ExprKind::Specialization(bx_specialization) => { let x = &bx_specialization.base; one(x) },
+            ExprKind::Matches { expr: x, .. } => { one(x) },
+            ExprKind::ShallowCopy { source: x } => { one(x) },
+            ExprKind::TypedPattern { pattern: x, .. } => { one(x) },
+            ExprKind::RandomizeWith(bx_randomize_with1) => { let x = &bx_randomize_with1.call; one(x) },
+            ExprKind::SvaClocked(bx_sva_clocked) => { let x = &bx_sva_clocked.body; one(x) },
             ExprKind::Binary {
                 left: a, right: b, ..
             }
@@ -4154,15 +4349,14 @@ impl Simulator {
                 else_expr,
             } => one(condition) || one(then_expr) || one(else_expr),
             // Casts (`int'($)`, `$signed($)`) parse as calls.
-            ExprKind::Call { func, args } => one(func) || any(args),
-            ExprKind::SystemCall { args, .. } | ExprKind::Concatenation(args) => any(args),
-            ExprKind::Replication { count, exprs } => one(count) || any(exprs),
-            ExprKind::Inside { expr, ranges } => one(expr) || any(ranges),
-            ExprKind::StreamOp {
-                slice_size, exprs, ..
-            } => opt(slice_size) || any(exprs),
-            ExprKind::NamedArg { expr, .. } => opt(expr),
-            ExprKind::Tagged { inner, .. } => opt(inner),
+            ExprKind::Call(bx_call8) => { let (func, args) = (&bx_call8.func, &bx_call8.args); one(func) || any(args) },
+            ExprKind::SystemCall(bx_system_call1) => { let args = &bx_system_call1.args; any(args) },
+            ExprKind::Concatenation(args) => { any(args) },
+            ExprKind::Replication(bx_replication1) => { let (count, exprs) = (&bx_replication1.count, &bx_replication1.exprs); one(count) || any(exprs) },
+            ExprKind::Inside(bx_inside) => { let (expr, ranges) = (&bx_inside.expr, &bx_inside.ranges); one(expr) || any(ranges) },
+            ExprKind::StreamOp(bx_stream_op) => { let (slice_size, exprs) = (&bx_stream_op.slice_size, &bx_stream_op.exprs); opt(slice_size) || any(exprs) },
+            ExprKind::NamedArg(bx_named_arg) => { let expr = &bx_named_arg.expr; opt(expr) },
+            ExprKind::Tagged(bx_tagged) => { let inner = &bx_tagged.inner; opt(inner) },
             ExprKind::AssignmentPattern(items) => items.iter().any(|item| match item {
                 AssignmentPatternItem::Ordered(x)
                 | AssignmentPatternItem::Named(_, x)
@@ -4192,7 +4386,7 @@ impl Simulator {
     ) -> Option<(String, Value, Option<String>)> {
         if !matches!(
             lvalue.kind,
-            ExprKind::MemberAccess { .. } | ExprKind::Index { .. } | ExprKind::RangeSelect { .. }
+            ExprKind::MemberAccess(_) | ExprKind::Index { .. } | ExprKind::RangeSelect(_)
         ) && !matches!(&lvalue.kind, ExprKind::Ident(h) if h.path.len() > 1)
         {
             return None;
@@ -4200,9 +4394,9 @@ impl Simulator {
         let mut e = lvalue;
         loop {
             match &e.kind {
-                ExprKind::Index { expr, .. }
-                | ExprKind::RangeSelect { expr, .. }
-                | ExprKind::MemberAccess { expr, .. } => e = expr,
+                ExprKind::Index { expr, .. } => { e = expr },
+            ExprKind::RangeSelect(bx_range_select6) => { let expr = &bx_range_select6.expr; e = expr },
+            ExprKind::MemberAccess(bx_member_access17) => { let expr = &bx_member_access17.expr; e = expr },
                 _ => break,
             }
         }
@@ -4243,9 +4437,9 @@ impl Simulator {
         let mut e = lvalue;
         loop {
             match &e.kind {
-                ExprKind::Index { expr, .. }
-                | ExprKind::RangeSelect { expr, .. }
-                | ExprKind::MemberAccess { expr, .. } => e = expr,
+                ExprKind::Index { expr, .. } => { e = expr },
+            ExprKind::RangeSelect(bx_range_select7) => { let expr = &bx_range_select7.expr; e = expr },
+            ExprKind::MemberAccess(bx_member_access18) => { let expr = &bx_member_access18.expr; e = expr },
                 _ => break,
             }
         }
@@ -4266,25 +4460,25 @@ impl Simulator {
     pub(super) fn freeze_lvalue_indices(&mut self, e: &Expression) -> Expression {
         let lit = |v: i64, span| {
             Expression::new(
-                ExprKind::Number(NumberLiteral::Integer {
+                ExprKind::Number(Box::new(NumberLiteral::Integer {
                     size: Some(64),
                     signed: true,
                     base: NumberBase::Decimal,
                     value: v.to_string(),
                     cached_val: crate::ast::cache::LiteralCache::new(Some((v as u64, 0u64, 64u32))),
-                }),
+                })),
                 span,
             )
         };
         let xz_lit = |span| {
             Expression::new(
-                ExprKind::Number(NumberLiteral::Integer {
+                ExprKind::Number(Box::new(NumberLiteral::Integer {
                     size: Some(1),
                     signed: false,
                     base: NumberBase::Binary,
                     value: "x".to_string(),
                     cached_val: crate::ast::cache::LiteralCache::new(Some((0u64, 1u64, 1u32))),
-                }),
+                })),
                 span,
             )
         };
@@ -4358,12 +4552,7 @@ impl Simulator {
                     e.span,
                 )
             }
-            ExprKind::RangeSelect {
-                expr,
-                kind,
-                left,
-                right,
-            } => {
+            ExprKind::RangeSelect(bx_range_select8) => {let (expr, kind, left, right) = (&bx_range_select8.expr, &bx_range_select8.kind, &bx_range_select8.left, &bx_range_select8.right);
                 let base = self.freeze_lvalue_indices(expr);
                 let frozen_left = if Self::expr_contains_dollar(left) {
                     None
@@ -4376,12 +4565,12 @@ impl Simulator {
                     freezable(self, right)
                 };
                 Expression::new(
-                    ExprKind::RangeSelect {
+                    ExprKind::RangeSelect(Box::new(RangeSelectData {
                         expr: Box::new(base),
                         kind: *kind,
                         left: Box::new(frozen_left.unwrap_or_else(|| left.as_ref().clone())),
                         right: Box::new(frozen_right.unwrap_or_else(|| right.as_ref().clone())),
-                    },
+                    })),
                     e.span,
                 )
             }
@@ -4429,19 +4618,19 @@ impl Simulator {
                             .map(|s| freezable(self, s).unwrap_or_else(|| s.clone()))
                             .collect();
                     }
-                    Expression::new(ExprKind::Ident(nh), e.span)
+                    Expression::new(ExprKind::Ident(Box::new(*nh)), e.span)
                 }
             }
             // its element index captured NOW too — the catch-all cloned the
             // lvalue unfrozen, so a loop-variable index was stale (or gone) by
             // the NBA region and every such write was silently dropped.
-            ExprKind::MemberAccess { expr, member } => Expression::new(
-                ExprKind::MemberAccess {
+            ExprKind::MemberAccess(bx_member_access19) => { let (expr, member) = (&bx_member_access19.expr, &bx_member_access19.member); Expression::new(
+                ExprKind::MemberAccess(Box::new(MemberAccessData {
                     expr: Box::new(self.freeze_lvalue_indices(expr)),
                     member: member.clone(),
-                },
+                })),
                 e.span,
-            ),
+            ) },
             _ => e.clone(),
         }
     }
@@ -4481,15 +4670,12 @@ impl Simulator {
     /// `virtual_iface_bindings` keyed by the current `this`; both lookups are
     /// the ones that arm already does.
     pub(super) fn vif_member_flat_name(&self, expr: &Expression) -> Option<String> {
-        let ExprKind::MemberAccess { expr: base, member } = &expr.kind else {
+        let ExprKind::MemberAccess(bx_member_access20) = &expr.kind else {
             return None;
-        };
+        };let (base, member) = (&bx_member_access20.expr, &bx_member_access20.member);
         let prop = match &base.kind {
             ExprKind::Ident(hier) if hier.path.len() == 1 => hier.path[0].name.name.as_str(),
-            ExprKind::MemberAccess {
-                expr: inner,
-                member: vprop,
-            } if matches!(&inner.kind, ExprKind::This) => vprop.name.as_str(),
+            ExprKind::MemberAccess(bx_member_access21) if matches!(&bx_member_access21.expr.kind, ExprKind::This) => { let (_inner, vprop) = (&bx_member_access21.expr, &bx_member_access21.member); vprop.name.as_str() },
             _ => return None,
         };
         if let Some(bound) = self
@@ -4691,7 +4877,7 @@ impl Simulator {
             // (we are inside the process that owns the vif property). Convert
             // to a fast-path signal ID so the NBA commits to the right signal
             // without needing `this_stack` at apply time.
-            ExprKind::MemberAccess { expr, member } => {
+            ExprKind::MemberAccess(bx_member_access22) => {let (expr, member) = (&bx_member_access22.expr, &bx_member_access22.member);
                 // `vif.member` and `this.vif.member` name the same property;
                 // the latter parses as MemberAccess(This, vif) and must resolve
                 // identically. Without the `this.` form a NONBLOCKING write
@@ -4702,10 +4888,7 @@ impl Simulator {
                     ExprKind::Ident(hier) if hier.path.len() == 1 => {
                         Some(hier.path[0].name.name.as_str())
                     }
-                    ExprKind::MemberAccess {
-                        expr: inner,
-                        member: vprop,
-                    } if matches!(&inner.kind, ExprKind::This) => Some(vprop.name.as_str()),
+                    ExprKind::MemberAccess(bx_member_access23) if matches!(&bx_member_access23.expr.kind, ExprKind::This) => { let (_inner, vprop) = (&bx_member_access23.expr, &bx_member_access23.member); Some(vprop.name.as_str()) },
                     _ => None,
                 };
                 if let Some(prop) = vif_prop_name {
@@ -4763,10 +4946,12 @@ impl Simulator {
                 // above), nor in a class method, where a property can hide a
                 // module name.
                 let mut root = expr.as_ref();
-                while let ExprKind::Index { expr: e, .. } | ExprKind::MemberAccess { expr: e, .. } =
-                    &root.kind
-                {
-                    root = e;
+                loop {
+                    match &root.kind {
+                        ExprKind::Index { expr: e, .. } => root = e,
+                        ExprKind::MemberAccess(__z) => root = &__z.expr,
+                        _ => break,
+                    }
                 }
                 let dynamic_root = match &root.kind {
                     ExprKind::Ident(h) => {
@@ -4806,7 +4991,7 @@ impl Simulator {
     /// merge into the existing pending value in source order.
     pub(super) fn enqueue_context_nba(&mut self, entry: NbaEntry, delay: u64) {
         if delay == 0 {
-            self.nba_queue.push(entry);
+            self.queue_slow_nba(entry);
         } else {
             let seq = self.nba_seq_counter;
             self.nba_seq_counter += 1;
@@ -4815,6 +5000,27 @@ impl Simulator {
                 DelayedNba::Partial(entry),
             );
         }
+    }
+
+    /// §4.6 b), §10.4.2: queue an update that commits through its lvalue. The
+    /// updates scheduled after it go behind it, so they no longer merge into
+    /// the ones already in `nba_fast`: in `v[i +: 4] <= a; v[i] <= 1;` the bit
+    /// store can be compiled code and the slice store interpreted.
+    pub(super) fn queue_slow_nba(&mut self, entry: NbaEntry) {
+        // Native code may still hold updates scheduled before this one.
+        self.drain_jit_nba_side_queue();
+        let len = self.nba_fast.len();
+        self.nba_fast_index.split_at(len);
+        self.nba_queue_after.push(len as u32);
+        self.nba_queue.push(entry);
+    }
+
+    /// The mask of an `nba_fast` entry that writes bit `bit` of signal `id`:
+    /// `None`, which commits the whole value, for a one-bit signal.
+    pub(super) fn nba_one_bit_mask(&self, id: usize, bit: usize) -> Option<Value> {
+        let width = self.signal_widths[id];
+        (width > 1)
+            .then(|| super::bytecode_runtime::nba_range_mask(width, bit as i64, bit as i64))
     }
 
     pub(super) fn try_schedule_static_packed_nba(
@@ -4965,11 +5171,10 @@ impl Simulator {
     }
 
     /// §4.6 b), §10.4.2: nonblocking updates to one variable commit in the
-    /// order they were scheduled. A whole-signal update goes to `nba_fast`,
-    /// which commits before `nba_queue`, so a partial one (a struct member,
-    /// a bit- or part-select, a concatenation piece) queued BEFORE a whole one
-    /// to the same signal used to win over it: `bus.vld <= 1'b0; bus <= PKT;`
-    /// left `vld` at 0. Returns whether a whole or element update of signal
+    /// order they were scheduled. `apply_nba` keeps that order between
+    /// `nba_fast` and `nba_queue`; the interpreter's own updates of a signal
+    /// also stay in one queue, where `supersede_clocking_drives` reads them in
+    /// order. Returns whether a whole or element update of signal
     /// `id` must queue behind one already waiting in `nba_queue`; the queued
     /// update is applied to the value the variable holds when the window
     /// commits, so a blocking write to its other bits in the meantime
@@ -5053,13 +5258,20 @@ impl Simulator {
             }
             // The base is the signal itself (`v[3:0]`, `arr[1][3]`), or a
             // member or element of one (`q.addr[7:0]`, `m[2][1:0]`).
-            ExprKind::Index { expr: base, .. } | ExprKind::RangeSelect { expr: base, .. } => {
+            ExprKind::Index { expr: base, .. } => {
                 if let Some((id, ..)) = self.packed_nba_base_slice(base) {
                     out.push(id);
                 } else {
                     self.partial_nba_signal_ids(base, out);
                 }
-            }
+             },
+            ExprKind::RangeSelect(bx_range_select9) => {let base = &bx_range_select9.expr;
+                if let Some((id, ..)) = self.packed_nba_base_slice(base) {
+                    out.push(id);
+                } else {
+                    self.partial_nba_signal_ids(base, out);
+                }
+             }
             _ => {
                 if let Some((id, ..)) = self.packed_nba_base_slice(lhs) {
                     out.push(id);
@@ -5086,9 +5298,9 @@ impl Simulator {
         loop {
             root = match &root.kind {
                 ExprKind::Paren(i) => i,
-                ExprKind::Index { expr, .. }
-                | ExprKind::RangeSelect { expr, .. }
-                | ExprKind::MemberAccess { expr, .. } => expr,
+                ExprKind::Index { expr, .. } => { expr },
+            ExprKind::RangeSelect(bx_range_select10) => { let expr = &bx_range_select10.expr; expr },
+            ExprKind::MemberAccess(bx_member_access24) => { let expr = &bx_member_access24.expr; expr },
                 _ => break,
             };
         }
@@ -5360,20 +5572,14 @@ impl Simulator {
         self.nba_queue_noted = 0;
         let mut nba = std::mem::take(&mut self.nba_fast);
 
-        for entry in nba.drain(..) {
+        let mut fast = nba.drain(..);
+        if !self.nba_queue.is_empty() {
+            self.apply_slow_nbas(&mut fast);
+        }
+        for entry in fast {
             self.apply_nba_entry(entry);
         }
         self.nba_fast = nba;
-        // Drain nba_queue by-value so the per-entry lhs Expression and value
-        // Value can be moved into the call site instead of cloned. The
-        // previous `for i in 0..self.nba_queue.len() { … self.nba_queue[i].lhs.clone() … }`
-        // pattern existed because we needed to release the borrow on
-        // `self.nba_queue` before calling `self.assign_value(&self, &mut self)`;
-        // mem::take achieves the same release without the clones.
-        let queue = std::mem::take(&mut self.nba_queue);
-        for entry in queue {
-            self.drain_nba_entry(entry);
-        }
         // §15.5.2 deferred `->>` triggers fire with the NBA flush.
         if !self.pending_nba_triggers.is_empty() {
             let evs = std::mem::take(&mut self.pending_nba_triggers);
@@ -5390,6 +5596,25 @@ impl Simulator {
             for key in ievs {
                 self.fire_instance_event(key);
             }
+        }
+    }
+
+    /// §4.6 b), §10.4.2: commit `nba_queue`, each entry after the entries of
+    /// `nba_fast` that were scheduled before it. What `fast` still holds then
+    /// was scheduled after the last one.
+    #[inline(never)]
+    fn apply_slow_nbas(&mut self, fast: &mut std::vec::Drain<'_, NbaFast>) {
+        // By value, so each entry's lvalue and value move into the commit.
+        let queue = std::mem::take(&mut self.nba_queue);
+        let after = std::mem::take(&mut self.nba_queue_after);
+        debug_assert_eq!(queue.len(), after.len());
+        let mut done = 0;
+        for (entry, after) in queue.into_iter().zip(after) {
+            for f in fast.by_ref().take((after - done) as usize) {
+                self.apply_nba_entry(f);
+            }
+            done = after;
+            self.drain_nba_entry(entry);
         }
     }
 
@@ -6153,12 +6378,7 @@ impl Simulator {
         lhs: &Expression,
     ) -> Option<(usize, u32, u32)> {
         let (base, hi, lo) = match &lhs.kind {
-            ExprKind::RangeSelect {
-                expr,
-                left,
-                right,
-                kind,
-            } => {
+            ExprKind::RangeSelect(bx_range_select11) => {let (expr, left, right, kind) = (&bx_range_select11.expr, &bx_range_select11.left, &bx_range_select11.right, &bx_range_select11.kind);
                 // §11.5.1: for the indexed forms the RIGHT operand is a
                 // WIDTH, not a second index. Only `Constant` was accepted
                 // here, so `assign #1 d[64 +: 32] = ...` fell through to the
@@ -6212,6 +6432,12 @@ impl Simulator {
             let resolved = self.resolve_hier_name(hier);
             if let Some(&id) = self.signal_name_to_id.get(resolved.as_ref()) {
                 return Some(id);
+            }
+            // §7.2.1: a packed-struct member (`s.resp`, `s.r.resp`) is a run of
+            // its container's bits and has no signal of its own. The leaf
+            // fallback below would name an unrelated `resp` instead.
+            if hier.path.len() >= 2 && self.packed_leaf_of_hier(resolved.as_ref()).is_some() {
+                return None;
             }
             // Fallback for legacy single-segment names.
             let leaf = hier.path.last().map(|s| s.name.name.as_str()).unwrap_or("");

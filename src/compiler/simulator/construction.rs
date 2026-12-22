@@ -582,8 +582,8 @@ impl Simulator {
             // MemberAccess, not a multi-segment Ident. A class-specialization
             // scoped type (`box#(PX)::item_t`, #1771) must retain its canonical
             // specialization prefix rather than collapsing to `item_t`.
-            ExprKind::MemberAccess { expr, member } => {
-                if matches!(&expr.kind, ExprKind::Specialization { .. })
+            ExprKind::MemberAccess(bx_member_access) => {let (expr, member) = (&bx_member_access.expr, &bx_member_access.member);
+                if matches!(&expr.kind, ExprKind::Specialization(_))
                     && let Some(scope_frag) = Self::leaf_ident_name(expr)
                 {
                     Some(format!("{}::{}", scope_frag, member.name))
@@ -601,10 +601,7 @@ impl Simulator {
             // match `current_spec`/`extract_spec_from_string`), so the
             // recorded type binding can later drive a `T obj; obj = new()`
             // construction of the SPECIALIZED class — not just the base.
-            ExprKind::Specialization {
-                base,
-                type_args_text,
-            } => {
+            ExprKind::Specialization(bx_specialization) => {let (base, type_args_text) = (&bx_specialization.base, &bx_specialization.type_args_text);
                 let bn = Self::leaf_ident_name(base)?;
                 Some(format!(
                     "{}#({})",
@@ -654,16 +651,16 @@ impl Simulator {
         // `pk::pkt_t` parses as a MemberAccess over the package name, so the
         // multi-segment Ident arm above never sees it. `box#(PX)::item_t`
         // (#1771) parses as a MemberAccess over a Specialization.
-        if let ExprKind::MemberAccess { expr, member } = &e.kind {
+        if let ExprKind::MemberAccess(bx_member_access1) = &e.kind {let (expr, member) = (&bx_member_access1.expr, &bx_member_access1.member);
             if matches!(&expr.kind, ExprKind::Ident(h)
                 if h.path.len() == 1 && h.path[0].selects.is_empty())
             {
                 return self.is_known_type_leaf(&member.name);
             }
-            if let ExprKind::Specialization { base, .. } = &expr.kind {
+            if let ExprKind::Specialization(bx_specialization1) = &expr.kind {let base = &bx_specialization1.base;
                 let cls_leaf = match &base.kind {
                     ExprKind::Ident(h) => h.path.last().map(|s| s.name.name.as_str()),
-                    ExprKind::MemberAccess { member: m, .. } => Some(m.name.as_str()),
+                    ExprKind::MemberAccess(bx_member_access2) => { let m = &bx_member_access2.member; Some(m.name.as_str()) },
                     _ => None,
                 };
                 if cls_leaf.is_some_and(|c| self.module.classes.contains_key(c)) {
@@ -678,10 +675,10 @@ impl Simulator {
         // parameter binding — the type param went unbound and silently fell
         // back to its declared default, so a later `T obj; obj = new()` built
         // the default class instead of the specialized one.
-        if let ExprKind::Specialization { base, .. } = &e.kind {
+        if let ExprKind::Specialization(bx_specialization2) = &e.kind {let base = &bx_specialization2.base;
             let leaf = match &base.kind {
                 ExprKind::Ident(h) => h.path.last().map(|s| s.name.name.as_str()),
-                ExprKind::MemberAccess { member, .. } => Some(member.name.as_str()),
+                ExprKind::MemberAccess(bx_member_access3) => { let member = &bx_member_access3.member; Some(member.name.as_str()) },
                 _ => None,
             };
             if let Some(n) = leaf {
@@ -737,12 +734,12 @@ impl Simulator {
         // bind each by that name, whatever its position.
         if ta
             .iter()
-            .any(|a| matches!(a.kind, ExprKind::NamedArg { .. }))
+            .any(|a| matches!(a.kind, ExprKind::NamedArg(_)))
         {
             let mut map: HashMap<String, Expression> = HashMap::default();
             for (i, arg) in ta.iter().enumerate() {
                 match &arg.kind {
-                    ExprKind::NamedArg { name, expr } => {
+                    ExprKind::NamedArg(bx_named_arg) => {let (name, expr) = (&bx_named_arg.name, &bx_named_arg.expr);
                         if let Some(x) = expr {
                             if order.iter().any(|p| *p == name.name) {
                                 map.insert(name.name.clone(), (**x).clone());
@@ -813,7 +810,70 @@ impl Simulator {
     /// inside a `Mk#(Base)` method), else None (so a plain class name passes
     /// through unchanged at the call site).
     pub(super) fn resolve_type_param_binding(&self, tn: &str) -> Option<String> {
+        // §13.5: an actual argument is evaluated in the CALLER's scope.
+        // The callee specialization is already bound while its arguments
+        // are evaluated (`db::f(T'(x))` inside `seq#(logic [63:0])`), so
+        // a type parameter the caller class declares resolves against
+        // the caller's specialization on the scope stack, not against
+        // a same-named parameter of the callee (`db`'s `T = int`
+        // truncated the argument to 32 bits).
+        if let Some(caller) = self.arg_scope_caller_spec() {
+            let declares = {
+                let entry = self.spec_entry_cow(&caller.0, &caller.1).into_owned();
+                let mut cur = Some(entry.as_str());
+                let mut found = false;
+                for _ in 0..64 {
+                    let Some(cd) = cur.and_then(|c| self.module.classes.get(c)) else {
+                        break;
+                    };
+                    if cd.type_param_names.iter().any(|t| t == tn) {
+                        found = true;
+                        break;
+                    }
+                    cur = cd.extends.as_deref();
+                }
+                found
+            };
+            if declares
+                && let Some(v) = self.resolve_type_param_with(tn, &Some(caller))
+            {
+                return Some(v);
+            }
+        }
         self.resolve_type_param_with(tn, &self.current_spec)
+    }
+
+    /// The caller specialization whose scope an expression is being
+    /// evaluated in, when that is not the active specialization's own
+    /// body: while a call's actual arguments are evaluated the callee
+    /// specialization is already bound as `current_spec`, the caller's
+    /// sits on `spec_scope_stack`, and the lexical class context is
+    /// still the caller's class (§13.5). Inside the callee's body the
+    /// lexical context is the callee's defining class — the active
+    /// specialization's class or an ancestor of it (an inherited
+    /// method) — and this returns None, so the active specialization
+    /// governs. A nested class's lexical context is inside its outer
+    /// class's scope.
+    pub(super) fn arg_scope_caller_spec(&self) -> Option<(String, String)> {
+        let ctx = self.class_context_stack.last().and_then(|c| c.as_deref())?;
+        let (base, sig) = self.current_spec.as_ref()?;
+        let entry = self.spec_entry_cow(base, sig);
+        if entry.as_ref() == ctx || self.class_is_a(&entry, ctx) {
+            return None;
+        }
+        self.spec_scope_stack
+            .iter()
+            .rev()
+            .find(|(cb, cs)| {
+                let ce = self.spec_entry_cow(cb, cs);
+                ce.as_ref() == ctx
+                    || self.class_is_a(&ce, ctx)
+                    || self.class_is_a(ctx, &ce)
+                    || ctx
+                        .strip_prefix(ce.as_ref())
+                        .is_some_and(|rest| rest.starts_with("::"))
+            })
+            .cloned()
     }
 
     /// Resolve a class VALUE parameter `name` from the active specialization
@@ -1526,7 +1586,7 @@ impl Simulator {
         // Bare name reference — delegate to the normal identifier evaluator
         // (resolves enum members, parameters, static constants).
         let expr = Expression::new(
-            ExprKind::Ident(crate::ast::expr::HierarchicalIdentifier {
+            ExprKind::Ident(Box::new(crate::ast::expr::HierarchicalIdentifier {
                 root: None,
                 module_scoped: false,
                 path: vec![crate::ast::expr::HierPathSegment {
@@ -1540,7 +1600,7 @@ impl Simulator {
                 cached_signal_id: crate::ast::cache::SignalCache::new(None),
                 cached_resolved_name: crate::ast::cache::NameCache::new(),
                 bound: crate::ast::binding::Bound::UNSET,
-            }),
+            })),
             crate::ast::Span::dummy(),
         );
         Some(self.eval_expr(&expr))
@@ -2219,14 +2279,18 @@ impl Simulator {
             .map(
                 |(i, (_, d))| match exprs.and_then(|v| v.get(i)).and_then(|(_, e)| e.as_ref()) {
                     Some(Expression {
-                        kind: ExprKind::SystemCall { name, args },
+                        kind: ExprKind::SystemCall(__z),
                         ..
-                    }) if name == "$__xz_type_cast"
-                        && matches!(
-                            args.first().map(|a| &a.kind),
-                            Some(ExprKind::TypeLiteral(dt))
-                                if matches!(**dt, DataType::Real { .. })
-                        ) =>
+                    }) if matches!(
+                        &**__z,
+                        SystemCallData { name, args, .. }
+                            if name == "$__xz_type_cast"
+                                && matches!(
+                                    args.first().map(|a| &a.kind),
+                                    Some(ExprKind::TypeLiteral(dt))
+                                        if matches!(**dt, DataType::Real { .. })
+                                )
+                    ) =>
                     {
                         VifParamKind::Real
                     }
@@ -2254,7 +2318,7 @@ impl Simulator {
         };
         let int = || {
             let lit = Self::parse_spec_number(body)?;
-            let e = Expression::new(ExprKind::Number(lit), crate::ast::Span::dummy());
+            let e = Expression::new(ExprKind::Number(Box::new(lit)), crate::ast::Span::dummy());
             super::elaborate::const_eval_i64_with_params(&e, None)
                 .map(|n| if neg { n.wrapping_neg() } else { n })
         };
@@ -2307,15 +2371,15 @@ impl Simulator {
                     && self.bind_vif_default_operands(then_expr, earlier, bound, kinds, ptab)
                     && self.bind_vif_default_operands(else_expr, earlier, bound, kinds, ptab)
             }
-            ExprKind::SystemCall { name, args } if name == "$clog2" => args
+            ExprKind::SystemCall(bx_system_call) if bx_system_call.name == "$clog2" => { let (_name, args) = (&bx_system_call.name, &bx_system_call.args); args
                 .iter()
-                .all(|a| self.bind_vif_default_operands(a, earlier, bound, kinds, ptab)),
+                .all(|a| self.bind_vif_default_operands(a, earlier, bound, kinds, ptab)) },
             // The conversion of a real parameter's default (see
             // `vif_param_kinds`).
-            ExprKind::SystemCall { name, args } if name == "$__xz_type_cast" && args.len() == 2 => {
+            ExprKind::SystemCall(bx_system_call1) if bx_system_call1.name == "$__xz_type_cast" && bx_system_call1.args.len() == 2 => {let (_name, args) = (&bx_system_call1.name, &bx_system_call1.args);
                 self.bind_vif_default_operands(&args[1], earlier, bound, kinds, ptab)
             }
-            ExprKind::SystemCall { name, args } if name == "$bits" && args.len() == 1 => {
+            ExprKind::SystemCall(bx_system_call2) if bx_system_call2.name == "$bits" && bx_system_call2.args.len() == 1 => {let (_name, args) = (&bx_system_call2.name, &bx_system_call2.args);
                 let ExprKind::Ident(h) = &args[0].kind else {
                     return false;
                 };
@@ -2501,7 +2565,16 @@ impl Simulator {
                 // so the caller canonicalizes it like a direct naming.
                 return if cur != name { Some(cur) } else { None };
             }
-            if self.module.typedef_unpacked_dims.contains_key(&cur) {
+            // §6.22.1: a typedef carrying unpacked dimensions stands
+            // for the ARRAY type, not its element type — never spell
+            // it as the element here (`typedef int T[4]` is not `int`).
+            // The lookup is class-context-aware like
+            // `lookup_typedef_target`: the bare leaf a method writes
+            // must find the class-qualified entry (`A::T`).
+            if self
+                .typedef_unpacked_dims_of(&cur)
+                .is_some_and(|d| !d.is_empty())
+            {
                 return None;
             }
             let dt = self.lookup_typedef_target(&cur)?;
@@ -2578,10 +2651,54 @@ impl Simulator {
                 let Some(cd) = self.module.classes.get(cn).filter(|_| hops < 64) else {
                     break;
                 };
+                // §8.25: a type parameter hides a same-named typedef.
+                if cd.type_param_names.iter().any(|t| t == name) {
+                    return None;
+                }
                 if let Some(d) = cd.typedef_unpacked_dims.get(name) {
                     return Some(d);
                 }
-                if cd.typedef_targets.contains_key(name) {
+                // §6.18, §8.23: a typedef name several classes declare
+                // is keyed class-qualified (`A::T`) in the class table;
+                // the bare leaf a method of the declaring class writes
+                // must find it, preferring this class's own qualified
+                // spelling (package and specialization dropped as in
+                // `lookup_typedef_target`). Only the class's own table
+                // is probed: the module table keys a class typedef by
+                // its bare class prefix (`agent::T`), so probing it
+                // here would let a same-named class in another package
+                // (`pkg2::agent` with a scalar `typedef longint T`)
+                // steal this spelling's dimensions from the `agent`
+                // that declared them. Elaboration already records
+                // every unpacked typedef of `cd` in its own table.
+                let bare = cn.split('<').next().unwrap_or(cn);
+                let own = [
+                    format!("{cn}::{name}"),
+                    format!("{bare}::{name}"),
+                    format!("{}::{name}", bare.rsplit("::").next().unwrap_or(bare)),
+                ];
+                for key in &own {
+                    if let Some(d) = cd.typedef_unpacked_dims.get(key) {
+                        return Some(d);
+                    }
+                }
+                let mut leaf: Vec<(&String, &Vec<crate::ast::types::UnpackedDimension>)> = cd
+                    .typedef_unpacked_dims
+                    .iter()
+                    .filter(|(k, _)| k.rsplit("::").next() == Some(name))
+                    .collect();
+                leaf.sort_by(|a, b| a.0.cmp(b.0));
+                if leaf.len() == 1 {
+                    return Some(leaf[0].1);
+                }
+                if cd.typedef_targets.contains_key(name)
+                    || cd
+                        .typedef_targets
+                        .keys()
+                        .any(|k| k.rsplit("::").next() == Some(name))
+                {
+                    // This class declares the typedef and it carries no
+                    // unpacked dimensions; no outer table may answer.
                     return None;
                 }
                 cur = cd.extends.as_deref();
@@ -2706,16 +2823,19 @@ impl Simulator {
         }
     }
 
-    /// §6.22.1: the typedef that stands, in specialization keys, for the
+    /// §6.22.1: the key that stands, in specialization keys, for the
     /// unpacked array type the typedef `name` names: the first (by name)
     /// design-level typedef of a matching type. `db#(intq_t)` and
     /// `db#(tq_t)` (`typedef T tq_t[$]` inside `mon#(int)`) are one
-    /// specialization. None when `name` is no unpacked typedef or no
-    /// design-level typedef matches it.
+    /// specialization. When no design-level typedef spells the type (a
+    /// class-local `typedef int T[4]`), the type's own canonical text
+    /// is the key, dimensions included — the bare leaf would collide
+    /// with a same-named typedef of another type in another class, and
+    /// the element type alone would collapse `box#(int[4])` onto
+    /// `box#(int)`. None when `name` is no unpacked typedef; the
+    /// name set is the fast reject, so a fragment that is no unpacked
+    /// typedef never pays for a type-key computation.
     pub(super) fn unpacked_typedef_rep(&self, name: &str) -> Option<String> {
-        if self.module.typedef_unpacked_dims.is_empty() {
-            return None;
-        }
         let names = self.unpacked_typedef_names.get_or_init(|| {
             let mut set: HashSet<String> = HashSet::default();
             let add = |n: &str, set: &mut HashSet<String>| {
@@ -2802,7 +2922,7 @@ impl Simulator {
             }
             m
         });
-        reps.get(&key).cloned()
+        Some(reps.get(&key).cloned().unwrap_or(key))
     }
 
     /// Normalize layout whitespace outside of double-quoted string literals so that
@@ -2964,7 +3084,7 @@ impl Simulator {
     /// the element path of `exec_stmt_blocking_assign_body`).
     fn member_target_decl(&self, lvalue: &Expression) -> Option<(usize, String, String)> {
         let (owner, prop) = match &lvalue.kind {
-            ExprKind::MemberAccess { expr, member } => {
+            ExprKind::MemberAccess(bx_member_access4) => {let (expr, member) = (&bx_member_access4.expr, &bx_member_access4.member);
                 (self.eval_handle_expr(expr)?, member.name.as_str())
             }
             ExprKind::Ident(h)
@@ -3026,7 +3146,7 @@ impl Simulator {
         }
         let leaf = match &lvalue.kind {
             ExprKind::Ident(h) => h.path.last()?.name.name.clone(),
-            ExprKind::MemberAccess { member, .. } => member.name.clone(),
+            ExprKind::MemberAccess(bx_member_access5) => { let member = &bx_member_access5.member; member.name.clone() },
             _ => return None,
         };
         let h = self.this_stack.last().copied().flatten()?;
@@ -3067,7 +3187,7 @@ impl Simulator {
         fn names_object(e: &Expression) -> bool {
             match &e.kind {
                 ExprKind::Ident(_) => true,
-                ExprKind::MemberAccess { expr, .. } => names_object(expr),
+                ExprKind::MemberAccess(bx_member_access6) => { let expr = &bx_member_access6.expr; names_object(expr) },
                 ExprKind::Index { expr, index } => {
                     names_object(expr)
                         && matches!(index.kind, ExprKind::Ident(_) | ExprKind::Number(_))
@@ -3272,7 +3392,7 @@ impl Simulator {
                     .all(|c| c.is_alphanumeric() || c == '_' || c == ':')
                 {
                     Expression::new(
-                        ExprKind::Ident(crate::ast::expr::HierarchicalIdentifier {
+                        ExprKind::Ident(Box::new(crate::ast::expr::HierarchicalIdentifier {
                             root: None,
                             module_scoped: false,
                             path: vec![crate::ast::expr::HierPathSegment {
@@ -3286,7 +3406,7 @@ impl Simulator {
                             cached_signal_id: crate::ast::cache::SignalCache::new(None),
                             cached_resolved_name: crate::ast::cache::NameCache::new(),
                             bound: crate::ast::binding::Bound::UNSET,
-                        }),
+                        })),
                         span,
                     )
                 } else {
@@ -3301,13 +3421,13 @@ impl Simulator {
                     return None;
                 }
                 Expression::new(
-                    ExprKind::Number(crate::ast::expr::NumberLiteral::Integer {
+                    ExprKind::Number(Box::new(crate::ast::expr::NumberLiteral::Integer {
                         size: None,
                         signed: false,
                         base: crate::ast::expr::NumberBase::Decimal,
                         value: v.to_u64()?.to_string(),
                         cached_val: crate::ast::cache::LiteralCache::new(None),
-                    }),
+                    })),
                     span,
                 )
             };
@@ -3876,6 +3996,27 @@ impl Simulator {
         type_args: Option<&[Expression]>,
         caller_spec: Option<Option<(String, String)>>,
     ) -> Value {
+        // §8.21: actually creating an abstract (or interface) class object
+        // is illegal. Most spellings are rejected at elaboration, but a
+        // factory `create()` inside the abstract class itself — and a
+        // generic registry whose type parameter is bound to an abstract
+        // class — can only be judged when the `new` executes: registering
+        // an abstract class is legal, creating one is not.
+        if class_def.is_interface || class_def.is_virtual || class_def.has_pure_virtual {
+            let kind = if class_def.is_interface {
+                "interface"
+            } else {
+                "abstract"
+            };
+            let m = format!(
+                "[xezim][fatal] Cannot instantiate {kind} class '{}' (t={})",
+                class_def.name, self.time
+            );
+            self.record_output(m.clone());
+            self.stdout_writeln(&m);
+            self.abort_run();
+            return Value::zero(32);
+        }
         // Per-specialization static initialization for a PARAMETERIZED
         // class: run its static-call initializers (e.g. callback registration
         // macro expansions: `static bit = callbacks#(T,CB)::m_register_pair(...)`)
@@ -5062,7 +5203,7 @@ impl Simulator {
                     // `#(N)` args through the ACTIVE specialization here, so the
                     // binding is the concrete `special_comp#(1)`.
                     let concrete = if concrete.contains('(')
-                        && matches!(ta.kind, ExprKind::Specialization { .. })
+                        && matches!(ta.kind, ExprKind::Specialization(_))
                     {
                         self.expr_to_spec_fragment(ta).unwrap_or(concrete)
                     } else {
@@ -5467,9 +5608,9 @@ impl Simulator {
     /// expression without evaluating it (a method of the class in scope, a free
     /// function, a static method `C::mk()`, or a method of a receiver).
     pub(super) fn call_return_datatype(&mut self, expr: &Expression) -> Option<DataType> {
-        let ExprKind::Call { func, .. } = &expr.kind else {
+        let ExprKind::Call(bx_call) = &expr.kind else {
             return None;
-        };
+        };let func = &bx_call.func;
         match &func.kind {
             ExprKind::Ident(h) if h.path.len() == 1 && h.path[0].selects.is_empty() => {
                 let name = &h.path[0].name.name;
@@ -5496,11 +5637,11 @@ impl Simulator {
                         return Some(fd.return_type.clone());
                     }
                 }
-                let recv = Expression::new(ExprKind::Ident(hier_prefix(h)), func.span);
+                let recv = Expression::new(ExprKind::Ident(Box::new(hier_prefix(h))), func.span);
                 let cls = self.receiver_class_of(&recv)?;
                 self.class_method_return_type(&cls, method)
             }
-            ExprKind::MemberAccess { expr: recv, member } => {
+            ExprKind::MemberAccess(bx_member_access7) => {let (recv, member) = (&bx_member_access7.expr, &bx_member_access7.member);
                 let cls = match &recv.kind {
                     ExprKind::Ident(rh)
                         if rh.path.len() == 1
@@ -5509,7 +5650,7 @@ impl Simulator {
                     {
                         rh.path[0].name.name.clone()
                     }
-                    ExprKind::Call { .. } => self.call_return_class(recv)?,
+                    ExprKind::Call(_bx_call1) => { self.call_return_class(recv)? },
                     _ => self.receiver_class_of(recv)?,
                 };
                 self.class_method_return_type(&cls, &member.name)
@@ -5724,6 +5865,7 @@ impl Simulator {
                     return Value::zero(32);
                 }
                 "get" | "peek" => {
+                    let kind = self.mbx_front_kind(handle);
                     let val = if method_name == "get" {
                         self.mbx_dequeue(handle)
                     } else {
@@ -5749,7 +5891,7 @@ impl Simulator {
                         }
                     }
                     if let (Some(v), Some(arg)) = (&val, args.first()) {
-                        self.mbx_assign_delivered(arg, v, method_name == "get");
+                        self.mbx_assign_delivered(arg, v, method_name == "get", &kind);
                     } else if method_name == "get"
                         && let Some(v) = &val
                     {
@@ -5789,13 +5931,14 @@ impl Simulator {
                     {
                         return Self::mbx_type_mismatch_result();
                     }
+                    let kind = self.mbx_front_kind(handle);
                     let val = if method_name == "try_get" {
                         self.mbx_dequeue(handle)
                     } else {
                         self.mailboxes.get(&handle).and_then(|q| q.front().cloned())
                     };
                     if let (Some(v), Some(arg)) = (&val, args.first()) {
-                        self.mbx_assign_delivered(arg, v, method_name == "try_get");
+                        self.mbx_assign_delivered(arg, v, method_name == "try_get", &kind);
                         if method_name == "try_get" {
                             self.admit_mailbox_put_waiter(handle);
                         }

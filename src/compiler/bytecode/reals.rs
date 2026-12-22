@@ -22,7 +22,7 @@ impl<'a> BytecodeCompiler<'a> {
     /// keeps the integral rules.
     pub(super) fn expr_is_real_static(&self, e: &Expression) -> bool {
         match &e.kind {
-            ExprKind::Number(n) => matches!(n, NumberLiteral::Real(_) | NumberLiteral::Time(_)),
+            ExprKind::Number(n) => matches!(&**n, NumberLiteral::Real(_) | NumberLiteral::Time(_)),
             ExprKind::Ident(h) => {
                 self.local_var_is_real.contains(&Self::hier_raw_name(h))
                     || self.lookup_signal_id(h).is_some_and(|id| {
@@ -55,15 +55,15 @@ impl<'a> BytecodeCompiler<'a> {
                 else_expr,
                 ..
             } => self.expr_is_real_static(then_expr) || self.expr_is_real_static(else_expr),
-            ExprKind::SystemCall { name, args } => match name.as_str() {
+            ExprKind::SystemCall(bx_system_call) => { let (name, args) = (&bx_system_call.name, &bx_system_call.args); match name.as_str() {
                 "$__xz_type_cast" => matches!(
                     args.first().map(|a| &a.kind),
                     Some(ExprKind::TypeLiteral(dt)) if self.decl_is_real(dt, None)
                 ),
                 "$__xz_named_cast" => self.named_cast_is_real(args),
                 n => system_function_is_real(n),
-            },
-            ExprKind::Call { func, .. } => self.call_returns_real(func),
+            } },
+            ExprKind::Call(bx_call) => { let func = &bx_call.func; self.call_returns_real(func) },
             _ => false,
         }
     }
@@ -71,14 +71,9 @@ impl<'a> BytecodeCompiler<'a> {
     /// §13.4.1: `func` names a function (or DPI import) declared to return
     /// a real type, so a call of it is real-typed: `fr(x) / 2` divides as
     /// reals instead of truncating the result to an integer first.
+    /// A `P::name` callee resolves as the inliner resolves it (§26.3).
     fn call_returns_real(&self, func: &Expression) -> bool {
-        let ExprKind::Ident(h) = &func.kind else {
-            return false;
-        };
-        if h.path.len() != 1 || !h.path[0].selects.is_empty() {
-            return false;
-        }
-        let Some(name) = self.scoped_callee_name(h.path[0].name.name.clone()) else {
+        let Some(name) = self.resolve_sra_callee(func) else {
             return false;
         };
         let real = |fd: &FunctionDeclaration| self.decl_is_real(&fd.return_type, Some(&name));
@@ -121,14 +116,14 @@ impl<'a> BytecodeCompiler<'a> {
                     && self.expr_is_constant(then_expr)
                     && self.expr_is_constant(else_expr)
             }
-            ExprKind::SystemCall { name, args } => match name.as_str() {
+            ExprKind::SystemCall(bx_system_call1) => { let (name, args) = (&bx_system_call1.name, &bx_system_call1.args); match name.as_str() {
                 "$__xz_type_cast" => args.get(1).is_some_and(|a| self.expr_is_constant(a)),
                 // A time read changes with the simulation time.
                 n if n != "$realtime" && n != "$__xz_realtime_at" && system_function_is_real(n) => {
                     args.iter().all(|a| self.expr_is_constant(a))
                 }
                 _ => false,
-            },
+            } },
             _ => false,
         }
     }
@@ -287,7 +282,8 @@ impl<'a> BytecodeCompiler<'a> {
 
     pub(super) fn expr_has_effect(e: &Expression) -> bool {
         match &e.kind {
-            ExprKind::Call { .. } | ExprKind::AssignExpr { .. } => true,
+            ExprKind::Call(_bx_call1) => true,
+            ExprKind::AssignExpr { .. } => true,
             ExprKind::Unary { op, operand } => {
                 matches!(
                     op,
@@ -296,7 +292,7 @@ impl<'a> BytecodeCompiler<'a> {
             }
             // Seeded generators advance their seed; the others write an
             // argument or move a file position.
-            ExprKind::SystemCall { name, args } => {
+            ExprKind::SystemCall(bx_system_call2) => {let (name, args) = (&bx_system_call2.name, &bx_system_call2.args);
                 matches!(
                     name.as_str(),
                     "$urandom"
@@ -321,7 +317,8 @@ impl<'a> BytecodeCompiler<'a> {
                         | "$dist_erlang"
                 ) || args.iter().any(Self::expr_has_effect)
             }
-            ExprKind::Paren(x) | ExprKind::MemberAccess { expr: x, .. } => Self::expr_has_effect(x),
+            ExprKind::Paren(x) => { Self::expr_has_effect(x) },
+            ExprKind::MemberAccess(bx_member_access) => { let x = &bx_member_access.expr; Self::expr_has_effect(x) },
             ExprKind::Binary { left, right, .. } => {
                 Self::expr_has_effect(left) || Self::expr_has_effect(right)
             }
@@ -337,18 +334,16 @@ impl<'a> BytecodeCompiler<'a> {
             ExprKind::Index { expr, index } => {
                 Self::expr_has_effect(expr) || Self::expr_has_effect(index)
             }
-            ExprKind::RangeSelect {
-                expr, left, right, ..
-            } => {
+            ExprKind::RangeSelect(bx_range_select) => {let (expr, left, right) = (&bx_range_select.expr, &bx_range_select.left, &bx_range_select.right);
                 Self::expr_has_effect(expr)
                     || Self::expr_has_effect(left)
                     || Self::expr_has_effect(right)
             }
             ExprKind::Concatenation(parts) => parts.iter().any(Self::expr_has_effect),
-            ExprKind::Replication { count, exprs } => {
+            ExprKind::Replication(bx_replication) => {let (count, exprs) = (&bx_replication.count, &bx_replication.exprs);
                 Self::expr_has_effect(count) || exprs.iter().any(Self::expr_has_effect)
             }
-            ExprKind::Inside { expr, ranges } => {
+            ExprKind::Inside(bx_inside) => {let (expr, ranges) = (&bx_inside.expr, &bx_inside.ranges);
                 Self::expr_has_effect(expr) || ranges.iter().any(Self::expr_has_effect)
             }
             _ => false,
@@ -368,9 +363,16 @@ impl<'a> BytecodeCompiler<'a> {
     ) -> Option<RegId> {
         let l = self.compile_expr(left, 0)?;
         let dest = self.alloc_reg();
+        // The left operand decides the result when it reduces to `decides`:
+        // `&&` stops on a 0 left (result 0); `->` also stops on a 0 left
+        // (because `a -> b` is `!a || b`, so a false `a` makes the whole
+        // expression 1); `||` stops on a truthy left. In the decided case
+        // `dest` already holds the result `init`.
         let (decides, init) = match op {
             BinaryOp::LogAnd => (0, 0),
-            _ => (1, 1),
+            BinaryOp::LogImplies => (0, 1),
+            BinaryOp::LogOr => (1, 1),
+            _ => return None,
         };
         self.emit(Insn::LoadConst(dest, Box::new(Value::from_u64(init, 1))));
         let red = self.alloc_reg();
@@ -386,6 +388,12 @@ impl<'a> BytecodeCompiler<'a> {
         let r = self.compile_expr(right, 0)?;
         match op {
             BinaryOp::LogAnd => self.emit(Insn::LogAnd(dest, l, r)),
+            // `a -> b == !a || b`: when the left did not decide (it is
+            // truthy) the right must still be folded in.
+            BinaryOp::LogImplies => {
+                self.emit(Insn::LogNot(dest, l));
+                self.emit(Insn::LogOr(dest, dest, r));
+            }
             _ => self.emit(Insn::LogOr(dest, l, r)),
         }
         let end = self.insns.len() as u32;
@@ -399,7 +407,7 @@ impl<'a> BytecodeCompiler<'a> {
     /// a real signal or local, or a real-valued system function.
     pub(super) fn expr_may_be_real(&self, e: &Expression) -> bool {
         match &e.kind {
-            ExprKind::Number(n) => matches!(n, NumberLiteral::Real(_) | NumberLiteral::Time(_)),
+            ExprKind::Number(n) => matches!(&**n, NumberLiteral::Real(_) | NumberLiteral::Time(_)),
             ExprKind::Ident(h) => {
                 self.local_var_is_real.contains(&Self::hier_raw_name(h))
                     || self.lookup_signal_id(h).is_some_and(|id| {
@@ -407,7 +415,7 @@ impl<'a> BytecodeCompiler<'a> {
                             .is_some_and(|r| r.get(id).copied().unwrap_or(false))
                     })
             }
-            ExprKind::SystemCall { name, args } => {
+            ExprKind::SystemCall(bx_system_call3) => {let (name, args) = (&bx_system_call3.name, &bx_system_call3.args);
                 matches!(
                     name.as_str(),
                     "$realtime"
@@ -433,7 +441,7 @@ impl<'a> BytecodeCompiler<'a> {
                 else_expr,
                 ..
             } => self.expr_may_be_real(then_expr) || self.expr_may_be_real(else_expr),
-            ExprKind::Call { func, .. } => self.call_returns_real(func),
+            ExprKind::Call(bx_call2) => { let func = &bx_call2.func; self.call_returns_real(func) },
             _ => false,
         }
     }
@@ -446,12 +454,12 @@ impl<'a> BytecodeCompiler<'a> {
     /// that target is integral.
     pub(super) fn value_may_be_real(&self, e: &Expression) -> bool {
         match &e.kind {
-            ExprKind::Number(n) => matches!(n, NumberLiteral::Real(_) | NumberLiteral::Time(_)),
+            ExprKind::Number(n) => matches!(&**n, NumberLiteral::Real(_) | NumberLiteral::Time(_)),
             ExprKind::StringLiteral(_) => false,
             ExprKind::Paren(x) => self.value_may_be_real(x),
             ExprKind::Ident(h) => self.ident_may_be_real(h),
             // §11.5.1: a part-select is integral (a real has none).
-            ExprKind::RangeSelect { .. } => false,
+            ExprKind::RangeSelect(_bx_range_select1) => { false },
             ExprKind::Index { expr: base, index } => match &base.kind {
                 ExprKind::Ident(h) if h.path.iter().all(|s| s.selects.is_empty()) => {
                     let raw = Self::hier_raw_name(h);
@@ -513,7 +521,7 @@ impl<'a> BytecodeCompiler<'a> {
                 },
                 _ => true,
             },
-            ExprKind::MemberAccess { expr: base, member } => match &base.kind {
+            ExprKind::MemberAccess(bx_member_access1) => { let (base, member) = (&bx_member_access1.expr, &bx_member_access1.member); match &base.kind {
                 ExprKind::Ident(h) if h.path.iter().all(|s| s.selects.is_empty()) => {
                     let mut h = h.clone();
                     h.path.push(HierPathSegment {
@@ -523,7 +531,7 @@ impl<'a> BytecodeCompiler<'a> {
                     self.ident_may_be_real(&h)
                 }
                 _ => true,
-            },
+            } },
             ExprKind::Unary { op, operand } => match op {
                 UnaryOp::Plus
                 | UnaryOp::Minus
@@ -582,11 +590,11 @@ impl<'a> BytecodeCompiler<'a> {
                 ..
             } => self.value_may_be_real(then_expr) || self.value_may_be_real(else_expr),
             // §11.4.12, §11.4.13: concatenations and `inside` are integral.
-            ExprKind::Concatenation(_)
-            | ExprKind::Replication { .. }
-            | ExprKind::Inside { .. }
-            | ExprKind::StreamOp { .. } => false,
-            ExprKind::SystemCall { name, args } => match name.as_str() {
+            ExprKind::Concatenation(_) => false,
+            ExprKind::Replication(_bx_replication1) => false,
+            ExprKind::Inside(_bx_inside1) => false,
+            ExprKind::StreamOp(_bx_stream_op) => false,
+            ExprKind::SystemCall(bx_system_call4) => { let (name, args) = (&bx_system_call4.name, &bx_system_call4.args); match name.as_str() {
                 "$__xz_type_cast" => match args.first().map(|a| &a.kind) {
                     Some(ExprKind::TypeLiteral(dt)) => self.decl_is_real(dt, None),
                     _ => true,
@@ -598,7 +606,7 @@ impl<'a> BytecodeCompiler<'a> {
                             || args.first().is_some_and(|a| {
                                 let leaf = match &a.kind {
                                     ExprKind::Ident(h) => h.path.last().map(|s| &s.name.name),
-                                    ExprKind::MemberAccess { member, .. } => Some(&member.name),
+                                    ExprKind::MemberAccess(bx_member_access2) => { let member = &bx_member_access2.member; Some(&member.name) },
                                     _ => None,
                                 };
                                 leaf.is_some_and(|n| {
@@ -643,15 +651,10 @@ impl<'a> BytecodeCompiler<'a> {
                 | "$feof"
                 | "$fgetc" => false,
                 _ => true,
-            },
-            ExprKind::Call { func, .. } => {
-                let ExprKind::Ident(h) = &func.kind else {
-                    return true;
-                };
-                if h.path.len() != 1 || !h.path[0].selects.is_empty() {
-                    return true;
-                }
-                let Some(name) = self.scoped_callee_name(h.path[0].name.name.clone()) else {
+            } },
+            ExprKind::Call(bx_call3) => {let func = &bx_call3.func;
+                // §26.3: `P::name` resolves as the inliner resolves it.
+                let Some(name) = self.resolve_sra_callee(func) else {
                     return true;
                 };
                 // §13.4.1: a call has its declared return type.

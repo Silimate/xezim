@@ -16,7 +16,7 @@ impl<'a> BytecodeCompiler<'a> {
         self.pkg_enum_consts
             .get(&key)
             .or_else(|| self.pkg_enum_consts_ref.and_then(|m| m.get(&key)))
-            .map(|&(val, width)| Value::from_u64(val, width.max(1)))
+            .cloned()
     }
 
     pub(super) fn lookup_signal_id(&self, hier: &HierarchicalIdentifier) -> Option<usize> {
@@ -183,14 +183,11 @@ impl<'a> BytecodeCompiler<'a> {
     /// else one P imports (an explicit import, or the one wildcard import
     /// that supplies it), ahead of a same-named one of the design (the
     /// interpreter's `resolve_hier_name` order): its qualified key. Inside
-    /// an inlined callee P is the callee's package, and a callee declared
-    /// outside a package resolves as before.
+    /// an inlined callee P is the callee's package, also when the caller is
+    /// module code, and a callee declared outside a package resolves as
+    /// before.
     pub(super) fn own_pkg_key(&self, hier: &HierarchicalIdentifier) -> Option<String> {
-        let (method_pkg, params) = self.method_pkg.as_ref()?;
-        let pkg = match self.inline_pkg_stack.last() {
-            Some(callee_pkg) => callee_pkg.as_deref()?,
-            None => method_pkg.as_str(),
-        };
+        let (pkg, params) = self.own_pkg_scope()?;
         let [seg] = hier.path.as_slice() else {
             return None;
         };
@@ -251,18 +248,21 @@ impl<'a> BytecodeCompiler<'a> {
     }
 
     /// §26.3: the package that declares the subroutine `name` being inlined
-    /// into package code (`None` outside package code, or for a subroutine
-    /// declared outside a package): `P` of a `P::name` call, else the package
-    /// whose `P::name` entry is this very declaration.
+    /// (`None` for a subroutine declared outside a package): `P` of a
+    /// `P::name` call, else the package whose `P::name` entry is this very
+    /// declaration (a bare call in package code). A bare call in module code
+    /// outside any package callee keeps `None`.
     pub(super) fn inlined_callee_pkg(
         &self,
         name: &str,
         span: crate::ast::Span,
         task: bool,
     ) -> Option<String> {
-        self.method_pkg.as_ref()?;
         if let Some((pkg, _)) = name.rsplit_once("::") {
             return Some(pkg.to_string());
+        }
+        if self.method_pkg.is_none() && !self.inline_pkg_stack.iter().any(Option::is_some) {
+            return None;
         }
         let suffix = format!("::{name}");
         let owner = |k: &String| k.strip_suffix(suffix.as_str()).map(str::to_string);
@@ -279,10 +279,27 @@ impl<'a> BytecodeCompiler<'a> {
         }
     }
 
+    /// §26.3: the package whose names a bare name in the code being
+    /// compiled resolves in first, and the table holding its `pkg::name`
+    /// parameters: the innermost inlined callee's package, else the package
+    /// of the method-mode body. `None` in module code and in a callee
+    /// declared outside a package.
+    fn own_pkg_scope(&self) -> Option<(&str, &'a HashMap<String, Value>)> {
+        let params = match &self.method_pkg {
+            Some((_, params)) => *params,
+            None => self.params?,
+        };
+        let pkg = match self.inline_pkg_stack.last() {
+            Some(callee_pkg) => callee_pkg.as_deref()?,
+            None => self.method_pkg.as_ref()?.0.as_str(),
+        };
+        Some((pkg, params))
+    }
+
     /// `own_pkg_key` when it names a parameter: its key and value.
     fn own_pkg_param(&self, hier: &HierarchicalIdentifier) -> Option<(String, &'a Value)> {
         let key = self.own_pkg_key(hier)?;
-        let (_, params) = self.method_pkg.as_ref()?;
+        let (_, params) = self.own_pkg_scope()?;
         let value = params.get(key.as_str())?;
         Some((key, value))
     }
@@ -290,13 +307,15 @@ impl<'a> BytecodeCompiler<'a> {
     /// `e` with its root spelled `P::name` when `own_pkg_key` answers it, so
     /// a select or member of the parameter takes the qualified name's shape.
     pub(super) fn own_pkg_qualified(&self, e: &Expression) -> Option<Expression> {
-        self.method_pkg.as_ref()?;
+        self.own_pkg_scope()?;
         let mut root = e;
-        while let ExprKind::Index { expr, .. }
-        | ExprKind::RangeSelect { expr, .. }
-        | ExprKind::MemberAccess { expr, .. } = &root.kind
-        {
-            root = &**expr;
+        loop {
+            match &root.kind {
+                ExprKind::Index { expr, .. } => root = expr,
+                ExprKind::RangeSelect(__z) => root = &__z.expr,
+                ExprKind::MemberAccess(__z) => root = &__z.expr,
+                _ => break,
+            }
         }
         let ExprKind::Ident(h) = &root.kind else {
             return None;
@@ -306,9 +325,9 @@ impl<'a> BytecodeCompiler<'a> {
         let mut root = &mut q;
         loop {
             root = match &mut root.kind {
-                ExprKind::Index { expr, .. }
-                | ExprKind::RangeSelect { expr, .. }
-                | ExprKind::MemberAccess { expr, .. } => &mut **expr,
+                ExprKind::Index { expr, .. } => { &mut **expr },
+            ExprKind::RangeSelect(bx_range_select) => { let expr = &mut bx_range_select.expr; &mut **expr },
+            ExprKind::MemberAccess(bx_member_access) => { let expr = &mut bx_member_access.expr; &mut **expr },
                 ExprKind::Ident(h) => {
                     h.path[0].name.name = key;
                     h.cached_signal_id = crate::ast::cache::SignalCache::new(None);

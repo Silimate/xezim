@@ -11,6 +11,8 @@
 //! plain `mod x;` beside itself, not into `tests/<group>/`. To add a test,
 //! drop the file in this group's directory and add one entry here.
 
+#[path = "misc/control_socket.rs"]
+mod control_socket;
 #[path = "misc/always_process_identity.rs"]
 mod always_process_identity;
 #[path = "misc/process_kill_finished.rs"]
@@ -129,6 +131,8 @@ mod elaboration_runaway_guards;
 mod escaped_identifier_matches_nonescaped;
 #[path = "misc/event_argument.rs"]
 mod event_argument;
+#[path = "misc/loop_runs_past_ten_million.rs"]
+mod loop_runs_past_ten_million;
 #[path = "misc/for_loop_var_declaration.rs"]
 mod for_loop_var_declaration;
 #[path = "misc/force_assign_override_restore.rs"]
@@ -193,6 +197,8 @@ mod ivtest_round55_pins;
 mod ivtest_tail2_cluster;
 #[path = "misc/ivtest_tail_cluster.rs"]
 mod ivtest_tail_cluster;
+#[path = "misc/language_mode.rs"]
+mod language_mode;
 #[path = "misc/library_flags.rs"]
 mod library_flags;
 #[path = "misc/local_name_geometry_leak_916.rs"]
@@ -225,6 +231,8 @@ mod method_call_chaining;
 mod min_typ_max_delays;
 #[path = "misc/monitor_on_change.rs"]
 mod monitor_on_change;
+#[path = "misc/monitor_large_array_perf.rs"]
+mod monitor_large_array_perf;
 #[path = "misc/monitor_percent_m_scope.rs"]
 mod monitor_percent_m_scope;
 #[path = "misc/named_block_hierarchical_name.rs"]
@@ -579,6 +587,8 @@ mod x_propagation_assertions;
 mod zero_width_select_unselected_generate;
 #[path = "misc/let_declaration_scopes.rs"]
 mod let_declaration_scopes;
+#[path = "misc/let_mintypmax_delay.rs"]
+mod let_mintypmax_delay;
 #[path = "misc/constraint_inside_wrap.rs"]
 mod constraint_inside_wrap;
 #[path = "misc/loop_var_scope_lint.rs"]
@@ -789,3 +799,8 @@ mod relax_untyped_output_port;
 mod relax_wildcard_import_conflict;
 #[path = "misc/release_lock.rs"]
 mod release_lock;
+#[path = "misc/lifetime_virtual_interface.rs"]
+mod lifetime_virtual_interface;
+
+#[path = "misc/non_ascii_source.rs"]
+mod non_ascii_source;

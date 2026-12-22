@@ -275,6 +275,12 @@ fn design_cache_key_for(
     hash.text("omitted-port-warning-constant-inside-v1");
     // Discard entries that may have been built with unkeyed power intent.
     hash.text("upf-cache-exclusion-v1");
+    // §8.10: the static-method lint runs only on a cache miss, and it now
+    // scopes foreach/for-init loop variables (and scans case patterns), so
+    // it rejects some designs an older entry accepted — re-lint them.
+    hash.text("static-method-loop-shadow-lint-v1");
+    // §21.2.1.3: prepared bytecode's `$sformatf` segments carry a zero-pad flag.
+    hash.text("format-template-zero-pad-v1");
     hash.text(env!("CARGO_PKG_VERSION"));
     hash.text(&config.semantic_salt);
     hash.bytes(&xezim_core::elaborate::max_packed_width().to_le_bytes());
@@ -285,17 +291,33 @@ fn design_cache_key_for(
     hash.bytes(&[xezim_core::elaborate::vpi_net_drivers() as u8]);
     // Prepared gate entries bake in the structural delay mode.
     hash.bytes(&[compiler::simulator::delay_mode()]);
+    // ...and whether a self-latching `always` block runs a second time.
+    hash.bytes(&[compiler::simulator::always_rerun_late_inputs() as u8]);
     // A run that downgraded driver conflicts to warnings must not serve one
     // that reports them as errors.
     hash.bytes(&[xezim_core::elaborate::relax_driver_conflicts() as u8]);
     // §6.21: the accepted initializer's lifetime changes elaboration.
     hash.bytes(&[xezim_core::elaborate::relax_implicit_static() as u8]);
     hash.bytes(&[xezim_core::elaborate::verilog_2005_initializers() as u8]);
+    // §21.2.1.3: prepared `$sformatf` templates carry the leading-zero
+    // flag, and `--relax-format-zero-pad` decides whether a decimal
+    // zero-fills or space-pads — a cached design must not serve the
+    // other mode.
+    hash.bytes(&[compiler::simulator::relax_format_zero_pad() as u8]);
     // An opt-in relaxation or keyword set accepts other source.
     for f in relax_flags() {
         hash.bytes(&[f.get() as u8]);
     }
     hash.bytes(&[sv_parser::lexer::scanner::default_keywords_key()]);
+    // A `.v` file is read with the Verilog-2005 keyword set and a `.sv`
+    // file as SystemVerilog (§22.14); the source paths hashed below carry
+    // the extensions (library dependency paths and preprocessed
+    // `include` text are hashed below too), this byte carries a forced
+    // `-sv`/`--v2001` mode, and `default_keywords_key` above carries an
+    // explicit `--keywords` choice. The text invalidates entries cached
+    // before the per-file mode (v2: the `.v` default is 1364-2005).
+    hash.text("per-file-language-mode-v2");
+    hash.bytes(&[sv_parser::lexer::scanner::language_mode_override_key()]);
     // The macros a `-v`/`-y` library file starts from select its `ifdef`
     // branches and expand its macro uses.
     hash.bytes(&[macro_carry as u8]);
@@ -683,13 +705,13 @@ const ELAB_CONST_SYSFUNCS: &[&str] = &[
 fn contains_simtime_syscall(e: &ast::expr::Expression) -> bool {
     let mut found = false;
     type_lint::visit_expr(e, &mut |e| {
-        if let ast::expr::ExprKind::SystemCall { name, .. } = &e.kind
-            && !ELAB_CONST_SYSFUNCS.contains(&name.as_str())
+        if let ast::expr::ExprKind::SystemCall(bx_system_call) = &e.kind
+            && !ELAB_CONST_SYSFUNCS.contains(&bx_system_call.name.as_str())
             && !matches!(
-                name.as_str(),
+                bx_system_call.name.as_str(),
                 "$__xz_named_cast" | "$__xz_type_cast" | "$__xz_size_cast"
             )
-        {
+        {let _name = &bx_system_call.name;
             found = true;
         }
     });
@@ -741,13 +763,13 @@ fn elab_classifies_const(
             parts.iter().all(|p| elab_classifies_const(p, elab, scope))
         }
         ExprKind::Paren(inner) => elab_classifies_const(inner, elab, scope),
-        ExprKind::MemberAccess { expr, member } => {
+        ExprKind::MemberAccess(bx_member_access) => {let (expr, member) = (&bx_member_access.expr, &bx_member_access.member);
             elab_classifies_const(expr, elab, scope) || has_param(&member.name)
         }
         ExprKind::Index { expr, index } => {
             elab_classifies_const(expr, elab, scope) && elab_classifies_const(index, elab, scope)
         }
-        ExprKind::SystemCall { args, .. } => {
+        ExprKind::SystemCall(bx_system_call1) => {let args = &bx_system_call1.args;
             args.iter().all(|a| elab_classifies_const(a, elab, scope))
         }
         _ => false,
@@ -757,7 +779,7 @@ fn elab_classifies_const(
 fn make_bare_ident(name: &str, span: ast::Span) -> ast::expr::Expression {
     use ast::expr::{ExprKind, Expression, HierPathSegment, HierarchicalIdentifier};
     Expression::new(
-        ExprKind::Ident(HierarchicalIdentifier {
+        ExprKind::Ident(Box::new(HierarchicalIdentifier {
             root: None,
             module_scoped: false,
             path: vec![HierPathSegment {
@@ -771,7 +793,7 @@ fn make_bare_ident(name: &str, span: ast::Span) -> ast::expr::Expression {
             cached_signal_id: crate::ast::cache::SignalCache::new(None),
             cached_resolved_name: crate::ast::cache::NameCache::new(),
             bound: crate::ast::binding::Bound::UNSET,
-        }),
+        })),
         span,
     )
 }
@@ -1037,10 +1059,10 @@ pub fn defer_static_syscall_inits(
         let mut bindings = xezim_core::hasher::HashMap::default();
         let qualify = |name: &ast::Identifier| {
             ast::expr::Expression::new(
-                ast::expr::ExprKind::MemberAccess {
+                ast::expr::ExprKind::MemberAccess(Box::new(ast::expr::MemberAccessData {
                     expr: Box::new(make_bare_ident(&p.name.name, name.span)),
                     member: name.clone(),
-                },
+                })),
                 name.span,
             )
         };
@@ -1207,7 +1229,8 @@ fn reinstall_ooc_constraint_bodies(
     for (i, source) in sources.iter().enumerate() {
         let path = source_paths.get(i).map(std::path::PathBuf::from);
         let pre = pp.preprocess_file(source, path.as_deref());
-        let tokens = lexer::Lexer::new(&pre).tokenize();
+        let tokens =
+            lexer::Lexer::new_for_file(&pre, source_paths.get(i).map(String::as_str)).tokenize();
         let mut parser = sv_parser::parse::Parser::new(tokens);
         let src_ast = parser.parse_source_text();
         drop(parser);

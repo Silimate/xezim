@@ -236,7 +236,7 @@ impl Simulator {
         // `first`, `last` and `num` do not read the receiver, but a call in
         // it still runs.
         if matches!(m, "first" | "last" | "num")
-            && (matches!(recv.kind, ExprKind::Call { .. }) || Self::chain_has_call_base(recv))
+            && (matches!(recv.kind, ExprKind::Call(_)) || Self::chain_has_call_base(recv))
         {
             let _ = self.eval_expr(recv);
         }
@@ -342,6 +342,59 @@ impl Simulator {
         // The scopes that have parameters now include the constant's.
         self.decl_param_scope_cache.get_mut().note_param(name);
         self.set_signal_value_by_name(name, v);
+    }
+
+    /// §6.19: declare an enum's constants where its type is written.
+    /// A type reference names an existing declaration and introduces no
+    /// members. An inline struct or union can itself declare member enums.
+    pub(super) fn register_local_enum_members(&mut self, dt: &DataType) -> Option<Vec<(String, u64)>> {
+        if let DataType::Struct(su) = dt {
+            for member in &su.members {
+                self.register_local_enum_members(&member.data_type);
+            }
+        }
+        let DataType::Enum(et) = dt else {
+            return None;
+        };
+        let width = et
+            .base_type
+            .as_ref()
+            .map(|base| {
+                super::elaborate::resolve_type_width(
+                    base,
+                    Some(&self.module.parameters),
+                    Some(&self.module.typedefs),
+                )
+            })
+            .unwrap_or(32)
+            .max(1);
+        let signed = super::elaborate::is_type_signed_resolved(dt, &self.module.typedef_types);
+        let one = Value::from_u64(1, width);
+        let mut next = Value::zero(width);
+        let mut ordered = Vec::new();
+        for member in &et.members {
+            if let Some(init) = &member.init {
+                next = self.eval_expr(init).resize(width);
+            }
+            let names = if let Some((lo, hi)) = &member.range {
+                let lo = self.eval_expr(lo).to_i64().unwrap_or(0);
+                let hi = self.eval_expr(hi).to_i64().unwrap_or(lo);
+                if lo <= hi {
+                    (lo..=hi).map(|i| format!("{}{}", member.name.name, i)).collect()
+                } else {
+                    (hi..=lo).rev().map(|i| format!("{}{}", member.name.name, i)).collect()
+                }
+            } else {
+                vec![member.name.name.clone()]
+            };
+            for name in names {
+                next.is_signed = signed;
+                self.declare_enum_constant(&name, next.clone());
+                ordered.push((name, next.to_u64().unwrap_or(0)));
+                next = next.add(&one).resize(width);
+            }
+        }
+        Some(ordered)
     }
 
     /// Whether the plain name `name` is a whole unpacked array, queue or
@@ -551,9 +604,9 @@ impl Simulator {
         }
         match &e.kind {
             ExprKind::Paren(inner) => self.receiver_decl_type(inner, depth + 1),
-            ExprKind::SystemCall { name, args }
-                if (name == "$__xz_named_cast" || name == "$__xz_type_cast") && args.len() == 2 =>
-            {
+            ExprKind::SystemCall(bx_system_call)
+                if (bx_system_call.name == "$__xz_named_cast" || bx_system_call.name == "$__xz_type_cast") && bx_system_call.args.len() == 2 =>
+            {let (_name, args) = (&bx_system_call.name, &bx_system_call.args);
                 let tn = self.named_cast_key(&args[0])?;
                 if !self.module.enum_members.contains_key(&tn)
                     && self.lookup_typedef_target(&tn).is_none()
@@ -570,18 +623,18 @@ impl Simulator {
                 let (dt, rank) = self.receiver_decl_type(expr, depth + 1)?;
                 Some((dt, rank.select()?))
             }
-            ExprKind::MemberAccess { expr, member } => {
+            ExprKind::MemberAccess(bx_member_access) => {let (expr, member) = (&bx_member_access.expr, &bx_member_access.member);
                 let (dt, rank) = self.receiver_decl_type(expr, depth + 1)?;
                 if !rank.is_element() {
                     return None;
                 }
                 self.member_decl(&dt, &member.name)
             }
-            ExprKind::Call { func, args } => {
+            ExprKind::Call(bx_call) => {let (func, args) = (&bx_call.func, &bx_call.args);
                 // §6.19.5: `first`, `last`, `next` and `prev` return a value
                 // of the receiver's own type.
                 let chained = match &func.kind {
-                    ExprKind::MemberAccess { expr, member } => {
+                    ExprKind::MemberAccess(bx_member_access1) => {let (expr, member) = (&bx_member_access1.expr, &bx_member_access1.member);
                         Some(((**expr).clone(), member.name.clone()))
                     }
                     ExprKind::Ident(h)

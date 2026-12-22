@@ -10,6 +10,16 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* An inlined package function reads its own package's variables and
+  parameters (§26.3, §23.9). A `pkg::f(i)` whose body reads `lim` used the
+  calling module's or instance's own `lim` when that scope declared one: in
+  a `for` loop, in a single call and in `always_comb`.
+* A package function's call has its declared return type (§13.4.1,
+  §11.8.2). `1000 / pkg::f(k)` with a `real` return divided as integers and
+  `a * 3 + pkg::f(k)` wrapped; its width, sign and a `string` return now come
+  from the declaration too. An inlined call's result has the return type's
+  sign: `return 8'(i * 13)` from a function returning an unsigned packed
+  struct was sign-extended in a wider sum.
 * A bare immediate assertion in a compiled block counts in its instance's
   `assertion_instances` entry again (§16.14.3). Upstream's `AssertImm`
   lowering tallied only the summed `assertions` entry.

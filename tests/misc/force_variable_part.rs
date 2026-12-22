@@ -1634,3 +1634,49 @@ endmodule
         ],
     );
 }
+
+/// §10.6.2: a force or release picks the bits it holds when it runs. An
+/// index that is a variable (`force a[i][0] = d;`), in an element of an
+/// array of more than one dimension, of an array of structs, of a whole
+/// element and of a member of a concatenation, is taken then: a later
+/// change of the index moves neither the force nor its release, which
+/// takes the value the index has when the release runs. The force used to
+/// follow the index. Values from the LRM: neither reference accepts such a
+/// target.
+#[test]
+fn force_and_release_take_their_indices_when_they_run() {
+    const SRC: &str = r#"
+// force targets whose indices are variables: the statement picks the bits
+module top;
+  typedef struct packed { logic [3:0] x, y; } s_t;
+  int i = 0, k = 1, j = 0; logic d = 0;
+  logic [3:0] a [0:1]; logic [3:0] b [0:1][0:1]; s_t s [0:1]; logic [7:0] v = 0; logic [3:0] e [0:1]; logic [3:0] c [0:1];
+  initial begin
+    a[0] = 4'hf; a[1] = 0; b[0][0] = 4'hf; b[0][1] = 4'hf; b[1][0] = 0; b[1][1] = 0; s[0] = 8'hff; s[1] = 0;
+    e[0] = 0; e[1] = 0; c[0] = 0; c[1] = 0;
+    #1 force a[i][0] = d; force b[i][k][1] = d; force s[i].x[3] = d; force v[k] = ~d; force e[j] = {4{d}};
+    force {c[i][3], c[k][0]} = {d, ~d};
+    #1 $display("T|1 %b %b %b %b %b %b %b %b %b", a[0], a[1], b[0][1], b[1][0], s[0], v, e[0], c[0], c[1]);
+    i = 1; k = 0; j = 1; #1 $display("T|2 %b %b %b %b %b %b %b %b %b", a[0], a[1], b[0][1], b[1][0], s[0], v, e[0], c[0], c[1]);
+    d = 1; #1 $display("T|3 %b %b %b %b %b %b %b %b %b %b %b", a[0], a[1], b[0][1], b[1][0], s[0], s[1], v, e[0], e[1], c[0], c[1]);
+    // the index of a release is taken when the release runs
+    release a[i][0]; release e[j]; release {c[i][3], c[k][0]}; d = 0;
+    #1 $display("T|4 %b %b %b %b %b %b", a[0], a[1], e[0], e[1], c[0], c[1]);
+    i = 0; k = 1; j = 0; release a[i][0]; release b[i][k][1]; release s[i].x[3]; release v[k]; release e[j]; release {c[i][3], c[k][0]};
+    d = 1; a[0] = 4'h5; e[0] = 4'h6; c[0] = 4'h7; c[1] = 4'h8;
+    #1 $display("T|5 %b %b %b %b %b %b %b", a[0], b[0][1], s[0], v, e[0], c[0], c[1]);
+    $finish;
+  end
+endmodule
+"#;
+    check(
+        SRC,
+        &[
+            "T|1 1110 0000 1101 0000 01111111 00000010 0000 0000 0001",
+            "T|2 1110 0000 1101 0000 01111111 00000010 0000 0000 0001",
+            "T|3 1111 0000 1111 0000 11111111 00000000 00000000 1111 0000 1000 0000",
+            "T|4 1110 0000 0000 0000 0000 0001",
+            "T|5 0101 1101 01111111 00000010 0110 0111 1000",
+        ],
+    );
+}

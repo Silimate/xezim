@@ -64,7 +64,11 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   type (`function bit [1:0][7:0] f`), and an element of a local array of a
   2-state type (`bit [7:0] ba [4]`), hold no x or z: storing x or z bits
   stores 0 (§6.11.1, §7.2.1, §13.4.1). The result kept them, as did a
-  function's array at any index and a block's array at a constant one.
+  function's array at any index and a block's array at a constant one. So
+  does an array of a 2-state packed struct, packed array or enum declared
+  in a block, an inlined task or a class method, and a read of one at an
+  x, z or out-of-range index gives 0 (§7.4.6); it kept x and z at any
+  index and read x.
 * A 2-state packed array or packed struct (`bit [3:0][3:0][7:0] b`, a
   packed struct of `bit` members) declared in, or passed to, a compiled
   function holds no x or z: `b = t` with an x in `t`, an initializer, and

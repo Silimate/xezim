@@ -2363,7 +2363,12 @@ impl<'a> BytecodeCompiler<'a> {
                                 self.emit_local_fit(v);
                                 self.emit(Insn::Move(dst, v));
                             } else if bank.element.is_none() {
-                                // §7.4: an enum or packed-struct element.
+                                // §6.11.1, §7.4: an enum, packed-struct or
+                                // packed-array element; a 2-state one drops
+                                // x and z.
+                                if bank.two_state {
+                                    self.emit(Insn::DropXz(dst));
+                                }
                                 self.emit_elem_sign(dst, bank.signed);
                             }
                             return true;

@@ -529,6 +529,10 @@ struct LocalArrayBank {
     /// kind (an enum, a packed struct); None for a real, string or unknown
     /// element type.
     signed: Option<bool>,
+    /// §6.11.1, §7.4.6: an element type with no `element` kind is 2-state
+    /// (an enum, packed struct or packed array of `bit` or `int`): a store
+    /// drops x and z, and a read at an invalid index gives 0.
+    two_state: bool,
 }
 
 /// A member of a packed-struct formal that an inlined body reads as a slice

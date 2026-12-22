@@ -300,6 +300,7 @@ thread_local! {}
 // §7.4, §7.4.6: local array elements keep their sign; a 2-state one reads 0 out of range.
 // §6.19, §7.2.1, §7.4: enum, signed-struct and block-declared array elements keep their sign.
 // §6.11.1: a reused register drops the 2-state mark of the local it held.
+// §6.11.1, §7.4.6: a block's array of a 2-state struct or enum holds no x or z.
 const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_31e8;
 
 /// Rows of `Simulator::elem_struct_memo`: object class -> member -> (the
@@ -752,6 +753,7 @@ macro_rules! write_sig {
 // §7.4, §7.4.6: local array elements keep their sign; a 2-state one reads 0 out of range.
 // §6.19, §7.2.1, §7.4: enum, signed-struct and block-declared array elements keep their sign.
 // §6.11.1: a reused register drops the 2-state mark of the local it held.
+// §6.11.1, §7.4.6: a block's array of a 2-state struct or enum holds no x or z.
 const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMB138";
 
 // Register the actual names written to each table, including dynamically

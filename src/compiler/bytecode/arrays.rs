@@ -396,9 +396,15 @@ impl<'a> BytecodeCompiler<'a> {
                 v
             }
             None => {
-                let mut x = Value::new(bank.width.max(1));
-                x.is_signed = bank.signed.unwrap_or(false);
-                x
+                // §7.4.6: a 2-state element reads 0, a 4-state one x.
+                let w = bank.width.max(1);
+                let mut v = if bank.two_state {
+                    Value::zero(w)
+                } else {
+                    Value::new(w)
+                };
+                v.is_signed = bank.signed.unwrap_or(false);
+                v
             }
         };
         self.emit(Insn::LoadConst(out, Box::new(default)));
@@ -428,6 +434,10 @@ impl<'a> BytecodeCompiler<'a> {
                 self.local_kinds.insert(v, kind);
                 self.emit_local_fit(v);
             } else {
+                if bank.two_state {
+                    // §6.11.1: an element of a 2-state type drops x and z.
+                    self.emit(Insn::DropXz(v));
+                }
                 self.emit_elem_sign(v, bank.signed);
             }
         }

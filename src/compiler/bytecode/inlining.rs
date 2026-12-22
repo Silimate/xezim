@@ -2533,6 +2533,12 @@ impl<'a> BytecodeCompiler<'a> {
                 Some(_) => None,
                 None => self.elem_type_signedness(data_type, None),
             };
+            // §6.11.1: such an element of a 2-state type holds no x or z,
+            // as a function's array element does (`bind_local_array`).
+            let two_state = element.is_none()
+                && self.typedef_types.is_some_and(|types| {
+                    crate::compiler::elaborate::is_type_two_state_resolved(data_type, types)
+                });
             let base = self.next_reg;
             for _ in 0..len {
                 let slot = self.alloc_reg();
@@ -2556,6 +2562,7 @@ impl<'a> BytecodeCompiler<'a> {
                     descending,
                     element,
                     signed,
+                    two_state,
                 },
             );
             return true;

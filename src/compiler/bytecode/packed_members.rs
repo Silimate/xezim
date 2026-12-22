@@ -1151,6 +1151,57 @@ impl<'a> BytecodeCompiler<'a> {
         }
     }
 
+    /// §7.4.1, §11.5.1: `emit_packed_slot_index` for the label `index`
+    /// computes at run time into `idx`, done at the index's own width or 32
+    /// bits, whichever is wider, with the bound it subtracts sign-extended to
+    /// that width. A fixed 32-bit bound read a negative one under a 64-bit
+    /// index as 2^32 less (`logic [-10:-3] v; longint i; v[i]`). Against a
+    /// negative bound the difference is taken at 64 bits, where no index
+    /// narrower than that wraps onto a bit of the vector. The caller keeps
+    /// off this path an index wider than 64 bits, and an unsigned 64-bit one
+    /// against a negative bound (`label_slot_fits`).
+    pub(super) fn emit_label_slot(
+        &mut self,
+        dim: (i64, i64),
+        index: &Expression,
+        idx: RegId,
+    ) -> RegId {
+        let iw = self.lrm_self_width(index);
+        let w = if dim.1 < 0 { 64 } else { iw.max(32) };
+        let idx = if iw < w {
+            let wide = self.alloc_reg();
+            self.emit(Insn::MoveResize(wide, idx, w));
+            wide
+        } else {
+            idx
+        };
+        let (l, r) = dim;
+        if l >= r && r == 0 {
+            return idx;
+        }
+        // Descending: `i - R`; ascending: `R - i` (label `R` is bit 0).
+        let k = self.alloc_reg();
+        let bits = (r as u64) & (u64::MAX >> (64 - w.min(64)));
+        self.emit(Insn::LoadConst(k, Box::new(Value::from_u64(bits, w))));
+        let out = self.alloc_reg();
+        self.emit(if l >= r {
+            Insn::Sub(out, idx, k)
+        } else {
+            Insn::Sub(out, k, idx)
+        });
+        out
+    }
+
+    /// Whether `emit_label_slot` maps the run-time label `index` exactly:
+    /// an index of 64 bits or fewer, signed when it is 64 bits wide and the
+    /// bound it is taken from is negative.
+    pub(super) fn label_slot_fits(&mut self, dim: (i64, i64), index: &Expression) -> bool {
+        match self.lrm_self_width(index) {
+            64 => dim.1 >= 0 || self.expr_signedness(index) == Some(true),
+            w => w < 64,
+        }
+    }
+
     /// Bit offset `slot * ew + bit` of bit `bit` of the `ew`-bit element in
     /// run-time slot `slot` (see `emit_packed_slot_index`).
     pub(super) fn emit_slot_bit(&mut self, slot: RegId, ew: u32, bit: u32) -> RegId {

@@ -676,6 +676,31 @@ impl<'a> BytecodeCompiler<'a> {
         dims.get(layers).copied()
     }
 
+    /// §7.4.1, §7.4.2: the packed range of the element `base` names when it
+    /// is one index into a 1-D unpacked array whose elements' labels need
+    /// mapping (`logic [0:7] q [4]; q[i]`), as `sel_base_dim` hands it out.
+    /// Selects of such an element compile only with that range.
+    pub(super) fn mapped_array_elem(&self, base: &Expression) -> Option<(i64, i64)> {
+        let ExprKind::Index { expr, .. } = &base.kind else {
+            return None;
+        };
+        let ExprKind::Ident(h) = &expr.kind else {
+            return None;
+        };
+        if self.formal_struct_member(expr).is_some() || self.lookup_array_name(h).is_none() {
+            return None;
+        }
+        self.sel_base_dim(base)
+    }
+
+    /// A constant label of a select of such an element, at its own width and
+    /// sign (§11.6.1). `None` when it does not fold, or lies 2^62 or more
+    /// from 0.
+    pub(super) fn elem_label(&self, e: &Expression) -> Option<i64> {
+        let c = i64::try_from(self.fold_self_index(e)?).ok()?;
+        (c.unsigned_abs() < 1 << 62).then_some(c)
+    }
+
     /// §7.4.3, §11.5.1: a part-select picks whole ELEMENTS of the declared
     /// dimension that follows the indices already applied — `a[1:0]` on
     /// `logic [3:0][7:0] a` is two 8-bit elements, and `a[0][5:0]` on

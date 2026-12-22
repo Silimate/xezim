@@ -177,25 +177,15 @@ fn release_counts(text: &str) -> (u64, u64) {
 fn release_with_no_override_active_skips_its_target() {
     let text = simulate(DESIGN, "idle");
     let lines: Vec<&str> = text.lines().filter(|l| l.starts_with("T| ")).collect();
-    // `release sn.lo` under a force of the whole struct: Icarus gives `sn=c9`
-    // (the member takes its driver's bits again); xezim keeps the forced
-    // `c4`, with or without the idle fast path, so only the line is checked.
-    assert!(
-        lines
-            .get(3)
-            .is_some_and(|l| l.starts_with("T| member released sn=")),
-        "{text}"
-    );
-    let mut checked = lines.clone();
-    if checked.len() > 3 {
-        checked.remove(3);
-    }
+    // `release sn.lo` under a force of the whole struct gives the member its
+    // driver's bits again and leaves `sn.hi` forced.
     assert_eq!(
-        checked,
+        lines,
         [
             "T| idle=10 n=3 v=5 sn=39 cq=4",
             "T| forced n=7 v=8",
             "T| released n=3 v=8",
+            "T| member released sn=c9",
             "T| struct released sn=39",
             "T| member forced sn=19",
             "T| struct released sn=39",

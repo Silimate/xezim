@@ -901,3 +901,37 @@ endmodule
         .and_then(|v| v.parse::<u64>().ok());
     assert_eq!(evals, Some(1000), "{text}");
 }
+
+/// §11.5.1: a constant-count loop's index needs no check where the loop
+/// stays inside the dimension (`pv[j][k]` for `j` 0 to 3 on `[3:0]`), and
+/// gets one where it does not: `pv[j][1]` for `j` 4 and 5 and `pv[1][j]`
+/// for `j` -2 and -1 read x. The in-range bits match Verilator 5.046.
+#[test]
+fn loop_indices_of_packed_elements_are_checked_only_past_the_dimension() {
+    let text = run(
+        r#"
+module top;
+  logic [3:0][7:0] pv; logic [7:0] a, b, c;
+  always_comb begin
+    a = 0;
+    for (int j = 0; j < 4; j++)
+      for (int k = 0; k < 8; k++) a[k] = a[k] ^ pv[j][k];
+    b = 0;
+    for (int j = 0; j < 6; j++) b[j] = pv[j][1];
+    c = 0;
+    for (int j = -2; j < 2; j++) c[j + 2] = pv[1][j];
+  end
+  initial begin
+    pv = 32'h5a3c_cdef;
+    #1 $display("L %b %b %b", a, b, c);
+  end
+endmodule
+"#,
+        ("XEZIM_PROFILE_TIMING", "1"),
+    );
+    assert!(
+        text.lines().any(|l| l == "L 01000100 00xx1001 000001xx"),
+        "{text}"
+    );
+    assert!(entry_hist(&text, "alwaysblk_c") > 0, "{text}");
+}

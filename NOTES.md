@@ -44,7 +44,9 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   variables or nested loops (§12.7.3); it held the key's spelling read as a
   number. The variable is local to its loop: a local, formal, property or
   module variable of the same name keeps its members, however the loop
-  ends. An element of `int m [uk_t][uk_t]` written at module scope is
+  ends. A loop whose body waits binds it too, in the process that runs it
+  (§9.4.3), and keeps the binding across a checkpoint; it bound no member,
+  so `k.a` read the outer variable's or x. An element of `int m [uk_t][uk_t]` written at module scope is
   stored, and so is one whose keys are calls (`m[f()][g()] = v`), each
   called once (§13.4.1). A static property so keyed names the same rows at
   module scope (`C::m[k]`) as in its class's methods, and its rows are

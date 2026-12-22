@@ -750,6 +750,48 @@ impl Simulator {
         true
     }
 
+    /// The names [`Self::bind_struct_loop_key`] sets for the key `canon` of
+    /// `arr`: the members of `var` and, inside a frame, its `<var>.` marker.
+    /// Empty when `arr` is not keyed by an unpacked struct.
+    pub(super) fn struct_loop_key_names(&self, arr: &str, var: &str, canon: &str) -> Vec<String> {
+        if !self.may_key_by_struct(arr) {
+            return Vec::new();
+        }
+        let Some(dt) = self.assoc_struct_key_type(arr) else {
+            return Vec::new();
+        };
+        let Some(key) = self.struct_key_from_canon(&dt, canon) else {
+            return Vec::new();
+        };
+        let mut leaves = Vec::new();
+        self.struct_key_leaves(var, &key, &dt, None, &mut leaves);
+        let mut names: Vec<String> = leaves.into_iter().map(|(n, _, _)| n).collect();
+        if !self.local_stack.is_empty() {
+            names.push(format!("{}.", var));
+        }
+        names
+    }
+
+    /// [`Self::bind_struct_loop_key`] for a `foreach` whose body blocks. Its
+    /// scope saved what the members hide (`BlockScopeSave::loop_vars`), and
+    /// the loop can outlast any synchronous loop running meanwhile, so the
+    /// binding records nothing in `fe_member_saves`.
+    pub(super) fn bind_blocking_struct_loop_key(
+        &mut self,
+        arr: &str,
+        var: &str,
+        canon: &str,
+    ) -> bool {
+        self.fe_member_saves.push(Vec::new());
+        let id = crate::ast::Identifier {
+            name: var.to_string(),
+            span: crate::ast::Span::dummy(),
+        };
+        let bound = self.bind_struct_loop_key(arr, &id, canon);
+        self.fe_member_saves.pop();
+        bound
+    }
+
     /// [`Self::bind_struct_loop_key`] for the key `key` of `arr`, whose
     /// unpacked-struct key type is `dt`.
     pub(super) fn bind_struct_loop_key_as(

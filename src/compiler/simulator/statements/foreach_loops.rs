@@ -2802,7 +2802,7 @@ impl Simulator {
                 return false;
             }
         }
-        let Some((keys, is_str, var_scope, _live, (kw, ks_sign))) =
+        let Some((keys, is_str, var_scope, _live, (kw, ks_sign), _)) =
             self.foreach_materialize_keys_1d(array, &[vars[0].clone()])
         else {
             return false;

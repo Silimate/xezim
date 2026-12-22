@@ -5314,9 +5314,10 @@ impl Simulator {
 
     /// Materialize the iteration keys for a SINGLE-loop-variable `foreach`
     /// (1-D fixed, dynamic, and associative arrays, e.g. `foreach (array[elem])`).
-    /// Returns `(keys, is_str, var_scope)` on
-    /// success — `var_scope` is the array's instance prefix for aliased loop
-    /// vars (submodule foreach). Returns `None` for multi-variable or
+    /// Returns `(keys, is_str, var_scope, live_size_name, key_type,
+    /// assoc_store)` on success — `var_scope` is the array's instance prefix
+    /// for aliased loop vars (submodule foreach), `assoc_store` the store of
+    /// an associative array. Returns `None` for multi-variable or
     /// unhandled shapes (caller falls back to the synchronous path).
     pub(super) fn foreach_materialize_keys_1d(
         &mut self,
@@ -5328,6 +5329,7 @@ impl Simulator {
         Option<String>,
         Option<String>,
         (u32, bool),
+        Option<String>,
     )> {
         if vars.len() != 1 {
             return None;
@@ -5337,7 +5339,7 @@ impl Simulator {
         // iterates its character indices `0 .. len-1` even when the body waits.
         if let Some(len) = self.foreach_string_len(array) {
             let keys: Vec<String> = (0..len).map(|i| i.to_string()).collect();
-            return Some((keys, false, None, None, (32, true)));
+            return Some((keys, false, None, None, (32, true), None));
         }
         // §12.7.3, §7.2 (#1816): a vector or fixed-array member of an unpacked
         // struct iterates its declared dimension in declared order.
@@ -5351,7 +5353,7 @@ impl Simulator {
                 keys.push(v.to_string());
                 idx += 1;
             }
-            return Some((keys, false, None, None, (32, true)));
+            return Some((keys, false, None, None, (32, true), None));
         }
         // §12.7.3: a selected collection row has its own iteration keys.
         if let Some(an) = self
@@ -5370,7 +5372,7 @@ impl Simulator {
                     keys.push(v.to_string());
                     idx += 1;
                 }
-                return Some((keys, false, None, None, (32, true)));
+                return Some((keys, false, None, None, (32, true), None));
             }
             let (keys, is_str) = self.array_iter_keys(&an);
             // A `.size`-shadowed collection (queue/dynamic) may shrink mid-
@@ -5381,7 +5383,8 @@ impl Simulator {
                 None
             };
             let kw = self.assoc_index_width_for(&an).unwrap_or((32, false));
-            return Some((keys, is_str, None, live, kw));
+            let store = self.is_associative_array(&an).then(|| an.clone());
+            return Some((keys, is_str, None, live, kw, store));
         }
         // Direct named array (fixed / dynamic / assoc array or queue).
         if let ExprKind::Ident(hier) = &array.kind {
@@ -5416,17 +5419,24 @@ impl Simulator {
             if self.string_signals.contains(&*name) && !self.is_collection_store(&name) {
                 let len = self.eval_expr(array).sv_string_bytes().len();
                 let keys: Vec<String> = (0..len).map(|i| i.to_string()).collect();
-                return Some((keys, false, var_scope, None, (32, true)));
+                return Some((keys, false, var_scope, None, (32, true), None));
             }
             if self.is_associative_array(&name) {
                 let (keys, is_str) = self.array_iter_keys(&name);
                 let kw = self.assoc_index_width_for(&name).unwrap_or((32, false));
-                return Some((keys, is_str, var_scope, None, kw));
+                return Some((keys, is_str, var_scope, None, kw, Some(name.to_string())));
             }
             if self.has_dynamic_array(&*name) {
                 let size = self.get_queue_size(&name);
                 let keys: Vec<String> = (0..size).map(|i| i.to_string()).collect();
-                return Some((keys, false, var_scope, Some(name.to_string()), (32, true)));
+                return Some((
+                    keys,
+                    false,
+                    var_scope,
+                    Some(name.to_string()),
+                    (32, true),
+                    None,
+                ));
             }
             if let Some((lo, hi, _)) = self.array_bounds_opt(&*name) {
                 let descending = self.is_descending_array(&*name);
@@ -5437,14 +5447,21 @@ impl Simulator {
                     keys.push(v.to_string());
                     idx += 1;
                 }
-                return Some((keys, false, var_scope, None, (32, true)));
+                return Some((keys, false, var_scope, None, (32, true), None));
             }
             // Queue / dynamic array surfaced via `.size` shadow only.
             let (keys, is_str) = self.array_iter_keys(&name);
             if keys.is_empty() {
                 return None;
             }
-            return Some((keys, is_str, var_scope, Some(name.to_string()), (32, true)));
+            return Some((
+                keys,
+                is_str,
+                var_scope,
+                Some(name.to_string()),
+                (32, true),
+                None,
+            ));
         }
         None
     }

@@ -76,7 +76,9 @@ use serde::ser::{SerializeSeq, Serializer};
 // §16.4: deferred reports retain their process and action scope.
 // §9.6.2: task frames and adopted forks retain their fork origins.
 // Downstream assertion counts and coverage state accompany upstream's scheduler state.
-const MAGIC: &[u8; 8] = b"XZCKPT\x00\x3b";
+// §12.7.3: BlockScopeSave::struct_key_arr, the struct-keyed store of a blocking-body foreach
+// (0x50: other open work takes 0x3c through 0x4f).
+const MAGIC: &[u8; 8] = b"XZCKPT\x00\x50";
 
 #[derive(Default)]
 struct Session {

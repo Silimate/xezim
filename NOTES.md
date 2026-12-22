@@ -130,9 +130,10 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   ascending and offset ranges; such a force was written once and taken by
   the next store. A member of an element of a packed array of packed
   structs (`force p[1].x = 3'h0;`), and a bit or part of the member, is held
-  too, alone and over a force of the element. An index that calls a
-  function (`force m[idx()] = e;`) is evaluated once, when the force or
-  release runs. A part-select partly outside the declared range (`force
+  too, alone and over a force of the element. An index (`force m[i] = e;`
+  or `force m[idx()] = e;`) is evaluated once, when the force or release
+  runs: a later change of `i` moves neither. A part-select partly outside
+  the declared range (`force
   v[9:6] = e;` for `logic [7:0] v`) holds only its bits inside the range, at
   the matching bits of `e`, and its release releases only those (§11.5.1);
   it was not held. A force of an input port net that shares its storage

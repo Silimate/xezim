@@ -940,11 +940,13 @@ impl Simulator {
         Some(((id, base, lo, n * ew), skip, count * ew))
     }
 
-    /// `lv` with each index that calls a function evaluated once, now, and
-    /// replaced by its value (`freeze_select_indices`, §10.6.2), or by an x
-    /// when it is x or z, in each member of a concatenation too; `None` when
-    /// no index needs it. An x or z index selects nothing (§11.5.1), which
-    /// `force_index_xz` then tells.
+    /// `lv` with each index that is not a literal evaluated once, now, and
+    /// replaced by its value (`freeze_select_indices`), or by an x when it
+    /// is x or z, in each member of a concatenation too; `None` when every
+    /// index is a literal. §10.6.2: the statement picks the bits it forces
+    /// or releases when it runs; a later change of a variable in an index
+    /// moves neither the force nor its release. An x or z index selects
+    /// nothing (§11.5.1), which `force_index_xz` then tells.
     pub(in crate::compiler::simulator) fn force_fixed_selects(
         &mut self,
         lv: &Expression,
@@ -963,11 +965,26 @@ impl Simulator {
                 .collect();
             return fixed.then(|| Expression::new(ExprKind::Concatenation(parts), lv.span));
         }
-        if Self::select_indices_plain(lv) {
+        let literal = |e: &Expression| matches!(e.kind, ExprKind::Number(_));
+        if Self::select_indices_all(lv, literal) {
             return None;
         }
         let mut bad = false;
-        Some(self.freeze_select_indices(lv, &mut bad))
+        Some(self.freeze_select_indices_but(lv, &mut bad, literal))
+    }
+
+    /// Whether `keep` accepts every index of the select target `lv`.
+    fn select_indices_all(lv: &Expression, keep: fn(&Expression) -> bool) -> bool {
+        match &lv.kind {
+            ExprKind::Index { expr, index } => keep(index) && Self::select_indices_all(expr, keep),
+            ExprKind::RangeSelect {
+                expr, left, right, ..
+            } => keep(left) && keep(right) && Self::select_indices_all(expr, keep),
+            ExprKind::MemberAccess { expr, .. } | ExprKind::Paren(expr) => {
+                Self::select_indices_all(expr, keep)
+            }
+            _ => true,
+        }
     }
 
     /// §11.5.1, §7.4.6: whether an index of the select `lv` is x or z: the

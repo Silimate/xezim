@@ -1586,3 +1586,51 @@ endmodule
 "#;
     check(SRC, &["T|1 567e 1e34 43ee 1eee eeee eeee 10ee 5a00"]);
 }
+
+/// §6.6.1, §10.6.2: a release of part of a net that nothing drives gives the
+/// released bits the net's undriven value, z or the pull of a tri0 or tri1,
+/// as a release of the whole net does; a variable keeps the forced value
+/// until its next store, and a driven net takes its driver's value. The
+/// released bits used to keep the forced value. Icarus gives the same
+/// values.
+#[test]
+fn released_bits_of_an_undriven_net_take_its_undriven_value() {
+    const SRC: &str = r#"
+// part releases of nets that nothing drives, and of driven ones
+module top;
+  wire [1:0] w; wire [3:0] n; tri0 [1:0] p0; tri1 [1:0] p1; wand [1:0] wa; uwire [1:0] uw;
+  logic [1:0] v = 2'b00; wire [1:0] dr; logic [1:0] ds = 2'b01; assign dr = ds;
+  wire [3:0] t; tri0 [3:0] t0; tri1 [3:0] t1;
+  initial begin
+    #1 force w = 2'b11; release w[0]; #1 $display("T|1 %b", w); release w; #1 $display("T|2 %b", w);
+    force n = 4'b1010; #1 release n[2:1]; #1 $display("T|3 %b", n); release n[3]; #1 $display("T|4 %b", n);
+    force p0 = 2'b11; force p1 = 2'b00; force wa = 2'b01; #1 release p0[1]; release p1[0]; release wa[0];
+    #1 $display("T|5 %b %b %b", p0, p1, wa);
+    force v = 2'b11; #1 release v[0]; #1 $display("T|6 %b", v);
+    force dr = 2'b10; #1 release dr[0]; #1 $display("T|7 %b", dr); ds = 2'b10; #1 $display("T|8 %b", dr);
+    release dr[1]; ds = 2'b01; #1 $display("T|9 %b", dr);
+    force uw = 2'b11; #1 release uw[1]; #1 $display("T|10 %b", uw);
+    force t[2:1] = 2'b10; force t0[0] = 1; force t1[3:2] = 0; #1 $display("T|11 %b %b %b", t, t0, t1);
+    release t[1]; release t0; release t1[2]; #1 $display("T|12 %b %b %b", t, t0, t1);
+    $finish;
+  end
+endmodule
+"#;
+    check(
+        SRC,
+        &[
+            "T|1 1z",
+            "T|2 zz",
+            "T|3 1zz0",
+            "T|4 zzz0",
+            "T|5 01 01 0z",
+            "T|6 11",
+            "T|7 11",
+            "T|8 10",
+            "T|9 01",
+            "T|10 z1",
+            "T|11 z10z 0001 0011",
+            "T|12 z1zz 0000 0111",
+        ],
+    );
+}

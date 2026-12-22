@@ -476,3 +476,58 @@ const STRUCT_KEY_EXPECTED: &[&str] = &[
 fn whole_struct_writes_under_a_struct_key_are_its_entry() {
     assert_eq!(t_lines(STRUCT_KEY_DESIGN), STRUCT_KEY_EXPECTED);
 }
+
+/// §7.8.5, §7.4.5: in a nested array whose second or later dimension is
+/// keyed by an unpacked struct (`s_t mu [int][uk_t]`, `s_t mk [uk_t][uk_t]`,
+/// `s_t m3 [int][int][uk_t]`), a row's element is named by the key, as the
+/// row's declared dimension types it: a struct written whole, a pattern, a
+/// member write, a read, a copied row and `delete`. The row's key was read
+/// as one vector, all X, so these writes were dropped. The lines are the
+/// reference simulator's.
+const ROW_STRUCT_KEY_DESIGN: &str = r#"
+typedef struct { int a; int b; } s_t;
+typedef struct { int k; int n; } uk_t;
+module top;
+  s_t v = '{7, 8}, r;
+  s_t mu [int][uk_t], mk [uk_t][uk_t], m3 [int][int][uk_t];
+  uk_t k1 = '{1, 2}, k2 = '{3, 4}, k3 = '{5, 6};
+  initial begin
+    mu[1][k1] = v;
+    $display("T|a %0d %0d %0d", mu[1].num(), mu[1][k1].a, mu[1].exists(k1));
+    mu[1][k2] = '{1, 2};
+    $display("T|b %0d %0d %0d", mu[1].num(), mu[1][k2].b, mu[1].exists(k2));
+    mu[1][k3].a = 4;
+    $display("T|c %0d %0d %0d", mu[1].num(), mu[1][k3].a, mu[1].exists(k3));
+    r = mu[1][k1];
+    $display("T|d %0d %0d", r.a, r.b);
+    mu[2] = mu[1];
+    $display("T|e %0d %0d", mu[2].num(), mu[2][k1].b);
+    mu[1].delete(k2);
+    $display("T|g %0d %0d %0d", mu[1].num(), mu[1].exists(k2), mu[2].num());
+    mk[k1][k2] = v;
+    mk[k1][k3] = '{5, 6};
+    mk[k2][k1].a = 3;
+    $display("T|h %0d %0d %0d %0d", mk.num(), mk[k1].num(), mk[k1][k2].b, mk[k1][k3].b);
+    m3[1][2][k1] = v;
+    m3[1][2][k2] = '{5, 6};
+    $display("T|i %0d %0d %0d", m3[1][2].num(), m3[1][2][k1].b, m3[1][2][k2].b);
+    $finish;
+  end
+endmodule
+"#;
+
+const ROW_STRUCT_KEY_EXPECTED: &[&str] = &[
+    "T|a 1 7 1",
+    "T|b 2 2 1",
+    "T|c 3 4 1",
+    "T|d 7 8",
+    "T|e 3 8",
+    "T|g 2 0 3",
+    "T|h 2 2 8 6",
+    "T|i 2 8 6",
+];
+
+#[test]
+fn rows_keyed_by_a_struct_name_their_elements_by_the_key() {
+    assert_eq!(t_lines(ROW_STRUCT_KEY_DESIGN), ROW_STRUCT_KEY_EXPECTED);
+}

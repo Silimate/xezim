@@ -115,3 +115,5 @@ mod struct_member_read_copies;
 
 #[path = "perf/formal_struct_elem_member.rs"]
 mod formal_struct_elem_member;
+#[path = "perf/formal_struct_elem_operands.rs"]
+mod formal_struct_elem_operands;

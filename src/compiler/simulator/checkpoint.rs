@@ -79,8 +79,8 @@ use serde::ser::{SerializeSeq, Serializer};
 // §10.6.2: PartialForce::variable (a part force of a variable). 0x3f: the
 // open branches before it take 0x3c through 0x3e.
 // §10.6.2, §23.3.3: PartialForce::stored (a port net a variable drives).
-// 0x41: other open work takes 0x3f and 0x40.
-const MAGIC: &[u8; 8] = b"XZCKPT\x00\x41";
+// 0x51: upstream main takes the numbers up to 0x45.
+const MAGIC: &[u8; 8] = b"XZCKPT\x00\x51";
 
 #[derive(Default)]
 struct Session {

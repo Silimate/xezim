@@ -971,7 +971,10 @@ impl Simulator {
                                 fitted = v;
                                 &fitted
                             }
-                            None => val,
+                            None => {
+                                fitted = self.fit_coll_store_elem(&base_name, val.clone());
+                                &fitted
+                            }
                         };
                         let changed = self.sig_get(&name).is_none_or(|p| *p != *val);
                         if changed {
@@ -1347,10 +1350,12 @@ impl Simulator {
                     let fitted = match self.fit_static_class_array_elem(&name, &elem_name, val) {
                         Some(v) => v,
                         None => {
+                            // §10.7: a class property's element takes its
+                            // declared width, sign and state count.
                             let mut fitted = if self.name_is_shortreal(&name) {
                                 Value::from_f64(val.to_f64() as f32 as f64)
                             } else {
-                                val.clone()
+                                self.fit_coll_store_elem(&name, val.clone())
                             };
                             if self.name_is_two_state(&name) && fitted.has_xz() {
                                 fitted = fitted.to_two_state();

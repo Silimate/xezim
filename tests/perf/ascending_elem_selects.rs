@@ -290,3 +290,59 @@ endmodule
         assert!(text.lines().any(|l| l == want), "missing {want:?}:\n{text}");
     }
 }
+
+/// §11.5.1, §11.6.1: a constant bit-select index is evaluated at its own
+/// width and sign and then names a label of the vector's range. Folded in
+/// 32 bits with no sign, `v[-3]` on `logic [-3:12] v` and `a[-3'd2]` on
+/// `logic [0:7] a` read x, `d[3'd6 + 3'd4]` read bit 10 of a byte (x), not
+/// bit 2, and `e[P6 + 3'd3]` read label 9 of `[8:1]`. A literal index went
+/// through the one-bit copy path, which read `d[3'sb111]` as `d[7]` and
+/// `d[33'h1_0000_0002]` as `d[2]`; both name no bit of `d` and read x. So
+/// do an x index and a label outside the range. The values match Icarus
+/// Verilog 13.0, which also takes `-3'd2` on an element of `[0:7]`.
+#[test]
+fn constant_bit_select_indices_take_their_own_width() {
+    let text = run(
+        r#"
+module top;
+  localparam logic [2:0] P6 = 3'd6;
+  localparam logic [3:0] PX = 4'bx;
+  logic [-3:12] v = 16'h89e0;
+  logic [7:0] d = 8'b1010_0110;
+  logic [0:7] a = 8'b1010_0110;
+  logic [8:1] e = 8'b1010_0110;
+  logic [0:7] m [0:1];
+  logic [-3:4] n [0:1];
+  wire r1 = v[-3];
+  wire r2 = v[12];
+  wire r3 = d[(3'd6 + 3'd4)];
+  wire r4 = a[-3'd2];
+  wire r5 = e[P6 + 3'd3];
+  wire r6 = d[PX];
+  wire r7 = d[8];
+  wire r8 = v[-4];
+  wire r9 = d[3'sb111];
+  wire r10 = d[33'h1_0000_0002];
+  wire r11 = m[1][-3'd2];
+  wire r12 = n[0][-3];
+  wire r13 = n[1][P6 + 3'd3];
+  logic p1, p2, p3, p4, p5, p6, p7, p8;
+  always_comb begin
+    p1 = v[-3]; p2 = d[(3'd6 + 3'd4)]; p3 = a[-3'd2]; p4 = e[P6 + 3'd3];
+    p5 = d[33'h1_0000_0002]; p6 = d[3'sb111]; p7 = m[1][-3'd2]; p8 = n[0][-3];
+  end
+  initial begin
+    m[0] = 8'b0; m[1] = 8'b0000_0010; n[0] = 8'b1000_0000; n[1] = 8'b0000_1000;
+    #1;
+    $display("b1 %b %b %b %b %b %b %b %b %b %b %b %b %b", r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13);
+    $display("b2 %b %b %b %b %b %b %b %b", p1, p2, p3, p4, p5, p6, p7, p8);
+  end
+endmodule
+"#,
+        ("XEZIM_PROFILE_TIMING", "1"),
+    );
+    for want in ["b1 1 0 1 1 0 x x x x x 1 1 1", "b2 1 1 1 0 x x 1 1"] {
+        assert!(text.lines().any(|l| l == want), "missing {want:?}:\n{text}");
+    }
+    assert_eq!(entry_hist(&text, "contassign_ast"), 0, "{text}");
+}

@@ -424,3 +424,17 @@ fn local_selects_out_of_range_select_nothing() {
         ],
     );
 }
+
+/// §11.4.3: a compiled function's local array keeps its element width when
+/// the range is a power of literals. `[2**3-1:0]` did not fold there, so the
+/// loop stored one bit of each element. Values match Verilator.
+#[test]
+fn local_array_elements_sized_by_a_literal_power() {
+    let src = "module top;
+  function automatic int last(); logic [2**3-1:0] l [8]; for (int i=0;i<8;i++) l[i]=i; return l[7]; endfunction
+  function automatic int sum(); logic [2**3-1:0] l [2**3]; for (int i=0;i<8;i++) l[i]=i; return l[7]+$size(l); endfunction
+  initial begin $display(\"%0d %0d\", last(), sum()); $finish; end
+endmodule";
+    let sim = simulate(src, 1_000).expect("simulate");
+    assert_eq!(sim.output[0].message, "7 15");
+}

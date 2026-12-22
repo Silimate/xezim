@@ -229,7 +229,8 @@ pub(crate) fn handle_flag(
         // set and a `.sv` file to SystemVerilog (§22.14); `-sv` forces
         // SystemVerilog for every file, `-v2001` forces Verilog-2001.
         // The last of the two given wins.
-        "-sv" => {
+        // silimate: `--sv` too, for the `--verilog-2005-initializers` rule below
+        "-sv" | "--sv" => {
             xezim::sv_parser::lexer::scanner::set_language_mode_override(Some(
                 xezim::sv_parser::lexer::LanguageMode::SystemVerilog,
             ));

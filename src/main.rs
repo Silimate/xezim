@@ -860,8 +860,6 @@ fn handle_relax_flag(flag: &str) -> bool {
         sv_parser::lexer::scanner::set_language_mode_override(Some(
             sv_parser::lexer::LanguageMode::SystemVerilog,
         ));
-        // silimate: as `-sv` does
-        xezim_core::elaborate::set_verilog_2005_initializers(false);
         return true;
     }
     if flag == "--v2001" || flag == "--verilog-2001" {

@@ -1050,3 +1050,41 @@ endmodule
         assert!(text.lines().any(|l| l == want), "missing {want:?}:\n{text}");
     }
 }
+
+/// §10.7: a nonblocking store into a part of a vector, or of an array
+/// element, extends a signed value whose sign bit is x or z by that bit, as
+/// Icarus Verilog 13.0 does. `t[13:6] <= s` and `m[1][j +: 8] <= s` with a
+/// 3-bit `s` of 3'bx01 wrote 00000x01 into the part, while the blocking
+/// `t[13:6] = s` wrote xxxxxx01.
+#[test]
+fn nonblocking_part_stores_extend_an_x_sign_bit() {
+    let text = run(
+        r#"
+module top;
+  logic clk = 0; int j = 3;
+  logic signed [2:0] sx = 3'bx01; logic [2:0] ux = 3'bz01;
+  logic [15:0] t1 = 0, t2 = 0, t3 = 0, t4 = 0; logic [0:15] t5 = 0; logic [15:0] m [0:3];
+  always @(posedge clk) t1[13:6] <= sx;
+  always @(posedge clk) t2[13:6] <= $signed(ux);
+  always @(posedge clk) t3[j +: 8] <= sx;
+  always @(posedge clk) t4[13:6] = sx;
+  always @(posedge clk) t5[2:9] <= sx;
+  always @(posedge clk) m[1][j +: 8] <= sx;
+  initial begin
+    m[1] = 0;
+    #1 clk = 1; #1;
+    $display("S %b %b %b", t1, t2, t3);
+    $display("S %b %b %b", t4, t5, m[1]);
+    $finish;
+  end
+endmodule
+"#,
+        ("XEZIM_JIT", "0"),
+    );
+    for want in [
+        "S 00xxxxxx01000000 00zzzzzz01000000 00000xxxxxx01000",
+        "S 00xxxxxx01000000 00xxxxxx01000000 00000xxxxxx01000",
+    ] {
+        assert!(text.lines().any(|l| l == want), "missing {want:?}:\n{text}");
+    }
+}

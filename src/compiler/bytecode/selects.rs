@@ -650,15 +650,74 @@ impl<'a> BytecodeCompiler<'a> {
         if layers == 0 {
             return dims.first().copied();
         }
-        // An element of an UNPACKED array keeps the interpreter path: writes
-        // to `arr[i][label]` do not map the label there (they land at
-        // `label * width`, while every read maps it), so compiling the read
-        // alone would pair a mapped read with an unmapped write. The plain
-        // packed bases below have no such gap.
-        if self.lookup_array_name(h).is_some() || self.is_multi_dim_array(h) {
+        if self.is_multi_dim_array(h) {
             return None;
         }
+        // §7.4.1, §7.4.2: one index into a 1-D unpacked array of plain
+        // vectors lands on an element, and the select applies to that
+        // element's one packed range (`logic [0:7] arr [4]; arr[i][2]`).
+        // Only a range whose labels need mapping is returned: a `[N-1:0]`
+        // element keeps the zero-based reading it always had. Stores into
+        // such elements stay on the interpreter (`sel_base_needs_ast`),
+        // which maps the label the same way.
+        if let Some(name) = self.lookup_array_name(h) {
+            let &[dim] = dims else {
+                return None;
+            };
+            let count = dim.0.abs_diff(dim.1) + 1;
+            let elem_w = self.arrays.get(&name)?.2;
+            let maps = dim.0 < dim.1 || dim.0.min(dim.1) != 0;
+            return (layers == 1
+                && maps
+                && count == u64::from(elem_w)
+                && self.packed_elem_width_of(h).is_none())
+            .then_some(dim);
+        }
         dims.get(layers).copied()
+    }
+
+    /// §7.4.1, §7.4.2: the packed range of the element `base` names when it
+    /// is one index into a 1-D unpacked array whose elements' labels need
+    /// mapping (`logic [0:7] q [4]; q[i]`), as `sel_base_dim` hands it out.
+    /// Selects of such an element compile only with that range.
+    pub(super) fn mapped_array_elem(&self, base: &Expression) -> Option<(i64, i64)> {
+        let ExprKind::Index { expr, .. } = &base.kind else {
+            return None;
+        };
+        let ExprKind::Ident(h) = &expr.kind else {
+            return None;
+        };
+        if self.formal_struct_member(expr).is_some() || self.lookup_array_name(h).is_none() {
+            return None;
+        }
+        self.sel_base_dim(base)
+    }
+
+    /// A constant label of a select of such an element, at its own width and
+    /// sign (§11.6.1). `None` when it does not fold, or lies 2^62 or more
+    /// from 0.
+    pub(super) fn elem_label(&self, e: &Expression) -> Option<i64> {
+        let c = i64::try_from(self.fold_self_index(e)?).ok()?;
+        (c.unsigned_abs() < 1 << 62).then_some(c)
+    }
+
+    /// §11.5.1: whether the run-time label `index` of a select of such an
+    /// element maps exactly into the select's slot. `BitSelect` reads a slot
+    /// past 2^32 as a lower bit and `RangeSelectW` reads its base as 32-bit
+    /// signed, so the slot has to be exact at 32 bits: the element has no
+    /// negative label and the index is 32 bits or narrower, and for a
+    /// part-select an unsigned 32-bit index is out too, since its base can
+    /// wrap to just past the element (`logic [0:7] m [2]; logic [31:0] k =
+    /// '1; m[0][k +: 2]` read label 0 as label 2^32).
+    pub(super) fn elem_slot_exact(
+        &mut self,
+        d: (i64, i64),
+        index: &Expression,
+        part: bool,
+    ) -> bool {
+        let w = self.lrm_self_width(index);
+        d.0.min(d.1) >= 0
+            && (w < 32 || w == 32 && (!part || self.expr_signedness(index) == Some(true)))
     }
 
     /// §7.4.3, §11.5.1: a part-select picks whole ELEMENTS of the declared

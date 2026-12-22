@@ -114,3 +114,7 @@ mod struct_operand_type_probe;
 mod struct_member_read_copies;
 #[path = "perf/ascending_inlined_selects.rs"]
 mod ascending_inlined_selects;
+#[path = "perf/ascending_elem_selects.rs"]
+mod ascending_elem_selects;
+#[path = "perf/ascending_select_stores.rs"]
+mod ascending_select_stores;

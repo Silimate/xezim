@@ -15,9 +15,45 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   is inlined into compiled code, with each select of those variables
   rewritten from range labels to bit positions (§7.4.1, §11.5.1, §13.4).
   Such calls ran on the AST interpreter.
+* A bit-select or part-select read of an element of an unpacked array
+  whose elements are declared with an ascending range, or one that does
+  not start at 0 (`logic [0:7] q [4]; assign b = q[i][2];`), compiles to
+  bytecode (§7.4.1, §7.4.2, §11.5.1). It ran on the AST interpreter.
+* A continuous assignment or a procedural store through a bit-select or a
+  constant part-select of a vector declared with an ascending range
+  (`logic [0:63] v; assign v[0:7] = a;`), or into a whole element of an
+  unpacked array of such vectors (`assign q[2] = d;`), compiles to
+  bytecode (§7.4.1, §11.5.1). It ran on the AST interpreter, which on a
+  core whose vectors are all `[0:N]` was most of the run.
 
 **Correctness**
 
+* The operands of `+`, `-` and `*` take the expression's width in compiled
+  code even when the target is narrower (§11.4.2, §11.6.1), so an x bit
+  above the target's width makes the result x: `{a, b} + c` into one bit
+  with `a = 3'bx10` is x. It was cut to the target first and read 0.
+* A narrow signed run-time bit-select index keeps its sign in compiled
+  code (§11.5.1): `v[s]` with a 6-bit `s` of -29 reads x. It read bit 35.
+* A bit-select of an element of an unpacked array is an unsigned operand
+  (§11.8.1): `q[i] + q[i][3]` of `logic signed [15:0] q [4]` zero-extends
+  `q[i]`. It sign-extended it.
+* A constant bit-select index takes its own width and sign in compiled
+  code before it names a label (§11.5.1, §11.6.1): `v[-3]` on
+  `logic [-3:12] v` reads the left bit and `d[3'd6 + 3'd4]` reads `d[2]`,
+  while `d[3'sb111]` and `d[33'h1_0000_0002]` name no bit and read x. They
+  read x, `d[10]`, `d[7]` and `d[2]`.
+* An inlined function's formal, local or result declared signed with a
+  range other than `[N-1:0]` (`logic signed [-2:5] z`) sign-extends in a
+  wider context (§6.8, §13.4). Its value was read unsigned.
+* A function whose `return` value selects a formal, local or result
+  declared with a range other than `[N-1:0]` is not inlined, so the
+  interpreter maps the label (§7.4.1, §13.4.1). Inlined, `return z[0]` of
+  `logic [0:7] z` read the bit at the other end.
+* The bounds of a constant part-select, and the width of an indexed one,
+  take their own width in every compiled store and read (§11.5.1, §11.6.1):
+  `v[3'd7:(3'd7 + 3'd2)]` is `v[7:1]`, and `v[1 +: (2'd3 + 2'd3)]` is two
+  bits wide. They were folded in 32 or 64 bits, so such a select read or
+  wrote other bits.
 * A bare immediate assertion in a compiled block counts in its instance's
   `assertion_instances` entry again (§16.14.3). Upstream's `AssertImm`
   lowering tallied only the summed `assertions` entry.

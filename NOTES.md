@@ -26,9 +26,17 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   another one, and a pattern into a static array of any class was lost.
   `P#(12)::q` and `C::s` reach a dynamic array or queue argument, which was
   empty. A copy between class arrays with different ranges pairs the elements
-  from the left bounds (§7.4.5, §7.6, §8.4, §8.9, §8.11, §8.13, §8.15, §8.25,
-  §10.7, §10.9.1, §11.4.5, §11.4.12, §11.5.1, §13.5, §15.4, §21.2.1.7,
-  §21.3.4, §21.6).
+  from the left bounds, in every dimension. A copy or pattern into a whole
+  static array was lost in a design with no object, and is not now. A store
+  through a module-level handle whose type is a typedef
+  (`typedef P #(12) P12; P12 h;`), or into a static array through the typedef
+  (`P12::s`), reaches the property; it went to a module variable with the
+  property's name, as did a nonblocking or part-select store through any
+  handle. A row pattern through a `ref` formal (`x[1] = '{1, 2}`) reaches a
+  class array, and so does a row of a three-dimensional array
+  (`h.p[0] = m[1][0]`) (§6.18, §7.4.5, §7.6, §8.4, §8.9, §8.11, §8.13, §8.15,
+  §8.23, §8.25, §10.4.2, §10.7, §10.9.1, §11.4.5, §11.4.12, §11.5.1, §13.5,
+  §15.4, §20.7, §21.2.1.7, §21.3.4, §21.6).
 * A bare immediate assertion in a compiled block counts in its instance's
   `assertion_instances` entry again (§16.14.3). Upstream's `AssertImm`
   lowering tallied only the summed `assertions` entry.

@@ -1698,6 +1698,7 @@ checkpoint_state!(
     growth_trace_next,
     has_method_cache,
     has_coll_rows,
+    has_static_class_arrays,
     has_extra_class_colls,
     has_modclass,
     heap,

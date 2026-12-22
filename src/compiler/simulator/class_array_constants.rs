@@ -1050,9 +1050,10 @@ impl Simulator {
         }
     }
 
-    /// §7.6, §8.9: record the direction of each dimension of the static array
-    /// `prop` of `class`, stored at `key` with the bounds `shape`: a copy, a
-    /// pattern and `%p` pair the elements from the left bounds.
+    /// §7.6, §8.9: record the declared bounds of the static array `prop` of
+    /// `class`, stored at `key` with the bounds `shape`: a copy, a pattern
+    /// and `%p` pair the elements from the left bounds. Bounds that name a
+    /// constant of the class are the active specialization's (§8.25).
     pub(super) fn register_static_decl_dims(
         &mut self,
         class: &str,
@@ -1060,24 +1061,31 @@ impl Simulator {
         key: &str,
         shape: &[(i64, i64)],
     ) {
-        let Some(declared) = self
-            .module
-            .classes
-            .get(class)
-            .and_then(|c| c.array_prop_decl_dims.get(prop))
+        let Some(cd) = self.module.classes.get(class) else {
+            return;
+        };
+        let recorded = cd.array_prop_decl_dims.get(prop).cloned();
+        let evaluated = cd.param_sized_props.get(prop).cloned().and_then(|dims| {
+            self.class_context_stack.push(Some(class.to_string()));
+            self.this_stack.push(None);
+            let bounds = self.eval_static_nd_bounds(&dims);
+            self.this_stack.pop();
+            self.class_context_stack.pop();
+            bounds
+        });
+        let fits = |d: &Vec<(i64, i64)>| {
+            d.len() == shape.len()
+                && d.iter()
+                    .zip(shape)
+                    .all(|(&(l, r), &(lo, hi))| (l.min(r), l.max(r)) == (lo, hi))
+        };
+        let Some(dims) = evaluated
+            .filter(fits)
+            .or(recorded.filter(fits))
             .filter(|d| d.iter().any(|&(l, r)| l > r))
         else {
             return;
         };
-        // The elaborator records the first dimension of a static array.
-        let dims: Vec<(i64, i64)> = shape
-            .iter()
-            .enumerate()
-            .map(|(i, &(lo, hi))| match declared.get(i) {
-                Some(&(l, r)) if l > r => (hi, lo),
-                _ => (lo, hi),
-            })
-            .collect();
         if dims[0].0 > dims[0].1 {
             class_metadata!(self.module.descending_arrays, insert(key.to_string()));
         }
@@ -1087,10 +1095,10 @@ impl Simulator {
         );
     }
 
-    /// §8.25: the shape of a multi-dimensional static array whose bounds name
-    /// class parameters, evaluated in the active specialization. None when a
-    /// bound is not a known positive constant.
-    pub(super) fn eval_static_nd_shape(
+    /// §8.25: the declared (left, right) bounds of a static array whose bounds
+    /// name class parameters, evaluated in the active specialization. None
+    /// when a bound is not a known constant or a size is not positive.
+    pub(super) fn eval_static_nd_bounds(
         &mut self,
         dims: &[crate::ast::types::UnpackedDimension],
     ) -> Option<Vec<(i64, i64)>> {
@@ -1103,8 +1111,7 @@ impl Simulator {
                     if l.has_xz() || r.has_xz() {
                         return None;
                     }
-                    let (l, r) = (l.to_i64()?, r.to_i64()?);
-                    Some((l.min(r), l.max(r)))
+                    Some((l.to_i64()?, r.to_i64()?))
                 }
                 UD::Expression { expr, .. } => {
                     let n = self.eval_expr(expr);

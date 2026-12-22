@@ -3342,6 +3342,44 @@ impl Simulator {
                 let sfx = self.nd_formal_suffixes(&store)?;
                 Some((store, sfx, true))
             }
+            // §7.4.5: a row two or more selects deep (`S::c[1][0]` of a
+            // three-dimensional array), next to a class array.
+            ExprKind::Index { expr, .. } if matches!(expr.kind, ExprKind::Index { .. }) => {
+                if self.no_class_objects() {
+                    return None;
+                }
+                let (base, selects) = Self::split_row_selects(e);
+                // Naming the store runs a call in the receiver or an index,
+                // and the caller may try another path, which runs it too.
+                if Self::recv_chain_call(&base).is_some() || Self::lvalue_has_incdec_index(e) {
+                    return None;
+                }
+                let named = match &base.kind {
+                    ExprKind::Ident(h) if !self.ident_shadowed_by_non_collection(h) => {
+                        self.resolve_hier_name(h).into_owned()
+                    }
+                    _ => String::new(),
+                };
+                let store = match self.class_nd_store(&base, &named) {
+                    Some(store) => store,
+                    None if !self.has_dynamic_array(&named) => named,
+                    None => return None,
+                };
+                let shape = self.array_nd_opt(&store)?.0.to_vec();
+                if selects.len() >= shape.len() {
+                    return None;
+                }
+                let mut row = store.clone();
+                for (select, &(lo, hi)) in selects.iter().zip(&shape) {
+                    let i = self.eval_expr(select).to_index()?;
+                    if !(lo.min(hi)..=lo.max(hi)).contains(&i) {
+                        return None;
+                    }
+                    row = Self::name_with_index(&row, i);
+                }
+                let suffixes = self.nd_ordered_suffixes(&store, &shape, selects.len());
+                Some((row, suffixes, true))
+            }
             ExprKind::Index { expr, index } => {
                 let name: String = match &expr.kind {
                     ExprKind::Ident(h) if h.path.iter().all(|s| s.selects.is_empty()) => {

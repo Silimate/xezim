@@ -89,6 +89,7 @@ pub mod env_vars;
 pub mod hier_ref_lint;
 pub mod intra_delay;
 pub mod should_fail_lint;
+pub mod static_array_bounds;
 pub mod type_lint;
 
 use xezim_core::elaborate;
@@ -275,6 +276,8 @@ fn design_cache_key_for(
     hash.text("omitted-port-warning-constant-inside-v1");
     // Discard entries that may have been built with unkeyed power intent.
     hash.text("upf-cache-exclusion-v1");
+    // §7.4.2, §8.9: a static class array records the direction of every dimension.
+    hash.text("static-class-array-declared-bounds-v1");
     hash.text(env!("CARGO_PKG_VERSION"));
     hash.text(&config.semantic_salt);
     hash.bytes(&xezim_core::elaborate::max_packed_width().to_le_bytes());
@@ -1676,6 +1679,7 @@ fn simulate_multi_inner(
         // were const-folded to garbage by elaboration — re-issue them as time-0
         // static-init assignments before the AST is dropped (issue #26).
         defer_static_syscall_inits(&definitions, &mut elab);
+        static_array_bounds::record_static_array_bounds(&definitions, &mut elab);
         phase("constraint bodies, lint, static inits");
 
         // Drop the parsed AST and scope trees before constructing runtime

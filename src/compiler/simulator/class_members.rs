@@ -97,9 +97,10 @@ impl Simulator {
     /// that specialization and the chain spelled `p::SQ[..]`, its selects
     /// already evaluated in the caller's scope, to be resolved with the
     /// specialization active. A typedef of a specialization (`typedef p#(3)
-    /// p3_t;`, `p3_t::SQ`) names it too (§6.18), a one-dimensional array
-    /// included: that chain comes back spelled `p#(3)::SQ[..]`, with no
-    /// specialization to activate. None for any other shape.
+    /// p3_t;`, `p3_t::SQ`) or of a class names it too (§6.18), a
+    /// one-dimensional array included: that chain comes back spelled
+    /// `p#(3)::SQ[..]` or `c::SQ[..]`, with no specialization to activate.
+    /// None for any other shape.
     pub(super) fn spec_static_nd_chain(
         &mut self,
         e: &Expression,
@@ -141,8 +142,24 @@ impl Simulator {
                     && !self.module.classes.contains_key(&h.path[0].name.name)
                     && !self.module.packages.contains(&h.path[0].name.name) =>
             {
-                let spec = self.resolve_typedef_spec(&h.path[0].name.name)?;
-                (spec, h.path[1].name.name.as_str(), true)
+                let (alias, member) = (&h.path[0].name.name, &h.path[1].name.name);
+                let spec = match self.resolve_typedef_spec(alias) {
+                    Some(spec) => spec,
+                    None => match self.class_alias_spec(alias)? {
+                        (_, Some(spec)) => spec,
+                        (class, None) => {
+                            self.static_fixed_key_in(&class, member)?;
+                            let mut path = h.clone();
+                            path.path[0].name.name = class;
+                            path.cached_signal_id = crate::ast::cache::SignalCache::new(None);
+                            path.cached_resolved_name = crate::ast::cache::NameCache::new();
+                            path.bound = crate::ast::binding::Bound::UNSET;
+                            let named = Expression::new(ExprKind::Ident(path), root.span);
+                            return Some((None, self.respell_spec_chain(e, root, named, false)));
+                        }
+                    },
+                };
+                (spec, member.as_str(), true)
             }
             _ => return None,
         };
@@ -542,6 +559,30 @@ impl Simulator {
         let key = self.static_fixed_key_in_spec(&spec.0, member, Some(&spec))?;
         self.ensure_spec_statics(&spec.0, &spec.1);
         Some(key)
+    }
+
+    /// `typedef_static_fixed_key` for a typedef that gives no parameters (see
+    /// `class_alias_spec`).
+    fn class_alias_static_key(&mut self, alias: &str, member: &str) -> Option<String> {
+        if !self.has_static_class_arrays {
+            return None;
+        }
+        match self.class_alias_spec(alias)? {
+            (_, Some(spec)) => self.typedef_static_fixed_key(spec, member),
+            (class, None) => self.static_fixed_key_in(&class, member),
+        }
+    }
+
+    /// §6.18, §8.25: the class `alias` names when it is a typedef that gives
+    /// no parameters: a plain class, or the default specialization of a
+    /// parameterized one (`typedef P #() PD;`), which comes with it.
+    fn class_alias_spec(&self, alias: &str) -> Option<(String, Option<(String, String)>)> {
+        let class = self.resolve_simple_typedef_class(alias)?;
+        if !self.class_is_parameterized(&class) {
+            return Some((class, None));
+        }
+        let sig = self.spec_sig_for_args(&class, None)?;
+        Some((class.clone(), Some((class, sig))))
     }
 
     /// §8.9, §8.15: the store key of the static array `super.member` names in
@@ -1762,7 +1803,13 @@ impl Simulator {
                 sim.eval_ident_handle(obj).unwrap_or(0)
             };
             if handle == 0 {
-                return None;
+                // §8.9: a static property needs no object, so a null handle
+                // names the store of the class it is declared with.
+                if !sim.has_static_class_arrays || obj == "this" || obj == "super" {
+                    return None;
+                }
+                let (class, spec) = sim.declared_class_own_spec(obj, None)?;
+                return sim.static_fixed_key_in_spec(&class, member, spec.as_ref());
             }
             if obj == "super"
                 && let Some(key) = sim.super_static_fixed_key(handle, member)
@@ -1805,6 +1852,10 @@ impl Simulator {
                             {
                                 return Some(k);
                             }
+                        } else if let Some(k) =
+                            self.class_alias_static_key(&bh.path[0].name.name, &member.name)
+                        {
+                            return Some(k);
                         }
                     }
                     // `ClassName::static_collection.first(ref k)` — when the
@@ -1983,6 +2034,10 @@ impl Simulator {
                         {
                             return Some(k);
                         }
+                    } else if let Some(k) =
+                        self.class_alias_static_key(&h.path[0].name.name, &h.path[1].name.name)
+                    {
+                        return Some(k);
                     }
                 }
                 // `arr[i].member` flattened to `Ident([arr[selects], member])` —
@@ -3069,10 +3124,17 @@ impl Simulator {
                     return Some(spelled(self, b, spec, explicit));
                 }
                 let resolved = self.resolve_hier_name(hh);
+                // A typedef of a specialization names its arguments too.
+                let through_typedef = self
+                    .signal_name_to_id
+                    .get(n)
+                    .and_then(|id| self.signal_type_names.get(id))
+                    .is_some_and(|t| dt.as_ref() != Some(t));
                 let explicit = self
                     .declared_type_args(n, Some(resolved.as_ref()))
                     .is_some()
-                    || dt.is_none();
+                    || dt.is_none()
+                    || through_typedef;
                 match self.declared_class_own_spec(n, Some(resolved.as_ref())) {
                     Some((base, spec)) => Some(spelled(self, base, spec, explicit)),
                     None => dt,

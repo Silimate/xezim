@@ -7872,12 +7872,26 @@ impl Simulator {
         if cells <= 0 || cells > (1 << 20) {
             return false;
         }
-        let Some(dt) = self.module.var_decl_types.get(&name).cloned() else {
-            return false;
+        // §13.5.2: a `ref` formal bound to a class array names its store,
+        // whose element type the class declares.
+        let dt = match self.module.var_decl_types.get(&name) {
+            Some(dt) => dt.clone(),
+            None => {
+                let class_dt = if self.is_static_class_array(&name) {
+                    self.static_class_array_elem_type(&name)
+                } else {
+                    (self.class_member_coll_type(&name).cloned())
+                        .map(|dt| self.array_store_elem_type(&name, dt))
+                };
+                let Some(dt) = class_dt else {
+                    return false;
+                };
+                dt
+            }
         };
         // Each remaining dimension's direction from its declared bounds.
         let descending: Vec<bool> = match self
-            .unpacked_decl_dims_opt(&name)
+            .unpacked_decl_dims_of(&name)
             .filter(|d| d.len() == dims.len())
         {
             Some(decl) => decl[k..].iter().map(|&(l, r)| l > r).collect(),

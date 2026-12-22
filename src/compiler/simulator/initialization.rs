@@ -5389,6 +5389,7 @@ impl Simulator {
             mixed_packed_vars: HashSet::default(),
             static_struct_holders: HashMap::default(),
             static_struct_names: HashSet::default(),
+            has_static_class_arrays: false,
             packed_struct_layouts: HashMap::default(),
             mixed_local_two_state: HashMap::default(),
             active_union_tag: HashMap::default(),

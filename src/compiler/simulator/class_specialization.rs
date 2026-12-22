@@ -1905,7 +1905,12 @@ impl Simulator {
                     .get(&cname)
                     .and_then(|c| c.param_sized_props.get(&prop))
                     .cloned()
-                    .and_then(|dims| self.eval_static_nd_shape(&dims))
+                    .and_then(|dims| self.eval_static_nd_bounds(&dims))
+                    .map(|b| {
+                        b.iter()
+                            .map(|&(l, r)| (l.min(r), l.max(r)))
+                            .collect::<Vec<_>>()
+                    })
                     .filter(|sh| sh.len() == default_shape.len())
                     .unwrap_or(default_shape);
                 // §8.25: so does an element width that names one
@@ -4779,7 +4784,14 @@ impl Simulator {
         // same way); else the enclosing one when it denotes the same class.
         let spec = spec
             .or_else(|| resolved_sig.map(|s| (start_class.clone(), s)))
-            .or_else(|| self.current_spec.clone().filter(|(b, _)| *b == start_class));
+            .or_else(|| self.current_spec.clone().filter(|(b, _)| *b == start_class))
+            // `typedef C #() Alias;`: the default specialization.
+            .or_else(|| {
+                self.class_is_parameterized(&start_class).then(|| {
+                    let sig = self.canonicalize_spec_sig(&start_class, "");
+                    (start_class.clone(), sig)
+                })
+            });
         // Walk the chain for the DECLARING class.
         let mut cur: Option<String> = Some(start_class.clone());
         let mut guard = 0;

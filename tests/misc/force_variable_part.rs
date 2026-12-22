@@ -1586,3 +1586,334 @@ endmodule
 "#;
     check(SRC, &["T|1 567e 1e34 43ee 1eee eeee eeee 10ee 5a00"]);
 }
+
+/// §6.6.1, §10.6.2: a release of part of a net that nothing drives gives the
+/// released bits the net's undriven value, z or the pull of a tri0 or tri1,
+/// as a release of the whole net does; a variable keeps the forced value
+/// until its next store, and a driven net takes its driver's value. The
+/// released bits used to keep the forced value. Icarus gives the same
+/// values.
+#[test]
+fn released_bits_of_an_undriven_net_take_its_undriven_value() {
+    const SRC: &str = r#"
+// part releases of nets that nothing drives, and of driven ones
+module top;
+  wire [1:0] w; wire [3:0] n; tri0 [1:0] p0; tri1 [1:0] p1; wand [1:0] wa; uwire [1:0] uw;
+  logic [1:0] v = 2'b00; wire [1:0] dr; logic [1:0] ds = 2'b01; assign dr = ds;
+  wire [3:0] t; tri0 [3:0] t0; tri1 [3:0] t1;
+  initial begin
+    #1 force w = 2'b11; release w[0]; #1 $display("T|1 %b", w); release w; #1 $display("T|2 %b", w);
+    force n = 4'b1010; #1 release n[2:1]; #1 $display("T|3 %b", n); release n[3]; #1 $display("T|4 %b", n);
+    force p0 = 2'b11; force p1 = 2'b00; force wa = 2'b01; #1 release p0[1]; release p1[0]; release wa[0];
+    #1 $display("T|5 %b %b %b", p0, p1, wa);
+    force v = 2'b11; #1 release v[0]; #1 $display("T|6 %b", v);
+    force dr = 2'b10; #1 release dr[0]; #1 $display("T|7 %b", dr); ds = 2'b10; #1 $display("T|8 %b", dr);
+    release dr[1]; ds = 2'b01; #1 $display("T|9 %b", dr);
+    force uw = 2'b11; #1 release uw[1]; #1 $display("T|10 %b", uw);
+    force t[2:1] = 2'b10; force t0[0] = 1; force t1[3:2] = 0; #1 $display("T|11 %b %b %b", t, t0, t1);
+    release t[1]; release t0; release t1[2]; #1 $display("T|12 %b %b %b", t, t0, t1);
+    $finish;
+  end
+endmodule
+"#;
+    check(
+        SRC,
+        &[
+            "T|1 1z",
+            "T|2 zz",
+            "T|3 1zz0",
+            "T|4 zzz0",
+            "T|5 01 01 0z",
+            "T|6 11",
+            "T|7 11",
+            "T|8 10",
+            "T|9 01",
+            "T|10 z1",
+            "T|11 z10z 0001 0011",
+            "T|12 z1zz 0000 0111",
+        ],
+    );
+}
+
+/// §10.6.2: a force or release picks the bits it holds when it runs. An
+/// index that is a variable (`force a[i][0] = d;`), in an element of an
+/// array of more than one dimension, of an array of structs, of a whole
+/// element and of a member of a concatenation, is taken then: a later
+/// change of the index moves neither the force nor its release, which
+/// takes the value the index has when the release runs. The force used to
+/// follow the index. Values from the LRM: neither reference accepts such a
+/// target.
+#[test]
+fn force_and_release_take_their_indices_when_they_run() {
+    const SRC: &str = r#"
+// force targets whose indices are variables: the statement picks the bits
+module top;
+  typedef struct packed { logic [3:0] x, y; } s_t;
+  int i = 0, k = 1, j = 0; logic d = 0;
+  logic [3:0] a [0:1]; logic [3:0] b [0:1][0:1]; s_t s [0:1]; logic [7:0] v = 0; logic [3:0] e [0:1]; logic [3:0] c [0:1];
+  initial begin
+    a[0] = 4'hf; a[1] = 0; b[0][0] = 4'hf; b[0][1] = 4'hf; b[1][0] = 0; b[1][1] = 0; s[0] = 8'hff; s[1] = 0;
+    e[0] = 0; e[1] = 0; c[0] = 0; c[1] = 0;
+    #1 force a[i][0] = d; force b[i][k][1] = d; force s[i].x[3] = d; force v[k] = ~d; force e[j] = {4{d}};
+    force {c[i][3], c[k][0]} = {d, ~d};
+    #1 $display("T|1 %b %b %b %b %b %b %b %b %b", a[0], a[1], b[0][1], b[1][0], s[0], v, e[0], c[0], c[1]);
+    i = 1; k = 0; j = 1; #1 $display("T|2 %b %b %b %b %b %b %b %b %b", a[0], a[1], b[0][1], b[1][0], s[0], v, e[0], c[0], c[1]);
+    d = 1; #1 $display("T|3 %b %b %b %b %b %b %b %b %b %b %b", a[0], a[1], b[0][1], b[1][0], s[0], s[1], v, e[0], e[1], c[0], c[1]);
+    // the index of a release is taken when the release runs
+    release a[i][0]; release e[j]; release {c[i][3], c[k][0]}; d = 0;
+    #1 $display("T|4 %b %b %b %b %b %b", a[0], a[1], e[0], e[1], c[0], c[1]);
+    i = 0; k = 1; j = 0; release a[i][0]; release b[i][k][1]; release s[i].x[3]; release v[k]; release e[j]; release {c[i][3], c[k][0]};
+    d = 1; a[0] = 4'h5; e[0] = 4'h6; c[0] = 4'h7; c[1] = 4'h8;
+    #1 $display("T|5 %b %b %b %b %b %b %b", a[0], b[0][1], s[0], v, e[0], c[0], c[1]);
+    $finish;
+  end
+endmodule
+"#;
+    check(
+        SRC,
+        &[
+            "T|1 1110 0000 1101 0000 01111111 00000010 0000 0000 0001",
+            "T|2 1110 0000 1101 0000 01111111 00000010 0000 0000 0001",
+            "T|3 1111 0000 1111 0000 11111111 00000000 00000000 1111 0000 1000 0000",
+            "T|4 1110 0000 0000 0000 0000 0001",
+            "T|5 0101 1101 01111111 00000010 0110 0111 1000",
+        ],
+    );
+}
+
+/// §10.6.2: a forcing expression is evaluated when the force runs, and again
+/// only when what it reads changes. A function with a side effect runs once
+/// for a part force, for a concatenation target, whose members take their
+/// bits of that one value, and for a net, and not again for a force of the
+/// other bits, a release of some of them or a release of part of a whole
+/// force. It used to run once per member and again at each later force or
+/// release of the signal. Values from the LRM: Icarus evaluates a forcing
+/// expression only once.
+#[test]
+fn forcing_expression_runs_once_per_change_of_its_reads() {
+    const SRC: &str = r#"
+// a forcing expression with a side effect is evaluated once per statement
+module top;
+  int calls = 0; logic [3:0] v = 0; logic [3:0] w = 0; logic [7:0] x = 0; wire [7:0] n; int src = 1;
+  function automatic logic [7:0] next(); calls++; return 8'(calls * 8'h11); endfunction
+  function automatic logic [7:0] f(int a); calls++; return 8'(a); endfunction
+  initial begin
+    #1 force {v[0], w} = next(); #1 $display("T|1 %h %h calls=%0d", v, w, calls); release {v[0], w}; calls = 0;
+    #1 force {v[3:2], w[1:0], x} = {next(), next()}; #1 $display("T|2 %h %h %h calls=%0d", v, w, x, calls); release {v[3:2], w[1:0], x}; calls = 0;
+    #1 force x[3:0] = next(); #1 $display("T|3 %h calls=%0d", x, calls); release x[3:0]; calls = 0;
+    #1 force x = next(); #1 $display("T|4 %h calls=%0d", x, calls); release x; calls = 0;
+    #1 force n[5:2] = next(); #1 $display("T|5 %b calls=%0d", n, calls); release n[5:2]; calls = 0;
+    #1 force {n[7:6], n[1:0]} = next(); #1 $display("T|6 %b calls=%0d", n, calls); release {n[7:6], n[1:0]}; calls = 0;
+    // a part force of x, then of its other bits: the first expression is not run again
+    #1 force x[3:0] = next(); force x[7:4] = next(); #1 $display("T|7 %h calls=%0d", x, calls);
+    release x[3:0]; #1 $display("T|8 %h calls=%0d", x, calls); release x; calls = 0;
+    // a whole force, then a part of it released: the rest keeps the value the force took
+    #1 force x = next(); release x[0]; #1 $display("T|9 %h calls=%0d", x, calls); release x; calls = 0;
+    // an expression that reads a variable runs again when the variable changes
+    #1 force x[5:0] = f(src); #1 $display("T|10 %h calls=%0d", x, calls); src = 3; #1 $display("T|11 %h calls=%0d", x, calls);
+    $finish;
+  end
+endmodule
+"#;
+    check(
+        SRC,
+        &[
+            "T|1 1 1 calls=1",
+            "T|2 1 2 11 calls=2",
+            "T|3 11 calls=1",
+            "T|4 11 calls=1",
+            "T|5 zz0001zz calls=1",
+            "T|6 00zzzz01 calls=1",
+            "T|7 21 calls=2",
+            "T|8 21 calls=2",
+            "T|9 11 calls=1",
+            "T|10 01 calls=1",
+            "T|11 03 calls=2",
+        ],
+    );
+}
+
+/// §10.6, §23.3.3: a whole force of an input port that shares its storage
+/// with the variable connected to it updates the gates that read it before
+/// the next statement, as any whole force does, and so does a force of an
+/// unpacked struct. The gates kept their old value until the time step
+/// ended.
+#[test]
+fn whole_port_and_unpacked_struct_forces_update_their_gates() {
+    const SRC: &str = r#"
+module sub(input logic [3:0] d, output wire g, h); not(g, d[0]); and(h, d[1], d[2]); endmodule
+module top;
+  typedef struct { logic [3:0] a; logic b; } us_t;
+  logic [3:0] v = 0; wire g, h, t; not(t, v[0]); sub u(v, g, h);
+  us_t us = '{4'h1, 1'b0}; wire nb; not(nb, us.b);
+  initial begin
+    #1 force u.d = 4'hf; $display("T|1 %b %b %b", g, h, t);
+    force us = '{4'h7, 1'b1}; $display("T|2 %b", nb);
+    #1 release u.d; release us; us.b = 0;
+    #1 $display("T|3 %b %b %b %b", g, h, t, nb);
+    $finish;
+  end
+endmodule
+"#;
+    check(SRC, &["T|1 0 1 0", "T|2 0", "T|3 1 0 1 1"]);
+}
+
+/// The hold form, `force b[k] = b[k];` with an index that changes later, as
+/// UPF retention writes it in a loop over an array: the force holds the
+/// element, bit, part or member bit it picked. A force whose right-hand side
+/// is another element (`force c[n] = c[m];`) follows `m`. §10.6.2 rules out
+/// such targets, so these values follow xezim's reading; Icarus gives the
+/// same for the packed forms with constant indices.
+#[test]
+fn force_of_its_own_target_holds_what_it_picked() {
+    const SRC: &str = r#"
+module top;
+  typedef struct packed { logic [3:0] f; logic [3:0] g; } s_t;
+  logic [3:0] ar [0:3];
+  logic [3:0] b [0:2];
+  logic [3:0] c [0:2];
+  logic [7:0] v, p;
+  s_t s;
+  longint i0;
+  int k, j, m, n;
+  // The hold loop UPF retention writes: elements 1 and 2 held.
+  initial begin
+    ar[0] = 1; ar[1] = 2; ar[2] = 3; ar[3] = 4;
+    #1 for (i0 = 0; i0 <= 3; i0 = i0 + 1) if (i0 == 1 || i0 == 2) force ar[i0] = ar[i0];
+    $display("T|1 %0d %0d %0d %0d i0=%0d", ar[0], ar[1], ar[2], ar[3], i0);
+    i0 = 0;
+    #1 $display("T|2 %0d %0d %0d %0d", ar[0], ar[1], ar[2], ar[3]);
+    ar[0] = 9; ar[1] = 9; ar[2] = 9; ar[3] = 9;
+    #1 $display("T|3 %0d %0d %0d %0d", ar[0], ar[1], ar[2], ar[3]);
+    for (i0 = 0; i0 <= 3; i0 = i0 + 1) if (i0 == 1) release ar[i0];
+    #1 $display("T|4 %0d %0d %0d %0d", ar[0], ar[1], ar[2], ar[3]);
+    ar[1] = 7; ar[2] = 7;
+    #1 $display("T|5 %0d %0d %0d %0d", ar[0], ar[1], ar[2], ar[3]);
+  end
+  // An element, a bit, a part-select and a member bit, each held, then the index moves.
+  initial begin
+    b[0] = 1; b[1] = 2; b[2] = 4; v = 8'h01; p = 8'h12; s = 8'h20; k = 0; j = 0;
+    #10 force b[k] = b[k]; force v[k] = v[k]; force p[j +: 4] = p[j +: 4]; force s.f[k + 1] = s.f[k + 1];
+    #1 k = 2; j = 4;
+    #1 $display("T|6 %0d %0d %0d %h %h %h", b[0], b[1], b[2], v, p, s);
+    b[0] = 8; b[2] = 5; v = 8'h00; p = 8'hff; s = 8'h00;
+    #1 $display("T|7 %0d %0d %0d %h %h %h", b[0], b[1], b[2], v, p, s);
+    release b[k]; release v[k]; release p[j +: 4]; release s.f[k + 1];
+    #1 $display("T|8 %0d %0d %0d %h %h %h", b[0], b[1], b[2], v, p, s);
+    k = 0; j = 0;
+    release b[k]; release v[k]; release p[j +: 4]; release s.f[k + 1];
+    b[0] = 6; v = 8'h00; p = 8'hff; s = 8'h00;
+    #1 $display("T|9 %0d %0d %0d %h %h %h", b[0], b[1], b[2], v, p, s);
+  end
+  // Another element on the right: the force follows m.
+  initial begin
+    c[0] = 1; c[1] = 2; c[2] = 3; n = 0; m = 1;
+    #20 force c[n] = c[m];
+    #1 $display("T|10 %0d %0d %0d", c[0], c[1], c[2]);
+    m = 2;
+    #1 $display("T|11 %0d %0d %0d", c[0], c[1], c[2]);
+    c[2] = 7;
+    #1 $display("T|12 %0d %0d %0d", c[0], c[1], c[2]);
+    n = 1; c[1] = 5;
+    #1 $display("T|13 %0d %0d %0d", c[0], c[1], c[2]);
+    release c[0];
+    c[0] = 0;
+    #1 $display("T|14 %0d %0d %0d", c[0], c[1], c[2]);
+  end
+endmodule
+"#;
+    check(
+        SRC,
+        &[
+            "T|1 1 2 3 4 i0=4",
+            "T|2 1 2 3 4",
+            "T|3 9 2 3 9",
+            "T|4 9 2 3 9",
+            "T|5 9 7 3 9",
+            "T|6 1 2 4 01 12 20",
+            "T|7 1 2 5 01 f2 20",
+            "T|8 1 2 5 01 f2 20",
+            "T|9 6 2 5 00 ff 00",
+            "T|10 2 2 3",
+            "T|11 3 2 3",
+            "T|12 7 2 7",
+            "T|13 7 5 7",
+            "T|14 0 5 7",
+        ],
+    );
+}
+
+/// §10.6.2: a forcing expression is evaluated again whenever an operand
+/// changes, also when the operand is another bit of the signal it forces:
+/// `force w[0] = w[1];` on a net, a variable, an `always_comb` variable and
+/// a flop, a second piece that reads the first's bit (`force w[2] =
+/// ~w[0];`) and a release of the first. Each settles on the signal's new
+/// value. A piece that does not read its signal runs its call no more often
+/// (T|10 to T|13), and one that reads its own bit (`force z[0] = ~z[0];`)
+/// stops. Values from the LRM: Icarus evaluates such an expression once.
+#[test]
+fn part_force_reading_its_own_signal_follows_its_new_value() {
+    const SRC: &str = r#"
+module top;
+  logic [3:0] d = 4'b0010, e = 4'b0101; wire [3:0] w; assign w = d; logic [3:0] v; logic [3:0] c; always_comb c = d ^ e; logic [1:0] k = 0; int calls = 0;
+  reg clk = 0; logic [3:0] q = 0; always @(posedge clk) q <= d;
+  function automatic logic f(input logic x); calls++; return ~x; endfunction
+  wire [3:0] w2, w3; assign w2 = d; assign w3 = d;
+  wire [1:0] z; assign z = 2'b10;
+  initial begin
+    v = 4'b0010; #1;
+    // a part force that reads other bits of its own signal
+    force w[0] = w[1]; force v[0] = v[1]; force c[0] = c[1]; force q[0] = q[1];
+    #1 $display("T|1 %b %b %b %b", w, v, c, q);
+    d = 4'b0100; v = 4'b0100; clk = 1; #1 $display("T|2 %b %b %b %b", w, v, c, q);
+    d = 4'b1011; v = 4'b1011; clk = 0; #1 clk = 1; #1 $display("T|3 %b %b %b %b", w, v, c, q);
+    // two pieces, one reading the other's bit
+    force w[2] = ~w[0]; force v[2] = ~v[0]; #1 $display("T|4 %b %b", w, v);
+    d = 4'b0000; v = 4'b0000; #1 $display("T|5 %b %b", w, v);
+    d = 4'b0010; v = 4'b0010; #1 $display("T|6 %b %b", w, v);
+    release w[0]; release v[0]; #1 $display("T|7 %b %b", w, v);
+    d = 4'b0001; v = 4'b0001; #1 $display("T|8 %b %b", w, v);
+    release w; release v; release c; release q; #1 $display("T|9 %b %b %b %b", w, v, c, q);
+    // an input that changes back and forth in one step, and an unrelated force of the same net
+    force w2[1:0] = {e[0], f(e[1])}; #1 $display("T|10 %b calls %0d", w2, calls);
+    e[1] = 1; #1 $display("T|11 %b calls %0d", w2, calls);
+    force w2[3] = 1'b1; #1 $display("T|12 %b calls %0d", w2, calls);
+    d = 4'b0111; #1 $display("T|13 %b calls %0d", w2, calls);
+    release w2[0]; #1 $display("T|14 %b", w2); e = 4'b1010; #1 $display("T|15 %b", w2);
+    // a whole force, then part forces over it, then its input changes
+    force w3 = e; force w3[1] = d[0]; #1 $display("T|16 %b", w3); e = 4'b0110; #1 $display("T|17 %b", w3); d = 4'b0000; #1 $display("T|18 %b", w3);
+    release w3[1]; #1 $display("T|19 %b", w3); e = 4'b1001; #1 $display("T|20 %b", w3); release w3; #1 $display("T|21 %b", w3);
+    // a piece that reads its own bit: the refresh stops
+    force z[0] = ~z[0]; #1 $display("T|22 %b", z[1]);
+    $finish;
+  end
+endmodule
+"#;
+    check(
+        SRC,
+        &[
+            "T|1 0011 0011 0111 0000",
+            "T|2 0100 0100 0000 0100",
+            "T|3 1011 1011 1111 1011",
+            "T|4 1011 1011",
+            "T|5 0100 0100",
+            "T|6 0011 0011",
+            "T|7 0110 0011",
+            "T|8 0001 0001",
+            "T|9 0001 0001 0100 1011",
+            "T|10 0011 calls 1",
+            "T|11 0010 calls 2",
+            "T|12 1010 calls 2",
+            "T|13 1110 calls 2",
+            "T|14 1111",
+            "T|15 1101",
+            "T|16 1010",
+            "T|17 0110",
+            "T|18 0100",
+            "T|19 0100",
+            "T|20 1001",
+            "T|21 0000",
+            "T|22 1",
+        ],
+    );
+}

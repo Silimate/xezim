@@ -453,7 +453,9 @@ macro_rules! arm_edge_readers {
 /// outputs: a store from another process, a force or a deposit leaves the
 /// output where the block, run again, would put its own value back. The
 /// block's own stores (`arm_own_block`) leave it asleep. One length and bit
-/// test for a signal no gateable block writes.
+/// test for a signal no gateable block writes. The block's input snapshot
+/// is dropped too: with `XEZIM_ARMED_EDGE=0` (no armed bits) and in the
+/// shadow mode, an unchanged snapshot would skip the edge.
 macro_rules! arm_edge_writers {
     ($self:ident, $id:expr_2021) => {{
         let __aw_id = $id;
@@ -465,7 +467,10 @@ macro_rules! arm_edge_writers {
             for k in lo as usize..hi as usize {
                 let bi = $self.armed_output_blocks[k] as usize;
                 if bi != own {
-                    $self.edge_block_armed[bi] |= EDGE_ARMED;
+                    $self.edge_block_snap_valid[bi] = false;
+                    if let Some(armed) = $self.edge_block_armed.get_mut(bi) {
+                        *armed |= EDGE_ARMED;
+                    }
                 }
             }
         }

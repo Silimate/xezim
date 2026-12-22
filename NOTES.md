@@ -130,9 +130,10 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   ascending and offset ranges; such a force was written once and taken by
   the next store. A member of an element of a packed array of packed
   structs (`force p[1].x = 3'h0;`), and a bit or part of the member, is held
-  too, alone and over a force of the element. An index that calls a
-  function (`force m[idx()] = e;`) is evaluated once, when the force or
-  release runs. A part-select partly outside the declared range (`force
+  too, alone and over a force of the element. An index (`force m[i] = e;`
+  or `force m[idx()] = e;`) is evaluated once, when the force or release
+  runs: a later change of `i` moves neither. A part-select partly outside
+  the declared range (`force
   v[9:6] = e;` for `logic [7:0] v`) holds only its bits inside the range, at
   the matching bits of `e`, and its release releases only those (§11.5.1);
   it was not held. A force of an input port net that shares its storage
@@ -149,6 +150,36 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   value after the release. A force or release of a select with an x or z
   index (`force z[k] = 1;` with `k` x) does nothing, as the select is of
   nothing (§11.5.1); it forced bit 0.
+* A part force whose expression reads other bits of the signal it forces
+  (`force w[0] = w[1];`, on a net or a variable) follows those bits: it is
+  evaluated again after each store of the signal until its bits settle
+  (§10.6.2). It read the signal's value from before the store, one change
+  behind, and a second such force (`force w[2] = ~w[0];`) or a release of
+  the first could leave it stale. A loop (`force w[0] = ~w[0];`) stops
+  after one pass per forced bit.
+* A force whose right-hand side is its target written again, with an index
+  that changes later (`force b[k] = b[k];`, as UPF retention writes it in a
+  loop over an array), holds the element, bit or part it picked, whatever
+  `k` becomes. §10.6.2 rules out such a target; this is xezim's reading of
+  the form. Any other right-hand side (`b[k] + 1`, `b[j]`, `{b[k]}`)
+  follows its operands. Since the target's indices are taken when the
+  force runs, the hold read the element `k` named later, and a retained
+  element of a UPF power domain was corrupted.
+* The forcing expression of a part force is evaluated once when the force
+  runs, and again only when what it reads changes (§10.6.2): `force {v[0],
+  w} = f();` calls `f` once, and the members of a concatenation take their
+  bits of that one value. It ran once per member, and again at each later
+  force or release of the signal.
+* A whole force of an input port that shares its storage with the variable
+  connected to it updates the gates it drives before the next statement,
+  and its force and release report cbForce and cbRelease (§38.36.1), as for
+  any whole force; they did neither. A release of a concatenation reports
+  cbRelease for each whole member, as its force reports cbForce, and a force
+  of an unpacked struct updates the gates that read it as other forces do.
+* A release of part of a net that nothing drives (`wire [1:0] w; force w =
+  2'b11; release w[0];`) gives the released bits the net's undriven value,
+  z or the 0 or 1 of a tri0 or tri1, as a release of the whole net does
+  (§6.6.1, §10.6.2). They kept the forced value.
 * A `release` re-evaluates only the released signal's own drivers
   (§10.6.2). It marked the drivers' inputs changed, which re-ran every other
   process that reads them: an `always_comb` variable that a force and
@@ -161,7 +192,9 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   §10.4.2): a whole, bit, part or member store, a store from a task, or the
   release of part of a forced output (#2383). It kept the stored value until
   one of its inputs changed. The flop's own stores and NBAs leave it asleep,
-  so an idle bank of flops stays skipped.
+  so an idle bank of flops stays skipped. That holds with
+  `XEZIM_ARMED_EDGE=0` and `XEZIM_ARMED_EDGE_SHADOW=1` too, whose check of
+  the flop's input values skipped the edge.
 
 **Performance**
 

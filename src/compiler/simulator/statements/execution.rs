@@ -66,6 +66,7 @@ impl Simulator {
             self.apply_single_pc_override(
                 lvalue,
                 &pv,
+                rv,
                 rvalue,
                 Some((hi as u32, lo as u32, tw)),
                 is_force,
@@ -87,6 +88,7 @@ impl Simulator {
                 self.apply_single_pc_override(
                     part,
                     &pv,
+                    rv,
                     rvalue,
                     Some((p_hi as u32, p_lo as u32, tw)),
                     is_force,
@@ -98,11 +100,14 @@ impl Simulator {
 
     /// Apply one member override of a concat (or a whole-target override
     /// with `slice = None`) through the two-layer proc-assign/force model.
+    /// `whole` is the value of `rvalue` in the concatenation's width, which
+    /// `v`, the member's bits, is part of.
     #[inline(never)]
     fn apply_single_pc_override(
         &mut self,
         lvalue: &Expression,
         v: &Value,
+        whole: &Value,
         rvalue: &Expression,
         slice: Option<(u32, u32, u32)>,
         is_force: bool,
@@ -126,7 +131,11 @@ impl Simulator {
             && let Some((sel, clip)) = self.force_select_part(lvalue)
         {
             let slice = Self::clip_force_slice(slice, clip, sel.3);
-            self.force_partial_slice(sel, rvalue, slice);
+            let whole_id = self.whole_part_target(lvalue, &sel);
+            self.force_partial_slice(sel, rvalue, slice, Some(whole.clone()));
+            if whole_id.is_some() && self.vpi_cb_mask != 0 {
+                self.vpi_notify_override(vpi_cb::CB_FORCE, whole_id);
+            }
             return;
         }
         let target = self.force_target(lvalue);
@@ -162,7 +171,7 @@ impl Simulator {
                 if self.partial_forces.contains_key(&id) && !self.force_active_ids.contains(&id) {
                     // §10.6.1: the assign drives the bits a part force
                     // leaves free.
-                    self.refresh_partial_force(id, lvalue);
+                    self.refresh_partial_force(id, lvalue, false);
                 } else if !self.force_active_ids.contains(&id)
                     && !self.partial_forces.contains_key(&id)
                 {
@@ -233,7 +242,11 @@ impl Simulator {
                 )
                 && let Some((sel, _)) = self.force_select_part(part)
             {
+                let whole_id = self.whole_part_target(part, &sel);
                 self.release_partial(sel);
+                if whole_id.is_some() && self.vpi_cb_mask != 0 {
+                    self.vpi_queue_release(vpi_cb::CB_RELEASE, whole_id);
+                }
                 continue;
             }
             let target = self.force_target(part);
@@ -271,6 +284,18 @@ impl Simulator {
                 if !force_still_active {
                     self.release_override(target.as_ref().map(|(n, id)| (n.as_str(), *id)));
                 }
+            }
+            // §38.36.1 cbRelease / cbDeassign of each member, as for a
+            // whole target.
+            if let Some((_, Some(id))) = target
+                && self.vpi_cb_mask != 0
+            {
+                let reason = if is_release {
+                    vpi_cb::CB_RELEASE
+                } else {
+                    vpi_cb::CB_DEASSIGN
+                };
+                self.vpi_queue_release(reason, Some(id));
             }
         }
         true
@@ -2139,10 +2164,24 @@ impl Simulator {
             StatementKind::ProceduralContinuous(pc) => match pc {
                 ProceduralContinuous::Assign { lvalue, rvalue }
                 | ProceduralContinuous::Force { lvalue, rvalue } => {
-                    // §10.6.2: an index that calls a function is evaluated
-                    // once, when the statement runs. An x or z index selects
-                    // nothing (§11.5.1), so the statement does nothing.
+                    // §10.6.2: the target's indices are evaluated once, when
+                    // the statement runs. An x or z index selects nothing
+                    // (§11.5.1), so the statement does nothing.
                     let fixed = self.force_fixed_selects(lvalue);
+                    // The hold form, `force b[k] = b[k];`, which UPF
+                    // retention writes in a loop over an array: the
+                    // right-hand side reads the element the force picked,
+                    // with the same index values, so the force holds that
+                    // element after `k` changes. §10.6.2 rules out a
+                    // non-constant select in a force target, so this is
+                    // xezim's reading of the form, not the LRM's. Any other
+                    // right-hand side (`b[k] + 1`, `b[j]`, `{b[k]}`) follows
+                    // its operands, `k` too.
+                    let hold = fixed.as_ref().filter(|_| {
+                        matches!(pc, ProceduralContinuous::Force { .. })
+                            && Self::same_target_expr(lvalue, rvalue)
+                    });
+                    let rvalue = hold.unwrap_or(rvalue);
                     let lvalue = fixed.as_ref().unwrap_or(lvalue);
                     if !matches!(lvalue.kind, ExprKind::Concatenation(_))
                         && self.force_index_xz(lvalue)
@@ -2154,6 +2193,8 @@ impl Simulator {
                         rvalue,
                         matches!(pc, ProceduralContinuous::Force { .. }),
                     ) {
+                        // §10.6: as after any other force (below).
+                        self.settle_after_proc_write();
                         return;
                     }
                     // §10.6.1/§10.6.2 concatenation LHS (#1873 item 2):
@@ -2201,7 +2242,18 @@ impl Simulator {
                         None
                     };
                     if let Some((sel, clip)) = partial_sel {
-                        self.force_partial(sel, rvalue, clip);
+                        // A whole port that a collapsed connection shares with
+                        // a variable is forced as a part force of all its
+                        // bits (`force_port_whole`): it reports cbForce and
+                        // settles as a whole force does (below).
+                        let whole_id = self.whole_part_target(lvalue, &sel);
+                        self.force_partial(sel, rvalue, clip, Some(v));
+                        if whole_id.is_some() {
+                            if self.vpi_cb_mask != 0 {
+                                self.vpi_notify_override(vpi_cb::CB_FORCE, whole_id);
+                            }
+                            self.settle_after_proc_write();
+                        }
                         return;
                     }
                     let target = self.force_target(lvalue);
@@ -2253,7 +2305,7 @@ impl Simulator {
                             {
                                 // §10.6.1: the assign drives the bits a part
                                 // force leaves free.
-                                self.refresh_partial_force(id, lvalue);
+                                self.refresh_partial_force(id, lvalue, false);
                             } else if !self.force_active_ids.contains(&id)
                                 && !self.partial_forces.contains_key(&id)
                             {
@@ -2360,7 +2412,12 @@ impl Simulator {
                         )
                     {
                         if let Some((sel, _)) = self.force_select_part(lvalue) {
+                            // cbRelease of a whole port, as below.
+                            let whole_id = self.whole_part_target(lvalue, &sel);
                             self.release_partial(sel);
+                            if whole_id.is_some() && self.vpi_cb_mask != 0 {
+                                self.vpi_queue_release(vpi_cb::CB_RELEASE, whole_id);
+                            }
                             return;
                         }
                     }

@@ -3886,8 +3886,19 @@ impl Simulator {
     /// to discard the write, and is replaced by an x, so the result does not
     /// run it again. The indices after it still run.
     pub(super) fn freeze_select_indices(&mut self, e: &Expression, bad: &mut bool) -> Expression {
+        self.freeze_select_indices_but(e, bad, Self::init_is_plain)
+    }
+
+    /// `freeze_select_indices`, keeping the indices `keep` accepts as they
+    /// are.
+    pub(super) fn freeze_select_indices_but(
+        &mut self,
+        e: &Expression,
+        bad: &mut bool,
+        keep: fn(&Expression) -> bool,
+    ) -> Expression {
         let index = |sim: &mut Self, x: &Expression, bad: &mut bool| -> Box<Expression> {
-            if Self::init_is_plain(x) {
+            if keep(x) {
                 return Box::new(x.clone());
             }
             let v = sim.eval_expr(x);
@@ -3911,7 +3922,7 @@ impl Simulator {
         };
         let kind = match &e.kind {
             ExprKind::Index { expr, index: i } => ExprKind::Index {
-                expr: Box::new(self.freeze_select_indices(expr, bad)),
+                expr: Box::new(self.freeze_select_indices_but(expr, bad, keep)),
                 index: index(self, i, bad),
             },
             ExprKind::RangeSelect {
@@ -3920,16 +3931,16 @@ impl Simulator {
                 left,
                 right,
             } => ExprKind::RangeSelect {
-                expr: Box::new(self.freeze_select_indices(expr, bad)),
+                expr: Box::new(self.freeze_select_indices_but(expr, bad, keep)),
                 kind: *kind,
                 left: index(self, left, bad),
                 right: index(self, right, bad),
             },
             ExprKind::MemberAccess { expr, member } => ExprKind::MemberAccess {
-                expr: Box::new(self.freeze_select_indices(expr, bad)),
+                expr: Box::new(self.freeze_select_indices_but(expr, bad, keep)),
                 member: member.clone(),
             },
-            ExprKind::Paren(x) => return self.freeze_select_indices(x, bad),
+            ExprKind::Paren(x) => return self.freeze_select_indices_but(x, bad, keep),
             _ => return e.clone(),
         };
         Expression::new(kind, e.span)

@@ -307,7 +307,7 @@ impl Simulator {
             }
             if self.active_force_exprs[idx].partial {
                 if let Some((_, Some(id))) = self.force_target(&lvalue) {
-                    self.refresh_partial_force(id, &lvalue);
+                    self.refresh_partial_force(id, &lvalue, true);
                 }
                 let ids = self.active_force_exprs[idx].read_signal_ids.clone();
                 self.active_force_exprs[idx].read_epochs = ids
@@ -466,7 +466,7 @@ impl Simulator {
                         // A force of part of the variable leaves the other
                         // bits to the assign.
                         if !self.force_active_ids.contains(&id) {
-                            self.refresh_partial_force(id, &lvalue);
+                            self.refresh_partial_force(id, &lvalue, false);
                         }
                     } else if is_packed_id(id) {
                         self.packed.release_forced(id);
@@ -634,11 +634,7 @@ impl Simulator {
                 // A NET with no continuous driver has nothing to re-drive it
                 // after a release, so it falls back to its natural undriven
                 // value (`z`, or the 0/1 pull of a tri0/tri1) — §6.6.1/§10.6.2.
-                if !is_packed_id(id)
-                    && self.comb_writers_of(id).is_empty()
-                    && id < self.signal_default_values.len()
-                    && let Some(default) = self.signal_default_values[id].clone()
-                {
+                if let Some(default) = self.net_undriven_value(id) {
                     write_sig!(self, id, default);
                 }
                 // The net takes its drivers' value at once: the reference
@@ -667,6 +663,16 @@ impl Simulator {
         // to a one-shot re-fire of all flops.
         self.invalidate_edge_blocks_for_release(target.and_then(|(_, id)| id));
         self.dirty_any = true;
+    }
+
+    /// The value of net `id` when no continuous assignment drives it: `z`,
+    /// or the 0 or 1 of a tri0 or tri1 (§6.6.1). `None` when something
+    /// drives it, or when `id` is a variable.
+    fn net_undriven_value(&mut self, id: usize) -> Option<Value> {
+        if is_packed_id(id) || !self.comb_writers_of(id).is_empty() {
+            return None;
+        }
+        self.signal_default_values.get(id).cloned().flatten()
     }
 
     /// Re-arm edge-block snapshots that a §10.6.2 `release` may have
@@ -849,6 +855,21 @@ impl Simulator {
         self.force_port_whole(lv)
     }
 
+    /// The id of `lv` when it names a whole signal and `sel`, its part
+    /// force selection, holds all of its bits: a port that a collapsed
+    /// connection shares with a variable (`force_port_whole`), which reports
+    /// the callbacks of a whole force or release (§38.36.1).
+    pub(in crate::compiler::simulator) fn whole_part_target(
+        &mut self,
+        lv: &Expression,
+        sel: &(usize, Expression, u32, u32),
+    ) -> Option<usize> {
+        let (_, Some(id)) = self.force_target(lv)? else {
+            return None;
+        };
+        (id == sel.0 && sel.2 == 0 && sel.3 == self.signal_widths[id]).then_some(id)
+    }
+
     /// `force_select_range`, and for a part-select partly outside the
     /// declared range its part inside (`force_select_in_range`) with the
     /// offset of that part among the select's bits and the select's width.
@@ -968,11 +989,13 @@ impl Simulator {
         Some(((id, base, lo, n * ew), skip, count * ew))
     }
 
-    /// `lv` with each index that calls a function evaluated once, now, and
-    /// replaced by its value (`freeze_select_indices`, §10.6.2), or by an x
-    /// when it is x or z, in each member of a concatenation too; `None` when
-    /// no index needs it. An x or z index selects nothing (§11.5.1), which
-    /// `force_index_xz` then tells.
+    /// `lv` with each index that is not a literal evaluated once, now, and
+    /// replaced by its value (`freeze_select_indices`), or by an x when it
+    /// is x or z, in each member of a concatenation too; `None` when every
+    /// index is a literal. §10.6.2: the statement picks the bits it forces
+    /// or releases when it runs; a later change of a variable in an index
+    /// moves neither the force nor its release. An x or z index selects
+    /// nothing (§11.5.1), which `force_index_xz` then tells.
     pub(in crate::compiler::simulator) fn force_fixed_selects(
         &mut self,
         lv: &Expression,
@@ -991,11 +1014,136 @@ impl Simulator {
                 .collect();
             return fixed.then(|| Expression::new(ExprKind::Concatenation(parts), lv.span));
         }
-        if Self::select_indices_plain(lv) {
+        let literal = |e: &Expression| matches!(e.kind, ExprKind::Number(_));
+        if Self::select_indices_all(lv, literal) {
             return None;
         }
         let mut bad = false;
-        Some(self.freeze_select_indices(lv, &mut bad))
+        Some(self.freeze_select_indices_but(lv, &mut bad, literal))
+    }
+
+    /// Whether `rv`, the right-hand side of a force, is its target `lv`
+    /// written again: the same path and the same selects, with parentheses
+    /// ignored. A select with a call or an increment in it, or any operand
+    /// but names, literals and operators, makes it another expression.
+    pub(in crate::compiler::simulator) fn same_target_expr(
+        lv: &Expression,
+        rv: &Expression,
+    ) -> bool {
+        fn strip(mut e: &Expression) -> &Expression {
+            while let ExprKind::Paren(inner) = &e.kind {
+                e = inner;
+            }
+            e
+        }
+        let same = |x: &Expression, y: &Expression| Self::same_target_expr(x, y);
+        match (&strip(lv).kind, &strip(rv).kind) {
+            (ExprKind::Ident(x), ExprKind::Ident(y)) => {
+                x.root == y.root
+                    && x.module_scoped == y.module_scoped
+                    && x.path.len() == y.path.len()
+                    && x.path.iter().zip(&y.path).all(|(p, q)| {
+                        p.name.name == q.name.name
+                            && p.selects.len() == q.selects.len()
+                            && p.selects.iter().zip(&q.selects).all(|(s, t)| same(s, t))
+                    })
+            }
+            (ExprKind::Number(x), ExprKind::Number(y)) => {
+                use crate::ast::expr::NumberLiteral as N;
+                match (x, y) {
+                    (
+                        N::Integer {
+                            size,
+                            signed,
+                            base,
+                            value,
+                            ..
+                        },
+                        N::Integer {
+                            size: size2,
+                            signed: signed2,
+                            base: base2,
+                            value: value2,
+                            ..
+                        },
+                    ) => size == size2 && signed == signed2 && base == base2 && value == value2,
+                    (N::UnbasedUnsized(c), N::UnbasedUnsized(d)) => c == d,
+                    _ => false,
+                }
+            }
+            (
+                ExprKind::Index { expr, index },
+                ExprKind::Index {
+                    expr: e2,
+                    index: i2,
+                },
+            ) => same(expr, e2) && same(index, i2),
+            (
+                ExprKind::RangeSelect {
+                    expr,
+                    kind,
+                    left,
+                    right,
+                },
+                ExprKind::RangeSelect {
+                    expr: e2,
+                    kind: k2,
+                    left: l2,
+                    right: r2,
+                },
+            ) => kind == k2 && same(expr, e2) && same(left, l2) && same(right, r2),
+            (
+                ExprKind::MemberAccess { expr, member },
+                ExprKind::MemberAccess {
+                    expr: e2,
+                    member: m2,
+                },
+            ) => member.name == m2.name && same(expr, e2),
+            (
+                ExprKind::Unary { op, operand },
+                ExprKind::Unary {
+                    op: o2,
+                    operand: e2,
+                },
+            ) => {
+                use crate::ast::expr::UnaryOp as U;
+                op == o2
+                    && !matches!(
+                        op,
+                        U::PreIncr
+                            | U::PreDecr
+                            | U::PostIncr
+                            | U::PostDecr
+                            | U::HashHash
+                            | U::SEventually
+                            | U::SAlways
+                    )
+                    && same(operand, e2)
+            }
+            (
+                ExprKind::Binary { op, left, right },
+                ExprKind::Binary {
+                    op: o2,
+                    left: l2,
+                    right: r2,
+                },
+            ) => op == o2 && same(left, l2) && same(right, r2),
+            _ => false,
+        }
+    }
+
+    /// Whether `keep` accepts every index of the select target `lv`.
+    fn select_indices_all(lv: &Expression, keep: fn(&Expression) -> bool) -> bool {
+        match &lv.kind {
+            ExprKind::Index { expr, index } => keep(index) && Self::select_indices_all(expr, keep),
+            ExprKind::RangeSelect {
+                expr, left, right, ..
+            } => keep(left) && keep(right) && Self::select_indices_all(expr, keep),
+            ExprKind::MemberAccess { expr, .. } | ExprKind::Paren(expr) => {
+                Self::select_indices_all(expr, keep)
+            }
+            _ => true,
+        }
     }
 
     /// §11.5.1, §7.4.6: whether an index of the select `lv` is x or z: the
@@ -1660,26 +1808,32 @@ impl Simulator {
     /// expression); the others keep following the net's drivers, or taking
     /// the variable's stores.
     /// With `clip` (from `force_select_part`), the select is partly outside
-    /// the declared range and `sel` is its part inside.
+    /// the declared range and `sel` is its part inside. `now` is the value
+    /// the statement took for `rvalue`, in the select's width.
     pub(in crate::compiler::simulator) fn force_partial(
         &mut self,
         sel: (usize, Expression, u32, u32),
         rvalue: &Expression,
         clip: Option<(u32, u32)>,
+        now: Option<Value>,
     ) {
         let slice = Self::clip_force_slice(None, clip, sel.3);
-        self.force_partial_slice(sel, rvalue, slice);
+        self.force_partial_slice(sel, rvalue, slice, now);
     }
 
     /// `force_partial` for a member of a concatenation target (`force
     /// {v[7:4], w} = e`). With `slice` `(msb, lsb, total)`, the forced bits
     /// take bits `lsb..=msb` of `rvalue` in the concatenation's width
     /// `total`, as `apply_concat_slice` gives a whole member (§10.6.2).
+    /// `now` is the value the statement took for `rvalue` (in `total` bits
+    /// for a member): §10.6.2, the expression is evaluated once when the
+    /// statement runs, and again only when what it reads changes.
     pub(in crate::compiler::simulator) fn force_partial_slice(
         &mut self,
         sel: (usize, Expression, u32, u32),
         rvalue: &Expression,
         slice: Option<(u32, u32, u32)>,
+        now: Option<Value>,
     ) {
         let (id, base, lo, width) = sel;
         let w = self.signal_widths[id] as usize;
@@ -1704,6 +1858,7 @@ impl Simulator {
                 pieces: Vec::new(),
                 variable: variable || stored.is_some(),
                 stored,
+                values: Vec::new(),
             });
         let (piece_width, first) = match slice {
             Some((_, lsb, total)) => (total, lsb),
@@ -1716,8 +1871,15 @@ impl Simulator {
                 *slot = Some((p, first + k));
             }
         }
+        if let Some(v) = now {
+            let pv = self.piece_value_now(rvalue, v.resize(piece_width));
+            if let Some(pf) = self.partial_forces.get_mut(&id) {
+                pf.values.resize(p, None);
+                pf.values.push(Some(pv));
+            }
+        }
         self.arm_partial_force(id, &base);
-        self.refresh_partial_force(id, &base);
+        self.refresh_partial_force(id, &base, false);
         // Merging overlapping force ranges can leave prior pieces dead (every
         // bit they covered is now driven by a later force). Drop them so
         // `pieces` stays bounded across many force/release cycles on a net.
@@ -1737,7 +1899,7 @@ impl Simulator {
         let variable = target
             .as_ref()
             .is_some_and(|(name, _)| !self.force_net_like(name));
-        let (piece, first) =
+        let (piece, first, value) =
             self.whole_force_piece(target.as_ref().map(|(n, _)| n.as_str()), id, base);
         let w = self.signal_widths[id];
         let stored =
@@ -1750,6 +1912,7 @@ impl Simulator {
                 pieces: vec![piece],
                 variable: variable || stored.is_some(),
                 stored,
+                values: vec![Some(value)],
             },
         );
     }
@@ -1765,8 +1928,14 @@ impl Simulator {
         name: Option<&str>,
         id: usize,
         base: &Expression,
-    ) -> ((Expression, u32, Option<String>), u32) {
+    ) -> ((Expression, u32, Option<String>), u32, PieceValue) {
         let w = self.signal_widths[id];
+        let cur = self
+            .forced_signals
+            .get(&id)
+            .cloned()
+            .unwrap_or_else(|| self.signal_table[id].clone())
+            .resize(w);
         if let Some(name) = name
             && let Some(pos) = self
                 .active_force_exprs
@@ -1774,29 +1943,70 @@ impl Simulator {
                 .position(|e| e.key == name && !e.partial)
         {
             let e = &self.active_force_exprs[pos];
-            let piece = match e.slice {
+            let (piece, first) = match e.slice {
                 Some((_, lsb, total)) => ((e.rvalue.clone(), total, e.hint.clone()), lsb),
                 None => ((e.rvalue.clone(), w, e.hint.clone()), 0),
             };
+            // The forced value, which the force took when its expression
+            // last read what it reads, at the piece's bits.
+            let mut value = Value::new(piece.1);
+            for k in 0..w {
+                value.set_bit_code((first + k) as usize, cur.get_bit_code(k as usize));
+            }
+            let value = PieceValue {
+                value,
+                reads: (!e.has_unresolved_reads).then(|| e.read_signal_ids.clone()),
+                epochs: e.read_epochs.clone(),
+            };
             self.remove_active_force_expr(name);
-            return piece;
+            return (piece, first, value);
         }
-        let cur = self
-            .forced_signals
-            .get(&id)
-            .cloned()
-            .unwrap_or_else(|| self.signal_table[id].clone());
         let lit = Expression::new(
             ExprKind::Number(crate::ast::expr::NumberLiteral::Integer {
                 size: Some(w),
                 signed: false,
                 base: crate::ast::expr::NumberBase::Binary,
-                value: cur.resize(w).to_bin(),
+                value: cur.to_bin(),
                 cached_val: Default::default(),
             }),
             base.span,
         );
-        ((lit, w, None), 0)
+        let value = PieceValue {
+            value: cur,
+            reads: Some(Vec::new()),
+            epochs: Vec::new(),
+        };
+        ((lit, w, None), 0, value)
+    }
+
+    /// `value`, just taken for the piece expression `rv` under the current
+    /// resolution hint, with what `rv` reads (see `PieceValue`).
+    fn piece_value_now(&mut self, rv: &Expression, value: Value) -> PieceValue {
+        let (ids, unresolved) = self.resolve_override_reads(rv);
+        let reads =
+            (!unresolved && ids.iter().all(|&r| r < self.signal_table.len())).then_some(ids);
+        let epochs = match &reads {
+            Some(r) => self.force_read_epochs(r),
+            None => Vec::new(),
+        };
+        PieceValue {
+            value,
+            reads,
+            epochs,
+        }
+    }
+
+    /// Whether `c` is still the value of its piece: nothing it reads
+    /// changed. A piece that reads more than signals is taken as changed
+    /// on a refresh for a change of the force's inputs (`inputs`) only.
+    fn piece_current(&self, c: &PieceValue, inputs: bool) -> bool {
+        match &c.reads {
+            None => !inputs,
+            Some(ids) => ids
+                .iter()
+                .zip(&c.epochs)
+                .all(|(&r, &e)| self.active_force_signal_epochs.get(r).copied().unwrap_or(0) == e),
+        }
     }
 
     /// §10.6.2 `release` of a net bit/part-select: those bits return to the
@@ -1843,7 +2053,7 @@ impl Simulator {
             // The bits still forced follow the whole force's expression.
             self.arm_partial_force(id, &base);
         }
-        self.refresh_partial_force(id, &base);
+        self.refresh_partial_force(id, &base, false);
         self.prune_partial_pieces(id);
         // A variable keeps the released bits' forced value until its next
         // store: the flop that writes it must run at its next edge, as on
@@ -1868,16 +2078,19 @@ impl Simulator {
         }
         let mut remap = vec![usize::MAX; old_len];
         let mut live_pieces: Vec<(Expression, u32, Option<String>)> = Vec::new();
+        let mut live_values: Vec<Option<PieceValue>> = Vec::new();
         for b in pf.bits.iter().flatten() {
             if remap[b.0] == usize::MAX {
                 remap[b.0] = live_pieces.len();
                 live_pieces.push(pf.pieces[b.0].clone());
+                live_values.push(pf.values.get(b.0).cloned().flatten());
             }
         }
         if live_pieces.len() == old_len {
             return; // nothing to prune
         }
         pf.pieces = live_pieces;
+        pf.values = live_values;
         for b in pf.bits.iter_mut().flatten() {
             b.0 = remap[b.0];
         }
@@ -1978,11 +2191,14 @@ impl Simulator {
     /// Recompute a partially forced net or variable: lift the override,
     /// re-evaluate the net's drivers (a variable's continuous ones), or take
     /// the value of the procedural `assign` that holds the variable, then
-    /// pin the forced bits over that value.
+    /// pin the forced bits over that value. A forcing expression is
+    /// evaluated again only when what it reads changed (`piece_current`;
+    /// `inputs`: the refresh is for a change of the force's inputs).
     pub(in crate::compiler::simulator) fn refresh_partial_force(
         &mut self,
         id: usize,
         base: &Expression,
+        inputs: bool,
     ) {
         let Some(pf) = self.partial_forces.get(&id) else {
             return;
@@ -1993,23 +2209,26 @@ impl Simulator {
         // §23.3.3: a net a collapsed port shares with a variable takes the
         // variable's stores on its unforced bits, released ones included.
         let stored = pf.stored.clone();
+        let before = self.signal_table[id].clone();
         let mut vals: Vec<Option<Value>> = vec![None; pieces.len()];
+        let mut fresh: Vec<usize> = Vec::new();
         for (pi, _) in bits.iter().flatten() {
-            if vals[*pi].is_none() {
-                let (rv, w, h) = &pieces[*pi];
-                let saved = self.name_resolve_hint.borrow().clone();
-                *self.name_resolve_hint.borrow_mut() = h.clone();
-                // §10.7, §11.6.1: the forced bits are the context of the
-                // forcing expression, as for a whole force.
-                let v = if Self::rhs_takes_context(rv) {
-                    self.eval_expr_ctx(rv, *w)
-                } else {
-                    self.eval_expr(rv)
-                }
-                .resize(*w);
-                *self.name_resolve_hint.borrow_mut() = saved;
-                vals[*pi] = Some(v);
+            if vals[*pi].is_some() {
+                continue;
             }
+            if let Some(v) = self
+                .partial_forces
+                .get(&id)
+                .and_then(|pf| pf.values.get(*pi))
+                .and_then(Option::as_ref)
+                .filter(|c| self.piece_current(c, inputs))
+                .map(|c| c.value.clone())
+            {
+                vals[*pi] = Some(v);
+                continue;
+            }
+            vals[*pi] = Some(self.eval_force_piece(&pieces[*pi]));
+            fresh.push(*pi);
         }
         self.forced_signals.remove(&id);
         self.ctl_note_external_write(id);
@@ -2029,9 +2248,57 @@ impl Simulator {
                 self.eval_comb_entry_full(entry);
             }
         }
-        let mut merged = assigned
+        // §6.6.1, §10.6.2: the bits the force leaves free of a net that
+        // nothing drives take its undriven value, as on the release of the
+        // whole net.
+        let undriven = (!variable && assigned.is_none() && stored.is_none())
+            .then(|| self.net_undriven_value(id))
+            .flatten();
+        let merged = assigned
             .or(stored)
+            .or(undriven)
             .unwrap_or_else(|| self.signal_table[id].clone());
+        let merged = self.pin_forced_bits(base, merged, &bits, &vals);
+        if merged != self.signal_table[id] {
+            self.assign_value(base, &merged);
+        }
+        if merged != before {
+            self.settle_self_reading_pieces(id, base, &pieces, &bits, &mut vals);
+        }
+        // A gate driving the net must see the override (see the whole-net
+        // force path).
+        self.ctl_note_deposit(base);
+        let stored = self.signal_table[id].clone();
+        self.forced_signals.insert(id, stored);
+        self.keep_piece_values(id, &pieces, vals, &fresh);
+    }
+
+    /// The value of the forcing-expression piece `(rv, w, hint)`, resolved
+    /// under the force's hint. §10.7, §11.6.1: the forced bits are the
+    /// context of the forcing expression, as for a whole force.
+    fn eval_force_piece(&mut self, piece: &(Expression, u32, Option<String>)) -> Value {
+        let (rv, w, h) = piece;
+        let saved = self.name_resolve_hint.borrow().clone();
+        *self.name_resolve_hint.borrow_mut() = h.clone();
+        let v = if Self::rhs_takes_context(rv) {
+            self.eval_expr_ctx(rv, *w)
+        } else {
+            self.eval_expr(rv)
+        }
+        .resize(*w);
+        *self.name_resolve_hint.borrow_mut() = saved;
+        v
+    }
+
+    /// `merged` with each forced bit (`bits`) set from its piece's value
+    /// (`vals`).
+    fn pin_forced_bits(
+        &mut self,
+        base: &Expression,
+        mut merged: Value,
+        bits: &[Option<(usize, u32)>],
+        vals: &[Option<Value>],
+    ) -> Value {
         for (i, b) in bits.iter().enumerate() {
             if let Some((pi, k)) = b {
                 if let Some(v) = &vals[*pi] {
@@ -2050,14 +2317,131 @@ impl Simulator {
         {
             merged.clear_xz_with_mask(mask);
         }
-        if merged != self.signal_table[id] {
+        merged
+    }
+
+    /// §10.6.2: a forcing expression is evaluated again whenever one of its
+    /// operands changes, also when that operand is another bit of the signal
+    /// it forces (`force w[0] = w[1];`), which the refresh's own store just
+    /// changed. The pieces of `id` that read `id` run again after the store,
+    /// and their bits are stored again, until no piece changes: at most once
+    /// per forced bit and once more, which settles any chain of such pieces;
+    /// a loop (`force w[0] = ~w[0];`) stops there. The other pieces keep their
+    /// value. A piece that names `id` in an argument of a function it calls
+    /// runs that call once more per change; one that reads `id` only inside
+    /// the function is not seen here.
+    fn settle_self_reading_pieces(
+        &mut self,
+        id: usize,
+        base: &Expression,
+        pieces: &[(Expression, u32, Option<String>)],
+        bits: &[Option<(usize, u32)>],
+        vals: &mut [Option<Value>],
+    ) {
+        let mut own: Vec<usize> = bits.iter().flatten().map(|(pi, _)| *pi).collect();
+        own.sort_unstable();
+        own.dedup();
+        own.retain(|&pi| self.piece_reads_signal(id, pi, &pieces[pi]));
+        if own.is_empty() {
+            return;
+        }
+        for _ in 0..=bits.iter().flatten().count() {
+            let mut changed = false;
+            for &pi in &own {
+                let v = self.eval_force_piece(&pieces[pi]);
+                if vals[pi].as_ref() != Some(&v) {
+                    vals[pi] = Some(v);
+                    changed = true;
+                }
+            }
+            if !changed {
+                return;
+            }
+            let merged = self.signal_table[id].clone();
+            let merged = self.pin_forced_bits(base, merged, bits, vals);
+            if merged == self.signal_table[id] {
+                return;
+            }
             self.assign_value(base, &merged);
         }
-        // A gate driving the net must see the override (see the whole-net
-        // force path).
-        self.ctl_note_deposit(base);
-        let stored = self.signal_table[id].clone();
-        self.forced_signals.insert(id, stored);
+    }
+
+    /// Whether piece `pi` of the part force of `id` reads `id`: from the
+    /// reads its kept value records, or else from its expression.
+    fn piece_reads_signal(
+        &mut self,
+        id: usize,
+        pi: usize,
+        piece: &(Expression, u32, Option<String>),
+    ) -> bool {
+        let kept = self
+            .partial_forces
+            .get(&id)
+            .and_then(|pf| pf.values.get(pi))
+            .and_then(Option::as_ref)
+            .and_then(|c| c.reads.as_ref())
+            .map(|r| r.contains(&id));
+        if let Some(reads) = kept {
+            return reads;
+        }
+        let saved = self.name_resolve_hint.borrow().clone();
+        *self.name_resolve_hint.borrow_mut() = piece.2.clone();
+        let (ids, _) = self.resolve_override_reads(&piece.0);
+        *self.name_resolve_hint.borrow_mut() = saved;
+        ids.contains(&id)
+    }
+
+    /// After a refresh of the part force of `id`: keep the value each piece
+    /// took (`vals`), and the epochs, after the force's own store, of what
+    /// it reads. A piece evaluated now (`fresh`) without a kept value finds
+    /// what it reads first.
+    fn keep_piece_values(
+        &mut self,
+        id: usize,
+        pieces: &[(Expression, u32, Option<String>)],
+        mut vals: Vec<Option<Value>>,
+        fresh: &[usize],
+    ) {
+        let mut found: Vec<(usize, PieceValue)> = Vec::new();
+        for &pi in fresh {
+            let known = self
+                .partial_forces
+                .get(&id)
+                .and_then(|pf| pf.values.get(pi))
+                .is_some_and(Option::is_some);
+            if known {
+                continue;
+            }
+            let Some(v) = vals[pi].take() else {
+                continue;
+            };
+            let saved = self.name_resolve_hint.borrow().clone();
+            *self.name_resolve_hint.borrow_mut() = pieces[pi].2.clone();
+            let pv = self.piece_value_now(&pieces[pi].0, v);
+            *self.name_resolve_hint.borrow_mut() = saved;
+            found.push((pi, pv));
+        }
+        let epochs = std::mem::take(&mut self.active_force_signal_epochs);
+        if let Some(pf) = self.partial_forces.get_mut(&id) {
+            pf.values.resize(pieces.len().max(pf.values.len()), None);
+            for (pi, v) in vals.into_iter().enumerate() {
+                if let (Some(v), Some(Some(c))) = (v, pf.values.get_mut(pi)) {
+                    c.value = v;
+                }
+            }
+            for (pi, pv) in found {
+                pf.values[pi] = Some(pv);
+            }
+            for c in pf.values.iter_mut().flatten() {
+                if let Some(reads) = &c.reads {
+                    c.epochs = reads
+                        .iter()
+                        .map(|&r| epochs.get(r).copied().unwrap_or(0))
+                        .collect();
+                }
+            }
+        }
+        self.active_force_signal_epochs = epochs;
     }
 
     pub(in crate::compiler::simulator) fn force_target(

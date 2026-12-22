@@ -2221,6 +2221,24 @@ impl Simulator {
         self.armed_output_ranges.clear();
         self.armed_output_blocks.clear();
         self.edge_block_armed.clear();
+        // The writers of each signal, from the sorted (signal, block) pairs
+        // of the gateable blocks: a store from another process wakes them
+        // in every mode that skips edges (`arm_edge_writers!`).
+        if let Some(&(last, _)) = self.edge_block_write_pairs.last() {
+            let len = last as usize + 1;
+            self.armed_output_bitmap = vec![0u64; len.div_ceil(64)];
+            self.armed_output_ranges = vec![(0, 0); len];
+            self.armed_output_blocks
+                .reserve(self.edge_block_write_pairs.len());
+            for writers in self.edge_block_write_pairs.chunk_by(|a, b| a.0 == b.0) {
+                let sid = writers[0].0 as usize;
+                let lo = self.armed_output_blocks.len() as u32;
+                self.armed_output_blocks
+                    .extend(writers.iter().map(|&(_, bi)| bi));
+                self.armed_output_ranges[sid] = (lo, self.armed_output_blocks.len() as u32);
+                self.armed_output_bitmap[sid >> 6] |= 1u64 << (sid & 63);
+            }
+        }
         if !self.armed_edge || !self.event_skip {
             return;
         }
@@ -2307,23 +2325,6 @@ impl Simulator {
                 }
             })
             .collect();
-        // The writers of each signal, from the sorted (signal, block) pairs
-        // of the gateable blocks.
-        if let Some(&(last, _)) = self.edge_block_write_pairs.last() {
-            let len = last as usize + 1;
-            self.armed_output_bitmap = vec![0u64; len.div_ceil(64)];
-            self.armed_output_ranges = vec![(0, 0); len];
-            self.armed_output_blocks
-                .reserve(self.edge_block_write_pairs.len());
-            for writers in self.edge_block_write_pairs.chunk_by(|a, b| a.0 == b.0) {
-                let sid = writers[0].0 as usize;
-                let lo = self.armed_output_blocks.len() as u32;
-                self.armed_output_blocks
-                    .extend(writers.iter().map(|&(_, bi)| bi));
-                self.armed_output_ranges[sid] = (lo, self.armed_output_blocks.len() as u32);
-                self.armed_output_bitmap[sid >> 6] |= 1u64 << (sid & 63);
-            }
-        }
         chatter!(
             "[EVENT-EDGE] ARMED mode ON: {} input signals, {} fanout edges{}",
             input_count,

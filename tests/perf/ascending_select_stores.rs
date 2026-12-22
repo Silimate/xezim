@@ -294,7 +294,8 @@ endmodule
 /// too, so `(3'd7 + 3'd2) : 3'd7` is `1:7`. The value was sized by bounds
 /// folded in 64 bits (`9:7`, three bits), so a continuous assign and a
 /// store in `always_comb` lost the upper bits, and a descending vector
-/// (`dn`, `dw`) was also written at the wrong bits. The values match
+/// (`dn`, `dw`) was also written at the wrong bits. An indexed
+/// part-select's `(2'd3 + 2'd3)` is a width of 2, not 6. The values match
 /// Verilator 5.046.
 #[test]
 fn part_select_bounds_take_their_own_width() {
@@ -304,7 +305,8 @@ module top;
   logic clk = 0;
   logic [6:0] r = 7'h7f;
   logic [0:7] b, n = '0, u = '0, c = '0;
-  logic [7:0] db, dn = '0;
+  logic [7:0] db, dn = '0, iu = '0, id;
+  logic [4:0] ru, rd;
   logic [0:3] x = '0;
   wire [0:7] w;
   wire [7:0] dw;
@@ -315,11 +317,16 @@ module top;
     b[(3'd7 + 3'd2) : 3'd7] = r;
     db = '0;
     db[3'd7 : (3'd7 + 3'd2)] = r;
+    id = '0;
+    id[6 -: (2'd3 + 2'd3)] = r;
+    ru = r[1 +: (2'd3 + 2'd3)] + r[0];
+    rd = r[5 -: (2'd3 + 2'd3)];
   end
   always @(posedge clk) begin
     n[(3'd7 + 3'd2) : 3'd7] <= r;
     dn[3'd7 : (3'd7 + 3'd2)] <= r;
     u[1 +: (2'd3 + 2'd3)] <= r;
+    iu[1 +: (2'd3 + 2'd3)] <= r;
     {x, c[(3'd7 + 3'd2) : 3'd7]} <= 11'h5ff;
   end
   initial begin
@@ -327,6 +334,7 @@ module top;
     #1 $display("asc %b %b %b %b %b", b, n, u, x, c);
     $display("desc %b %b", db, dn);
     $display("wire %b %b", w[1:7], dw[7:1]);
+    $display("width %b %b %b %b", iu, id, ru, rd);
     $finish;
   end
 endmodule
@@ -337,6 +345,7 @@ endmodule
         "asc 01111111 01111111 01100000 1011 01111111",
         "desc 11111110 11111110",
         "wire 1111111 1111111",
+        "width 00000110 01100000 00100 00011",
     ] {
         assert!(text.lines().any(|l| l == want), "missing {want:?}:\n{text}");
     }

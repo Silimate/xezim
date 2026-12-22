@@ -2353,6 +2353,16 @@ impl<'a> BytecodeCompiler<'a> {
                             let dst = bank.base + slot as RegId;
                             self.emit(Insn::Move(dst, val_reg));
                             self.emit(Insn::Resize(dst, bank.width));
+                            // §6.11.1: as `compile_local_bank_write` fits
+                            // a store at a run-time index (a 2-state
+                            // element drops x and z).
+                            if let Some(kind @ LocalKind::Int { .. }) = bank.element {
+                                let v = self.alloc_reg();
+                                self.emit(Insn::Move(v, dst));
+                                self.local_kinds.insert(v, kind);
+                                self.emit_local_fit(v);
+                                self.emit(Insn::Move(dst, v));
+                            }
                             return true;
                         }
                         return self.compile_local_bank_write(bank, index, val_reg);

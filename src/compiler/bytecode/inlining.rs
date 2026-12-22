@@ -2183,6 +2183,17 @@ impl<'a> BytecodeCompiler<'a> {
         self.emit(Insn::LoadConst(ret_slot, Box::new(ret_init)));
         if let Some(kind) = self.inlined_local_kind_of(&fd.return_type, Some(&name)) {
             self.local_kinds.insert(ret_slot, kind);
+        } else if !ret_is_real
+            && !ret_is_string
+            && self.typedef_types.is_some_and(|types| {
+                crate::compiler::elaborate::is_type_two_state_resolved(&fd.return_type, types)
+            })
+        {
+            // §6.11.1, §7.2.1: a 2-state packed array or struct result
+            // drops x and z on every store (`emit_local_fit`).
+            self.two_state_packed_locals.insert(ret_slot);
+        } else {
+            self.two_state_packed_locals.remove(&ret_slot);
         }
         if let Some(pfx) = &qpfx {
             self.local_var_regs

@@ -122,10 +122,21 @@ impl<'a> BytecodeCompiler<'a> {
             return false;
         }
         let default = self.type_default_value(data_type, elem_w);
+        // §6.11.1: the elements of a 2-state type keep no x or z
+        // (`compile_local_array_write`).
+        let two_state = !is_real
+            && self.typedef_types.is_some_and(|types| {
+                crate::compiler::elaborate::is_type_two_state_resolved(data_type, types)
+            });
         let mut regs = Vec::with_capacity(count as usize);
         for _ in 0..count {
             let r = self.alloc_reg();
             self.emit(Insn::LoadConst(r, Box::new(default.clone())));
+            if two_state {
+                self.two_state_packed_locals.insert(r);
+            } else {
+                self.two_state_packed_locals.remove(&r);
+            }
             regs.push(r);
         }
         self.local_var_array.insert(
@@ -296,6 +307,13 @@ impl<'a> BytecodeCompiler<'a> {
             {
                 self.local_kinds.insert(v, kind);
                 self.emit_local_fit(v);
+            } else if ab
+                .regs
+                .first()
+                .is_some_and(|r| self.two_state_packed_locals.contains(r))
+            {
+                // §6.11.1: an element of a 2-state type drops x and z.
+                self.emit(Insn::DropXz(v));
             }
         }
         if let Some(k) = self.eval_const_self(idx) {

@@ -1928,10 +1928,22 @@ impl<'a> BytecodeCompiler<'a> {
             return 0;
         };
         self.next_reg += 1;
-        // A rolled-back compile rewinds `next_reg`, so this id may have held
-        // a typed local before: whoever binds a local here re-types it.
+        // A rolled-back compile, or a `case` or `if` arm, rewinds `next_reg`,
+        // so this id may have held a typed local before: whoever binds a
+        // local here re-types it. The 2-state mark and the packed type go
+        // too, or a 4-state formal bound here later (an inlined task's)
+        // drops its x and z (§6.11.1).
         if !self.local_kinds.is_empty() {
             self.local_kinds.remove(&r);
+        }
+        if !self.two_state_packed_locals.is_empty() {
+            self.two_state_packed_locals.remove(&r);
+        }
+        if !self.local_packed_types.is_empty() {
+            self.local_packed_types.remove(&r);
+        }
+        if !self.method_shadowing_regs.is_empty() {
+            self.method_shadowing_regs.remove(&r);
         }
         r
     }

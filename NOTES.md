@@ -38,8 +38,9 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   while `d[3'sb111]` and `d[33'h1_0000_0002]` name no bit and read x. They
   read x, `d[10]`, `d[7]` and `d[2]`.
 * A constant bit-select index with an x or z bit in a literal or parameter
-  operand (`d[PX]` with `PX = 4'bx`, `d[2'bz1]`, `d[PX + 4'd1]`) reads x in
-  compiled code (§11.5.1). It read `d[0]`.
+  operand (`d[PX]` with `PX = 4'bx`, `d[2'bz1]`, `d[PX + 4'd1]`, a package
+  parameter or a member of a structure parameter) reads x in compiled code
+  (§11.5.1). It read `d[0]`.
 * An inlined function's formal, local or result declared signed with a
   range other than `[N-1:0]` (`logic signed [-2:5] z`) sign-extends in a
   wider context (§6.8, §13.4). Its value was read unsigned.

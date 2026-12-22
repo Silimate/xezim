@@ -292,7 +292,8 @@ impl<'a> BytecodeCompiler<'a> {
     }
 
     /// Whether a constant index or bound has a literal or parameter operand
-    /// with an x or z bit.
+    /// with an x or z bit: a package parameter and a member of a structure
+    /// parameter included.
     fn const_has_xz(&self, e: &Expression) -> bool {
         match &e.kind {
             ExprKind::Number(n) => self.eval_number_static(n).is_some_and(|v| v.has_xz()),
@@ -311,6 +312,13 @@ impl<'a> BytecodeCompiler<'a> {
                     None => self.lookup_param_value(h).is_some_and(|v| v.has_xz()),
                 }
             }
+            ExprKind::Ident(h) => self
+                .lookup_param_value(h)
+                .or_else(|| self.const_param_member_path(h))
+                .is_some_and(|v| v.has_xz()),
+            ExprKind::MemberAccess { expr, member } => self
+                .const_param_member(expr, &member.name)
+                .is_some_and(|v| v.has_xz()),
             ExprKind::Paren(inner) | ExprKind::Unary { operand: inner, .. } => {
                 self.const_has_xz(inner)
             }

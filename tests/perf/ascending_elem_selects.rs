@@ -1088,3 +1088,226 @@ endmodule
         assert!(text.lines().any(|l| l == want), "missing {want:?}:\n{text}");
     }
 }
+
+/// §10.7, §11.8.1: a bit, part or indexed select is unsigned, so a store
+/// zero-extends it. Under the JIT a register that a `case` arm reused after
+/// a signed value kept that value's sign when a select was loaded into it,
+/// and the store sign-extended the select: `a[i] <= u8[3:0]` after
+/// `a[i] <= s4` wrote 8'hf9 for 8'h09. The values are those of Verilator
+/// 5.046.
+#[cfg(feature = "jit")]
+#[test]
+fn jit_stores_of_unsigned_selects_after_signed_values_zero_extend() {
+    let src = r#"
+module top; logic clk = 0; logic [1:0] sel; int i; logic signed [3:0] s4; logic [7:0] u8; logic signed [7:0] s8; logic [7:0] a [0:3], b [0:3], v, w, x, y, z; logic [15:0] p, q; logic signed [3:0] m [0:3];
+  always @(posedge clk) case (sel) 0: a[i] <= s4; 1: a[i] <= u8[3:0]; 2: a[i] <= s8[3:0]; default: a[i] <= u8[i +: 4]; endcase
+  always @(posedge clk) case (sel) 0: v <= s4; 1: v <= u8[3]; 2: v <= s8[i]; default: v <= s8[7:4]; endcase
+  always @(posedge clk) if (sel[0]) w <= s4; else w <= u8[7:4];
+  always @(posedge clk) begin if (sel[0]) x = s4; else x = s8[i +: 3]; y <= x[3:0]; end
+  always @(posedge clk) begin p[11:4] <= sel[1] ? s8[3:0] : u8[3:0]; if (sel[0]) q[11:4] <= s4; else q[11:4] <= s8[3:0]; end
+  always @(posedge clk) case (sel) 0: b[i] = s4; 1: b[i] = u8[3:0]; 2: b[i] = m[i]; default: b[i] = m[i][2:0]; endcase
+  always @(posedge clk) case (sel) 0: z <= m[i]; 1: z <= {u8[3:0]}; 2: z <= m[i][3:1]; default: z <= s4 + m[i]; endcase
+  initial begin p = 0; q = 0; for (int k = 0; k < 4; k++) begin a[k] = 0; b[k] = 0; m[k] = k * 5 + 9; end for (int k = 0; k < 64; k++) begin sel = k; i = (k / 4) % 4; s4 = k * 7; u8 = k * 37; s8 = k * 91; #1 clk = 1; #1 clk = 0; $display("T %0d %h %h %h %h %h %h %h %h %h", k, a[i], v, w, x, y, p, q, b[i], z); end $finish; end endmodule
+"#;
+    let want = [
+        "T 0 00 00 00 00 00 0000 0000 00 f9",
+        "T 1 05 00 07 07 07 0050 0070 05 05",
+        "T 2 06 00 04 06 06 0060 0060 f9 04",
+        "T 3 0f 01 05 05 05 0010 0050 01 fe",
+        "T 4 fc fc 09 06 06 0040 00c0 fc fe",
+        "T 5 09 01 03 03 03 0090 0030 09 09",
+        "T 6 02 01 0d 01 01 0020 0020 fe 07",
+        "T 7 01 07 01 01 01 00d0 0010 06 ff",
+        "T 8 f8 f8 02 06 06 0080 0080 f8 03",
+        "T 9 0d 01 ff ff 0f 00d0 0ff0 0d 0d",
+        "T 10 0e 01 07 03 03 00e0 00e0 03 01",
+        "T 11 05 0e fd fd 0d 0090 0fd0 03 00",
+        "T 12 04 04 0b 00 00 00c0 0040 04 f8",
+        "T 13 01 00 fb fb 0b 0010 0fb0 01 01",
+        "T 14 0a 01 00 07 07 00a0 00a0 f8 04",
+        "T 15 05 05 f9 f9 09 0050 0f90 00 f1",
+        "T 16 00 00 05 00 00 0000 0000 00 f9",
+        "T 17 05 00 07 07 07 0050 0070 05 05",
+        "T 18 06 00 09 06 06 0060 0060 f9 04",
+        "T 19 0f 0c 05 05 05 0010 0050 01 fe",
+        "T 20 fc fc 0e 06 06 0040 00c0 fc fe",
+        "T 21 09 01 03 03 03 0090 0030 09 09",
+        "T 22 02 01 02 01 01 0020 0020 fe 07",
+        "T 23 09 02 01 01 01 00d0 0010 06 ff",
+        "T 24 f8 f8 07 02 02 0080 0080 f8 03",
+        "T 25 0d 01 ff ff 0f 00d0 0ff0 0d 0d",
+        "T 26 0e 01 0c 07 07 00e0 00e0 03 01",
+        "T 27 09 09 fd fd 0d 0090 0fd0 03 00",
+        "T 28 04 04 00 06 06 00c0 0040 04 f8",
+        "T 29 01 00 fb fb 0b 0010 0fb0 01 01",
+        "T 30 0a 01 05 05 05 00a0 00a0 f8 04",
+        "T 31 0f 00 f9 f9 09 0050 0f90 00 f1",
+        "T 32 00 00 0a 00 00 0000 0000 00 f9",
+        "T 33 05 00 07 07 07 0050 0070 05 05",
+        "T 34 06 00 0e 06 06 0060 0060 f9 04",
+        "T 35 0f 07 05 05 05 0010 0050 01 fe",
+        "T 36 fc fc 03 06 06 0040 00c0 fc fe",
+        "T 37 09 01 03 03 03 0090 0030 09 09",
+        "T 38 02 01 07 01 01 0020 0020 fe 07",
+        "T 39 01 0d 01 01 01 00d0 0010 06 ff",
+        "T 40 f8 f8 0c 06 06 0080 0080 f8 03",
+        "T 41 0d 01 ff ff 0f 00d0 0ff0 0d 0d",
+        "T 42 0e 01 01 03 03 00e0 00e0 03 01",
+        "T 43 0d 04 fd fd 0d 0090 0fd0 03 00",
+        "T 44 04 04 05 04 04 00c0 0040 04 f8",
+        "T 45 01 00 fb fb 0b 0010 0fb0 01 01",
+        "T 46 0a 01 0a 03 03 00a0 00a0 f8 04",
+        "T 47 09 0b f9 f9 09 0050 0f90 00 f1",
+        "T 48 00 00 0f 00 00 0000 0000 00 f9",
+        "T 49 05 00 07 07 07 0050 0070 05 05",
+        "T 50 06 00 03 06 06 0060 0060 f9 04",
+        "T 51 0f 02 05 05 05 0010 0050 01 fe",
+        "T 52 fc fc 08 06 06 0040 00c0 fc fe",
+        "T 53 09 01 03 03 03 0090 0030 09 09",
+        "T 54 02 01 0c 01 01 0020 0020 fe 07",
+        "T 55 09 08 01 01 01 00d0 0010 06 ff",
+        "T 56 f8 f8 01 02 02 0080 0080 f8 03",
+        "T 57 0d 01 ff ff 0f 00d0 0ff0 0d 0d",
+        "T 58 0e 01 06 07 07 00e0 00e0 03 01",
+        "T 59 01 0f fd fd 0d 0090 0fd0 03 00",
+        "T 60 04 04 0a 02 02 00c0 0040 04 f8",
+        "T 61 01 00 fb fb 0b 0010 0fb0 01 01",
+        "T 62 0a 01 0f 01 01 00a0 00a0 f8 04",
+        "T 63 03 06 f9 f9 09 0050 0f90 00 f1",
+    ];
+    for jit in ["0", "1"] {
+        let text = run(src, ("XEZIM_JIT", jit));
+        let got: Vec<&str> = text.lines().filter(|l| l.starts_with("T ")).collect();
+        assert_eq!(got, want, "XEZIM_JIT={jit}:\n{text}");
+    }
+}
+
+/// §6.8, §10.7, §13.4.1: a local or a function's result written on both
+/// sides of an `if` or a `case`, by a signed value on one and an unsigned
+/// select on the other, holds its declared type after the join, and a
+/// store extends it by that type. Under the JIT the select's register kept
+/// the other arm's sign: `return b[3:0]` from a signed 8-bit function was
+/// extended from its fourth bit. The values are those of Verilator 5.046.
+#[cfg(feature = "jit")]
+#[test]
+fn jit_stores_after_branches_extend_by_the_declared_type() {
+    let src = r#"
+module top; logic clk = 0; logic [1:0] sel; int i; logic signed [3:0] s4; logic [7:0] u8; logic signed [7:0] s8;
+  logic [15:0] v0, v1, v2, v3, v4, v5, v6, v7, v8, v9;
+  function automatic logic [7:0] fu(input logic c, input logic signed [3:0] a, input logic [7:0] b); if (c) return a; else return b[3:0]; endfunction
+  function automatic logic signed [7:0] fs(input logic c, input logic signed [3:0] a, input logic [7:0] b); if (c) return a; else return b[3:0]; endfunction
+  function automatic logic [15:0] fl(input logic c, input logic signed [3:0] a, input logic [7:0] b); logic [7:0] loc; if (c) loc = a; else loc = b[3:0]; fl = loc; endfunction
+  function automatic logic [15:0] fls(input logic c, input logic signed [3:0] a, input logic [7:0] b); logic signed [7:0] loc; if (c) loc = b[3:0]; else loc = a; return loc; endfunction
+  always @(posedge clk) begin automatic logic [7:0] loc; if (sel[0]) loc = s4; else loc = u8[3:0]; v0 <= loc; end
+  always @(posedge clk) begin automatic logic signed [7:0] loc; if (sel[0]) loc = u8[3:0]; else loc = s4; v1 <= loc; end
+  always @(posedge clk) begin automatic logic signed [5:0] loc; case (sel) 0: loc = s4; 1: loc = u8[5:2]; 2: loc = s8[i +: 3]; default: loc = s8; endcase v2 <= loc; end
+  always @(posedge clk) begin automatic logic [5:0] loc; case (sel) 0: loc = s4; 1: loc = u8[5:2]; 2: loc = s8[3:0]; default: loc = s8; endcase v3 <= loc; end
+  always @(posedge clk) begin v4 <= fu(sel[0], s4, u8); v5 <= fs(sel[1], s4, u8); v6 <= fl(sel[0], s4, u8); v7 <= fls(sel[1], s4, u8); end
+  always @(posedge clk) begin automatic logic signed [3:0] t; t = sel[0] ? s4 : s8[3:0]; v8 <= sel[1] ? t : s4; end
+  always @(posedge clk) begin automatic int k; k = 0; for (int j = 0; j < 2; j++) if (sel[j]) k = k + s4; else k = k + u8[3:0]; v9 <= k; end
+  initial begin for (int k = 0; k < 64; k++) begin sel = k; i = (k / 4) % 4; s4 = k * 7; u8 = k * 37; s8 = k * 91; #1 clk = 1; #1 clk = 0; $display("T %0d %h %h %h %h %h %h %h %h %h %h", k, v0, v1, v2, v3, v4, v5, v6, v7, v8, v9); end $finish; end endmodule
+"#;
+    let want = [
+        "T 0 0000 0000 0000 0000 0000 0000 0000 0000 0000 0000",
+        "T 1 0007 0005 0009 0009 0007 0005 0007 0007 0007 000c",
+        "T 2 000a fffe 0006 0006 000a fffe 000a 000a 0006 0008",
+        "T 3 0005 000f 0011 0011 0005 0005 0005 000f 0005 000a",
+        "T 4 0004 fffc fffc 003c 0004 0004 0004 fffc fffc 0008",
+        "T 5 0003 0009 000e 000e 0003 0009 0003 0003 0003 000c",
+        "T 6 000e fffa 0001 0002 000e fffa 000e 000e 0002 0008",
+        "T 7 0001 0003 fffd 003d 0001 0001 0001 0003 0001 0002",
+        "T 8 0008 fff8 fff8 0038 0008 0008 0008 fff8 fff8 0010",
+        "T 9 00ff 000d 0003 0003 00ff 000d 00ff ffff ffff 000c",
+        "T 10 0002 0006 0003 000e 0002 0006 0002 0002 fffe 0008",
+        "T 11 00fd 0007 ffe9 0029 00fd fffd 00fd 0007 fffd fffa",
+        "T 12 000c 0004 0004 0004 000c 000c 000c 0004 0004 0018",
+        "T 13 00fb 0001 0008 0008 00fb 0001 00fb fffb fffb fffc",
+        "T 14 0006 0002 0007 000a 0006 0002 0006 0006 fffa 0008",
+        "T 15 00f9 000b 0015 0015 00f9 fff9 00f9 000b fff9 fff2",
+        "T 16 0000 0000 0000 0000 0000 0000 0000 0000 0000 0000",
+        "T 17 0007 0005 000d 000d 0007 0005 0007 0007 0007 000c",
+        "T 18 000a fffe 0006 0006 000a fffe 000a 000a 0006 0008",
+        "T 19 0005 000f 0001 0001 0005 0005 0005 000f 0005 000a",
+        "T 20 0004 fffc fffc 003c 0004 0004 0004 fffc fffc 0008",
+        "T 21 0003 0009 0002 0002 0003 0009 0003 0003 0003 000c",
+        "T 22 000e fffa 0001 0002 000e fffa 000e 000e 0002 0008",
+        "T 23 0001 0003 ffed 002d 0001 0001 0001 0003 0001 0002",
+        "T 24 0008 fff8 fff8 0038 0008 0008 0008 fff8 fff8 0010",
+        "T 25 00ff 000d 0007 0007 00ff 000d 00ff ffff ffff 000c",
+        "T 26 0002 0006 0007 000e 0002 0006 0002 0002 fffe 0008",
+        "T 27 00fd 0007 0019 0019 00fd fffd 00fd 0007 fffd fffa",
+        "T 28 000c 0004 0004 0004 000c 000c 000c 0004 0004 0018",
+        "T 29 00fb 0001 000c 000c 00fb 0001 00fb fffb fffb fffc",
+        "T 30 0006 0002 0005 000a 0006 0002 0006 0006 fffa 0008",
+        "T 31 00f9 000b 0005 0005 00f9 fff9 00f9 000b fff9 fff2",
+        "T 32 0000 0000 0000 0000 0000 0000 0000 0000 0000 0000",
+        "T 33 0007 0005 0001 0001 0007 0005 0007 0007 0007 000c",
+        "T 34 000a fffe 0006 0006 000a fffe 000a 000a 0006 0008",
+        "T 35 0005 000f fff1 0031 0005 0005 0005 000f 0005 000a",
+        "T 36 0004 fffc fffc 003c 0004 0004 0004 fffc fffc 0008",
+        "T 37 0003 0009 0006 0006 0003 0009 0003 0003 0003 000c",
+        "T 38 000e fffa 0001 0002 000e fffa 000e 000e 0002 0008",
+        "T 39 0001 0003 001d 001d 0001 0001 0001 0003 0001 0002",
+        "T 40 0008 fff8 fff8 0038 0008 0008 0008 fff8 fff8 0010",
+        "T 41 00ff 000d 000b 000b 00ff 000d 00ff ffff ffff 000c",
+        "T 42 0002 0006 0003 000e 0002 0006 0002 0002 fffe 0008",
+        "T 43 00fd 0007 0009 0009 00fd fffd 00fd 0007 fffd fffa",
+        "T 44 000c 0004 0004 0004 000c 000c 000c 0004 0004 0018",
+        "T 45 00fb 0001 0000 0000 00fb 0001 00fb fffb fffb fffc",
+        "T 46 0006 0002 0003 000a 0006 0002 0006 0006 fffa 0008",
+        "T 47 00f9 000b fff5 0035 00f9 fff9 00f9 000b fff9 fff2",
+        "T 48 0000 0000 0000 0000 0000 0000 0000 0000 0000 0000",
+        "T 49 0007 0005 0005 0005 0007 0005 0007 0007 0007 000c",
+        "T 50 000a fffe 0006 0006 000a fffe 000a 000a 0006 0008",
+        "T 51 0005 000f ffe1 0021 0005 0005 0005 000f 0005 000a",
+        "T 52 0004 fffc fffc 003c 0004 0004 0004 fffc fffc 0008",
+        "T 53 0003 0009 000a 000a 0003 0009 0003 0003 0003 000c",
+        "T 54 000e fffa 0001 0002 000e fffa 000e 000e 0002 0008",
+        "T 55 0001 0003 000d 000d 0001 0001 0001 0003 0001 0002",
+        "T 56 0008 fff8 fff8 0038 0008 0008 0008 fff8 fff8 0010",
+        "T 57 00ff 000d 000f 000f 00ff 000d 00ff ffff ffff 000c",
+        "T 58 0002 0006 0007 000e 0002 0006 0002 0002 fffe 0008",
+        "T 59 00fd 0007 fff9 0039 00fd fffd 00fd 0007 fffd fffa",
+        "T 60 000c 0004 0004 0004 000c 000c 000c 0004 0004 0018",
+        "T 61 00fb 0001 0004 0004 00fb 0001 00fb fffb fffb fffc",
+        "T 62 0006 0002 0001 000a 0006 0002 0006 0006 fffa 0008",
+        "T 63 00f9 000b ffe5 0025 00f9 fff9 00f9 000b fff9 fff2",
+    ];
+    for jit in ["0", "1"] {
+        let text = run(src, ("XEZIM_JIT", jit));
+        let got: Vec<&str> = text.lines().filter(|l| l.starts_with("T ")).collect();
+        assert_eq!(got, want, "XEZIM_JIT={jit}:\n{text}");
+    }
+}
+
+/// §10.7, §12.5: a `case` whose arms assign constants to one variable,
+/// which is lowered to a table, stores each constant extended by its own
+/// sign: `y1 = 4'sb1010` into an 8-bit `y1` writes 8'hfa and `y1 = 4'd13`
+/// writes 8'h0d. Under the JIT a table mixing signed and unsigned entries
+/// zero-extended every one. The values are those of Verilator 5.046.
+#[cfg(feature = "jit")]
+#[test]
+fn jit_case_tables_extend_each_entry_by_its_own_sign() {
+    let src = r#"
+module top; logic clk = 0; logic [1:0] sel; logic [7:0] y0, y1, y2; logic [15:0] v0, v1, v2;
+  always @(posedge clk) begin case (sel) 2'd0: y0 = 4'sb1010; 2'd1: y0 = 4'sd3; 2'd2: y0 = -4'sd2; default: y0 = 4'sb1000; endcase v0 <= y0; end
+  always @(posedge clk) begin case (sel) 2'd0: y1 = 4'sb1010; 2'd1: y1 = 4'd13; 2'd2: y1 = 6'sb100001; default: y1 = 3'sb101; endcase v1 <= y1; end
+  always @(posedge clk) begin automatic logic signed [11:0] t; case (sel) 2'd0: t = 4'sb1010; 2'd1: t = 4'd13; 2'd2: t = 6'sb100001; default: t = 3'sb101; endcase v2 <= t; end
+  initial begin for (int k = 0; k < 8; k++) begin sel = k; #1 clk = 1; #1 clk = 0; $display("T %0d %h %h %h", k, v0, v1, v2); end $finish; end endmodule
+"#;
+    let want = [
+        "T 0 00fa 00fa fffa",
+        "T 1 0003 000d 000d",
+        "T 2 00fe 00e1 ffe1",
+        "T 3 00f8 00fd fffd",
+        "T 4 00fa 00fa fffa",
+        "T 5 0003 000d 000d",
+        "T 6 00fe 00e1 ffe1",
+        "T 7 00f8 00fd fffd",
+    ];
+    for jit in ["0", "1"] {
+        let text = run(src, ("XEZIM_JIT", jit));
+        let got: Vec<&str> = text.lines().filter(|l| l.starts_with("T ")).collect();
+        assert_eq!(got, want, "XEZIM_JIT={jit}:\n{text}");
+    }
+}

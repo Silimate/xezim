@@ -33,6 +33,14 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* Under the JIT, a store zero-extends an unsigned bit, part or indexed
+  select, and a `case` table of constants extends each entry by its own
+  sign (§10.7, §11.8.1). A register that one `case` arm reused after a
+  signed value kept that value's sign when a select was loaded into it:
+  `a[i] <= u8[3:0]` after `a[i] <= s4` wrote 8'hf9 for 8'h09, and a signed
+  8-bit function returning `b[3:0]` extended it from its fourth bit. A
+  table whose signed entries are not all of its entries, or not all of one
+  width, now stays interpreted; the JIT zero-extended every entry.
 * A terminal of a UDP instance or a timing check selected by a constant
   index names the bit that index labels, the index taken at its own width
   and sign (§11.5.1, §11.6.1): a literal of any width (`bus[64'd1]`), a

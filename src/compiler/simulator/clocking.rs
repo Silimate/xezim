@@ -103,6 +103,11 @@ impl Simulator {
                     picked.push(NbaSlot::Queue(i));
                 }
             }
+            // `nba_queue_after[i]` counts the `nba_fast` entries scheduled
+            // before `Queue(i)`, so with a count of `n` it commits after
+            // `Fast(n - 1)` and before `Fast(n)`: at equal keys the queued
+            // write goes first. The sort is stable, so queued writes with one
+            // count keep their own order.
             picked.sort_by_key(|slot| match *slot {
                 NbaSlot::Fast(i) => (i, 1),
                 NbaSlot::Queue(i) => (self.nba_queue_after[i] as usize, 0),

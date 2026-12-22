@@ -515,9 +515,9 @@ fn signal_gated_waiters_stay_gated_across_checkpoint_restore() {
 }
 
 /// §7.8, §7.9: waits on an associative-array property of the waiting object
-/// or on a member of one of its struct elements, as OpenTitan's scoreboard
-/// parks one `wait (expected_alert[name].expected == 1 && cfg.under_reset ==
-/// 0)` per alert. Each waiter must still wake on its kind of write: an
+/// or on a member of one of its struct elements, as a scoreboard that parks
+/// one `wait (expected_alert[name].expected == 1 && cfg.under_reset == 0)` per
+/// alert. The expected lines are Verilator 5.046's. Each waiter must still wake on its kind of write: an
 /// element, `delete(key)` and `delete()`, another handle, a `ref` and an
 /// `inout` argument, a method, a forked thread, `foreach`, a struct element
 /// and a member, a reset release, and the scoreboard's loop of forever
@@ -660,7 +660,8 @@ fn assoc_property_waits_recheck_only_on_writes() {
 /// a function result, a queue element, `foreach`, a method, a static
 /// property, an `output` and an `inout` argument, a whole-array copy,
 /// another handle, an element of another object, and an overwrite. Eight
-/// waiters on an array nothing writes stay parked.
+/// waiters on an array nothing writes stay parked. The expected lines are
+/// Verilator 5.046's.
 const WHOLE_STRUCT_DESIGN: &str = r#"
 `timescale 1ns/1ns
 typedef struct { bit expected; bit is_fatal; int max_delay; } exp_t;
@@ -750,8 +751,7 @@ fn struct_element_waits_wake_on_whole_struct_writes() {
 /// associative, queue, dynamic, struct-element, fixed or scalar one, or one
 /// a static property shares its name with) wakes on the caller's writes. The
 /// gate watched the property instead, so these woke late or never. The
-/// expected lines follow §13.5.2 and §9.4.3: the reference simulator takes no
-/// `ref` argument of these types.
+/// expected lines are Verilator 5.046's.
 const REF_ARGUMENT_DESIGN: &str = r#"
 typedef struct { bit e; int m; } s_t;
 class sb;

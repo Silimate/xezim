@@ -1917,3 +1917,109 @@ endmodule
         ],
     );
 }
+
+/// §10.6.2: a forcing expression is evaluated again whenever an operand
+/// changes, and only then: a part force that reads bits of the signal it
+/// forces runs again when those bits change, not when its other bits do.
+/// A function of another bit, on a net, a variable, a packed struct
+/// member, a packed dimension and ascending and offset ranges, and with a
+/// second read (`f4(n3[1]) ^ n3[2]`); a function whose value changes from
+/// call to call; two pieces calling one function on each other's bits,
+/// one of them released; a piece that reads the bits it forces, and one
+/// that reads one of its own. Values from the LRM: Icarus evaluates such
+/// an expression once.
+#[test]
+fn part_force_runs_again_only_when_the_bits_it_reads_change() {
+    const SRC: &str = r#"
+module top;
+  typedef struct packed {
+    logic [1:0] a;
+    logic [1:0] b;
+  } s_t;
+  logic [3:0] d = 4'b0010, dh = 4'b0000, dk = 4'b0100;
+  int c1 = 0, c2 = 0, c3 = 0, c4 = 0, c5 = 0, c6 = 0, c7 = 0, c8 = 0, c9 = 0;
+  function automatic logic f1(input logic x); c1++; return x; endfunction
+  function automatic logic [1:0] f2(input logic x); c2++; return c2[1:0]; endfunction
+  function automatic logic f3(input logic x); c3++; return x; endfunction
+  function automatic logic f4(input logic x); c4++; return x; endfunction
+  function automatic logic f5(input logic x); c5++; return x; endfunction
+  function automatic logic f6(input logic x); c6++; return x; endfunction
+  function automatic logic f7(input logic x); c7++; return x; endfunction
+  function automatic logic f8(input logic x); c8++; return x; endfunction
+  function automatic logic f9(input logic x); c9++; return x; endfunction
+  wire [3:0] w1 = d, w2 = d, n3 = d, n4 = d;
+  logic [3:0] v = 4'b0010;
+  wire s_t sn = d;
+  wire [1:0][1:0] nm = d;
+  wire [0:3] na = d;
+  wire [7:4] no = d;
+  wire [3:0] h = dh, k = dk;
+  initial begin
+    // A function of another bit: called again only when that bit changes.
+    force w1[0] = f1(w1[1]);
+    force v[0] = f3(v[1]);
+    force n3[0] = f4(n3[1]) ^ n3[2];
+    force sn.a[0] = f6(sn.b[1]);
+    force nm[1][0] = f7(nm[0][1]);
+    force na[3] = f8(na[2]);
+    force no[4] = f9(no[5]);
+    #1 $display("T|1 %b %b %b %b %b %b %b calls %0d %0d %0d %0d %0d %0d %0d", w1, v, n3, sn, nm, na, no, c1, c3, c4, c6, c7, c8, c9);
+    d = 4'b1010;
+    #1 $display("T|2 %b %b %b %b %b %b calls %0d %0d %0d %0d %0d %0d", w1, n3, sn, nm, na, no, c1, c4, c6, c7, c8, c9);
+    d = 4'b1110;
+    #1 $display("T|3 %b %b %b %b %b %b calls %0d %0d %0d %0d %0d %0d", w1, n3, sn, nm, na, no, c1, c4, c6, c7, c8, c9);
+    d = 4'b1000;
+    v = 4'b0000;
+    #1 $display("T|4 %b %b %b %b %b %b %b calls %0d %0d %0d %0d %0d %0d %0d", w1, v, n3, sn, nm, na, no, c1, c3, c4, c6, c7, c8, c9);
+    v = 4'b1000;
+    #1 $display("T|5 %b calls %0d", v, c3);
+    // A function whose value changes from call to call.
+    force w2[1:0] = f2(w2[3]);
+    #1 $display("T|6 %b calls %0d", w2, c2);
+    d = 4'b0100;
+    #1 $display("T|7 %b calls %0d", w2, c2);
+    d = 4'b0110;
+    #1 $display("T|8 %b calls %0d", w2, c2);
+    // Two pieces on each other's bits.
+    d = 4'b0010;
+    #1 force n4[0] = f5(n4[1]);
+    force n4[1] = f5(n4[0]);
+    #1 $display("T|9 %b calls %0d", n4, c5);
+    d = 4'b0000;
+    #1 $display("T|10 %b calls %0d", n4, c5);
+    release n4[0];
+    #1 $display("T|11 %b calls %0d", n4, c5);
+    // A piece that reads the bits it forces, and one of them its own.
+    force h[3:1] = h[2:0];
+    force k[1:0] = {k[0], k[2]};
+    #1 $display("T|12 %b %b", h, k);
+    dh = 4'b0001;
+    dk = 4'b0000;
+    #1 $display("T|13 %b %b", h, k);
+    dh = 4'b1110;
+    dk = 4'b0100;
+    #1 $display("T|14 %b %b", h, k);
+    $finish;
+  end
+endmodule
+"#;
+    check(
+        SRC,
+        &[
+            "T|1 0011 0011 0011 0110 0110 0011 0011 calls 1 1 1 1 1 1 1",
+            "T|2 1011 1011 1110 1110 1011 1011 calls 1 1 1 1 1 1",
+            "T|3 1111 1110 1110 1110 1111 1111 calls 1 2 1 1 1 1",
+            "T|4 1000 0000 1000 1000 1000 1000 1000 calls 2 2 3 2 2 2 2",
+            "T|5 1000 calls 2",
+            "T|6 1001 calls 1",
+            "T|7 0110 calls 2",
+            "T|8 0110 calls 2",
+            "T|9 0011 calls 2",
+            "T|10 0011 calls 2",
+            "T|11 0000 calls 3",
+            "T|12 0000 0111",
+            "T|13 1111 0000",
+            "T|14 0000 0111",
+        ],
+    );
+}

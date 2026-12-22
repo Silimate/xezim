@@ -866,3 +866,38 @@ endmodule
     }
     assert_eq!(entry_hist(&text, "contassign_ast"), 0, "{text}");
 }
+
+/// §11.5.1: the offset of an index outside its packed dimension is one past
+/// the vector, not an x constant, so a block that reads packed elements
+/// through `int` loop indices still runs on the two-state path, which bails
+/// at run time only when such an index occurs. With an x constant every
+/// evaluation of the block ran four-state. The sum matches Verilator 5.046.
+#[test]
+fn checked_packed_element_indices_keep_the_two_state_path() {
+    let text = run(
+        r#"
+module top; parameter N = 1000;
+  logic clk = 0; logic [7:0][7:0] pv; logic [0:7][7:0] pa; logic [15:0] acc; logic [2:0] u;
+  always @(posedge clk) begin
+    for (int j = 0; j < 8; j++)
+      for (int k = 0; k < 8; k++) acc = acc + pv[j][k] + pa[k][j];
+    for (int j = 0; j < 8; j++) begin u = j; acc = acc ^ pv[u][u] ^ pv[u]; end
+    pv = {pv[6:0], pv[7] ^ acc[7:0]};
+  end
+  initial begin
+    pv = 64'h0123456789abcdef; pa = 64'hfedcba9876543210; acc = 0;
+    repeat (N) begin #1 clk = 1; #1 clk = 0; end
+    $display("acc %h", acc); $finish;
+  end
+endmodule
+"#,
+        ("XEZIM_PROFILE_TIMING", "1"),
+    );
+    assert!(text.lines().any(|l| l == "acc c597"), "{text}");
+    let evals = text
+        .lines()
+        .find_map(|l| l.strip_prefix("[PROF] two_state_evals="))
+        .and_then(|v| v.split(' ').next())
+        .and_then(|v| v.parse::<u64>().ok());
+    assert_eq!(evals, Some(1000), "{text}");
+}

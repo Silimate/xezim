@@ -3008,25 +3008,24 @@ impl Simulator {
                 let id = self.resolve_ident_id(hier, scope_hint)?;
                 // §11.5.1, §11.6.1: the index is taken at its own width and
                 // sign, which `try_const_u64` does not apply: `3'sb111` is
-                // -1, not 7, and `33'h1_0000_0002` is no bit of a 32-bit
-                // offset. Only a literal of 32 bits or fewer whose value
-                // fits its size and, when signed, is not negative is read
-                // here (a genvar's value is a signed one); the compiled
-                // select folds any other.
+                // -1, not 7. A literal of any size is read here when its
+                // value fits that size and, when signed, is not negative (a
+                // genvar's value is a signed one); the range check below
+                // drops one past the vector (`33'h1_0000_0002` names no bit
+                // of a 4-bit `bus`), and `try_const_u64` one past 64 bits.
                 let mut lit = &**index;
                 while let ExprKind::Paren(inner) = &lit.kind {
                     lit = inner;
                 }
                 let (size, signed) = match &lit.kind {
-                    ExprKind::Number(NumberLiteral::Integer { signed, size, .. })
-                        if size.is_none_or(|s| (1..=32).contains(&s)) =>
-                    {
+                    ExprKind::Number(NumberLiteral::Integer { signed, size, .. }) => {
                         (size.unwrap_or(32), *signed)
                     }
                     _ => return None,
                 };
                 let bit = Self::try_const_u64(lit)?;
-                if bit >> (size - u32::from(signed)) != 0 {
+                let bits = size.saturating_sub(u32::from(signed)).min(62);
+                if bit >> bits != 0 {
                     return None;
                 }
                 let bit = bit as i64;

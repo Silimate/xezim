@@ -23,6 +23,18 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* Under the JIT, a store zero-extends an unsigned bit, part or indexed
+  select, and a `case` table of constants extends each entry by its own
+  sign (§10.7, §11.8.1). A register that one `case` arm reused after a
+  signed value kept that value's sign when a select was loaded into it:
+  `a[i] <= u8[3:0]` after `a[i] <= s4` wrote 8'hf9 for 8'h09, and a signed
+  8-bit function returning `b[3:0]` extended it from its fourth bit. A
+  table whose signed entries are not all of its entries, or not all of one
+  width, now stays interpreted; the JIT zero-extended every entry.
+* A UDP or timing-check terminal indexed by a literal wider than 32 bits
+  (`bus[64'd1]`, `d[40'd2]`) names the bit the literal's value labels
+  (§11.5.1, §11.6.1). The instance was dropped, its output left undriven,
+  and the timing check skipped.
 * Under the JIT and the AOT build, a store extends a signed value narrower
   than its target by the value's sign, as the interpreter does (§10.7,
   §11.8.1). Nonblocking stores of a whole variable, a constant range and an

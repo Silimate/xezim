@@ -9,7 +9,9 @@
 //! `num()`, `foreach`, `exists()` and `delete()` lost every element they had
 //! added before or after it. Keys new and old, integer and string (with
 //! brackets, dots or empty), nested and negative; class, static, module-level
-//! and local arrays. The `T|` lines are Verilator 5.046's.
+//! and local arrays. Also: §12.7.3 `foreach` variables over dimensions keyed
+//! by an unpacked struct, and nested loops over rows of static collections.
+//! The `T|` lines are Verilator 5.046's.
 
 use xezim::simulate;
 
@@ -591,5 +593,314 @@ fn class_rows_below_a_struct_key_take_their_own_key_type() {
     assert_eq!(
         t_lines(CLASS_ROW_STRUCT_KEY_DESIGN),
         CLASS_ROW_STRUCT_KEY_EXPECTED
+    );
+}
+
+// §12.7.3, §7.8.5: a `foreach` variable over a dimension keyed by an unpacked
+// struct is that key, as a variable of the key type: `i.b`, `t = i`, `m[i]`,
+// a row method on `m[i]`, a nested loop over `m[i]` and a second variable
+// all take it. Class properties looped in a method and at module scope; a
+// queue row (`int q1 [uk_t][$]`, whose `q1[i].size()` was 0); two levels of
+// struct keys. The variable read the key's spelling as a number (0), so rows
+// and elements named through it were not found.
+const FOREACH_CLASS_STRUCT_KEY_DESIGN: &str = r#"
+module top;
+  typedef struct { int a; int b; } uk_t;
+  typedef struct { int x; int y; } ue_t;
+  uk_t k1, k2;
+  class C;
+    ue_t m3 [uk_t][int];
+    int n3 [uk_t][int];
+    int q1 [uk_t][$];
+    ue_t m1 [uk_t];
+    int n1 [uk_t];
+    ue_t m4 [uk_t][uk_t];
+    function int f1(); f1 = 0; foreach (m3[i]) f1 += m3[i].num(); endfunction
+    function int f3(); f3 = 0; foreach (q1[i]) f3 += q1[i].size(); endfunction
+    function int f4(); f4 = 0; foreach (m1[i]) f4 += m1[i].x * 100 + i.b; endfunction
+    function int f5(); f5 = 0; foreach (n1[i]) f5 += n1[i] * 100 + i.b; endfunction
+    function int f6(); f6 = 0; foreach (m3[i]) if (m3[i].exists(4)) f6++; endfunction
+    function int f7(); f7 = 0; foreach (m3[i]) foreach (m3[i][j]) f7 += j; endfunction
+    function int f8(); f8 = 0; foreach (m3[i, j]) f8 += j + i.b * 100; endfunction
+    function int f9(); f9 = 0; foreach (m3[i]) f9 += m3[i][4].x; endfunction
+    function int fa(); fa = 0; foreach (n3[i, j]) fa += n3[i][j]; endfunction
+    function int fb();
+      uk_t t;
+      fb = 0;
+      foreach (m3[i]) begin
+        t = i;
+        fb += m3[t].num() * 10 + t.b;
+      end
+    endfunction
+    function int fc(); fc = 0; foreach (m4[i, j]) fc += i.a * 100 + j.b * 10 + m4[i][j].x; endfunction
+  endclass
+  C c;
+  int s;
+  initial begin
+    c = new;
+    k1 = '{1, 2};
+    k2 = '{1, 3};
+    c.m3[k1][4].x = 5; c.m3[k2][4].x = 5; c.m3[k2][5].y = 6;
+    c.n3[k1][4] = 7; c.n3[k2][4] = 8; c.n3[k2][6] = 9;
+    c.q1[k1].push_back(1); c.q1[k2].push_back(2);
+    c.m1[k1].x = 5; c.m1[k2].x = 5;
+    c.n1[k1] = 3; c.n1[k2] = 4;
+    c.m4[k1][k2].x = 1; c.m4[k2][k1].x = 2;
+    $display("T|1 %0d %0d %0d %0d %0d %0d", c.f1(), c.f3(), c.f4(), c.f5(), c.f6(), c.f7());
+    $display("T|2 %0d %0d %0d %0d %0d", c.f8(), c.f9(), c.fa(), c.fb(), c.fc());
+    s = 0; foreach (c.m3[i]) s += c.m3[i].num() * 10 + i.b; $display("T|3 %0d", s);
+    s = 0; foreach (c.m1[i]) s += c.m1[i].x + i.b; $display("T|4 %0d", s);
+    $finish;
+  end
+endmodule
+"#;
+
+const FOREACH_CLASS_STRUCT_KEY_EXPECTED: &[&str] = &[
+    "T|1 3 2 1005 705 2 13",
+    "T|2 813 10 24 35 253",
+    "T|3 35",
+    "T|4 15",
+];
+
+#[test]
+fn foreach_variables_over_class_struct_keys_hold_the_key() {
+    assert_eq!(
+        t_lines(FOREACH_CLASS_STRUCT_KEY_DESIGN),
+        FOREACH_CLASS_STRUCT_KEY_EXPECTED
+    );
+}
+
+// §12.7.3, §7.8.5, §13.5.2: the same over a subroutine's array formal, by
+// `ref` and by copy (the variable did not take the key type), and over
+// module arrays. §7.8.5, §7.4.5: a row of `int h3 [uk_t][int]` is one entry
+// of `h3`, keyed by the struct; an element of `int g4 [uk_t][uk_t]` written
+// at module scope is stored (its struct index, read as one vector, has X
+// bits, and the write was dropped as one with an X key).
+const FOREACH_FORMAL_MODULE_STRUCT_KEY_DESIGN: &str = r#"
+module top;
+  typedef struct { int a; int b; } uk_t;
+  typedef struct { int x; int y; } ue_t;
+  uk_t k1, k2;
+  ue_t one [uk_t];
+  int two [uk_t];
+  ue_t g3 [uk_t][int];
+  int h3 [uk_t][int];
+  int g4 [uk_t][uk_t];
+  int s;
+  function automatic int c1(ref ue_t z [uk_t]); c1 = 0; foreach (z[i]) c1 += z[i].x * 10 + i.a + i.b; endfunction
+  function automatic int c2(ue_t z [uk_t]); c2 = 0; foreach (z[i]) c2 += i.a * 10 + i.b; endfunction
+  function automatic int c3(ref int z [uk_t]); c3 = 0; foreach (z[i]) c3 += i.a * 10 + i.b + z[i]; endfunction
+  function automatic int c4(ref ue_t z [uk_t]);
+    c4 = 0;
+    foreach (z[i]) begin
+      uk_t t;
+      t = i;
+      c4 += t.a * 10 + t.b;
+    end
+  endfunction
+  initial begin
+    k1 = '{1, 2};
+    k2 = '{2, 5};
+    one[k1].x = 1; one[k2].x = 5;
+    two[k1] = 1; two[k2] = 2;
+    $display("T|1 %0d %0d %0d %0d", c1(one), c2(one), c3(two), c4(one));
+    g3[k1][4].x = 5; g3[k2][4].x = 5; g3[k2][5].x = 6;
+    h3[k1][4] = 7; h3[k2][4] = 8;
+    g4[k1][k2] = 1; g4[k2][k1] = 2;
+    $display("T|2 %0d %0d %0d %0d %0d", h3.num(), h3[k1].num(), g4.num(), g4[k1].num(), g4[k2][k1]);
+    s = 0; foreach (g3[i]) s += g3[i].num() * 10 + i.b; $display("T|3 %0d", s);
+    s = 0; foreach (h3[i]) s += h3[i].num() * 10 + i.b; $display("T|4 %0d", s);
+    s = 0; foreach (g3[i, j]) s += g3[i][j].x * 10 + i.b + j; $display("T|5 %0d", s);
+    s = 0; foreach (g4[i, j]) s += i.a * 100 + j.b * 10 + g4[i][j]; $display("T|6 %0d", s);
+    $finish;
+  end
+endmodule
+"#;
+
+const FOREACH_FORMAL_MODULE_STRUCT_KEY_EXPECTED: &[&str] = &[
+    "T|1 70 37 40 37",
+    "T|2 2 1 2 1 2",
+    "T|3 37",
+    "T|4 27",
+    "T|5 185",
+    "T|6 373",
+];
+
+#[test]
+fn foreach_over_struct_keyed_formals_and_module_arrays() {
+    assert_eq!(
+        t_lines(FOREACH_FORMAL_MODULE_STRUCT_KEY_DESIGN),
+        FOREACH_FORMAL_MODULE_STRUCT_KEY_EXPECTED
+    );
+}
+
+// §7.8.5, §8.9: a row of a static property keyed by an unpacked struct
+// (`static int s2 [uk_t][string]`) keeps its string keys. The row's keys
+// were taken as structs too, so `s2[k].num()` and `s2[k].exists("y")` lost
+// them; the static method's loop counted one per row.
+const STATIC_STRUCT_KEY_ROWS_DESIGN: &str = r#"
+module top;
+  typedef struct { int a; int b; } uk_t;
+  uk_t k1, k2;
+  class C;
+    static int s2 [uk_t][string];
+    int m2 [uk_t][string];
+    function void put(uk_t k);
+      s2[k]["z"] = k.b; s2[k]["y"] = 1;
+      m2[k]["z"] = k.b; m2[k]["y"] = 1;
+    endfunction
+    function string show(uk_t k);
+      return $sformatf("%0d %0d %0d / %0d %0d %0d %0d", s2.num(), s2[k].num(),
+                       s2[k].exists("y"), m2.num(), m2[k].num(), m2[k]["z"], m2[k].exists("y"));
+    endfunction
+    static function int st(); st = 0; foreach (s2[i]) st += s2[i].num() * 100 + i.b; endfunction
+  endclass
+  C c;
+  initial begin
+    c = new;
+    k1 = '{1, 2};
+    k2 = '{1, 3};
+    c.put(k1);
+    c.put(k2);
+    $display("T|1 %s", c.show(k1));
+    $display("T|2 %0d", C::st());
+    $finish;
+  end
+endmodule
+"#;
+
+const STATIC_STRUCT_KEY_ROWS_EXPECTED: &[&str] = &["T|1 2 2 1 / 2 2 2 1", "T|2 405"];
+
+#[test]
+fn static_rows_below_a_struct_key_keep_their_keys() {
+    assert_eq!(
+        t_lines(STATIC_STRUCT_KEY_ROWS_DESIGN),
+        STATIC_STRUCT_KEY_ROWS_EXPECTED
+    );
+}
+
+// §7.8.5, §8.9: a static property keyed by an unpacked struct is keyed by it
+// wherever it is named: written at module scope (`C::f3[k1][1] = 5`), read in
+// a static method and looped at module scope. The key took the struct type
+// only inside the class, so the two scopes named different rows.
+const STATIC_STRUCT_KEY_SCOPES_DESIGN: &str = r#"
+module top;
+  typedef struct { int a; int b; } uk_t;
+  uk_t k1, k2;
+  class C;
+    static int f3 [uk_t][int];
+    static int f4 [uk_t][string];
+    static function int st3();
+      st3 = 0;
+      foreach (f3[i]) begin
+        uk_t t;
+        t = i;
+        st3 += f3[t].num() * 100 + t.b;
+      end
+    endfunction
+    static function int st4(); st4 = 0; foreach (f4[i, j]) st4 += f4[i].num() * 100 + j.len() + f4[i].exists("s3"); endfunction
+  endclass
+  int s;
+  initial begin
+    k1 = '{1, 2};
+    k2 = '{1, 3};
+    C::f3[k1][1] = 5; C::f3[k1][2] = 6; C::f3[k2][1] = 7;
+    C::f4[k2]["s2"] = 66; C::f4[k2]["s3"] = 1;
+    $display("T|1 %0d %0d", C::st3(), C::st4());
+    s = 0; foreach (C::f3[i]) s += C::f3[i].num() * 10 + i.b; $display("T|2 %0d", s);
+    $display("T|3 %0d %0d %0d %0d", C::f3.num(), C::f3[k1].num(), C::f4[k2].exists("s3"), C::f3[k1][2]);
+    $finish;
+  end
+endmodule
+"#;
+
+const STATIC_STRUCT_KEY_SCOPES_EXPECTED: &[&str] = &["T|1 305 406", "T|2 35", "T|3 2 2 1 6"];
+
+#[test]
+fn static_struct_keys_name_the_same_rows_in_every_scope() {
+    assert_eq!(
+        t_lines(STATIC_STRUCT_KEY_SCOPES_DESIGN),
+        STATIC_STRUCT_KEY_SCOPES_EXPECTED
+    );
+}
+
+// §12.7.3, §7.8, §8.9: a nested `foreach (m[i][j])` over a row of a static
+// property that is an associative array of associative arrays walks that
+// row's keys, in the class's methods and at module scope (`C::m[k][j]`),
+// keyed by an unpacked struct or an int; a row that does not exist is
+// empty. The loop walked the outer keys, binding `j` to them. A row of
+// `static int f5 [uk_t][uk_t]` is keyed by the struct (`f5[k].exists(k2)`,
+// `f5[k].num()`), as the class declares it.
+const STATIC_NESTED_ROW_LOOPS_DESIGN: &str = r#"
+module top;
+  typedef struct { int a; int b; } uk_t;
+  uk_t k1, k2, k3;
+  class C;
+    static int f4 [uk_t][string];
+    static int f5 [uk_t][uk_t];
+    static int f6 [int][string];
+    static function void m4();
+      foreach (f4[i]) foreach (f4[i][j]) $display("T|m4 %0d %0d %s %0d", i.a, i.b, j, f4[i][j]);
+    endfunction
+    static function int m5();
+      m5 = 0;
+      foreach (f5[i]) foreach (f5[i][j]) m5 += i.a * 1000 + j.b * 10 + f5[i][j];
+    endfunction
+    static function void m6();
+      foreach (f6[i]) foreach (f6[i][j]) $display("T|m6 %0d %s", i, j);
+    endfunction
+  endclass
+  int s;
+  initial begin
+    k1 = '{1, 2};
+    k2 = '{3, 4};
+    k3 = '{5, 6};
+    C::f4[k2]["s2"] = 5;
+    C::f4[k2]["s3"] = 6;
+    C::f4[k1]["s1"] = 7;
+    C::f5[k1][k2] = 3;
+    C::f5[k2][k1] = 4;
+    C::f5[k1][k1] = 5;
+    C::f6[2]["s2"] = 5;
+    C::f6[2]["s3"] = 6;
+    C::f6[1]["s1"] = 7;
+    foreach (C::f4[k2][j]) $display("T|k %s", j);
+    foreach (C::f4[k3][j]) $display("T|none %s", j);
+    C::m4();
+    foreach (C::f4[i]) foreach (C::f4[i][j]) $display("T|o4 %0d %0d %s", i.a, i.b, j);
+    s = 0;
+    foreach (C::f5[i, j]) s += i.a * 1000 + j.b * 10 + C::f5[i][j];
+    $display("T|5 %0d %0d %0d %0d %0d %0d", s, C::m5(), C::f5[k1].num(), C::f5[k1][k2],
+             C::f5[k2].exists(k1), C::f5[k2].exists(k2));
+    C::m6();
+    foreach (C::f6[i]) foreach (C::f6[i][j]) $display("T|o6 %0d %s", i, j);
+    $finish;
+  end
+endmodule
+"#;
+
+const STATIC_NESTED_ROW_LOOPS_EXPECTED: &[&str] = &[
+    "T|k s2",
+    "T|k s3",
+    "T|m4 1 2 s1 7",
+    "T|m4 3 4 s2 5",
+    "T|m4 3 4 s3 6",
+    "T|o4 1 2 s1",
+    "T|o4 3 4 s2",
+    "T|o4 3 4 s3",
+    "T|5 5092 5092 2 3 1 0",
+    "T|m6 1 s1",
+    "T|m6 2 s2",
+    "T|m6 2 s3",
+    "T|o6 1 s1",
+    "T|o6 2 s2",
+    "T|o6 2 s3",
+];
+
+#[test]
+fn nested_loops_over_rows_of_static_collections() {
+    assert_eq!(
+        t_lines(STATIC_NESTED_ROW_LOOPS_DESIGN),
+        STATIC_NESTED_ROW_LOOPS_EXPECTED
     );
 }

@@ -21,6 +21,20 @@ fn check(src: &str, expected: &[&str]) {
     assert_eq!(t_lines(&sim), expected);
 }
 
+/// `check`, failing instead of hanging when the simulation does not end
+/// within a minute.
+fn check_ends(src: &'static str, expected: &[&str]) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let lines = t_lines(&simulate(src, 1_000_000).expect("sim"));
+        let _ = tx.send(lines);
+    });
+    let lines = rx
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .expect("the simulation ends");
+    assert_eq!(lines, expected);
+}
+
 /// Members of a packed struct variable, nested members, a bit and a part of a
 /// member, a member reached by a hierarchical name, a member of a struct net,
 /// two members forced and released separately, 2-state members, parts of
@@ -2203,6 +2217,137 @@ endmodule
             "T|10 00000111 00000111",
             "T|11 00011011 00011011",
             "T|12 00001010 00001010",
+        ],
+    );
+}
+
+/// §10.6.1, §10.6.2: a force or procedural `assign` whose expression calls
+/// a function that stores a variable, a local named like the signal forced
+/// (`v`, `w`, `q`) or a module variable (`c = c + 1;`), ends: the store's
+/// settle does not evaluate the override again before its value is taken.
+/// The forced bits follow `e`, the others take the stores and the driver,
+/// and `fc` runs once per change of `e`; a force and an `assign` armed
+/// before it that read `c` take its new value in the same time step. It
+/// overflowed the stack or hung, for a part force of a variable and of a
+/// net, a whole force and an `assign`.
+#[test]
+fn override_whose_function_stores_a_variable_ends() {
+    const SRC: &str = r#"
+module top;
+  logic [7:0] e = 0, v = 0, z = 0, y = 0, q = 0, g, h;
+  wire [7:0] w = z;
+  int c = 0;
+  function automatic logic [1:0] fv(input logic x);
+    logic [7:0] v;
+    v = {8{x}};
+    return {1'b0, v[3]};
+  endfunction
+  function automatic logic [1:0] fw(input logic x);
+    logic [7:0] w;
+    w = {8{x}};
+    return {w[0], 1'b1};
+  endfunction
+  function automatic logic [1:0] fc(input logic x);
+    c = c + 1;
+    return {x, 1'b0};
+  endfunction
+  function automatic logic [1:0] fq(input logic x);
+    logic [7:0] q;
+    q = {8{x}};
+    return {q[5], 1'b0};
+  endfunction
+  initial begin
+    force g = c[7:0];
+    assign h = c[7:0];
+    force v[1:0] = fv(e[3]);
+    force w[1:0] = fw(e[2]);
+    force y = {6'b0, fc(e[1])};
+    assign q = {fq(e[0]), 6'b0};
+    for (int t = 1; t < 5; t++) begin
+      case (t)
+        1: e = 8'b0000_1000;
+        2: e = 8'b0000_0111;
+        3: e = 8'b1111_0010;
+        default: e = 8'b0000_1101;
+      endcase
+      v = 8'b1010_1100 ^ e;
+      z = ~e;
+      $display("T|%0d g%0d h%0d", t, g, h);
+      #1 $display("T|%0d %b %b %b %b c%0d", t, v, w, y, q, c);
+    end
+    $finish;
+  end
+endmodule
+"#;
+    check_ends(
+        SRC,
+        &[
+            "T|1 g2 h2",
+            "T|1 10100101 11110101 00000000 00000000 c2",
+            "T|2 g3 h3",
+            "T|2 10101000 11111011 00000010 10000000 c3",
+            "T|3 g4 h4",
+            "T|3 01011100 00001101 00000010 00000000 c4",
+            "T|4 g5 h5",
+            "T|4 10100001 11110011 00000000 10000000 c5",
+        ],
+    );
+}
+
+/// §10.6.2, §11.5.1: a part force's read of an index outside a packed
+/// array's dimension (`p[k][3]`), an unpacked array's (`a[k][3]`) or a
+/// member's range (`s.hi[k]`), with `k` 9, picks no bit, and the function
+/// runs once at the force and not at the stores after it. Once `k` is 2 it
+/// reads the bit `k` picks. A part-select partly outside the inner
+/// dimension or a member's range (`p[3][5:2]`, `r.hi[5:2]`) reads the bits
+/// inside it: the function runs when those change. Each function ran 4
+/// times or more at the force and again at each store, and the counts in
+/// its value showed the calls.
+#[test]
+fn part_force_reads_no_bit_outside_an_array_or_member_dimension() {
+    const SRC: &str = r#"
+module top;
+  logic [3:0] k = 9;
+  logic [3:0][3:0] p = 0;
+  logic [3:0] a [4];
+  struct packed {
+    logic [3:0] hi;
+    logic [3:0] lo;
+  } s = 0, r = 0;
+  int cp = 0, ca = 0, cs = 0, cq = 0, cr = 0;
+  function automatic logic [1:0] fp(input logic x); cp++; return {cp[0], x}; endfunction
+  function automatic logic [1:0] fa(input logic x); ca++; return {ca[0], x}; endfunction
+  function automatic logic [1:0] fs(input logic x); cs++; return {cs[0], x}; endfunction
+  function automatic logic [1:0] fq(input logic [3:0] x); cq++; return x[1:0]; endfunction
+  function automatic logic [1:0] fr(input logic [3:0] x); cr++; return x[1:0]; endfunction
+  initial begin
+    a = '{0, 0, 0, 0};
+    force p[1][1:0] = fp(p[k][3]);
+    force a[1][1:0] = fa(a[k][3]);
+    force s.lo[1:0] = fs(s.hi[k]);
+    force p[0][1:0] = fq(p[3][5:2]);
+    force r.lo[1:0] = fr(r.hi[5:2]);
+    #1 $display("T|1 c %0d %0d %0d %0d %0d", cp, ca, cs, cq, cr);
+    p = 16'h4321; a[1] = 4'h5; s = 8'h78; r = 8'h4f;
+    #1 $display("T|2 %h %h %h %h c %0d %0d %0d %0d %0d", p, a[1], s, r, cp, ca, cs, cq, cr);
+    p = 16'h7654; a[1] = 4'ha; s = 8'h87; r = 8'h7f;
+    #1 $display("T|3 %h %h %h %h c %0d %0d %0d %0d %0d", p, a[1], s, r, cp, ca, cs, cq, cr);
+    k = 2;
+    #1 $display("T|4 %h %h %h %h c %0d %0d %0d %0d %0d", p, a[1], s, r, cp, ca, cs, cq, cr);
+    p = 16'hc8a1; a[2] = 4'h8; s = 8'h47; r = 8'hc0;
+    #1 $display("T|5 %h %h %h %h c %0d %0d %0d %0d %0d", p, a[1], s, r, cp, ca, cs, cq, cr);
+    $finish;
+  end
+endmodule
+"#;
+    check(
+        SRC,
+        &[
+            "T|1 c 1 1 1 1 1",
+            "T|2 43X1 X 7X 4d c 1 1 1 2 2",
+            "T|3 76X5 X 8X 7d c 1 1 1 2 2",
+            "T|4 7645 8 84 7d c 2 2 2 2 2",
+            "T|5 c8b3 b 47 c3 c 3 3 3 3 3",
         ],
     );
 }

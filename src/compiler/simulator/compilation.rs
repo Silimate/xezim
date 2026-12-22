@@ -111,6 +111,7 @@ impl Simulator {
                 class_metadata!(self.module.packed_struct_fields, insert_if_absent(k, || v));
             }
         }
+        self.settle_type_args();
         self.sanitize_class_hierarchy();
         self.declare_type_width_consts();
         // Answers memoized before the hierarchy was final do not hold.

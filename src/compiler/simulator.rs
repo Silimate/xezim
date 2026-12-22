@@ -831,6 +831,7 @@ mod string_members;
 mod system_tasks;
 mod time0_effects;
 mod two_state;
+mod type_arg_scope;
 mod type_metadata;
 mod type_width_consts;
 mod udp;
@@ -2024,6 +2025,9 @@ pub struct Simulator {
     has_type_width_consts: bool,
     /// Set while such a constant is evaluated.
     sizing_class_type: bool,
+    /// The types given to the type parameters of each class whose bounds name
+    /// constants that the tables do not place (`type_arg_scope`), as text.
+    unplaced_type_args: HashMap<String, HashSet<String>>,
     /// LRM §25.8 virtual-interface bindings.
     /// Key: `(class_instance_handle, property_name)`.
     /// Value: `(bound_iface_inst_name, modport_opt)`. The modport is

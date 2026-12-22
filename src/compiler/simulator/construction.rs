@@ -5159,6 +5159,7 @@ impl Simulator {
                                 .or_else(|| self.resolve_type_param_binding(dflt))
                                 .unwrap_or_else(|| dflt.to_string())
                         } else if dflt.contains('[')
+                            && !self.type_arg_is_unplaced(&class_name_owned, tp_name, dflt)
                             && let Some((_, sig)) = &computed_spec
                             && let Some(i) = class_def.param_order.iter().position(|p| p == tp_name)
                             && let Some(b) = Self::spec_arg_at(sig, i)

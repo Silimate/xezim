@@ -19,24 +19,26 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   default may name another parameter (`type T = logic [W-1:0]`), objects
   built inside a parameterized class no longer share method bodies compiled
   for another specialization, and a constraint reads the class constants of
-  the object's own specialization, not the default one's. An `inout` formal
-  sized by a class parameter has its own width, not the actual's: a carry out
-  of `io = io + 1` no longer reaches the caller's upper bits. An object built
-  by a property initializer or a constructor of an object that was itself
-  built that way gets the type its builder's parameter is bound to, not the
-  default, and so does one that a static method builds into a static property
-  or a method into its return variable. `$bits(T)` works in the arguments of
-  `#(...)` there and in an `extends` clause. An actual is evaluated at the
-  width of a formal declared with a type name (`T x`, a typedef, a packed
-  struct) or sized by a parameter (`[W-1:0]`, the `W` of the scope that
-  declares the subroutine or its class), of a method, a function or an
-  import: with 8-bit `a` and `b`, `f(a + b)` keeps its carry, in compiled
-  code too. A formal without a type (`input y`) is one bit. Classes without
-  parameters that extend different specializations of one base don't share
-  the compiled bodies of its methods, and an element of a queue or array
-  member is computed there at the width of the object's specialization
-  (§20.6.2, §8.7, §8.9, §8.13, §8.25, §11.6.1, §11.8.2, §13.4.1, §13.5,
-  §18.5, §35.5.6). (Silimate/xezim#619)
+  the object's own specialization, not the default one's. A constant in the
+  default of a type parameter is the one that the class sees, and one in an
+  argument (`C #(logic [W-1:0]) c;`) is that of the code using the class. An
+  `inout` formal sized by a class parameter has its own width, not the
+  actual's: a carry out of `io = io + 1` no longer reaches the caller's upper
+  bits. An object built by a property initializer or a constructor of an
+  object that was itself built that way gets the type its builder's parameter
+  is bound to, not the default, and so does one that a static method builds
+  into a static property or a method into its return variable. `$bits(T)`
+  works in the arguments of `#(...)` there and in an `extends` clause. An
+  actual is evaluated at the width of a formal declared with a type name (`T
+  x`, a typedef, a packed struct) or sized by a parameter (`[W-1:0]`, the `W`
+  of the scope that declares the subroutine or its class), of a method, a
+  function or an import: with 8-bit `a` and `b`, `f(a + b)` keeps its carry,
+  in compiled code too. A formal without a type (`input y`) is one bit.
+  Classes without parameters that extend different specializations of one
+  base don't share the compiled bodies of its methods, and an element of a
+  queue or array member is computed there at the width of the object's
+  specialization (§6.20.3, §20.6.2, §23.9, §8.7, §8.9, §8.13, §8.25, §11.6.1,
+  §11.8.2, §13.4.1, §13.5, §18.5, §35.5.6). (Silimate/xezim#619)
 * A bare immediate assertion in a compiled block counts in its instance's
   `assertion_instances` entry again (§16.14.3). Upstream's `AssertImm`
   lowering tallied only the summed `assertions` entry.

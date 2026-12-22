@@ -5,12 +5,12 @@ use super::*;
 use crate::{log_eprintln as eprintln, log_println as println};
 
 /// The name that a table key such as `p::W` or `u.g.W` ends in.
-fn scope_leaf(key: &str) -> &str {
+pub(super) fn scope_leaf(key: &str) -> &str {
     key.rsplit(['.', ':']).next().unwrap_or(key)
 }
 
 /// Whether two constants have the same value, of whatever type.
-fn same_number(a: &Value, b: &Value) -> bool {
+pub(super) fn same_number(a: &Value, b: &Value) -> bool {
     a == b || a.to_i64().is_some_and(|n| b.to_i64() == Some(n))
 }
 
@@ -1239,7 +1239,7 @@ impl Simulator {
     /// Whether each name in `e` (a select, a call, a type query, `p::W`),
     /// written in the body of `class`, means there what the design's tables
     /// have under it.
-    fn class_site_reads_design(&self, class: &str, e: &Expression) -> bool {
+    pub(super) fn class_site_reads_design(&self, class: &str, e: &Expression) -> bool {
         let ok = |x: &Expression| self.class_site_reads_design(class, x);
         match &e.kind {
             ExprKind::Number(_) => true,
@@ -1329,7 +1329,7 @@ impl Simulator {
     /// module instance, package or compilation unit which declares the class.
     /// None for a class parameter, and when the tables do not tell which
     /// declaration the name means.
-    fn class_site_const(&self, class: &str, name: &str) -> Option<Value> {
+    pub(super) fn class_site_const(&self, class: &str, name: &str) -> Option<Value> {
         let mut outer = class;
         for _ in 0..64 {
             if let Some(own) = self.class_own_const(outer, name) {
@@ -1342,6 +1342,10 @@ impl Simulator {
         }
         let cd = self.module.classes.get(outer)?;
         let params = &self.module.parameters;
+        let deferred = &self.module.deferred_param_exprs;
+        if deferred.iter().any(|(n, _)| scope_leaf(n) == name) {
+            return None;
+        }
         let top = self.module.name.as_str();
         let packages = &self.module.class_decl_pkg;
         if let Some(pkg) = packages.get(self.class_origin(&cd.name)) {
@@ -1371,21 +1375,7 @@ impl Simulator {
                 if paths.len() > 1 && !within(class, path) {
                     return None;
                 }
-                if let Some(v) = params.get(&format!("{path}.{name}")) {
-                    return Some(v.clone());
-                }
-                if let Some(v) = self.imported_const(m, name) {
-                    return v;
-                }
-                // §23.4: a nested module sees the constants of the one around it.
-                let mut up = path;
-                while let Some((parent, _)) = up.rsplit_once('.') {
-                    if params.contains_key(&format!("{parent}.{name}")) {
-                        return None;
-                    }
-                    up = parent;
-                }
-                self.unit_const(name)
+                self.instance_const(path, m, name)
             }
             None if !cd
                 .name
@@ -1407,6 +1397,28 @@ impl Simulator {
                 self.top_const(name)
             }
         }
+    }
+
+    /// The value of the constant `name` in the body of the instance `path` of
+    /// the module `def`. None when the tables do not tell which declaration
+    /// the name means.
+    pub(super) fn instance_const(&self, path: &str, def: &str, name: &str) -> Option<Value> {
+        let params = &self.module.parameters;
+        if let Some(v) = params.get(&format!("{path}.{name}")) {
+            return Some(v.clone());
+        }
+        if let Some(v) = self.imported_const(def, name) {
+            return v;
+        }
+        // §23.4: a nested module sees the constants of the one around it.
+        let mut up = path;
+        while let Some((parent, _)) = up.rsplit_once('.') {
+            if params.contains_key(&format!("{parent}.{name}")) {
+                return None;
+            }
+            up = parent;
+        }
+        self.unit_const(name)
     }
 
     /// The constant `name` that `class` or a base of it declares: the inner
@@ -1453,7 +1465,7 @@ impl Simulator {
     /// §26.3: the constant `name` that the module or package `scope` imports,
     /// from an explicit import before a wildcard one. The inner None when
     /// more than one package has it.
-    fn imported_const(&self, scope: &str, name: &str) -> Option<Option<Value>> {
+    pub(super) fn imported_const(&self, scope: &str, name: &str) -> Option<Option<Value>> {
         let imports = self.module.def_pkg_imports.get(scope)?;
         let value = |pkg: &str| self.module.parameters.get(&format!("{pkg}::{name}"));
         if let Some((pkg, _)) = imports
@@ -1474,7 +1486,7 @@ impl Simulator {
     /// the top module declares the name too, else the bare entry. A name that
     /// the unit imports and another scope declares is spelled `p::name` by
     /// now.
-    fn unit_const(&self, name: &str) -> Option<Value> {
+    pub(super) fn unit_const(&self, name: &str) -> Option<Value> {
         let unit = self.module.parameters.get(&format!("$unit::{name}"));
         unit.cloned().or_else(|| self.top_const(name))
     }
@@ -1482,7 +1494,7 @@ impl Simulator {
     /// The bare entry of `name`, the top module's constant. An import into an
     /// instance and an enum of a class write to that entry as well: None when
     /// its value can be from there.
-    fn top_const(&self, name: &str) -> Option<Value> {
+    pub(super) fn top_const(&self, name: &str) -> Option<Value> {
         let params = &self.module.parameters;
         let v = params.get(name)?;
         let declared = self.module.declared_parameters.contains(name);
@@ -1503,7 +1515,7 @@ impl Simulator {
     }
 
     /// The values of the enum members called `name`, of any enum.
-    fn enum_values<'a>(&'a self, name: &'a str) -> impl Iterator<Item = u64> + 'a {
+    pub(super) fn enum_values<'a>(&'a self, name: &'a str) -> impl Iterator<Item = u64> + 'a {
         let members = self.module.enum_members.values().flatten();
         members.filter(move |(n, _)| n == name).map(|(_, v)| *v)
     }

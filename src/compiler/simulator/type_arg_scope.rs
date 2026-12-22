@@ -1,0 +1,654 @@
+//! §6.20.3, §23.9: the vector types that specialize a class, as the default
+//! of its type parameter (`class C #(type T = logic [W-1:0])`) or as an
+//! argument (`C #(logic [W-1:0]) c;`).
+//!
+//! Such a type is carried as text, and a `W` in the text is read from the
+//! design's table, which has the top module's. The declaration that writes
+//! the type can be in another scope with a `W` of its own. Before the first
+//! specialization is keyed, every bound gets the values its names have where
+//! it is written. A type with a name that the tables do not place there stays
+//! as it is, and is noted: values of that type are not cut to a width.
+
+use super::arguments::{same_number, scope_leaf};
+use super::type_width_consts::{int_expr, queried_type, width_is_literal};
+use super::*;
+use crate::ast::decl::ParamValue;
+use crate::ast::types::{DataType, PackedDimension};
+
+/// The scope that writes a type.
+#[derive(Clone, Copy)]
+enum Site<'a> {
+    Class(&'a str),
+    /// The module, generate block or package that declares the name.
+    Around(&'a str),
+}
+
+/// What a name in a bound is where the type is written.
+enum Named {
+    Constant(Value),
+    /// A parameter or constant of the class, which its objects have.
+    Member,
+    Unplaced,
+}
+
+/// What `settle_type` does to a type.
+enum Settled {
+    Same,
+    Changed(DataType),
+    Unplaced,
+}
+
+impl Simulator {
+    /// Give the bounds of the design's type parameter defaults and class type
+    /// arguments their values (see the module's text).
+    pub(super) fn settle_type_args(&mut self) {
+        let mut names: Vec<String> = self.module.classes.keys().cloned().collect();
+        names.sort_unstable();
+        for cname in &names {
+            self.settle_class_type_args(cname);
+        }
+
+        let args = self.module.class_type_args.iter();
+        let named = args.filter(|(_, a)| Self::names_constants(a));
+        let mut keys: Vec<String> = named.map(|(k, _)| k.clone()).collect();
+        keys.sort_unstable();
+        for key in &keys {
+            let mut args = self.module.class_type_args[key].clone();
+            let signal = self.module.signals.get(key);
+            let class = signal.and_then(|s| s.type_name.clone());
+            // A package's variable is in the table under its bare name too.
+            let span = |k: &str| Self::arg_span(&self.module.class_type_args[k]);
+            let whole = keys.iter().find(|k| {
+                let scoped = k.strip_suffix(key.as_str());
+                scoped.is_some_and(|p| p.ends_with("::")) && span(k) == span(key)
+            });
+            let site = Site::Around(whole.unwrap_or(key));
+            if self.settle_args(&mut args, class.as_ref().map(|c| c.as_str()), site) {
+                self.module.class_type_args.insert(key.clone(), args);
+            }
+        }
+
+        // The elements of an array of objects are built from its declared type.
+        for (key, args) in &self.module.class_type_args {
+            if let Some(DataType::TypeReference { type_args, .. }) =
+                self.module.var_decl_types.get_mut(key)
+                && Self::arg_span(args).is_some()
+                && Self::arg_span(args) == Self::arg_span(type_args)
+            {
+                type_args.clone_from(args);
+            }
+        }
+
+        self.settle_typedef_args();
+    }
+
+    /// `settle_type_args` of the typedefs.
+    fn settle_typedef_args(&mut self) {
+        let types = &self.module.typedef_types;
+        let named = types.iter().filter(|(_, dt)| Self::has_named_arg(dt));
+        let mut keys: Vec<String> = named.map(|(k, _)| k.clone()).collect();
+        // A typedef of a package, a class or a module instance can be in the
+        // table under its bare name too: those come last.
+        keys.sort_unstable_by_key(|k| (!k.contains(['.', ':']), k.clone()));
+        let span = |dt: &DataType| match dt {
+            DataType::TypeReference { type_args, .. } => Self::arg_span(type_args),
+            _ => None,
+        };
+        for key in &keys {
+            let mut dt = self.module.typedef_types[key].clone();
+            let mut scoped = keys.iter().filter(|k| {
+                let scope = k.strip_suffix(key.as_str());
+                scope.is_some_and(|p| p.ends_with([':', '.']))
+                    && span(&self.module.typedef_types[*k]) == span(&dt)
+            });
+            if let Some(first) = scoped.next() {
+                let text = |k: &str| Self::args_text(&self.module.typedef_types[k]);
+                if scoped.all(|k| text(k) == text(first)) {
+                    let same = self.module.typedef_types[first].clone();
+                    self.module.typedef_types.insert(key.clone(), same);
+                }
+                continue;
+            }
+            let at = span(&dt);
+            let DataType::TypeReference {
+                name, type_args, ..
+            } = &mut dt
+            else {
+                continue;
+            };
+            let site = match key.rsplit_once("::") {
+                Some((c, _)) if self.module.classes.contains_key(c) => Site::Class(c),
+                _ => Site::Around(key),
+            };
+            let class = name.name.name.clone();
+            if !self.settle_args(type_args, Some(&class), site) {
+                continue;
+            }
+            for r in &mut self.referenced_class_typedefs {
+                if span(r) == at {
+                    r.clone_from(&dt);
+                }
+            }
+            self.module.typedef_types.insert(key.clone(), dt);
+        }
+    }
+
+    /// `settle_type_args` of the defaults, properties, typedefs and base of a
+    /// class.
+    fn settle_class_type_args(&mut self, cname: &str) {
+        let Some(cd) = self.module.classes.get(cname).cloned() else {
+            return;
+        };
+        let vector = |arg: &ParamValue| match arg {
+            ParamValue::Type(dt) => !width_is_literal(dt),
+            ParamValue::Expr(e) => Self::names_constants(std::slice::from_ref(e)),
+        };
+        // `type T = logic [N-1:0]` reads the default of `int N = W`.
+        let names_value = |(_, e): &(String, Option<Expression>)| {
+            e.as_ref()
+                .is_some_and(|e| !matches!(e.kind, ExprKind::Number(_)))
+        };
+        let mut types = cd
+            .property_types
+            .values()
+            .chain(cd.typedef_targets.values());
+        let named = cd
+            .type_param_default_types
+            .iter()
+            .any(|(_, dt)| !width_is_literal(dt))
+            || cd
+                .property_type_args
+                .values()
+                .any(|a| Self::names_constants(a))
+            || cd.extends_param_values.iter().any(vector)
+            || (!cd.type_param_names.is_empty() && cd.param_defaults.iter().any(names_value))
+            || types.any(Self::has_named_arg);
+        if !named || self.is_module_class_copy(cname, &cd) {
+            return;
+        }
+        let site = Site::Class(cname);
+        let mut new = (*cd).clone();
+        let mut changed = false;
+        for (p, value) in &mut new.param_defaults {
+            if let Some(e) = value
+                && cd.param_order.contains(p)
+            {
+                changed |= self.settle_value_default(e, cname);
+            }
+        }
+        for (tp, dt) in &mut new.type_param_default_types {
+            match self.settle_type(dt, site) {
+                Settled::Same => {}
+                Settled::Unplaced => {
+                    let text = crate::elaborate::data_type_to_spec_fragment(dt);
+                    self.note_unplaced(cname, text.into_iter().collect());
+                }
+                Settled::Changed(to) => {
+                    *dt = to;
+                    changed = true;
+                    let text = crate::elaborate::data_type_to_spec_fragment(dt);
+                    let slot = new.type_param_defaults.iter_mut().find(|(n, _)| n == tp);
+                    if let (Some(slot), Some(text)) = (slot, text) {
+                        slot.1 = text;
+                    }
+                }
+            }
+        }
+        for (prop, args) in &mut new.property_type_args {
+            let sig = cd.properties.get(prop);
+            let class = sig.and_then(|s| Some(s.type_name.as_ref()?.as_str()));
+            changed |= self.settle_args(args, class, site);
+        }
+        let types = new.property_types.values_mut();
+        for dt in types.chain(new.typedef_targets.values_mut()) {
+            if Self::has_named_arg(dt)
+                && let DataType::TypeReference {
+                    name, type_args, ..
+                } = dt
+            {
+                changed |= self.settle_args(type_args, Some(&name.name.name), site);
+            }
+        }
+        let base = cd.extends.as_deref();
+        let texts = new.extends_type_args.iter_mut();
+        for (text, arg) in texts.zip(&mut new.extends_param_values) {
+            // As the text has it: `.T(logic [W-1:0])` keeps its label.
+            let label = Self::named_spec_arg(text).map(|(n, _)| n.to_string());
+            let mut written = match arg {
+                ParamValue::Type(dt) => {
+                    let span = crate::ast::Span::dummy();
+                    Expression::new(ExprKind::TypeLiteral(Box::new(dt.clone())), span)
+                }
+                ParamValue::Expr(e) => e.clone(),
+            };
+            if !self.settle_args(std::slice::from_mut(&mut written), base, site) {
+                continue;
+            }
+            let Some(dt) = Self::type_arg(&written) else {
+                continue;
+            };
+            if let Some(to) = crate::elaborate::data_type_to_spec_fragment(dt) {
+                *text = label.map_or(to.clone(), |n| format!(".{n}({to})"));
+                *arg = match arg {
+                    ParamValue::Type(_) => ParamValue::Type(dt.clone()),
+                    ParamValue::Expr(_) => ParamValue::Expr(written),
+                };
+                changed = true;
+            }
+        }
+        if changed {
+            let new = std::sync::Arc::new(new);
+            self.module.classes.insert(cname.to_string(), new);
+        }
+    }
+
+    /// Give the names in `e`, the default of a value parameter of `class`,
+    /// their values where the design's table has another one under the name.
+    /// Whether there is one.
+    fn settle_value_default(&self, e: &mut Expression, class: &str) -> bool {
+        let mut seen = HashMap::default();
+        if !self.place_names(e, Site::Class(class), &mut seen, &mut false) {
+            return false;
+        }
+        seen.retain(|name, v: &mut Value| {
+            let read = self.module.parameters.get(name.as_str());
+            (v.is_signed && v.width == 32 && v.to_i64().is_some())
+                && read.is_some_and(|r| !same_number(r, v))
+        });
+        !seen.is_empty() && Self::put_constants(e, &seen)
+    }
+
+    /// Whether `cname` is the entry of a class of a module that no object has:
+    /// each instance of the module has its own.
+    fn is_module_class_copy(&self, cname: &str, cd: &super::elaborate::ElaboratedClass) -> bool {
+        let Some(m) = cd.declaring_module.as_deref() else {
+            return false;
+        };
+        let mut paths = self.module.instances.iter().filter(|i| i.def_name == m);
+        self.instance_around(cname).is_none()
+            && m != self.module.name.as_str()
+            && paths.all(|i| {
+                let own = format!("{}.{cname}", i.path);
+                self.module.classes.contains_key(&own)
+            })
+    }
+
+    /// Whether `dt` is a class with an argument that `names_constants`.
+    fn has_named_arg(dt: &DataType) -> bool {
+        matches!(dt, DataType::TypeReference { type_args, .. } if Self::names_constants(type_args))
+    }
+
+    /// Whether a bound of a vector type among `args` is no literal.
+    fn names_constants(args: &[Expression]) -> bool {
+        let mut types = args.iter().filter_map(Self::type_arg);
+        types.any(|dt| !width_is_literal(dt))
+    }
+
+    /// The text of the vector types among the arguments of the class `dt`.
+    fn args_text(dt: &DataType) -> Vec<Option<String>> {
+        let DataType::TypeReference { type_args, .. } = dt else {
+            return Vec::new();
+        };
+        let vectors = type_args.iter().filter_map(Self::type_arg);
+        vectors
+            .map(crate::elaborate::data_type_to_spec_fragment)
+            .collect()
+    }
+
+    /// Where the first vector type among `args` is in the source.
+    fn arg_span(args: &[Expression]) -> Option<(u32, u32)> {
+        args.iter().find_map(|a| match Self::type_arg(a)? {
+            DataType::IntegerVector { span, .. } => Some((span.start, span.end)),
+            _ => None,
+        })
+    }
+
+    /// The vector type that the class argument `a` is.
+    fn type_arg(a: &Expression) -> Option<&DataType> {
+        match &a.kind {
+            ExprKind::NamedArg { expr: Some(x), .. } => Self::type_arg(x),
+            ExprKind::TypeLiteral(dt) if matches!(**dt, DataType::IntegerVector { .. }) => Some(dt),
+            _ => None,
+        }
+    }
+
+    /// Settle the arguments `args` of `class`, written in `site`. Whether one
+    /// changes.
+    fn settle_args(
+        &mut self,
+        args: &mut [Expression],
+        class: Option<&str>,
+        site: Site<'_>,
+    ) -> bool {
+        let mut open = Vec::new();
+        let changed = self.settle_args_in(args, site, &mut open);
+        if let Some(class) = class {
+            self.note_unplaced(class, open);
+        }
+        changed
+    }
+
+    /// `settle_args`, adding to `open` the text of each type left as it is.
+    fn settle_args_in(
+        &self,
+        args: &mut [Expression],
+        site: Site<'_>,
+        open: &mut Vec<String>,
+    ) -> bool {
+        let mut changed = false;
+        for a in args {
+            let Some(dt) = Self::type_arg(a) else {
+                continue;
+            };
+            let to = match self.settle_type(dt, site) {
+                Settled::Same => continue,
+                Settled::Unplaced => {
+                    open.extend(crate::elaborate::data_type_to_spec_fragment(dt));
+                    continue;
+                }
+                Settled::Changed(to) => to,
+            };
+            let arg = match &mut a.kind {
+                ExprKind::NamedArg { expr: Some(x), .. } => &mut **x,
+                _ => a,
+            };
+            arg.kind = ExprKind::TypeLiteral(Box::new(to));
+            changed = true;
+        }
+        changed
+    }
+
+    /// Note that the types `texts` given to `class` have no known width, nor
+    /// has the type each one is as the design's table reads its names.
+    fn note_unplaced(&mut self, class: &str, texts: Vec<String>) {
+        for text in texts {
+            let read = self.canonicalize_spec_frag(&text);
+            let class = self.class_entity(class).to_string();
+            let open = self.unplaced_type_args.entry(class).or_default();
+            open.insert(text);
+            open.insert(read);
+        }
+    }
+
+    /// Whether the type `text` that the type parameter `tp`, seen in class
+    /// `cname`, is bound to can have another width than its text says.
+    pub(super) fn type_arg_is_unplaced(&self, cname: &str, tp: &str, text: &str) -> bool {
+        if self.unplaced_type_args.is_empty() {
+            return false;
+        }
+        let owner = self.class_up(cname, |cd| cd.type_param_names.iter().any(|t| t == tp));
+        owner
+            .and_then(|cd| self.unplaced_type_args.get(self.class_entity(&cd.name)))
+            .is_some_and(|open| open.contains(text.trim()))
+    }
+
+    /// The vector type `dt`, written in `site`, with the value of each
+    /// constant its bounds name.
+    fn settle_type(&self, dt: &DataType, site: Site<'_>) -> Settled {
+        let DataType::IntegerVector { dimensions, .. } = dt else {
+            return Settled::Same;
+        };
+        let mut seen = HashMap::default();
+        let mut member = false;
+        for d in dimensions {
+            let PackedDimension::Range { left, right, .. } = d else {
+                return Settled::Same;
+            };
+            for e in [left, right] {
+                if !self.place_names(e, site, &mut seen, &mut member) {
+                    return Settled::Unplaced;
+                }
+            }
+        }
+        let mut to = dt.clone();
+        let DataType::IntegerVector { dimensions, .. } = &mut to else {
+            return Settled::Same;
+        };
+        let env = crate::elaborate::ParamEnv::Overlay {
+            base: &self.module.parameters,
+            top: &seen,
+        };
+        let mut changed = false;
+        for d in dimensions {
+            let PackedDimension::Range { left, right, .. } = d else {
+                continue;
+            };
+            for e in [left, right] {
+                if matches!(e.kind, ExprKind::Number(_)) {
+                    continue;
+                }
+                if member {
+                    changed |= Self::put_constants(e, &seen);
+                } else if let Some(n) =
+                    crate::elaborate::const_eval_i64_with_params_env(e, Some(&env))
+                {
+                    **e = int_expr(n);
+                    changed = true;
+                } else {
+                    return Settled::Unplaced;
+                }
+            }
+        }
+        if changed {
+            Settled::Changed(to)
+        } else {
+            Settled::Same
+        }
+    }
+
+    /// Adds to `seen` the constants that the bound `e` names, and sets
+    /// `member` when it names a member of the class. False when one is not
+    /// known.
+    fn place_names(
+        &self,
+        e: &Expression,
+        site: Site<'_>,
+        seen: &mut HashMap<String, Value>,
+        member: &mut bool,
+    ) -> bool {
+        match &e.kind {
+            ExprKind::Number(_) => true,
+            ExprKind::Paren(x) | ExprKind::Unary { operand: x, .. } => {
+                self.place_names(x, site, seen, member)
+            }
+            ExprKind::Binary { left, right, .. } => {
+                self.place_names(left, site, seen, member)
+                    && self.place_names(right, site, seen, member)
+            }
+            ExprKind::Conditional {
+                condition,
+                then_expr,
+                else_expr,
+            } => [condition, then_expr, else_expr]
+                .into_iter()
+                .all(|x| self.place_names(x, site, seen, member)),
+            ExprKind::SystemCall { name, args } if name == "$clog2" => {
+                args.iter().all(|x| self.place_names(x, site, seen, member))
+            }
+            ExprKind::Ident(h)
+                if h.root.is_none() && h.path.len() == 1 && h.path[0].selects.is_empty() =>
+            {
+                let name = h.path[0].name.name.as_str();
+                match self.written_name(name, site) {
+                    Named::Constant(v) => {
+                        seen.insert(name.to_string(), v);
+                        true
+                    }
+                    Named::Member => {
+                        *member = true;
+                        true
+                    }
+                    Named::Unplaced => false,
+                }
+            }
+            ExprKind::MemberAccess { expr, member: m } => {
+                let ExprKind::Ident(h) = &expr.kind else {
+                    return false;
+                };
+                let scope = &h.path[0].name.name;
+                h.root.is_none()
+                    && h.path.len() == 1
+                    && self.module.packages.contains(scope)
+                    && self.known_const(&format!("{scope}::{}", m.name)).is_some()
+            }
+            // `$bits(U)` of a type of the class follows the specialization.
+            _ => {
+                let Site::Class(class) = site else {
+                    return false;
+                };
+                if self.class_queries_member(class, e) {
+                    *member = true;
+                    return true;
+                }
+                self.class_site_reads_design(class, e)
+            }
+        }
+    }
+
+    /// Whether `e` is a `$bits` of a type that `class` declares.
+    fn class_queries_member(&self, class: &str, e: &Expression) -> bool {
+        queried_type(e).is_some_and(|t| {
+            self.class_up(class, |cd| {
+                cd.type_param_names.iter().any(|n| n == t) || cd.typedef_targets.contains_key(t)
+            })
+            .is_some()
+        })
+    }
+
+    /// `e` with the value of each constant in `seen` for its name. Whether it
+    /// names one.
+    fn put_constants(e: &mut Expression, seen: &HashMap<String, Value>) -> bool {
+        match &mut e.kind {
+            ExprKind::Paren(x) | ExprKind::Unary { operand: x, .. } => Self::put_constants(x, seen),
+            ExprKind::Binary { left, right, .. } => {
+                Self::put_constants(left, seen) | Self::put_constants(right, seen)
+            }
+            ExprKind::Conditional {
+                condition,
+                then_expr,
+                else_expr,
+            } => {
+                Self::put_constants(condition, seen)
+                    | Self::put_constants(then_expr, seen)
+                    | Self::put_constants(else_expr, seen)
+            }
+            ExprKind::SystemCall { args, .. } => args
+                .iter_mut()
+                .fold(false, |hit, x| Self::put_constants(x, seen) | hit),
+            ExprKind::Ident(h) if h.path.len() == 1 => {
+                let value = seen.get(&h.path[0].name.name).and_then(|v| v.to_i64());
+                value.is_some_and(|n| {
+                    *e = int_expr(n);
+                    true
+                })
+            }
+            _ => false,
+        }
+    }
+
+    /// What `name` is in the scope `site`.
+    fn written_name(&self, name: &str, site: Site<'_>) -> Named {
+        let value = match site {
+            Site::Class(class) => {
+                let member = |cd: &super::elaborate::ElaboratedClass| {
+                    cd.param_order.iter().any(|n| n == name)
+                        || cd.param_defaults.iter().any(|(n, _)| n == name)
+                };
+                let mut outer = Some(class);
+                for _ in 0..64 {
+                    let Some(c) = outer else { break };
+                    if self.class_up(c, member).is_some() {
+                        return Named::Member;
+                    }
+                    let cd = self.module.classes.get(c);
+                    outer = cd.and_then(|cd| cd.enclosing.as_deref());
+                }
+                self.class_site_const(class, name)
+            }
+            Site::Around(_) if self.is_deferred_const(name) => None,
+            Site::Around(key) => self.const_around(key, name),
+        };
+        let value = value.or_else(|| self.only_const(name));
+        value.map_or(Named::Unplaced, Named::Constant)
+    }
+
+    /// The constant `name` in the module, generate block or package that
+    /// declares `key`.
+    fn const_around(&self, key: &str, name: &str) -> Option<Value> {
+        if let Some((p, _)) = key.rsplit_once("::") {
+            let package = self.module.packages.contains(p);
+            return package.then(|| self.package_const(p, name)).flatten();
+        }
+        let instance = self.instance_around(key);
+        let path = instance.map_or("", |(path, _)| path);
+        let mut scope = key;
+        while let Some((outer, _)) = scope.rsplit_once('.') {
+            if outer.len() <= path.len() {
+                break;
+            }
+            if let Some(v) = self.known_const(&format!("{outer}.{name}")) {
+                return Some(v);
+            }
+            scope = outer;
+        }
+        match instance {
+            Some((path, def)) => self.instance_const(path, def, name),
+            None => self.top_module_const(name),
+        }
+    }
+
+    /// The innermost module instance, with its module, that the name `key`
+    /// is in.
+    fn instance_around(&self, key: &str) -> Option<(&str, &str)> {
+        let around = self.module.instances.iter().filter(|i| {
+            let rest = key.strip_prefix(i.path.as_str());
+            rest.is_some_and(|r| r.starts_with('.'))
+        });
+        around
+            .max_by_key(|i| i.path.len())
+            .map(|i| (i.path.as_str(), i.def_name.as_str()))
+    }
+
+    fn known_const(&self, key: &str) -> Option<Value> {
+        self.module.parameters.get(key).cloned()
+    }
+
+    /// Whether a constant `name` gets its value only when the design starts.
+    fn is_deferred_const(&self, name: &str) -> bool {
+        let deferred = &self.module.deferred_param_exprs;
+        deferred.iter().any(|(n, _)| scope_leaf(n) == name)
+    }
+
+    fn package_const(&self, pkg: &str, name: &str) -> Option<Value> {
+        self.known_const(&format!("{pkg}::{name}")).or_else(|| {
+            self.imported_const(pkg, name)
+                .unwrap_or_else(|| self.unit_const(name))
+        })
+    }
+
+    /// The constant `name` in the top module, whose tables a declaration of
+    /// the compilation unit can have written.
+    fn top_module_const(&self, name: &str) -> Option<Value> {
+        let top = self.module.name.as_str();
+        let declared = self.module.declared_parameters.contains(name);
+        let v = match self.imported_const(top, name) {
+            Some(v) if !declared => v?,
+            _ => self.top_const(name)?,
+        };
+        let unit = self.module.parameters.get(&format!("$unit::{name}"));
+        unit.is_none_or(|u| same_number(u, &v)).then_some(v)
+    }
+
+    /// The constant `name` when every scope that has one gives it one value.
+    fn only_const(&self, name: &str) -> Option<Value> {
+        if self.is_deferred_const(name) {
+            return None;
+        }
+        let params = self.module.parameters.iter();
+        let mut found = params.filter(|(k, _)| scope_leaf(k) == name);
+        let (_, first) = found.next()?;
+        let same = found.all(|(_, v)| same_number(v, first))
+            && self.enum_values(name).all(|n| Some(n) == first.to_u64());
+        same.then(|| first.clone())
+    }
+}

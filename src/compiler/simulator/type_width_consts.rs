@@ -33,7 +33,7 @@ pub(super) fn is_type_width_const(name: &str) -> bool {
 }
 
 /// The type name `$bits` queries in `e`: `$bits(T)`.
-fn queried_type(e: &Expression) -> Option<&str> {
+pub(super) fn queried_type(e: &Expression) -> Option<&str> {
     let ExprKind::SystemCall { name, args } = &e.kind else {
         return None;
     };
@@ -149,7 +149,7 @@ fn queried_literal(e: &Expression) -> Option<&DataType> {
 }
 
 /// Whether the width of `dt` needs neither a constant nor a type name.
-fn width_is_literal(dt: &DataType) -> bool {
+pub(super) fn width_is_literal(dt: &DataType) -> bool {
     let mut lit = true;
     for_each_range_expr(dt, &mut |e| lit &= matches!(e.kind, ExprKind::Number(_)));
     lit && match dt {
@@ -206,7 +206,7 @@ fn query_arg_text(arg: &ParamValue) -> Option<String> {
 }
 
 /// The integer literal `n`.
-fn int_expr(n: i64) -> Expression {
+pub(super) fn int_expr(n: i64) -> Expression {
     use crate::ast::expr::{NumberBase, NumberLiteral};
     Expression::new(
         ExprKind::Number(NumberLiteral::Integer {
@@ -973,7 +973,7 @@ impl Simulator {
     /// The declared class the table key `key` stands for. A package class has
     /// a second key (`pkg::C`), and a base type bound to a type parameter
     /// gives the class a copy per binding.
-    fn class_entity<'a>(&'a self, key: &'a str) -> &'a str {
+    pub(super) fn class_entity<'a>(&'a self, key: &'a str) -> &'a str {
         let name = self.module.classes.get(key).map_or(key, |cd| &cd.name);
         self.class_origin(name)
     }
@@ -1385,13 +1385,16 @@ impl Simulator {
     /// bound to in the running code.
     pub(super) fn type_param_shape_here(&mut self, dt: &DataType) -> Option<(u32, bool, bool)> {
         let ctx = self.class_context_stack.last()?.as_deref()?;
-        let b = if self.names_type_param(dt) {
-            self.type_param_concrete_in(dt, ctx)?
+        let (owner, target) = if self.names_type_param(dt) {
+            (ctx, dt)
         } else {
-            let (owner, target) = self.class_typedef_target_chain(ctx, bare_type_name(dt)?)?;
-            self.type_param_concrete_in(target, owner)?
+            self.class_typedef_target_chain(ctx, bare_type_name(dt)?)?
         };
+        let b = self.type_param_concrete_in(target, owner)?;
         let b = b.trim();
+        if self.type_arg_is_unplaced(owner, bare_type_name(target)?, b) {
+            return None;
+        }
         if let Some(dt) = self.bound_typedef_dt(b) {
             let types = &self.module.typedef_types;
             let resolved = super::elaborate::resolve_typedef_chain(&dt, types);

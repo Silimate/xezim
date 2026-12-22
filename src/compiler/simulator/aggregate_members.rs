@@ -634,7 +634,11 @@ impl Simulator {
         cd: &super::elaborate::ElaboratedClass,
         b: String,
     ) -> String {
-        if !b.contains('[') || !cd.type_param_defaults.iter().any(|(_, d)| d.trim() == b) {
+        let mut defaults = cd.type_param_defaults.iter();
+        let Some((tp, _)) = defaults.find(|(_, d)| b.contains('[') && d.trim() == b) else {
+            return b;
+        };
+        if self.type_arg_is_unplaced(&cd.name, tp, &b) {
             return b;
         }
         let mut out = b.clone();

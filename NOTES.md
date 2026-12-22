@@ -10,6 +10,11 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* A compiled `case` sizes a parenthesized operation selector with its
+  items, as it does a bare one (§12.5, §11.6.1): `case ((x + 4'd1)) 5'd16:`
+  keeps the carry, and `case (('1 << k)) 1:` fills `'1` to the items' 32
+  bits. The parentheses used to hide the operation, so the selector was
+  computed at its own width.
 * A bare immediate assertion in a compiled block counts in its instance's
   `assertion_instances` entry again (§16.14.3). Upstream's `AssertImm`
   lowering tallied only the summed `assertions` entry.

@@ -13,8 +13,8 @@
 //! by an unpacked struct, local to their loop, and nested loops over rows of
 //! static collections, whose row index is evaluated once; module arrays named
 //! like a struct-keyed static; keys that calls return; loops whose body
-//! waits, and a checkpoint saved inside one. The `T|` lines are Verilator
-//! 5.046's but where a test says otherwise.
+//! waits, and a checkpoint saved inside one; keys in compiled methods. The
+//! `T|` lines are Verilator 5.046's but where a test says otherwise.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -1308,5 +1308,204 @@ fn a_checkpoint_inside_loops_over_struct_keys_restores_them() {
             "R m end 50 51",
         ],
         "{err}"
+    );
+}
+
+/// The `T|` lines of `design` run by xezim with `env` set.
+fn t_lines_with(tag: &str, design: &str, env: &[(&str, &str)]) -> Vec<String> {
+    let d = std::env::temp_dir().join(format!("xezim_struct_key_{}_{}", tag, std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    let f = d.join("top.sv");
+    std::fs::write(&f, design).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_xezim"));
+    cmd.args(["--no-cache", "-s", "top"]).arg(&f);
+    cmd.env_remove("XEZIM_COMPILE_METHODS")
+        .env_remove("XEZIM_METHOD_TIER");
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().expect("run xezim");
+    let _ = std::fs::remove_dir_all(&d);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| l.starts_with("T|"))
+        .map(|l| l.trim_end().to_string())
+        .collect()
+}
+
+/// `design` prints `expected` whether its methods are compiled once hot (the
+/// default), compiled on their first call, or interpreted.
+fn check_every_method_tier(tag: &str, design: &str, expected: &[&str]) {
+    for (mode, env) in [
+        ("default", &[][..]),
+        ("tier0", &[("XEZIM_METHOD_TIER", "0")][..]),
+        ("interp", &[("XEZIM_COMPILE_METHODS", "0")][..]),
+    ] {
+        let got = t_lines_with(&format!("{tag}_{mode}"), design, env);
+        assert_eq!(got, expected, "{tag} ({mode})");
+    }
+}
+
+// §7.8.5, §7.9, §11.4.1: a compiled method keys an array of unpacked-struct
+// keys by the key's members, as the interpreter does: writes, reads,
+// compound assignments, `exists()` and `delete()`, with a call or a local as
+// the key, on a class and a static property. It keyed them by the key's
+// value as one number, so the elements it wrote were no struct key to
+// `foreach` and the interpreter, and its reads and `exists()` missed theirs.
+const COMPILED_KEYS_DESIGN: &str = r#"
+module top;
+  typedef struct { int a; byte b; } uk_t;
+  function automatic uk_t mk(int a, int b); uk_t t; t.a = a; t.b = b; return t; endfunction
+  class C;
+    int cp [uk_t]; static int sp [uk_t];
+    function void w1(int a, int v); cp[mk(a, -a)] = v; endfunction
+    function void w2(int a, int v); uk_t t; t = mk(a, a); cp[t] = v; endfunction
+    function void w3(int a, int v); sp[mk(a, -a)] = v; endfunction
+    function void w4(int a, int v); uk_t t; t = mk(a, a); sp[t] = v; endfunction
+    function int r1(int a); return cp[mk(a, -a)]; endfunction
+    function int r2(int a); uk_t t; t = mk(a, a); return cp[t]; endfunction
+    function int r3(int a); return sp[mk(a, -a)]; endfunction
+    function int r4(int a); uk_t t; t = mk(a, a); return sp[t]; endfunction
+    function int e1(int a); return cp.exists(mk(a, -a)); endfunction
+    function int e2(int a); uk_t t; t = mk(a, a); return cp.exists(t); endfunction
+    function int e3(int a); return sp.exists(mk(a, -a)); endfunction
+    function int e4(int a); uk_t t; t = mk(a, a); return sp.exists(t); endfunction
+    function void c1(int a); cp[mk(a, -a)] += 100; endfunction
+    function void c2(int a); uk_t t; t = mk(a, a); cp[t]++; endfunction
+    function void c3(int a); sp[mk(a, -a)] *= 3; endfunction
+    function void c4(int a); uk_t t; t = mk(a, a); sp[t] -= 1; endfunction
+    function void d1(int a); cp.delete(mk(a, -a)); endfunction
+    function void d2(int a); uk_t t; t = mk(a, a); sp.delete(t); endfunction
+  endclass
+  C c; int s;
+  initial begin
+    c = new;
+    for (int i = 1; i <= 40; i++) begin c.w1(i, i); c.w2(i, 2 * i); c.w3(i, 3 * i); c.w4(i, 4 * i); end
+    $display("T|w %0d %0d %0d %0d %0d %0d", c.cp.num(), C::sp.num(), c.cp[mk(7, -7)], c.cp[mk(7, 7)], C::sp[mk(7, -7)], C::sp[mk(7, 7)]);
+    s = 0; for (int i = 1; i <= 40; i++) s += c.r1(i) + 10 * c.r2(i) + 100 * c.r3(i) + 1000 * c.r4(i);
+    $display("T|r %0d", s);
+    s = 0; for (int i = 1; i <= 41; i++) s += c.e1(i) + 10 * c.e2(i) + 100 * c.e3(i) + 1000 * c.e4(i);
+    $display("T|e %0d", s);
+    for (int i = 1; i <= 40; i++) begin c.c1(i); c.c2(i); c.c3(i); c.c4(i); end
+    $display("T|c %0d %0d %0d %0d", c.cp[mk(7, -7)], c.cp[mk(7, 7)], C::sp[mk(7, -7)], C::sp[mk(7, 7)]);
+    for (int i = 1; i <= 40; i += 2) begin c.d1(i); c.d2(i); end
+    $display("T|d %0d %0d %0d %0d", c.cp.num(), C::sp.num(), c.cp.exists(mk(3, -3)), C::sp.exists(mk(3, 3)));
+    s = 0; foreach (c.cp[k]) s += k.a * k.b; $display("T|k %0d", s);
+  end
+endmodule
+"#;
+
+const COMPILED_KEYS_EXPECTED: &[&str] = &[
+    "T|w 80 80 7 14 21 28",
+    "T|r 3543220",
+    "T|e 44440",
+    "T|c 107 15 63 27",
+    "T|d 60 60 0 0",
+    "T|k 10660",
+];
+
+#[test]
+fn compiled_methods_key_struct_keyed_properties_by_their_members() {
+    check_every_method_tier("ops", COMPILED_KEYS_DESIGN, COMPILED_KEYS_EXPECTED);
+}
+
+// The same for a key that nests a struct and holds a packed struct, a key
+// with a string member, and loops over two such arrays nested in a method.
+const COMPILED_NESTED_KEYS_DESIGN: &str = r#"
+module top;
+  typedef struct { int a; byte b; } uk_t;
+  typedef struct packed { logic [3:0] h, l; } pk_t;
+  typedef struct { uk_t u; shortint z; pk_t p; } nk_t;
+  function automatic uk_t mk(int a, int b); uk_t t; t.a = a; t.b = b; return t; endfunction
+  function automatic nk_t mn(int a, int b, int z, int p); nk_t t; t.u.a = a; t.u.b = b; t.z = z; t.p = p; return t; endfunction
+  class C;
+    int cn [nk_t]; static int sn [nk_t];
+    int cp [uk_t]; static int sp [uk_t];
+    function int g(int a);
+      nk_t t; int n = 0;
+      t = mn(a, a + 1, 2 * a, 8'h5a);
+      cn[t] = a; cn[mn(a, 1, 2, 3)] += 10; cn[t] *= 3;
+      sn[mn(a, 4, 5, 6)] = 10; sn[mn(a, 4, 5, 6)] -= a;
+      if (cn.exists(mn(a, a + 1, 2 * a, 8'h5a))) n += 100;
+      if (sn.exists(mn(a, 4, 5, 6))) n += 1000;
+      foreach (cn[k]) n += k.u.b + k.z;
+      return n;
+    endfunction
+    function void fill(); uk_t t; t = mk(3, 1); cp[t] = 1; sp[t] = 1; endfunction
+    function int f(); int n = 0; cp[mk(5, 2)] = 1; foreach (cp[k]) begin foreach (sp[k]) n += k.a; n += k.a * 10 + k.b; end return n; endfunction
+  endclass
+  C c;
+  initial begin
+    c = new;
+    for (int i = 1; i <= 2; i++) $display("T|g %0d", c.g(i));
+    foreach (c.cn[k]) $display("T|cn %0d %0d %0d %h = %0d", k.u.a, k.u.b, k.z, k.p, c.cn[k]);
+    foreach (C::sn[k]) $display("T|sn %0d %0d %0d %h = %0d", k.u.a, k.u.b, k.z, k.p, C::sn[k]);
+    c.fill(); $display("T|f %0d", c.f());
+  end
+endmodule
+"#;
+
+const COMPILED_NESTED_KEYS_EXPECTED: &[&str] = &[
+    "T|g 1107",
+    "T|g 1117",
+    "T|cn 1 1 2 03 = 10",
+    "T|cn 1 2 2 5a = 3",
+    "T|cn 2 1 2 03 = 10",
+    "T|cn 2 3 4 5a = 6",
+    "T|sn 1 4 5 06 = 9",
+    "T|sn 2 4 5 06 = 8",
+    "T|f 89",
+];
+
+const COMPILED_STRING_MEMBER_KEYS_DESIGN: &str = r#"
+module top;
+  typedef struct { string s; int a; } sk_t;
+  function automatic sk_t ms(string s, int a); sk_t t; t.s = s; t.a = a; return t; endfunction
+  class C;
+    int cs [sk_t];
+    function int g(int a);
+      sk_t t; int n = 0;
+      t = ms("ab", a);
+      cs[t] = a; cs[ms("zz", a)] += 10; cs[t] *= 3;
+      if (cs.exists(ms("ab", a))) n += 100;
+      foreach (cs[k]) n += k.a;
+      return n;
+    endfunction
+  endclass
+  C c;
+  initial begin
+    c = new;
+    for (int i = 1; i <= 2; i++) $display("T|g %0d", c.g(i));
+    foreach (c.cs[k]) $display("T|cs %s %0d = %0d", k.s, k.a, c.cs[k]);
+  end
+endmodule
+"#;
+
+const COMPILED_STRING_MEMBER_KEYS_EXPECTED: &[&str] = &[
+    "T|g 102",
+    "T|g 106",
+    "T|cs ab 1 = 3",
+    "T|cs ab 2 = 6",
+    "T|cs zz 1 = 10",
+    "T|cs zz 2 = 10",
+];
+
+#[test]
+fn compiled_methods_key_nested_and_string_member_struct_keys() {
+    check_every_method_tier(
+        "nested",
+        COMPILED_NESTED_KEYS_DESIGN,
+        COMPILED_NESTED_KEYS_EXPECTED,
+    );
+    check_every_method_tier(
+        "string",
+        COMPILED_STRING_MEMBER_KEYS_DESIGN,
+        COMPILED_STRING_MEMBER_KEYS_EXPECTED,
     );
 }

@@ -316,7 +316,8 @@ thread_local! {}
 // §6.19: compile with enum constants from their declaring scope.
 // Downstream scheduling, coverage and collection behavior merged with the above.
 // IEEE 1364-2005 §6.2.1: Verilog declaration assignments come from --verilog-2005-initializers.
-const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_31f0;
+// §4.9.1, §10.3.3: an explicit zero delay compiles to a zero-delay store.
+const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_31f4;
 
 /// Rows of `Simulator::elem_struct_memo`: object class -> member -> (the
 /// specialization's value parameters, the struct laid out with them).
@@ -773,7 +774,8 @@ macro_rules! write_sig {
 // §26.3, §12.7.1: for loops calling package functions compile with a register loop variable.
 // §7.4.1, §11.5.1: stores through selects of ascending-range vectors compile to bytecode.
 // Downstream scheduling, coverage and collection behavior merged with the above.
-const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMB140";
+// §4.9.1, §10.3.3: ContAssign items record whether the source gives a delay.
+const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMB144";
 
 // Register the actual names written to each table, including dynamically
 // created associative rows and metadata with no corresponding signal value.

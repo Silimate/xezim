@@ -84,7 +84,8 @@ use serde::ser::{SerializeSeq, Serializer};
 // §6.21, §13.5: Simulator::formal_meta_keys.
 // §9.4.3, §7.8: ClassLayout::coll_write_bits (saved with inst_templates).
 // Downstream assertion counts and coverage state accompany upstream's scheduler state.
-const MAGIC: &[u8; 8] = b"XZCKPT\x00\x60";
+// §4.9.1, §10.3.3: CombItem::ContAssign records whether the source gives a delay.
+const MAGIC: &[u8; 8] = b"XZCKPT\x00\x64";
 
 #[derive(Default)]
 struct Session {

@@ -531,12 +531,12 @@ impl Simulator {
             {
                 (h.path[0].name.name.as_str(), h.path[1].name.name.as_str())
             }
-            ExprKind::MemberAccess { expr, member } => match &expr.kind {
+            ExprKind::MemberAccess(bx_member_access) => { let (expr, member) = (&bx_member_access.expr, &bx_member_access.member); match &expr.kind {
                 ExprKind::Ident(h) if h.path.len() == 1 && h.path[0].selects.is_empty() => {
                     (h.path[0].name.name.as_str(), member.name.as_str())
                 }
                 _ => return None,
-            },
+            } },
             _ => return None,
         };
         if !self.class_member_names().static_or_param.contains(member)
@@ -584,7 +584,7 @@ impl Simulator {
     pub(super) fn member_chain_root(mut e: &Expression) -> Option<&str> {
         loop {
             match &e.kind {
-                ExprKind::MemberAccess { expr, .. } => e = expr,
+                ExprKind::MemberAccess(bx_member_access1) => { let expr = &bx_member_access1.expr; e = expr },
                 ExprKind::Ident(h) if h.path.len() == 1 => return Some(&h.path[0].name.name),
                 _ => return None,
             }
@@ -596,7 +596,7 @@ impl Simulator {
         let mut cur = e;
         for _ in 0..16 {
             match &cur.kind {
-                ExprKind::MemberAccess { expr, member } => {
+                ExprKind::MemberAccess(bx_member_access2) => {let (expr, member) = (&bx_member_access2.expr, &bx_member_access2.member);
                     links.push(member.name.clone());
                     cur = expr;
                 }
@@ -624,7 +624,7 @@ impl Simulator {
         let h = loop {
             match &root.kind {
                 ExprKind::Paren(inner) => root = inner,
-                ExprKind::MemberAccess { expr, .. } => {
+                ExprKind::MemberAccess(bx_member_access3) => {let expr = &bx_member_access3.expr;
                     field = true;
                     root = expr;
                 }
@@ -676,6 +676,116 @@ impl Simulator {
             .and_then(|n| u32::try_from(n).ok())
     }
 
+    /// The width of a PARAMETERIZED-class-scoped integral typedef target
+    /// (`db::T`, `pkg::db::T`). The stored type still carries the class
+    /// parameter in its dimensions (`logic [W-1:0]`), which the design
+    /// parameter table cannot size, so sizing the type directly collapses
+    /// to one bit. Inside a specialization of the class or of a subclass
+    /// of it (`C::T` in `C#(32)`, or in `D#(32) extends C#(W)`) the scope
+    /// is the CURRENT specialization (§8.25.1), mapped through the extends
+    /// clause, and the width follows it; anywhere else a bare scope binds
+    /// the default specialization (a compatibility divergence from
+    /// §8.25.1, which forbids the bare form — see
+    /// `check_unspecialized_class_scopes`), whose width the typedefs
+    /// table holds. The lexical class context decides: an argument
+    /// evaluated in a caller's scope (§13.5) takes the caller's
+    /// specialization, and a bare scope in module code the default, even
+    /// while a callee specialization is bound.
+    ///
+    /// `None` for every other target — a package typedef (`pkg::r_t`), a
+    /// non-parameterized class's typedef, and a real, string, or unpacked
+    /// aggregate target, whose cast operand stays self-determined
+    /// (§6.24.1): the typedefs table records a storage width for those
+    /// too, and imposing it as the operand context silently widened
+    /// `pkg::r_t'(4'd15 + 4'd1)` to a 64-bit integer addition.
+    pub(super) fn scoped_typedef_width(&mut self, name: &str) -> Option<u32> {
+        let (scope, _leaf) = name.rsplit_once("::")?;
+        let dt = self.module.typedef_types.get(name)?.clone();
+        if self.cast_context_width(&dt) == 0 || self.type_is_unpacked_collection_name(name) {
+            return None;
+        }
+        // The scope must resolve to a parameterized class: the scope
+        // itself (`db`, `Outer::Inner`), or a suffix of it when a package
+        // qualifier precedes the class (`pkg::db`, `pkg::Outer::Inner`).
+        let mut cand = scope;
+        let class = loop {
+            if self.module.classes.contains_key(cand) {
+                break cand.to_string();
+            }
+            cand = cand.split_once("::")?.1;
+        };
+        if !self.class_is_parameterized(&class) {
+            return None;
+        }
+        // §8.25.1: inside `C#(32)` — or a subclass specialization that
+        // binds `C`'s parameters through its extends clause (`D#(8)
+        // extends C#(X*4)`) — `C::T` is that specialization's typedef.
+        // The candidate is the specialization of the lexical scope: the
+        // caller's while an argument is evaluated (§13.5), else the
+        // active one. Outside the class's own declaration (module code,
+        // an unrelated class) there is no candidate and the bare scope
+        // binds the default specialization below.
+        let lexical_ok = self.lexical_context_is_a(&class)
+            || self
+                .class_context_stack
+                .last()
+                .and_then(|c| c.as_deref())
+                .is_some_and(|ctx| {
+                    ctx.strip_prefix(class.as_str())
+                        .is_some_and(|rest| rest.starts_with("::"))
+                });
+        if lexical_ok {
+            let relates = |sim: &Self, b: &str, s: &str| {
+                b == class || sim.class_extends(&sim.spec_entry_cow(b, s), &class)
+            };
+            let candidate = self
+                .arg_scope_caller_spec()
+                .filter(|(b, s)| relates(self, b, s))
+                .or_else(|| {
+                    self.current_spec
+                        .clone()
+                        .filter(|(b, s)| relates(self, b, s))
+                })
+                .or_else(|| {
+                    self.spec_scope_stack
+                        .iter()
+                        .rev()
+                        .find(|(b, s)| relates(self, b, s))
+                        .cloned()
+                });
+            if let Some((base, sig)) = candidate {
+                // Map the candidate to `class`'s own specialization
+                // (`D#(8)` -> `C#(32)`), then size the stored type with
+                // that specialization's parameters bound.
+                let entry = self.spec_entry_cow(&base, &sig).into_owned();
+                let anc_sig = self
+                    .ancestor_spec(&base, &sig, &class)
+                    .or_else(|| self.ancestor_spec(&entry, &sig, &class));
+                if let Some(anc_sig) = anc_sig {
+                    let saved = self.current_spec.replace((class.clone(), anc_sig));
+                    let resolved = self.resolve_dt(&dt);
+                    let bound = self
+                        .bind_type_params_in(&resolved, &|n| {
+                            self.resolve_type_param_binding(n)
+                        })
+                        .unwrap_or(resolved);
+                    let spec_params = self.class_spec_value_params();
+                    let env = self.spec_param_env(&spec_params);
+                    let w = super::elaborate::resolve_type_width_env(
+                        &bound,
+                        Some(&env),
+                        Some(&self.module.typedefs),
+                    );
+                    self.current_spec = saved;
+                    if w > 0 {
+                        return Some(w);
+                    }
+                }
+            }
+        }
+        self.module.typedefs.get(name).copied().filter(|&w| w > 0)
+    }
+
     /// The table key of a parser-lowered named cast's target (`T'(v)`,
     /// `pkg::T'(v)`, `pkg::cls::T'(v)`). A scoped name prefers its
     /// qualified registration (`pkg::T`, `pkg::cls::T`), so a same-named
@@ -690,7 +800,7 @@ impl Simulator {
         let mut cur = e;
         loop {
             match &cur.kind {
-                ExprKind::MemberAccess { expr, member } => {
+                ExprKind::MemberAccess(bx_member_access4) => {let (expr, member) = (&bx_member_access4.expr, &bx_member_access4.member);
                     links.push(member.name.clone());
                     cur = expr;
                 }
@@ -1285,13 +1395,13 @@ impl Simulator {
         self.record_struct_clone(su);
         let mk_member = |b: &Expression, name: &str| {
             Expression::new(
-                ExprKind::MemberAccess {
+                ExprKind::MemberAccess(Box::new(MemberAccessData {
                     expr: Box::new(b.clone()),
                     member: crate::ast::Identifier {
                         name: name.to_string(),
                         span: b.span,
                     },
-                },
+                })),
                 b.span,
             )
         };
@@ -1320,13 +1430,13 @@ impl Simulator {
                                     ExprKind::Index {
                                         expr: Box::new(eexpr),
                                         index: Box::new(Expression::new(
-                                            ExprKind::Number(NumberLiteral::Integer {
+                                            ExprKind::Number(Box::new(NumberLiteral::Integer {
                                                 size: None,
                                                 signed: true,
                                                 base: NumberBase::Decimal,
                                                 value: i.to_string(),
                                                 cached_val: crate::ast::cache::LiteralCache::new(None),
-                                            }),
+                                            })),
                                             base.span,
                                         )),
                                     },
@@ -1472,7 +1582,7 @@ impl Simulator {
     ) -> Vec<(String, u32, bool)> {
         let span = crate::ast::Span::dummy();
         let base = Expression::new(
-            ExprKind::Ident(crate::ast::expr::HierarchicalIdentifier {
+            ExprKind::Ident(Box::new(crate::ast::expr::HierarchicalIdentifier {
                 root: None,
                 module_scoped: false,
                 path: vec![crate::ast::expr::HierPathSegment {
@@ -1486,7 +1596,7 @@ impl Simulator {
                 cached_signal_id: crate::ast::cache::SignalCache::new(None),
                 cached_resolved_name: crate::ast::cache::NameCache::new(),
                 bound: crate::ast::binding::Bound::UNSET,
-            }),
+            })),
             span,
         );
         let mut out = Vec::new();
@@ -1696,7 +1806,7 @@ impl Simulator {
         while let ExprKind::Paren(i) = &e.kind {
             e = i;
         }
-        if !matches!(e.kind, ExprKind::Call { .. }) {
+        if !matches!(e.kind, ExprKind::Call(_)) {
             return None;
         }
         let v = self.eval_expr(e);
@@ -1794,7 +1904,7 @@ impl Simulator {
             .filter(|(_, ce, _, _)| {
                 matches!(
                     ce.kind,
-                    ExprKind::MemberAccess { .. } | ExprKind::Index { .. }
+                    ExprKind::MemberAccess(_) | ExprKind::Index { .. }
                 )
             })
             .count();
@@ -1903,7 +2013,7 @@ impl Simulator {
         }
         if !matches!(
             e.kind,
-            ExprKind::MemberAccess { .. } | ExprKind::Index { .. }
+            ExprKind::MemberAccess(_) | ExprKind::Index { .. }
         ) {
             return None;
         }
@@ -1941,7 +2051,7 @@ impl Simulator {
         }
         let root = match &e.kind {
             ExprKind::Ident(h) if h.path.len() >= 2 => h.path[0].name.name.as_str(),
-            ExprKind::MemberAccess { .. } => Self::expr_root_ident(e)?,
+            ExprKind::MemberAccess(_) => Self::expr_root_ident(e)?,
             _ => return None,
         };
         let marker = format!("{root}.");
@@ -2008,7 +2118,7 @@ impl Simulator {
             cur = expr;
         }
         let member_path = match &cur.kind {
-            ExprKind::MemberAccess { .. } => true,
+            ExprKind::MemberAccess(_bx_member_access5) => { true },
             ExprKind::Ident(h) => h.path.len() >= 2,
             _ => false,
         };
@@ -2039,9 +2149,12 @@ impl Simulator {
             ExprKind::Ident(h) if h.path.len() == 1 && h.path[0].selects.is_empty() => {
                 Some(h.path[0].name.name.as_str())
             }
-            ExprKind::MemberAccess { expr, .. } | ExprKind::Index { expr, .. } => {
+            ExprKind::MemberAccess(bx_member_access6) => {let expr = &bx_member_access6.expr;
                 Self::expr_root_ident(expr)
-            }
+             },
+            ExprKind::Index { expr, .. } => {
+                Self::expr_root_ident(expr)
+             }
             _ => None,
         }
     }
@@ -2317,13 +2430,13 @@ impl Simulator {
                     v.clone()
                 } else {
                     let member_expr = Expression::new(
-                        ExprKind::MemberAccess {
+                        ExprKind::MemberAccess(Box::new(MemberAccessData {
                             expr: Box::new(arg.clone()),
                             member: crate::ast::Identifier {
                                 name: fname.clone(),
                                 span: arg.span,
                             },
-                        },
+                        })),
                         arg.span,
                     );
                     self.eval_expr(&member_expr)
@@ -2351,7 +2464,7 @@ impl Simulator {
             ExprKind::Index {
                 expr: Box::new(base.clone()),
                 index: Box::new(Expression::new(
-                    ExprKind::Number(NumberLiteral::Integer {
+                    ExprKind::Number(Box::new(NumberLiteral::Integer {
                         size: (i < 0).then_some(64),
                         signed: true,
                         base: if i < 0 {
@@ -2365,7 +2478,7 @@ impl Simulator {
                             i.to_string()
                         },
                         cached_val: crate::ast::cache::LiteralCache::new(None),
-                    }),
+                    })),
                     base.span,
                 )),
             },
@@ -2384,7 +2497,7 @@ impl Simulator {
                 selects: Vec::new(),
             });
             return Expression::new(
-                ExprKind::Ident(crate::ast::expr::HierarchicalIdentifier {
+                ExprKind::Ident(Box::new(crate::ast::expr::HierarchicalIdentifier {
                     root: hier.root.clone(),
                     module_scoped: hier.module_scoped,
                     path,
@@ -2392,18 +2505,18 @@ impl Simulator {
                     cached_signal_id: crate::ast::cache::SignalCache::new(None),
                     cached_resolved_name: crate::ast::cache::NameCache::new(),
                     bound: crate::ast::binding::Bound::UNSET,
-                }),
+                })),
                 base.span,
             );
         }
         Expression::new(
-            ExprKind::MemberAccess {
+            ExprKind::MemberAccess(Box::new(MemberAccessData {
                 expr: Box::new(base.clone()),
                 member: crate::ast::Identifier {
                     name: member.to_string(),
                     span: base.span,
                 },
-            },
+            })),
             base.span,
         )
     }
@@ -2424,16 +2537,16 @@ impl Simulator {
     pub(super) fn array_actual_storage(&mut self, arg: &Expression) -> Option<String> {
         use crate::ast::expr::ExprKind;
         let arg = Self::unparen(arg);
-        if matches!(arg.kind, ExprKind::Call { .. }) {
+        if matches!(arg.kind, ExprKind::Call(_)) {
             return self.collection_call_actual(arg);
         }
         let ExprKind::Ident(h) = &arg.kind else {
             // An explicit member access `c.member` / `this.member` naming an
             // unpacked-array property: evaluate the receiver to its object
             // handle and resolve `<handle>#member`.
-            let ExprKind::MemberAccess { expr, member } = &arg.kind else {
+            let ExprKind::MemberAccess(bx_member_access7) = &arg.kind else {
                 return None;
-            };
+            };let (expr, member) = (&bx_member_access7.expr, &bx_member_access7.member);
             // Actuals are evaluated in the caller, including selected
             // handles in local/formal collections (`q[i].data`).
             let handle = self.eval_live_object_receiver(expr)?;
@@ -3282,7 +3395,7 @@ impl Simulator {
         // to `r` in a method) under its per-instance key (§8.10, §7.6).
         let unselected = match &e.kind {
             ExprKind::Ident(h) => h.path.iter().all(|seg| seg.selects.is_empty()),
-            ExprKind::MemberAccess { .. } => true,
+            ExprKind::MemberAccess(_bx_member_access8) => { true },
             _ => false,
         };
         if unselected
@@ -3322,7 +3435,7 @@ impl Simulator {
                 let sfx = self.nd_formal_suffixes(&store)?;
                 Some((store, sfx, true))
             }
-            ExprKind::MemberAccess { .. } => {
+            ExprKind::MemberAccess(_bx_member_access9) => {
                 let store = self.class_nd_store(e, "")?;
                 let sfx = self.nd_formal_suffixes(&store)?;
                 Some((store, sfx, true))
@@ -3355,7 +3468,7 @@ impl Simulator {
                             return None;
                         }
                     }
-                    ExprKind::MemberAccess { .. } => self.class_nd_store(expr, "")?,
+                    ExprKind::MemberAccess(_bx_member_access10) => { self.class_nd_store(expr, "")? },
                     _ => return None,
                 };
                 let rest: Vec<(i64, i64)> =
@@ -3660,9 +3773,9 @@ impl Simulator {
     pub(super) fn is_lvalue_expr(e: &Expression) -> bool {
         match &e.kind {
             ExprKind::Ident(_) => true,
-            ExprKind::Index { expr, .. }
-            | ExprKind::RangeSelect { expr, .. }
-            | ExprKind::MemberAccess { expr, .. } => Self::is_lvalue_expr(expr),
+            ExprKind::Index { expr, .. } => { Self::is_lvalue_expr(expr) },
+            ExprKind::RangeSelect(bx_range_select) => { let expr = &bx_range_select.expr; Self::is_lvalue_expr(expr) },
+            ExprKind::MemberAccess(bx_member_access11) => { let expr = &bx_member_access11.expr; Self::is_lvalue_expr(expr) },
             ExprKind::Concatenation(parts) => {
                 !parts.is_empty() && parts.iter().all(Self::is_lvalue_expr)
             }
@@ -3681,7 +3794,7 @@ impl Simulator {
         let mut pos = 0;
         for arg in args {
             match &arg.kind {
-                ExprKind::NamedArg { name, expr } => {
+                ExprKind::NamedArg(bx_named_arg) => {let (name, expr) = (&bx_named_arg.name, &bx_named_arg.expr);
                     if let Some(i) = ports.iter().position(|p| p.name.name == name.name) {
                         supplied[i] = expr.is_some();
                     }
@@ -3707,14 +3820,14 @@ impl Simulator {
         // must be filled from the formal's default, not evaluated as 0.
         if !args
             .iter()
-            .any(|a| matches!(a.kind, ExprKind::NamedArg { .. } | ExprKind::Empty))
+            .any(|a| matches!(a.kind, ExprKind::NamedArg(_) | ExprKind::Empty))
         {
             return None;
         }
         let mut bound: Vec<Option<Expression>> = vec![None; ports.len()];
         let mut pos = 0usize;
         for a in args {
-            if let ExprKind::NamedArg { name, expr } = &a.kind {
+            if let ExprKind::NamedArg(bx_named_arg1) = &a.kind {let (name, expr) = (&bx_named_arg1.name, &bx_named_arg1.expr);
                 if let Some(i) = ports.iter().position(|p| p.name.name == name.name) {
                     if let Some(e) = expr {
                         bound[i] = Some((**e).clone());
@@ -3740,13 +3853,13 @@ impl Simulator {
             .max()?;
         let zero = || {
             Expression::new(
-                ExprKind::Number(crate::ast::expr::NumberLiteral::Integer {
+                ExprKind::Number(Box::new(crate::ast::expr::NumberLiteral::Integer {
                     size: None,
                     signed: false,
                     base: crate::ast::expr::NumberBase::Decimal,
                     value: "0".to_string(),
                     cached_val: crate::ast::cache::LiteralCache::new(None),
-                }),
+                })),
                 crate::ast::Span::dummy(),
             )
         };
@@ -3830,12 +3943,18 @@ impl Simulator {
         let mut sel = false;
         loop {
             match &e.kind {
-                ExprKind::Index { expr, .. }
-                | ExprKind::RangeSelect { expr, .. }
-                | ExprKind::MemberAccess { expr, .. } => {
+                ExprKind::Index { expr, .. } => {
                     e = expr;
                     sel = true;
-                }
+                 },
+            ExprKind::RangeSelect(bx_range_select1) => {let expr = &bx_range_select1.expr;
+                    e = expr;
+                    sel = true;
+                 },
+            ExprKind::MemberAccess(bx_member_access12) => {let expr = &bx_member_access12.expr;
+                    e = expr;
+                    sel = true;
+                 }
                 ExprKind::Paren(x) => e = x,
                 _ => break,
             }
@@ -3865,16 +3984,17 @@ impl Simulator {
             ExprKind::Index { expr, index } => {
                 Self::init_is_plain(index) && Self::select_indices_plain(expr)
             }
-            ExprKind::RangeSelect {
-                expr, left, right, ..
-            } => {
+            ExprKind::RangeSelect(bx_range_select2) => {let (expr, left, right) = (&bx_range_select2.expr, &bx_range_select2.left, &bx_range_select2.right);
                 Self::init_is_plain(left)
                     && Self::init_is_plain(right)
                     && Self::select_indices_plain(expr)
             }
-            ExprKind::MemberAccess { expr, .. } | ExprKind::Paren(expr) => {
+            ExprKind::MemberAccess(bx_member_access13) => {let expr = &bx_member_access13.expr;
                 Self::select_indices_plain(expr)
-            }
+             },
+            ExprKind::Paren(expr) => {
+                Self::select_indices_plain(expr)
+             }
             _ => Self::init_is_plain(e),
         }
     }
@@ -3905,18 +4025,18 @@ impl Simulator {
             let Some(n) = v.to_i64().filter(|_| !v.has_xz()) else {
                 *bad = true;
                 return Box::new(Expression::new(
-                    ExprKind::Number(NumberLiteral::UnbasedUnsized('x')),
+                    ExprKind::Number(Box::new(NumberLiteral::UnbasedUnsized('x'))),
                     x.span,
                 ));
             };
             Box::new(Expression::new(
-                ExprKind::Number(NumberLiteral::Integer {
+                ExprKind::Number(Box::new(NumberLiteral::Integer {
                     size: Some(64),
                     signed: true,
                     base: NumberBase::Decimal,
                     value: n.to_string(),
                     cached_val: crate::ast::cache::LiteralCache::new(Some((n as u64, 0u64, 64u32))),
-                }),
+                })),
                 x.span,
             ))
         };
@@ -3925,21 +4045,16 @@ impl Simulator {
                 expr: Box::new(self.freeze_select_indices_but(expr, bad, keep)),
                 index: index(self, i, bad),
             },
-            ExprKind::RangeSelect {
-                expr,
-                kind,
-                left,
-                right,
-            } => ExprKind::RangeSelect {
-                expr: Box::new(self.freeze_select_indices_but(expr, bad, keep)),
-                kind: *kind,
-                left: index(self, left, bad),
-                right: index(self, right, bad),
-            },
-            ExprKind::MemberAccess { expr, member } => ExprKind::MemberAccess {
-                expr: Box::new(self.freeze_select_indices_but(expr, bad, keep)),
-                member: member.clone(),
-            },
+            ExprKind::RangeSelect(bx) => ExprKind::RangeSelect(Box::new(RangeSelectData {
+                expr: Box::new(self.freeze_select_indices_but(&bx.expr, bad, keep)),
+                kind: bx.kind,
+                left: index(self, &bx.left, bad),
+                right: index(self, &bx.right, bad),
+            })),
+            ExprKind::MemberAccess(bx) => ExprKind::MemberAccess(Box::new(MemberAccessData {
+                expr: Box::new(self.freeze_select_indices_but(&bx.expr, bad, keep)),
+                member: bx.member.clone(),
+            })),
             ExprKind::Paren(x) => return self.freeze_select_indices_but(x, bad, keep),
             _ => return e.clone(),
         };
@@ -3978,6 +4093,40 @@ impl Simulator {
         }
     }
 
+    /// §6.21: bring the frame copies of the open calls' `static` locals and
+    /// their shared cells together where the process stops (`park`) or goes on:
+    /// another activation may read or write the variable in between. A string
+    /// is stored on the way out, as its writes reach the frame copy alone: the
+    /// innermost copy, where a subroutine called itself.
+    pub(super) fn sync_static_frames(&mut self, park: bool) {
+        let depth = self.local_stack.len();
+        let mut stored: Vec<&str> = Vec::new();
+        let calls = self.static_local_syncs.iter().rev();
+        for (i, ((_, syncs), frame)) in calls.zip(self.local_stack.iter_mut().rev()).enumerate() {
+            // See `static_cell_sync`: a compiled method's register is newer.
+            let fallback = self.fb_frame_depths.contains(&(depth - 1 - i));
+            for (name, key) in syncs {
+                let Some(copy) = frame.get(name) else {
+                    continue;
+                };
+                if park {
+                    if self.static_local_keys.contains(key) || stored.contains(&key.as_str()) {
+                        continue;
+                    }
+                    stored.push(key);
+                    if self.static_local_vars.get(key) != Some(copy) {
+                        self.static_local_vars.insert(key.clone(), copy.clone());
+                    }
+                } else if !fallback
+                    && let Some(v) = self.static_local_vars.get(key)
+                    && v != copy
+                {
+                    frame.make_mut().insert(name.clone(), v.clone());
+                }
+            }
+        }
+    }
+
     /// A `static_local_syncs` frame name: a pooled buffer holding `name`.
     pub(super) fn sync_frame_name(&mut self, name: &str) -> String {
         let mut s = self.sync_name_pool.pop().unwrap_or_default();
@@ -3991,9 +4140,6 @@ impl Simulator {
     /// close this call's sync frame. Called before `local_stack` is popped.
     pub(super) fn sync_static_locals(&mut self) {
         if let Some((name, syncs)) = self.static_local_syncs.pop() {
-            if self.sync_name_pool.len() < 64 {
-                self.sync_name_pool.push(name);
-            }
             for (local_name, key) in syncs {
                 // Live-sourced statics keep `static_local_vars` authoritative
                 // (literal write-through + read-through); writing back the
@@ -4002,9 +4148,29 @@ impl Simulator {
                 if self.static_local_names.contains(&local_name) {
                     continue;
                 }
-                if let Some(v) = self.frame_get(&local_name) {
-                    self.static_local_vars.insert(key, v.clone());
+                if let Some(v) = self.frame_get(&local_name).cloned() {
+                    // The nearest open call that shares the variable, as a
+                    // distance from the frame about to be popped: its copy is
+                    // out of date. The shared cell tells it from a variable
+                    // of a same-named method in another class.
+                    let calls = &self.static_local_syncs;
+                    let outer = calls
+                        .iter()
+                        .rposition(|(n, s)| *n == name && s.iter().any(|(_, k)| *k == key))
+                        .map(|i| calls.len() - i);
+                    let depth = self.local_stack.len();
+                    if let Some(copy) = outer
+                        .and_then(|up| depth.checked_sub(1 + up))
+                        .and_then(|i| self.local_stack.get_mut(i))
+                        .filter(|f| f.contains_key(&local_name))
+                    {
+                        copy.make_mut().insert(local_name, v.clone());
+                    }
+                    self.static_local_vars.insert(key, v);
                 }
+            }
+            if self.sync_name_pool.len() < 64 {
+                self.sync_name_pool.push(name);
             }
         }
     }
@@ -4229,9 +4395,12 @@ impl Simulator {
     pub(super) fn lvalue_is_local(lv: &Expression, locals: &HashSet<String>) -> bool {
         match &lv.kind {
             ExprKind::Ident(h) => h.path.len() == 1 && locals.contains(&h.path[0].name.name),
-            ExprKind::Index { expr, .. } | ExprKind::MemberAccess { expr, .. } => {
+            ExprKind::Index { expr, .. } => {
                 Self::lvalue_is_local(expr, locals)
-            }
+             },
+            ExprKind::MemberAccess(bx_member_access15) => {let expr = &bx_member_access15.expr;
+                Self::lvalue_is_local(expr, locals)
+             }
             ExprKind::Paren(e) => Self::lvalue_is_local(e, locals),
             _ => false,
         }
@@ -4254,17 +4423,17 @@ impl Simulator {
                     && self.expr_is_pure(else_expr, locals)
             }
             ExprKind::Concatenation(xs) => xs.iter().all(|x| self.expr_is_pure(x, locals)),
-            ExprKind::Replication { count, exprs } => {
+            ExprKind::Replication(bx_replication) => {let (count, exprs) = (&bx_replication.count, &bx_replication.exprs);
                 self.expr_is_pure(count, locals)
                     && exprs.iter().all(|x| self.expr_is_pure(x, locals))
             }
             ExprKind::Index { expr, index } => {
                 self.expr_is_pure(expr, locals) && self.expr_is_pure(index, locals)
             }
-            ExprKind::MemberAccess { expr, .. } => self.expr_is_pure(expr, locals),
+            ExprKind::MemberAccess(bx_member_access16) => { let expr = &bx_member_access16.expr; self.expr_is_pure(expr, locals) },
             // A nested call is fine only if it is itself pure. A system call
             // ($display, $random, $time) never is.
-            ExprKind::Call { func, args } => {
+            ExprKind::Call(bx_call) => {let (func, args) = (&bx_call.func, &bx_call.args);
                 let Some(fname) = Self::call_target_name(func) else {
                     return false;
                 };
@@ -4277,9 +4446,9 @@ impl Simulator {
     /// Name of a pure, module-scope function this expression calls directly,
     /// if it is one. Parentheses are transparent.
     pub(super) fn pure_call_name(&mut self, e: &Expression) -> Option<String> {
-        let ExprKind::Call { func, .. } = &Self::peel_parens(e).kind else {
+        let ExprKind::Call(bx_call1) = &Self::peel_parens(e).kind else {
             return None;
-        };
+        };let func = &bx_call1.func;
         let name = Self::call_target_name(func)?;
         self.fn_is_pure(&name).then_some(name)
     }

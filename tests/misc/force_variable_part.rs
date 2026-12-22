@@ -21,6 +21,20 @@ fn check(src: &str, expected: &[&str]) {
     assert_eq!(t_lines(&sim), expected);
 }
 
+/// `check`, failing instead of hanging when the simulation does not end
+/// within a minute.
+fn check_ends(src: &'static str, expected: &[&str]) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let lines = t_lines(&simulate(src, 1_000_000).expect("sim"));
+        let _ = tx.send(lines);
+    });
+    let lines = rx
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .expect("the simulation ends");
+    assert_eq!(lines, expected);
+}
+
 /// Members of a packed struct variable, nested members, a bit and a part of a
 /// member, a member reached by a hierarchical name, a member of a struct net,
 /// two members forced and released separately, 2-state members, parts of
@@ -1914,6 +1928,426 @@ endmodule
             "T|20 1001",
             "T|21 0000",
             "T|22 1",
+        ],
+    );
+}
+
+/// §10.6.2: a forcing expression is evaluated again whenever an operand
+/// changes, and only then: a part force that reads bits of the signal it
+/// forces runs again when those bits change, not when its other bits do.
+/// A function of another bit, on a net, a variable, a packed struct
+/// member, a packed dimension and ascending and offset ranges, and with a
+/// second read (`f4(n3[1]) ^ n3[2]`); a function whose value changes from
+/// call to call; two pieces calling one function on each other's bits,
+/// one of them released; a piece that reads the bits it forces, and one
+/// that reads one of its own. Values from the LRM: Icarus evaluates such
+/// an expression once.
+#[test]
+fn part_force_runs_again_only_when_the_bits_it_reads_change() {
+    const SRC: &str = r#"
+module top;
+  typedef struct packed {
+    logic [1:0] a;
+    logic [1:0] b;
+  } s_t;
+  logic [3:0] d = 4'b0010, dh = 4'b0000, dk = 4'b0100;
+  int c1 = 0, c2 = 0, c3 = 0, c4 = 0, c5 = 0, c6 = 0, c7 = 0, c8 = 0, c9 = 0;
+  function automatic logic f1(input logic x); c1++; return x; endfunction
+  function automatic logic [1:0] f2(input logic x); c2++; return c2[1:0]; endfunction
+  function automatic logic f3(input logic x); c3++; return x; endfunction
+  function automatic logic f4(input logic x); c4++; return x; endfunction
+  function automatic logic f5(input logic x); c5++; return x; endfunction
+  function automatic logic f6(input logic x); c6++; return x; endfunction
+  function automatic logic f7(input logic x); c7++; return x; endfunction
+  function automatic logic f8(input logic x); c8++; return x; endfunction
+  function automatic logic f9(input logic x); c9++; return x; endfunction
+  wire [3:0] w1 = d, w2 = d, n3 = d, n4 = d;
+  logic [3:0] v = 4'b0010;
+  wire s_t sn = d;
+  wire [1:0][1:0] nm = d;
+  wire [0:3] na = d;
+  wire [7:4] no = d;
+  wire [3:0] h = dh, k = dk;
+  initial begin
+    // A function of another bit: called again only when that bit changes.
+    force w1[0] = f1(w1[1]);
+    force v[0] = f3(v[1]);
+    force n3[0] = f4(n3[1]) ^ n3[2];
+    force sn.a[0] = f6(sn.b[1]);
+    force nm[1][0] = f7(nm[0][1]);
+    force na[3] = f8(na[2]);
+    force no[4] = f9(no[5]);
+    #1 $display("T|1 %b %b %b %b %b %b %b calls %0d %0d %0d %0d %0d %0d %0d", w1, v, n3, sn, nm, na, no, c1, c3, c4, c6, c7, c8, c9);
+    d = 4'b1010;
+    #1 $display("T|2 %b %b %b %b %b %b calls %0d %0d %0d %0d %0d %0d", w1, n3, sn, nm, na, no, c1, c4, c6, c7, c8, c9);
+    d = 4'b1110;
+    #1 $display("T|3 %b %b %b %b %b %b calls %0d %0d %0d %0d %0d %0d", w1, n3, sn, nm, na, no, c1, c4, c6, c7, c8, c9);
+    d = 4'b1000;
+    v = 4'b0000;
+    #1 $display("T|4 %b %b %b %b %b %b %b calls %0d %0d %0d %0d %0d %0d %0d", w1, v, n3, sn, nm, na, no, c1, c3, c4, c6, c7, c8, c9);
+    v = 4'b1000;
+    #1 $display("T|5 %b calls %0d", v, c3);
+    // A function whose value changes from call to call.
+    force w2[1:0] = f2(w2[3]);
+    #1 $display("T|6 %b calls %0d", w2, c2);
+    d = 4'b0100;
+    #1 $display("T|7 %b calls %0d", w2, c2);
+    d = 4'b0110;
+    #1 $display("T|8 %b calls %0d", w2, c2);
+    // Two pieces on each other's bits.
+    d = 4'b0010;
+    #1 force n4[0] = f5(n4[1]);
+    force n4[1] = f5(n4[0]);
+    #1 $display("T|9 %b calls %0d", n4, c5);
+    d = 4'b0000;
+    #1 $display("T|10 %b calls %0d", n4, c5);
+    release n4[0];
+    #1 $display("T|11 %b calls %0d", n4, c5);
+    // A piece that reads the bits it forces, and one of them its own.
+    force h[3:1] = h[2:0];
+    force k[1:0] = {k[0], k[2]};
+    #1 $display("T|12 %b %b", h, k);
+    dh = 4'b0001;
+    dk = 4'b0000;
+    #1 $display("T|13 %b %b", h, k);
+    dh = 4'b1110;
+    dk = 4'b0100;
+    #1 $display("T|14 %b %b", h, k);
+    $finish;
+  end
+endmodule
+"#;
+    check(
+        SRC,
+        &[
+            "T|1 0011 0011 0011 0110 0110 0011 0011 calls 1 1 1 1 1 1 1",
+            "T|2 1011 1011 1110 1110 1011 1011 calls 1 1 1 1 1 1",
+            "T|3 1111 1110 1110 1110 1111 1111 calls 1 2 1 1 1 1",
+            "T|4 1000 0000 1000 1000 1000 1000 1000 calls 2 2 3 2 2 2 2",
+            "T|5 1000 calls 2",
+            "T|6 1001 calls 1",
+            "T|7 0110 calls 2",
+            "T|8 0110 calls 2",
+            "T|9 0011 calls 2",
+            "T|10 0011 calls 2",
+            "T|11 0000 calls 3",
+            "T|12 0000 0111",
+            "T|13 1111 0000",
+            "T|14 0000 0111",
+        ],
+    );
+}
+
+/// §10.6.2: the bits a part force reads of the signal it forces. An enum
+/// method of a member (`s.e.next()`, `s.e.name()`), on a variable, a packed
+/// array element and a net, reads that member: storing it evaluates the
+/// expression again. A read that resolves to no signal (`k.x`, a class
+/// member) is not one of the signal, so the call beside it runs once per
+/// change. A select's indices are taken at their values (a parameter, an
+/// expression of one, a variable, a part-select bound), in a named argument
+/// and under `inside` too: each function runs once per change of the bit it
+/// reads, and a change of the variable index moves the bit. Values from the
+/// LRM: Icarus evaluates such an expression once.
+#[test]
+fn part_force_reads_method_receivers_and_indices_at_their_values() {
+    const SRC: &str = r#"
+module top;
+  typedef enum logic [2:0] {A = 0, B = 1, C = 3, D = 6} e_t;
+  typedef struct packed {
+    logic f;
+    e_t e;
+  } s_t;
+  class K;
+    int x = 0;
+  endclass
+  localparam P = 3;
+  s_t s1 = 0, s2 = 0;
+  s_t [1:0] ps = 0;
+  logic [2:0] d = 0;
+  wire s_t w;
+  assign w = {1'b0, d};
+  K k = new;
+  logic [3:0] v = 0, dd = 4'b1000;
+  int i = 3, n = 0;
+  int c[6];
+  function automatic logic cnt(input logic x); n++; return x; endfunction
+  function automatic logic [1:0] f(input int j, input logic x); c[j]++; return c[j][1:0]; endfunction
+  wire [3:0] w0 = dd, w1 = dd, w2 = dd, w3 = dd, w4 = dd, w5 = dd;
+  initial begin
+    foreach (c[j]) c[j] = 0;
+    // An enum method of a member of the forced signal reads that member.
+    force s1.f = (s1.e.next() == D);
+    force s2.f = (s2.e.name() == "C");
+    force ps[1].f = (ps[0].e.next() == D);
+    force w.f = (w.e.next() == D);
+    // A read that resolves to no signal is not one of the forced signal.
+    force v[0] = cnt(k.x == 0) & v[1];
+    // Indices taken at their values: a parameter, an expression of one, a
+    // named argument, `inside`, a variable and a part-select.
+    force w0[1:0] = f(0, w0[P]);
+    force w1[1:0] = f(1, w1[P-1+1]);
+    force w2[1:0] = f(.j(2), .x(w2[3]));
+    force w3[1:0] = f(3, w3[3] inside {1'b1});
+    force w4[1:0] = f(4, w4[i]);
+    force w5[1:0] = f(5, w5[3:P]);
+    #1 $display("T|1 %b %b %b %b %b n%0d", s1, s2, ps, w, v, n);
+    for (int j = 0; j < 4; j++) begin
+      s1.e = j[0] ? D : C;
+      s2.e = s1.e;
+      ps[0].e = s1.e;
+      d = s1.e;
+      v = j[0] ? 0 : 2;
+      v[3] = j[1];
+      #1 $display("T|%0d %b %b %b %b %b n%0d", j + 2, s1, s2, ps, w, v, n);
+    end
+    $display("T|6 %b %b %b %b %b %b c %0d %0d %0d %0d %0d %0d", w0, w1, w2, w3, w4, w5, c[0], c[1], c[2], c[3], c[4], c[5]);
+    dd = 4'b1100;
+    #1 $display("T|7 %b %b %b %b %b %b c %0d %0d %0d %0d %0d %0d", w0, w1, w2, w3, w4, w5, c[0], c[1], c[2], c[3], c[4], c[5]);
+    dd = 4'b0100;
+    #1 $display("T|8 %b %b %b %b %b %b c %0d %0d %0d %0d %0d %0d", w0, w1, w2, w3, w4, w5, c[0], c[1], c[2], c[3], c[4], c[5]);
+    // The variable index moves to a bit that differs: the bits read move.
+    i = 2;
+    #1 $display("T|9 %b c%0d", w4, c[4]);
+    dd = 4'b0000;
+    #1 $display("T|10 %b c%0d", w4, c[4]);
+    $finish;
+  end
+endmodule
+"#;
+    check(
+        SRC,
+        &[
+            "T|1 0000 0000 00000000 0000 0000 n1",
+            "T|2 1011 1011 10000011 1011 0011 n2",
+            "T|3 0110 0110 00000110 0110 0000 n3",
+            "T|4 1011 1011 10000011 1011 1011 n4",
+            "T|5 0110 0110 00000110 0110 1000 n5",
+            "T|6 1001 1001 1001 1001 1001 1001 c 1 1 1 1 1 1",
+            "T|7 1101 1101 1101 1101 1101 1101 c 1 1 1 1 1 1",
+            "T|8 0110 0110 0110 0110 0110 0110 c 2 2 2 2 2 2",
+            "T|9 0111 c3",
+            "T|10 0000 c4",
+        ],
+    );
+}
+
+/// §10.6.2, §11.5.1: what a part force reads of the signal it forces when
+/// an index names no bit, and through the functions it calls. An index
+/// that is x, or out of range, picks no bit: the function beside it runs
+/// once when the force runs and once per change of the index, and then
+/// once per change of the bit the index picks. A part-select partly out of
+/// range reads its bits inside the range, not the signal's other bits. A
+/// function that reads the signal in its body, also through a second
+/// function, follows it. An index read from a class property is taken
+/// again when the signal next changes. Values from the LRM: Icarus
+/// evaluates such an expression once.
+#[test]
+fn part_force_reads_no_bit_at_a_missing_index_and_follows_function_bodies() {
+    const SRC: &str = r#"
+module top;
+  class C;
+    int k = 2;
+  endclass
+  C o = new;
+  logic [3:0] d = 4'b1000, kl;
+  int ko = 9, c = 0, g = 0, m = 0, n = 0;
+  wire [3:0] wx = d, wo = d, wp = d, wb = d;
+  logic [3:0] vb = 0;
+  logic [7:0] e = 0, v = 0;
+  wire [7:0] w = e;
+  function automatic logic [1:0] f1(input logic x); c++; return c[1:0]; endfunction
+  function automatic logic [1:0] f2(input logic x); g++; return g[1:0]; endfunction
+  function automatic logic f3(input logic [3:0] x); m++; return ^x[1:0]; endfunction
+  function automatic logic rb(); return vb[3]; endfunction
+  function automatic logic hb(); n++; return rb(); endfunction
+  function automatic logic body(); return wb[3]; endfunction
+  initial begin
+    // An index that is x or out of range picks no bit.
+    force wx[1:0] = f1(wx[kl]);
+    force wo[1:0] = f2(wo[ko]);
+    // Bits 3:2 of `wp`: a change of bit 1 alone calls nothing.
+    force wp[0] = f3(wp[5:2]);
+    // Functions that read the forced signal in their bodies.
+    force wb[0] = body();
+    force vb[0] = hb();
+    // An index on a class property.
+    force w[0] = w[o.k];
+    force v[0] = v[o.k];
+    #1 $display("T|1 %b c%0d %b c%0d %b m%0d", wx, c, wo, g, wp, m);
+    kl = 3; ko = 3;
+    #1 $display("T|2 %b c%0d %b c%0d %b m%0d", wx, c, wo, g, wp, m);
+    for (int t = 3; t < 9; t++) begin
+      case (t)
+        3: d = 4'b0100;
+        4: d = 4'b1100;
+        5: d = 4'b1110;
+        6: d = 4'b0110;
+        7: d = 4'b1010;
+        default: d = 4'b0100;
+      endcase
+      vb = d;
+      #1 $display("T|%0d %b c%0d %b c%0d %b m%0d %b %b", t, wx, c, wo, g, wp, m, wb, vb);
+    end
+    o.k = 3; e = 8'b0000_1000; v = e;
+    #1 $display("T|9 %b %b", w, v);
+    o.k = 2; e = 8'b0000_0110; v = e;
+    #1 $display("T|10 %b %b", w, v);
+    o.k = 4;
+    #1;
+    e = 8'b0001_1010; v = e;
+    #1 $display("T|11 %b %b", w, v);
+    e = 8'b0000_1010; v = e;
+    #1 $display("T|12 %b %b", w, v);
+    $finish;
+  end
+endmodule
+"#;
+    check(
+        SRC,
+        &[
+            "T|1 1001 c1 1001 c1 1001 m1",
+            "T|2 1010 c2 1010 c2 1001 m1",
+            "T|3 0111 c3 0111 c3 0101 m2 0100 0100",
+            "T|4 1100 c4 1100 c4 1100 m3 1101 1101",
+            "T|5 1100 c4 1100 c4 1110 m3 1111 1111",
+            "T|6 0101 c5 0101 c5 0111 m4 0110 0110",
+            "T|7 1010 c6 1010 c6 1011 m5 1011 1011",
+            "T|8 0111 c7 0111 c7 0101 m6 0100 0100",
+            "T|9 00001001 00001001",
+            "T|10 00000111 00000111",
+            "T|11 00011011 00011011",
+            "T|12 00001010 00001010",
+        ],
+    );
+}
+
+/// §10.6.1, §10.6.2: a force or procedural `assign` whose expression calls
+/// a function that stores a variable, a local named like the signal forced
+/// (`v`, `w`, `q`) or a module variable (`c = c + 1;`), ends: the store's
+/// settle does not evaluate the override again before its value is taken.
+/// The forced bits follow `e`, the others take the stores and the driver,
+/// and `fc` runs once per change of `e`; a force and an `assign` armed
+/// before it that read `c` take its new value in the same time step. It
+/// overflowed the stack or hung, for a part force of a variable and of a
+/// net, a whole force and an `assign`.
+#[test]
+fn override_whose_function_stores_a_variable_ends() {
+    const SRC: &str = r#"
+module top;
+  logic [7:0] e = 0, v = 0, z = 0, y = 0, q = 0, g, h;
+  wire [7:0] w = z;
+  int c = 0;
+  function automatic logic [1:0] fv(input logic x);
+    logic [7:0] v;
+    v = {8{x}};
+    return {1'b0, v[3]};
+  endfunction
+  function automatic logic [1:0] fw(input logic x);
+    logic [7:0] w;
+    w = {8{x}};
+    return {w[0], 1'b1};
+  endfunction
+  function automatic logic [1:0] fc(input logic x);
+    c = c + 1;
+    return {x, 1'b0};
+  endfunction
+  function automatic logic [1:0] fq(input logic x);
+    logic [7:0] q;
+    q = {8{x}};
+    return {q[5], 1'b0};
+  endfunction
+  initial begin
+    force g = c[7:0];
+    assign h = c[7:0];
+    force v[1:0] = fv(e[3]);
+    force w[1:0] = fw(e[2]);
+    force y = {6'b0, fc(e[1])};
+    assign q = {fq(e[0]), 6'b0};
+    for (int t = 1; t < 5; t++) begin
+      case (t)
+        1: e = 8'b0000_1000;
+        2: e = 8'b0000_0111;
+        3: e = 8'b1111_0010;
+        default: e = 8'b0000_1101;
+      endcase
+      v = 8'b1010_1100 ^ e;
+      z = ~e;
+      $display("T|%0d g%0d h%0d", t, g, h);
+      #1 $display("T|%0d %b %b %b %b c%0d", t, v, w, y, q, c);
+    end
+    $finish;
+  end
+endmodule
+"#;
+    check_ends(
+        SRC,
+        &[
+            "T|1 g2 h2",
+            "T|1 10100101 11110101 00000000 00000000 c2",
+            "T|2 g3 h3",
+            "T|2 10101000 11111011 00000010 10000000 c3",
+            "T|3 g4 h4",
+            "T|3 01011100 00001101 00000010 00000000 c4",
+            "T|4 g5 h5",
+            "T|4 10100001 11110011 00000000 10000000 c5",
+        ],
+    );
+}
+
+/// §10.6.2, §11.5.1: a part force's read of an index outside a packed
+/// array's dimension (`p[k][3]`), an unpacked array's (`a[k][3]`) or a
+/// member's range (`s.hi[k]`), with `k` 9, picks no bit, and the function
+/// runs once at the force and not at the stores after it. Once `k` is 2 it
+/// reads the bit `k` picks. A part-select partly outside the inner
+/// dimension or a member's range (`p[3][5:2]`, `r.hi[5:2]`) reads the bits
+/// inside it: the function runs when those change. Each function ran 4
+/// times or more at the force and again at each store, and the counts in
+/// its value showed the calls.
+#[test]
+fn part_force_reads_no_bit_outside_an_array_or_member_dimension() {
+    const SRC: &str = r#"
+module top;
+  logic [3:0] k = 9;
+  logic [3:0][3:0] p = 0;
+  logic [3:0] a [4];
+  struct packed {
+    logic [3:0] hi;
+    logic [3:0] lo;
+  } s = 0, r = 0;
+  int cp = 0, ca = 0, cs = 0, cq = 0, cr = 0;
+  function automatic logic [1:0] fp(input logic x); cp++; return {cp[0], x}; endfunction
+  function automatic logic [1:0] fa(input logic x); ca++; return {ca[0], x}; endfunction
+  function automatic logic [1:0] fs(input logic x); cs++; return {cs[0], x}; endfunction
+  function automatic logic [1:0] fq(input logic [3:0] x); cq++; return x[1:0]; endfunction
+  function automatic logic [1:0] fr(input logic [3:0] x); cr++; return x[1:0]; endfunction
+  initial begin
+    a = '{0, 0, 0, 0};
+    force p[1][1:0] = fp(p[k][3]);
+    force a[1][1:0] = fa(a[k][3]);
+    force s.lo[1:0] = fs(s.hi[k]);
+    force p[0][1:0] = fq(p[3][5:2]);
+    force r.lo[1:0] = fr(r.hi[5:2]);
+    #1 $display("T|1 c %0d %0d %0d %0d %0d", cp, ca, cs, cq, cr);
+    p = 16'h4321; a[1] = 4'h5; s = 8'h78; r = 8'h4f;
+    #1 $display("T|2 %h %h %h %h c %0d %0d %0d %0d %0d", p, a[1], s, r, cp, ca, cs, cq, cr);
+    p = 16'h7654; a[1] = 4'ha; s = 8'h87; r = 8'h7f;
+    #1 $display("T|3 %h %h %h %h c %0d %0d %0d %0d %0d", p, a[1], s, r, cp, ca, cs, cq, cr);
+    k = 2;
+    #1 $display("T|4 %h %h %h %h c %0d %0d %0d %0d %0d", p, a[1], s, r, cp, ca, cs, cq, cr);
+    p = 16'hc8a1; a[2] = 4'h8; s = 8'h47; r = 8'hc0;
+    #1 $display("T|5 %h %h %h %h c %0d %0d %0d %0d %0d", p, a[1], s, r, cp, ca, cs, cq, cr);
+    $finish;
+  end
+endmodule
+"#;
+    check(
+        SRC,
+        &[
+            "T|1 c 1 1 1 1 1",
+            "T|2 43X1 X 7X 4d c 1 1 1 2 2",
+            "T|3 76X5 X 8X 7d c 1 1 1 2 2",
+            "T|4 7645 8 84 7d c 2 2 2 2 2",
+            "T|5 c8b3 b 47 c3 c 3 3 3 3 3",
         ],
     );
 }

@@ -75,13 +75,21 @@ use serde::ser::{SerializeSeq, Serializer};
 // §38.34: PendingPut retains zero-delay inertial batch membership.
 // §16.4: deferred reports retain their process and action scope.
 // §9.6.2: task frames and adopted forks retain their fork origins.
+// §29: UDP state retains folded input ranks and the cached event trit.
+// §16.9.4: SvaClockedSite::future, the ticks waiting for a future global clock sample.
+// §6.21, §13.3.1: Simulator::static_frame_copies.
+// §12.7.1, §12.7.3: LoopVarSnapshot keeps the class type of the variable a loop's hides.
+// §9.4.2.2: CombEntryCold::self_latch, Simulator::self_latch.
+// §21.2.1.3: compiled `$sformatf` template segments carry a zero-pad flag.
+// §6.21, §13.5: Simulator::formal_meta_keys.
+// §9.4.3, §7.8: ClassLayout::coll_write_bits (saved with inst_templates).
 // Downstream assertion counts and coverage state accompany upstream's scheduler state.
 // §10.6.2: PartialForce::variable (a part force of a variable). §10.6.1,
 // §10.6.2: Simulator::untracked_override_write and the release_noop_skips and
 // release_target_walks counters. §10.6.2, §23.3.3: PartialForce::stored (a
-// port net a variable drives). 0x52: upstream main takes the numbers up to
-// 0x45, and fix/flop-rearm-on-store 0x51.
-const MAGIC: &[u8; 8] = b"XZCKPT\x00\x52";
+// port net a variable drives). 0x62: upstream main takes the numbers up to
+// 0x60, fix/flop-rearm-on-store 0x61, and the open branch after this one 0x63.
+const MAGIC: &[u8; 8] = b"XZCKPT\x00\x62";
 
 #[derive(Default)]
 struct Session {
@@ -1224,6 +1232,10 @@ impl Simulator {
             }
             Ok(())
         })?;
+        // The first settle would build both from the values it finds.
+        let self_latch = std::mem::take(&mut self.self_latch);
+        self.build_comb_self_exempt();
+        self.self_latch = self_latch;
         self.signals.rebuild_owner_index();
         self.rebuild_class_metadata_keys();
         self.rebuild_mailbox_put_index();
@@ -1261,6 +1273,8 @@ impl Simulator {
         }
         // Rebuild the derived edge routes and gate queues together after restore.
         self.gate_lane_valid = false;
+        // §9.4.2: the clock-tree memo waits until the restored copies agree.
+        self.edge_group_resync = true;
         self.rehook_cond_waiter_signals();
         self.build_mux_guards();
         self.method_plans.borrow_mut().clear();
@@ -1691,6 +1705,7 @@ checkpoint_state!(
     fork_signal_captures,
     fork_spawn_cont,
     formal_dyn,
+    formal_meta_keys,
     formal_parts_pool,
     frame_gen,
     frame_pool,
@@ -1915,6 +1930,7 @@ checkpoint_state!(
     sdf_delays,
     sdf_interconnect_bits,
     select_store_copies,
+    self_latch,
     semaphore_get_waiters,
     semaphores,
     sensitivity_trigger_count,
@@ -1954,6 +1970,7 @@ checkpoint_state!(
     static_cell_width_cache,
     static_constraint_disabled,
     static_fn_ret,
+    static_frame_copies,
     static_local_keys,
     static_local_names,
     static_local_syncs,

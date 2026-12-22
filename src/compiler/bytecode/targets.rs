@@ -1,6 +1,7 @@
 //! Assignment targets: packed paths, nonblocking, blocking and continuous assignments.
 
 use super::*;
+use super::instructions::RangeSelectData;
 
 impl<'a> BytecodeCompiler<'a> {
     /// Resolve `arr[i].m` into the operands an array-range store needs:
@@ -54,6 +55,185 @@ impl<'a> BytecodeCompiler<'a> {
         Some((array, idx_reg, hi_reg, lo_reg, resized))
     }
 
+    /// §7.4.1, §7.2.1, §7.4.6: a store to a member of a selected element of
+    /// a packed array of packed structs (`next[i].cause = v`,
+    /// `next[i].n.q <= v`). The elements are structs, so the array's packed
+    /// dimensions stop at the element and `packed_path_dyn_range` cannot
+    /// place the member. Its low bit is the element's place in the declared
+    /// range (either direction, any base) times the element width, plus the
+    /// member's offset in the element. A constant index is one static range;
+    /// a run-time one is checked against the range first, and an index
+    /// outside it, or with an x or z bit, writes nothing (§7.4.6). These
+    /// stores used to send their statement, and any loop around it, to the
+    /// interpreter.
+    ///
+    /// On failure nothing is left behind: the instruction stream, register
+    /// counter and bail reason are restored, as in `try_packed_path`.
+    fn try_packed_elem_member_store(
+        &mut self,
+        lhs: &Expression,
+        val_reg: RegId,
+        nba: bool,
+    ) -> bool {
+        let start = self.insns.len();
+        let start_reg = self.next_reg;
+        let saved_reason = self.bail_reason;
+        if self.packed_elem_member_store(lhs, val_reg, nba).is_some() {
+            return true;
+        }
+        self.truncate_insns(start);
+        self.next_reg = start_reg;
+        self.bail_reason = saved_reason;
+        false
+    }
+
+    fn packed_elem_member_store(
+        &mut self,
+        lhs: &Expression,
+        val_reg: RegId,
+        nba: bool,
+    ) -> Option<()> {
+        let mut members: Vec<&str> = Vec::new();
+        let mut cur = lhs;
+        while let ExprKind::MemberAccess(access) = &cur.kind {
+            members.push(access.member.name.as_str());
+            cur = &access.expr;
+        }
+        let ExprKind::Index { expr: base, index } = &cur.kind else {
+            return None;
+        };
+        let ExprKind::Ident(hier) = &base.kind else {
+            return None;
+        };
+        if members.is_empty()
+            || hier.root.is_some()
+            || hier.path.iter().any(|s| !s.selects.is_empty())
+            || self.frame_bound_target(lhs)
+            || self.names_inlined_local(hier)
+            || self.lookup_array_name(hier).is_some()
+            || self.is_multi_dim_array(hier)
+        {
+            return None;
+        }
+        members.reverse();
+        let member = members.join(".");
+        let id = self.lookup_signal_id(hier)?;
+        // The layout and the declared range must be those of the signal just
+        // resolved, under a key that names that signal: a bare leaf can name
+        // a same-named variable of another scope.
+        let raw = Self::hier_raw_name(hier);
+        let mut keys = Vec::with_capacity(2);
+        if !raw.contains('.')
+            && let Some(scope) = &self.scope_hint
+        {
+            keys.push(cat_dot(scope, &raw));
+        }
+        keys.push(raw);
+        let key = keys
+            .into_iter()
+            .find(|k| self.lookup_signal_id_by_name(k) == Some(id))?;
+        let layout = self
+            .packed_struct_layouts?
+            .get(key.as_str())
+            .filter(|l| !l.is_mixed)?;
+        // The array's declared range, then the element's bits.
+        let dims = self.packed_full_dims?.get(key.as_str())?;
+        let (&dim, elem_dims) = dims.as_slice().split_first()?;
+        let count = dim.0.abs_diff(dim.1) + 1;
+        let ew = layout.total_width;
+        let f = *layout.get(&member)?;
+        let elem_bits: u64 = elem_dims.iter().map(|&(l, r)| l.abs_diff(r) + 1).product();
+        let signal_w = self.signal_widths.get(id).copied().map(u64::from);
+        if ew == 0
+            || f.width == 0
+            || elem_bits != u64::from(ew)
+            || u64::from(ew).checked_mul(count) != signal_w
+        {
+            return None;
+        }
+        let two_state = self.packed_member_store_two_state(id, &key, &member)?;
+        let resized = self.alloc_reg();
+        self.emit(Insn::Move(resized, val_reg));
+        self.emit(Insn::Resize(resized, f.width));
+        if two_state && !self.stored_value_two_state(resized) {
+            self.emit(Insn::DropXz(resized));
+        }
+        let sig = as_sig_id(id);
+        if !self.is_xz_literal(index)
+            && let Some(label) = self.plain_const_index(index)
+        {
+            let phys = Self::label_to_phys(dim, label);
+            if phys >= 0 && (phys as u64) < count {
+                let lo = u32::try_from(phys)
+                    .ok()?
+                    .checked_mul(ew)?
+                    .checked_add(f.offset)?;
+                let hi = lo + f.width - 1;
+                self.emit(if nba {
+                    Insn::NbaAssignRange(NbaAssignRangeData::boxed(sig, hi, lo, resized))
+                } else {
+                    Insn::BlockingAssignRange(BlockingAssignRangeData::boxed(sig, hi, lo, resized))
+                });
+            }
+            return Some(());
+        }
+        if self.lrm_self_width(index) > 64 {
+            return None;
+        }
+        let slot = self.compile_packed_store_slot(index, dim)?;
+        let pos = self.alloc_reg();
+        self.emit(Insn::Move(pos, slot));
+        self.emit(Insn::ClearSigned(pos));
+        let count_reg = self.alloc_reg();
+        self.emit(Insn::LoadConst(
+            count_reg,
+            Box::new(Value::from_u64(count, 64)),
+        ));
+        let valid = self.alloc_reg();
+        self.emit(Insn::Lt(valid, pos, count_reg));
+        let skip = self.insns.len();
+        self.emit(Insn::BranchIfFalse(valid, 0));
+        let ew_reg = self.alloc_reg();
+        self.emit(Insn::LoadConst(
+            ew_reg,
+            Box::new(Value::from_u64(u64::from(ew), 64)),
+        ));
+        let elem_lo = self.alloc_reg();
+        self.emit(Insn::Mul(elem_lo, pos, ew_reg));
+        let lo = if f.offset == 0 {
+            elem_lo
+        } else {
+            let off = self.alloc_reg();
+            self.emit(Insn::LoadConst(
+                off,
+                Box::new(Value::from_u64(u64::from(f.offset), 64)),
+            ));
+            let lo = self.alloc_reg();
+            self.emit(Insn::Add(lo, elem_lo, off));
+            lo
+        };
+        let hi = if f.width == 1 {
+            lo
+        } else {
+            let span = self.alloc_reg();
+            self.emit(Insn::LoadConst(
+                span,
+                Box::new(Value::from_u64(u64::from(f.width - 1), 64)),
+            ));
+            let hi = self.alloc_reg();
+            self.emit(Insn::Add(hi, lo, span));
+            hi
+        };
+        self.emit(if nba {
+            Insn::NbaAssignRangeDyn(NbaAssignRangeDynData::boxed(sig, hi, lo, resized))
+        } else {
+            Insn::BlockingAssignRangeDyn(BlockingAssignRangeDynData::boxed(sig, hi, lo, resized))
+        });
+        let end = self.insns.len() as u32;
+        self.insns[skip] = Insn::BranchIfFalse(valid, end);
+        Some(())
+    }
+
     /// A packed lvalue PATH that mixes several dynamic steps:
     /// `sig[i][j]`, `sig[i].m`, `sig[i][hi:lo]`, `sig[i][b +: w]` and the
     /// dotted-member roots those accept (`s.arr[i].f`).
@@ -78,16 +258,11 @@ impl<'a> BytecodeCompiler<'a> {
         let mut tail_range: Option<(&Expression, &Expression, &RangeKind)> = None;
         let mut cur = lhs;
         match &cur.kind {
-            ExprKind::MemberAccess { expr, member } => {
+            ExprKind::MemberAccess(bx_member_access) => {let (expr, member) = (&bx_member_access.expr, &bx_member_access.member);
                 tail_member = Some(member.name.as_str());
                 cur = expr;
             }
-            ExprKind::RangeSelect {
-                expr,
-                left,
-                right,
-                kind,
-            } => {
+            ExprKind::RangeSelect(bx_range_select) => {let (expr, left, right, kind) = (&bx_range_select.expr, &bx_range_select.left, &bx_range_select.right, &bx_range_select.kind);
                 tail_range = Some((left, right, kind));
                 cur = expr;
             }
@@ -180,7 +355,7 @@ impl<'a> BytecodeCompiler<'a> {
             if elem_w == 0 {
                 return None;
             }
-            if let Some(k) = self.fold_const_i64(index) {
+            if let Some(k) = self.fold_select_i64(index) {
                 let lsb = Self::packed_elem_lsb(Some(dims[level]), k, elem_w);
                 if lsb < 0 {
                     return None;
@@ -271,12 +446,11 @@ impl<'a> BytecodeCompiler<'a> {
                 }
                 RangeKind::IndexedUp | RangeKind::IndexedDown => {
                     let w = self
-                        .fold_const(right)
-                        .and_then(|v| v.to_u64())
-                        .filter(|&w| w > 0 && w <= count as u64)?;
+                        .fold_select_i64(right)
+                        .filter(|&w| w > 0 && w <= count)? as u64;
                     // On an ascending dimension `+:` runs down the slots.
                     let up = (*kind == RangeKind::IndexedUp) != Self::dim_is_ascending(Some(dim));
-                    if let Some(b) = self.fold_const_i64(left) {
+                    if let Some(b) = self.fold_select_i64(left) {
                         let first = Self::label_to_phys(dim, b);
                         let low = if up { first } else { first - (w as i64 - 1) };
                         let high = low.checked_add(w as i64 - 1)?;
@@ -297,12 +471,12 @@ impl<'a> BytecodeCompiler<'a> {
                             slot
                         } else {
                             let out = self.alloc_reg();
-                            self.emit(Insn::BinOpConst(
+                            self.emit(Insn::BinOpConst(BinOpConstData::boxed(
                                 out,
                                 slot,
                                 Box::new(Value::from_u64(w - 1, 32)),
                                 BinOpConstKind::Sub,
-                            ));
+                            )));
                             out
                         };
                         let offset = w as i64 - 1;
@@ -374,7 +548,7 @@ impl<'a> BytecodeCompiler<'a> {
 
     /// Bounds implied by an unsigned width or a constant-count loop.
     fn packed_index_bounds(&mut self, expr: &Expression) -> Option<(i64, i64)> {
-        if let Some(index) = self.fold_const_i64(expr) {
+        if let Some(index) = self.fold_select_i64(expr) {
             return Some((index, index));
         }
         if let ExprKind::Ident(h) = &expr.kind
@@ -444,18 +618,18 @@ impl<'a> BytecodeCompiler<'a> {
                 lo
             } else {
                 let hi = c.alloc_reg();
-                c.emit(Insn::BinOpConst(
+                c.emit(Insn::BinOpConst(BinOpConstData::boxed(
                     hi,
                     lo,
                     Box::new(Value::from_u64(u64::from(w) - 1, 32)),
                     BinOpConstKind::Add,
-                ));
+                )));
                 hi
             };
             c.emit(if nba {
-                Insn::NbaAssignRangeDyn(sig, hi, lo, v)
+                Insn::NbaAssignRangeDyn(NbaAssignRangeDynData::boxed(sig, hi, lo, v))
             } else {
-                Insn::BlockingAssignRangeDyn(sig, hi, lo, v)
+                Insn::BlockingAssignRangeDyn(BlockingAssignRangeDynData::boxed(sig, hi, lo, v))
             });
         };
         let slot_bit = |c: &mut Self, slot: RegId| {
@@ -476,12 +650,12 @@ impl<'a> BytecodeCompiler<'a> {
         ));
         // Unsigned compares: a slot below 0 has wrapped to a large value.
         let last = self.alloc_reg();
-        self.emit(Insn::BinOpConst(
+        self.emit(Insn::BinOpConst(BinOpConstData::boxed(
             last,
             run.first,
             Box::new(Value::from_u64(run.n - 1, 32)),
             BinOpConstKind::Add,
-        ));
+        )));
         let first_in = self.alloc_reg();
         self.emit(Insn::Lt(first_in, run.first, count));
         let last_in = self.alloc_reg();
@@ -503,7 +677,7 @@ impl<'a> BytecodeCompiler<'a> {
             self.emit(Insn::BranchIfFalse(any, 0));
             let pick = |c: &mut Self, cond: RegId, t: RegId, e: RegId| {
                 let out = c.alloc_reg();
-                c.emit(Insn::Select(out, cond, t, e));
+                c.emit(Insn::Select(SelectData::boxed(out, cond, t, e)));
                 out
             };
             // An end outside the dimension moves in to that end of it.
@@ -513,12 +687,12 @@ impl<'a> BytecodeCompiler<'a> {
             let hi_full = self.alloc_reg();
             self.emit(Insn::Add(hi_full, run.base, hi_rel));
             let top = self.alloc_reg();
-            self.emit(Insn::BinOpConst(
+            self.emit(Insn::BinOpConst(BinOpConstData::boxed(
                 top,
                 run.base,
                 Box::new(Value::from_u64(run.count * u64::from(run.ew) - 1, 32)),
                 BinOpConstKind::Add,
-            ));
+            )));
             let hi = pick(self, last_in, hi_full, top);
             // A run starting below slot 0 loses its low `n - 1 - last`
             // elements: shift their bits out of the value.
@@ -536,9 +710,9 @@ impl<'a> BytecodeCompiler<'a> {
             let shifted = self.alloc_reg();
             self.emit(Insn::Shr(shifted, value, shift));
             self.emit(if nba {
-                Insn::NbaAssignRangeDyn(sig, hi, lo, shifted)
+                Insn::NbaAssignRangeDyn(NbaAssignRangeDynData::boxed(sig, hi, lo, shifted))
             } else {
-                Insn::BlockingAssignRangeDyn(sig, hi, lo, shifted)
+                Insn::BlockingAssignRangeDyn(BlockingAssignRangeDynData::boxed(sig, hi, lo, shifted))
             });
             let end = self.insns.len() as u32;
             self.insns[skip] = Insn::BranchIfFalse(any, end);
@@ -550,12 +724,12 @@ impl<'a> BytecodeCompiler<'a> {
                 run.first
             } else {
                 let s = self.alloc_reg();
-                self.emit(Insn::BinOpConst(
+                self.emit(Insn::BinOpConst(BinOpConstData::boxed(
                     s,
                     run.first,
                     Box::new(Value::from_u64(k, 32)),
                     BinOpConstKind::Add,
-                ));
+                )));
                 s
             };
             let ok = self.alloc_reg();
@@ -564,12 +738,12 @@ impl<'a> BytecodeCompiler<'a> {
             self.emit(Insn::BranchIfFalse(ok, 0));
             let part = self.alloc_reg();
             let k = k as u32;
-            self.emit(Insn::RangeSelectConst(
+            self.emit(Insn::RangeSelectConst(RangeSelectConstData::boxed(
                 part,
                 value,
                 (k + 1) * run.ew - 1,
                 k * run.ew,
-            ));
+            )));
             let lo = slot_bit(self, slot);
             store(self, lo, run.ew, part);
             let next = self.insns.len() as u32;
@@ -625,9 +799,9 @@ impl<'a> BytecodeCompiler<'a> {
                 PackedPathTarget::Range(lo, width) => {
                     let (hi, resized) = self.packed_path_store_regs(lo, width, val_reg);
                     self.emit(if nba {
-                        Insn::NbaAssignRangeDyn(sig, hi, lo, resized)
+                        Insn::NbaAssignRangeDyn(NbaAssignRangeDynData::boxed(sig, hi, lo, resized))
                     } else {
-                        Insn::BlockingAssignRangeDyn(sig, hi, lo, resized)
+                        Insn::BlockingAssignRangeDyn(BlockingAssignRangeDynData::boxed(sig, hi, lo, resized))
                     });
                 }
                 PackedPathTarget::Slots(run) => self.emit_slot_run_store(sig, run, val_reg, nba),
@@ -640,7 +814,7 @@ impl<'a> BytecodeCompiler<'a> {
         self.truncate_insns(start);
         self.next_reg = start_reg;
         self.bail_reason = saved_reason;
-        false
+        self.try_packed_elem_member_store(lhs, val_reg, nba)
     }
 
     fn try_packed_path_nba(&mut self, lhs: &Expression, val_reg: RegId) -> bool {
@@ -670,10 +844,14 @@ impl<'a> BytecodeCompiler<'a> {
         let mut selected = false;
         loop {
             match &root.kind {
-                ExprKind::Index { expr, .. } | ExprKind::RangeSelect { expr, .. } => {
+                ExprKind::Index { expr, .. } => {
                     root = expr;
                     selected = true;
-                }
+                 },
+            ExprKind::RangeSelect(bx_range_select1) => {let expr = &bx_range_select1.expr;
+                    root = expr;
+                    selected = true;
+                 }
                 ExprKind::Paren(inner) => root = inner,
                 _ => break,
             }
@@ -730,12 +908,14 @@ impl<'a> BytecodeCompiler<'a> {
 
     pub(super) fn frame_bound_target(&self, lhs: &Expression) -> bool {
         let mut base = lhs;
-        while let ExprKind::Index { expr, .. }
-        | ExprKind::RangeSelect { expr, .. }
-        | ExprKind::MemberAccess { expr, .. }
-        | ExprKind::Paren(expr) = &base.kind
-        {
-            base = expr;
+        loop {
+            match &base.kind {
+                ExprKind::Index { expr, .. } => base = expr,
+                ExprKind::RangeSelect(__z) => base = &__z.expr,
+                ExprKind::MemberAccess(__z) => base = &__z.expr,
+                ExprKind::Paren(expr) => base = expr,
+                _ => break,
+            }
         }
         let ExprKind::Ident(h) = &base.kind else {
             return false;
@@ -753,17 +933,198 @@ impl<'a> BytecodeCompiler<'a> {
                     || self.class_shadow_names.contains(name)))
     }
 
+    /// §7.4.6: `arr[i]` on a one-dimensional unpacked array names a whole
+    /// element. The element's packed range, ascending or not, labels bits
+    /// the store does not select, so it needs no label mapping.
+    fn is_unpacked_element_target(&self, lhs: &Expression) -> bool {
+        let ExprKind::Index { expr, .. } = &lhs.kind else {
+            return false;
+        };
+        matches!(&expr.kind, ExprKind::Ident(h)
+            if self.lookup_array_name(h).is_some()
+                && !self.is_multi_dim_array(h)
+                && self.arrays_2d_entry(h).is_none())
+    }
+
+    /// §7.4.1, §11.5.1: a store through a bit-select or a constant
+    /// part-select of a plain vector declared with an ascending range
+    /// (`logic [0:63] v; v[0:7] = …`, `v[i] <= …`). Its labels count from
+    /// the most significant bit: label `l` of `[L:R]` is physical bit
+    /// `R - l`. The store arms below only rebase descending labels, so this
+    /// maps the labels here and emits the physical store. `None` when the
+    /// target is anything else (a descending vector, an array element, a
+    /// multidimensional packed vector, a local) or a part-select with a
+    /// bound or base that does not fold; those keep their existing paths.
+    fn compile_ascending_select_store(
+        &mut self,
+        lhs: &Expression,
+        val_reg: RegId,
+        nba: bool,
+    ) -> Option<bool> {
+        let base = match &lhs.kind {
+            ExprKind::Index { expr, .. } => expr.as_ref(),
+            ExprKind::RangeSelect(rs) => rs.expr.as_ref(),
+            _ => return None,
+        };
+        let ExprKind::Ident(h) = &base.kind else {
+            return None;
+        };
+        if self.frame_bound_target(lhs)
+            || self.packed_elem_width_of(h).is_some()
+            || self.lookup_array_name(h).is_some()
+            || self.is_assoc_target(h)
+            || self.collection_store_denied(h)
+            || self.signal_is_string_name(h)
+        {
+            return None;
+        }
+        let &[dim] = self.packed_full_dims_of(h)? else {
+            return None;
+        };
+        let (l, r) = dim;
+        let id = self.lookup_signal_id(h)?;
+        let sig_w = i64::from(self.signal_widths[id]);
+        if l >= r || r - l + 1 != sig_w {
+            return None;
+        }
+        // Physical `(high, low)` of a constant select: both labels map, and
+        // the higher label is the lower bit.
+        let phys = |a: i64, b: i64| {
+            let (pa, pb) = (Self::label_to_phys(dim, a), Self::label_to_phys(dim, b));
+            (pa.max(pb), pa.min(pb))
+        };
+        // §11.5.1: an x or z index or bound writes nothing.
+        let xz = |e: &Expression| self.is_xz_literal(e);
+        // A constant label at its self-determined width and sign (§11.6.1).
+        // One that folds but lies 2^62 or more from 0 is outside any vector.
+        let label = |e: &Expression| {
+            self.fold_self_index(e)
+                .map(|c| i64::try_from(c).ok().filter(|c| c.unsigned_abs() < 1 << 62))
+        };
+        let (hi, lo) = match &lhs.kind {
+            ExprKind::Index { index, .. } if xz(index) => return Some(true),
+            ExprKind::RangeSelect(rs) if xz(&rs.left) || xz(&rs.right) => {
+                return Some(true);
+            }
+            ExprKind::Index { index, .. } => match label(index) {
+                Some(Some(c)) => phys(c, c),
+                Some(None) => return Some(true),
+                None => {
+                    // A run-time index: `R - i` (`emit_label_slot`). A
+                    // label outside `[L:R]` or an x index lands outside the
+                    // vector, and the bit store writes nothing (§11.5.1). An
+                    // index `emit_label_slot` cannot map exactly keeps the
+                    // interpreter's store.
+                    if !self.label_slot_fits(dim, index) {
+                        return None;
+                    }
+                    let Some(idx) = self.compile_expr(index, 0) else {
+                        return Some(false);
+                    };
+                    let bit = self.emit_label_slot(dim, index, idx);
+                    self.emit(if nba {
+                        Insn::NbaAssignBitDyn(as_sig_id(id), bit, val_reg)
+                    } else {
+                        Insn::BlockingAssignBitDyn(as_sig_id(id), bit, val_reg)
+                    });
+                    return Some(true);
+                }
+            },
+            ExprKind::RangeSelect(rs) => match rs.kind {
+                RangeKind::Constant => phys(label(&rs.left)??, label(&rs.right)??),
+                RangeKind::IndexedUp | RangeKind::IndexedDown => {
+                    let w = label(&rs.right)?.filter(|&w| w > 0)?;
+                    let c = label(&rs.left)??;
+                    if rs.kind == RangeKind::IndexedUp {
+                        phys(c, c + w - 1)
+                    } else {
+                        phys(c - w + 1, c)
+                    }
+                }
+            },
+            _ => return None,
+        };
+        // §11.5.1: only the bits inside the vector are written, from the
+        // value's corresponding bits; a select wholly outside writes nothing.
+        if hi < 0
+            || lo >= sig_w
+            || ((lo < 0 || hi >= sig_w) && crate::compiler::simulator::oob_select_whole())
+        {
+            return Some(true);
+        }
+        let val_reg = if lo < 0 {
+            // The value is extended to the select's width before its low
+            // bits are dropped, so a narrower signed value fills the bits
+            // that land inside with its sign (§10.7, §11.5.1). Only the
+            // bits up to the vector's top are kept.
+            let ext_w = u32::try_from(hi.min(sig_w - 1) - lo + 1)
+                .ok()
+                .filter(|&w| w <= 1 << 16)?;
+            let ext = self.alloc_reg();
+            self.emit(Insn::MoveResize(ext, val_reg, ext_w));
+            let shifted = self.alloc_reg();
+            let amt = self.alloc_reg();
+            self.emit(Insn::LoadConst(
+                amt,
+                Box::new(Value::from_u64((-lo) as u64, 32)),
+            ));
+            self.emit(Insn::Shr(shifted, ext, amt));
+            shifted
+        } else {
+            val_reg
+        };
+        let (hi, lo) = (hi.min(sig_w - 1) as u32, lo.max(0) as u32);
+        if nba {
+            self.emit(Insn::NbaAssignRange(NbaAssignRangeData::boxed(
+                as_sig_id(id),
+                hi,
+                lo,
+                val_reg,
+            )));
+        } else {
+            let resized = self.alloc_reg();
+            self.emit(Insn::Move(resized, val_reg));
+            self.emit(Insn::Resize(resized, hi - lo + 1));
+            self.emit(Insn::BlockingAssignRange(BlockingAssignRangeData::boxed(
+                as_sig_id(id),
+                hi,
+                lo,
+                resized,
+            )));
+        }
+        Some(true)
+    }
+
+    /// Whether `emit_label_slot` maps the run-time label `index` of a store
+    /// exactly: an index of 64 bits or fewer, signed when it is 64 bits wide
+    /// and the vector has a negative label.
+    fn label_slot_fits(&mut self, dim: (i64, i64), index: &Expression) -> bool {
+        match self.lrm_self_width(index) {
+            64 => dim.0.min(dim.1) >= 0 || self.expr_signedness(index) == Some(true),
+            w => w < 64,
+        }
+    }
+
     pub(super) fn compile_nba_target(
         &mut self,
         lhs: &Expression,
         val_reg: RegId,
         width: u32,
     ) -> bool {
+        if matches!(lhs.kind, ExprKind::Index { .. } | ExprKind::RangeSelect(_) | ExprKind::MemberAccess(_))
+            && self.unnormalized_struct_formal_base(lhs, true)
+        {
+            self.bail("formal_packed_outer_dim_target");
+            return false;
+        }
         if self.frame_bound_target(lhs) {
             self.bail("nba_frame_target");
             return false;
         }
         let val_reg = self.two_state_select_value(lhs, val_reg);
+        if let Some(done) = self.compile_ascending_select_store(lhs, val_reg, true) {
+            return done;
+        }
         match &lhs.kind {
             ExprKind::Ident(hier) => {
                 if let Some(id) = self.lookup_signal_id(hier) {
@@ -778,12 +1139,12 @@ impl<'a> BytecodeCompiler<'a> {
                     let resized = self.alloc_reg();
                     self.emit(Insn::Move(resized, val_reg));
                     self.emit(Insn::Resize(resized, mw));
-                    self.emit(Insn::NbaAssignRange(
+                    self.emit(Insn::NbaAssignRange(NbaAssignRangeData::boxed(
                         as_sig_id(base_id),
                         off + mw - 1,
                         off,
                         resized,
-                    ));
+                    )));
                     true
                 } else {
                     self.bail("nba_ident_unresolved");
@@ -793,7 +1154,8 @@ impl<'a> BytecodeCompiler<'a> {
             ExprKind::Index { expr, index } => {
                 // §7.4.1/§11.5.1: ascending or element-of-collection bases
                 // need label mapping the stores below do not emit — AST only.
-                if self.sel_base_needs_ast(expr) {
+                // A whole element of an unpacked array needs none.
+                if self.sel_base_needs_ast(expr) && !self.is_unpacked_element_target(lhs) {
                     self.bail("nba_sel_base_maps");
                     return false;
                 }
@@ -816,7 +1178,9 @@ impl<'a> BytecodeCompiler<'a> {
                             else {
                                 return false;
                             };
-                            self.emit(Insn::NbaAssignArray(array, idx_reg, val_reg, width));
+                            self.emit(Insn::NbaAssignArray(NbaAssignArrayData::boxed(
+                                array, idx_reg, val_reg, width,
+                            )));
                             return true;
                         }
                     }
@@ -844,12 +1208,12 @@ impl<'a> BytecodeCompiler<'a> {
                                 ));
                                 let hi_reg = self.alloc_reg();
                                 self.emit(Insn::Add(hi_reg, lo_reg, em1_reg));
-                                self.emit(Insn::NbaAssignRangeDyn(
+                                self.emit(Insn::NbaAssignRangeDyn(NbaAssignRangeDynData::boxed(
                                     as_sig_id(id),
                                     hi_reg,
                                     lo_reg,
                                     val_reg,
-                                ));
+                                )));
                                 return true;
                             }
                         }
@@ -885,7 +1249,9 @@ impl<'a> BytecodeCompiler<'a> {
                     && let ExprKind::Ident(hier) = &base.kind
                     && let Some((array, flat)) = self.compile_2d_flat_index(hier, i_expr, j_expr)
                 {
-                    self.emit(Insn::NbaAssignArray(array, flat, val_reg, width));
+                    self.emit(Insn::NbaAssignArray(NbaAssignArrayData::boxed(
+                        array, flat, val_reg, width,
+                    )));
                     return true;
                 }
                 if self.try_packed_path_nba(lhs, val_reg) {
@@ -894,12 +1260,7 @@ impl<'a> BytecodeCompiler<'a> {
                 self.bail("nba_index_other");
                 false
             }
-            ExprKind::RangeSelect {
-                expr,
-                left,
-                right,
-                kind,
-            } => {
+            ExprKind::RangeSelect(bx_range_select2) => {let (expr, left, right, kind) = (&bx_range_select2.expr, &bx_range_select2.left, &bx_range_select2.right, &bx_range_select2.kind);
                 // §7.4.1/§11.5.1: ascending or element-of-collection bases
                 // need label mapping the stores below do not emit — AST only.
                 // So does a multidimensional packed base, whose select names
@@ -958,12 +1319,12 @@ impl<'a> BytecodeCompiler<'a> {
                                         val_reg
                                     };
                                     let (hi, lo) = (phys_hi as u32, phys_lo.max(0) as u32);
-                                    self.emit(Insn::NbaAssignRange(as_sig_id(id), hi, lo, val_reg));
+                                    self.emit(Insn::NbaAssignRange(NbaAssignRangeData::boxed(as_sig_id(id), hi, lo, val_reg)));
                                     return true;
                                 }
                             }
                             RangeKind::IndexedUp | RangeKind::IndexedDown => {
-                                let width = match self.eval_const_expr(right) {
+                                let width = match self.eval_const_self(right) {
                                     Some(w) if w > 0 => w,
                                     _ => {
                                         self.bail("nba_range_width_nonconst");
@@ -993,15 +1354,24 @@ impl<'a> BytecodeCompiler<'a> {
                                         (other, idx)
                                     } else {
                                         self.emit(Insn::Sub(other, idx, delta));
+                                        // §11.5.1 / issue #2028 #3: the low
+                                        // bound `idx - (W-1)` can be negative
+                                        // (unsigned `idx < W-1` underflows a
+                                        // 32-bit `Sub` to 2^32-2). Mark it
+                                        // signed so the runtime `to_index`
+                                        // recovers the negative bound and
+                                        // clips only the dropped low bits
+                                        // instead of clobbering the vector.
+                                        self.emit(Insn::SetSigned(other));
                                         (idx, other)
                                     }
                                 };
-                                self.emit(Insn::NbaAssignRangeDyn(
+                                self.emit(Insn::NbaAssignRangeDyn(NbaAssignRangeDynData::boxed(
                                     as_sig_id(id),
                                     hi_reg,
                                     lo_reg,
                                     resized,
-                                ));
+                                )));
                                 return true;
                             }
                         }
@@ -1031,12 +1401,12 @@ impl<'a> BytecodeCompiler<'a> {
                                     return false;
                                 }
                                 let (hi, lo) = (hi as u32, lo as u32);
-                                self.emit(Insn::NbaAssignRange(as_sig_id(id), hi, lo, val_reg));
+                                self.emit(Insn::NbaAssignRange(NbaAssignRangeData::boxed(as_sig_id(id), hi, lo, val_reg)));
                                 return true;
                             }
                         }
                         RangeKind::IndexedUp | RangeKind::IndexedDown => {
-                            let width = match self.eval_const_expr(right) {
+                            let width = match self.eval_const_self(right) {
                                 Some(w) if w > 0 => w,
                                 _ => {
                                     self.bail("nba_range_width_nonconst");
@@ -1067,12 +1437,12 @@ impl<'a> BytecodeCompiler<'a> {
                                     (idx, other)
                                 }
                             };
-                            self.emit(Insn::NbaAssignRangeDyn(
+                            self.emit(Insn::NbaAssignRangeDyn(NbaAssignRangeDynData::boxed(
                                 as_sig_id(id),
                                 hi_reg,
                                 lo_reg,
                                 resized,
-                            ));
+                            )));
                             return true;
                         }
                     }
@@ -1080,7 +1450,7 @@ impl<'a> BytecodeCompiler<'a> {
                 if *kind == RangeKind::Constant {
                     if let Some((id, hi, lo)) = self.flattened_const_range_target(expr, left, right)
                     {
-                        self.emit(Insn::NbaAssignRange(as_sig_id(id), hi, lo, val_reg));
+                        self.emit(Insn::NbaAssignRange(NbaAssignRangeData::boxed(as_sig_id(id), hi, lo, val_reg)));
                         return true;
                     }
                 }
@@ -1113,8 +1483,8 @@ impl<'a> BytecodeCompiler<'a> {
                                     RangeKind::IndexedUp | RangeKind::IndexedDown => {
                                         let base = self.compile_expr(left, 0);
                                         let w = self
-                                            .fold_const(right)
-                                            .and_then(|v| v.to_u64())
+                                            .fold_select_i64(right)
+                                            .and_then(|w| u64::try_from(w).ok())
                                             .filter(|&w| w > 0);
                                         match (base, w) {
                                             (Some(b), Some(w)) => {
@@ -1122,12 +1492,12 @@ impl<'a> BytecodeCompiler<'a> {
                                                 let delta = Value::from_u64(w - 1, 32);
                                                 if matches!(kind, RangeKind::IndexedUp) {
                                                     // hi = base + w - 1, lo = base
-                                                    self.emit(Insn::BinOpConst(
+                                                    self.emit(Insn::BinOpConst(BinOpConstData::boxed(
                                                         other,
                                                         b,
                                                         Box::new(delta),
                                                         BinOpConstKind::Add,
-                                                    ));
+                                                    )));
                                                     Some((other, b))
                                                 } else {
                                                     // hi = base, lo = base - w + 1
@@ -1151,7 +1521,9 @@ impl<'a> BytecodeCompiler<'a> {
                                         return false;
                                     };
                                     self.emit(Insn::NbaAssignArrayRange(
-                                        array, idx_reg, hi_reg, lo_reg, val_reg,
+                                        NbaAssignArrayRangeData::boxed(
+                                            array, idx_reg, hi_reg, lo_reg, val_reg,
+                                        ),
                                     ));
                                     return true;
                                 }
@@ -1201,7 +1573,7 @@ impl<'a> BytecodeCompiler<'a> {
                         Box::new(Value::from_u64(hi_val as u64, 32)),
                     ));
                     let part_reg = self.alloc_reg();
-                    self.emit(Insn::RangeSelect(part_reg, val_reg, hi_reg, lo_reg));
+                    self.emit(Insn::RangeSelect(RangeSelectData::boxed(part_reg, val_reg, hi_reg, lo_reg)));
                     self.emit(Insn::Resize(part_reg, pw));
                     if !self.compile_nba_target(p, part_reg, pw) {
                         return false;
@@ -1210,16 +1582,16 @@ impl<'a> BytecodeCompiler<'a> {
                 }
                 true
             }
-            ExprKind::MemberAccess { expr, member } => {
+            ExprKind::MemberAccess(bx_member_access1) => {let (expr, member) = (&bx_member_access1.expr, &bx_member_access1.member);
                 // `arr[i].m <= v`: splice the member's static bit range into
                 // the selected ELEMENT, via the same NbaAssignArrayRange the
                 // `arr[i][hi:lo]` form uses.
                 if let Some((array, idx_reg, hi_reg, lo_reg, resized)) =
                     self.packed_array_member_store(expr, &member.name, val_reg)
                 {
-                    self.emit(Insn::NbaAssignArrayRange(
+                    self.emit(Insn::NbaAssignArrayRange(NbaAssignArrayRangeData::boxed(
                         array, idx_reg, hi_reg, lo_reg, resized,
-                    ));
+                    )));
                     return true;
                 }
                 if self.try_packed_path_nba(lhs, val_reg) {
@@ -1237,12 +1609,12 @@ impl<'a> BytecodeCompiler<'a> {
                     if two_state && !self.stored_value_two_state(resized) {
                         self.emit(Insn::DropXz(resized));
                     }
-                    self.emit(Insn::NbaAssignRange(
+                    self.emit(Insn::NbaAssignRange(NbaAssignRangeData::boxed(
                         as_sig_id(base_id),
                         off + mw - 1,
                         off,
                         resized,
-                    ));
+                    )));
                     return true;
                 }
                 self.bail("nba_member_access");
@@ -1275,11 +1647,11 @@ impl<'a> BytecodeCompiler<'a> {
                     return false;
                 };
                 let hint = self.member_slot_hint(self.method_class.as_deref(), bare);
-                self.emit(Insn::StoreClassMember(
+                self.emit(Insn::StoreClassMember(ClassMemberData::boxed(
                     this,
                     val_reg,
-                    Box::new(ClassMemberRef::new(bare, hint)),
-                ));
+                    ClassMemberRef::new(bare, hint),
+                )));
                 return true;
             }
             return false;
@@ -1287,12 +1659,12 @@ impl<'a> BytecodeCompiler<'a> {
         // Like the dotted string READ (Step 9a), a string member's heap slot
         // holds the text verbatim under its bare key, so `this.name = name`
         // (a formal shadowing the member) stores faithfully too.
-        if let ExprKind::MemberAccess { expr: base, member } = &lhs.kind
+        if let ExprKind::MemberAccess(bx_member_access2) = &lhs.kind
             && self.method_mode
-            && self.method_handle_chain_ok(base)
-            && self.method_instance_field_ok(base, &member.name)
-            && self.string_member_names.contains(member.name.as_str())
-        {
+            && self.method_handle_chain_ok(&bx_member_access2.expr)
+            && self.method_instance_field_ok(&bx_member_access2.expr, &bx_member_access2.member.name)
+            && self.string_member_names.contains(bx_member_access2.member.name.as_str())
+        {let (base, member) = (&bx_member_access2.expr, &bx_member_access2.member);
             let handle_reg = match self.method_member_handle_reg(base) {
                 Some(r) => r,
                 None => match self.compile_expr(base, 0) {
@@ -1302,11 +1674,11 @@ impl<'a> BytecodeCompiler<'a> {
             };
             let recv_cls = self.method_handle_chain_class(base);
             let hint = self.member_slot_hint(recv_cls.as_deref(), &member.name);
-            self.emit(Insn::StoreClassMember(
+            self.emit(Insn::StoreClassMember(ClassMemberData::boxed(
                 handle_reg,
                 val_reg,
-                Box::new(ClassMemberRef::new(member.name.as_str(), hint)),
-            ));
+                ClassMemberRef::new(member.name.as_str(), hint),
+            )));
             return true;
         }
         false
@@ -1356,7 +1728,7 @@ impl<'a> BytecodeCompiler<'a> {
                     return Some(false);
                 };
                 self.emit(Insn::BlockingAssignArrayRange(
-                    array, idx_reg, b_reg, b_reg, val_reg,
+                    BlockingAssignArrayRangeData::boxed(array, idx_reg, b_reg, b_reg, val_reg),
                 ));
             }
             Err(id) => {
@@ -1366,7 +1738,7 @@ impl<'a> BytecodeCompiler<'a> {
                 let resized = self.alloc_reg();
                 self.emit(Insn::Move(resized, val_reg));
                 self.emit(Insn::Resize(resized, 1));
-                self.emit(Insn::BlockingAssignRange(as_sig_id(id), b, b, resized));
+                self.emit(Insn::BlockingAssignRange(BlockingAssignRangeData::boxed(as_sig_id(id), b, b, resized)));
             }
         }
         Some(true)
@@ -1433,7 +1805,7 @@ impl<'a> BytecodeCompiler<'a> {
             return Some(false);
         };
         self.emit(Insn::BlockingAssignArrayRange(
-            array, idx_reg, bit_reg, bit_reg, val_reg,
+            BlockingAssignArrayRangeData::boxed(array, idx_reg, bit_reg, bit_reg, val_reg),
         ));
         let end = self.insns.len() as u32;
         self.insns[skip] = Insn::BranchIfFalse(known, end);
@@ -1493,15 +1865,10 @@ impl<'a> BytecodeCompiler<'a> {
                 ExprKind::Ident(h) => (h, Sel::Bit(index)),
                 _ => return None,
             },
-            ExprKind::RangeSelect {
-                expr,
-                kind,
-                left,
-                right,
-            } => match &expr.kind {
+            ExprKind::RangeSelect(bx_range_select3) => { let (expr, kind, left, right) = (&bx_range_select3.expr, &bx_range_select3.kind, &bx_range_select3.left, &bx_range_select3.right); match &expr.kind {
                 ExprKind::Ident(h) => (h, Sel::Range(*kind, left, right)),
                 _ => return None,
-            },
+            } },
             ExprKind::Ident(h) if h.path.len() == 1 && h.path[0].selects.len() == 1 => {
                 (h, Sel::Bit(&h.path[0].selects[0]))
             }
@@ -1521,12 +1888,12 @@ impl<'a> BytecodeCompiler<'a> {
         }
         // (constant lsb, or dynamic lsb register) and the field width.
         let (lo_const, lo_expr, fw): (Option<i64>, Option<&Expression>, i64) = match sel {
-            Sel::Bit(ix) => match self.fold_const_i64(ix) {
+            Sel::Bit(ix) => match self.fold_select_i64(ix) {
                 Some(c) => (Some(c), None, 1),
                 None => (None, Some(ix), 1),
             },
             Sel::Range(RangeKind::Constant, l, r) => {
-                let (Some(l), Some(r)) = (self.fold_const_i64(l), self.fold_const_i64(r)) else {
+                let (Some(l), Some(r)) = (self.fold_select_i64(l), self.fold_select_i64(r)) else {
                     return None;
                 };
                 if l < r {
@@ -1536,8 +1903,8 @@ impl<'a> BytecodeCompiler<'a> {
                 (Some(r), None, l - r + 1)
             }
             Sel::Range(kind, b, w) => {
-                let w = self.fold_const_i64(w).filter(|&w| w > 0)?;
-                match (kind, self.fold_const_i64(b)) {
+                let w = self.fold_select_i64(w).filter(|&w| w > 0)?;
+                match (kind, self.fold_select_i64(b)) {
                     (RangeKind::IndexedUp, Some(c)) => (Some(c), None, w),
                     (RangeKind::IndexedDown, Some(c)) => (Some(c - w + 1), None, w),
                     (RangeKind::IndexedUp, None) => (None, Some(b), w),
@@ -1688,9 +2055,9 @@ impl<'a> BytecodeCompiler<'a> {
         }
         let (elem_expr, member) = match &lhs.kind {
             ExprKind::Index { .. } => (lhs, None),
-            ExprKind::MemberAccess { expr, member }
-                if matches!(expr.kind, ExprKind::Index { .. }) =>
-            {
+            ExprKind::MemberAccess(bx_member_access3)
+                if matches!(bx_member_access3.expr.kind, ExprKind::Index { .. }) =>
+            {let (expr, member) = (&bx_member_access3.expr, &bx_member_access3.member);
                 (expr.as_ref(), Some(member.name.as_str()))
             }
             _ => return None,
@@ -1759,10 +2126,10 @@ impl<'a> BytecodeCompiler<'a> {
             return Some(false);
         };
         let marker = Expression::new(
-            ExprKind::SystemCall {
+            ExprKind::SystemCall(Box::new(SystemCallData {
                 name: crate::compiler::simulator::VM_INDEX_MARKER.to_string(),
                 args: Vec::new(),
-            },
+            })),
             index.span,
         );
         let elem_lvalue = Expression::new(
@@ -1775,13 +2142,13 @@ impl<'a> BytecodeCompiler<'a> {
         let member = match (field, member) {
             (Some((offset, width)), Some(m)) => Some(Box::new(DynMemberStore {
                 lvalue: Arc::new(Expression::new(
-                    ExprKind::MemberAccess {
+                    ExprKind::MemberAccess(Box::new(MemberAccessData {
                         expr: Box::new(elem_lvalue.clone()),
                         member: crate::ast::Identifier {
                             name: m.to_string(),
                             span: lhs.span,
                         },
-                    },
+                    })),
                     lhs.span,
                 )),
                 elem: DynElemOp {
@@ -1795,14 +2162,14 @@ impl<'a> BytecodeCompiler<'a> {
             })),
             _ => None,
         };
-        self.emit(Insn::StoreDynElem(
+        self.emit(Insn::StoreDynElem(StoreDynElemData::boxed(
             Box::new(DynStoreOp {
                 lvalue: Arc::new(elem_lvalue),
                 member,
             }),
             idx,
             val_reg,
-        ));
+        )));
         Some(true)
     }
 
@@ -1909,6 +2276,12 @@ impl<'a> BytecodeCompiler<'a> {
         val_reg: RegId,
         width: u32,
     ) -> bool {
+        if matches!(lhs.kind, ExprKind::Index { .. } | ExprKind::RangeSelect(_) | ExprKind::MemberAccess(_))
+            && self.unnormalized_struct_formal_base(lhs, true)
+        {
+            self.bail("formal_packed_outer_dim_target");
+            return false;
+        }
         if self.inst_array_multidim_elem(lhs) {
             self.bail("inst_array_member");
             return false;
@@ -1921,12 +2294,12 @@ impl<'a> BytecodeCompiler<'a> {
         // (`fit_member_cell` = `resize_for_assign(w)`), not `fit_class_prop`
         // (no is_signed overwrite / real conversion).
         if self.method_mode
-            && let ExprKind::MemberAccess { expr: base, member } = &lhs.kind
-            && let ExprKind::Ident(h) = &base.kind
+            && let ExprKind::MemberAccess(bx_member_access4) = &lhs.kind
+            && let ExprKind::Ident(h) = &bx_member_access4.expr.kind
             && h.root.is_none()
             && h.path.len() == 1
             && h.path[0].selects.is_empty()
-        {
+        {let (_base, member) = (&bx_member_access4.expr, &bx_member_access4.member);
             let p = h.path[0].name.name.as_str();
             let key = format!("{}.{}", p, member.name);
             if let Some(this_reg) = self.method_this_reg
@@ -1939,20 +2312,20 @@ impl<'a> BytecodeCompiler<'a> {
                         .copied()
                 })
             {
-                self.emit(Insn::StoreClassMember(
+                self.emit(Insn::StoreClassMember(ClassMemberData::boxed(
                     this_reg,
                     val_reg,
-                    Box::new(ClassMemberRef::struct_cell(key, w, signed)),
-                ));
+                    ClassMemberRef::struct_cell(key, w, signed),
+                )));
                 return true;
             }
         }
         // class-perf method-mode: `this.<member> = e` / `<classlocal>.<member> = e`
         // is an OBJECT-field store off the heap.
         if self.method_mode
-            && let ExprKind::MemberAccess { expr: base, member } = &lhs.kind
-            && self.method_handle_chain_ok(base)
-        {
+            && let ExprKind::MemberAccess(bx_member_access5) = &lhs.kind
+            && self.method_handle_chain_ok(&bx_member_access5.expr)
+        {let (base, member) = (&bx_member_access5.expr, &bx_member_access5.member);
             if !self.method_instance_field_ok(base, &member.name) {
                 self.bail("method_receiver_field");
                 return false;
@@ -1979,11 +2352,11 @@ impl<'a> BytecodeCompiler<'a> {
             }
             let recv_cls = self.method_handle_chain_class(base);
             let hint = self.member_slot_hint(recv_cls.as_deref(), &member.name);
-            self.emit(Insn::StoreClassMember(
+            self.emit(Insn::StoreClassMember(ClassMemberData::boxed(
                 handle_reg,
                 val_reg,
-                Box::new(ClassMemberRef::new(member.name.as_str(), hint)),
-            ));
+                ClassMemberRef::new(member.name.as_str(), hint),
+            )));
             return true;
         }
         if let Some(done) = self.compile_dyn_elem_store(lhs, val_reg, width) {
@@ -2029,12 +2402,22 @@ impl<'a> BytecodeCompiler<'a> {
             }
         }
         // §7.4.1/§11.5.1: ascending or element-of-collection select bases
-        // need label mapping the stores below do not emit — AST only.
-        if let ExprKind::Index { expr, .. } | ExprKind::RangeSelect { expr, .. } = &lhs.kind {
-            if self.sel_base_needs_ast(expr) {
-                self.bail("blocking_sel_base_maps");
-                return false;
+        // need label mapping the stores below do not emit — AST only, unless
+        // the base is a plain ascending vector whose labels map here, or the
+        // store writes a whole element of an unpacked array.
+        let sel_base = match &lhs.kind {
+            ExprKind::Index { expr, .. } => Some(expr.as_ref()),
+            ExprKind::RangeSelect(rs) => Some(rs.expr.as_ref()),
+            _ => None,
+        };
+        if sel_base.is_some_and(|base| self.sel_base_needs_ast(base))
+            && !self.is_unpacked_element_target(lhs)
+        {
+            if let Some(done) = self.compile_ascending_select_store(lhs, val_reg, false) {
+                return done;
             }
+            self.bail("blocking_sel_base_maps");
+            return false;
         }
         if let ExprKind::Index { expr, index } = &lhs.kind {
             if let ExprKind::Ident(h) = &expr.kind {
@@ -2046,7 +2429,8 @@ impl<'a> BytecodeCompiler<'a> {
                                 self.bail("local_elem_idx");
                                 return false;
                             };
-                            let valid = self.local_lane_in_bounds(idx_reg, yw / ew);
+                            let (valid, _) =
+                                self.local_lane_in_bounds(index, idx_reg, 0, u64::from(yw / ew));
                             let skip = self.insns.len();
                             self.emit(Insn::BranchIfFalse(valid, 0));
                             let ew_reg = self.alloc_reg();
@@ -2095,8 +2479,8 @@ impl<'a> BytecodeCompiler<'a> {
             if let ExprKind::Ident(h) = &expr.kind {
                 if h.root.is_none() && h.path.len() == 1 && h.path[0].selects.is_empty() {
                     if let Some(&bank) = self.local_array_regs.get(&h.path[0].name.name) {
-                        if let Some(iv) = self.fold_const(index).and_then(|v| v.to_u64()) {
-                            let slot = (iv as i64) - bank.lo;
+                        if let Some(iv) = self.fold_select_i64(index) {
+                            let slot = iv - bank.lo;
                             if slot < 0 || slot as usize >= bank.len {
                                 self.bail("local_array_oob");
                                 return false;
@@ -2187,7 +2571,7 @@ impl<'a> BytecodeCompiler<'a> {
                 return true;
             }
         }
-        if let ExprKind::MemberAccess { expr, member } = &lhs.kind {
+        if let ExprKind::MemberAccess(bx_member_access6) = &lhs.kind {let (expr, member) = (&bx_member_access6.expr, &bx_member_access6.member);
             // §13.4.1 `fname.member = …`: a write to a member of the
             // function's own RETURN VARIABLE, which an inlined body holds
             // in a register rather than a signal — so neither the signal
@@ -2247,7 +2631,7 @@ impl<'a> BytecodeCompiler<'a> {
         match &lhs.kind {
             // Handle `base.field` for unpacked struct member signals.
             // e.g. `a.field1 = Tsum(...).field1;` where `a.field1` is a separate signal.
-            ExprKind::MemberAccess { expr, member } => {
+            ExprKind::MemberAccess(bx_member_access7) => {let (expr, member) = (&bx_member_access7.expr, &bx_member_access7.member);
                 if let ExprKind::Ident(hier) = &expr.kind {
                     if hier.path.len() == 1 {
                         let base_name = hier.path[0].name.name.as_str();
@@ -2268,7 +2652,9 @@ impl<'a> BytecodeCompiler<'a> {
                     self.packed_array_member_store(expr, &member.name, val_reg)
                 {
                     self.emit(Insn::BlockingAssignArrayRange(
-                        array, idx_reg, hi_reg, lo_reg, resized,
+                        BlockingAssignArrayRangeData::boxed(
+                            array, idx_reg, hi_reg, lo_reg, resized,
+                        ),
                     ));
                     return true;
                 }
@@ -2284,12 +2670,16 @@ impl<'a> BytecodeCompiler<'a> {
                     if two_state && !self.stored_value_two_state(resized) {
                         self.emit(Insn::DropXz(resized));
                     }
-                    self.emit(Insn::BlockingAssignRange(
+                    self.emit(Insn::BlockingAssignRange(BlockingAssignRangeData::boxed(
                         as_sig_id(base_id),
                         off + mw - 1,
                         off,
                         resized,
-                    ));
+                    )));
+                    return true;
+                }
+                // `next[i].cause = v` on a packed array of packed structs.
+                if self.try_packed_elem_member_store(lhs, val_reg, false) {
                     return true;
                 }
                 self.bail("blocking_target_member_access");
@@ -2317,11 +2707,11 @@ impl<'a> BytecodeCompiler<'a> {
                             return false;
                         };
                         let hint = self.member_slot_hint(self.method_class.as_deref(), bare);
-                        self.emit(Insn::StoreClassMember(
+                        self.emit(Insn::StoreClassMember(ClassMemberData::boxed(
                             this,
                             val_reg,
-                            Box::new(ClassMemberRef::new(bare, hint)),
-                        ));
+                            ClassMemberRef::new(bare, hint),
+                        )));
                         return true;
                     }
                     // Step 9g: a bare STATIC-property store —
@@ -2353,10 +2743,10 @@ impl<'a> BytecodeCompiler<'a> {
                         && self.class_shadow_names.contains(bare)
                     {
                         if self.member_safe_names.contains(bare) {
-                            self.emit(Insn::StoreClassMember(
+                            self.emit(Insn::StoreClassMember(ClassMemberData::boxed(
                                 self.method_this_reg.expect("this in method_mode"),
                                 val_reg,
-                                Box::new(ClassMemberRef::lexical(
+                                ClassMemberRef::lexical(
                                     bare,
                                     self.member_slot_hint(
                                         self.method_class.as_deref(),
@@ -2365,8 +2755,8 @@ impl<'a> BytecodeCompiler<'a> {
                                     self.method_class
                                         .clone()
                                         .expect("method_class in method_mode"),
-                                )),
-                            ));
+                                ),
+                            )));
                             return true;
                         }
                         self.bail("method_class_shadow");
@@ -2400,12 +2790,12 @@ impl<'a> BytecodeCompiler<'a> {
                     let resized = self.alloc_reg();
                     self.emit(Insn::Move(resized, val_reg));
                     self.emit(Insn::Resize(resized, mw));
-                    self.emit(Insn::BlockingAssignRange(
+                    self.emit(Insn::BlockingAssignRange(BlockingAssignRangeData::boxed(
                         as_sig_id(base_id),
                         off + mw - 1,
                         off,
                         resized,
-                    ));
+                    )));
                     true
                 } else {
                     self.bail("blocking_target");
@@ -2432,7 +2822,9 @@ impl<'a> BytecodeCompiler<'a> {
                             else {
                                 return false;
                             };
-                            self.emit(Insn::BlockingAssignArray(array, idx_reg, val_reg, width));
+                            self.emit(Insn::BlockingAssignArray(BlockingAssignArrayData::boxed(
+                                array, idx_reg, val_reg, width,
+                            )));
                             return true;
                         }
                     }
@@ -2473,12 +2865,12 @@ impl<'a> BytecodeCompiler<'a> {
                                 ));
                                 let hi_reg = self.alloc_reg();
                                 self.emit(Insn::Add(hi_reg, lo_reg, em1_reg));
-                                self.emit(Insn::BlockingAssignRangeDyn(
+                                self.emit(Insn::BlockingAssignRangeDyn(BlockingAssignRangeDynData::boxed(
                                     as_sig_id(id),
                                     hi_reg,
                                     lo_reg,
                                     val_reg,
-                                ));
+                                )));
                                 return true;
                             }
                         }
@@ -2519,12 +2911,7 @@ impl<'a> BytecodeCompiler<'a> {
                 self.bail("blocking_target");
                 false
             }
-            ExprKind::RangeSelect {
-                expr,
-                left,
-                right,
-                kind,
-            } => {
+            ExprKind::RangeSelect(bx_range_select4) => {let (expr, left, right, kind) = (&bx_range_select4.expr, &bx_range_select4.left, &bx_range_select4.right, &bx_range_select4.kind);
                 if let ExprKind::Ident(hier) = &expr.kind {
                     // §7.4.1: a range select on a multi-D PACKED vector
                     // (`logic [1:16][7:0] s; s[1:8] = …`) selects ELEMENTS,
@@ -2578,29 +2965,29 @@ impl<'a> BytecodeCompiler<'a> {
                                         let resized = self.alloc_reg();
                                         self.emit(Insn::Move(resized, val_reg));
                                         self.emit(Insn::Resize(resized, range_w));
-                                        self.emit(Insn::BlockingAssignRange(
+                                        self.emit(Insn::BlockingAssignRange(BlockingAssignRangeData::boxed(
                                             as_sig_id(id),
                                             hi,
                                             lo,
                                             resized,
-                                        ));
+                                        )));
                                         return true;
                                     }
                                 }
                                 if let (Some(hi_reg), Some(lo_reg)) =
                                     (self.compile_expr(left, 0), self.compile_expr(right, 0))
                                 {
-                                    self.emit(Insn::BlockingAssignRangeDyn(
+                                    self.emit(Insn::BlockingAssignRangeDyn(BlockingAssignRangeDynData::boxed(
                                         as_sig_id(id),
                                         hi_reg,
                                         lo_reg,
                                         val_reg,
-                                    ));
+                                    )));
                                     return true;
                                 }
                             }
                             RangeKind::IndexedUp | RangeKind::IndexedDown => {
-                                let width = match self.eval_const_expr(right) {
+                                let width = match self.eval_const_self(right) {
                                     Some(w) if w > 0 => w,
                                     _ => {
                                         self.bail("blocking_range_width_nonconst");
@@ -2614,8 +3001,7 @@ impl<'a> BytecodeCompiler<'a> {
                                 // the read arm): a ranged store instead of a
                                 // register-computed one.
                                 if self.packed_elem_width_of(hier).filter(|&w| w > 1).is_none() {
-                                    if let Some(c) = self.fold_const(left).and_then(|v| v.to_i64())
-                                    {
+                                    if let Some(c) = self.fold_select_i64(left) {
                                         let (mut l, mut r) = if *kind == RangeKind::IndexedUp {
                                             (c + width as i64 - 1, c)
                                         } else {
@@ -2629,12 +3015,12 @@ impl<'a> BytecodeCompiler<'a> {
                                             }
                                         }
                                         if r >= 0 {
-                                            self.emit(Insn::BlockingAssignRange(
+                                            self.emit(Insn::BlockingAssignRange(BlockingAssignRangeData::boxed(
                                                 as_sig_id(id),
                                                 l as u32,
                                                 r as u32,
                                                 resized,
-                                            ));
+                                            )));
                                             return true;
                                         }
                                     }
@@ -2659,15 +3045,19 @@ impl<'a> BytecodeCompiler<'a> {
                                         (other, idx)
                                     } else {
                                         self.emit(Insn::Sub(other, idx, delta));
+                                        // §11.5.1 / issue #2028 #3: see the
+                                        // NBA path above — the low bound can
+                                        // be negative, so mark it signed.
+                                        self.emit(Insn::SetSigned(other));
                                         (idx, other)
                                     }
                                 };
-                                self.emit(Insn::BlockingAssignRangeDyn(
+                                self.emit(Insn::BlockingAssignRangeDyn(BlockingAssignRangeDynData::boxed(
                                     as_sig_id(id),
                                     hi_reg,
                                     lo_reg,
                                     resized,
-                                ));
+                                )));
                                 return true;
                             }
                         }
@@ -2705,29 +3095,29 @@ impl<'a> BytecodeCompiler<'a> {
                                     let resized = self.alloc_reg();
                                     self.emit(Insn::Move(resized, val_reg));
                                     self.emit(Insn::Resize(resized, range_w));
-                                    self.emit(Insn::BlockingAssignRange(
+                                    self.emit(Insn::BlockingAssignRange(BlockingAssignRangeData::boxed(
                                         as_sig_id(id),
                                         hi,
                                         lo,
                                         resized,
-                                    ));
+                                    )));
                                     return true;
                                 }
                             }
                             if let (Some(hi_reg), Some(lo_reg)) =
                                 (self.compile_expr(left, 0), self.compile_expr(right, 0))
                             {
-                                self.emit(Insn::BlockingAssignRangeDyn(
+                                self.emit(Insn::BlockingAssignRangeDyn(BlockingAssignRangeDynData::boxed(
                                     as_sig_id(id),
                                     hi_reg,
                                     lo_reg,
                                     val_reg,
-                                ));
+                                )));
                                 return true;
                             }
                         }
                         RangeKind::IndexedUp | RangeKind::IndexedDown => {
-                            let width = match self.eval_const_expr(right) {
+                            let width = match self.eval_const_self(right) {
                                 Some(w) if w > 0 => w,
                                 _ => {
                                     self.bail("blocking_range_width_nonconst");
@@ -2758,12 +3148,12 @@ impl<'a> BytecodeCompiler<'a> {
                                     (idx, other)
                                 }
                             };
-                            self.emit(Insn::BlockingAssignRangeDyn(
+                            self.emit(Insn::BlockingAssignRangeDyn(BlockingAssignRangeDynData::boxed(
                                 as_sig_id(id),
                                 hi_reg,
                                 lo_reg,
                                 resized,
-                            ));
+                            )));
                             return true;
                         }
                     }
@@ -2775,7 +3165,7 @@ impl<'a> BytecodeCompiler<'a> {
                         let resized = self.alloc_reg();
                         self.emit(Insn::Move(resized, val_reg));
                         self.emit(Insn::Resize(resized, range_w));
-                        self.emit(Insn::BlockingAssignRange(as_sig_id(id), hi, lo, resized));
+                        self.emit(Insn::BlockingAssignRange(BlockingAssignRangeData::boxed(as_sig_id(id), hi, lo, resized)));
                         return true;
                     }
                 }
@@ -2788,7 +3178,7 @@ impl<'a> BytecodeCompiler<'a> {
                             .zip(self.eval_const_bound(right))
                             .filter(|(l, r)| l >= r),
                         RangeKind::IndexedUp | RangeKind::IndexedDown => {
-                            let w = self.eval_const_expr(right).filter(|&w| w > 0);
+                            let w = self.eval_const_self(right).filter(|&w| w > 0);
                             self.eval_const_bound(left).zip(w).map(|(b, w)| {
                                 if *kind == RangeKind::IndexedUp {
                                     (b + w as i64 - 1, b)
@@ -2805,7 +3195,7 @@ impl<'a> BytecodeCompiler<'a> {
                         let resized = self.alloc_reg();
                         self.emit(Insn::Move(resized, val_reg));
                         self.emit(Insn::Resize(resized, hi - lo + 1));
-                        self.emit(Insn::BlockingAssignRange(as_sig_id(id), hi, lo, resized));
+                        self.emit(Insn::BlockingAssignRange(BlockingAssignRangeData::boxed(as_sig_id(id), hi, lo, resized)));
                         return true;
                     }
                 }
@@ -2837,7 +3227,7 @@ impl<'a> BytecodeCompiler<'a> {
                                         _ => None,
                                     }
                                 } else {
-                                    match self.eval_const_expr(right) {
+                                    match self.eval_const_self(right) {
                                         Some(width) if width > 0 => {
                                             match self.compile_expr(left, 0) {
                                                 Some(base) if width == 1 => Some((base, base)),
@@ -2874,7 +3264,9 @@ impl<'a> BytecodeCompiler<'a> {
                                         return false;
                                     };
                                     self.emit(Insn::BlockingAssignArrayRange(
-                                        array, idx_reg, hi_reg, lo_reg, val_reg,
+                                        BlockingAssignArrayRangeData::boxed(
+                                            array, idx_reg, hi_reg, lo_reg, val_reg,
+                                        ),
                                     ));
                                     return true;
                                 }
@@ -2916,7 +3308,7 @@ impl<'a> BytecodeCompiler<'a> {
                         Box::new(Value::from_u64(hi_val as u64, 32)),
                     ));
                     let part_reg = self.alloc_reg();
-                    self.emit(Insn::RangeSelect(part_reg, val_reg, hi_reg, lo_reg));
+                    self.emit(Insn::RangeSelect(RangeSelectData::boxed(part_reg, val_reg, hi_reg, lo_reg)));
                     self.emit(Insn::Resize(part_reg, pw));
                     if !self.compile_blocking_target(p, part_reg, pw) {
                         return false;
@@ -2949,6 +3341,123 @@ impl<'a> BytecodeCompiler<'a> {
         width: u32,
         delay: u64,
     ) -> bool {
+        let Some(val_reg) = self.compile_cont_assign_rhs(lhs, rhs, dst_id, width) else {
+            return false;
+        };
+        if delay > 0 {
+            self.emit(Insn::BlockingAssignDelayed(BlockingAssignDelayedData::boxed(
+                as_sig_id(dst_id),
+                val_reg,
+                delay,
+            )));
+        } else {
+            self.emit(Insn::BlockingAssign(as_sig_id(dst_id), val_reg, width));
+        }
+        true
+    }
+
+    /// Compile a whole-net continuous assign with one run-time delay
+    /// (`assign #(d) net = rhs;`, §10.3.3) to a `BlockingAssignDelayedReg`
+    /// store. The RHS compiles as in [`Self::compile_cont_assign`]; the
+    /// delay expression (already scaled to global ticks by elaboration)
+    /// compiles self-determined, as the interpreter evaluates it, and is
+    /// re-evaluated each time the store executes. `precision_diff` is the
+    /// assignment's module precision in ticks (`10^precision_diff`).
+    pub fn compile_cont_assign_delay_reg(
+        &mut self,
+        lhs: &Expression,
+        rhs: &Expression,
+        dst_id: usize,
+        width: u32,
+        delay: &Expression,
+        precision_diff: i32,
+    ) -> bool {
+        if Self::is_one_step_delay(delay) {
+            return false;
+        }
+        let Some(val_reg) = self.compile_cont_assign_rhs(lhs, rhs, dst_id, width) else {
+            return false;
+        };
+        let Some(delay_reg) = self.compile_delay_reg(delay) else {
+            return false;
+        };
+        self.emit(Insn::BlockingAssignDelayedReg(BlockingAssignDelayedRegData::boxed(
+            as_sig_id(dst_id),
+            val_reg,
+            delay_reg,
+            precision_diff,
+        )));
+        true
+    }
+
+    /// [`Self::compile_cont_assign_delay_reg`] for a constant bit- or
+    /// part-select of a plain vector, bits `lo .. lo + width` of `dst_id`
+    /// (`assign #(d) v[3] = rhs;`), to a `BlockingAssignDelayedSliceReg`
+    /// store. The RHS is sized to the select, as the interpreter sizes it.
+    /// A real or assignment-pattern RHS stays on the interpreter.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compile_cont_assign_delay_slice_reg(
+        &mut self,
+        lhs: &Expression,
+        rhs: &Expression,
+        dst_id: usize,
+        lo: u16,
+        width: u16,
+        delay: &Expression,
+        precision_diff: i32,
+    ) -> bool {
+        if width == 0
+            || Self::is_one_step_delay(delay)
+            || self.value_may_be_real(rhs)
+            || crate::compiler::packed_assignment_pattern_plan::has_pattern(rhs)
+        {
+            return false;
+        }
+        let Some(val_reg) = self.compile_cont_assign_rhs(lhs, rhs, dst_id, u32::from(width)) else {
+            return false;
+        };
+        let Some(delay_reg) = self.compile_delay_reg(delay) else {
+            return false;
+        };
+        self.emit(Insn::BlockingAssignDelayedSliceReg(BlockingAssignDelayedSliceRegData::boxed(
+            as_sig_id(dst_id),
+            val_reg,
+            delay_reg,
+            lo,
+            width,
+            precision_diff,
+        )));
+        true
+    }
+
+    /// §3.14.3: `1step` is one unrounded tick, which only the interpreter's
+    /// delay path knows.
+    fn is_one_step_delay(delay: &Expression) -> bool {
+        matches!(&delay.kind, ExprKind::SystemCall(call)
+            if call.name == crate::compiler::elaborate::ONE_STEP_DELAY)
+    }
+
+    /// A run-time delay expression (already scaled to global ticks by
+    /// elaboration), compiled self-determined as the interpreter evaluates
+    /// it.
+    fn compile_delay_reg(&mut self, delay: &Expression) -> Option<RegId> {
+        let delay_reg = self.compile_expr(delay, 0)?;
+        if self.register_overflow {
+            self.bail("bytecode_register_limit");
+            return None;
+        }
+        Some(delay_reg)
+    }
+
+    /// The RHS of a whole-net continuous assign, fitted to the target
+    /// (`compile_cont_assign`, `compile_cont_assign_delay_reg`).
+    fn compile_cont_assign_rhs(
+        &mut self,
+        lhs: &Expression,
+        rhs: &Expression,
+        dst_id: usize,
+        width: u32,
+    ) -> Option<RegId> {
         // Verilog context width = max(LHS width, RHS self-determined width).
         // Using just the LHS width truncates intermediates when operands
         // (e.g. 32-bit parameters) are wider than the target wire — but the
@@ -2961,34 +3470,22 @@ impl<'a> BytecodeCompiler<'a> {
         self.pattern_ctx = self.lvalue_pattern_ctx(lhs, rhs);
         let compiled = self.compile_expr(rhs, ctx);
         self.pattern_ctx = None;
-        if let Some(val_reg) = compiled {
-            if self.register_overflow {
-                self.bail("bytecode_register_limit");
-                return false;
-            }
-            // §10.3.2, §6.12.1: an integral net or variable driven by a real
-            // takes the real rounded (`wire [63:0] w = r;`).
-            if self.signal_real.is_some() {
-                if self.signal_is_real(dst_id) {
-                    self.emit_real_target_fit(val_reg, rhs);
-                } else {
-                    self.emit_real_to_int_fit(val_reg, rhs, width);
-                }
-            }
-            self.emit(Insn::Resize(val_reg, width));
-            if delay > 0 {
-                self.emit(Insn::BlockingAssignDelayed(
-                    as_sig_id(dst_id),
-                    val_reg,
-                    delay,
-                ));
-            } else {
-                self.emit(Insn::BlockingAssign(as_sig_id(dst_id), val_reg, width));
-            }
-            true
-        } else {
-            false
+        let val_reg = compiled?;
+        if self.register_overflow {
+            self.bail("bytecode_register_limit");
+            return None;
         }
+        // §10.3.2, §6.12.1: an integral net or variable driven by a real
+        // takes the real rounded (`wire [63:0] w = r;`).
+        if self.signal_real.is_some() {
+            if self.signal_is_real(dst_id) {
+                self.emit_real_target_fit(val_reg, rhs);
+            } else {
+                self.emit_real_to_int_fit(val_reg, rhs, width);
+            }
+        }
+        self.emit(Insn::Resize(val_reg, width));
+        Some(val_reg)
     }
 
     /// Compile a continuous assign with bit-select, part-select, or concat LHS:

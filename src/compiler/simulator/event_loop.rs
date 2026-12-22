@@ -87,8 +87,12 @@ impl Simulator {
     /// `ref` to another variable.
     fn lvalue_is_frame_private(&self, lhs: &Expression) -> bool {
         let mut base = lhs;
-        while let ExprKind::Index { expr, .. } | ExprKind::RangeSelect { expr, .. } = &base.kind {
-            base = expr;
+        loop {
+            match &base.kind {
+                ExprKind::Index { expr, .. } => base = expr,
+                ExprKind::RangeSelect(__z) => base = &__z.expr,
+                _ => break,
+            }
         }
         let ExprKind::Ident(h) = &base.kind else {
             return false;
@@ -2172,6 +2176,7 @@ impl Simulator {
             if self.time == 0
                 && (!self.edge_t0_pending.is_empty()
                     || !self.time0_port_edges.is_empty()
+                    || !self.time0_expr_port_events.is_empty()
                     || !self.time0_wide_port_edges.is_empty()
                     || !self.time0_alias_edges.is_empty()
                     || !self.time0_wide_alias_edges.is_empty())
@@ -2277,6 +2282,7 @@ impl Simulator {
         if self.time == 0
             && (!self.edge_t0_pending.is_empty()
                 || !self.time0_port_edges.is_empty()
+                || !self.time0_expr_port_events.is_empty()
                 || !self.time0_wide_port_edges.is_empty()
                 || !self.time0_alias_edges.is_empty()
                 || !self.time0_wide_alias_edges.is_empty())
@@ -3222,6 +3228,9 @@ impl Simulator {
                 if self.checkpoint_audit.is_some() {
                     super::checkpoint::audit::slot(self);
                 }
+                if self.control.is_some() {
+                    self.control_serve(next_time);
+                }
                 if self.checkpoint_due(next_time) && self.serve_checkpoints(next_time) {
                     continue;
                 }
@@ -3498,8 +3507,16 @@ impl Simulator {
         chatter!("[PROF] vm_direct_calls={}", self.vm_direct_calls);
         chatter!("[PROF] queue_elem_moves={}", self.queue_elem_moves);
         chatter!(
+            "[PROF] row_clear_keys={}",
+            super::statements::ROW_CLEAR_KEYS.load(std::sync::atomic::Ordering::Relaxed)
+        );
+        chatter!(
             "[PROF] delayed_queue_visits={}",
             self.delayed_updates.visits()
+        );
+        chatter!(
+            "[PROF] timescale_scope_walks={}",
+            self.timescale_scope_walks.get()
         );
         chatter!(
             "[PROF] sva_site_visits={} sva_event_evals={} sva_guard_evals={}",

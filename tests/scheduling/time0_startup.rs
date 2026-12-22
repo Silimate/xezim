@@ -97,7 +97,7 @@ fn systemverilog_declaration_assignment_is_not_an_event() {
     assert_lines(&run_file("v_with_sv", "t.v", DECL_INIT, &["-sv"]), &want);
 }
 
-/// `--verilog-2005-initializers` is on by default, and `-sv` turns it off
+/// `--verilog-2005-initializers` is on by default, and `-sv` or `--sv` turns it off
 /// wherever the two are given, an args file included.
 #[test]
 fn sv_turns_off_verilog_2005_initializers_in_any_order() {
@@ -113,6 +113,8 @@ fn sv_turns_off_verilog_2005_initializers_in_any_order() {
         ("flag", &[flag][..], v),
         ("sv_first", &["-sv", flag][..], sv),
         ("sv_last", &[flag, "-sv"][..], sv),
+        ("long_sv_first", &["--sv", flag][..], sv),
+        ("long_sv_last", &[flag, "--sv"][..], sv),
         ("sv_in_file", &["-f", opts, flag][..], sv),
     ] {
         assert_lines(&run_file(case, "t.v", DECL_INIT, args), &want);

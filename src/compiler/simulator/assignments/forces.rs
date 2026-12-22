@@ -204,14 +204,33 @@ impl Simulator {
         rvalue: &Expression,
         slice: Option<(u32, u32, u32)>,
     ) -> Value {
-        let value = if !Self::rhs_takes_context(rvalue) {
-            self.eval_expr(rvalue)
-        } else if let Some((_, _, width)) = slice {
-            self.eval_expr_ctx(rvalue, width)
-        } else {
-            self.eval_target_rhs(lvalue, rvalue)
-        };
+        let value = self.eval_override(|sim| {
+            if !Self::rhs_takes_context(rvalue) {
+                sim.eval_expr(rvalue)
+            } else if let Some((_, _, width)) = slice {
+                sim.eval_expr_ctx(rvalue, width)
+            } else {
+                sim.eval_target_rhs(lvalue, rvalue)
+            }
+        });
         Self::apply_concat_slice(&value, slice)
+    }
+
+    /// `f`, which evaluates the right-hand side of a force or a procedural
+    /// continuous assign (§10.6.1, §10.6.2), with the refresh of every such
+    /// override held off until it returns. A function in the expression may
+    /// store a variable, and the store settles; that settle evaluated the
+    /// override again before its value was taken, and so on without end. The
+    /// refresh that runs this evaluation, or the next settle, takes up what
+    /// the function stored.
+    pub(in crate::compiler::simulator) fn eval_override<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        self.override_rhs_depth += 1;
+        let v = f(self);
+        self.override_rhs_depth -= 1;
+        v
     }
 
     /// §10.6.2 concat-member: fit `v` to the concat's total width and range-
@@ -233,7 +252,9 @@ impl Simulator {
         }
     }
     pub(in crate::compiler::simulator) fn refresh_active_forces(&mut self) {
-        if self.active_force_exprs.is_empty() {
+        // Not while an override's right-hand side is evaluated
+        // (`eval_override`).
+        if self.active_force_exprs.is_empty() || self.override_rhs_depth > 0 {
             return;
         }
         // Nothing an armed force reads has changed since the last completed
@@ -384,7 +405,9 @@ impl Simulator {
     /// records the fresh assign value in `proc_assign_signals` but does NOT
     /// write it through — it will drive once the force is released.
     pub(in crate::compiler::simulator) fn refresh_proc_assigns(&mut self) {
-        if self.proc_assign_exprs.is_empty() {
+        // Not while an override's right-hand side is evaluated
+        // (`eval_override`).
+        if self.proc_assign_exprs.is_empty() || self.override_rhs_depth > 0 {
             return;
         }
         if self.force_epoch_gen == self.proc_assign_refresh_done_gen
@@ -914,16 +937,11 @@ impl Simulator {
         &mut self,
         lv: &Expression,
     ) -> Option<((usize, Expression, u32, u32), u32, u32)> {
-        let ExprKind::RangeSelect {
-            expr,
-            kind,
-            left,
-            right,
-        } = &lv.kind
-        else {
+        let ExprKind::RangeSelect(sel) = &lv.kind else {
             return None;
         };
-        let (l, r) = (self.force_index(left)?, self.force_index(right)?);
+        let (expr, kind) = (&sel.expr, &sel.kind);
+        let (l, r) = (self.force_index(&sel.left)?, self.force_index(&sel.right)?);
         let (first, last) = match kind {
             RangeKind::Constant => (l.min(r), l.max(r)),
             RangeKind::IndexedUp if r > 0 => (l, l.checked_add(r - 1)?),
@@ -935,13 +953,13 @@ impl Simulator {
             .filter(|&n| n <= 1 << 12)?;
         let elem = |sim: &mut Self, lab: i64| {
             let index = Expression::new(
-                ExprKind::Number(crate::ast::expr::NumberLiteral::Integer {
+                ExprKind::Number(Box::new(crate::ast::expr::NumberLiteral::Integer {
                     size: Some(64),
                     signed: true,
                     base: crate::ast::expr::NumberBase::Decimal,
                     value: lab.to_string(),
                     cached_val: crate::ast::cache::LiteralCache::new(Some((lab as u64, 0, 64))),
-                }),
+                })),
                 lv.span,
             );
             let e = Expression::new(
@@ -1050,7 +1068,7 @@ impl Simulator {
             }
             (ExprKind::Number(x), ExprKind::Number(y)) => {
                 use crate::ast::expr::NumberLiteral as N;
-                match (x, y) {
+                match (&**x, &**y) {
                     (
                         N::Integer {
                             size,
@@ -1078,27 +1096,15 @@ impl Simulator {
                     index: i2,
                 },
             ) => same(expr, e2) && same(index, i2),
-            (
-                ExprKind::RangeSelect {
-                    expr,
-                    kind,
-                    left,
-                    right,
-                },
-                ExprKind::RangeSelect {
-                    expr: e2,
-                    kind: k2,
-                    left: l2,
-                    right: r2,
-                },
-            ) => kind == k2 && same(expr, e2) && same(left, l2) && same(right, r2),
-            (
-                ExprKind::MemberAccess { expr, member },
-                ExprKind::MemberAccess {
-                    expr: e2,
-                    member: m2,
-                },
-            ) => member.name == m2.name && same(expr, e2),
+            (ExprKind::RangeSelect(a), ExprKind::RangeSelect(b)) => {
+                a.kind == b.kind
+                    && same(&a.expr, &b.expr)
+                    && same(&a.left, &b.left)
+                    && same(&a.right, &b.right)
+            }
+            (ExprKind::MemberAccess(a), ExprKind::MemberAccess(b)) => {
+                a.member.name == b.member.name && same(&a.expr, &b.expr)
+            }
             (
                 ExprKind::Unary { op, operand },
                 ExprKind::Unary {
@@ -1136,12 +1142,11 @@ impl Simulator {
     fn select_indices_all(lv: &Expression, keep: fn(&Expression) -> bool) -> bool {
         match &lv.kind {
             ExprKind::Index { expr, index } => keep(index) && Self::select_indices_all(expr, keep),
-            ExprKind::RangeSelect {
-                expr, left, right, ..
-            } => keep(left) && keep(right) && Self::select_indices_all(expr, keep),
-            ExprKind::MemberAccess { expr, .. } | ExprKind::Paren(expr) => {
-                Self::select_indices_all(expr, keep)
+            ExprKind::RangeSelect(r) => {
+                keep(&r.left) && keep(&r.right) && Self::select_indices_all(&r.expr, keep)
             }
+            ExprKind::MemberAccess(m) => Self::select_indices_all(&m.expr, keep),
+            ExprKind::Paren(expr) => Self::select_indices_all(expr, keep),
             _ => true,
         }
     }
@@ -1160,15 +1165,14 @@ impl Simulator {
                     }
                     expr
                 }
-                ExprKind::RangeSelect {
-                    expr, left, right, ..
-                } => {
-                    if self.eval_expr(left).has_xz() || self.eval_expr(right).has_xz() {
+                ExprKind::RangeSelect(r) => {
+                    if self.eval_expr(&r.left).has_xz() || self.eval_expr(&r.right).has_xz() {
                         return true;
                     }
-                    expr
+                    &r.expr
                 }
-                ExprKind::MemberAccess { expr, .. } | ExprKind::Paren(expr) => expr,
+                ExprKind::MemberAccess(m) => &m.expr,
+                ExprKind::Paren(expr) => expr,
                 _ => return false,
             };
         }
@@ -1261,7 +1265,12 @@ impl Simulator {
         // The selects, from the member outwards.
         let mut sels: Vec<&Expression> = Vec::new();
         let mut cur = lv;
-        while let ExprKind::Index { expr, .. } | ExprKind::RangeSelect { expr, .. } = &cur.kind {
+        loop {
+            let expr = match &cur.kind {
+                ExprKind::Index { expr, .. } => expr,
+                ExprKind::RangeSelect(r) => &r.expr,
+                _ => break,
+            };
             sels.push(cur);
             cur = expr;
         }
@@ -1297,12 +1306,10 @@ impl Simulator {
                     let i = self.force_index(index)?;
                     (i, i)
                 }
-                ExprKind::RangeSelect {
-                    kind, left, right, ..
-                } if k + 1 == sels.len() => {
-                    let l = self.force_index(left)?;
-                    let r = self.force_index(right)?;
-                    match kind {
+                ExprKind::RangeSelect(sel) if k + 1 == sels.len() => {
+                    let l = self.force_index(&sel.left)?;
+                    let r = self.force_index(&sel.right)?;
+                    match sel.kind {
                         RangeKind::Constant => (l, r),
                         RangeKind::IndexedUp if r > 0 => (l + r - 1, l),
                         RangeKind::IndexedDown if r > 0 => (l, l - r + 1),
@@ -1348,16 +1355,26 @@ impl Simulator {
         // and members inside the storage.
         let mut cur = lv;
         loop {
-            cur = match &cur.kind {
-                ExprKind::Index { expr, .. }
-                | ExprKind::RangeSelect { expr, .. }
-                | ExprKind::MemberAccess { expr, .. }
-                | ExprKind::Paren(expr) => expr,
-                _ => return None,
-            };
+            cur = Self::select_operand(cur)?;
             if matches!(self.force_target(cur), Some((_, Some(t))) if t == id) {
                 return Some((id, cur.clone(), access.offset, access.width));
             }
+        }
+    }
+
+    /// The physical bit of the vector `name` that its index `lab` names.
+    fn vector_phys(&self, name: &str, lab: i64) -> i64 {
+        if let Some(&(_, hi_l)) = self.module.ascending_packed.get(name) {
+            hi_l - lab
+        } else {
+            let off = self
+                .module
+                .packed_full_dims
+                .get(name)
+                .and_then(|d| d.first())
+                .map(|&(dl, dr)| dl.min(dr))
+                .unwrap_or(0);
+            lab - off
         }
     }
 
@@ -1372,12 +1389,8 @@ impl Simulator {
                 let l = self.force_index(index)?;
                 (expr, l, l)
             }
-            ExprKind::RangeSelect {
-                expr,
-                kind,
-                left,
-                right,
-            } => {
+            ExprKind::RangeSelect(bx) => {
+                let (expr, kind, left, right) = (&bx.expr, &bx.kind, &bx.left, &bx.right);
                 let l = self.force_index(left)?;
                 let r = self.force_index(right)?;
                 match kind {
@@ -1417,21 +1430,7 @@ impl Simulator {
         if is_packed_id(id) || id >= self.signal_widths.len() || !self.part_forceable(&name, id) {
             return None;
         }
-        let phys = |lab: i64| -> i64 {
-            if let Some(&(_, hi_l)) = self.module.ascending_packed.get(&name) {
-                hi_l - lab
-            } else {
-                let off = self
-                    .module
-                    .packed_full_dims
-                    .get(&name)
-                    .and_then(|d| d.first())
-                    .map(|&(dl, dr)| dl.min(dr))
-                    .unwrap_or(0);
-                lab - off
-            }
-        };
-        let (pa, pb) = (phys(a), phys(b));
+        let (pa, pb) = (self.vector_phys(&name, a), self.vector_phys(&name, b));
         let lo = pa.min(pb);
         let hi = pa.max(pb);
         let w = self.signal_widths[id] as i64;
@@ -1636,11 +1635,7 @@ impl Simulator {
             return None;
         }
         let mut root = lhs;
-        while let ExprKind::Index { expr, .. }
-        | ExprKind::RangeSelect { expr, .. }
-        | ExprKind::MemberAccess { expr, .. }
-        | ExprKind::Paren(expr) = &root.kind
-        {
+        while let Some(expr) = Self::select_operand(root) {
             root = expr;
         }
         if let ExprKind::Ident(h) = &root.kind
@@ -1772,7 +1767,7 @@ impl Simulator {
     /// dotted identifier) that names the storage `base_name`.
     fn member_chain_base(&mut self, lv: &Expression, base_name: &str) -> Option<Expression> {
         match &lv.kind {
-            ExprKind::MemberAccess { expr, .. } => {
+            ExprKind::MemberAccess(bx_member_access) => {let expr = &bx_member_access.expr;
                 if self.flat_member_name(expr).as_deref() == Some(base_name) {
                     Some((**expr).clone())
                 } else {
@@ -1792,7 +1787,7 @@ impl Simulator {
                         cached_resolved_name: crate::ast::cache::NameCache::new(),
                         bound: crate::ast::binding::Bound::UNSET,
                     };
-                    let prefix = Expression::new(ExprKind::Ident(ph), lv.span);
+                    let prefix = Expression::new(ExprKind::Ident(Box::new(ph)), lv.span);
                     if self.flat_member_name(&prefix).as_deref() == Some(base_name) {
                         return Some(prefix);
                     }
@@ -1957,24 +1952,26 @@ impl Simulator {
                 value,
                 reads: (!e.has_unresolved_reads).then(|| e.read_signal_ids.clone()),
                 epochs: e.read_epochs.clone(),
+                own: None,
             };
             self.remove_active_force_expr(name);
             return (piece, first, value);
         }
         let lit = Expression::new(
-            ExprKind::Number(crate::ast::expr::NumberLiteral::Integer {
+            ExprKind::Number(Box::new(crate::ast::expr::NumberLiteral::Integer {
                 size: Some(w),
                 signed: false,
                 base: crate::ast::expr::NumberBase::Binary,
                 value: cur.to_bin(),
                 cached_val: Default::default(),
-            }),
+            })),
             base.span,
         );
         let value = PieceValue {
             value: cur,
             reads: Some(Vec::new()),
             epochs: Vec::new(),
+            own: None,
         };
         ((lit, w, None), 0, value)
     }
@@ -1993,20 +1990,61 @@ impl Simulator {
             value,
             reads,
             epochs,
+            own: None,
         }
     }
 
-    /// Whether `c` is still the value of its piece: nothing it reads
-    /// changed. A piece that reads more than signals is taken as changed
-    /// on a refresh for a change of the force's inputs (`inputs`) only.
-    fn piece_current(&self, c: &PieceValue, inputs: bool) -> bool {
-        match &c.reads {
-            None => !inputs,
-            Some(ids) => ids
-                .iter()
-                .zip(&c.epochs)
-                .all(|(&r, &e)| self.active_force_signal_epochs.get(r).copied().unwrap_or(0) == e),
+    /// Whether `c` is still the value of its piece of the part force of
+    /// `id`: nothing it reads changed. Of `id` itself, only the bits it
+    /// reads count (`PieceValue::own`). A piece that reads more than
+    /// signals is also taken as changed on a refresh for a change of the
+    /// force's inputs (`inputs`).
+    fn piece_current(&self, id: usize, c: &PieceValue, inputs: bool) -> bool {
+        c.own.as_ref().is_none_or(|o| self.own_bits_same(id, o))
+            && match &c.reads {
+                None => !inputs,
+                Some(ids) => ids.iter().zip(&c.epochs).all(|(&r, &e)| {
+                    (r == id && c.own.is_some())
+                        || self.active_force_signal_epochs.get(r).copied().unwrap_or(0) == e
+                }),
+            }
+    }
+
+    /// Whether each index that picked the bits `o` reads still has the
+    /// value it had then (`OwnRead::picks`), under the piece's `hint`. The
+    /// indices are pure, so they are evaluated again without effect.
+    fn own_picks_same(&mut self, o: &OwnRead, hint: &Option<String>) -> bool {
+        if o.picks.is_empty() {
+            return true;
         }
+        let saved = self.name_resolve_hint.borrow().clone();
+        *self.name_resolve_hint.borrow_mut() = hint.clone();
+        let same = o.picks.iter().all(|(x, v)| self.eval_expr(x) == *v);
+        *self.name_resolve_hint.borrow_mut() = saved;
+        same
+    }
+
+    /// The codes of the bits `ranges` of signal `id` (see `OwnRead`).
+    fn own_bits_now(&self, id: usize, ranges: &[(u32, u32)]) -> Vec<u8> {
+        let v = &self.signal_table[id];
+        Self::own_bit_indices(ranges, v.width)
+            .map(|b| v.get_bit_code(b))
+            .collect()
+    }
+
+    /// Whether the bits `o` reads of signal `id` are those it last read.
+    fn own_bits_same(&self, id: usize, o: &OwnRead) -> bool {
+        let v = &self.signal_table[id];
+        let mut seen = o.seen.iter();
+        Self::own_bit_indices(&o.ranges, v.width).all(|b| seen.next() == Some(&v.get_bit_code(b)))
+            && seen.next().is_none()
+    }
+
+    /// The bit positions of `ranges` below `width`.
+    fn own_bit_indices(ranges: &[(u32, u32)], width: u32) -> impl Iterator<Item = usize> + '_ {
+        ranges
+            .iter()
+            .flat_map(move |&(lo, n)| lo.min(width) as usize..(lo + n).min(width) as usize)
     }
 
     /// §10.6.2 `release` of a net bit/part-select: those bits return to the
@@ -2211,24 +2249,52 @@ impl Simulator {
         let stored = pf.stored.clone();
         let before = self.signal_table[id].clone();
         let mut vals: Vec<Option<Value>> = vec![None; pieces.len()];
+        let mut own: Vec<Option<OwnRead>> = vec![None; pieces.len()];
         let mut fresh: Vec<usize> = Vec::new();
-        for (pi, _) in bits.iter().flatten() {
-            if vals[*pi].is_some() {
+        for &(pi, _) in bits.iter().flatten() {
+            if vals[pi].is_some() {
                 continue;
             }
-            if let Some(v) = self
+            let kept = self
                 .partial_forces
                 .get(&id)
-                .and_then(|pf| pf.values.get(*pi))
-                .and_then(Option::as_ref)
-                .filter(|c| self.piece_current(c, inputs))
-                .map(|c| c.value.clone())
-            {
-                vals[*pi] = Some(v);
+                .and_then(|pf| pf.values.get(pi))
+                .and_then(Option::as_ref);
+            let mut current = kept
+                .filter(|c| self.piece_current(id, c, inputs))
+                .map(|c| c.value.clone());
+            // `keep_piece_values` puts it back.
+            let kept_own = self
+                .partial_forces
+                .get_mut(&id)
+                .and_then(|pf| pf.values.get_mut(pi))
+                .and_then(Option::as_mut)
+                .and_then(|c| c.own.take());
+            // A piece the statement took (`force_partial_slice`'s `now`)
+            // or one split off a whole force has no `own` yet: it read the
+            // bits as they are now, unless it is evaluated again below. One
+            // whose indices changed value runs again, at its new bits.
+            let found = match kept_own {
+                Some(o) if self.own_picks_same(&o, &pieces[pi].2) => Some(o),
+                Some(_) => {
+                    current = None;
+                    None
+                }
+                None => None,
+            };
+            own[pi] = Some(match found {
+                Some(o) => o,
+                None => self.piece_own_read(id, &pieces[pi]),
+            });
+            if let Some(v) = current {
+                vals[pi] = Some(v);
                 continue;
             }
-            vals[*pi] = Some(self.eval_force_piece(&pieces[*pi]));
-            fresh.push(*pi);
+            if let Some(o) = own[pi].as_mut() {
+                o.seen = self.own_bits_now(id, &o.ranges);
+            }
+            vals[pi] = Some(self.eval_force_piece(&pieces[pi]));
+            fresh.push(pi);
         }
         self.forced_signals.remove(&id);
         self.ctl_note_external_write(id);
@@ -2263,14 +2329,14 @@ impl Simulator {
             self.assign_value(base, &merged);
         }
         if merged != before {
-            self.settle_self_reading_pieces(id, base, &pieces, &bits, &mut vals);
+            self.settle_self_reading_pieces(id, base, &pieces, &bits, &mut vals, &mut own);
         }
         // A gate driving the net must see the override (see the whole-net
         // force path).
         self.ctl_note_deposit(base);
         let stored = self.signal_table[id].clone();
         self.forced_signals.insert(id, stored);
-        self.keep_piece_values(id, &pieces, vals, &fresh);
+        self.keep_piece_values(id, &pieces, vals, own, &fresh);
     }
 
     /// The value of the forcing-expression piece `(rv, w, hint)`, resolved
@@ -2280,12 +2346,15 @@ impl Simulator {
         let (rv, w, h) = piece;
         let saved = self.name_resolve_hint.borrow().clone();
         *self.name_resolve_hint.borrow_mut() = h.clone();
-        let v = if Self::rhs_takes_context(rv) {
-            self.eval_expr_ctx(rv, *w)
-        } else {
-            self.eval_expr(rv)
-        }
-        .resize(*w);
+        let v = self
+            .eval_override(|sim| {
+                if Self::rhs_takes_context(rv) {
+                    sim.eval_expr_ctx(rv, *w)
+                } else {
+                    sim.eval_expr(rv)
+                }
+            })
+            .resize(*w);
         *self.name_resolve_hint.borrow_mut() = saved;
         v
     }
@@ -2323,13 +2392,11 @@ impl Simulator {
     /// §10.6.2: a forcing expression is evaluated again whenever one of its
     /// operands changes, also when that operand is another bit of the signal
     /// it forces (`force w[0] = w[1];`), which the refresh's own store just
-    /// changed. The pieces of `id` that read `id` run again after the store,
-    /// and their bits are stored again, until no piece changes: at most once
-    /// per forced bit and once more, which settles any chain of such pieces;
-    /// a loop (`force w[0] = ~w[0];`) stops there. The other pieces keep their
-    /// value. A piece that names `id` in an argument of a function it calls
-    /// runs that call once more per change; one that reads `id` only inside
-    /// the function is not seen here.
+    /// changed. A piece runs again after the store when the bits it reads of
+    /// `id` (`own`) differ from those it last read, and the forced bits are
+    /// stored again, until no piece changes: at most once per forced bit and
+    /// once more, which settles any chain of such pieces; a loop (`force
+    /// w[0] = ~w[0];`) stops there. The other pieces keep their value.
     fn settle_self_reading_pieces(
         &mut self,
         id: usize,
@@ -2337,17 +2404,26 @@ impl Simulator {
         pieces: &[(Expression, u32, Option<String>)],
         bits: &[Option<(usize, u32)>],
         vals: &mut [Option<Value>],
+        own: &mut [Option<OwnRead>],
     ) {
-        let mut own: Vec<usize> = bits.iter().flatten().map(|(pi, _)| *pi).collect();
-        own.sort_unstable();
-        own.dedup();
-        own.retain(|&pi| self.piece_reads_signal(id, pi, &pieces[pi]));
-        if own.is_empty() {
+        let reading: Vec<usize> = (0..pieces.len())
+            .filter(|&pi| {
+                vals[pi].is_some() && own[pi].as_ref().is_some_and(|o| !o.ranges.is_empty())
+            })
+            .collect();
+        if reading.is_empty() {
             return;
         }
         for _ in 0..=bits.iter().flatten().count() {
             let mut changed = false;
-            for &pi in &own {
+            for &pi in &reading {
+                let Some(o) = own[pi].as_mut() else {
+                    continue;
+                };
+                if self.own_bits_same(id, o) {
+                    continue;
+                }
+                o.seen = self.own_bits_now(id, &o.ranges);
                 let v = self.eval_force_piece(&pieces[pi]);
                 if vals[pi].as_ref() != Some(&v) {
                     vals[pi] = Some(v);
@@ -2366,40 +2442,434 @@ impl Simulator {
         }
     }
 
-    /// Whether piece `pi` of the part force of `id` reads `id`: from the
-    /// reads its kept value records, or else from its expression.
-    fn piece_reads_signal(
-        &mut self,
-        id: usize,
-        pi: usize,
-        piece: &(Expression, u32, Option<String>),
-    ) -> bool {
-        let kept = self
-            .partial_forces
-            .get(&id)
-            .and_then(|pf| pf.values.get(pi))
-            .and_then(Option::as_ref)
-            .and_then(|c| c.reads.as_ref())
-            .map(|r| r.contains(&id));
-        if let Some(reads) = kept {
-            return reads;
-        }
+    /// The bits piece `piece` of the part force of `id` reads of `id` (see
+    /// `OwnRead`; no ranges when it reads none): a select of it whose
+    /// indices have no side effect reads the bits the indices select now,
+    /// none when one is x or z or the select is outside it, a method call
+    /// (`s.e.next()`, `e.name()`) what its receiver reads; a bare name, an
+    /// index with a side effect or that reads `id`, a function that reads
+    /// `id` in its body, or a read of `id` placed otherwise reads all of it;
+    /// the indices it found are kept, so that once they have other values
+    /// its bits are found again. What reads all of `id` reads its forced
+    /// bits too, so such a function runs again as the force's own store
+    /// settles, at most once per forced bit and once more
+    /// (`settle_self_reading_pieces`); one with a side effect shows those
+    /// calls.
+    fn piece_own_read(&mut self, id: usize, piece: &(Expression, u32, Option<String>)) -> OwnRead {
         let saved = self.name_resolve_hint.borrow().clone();
         *self.name_resolve_hint.borrow_mut() = piece.2.clone();
-        let (ids, _) = self.resolve_override_reads(&piece.0);
+        let mut ranges = Vec::new();
+        let mut picks = Vec::new();
+        if !self.own_read_ranges(id, &piece.0, &mut ranges, &mut picks) {
+            ranges = vec![(0, self.signal_table[id].width)];
+        }
         *self.name_resolve_hint.borrow_mut() = saved;
-        ids.contains(&id)
+        let seen = self.own_bits_now(id, &ranges);
+        OwnRead {
+            ranges,
+            seen,
+            picks,
+        }
+    }
+
+    /// Add to `ranges` the bits of `id` that `e` reads, and to `picks` the
+    /// indices that picked them, with their values; false when it reads
+    /// `id` in a way that reads all of it (see `piece_own_read`).
+    fn own_read_ranges(
+        &mut self,
+        id: usize,
+        e: &Expression,
+        ranges: &mut Vec<(u32, u32)>,
+        picks: &mut Vec<(Expression, Value)>,
+    ) -> bool {
+        match &e.kind {
+            ExprKind::Number(_) | ExprKind::StringLiteral(_) => true,
+            ExprKind::Ident(_)
+            | ExprKind::Index { .. }
+            | ExprKind::RangeSelect { .. }
+            | ExprKind::MemberAccess { .. } => {
+                if !self.own_read_indices(id, e, ranges, picks) {
+                    return false;
+                }
+                match self.own_read_target(id, e, picks) {
+                    Some(Some(bits)) => {
+                        ranges.push(bits);
+                        true
+                    }
+                    Some(None) => true,
+                    None => false,
+                }
+            }
+            ExprKind::Paren(x)
+            | ExprKind::Unary { operand: x, .. }
+            | ExprKind::TypedPattern { pattern: x, .. }
+            | ExprKind::Matches { expr: x, .. } => self.own_read_ranges(id, x, ranges, picks),
+            ExprKind::NamedArg(arg) => match &arg.expr {
+                Some(x) => self.own_read_ranges(id, x, ranges, picks),
+                None => true,
+            },
+            ExprKind::Tagged(t) => match &t.inner {
+                Some(x) => self.own_read_ranges(id, x, ranges, picks),
+                None => true,
+            },
+            ExprKind::Binary { left, right, .. } | ExprKind::Range(left, right) => {
+                self.own_read_ranges_all(id, [&**left, &**right], ranges, picks)
+            }
+            ExprKind::Conditional {
+                condition,
+                then_expr,
+                else_expr,
+            } => self.own_read_ranges_all(
+                id,
+                [&**condition, &**then_expr, &**else_expr],
+                ranges,
+                picks,
+            ),
+            ExprKind::Concatenation(xs) => self.own_read_ranges_all(id, xs, ranges, picks),
+            ExprKind::SystemCall(c) => self.own_read_ranges_all(id, &c.args, ranges, picks),
+            ExprKind::Replication(r) => self.own_read_ranges_all(
+                id,
+                std::iter::once(&*r.count).chain(&r.exprs),
+                ranges,
+                picks,
+            ),
+            ExprKind::Inside(i) => self.own_read_ranges_all(
+                id,
+                std::iter::once(&*i.expr).chain(&i.ranges),
+                ranges,
+                picks,
+            ),
+            ExprKind::StreamOp(st) => self.own_read_ranges_all(
+                id,
+                st.slice_size.iter().map(|x| &**x).chain(&st.exprs),
+                ranges,
+                picks,
+            ),
+            ExprKind::AssignmentPattern(items) => {
+                self.own_read_ranges_all(id, items.iter().map(|i| i.expr()), ranges, picks)
+            }
+            ExprKind::Call(call) => {
+                let (func, args) = (&call.func, &call.args);
+                if self.callee_body_reads(id, func) {
+                    return false;
+                }
+                // The function's name reads nothing; a method's receiver
+                // does.
+                let receiver = match self.own_read_target(id, func, picks) {
+                    Some(Some(bits)) => {
+                        ranges.push(bits);
+                        true
+                    }
+                    Some(None) => true,
+                    None => false,
+                };
+                receiver && self.own_read_ranges_all(id, args, ranges, picks)
+            }
+            _ => {
+                let (ids, _) = self.resolve_override_reads(e);
+                !ids.contains(&id)
+            }
+        }
+    }
+
+    /// Whether the function `func` names reads `id` in its body, apart from
+    /// what its name and receiver read (§13.4): its arguments are left out,
+    /// and the reads with its body are set against those without.
+    fn callee_body_reads(&mut self, id: usize, func: &Expression) -> bool {
+        let call = Expression::new(
+            ExprKind::Call(Box::new(crate::ast::expr::CallData {
+                func: Box::new(func.clone()),
+                args: Vec::new(),
+            })),
+            func.span,
+        );
+        if !self.resolve_override_reads(&call).0.contains(&id) {
+            return false;
+        }
+        let skip = SKIP_FN_BODY_READS.with(|c| c.replace(true));
+        let named = self.resolve_override_reads(&call).0.contains(&id);
+        SKIP_FN_BODY_READS.with(|c| c.set(skip));
+        !named
+    }
+
+    /// `own_read_ranges` of each of `xs`.
+    fn own_read_ranges_all<'e>(
+        &mut self,
+        id: usize,
+        xs: impl IntoIterator<Item = &'e Expression>,
+        ranges: &mut Vec<(u32, u32)>,
+        picks: &mut Vec<(Expression, Value)>,
+    ) -> bool {
+        xs.into_iter()
+            .all(|x| self.own_read_ranges(id, x, ranges, picks))
+    }
+
+    /// `own_read_ranges` of the indices of the select chain `e`.
+    fn own_read_indices(
+        &mut self,
+        id: usize,
+        e: &Expression,
+        ranges: &mut Vec<(u32, u32)>,
+        picks: &mut Vec<(Expression, Value)>,
+    ) -> bool {
+        match &e.kind {
+            ExprKind::Index { expr, index } => {
+                self.own_read_ranges(id, index, ranges, picks)
+                    && self.own_read_indices(id, expr, ranges, picks)
+            }
+            ExprKind::RangeSelect(r) => {
+                self.own_read_ranges_all(id, [&*r.left, &*r.right], ranges, picks)
+                    && self.own_read_indices(id, &r.expr, ranges, picks)
+            }
+            ExprKind::MemberAccess(m) => self.own_read_indices(id, &m.expr, ranges, picks),
+            ExprKind::Paren(expr) => self.own_read_indices(id, expr, ranges, picks),
+            ExprKind::Ident(h) => {
+                let selects: Vec<&Expression> =
+                    h.path.iter().flat_map(|seg| seg.selects.iter()).collect();
+                self.own_read_ranges_all(id, selects, ranges, picks)
+            }
+            _ => true,
+        }
+    }
+
+    /// What the select chain `e` (its indices aside) reads of `id`:
+    /// `Some(Some(bits))`, the bits its indices select now (adding the
+    /// indices to `picks`); `Some(None)`, nothing of `id`, also when an index
+    /// is x or z or selects outside the signal (§11.5.1); `None`, all of it.
+    /// A name that does not resolve is taken as a method of its receiver
+    /// (`s.e.next`, `e.name`).
+    fn own_read_target(
+        &mut self,
+        id: usize,
+        e: &Expression,
+        picks: &mut Vec<(Expression, Value)>,
+    ) -> Option<Option<(u32, u32)>> {
+        if Self::select_chain_pure(e) {
+            let mut bad = false;
+            let lit = |x: &Expression| matches!(x.kind, ExprKind::Number(_));
+            let at = self.freeze_select_indices_but(e, &mut bad, lit);
+            let found = if bad {
+                Some(None)
+            } else if !Self::literal_select_chain(&at) {
+                None
+            } else if let Some((sid, _, lo, w)) = self.force_select_range(&at) {
+                Some((sid == id).then_some((lo, w)))
+            } else {
+                self.own_select_clip(id, &at)
+            };
+            // Also for a select read whole below, whose bits are found once
+            // its indices have other values.
+            let noted = self.note_index_picks(id, e, picks);
+            if let Some(bits) = found {
+                return noted.then_some(bits);
+            }
+        }
+        let (ids, unresolved) = self.resolve_override_reads(e);
+        let receiver = (unresolved || ids.contains(&id))
+            .then(|| Self::select_chain_receiver(e))
+            .flatten()
+            .map(|r| self.own_read_target(id, &r, picks));
+        match receiver {
+            // A superset of what a member of the receiver reads.
+            Some(Some(Some(bits))) => Some(Some(bits)),
+            _ if ids.contains(&id) => None,
+            Some(r) if unresolved => r,
+            _ => Some(None),
+        }
+    }
+
+    /// What the select, member access or parenthesis `e` applies to: `w` of
+    /// `w[1]`, `w[3:2]`, `w.a` and `(w)`; `None` for any other expression.
+    fn select_operand(e: &Expression) -> Option<&Expression> {
+        match &e.kind {
+            ExprKind::Index { expr, .. } | ExprKind::Paren(expr) => Some(expr),
+            ExprKind::RangeSelect(r) => Some(&r.expr),
+            ExprKind::MemberAccess(m) => Some(&m.expr),
+            _ => None,
+        }
+    }
+
+    /// The receiver of the member or method `e` names: `s.e` of `s.e.next`.
+    fn select_chain_receiver(e: &Expression) -> Option<Expression> {
+        match &e.kind {
+            ExprKind::MemberAccess(m) => Some((*m.expr).clone()),
+            ExprKind::Ident(h)
+                if h.path.len() >= 2 && h.path.last().is_some_and(|s| s.selects.is_empty()) =>
+            {
+                let mut h = h.clone();
+                h.path.pop();
+                Some(Expression::new(ExprKind::Ident(h), e.span))
+            }
+            _ => None,
+        }
+    }
+
+    /// Add to `picks` each index of the select chain `e` that is not a
+    /// literal, with its value now; false when one reads `id` itself, whose
+    /// bits a part force's own store moves.
+    fn note_index_picks(
+        &mut self,
+        id: usize,
+        e: &Expression,
+        picks: &mut Vec<(Expression, Value)>,
+    ) -> bool {
+        let mut cur = e;
+        let mut found: Vec<&Expression> = Vec::new();
+        loop {
+            cur = match &cur.kind {
+                ExprKind::Index { expr, index } => {
+                    found.push(index);
+                    expr
+                }
+                ExprKind::RangeSelect(r) => {
+                    found.extend([&*r.left, &*r.right]);
+                    &r.expr
+                }
+                ExprKind::MemberAccess(m) => &m.expr,
+                ExprKind::Paren(expr) => expr,
+                _ => break,
+            };
+        }
+        for x in found {
+            if matches!(x.kind, ExprKind::Number(_)) {
+                continue;
+            }
+            if self.resolve_override_reads(x).0.contains(&id) {
+                return false;
+            }
+            let v = self.eval_expr(x);
+            picks.push((x.clone(), v));
+        }
+        true
+    }
+
+    /// The bits of `id` that `at`, a select with literal indices that
+    /// `force_select_range` did not place, reads (§11.5.1): the part inside
+    /// the range of a part-select that reaches outside it
+    /// (`force_select_in_range`), none for a select with an index outside
+    /// its dimension (`select_outside`). `None` for any other select.
+    fn own_select_clip(&mut self, id: usize, at: &Expression) -> Option<Option<(u32, u32)>> {
+        if let Some(((sid, _, lo, w), _, _)) = self.force_select_in_range(at) {
+            return Some((sid == id).then_some((lo, w)));
+        }
+        self.select_outside(at).then_some(None)
+    }
+
+    /// Whether an index of the select chain `at`, whose indices are
+    /// literals, is outside the dimension it selects: wholly outside the
+    /// range that `$low` and `$high` of what it selects from give (§20.7),
+    /// in an unpacked dimension, a packed one or a member's. Such a select
+    /// reads no bit of what it selects from (§11.5.1).
+    fn select_outside(&mut self, at: &Expression) -> bool {
+        let (base, first, last) = match &at.kind {
+            ExprKind::Index { expr, index } => match self.force_index(index) {
+                Some(l) => (expr, l, l),
+                None => return false,
+            },
+            ExprKind::RangeSelect(sel) => {
+                let (Some(l), Some(r)) =
+                    (self.force_index(&sel.left), self.force_index(&sel.right))
+                else {
+                    return false;
+                };
+                let expr = &sel.expr;
+                match sel.kind {
+                    RangeKind::Constant => (expr, l.min(r), l.max(r)),
+                    RangeKind::IndexedUp if r > 0 => (expr, l, l.saturating_add(r - 1)),
+                    RangeKind::IndexedDown if r > 0 => (expr, l.saturating_sub(r - 1), l),
+                    _ => return false,
+                }
+            }
+            ExprKind::MemberAccess(m) => return self.select_outside(&m.expr),
+            ExprKind::Paren(expr) => return self.select_outside(expr),
+            _ => return false,
+        };
+        let mut bound = |q: &str| {
+            let v = self.eval_bound_query(q, base, 1);
+            v.to_i64().filter(|_| !v.has_xz())
+        };
+        match (bound("$low"), bound("$high")) {
+            (Some(lo), Some(hi)) if last < lo || first > hi => true,
+            _ => self.select_outside(base),
+        }
+    }
+
+    /// Whether every index of the select chain `e` is free of side effects
+    /// (`index_is_pure`), and those of a hierarchical name are literals.
+    fn select_chain_pure(e: &Expression) -> bool {
+        let lit = |x: &Expression| matches!(x.kind, ExprKind::Number(_));
+        let mut cur = e;
+        loop {
+            cur = match &cur.kind {
+                ExprKind::Index { expr, index } if Self::index_is_pure(index) => expr,
+                ExprKind::RangeSelect(r)
+                    if Self::index_is_pure(&r.left) && Self::index_is_pure(&r.right) =>
+                {
+                    &r.expr
+                }
+                ExprKind::MemberAccess(m) => &m.expr,
+                ExprKind::Paren(expr) => expr,
+                ExprKind::Ident(h) => return h.path.iter().all(|s| s.selects.iter().all(lit)),
+                _ => return false,
+            };
+        }
+    }
+
+    /// Whether evaluating the index `e` only gives its value: it calls
+    /// nothing, and increments, decrements or assigns nothing (§11.4.2).
+    pub(in crate::compiler::simulator) fn index_is_pure(e: &Expression) -> bool {
+        use crate::ast::expr::{BinaryOp as B, UnaryOp as U};
+        let pure = Self::index_is_pure;
+        match &e.kind {
+            ExprKind::Number(_) | ExprKind::StringLiteral(_) => true,
+            ExprKind::Ident(h) => h.path.iter().all(|seg| seg.selects.iter().all(pure)),
+            ExprKind::Paren(x) => pure(x),
+            ExprKind::MemberAccess(m) => pure(&m.expr),
+            ExprKind::Unary { op, operand } => {
+                !matches!(op, U::PreIncr | U::PreDecr | U::PostIncr | U::PostDecr) && pure(operand)
+            }
+            ExprKind::Binary { op, left, right } => {
+                !matches!(op, B::Assign) && pure(left) && pure(right)
+            }
+            ExprKind::Conditional {
+                condition,
+                then_expr,
+                else_expr,
+            } => pure(condition) && pure(then_expr) && pure(else_expr),
+            ExprKind::Concatenation(xs) => xs.iter().all(pure),
+            ExprKind::Index { expr, index } => pure(expr) && pure(index),
+            ExprKind::RangeSelect(r) => pure(&r.expr) && pure(&r.left) && pure(&r.right),
+            _ => false,
+        }
+    }
+
+    /// Whether `e` is a name with selects, members and parentheses whose
+    /// every index is a literal.
+    fn literal_select_chain(e: &Expression) -> bool {
+        let lit = |x: &Expression| matches!(x.kind, ExprKind::Number(_));
+        let mut cur = e;
+        loop {
+            cur = match &cur.kind {
+                ExprKind::Index { expr, index } if lit(index) => expr,
+                ExprKind::RangeSelect(r) if lit(&r.left) && lit(&r.right) => &r.expr,
+                ExprKind::MemberAccess(m) => &m.expr,
+                ExprKind::Paren(expr) => expr,
+                ExprKind::Ident(h) => return h.path.iter().all(|s| s.selects.iter().all(lit)),
+                _ => return false,
+            };
+        }
     }
 
     /// After a refresh of the part force of `id`: keep the value each piece
-    /// took (`vals`), and the epochs, after the force's own store, of what
-    /// it reads. A piece evaluated now (`fresh`) without a kept value finds
-    /// what it reads first.
+    /// took (`vals`), the bits it read of `id` (`own`), and the epochs,
+    /// after the force's own store, of what it reads. A piece evaluated now
+    /// (`fresh`) without a kept value finds what it reads first.
     fn keep_piece_values(
         &mut self,
         id: usize,
         pieces: &[(Expression, u32, Option<String>)],
         mut vals: Vec<Option<Value>>,
+        mut own: Vec<Option<OwnRead>>,
         fresh: &[usize],
     ) {
         let mut found: Vec<(usize, PieceValue)> = Vec::new();
@@ -2417,8 +2887,9 @@ impl Simulator {
             };
             let saved = self.name_resolve_hint.borrow().clone();
             *self.name_resolve_hint.borrow_mut() = pieces[pi].2.clone();
-            let pv = self.piece_value_now(&pieces[pi].0, v);
+            let mut pv = self.piece_value_now(&pieces[pi].0, v);
             *self.name_resolve_hint.borrow_mut() = saved;
+            pv.own = own[pi].take();
             found.push((pi, pv));
         }
         let epochs = std::mem::take(&mut self.active_force_signal_epochs);
@@ -2427,6 +2898,7 @@ impl Simulator {
             for (pi, v) in vals.into_iter().enumerate() {
                 if let (Some(v), Some(Some(c))) = (v, pf.values.get_mut(pi)) {
                     c.value = v;
+                    c.own = own[pi].take();
                 }
             }
             for (pi, pv) in found {
@@ -2607,10 +3079,10 @@ impl Simulator {
                     span: lval_span(base_lval),
                 };
                 let leaf_lval = Expression::new(
-                    ExprKind::MemberAccess {
+                    ExprKind::MemberAccess(Box::new(MemberAccessData {
                         expr: Box::new(base_lval.clone()),
                         member: member_ident.clone(),
-                    },
+                    })),
                     base_lval.span,
                 );
                 let mrhs = if let Some(items) = pattern_items {
@@ -2635,19 +3107,19 @@ impl Simulator {
                         e.clone()
                     } else {
                         Expression::new(
-                            ExprKind::MemberAccess {
+                            ExprKind::MemberAccess(Box::new(MemberAccessData {
                                 expr: Box::new(rhs.clone()),
                                 member: member_ident.clone(),
-                            },
+                            })),
                             rhs.span,
                         )
                     }
                 } else {
                     Expression::new(
-                        ExprKind::MemberAccess {
+                        ExprKind::MemberAccess(Box::new(MemberAccessData {
                             expr: Box::new(rhs.clone()),
                             member: member_ident.clone(),
-                        },
+                        })),
                         rhs.span,
                     )
                 };
@@ -2678,13 +3150,13 @@ impl Simulator {
                             for (offset, idx) in (a..=b).enumerate() {
                                 let elem_name = format!("{leaf_name}[{idx}]");
                                 let idx_expr = Expression::new(
-                                    ExprKind::Number(crate::ast::expr::NumberLiteral::Integer {
+                                    ExprKind::Number(Box::new(crate::ast::expr::NumberLiteral::Integer {
                                         size: None,
                                         signed: false,
                                         base: crate::ast::expr::NumberBase::Decimal,
                                         value: idx.to_string(),
                                         cached_val: Default::default(),
-                                    }),
+                                    })),
                                     base_lval.span,
                                 );
                                 let elem_lval = Expression::new(
@@ -2776,7 +3248,7 @@ impl Simulator {
         // reads back from the struct itself or its aliases.
         let mut evaluated = Vec::with_capacity(leaves.len());
         for (leaf_name, leaf_lval, leaf_rval) in leaves {
-            let v = self.eval_expr(&leaf_rval);
+            let v = self.eval_override(|sim| sim.eval_expr(&leaf_rval));
             evaluated.push((leaf_name, leaf_lval, leaf_rval, v));
         }
         for (leaf_name, leaf_lval, leaf_rval, v) in evaluated {

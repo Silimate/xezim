@@ -136,9 +136,13 @@ impl Simulator {
             if self.comb_observer.len() != self.comb_entries.len() {
                 self.build_comb_observer();
             }
-            // BSP has no observer pass. Shadow mode also cannot replay
-            // source-level observers because their side effects are visible.
-            if self.comb_has_observer {
+            if self.comb_self_exempt.len() != self.comb_entries.len() {
+                self.build_comb_self_exempt();
+            }
+            // BSP has no observer pass, and no second run of a self-latching
+            // block. Shadow mode also cannot replay source-level observers
+            // because their side effects are visible.
+            if self.comb_has_observer || !self.self_latch.is_empty() {
                 self.settle_combinatorial_inner();
             } else if self.bsp_shadow {
                 self.settle_combinatorial_bsp_shadow();
@@ -920,9 +924,9 @@ impl Simulator {
                 // their operands ARE target-scoped (submodule pattern CAs).
                 fn lhs_is_hier(e: &Expression) -> bool {
                     match &e.kind {
-                        ExprKind::MemberAccess { expr, .. }
-                        | ExprKind::Index { expr, .. }
-                        | ExprKind::RangeSelect { expr, .. } => lhs_is_hier(expr),
+                        ExprKind::MemberAccess(bx_member_access) => { let expr = &bx_member_access.expr; lhs_is_hier(expr) },
+            ExprKind::Index { expr, .. } => { lhs_is_hier(expr) },
+            ExprKind::RangeSelect(bx_range_select) => { let expr = &bx_range_select.expr; lhs_is_hier(expr) },
                         ExprKind::Ident(h) => {
                             h.path.len() > 1
                                 || h.path.first().is_some_and(|s| s.name.name.contains('.'))
@@ -948,7 +952,7 @@ impl Simulator {
                 // rather than re-running `f` N times inside per-member drivers.
                 if *explicit_delay == 0
                     && delay_exprs.is_none()
-                    && matches!(rhs.kind, ExprKind::Call { .. })
+                    && matches!(rhs.kind, ExprKind::Call(_))
                     && entry.cold.write_signal_ids.len() >= 2
                     && let Some(flat) = self.flat_member_name(lhs)
                 {
@@ -973,7 +977,7 @@ impl Simulator {
                         }
                     }
                 }
-                let rhs_is_call = matches!(rhs.kind, ExprKind::Call { .. });
+                let rhs_is_call = matches!(rhs.kind, ExprKind::Call(_));
                 if rhs_is_call {
                     self.pending_ret_collection = None;
                 }
@@ -1202,9 +1206,23 @@ impl Simulator {
             _ => {}
         }
 
-        let slice = self
-            .packed_struct_member_slice(lhs)
-            .and_then(|(name, lo, width)| Some((self.resolve_signal_id(&name)?, lo, width)))
+        let selected;
+        let (value, member_select) = match self.packed_member_select_bits(lhs) {
+            Some(None) => return,
+            Some(Some(bits)) => {
+                selected = value.resize(bits.value_width).range_select(
+                    (bits.skip + bits.width - 1) as usize,
+                    bits.skip as usize,
+                );
+                (&selected, Some((bits.id, bits.lo, bits.width)))
+            }
+            None => (value, None),
+        };
+        let slice = member_select
+            .or_else(|| {
+                let (name, lo, width) = self.packed_struct_member_slice(lhs)?;
+                Some((self.resolve_signal_id(&name)?, lo, width))
+            })
             .or_else(|| self.drive_select_bits(lhs).map(|(id, lo, width, _)| (id, lo, width)));
         if let Some((id, lo, width)) = slice {
             let value = value.resize(width);
@@ -1485,20 +1503,30 @@ impl Simulator {
             let _ = write!(f, "B {} W", b);
             for ins in cb.instructions.iter() {
                 match ins {
-                    EI::NbaAssign(sig, ..)
-                    | EI::NbaAssignConst(sig, ..)
-                    | EI::NbaAssignRange(sig, ..)
-                    | EI::NbaAssignRangeDyn(sig, ..)
-                    | EI::NbaAssignBitDyn(sig, ..)
-                    | EI::NbaAssignArrayRead(sig, ..) => {
+                    EI::NbaAssign(sig, ..) => {
                         let _ = write!(f, " {}", sig);
-                    }
-                    EI::NbaAssignArray(arr, ..) | EI::NbaAssignArrayRange(arr, ..) => {
+                    }, EI::NbaAssignConst(b_nba_assign_const) => { let (sig, _, _) = (&b_nba_assign_const.signal_id, &b_nba_assign_const.val, &b_nba_assign_const.width); {
+                        let _ = write!(f, " {}", sig);
+                    } }, EI::NbaAssignRange(b_nba_assign_range) => { let (sig, _, _, _) = (&b_nba_assign_range.signal_id, &b_nba_assign_range.hi, &b_nba_assign_range.lo, &b_nba_assign_range.value_reg); {
+                        let _ = write!(f, " {}", sig);
+                    } }, EI::NbaAssignRangeDyn(b_nba_assign_range_dyn) => { let (sig, _, _, _) = (&b_nba_assign_range_dyn.signal_id, &b_nba_assign_range_dyn.hi_reg, &b_nba_assign_range_dyn.lo_reg, &b_nba_assign_range_dyn.value_reg); {
+                        let _ = write!(f, " {}", sig);
+                    } }, EI::NbaAssignBitDyn(sig, ..) => {
+                        let _ = write!(f, " {}", sig);
+                    }, EI::NbaAssignArrayRead(b_nba_assign_array_read) => { let (sig, _, _, _) = (&b_nba_assign_array_read.dst_sig, &b_nba_assign_array_read.array, &b_nba_assign_array_read.idx_sig, &b_nba_assign_array_read.width); {
+                        let _ = write!(f, " {}", sig);
+                    } }
+                    EI::NbaAssignArray(b_nba_assign_array) => { let (arr, _, _, _) = (&b_nba_assign_array.array, &b_nba_assign_array.index_reg, &b_nba_assign_array.value_reg, &b_nba_assign_array.width); {
                         if let super::bytecode::ArrayOperand::Dense { first_id, .. } = arr.as_ref()
                         {
                             let _ = write!(f, " A{}", first_id);
                         }
-                    }
+                    } }, EI::NbaAssignArrayRange(b_nba_assign_array_range) => { let (arr, _, _, _, _) = (&b_nba_assign_array_range.array, &b_nba_assign_array_range.index_reg, &b_nba_assign_array_range.hi_reg, &b_nba_assign_array_range.lo_reg, &b_nba_assign_array_range.value_reg); {
+                        if let super::bytecode::ArrayOperand::Dense { first_id, .. } = arr.as_ref()
+                        {
+                            let _ = write!(f, " A{}", first_id);
+                        }
+                    } }
                     _ => {}
                 }
             }
@@ -1536,29 +1564,27 @@ impl Simulator {
                     expr_names(else_expr, module, out);
                 }
                 ExprKind::Concatenation(v) => v.iter().for_each(|x| expr_names(x, module, out)),
-                ExprKind::Replication { count, exprs } => {
+                ExprKind::Replication(bx_replication) => {let (count, exprs) = (&bx_replication.count, &bx_replication.exprs);
                     expr_names(count, module, out);
                     exprs.iter().for_each(|x| expr_names(x, module, out));
                 }
-                ExprKind::Call { func, args } => {
+                ExprKind::Call(bx_call) => {let (func, args) = (&bx_call.func, &bx_call.args);
                     expr_names(func, module, out);
                     args.iter().for_each(|x| expr_names(x, module, out));
                 }
-                ExprKind::SystemCall { args, .. } => {
+                ExprKind::SystemCall(bx_system_call) => {let args = &bx_system_call.args;
                     args.iter().for_each(|x| expr_names(x, module, out))
                 }
-                ExprKind::Inside { expr, ranges } => {
+                ExprKind::Inside(bx_inside) => {let (expr, ranges) = (&bx_inside.expr, &bx_inside.ranges);
                     expr_names(expr, module, out);
                     ranges.iter().for_each(|x| expr_names(x, module, out));
                 }
-                ExprKind::MemberAccess { expr, .. } => expr_names(expr, module, out),
+                ExprKind::MemberAccess(bx_member_access1) => { let expr = &bx_member_access1.expr; expr_names(expr, module, out) },
                 ExprKind::Index { expr, index } => {
                     expr_names(expr, module, out);
                     expr_names(index, module, out);
                 }
-                ExprKind::RangeSelect {
-                    expr, left, right, ..
-                } => {
+                ExprKind::RangeSelect(bx_range_select1) => {let (expr, left, right) = (&bx_range_select1.expr, &bx_range_select1.left, &bx_range_select1.right);
                     expr_names(expr, module, out);
                     expr_names(left, module, out);
                     expr_names(right, module, out);
@@ -1797,7 +1823,8 @@ impl Simulator {
                 FusedGate::Buf1 { dst, .. }
                 | FusedGate::Bin2 { dst, .. }
                 | FusedGate::Mux2 { dst, .. }
-                | FusedGate::UdpLut3 { dst, .. } => *dst,
+                | FusedGate::UdpLut3 { dst, .. }
+                | FusedGate::UdpCombLut { dst, .. } => *dst,
             };
             let id = dst.sig_id as usize;
             let readers = if id + 1 < self.comb_dep_offsets.len() {
@@ -1809,7 +1836,7 @@ impl Simulator {
                 continue;
             }
             self.gate_lane[eidx] = self.gate_ops.len() as u32;
-            self.gate_ops.push(*op);
+            self.gate_ops.push(op.clone());
             let armed = self.armed_input_set(id);
             let edge = self.waiter_signal_hooked(id);
             let wide = self.signal_widths.get(id).copied().unwrap_or(65) > 64;
@@ -2014,6 +2041,16 @@ impl Simulator {
             triggered[eidx] = false;
         }
         next_list.clear();
+        // Before the deferred signals below are marked again: a deferring
+        // settle has noted the ones that did change.
+        let has_self_latch = !self.self_latch.is_empty();
+        if has_self_latch {
+            for &id in &self.dirty_list {
+                if self.dirty_signals[id] {
+                    self.self_latch.note_change(id);
+                }
+            }
+        }
         // #35: a FULL settle first re-dirties the source signals of the
         // entries a deferring (post-proc-write) settle skipped, so they
         // re-trigger through the ordinary dependency walk below.
@@ -2114,6 +2151,7 @@ impl Simulator {
         // changes (`trigger_deps!`). `defer_listed` of them are in
         // `deferred_proc_entries` already.
         let defer_mode = self.proc_settle_defer;
+        let note_changes = defer_mode || has_self_latch;
         let mut defer_changed = std::mem::take(&mut self.defer_changed);
         defer_changed.clear();
         let mut defer_listed = 0usize;
@@ -2219,6 +2257,9 @@ impl Simulator {
             }
             self.gate_queue = gate_queue;
             self.gate_queued = gate_queued;
+            if has_self_latch && !defer_mode {
+                self.self_latch.end_settle();
+            }
             self.settling = false;
             return;
         }
@@ -2363,6 +2404,7 @@ impl Simulator {
             && !has_obs
             && !self.in_pre_process_settle
             && !has_mux_guard
+            && !has_self_latch
             && !diag_on;
         // Latch clean-settle fast path for `after_signal_write_inner`: avoids
         // checking 8 global observer flags on every signal write (~1.7B/run).
@@ -2405,8 +2447,13 @@ impl Simulator {
                 let __tid: usize = $id;
                 let __chg: u64 = $chg;
                 n_writes += 1;
-                if defer_mode && __chg != 0 {
-                    defer_changed.push(__tid);
+                if note_changes && __chg != 0 {
+                    if defer_mode {
+                        defer_changed.push(__tid);
+                    }
+                    if has_self_latch {
+                        self.self_latch.note_change(__tid);
+                    }
                 }
                 if __tid + 1 < dep_offsets.len() {
                     // SAFETY: `__tid + 1 < dep_offsets.len()` was just tested;
@@ -2846,6 +2893,13 @@ impl Simulator {
                     {
                         mux_skipped += 1;
                         continue;
+                    }
+                    if has_self_latch
+                        && let Some(latch) = &entries[eidx].cold.self_latch
+                        && self.self_latch_runs_twice(eidx, &latch.inputs)
+                    {
+                        triggered[eidx] = true;
+                        next_list.push(eidx);
                     }
                 }
                 evaluated_any = true;
@@ -3909,6 +3963,9 @@ impl Simulator {
         }
         self.leave_private_regs(caller_regs);
         self.fast_quiet_obs = false;
+        if has_self_latch && !defer_mode {
+            self.self_latch.end_settle();
+        }
         self.settling = false;
     }
 

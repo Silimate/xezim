@@ -5,8 +5,9 @@
 //! wider than 32 bits was dropped: the instance's output stayed undriven
 //! and the timing check was skipped. A literal that names no bit
 //! (`d[33'h1_0000_0002]` of a 4-bit `d`, `d[3'sb111]`) still leaves its
-//! check unbuilt. The UDP values are those of Icarus Verilog 13.0; the
-//! timing checks follow §31.3.
+//! check unbuilt. A signed literal names its negative label when the range
+//! has one (`n[4'sb1111]` of `logic [3:-4] n` is `n[-1]`). The UDP values
+//! are those of Icarus Verilog 13.0; the timing checks follow §31.3.
 
 use xezim::simulate;
 
@@ -80,4 +81,75 @@ endmodule
     .filter(|l| l.starts_with("T "))
     .collect();
     assert_eq!(got, ["T violating 1 1 1 0 0 1", "T clean 1 1 1 0 0 1"]);
+}
+
+/// A signed literal index names the negative label of its value when the
+/// range has one: `n[4'sb1111]` is `n[-1]` of `logic [3:-4] n`, and
+/// `n[64'shffff_ffff_ffff_fffc]` is `n[-4]`. The literal was read as an
+/// unsigned value past the range, and the instance or check was dropped.
+#[test]
+fn udp_terminals_indexed_by_negative_signed_literals() {
+    let got: Vec<String> = lines(
+        r#"
+primitive buf_u(output o, input a); table 0 : 0; 1 : 1; endtable endprimitive
+module top; logic [3:-4] n; logic [-1:-4] m; logic [0:-3] a; wire [3:0] o; wire [3:-4] q = 8'bzzzzzzzz;
+  buf_u u0(o[0], n[4'sb1111]); buf_u u1(o[1], n[64'shffff_ffff_ffff_fffc]); buf_u u2(o[2], m[3'sb100]); buf_u u3(o[3], a[40'shff_ffff_fffe]);
+  buf_u w0(q[2'sb11], n[3]); buf_u w1(q[64'shffff_ffff_ffff_fffd], n[2]);
+  initial begin for (int k = 0; k < 8; k++) begin n = k * 37; m = k * 5; a = k * 3; #1 $display("T %0d %b %b", k, o, q); end $finish; end
+endmodule
+"#,
+    )
+    .into_iter()
+    .filter(|l| l.starts_with("T "))
+    .collect();
+    assert_eq!(
+        got,
+        [
+            "T 0 0000 zzzz0z0z",
+            "T 1 1110 zzzz0z0z",
+            "T 2 1001 zzzz0z1z",
+            "T 3 0111 zzzz0z1z",
+            "T 4 0000 zzzz1z0z",
+            "T 5 1111 zzzz1z0z",
+            "T 6 1001 zzzz1z1z",
+            "T 7 0110 zzzz0z0z",
+        ]
+    );
+}
+
+#[test]
+fn timing_check_terminals_indexed_by_negative_signed_literals() {
+    let got: Vec<String> = lines(
+        r#"
+`timescale 1ns/1ps
+module top; logic ck = 0; logic [3:-4] d = 0; int c1 = 0, c2 = 0, c3 = 0; reg n1, n2, n3;
+  always @(n1) c1++; always @(n2) c2++; always @(n3) c3++;
+  specify
+    $setup(d[4'sb1111], posedge ck, 2, n1);
+    $hold(posedge ck, d[64'shffff_ffff_ffff_fffc], 2, n2);
+    $setup(d[4'sb1011], posedge ck, 2, n3);
+  endspecify
+  initial begin
+    #9 d = 8'b1111_1110; #1 ck = 1; #1 d = 8'b1111_1111; #4 ck = 0; #10;
+    $display("T violating %0d %0d %0d", c1, c2, c3);
+    #5 d = 8'b0000_0000; #10 ck = 1; #10 d = 8'b1111_1111; #5 ck = 0; #5;
+    $display("T clean %0d %0d %0d", c1, c2, c3);
+    $finish;
+  end
+endmodule
+"#,
+    )
+    .into_iter()
+    .filter(|l| l.starts_with("T ") || l.starts_with("** Error:"))
+    .map(|l| l.split(" violation in ").next().unwrap().to_string())
+    .collect();
+    assert_eq!(
+        got,
+        [
+            "** Error: $setup( d[4'sb1111]:9 ns, posedge ck:10 ns, 2 ns )",
+            "** Error: $hold( posedge ck:10 ns, d[64'shffff_ffff_ffff_fffc]:11 ns, 2 ns )",
+            "T violating 1 1 0",
+            "T clean 1 1 0",
+        ]
+    );
 }

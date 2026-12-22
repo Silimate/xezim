@@ -41,6 +41,10 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   bits with selects, concatenations and shifts. On a local wide enough
   that its doubled copy passes 64 bits it keeps the mask merge when neither
   side holds a z.
+* A run-time bit or part store into a 1-bit formal, local or result of an
+  inlined function writes its value (§11.5.1). The splice selected the
+  bits above the field, an empty range for a 1-bit vector, and the store
+  read 0.
 * A run-time index of 64 bits into a formal, local or result of an inlined
   function selects by its whole value (§11.5.1, §13.4). A name in the
   inlined body took the width of a module signal of that name before that

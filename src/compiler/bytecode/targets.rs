@@ -1849,12 +1849,18 @@ impl<'a> BytecodeCompiler<'a> {
         self.emit(Insn::Concat(twice, Box::new(vec![ext, ext])));
         let shifted = self.alloc_reg();
         self.emit(Insn::Shr(shifted, twice, pos));
-        let upper = self.alloc_reg();
-        self.emit(Insn::RangeSelectConst(upper, shifted, w - 1, fw));
         let field = self.alloc_reg();
         self.emit(Insn::MoveResize(field, vex, fw));
-        let placed = self.alloc_reg();
-        self.emit(Insn::Concat(placed, Box::new(vec![upper, field])));
+        // A field as wide as the rotated vector (a 1-bit local) is all of it.
+        let placed = if w > fw {
+            let upper = self.alloc_reg();
+            self.emit(Insn::RangeSelectConst(upper, shifted, w - 1, fw));
+            let placed = self.alloc_reg();
+            self.emit(Insn::Concat(placed, Box::new(vec![upper, field])));
+            placed
+        } else {
+            field
+        };
         // Rotate left by `pos`: the high `w` bits of `{placed, placed} << pos`.
         let twice2 = self.alloc_reg();
         self.emit(Insn::Concat(twice2, Box::new(vec![placed, placed])));

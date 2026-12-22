@@ -364,3 +364,115 @@ const ROWS_EXPECTED: &[&str] = &[
 fn rows_of_a_multidimensional_array_keep_their_entries() {
     assert_eq!(t_lines(ROWS_DESIGN), ROWS_EXPECTED);
 }
+
+/// §7.8.6: a whole-struct write whose integral key has an X or Z bit is
+/// ignored, and its right-hand side still evaluated: a copy, a pattern, a
+/// function result, a write below the element, through a handle, into a row
+/// and into a static property. These writes went to element 0, adding it or
+/// overwriting it. The expected lines follow §7.8.6: the reference simulator
+/// is two-state and writes element 0.
+const XZ_KEY_DESIGN: &str = r#"
+typedef struct { int a; int b; } s_t;
+typedef struct { int id; s_t in; s_t arr [2]; } o_t;
+class c;
+  s_t ea [logic [3:0]];
+  s_t aa [int][logic [3:0]];
+  static s_t st [logic [3:0]];
+endclass
+module top;
+  s_t w [logic [3:0]], w2 [logic [3:0]], w3 [logic [3:0]], w4 [logic [3:0]], w5 [integer];
+  o_t o [logic [3:0]], o2 [logic [3:0]];
+  c h; s_t v, r; int calls;
+  logic [3:0] xk = 'x, zk = 4'b0z01;
+  integer xi = 'x;
+  function automatic s_t mk(); s_t t; calls++; t.a = 9; t.b = 9; return t; endfunction
+  initial begin
+    v = '{1, 2}; h = new;
+    // a copy from a variable leaves the array, and its element 0, as they were
+    w[1].a = 1; w[0] = '{7, 7}; w[xk] = v;
+    $display("T|copy %0d %0d %0d", w.num(), w[0].a, w[0].b);
+    w2[1].a = 1; w2[xk] = '{3, 3};
+    $display("T|pat %0d", w2.num());
+    // the right-hand side is still evaluated
+    w3[1].a = 1; w3[xk] = mk();
+    $display("T|func %0d calls=%0d", w3.num(), calls);
+    w4[1].a = 1; w4[zk] = v;
+    $display("T|z %0d", w4.num());
+    w5[2] = v; w5[xi] = v;
+    $display("T|integer %0d", w5.num());
+    o[1].id = 1; o[xk].in = v;
+    $display("T|below %0d", o.num());
+    o2[1].id = 1; o2[xk].arr[1] = v;
+    $display("T|belowarr %0d", o2.num());
+    h.ea[1].a = 1; h.ea[xk] = v; h.ea[xk] = '{1, 1};
+    $display("T|class %0d", h.ea.num());
+    h.aa[1][2].a = 1; h.aa[1][xk] = v; h.aa[1][xk].a = 3;
+    $display("T|row %0d %0d", h.aa.num(), h.aa[1].num());
+    c::st[1].a = 1; c::st[xk] = v;
+    $display("T|static %0d", c::st.num());
+    foreach (w[k]) $display("T|key %0d %0d", k, w[k].a);
+  end
+endmodule
+"#;
+
+const XZ_KEY_EXPECTED: &[&str] = &[
+    "T|copy 2 7 7",
+    "T|pat 1",
+    "T|func 1 calls=1",
+    "T|z 1",
+    "T|integer 1",
+    "T|below 1",
+    "T|belowarr 1",
+    "T|class 1",
+    "T|row 1 1",
+    "T|static 1",
+    "T|key 0 7",
+    "T|key 1 1",
+];
+
+#[test]
+fn whole_struct_writes_with_an_x_or_z_key_are_ignored() {
+    assert_eq!(t_lines(XZ_KEY_DESIGN), XZ_KEY_EXPECTED);
+}
+
+/// §7.8.5: a struct written whole to an element of an array keyed by an
+/// unpacked struct is the entry of that key, which `exists`, `first` and
+/// `delete` find, and its members read back: a copy, a pattern, through a
+/// handle, and keys holding a string with a comma, a nested struct and a
+/// negative field. The write was keyed by the struct's value as one number.
+const STRUCT_KEY_DESIGN: &str = r#"
+typedef struct { int a; int b; } s_t; typedef struct { int x; int y; } uk_t; typedef struct { string n; int y; } nk_t;
+typedef struct { uk_t p; byte z; } nest_t;
+class c; s_t cu [uk_t]; endclass
+module top; s_t u [uk_t], u2 [uk_t]; s_t un [nk_t]; s_t nn [nest_t]; int pl [uk_t]; s_t v; uk_t k, k2, it; nk_t nk; nest_t ne; c h; int n;
+  initial begin v = '{5, 6}; h = new; k = '{1, 2}; k2 = '{3, 4}; pl[k] = 1; pl[k2] = 2; $display("T|pl %0d", pl.num());
+    u[k] = v; $display("T|u1 %0d %0d", u.num(), u.exists(k)); u[k].a = 7; $display("T|u2 %0d %0d", u.num(), u[k].b); u[k2] = '{8, 9}; $display("T|u3 %0d %0d %0d", u.num(), u.exists(k2), u[k2].a); foreach (u[i]) $write("T|u %0d,%0d=%0d\n", i.x, i.y, u[i].a);
+    u2[k].a = 1; u2[k] = v; u2[k2] = v; $display("T|w %0d %0d", u2.num(), u2.exists(k2)); n = u2.first(it); $display("T|first %0d %0d", it.x, it.y); u2.delete(k2); $display("T|del %0d", u2.num());
+    nk = '{"a,b", 2}; un[nk] = v; nk.y = 3; un[nk].a = 1; $display("T|un %0d %0d", un.num(), un.exists(nk)); h.cu[k] = v; h.cu[k].a = 1; h.cu[k2] = v; $display("T|cu %0d %0d", h.cu.num(), h.cu.exists(k2));
+    ne.p = k; ne.z = -3; nn[ne] = v; ne.z = 4; nn[ne].a = 2; ne.z = 7; nn[ne] = '{3, 4}; $display("T|nn %0d %0d", nn.num(), nn.exists(ne));
+    ne.z = -3; $display("T|neg %0d %0d %0d", nn.exists(ne), nn[ne].a, nn[ne].b); nn.delete(ne); $display("T|negdel %0d", nn.num());
+    $finish; end
+endmodule
+"#;
+
+const STRUCT_KEY_EXPECTED: &[&str] = &[
+    "T|pl 2",
+    "T|u1 1 1",
+    "T|u2 1 6",
+    "T|u3 2 1 8",
+    "T|u 1,2=7",
+    "T|u 3,4=8",
+    "T|w 2 1",
+    "T|first 1 2",
+    "T|del 1",
+    "T|un 2 1",
+    "T|cu 2 1",
+    "T|nn 3 1",
+    "T|neg 1 5 6",
+    "T|negdel 2",
+];
+
+#[test]
+fn whole_struct_writes_under_a_struct_key_are_its_entry() {
+    assert_eq!(t_lines(STRUCT_KEY_DESIGN), STRUCT_KEY_EXPECTED);
+}

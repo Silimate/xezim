@@ -787,13 +787,142 @@ impl Simulator {
 
     /// IEEE 1800-2023 §10.6.2: a constant bit- or part-select of a whole
     /// net or variable (`w[0]`, `w[7:6]`, `w[i +: 2]`), a member of a
-    /// packed struct (`w.a`, `u.o.hdr.v`), or a select of such a member
-    /// (`w.a[1]`): the storage's id, its base identifier expression, and the
+    /// packed struct (`w.a`, `u.o.hdr.v`), a select of such a member
+    /// (`w.a[1]`), or a select into more than one packed dimension
+    /// (`m[1]`, `m[1][2:1]`): the storage's id, its base expression, and the
     /// physical (lo bit, width) selected.
     pub(in crate::compiler::simulator) fn force_select_range(
         &mut self,
         lv: &Expression,
     ) -> Option<(usize, Expression, u32, u32)> {
+        if let Some(sel) = self.force_vector_select(lv) {
+            return Some(sel);
+        }
+        if matches!(
+            lv.kind,
+            ExprKind::Index { .. } | ExprKind::RangeSelect { .. }
+        ) {
+            return self
+                .force_member_dims_select(lv)
+                .or_else(|| self.force_packed_select(lv));
+        }
+        None
+    }
+
+    /// §10.6.2, §7.2.1, §7.4.5: a select into a packed struct member with
+    /// more than one packed dimension (`force s.p[1][2:1] = e`): the
+    /// storage's id, its base expression, and the (lo bit, width) selected,
+    /// from the member's declared dimensions.
+    fn force_member_dims_select(
+        &mut self,
+        lv: &Expression,
+    ) -> Option<(usize, Expression, u32, u32)> {
+        // The selects, from the member outwards.
+        let mut sels: Vec<&Expression> = Vec::new();
+        let mut cur = lv;
+        while let ExprKind::Index { expr, .. } | ExprKind::RangeSelect { expr, .. } = &cur.kind {
+            sels.push(cur);
+            cur = expr;
+        }
+        sels.reverse();
+        if !matches!(cur.kind, ExprKind::MemberAccess { .. } | ExprKind::Ident(_)) {
+            return None;
+        }
+        let (id, base, mlo, mw) = self.force_member_range(cur)?;
+        let key = self.flat_member_name(cur)?;
+        let dims = self.module.packed_full_dims.get(&key)?.clone();
+        if dims.len() < 2 || sels.is_empty() || sels.len() > dims.len() {
+            return None;
+        }
+        // Label `lab` of dimension `dim` within `w` bits: its (lo bit, width).
+        let slot = |dim: (i64, i64), w: u32, lab: i64| -> Option<(u32, u32)> {
+            let (l, r) = dim;
+            let count = u32::try_from(l.abs_diff(r) + 1).ok()?;
+            if w % count != 0 {
+                return None;
+            }
+            let ew = w / count;
+            let off = u32::try_from(lab - l.min(r)).ok()?;
+            if off >= count {
+                return None;
+            }
+            let k = if l >= r { off } else { count - 1 - off };
+            Some((k * ew, ew))
+        };
+        let (mut lo, mut w) = (0u32, mw);
+        for (k, sel) in sels.iter().enumerate() {
+            let (a, b) = match &sel.kind {
+                ExprKind::Index { index, .. } => {
+                    let i = self.eval_expr(index).to_i64()?;
+                    (i, i)
+                }
+                ExprKind::RangeSelect {
+                    kind, left, right, ..
+                } if k + 1 == sels.len() => {
+                    let l = self.eval_expr(left).to_i64()?;
+                    let r = self.eval_expr(right).to_i64()?;
+                    match kind {
+                        RangeKind::Constant => (l, r),
+                        RangeKind::IndexedUp if r > 0 => (l + r - 1, l),
+                        RangeKind::IndexedDown if r > 0 => (l, l - r + 1),
+                        _ => return None,
+                    }
+                }
+                _ => return None,
+            };
+            let (oa, ew) = slot(dims[k], w, a)?;
+            let (ob, _) = slot(dims[k], w, b)?;
+            lo += oa.min(ob);
+            w = oa.max(ob) - oa.min(ob) + ew;
+        }
+        Some((id, base, mlo + lo, w))
+    }
+
+    /// §10.6.2, §7.4.5: an element, a slice or a bit of a vector with more
+    /// than one packed dimension (`force m[1][2:1] = e`), of a packed struct
+    /// member that has them, or of an element of an unpacked array of such
+    /// vectors, on a net or a variable: the storage's id, the expression
+    /// that names the storage, and the (lo bit, width) the select covers, as
+    /// the declaration lays the dimensions out (ascending and offset ranges
+    /// included).
+    fn force_packed_select(&mut self, lv: &Expression) -> Option<(usize, Expression, u32, u32)> {
+        let access = self.declared_packed_access(lv)?;
+        if access.invalid
+            || access.unpacked != 0
+            || access.width == 0
+            || access.static_target.is_some()
+            || access.assoc_target.is_some()
+        {
+            return None;
+        }
+        let id = *self.signal_name_to_id.get(access.storage.as_str())?;
+        if is_packed_id(id)
+            || id >= self.signal_widths.len()
+            || !self.part_forceable(&access.storage, id)
+            || access.offset.checked_add(access.width)? > self.signal_widths[id]
+        {
+            return None;
+        }
+        // The storage's own expression: the select chain without the selects
+        // and members inside the storage.
+        let mut cur = lv;
+        loop {
+            cur = match &cur.kind {
+                ExprKind::Index { expr, .. }
+                | ExprKind::RangeSelect { expr, .. }
+                | ExprKind::MemberAccess { expr, .. }
+                | ExprKind::Paren(expr) => expr,
+                _ => return None,
+            };
+            if matches!(self.force_target(cur), Some((_, Some(t))) if t == id) {
+                return Some((id, cur.clone(), access.offset, access.width));
+            }
+        }
+    }
+
+    /// `force_select_range` for a vector with one packed dimension, a packed
+    /// struct member, and a select of either.
+    fn force_vector_select(&mut self, lv: &Expression) -> Option<(usize, Expression, u32, u32)> {
         if matches!(lv.kind, ExprKind::MemberAccess { .. } | ExprKind::Ident(_)) {
             return self.force_member_range(lv);
         }

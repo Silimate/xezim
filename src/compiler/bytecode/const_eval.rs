@@ -242,13 +242,20 @@ impl<'a> BytecodeCompiler<'a> {
             return None;
         }
         let pv = self.lookup_param_value(h)?;
-        let (_, layout) = self.packed_struct_layout_for_hier(h)?;
+        let (key, layout) = self.packed_struct_layout_for_hier(h)?;
         let f = layout.get(member)?;
         let (off, w) = (f.offset, f.width);
         if w == 0 || off.checked_add(w)? > pv.width {
             return None;
         }
-        Some(pv.range_select((off + w - 1) as usize, off as usize))
+        let mut v = pv.range_select((off + w - 1) as usize, off as usize);
+        // §7.2.1, §6.11.3: the member has its declared sign.
+        v.is_signed = self
+            .param_decl_types
+            .and_then(|t| t.get(&key).or_else(|| t.get(&h.path.last()?.name.name)))
+            .and_then(|dt| self.decl_member_signed(dt, member))
+            .unwrap_or(false);
+        Some(v)
     }
 
     /// `fold_const` as a signed 64-bit integer (x/z or too wide: None).
@@ -281,34 +288,48 @@ impl<'a> BytecodeCompiler<'a> {
         }
     }
 
-    /// §11.5.1, §11.6.1: the width of an indexed part-select, evaluated at
-    /// its own width as a bound is: `(2'd3 + 2'd3)` is 2. `None` unless it
-    /// folds to a value that fits `u32`.
-    pub(super) fn eval_const_width(&self, e: &Expression) -> Option<u32> {
+    /// §11.5.1, §11.6.1: a constant that nothing around it sizes: an index, a
+    /// bound or the width of a select, a replication count, the size of a
+    /// cast. It is evaluated at its own width as a bound is: `(2'd3 + 2'd3)`
+    /// is 2. `None` unless it folds to a value that fits `u32`.
+    pub(super) fn eval_const_self(&self, e: &Expression) -> Option<u32> {
         match self.fold_self_index(e) {
             Some(v) => u32::try_from(v).ok(),
             None => self.eval_const_expr(e),
         }
     }
 
-    /// `eval_const_bound` in 64-bit integers, for the operators and casts
-    /// that `fold_self_index` does not model.
+    /// §11.5.1, §11.6.1: a constant index, base or width of a select at its
+    /// own width, as `eval_const_bound` takes a bound; as `fold_const` has it
+    /// for what `fold_self_index` does not model. A constant folded from the
+    /// leaves up gives each operator its operands' width, so in
+    /// `(P + P) / 1` with a 3-bit `P` of 5 the sum was 2 instead of 10.
+    pub(super) fn fold_select_i64(&mut self, e: &Expression) -> Option<i64> {
+        match self.fold_self_index(e) {
+            Some(v) => i64::try_from(v).ok(),
+            None => self.fold_const_i64(e),
+        }
+    }
+
+    /// `eval_const_bound` in 64-bit integers, for an expression with a part
+    /// that `fold_self_index` does not model. Its other parts fold here too:
+    /// their own widths are not the whole expression's (§11.6.1).
     fn eval_const_bound_wide(&self, e: &Expression) -> Option<i64> {
         match &e.kind {
-            ExprKind::Paren(inner) => self.eval_const_bound(inner),
+            ExprKind::Paren(inner) => self.eval_const_bound_wide(inner),
             ExprKind::Unary {
                 op: UnaryOp::Minus,
                 operand,
-            } => Some(self.eval_const_bound(operand)?.wrapping_neg()),
+            } => Some(self.eval_const_bound_wide(operand)?.wrapping_neg()),
             ExprKind::Unary {
                 op: UnaryOp::Plus,
                 operand,
-            } => self.eval_const_bound(operand),
+            } => self.eval_const_bound_wide(operand),
             ExprKind::Binary { op, left, right }
                 if matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul) =>
             {
-                let l = self.eval_const_bound(left)?;
-                let r = self.eval_const_bound(right)?;
+                let l = self.eval_const_bound_wide(left)?;
+                let r = self.eval_const_bound_wide(right)?;
                 Some(match op {
                     BinaryOp::Add => l.wrapping_add(r),
                     BinaryOp::Sub => l.wrapping_sub(r),
@@ -337,11 +358,11 @@ impl<'a> BytecodeCompiler<'a> {
             // type cast. A bound that did not fold sized the target as 32
             // bits, so `assign a[unsigned'(63):0] = v` wrote half of `a`.
             ExprKind::SystemCall { name, args } if name == "$unsigned" && args.len() == 1 => {
-                self.eval_const_bound(&args[0]).filter(|&v| v >= 0)
+                self.eval_const_bound_wide(&args[0]).filter(|&v| v >= 0)
             }
             ExprKind::SystemCall { name, args } if name == "$__xz_type_cast" && args.len() == 2 => {
                 let bits = cast_target_int_bits(&args[0])?;
-                let v = self.eval_const_bound(&args[1])?;
+                let v = self.eval_const_bound_wide(&args[1])?;
                 (v >= 0 && (bits >= 64 || v < (1i64 << (bits - 1)))).then_some(v)
             }
             _ => self.eval_const_expr(e).map(|v| v as i64),
@@ -385,6 +406,9 @@ impl<'a> BytecodeCompiler<'a> {
             ExprKind::Ident(h) => self
                 .lookup_param_value(h)
                 .or_else(|| self.const_param_member_path(h))?,
+            ExprKind::MemberAccess { expr, member } => {
+                self.const_param_member(expr, &member.name)?
+            }
             _ => return None,
         };
         if v.has_xz() || v.is_real || v.is_fill || v.width == 0 || v.width > 64 {
@@ -397,7 +421,7 @@ impl<'a> BytecodeCompiler<'a> {
     /// constant index expression `fold_self_index` evaluates.
     fn self_index_type(&self, e: &Expression) -> Option<(u32, bool)> {
         let t = match &e.kind {
-            ExprKind::Number(_) | ExprKind::Ident(_) => {
+            ExprKind::Number(_) | ExprKind::Ident(_) | ExprKind::MemberAccess { .. } => {
                 let (_, w, s) = self.self_index_leaf(e)?;
                 (w, s)
             }
@@ -414,13 +438,16 @@ impl<'a> BytecodeCompiler<'a> {
                 | BinaryOp::Mod
                 | BinaryOp::BitAnd
                 | BinaryOp::BitOr
-                | BinaryOp::BitXor => {
+                | BinaryOp::BitXor
+                | BinaryOp::BitXnor => {
                     let (lw, ls) = self.self_index_type(left)?;
                     let (rw, rs) = self.self_index_type(right)?;
                     (lw.max(rw), ls && rs)
                 }
-                // The shift amount is self-determined (§11.4.10).
-                BinaryOp::ShiftLeft
+                // The shift amount and the exponent are self-determined
+                // (§11.4.10, §11.6.1).
+                BinaryOp::Power
+                | BinaryOp::ShiftLeft
                 | BinaryOp::ShiftRight
                 | BinaryOp::ArithShiftLeft
                 | BinaryOp::ArithShiftRight => {
@@ -444,8 +471,16 @@ impl<'a> BytecodeCompiler<'a> {
                 }
                 _ => return None,
             },
+            // §11.4.9: a reduction gives one unsigned bit, as `!` does.
             ExprKind::Unary {
-                op: UnaryOp::LogNot,
+                op:
+                    UnaryOp::LogNot
+                    | UnaryOp::BitAnd
+                    | UnaryOp::BitNand
+                    | UnaryOp::BitOr
+                    | UnaryOp::BitNor
+                    | UnaryOp::BitXor
+                    | UnaryOp::BitXnor,
                 operand,
             } => {
                 self.self_index_type(operand)?;
@@ -471,8 +506,18 @@ impl<'a> BytecodeCompiler<'a> {
             ExprKind::SystemCall { name, args } if args.len() == 1 => match name.as_str() {
                 "$clog2" => (32, true),
                 "$signed" | "$unsigned" => (self.self_index_type(&args[0])?.0, name == "$signed"),
+                _ if Self::is_int_query(name) => (32, true),
                 _ => return None,
             },
+            ExprKind::SystemCall { name, .. } if Self::is_int_query(name) => (32, true),
+            ExprKind::SystemCall { name, args } if name == "$__xz_type_cast" && args.len() == 2 => {
+                self.self_index_type(&args[1])?;
+                let ExprKind::TypeLiteral(dt) = &args[0].kind else {
+                    return None;
+                };
+                let signed = crate::compiler::elaborate::is_type_signed(dt);
+                (cast_target_int_bits(&args[0])?, signed)
+            }
             _ => return None,
         };
         (t.0 > 0 && t.0 <= 64).then_some(t)
@@ -496,7 +541,7 @@ impl<'a> BytecodeCompiler<'a> {
             Some((self.self_index_value(x, xw, xs)?, xw))
         };
         Some(match &e.kind {
-            ExprKind::Number(_) | ExprKind::Ident(_) => {
+            ExprKind::Number(_) | ExprKind::Ident(_) | ExprKind::MemberAccess { .. } => {
                 let (bits, lw, _) = self.self_index_leaf(e)?;
                 let v = i128::from(bits);
                 // Signed only when the whole expression is (§11.8.1).
@@ -511,6 +556,28 @@ impl<'a> BytecodeCompiler<'a> {
                 op: UnaryOp::LogNot,
                 operand,
             } => i128::from(own(operand)?.0 == 0),
+            ExprKind::Unary {
+                op:
+                    op @ (UnaryOp::BitAnd
+                    | UnaryOp::BitNand
+                    | UnaryOp::BitOr
+                    | UnaryOp::BitNor
+                    | UnaryOp::BitXor
+                    | UnaryOp::BitXnor),
+                operand,
+            } => {
+                let (v, xw) = own(operand)?;
+                let all = (1i128 << xw) - 1;
+                let bits = v & all;
+                i128::from(match op {
+                    UnaryOp::BitAnd => bits == all,
+                    UnaryOp::BitNand => bits != all,
+                    UnaryOp::BitOr => bits != 0,
+                    UnaryOp::BitNor => bits == 0,
+                    UnaryOp::BitXor => bits.count_ones() % 2 == 1,
+                    _ => bits.count_ones() % 2 == 0,
+                })
+            }
             ExprKind::Unary { op, operand } => {
                 let v = self.self_index_value(operand, w, signed)?;
                 match op {
@@ -561,6 +628,22 @@ impl<'a> BytecodeCompiler<'a> {
             ExprKind::Binary { op, left, right } => {
                 let l = self.self_index_value(left, w, signed)?;
                 match op {
+                    // §11.4.3: a negative exponent is left to the run time.
+                    BinaryOp::Power => {
+                        let (mut n, _) = own(right)?;
+                        if n < 0 {
+                            return None;
+                        }
+                        let (mut base, mut power) = (l & mask, 1i128);
+                        while n > 0 {
+                            if n & 1 == 1 {
+                                power = Self::mul_mod_bits(power, base, w);
+                            }
+                            base = Self::mul_mod_bits(base, base, w);
+                            n >>= 1;
+                        }
+                        fit(power)
+                    }
                     BinaryOp::ShiftLeft
                     | BinaryOp::ShiftRight
                     | BinaryOp::ArithShiftLeft
@@ -594,6 +677,7 @@ impl<'a> BytecodeCompiler<'a> {
                             BinaryOp::BitAnd => fit(l & r),
                             BinaryOp::BitOr => fit(l | r),
                             BinaryOp::BitXor => fit(l ^ r),
+                            BinaryOp::BitXnor => fit(!(l ^ r)),
                             _ => return None,
                         }
                     }
@@ -621,6 +705,22 @@ impl<'a> BytecodeCompiler<'a> {
             }
             ExprKind::SystemCall { name, args } => match name.as_str() {
                 "$clog2" => fit(i128::from(self.fold_clog2(&args[0])?)),
+                _ if Self::is_int_query(name) => return None,
+                // §6.24.1: the value a variable of the type holds once the
+                // operand is assigned to it, so the operand is evaluated at
+                // the wider of the two (§10.7).
+                "$__xz_type_cast" => {
+                    let (tw, ts) = self.self_index_type(e)?;
+                    let (xw, xs) = self.self_index_type(&args[1])?;
+                    let v = self.self_index_value(&args[1], tw.max(xw), xs)?;
+                    let bits = v & ((1i128 << tw) - 1);
+                    // Signed only when the whole expression is (§11.8.1).
+                    if ts && signed && (bits >> (tw - 1)) & 1 == 1 {
+                        fit(bits - (1i128 << tw))
+                    } else {
+                        fit(bits)
+                    }
+                }
                 _ => {
                     let (v, aw) = own(&args[0])?;
                     let bits = v & ((1i128 << aw) - 1);
@@ -633,6 +733,31 @@ impl<'a> BytecodeCompiler<'a> {
             },
             _ => return None,
         })
+    }
+
+    /// §20.6.2, §20.7, §20.9: a system function that returns an `int`. Only
+    /// its type is known here, which is enough where its value isn't used:
+    /// in the arm that a constant condition does not select.
+    fn is_int_query(name: &str) -> bool {
+        matches!(
+            name,
+            "$bits"
+                | "$size"
+                | "$left"
+                | "$right"
+                | "$low"
+                | "$high"
+                | "$increment"
+                | "$dimensions"
+                | "$unpacked_dimensions"
+                | "$countones"
+                | "$countbits"
+        )
+    }
+
+    /// The low `w` (at most 64) bits of `a * b`, both within `w` bits.
+    fn mul_mod_bits(a: i128, b: i128, w: u32) -> i128 {
+        ((a as u128).wrapping_mul(b as u128) & ((1u128 << w) - 1)) as i128
     }
 
     /// §20.8.1: the operand of a `$clog2` that folds, as the unsigned value
@@ -695,8 +820,25 @@ impl<'a> BytecodeCompiler<'a> {
             // producing wrong results for `|(a[N-1:0] & b[N-1:0])`-shape
             // expressions. (Bug seen on c910 axi_fifo pop_req.)
             ExprKind::Binary { op, left, right } => {
-                // §11.8.1: relational operands determine their signedness
-                // and width among themselves, even in a select.
+                // §11.8.1: the operands of a comparison take their common
+                // width and sign among themselves, and those of `&&` and
+                // `||` their own, whatever is around them.
+                if matches!(
+                    op,
+                    BinaryOp::Eq
+                        | BinaryOp::Neq
+                        | BinaryOp::CaseEq
+                        | BinaryOp::CaseNeq
+                        | BinaryOp::Lt
+                        | BinaryOp::Leq
+                        | BinaryOp::Gt
+                        | BinaryOp::Geq
+                        | BinaryOp::LogAnd
+                        | BinaryOp::LogOr
+                ) && let Some(v) = self.fold_self_index(e)
+                {
+                    return u32::try_from(v).ok();
+                }
                 if matches!(op, BinaryOp::Lt | BinaryOp::Leq | BinaryOp::Gt | BinaryOp::Geq) {
                     let mut bindings = HashMap::default();
                     self.bind_relational_constants(e, &mut bindings)?;
@@ -818,8 +960,12 @@ impl<'a> BytecodeCompiler<'a> {
                 then_expr,
                 else_expr,
             } => {
-                let c = self.eval_const_expr(condition)?;
-                if c != 0 {
+                // §11.4.11: the condition is self-determined.
+                let c = match self.fold_self_index(condition) {
+                    Some(v) => v != 0,
+                    None => self.eval_const_expr(condition)? != 0,
+                };
+                if c {
                     self.eval_const_expr(then_expr)
                 } else {
                     self.eval_const_expr(else_expr)

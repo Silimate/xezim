@@ -180,7 +180,7 @@ impl<'a> BytecodeCompiler<'a> {
             if elem_w == 0 {
                 return None;
             }
-            if let Some(k) = self.fold_const_i64(index) {
+            if let Some(k) = self.fold_select_i64(index) {
                 let lsb = Self::packed_elem_lsb(Some(dims[level]), k, elem_w);
                 if lsb < 0 {
                     return None;
@@ -271,12 +271,11 @@ impl<'a> BytecodeCompiler<'a> {
                 }
                 RangeKind::IndexedUp | RangeKind::IndexedDown => {
                     let w = self
-                        .fold_const(right)
-                        .and_then(|v| v.to_u64())
-                        .filter(|&w| w > 0 && w <= count as u64)?;
+                        .fold_select_i64(right)
+                        .filter(|&w| w > 0 && w <= count)? as u64;
                     // On an ascending dimension `+:` runs down the slots.
                     let up = (*kind == RangeKind::IndexedUp) != Self::dim_is_ascending(Some(dim));
-                    if let Some(b) = self.fold_const_i64(left) {
+                    if let Some(b) = self.fold_select_i64(left) {
                         let first = Self::label_to_phys(dim, b);
                         let low = if up { first } else { first - (w as i64 - 1) };
                         let high = low.checked_add(w as i64 - 1)?;
@@ -374,7 +373,7 @@ impl<'a> BytecodeCompiler<'a> {
 
     /// Bounds implied by an unsigned width or a constant-count loop.
     fn packed_index_bounds(&mut self, expr: &Expression) -> Option<(i64, i64)> {
-        if let Some(index) = self.fold_const_i64(expr) {
+        if let Some(index) = self.fold_select_i64(expr) {
             return Some((index, index));
         }
         if let ExprKind::Ident(h) = &expr.kind
@@ -1105,7 +1104,7 @@ impl<'a> BytecodeCompiler<'a> {
                                 }
                             }
                             RangeKind::IndexedUp | RangeKind::IndexedDown => {
-                                let width = match self.eval_const_width(right) {
+                                let width = match self.eval_const_self(right) {
                                     Some(w) if w > 0 => w,
                                     _ => {
                                         self.bail("nba_range_width_nonconst");
@@ -1178,7 +1177,7 @@ impl<'a> BytecodeCompiler<'a> {
                             }
                         }
                         RangeKind::IndexedUp | RangeKind::IndexedDown => {
-                            let width = match self.eval_const_width(right) {
+                            let width = match self.eval_const_self(right) {
                                 Some(w) if w > 0 => w,
                                 _ => {
                                     self.bail("nba_range_width_nonconst");
@@ -1255,8 +1254,8 @@ impl<'a> BytecodeCompiler<'a> {
                                     RangeKind::IndexedUp | RangeKind::IndexedDown => {
                                         let base = self.compile_expr(left, 0);
                                         let w = self
-                                            .fold_const(right)
-                                            .and_then(|v| v.to_u64())
+                                            .fold_select_i64(right)
+                                            .and_then(|w| u64::try_from(w).ok())
                                             .filter(|&w| w > 0);
                                         match (base, w) {
                                             (Some(b), Some(w)) => {
@@ -1592,12 +1591,12 @@ impl<'a> BytecodeCompiler<'a> {
         }
         // (constant lsb, or dynamic lsb register) and the field width.
         let (lo_const, lo_expr, fw): (Option<i64>, Option<&Expression>, i64) = match sel {
-            Sel::Bit(ix) => match self.fold_const_i64(ix) {
+            Sel::Bit(ix) => match self.fold_select_i64(ix) {
                 Some(c) => (Some(c), None, 1),
                 None => (None, Some(ix), 1),
             },
             Sel::Range(RangeKind::Constant, l, r) => {
-                let (Some(l), Some(r)) = (self.fold_const_i64(l), self.fold_const_i64(r)) else {
+                let (Some(l), Some(r)) = (self.fold_select_i64(l), self.fold_select_i64(r)) else {
                     return None;
                 };
                 if l < r {
@@ -1607,8 +1606,8 @@ impl<'a> BytecodeCompiler<'a> {
                 (Some(r), None, l - r + 1)
             }
             Sel::Range(kind, b, w) => {
-                let w = self.fold_const_i64(w).filter(|&w| w > 0)?;
-                match (kind, self.fold_const_i64(b)) {
+                let w = self.fold_select_i64(w).filter(|&w| w > 0)?;
+                match (kind, self.fold_select_i64(b)) {
                     (RangeKind::IndexedUp, Some(c)) => (Some(c), None, w),
                     (RangeKind::IndexedDown, Some(c)) => (Some(c - w + 1), None, w),
                     (RangeKind::IndexedUp, None) => (None, Some(b), w),
@@ -2171,8 +2170,8 @@ impl<'a> BytecodeCompiler<'a> {
             if let ExprKind::Ident(h) = &expr.kind {
                 if h.root.is_none() && h.path.len() == 1 && h.path[0].selects.is_empty() {
                     if let Some(&bank) = self.local_array_regs.get(&h.path[0].name.name) {
-                        if let Some(iv) = self.fold_const(index).and_then(|v| v.to_u64()) {
-                            let slot = (iv as i64) - bank.lo;
+                        if let Some(iv) = self.fold_select_i64(index) {
+                            let slot = iv - bank.lo;
                             if slot < 0 || slot as usize >= bank.len {
                                 self.bail("local_array_oob");
                                 return false;
@@ -2676,7 +2675,7 @@ impl<'a> BytecodeCompiler<'a> {
                                 }
                             }
                             RangeKind::IndexedUp | RangeKind::IndexedDown => {
-                                let width = match self.eval_const_width(right) {
+                                let width = match self.eval_const_self(right) {
                                     Some(w) if w > 0 => w,
                                     _ => {
                                         self.bail("blocking_range_width_nonconst");
@@ -2690,8 +2689,7 @@ impl<'a> BytecodeCompiler<'a> {
                                 // the read arm): a ranged store instead of a
                                 // register-computed one.
                                 if self.packed_elem_width_of(hier).filter(|&w| w > 1).is_none() {
-                                    if let Some(c) = self.fold_const(left).and_then(|v| v.to_i64())
-                                    {
+                                    if let Some(c) = self.fold_select_i64(left) {
                                         let (mut l, mut r) = if *kind == RangeKind::IndexedUp {
                                             (c + width as i64 - 1, c)
                                         } else {
@@ -2803,7 +2801,7 @@ impl<'a> BytecodeCompiler<'a> {
                             }
                         }
                         RangeKind::IndexedUp | RangeKind::IndexedDown => {
-                            let width = match self.eval_const_width(right) {
+                            let width = match self.eval_const_self(right) {
                                 Some(w) if w > 0 => w,
                                 _ => {
                                     self.bail("blocking_range_width_nonconst");
@@ -2864,7 +2862,7 @@ impl<'a> BytecodeCompiler<'a> {
                             .zip(self.eval_const_bound(right))
                             .filter(|(l, r)| l >= r),
                         RangeKind::IndexedUp | RangeKind::IndexedDown => {
-                            let w = self.eval_const_width(right).filter(|&w| w > 0);
+                            let w = self.eval_const_self(right).filter(|&w| w > 0);
                             self.eval_const_bound(left).zip(w).map(|(b, w)| {
                                 if *kind == RangeKind::IndexedUp {
                                     (b + w as i64 - 1, b)
@@ -2913,7 +2911,7 @@ impl<'a> BytecodeCompiler<'a> {
                                         _ => None,
                                     }
                                 } else {
-                                    match self.eval_const_width(right) {
+                                    match self.eval_const_self(right) {
                                         Some(width) if width > 0 => {
                                             match self.compile_expr(left, 0) {
                                                 Some(base) if width == 1 => Some((base, base)),

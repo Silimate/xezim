@@ -122,8 +122,17 @@ impl<'a> BytecodeCompiler<'a> {
             return false;
         }
         let default = self.type_default_value(data_type, elem_w);
-        // §6.11.1: the elements of a 2-state type keep no x or z
-        // (`compile_local_array_write`).
+        // §6.11.1, §7.4: each element holds a value of the element type, as a
+        // formal array's elements do: an integral one keeps its sign and a
+        // 2-state one no x or z (`compile_local_array_write`). Without its
+        // kind a `byte` element read back unsigned. A 2-state packed array or
+        // struct element, which has no kind, drops x and z the same way.
+        let elem_kind = if is_real {
+            None
+        } else {
+            self.local_kind_of(data_type, None)
+                .filter(|k| matches!(k, LocalKind::Int { .. }))
+        };
         let two_state = !is_real
             && self.typedef_types.is_some_and(|types| {
                 crate::compiler::elaborate::is_type_two_state_resolved(data_type, types)
@@ -132,10 +141,19 @@ impl<'a> BytecodeCompiler<'a> {
         for _ in 0..count {
             let r = self.alloc_reg();
             self.emit(Insn::LoadConst(r, Box::new(default.clone())));
-            if two_state {
-                self.two_state_packed_locals.insert(r);
-            } else {
-                self.two_state_packed_locals.remove(&r);
+            match elem_kind {
+                Some(kind) => {
+                    self.local_kinds.insert(r, kind);
+                    self.two_state_packed_locals.remove(&r);
+                }
+                None => {
+                    self.local_kinds.remove(&r);
+                    if two_state {
+                        self.two_state_packed_locals.insert(r);
+                    } else {
+                        self.two_state_packed_locals.remove(&r);
+                    }
+                }
             }
             regs.push(r);
         }
@@ -146,7 +164,10 @@ impl<'a> BytecodeCompiler<'a> {
                 lo,
                 elem_w,
                 is_real,
-                elem_signed: None,
+                elem_signed: match elem_kind {
+                    Some(LocalKind::Int { signed, .. }) => Some(signed),
+                    _ => None,
+                },
             },
         );
         true
@@ -254,20 +275,15 @@ impl<'a> BytecodeCompiler<'a> {
         let out = self.alloc_reg();
         let default = if ab.is_real {
             Value::from_f64(0.0)
-        } else if ab
-            .regs
-            .first()
-            .and_then(|r| self.local_kinds.get(r))
-            .is_some_and(|k| {
-                matches!(
-                    k,
-                    LocalKind::Int {
-                        two_state: true,
-                        ..
-                    }
-                )
-            })
-        {
+        } else if ab.regs.first().is_some_and(|r| {
+            matches!(
+                self.local_kinds.get(r),
+                Some(LocalKind::Int {
+                    two_state: true,
+                    ..
+                })
+            ) || self.two_state_packed_locals.contains(r)
+        }) {
             let mut z = Value::zero(ab.elem_w);
             z.is_signed = ab.elem_signed.unwrap_or(false);
             z

@@ -297,6 +297,7 @@ thread_local! {}
 // §11.5.1, §6.3.1, §11.6.1: element stores into packed locals keep z and fill only their element.
 // §6.11.1, §7.2.1: 2-state packed arrays and structs of compiled functions drop x and z.
 // §6.11.1, §13.4.1: 2-state results and local array elements drop x and z.
+// §7.4, §7.4.6: local array elements keep their sign; a 2-state one reads 0 out of range.
 const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_31e8;
 
 /// Rows of `Simulator::elem_struct_memo`: object class -> member -> (the
@@ -746,6 +747,7 @@ macro_rules! write_sig {
 // §11.5.1, §6.3.1, §11.6.1: element stores into packed locals keep z and fill only their element.
 // §6.11.1, §7.2.1: 2-state packed arrays and structs of compiled functions drop x and z.
 // §6.11.1, §13.4.1: 2-state results and local array elements drop x and z.
+// §7.4, §7.4.6: local array elements keep their sign; a 2-state one reads 0 out of range.
 const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMB138";
 
 // Register the actual names written to each table, including dynamically

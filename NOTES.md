@@ -46,6 +46,12 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* An element of a compiled function's local array keeps the sign of its
+  type: `byte a [2]; int c; a[1] = 8'h81; c = a[1];` gives -127, not 129,
+  and so does a read at a run-time index, in `foreach`, in a comparison or
+  through `>>>` (§7.4, §11.8.1). A read at an x or out-of-range index of a
+  2-state element gives 0 (§7.4.6), where it gave x for `int` and a
+  2-state packed struct.
 * The result of a compiled function of a 2-state packed array or struct
   type (`function bit [1:0][7:0] f`), and an element of a local array of a
   2-state type (`bit [7:0] ba [4]`), hold no x or z: storing x or z bits

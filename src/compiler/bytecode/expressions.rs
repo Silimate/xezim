@@ -2000,6 +2000,12 @@ impl<'a> BytecodeCompiler<'a> {
                         let idx = self.widen_part_select_base(index, idx);
                         self.emit_packed_slot_index(Some(d), idx)
                     },
+                    // §11.5.1: a narrow signed index keeps its sign, so a
+                    // negative one names no bit: `v[s]` with a 6-bit `s` of
+                    // -29 read bit 35, not x.
+                    None if self.expr_signedness(index) == Some(true) => {
+                        self.widen_part_select_base(index, idx)
+                    }
                     None => idx,
                 };
                 let dest = self.alloc_reg();

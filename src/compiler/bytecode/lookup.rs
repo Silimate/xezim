@@ -185,7 +185,8 @@ impl<'a> BytecodeCompiler<'a> {
     /// interpreter's `resolve_hier_name` order): its qualified key. Inside
     /// an inlined callee P is the callee's package, also when the caller is
     /// module code, and a callee declared outside a package resolves as
-    /// before.
+    /// before. Module code has no package of its own: there only the inlined
+    /// body of a package's subroutine resolves in that package.
     pub(super) fn own_pkg_key(&self, hier: &HierarchicalIdentifier) -> Option<String> {
         let (pkg, params) = self.own_pkg_scope()?;
         let [seg] = hier.path.as_slice() else {
@@ -248,10 +249,9 @@ impl<'a> BytecodeCompiler<'a> {
     }
 
     /// §26.3: the package that declares the subroutine `name` being inlined
-    /// (`None` for a subroutine declared outside a package): `P` of a
-    /// `P::name` call, else the package whose `P::name` entry is this very
-    /// declaration (a bare call in package code). A bare call in module code
-    /// outside any package callee keeps `None`.
+    /// (`None` for a subroutine declared outside a package, or one whose
+    /// body two packages' entries hold): `P` of a `P::name` call, else the
+    /// one package whose `P::name` entry is this very declaration.
     pub(super) fn inlined_callee_pkg(
         &self,
         name: &str,
@@ -261,22 +261,56 @@ impl<'a> BytecodeCompiler<'a> {
         if let Some((pkg, _)) = name.rsplit_once("::") {
             return Some(pkg.to_string());
         }
-        if self.method_pkg.is_none() && !self.inline_pkg_stack.iter().any(Option::is_some) {
-            return None;
+        match self.subr_pkg_owners(name, span, task).as_slice() {
+            [pkg] => Some(pkg.clone()),
+            _ => None,
         }
+    }
+
+    /// §26.3: every package whose `P::name` entry is the declaration of
+    /// `name` at `span` (an imported subroutine's body, or one an `export`
+    /// also re-registers), sorted.
+    pub(super) fn subr_pkg_owners(
+        &self,
+        name: &str,
+        span: crate::ast::Span,
+        task: bool,
+    ) -> Vec<String> {
         let suffix = format!("::{name}");
         let owner = |k: &String| k.strip_suffix(suffix.as_str()).map(str::to_string);
-        if task {
-            let t = self.tasks?;
-            t.iter()
-                .find(|(k, td)| k.ends_with(suffix.as_str()) && td.span == span)
-                .and_then(|(k, _)| owner(k))
+        let mut owners: Vec<String> = if task {
+            self.tasks
+                .into_iter()
+                .flatten()
+                .filter(|(k, td)| {
+                    td.span == span && td.name.name.name == name && owner(k).is_some()
+                })
+                .filter_map(|(k, _)| owner(k))
+                .collect()
         } else {
-            let f = self.functions?;
-            f.iter()
-                .find(|(k, fd)| k.ends_with(suffix.as_str()) && fd.span == span)
-                .and_then(|(k, _)| owner(k))
+            self.functions
+                .into_iter()
+                .flatten()
+                .filter(|(k, fd)| {
+                    fd.span == span && fd.name.name.name == name && owner(k).is_some()
+                })
+                .filter_map(|(k, _)| owner(k))
+                .collect()
+        };
+        owners.sort();
+        owners.dedup();
+        owners
+    }
+
+    /// `subr_pkg_owners` of the function or task inlined under `key`.
+    pub(super) fn callee_pkg_owners(&self, key: &str) -> Vec<String> {
+        if let Some(fd) = self.functions.and_then(|f| f.get(key)) {
+            return self.subr_pkg_owners(key, fd.span, false);
         }
+        if let Some(td) = self.tasks.and_then(|t| t.get(key)) {
+            return self.subr_pkg_owners(key, td.span, true);
+        }
+        Vec::new()
     }
 
     /// §26.3: the package whose names a bare name in the code being
@@ -302,6 +336,52 @@ impl<'a> BytecodeCompiler<'a> {
         let (_, params) = self.own_pkg_scope()?;
         let value = params.get(key.as_str())?;
         Some((key, value))
+    }
+
+    /// §26.3: in module code, inside the inlined body of package P's
+    /// subroutine, a bare name that is not P's parameter and that would read
+    /// one of the calling module's variables. A package's code cannot name
+    /// those: the name is P's own variable, which an import can make one
+    /// with the module's, or something this compiler does not resolve here
+    /// (a name P imports, a `$unit` one). The read stays on the interpreter.
+    /// Only inside an instance, whose variables carry its scope.
+    pub(super) fn pkg_body_reads_module_name(&self, e: &Expression) -> bool {
+        if self.method_pkg.is_some() || !matches!(self.inline_pkg_stack.last(), Some(Some(_))) {
+            return false;
+        }
+        let mut root = e;
+        loop {
+            match &root.kind {
+                ExprKind::Index { expr, .. } => root = expr,
+                ExprKind::RangeSelect(__z) => root = &__z.expr,
+                ExprKind::MemberAccess(__z) => root = &__z.expr,
+                _ => break,
+            }
+        }
+        let ExprKind::Ident(h) = &root.kind else {
+            return false;
+        };
+        let [seg] = h.path.as_slice() else {
+            return false;
+        };
+        let n = seg.name.name.as_str();
+        if h.root.is_some()
+            || n.contains("::")
+            || n.contains('.')
+            || self.local_var_regs.contains_key(n)
+            || self.local_array_regs.contains_key(n)
+            || self.local_coll_names.contains(n)
+            || self.local_const_vars.contains_key(n)
+            || self.for_loop_var_ids.contains_key(n)
+            || self.own_pkg_key(h).is_some()
+        {
+            return false;
+        }
+        // A top-level module's variables sit under their bare names, as
+        // hoisted package variables do, so only an instance's are told apart.
+        self.scope_hint.as_deref().is_some_and(|scope| {
+            with_dotted(scope, n, |k| self.signal_name_to_id.get(k).copied()).is_some()
+        })
     }
 
     /// `e` with its root spelled `P::name` when `own_pkg_key` answers it, so

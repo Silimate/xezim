@@ -272,7 +272,10 @@ impl<'a> BytecodeCompiler<'a> {
     /// itself, or one met inside an inlined callee of unknown package,
     /// returns `None` so the body stays on the interpreter, which resolves it
     /// at run time. Uncontested names and every other compile mode keep the
-    /// bare key.
+    /// bare key. In module code the inlined body of a package subroutine
+    /// reached by its bare (imported) name resolves the same way, in the
+    /// package whose `P::name` entry is that very body
+    /// (`bare_callee_pkg_name`).
     pub(super) fn scoped_callee_name(&self, bare: String) -> Option<String> {
         if bare.contains("::") {
             return Some(bare);
@@ -288,7 +291,7 @@ impl<'a> BytecodeCompiler<'a> {
             .and_then(|c| c.strip_prefix("__free_fn__"))
             .filter(|p| self.free_function_mode && !p.is_empty());
         let Some(pkg) = inlined_pkg.or(free_fn_pkg) else {
-            return Some(bare);
+            return self.bare_callee_pkg_name(bare);
         };
         let Some(f) = self.functions else {
             return Some(bare);
@@ -302,6 +305,57 @@ impl<'a> BytecodeCompiler<'a> {
         }
         let qualified = format!("{pkg}{suffix}");
         f.contains_key(&qualified).then_some(qualified)
+    }
+
+    /// §26.3: `scoped_callee_name` in module code inside the inlined body of
+    /// a subroutine called by its bare name. When that body is one
+    /// package's (`inline_pkg_stack`), a name the package declares names its
+    /// declaration: the bare key when it holds that very body, else
+    /// `P::name`. A name the package does not declare keeps the bare key
+    /// only when every `X::name` entry is the bare key's own body (the one
+    /// declaration there is); otherwise, or when the body's package is not
+    /// known (two packages hold it, as an `export` makes), a contested name
+    /// returns `None` and the call stays on the interpreter.
+    fn bare_callee_pkg_name(&self, bare: String) -> Option<String> {
+        let Some(callee) = self.inlining_stack.last() else {
+            return Some(bare);
+        };
+        if self.method_mode || callee.contains("::") || callee.contains('.') {
+            return Some(bare);
+        }
+        let Some(f) = self.functions else {
+            return Some(bare);
+        };
+        let suffix = format!("::{bare}");
+        let entries: Vec<&FunctionDeclaration> = f
+            .iter()
+            .filter(|(k, _)| k.ends_with(suffix.as_str()))
+            .map(|(_, fd)| fd)
+            .collect();
+        if entries.is_empty() {
+            return Some(bare);
+        }
+        let same = |a: &FunctionDeclaration, b: &FunctionDeclaration| {
+            a.span == b.span && a.name.name.name == b.name.name.name
+        };
+        let bare_fd = f.get(&bare);
+        match self.inline_pkg_stack.last() {
+            Some(Some(pkg)) => {
+                let qualified = format!("{pkg}{suffix}");
+                if let Some(own) = f.get(&qualified) {
+                    return Some(if bare_fd.is_some_and(|b| same(b, own)) {
+                        bare
+                    } else {
+                        qualified
+                    });
+                }
+                let b = bare_fd?;
+                entries.iter().all(|e| same(e, b)).then_some(bare)
+            }
+            // Outside a package: the body resolves in the calling module.
+            Some(None) if self.callee_pkg_owners(callee).is_empty() => Some(bare),
+            _ => None,
+        }
     }
 
     /// §26.3: the function-table key of `P::name(...)`, which arrives as

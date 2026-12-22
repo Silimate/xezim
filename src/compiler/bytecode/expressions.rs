@@ -167,6 +167,10 @@ impl<'a> BytecodeCompiler<'a> {
         if let Some(q) = self.own_pkg_qualified(expr) {
             return self.compile_expr_typed(&q, ctx_width, unsigned_context);
         }
+        if self.pkg_body_reads_module_name(expr) {
+            self.bail("pkg_body_module_name");
+            return None;
+        }
         // §10.8: only a pattern, or a parenthesised or conditional operand
         // holding one, takes the context type; other operands start without.
         let pattern_ctx = self.pattern_ctx.take();

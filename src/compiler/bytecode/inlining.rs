@@ -364,6 +364,114 @@ impl<'a> BytecodeCompiler<'a> {
                 _ => false,
             }
         }
+        // §11.6.1: the width of `x` as its own operands make it, counting
+        // a name or operand of unknown width as 0.
+        fn own_width(x: &Expression, w: &dyn Fn(&HierarchicalIdentifier) -> u32) -> u32 {
+            use crate::ast::expr::{NumberLiteral, UnaryOp};
+            match &x.kind {
+                ExprKind::Paren(i) => own_width(i, w),
+                ExprKind::Number(NumberLiteral::Integer { size, .. }) => size.unwrap_or(32),
+                ExprKind::Ident(h) => w(h),
+                ExprKind::Unary {
+                    op: UnaryOp::Minus | UnaryOp::Plus | UnaryOp::BitNot,
+                    operand,
+                } => own_width(operand, w),
+                ExprKind::Binary { op, left, right } => match op {
+                    BinaryOp::Add
+                    | BinaryOp::Sub
+                    | BinaryOp::Mul
+                    | BinaryOp::Div
+                    | BinaryOp::Mod
+                    | BinaryOp::BitAnd
+                    | BinaryOp::BitOr
+                    | BinaryOp::BitXor
+                    | BinaryOp::BitXnor => own_width(left, w).max(own_width(right, w)),
+                    BinaryOp::Power
+                    | BinaryOp::ShiftLeft
+                    | BinaryOp::ShiftRight
+                    | BinaryOp::ArithShiftLeft
+                    | BinaryOp::ArithShiftRight => own_width(left, w),
+                    _ => 1,
+                },
+                ExprKind::Conditional {
+                    then_expr,
+                    else_expr,
+                    ..
+                } => own_width(then_expr, w).max(own_width(else_expr, w)),
+                ExprKind::SystemCall { name, .. } if name == "$clog2" => 32,
+                _ => 0,
+            }
+        }
+        // §11.6.1: whether the index `x` keeps its value as the operand of
+        // the `r - x` it is rewritten to, whose unsized `r` widens its
+        // context to 32 bits: a name, a literal, a select, a call or an
+        // operator with a 1-bit result does, and any other operator when it
+        // is 32 bits wide or more on its own (`t % 8` on an `integer t`).
+        // `P + 3'd1` on a 3-bit `P` of 7 is 0 as an index, and 8 at 32 bits.
+        fn keeps_value(x: &Expression, w: &dyn Fn(&HierarchicalIdentifier) -> u32) -> bool {
+            use crate::ast::expr::UnaryOp;
+            match &x.kind {
+                ExprKind::Paren(i) => keeps_value(i, w),
+                ExprKind::Unary {
+                    op: UnaryOp::Minus | UnaryOp::Plus | UnaryOp::BitNot,
+                    ..
+                }
+                | ExprKind::Conditional { .. } => own_width(x, w) >= 32,
+                ExprKind::Binary { op, .. } => {
+                    !matches!(
+                        op,
+                        BinaryOp::Add
+                            | BinaryOp::Sub
+                            | BinaryOp::Mul
+                            | BinaryOp::Div
+                            | BinaryOp::Mod
+                            | BinaryOp::BitAnd
+                            | BinaryOp::BitOr
+                            | BinaryOp::BitXor
+                            | BinaryOp::BitXnor
+                            | BinaryOp::Power
+                            | BinaryOp::ShiftLeft
+                            | BinaryOp::ShiftRight
+                            | BinaryOp::ArithShiftLeft
+                            | BinaryOp::ArithShiftRight
+                    ) || own_width(x, w) >= 32
+                }
+                ExprKind::SystemCall { name, .. } => {
+                    !matches!(name.as_str(), "$signed" | "$unsigned")
+                }
+                _ => true,
+            }
+        }
+        // The declared width of a formal, local or result: 0 when unknown.
+        let type_width = |dt: &DataType| -> u32 {
+            use crate::ast::types::{IntegerAtomType, PackedDimension};
+            match dt {
+                DataType::IntegerAtom { kind, .. } => match kind {
+                    IntegerAtomType::Byte => 8,
+                    IntegerAtomType::ShortInt => 16,
+                    IntegerAtomType::Int | IntegerAtomType::Integer => 32,
+                    IntegerAtomType::LongInt | IntegerAtomType::Time => 64,
+                },
+                DataType::IntegerVector { dimensions, .. }
+                | DataType::Implicit { dimensions, .. } => {
+                    let c =
+                        |e| crate::compiler::elaborate::const_eval_i64_with_params(e, self.params);
+                    let mut w = 1u64;
+                    for d in dimensions {
+                        let PackedDimension::Range { left, right, .. } = d else {
+                            return 0;
+                        };
+                        let (Some(l), Some(r)) = (c(left), c(right)) else {
+                            return 0;
+                        };
+                        w = w.saturating_mul(l.abs_diff(r) + 1);
+                    }
+                    u32::try_from(w).unwrap_or(u32::MAX)
+                }
+                _ => 0,
+            }
+        };
+        let mut widths: HashMap<String, u32> = HashMap::default();
         // Every name the body declares, with the range of each to rebase.
         let mut declared: Vec<(&str, Option<(i64, i64)>)> = Vec::new();
         let range_of = |dt: &DataType| -> Option<Option<(i64, i64)>> {
@@ -388,8 +496,11 @@ impl<'a> BytecodeCompiler<'a> {
                 return None;
             }
             declared.push((p.name.name.as_str(), range));
+            let w = type_width(Self::port_effective_type(&fd.ports, i));
+            widths.insert(p.name.name.clone(), w);
         }
         declared.push((fd.name.name.name.as_str(), range_of(&fd.return_type)?));
+        widths.insert(fd.name.name.name.clone(), type_width(&fd.return_type));
         let mut decls = Vec::new();
         items.iter().for_each(|s| locals(s, &mut decls));
         for (n, dt, unpacked) in decls {
@@ -398,7 +509,25 @@ impl<'a> BytecodeCompiler<'a> {
                 return None;
             }
             declared.push((n, range));
+            widths.insert(n.to_string(), if unpacked { 0 } else { type_width(dt) });
         }
+        if let Some(q) = qpfx {
+            let spelled: Vec<_> = widths
+                .iter()
+                .map(|(n, &w)| (format!("{q}.{n}"), w))
+                .collect();
+            widths.extend(spelled);
+        }
+        // The width of a name an index uses: a variable of the body, else a
+        // parameter; 0 when neither is known.
+        let name_width = |h: &HierarchicalIdentifier| -> u32 {
+            if h.root.is_none() && h.path.len() == 1 && h.path[0].selects.is_empty() {
+                if let Some(&w) = widths.get(h.path[0].name.name.as_str()) {
+                    return w;
+                }
+            }
+            self.lookup_param_value(h).map_or(0, |v| v.width)
+        };
         let mut seen = HashSet::default();
         if !declared.iter().all(|(n, _)| seen.insert(*n)) {
             return None;
@@ -497,7 +626,10 @@ impl<'a> BytecodeCompiler<'a> {
                     ok &= var_named(h).is_some();
                 }
                 ExprKind::Index { expr, index } => match var_of(&**expr) {
-                    Some(r) => **index = to_bit(r, index),
+                    Some(r) => {
+                        ok &= keeps_value(index, &name_width);
+                        **index = to_bit(r, index);
+                    }
                     None => ok &= !wraps_one(&**expr),
                 },
                 ExprKind::RangeSelect {
@@ -511,7 +643,9 @@ impl<'a> BytecodeCompiler<'a> {
                         return;
                     };
                     let ascending = r.0 < r.1;
+                    ok &= keeps_value(left, &name_width);
                     if *kind == RangeKind::Constant {
+                        ok &= keeps_value(right, &name_width);
                         // §11.5.1: a constant part-select runs the way its
                         // range is declared.
                         let c = |e| {

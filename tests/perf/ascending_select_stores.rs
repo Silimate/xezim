@@ -290,6 +290,59 @@ endmodule
     assert!(!text.contains("[FALLBACK]"), "{text}");
 }
 
+/// §11.6.1: the bounds and the width of a part-select are self-determined
+/// too, so `(3'd7 + 3'd2) : 3'd7` is `1:7`. The value was sized by bounds
+/// folded in 64 bits (`9:7`, three bits), so a continuous assign and a
+/// store in `always_comb` lost the upper bits, and a descending vector
+/// (`dn`, `dw`) was also written at the wrong bits. The values match
+/// Verilator 5.046.
+#[test]
+fn part_select_bounds_take_their_own_width() {
+    let text = run(
+        r#"
+module top;
+  logic clk = 0;
+  logic [6:0] r = 7'h7f;
+  logic [0:7] b, n = '0, u = '0, c = '0;
+  logic [7:0] db, dn = '0;
+  logic [0:3] x = '0;
+  wire [0:7] w;
+  wire [7:0] dw;
+  assign w[(3'd7 + 3'd2) : 3'd7] = r;
+  assign dw[3'd7 : (3'd7 + 3'd2)] = r;
+  always_comb begin
+    b = '0;
+    b[(3'd7 + 3'd2) : 3'd7] = r;
+    db = '0;
+    db[3'd7 : (3'd7 + 3'd2)] = r;
+  end
+  always @(posedge clk) begin
+    n[(3'd7 + 3'd2) : 3'd7] <= r;
+    dn[3'd7 : (3'd7 + 3'd2)] <= r;
+    u[1 +: (2'd3 + 2'd3)] <= r;
+    {x, c[(3'd7 + 3'd2) : 3'd7]} <= 11'h5ff;
+  end
+  initial begin
+    #1 clk = 1;
+    #1 $display("asc %b %b %b %b %b", b, n, u, x, c);
+    $display("desc %b %b", db, dn);
+    $display("wire %b %b", w[1:7], dw[7:1]);
+    $finish;
+  end
+endmodule
+"#,
+        ("XEZIM_FALLBACK_SITES", "1"),
+    );
+    for want in [
+        "asc 01111111 01111111 01100000 1011 01111111",
+        "desc 11111110 11111110",
+        "wire 1111111 1111111",
+    ] {
+        assert!(text.lines().any(|l| l == want), "missing {want:?}:\n{text}");
+    }
+    assert!(!text.contains("[FALLBACK]"), "{text}");
+}
+
 /// §11.5.1: an index that is x writes nothing, whether it is a literal or
 /// a parameter whose value is x (`localparam logic [3:0] PX = 4'bx`), and
 /// so does an index computed from one. Reading the parameter's x bits as 0

@@ -92,6 +92,55 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   and the covered terms on 18. The items in code that a constant condition
   rules out are left out, like its statements and arms. Off by default; a run
   without it compiles and runs as before. (#48)
+* An x or z stored into a bit or part-select of an element of a 2-state
+  unpacked array (`byte b [0:1]; b[1][j] = 1'bx`) is stored as 0, as into a
+  2-state vector (§6.11.2). Compiled code kept the x.
+* A forced element of an unpacked array keeps its forced value under a store
+  to some of its bits by a run-time element index (`force a[1] = 8'h80;`
+  then `a[i][2] = 1'b1`) until it is released (§10.6.2). Compiled code
+  stored the bits.
+* A force of part of a variable holds (§10.6.2): a bit- or part-select of
+  a vector, a member of a packed struct (`force st.x = 2'b10;`), a bit or
+  part of a member, a member reached by a hierarchical name, and a bit or
+  part of an unpacked array element (`force a[1][3] = 1'b0;`). The forced
+  bits keep the forced value, which follows its expression, against every
+  store; the other bits take stores, and only their changes wake processes.
+  A part force over a whole force leaves the other bits forced; a 2-state
+  member holds no x or z. A release leaves the variable's value until its
+  next store. §10.6.2 bars such a target ("shall not be a bit-select or a
+  part-select of a variable"); xezim accepts it as Icarus and Verilator do.
+  Such a force used to hold only until the next store, and a part of a
+  member or of an array element not at all. An element of an array in the
+  packed memory (`XEZIM_PACKED_MEM_MIN_CELLS`) is forced whole only; a
+  force of part of one warns and is not held.
+  An `always_comb` or `always @*` block that writes such a variable runs
+  only when its inputs change, not again at the force and at each later
+  input change. The forcing expression takes the width of the forced bits
+  (§11.6.1): `force c.x = a + b` keeps the carry, on a net too, where it was
+  lost before. A procedural `assign` of the variable drives the bits a
+  part force leaves free, and holds the variable again once the last forced
+  part is released (§10.6.1).
+* A `release` re-evaluates only the released signal's own drivers
+  (§10.6.2). It marked the drivers' inputs changed, which re-ran every other
+  process that reads them: an `always_comb` variable that a force and
+  release had left at the forced value took a new value, and a `$display` in
+  such a block printed again. Whole releases did this before part forces of
+  variables were held. A release inside an edge block, or in a
+  level-sensitive block run while settling, still marks the inputs.
+* A flop that the edge gate skips while its inputs hold runs again at its
+  next edge once another process stores into what it writes (§4.9.4,
+  §10.4.2): a whole, bit, part or member store, a store from a task, or the
+  release of part of a forced output (#2383). It kept the stored value until
+  one of its inputs changed. The flop's own stores and NBAs leave it asleep,
+  so an idle bank of flops stays skipped.
+
+**Performance**
+
+* A blocking store to one bit of an unpacked array element whose bit index
+  is known only at run time (`a[i][j] = v`, as in a loop that pads each
+  element bit by bit) runs as bytecode, not on the interpreter once per bit
+  (§11.5.1). An x/z, negative or too large index still writes nothing, now
+  also a wide one whose low 32 bits are in range.
 
 **Performance**
 

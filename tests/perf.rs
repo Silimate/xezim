@@ -114,3 +114,5 @@ mod struct_operand_type_probe;
 mod struct_member_read_copies;
 #[path = "perf/release_without_overrides.rs"]
 mod release_without_overrides;
+#[path = "perf/array_elem_dyn_bit_store.rs"]
+mod array_elem_dyn_bit_store;

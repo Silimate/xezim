@@ -2256,7 +2256,7 @@ impl Simulator {
 
     /// Non-blocking twin of `ts_wide_range_store2`.
     pub(super) fn ts_wide_range_store2_nba(&mut self, id: usize, lo: u32, v: &[u64], w: u32) {
-        if let Some(i) = self.nba_fast_index.get(id) {
+        if let Some(i) = self.nba_slot(id) {
             let t = &mut self.nba_fast[i].value;
             Self::splice_words(t, lo, v, w);
             super::bytecode_runtime::nba_mask_union_range(&mut self.nba_fast[i], self.signal_widths[id], lo as i64, (lo as u64 + w as u64 - 1) as i64);
@@ -2282,7 +2282,7 @@ impl Simulator {
             self.queue_packed_wide_nba(id, Value::from_words(v, w));
             return;
         }
-        if let Some(i) = self.nba_fast_index.get(id) {
+        if let Some(i) = self.nba_slot(id) {
             self.nba_fast[i].value = Value::from_words(v, w);
             self.nba_fast[i].mask = None;
         } else {
@@ -3236,7 +3236,7 @@ impl Simulator {
                     // X base composes instead of aborting.
                     let id = *sig as usize;
                     let (src_v, src_x) = (regs[*s as usize] & mask, 0u64);
-                    if let Some(i) = self.nba_fast_index.get(id) {
+                    if let Some(i) = self.nba_slot(id) {
                         let target = &mut self.nba_fast[i].value;
                         let (base_v, base_x) = target.raw_bits();
                         let (new_v, new_x) =
@@ -4119,7 +4119,7 @@ impl Simulator {
                         // X base composes instead of aborting.
                         let id = *sig as usize;
                         let (src_v, src_x) = (r!(*s) & mask, 0u64);
-                        if let Some(i) = self.nba_fast_index.get(id) {
+                        if let Some(i) = self.nba_slot(id) {
                             let target = &mut self.nba_fast[i].value;
                             let (base_v, base_x) = target.raw_bits();
                             let (new_v, new_x) = Self::compose_inline_range_bits(
@@ -4373,7 +4373,7 @@ impl Simulator {
         }
         let fill_v = if vbit != 0 { u64::MAX } else { 0 };
         let end = hi as usize + 1;
-        if let Some(i) = self.nba_fast_index.get(id) {
+        if let Some(i) = self.nba_slot(id) {
             let mut pos = lo as usize;
             while pos < end {
                 let n = (end - pos).min(64);
@@ -4574,7 +4574,7 @@ impl Simulator {
             }
             return;
         }
-        if let Some(i) = self.nba_fast_index.get(id) {
+        if let Some(i) = self.nba_slot(id) {
             self.nba_fast[i].value = val;
             self.nba_fast[i].mask = None;
         } else {
@@ -4594,7 +4594,7 @@ impl Simulator {
     /// pending NBA entry when one exists, else seed from the signal with
     /// eval-time elision (mirrors `RangeStoreNba` for a one-bit window).
     pub(super) fn ts_bit_store_nba(&mut self, id: usize, idx: u32, bit: u64) {
-        if let Some(i) = self.nba_fast_index.get(id) {
+        if let Some(i) = self.nba_slot(id) {
             let target = &mut self.nba_fast[i].value;
             let (base_v, base_x) = target.raw_bits();
             let (new_v, new_x) = Self::compose_inline_range_bits(base_v, base_x, bit, 0, idx, idx);
@@ -4624,7 +4624,7 @@ impl Simulator {
     /// eval-time elision (the wide twin of `RangeStoreNba`).
     pub(super) fn ts_wide_range_store_nba(&mut self, id: usize, lo: u32, hi: u32, v: u64) {
         let n = (hi - lo + 1) as usize;
-        if let Some(i) = self.nba_fast_index.get(id) {
+        if let Some(i) = self.nba_slot(id) {
             self.nba_fast[i].value.splice_bits64(lo as usize, v, 0, n);
             super::bytecode_runtime::nba_mask_union_range(&mut self.nba_fast[i], self.signal_widths[id], lo as i64, hi as i64);
         } else {
@@ -4683,7 +4683,7 @@ impl Simulator {
     pub(super) fn ts_wide_range_fill_nba(&mut self, id: usize, lo: u32, hi: u32, bit: u8) {
         let fill = if bit != 0 { u64::MAX } else { 0 };
         let end = hi as usize + 1;
-        if let Some(i) = self.nba_fast_index.get(id) {
+        if let Some(i) = self.nba_slot(id) {
             let mut pos = lo as usize;
             while pos < end {
                 let n = (end - pos).min(64);
@@ -4891,7 +4891,7 @@ impl Simulator {
 
     #[inline]
     pub(crate) fn ts_range_store_nba(&mut self, id: usize, lo: u32, hi: u32, v: u64) {
-        if let Some(i) = self.nba_fast_index.get(id) {
+        if let Some(i) = self.nba_slot(id) {
             let target = &mut self.nba_fast[i].value;
             let (base_v, base_x) = target.raw_bits();
             let (new_v, new_x) = Self::compose_inline_range_bits(base_v, base_x, v, 0, lo, hi);
@@ -4942,7 +4942,7 @@ impl Simulator {
             self.queue_packed_nba(id, v & mask, 0);
             return;
         }
-        if let Some(i) = self.nba_fast_index.get(id) {
+        if let Some(i) = self.nba_slot(id) {
             let mut val = Value::from_u64(v, w);
             val.is_signed = self.signal_signed[id];
             // §10.4.2 last-write-wins: a whole-value NBA (which determines
@@ -5849,7 +5849,7 @@ impl Simulator {
                         // X base composes instead of aborting.
                         let id = *sig as usize;
                         let (src_v, src_x) = ((*rp.add(*s as usize)) & mask, 0u64);
-                        if let Some(i) = self.nba_fast_index.get(id) {
+                        if let Some(i) = self.nba_slot(id) {
                             let target = &mut self.nba_fast[i].value;
                             let (base_v, base_x) = target.raw_bits();
                             let (new_v, new_x) = Self::compose_inline_range_bits(

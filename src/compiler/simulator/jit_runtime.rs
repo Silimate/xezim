@@ -305,7 +305,7 @@ impl Simulator {
         if oob_write_discard(high as i64, low as i64, sig_w) {
             return;
         }
-        if let Some(i) = self.nba_fast_index.get(id) {
+        if let Some(i) = self.nba_slot(id) {
             let target = &mut self.nba_fast[i].value;
             for bit_pos in low..=high_eff {
                 target.set_bit(bit_pos as usize, val.get_bit((bit_pos - low) as usize));
@@ -353,7 +353,7 @@ impl Simulator {
             (0, _) => LogicBit::X,
             _ => LogicBit::Z,
         };
-        if let Some(i) = self.nba_fast_index.get(id) {
+        if let Some(i) = self.nba_slot(id) {
             self.nba_fast[i].value.set_bit(idx, bit);
             if let Some(existing_mask) = &mut self.nba_fast[i].mask {
                 if existing_mask.width != self.signal_widths[id] {
@@ -402,12 +402,6 @@ impl Simulator {
         if id >= self.signal_table.len() {
             return;
         }
-        // §10.6.2: a forced signal keeps its forced value. The paths below
-        // write the table directly, past `write_sig!`, so check here as the
-        // VM's `BlockingAssignRange` does.
-        if !self.forced_signals.is_empty() && self.forced_signals.contains_key(&id) {
-            return;
-        }
         // §6.11.1/§6.11.2: 2-state signals drop X/Z -> 0 on partial writes too.
         if xz_bits != 0 && self.signal_two_state.get(id).copied().unwrap_or(false) {
             val_bits &= !xz_bits;
@@ -415,6 +409,19 @@ impl Simulator {
         }
         let (low, high) = if hi >= lo { (lo, hi) } else { (hi, lo) };
         let w = high - low + 1;
+        // §10.6.2: a forced signal keeps its forced value. The paths below
+        // write the table directly, past `write_sig!`, so check here as the
+        // VM's `BlockingAssignRange` does, and store into the other bits of
+        // a variable forced only in part as it does.
+        if !self.forced_signals.is_empty() && self.forced_signals.contains_key(&id) {
+            if self.partly_forced_variable(id) {
+                let pw = w.min(64);
+                let m = if pw >= 64 { u64::MAX } else { (1u64 << pw) - 1 };
+                let piece = Value::from_inline(val_bits & m, xz_bits & m, pw);
+                self.store_partly_forced(id, low as usize, &piece);
+            }
+            return;
+        }
         let sig_w = self.signal_widths[id];
         // Word path: masked insert on the raw planes when everything fits
         // one u64 — replaces the per-bit get_bit/set_bit loop (which was a

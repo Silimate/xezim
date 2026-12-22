@@ -129,12 +129,16 @@ mod elaboration_runaway_guards;
 mod escaped_identifier_matches_nonescaped;
 #[path = "misc/event_argument.rs"]
 mod event_argument;
+#[path = "misc/flop_rearm.rs"]
+mod flop_rearm;
 #[path = "misc/for_loop_var_declaration.rs"]
 mod for_loop_var_declaration;
 #[path = "misc/force_assign_override_restore.rs"]
 mod force_assign_override_restore;
 #[path = "misc/force_release_semantics.rs"]
 mod force_release_semantics;
+#[path = "misc/force_variable_part.rs"]
+mod force_variable_part;
 #[path = "misc/foreach_loop_variable_count.rs"]
 mod foreach_loop_variable_count;
 #[path = "misc/forever_break_continue.rs"]

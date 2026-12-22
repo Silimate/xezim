@@ -3526,6 +3526,7 @@ impl Simulator {
                             if let Some(entry) = head[ci].take() {
                                 self.nba_fast_index
                                     .insert(entry.signal_id, self.nba_fast.len());
+                                self.note_own_nba(self.nba_fast.len(), entry.block_index);
                                 self.nba_fast.push(entry);
                             }
                             if let Some(n) = iters[ci].next() {
@@ -3539,6 +3540,7 @@ impl Simulator {
                         for entry in nba_batch {
                             self.nba_fast_index
                                 .insert(entry.signal_id, self.nba_fast.len());
+                            self.note_own_nba(self.nba_fast.len(), entry.block_index);
                             self.nba_fast.push(entry);
                         }
                     }
@@ -3563,7 +3565,9 @@ impl Simulator {
                         );
                     }
                     let saved_pid = std::mem::replace(&mut self.current_pid, block_pid);
+                    let own = self.begin_own_writes(bi);
                     self.exec_bytecode(bi);
+                    self.end_own_writes(own);
                     self.current_pid = saved_pid;
                     if self.profile_report {
                         self.prof_cur.store(
@@ -3681,6 +3685,7 @@ impl Simulator {
                 // No-op on a first activation: nothing of THIS pid is
                 // pending yet, and pids are per-process.
                 self.flush_deferred_asserts(block_pid);
+                let own = self.begin_own_writes(bi);
                 if needs_hint {
                     // §6.21: an AST fallback belongs to this always process,
                     // not to a suspended task that caused edge dispatch.
@@ -3725,6 +3730,7 @@ impl Simulator {
                 } else {
                     self.exec_bytecode(bi);
                 }
+                self.end_own_writes(own);
                 self.current_pid = saved_pid;
                 if self.profile_report {
                     self.prof_cur.store(

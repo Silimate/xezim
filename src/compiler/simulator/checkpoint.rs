@@ -76,9 +76,11 @@ use serde::ser::{SerializeSeq, Serializer};
 // §16.4: deferred reports retain their process and action scope.
 // §9.6.2: task frames and adopted forks retain their fork origins.
 // Downstream assertion counts and coverage state accompany upstream's scheduler state.
-// §10.6.1, §10.6.2: Simulator::untracked_override_write and the release_noop_skips and
-// release_target_walks counters.
-const MAGIC: &[u8; 8] = b"XZCKPT\x00\x3c";
+// §10.6.2: PartialForce::variable (a part force of a variable). §10.6.1,
+// §10.6.2: Simulator::untracked_override_write and the release_noop_skips and
+// release_target_walks counters. 0x40: the open branches before it take 0x3c
+// through 0x3f.
+const MAGIC: &[u8; 8] = b"XZCKPT\x00\x40";
 
 #[derive(Default)]
 struct Session {
@@ -1475,6 +1477,9 @@ checkpoint_state!(
     armed_input_blocks,
     armed_input_masks,
     armed_input_ranges,
+    armed_output_bitmap,
+    armed_output_blocks,
+    armed_output_ranges,
     array_elem_ids,
     array_local_packed_dims,
     assert_ctl,

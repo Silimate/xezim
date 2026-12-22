@@ -112,3 +112,5 @@ mod class_spec_caching;
 mod struct_operand_type_probe;
 #[path = "perf/struct_member_read_copies.rs"]
 mod struct_member_read_copies;
+#[path = "perf/hier_array_query_fold.rs"]
+mod hier_array_query_fold;

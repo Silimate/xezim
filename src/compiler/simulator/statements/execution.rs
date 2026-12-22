@@ -2163,10 +2163,24 @@ impl Simulator {
             StatementKind::ProceduralContinuous(pc) => match pc {
                 ProceduralContinuous::Assign { lvalue, rvalue }
                 | ProceduralContinuous::Force { lvalue, rvalue } => {
-                    // §10.6.2: an index that calls a function is evaluated
-                    // once, when the statement runs. An x or z index selects
-                    // nothing (§11.5.1), so the statement does nothing.
+                    // §10.6.2: the target's indices are evaluated once, when
+                    // the statement runs. An x or z index selects nothing
+                    // (§11.5.1), so the statement does nothing.
                     let fixed = self.force_fixed_selects(lvalue);
+                    // The hold form, `force b[k] = b[k];`, which UPF
+                    // retention writes in a loop over an array: the
+                    // right-hand side reads the element the force picked,
+                    // with the same index values, so the force holds that
+                    // element after `k` changes. §10.6.2 rules out a
+                    // non-constant select in a force target, so this is
+                    // xezim's reading of the form, not the LRM's. Any other
+                    // right-hand side (`b[k] + 1`, `b[j]`, `{b[k]}`) follows
+                    // its operands, `k` too.
+                    let hold = fixed.as_ref().filter(|_| {
+                        matches!(pc, ProceduralContinuous::Force { .. })
+                            && Self::same_target_expr(lvalue, rvalue)
+                    });
+                    let rvalue = hold.unwrap_or(rvalue);
                     let lvalue = fixed.as_ref().unwrap_or(lvalue);
                     if !matches!(lvalue.kind, ExprKind::Concatenation(_))
                         && self.force_index_xz(lvalue)

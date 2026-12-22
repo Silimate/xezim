@@ -988,6 +988,116 @@ impl Simulator {
         Some(self.freeze_select_indices_but(lv, &mut bad, literal))
     }
 
+    /// Whether `rv`, the right-hand side of a force, is its target `lv`
+    /// written again: the same path and the same selects, with parentheses
+    /// ignored. A select with a call or an increment in it, or any operand
+    /// but names, literals and operators, makes it another expression.
+    pub(in crate::compiler::simulator) fn same_target_expr(
+        lv: &Expression,
+        rv: &Expression,
+    ) -> bool {
+        fn strip(mut e: &Expression) -> &Expression {
+            while let ExprKind::Paren(inner) = &e.kind {
+                e = inner;
+            }
+            e
+        }
+        let same = |x: &Expression, y: &Expression| Self::same_target_expr(x, y);
+        match (&strip(lv).kind, &strip(rv).kind) {
+            (ExprKind::Ident(x), ExprKind::Ident(y)) => {
+                x.root == y.root
+                    && x.module_scoped == y.module_scoped
+                    && x.path.len() == y.path.len()
+                    && x.path.iter().zip(&y.path).all(|(p, q)| {
+                        p.name.name == q.name.name
+                            && p.selects.len() == q.selects.len()
+                            && p.selects.iter().zip(&q.selects).all(|(s, t)| same(s, t))
+                    })
+            }
+            (ExprKind::Number(x), ExprKind::Number(y)) => {
+                use crate::ast::expr::NumberLiteral as N;
+                match (x, y) {
+                    (
+                        N::Integer {
+                            size,
+                            signed,
+                            base,
+                            value,
+                            ..
+                        },
+                        N::Integer {
+                            size: size2,
+                            signed: signed2,
+                            base: base2,
+                            value: value2,
+                            ..
+                        },
+                    ) => size == size2 && signed == signed2 && base == base2 && value == value2,
+                    (N::UnbasedUnsized(c), N::UnbasedUnsized(d)) => c == d,
+                    _ => false,
+                }
+            }
+            (
+                ExprKind::Index { expr, index },
+                ExprKind::Index {
+                    expr: e2,
+                    index: i2,
+                },
+            ) => same(expr, e2) && same(index, i2),
+            (
+                ExprKind::RangeSelect {
+                    expr,
+                    kind,
+                    left,
+                    right,
+                },
+                ExprKind::RangeSelect {
+                    expr: e2,
+                    kind: k2,
+                    left: l2,
+                    right: r2,
+                },
+            ) => kind == k2 && same(expr, e2) && same(left, l2) && same(right, r2),
+            (
+                ExprKind::MemberAccess { expr, member },
+                ExprKind::MemberAccess {
+                    expr: e2,
+                    member: m2,
+                },
+            ) => member.name == m2.name && same(expr, e2),
+            (
+                ExprKind::Unary { op, operand },
+                ExprKind::Unary {
+                    op: o2,
+                    operand: e2,
+                },
+            ) => {
+                use crate::ast::expr::UnaryOp as U;
+                op == o2
+                    && !matches!(
+                        op,
+                        U::PreIncr
+                            | U::PreDecr
+                            | U::PostIncr
+                            | U::PostDecr
+                            | U::HashHash
+                            | U::SEventually
+                            | U::SAlways
+                    )
+                    && same(operand, e2)
+            }
+            (
+                ExprKind::Binary { op, left, right },
+                ExprKind::Binary {
+                    op: o2,
+                    left: l2,
+                    right: r2,
+                },
+            ) => op == o2 && same(left, l2) && same(right, r2),
+            _ => false,
+        }
+    }
+
     /// Whether `keep` accepts every index of the select target `lv`.
     fn select_indices_all(lv: &Expression, keep: fn(&Expression) -> bool) -> bool {
         match &lv.kind {

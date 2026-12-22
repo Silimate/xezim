@@ -150,6 +150,14 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   value after the release. A force or release of a select with an x or z
   index (`force z[k] = 1;` with `k` x) does nothing, as the select is of
   nothing (§11.5.1); it forced bit 0.
+* A force whose right-hand side is its target written again, with an index
+  that changes later (`force b[k] = b[k];`, as UPF retention writes it in a
+  loop over an array), holds the element, bit or part it picked, whatever
+  `k` becomes. §10.6.2 rules out such a target; this is xezim's reading of
+  the form. Any other right-hand side (`b[k] + 1`, `b[j]`, `{b[k]}`)
+  follows its operands. Since the target's indices are taken when the
+  force runs, the hold read the element `k` named later, and a retained
+  element of a UPF power domain was corrupted.
 * The forcing expression of a part force is evaluated once when the force
   runs, and again only when what it reads changes (§10.6.2): `force {v[0],
   w} = f();` calls `f` once, and the members of a concatenation take their

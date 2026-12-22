@@ -3009,23 +3009,24 @@ impl Simulator {
                 // §11.5.1, §11.6.1: the index is taken at its own width and
                 // sign, which `try_const_u64` does not apply: `3'sb111` is
                 // -1, not 7, and `33'h1_0000_0002` is no bit of a 32-bit
-                // offset. Only an unsigned literal of 32 bits or fewer whose
-                // value fits its size is read here; the compiled select
-                // folds any other.
+                // offset. Only a literal of 32 bits or fewer whose value
+                // fits its size and, when signed, is not negative is read
+                // here (a genvar's value is a signed one); the compiled
+                // select folds any other.
                 let mut lit = &**index;
                 while let ExprKind::Paren(inner) = &lit.kind {
                     lit = inner;
                 }
-                let size = match &lit.kind {
-                    ExprKind::Number(NumberLiteral::Integer {
-                        signed: false,
-                        size,
-                        ..
-                    }) if size.is_none_or(|s| s <= 32) => size.unwrap_or(32),
+                let (size, signed) = match &lit.kind {
+                    ExprKind::Number(NumberLiteral::Integer { signed, size, .. })
+                        if size.is_none_or(|s| (1..=32).contains(&s)) =>
+                    {
+                        (size.unwrap_or(32), *signed)
+                    }
                     _ => return None,
                 };
                 let bit = Self::try_const_u64(lit)?;
-                if bit >> size != 0 {
+                if bit >> (size - u32::from(signed)) != 0 {
                     return None;
                 }
                 let bit = bit as i64;

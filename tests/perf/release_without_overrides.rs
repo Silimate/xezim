@@ -235,3 +235,32 @@ fn release_after_an_untracked_force_rearms_the_flops() {
     // outstanding at the end, whose release then returns at once.
     assert_eq!(release_counts(&text), (1, 4), "{text}");
 }
+
+/// A bit store into an idle flop's output, then the same into another
+/// flop's and a release of it while nothing is overridden: the release
+/// returns at once, and the flops' next edges still put their input back.
+/// Before stores woke a skipped flop, both kept the stored bit here; the
+/// full release path used to hide that by re-arming every flop. Icarus and
+/// Verilator agree.
+#[test]
+fn idle_release_after_a_store_leaves_the_flops_to_their_next_edge() {
+    const SRC: &str = r#"
+`timescale 1ns/1ns
+module top;
+  logic clk = 0; logic [3:0] d = 4'h0, a4, a6; int i = 1;
+  always @(posedge clk) a4 <= d;
+  always @(posedge clk) a6 <= d;
+  task tick(); #1 clk = 1; #1 clk = 0; endtask
+  initial begin
+    repeat (5) tick();
+    a4[i] = 1; #1 tick(); tick();
+    a6[i] = 1; #1; release a6; #1 tick(); tick();
+    $display("T| a4=%h a6=%h", a4, a6); $finish;
+  end
+endmodule
+"#;
+    let text = simulate(SRC, "store");
+    let lines: Vec<&str> = text.lines().filter(|l| l.starts_with("T| ")).collect();
+    assert_eq!(lines, ["T| a4=0 a6=0"], "{text}");
+    assert_eq!(release_counts(&text), (1, 0), "{text}");
+}

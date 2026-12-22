@@ -300,3 +300,71 @@ endmodule
         "the gate skipped {skips} fires, want at least 1798"
     );
 }
+
+/// The edge gate in each of its modes: armed (the default), comparing
+/// input values only (`XEZIM_ARMED_EDGE=0`) and armed with the value
+/// check (`XEZIM_ARMED_EDGE_SHADOW=1`). In the two value modes a flop whose
+/// output another process stored into skipped its next edges, as its
+/// inputs had not changed. Expected values from Icarus.
+#[test]
+fn stores_wake_skipped_flops_in_every_gate_mode() {
+    const SRC: &str = r#"
+// idle flops, each written once by another process after many idle edges
+module fl(input logic clk, input logic [7:0] d, output logic [7:0] q);
+  always @(posedge clk) q <= d;
+endmodule
+module fe(input logic clk, en, input logic [7:0] d, output logic [7:0] q);
+  always_ff @(posedge clk) if (en) q <= d;
+endmodule
+module fr(input logic clk, rst_n, input logic [7:0] d, output logic [7:0] q, r);
+  always @(posedge clk or negedge rst_n)
+    if (!rst_n) begin q <= 0; r <= 1; end else begin q <= d; r <= q; end
+endmodule
+module top;
+  logic clk = 0, rst_n = 0, en = 1; logic [7:0] d = 8'h5a, q; wire [7:0] q0, q1, q2, r2;
+  fl a(clk, d, q0); fe b(clk, en, d, q1); fr c(clk, rst_n, d, q2, r2);
+  always @(posedge clk) q <= d;
+  task tick; #5 clk = 1; #5 clk = 0; endtask
+  initial begin
+    #2 rst_n = 1; repeat (20) tick;
+    q = 8'h11; a.q = 8'h12; b.q = 8'h13; c.q = 8'h14; #1 $display("T|1 %h %h %h %h %h", q, q0, q1, q2, r2);
+    tick; $display("T|2 %h %h %h %h %h", q, q0, q1, q2, r2); tick; $display("T|3 %h %h", q2, r2);
+    repeat (20) tick; q[3] = 0; a.q[7:4] = 0; b.q[0] = 1; c.r = 0;
+    tick; $display("T|4 %h %h %h %h %h", q, q0, q1, q2, r2);
+    en = 0; repeat (9) tick; b.q = 8'h77; tick; $display("T|5 %h", q1); en = 1; tick; $display("T|6 %h", q1);
+    repeat (9) tick; force q = 8'hee; tick; release q; $display("T|7 %h", q); tick; $display("T|8 %h", q);
+    $finish;
+  end
+endmodule
+"#;
+    const WANT: &[&str] = &[
+        "T|1 11 12 13 14 5a",
+        "T|2 5a 5a 5a 5a 14",
+        "T|3 5a 5a",
+        "T|4 5a 5a 5a 5a 5a",
+        "T|5 77",
+        "T|6 5a",
+        "T|7 ee",
+        "T|8 5a",
+    ];
+    let dir = temp_dir_with("modes", &[("modes.sv", SRC)]);
+    for mode in [
+        None,
+        Some(("XEZIM_ARMED_EDGE", "0")),
+        Some(("XEZIM_ARMED_EDGE_SHADOW", "1")),
+    ] {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_xezim"));
+        cmd.args([dir.join("modes.sv").to_str().unwrap(), "--no-cache"])
+            .env_remove("XEZIM_ARMED_EDGE")
+            .env_remove("XEZIM_ARMED_EDGE_SHADOW");
+        if let Some((k, v)) = mode {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().expect("run the flops");
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        assert!(out.status.success(), "{mode:?} failed:\n{text}");
+        let got: Vec<&str> = text.lines().filter(|l| l.starts_with("T|")).collect();
+        assert_eq!(got, WANT, "{mode:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

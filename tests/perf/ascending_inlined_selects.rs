@@ -3,7 +3,7 @@
 //! input [0:7] a;`) selects their bits by the labels of that range. Such a
 //! function was never inlined (`Expr_Call_offset_range_select`), so every
 //! continuous assign calling one stayed on the AST interpreter
-//! (`contassign_ast`). The values below match Icarus Verilog, including
+//! (`contassign_ast`). The values below match Icarus Verilog 13.0, including
 //! the selects outside the ranges and through an x index, and calls from
 //! two instances of a module.
 
@@ -49,11 +49,12 @@ fn entry_hist(text: &str, kind: &str) -> u64 {
 /// Ascending results, formals and a local, a descending result that does
 /// not start at 0, constant, run-time and indexed part-selects of each, in
 /// functions of an instantiated module and of the top. Every assign that
-/// calls one compiles.
+/// calls one compiles except the calls of `g` and `win`: they store through
+/// an indexed part-select with a run-time base, so they keep the
+/// interpreter (`run_time_part_select_stores_keep_the_interpreter`).
 #[test]
 fn calls_of_functions_with_offset_ranges_compile() {
-    let text = run(
-        r#"
+    let src = r#"
 module sub (input [0:3] a, input [2:0] i, output [0:15] f, output [0:3] r, output [0:7] h);
   function [0:15] fan;
     input [0:3] a;
@@ -129,9 +130,8 @@ module top;
     #1 $display("s3 %b %b %b", h0, g0, e0);
   end
 endmodule
-"#,
-        ("XEZIM_PROFILE_TIMING", "1"),
-    );
+"#;
+    let text = run(src, ("XEZIM_PROFILE_TIMING", "1"));
     for want in [
         "s1 1000100010001000 0001 11000000 0110011001100110 0110 x0000011 10110110 0010",
         "s2 0011001100110011 1100 00000001 1101110111011101 1011 x0001010 00101100 1000",
@@ -139,8 +139,15 @@ endmodule
     ] {
         assert!(text.contains(want), "missing `{want}`:\n{text}");
     }
-    assert_eq!(entry_hist(&text, "contassign_ast"), 0, "{text}");
     assert!(entry_hist(&text, "contassign_c") > 0, "{text}");
+    let text = run(src, ("XEZIM_COMPILE_FAIL_STATS", "1"));
+    let mut kept: Vec<&str> = text
+        .lines()
+        .filter(|l| l.starts_with("[COMPILE_FAIL_SAMPLE]"))
+        .filter_map(|l| l.split("base=Some(\"").nth(1)?.split('"').next())
+        .collect();
+    kept.sort_unstable();
+    assert_eq!(kept, ["g0", "u0.h", "u1.h"], "{text}");
 }
 
 /// §11.6.1: an index is self-determined, so `k + 3'd1` on a 3-bit `k` of 7
@@ -191,4 +198,53 @@ endmodule
     for want in ["q1 10000001 1 10 x 11000001", "q2 10000001 1 1x x 11000001"] {
         assert!(text.contains(want), "missing `{want}`:\n{text}");
     }
+}
+
+/// §11.5.1: a store through an indexed part-select writes the bits that lie
+/// inside the vector. Rebased with a run-time base, one partly outside it
+/// wrote none (`g[k +: 2]` with `k` 0 on `[8:1]` left label 1, `h[k -: 2]`
+/// with `k` 8 on `[0:7]` left label 7), so such a call keeps the
+/// interpreter, and so does one whose index is a sized signed literal or
+/// parameter narrower than 32 bits, or has x bits, which the compiled
+/// select folded as a label inside the vector (`x[3'sb111]` read label 7).
+/// A constant part-select partly outside is still right. The values match
+/// Icarus Verilog 13.0.
+#[test]
+fn run_time_part_select_stores_keep_the_interpreter() {
+    let text = run(
+        r#"
+module top;
+  localparam logic signed [2:0] PS = -3'sd1;
+  localparam logic [2:0] PX = 3'bx;
+  function [8:1] g(input [8:1] x, input [2:0] k);
+    g = x;
+    g[k +: 2] = 2'b11;
+  endfunction
+  function [0:7] h(input [0:7] x, input [3:0] k);
+    h = x;
+    h[k -: 2] = 2'b00;
+  endfunction
+  function [0:7] c(input [0:7] x);
+    c = x;
+    c[6 +: 4] = 4'b0000;
+  endfunction
+  function [2:0] p(input [0:7] x);
+    p = {x[PS], x[PX], x[3'sb111]};
+  endfunction
+  logic [7:0] xv = 8'hb2;
+  logic [2:0] k = 3'd0;
+  logic [3:0] k4 = 4'd8;
+  wire [8:1] g0 = g(xv, k);
+  wire [0:7] h0 = h(8'hff, k4);
+  wire [0:7] c0 = c(8'hff);
+  wire [2:0] p0 = p(8'hff);
+  initial #1 $display("o1 %b %b %b %b", g0, h0, c0, p0);
+endmodule
+"#,
+        ("XEZIM_PROFILE_TIMING", "1"),
+    );
+    assert!(
+        text.contains("o1 10110011 11111110 11111100 xxx"),
+        "wrong values:\n{text}"
+    );
 }

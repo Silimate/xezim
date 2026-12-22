@@ -124,7 +124,11 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   concatenation's value; it was written once and then took stores. A
   release of part of a signal that a force holds whole (`force v = e;
   release v[7:4];`) releases those bits only and leaves the others forced;
-  it did nothing before.
+  it did nothing before. An element, a slice or a bit of a vector with more
+  than one packed dimension (`force m[1][2:1] = e;`) is held too, on a net,
+  on a packed struct member and on an element of an unpacked array, with
+  ascending and offset ranges; such a force was written once and taken by
+  the next store.
 * A `release` re-evaluates only the released signal's own drivers
   (§10.6.2). It marked the drivers' inputs changed, which re-ran every other
   process that reads them: an `always_comb` variable that a force and

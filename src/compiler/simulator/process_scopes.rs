@@ -4830,6 +4830,14 @@ impl Simulator {
         self.nba_queue.push(entry);
     }
 
+    /// The mask of an `nba_fast` entry that writes bit `bit` of signal `id`:
+    /// `None`, which commits the whole value, for a one-bit signal.
+    pub(super) fn nba_one_bit_mask(&self, id: usize, bit: usize) -> Option<Value> {
+        let width = self.signal_widths[id];
+        (width > 1)
+            .then(|| super::bytecode_runtime::nba_range_mask(width, bit as i64, bit as i64))
+    }
+
     pub(super) fn try_schedule_static_packed_nba(
         &mut self,
         lhs: &Expression,

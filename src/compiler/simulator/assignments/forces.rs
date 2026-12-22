@@ -578,14 +578,9 @@ impl Simulator {
                 let writers = self.comb_writers_of(id);
                 let procedural_only = !writers.is_empty()
                     && !self.cont_driven.contains(&id)
-                    && writers.iter().all(|&e| {
-                        let entry = &self.comb_entries[e];
-                        entry.cold.always_pid.is_some()
-                            || matches!(
-                                entry.item,
-                                CombItem::AlwaysBlock { .. } | CombItem::CompiledAlwaysBlock { .. }
-                            )
-                    });
+                    && writers
+                        .iter()
+                        .all(|&e| Self::comb_entry_is_procedural(&self.comb_entries[e]));
                 if procedural_only {
                     self.invalidate_edge_blocks_for_release(Some(id));
                     self.dirty_any = true;
@@ -1251,9 +1246,11 @@ impl Simulator {
         self.remove_active_force_expr(&key);
         // §10.6.2: the net's drivers from the writers index, as the release
         // paths find them; a scan of every entry here ran on each force of
-        // part of the net.
+        // part of the net. A variable's procedural writers are left out: they
+        // run on their own, and their stores keep the forced bits.
+        let variable = self.partial_forces.get(&id).is_some_and(|pf| pf.variable);
         let mut ids: Vec<usize> = Vec::new();
-        for eidx in self.comb_writers_of(id) {
+        for eidx in self.part_force_drivers(id, variable) {
             ids.extend(self.comb_entries[eidx].cold.read_signal_ids.iter().map(|&x| x as usize));
         }
         let mut reads: HashSet<String> = HashSet::default();
@@ -1306,8 +1303,31 @@ impl Simulator {
         });
     }
 
-    /// Recompute a partially forced net: lift the override, re-evaluate its
-    /// drivers, then pin the forced bits over the driven value.
+    /// The comb entries that drive `id` under a part force: all of a net's,
+    /// and only the continuous ones of a variable (`variable`). A variable's
+    /// procedural writer (`always_comb`, `always @*`) runs on its own, and
+    /// its stores keep the forced bits (§10.6.2).
+    fn part_force_drivers(&mut self, id: usize, variable: bool) -> Vec<usize> {
+        let mut writers = self.comb_writers_of(id);
+        if variable {
+            writers.retain(|&e| !Self::comb_entry_is_procedural(&self.comb_entries[e]));
+        }
+        writers
+    }
+
+    /// Whether comb entry `entry` is a procedural block (`always_comb`,
+    /// `always @*`) rather than a continuous driver.
+    fn comb_entry_is_procedural(entry: &CombEntry) -> bool {
+        entry.cold.always_pid.is_some()
+            || matches!(
+                entry.item,
+                CombItem::AlwaysBlock { .. } | CombItem::CompiledAlwaysBlock { .. }
+            )
+    }
+
+    /// Recompute a partially forced net or variable: lift the override,
+    /// re-evaluate the net's drivers (a variable's continuous ones), then pin
+    /// the forced bits over the driven value.
     pub(in crate::compiler::simulator) fn refresh_partial_force(
         &mut self,
         id: usize,
@@ -1318,6 +1338,7 @@ impl Simulator {
         };
         let pieces: Vec<(Expression, u32, Option<String>)> = pf.pieces.clone();
         let bits = pf.bits.clone();
+        let variable = pf.variable;
         let mut vals: Vec<Option<Value>> = vec![None; pieces.len()];
         for (pi, _) in bits.iter().flatten() {
             if vals[*pi].is_none() {
@@ -1333,7 +1354,7 @@ impl Simulator {
         self.ctl_note_external_write(id);
         if !self.settling && !self.in_edge_block {
             let drivers: Vec<CombEntry> = self
-                .comb_writers_of(id)
+                .part_force_drivers(id, variable)
                 .into_iter()
                 .map(|eidx| self.comb_entries[eidx].clone())
                 .collect();

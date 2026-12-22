@@ -113,6 +113,9 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   member or of an array element not at all. An element of an array in the
   packed memory (`XEZIM_PACKED_MEM_MIN_CELLS`) is forced whole only; a
   force of part of one warns and is not held.
+  An `always_comb` or `always @*` block that writes such a variable runs
+  only when its inputs change, not again at the force and at each later
+  input change.
 
 **Performance**
 

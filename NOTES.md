@@ -48,6 +48,11 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   2^32 + 5, beside a 4-bit module `k`, read label 2; and a bit-select of a
   register compared the index's low 32 bits with the width, so on
   `logic [7:0] v` it read bit 5. Both read x now.
+* Under the JIT and the AOT build, a store extends a signed value narrower
+  than its target by the value's sign, as the interpreter does (§10.7,
+  §11.8.1). Nonblocking stores of a whole variable, a constant range and an
+  array element, and the element read `r <= m[i]` of a signed array,
+  zero-extended it: `v <= s` with a 2-bit `s` of -2 wrote 8'h02.
 * A run-time index of a packed element (`pv[1][i]`, `um[k][1][i]`,
   `st.a[1][i]`, `p3[1][i]`) that lies outside its own dimension reads x in
   compiled code, and a narrow signed index keeps its sign (§11.5.1). The

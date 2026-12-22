@@ -78,7 +78,9 @@ use serde::ser::{SerializeSeq, Serializer};
 // Downstream assertion counts and coverage state accompany upstream's scheduler state.
 // §10.6.2: PartialForce::variable (a part force of a variable). 0x3f: the
 // open branches before it take 0x3c through 0x3e.
-const MAGIC: &[u8; 8] = b"XZCKPT\x00\x3f";
+// §10.6.2, §23.3.3: PartialForce::stored (a port net a variable drives).
+// 0x41: other open work takes 0x3f and 0x40.
+const MAGIC: &[u8; 8] = b"XZCKPT\x00\x41";
 
 #[derive(Default)]
 struct Session {
@@ -1814,6 +1816,7 @@ checkpoint_state!(
     persisted_method_context_hash,
     pid_src_file,
     plain_class_types,
+    port_shadow_none,
     preponed_ids,
     prev_val,
     prev_wide,

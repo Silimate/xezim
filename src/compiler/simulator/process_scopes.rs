@@ -5677,6 +5677,10 @@ impl Simulator {
         if val.is_signed != signed {
             val.is_signed = signed;
         }
+        // §23.3.3: before the merge and the compare (see `note_port_store`).
+        if !self.forced_signals.is_empty() && self.forced_signals.contains_key(&id) {
+            self.note_port_store(id, 0, &val, entry.mask.as_ref());
+        }
         // §10.4.2: a PARTIAL NBA (bit / range select) commits only its
         // masked bits, merged against the LIVE vector at commit time. The
         // snapshot carried the pre-edge value, so committing it wholesale

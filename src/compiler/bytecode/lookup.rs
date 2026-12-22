@@ -330,6 +330,25 @@ impl<'a> BytecodeCompiler<'a> {
         Some((pkg, params))
     }
 
+    /// §26.3: whether `n`, read bare in the body of the package function
+    /// `fn_is_pure_in_ext` is walking (`purity_pkg`), is that package's own
+    /// parameter: `own_pkg_key` reads it as `P::n` when the body runs
+    /// inlined. A name another package supplies to it through an import is
+    /// not looked up.
+    pub(super) fn purity_pkg_param(&self, n: &str) -> bool {
+        if n.contains("::") || n.contains('.') {
+            return false;
+        }
+        let Some(pkg) = self.purity_pkg.borrow().clone() else {
+            return false;
+        };
+        let params = match &self.method_pkg {
+            Some((_, params)) => Some(*params),
+            None => self.params,
+        };
+        params.is_some_and(|p| p.contains_key(format!("{pkg}::{n}").as_str()))
+    }
+
     /// `own_pkg_key` when it names a parameter: its key and value.
     fn own_pkg_param(&self, hier: &HierarchicalIdentifier) -> Option<(String, &'a Value)> {
         let key = self.own_pkg_key(hier)?;

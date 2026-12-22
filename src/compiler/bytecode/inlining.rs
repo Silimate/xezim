@@ -363,7 +363,7 @@ impl<'a> BytecodeCompiler<'a> {
     /// when `P` names no local, signal or `P.name` instance subroutine. Not in
     /// a class method, whose class members would capture the inlined body's
     /// bare names.
-    fn package_callee_name(&self, pkg: &str, name: &str) -> Option<String> {
+    pub(super) fn package_callee_name(&self, pkg: &str, name: &str) -> Option<String> {
         let functions = self.functions?;
         if (self.method_mode && !self.free_function_mode)
             || self.local_var_regs.contains_key(pkg)

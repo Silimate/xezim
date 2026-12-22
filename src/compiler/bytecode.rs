@@ -1334,6 +1334,10 @@ pub struct BytecodeCompiler<'a> {
     /// Set when a purity check hit `MAX_PURITY_DEPTH` (its `false` is then
     /// depth-dependent and not memoized).
     purity_cut: std::cell::Cell<bool>,
+    /// §26.3: the package whose function body `fn_is_pure_in_ext` is
+    /// walking, if one: its bare calls name that package's functions, and
+    /// a bare name it does not bind that package's parameter.
+    purity_pkg: std::cell::RefCell<Option<String>>,
     /// Local/formal names (in the current inline scope) bound to STRING
     /// values — drives `%s` semantics and resize suppression. Name-based on
     /// purpose: register ids are recycled across arms, names are not.
@@ -1576,6 +1580,7 @@ impl<'a> BytecodeCompiler<'a> {
             const_var_binds: HashMap::default(),
             purity_depth: std::cell::Cell::new(0),
             purity_cut: std::cell::Cell::new(false),
+            purity_pkg: std::cell::RefCell::new(None),
             inline_ret: None,
             inline_ret_real: false,
             inline_ret_jumps: Vec::new(),

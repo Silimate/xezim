@@ -116,6 +116,16 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   every call ran in the interpreter (§11.4.13). A member that is a range,
   a variable, an array or a wildcard, or an operand with a side effect of
   its own (`i++`), still keeps it impure.
+* The purity check judges a package function's body in its package
+  (§26.3): a bare call by the package's own function of that name, the one
+  the call runs, and a bare name the body does not declare by the
+  package's parameter. A `P::f(...)` call, in any function, is judged by
+  P's own `f`. It judged a bare call and a `P::f` call by whichever
+  function the bare name held in the function table, such as the calling
+  module's own or another package's, and took a bare read of the package's
+  parameter for state. So a package function was kept impure because a
+  same-named function elsewhere writes state, or because it reads its
+  package's parameter, and every function calling it was kept impure too.
 
 **Usability**
 

@@ -46,7 +46,18 @@ impl BytecodeCompiler<'_> {
         }
         let outer_cut = self.purity_cut.replace(false);
         self.purity_depth.set(self.purity_depth.get() + 1);
+        // §26.3: a body one package declares names that package's functions
+        // and parameters by their bare names.
+        let pkg = match self
+            .subr_pkg_owners(&fd.name.name.name, fd.span, false)
+            .as_slice()
+        {
+            [pkg] => Some(pkg.clone()),
+            _ => None,
+        };
+        let outer_pkg = self.purity_pkg.replace(pkg);
         let ok = self.fn_is_pure_in_inner(fd, prefix, allow_ext_reads);
+        self.purity_pkg.replace(outer_pkg);
         self.purity_depth.set(self.purity_depth.get() - 1);
         let cut = self.purity_cut.get();
         // `true` holds at any depth; `false` only when no nested check was
@@ -152,7 +163,12 @@ impl BytecodeCompiler<'_> {
                     // §6.20: a parameter is a constant, not module state, in
                     // either spelling; an instance's function body names its
                     // module's `localparam` instance-qualified (`u0.W`).
-                    let param = me.params.is_some_and(|p| p.contains_key(n));
+                    // §26.3: in a package's function body a bare name the
+                    // body does not bind names the package's own parameter
+                    // (the inlined body reads it so, `own_pkg_key`); a
+                    // package variable stays a read of state.
+                    let param = me.params.is_some_and(|p| p.contains_key(n))
+                        || (!bound.contains(n) && me.purity_pkg_param(n));
                     if n.contains('.') && !bound.contains(n) && !head_bound && !ext && !param {
                         return false;
                     }
@@ -232,6 +248,23 @@ impl BytecodeCompiler<'_> {
                         return false;
                     }
                     let name = BytecodeCompiler::hier_raw_name(h);
+                    // §26.3: inside a package's function body a bare call
+                    // names that package's function when it declares one,
+                    // as the inlined call resolves it (`scoped_callee_name`).
+                    let own = (!name.contains("::") && !name.contains('.'))
+                        .then(|| me.purity_pkg.borrow().clone())
+                        .flatten()
+                        .map(|pkg| format!("{pkg}::{name}"))
+                        .filter(|k| me.functions.is_some_and(|f| f.contains_key(k)));
+                    // §26.3: `P::f(...)` arrives as `Ident([P, f])` and names
+                    // P's own `P::f`, as the call compiles it
+                    // (`package_callee_name`), not whichever `f` the bare key
+                    // holds.
+                    let pkg_key = match h.path.as_slice() {
+                        [p, f] => me.package_callee_name(&p.name.name, &f.name.name),
+                        _ => None,
+                    };
+                    let name = pkg_key.or(own).unwrap_or(name);
                     if let Some((key, fd2)) = me.functions.and_then(|f| {
                         f.get_key_value(&name).or_else(|| {
                             name.rsplit('.')

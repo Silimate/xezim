@@ -630,9 +630,6 @@ impl Simulator {
         Some(AssocKey::Struct(fields))
     }
 
-    /// The key of unpacked-struct type `su` whose members are the `leaves`
-    /// under `prefix` (`$k.a`, `$k.u.b`, as `split_packed_struct` names
-    /// them); `None` when a member has no leaf or an X or Z integral value.
     /// The key of unpacked-struct type `su` that `v` holds packed, its
     /// first member in the most significant bits (a call's result).
     fn struct_key_of_packed(
@@ -664,6 +661,9 @@ impl Simulator {
         self.assoc_key_from_val(name, val)
     }
 
+    /// The key of unpacked-struct type `su` whose members are the `leaves`
+    /// under `prefix` (`$k.a`, `$k.u.b`, as `split_packed_struct` names
+    /// them); `None` when a member has no leaf or an X or Z integral value.
     fn struct_key_of_leaves(
         &self,
         prefix: &str,

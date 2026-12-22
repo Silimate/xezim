@@ -3818,6 +3818,11 @@ impl Simulator {
         }
     }
 
+    /// Copies each member of the unpacked struct `src`, of type `su`, to the
+    /// same member of `dst`: a nested struct member by member, a fixed array
+    /// element by element, a queue, dynamic or associative array with its
+    /// size and entries (§7.2.1, §7.9.9). It records no array entry for
+    /// `dst`; `copy_unpacked_struct` does that once, for the whole struct.
     fn copy_unpacked_struct_leaves(
         &mut self,
         dst: &str,

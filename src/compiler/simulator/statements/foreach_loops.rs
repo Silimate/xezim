@@ -140,6 +140,10 @@ impl Simulator {
         }
     }
 
+    /// `e` (`m[f()][g()]`) with each index that calls a function replaced by
+    /// a literal of its value, leftmost index first; each call runs once
+    /// (§11.4.1). An unpacked-struct key becomes its pattern, or an empty
+    /// pattern, which names no element, when it has an X or Z member (§7.8.6).
     fn freeze_foreach_index_chain(&mut self, e: &Expression) -> Expression {
         let ExprKind::Index { expr: base, index } = &e.kind else {
             return e.clone();

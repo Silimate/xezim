@@ -1000,3 +1000,205 @@ endmodule
         ],
     );
 }
+
+/// §10.6.2, §7.4.5, §7.2.1: a member of an element of a packed array of
+/// packed structs, and a bit or part of the member, is held over a force of
+/// the element and alone, and released alone. Icarus agrees.
+#[test]
+fn member_of_a_packed_array_element_holds() {
+    const SRC: &str = r#"
+typedef struct packed { logic [2:0] x; logic y; } e_t;
+module top;
+  e_t [1:0] p = 0, q = 0;
+  initial begin
+    #1 force p[1] = 4'hb; force p[1].x = 3'h0; #1 $display("T|1 %h", p);
+    release p[1].x; release p[1].y; #1 p = 0; #1 $display("T|2 %h", p);
+    force p[1].x = 3'h5; force p[0] = 4'h9; p = 0; #1 $display("T|3 %h", p);
+    force p[0].x[2:1] = 2'b00; p = 8'hff; #1 $display("T|4 %h", p);
+    release p; p = 0; #1 $display("T|5 %h", p);
+    force p[1].x[0] = 1'b1; p = 0; #1 $display("T|6 %h", p);
+    release p[1].x[0]; p = 0; #1 $display("T|7 %h", p);
+    force q[1].x = 3'h6; q = 8'hff; #1 $display("T|8 %h", q);
+    q[1] = 4'h0; q[1].x = 3'h1; #1 $display("T|9 %h", q);
+    release q[1].x; q = 0; #1 $display("T|10 %h", q);
+    $finish;
+  end
+endmodule
+"#;
+    check(
+        SRC,
+        &[
+            "T|1 10", "T|2 00", "T|3 a9", "T|4 b1", "T|5 00", "T|6 20", "T|7 00", "T|8 df",
+            "T|9 cf", "T|10 00",
+        ],
+    );
+}
+
+/// §10.6.2: an index that calls a function is evaluated once, when the force
+/// or release runs, and the select is looked up with its value, in a member
+/// of a concatenation too. §11.5.1: a part-select partly outside the declared
+/// range holds only its bits inside, at the matching bits of the value, and
+/// its release releases only those: on a vector with two packed dimensions,
+/// constant and indexed, an element range, one dimension descending and
+/// ascending, and a net. A select wholly outside holds nothing. The
+/// references reject these forces; the values follow §11.5.1.
+#[test]
+fn call_index_and_partly_out_of_range_selects() {
+    const SRC: &str = r#"
+module top;
+  logic [1:0][3:0] m = 0, k = 0; logic [3:0] b = 4'hf; int calls = 0;
+  typedef struct packed { logic [2:0] x; logic y; } e_t;
+  e_t [1:0] p = 0;
+  logic [7:0] v0 = 0, v1 = 0, v2 = 0; logic [0:7] a0 = 0; wire [7:0] w0; logic [7:0] d = 0;
+  assign w0 = d;
+  function automatic int idx(); calls++; return 1; endfunction
+  initial begin
+    #1 force m[1] = 4'hb; force m[idx()] = 4'h2; #1 $display("T|1 %h %0d", m, calls);
+    release m[idx()]; m = 0; #1 $display("T|2 %h %0d", m, calls);
+    force m[idx()] = b; b = 4'h2; #1 b = 4'h8; #1 m = 0; #1 $display("T|3 %h %0d", m, calls);
+    force m[idx()][idx() +: 2] = 2'b01; m = 0; #1 $display("T|4 %h %0d", m, calls);
+    release m[idx()]; m = 8'h5a; #1 $display("T|5 %h %0d", m, calls);
+    force p[idx()].x = 3'h3; p = 0; #1 $display("T|6 %h %0d", p, calls);
+    release p[idx()].x; p = 0; #1 $display("T|7 %h %0d", p, calls);
+    force {m[idx()], v0[idx()]} = 5'h1f; m = 0; v0 = 0; #1 $display("T|8 %h %h %0d", m, v0, calls);
+    release {m[idx()], v0[idx()]}; m = 0; v0 = 0; #1 $display("T|9 %h %h %0d", m, v0, calls);
+    force k[1] = 4'hb; force k[1][5:2] = 4'h0; k = 0; #1 $display("T|10 %h", k);
+    release k[1][5:2]; k = 0; #1 $display("T|11 %h", k);
+    force k[2:1] = 8'h7c; k = 0; #1 $display("T|12 %h", k);
+    force k[1][2 +: 4] = 4'h5; k = 0; #1 $display("T|13 %h", k);
+    release k[1][2 +: 4]; k = 0; #1 $display("T|14 %h", k);
+    release k[2:1]; k = 0; #1 $display("T|15 %h", k);
+    force k[0][-1:-2] = 2'b11; force k[3] = 4'hf; k = 0; #1 $display("T|16 %h", k);
+    k[1][5:2] = 4'hf; #1 $display("T|17 %h", k);
+    force v0[9:6] = 4'hf; force v1[1:-2] = 4'hf; force v2[6 +: 4] = 4'hf; force a0[-2:1] = 4'hf; force w0[9:6] = 4'hf;
+    #1 v0 = 0; v1 = 0; v2 = 0; a0 = 0; d = 8'h00;
+    #1 $display("T|18 %h %h %h %h %h", v0, v1, v2, a0, w0);
+    release v0[9:6]; release v1[1:-2]; release v2[6 +: 4]; release a0[-2:1]; release w0[9:6];
+    #1 v0 = 0; v1 = 0; v2 = 0; a0 = 0; d = 8'h11;
+    #1 $display("T|19 %h %h %h %h %h", v0, v1, v2, a0, w0);
+    $finish;
+  end
+endmodule
+"#;
+    check(
+        SRC,
+        &[
+            "T|1 20 1",
+            "T|2 00 2",
+            "T|3 80 3",
+            "T|4 a0 5",
+            "T|5 5a 6",
+            "T|6 60 7",
+            "T|7 00 8",
+            "T|8 f0 02 10",
+            "T|9 00 00 12",
+            "T|10 30",
+            "T|11 30",
+            "T|12 c0",
+            "T|13 40",
+            "T|14 00",
+            "T|15 00",
+            "T|16 00",
+            "T|17 c0",
+            "T|18 c0 03 c0 c0 c0",
+            "T|19 00 00 00 00 11",
+        ],
+    );
+}
+
+/// §10.6.2, §23.3.3: a force of an input port net that shares its storage
+/// with the variable connected to it holds the net and the variable, which
+/// takes its stores underneath; the release gives both their value back. One
+/// and two packed dimensions, a `wire` port, whole and part forces, a member
+/// of a concatenation, and flops the variable feeds in two instances. The
+/// variable used to keep the forced value after the release. Icarus agrees.
+#[test]
+fn forced_port_net_keeps_the_stores_of_its_variable() {
+    const SRC: &str = r#"
+module s1(input logic [7:0] ip, output logic [7:0] op); assign op = ip; endmodule
+module s2(input logic [1:0][3:0] ip, output logic [1:0][3:0] op); assign op = ip; endmodule
+module s3(input wire [1:0][3:0] ip, output wire [1:0][3:0] op); assign op = ip; endmodule
+module leaf(input logic clk, input logic [1:0][3:0] d, output logic [1:0][3:0] q);
+  always_ff @(posedge clk) q <= d;
+endmodule
+module top;
+  logic clk = 0;
+  logic [7:0] m1 = 8'h20, e = 8'h11; logic [1:0][3:0] m2 = 8'h20, m3 = 8'h20, d = 8'h11;
+  wire [7:0] o1, r; wire [1:0][3:0] o2, o3, q, q2;
+  s1 a(m1, o1); s2 b(m2, o2); s3 c(m3, o3); s1 v(e, r);
+  leaf u(clk, d, q); leaf u2(clk, d, q2);
+  task tick; #1 clk = 1; #1 clk = 0; endtask
+  initial begin
+    #1 force a.ip[3:0] = 4'hc; force b.ip[0] = 4'hc; force c.ip[0] = 4'hc;
+    #1 $display("T|1 %h %h %h %h %h %h %h %h %h", a.ip, b.ip, c.ip, o1, o2, o3, m1, m2, m3);
+    m1 = 8'h99; m2 = 8'h99; m3 = 8'h99;
+    #1 $display("T|2 %h %h %h %h %h %h %h %h %h", a.ip, b.ip, c.ip, o1, o2, o3, m1, m2, m3);
+    release a.ip[3:0]; release b.ip[0]; release c.ip[0];
+    #1 $display("T|3 %h %h %h %h %h %h %h %h %h", a.ip, b.ip, c.ip, o1, o2, o3, m1, m2, m3);
+    force v.ip = 8'haa; #1 e = 8'h22; #1 $display("T|4 %h %h %h", v.ip, r, e);
+    release v.ip; #1 $display("T|5 %h %h %h", v.ip, r, e);
+    force v.ip[3:0] = 4'hc; #1 e = 8'h33; #1 $display("T|6 %h %h %h", v.ip, r, e);
+    force v.ip[7:4] = 4'hd; e = 8'h44; #1 $display("T|7 %h %h %h", v.ip, r, e);
+    release v.ip[3:0]; #1 $display("T|8 %h %h %h", v.ip, r, e);
+    e = 8'h55; #1 $display("T|9 %h %h %h", v.ip, r, e);
+    release v.ip; #1 $display("T|10 %h %h %h", v.ip, r, e);
+    force {v.ip[1:0], b.ip[1]} = 6'h3f; e = 8'h00; m2 = 8'h00; #1 $display("T|11 %h %h %h %h", v.ip, e, b.ip, m2);
+    release {v.ip[1:0], b.ip[1]}; #1 $display("T|12 %h %h %h %h", v.ip, e, b.ip, m2);
+    tick; force u.d[1] = 4'ha; tick; $display("T|13 %h %h %h %h", u.d, q, d, q2);
+    d = 8'h22; tick; $display("T|14 %h %h %h %h", u.d, q, d, q2);
+    release u.d[1]; #1 $display("T|15 %h %h", u.d, d);
+    d = 8'h33; tick; $display("T|16 %h %h %h %h", u.d, q, d, q2);
+    $finish;
+  end
+endmodule
+"#;
+    check(
+        SRC,
+        &[
+            "T|1 2c 2c 2c 2c 2c 2c 2c 2c 2c",
+            "T|2 9c 9c 9c 9c 9c 9c 9c 9c 9c",
+            "T|3 99 99 99 99 99 99 99 99 99",
+            "T|4 aa aa aa",
+            "T|5 22 22 22",
+            "T|6 3c 3c 3c",
+            "T|7 dc dc dc",
+            "T|8 d4 d4 d4",
+            "T|9 d5 d5 d5",
+            "T|10 55 55 55",
+            "T|11 03 03 f0 f0",
+            "T|12 00 00 00 00",
+            "T|13 a1 a1 a1 a1",
+            "T|14 a2 a2 a2 a2",
+            "T|15 22 22",
+            "T|16 33 33 33 33",
+        ],
+    );
+}
+
+/// §23.3.3: a store into the variable reaches it under the force even when it
+/// equals the forced value: whole and part blocking stores, an
+/// `always_comb` block, and whole and part nonblocking stores. Icarus agrees
+/// (with `always @*` for `always_comb`).
+#[test]
+fn forced_port_net_takes_stores_equal_to_the_forced_value() {
+    const SRC: &str = r#"
+module leaf2(input logic [1:0][3:0] d, output logic [1:0][3:0] o); assign o = d; endmodule
+module top;
+  logic clk = 0; logic [7:0] a = 8'h3c, b = 8'h95;
+  logic [1:0][3:0] c1 = 8'h5c, c2 = 8'h5c, c3, c4 = 8'h5c, c5 = 8'h5c, c6 = 8'h5c; wire [1:0][3:0] o1, o2, o3, o4, o5, o6;
+  leaf2 u1(c1, o1); leaf2 u2(c2, o2); leaf2 u3(c3, o3); leaf2 u4(c4, o4); leaf2 u5(c5, o5); leaf2 u6(c6, o6);
+  always_comb c3 = {a[3:0], b[3:0]};
+  always @(posedge clk) c4 <= a;
+  always @(posedge clk) c5[1] <= a[3:0];
+  initial begin #1;
+    force u1.d = 8'h12; force u2.d[1] = 4'h1; force u3.d = 8'h75; force u4.d = 8'h27; force u5.d = 8'h75; force u6.d[0] = 4'h7;
+    #1 c1 = 8'h12; c2[1] = 4'h1; c6 = 8'h97; a = 8'h27; b = 8'h65;
+    #1 clk = 1; #1 c6[0] = 4'h7;
+    #1 release u1.d; release u2.d; release u3.d; release u4.d; release u5.d; release u6.d;
+    #1 $display("T|1 %h %h %h %h %h %h", c1, c2, c3, c4, c5, c6);
+    $finish;
+  end
+endmodule
+"#;
+    check(SRC, &["T|1 12 1c 75 27 7c 97"]);
+}

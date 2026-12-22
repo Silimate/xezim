@@ -1155,11 +1155,13 @@ impl<'a> BytecodeCompiler<'a> {
     /// computes at run time into `idx`, done at the index's own width or 32
     /// bits, whichever is wider, with the bound it subtracts sign-extended to
     /// that width. A fixed 32-bit bound read a negative one under a 64-bit
-    /// index as 2^32 less (`logic [-10:-3] v; longint i; v[i]`). Against a
-    /// negative bound the difference is taken at 64 bits, where no index
-    /// narrower than that wraps onto a bit of the vector. The caller keeps
-    /// off this path an index wider than 64 bits, and an unsigned 64-bit one
-    /// against a negative bound (`label_slot_fits`).
+    /// index as 2^32 less (`logic [-10:-3] v; longint i; v[i]`). On a vector
+    /// with a negative label the difference is taken at 64 bits: at the
+    /// index's width a large unsigned index wrapped onto one of those labels
+    /// (`logic [-10:20] v; logic [31:0] k = 32'hffff_fff7; v[k]` set label
+    /// -9), and at 64 bits no narrower index does. The caller keeps off this
+    /// path an index wider than 64 bits, and an unsigned 64-bit one on such
+    /// a vector (`label_slot_fits`).
     pub(super) fn emit_label_slot(
         &mut self,
         dim: (i64, i64),
@@ -1167,7 +1169,7 @@ impl<'a> BytecodeCompiler<'a> {
         idx: RegId,
     ) -> RegId {
         let iw = self.lrm_self_width(index);
-        let w = if dim.1 < 0 { 64 } else { iw.max(32) };
+        let w = if dim.0.min(dim.1) < 0 { 64 } else { iw.max(32) };
         let idx = if iw < w {
             let wide = self.alloc_reg();
             self.emit(Insn::MoveResize(wide, idx, w));
@@ -1194,10 +1196,10 @@ impl<'a> BytecodeCompiler<'a> {
 
     /// Whether `emit_label_slot` maps the run-time label `index` exactly:
     /// an index of 64 bits or fewer, signed when it is 64 bits wide and the
-    /// bound it is taken from is negative.
+    /// vector has a negative label.
     pub(super) fn label_slot_fits(&mut self, dim: (i64, i64), index: &Expression) -> bool {
         match self.lrm_self_width(index) {
-            64 => dim.1 >= 0 || self.expr_signedness(index) == Some(true),
+            64 => dim.0.min(dim.1) >= 0 || self.expr_signedness(index) == Some(true),
             w => w < 64,
         }
     }

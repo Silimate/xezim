@@ -338,6 +338,87 @@ impl BytecodeCompiler<'_> {
                     })
                 }
                 ExprKind::TypedPattern { pattern, .. } => expr_ok(pattern, bound, me, ext),
+                // §11.4.13: set membership reads its operand and its members
+                // and nothing else.
+                ExprKind::Inside(bx_inside) => {
+                    set_operand_ok(&bx_inside.expr, bound, me, ext)
+                        && bx_inside.ranges.iter().all(|m| set_member_ok(m, bound, me))
+                }
+                _ => false,
+            }
+        }
+        // An `inside` operand: as pure as its reads, and only without a side
+        // effect of its own (an increment or an assignment, even to a local).
+        fn set_operand_ok(
+            e: &Expression,
+            bound: &HashSet<String>,
+            me: &BytecodeCompiler,
+            ext: bool,
+        ) -> bool {
+            !expr_writes(e) && expr_ok(e, bound, me, ext)
+        }
+        // §11.4.13: a member keeps the function pure only as a constant the
+        // compiled `inside` folds (`inside_member_const`): a literal with no
+        // x or z, a parameter or an enum label (whose placeholder signal,
+        // `param_twin_value`, is still the parameter). A range, a formal or
+        // a variable (even one named like a parameter), an array, a
+        // wildcard or any other member keeps it impure, and the interpreter
+        // runs it.
+        fn set_member_ok(m: &Expression, bound: &HashSet<String>, me: &BytecodeCompiler) -> bool {
+            let mut root = m;
+            while let ExprKind::Paren(inner) = &root.kind {
+                root = inner;
+            }
+            if let ExprKind::Ident(h) = &root.kind
+                && (h.path.iter().any(|seg| bound.contains(&seg.name.name))
+                    || me.lookup_array_name(h).is_some()
+                    || me
+                        .lookup_signal_id_by_name(&BytecodeCompiler::hier_raw_name(h))
+                        .is_some_and(|id| me.param_twin_value(h, id).is_none()))
+            {
+                return false;
+            }
+            me.inside_member_const(m).is_some()
+        }
+        // Whether `e` holds an assignment or an increment anywhere in the
+        // forms `expr_ok` accepts (any other form it rejects by itself).
+        fn expr_writes(e: &Expression) -> bool {
+            match &e.kind {
+                ExprKind::AssignExpr { .. } => true,
+                ExprKind::Unary { op, operand } => {
+                    matches!(
+                        op,
+                        UnaryOp::PreIncr | UnaryOp::PostIncr | UnaryOp::PreDecr | UnaryOp::PostDecr
+                    ) || expr_writes(operand)
+                }
+                ExprKind::Ident(h) => h.path.iter().any(|seg| seg.selects.iter().any(expr_writes)),
+                ExprKind::Paren(i) => expr_writes(i),
+                ExprKind::MemberAccess(bx) => expr_writes(&bx.expr),
+                ExprKind::TypedPattern { pattern, .. } => expr_writes(pattern),
+                ExprKind::Binary { left, right, .. } => expr_writes(left) || expr_writes(right),
+                ExprKind::Conditional {
+                    condition,
+                    then_expr,
+                    else_expr,
+                } => expr_writes(condition) || expr_writes(then_expr) || expr_writes(else_expr),
+                ExprKind::Concatenation(parts) => parts.iter().any(expr_writes),
+                ExprKind::Replication(bx) => {
+                    expr_writes(&bx.count) || bx.exprs.iter().any(expr_writes)
+                }
+                ExprKind::Index { expr, index } => expr_writes(expr) || expr_writes(index),
+                ExprKind::RangeSelect(bx) => {
+                    expr_writes(&bx.expr) || expr_writes(&bx.left) || expr_writes(&bx.right)
+                }
+                ExprKind::SystemCall(bx) => bx.args.iter().any(expr_writes),
+                ExprKind::Call(bx) => bx.args.iter().any(expr_writes),
+                ExprKind::Inside(bx) => expr_writes(&bx.expr) || bx.ranges.iter().any(expr_writes),
+                ExprKind::AssignmentPattern(items) => {
+                    use crate::ast::expr::AssignmentPatternItem as It;
+                    items.iter().any(|it| match it {
+                        It::Named(_, e) | It::Ordered(e) | It::Default(e) => expr_writes(e),
+                        _ => false,
+                    })
+                }
                 _ => false,
             }
         }

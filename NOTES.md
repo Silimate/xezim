@@ -108,6 +108,15 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   condition coverage, which counts each atomic condition's true and false
   outcomes; the waveform viewer lists the terms that never decided.
 
+**Performance**
+
+* A function whose body tests set membership against constants
+  (`v inside {A, B}`, `~(val inside {On, Off})`) is pure when its operand
+  is, so it compiles inline; `inside` made the whole function impure, and
+  every call ran in the interpreter (§11.4.13). A member that is a range,
+  a variable, an array or a wildcard, or an operand with a side effect of
+  its own (`i++`), still keeps it impure.
+
 **Usability**
 
 * A name that two wildcard-imported packages both declare, which §26.3

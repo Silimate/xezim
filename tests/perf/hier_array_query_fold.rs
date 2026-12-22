@@ -431,3 +431,66 @@ fn array_queries_in_clocked_and_combinational_blocks_fold() {
     let (t, _, _, text) = run(BLOCKS, &["top", "other"]);
     assert_eq!(t, ["T|2 98", "T|1 120 252 120 5"], "{text}");
 }
+
+/// §20.6.2, §6.16: `$bits` of a string named through an instance or an
+/// interface follows its contents in a continuous assignment, a port
+/// connection and a compound operand, as it does in an `always_comb`. A
+/// fixed variable beside it, one of 1024 bits included, keeps its width.
+/// The expected values are 8 bits a character (Verilator 5.046 gives 64 for
+/// any string).
+const STRINGS_IN_ASSIGNS: &str = r#"
+typedef string str_t;
+interface ifc;
+  string is = "if";
+endinterface
+module sub (input int pi, output int po);
+  string str = "ab";
+  str_t ts = "t";
+  struct { string s; int k; } r;
+  logic [1023:0] wide;
+  logic [6:0] v;
+  assign po = pi;
+endmodule
+module top;
+  ifc ii ();
+  int po, a, b, c, d, e, f, g;
+  bit big;
+  sub u ($bits(u.str), po);
+  assign a = $bits(u.str);
+  assign b = $bits(top.u.ts);
+  assign c = $bits(u.r.s);
+  assign d = $bits(ii.is);
+  assign e = $bits(u.str) + $bits(u.v);
+  assign f = $bits(u.wide);
+  assign big = $bits(u.str) > 20;
+  always_comb g = $bits(u.str);
+  task show();
+    #1 $display("T|%0d %0d %0d %0d %0d %0d %0d %b %0d", po, a, b, c, d, e, f, big, g);
+  endtask
+  initial begin
+    show();
+    u.str = "abcdef";
+    u.ts = "xyz";
+    u.r.s = "q";
+    ii.is = "iface";
+    show();
+    u.str = "";
+    u.ts = "";
+    show();
+  end
+endmodule
+"#;
+
+#[test]
+fn bits_of_a_string_through_the_hierarchy_follows_its_contents_in_an_assign() {
+    let (t, _, _, text) = run(STRINGS_IN_ASSIGNS, &["top"]);
+    assert_eq!(
+        t,
+        [
+            "T|16 16 8 0 16 23 1024 0 16",
+            "T|48 48 24 8 40 55 1024 1 48",
+            "T|0 0 0 8 40 7 1024 0 0",
+        ],
+        "{text}"
+    );
+}

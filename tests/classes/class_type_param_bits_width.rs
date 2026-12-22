@@ -440,3 +440,88 @@ fn class_type_param_bits_static_builds() {
         expected
     );
 }
+
+/// §13.5, §11.6.1, §11.8.2: an actual is evaluated at the width of a formal
+/// declared with a type parameter or a class typedef of one, in every kind of
+/// call; a type without a width (string, real, handle) leaves it as it is.
+#[test]
+fn class_type_param_bits_actuals() {
+    let expected = [
+        "T|new 260 2500 260 -240 260",
+        "T|f 260 2500 452 -240",
+        "T|op 4000 130 -251 -250 260",
+        "T|op -140 406 4 0",
+        "T|g 260260260 260452240",
+        "T|m 260 260 260 2500",
+        "T|s 260 2500 452",
+        "T|own 260260260 260260260 260520260",
+        "T|v 520 260",
+        "T|now 260",
+        "T|later 452",
+        "T|set 260 452 4294967045",
+        "T|io 265 2499 263",
+        "T|queue 260 1",
+        "T|user 260260521216",
+        "T|user 260260009216",
+        "T|str a long one a long one!",
+        "T|real 2.50 4.00 1.25",
+        "T|obj 1",
+        "T|vif 4",
+        "T|f 299 12250 474 -201",
+        "T|op 4000 149 -251 -250 299",
+        "T|op -140 406 43 0",
+        "T|g 299299260 299474201",
+        "T|m 260 260 299 12250",
+        "T|s 299 12250 474",
+        "T|own 299299299 299299299 299598299",
+        "T|v 598 299",
+        "T|now 299",
+        "T|later 474",
+        "T|set 299 474 4294967045",
+        "T|io 304 12249 302",
+        "T|queue 299 1",
+        "T|user 299299599316",
+        "T|user 299299087316",
+        "T|str a long one a long one!",
+        "T|real 2.50 43.00 1.25",
+        "T|obj 1",
+        "T|vif 4",
+    ];
+    assert_eq!(
+        t_lines(include_str!("class_type_param_bits_actuals.sv")),
+        expected
+    );
+}
+
+/// §13.5, §11.6.1, §6.18: an actual is evaluated at the width of a formal
+/// declared with a typedef, which each class resolves in its own scope; the
+/// width does not reach the operands of a comparison.
+#[test]
+fn class_type_param_bits_typedef_actuals() {
+    let expected = [
+        "T|m 260 1004 260452 -240 1004",
+        "T|b 6500 300 260 260",
+        "T|v 260 520 260260",
+        "T|same 260 4",
+        "T|t 260004",
+        "T|d -239740",
+        "T|set 260 2500",
+        "T|use 4260261006760",
+        "T|free 260196 260",
+        "T|part 0",
+        "T|m 299 1043 299986 -201 1043",
+        "T|b 55250 300 299 299",
+        "T|v 299 598 299299",
+        "T|same 299 11",
+        "T|t 299043",
+        "T|d -200701",
+        "T|set 299 12250",
+        "T|use 43299300055549",
+        "T|free 299218 299",
+        "T|part 0",
+    ];
+    assert_eq!(
+        t_lines(include_str!("class_type_param_bits_typedef_actuals.sv")),
+        expected
+    );
+}

@@ -2,6 +2,19 @@
 
 use super::*;
 
+/// Where a select of a packed-struct member writes
+/// ([`Simulator::packed_member_select_bits`]).
+pub(in crate::compiler::simulator) struct MemberSelectBits {
+    /// The container's signal, and the bits of it that are written.
+    pub id: usize,
+    pub lo: u32,
+    pub width: u32,
+    /// Low bits of the value that fall outside the member, of the
+    /// `value_width` the select names.
+    pub skip: u32,
+    pub value_width: u32,
+}
+
 impl Simulator {
     /// The registered packed-struct base of a dotted member lvalue, as
     /// `(base_name, bit_offset, width)` of the selected member within it.
@@ -30,6 +43,104 @@ impl Simulator {
             }
         }
         None
+    }
+
+    /// §7.2.1, §7.4.1, §11.5.1: the container bits a select of a packed-struct
+    /// member drives (`s.f[2]`, `s.r.f[3:1]`, `s.m[1][0]`). `None` for any
+    /// other target; `Some(None)` for a select that drives nothing, because an
+    /// index is unknown or everything it selects is outside the member.
+    pub(in crate::compiler::simulator) fn packed_member_select_bits(
+        &mut self,
+        lvalue: &Expression,
+    ) -> Option<Option<MemberSelectBits>> {
+        let mut selects = Vec::new();
+        let mut member = lvalue;
+        loop {
+            let base = match &member.kind {
+                ExprKind::Index { expr, .. } => expr,
+                ExprKind::RangeSelect(sel) => &sel.expr,
+                _ => break,
+            };
+            selects.push(member);
+            member = base;
+        }
+        if selects.is_empty() {
+            return None;
+        }
+        let (container, lo, width) = self.packed_struct_member_slice(member)?;
+        let flat = self.flat_member_name(member)?;
+        let dt = self.p_elem_type(&flat)?;
+        let dims = self.packed_select_dims(&dt, width)?;
+        let id = self.resolve_signal_id(&container)?;
+        Some(self.member_select_slice(&dims, width, &selects).map(
+            |(off, width, skip, value_width)| MemberSelectBits {
+                id,
+                lo: lo + off,
+                width,
+                skip,
+                value_width,
+            },
+        ))
+    }
+
+    /// `(offset, width, skip, value_width)` of `selects`, innermost last in
+    /// the source and so first here, within a value of dimensions `dims`.
+    fn member_select_slice(
+        &mut self,
+        dims: &[(i64, i64)],
+        width: u32,
+        selects: &[&Expression],
+    ) -> Option<(u32, u32, u32, u32)> {
+        let mut known = |e: &Expression| {
+            let v = self.eval_expr(e);
+            if v.has_xz() { None } else { v.to_i64() }
+        };
+        let mut steps = Vec::with_capacity(selects.len());
+        let (mut skip, mut value_width) = (0, None);
+        for (select, &(left, right)) in selects.iter().rev().zip(dims) {
+            let (base, size, kind) = match &select.kind {
+                ExprKind::Index { index, .. } => {
+                    steps.push(MemberSel::Index(known(index)?));
+                    continue;
+                }
+                ExprKind::RangeSelect(sel) => (known(&sel.left)?, known(&sel.right)?, sel.kind),
+                _ => return None,
+            };
+            let (first, last) = match kind {
+                RangeKind::Constant => (base.min(size), base.max(size)),
+                RangeKind::IndexedUp => (base, base.checked_add(size)?.checked_sub(1)?),
+                RangeKind::IndexedDown => (base.checked_sub(size)?.checked_add(1)?, base),
+            };
+            // §11.5.1: only the part of the select inside the declared range
+            // is written, from the matching bits of the value.
+            let (lo, hi) = (first.max(left.min(right)), last.min(left.max(right)));
+            if lo > hi {
+                return None;
+            }
+            let count = dims[..=steps.len()]
+                .iter()
+                .map(|&(l, r)| l.abs_diff(r) + 1)
+                .product::<u64>();
+            let elem = u64::from(width) / count;
+            let dropped = if left >= right {
+                lo - first
+            } else {
+                last - hi
+            };
+            skip = u32::try_from(u64::try_from(dropped).ok()? * elem).ok()?;
+            value_width = Some(u32::try_from((last.abs_diff(first) + 1) * elem).ok()?);
+            let (l, r) = if left >= right { (hi, lo) } else { (lo, hi) };
+            steps.push(MemberSel::Range {
+                kind: RangeKind::Constant,
+                l,
+                r,
+            });
+        }
+        if steps.len() != selects.len() {
+            return None;
+        }
+        let (off, w) = Self::packed_dims_slice(dims, width, &steps)?;
+        Some((off, w, skip, value_width.unwrap_or(w)))
     }
 
     /// Resolve a class-property assignment target: `obj.prop` (a
@@ -72,13 +183,13 @@ impl Simulator {
                         return None;
                     }
                     let handle = self
-                        .eval_expr(&Expression::new(ExprKind::Ident(head), lvalue.span))
+                        .eval_expr(&Expression::new(ExprKind::Ident(Box::new(head)), lvalue.span))
                         .to_u64()? as usize;
                     Some((handle, hier.path[1].name.name.clone()))
                 }
             }
             // `recv.prop` where `recv` is a bare handle name or `this`/`super`.
-            ExprKind::MemberAccess { expr, member } => match &expr.kind {
+            ExprKind::MemberAccess(bx_member_access) => { let (expr, member) = (&bx_member_access.expr, &bx_member_access.member); match &expr.kind {
                 // `this.prop` with the keyword as its own expression form.
                 ExprKind::This => self
                     .this_stack
@@ -104,7 +215,7 @@ impl Simulator {
                     }
                 }
                 _ => None,
-            },
+            } },
             // Bare `prop` inside a method: the current `this` object. A
             // shadowing local/argument was already served by the
             // registered-signal path above; only a real property remains.
@@ -156,7 +267,7 @@ impl Simulator {
         let mut cur: &'e Expression = e;
         loop {
             match &cur.kind {
-                ExprKind::MemberAccess { expr, member } => {
+                ExprKind::MemberAccess(bx_member_access1) => {let (expr, member) = (&bx_member_access1.expr, &bx_member_access1.member);
                     steps.push((Some(member.name.as_str()), 0));
                     cur = expr.as_ref();
                 }
@@ -410,7 +521,7 @@ impl Simulator {
         while let ExprKind::Index { expr, .. } = &field.kind {
             field = expr;
         }
-        if !matches!(field.kind, ExprKind::MemberAccess { .. }) {
+        if !matches!(field.kind, ExprKind::MemberAccess(_)) {
             return None;
         }
         let (root, mut steps) = self.packed_path_steps(base)?;

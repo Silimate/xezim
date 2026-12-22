@@ -903,16 +903,11 @@ impl Simulator {
         &mut self,
         lv: &Expression,
     ) -> Option<((usize, Expression, u32, u32), u32, u32)> {
-        let ExprKind::RangeSelect {
-            expr,
-            kind,
-            left,
-            right,
-        } = &lv.kind
-        else {
+        let ExprKind::RangeSelect(sel) = &lv.kind else {
             return None;
         };
-        let (l, r) = (self.force_index(left)?, self.force_index(right)?);
+        let (expr, kind) = (&sel.expr, &sel.kind);
+        let (l, r) = (self.force_index(&sel.left)?, self.force_index(&sel.right)?);
         let (first, last) = match kind {
             RangeKind::Constant => (l.min(r), l.max(r)),
             RangeKind::IndexedUp if r > 0 => (l, l.checked_add(r - 1)?),
@@ -924,13 +919,13 @@ impl Simulator {
             .filter(|&n| n <= 1 << 12)?;
         let elem = |sim: &mut Self, lab: i64| {
             let index = Expression::new(
-                ExprKind::Number(crate::ast::expr::NumberLiteral::Integer {
+                ExprKind::Number(Box::new(crate::ast::expr::NumberLiteral::Integer {
                     size: Some(64),
                     signed: true,
                     base: crate::ast::expr::NumberBase::Decimal,
                     value: lab.to_string(),
                     cached_val: crate::ast::cache::LiteralCache::new(Some((lab as u64, 0, 64))),
-                }),
+                })),
                 lv.span,
             );
             let e = Expression::new(
@@ -1039,7 +1034,7 @@ impl Simulator {
             }
             (ExprKind::Number(x), ExprKind::Number(y)) => {
                 use crate::ast::expr::NumberLiteral as N;
-                match (x, y) {
+                match (&**x, &**y) {
                     (
                         N::Integer {
                             size,
@@ -1067,27 +1062,15 @@ impl Simulator {
                     index: i2,
                 },
             ) => same(expr, e2) && same(index, i2),
-            (
-                ExprKind::RangeSelect {
-                    expr,
-                    kind,
-                    left,
-                    right,
-                },
-                ExprKind::RangeSelect {
-                    expr: e2,
-                    kind: k2,
-                    left: l2,
-                    right: r2,
-                },
-            ) => kind == k2 && same(expr, e2) && same(left, l2) && same(right, r2),
-            (
-                ExprKind::MemberAccess { expr, member },
-                ExprKind::MemberAccess {
-                    expr: e2,
-                    member: m2,
-                },
-            ) => member.name == m2.name && same(expr, e2),
+            (ExprKind::RangeSelect(a), ExprKind::RangeSelect(b)) => {
+                a.kind == b.kind
+                    && same(&a.expr, &b.expr)
+                    && same(&a.left, &b.left)
+                    && same(&a.right, &b.right)
+            }
+            (ExprKind::MemberAccess(a), ExprKind::MemberAccess(b)) => {
+                a.member.name == b.member.name && same(&a.expr, &b.expr)
+            }
             (
                 ExprKind::Unary { op, operand },
                 ExprKind::Unary {
@@ -1125,12 +1108,11 @@ impl Simulator {
     fn select_indices_all(lv: &Expression, keep: fn(&Expression) -> bool) -> bool {
         match &lv.kind {
             ExprKind::Index { expr, index } => keep(index) && Self::select_indices_all(expr, keep),
-            ExprKind::RangeSelect {
-                expr, left, right, ..
-            } => keep(left) && keep(right) && Self::select_indices_all(expr, keep),
-            ExprKind::MemberAccess { expr, .. } | ExprKind::Paren(expr) => {
-                Self::select_indices_all(expr, keep)
+            ExprKind::RangeSelect(r) => {
+                keep(&r.left) && keep(&r.right) && Self::select_indices_all(&r.expr, keep)
             }
+            ExprKind::MemberAccess(m) => Self::select_indices_all(&m.expr, keep),
+            ExprKind::Paren(expr) => Self::select_indices_all(expr, keep),
             _ => true,
         }
     }
@@ -1149,15 +1131,14 @@ impl Simulator {
                     }
                     expr
                 }
-                ExprKind::RangeSelect {
-                    expr, left, right, ..
-                } => {
-                    if self.eval_expr(left).has_xz() || self.eval_expr(right).has_xz() {
+                ExprKind::RangeSelect(r) => {
+                    if self.eval_expr(&r.left).has_xz() || self.eval_expr(&r.right).has_xz() {
                         return true;
                     }
-                    expr
+                    &r.expr
                 }
-                ExprKind::MemberAccess { expr, .. } | ExprKind::Paren(expr) => expr,
+                ExprKind::MemberAccess(m) => &m.expr,
+                ExprKind::Paren(expr) => expr,
                 _ => return false,
             };
         }
@@ -1250,7 +1231,12 @@ impl Simulator {
         // The selects, from the member outwards.
         let mut sels: Vec<&Expression> = Vec::new();
         let mut cur = lv;
-        while let ExprKind::Index { expr, .. } | ExprKind::RangeSelect { expr, .. } = &cur.kind {
+        loop {
+            let expr = match &cur.kind {
+                ExprKind::Index { expr, .. } => expr,
+                ExprKind::RangeSelect(r) => &r.expr,
+                _ => break,
+            };
             sels.push(cur);
             cur = expr;
         }
@@ -1286,12 +1272,10 @@ impl Simulator {
                     let i = self.force_index(index)?;
                     (i, i)
                 }
-                ExprKind::RangeSelect {
-                    kind, left, right, ..
-                } if k + 1 == sels.len() => {
-                    let l = self.force_index(left)?;
-                    let r = self.force_index(right)?;
-                    match kind {
+                ExprKind::RangeSelect(sel) if k + 1 == sels.len() => {
+                    let l = self.force_index(&sel.left)?;
+                    let r = self.force_index(&sel.right)?;
+                    match sel.kind {
                         RangeKind::Constant => (l, r),
                         RangeKind::IndexedUp if r > 0 => (l + r - 1, l),
                         RangeKind::IndexedDown if r > 0 => (l, l - r + 1),
@@ -1337,13 +1321,7 @@ impl Simulator {
         // and members inside the storage.
         let mut cur = lv;
         loop {
-            cur = match &cur.kind {
-                ExprKind::Index { expr, .. }
-                | ExprKind::RangeSelect { expr, .. }
-                | ExprKind::MemberAccess { expr, .. }
-                | ExprKind::Paren(expr) => expr,
-                _ => return None,
-            };
+            cur = Self::select_operand(cur)?;
             if matches!(self.force_target(cur), Some((_, Some(t))) if t == id) {
                 return Some((id, cur.clone(), access.offset, access.width));
             }
@@ -1377,12 +1355,8 @@ impl Simulator {
                 let l = self.force_index(index)?;
                 (expr, l, l)
             }
-            ExprKind::RangeSelect {
-                expr,
-                kind,
-                left,
-                right,
-            } => {
+            ExprKind::RangeSelect(bx) => {
+                let (expr, kind, left, right) = (&bx.expr, &bx.kind, &bx.left, &bx.right);
                 let l = self.force_index(left)?;
                 let r = self.force_index(right)?;
                 match kind {
@@ -1627,11 +1601,7 @@ impl Simulator {
             return None;
         }
         let mut root = lhs;
-        while let ExprKind::Index { expr, .. }
-        | ExprKind::RangeSelect { expr, .. }
-        | ExprKind::MemberAccess { expr, .. }
-        | ExprKind::Paren(expr) = &root.kind
-        {
+        while let Some(expr) = Self::select_operand(root) {
             root = expr;
         }
         if let ExprKind::Ident(h) = &root.kind
@@ -1763,7 +1733,7 @@ impl Simulator {
     /// dotted identifier) that names the storage `base_name`.
     fn member_chain_base(&mut self, lv: &Expression, base_name: &str) -> Option<Expression> {
         match &lv.kind {
-            ExprKind::MemberAccess { expr, .. } => {
+            ExprKind::MemberAccess(bx_member_access) => {let expr = &bx_member_access.expr;
                 if self.flat_member_name(expr).as_deref() == Some(base_name) {
                     Some((**expr).clone())
                 } else {
@@ -1783,7 +1753,7 @@ impl Simulator {
                         cached_resolved_name: crate::ast::cache::NameCache::new(),
                         bound: crate::ast::binding::Bound::UNSET,
                     };
-                    let prefix = Expression::new(ExprKind::Ident(ph), lv.span);
+                    let prefix = Expression::new(ExprKind::Ident(Box::new(ph)), lv.span);
                     if self.flat_member_name(&prefix).as_deref() == Some(base_name) {
                         return Some(prefix);
                     }
@@ -1954,13 +1924,13 @@ impl Simulator {
             return (piece, first, value);
         }
         let lit = Expression::new(
-            ExprKind::Number(crate::ast::expr::NumberLiteral::Integer {
+            ExprKind::Number(Box::new(crate::ast::expr::NumberLiteral::Integer {
                 size: Some(w),
                 signed: false,
                 base: crate::ast::expr::NumberBase::Binary,
                 value: cur.to_bin(),
                 cached_val: Default::default(),
-            }),
+            })),
             base.span,
         );
         let value = PieceValue {
@@ -2498,10 +2468,16 @@ impl Simulator {
             }
             ExprKind::Paren(x)
             | ExprKind::Unary { operand: x, .. }
-            | ExprKind::NamedArg { expr: Some(x), .. }
             | ExprKind::TypedPattern { pattern: x, .. }
-            | ExprKind::Tagged { inner: Some(x), .. }
             | ExprKind::Matches { expr: x, .. } => self.own_read_ranges(id, x, ranges, picks),
+            ExprKind::NamedArg(arg) => match &arg.expr {
+                Some(x) => self.own_read_ranges(id, x, ranges, picks),
+                None => true,
+            },
+            ExprKind::Tagged(t) => match &t.inner {
+                Some(x) => self.own_read_ranges(id, x, ranges, picks),
+                None => true,
+            },
             ExprKind::Binary { left, right, .. } | ExprKind::Range(left, right) => {
                 self.own_read_ranges_all(id, [&**left, &**right], ranges, picks)
             }
@@ -2515,27 +2491,31 @@ impl Simulator {
                 ranges,
                 picks,
             ),
-            ExprKind::Concatenation(xs) | ExprKind::SystemCall { args: xs, .. } => {
-                self.own_read_ranges_all(id, xs, ranges, picks)
-            }
-            ExprKind::Replication { count, exprs } => {
-                self.own_read_ranges_all(id, std::iter::once(&**count).chain(exprs), ranges, picks)
-            }
-            ExprKind::Inside { expr, ranges: rs } => {
-                self.own_read_ranges_all(id, std::iter::once(&**expr).chain(rs), ranges, picks)
-            }
-            ExprKind::StreamOp {
-                slice_size, exprs, ..
-            } => self.own_read_ranges_all(
+            ExprKind::Concatenation(xs) => self.own_read_ranges_all(id, xs, ranges, picks),
+            ExprKind::SystemCall(c) => self.own_read_ranges_all(id, &c.args, ranges, picks),
+            ExprKind::Replication(r) => self.own_read_ranges_all(
                 id,
-                slice_size.iter().map(|x| &**x).chain(exprs),
+                std::iter::once(&*r.count).chain(&r.exprs),
+                ranges,
+                picks,
+            ),
+            ExprKind::Inside(i) => self.own_read_ranges_all(
+                id,
+                std::iter::once(&*i.expr).chain(&i.ranges),
+                ranges,
+                picks,
+            ),
+            ExprKind::StreamOp(st) => self.own_read_ranges_all(
+                id,
+                st.slice_size.iter().map(|x| &**x).chain(&st.exprs),
                 ranges,
                 picks,
             ),
             ExprKind::AssignmentPattern(items) => {
                 self.own_read_ranges_all(id, items.iter().map(|i| i.expr()), ranges, picks)
             }
-            ExprKind::Call { func, args } => {
+            ExprKind::Call(call) => {
+                let (func, args) = (&call.func, &call.args);
                 if self.callee_body_reads(id, func) {
                     return false;
                 }
@@ -2563,10 +2543,10 @@ impl Simulator {
     /// and the reads with its body are set against those without.
     fn callee_body_reads(&mut self, id: usize, func: &Expression) -> bool {
         let call = Expression::new(
-            ExprKind::Call {
+            ExprKind::Call(Box::new(crate::ast::expr::CallData {
                 func: Box::new(func.clone()),
                 args: Vec::new(),
-            },
+            })),
             func.span,
         );
         if !self.resolve_override_reads(&call).0.contains(&id) {
@@ -2603,15 +2583,12 @@ impl Simulator {
                 self.own_read_ranges(id, index, ranges, picks)
                     && self.own_read_indices(id, expr, ranges, picks)
             }
-            ExprKind::RangeSelect {
-                expr, left, right, ..
-            } => {
-                self.own_read_ranges_all(id, [&**left, &**right], ranges, picks)
-                    && self.own_read_indices(id, expr, ranges, picks)
+            ExprKind::RangeSelect(r) => {
+                self.own_read_ranges_all(id, [&*r.left, &*r.right], ranges, picks)
+                    && self.own_read_indices(id, &r.expr, ranges, picks)
             }
-            ExprKind::MemberAccess { expr, .. } | ExprKind::Paren(expr) => {
-                self.own_read_indices(id, expr, ranges, picks)
-            }
+            ExprKind::MemberAccess(m) => self.own_read_indices(id, &m.expr, ranges, picks),
+            ExprKind::Paren(expr) => self.own_read_indices(id, expr, ranges, picks),
             ExprKind::Ident(h) => {
                 let selects: Vec<&Expression> =
                     h.path.iter().flat_map(|seg| seg.selects.iter()).collect();
@@ -2667,10 +2644,21 @@ impl Simulator {
         }
     }
 
+    /// What the select, member access or parenthesis `e` applies to: `w` of
+    /// `w[1]`, `w[3:2]`, `w.a` and `(w)`; `None` for any other expression.
+    fn select_operand(e: &Expression) -> Option<&Expression> {
+        match &e.kind {
+            ExprKind::Index { expr, .. } | ExprKind::Paren(expr) => Some(expr),
+            ExprKind::RangeSelect(r) => Some(&r.expr),
+            ExprKind::MemberAccess(m) => Some(&m.expr),
+            _ => None,
+        }
+    }
+
     /// The receiver of the member or method `e` names: `s.e` of `s.e.next`.
     fn select_chain_receiver(e: &Expression) -> Option<Expression> {
         match &e.kind {
-            ExprKind::MemberAccess { expr, .. } => Some((**expr).clone()),
+            ExprKind::MemberAccess(m) => Some((*m.expr).clone()),
             ExprKind::Ident(h)
                 if h.path.len() >= 2 && h.path.last().is_some_and(|s| s.selects.is_empty()) =>
             {
@@ -2699,13 +2687,12 @@ impl Simulator {
                     found.push(index);
                     expr
                 }
-                ExprKind::RangeSelect {
-                    expr, left, right, ..
-                } => {
-                    found.extend([&**left, &**right]);
-                    expr
+                ExprKind::RangeSelect(r) => {
+                    found.extend([&*r.left, &*r.right]);
+                    &r.expr
                 }
-                ExprKind::MemberAccess { expr, .. } | ExprKind::Paren(expr) => expr,
+                ExprKind::MemberAccess(m) => &m.expr,
+                ExprKind::Paren(expr) => expr,
                 _ => break,
             };
         }
@@ -2745,25 +2732,22 @@ impl Simulator {
                 Some(l) => (expr, l, l),
                 None => return false,
             },
-            ExprKind::RangeSelect {
-                expr,
-                kind,
-                left,
-                right,
-            } => {
-                let (Some(l), Some(r)) = (self.force_index(left), self.force_index(right)) else {
+            ExprKind::RangeSelect(sel) => {
+                let (Some(l), Some(r)) =
+                    (self.force_index(&sel.left), self.force_index(&sel.right))
+                else {
                     return false;
                 };
-                match kind {
+                let expr = &sel.expr;
+                match sel.kind {
                     RangeKind::Constant => (expr, l.min(r), l.max(r)),
                     RangeKind::IndexedUp if r > 0 => (expr, l, l.saturating_add(r - 1)),
                     RangeKind::IndexedDown if r > 0 => (expr, l.saturating_sub(r - 1), l),
                     _ => return false,
                 }
             }
-            ExprKind::MemberAccess { expr, .. } | ExprKind::Paren(expr) => {
-                return self.select_outside(expr);
-            }
+            ExprKind::MemberAccess(m) => return self.select_outside(&m.expr),
+            ExprKind::Paren(expr) => return self.select_outside(expr),
             _ => return false,
         };
         let mut bound = |q: &str| {
@@ -2784,10 +2768,13 @@ impl Simulator {
         loop {
             cur = match &cur.kind {
                 ExprKind::Index { expr, index } if Self::index_is_pure(index) => expr,
-                ExprKind::RangeSelect {
-                    expr, left, right, ..
-                } if Self::index_is_pure(left) && Self::index_is_pure(right) => expr,
-                ExprKind::MemberAccess { expr, .. } | ExprKind::Paren(expr) => expr,
+                ExprKind::RangeSelect(r)
+                    if Self::index_is_pure(&r.left) && Self::index_is_pure(&r.right) =>
+                {
+                    &r.expr
+                }
+                ExprKind::MemberAccess(m) => &m.expr,
+                ExprKind::Paren(expr) => expr,
                 ExprKind::Ident(h) => return h.path.iter().all(|s| s.selects.iter().all(lit)),
                 _ => return false,
             };
@@ -2802,7 +2789,8 @@ impl Simulator {
         match &e.kind {
             ExprKind::Number(_) | ExprKind::StringLiteral(_) => true,
             ExprKind::Ident(h) => h.path.iter().all(|seg| seg.selects.iter().all(pure)),
-            ExprKind::Paren(x) | ExprKind::MemberAccess { expr: x, .. } => pure(x),
+            ExprKind::Paren(x) => pure(x),
+            ExprKind::MemberAccess(m) => pure(&m.expr),
             ExprKind::Unary { op, operand } => {
                 !matches!(op, U::PreIncr | U::PreDecr | U::PostIncr | U::PostDecr) && pure(operand)
             }
@@ -2816,9 +2804,7 @@ impl Simulator {
             } => pure(condition) && pure(then_expr) && pure(else_expr),
             ExprKind::Concatenation(xs) => xs.iter().all(pure),
             ExprKind::Index { expr, index } => pure(expr) && pure(index),
-            ExprKind::RangeSelect {
-                expr, left, right, ..
-            } => pure(expr) && pure(left) && pure(right),
+            ExprKind::RangeSelect(r) => pure(&r.expr) && pure(&r.left) && pure(&r.right),
             _ => false,
         }
     }
@@ -2831,10 +2817,9 @@ impl Simulator {
         loop {
             cur = match &cur.kind {
                 ExprKind::Index { expr, index } if lit(index) => expr,
-                ExprKind::RangeSelect {
-                    expr, left, right, ..
-                } if lit(left) && lit(right) => expr,
-                ExprKind::MemberAccess { expr, .. } | ExprKind::Paren(expr) => expr,
+                ExprKind::RangeSelect(r) if lit(&r.left) && lit(&r.right) => &r.expr,
+                ExprKind::MemberAccess(m) => &m.expr,
+                ExprKind::Paren(expr) => expr,
                 ExprKind::Ident(h) => return h.path.iter().all(|s| s.selects.iter().all(lit)),
                 _ => return false,
             };
@@ -3060,10 +3045,10 @@ impl Simulator {
                     span: lval_span(base_lval),
                 };
                 let leaf_lval = Expression::new(
-                    ExprKind::MemberAccess {
+                    ExprKind::MemberAccess(Box::new(MemberAccessData {
                         expr: Box::new(base_lval.clone()),
                         member: member_ident.clone(),
-                    },
+                    })),
                     base_lval.span,
                 );
                 let mrhs = if let Some(items) = pattern_items {
@@ -3088,19 +3073,19 @@ impl Simulator {
                         e.clone()
                     } else {
                         Expression::new(
-                            ExprKind::MemberAccess {
+                            ExprKind::MemberAccess(Box::new(MemberAccessData {
                                 expr: Box::new(rhs.clone()),
                                 member: member_ident.clone(),
-                            },
+                            })),
                             rhs.span,
                         )
                     }
                 } else {
                     Expression::new(
-                        ExprKind::MemberAccess {
+                        ExprKind::MemberAccess(Box::new(MemberAccessData {
                             expr: Box::new(rhs.clone()),
                             member: member_ident.clone(),
-                        },
+                        })),
                         rhs.span,
                     )
                 };
@@ -3131,13 +3116,13 @@ impl Simulator {
                             for (offset, idx) in (a..=b).enumerate() {
                                 let elem_name = format!("{leaf_name}[{idx}]");
                                 let idx_expr = Expression::new(
-                                    ExprKind::Number(crate::ast::expr::NumberLiteral::Integer {
+                                    ExprKind::Number(Box::new(crate::ast::expr::NumberLiteral::Integer {
                                         size: None,
                                         signed: false,
                                         base: crate::ast::expr::NumberBase::Decimal,
                                         value: idx.to_string(),
                                         cached_val: Default::default(),
-                                    }),
+                                    })),
                                     base_lval.span,
                                 );
                                 let elem_lval = Expression::new(

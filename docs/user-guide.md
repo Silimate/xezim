@@ -561,6 +561,7 @@ relaxed run's design. Every switch also has an environment variable,
 | `--relax-unconnected-interface-port` | an instance that leaves an interface port unconnected (§25.3, §23.3.3) | an instance whose port members are signals of its own, reading x until written |
 | `--relax-implicit-static` | `int x = ...;` in a static subroutine (§6.21) | a static variable with that initializer |
 | `--relax-driver-conflicts` | a variable written by conflicting drivers (§6.5, §9.2.2) | a warning instead of an error |
+| `--relax-format-zero-pad` | a leading-zero decimal field width, `%02d` (§21.2.1.3) | C-style zero-fill (`00`) instead of the space-pad (` 0`) |
 
 Code written before IEEE 1364-2001 may use later keywords as names (`instance`,
 `cell`, `use`, `generate`, `signed`, ...). `` `begin_keywords `` regions in the
@@ -576,6 +577,21 @@ xezim --keywords 1364-1995 old_rtl.v
 
 `--keywords` takes any §22.14 version, `1364-1995` to `1800-2023`, each also with
 `-noconfig` (environment: `XEZIM_KEYWORDS`, `XEZIM_NO_CONFIG_KEYWORDS=1`).
+
+Without `--keywords`, the file name picks the keyword set: a `.v` or `.vh` file
+is read as Verilog-2005 (the last IEEE 1364 keyword set, so `uwire` is a net type there), so a port or net named `int`, `logic`, `bit` or any
+other word SystemVerilog later reserved is an ordinary identifier there, while
+a `.sv` or `.svh` file is SystemVerilog. A mixed file list works per file,
+library (`-v`/`-y`) files included; an `` `include ``d file takes its
+includer's mode, and a `` `begin_keywords `` region still wins. Only the
+keyword set changes — the grammar stays SystemVerilog's — so a `.v` file that
+uses SystemVerilog constructs (`logic` declarations, `always_ff`, …) is a
+parse error until the run passes `-sv` (or `--sv`), which reads every file as
+SystemVerilog; `--v2001` (also `-v2001`) does the reverse for `.sv` files. The
+last of the two given wins. An explicit `--keywords` choice wins over
+the extension and over `-sv` — `-sv` only lifts the `.v` default, so a
+flow that passes both keeps the keyword set it named; `--v2001` is a
+force, not a default-lift, and wins over `--keywords`.
 
 ## Non-standard extensions
 

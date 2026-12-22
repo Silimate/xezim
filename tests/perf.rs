@@ -19,6 +19,8 @@ mod packed_matrix_workload;
 mod design_shape_regression;
 #[path = "perf/front_end_levers.rs"]
 mod front_end_levers;
+#[path = "perf/comb_fixed_bit.rs"]
+mod comb_fixed_bit;
 #[path = "perf/loop_block_counters.rs"]
 mod loop_block_counters;
 #[path = "perf/packed_record_edge_loop.rs"]
@@ -75,6 +77,8 @@ mod class_aggregate_resolution;
 mod parked_waiter_index;
 #[path = "perf/delayed_queue_scans.rs"]
 mod delayed_queue_scans;
+#[path = "perf/timescale_scope_memo.rs"]
+mod timescale_scope_memo;
 #[path = "perf/queue_shift_counters.rs"]
 mod queue_shift_counters;
 #[path = "perf/select_store_counters.rs"]
@@ -83,6 +87,8 @@ mod select_store_counters;
 mod timing_check_conditions;
 #[path = "perf/struct_formal_member_calls.rs"]
 mod struct_formal_member_calls;
+#[path = "perf/struct_formal_named_like_local.rs"]
+mod struct_formal_named_like_local;
 #[path = "perf/static_local_select_cover.rs"]
 mod static_local_select_cover;
 
@@ -112,5 +118,45 @@ mod class_spec_caching;
 mod struct_operand_type_probe;
 #[path = "perf/struct_member_read_copies.rs"]
 mod struct_member_read_copies;
+#[path = "perf/instance_packed_member_reads.rs"]
+mod instance_packed_member_reads;
 #[path = "perf/array_elem_dyn_bit_store.rs"]
 mod array_elem_dyn_bit_store;
+#[path = "perf/sva_packed_member_clocks.rs"]
+mod sva_packed_member_clocks;
+
+#[path = "perf/class_param_dims_sharing.rs"]
+mod class_param_dims_sharing;
+
+#[path = "perf/runtime_delay_ca_compiled.rs"]
+mod runtime_delay_ca_compiled;
+
+#[path = "perf/queue_delete_row_keys.rs"]
+mod queue_delete_row_keys;
+
+#[path = "perf/rooted_member_read.rs"]
+mod rooted_member_read;
+
+#[path = "perf/packed_elem_member_store.rs"]
+mod packed_elem_member_store;
+
+#[path = "perf/formal_struct_elem_member.rs"]
+mod formal_struct_elem_member;
+
+#[path = "perf/formal_struct_elem_operands.rs"]
+mod formal_struct_elem_operands;
+
+#[path = "perf/case_paren_selector.rs"]
+mod case_paren_selector;
+
+#[path = "perf/formal_struct_elem_selects.rs"]
+mod formal_struct_elem_selects;
+
+#[path = "perf/pkg_call_loop.rs"]
+mod pkg_call_loop;
+
+#[path = "perf/pkg_call_scope.rs"]
+mod pkg_call_scope;
+
+#[path = "perf/ascending_select_stores.rs"]
+mod ascending_select_stores;

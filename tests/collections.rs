@@ -170,6 +170,8 @@ mod foreach_packed_multidim;
 mod lrm_audit_argument_passing;
 #[path = "collections/mailbox_unpacked_struct.rs"]
 mod mailbox_unpacked_struct;
+#[path = "collections/mailbox_string_message.rs"]
+mod mailbox_string_message;
 #[path = "collections/queue_concat_index_prefilled_prefix.rs"]
 mod queue_concat_index_prefilled_prefix;
 #[path = "collections/std_randomize_multidim.rs"]
@@ -482,3 +484,11 @@ mod function_return_2d_unpacked;
 mod bounded_queue_short_return;
 #[path = "collections/queue_initializer_braces.rs"]
 mod queue_initializer_braces;
+#[path = "collections/empty_braces_default_of_handle_queue.rs"]
+mod empty_braces_default_of_handle_queue;
+
+#[path = "collections/foreach_index_of_handle_array.rs"]
+mod foreach_index_of_handle_array;
+
+#[path = "collections/queue_delete_rows.rs"]
+mod queue_delete_rows;

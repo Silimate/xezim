@@ -42,14 +42,20 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   that key, of the key type (`i.b`, `t = i`, `m[i]`, `m[i].num()`), in
   class, static and module arrays and array formals, with one or two loop
   variables or nested loops (§12.7.3); it held the key's spelling read as a
-  number. An element of `int m [uk_t][uk_t]` written at module scope is
-  stored. A static property so keyed names the same rows at module scope
-  (`C::m[k]`) as in its class's methods, and its rows are keyed as its
-  declaration names each level.
+  number. The variable is local to its loop: a local, formal, property or
+  module variable of the same name keeps its members, however the loop
+  ends. An element of `int m [uk_t][uk_t]` written at module scope is
+  stored, and so is one whose keys are calls (`m[f()][g()] = v`), each
+  called once (§13.4.1). A static property so keyed names the same rows at
+  module scope (`C::m[k]`) as in its class's methods, and its rows are
+  keyed as its declaration names each level. A module array of the same
+  name keeps its own key type (§8.9).
 * A nested `foreach (m[i][j])` over a row of a static property that is an
   associative array of associative arrays walks that row's keys, in the
   class's methods and at module scope (§12.7.3, §8.9); it walked the outer
-  keys. A row that does not exist is empty.
+  keys. A row that does not exist is empty. The row index of a nested
+  `foreach (m[f()][j])` is evaluated once (§11.4.1); `f()` ran twice and the
+  loop walked the second call's row.
 * A bare immediate assertion in a compiled block counts in its instance's
   `assertion_instances` entry again (§16.14.3). Upstream's `AssertImm`
   lowering tallied only the summed `assertions` entry.

@@ -662,6 +662,16 @@ impl Simulator {
             })
             .collect();
         for (store, dt, key_type, rows) in static_struct_keys {
+            // A module variable of the same name is no static: it keeps its
+            // own key type and shape.
+            if self.module.var_decl_types.get(&store).is_some()
+                || self.module.associative_arrays.contains_key(&store)
+                || self.module.queue_vars.contains(&store)
+                || self.module.dynamic_arrays.contains(&store)
+                || self.module.coll_shapes.contains_key(&store)
+            {
+                continue;
+            }
             if let Some(kt) = key_type {
                 class_metadata!(self.module.assoc_key_type_names, entry(store.clone()))
                     .or_insert(kt);

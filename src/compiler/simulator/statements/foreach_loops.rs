@@ -17,6 +17,10 @@ impl Simulator {
         // #1108: `foreach (lane[0].payload[i])`.
         let folded = self.inst_array_member_canon(array);
         let array = folded.as_ref().unwrap_or(array);
+        // §11.4.1: an index of the selected row that calls a function is
+        // evaluated once, here; the probes below see its value.
+        let frozen = self.freeze_foreach_select_calls(array);
+        let array = frozen.as_ref().unwrap_or(array);
         // §6.21, §12.7.3: a loop variable is automatic and local to the loop,
         // so it hides the subroutine's same-named `static` local until the
         // loop ends, as a for-init variable does (`hide_loop_static`).
@@ -26,7 +30,13 @@ impl Simulator {
                 self.hide_loop_static(&v.name, &mut hidden);
             }
         }
+        self.fe_member_saves.push(Vec::new());
         self.exec_stmt_foreach_inner(stmt, array, vars, body, &mut iterations);
+        if let Some(saved) = self.fe_member_saves.pop()
+            && !saved.is_empty()
+        {
+            self.restore_loop_members(saved);
+        }
         self.unhide_statics(hidden);
         self.record_ast_loop_heat(iterations);
     }
@@ -100,6 +110,57 @@ impl Simulator {
             name.push_str(&format!("[{value}]"));
         }
         Some(name)
+    }
+
+    /// `foreach (m[f()][j])`: the selected row's indices that call a
+    /// function, each evaluated once (outermost first) and replaced by a
+    /// literal of its value, a struct key by its pattern (§11.4.1). `None`
+    /// when no index calls one.
+    fn freeze_foreach_select_calls(&mut self, array: &Expression) -> Option<Expression> {
+        let chain = match &array.kind {
+            ExprKind::Ident(h)
+                if h.path
+                    .iter()
+                    .any(|p| p.selects.iter().any(Self::expr_has_call_or_side_effect)) =>
+            {
+                Self::hier_select_chain(h, array.span)
+            }
+            ExprKind::Index { .. } if Self::index_chain_calls(array) => array.clone(),
+            _ => return None,
+        };
+        Some(self.freeze_foreach_index_chain(&chain))
+    }
+
+    fn index_chain_calls(e: &Expression) -> bool {
+        match &e.kind {
+            ExprKind::Index { expr, index } => {
+                Self::expr_has_call_or_side_effect(index) || Self::index_chain_calls(expr)
+            }
+            _ => false,
+        }
+    }
+
+    fn freeze_foreach_index_chain(&mut self, e: &Expression) -> Expression {
+        let ExprKind::Index { expr: base, index } = &e.kind else {
+            return e.clone();
+        };
+        let base = self.freeze_foreach_index_chain(base);
+        let index = if !Self::expr_has_call_or_side_effect(index) {
+            (**index).clone()
+        } else if let Some(dt) = self.declared_struct_key_below(&base) {
+            self.freeze_struct_key_expr(index, &dt).unwrap_or_else(|| {
+                Expression::new(ExprKind::AssignmentPattern(Vec::new()), index.span)
+            })
+        } else {
+            self.capture_index_literal(index, &base)
+        };
+        Expression::new(
+            ExprKind::Index {
+                expr: Box::new(base),
+                index: Box::new(index),
+            },
+            e.span,
+        )
     }
 
     /// §12.7.3, §7.8: `foreach (m[k][j])` over a row of a multi-level

@@ -597,6 +597,16 @@ impl Simulator {
             }
             return Some(AssocKey::Struct(fields));
         }
+        // §13.4.1: a key that a call returns is one value: the call runs
+        // once and the key is its value's members, not one call per member.
+        if let ExprKind::Call { .. } = &unwrapped.kind {
+            let v = self.eval_expr(unwrapped);
+            let leaves: HashMap<String, Value> = self
+                .split_packed_struct("$k", &su, &v)
+                .into_iter()
+                .collect();
+            return self.struct_key_of_leaves("$k", &su, &leaves);
+        }
 
         // Read member-by-member using synthesized `MemberAccess` nodes so local,
         // module, array-element, and class-property structs all resolve uniformly.
@@ -617,6 +627,32 @@ impl Simulator {
                 } else {
                     let fv = self.eval_expr(&member_expr);
                     self.assoc_key_from_dt_val(&m.data_type, &fv)?
+                };
+                fields.push(fk);
+            }
+        }
+        Some(AssocKey::Struct(fields))
+    }
+
+    /// The key of unpacked-struct type `su` whose members are the `leaves`
+    /// under `prefix` (`$k.a`, `$k.u.b`, as `split_packed_struct` names
+    /// them); `None` when a member has no leaf or an X or Z integral value.
+    fn struct_key_of_leaves(
+        &self,
+        prefix: &str,
+        su: &crate::ast::types::StructUnionType,
+        leaves: &HashMap<String, Value>,
+    ) -> Option<AssocKey> {
+        let mut fields = Vec::new();
+        for m in &su.members {
+            for decl in &m.declarators {
+                let name = format!("{}.{}", prefix, decl.name.name);
+                let fk = match self.resolve_dt_ref(&m.data_type) {
+                    DataType::Struct(sub) if !sub.packed => {
+                        let sub = sub.clone();
+                        self.struct_key_of_leaves(&name, &sub, leaves)?
+                    }
+                    _ => self.assoc_key_from_dt_val(&m.data_type, leaves.get(&name)?)?,
                 };
                 fields.push(fk);
             }
@@ -729,22 +765,136 @@ impl Simulator {
             class_metadata!(self.var_typedef_types, insert(var.name.clone(), tn));
             self.fe_trusted_types.insert(var.name.clone());
         }
-        let lval = Expression::new(
-            ExprKind::Ident(HierarchicalIdentifier {
-                root: None,
-                module_scoped: false,
-                path: vec![HierPathSegment {
-                    name: var.clone(),
-                    selects: Vec::new(),
-                }],
-                span: var.span,
-                cached_signal_id: Default::default(),
-                cached_resolved_name: Default::default(),
-                bound: crate::ast::binding::Bound::UNSET,
-            }),
-            var.span,
-        );
-        self.write_assoc_key_var(&lval, key, None, Some(dt));
+        // Each member is set where a scalar loop variable is (`set_loop_var`),
+        // shadowing a same-named variable, formal or property, whose members
+        // the loop's end restores (`restore_loop_members`).
+        let mut leaves = Vec::new();
+        self.struct_key_leaves(&var.name, key, dt, None, &mut leaves);
+        if !self.local_stack.is_empty() {
+            // The `<var>.` marker of an unpacked-struct local, so reads of
+            // `var.m` find the leaves (see `declare_local`).
+            let marker = format!("{}.", var.name);
+            self.note_loop_member(&marker);
+            self.any_struct_formal_markers = true;
+            self.set_loop_var(&marker, Value::new(0));
+        }
+        for (leaf, v, mdt) in leaves {
+            if let Some(mdt) = mdt {
+                self.register_packed_leaf_layout(&leaf, &mdt);
+            }
+            self.note_loop_member(&leaf);
+            self.set_loop_var(&leaf, v);
+        }
+    }
+
+    /// The members of a variable `prefix` of unpacked-struct type `dt`
+    /// holding `key`, as `(name, value, member type)` leaves (`k.a`,
+    /// `k.u.b`), each at its member's declared width and signedness.
+    fn struct_key_leaves(
+        &self,
+        prefix: &str,
+        key: &AssocKey,
+        dt: &DataType,
+        member: Option<(&DataType, u32, bool)>,
+        out: &mut Vec<(String, Value, Option<DataType>)>,
+    ) {
+        if let AssocKey::Struct(fields) = key
+            && let DataType::Struct(su) = self.resolve_dt_ref(dt).clone()
+        {
+            let mut fidx = 0usize;
+            for m in &su.members {
+                for decl in &m.declarators {
+                    if let Some(fk) = fields.get(fidx) {
+                        let fw = super::elaborate::resolve_type_width(
+                            &m.data_type,
+                            Some(&self.module.parameters),
+                            Some(&self.module.typedefs),
+                        )
+                        .max(1);
+                        let fsigned = super::elaborate::is_type_signed_resolved(
+                            &m.data_type,
+                            &self.module.typedef_types,
+                        );
+                        let name = format!("{}.{}", prefix, decl.name.name);
+                        let member = Some((&m.data_type, fw, fsigned));
+                        self.struct_key_leaves(&name, fk, &m.data_type, member, out);
+                    }
+                    fidx += 1;
+                }
+            }
+            return;
+        }
+        let (mdt, w, signed) = match member {
+            Some((mdt, w, signed)) => (Some(mdt.clone()), w, signed),
+            None => (None, 32, false),
+        };
+        out.push((prefix.to_string(), key.to_value(w, signed), mdt));
+    }
+
+    /// Records the loop member `leaf`'s value before the innermost active
+    /// `foreach` first binds it, so the loop's end puts it back.
+    fn note_loop_member(&mut self, leaf: &str) {
+        let Some(top) = self.fe_member_saves.last() else {
+            return;
+        };
+        if top.iter().any(|(n, _, _)| n == leaf) {
+            return;
+        }
+        let saved = match self.local_stack.last() {
+            Some(frame) => (leaf.to_string(), true, frame.get(leaf).cloned()),
+            None => (leaf.to_string(), false, self.get_signal_value_by_name(leaf)),
+        };
+        if let Some(top) = self.fe_member_saves.last_mut() {
+            top.push(saved);
+        }
+    }
+
+    /// §12.7.3: puts back the members a `foreach` bound (see
+    /// `note_loop_member`), whichever way the loop ended.
+    pub(super) fn restore_loop_members(&mut self, saved: Vec<(String, bool, Option<Value>)>) {
+        for (leaf, in_frame, prior) in saved.into_iter().rev() {
+            if in_frame {
+                if let Some(frame) = self.local_stack.last_mut() {
+                    let frame = frame.make_mut();
+                    match prior {
+                        Some(v) => {
+                            frame.insert(leaf, v);
+                        }
+                        None => {
+                            frame.remove(&leaf);
+                        }
+                    }
+                }
+            } else {
+                match prior {
+                    Some(v) => self.set_signal_value_by_name(&leaf, v),
+                    None => {
+                        self.sig_remove(&leaf);
+                    }
+                }
+            }
+        }
+    }
+
+    /// §7.4.5, §7.8.5: the unpacked-struct key type of the dimension that
+    /// an index of `base` selects (`base[i]`), from the root's declaration:
+    /// `uk_t` for `g[k1]` of `int g [uk_t][uk_t]`. No index is evaluated.
+    pub(super) fn declared_struct_key_below(&mut self, base: &Expression) -> Option<DataType> {
+        let mut depth = 0usize;
+        let mut cur = base;
+        while let ExprKind::Index { expr, .. } = &cur.kind {
+            depth += 1;
+            cur = expr;
+        }
+        let root = self
+            .expr_assoc_name(cur)
+            .or_else(|| self.assoc_array_storage_name(cur))?;
+        if depth == 0 {
+            return self.assoc_struct_key_type(&root);
+        }
+        let (shape, below) = self.coll_shape_at(&root)?;
+        let dim = shape.dims.get(below + depth)?.clone();
+        self.row_struct_key_type(&dim)
     }
 
     /// The typedef name of `arr`'s unpacked-struct key type `dt`: its

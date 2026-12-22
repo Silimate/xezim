@@ -3375,7 +3375,14 @@ impl Simulator {
         expr: &Expression,
         base: &Expression,
     ) -> Expression {
-        if let Some(dt) = self.assoc_struct_key_type_for_expr(base) {
+        // §7.8.5: a row is keyed as its declared dimension is (`m[k1]` of
+        // `int m [uk_t][uk_t]`), before any write made the row.
+        let struct_key = self.assoc_struct_key_type_for_expr(base).or_else(|| {
+            matches!(base.kind, ExprKind::Index { .. })
+                .then(|| self.declared_struct_key_below(base))
+                .flatten()
+        });
+        if let Some(dt) = struct_key {
             return self
                 .freeze_struct_key_expr(expr, &dt)
                 .unwrap_or_else(|| Expression::new(ExprKind::AssignmentPattern(Vec::new()), expr.span));

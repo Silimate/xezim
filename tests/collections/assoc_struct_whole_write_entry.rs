@@ -9,7 +9,7 @@
 //! `num()`, `foreach`, `exists()` and `delete()` lost every element they had
 //! added before or after it. Keys new and old, integer and string (with
 //! brackets, dots or empty), nested and negative; class, static, module-level
-//! and local arrays. The `T|` lines are the reference simulator's.
+//! and local arrays. The `T|` lines are Verilator 5.046's.
 
 use xezim::simulate;
 
@@ -369,8 +369,8 @@ fn rows_of_a_multidimensional_array_keep_their_entries() {
 /// ignored, and its right-hand side still evaluated: a copy, a pattern, a
 /// function result, a write below the element, through a handle, into a row
 /// and into a static property. These writes went to element 0, adding it or
-/// overwriting it. The expected lines follow §7.8.6: the reference simulator
-/// is two-state and writes element 0.
+/// overwriting it. The expected lines follow §7.8.6: Verilator 5.046 is
+/// two-state and writes element 0.
 const XZ_KEY_DESIGN: &str = r#"
 typedef struct { int a; int b; } s_t;
 typedef struct { int id; s_t in; s_t arr [2]; } o_t;
@@ -440,6 +440,7 @@ fn whole_struct_writes_with_an_x_or_z_key_are_ignored() {
 /// `delete` find, and its members read back: a copy, a pattern, through a
 /// handle, and keys holding a string with a comma, a nested struct and a
 /// negative field. The write was keyed by the struct's value as one number.
+/// The lines are Verilator 5.046's.
 const STRUCT_KEY_DESIGN: &str = r#"
 typedef struct { int a; int b; } s_t; typedef struct { int x; int y; } uk_t; typedef struct { string n; int y; } nk_t;
 typedef struct { uk_t p; byte z; } nest_t;
@@ -482,8 +483,8 @@ fn whole_struct_writes_under_a_struct_key_are_its_entry() {
 /// `s_t m3 [int][int][uk_t]`), a row's element is named by the key, as the
 /// row's declared dimension types it: a struct written whole, a pattern, a
 /// member write, a read, a copied row and `delete`. The row's key was read
-/// as one vector, all X, so these writes were dropped. The lines are the
-/// reference simulator's.
+/// as one vector, all X, so these writes were dropped. The lines are
+/// Verilator 5.046's.
 const ROW_STRUCT_KEY_DESIGN: &str = r#"
 typedef struct { int a; int b; } s_t;
 typedef struct { int k; int n; } uk_t;

@@ -46,6 +46,11 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* A 2-state packed array or packed struct (`bit [3:0][3:0][7:0] b`, a
+  packed struct of `bit` members) declared in, or passed to, a compiled
+  function holds no x or z: `b = t` with an x in `t`, an initializer, and
+  an argument bound to such a formal turn x and z into 0, as they do for a
+  2-state vector (§6.11.1, §7.2.1). They kept the x and z.
 * A store of one element into a packed local of a compiled function
   (`t[k] = v` on `logic [3:0][3:0][7:0] t`) keeps the other elements as
   they are, z included, and a signed value narrower than the element fills

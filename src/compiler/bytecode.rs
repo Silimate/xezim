@@ -1165,6 +1165,10 @@ pub struct BytecodeCompiler<'a> {
     local_var_struct: HashMap<String, (RegId, Vec<(String, FormalMember)>)>,
     /// Packed geometry follows a local's register through inlined frames.
     local_packed_types: HashMap<RegId, crate::ast::types::DataType>,
+    /// §6.11.1, §7.2.1: register-backed locals of a 2-state packed type
+    /// that `local_kinds` does not type (`bit [3:0][7:0]`, a packed struct
+    /// of `bit` members); `emit_local_fit` drops their x and z.
+    two_state_packed_locals: HashSet<RegId>,
     /// Loop variables bound to COMPILE-TIME constants by the unroller. Read
     /// before every other name source, so `state[col*4]` folds to a constant
     /// index while `col` is unrolled.
@@ -1494,6 +1498,7 @@ impl<'a> BytecodeCompiler<'a> {
             local_var_elem: std::collections::HashMap::new(),
             local_var_struct: HashMap::default(),
             local_packed_types: HashMap::default(),
+            two_state_packed_locals: HashSet::default(),
             cast_widths: None,
             dotted_ident_sign: HashMap::default(),
             named_elem_depth: HashMap::default(),

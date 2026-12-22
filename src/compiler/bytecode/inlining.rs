@@ -2078,6 +2078,9 @@ impl<'a> BytecodeCompiler<'a> {
                 // §13.5: binding an input fits its declared type, including
                 // signing before any wider use of the formal.
                 self.emit_local_fit(slot);
+            } else {
+                // A 2-state packed array or struct formal drops x and z.
+                self.emit_local_fit(slot);
             }
             binds.push((p.name.name.clone(), (slot, w)));
             if let Some(fields) =
@@ -2702,6 +2705,11 @@ impl<'a> BytecodeCompiler<'a> {
         }
         self.local_var_regs.insert(name.clone(), (slot, width));
         self.record_local_packed_type(slot, data_type);
+        if !is_real && width > 0 && !self.local_kinds.contains_key(&slot) {
+            // §6.11.1: a 2-state packed array or struct drops the x and z
+            // of its initial value.
+            self.emit_local_fit(slot);
+        }
         if let Some(fields) = self.packed_formal_layout(data_type, width) {
             self.local_var_struct.insert(name.clone(), (slot, fields));
         } else {
@@ -2822,6 +2830,11 @@ impl<'a> BytecodeCompiler<'a> {
         }
         self.local_var_regs.insert(d.name.name.clone(), (slot, w));
         self.record_local_packed_type(slot, data_type);
+        if kind.is_none() && !is_real && w > 0 {
+            // §6.11.1: a 2-state packed array or struct drops the x and z
+            // of its initial value.
+            self.emit_local_fit(slot);
+        }
         if let Some(fields) = self.packed_formal_layout(data_type, w) {
             self.local_var_struct
                 .insert(d.name.name.clone(), (slot, fields));

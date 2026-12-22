@@ -28,6 +28,9 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   §11.8.1). Nonblocking stores of a whole variable, a constant range and an
   array element, and the element read `r <= m[i]` of a signed array,
   zero-extended it: `v <= s` with a 2-bit `s` of -2 wrote 8'h02.
+* A nonblocking store into an array element extends a signed value whose
+  sign bit is x or z by that bit, as every other store does (§10.7):
+  `m[i] <= s` with `s` of 7'bx01101x filled the bits above it with 0.
 * A run-time index of a packed element (`pv[1][i]`, `um[k][1][i]`,
   `st.a[1][i]`, `p3[1][i]`) that lies outside its own dimension reads x in
   compiled code, and a narrow signed index keeps its sign (§11.5.1). The

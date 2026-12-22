@@ -10,6 +10,17 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* A variable preset to x or z and overwritten on only some paths reads x
+  or z on the others in two-state compiled code too: after
+  `y = 'x; if (c) y = a;`, a `case` (also `unique` or `priority`) without
+  `default`, a loop with a conditional store, a preset of only some bits,
+  the declaration's own x default, and the same in a function's result or
+  local (§10.4.1, §12.4, §12.5). The two-state lowering kept the constant
+  out of the register, so where a path that skipped the overwrite met one
+  that took it, the read saw the previous evaluation's value. Such a block
+  now runs on the four-state VM. So does a function whose local array is
+  read at an out-of-range run-time index, which gave 0 for a `logic`
+  element, not x (§7.4.6).
 * A bare immediate assertion in a compiled block counts in its instance's
   `assertion_instances` entry again (§16.14.3). Upstream's `AssertImm`
   lowering tallied only the summed `assertions` entry.

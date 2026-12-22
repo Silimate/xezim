@@ -126,3 +126,5 @@ mod packed_local_element_stores;
 mod two_state_results_and_arrays;
 #[path = "perf/local_array_element_kinds.rs"]
 mod local_array_element_kinds;
+#[path = "perf/reused_register_marks.rs"]
+mod reused_register_marks;

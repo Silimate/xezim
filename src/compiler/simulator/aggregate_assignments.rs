@@ -8309,23 +8309,25 @@ impl Simulator {
         // §7.8.5: a struct key is spelled canonically, as a member write
         // spells it. §7.8.6: an integral key with an X or Z bit names no
         // element; the general path evaluates the pattern and drops the write.
-        let key =
-            if self.may_have_struct_assoc_keys() && self.assoc_struct_key_type(&bname).is_some() {
-                self.eval_assoc_key(&bname, index)
-                    .map(|k| k.to_canon_string())
+        let struct_key =
+            self.may_key_by_struct(&bname) && self.assoc_struct_key_type(&bname).is_some();
+        let key = if struct_key {
+            self.eval_assoc_key(&bname, index)
+                .map(|k| k.to_canon_string())
+        } else {
+            let iv = self.eval_expr(index);
+            if iv.has_xz()
+                && self.is_associative_array(&bname)
+                && self.assoc_key_from_val(&bname, &iv).is_none()
+                && self.xz_key_is_invalid(index)
+            {
+                None
+            } else if self.has_assoc_entry(&*bname) {
+                Some(self.assoc_key_str(&bname, &iv))
             } else {
-                let iv = self.eval_expr(index);
-                if iv.has_xz()
-                    && self.is_associative_array(&bname)
-                    && self.assoc_key_from_val(&bname, &iv).is_none()
-                {
-                    None
-                } else if self.has_assoc_entry(&*bname) {
-                    Some(self.assoc_key_str(&bname, &iv))
-                } else {
-                    Some(iv.to_i64().unwrap_or(0).to_string())
-                }
-            };
+                Some(iv.to_i64().unwrap_or(0).to_string())
+            }
+        };
         self.pattern_nba_leaves = capture;
         let Some(key) = key else {
             return false;

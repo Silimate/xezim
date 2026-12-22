@@ -417,6 +417,11 @@ impl Simulator {
         if let Some(dt) = self.module.assoc_key_struct_types.get(name) {
             return Some(dt.clone());
         }
+        if name.ends_with(']')
+            && let Some(dt) = self.row_struct_key_type(name)
+        {
+            return Some(dt);
+        }
         if !self.class_assoc_key_kinds().1 {
             return None;
         }
@@ -620,6 +625,35 @@ impl Simulator {
     /// (§7.8.5), so a key's evaluation must ask [`Self::assoc_struct_key_type`].
     pub(super) fn may_have_struct_assoc_keys(&self) -> bool {
         !self.module.assoc_key_struct_types.is_empty() || self.class_assoc_key_kinds().1
+    }
+
+    /// Whether the associative array stored as `name` may be keyed by an
+    /// unpacked struct: as [`Self::may_have_struct_assoc_keys`], or a row of
+    /// a nested collection (`mu[1]` of `s_t mu [int][uk_t]`), whose key type
+    /// is its declared dimension's (§7.8.5, §7.4.5).
+    pub(super) fn may_key_by_struct(&self, name: &str) -> bool {
+        name.ends_with(']') || self.may_have_struct_assoc_keys()
+    }
+
+    /// §7.8.5, §7.4.5: the unpacked-struct key type of row `name` of a
+    /// nested collection (`mu[1]` of `s_t mu [int][uk_t]`, `mk[k]` of
+    /// `s_t mk [uk_t][uk_t]`), from the declared dimension it selects to.
+    fn row_struct_key_type(&self, name: &str) -> Option<DataType> {
+        use crate::compiler::elaborate::{Dim, KeyKind};
+        let Some(Dim::Assoc(KeyKind::Typed(t))) = self.declared_dim(name) else {
+            return None;
+        };
+        let dt = self.module.typedef_types.get(t.as_str())?;
+        let dt = super::elaborate::resolve_typedef_chain(dt, &self.module.typedef_types);
+        matches!(dt, DataType::Struct(su) if !su.packed).then(|| dt.clone())
+    }
+
+    /// §7.8.6: whether an index whose value has an X or Z bit names no
+    /// element. That is so for an integral key, not for an index of an
+    /// unpacked struct type: read as one vector, such an index has X bits
+    /// wherever its array's struct key type is not resolved.
+    pub(super) fn xz_key_is_invalid(&mut self, index: &Expression) -> bool {
+        self.unpacked_struct_type_of(index).is_none()
     }
 
     /// §7.8.5: the key of type `dt` that `canon` spells

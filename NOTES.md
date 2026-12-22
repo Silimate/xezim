@@ -30,7 +30,10 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   unpacked struct (`aa[k] = v`, `aa[k] = '{...}`) is the entry of that key:
   `exists(k)`, `first()` and `delete(k)` find it and its members read back
   (§7.8.5). The write was keyed by the struct's value as one number, so
-  `foreach` saw a key that is no struct next to the real one.
+  `foreach` saw a key that is no struct next to the real one. The same holds
+  in a row of a nested array whose dimension is keyed by a struct
+  (`mu[i][k] = v` of `s_t mu [int][uk_t]`), which takes the key type its
+  declared dimension gives it (§7.4.5).
 * A bare immediate assertion in a compiled block counts in its instance's
   `assertion_instances` entry again (§16.14.3). Upstream's `AssertImm`
   lowering tallied only the summed `assertions` entry.

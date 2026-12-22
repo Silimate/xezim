@@ -1203,17 +1203,19 @@ impl Simulator {
         root: &str,
         idx: &Expression,
     ) -> Option<String> {
-        if self.may_have_struct_assoc_keys()
-            && let Some(n) = self.nested_level_assoc(level, root)
+        if let Some(n) = self.nested_level_assoc(level, root)
+            && self.may_key_by_struct(n)
             && self.assoc_struct_key_type(n).is_some()
         {
-            return Some(self.eval_assoc_key(n, idx)?.to_canon_string());
+            let n = n.to_string();
+            return Some(self.eval_assoc_key(&n, idx)?.to_canon_string());
         }
         let kv = self.eval_expr(idx);
         if kv.has_xz()
             && self
                 .nested_level_assoc(level, root)
                 .is_some_and(|n| self.assoc_key_from_val(n, &kv).is_none())
+            && self.xz_key_is_invalid(idx)
         {
             return None;
         }

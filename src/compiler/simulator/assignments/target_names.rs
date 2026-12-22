@@ -366,7 +366,7 @@ impl Simulator {
                 // is named by the key's canonical spelling, as a member write
                 // names it (`resolve_assoc_struct_elem`). The index's value
                 // as one vector names no element of it.
-                if self.may_have_struct_assoc_keys()
+                if self.may_key_by_struct(&base)
                     && let Some(store) = self.struct_keyed_assoc_store(&base)
                 {
                     let key = self.eval_assoc_key(&store, index)?;
@@ -404,13 +404,19 @@ impl Simulator {
                         && let Some(st) = self.instance_assoc_member(&base)
                         && self.is_associative_array(&st)
                     {
-                        if iv.has_xz() && self.assoc_key_from_val(&st, &iv).is_none() {
+                        if iv.has_xz()
+                            && self.assoc_key_from_val(&st, &iv).is_none()
+                            && self.xz_key_is_invalid(index)
+                        {
                             return None;
                         }
                         let key = self.assoc_key_str(&st, &iv);
                         return Some(format!("{}[{}]", base, key));
                     }
-                    if iv.has_xz() && self.assoc_key_from_val(&base, &iv).is_none() {
+                    if iv.has_xz()
+                        && self.assoc_key_from_val(&base, &iv).is_none()
+                        && self.xz_key_is_invalid(index)
+                    {
                         return None;
                     }
                     let key = self.assoc_key_str(&base, &iv);
@@ -431,7 +437,10 @@ impl Simulator {
                 {
                     let st = self.resolve_locator_storage(&base);
                     if st != base && self.is_associative_array(&st) {
-                        if iv.has_xz() && self.assoc_key_from_val(&st, &iv).is_none() {
+                        if iv.has_xz()
+                            && self.assoc_key_from_val(&st, &iv).is_none()
+                            && self.xz_key_is_invalid(index)
+                        {
                             return None;
                         }
                         let key = self.assoc_key_str(&st, &iv);

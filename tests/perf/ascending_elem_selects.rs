@@ -412,3 +412,57 @@ endmodule
     assert!(text.lines().any(|l| l == want), "missing {want:?}:\n{text}");
     assert_eq!(entry_hist(&text, "contassign_ast"), 0, "{text}");
 }
+
+/// §7.4.1, §13.4.1: a function that selects a formal, local or result
+/// declared with a range other than `[N-1:0]` is not inlined
+/// (`selects_offset_range_var`), and a select in the value of a `return`
+/// counts. The scan stopped at `return`, so `return z[0]` of
+/// `logic [0:7] z` was inlined as bit 0 of `z`, `return z[k +: 4]` of
+/// `logic [8:1] z` read the bits one place up, and `return z[6 -: 1]` of
+/// `logic signed [-2:5] z` read bit 6 instead of x. Element-select
+/// arguments, which now compile, reached those inlined bodies too. The
+/// values match Icarus Verilog 13.0.
+#[test]
+fn selects_in_returned_values_keep_the_interpreter() {
+    let text = run(
+        r#"
+function automatic logic [31:0] f6(logic [0:7] z);
+  return z[0];
+endfunction
+function automatic logic signed [31:0] f4(logic signed [-2:5] z);
+  return z[6 -: 1];
+endfunction
+function automatic logic [3:0] f7(logic [8:1] z, logic [2:0] k);
+  if (k == 0) return 4'h5;
+  return z[k +: 4];
+endfunction
+function automatic logic signed [31:0] f2(logic [3:10] y, logic signed [-2:5] z, logic [6:0] u);
+  return ($unsigned(y[7 -: 5]) * {z[6 -: 1], y[u]});
+endfunction
+module top;
+  logic [7:0] w = 8'h8e;
+  logic [0:2] v4 = 3'b0;
+  logic [2:0] k = 3'd1;
+  logic [6:0] u = 7'd4;
+  int j = 5;
+  logic [0:7] r [0:1];
+  logic [1:2] v5 [0:3];
+  wire [6:0] o1 = f6(w);
+  wire [6:0] o2 = f4(v4[k]);
+  wire [3:0] o3 = f7(w, k);
+  wire [3:0] o4 = f7(w, 3'd0);
+  wire [6:0] o5 = f6(r[1]);
+  wire [6:0] o6 = f2((v4[1] & v5[j][1:2]), v4[k], u);
+  logic [6:0] p1, p2;
+  always_comb begin p1 = f6(r[0]); p2 = f4(r[1][k]); end
+  initial begin
+    r[0] = 8'h7f; r[1] = 8'h80; v5[0] = 2'd1; v5[1] = 2'd2; v5[2] = 2'd0; v5[3] = 2'd3;
+    #1 $display("rt %h %h %h %h %h %h %h %h", o1, o2, o3, o4, o5, o6, p1, p2);
+  end
+endmodule
+"#,
+        ("XEZIM_PROFILE_TIMING", "1"),
+    );
+    let want = "rt 01 0X e 5 01 xx 00 0X";
+    assert!(text.lines().any(|l| l == want), "missing {want:?}:\n{text}");
+}

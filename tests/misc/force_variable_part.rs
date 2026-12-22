@@ -818,3 +818,185 @@ endmodule
         ],
     );
 }
+
+/// An element, a slice or a bit of a vector with more than one packed
+/// dimension is a part force of its signal: descending (`m0`), ascending
+/// (`m1`), offset (`m2`) and three dimensions (`m3`), an ascending inner
+/// dimension (`m4`), a packed struct member with two (`s1.p`), a net (`n2`)
+/// and an element of an unpacked array (`u0[1]`). Each is forced alone,
+/// over a whole force and in nested concatenations, then stored to, its
+/// forcing expression changed, and released. Before, such a force was
+/// written once and the next store took it. The values are a bit-level
+/// model of §10.6.2; neither Icarus 13 nor Verilator 5.046 runs the design.
+#[test]
+fn selects_into_packed_dimensions_hold() {
+    const SRC: &str = r#"
+module top; typedef struct packed {logic [2:0] x; logic [4:0] y;} st_t; typedef struct packed {logic [1:0][2:0] p; logic [1:0] q;} s2_t; logic [7:0] a = 8'h3c, b = 8'h95, d0 = 8'h5a;
+logic [7:0] v0; logic [0:7] v1; logic [11:4] v2; st_t s0; wire [7:0] n0; wire [7:0] n1; logic [1:0][3:0] m0; logic [0:1][3:0] m1; logic [2:1][5:2] m2; logic [1:0][1:0][1:0] m3; logic [1:0][0:3] m4; s2_t s1; wire [1:0][3:0] n2; logic [1:0][3:0] u0 [0:1];
+ assign n0 = d0; assign n1 = ~d0 + 8'd1; assign n2 = d0 ^ 8'h0f;
+ initial begin v0 = 8'h11; v1 = 8'h22; v2 = 8'h44; s0 = 8'h88; m0 = 8'hf0; m1 = 8'h0f; m2 = 8'h33; m3 = 8'hcc; m4 = 8'h5a; s1 = 8'ha5; u0[0] = 8'h00; u0[1] = 8'h69; #1;
+  force m0[1][2:1] = a + b;
+  #1 $display("T|0 %h %h %h %h %h %h %h %h %h %h %h %h %h %h", v0, v1, v2, s0, n0, n1, m0, m1, m2, m3, m4, s1, n2, u0[1]);
+  a = 8'h21; b = 8'h12;
+  #1 $display("T|1 %h %h %h %h %h %h %h %h %h %h %h %h %h %h", v0, v1, v2, s0, n0, n1, m0, m1, m2, m3, m4, s1, n2, u0[1]);
+  force {v1, m0[0][2:1]} = {16'h00a5, a + b};
+  #1 $display("T|2 %h %h %h %h %h %h %h %h %h %h %h %h %h %h", v0, v1, v2, s0, n0, n1, m0, m1, m2, m3, m4, s1, n2, u0[1]);
+  m0 = 8'h1e;
+  #1 $display("T|3 %h %h %h %h %h %h %h %h %h %h %h %h %h %h", v0, v1, v2, s0, n0, n1, m0, m1, m2, m3, m4, s1, n2, u0[1]);
+  release m0[1][2:1];
+  #1 $display("T|4 %h %h %h %h %h %h %h %h %h %h %h %h %h %h", v0, v1, v2, s0, n0, n1, m0, m1, m2, m3, m4, s1, n2, u0[1]);
+  release {v1, m0[0][2:1]};
+  #1 $display("T|5 %h %h %h %h %h %h %h %h %h %h %h %h %h %h", v0, v1, v2, s0, n0, n1, m0, m1, m2, m3, m4, s1, n2, u0[1]);
+  force m0 = {a, b};
+  #1 $display("T|6 %h %h %h %h %h %h %h %h %h %h %h %h %h %h", v0, v1, v2, s0, n0, n1, m0, m1, m2, m3, m4, s1, n2, u0[1]);
+  force m0[1] = 16'hddee;
+  #1 $display("T|7 %h %h %h %h %h %h %h %h %h %h %h %h %h %h", v0, v1, v2, s0, n0, n1, m0, m1, m2, m3, m4, s1, n2, u0[1]);
+  m0 = 8'h00;
+  #1 $display("T|8 %h %h %h %h %h %h %h %h %h %h %h %h %h %h", v0, v1, v2, s0, n0, n1, m0, m1, m2, m3, m4, s1, n2, u0[1]);
+  release m0[0];
+  #1 $display("T|9 %h %h %h %h %h %h %h %h %h %h %h %h %h %h", v0, v1, v2, s0, n0, n1, m0, m1, m2, m3, m4, s1, n2, u0[1]);
+  m0 = 8'h00;
+  #1 $display("T|10 %h %h %h %h %h %h %h %h %h %h %h %h %h %h", v0, v1, v2, s0, n0, n1, m0, m1, m2, m3, m4, s1, n2, u0[1]);
+  release m0[1];
+  #1 $display("T|11 %h %h %h %h %h %h %h %h %h %h %h %h %h %h", v0, v1, v2, s0, n0, n1, m0, m1, m2, m3, m4, s1, n2, u0[1]);
+  force {m0[0], v1} = {16'h0000, {b, a} ^ 16'h0ff0};
+  #1 $display("T|12 %h %h %h %h %h %h %h %h %h %h %h %h %h %h", v0, v1, v2, s0, n0, n1, m0, m1, m2, m3, m4, s1, n2, u0[1]);
+  m0 = 8'hff;
+  #1 $display("T|13 %h %h %h %h %h %h %h %h %h %h %h %h %h %h", v0, v1, v2, s0, n0, n1, m0, m1, m2, m3, m4, s1, n2, u0[1]);
+  force m1 = {a, b};
+  #1 $display("T|14 %h %h %h %h %h %h %h %h %h %h %h %h %h %h", v0, v1, v2, s0, n0, n1, m0, m1, m2, m3, m4, s1, n2, u0[1]);
+  force m1[1] = 16'hddee;
+  #1 $display("T|15 %h %h %h %h %h %h %h %h %h %h %h %h %h %h", v0, v1, v2, s0, n0, n1, m0, m1, m2, m3, m4, s1, n2, u0[1]);
+  release m1[0];
+  #1 $display("T|16 %h %h %h %h %h %h %h %h %h %h %h %h %h %h", v0, v1, v2, s0, n0, n1, m0, m1, m2, m3, m4, s1, n2, u0[1]);
+  m1 = 8'h00;
+  #1 $display("T|17 %h %h %h %h %h %h %h %h %h %h %h %h %h %h", v0, v1, v2, s0, n0, n1, m0, m1, m2, m3, m4, s1, n2, u0[1]);
+  force m2[1][4:3] = a * b;
+  #1 $display("T|18 %h %h %h %h %h %h %h %h %h %h %h %h %h %h", v0, v1, v2, s0, n0, n1, m0, m1, m2, m3, m4, s1, n2, u0[1]);
+  m2 = 8'hff;
+  #1 $display("T|19 %h %h %h %h %h %h %h %h %h %h %h %h %h %h", v0, v1, v2, s0, n0, n1, m0, m1, m2, m3, m4, s1, n2, u0[1]);
+  force m2[2] = {b, a} ^ 16'h0ff0;
+  #1 $display("T|20 %h %h %h %h %h %h %h %h %h %h %h %h %h %h", v0, v1, v2, s0, n0, n1, m0, m1, m2, m3, m4, s1, n2, u0[1]);
+  force m3[1][0][1] = 16'h0001;
+  #1 $display("T|21 %h %h %h %h %h %h %h %h %h %h %h %h %h %h", v0, v1, v2, s0, n0, n1, m0, m1, m2, m3, m4, s1, n2, u0[1]);
+  force m3[0][1] = 16'h0002;
+  #1 $display("T|22 %h %h %h %h %h %h %h %h %h %h %h %h %h %h", v0, v1, v2, s0, n0, n1, m0, m1, m2, m3, m4, s1, n2, u0[1]);
+  m3 = 8'h00;
+  #1 $display("T|23 %h %h %h %h %h %h %h %h %h %h %h %h %h %h", v0, v1, v2, s0, n0, n1, m0, m1, m2, m3, m4, s1, n2, u0[1]);
+  force m4[0][1:2] = 16'h0002;
+  #1 $display("T|24 %h %h %h %h %h %h %h %h %h %h %h %h %h %h", v0, v1, v2, s0, n0, n1, m0, m1, m2, m3, m4, s1, n2, u0[1]);
+  m4 = 8'h00;
+  #1 $display("T|25 %h %h %h %h %h %h %h %h %h %h %h %h %h %h", v0, v1, v2, s0, n0, n1, m0, m1, m2, m3, m4, s1, n2, u0[1]);
+  force s1.p[1] = 16'h0005;
+  #1 $display("T|26 %h %h %h %h %h %h %h %h %h %h %h %h %h %h", v0, v1, v2, s0, n0, n1, m0, m1, m2, m3, m4, s1, n2, u0[1]);
+  force s1.p[0][1:0] = a + b;
+  #1 $display("T|27 %h %h %h %h %h %h %h %h %h %h %h %h %h %h", v0, v1, v2, s0, n0, n1, m0, m1, m2, m3, m4, s1, n2, u0[1]);
+  s1 = 8'h00;
+  #1 $display("T|28 %h %h %h %h %h %h %h %h %h %h %h %h %h %h", v0, v1, v2, s0, n0, n1, m0, m1, m2, m3, m4, s1, n2, u0[1]);
+  force n2[0][2:1] = a + b;
+  #1 $display("T|29 %h %h %h %h %h %h %h %h %h %h %h %h %h %h", v0, v1, v2, s0, n0, n1, m0, m1, m2, m3, m4, s1, n2, u0[1]);
+  d0 = 8'hc3;
+  #1 $display("T|30 %h %h %h %h %h %h %h %h %h %h %h %h %h %h", v0, v1, v2, s0, n0, n1, m0, m1, m2, m3, m4, s1, n2, u0[1]);
+  force u0[1][1][2:1] = 16'h0003;
+  #1 $display("T|31 %h %h %h %h %h %h %h %h %h %h %h %h %h %h", v0, v1, v2, s0, n0, n1, m0, m1, m2, m3, m4, s1, n2, u0[1]);
+  u0[1] = 8'h00;
+  #1 $display("T|32 %h %h %h %h %h %h %h %h %h %h %h %h %h %h", v0, v1, v2, s0, n0, n1, m0, m1, m2, m3, m4, s1, n2, u0[1]);
+  force {m3[1], {s1.p[1], u0[1][0]}} = {16'h0000, a + b};
+  #1 $display("T|33 %h %h %h %h %h %h %h %h %h %h %h %h %h %h", v0, v1, v2, s0, n0, n1, m0, m1, m2, m3, m4, s1, n2, u0[1]);
+  a = 8'h0f; b = 8'h01;
+  #1 $display("T|34 %h %h %h %h %h %h %h %h %h %h %h %h %h %h", v0, v1, v2, s0, n0, n1, m0, m1, m2, m3, m4, s1, n2, u0[1]);
+  release {m3[1], {s1.p[1], u0[1][0]}};
+  #1 $display("T|35 %h %h %h %h %h %h %h %h %h %h %h %h %h %h", v0, v1, v2, s0, n0, n1, m0, m1, m2, m3, m4, s1, n2, u0[1]);
+  m3 = 8'hff;
+  #1 $display("T|36 %h %h %h %h %h %h %h %h %h %h %h %h %h %h", v0, v1, v2, s0, n0, n1, m0, m1, m2, m3, m4, s1, n2, u0[1]);
+  release m0[0];
+  #1 $display("T|37 %h %h %h %h %h %h %h %h %h %h %h %h %h %h", v0, v1, v2, s0, n0, n1, m0, m1, m2, m3, m4, s1, n2, u0[1]);
+  release m2[1][4:3];
+  #1 $display("T|38 %h %h %h %h %h %h %h %h %h %h %h %h %h %h", v0, v1, v2, s0, n0, n1, m0, m1, m2, m3, m4, s1, n2, u0[1]);
+  release n2[0][2:1];
+  #1 $display("T|39 %h %h %h %h %h %h %h %h %h %h %h %h %h %h", v0, v1, v2, s0, n0, n1, m0, m1, m2, m3, m4, s1, n2, u0[1]);
+  m0 = 8'h00;
+  #1 $display("T|40 %h %h %h %h %h %h %h %h %h %h %h %h %h %h", v0, v1, v2, s0, n0, n1, m0, m1, m2, m3, m4, s1, n2, u0[1]);
+  d0 = 8'h00;
+  #1 $display("T|41 %h %h %h %h %h %h %h %h %h %h %h %h %h %h", v0, v1, v2, s0, n0, n1, m0, m1, m2, m3, m4, s1, n2, u0[1]);
+  release m1;
+  #1 $display("T|42 %h %h %h %h %h %h %h %h %h %h %h %h %h %h", v0, v1, v2, s0, n0, n1, m0, m1, m2, m3, m4, s1, n2, u0[1]);
+  release m2[2];
+  #1 $display("T|43 %h %h %h %h %h %h %h %h %h %h %h %h %h %h", v0, v1, v2, s0, n0, n1, m0, m1, m2, m3, m4, s1, n2, u0[1]);
+  release s1.p[0][1:0];
+  #1 $display("T|44 %h %h %h %h %h %h %h %h %h %h %h %h %h %h", v0, v1, v2, s0, n0, n1, m0, m1, m2, m3, m4, s1, n2, u0[1]);
+  release u0[1][1][2:1];
+  #1 $display("T|45 %h %h %h %h %h %h %h %h %h %h %h %h %h %h", v0, v1, v2, s0, n0, n1, m0, m1, m2, m3, m4, s1, n2, u0[1]);
+  m2 = 8'h11;
+  #1 $display("T|46 %h %h %h %h %h %h %h %h %h %h %h %h %h %h", v0, v1, v2, s0, n0, n1, m0, m1, m2, m3, m4, s1, n2, u0[1]);
+  s1 = 8'h44;
+  #1 $display("T|47 %h %h %h %h %h %h %h %h %h %h %h %h %h %h", v0, v1, v2, s0, n0, n1, m0, m1, m2, m3, m4, s1, n2, u0[1]);
+  u0[1] = 8'h55;
+  #1 $display("T|48 %h %h %h %h %h %h %h %h %h %h %h %h %h %h", v0, v1, v2, s0, n0, n1, m0, m1, m2, m3, m4, s1, n2, u0[1]);
+  release m3;
+  #1 $display("T|49 %h %h %h %h %h %h %h %h %h %h %h %h %h %h", v0, v1, v2, s0, n0, n1, m0, m1, m2, m3, m4, s1, n2, u0[1]);
+  release m4[0][1:2];
+  #1 $display("T|50 %h %h %h %h %h %h %h %h %h %h %h %h %h %h", v0, v1, v2, s0, n0, n1, m0, m1, m2, m3, m4, s1, n2, u0[1]);
+  m4 = 8'h33;
+  #1 $display("T|51 %h %h %h %h %h %h %h %h %h %h %h %h %h %h", v0, v1, v2, s0, n0, n1, m0, m1, m2, m3, m4, s1, n2, u0[1]);
+  $finish; end
+endmodule
+"#;
+    check(
+        SRC,
+        &[
+            "T|0 11 22 44 88 5a a6 b0 0f 33 cc 5a a5 55 69",
+            "T|1 11 22 44 88 5a a6 f0 0f 33 cc 5a a5 55 69",
+            "T|2 11 4c 44 88 5a a6 f6 0f 33 cc 5a a5 55 69",
+            "T|3 11 4c 44 88 5a a6 7e 0f 33 cc 5a a5 55 69",
+            "T|4 11 4c 44 88 5a a6 7e 0f 33 cc 5a a5 55 69",
+            "T|5 11 4c 44 88 5a a6 7e 0f 33 cc 5a a5 55 69",
+            "T|6 11 4c 44 88 5a a6 12 0f 33 cc 5a a5 55 69",
+            "T|7 11 4c 44 88 5a a6 e2 0f 33 cc 5a a5 55 69",
+            "T|8 11 4c 44 88 5a a6 e2 0f 33 cc 5a a5 55 69",
+            "T|9 11 4c 44 88 5a a6 e2 0f 33 cc 5a a5 55 69",
+            "T|10 11 4c 44 88 5a a6 e0 0f 33 cc 5a a5 55 69",
+            "T|11 11 4c 44 88 5a a6 e0 0f 33 cc 5a a5 55 69",
+            "T|12 11 d1 44 88 5a a6 ed 0f 33 cc 5a a5 55 69",
+            "T|13 11 d1 44 88 5a a6 fd 0f 33 cc 5a a5 55 69",
+            "T|14 11 d1 44 88 5a a6 fd 12 33 cc 5a a5 55 69",
+            "T|15 11 d1 44 88 5a a6 fd 1e 33 cc 5a a5 55 69",
+            "T|16 11 d1 44 88 5a a6 fd 1e 33 cc 5a a5 55 69",
+            "T|17 11 d1 44 88 5a a6 fd 0e 33 cc 5a a5 55 69",
+            "T|18 11 d1 44 88 5a a6 fd 0e 35 cc 5a a5 55 69",
+            "T|19 11 d1 44 88 5a a6 fd 0e fd cc 5a a5 55 69",
+            "T|20 11 d1 44 88 5a a6 fd 0e 1d cc 5a a5 55 69",
+            "T|21 11 d1 44 88 5a a6 fd 0e 1d ec 5a a5 55 69",
+            "T|22 11 d1 44 88 5a a6 fd 0e 1d e8 5a a5 55 69",
+            "T|23 11 d1 44 88 5a a6 fd 0e 1d 28 5a a5 55 69",
+            "T|24 11 d1 44 88 5a a6 fd 0e 1d 28 5c a5 55 69",
+            "T|25 11 d1 44 88 5a a6 fd 0e 1d 28 04 a5 55 69",
+            "T|26 11 d1 44 88 5a a6 fd 0e 1d 28 04 a5 55 69",
+            "T|27 11 d1 44 88 5a a6 fd 0e 1d 28 04 ad 55 69",
+            "T|28 11 d1 44 88 5a a6 fd 0e 1d 28 04 ac 55 69",
+            "T|29 11 d1 44 88 5a a6 fd 0e 1d 28 04 ac 57 69",
+            "T|30 11 d1 44 88 c3 3d fd 0e 1d 28 04 ac ce 69",
+            "T|31 11 d1 44 88 c3 3d fd 0e 1d 28 04 ac ce 69",
+            "T|32 11 d1 44 88 c3 3d fd 0e 1d 28 04 ac ce 60",
+            "T|33 11 d1 44 88 c3 3d fd 0e 1d 08 04 6c ce 63",
+            "T|34 11 ff 44 88 c3 3d fe 0e ff 08 04 20 c8 60",
+            "T|35 11 ff 44 88 c3 3d fe 0e ff 08 04 20 c8 60",
+            "T|36 11 ff 44 88 c3 3d fe 0e ff fb 04 20 c8 60",
+            "T|37 11 ff 44 88 c3 3d fe 0e ff fb 04 20 c8 60",
+            "T|38 11 ff 44 88 c3 3d fe 0e ff fb 04 20 c8 60",
+            "T|39 11 ff 44 88 c3 3d fe 0e ff fb 04 20 cc 60",
+            "T|40 11 ff 44 88 c3 3d 00 0e ff fb 04 20 cc 60",
+            "T|41 11 ff 44 88 00 00 00 0e ff fb 04 20 0f 60",
+            "T|42 11 ff 44 88 00 00 00 0e ff fb 04 20 0f 60",
+            "T|43 11 ff 44 88 00 00 00 0e ff fb 04 20 0f 60",
+            "T|44 11 ff 44 88 00 00 00 0e ff fb 04 20 0f 60",
+            "T|45 11 ff 44 88 00 00 00 0e ff fb 04 20 0f 60",
+            "T|46 11 ff 44 88 00 00 00 0e 11 fb 04 20 0f 60",
+            "T|47 11 ff 44 88 00 00 00 0e 11 fb 04 44 0f 60",
+            "T|48 11 ff 44 88 00 00 00 0e 11 fb 04 44 0f 55",
+            "T|49 11 ff 44 88 00 00 00 0e 11 fb 04 44 0f 55",
+            "T|50 11 ff 44 88 00 00 00 0e 11 fb 04 44 0f 55",
+            "T|51 11 ff 44 88 00 00 00 0e 11 fb 33 44 0f 55",
+        ],
+    );
+}

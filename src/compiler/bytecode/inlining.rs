@@ -668,7 +668,7 @@ impl<'a> BytecodeCompiler<'a> {
                 real_formal_names.push(p.name.name.clone());
             }
             let eff_dt = Self::port_effective_type(&sfd.ports, i);
-            if let Some(k) = self.local_kind_of(eff_dt, scope) {
+            if let Some(k) = self.inlined_local_kind_of(eff_dt, scope) {
                 self.local_kinds.insert(slot, k);
                 self.emit_local_fit(slot);
             }
@@ -1456,7 +1456,7 @@ impl<'a> BytecodeCompiler<'a> {
                 real_formal_names.push(p.name.name.clone());
             }
             if let Some(k) =
-                self.local_kind_of(Self::port_effective_type(&fd.ports, i), Some(&name))
+                self.inlined_local_kind_of(Self::port_effective_type(&fd.ports, i), Some(&name))
             {
                 self.local_kinds.insert(slot, k);
                 // §13.5: binding an input fits its declared type, including
@@ -1562,7 +1562,7 @@ impl<'a> BytecodeCompiler<'a> {
         let ret_slot = self.alloc_reg();
         let ret_init = self.type_default_value_in(&fd.return_type, ret_w, Some(&name));
         self.emit(Insn::LoadConst(ret_slot, Box::new(ret_init)));
-        if let Some(kind) = self.local_kind_of(&fd.return_type, Some(&name)) {
+        if let Some(kind) = self.inlined_local_kind_of(&fd.return_type, Some(&name)) {
             self.local_kinds.insert(ret_slot, kind);
         }
         if let Some(pfx) = &qpfx {
@@ -1947,7 +1947,7 @@ impl<'a> BytecodeCompiler<'a> {
                 if is_string {
                     self.local_var_is_string.insert(decl.name.name.clone());
                 }
-                if let Some(k) = self.local_kind_of(data_type, None) {
+                if let Some(k) = self.decl_item_kind_of(data_type) {
                     self.local_kinds.insert(slot, k);
                 }
             }
@@ -2008,7 +2008,7 @@ impl<'a> BytecodeCompiler<'a> {
         let kind = if is_string {
             Some(LocalKind::Str)
         } else {
-            self.local_kind_of(data_type, None)
+            self.decl_item_kind_of(data_type)
         };
         let slot = self.alloc_reg();
         match kind {
@@ -2071,6 +2071,17 @@ impl<'a> BytecodeCompiler<'a> {
         true
     }
 
+    /// The kind of a scalar local a declaration statement binds: an
+    /// inlined body's takes any one packed range (`inlined_local_kind_of`);
+    /// elsewhere a block local with another range does not compile.
+    fn decl_item_kind_of(&mut self, data_type: &crate::ast::types::DataType) -> Option<LocalKind> {
+        if self.inlining_stack.is_empty() {
+            self.local_kind_of(data_type, None)
+        } else {
+            self.inlined_local_kind_of(data_type, None)
+        }
+    }
+
     fn compile_pure_decl(
         &mut self,
         data_type: &crate::ast::types::DataType,
@@ -2127,7 +2138,7 @@ impl<'a> BytecodeCompiler<'a> {
             self.decl_width(data_type)
         };
         let slot = self.alloc_reg();
-        let kind = self.local_kind_of(data_type, None);
+        let kind = self.inlined_local_kind_of(data_type, None);
         match &d.init {
             Some(e) => {
                 let Some(v) = self.compile_expr(e, w) else {
@@ -2370,7 +2381,7 @@ impl<'a> BytecodeCompiler<'a> {
             let kind = if is_string {
                 Some(LocalKind::Str)
             } else {
-                self.local_kind_of(eff_dt, Some(task_name))
+                self.inlined_local_kind_of(eff_dt, Some(task_name))
             };
             let slot = self.alloc_reg();
             match kind {

@@ -28,6 +28,9 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   `logic [-3:12] v` reads the left bit and `d[3'd6 + 3'd4]` reads `d[2]`,
   while `d[3'sb111]` and `d[33'h1_0000_0002]` name no bit and read x. They
   read x, `d[10]`, `d[7]` and `d[2]`.
+* An inlined function's formal, local or result declared signed with a
+  range other than `[N-1:0]` (`logic signed [-2:5] z`) sign-extends in a
+  wider context (§6.8, §13.4). Its value was read unsigned.
 * The bounds of a constant part-select, and the width of an indexed one,
   take their own width in every compiled store and read (§11.5.1, §11.6.1):
   `v[3'd7:(3'd7 + 3'd2)]` is `v[7:1]`, and `v[1 +: (2'd3 + 2'd3)]` is two

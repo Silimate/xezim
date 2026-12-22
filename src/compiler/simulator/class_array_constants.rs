@@ -723,11 +723,13 @@ impl Simulator {
     /// (an integer atom or vector, an enum or a packed struct), including a
     /// type parameter bound to one in the active specialization. None for
     /// any other element type (string, real, handle, unpacked aggregate) or
-    /// a member that is no static array.
+    /// a member that is no static array. `spec` replaces the active
+    /// specialization when given.
     fn static_array_integral_elem(
         &self,
         cd: &super::elaborate::ElaboratedClass,
         member: &str,
+        spec: Option<(String, String)>,
     ) -> Option<(bool, bool)> {
         if !cd.static_nd_arrays.contains_key(member)
             && !cd.static_fixed_arrays.iter().any(|(n, ..)| n == member)
@@ -764,7 +766,10 @@ impl Simulator {
         if name.has_scope() || !dimensions.is_empty() || !type_args.is_empty() {
             return None;
         }
-        let bound = self.resolve_type_param_binding(&name.name.name)?;
+        let bound = match spec {
+            Some(_) => self.resolve_type_param_with(&name.name.name, &spec),
+            None => self.resolve_type_param_binding(&name.name.name),
+        }?;
         if let Some(bdt) = tds.get(bound.as_str())
             && !integral(super::elaborate::resolve_typedef_chain(bdt, tds))
         {
@@ -791,6 +796,107 @@ impl Simulator {
         Some((cd, member))
     }
 
+    /// §8.9: is `key` the store of a whole static class array, of one or more
+    /// dimensions (`Cls::S`, `Cls#sig::S`)?
+    pub(super) fn is_static_class_array(&self, key: &str) -> bool {
+        self.static_array_store_class(key)
+            .is_some_and(|(cd, m)| cd.static_fixed_arrays.iter().any(|(n, ..)| n == m))
+    }
+
+    /// §7.4.5, §8.9: the declared `(left, right)` bounds of each dimension of
+    /// the static class array store `key`.
+    pub(super) fn static_class_array_dims(&self, key: &str) -> Option<Vec<(i64, i64)>> {
+        let shape = self.foreach_dims(key)?;
+        Some(match self.unpacked_decl_dims_opt(key) {
+            Some(d) if d.len() == shape.len() => d.to_vec(),
+            _ => shape,
+        })
+    }
+
+    /// §8.25: the element type of the static class array store `key`, with
+    /// the type parameters and the width of its specialization.
+    pub(super) fn static_class_array_elem_type(&self, key: &str) -> Option<DataType> {
+        let (cd, member) = self.static_array_store_class(key)?;
+        let dt = self.class_prop_decl_type(cd, member)?.clone();
+        let spec = self.static_array_store_spec(key);
+        let dt = self
+            .bind_type_params_in(&dt, &|n| self.resolve_type_param_with(n, &spec))
+            .unwrap_or(dt);
+        let dt = self.resolve_dt(&dt);
+        Some(self.array_store_elem_type(key, dt))
+    }
+
+    /// §8.25: `dt`, the declared element type of the class array store `key`,
+    /// at the element width of the store: `logic [W-1:0]` names a parameter
+    /// of the class, whose value is the specialization's.
+    pub(super) fn array_store_elem_type(&self, key: &str, mut dt: DataType) -> DataType {
+        let Some(width) = self
+            .array_bounds_opt(key)
+            .map(|(_, _, w)| w)
+            .or_else(|| self.array_2d_opt(key).map(|(_, _, w)| w))
+            .or_else(|| self.array_nd_opt(key).map(|(_, w)| w))
+            .filter(|&w| w > 0)
+        else {
+            return dt;
+        };
+        let declared = super::elaborate::resolve_type_width(
+            &dt,
+            Some(&self.module.parameters),
+            Some(&self.module.typedefs),
+        );
+        if declared != width
+            && let DataType::IntegerVector { dimensions, .. } = &mut dt
+        {
+            use crate::ast::types::PackedDimension;
+            let bound =
+                |v: u32| Box::new(Self::int_lit_expr(i64::from(v), crate::ast::Span::dummy()));
+            let range = |w: u32| PackedDimension::Range {
+                left: bound(w - 1),
+                right: bound(0),
+                span: crate::ast::Span::dummy(),
+            };
+            // §7.4.1: in `logic [3:0][W-1:0]` the parameter sizes one
+            // dimension, and the others keep their literal ranges.
+            let literal = |d: &PackedDimension| {
+                let PackedDimension::Range { left, right, .. } = d else {
+                    return None;
+                };
+                let l = crate::elaborate::const_eval_i64_with_params(left, None)?;
+                let r = crate::elaborate::const_eval_i64_with_params(right, None)?;
+                u32::try_from(l.abs_diff(r).checked_add(1)?).ok()
+            };
+            let sizes: Vec<Option<u32>> = dimensions.iter().map(literal).collect();
+            let known = sizes
+                .iter()
+                .flatten()
+                .try_fold(1u32, |n, &d| n.checked_mul(d));
+            match (sizes.iter().filter(|d| d.is_none()).count(), known) {
+                (1, Some(n)) if width % n == 0 => {
+                    for (dim, size) in dimensions.iter_mut().zip(&sizes) {
+                        if size.is_none() {
+                            *dim = range(width / n);
+                        }
+                    }
+                }
+                _ => *dimensions = vec![range(width)],
+            }
+        }
+        dt
+    }
+
+    /// §8.25: the specialization that the static class array store `key`
+    /// (`Cls#sig::S`) belongs to.
+    pub(super) fn static_array_store_spec(&self, key: &str) -> Option<(String, String)> {
+        let (head, _) = key.rsplit_once("::")?;
+        let (base, sig) = head.split_once('#')?;
+        // §23.9: a class of one of several module instances adds `@inst`.
+        let sig = match sig.rsplit_once('@') {
+            Some((sig, _)) if self.any_multi_modclass() => sig,
+            _ => sig,
+        };
+        Some((base.to_string(), sig.to_string()))
+    }
+
     /// §8.9, §10.7, §6.11.1: a value stored into the element cell `elem` of
     /// the static class array store `key` (`Cls::S`), fitted to the declared
     /// element type: its width, its signedness and, for a two-state type,
@@ -809,7 +915,8 @@ impl Simulator {
             return None;
         }
         let (cd, member) = self.static_array_store_class(key)?;
-        let (signed, two_state) = self.static_array_integral_elem(cd, member)?;
+        let spec = self.static_array_store_spec(key);
+        let (signed, two_state) = self.static_array_integral_elem(cd, member, spec)?;
         let w = self.widths.get(elem).copied().filter(|&w| w > 0)?;
         let mut fitted = if val.is_real {
             Self::real_to_int(val.to_f64(), w)
@@ -830,7 +937,7 @@ impl Simulator {
     /// `width`, signed when the declared integral element type is.
     pub(super) fn static_class_array_default(&self, class: &str, prop: &str, width: u32) -> Value {
         let cd = self.module.classes.get(class);
-        let kind = cd.and_then(|cd| self.static_array_integral_elem(cd, prop));
+        let kind = cd.and_then(|cd| self.static_array_integral_elem(cd, prop, None));
         let two_state = match kind {
             Some((_, ts)) => ts,
             None => cd
@@ -911,6 +1018,7 @@ impl Simulator {
                 insert(key.to_string(), (shape.to_vec(), width))
             );
         }
+        self.register_static_decl_dims(class, prop, key, shape);
         let total: i64 = shape.iter().map(|&(lo, hi)| (hi - lo + 1).max(0)).product();
         if total <= 0 || total > 65536 {
             return;
@@ -940,6 +1048,43 @@ impl Simulator {
                 idx[k] = shape[k].0;
             }
         }
+    }
+
+    /// §7.6, §8.9: record the direction of each dimension of the static array
+    /// `prop` of `class`, stored at `key` with the bounds `shape`: a copy, a
+    /// pattern and `%p` pair the elements from the left bounds.
+    pub(super) fn register_static_decl_dims(
+        &mut self,
+        class: &str,
+        prop: &str,
+        key: &str,
+        shape: &[(i64, i64)],
+    ) {
+        let Some(declared) = self
+            .module
+            .classes
+            .get(class)
+            .and_then(|c| c.array_prop_decl_dims.get(prop))
+            .filter(|d| d.iter().any(|&(l, r)| l > r))
+        else {
+            return;
+        };
+        // The elaborator records the first dimension of a static array.
+        let dims: Vec<(i64, i64)> = shape
+            .iter()
+            .enumerate()
+            .map(|(i, &(lo, hi))| match declared.get(i) {
+                Some(&(l, r)) if l > r => (hi, lo),
+                _ => (lo, hi),
+            })
+            .collect();
+        if dims[0].0 > dims[0].1 {
+            class_metadata!(self.module.descending_arrays, insert(key.to_string()));
+        }
+        class_metadata!(
+            self.module.unpacked_decl_dims,
+            insert(key.to_string(), dims)
+        );
     }
 
     /// §8.25: the shape of a multi-dimensional static array whose bounds name

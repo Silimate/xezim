@@ -536,6 +536,49 @@ impl Simulator {
         None
     }
 
+    /// §8.9, §8.25.1: the store key of the static array `member` named through
+    /// a typedef of the specialization `spec` (`alias_t::s`).
+    fn typedef_static_fixed_key(&mut self, spec: (String, String), member: &str) -> Option<String> {
+        let key = self.static_fixed_key_in_spec(&spec.0, member, Some(&spec))?;
+        self.ensure_spec_statics(&spec.0, &spec.1);
+        Some(key)
+    }
+
+    /// §8.9, §8.15: the store key of the static array `super.member` names in
+    /// a method running for object `handle`: the declaration the base class of
+    /// the method's class sees, which that class may hide with its own.
+    fn super_static_fixed_key(&self, handle: usize, member: &str) -> Option<String> {
+        let inst = self.heap.get(handle)?.as_ref()?;
+        let lexical = self.class_context_stack.last()?.as_deref()?;
+        if !self.class_is_a(&inst.class_name, lexical) {
+            return None;
+        }
+        let mut cur = self.module.classes.get(lexical)?.extends.as_deref();
+        for _ in 0..64 {
+            let cn = cur?;
+            let cd = self.module.classes.get(cn)?;
+            if cd.static_fixed_arrays.iter().any(|(n, ..)| n == member) {
+                let extended = match inst.spec() {
+                    None if self.class_is_parameterized(cn) => {
+                        self.extended_spec(&inst.class_name, cn)
+                    }
+                    _ => None,
+                };
+                return self.static_fixed_key_in_spec(
+                    cn,
+                    member,
+                    extended.as_ref().or(inst.spec()),
+                );
+            }
+            // §8.14: a nearer property of the name hides the static array.
+            if cd.properties.contains_key(member) {
+                return None;
+            }
+            cur = cd.extends.as_deref();
+        }
+        None
+    }
+
     /// §8.9: a source-spelled `Cls::member` (or the flattened `Cls.member`
     /// an inlined path can produce) naming a fixed-size static array,
     /// resolved through Cls's chain to the DECLARING class's store key —
@@ -1721,6 +1764,11 @@ impl Simulator {
             if handle == 0 {
                 return None;
             }
+            if obj == "super"
+                && let Some(key) = sim.super_static_fixed_key(handle, member)
+            {
+                return Some(key);
+            }
             sim.handle_collection_name(handle, member)
         };
         match &expr.kind {
@@ -1751,6 +1799,11 @@ impl Simulator {
                                 let key = self.static_prop_key(&base, &member.name);
                                 self.current_spec = saved;
                                 return key;
+                            }
+                            if let Some(k) =
+                                self.typedef_static_fixed_key((base, sig), &member.name)
+                            {
+                                return Some(k);
                             }
                         }
                     }
@@ -1924,6 +1977,11 @@ impl Simulator {
                             let key = self.static_prop_key(&base, &h.path[1].name.name);
                             self.current_spec = saved;
                             return key;
+                        }
+                        if let Some(k) =
+                            self.typedef_static_fixed_key((base, sig), &h.path[1].name.name)
+                        {
+                            return Some(k);
                         }
                     }
                 }

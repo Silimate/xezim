@@ -710,6 +710,7 @@ impl Simulator {
             // declared type is on the owning class's property table.
             let default = self.static_class_array_default(&cls, &name, width);
             class_metadata!(self.module.arrays, entry(key.clone())).or_insert((lo, hi, width));
+            self.register_static_decl_dims(&cls, &name, &key, &[(lo, hi)]);
             for i in lo..=hi {
                 let elem = format!("{}[{}]", key, i);
                 self.widths.insert(elem.clone(), width);

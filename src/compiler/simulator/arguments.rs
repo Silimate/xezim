@@ -554,9 +554,12 @@ impl Simulator {
                 .or_else(|| self.class_scoped_static_coll(head, member));
         }
         let (base, sig) = self.scope_prefix_spec(head)?;
-        if let Some(k) = self.static_fixed_key_in(&base, member) {
+        let spec = (base, sig);
+        if let Some(k) = self.static_fixed_key_in_spec(&spec.0, member, Some(&spec)) {
+            self.ensure_spec_statics(&spec.0, &spec.1);
             return Some(k);
         }
+        let (base, sig) = spec;
         if !self.member_is_static_coll(&base, member) {
             return None;
         }
@@ -2427,6 +2430,9 @@ impl Simulator {
         if matches!(arg.kind, ExprKind::Call { .. }) {
             return self.collection_call_actual(arg);
         }
+        if let Some(key) = self.class_scoped_array_store(arg) {
+            return Some(key);
+        }
         let ExprKind::Ident(h) = &arg.kind else {
             // An explicit member access `c.member` / `this.member` naming an
             // unpacked-array property: evaluate the receiver to its object
@@ -2453,14 +2459,6 @@ impl Simulator {
                     .or_else(|| Some(n.into_owned()))
             }
         } else if h.path.iter().all(|s| s.selects.is_empty()) {
-            // §8.9, §8.23: `Cls::member` names the class's static collection.
-            if h.path.len() == 2
-                && self.module.classes.contains_key(&h.path[0].name.name)
-                && let Some(key) =
-                    self.class_scoped_static_coll(&h.path[0].name.name, &h.path[1].name.name)
-            {
-                return Some(key);
-            }
             // A flattened member chain `a.b.member` naming an unpacked-array
             // property. HEAD is the base object; middle segments are
             // handle-valued properties; the LAST names the collection, stored
@@ -2474,6 +2472,21 @@ impl Simulator {
             return Some(c);
         }
         Some(self.resolve_hier_name(h).into_owned())
+    }
+
+    /// §8.9, §8.23, §8.25: the store of the array that `Cls::s`, `Cls#(..)::s`
+    /// or a typedef scope names without an object; `None` for any other
+    /// expression.
+    pub(super) fn class_scoped_array_store(&mut self, arg: &Expression) -> Option<String> {
+        let key = match &arg.kind {
+            ExprKind::MemberAccess { expr, .. }
+                if matches!(expr.kind, ExprKind::Specialization { .. }) =>
+            {
+                self.expr_assoc_name(arg)
+            }
+            _ => self.class_scoped_elem_store(arg),
+        };
+        key.filter(|k| self.is_unpacked_array_storage(k))
     }
 
     /// `<handle>#member` storage of a select-free member chain `a.b.member`
@@ -2747,7 +2760,9 @@ impl Simulator {
         use crate::ast::types::UnpackedDimension as UD;
         let typedef_dims;
         let declared_dims = if port.dimensions.is_empty() {
-            typedef_dims = self.fn_ret_coll_dims(&port.data_type)?;
+            typedef_dims = self
+                .fn_ret_coll_dims(&port.data_type)
+                .or_else(|| self.typedef_fixed_nd_dims(&port.data_type))?;
             &typedef_dims
         } else {
             &port.dimensions
@@ -3454,7 +3469,9 @@ impl Simulator {
         };
         let class_array = !self.no_class_objects()
             && (Self::class_storage_owner(&lbase).is_some()
-                || Self::class_storage_owner(&rbase).is_some());
+                || Self::class_storage_owner(&rbase).is_some()
+                || self.is_static_class_array(&lbase)
+                || self.is_static_class_array(&rbase));
         if !(l_nd || r_nd || class_array) {
             return false;
         }

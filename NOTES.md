@@ -20,8 +20,15 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   `[][2]` or `[][2][2]` property is stored at its declared width and sign.
   `class E extends P #(12)` shares the static fixed arrays of `P #(12)`: an
   object or method of `E` used a separate store, sized by the default
-  parameters (§7.4.5, §8.4, §8.9, §8.11, §8.13, §8.25, §10.7, §11.4.12,
-  §11.5.1, §15.4, §21.3.4, §21.6).
+  parameters. A copy, comparison, `%p`, argument or assignment pattern of a
+  whole static array, or of a row of it, uses the store its elements are in,
+  also through `super` and `P#(12)::s`: for a parameterized class it used
+  another one, and a pattern into a static array of any class was lost.
+  `P#(12)::q` and `C::s` reach a dynamic array or queue argument, which was
+  empty. A copy between class arrays with different ranges pairs the elements
+  from the left bounds (§7.4.5, §7.6, §8.4, §8.9, §8.11, §8.13, §8.15, §8.25,
+  §10.7, §10.9.1, §11.4.5, §11.4.12, §11.5.1, §13.5, §15.4, §21.2.1.7,
+  §21.3.4, §21.6).
 * A bare immediate assertion in a compiled block counts in its instance's
   `assertion_instances` entry again (§16.14.3). Upstream's `AssertImm`
   lowering tallied only the summed `assertions` entry.

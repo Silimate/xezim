@@ -658,3 +658,41 @@ endmodule
     assert!(text.lines().any(|l| l == want), "missing {want:?}:\n{text}");
     assert_eq!(entry_hist(&text, "contassign_ast"), 0, "{text}");
 }
+
+/// §11.5.1: an index with an x bit reads x also when the x comes from a
+/// package parameter (`pk::PX`) or a member of a structure parameter
+/// (`SP.a`); folded as 0, each read bit 0. Concatenations and replications
+/// with x bits read x as well. The values match Icarus Verilog 13.0, except
+/// those through `SP`, whose members it does not take; they follow §11.5.1.
+#[test]
+fn package_and_member_parameters_with_x_bits_read_x() {
+    let text = run(
+        r#"
+package pk;
+  localparam logic [3:0] PX = 4'b0x10;
+  localparam logic [2:0] P2 = 3'd2;
+endpackage
+module top;
+  typedef struct packed { logic [2:0] a; logic [2:0] b; } s_t;
+  localparam s_t SP = {3'bx01, 3'd3};
+  logic [7:0] d = 8'b1010_0111;
+  logic [0:7] a = 8'b1010_0111;
+  wire r1 = d[pk::PX];
+  wire r2 = d[SP.a];
+  wire r3 = d[{1'b0, 2'bx1}];
+  wire r4 = d[{2{1'bx}}];
+  wire r5 = a[pk::PX + 4'd1];
+  wire r6 = d[SP.b];
+  wire r7 = d[pk::P2];
+  wire r8 = d[{1'b0, 2'b11}];
+  logic p1, p2, p3, p4;
+  always_comb begin p1 = d[pk::PX]; p2 = d[SP.a]; p3 = d[{1'b0, 2'bx1}]; p4 = a[{2{1'bz}}]; end
+  initial #1 $display("xj %b %b %b %b %b %b %b %b | %b %b %b %b", r1, r2, r3, r4, r5, r6, r7, r8, p1, p2, p3, p4);
+endmodule
+"#,
+        ("XEZIM_PROFILE_TIMING", "1"),
+    );
+    let want = "xj x x x x x 0 1 0 | x x x x";
+    assert!(text.lines().any(|l| l == want), "missing {want:?}:\n{text}");
+    assert_eq!(entry_hist(&text, "contassign_ast"), 0, "{text}");
+}

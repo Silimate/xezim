@@ -401,3 +401,40 @@ endmodule
     assert!(!text.contains("[FALLBACK]"), "{text}");
     assert!(entry_hist(&text, "alwaysblk_c") > 0, "{text}");
 }
+
+/// §11.5.1: a run-time bit or part store into a 1-bit formal, local or
+/// result writes the value, x and z included, when the index is in range,
+/// and nothing otherwise. The splice rotated the vector by the index and
+/// selected the bits above the field, an empty range for a 1-bit vector,
+/// so every such store read 0. The values match Icarus Verilog 13.0.
+#[test]
+fn run_time_stores_into_1_bit_locals_write_the_value() {
+    let text = run(
+        r#"
+module top;
+  logic x; int k; logic d; logic o1, o2, o3;
+  function automatic logic g1(logic x, int k, logic d); logic [0:0] y; y = x; y[k] = d; return y; endfunction
+  function automatic [3:3] g2(input [0:0] x, input int k, input logic d); g2 = x; g2[k + 3] = d; endfunction
+  function automatic logic [0:0] g3(logic [0:0] x, int k, logic d); g3 = x; g3[k +: 1] = d; endfunction
+  always_comb begin o1 = g1(x, k, d); o2 = g2(x, k, d); o3 = g3(x, k, d); end
+  initial begin
+    x = 0; k = 0; d = 1'bx; #1 $display("T %b %b %b", o1, o2, o3);
+    d = 1'bz; #1 $display("T %b %b %b", o1, o2, o3);
+    d = 1; #1 $display("T %b %b %b", o1, o2, o3);
+    x = 1'bz; k = 1; #1 $display("T %b %b %b", o1, o2, o3);
+    x = 1; k = -1; d = 0; #1 $display("T %b %b %b", o1, o2, o3);
+    $finish;
+  end
+endmodule
+"#,
+        ("XEZIM_PROFILE_TIMING", "1"),
+    );
+    let got: Vec<&str> = text.lines().filter(|l| l.starts_with("T ")).collect();
+    assert_eq!(
+        got,
+        ["T x x x", "T z z z", "T 1 1 1", "T z z z", "T 1 1 1"],
+        "{text}"
+    );
+    assert!(!text.contains("[FALLBACK]"), "{text}");
+    assert!(entry_hist(&text, "alwaysblk_c") > 0, "{text}");
+}

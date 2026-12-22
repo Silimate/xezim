@@ -1015,3 +1015,38 @@ endmodule
         }
     }
 }
+
+/// §10.7: a store extends a signed value by its sign bit when that bit is
+/// x or z, as Icarus Verilog 13.0 does. A nonblocking store into an array
+/// element zero-extended such a value: `m[1] <= s` with a 7-bit `s` of
+/// 7'bx01101x wrote 26'b0...0x01101x, while `v <= s` wrote x above it.
+#[test]
+fn nonblocking_element_stores_extend_an_x_sign_bit() {
+    let text = run(
+        r#"
+module top;
+  logic clk = 0; int i = 1;
+  logic signed [6:0] s3 = 7'bx01101x; logic signed [1:0] s2 = 2'sbz0;
+  logic [25:0] a [0:3], b [0:3], c [0:3]; logic [0:25] d [0:3]; logic [25:0] v;
+  always @(posedge clk) a[0] <= s3;
+  always @(posedge clk) b[i] <= s3;
+  always @(posedge clk) c[i + 1] <= s2;
+  always @(posedge clk) d[3] <= s2;
+  always @(posedge clk) v <= s3;
+  initial begin
+    foreach (a[q]) begin a[q] = 0; b[q] = 0; c[q] = 0; d[q] = 0; end
+    #1 clk = 1; #1;
+    $display("S %b %b %b", a[0], b[1], v);
+    $display("S %b %b", c[2], d[3]);
+    $finish;
+  end
+endmodule
+"#,
+        ("XEZIM_JIT", "0"),
+    );
+    let x = "xxxxxxxxxxxxxxxxxxxx01101x";
+    let z = "zzzzzzzzzzzzzzzzzzzzzzzzz0";
+    for want in [format!("S {x} {x} {x}"), format!("S {z} {z}")] {
+        assert!(text.lines().any(|l| l == want), "missing {want:?}:\n{text}");
+    }
+}

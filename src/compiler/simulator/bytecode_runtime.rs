@@ -869,7 +869,8 @@ impl Simulator {
                         signal_name_to_id,
                     );
                     if let Some(eid) = id {
-                        let val = vm_regs[*val_reg as usize].resize(*width);
+                        // §10.7: a signed value whose sign bit is x or z extends by it.
+                        let val = vm_regs[*val_reg as usize].resize_for_assign(*width);
                         // §10.4.2 last-write-wins: see the NbaAssign arm.
                         if let Some(i) = if nba_dup {
                             nba_out.iter().rposition(|n| n.signal_id == eid)
@@ -1510,7 +1511,7 @@ impl Simulator {
                             unsupported = true;
                             break;
                         }
-                        let val = vm_regs[*val_reg as usize].resize(*width);
+                        let val = vm_regs[*val_reg as usize].resize_for_assign(*width);
                         // §10.4.2 last-write-wins: see the NbaAssign arm.
                         if let Some(i) = if nba_dup {
                             nba_out.iter().rposition(|n| n.signal_id == eid)
@@ -4932,7 +4933,7 @@ impl Simulator {
                         &self.array_first_id,
                         &self.signal_name_to_id,
                     ) {
-                        let val = self.vm_regs[*val_reg as usize].resize(*width);
+                        let val = self.vm_regs[*val_reg as usize].resize_for_assign(*width);
                         // §10.4.2 last-write-wins, THEN eval-time elision: an
                         // earlier NBA in this evaluation must be OVERWRITTEN,
                         // and the elision may only compare against the

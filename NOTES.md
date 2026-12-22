@@ -115,7 +115,9 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   force of part of one warns and is not held.
   An `always_comb` or `always @*` block that writes such a variable runs
   only when its inputs change, not again at the force and at each later
-  input change.
+  input change. The forcing expression takes the width of the forced bits
+  (§11.6.1): `force c.x = a + b` keeps the carry, on a net too, where it was
+  lost before.
 
 **Performance**
 

@@ -1345,7 +1345,14 @@ impl Simulator {
                 let (rv, w, h) = &pieces[*pi];
                 let saved = self.name_resolve_hint.borrow().clone();
                 *self.name_resolve_hint.borrow_mut() = h.clone();
-                let v = self.eval_expr(rv).resize(*w);
+                // §10.7, §11.6.1: the forced bits are the context of the
+                // forcing expression, as for a whole force.
+                let v = if Self::rhs_takes_context(rv) {
+                    self.eval_expr_ctx(rv, *w)
+                } else {
+                    self.eval_expr(rv)
+                }
+                .resize(*w);
                 *self.name_resolve_hint.borrow_mut() = saved;
                 vals[*pi] = Some(v);
             }

@@ -171,14 +171,18 @@ impl<'a> BytecodeCompiler<'a> {
     /// vector with packed dimensions `dims`:
     /// `off = Σ slot_k * (product of the counts below level k)`.
     ///
-    /// §11.5.1: an index outside its own dimension selects no element, so
-    /// the offset is then x and the read through it is x. Summed into one
+    /// §11.5.1: an index outside its own dimension selects no element, so a
+    /// read through the offset is x and a write is dropped. Summed into one
     /// offset unchecked, `pv[1][i]` with `i` -3 read a bit of `pv[0]`. A
     /// signed index is sign-extended to the slot arithmetic's width
     /// (`emit_label_slot`): taken unsigned, a 3-bit -1 named slot 7. An
     /// index whose every value lies inside its dimension (an unsigned
-    /// `[2:0]` one on `[7:0]`) emits no check. `guarded` is set by a caller
-    /// that has already branched around an index outside its dimension.
+    /// `[2:0]` one on `[7:0]`) emits no check. The offset of no element is
+    /// 2^30, past any vector (`oob_range_select`, `oob_write_discard`),
+    /// rather than x: an x constant kept the block off the two-state
+    /// lowering, which instead bails at run time when such an index occurs.
+    /// `guarded` is set by a caller that has already branched around an
+    /// index outside its dimension.
     /// `None` for an index wider than 64 bits or of unknown width, and for
     /// an unsigned 64-bit one on a dimension with a negative label.
     pub(super) fn emit_packed_chain_offset(
@@ -190,6 +194,7 @@ impl<'a> BytecodeCompiler<'a> {
         let counts: Vec<i64> = dims.iter().map(|(l, r)| (l - r).abs() + 1).collect();
         let mut off_reg: Option<RegId> = None;
         let mut inside: Option<RegId> = None;
+        let mut wide = false;
         for (k, (e, idx_reg)) in idx.into_iter().enumerate() {
             let (l, r) = dims[k];
             let (lo_b, hi_b) = (l.min(r), l.max(r));
@@ -206,7 +211,9 @@ impl<'a> BytecodeCompiler<'a> {
             let fits = i128::from(lo_b) <= vmin && vmax <= i128::from(hi_b);
             // §7.4.1: descending labels the LEFT bound most-significant, so the
             // slot counts up from the low bound; ascending reverses it.
-            let slot = if signed == Some(false) && fits {
+            let plain = signed == Some(false) && fits;
+            wide |= !plain && (iw > 32 || lo_b < 0);
+            let slot = if plain {
                 if l >= r && lo_b == 0 {
                     idx_reg
                 } else {
@@ -267,10 +274,22 @@ impl<'a> BytecodeCompiler<'a> {
         let Some(ok) = inside else {
             return Some(off);
         };
-        let x = self.alloc_reg();
-        self.emit(Insn::LoadConst(x, Box::new(Value::new(32))));
+        // A checked slot is at least 32 bits wide; an element's offset fits
+        // in 32 (`emit_label_slot` takes some at 64).
+        let off = if wide {
+            let narrow = self.alloc_reg();
+            self.emit(Insn::MoveResize(narrow, off, 32));
+            narrow
+        } else {
+            off
+        };
+        let none = self.alloc_reg();
+        self.emit(Insn::LoadConst(
+            none,
+            Box::new(Value::from_u64(1 << 30, 32)),
+        ));
         let out = self.alloc_reg();
-        self.emit(Insn::Select(out, ok, off, x));
+        self.emit(Insn::Select(out, ok, off, none));
         Some(out)
     }
 

@@ -3,10 +3,10 @@
 //! labels, the index taken at its own width and sign: a sized or unsized
 //! literal of any width (`bus[64'd1]`), a parameter or localparam of the
 //! instance's own scope (`bus[P]`, `bus[P - 1]`, `bus[W + 64'd1]`), on
-//! descending, ascending and offset ranges. An index that names no bit
-//! (x, negative, out of range, `bus[33'h1_0000_0002]` of a 4-bit `bus`,
-//! `bus[3'sb111]`) reads x on an input, and an output so selected drives
-//! nothing. A terminal indexed by any literal wider than 32 bits was
+//! descending, ascending and offset ranges, a negative label included
+//! (`n[-1]` of `wire [3:-4] n`). An index that names no bit (x, or a label
+//! the range lacks: `bus[33'h1_0000_0002]` or `bus[3'sb111]` of a 4-bit
+//! `bus`) reads x on an input, and an output so selected drives nothing. A terminal indexed by any literal wider than 32 bits was
 //! dropped, its output left undriven and its timing check skipped, and
 //! one indexed by a parameter or an expression was dropped too. The values
 //! are those of Icarus Verilog 13.0, except where it rejects or truncates
@@ -217,6 +217,119 @@ endmodule
             "T 3 1x101xx0 x0x0",
             "T 4 1x011xx1 11x0",
             "T 5 xx111xx0 x0x1",
+        ]
+    );
+}
+
+/// A terminal's index names a negative label when the range has one
+/// (`n[-1]` and `n[S]`, `S = -1`, of `wire [3:-4] n`; `m[-4]` of
+/// `[-1:-4] m`; `n[g - 4]` in a generate loop), and reads x only when the
+/// range lacks it (`v[4]`, `v[P + 9]`). A negative index read x and an
+/// output so selected drove nothing.
+#[test]
+fn udp_terminals_indexed_by_negative_labels() {
+    let got = t_lines(
+        r#"
+primitive buf_u(output o, input a); table 0 : 0; 1 : 1; endtable endprimitive
+primitive and_u(output o, input a, input b); table 0 ? : 0; ? 0 : 0; 1 1 : 1; endtable endprimitive
+module sub #(parameter int P = 2, parameter logic signed [2:0] S = -1)(input wire [3:0] v, input wire [3:-4] n, input wire [-1:-4] m, input wire [0:7] a, output wire [16:0] o); localparam L = P + 1; localparam C = 2;
+  buf_u u0(o[0], v[P]); buf_u u1(o[1], n[-1]); buf_u u2(o[2], n[S]); buf_u u3(o[3], m[-4]); buf_u u4(o[4], a[L]); buf_u u5(o[5], v[C]); buf_u u6(o[6], v[1]); buf_u u7(o[7], n[P - 4]);
+  and_u u8(o[24 - P * 8], v[3], n[3]); buf_u u9(o[9], v[4]); buf_u ua(o[10], v[P + 9]); buf_u ub(o[11], a['h7]); buf_u uc(o[12], v[L]); buf_u ud(o[13], n[-32'sd2]); buf_u ue(o[14], v[2]); buf_u uf(o[15], v[~32'hfffffffe]);
+endmodule
+module top; logic [3:0] v; logic [3:-4] n; logic [-1:-4] m; logic [0:7] a; wire [16:0] o, p; wire [15:0] q; genvar g; sub s(v, n, m, a, o); sub #(1, -2) t(v, n, m, a, p); for (g = 0; g < 4; g++) begin : gb buf_u u(q[g * 2], v[3 - g]); buf_u w(q[g * 2 + 1], n[g - 4]); buf_u x(q[8 + g], n[-g]); end
+  initial begin for (int i = 0; i < 24; i++) begin v = i * 7; n = i * 37; m = i * 5; a = i * 29; #1 $display("T %0d %b %b %b", i, o, p, q[11:0]); end $finish; end endmodule
+"#,
+    );
+    assert_eq!(
+        got,
+        [
+            "T 0 z00000xx000000000 000000xxz00000000 000000000000",
+            "T 1 z11101xx011111001 011111xxz01101101 010001110110",
+            "T 2 z11010xx001110111 011010xxz11110011 101010011101",
+            "T 3 z01101xx010111111 001111xxz10101110 111011101110",
+            "T 4 z01110xx110110001 101110xxz00110100 010100100101",
+            "T 5 z10001xx001011110 010001xxz01001011 001111010010",
+            "T 6 z10110xx111000110 110100xxz11010111 111110111001",
+            "T 7 z00001xx000001000 000001xxz10001000 100001001010",
+            "T 8 z00010xx000000110 000000xxz00010010 001010000001",
+            "T 9 z11111xx011101111 011111xxz01101111 011011110111",
+            "T 10 z11000xx001100001 011010xxz11110001 100100011100",
+            "T 11 z01111xx110111001 101111xxz10111100 110101101111",
+            "T 12 z01100xx010110111 001110xxz00100110 011110100100",
+            "T 13 z10011xx101011000 110001xxz01011001 000001010011",
+            "T 14 z10100xx011010000 010100xxz11000101 110000111000",
+            "T 15 z00011xx000011110 000001xxz10011010 101011001011",
+            "T 16 z00000xx000010000 000000xxz00000000 000100000000",
+            "T 17 z11101xx011101001 011111xxz01111101 010101110110",
+            "T 18 z11010xx101100111 111010xxz11100011 101110011101",
+            "T 19 z01101xx010101111 001111xxz10111110 111111101110",
+            "T 20 z01110xx110100001 101110xxz00100100 010000100101",
+            "T 21 z10001xx001001110 010001xxz01011011 001011010010",
+            "T 22 z10110xx011010110 010100xxz11010111 111010111001",
+            "T 23 z00001xx000011000 000001xxz10001000 100101001010",
+        ]
+    );
+}
+
+/// A timing check on a negative label is built (`d[S]`, `S = -1`, and
+/// `d[P - 6]` of `wire [3:-4] d`); one on a label the range lacks
+/// (`d[S - 4]`) is not.
+#[test]
+fn timing_check_terminals_indexed_by_negative_labels() {
+    let res = simulate(
+        r#"
+`timescale 1ns/1ps
+module chk #(parameter P = 2, parameter logic signed [2:0] S = -1) (input wire ck, input wire [3:-4] d);
+  reg n1 = 0, n2 = 0, n3 = 0; int c1 = 0, c2 = 0, c3 = 0;
+  specify
+    $setup(d[S], posedge ck, 2, n1);
+    $hold(posedge ck, d[P - 6], 2, n2);
+    $setup(d[S - 4], posedge ck, 2, n3);
+  endspecify
+  always @(n1) c1++; always @(n2) c2++; always @(n3) c3++;
+endmodule
+module top; reg ck = 0; reg [3:-4] d = 0;
+  chk #(2, -1) u1(ck, d);
+  chk #(3, -2) u2(ck, d);
+  initial begin
+    #9 d = 8'b1111_1100; #1 ck = 1; #1 d = 8'b1111_1111; #4 ck = 0; #10;
+    $display("T violating %0d %0d %0d %0d %0d %0d", u1.c1, u1.c2, u1.c3, u2.c1, u2.c2, u2.c3);
+    #5 d = 8'b0000_0000; #10 ck = 1; #10 d = 8'b1111_1111; #5 ck = 0; #5;
+    $display("T clean %0d %0d %0d %0d %0d %0d", u1.c1, u1.c2, u1.c3, u2.c1, u2.c2, u2.c3);
+    $finish;
+  end
+endmodule
+"#,
+        1_000_000,
+    )
+    .expect("simulate failed");
+    let lines: Vec<String> = res
+        .output
+        .iter()
+        .map(|o| o.message.trim().to_string())
+        .collect();
+    let t: Vec<&str> = lines
+        .iter()
+        .map(String::as_str)
+        .filter(|l| l.starts_with("T "))
+        .collect();
+    assert_eq!(
+        t,
+        ["T violating 1 1 0 1 1 0", "T clean 1 1 0 1 1 0"]
+    );
+    let errors: Vec<&str> = lines
+        .iter()
+        .map(String::as_str)
+        .filter(|l| l.starts_with("** Error:"))
+        .map(|l| l.split(" violation in ").next().unwrap())
+        .collect();
+    assert_eq!(
+        errors,
+        [
+            "** Error: $setup( d[S]:9 ns, posedge ck:10 ns, 2 ns )",
+            "** Error: $setup( d[S]:9 ns, posedge ck:10 ns, 2 ns )",
+            "** Error: $hold( posedge ck:10 ns, d[P - 6]:11 ns, 2 ns )",
+            "** Error: $hold( posedge ck:10 ns, d[P - 6]:11 ns, 2 ns )",
         ]
     );
 }

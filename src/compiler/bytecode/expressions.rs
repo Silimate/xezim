@@ -850,6 +850,17 @@ impl<'a> BytecodeCompiler<'a> {
                         .max(self.lrm_self_width(right))
                 } else if widens_operands {
                     ctx_width.max(self.expr_max_width(left))
+                } else if ctx_width > 0
+                    && matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul)
+                {
+                    // §11.4.2, §11.6.1: an x or z bit anywhere in an operand
+                    // of `+`, `-` or `*` makes the whole result x, so the
+                    // operands take the expression's width even when the
+                    // target is narrower. Cut to a 1-bit target first,
+                    // `{2'bxx, b} - c` lost its x bits and gave a value.
+                    ctx_width
+                        .max(self.lrm_self_width(left))
+                        .max(self.lrm_self_width(right))
                 } else {
                     ctx_width
                 };
@@ -956,8 +967,15 @@ impl<'a> BytecodeCompiler<'a> {
                             self.emit(Insn::ClearSigned(r));
                         }
                     }
-                    self.emit(Insn::Resize(l, ctx_width));
-                    self.emit(Insn::Resize(r, ctx_width));
+                    // The bitwise operators stay at the target's width;
+                    // `+`, `-` and `*` take the operands' (see `sub_ctx`).
+                    let opw = if matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul) {
+                        sub_ctx.max(ctx_width)
+                    } else {
+                        ctx_width
+                    };
+                    self.emit(Insn::Resize(l, opw));
+                    self.emit(Insn::Resize(r, opw));
                 }
                 let dest = self.alloc_reg();
                 match op {

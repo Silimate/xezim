@@ -23,6 +23,10 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* The operands of `+`, `-` and `*` take the expression's width in compiled
+  code even when the target is narrower (§11.4.2, §11.6.1), so an x bit
+  above the target's width makes the result x: `{a, b} + c` into one bit
+  with `a = 3'bx10` is x. It was cut to the target first and read 0.
 * A narrow signed run-time bit-select index keeps its sign in compiled
   code (§11.5.1): `v[s]` with a 6-bit `s` of -29 reads x. It read bit 35.
 * A bit-select of an element of an unpacked array is an unsigned operand

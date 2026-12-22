@@ -1680,3 +1680,55 @@ endmodule
         ],
     );
 }
+
+/// §10.6.2: a forcing expression is evaluated when the force runs, and again
+/// only when what it reads changes. A function with a side effect runs once
+/// for a part force, for a concatenation target, whose members take their
+/// bits of that one value, and for a net, and not again for a force of the
+/// other bits, a release of some of them or a release of part of a whole
+/// force. It used to run once per member and again at each later force or
+/// release of the signal. Values from the LRM: Icarus evaluates a forcing
+/// expression only once.
+#[test]
+fn forcing_expression_runs_once_per_change_of_its_reads() {
+    const SRC: &str = r#"
+// a forcing expression with a side effect is evaluated once per statement
+module top;
+  int calls = 0; logic [3:0] v = 0; logic [3:0] w = 0; logic [7:0] x = 0; wire [7:0] n; int src = 1;
+  function automatic logic [7:0] next(); calls++; return 8'(calls * 8'h11); endfunction
+  function automatic logic [7:0] f(int a); calls++; return 8'(a); endfunction
+  initial begin
+    #1 force {v[0], w} = next(); #1 $display("T|1 %h %h calls=%0d", v, w, calls); release {v[0], w}; calls = 0;
+    #1 force {v[3:2], w[1:0], x} = {next(), next()}; #1 $display("T|2 %h %h %h calls=%0d", v, w, x, calls); release {v[3:2], w[1:0], x}; calls = 0;
+    #1 force x[3:0] = next(); #1 $display("T|3 %h calls=%0d", x, calls); release x[3:0]; calls = 0;
+    #1 force x = next(); #1 $display("T|4 %h calls=%0d", x, calls); release x; calls = 0;
+    #1 force n[5:2] = next(); #1 $display("T|5 %b calls=%0d", n, calls); release n[5:2]; calls = 0;
+    #1 force {n[7:6], n[1:0]} = next(); #1 $display("T|6 %b calls=%0d", n, calls); release {n[7:6], n[1:0]}; calls = 0;
+    // a part force of x, then of its other bits: the first expression is not run again
+    #1 force x[3:0] = next(); force x[7:4] = next(); #1 $display("T|7 %h calls=%0d", x, calls);
+    release x[3:0]; #1 $display("T|8 %h calls=%0d", x, calls); release x; calls = 0;
+    // a whole force, then a part of it released: the rest keeps the value the force took
+    #1 force x = next(); release x[0]; #1 $display("T|9 %h calls=%0d", x, calls); release x; calls = 0;
+    // an expression that reads a variable runs again when the variable changes
+    #1 force x[5:0] = f(src); #1 $display("T|10 %h calls=%0d", x, calls); src = 3; #1 $display("T|11 %h calls=%0d", x, calls);
+    $finish;
+  end
+endmodule
+"#;
+    check(
+        SRC,
+        &[
+            "T|1 1 1 calls=1",
+            "T|2 1 2 11 calls=2",
+            "T|3 11 calls=1",
+            "T|4 11 calls=1",
+            "T|5 zz0001zz calls=1",
+            "T|6 00zzzz01 calls=1",
+            "T|7 21 calls=2",
+            "T|8 21 calls=2",
+            "T|9 11 calls=1",
+            "T|10 01 calls=1",
+            "T|11 03 calls=2",
+        ],
+    );
+}

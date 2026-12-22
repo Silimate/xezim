@@ -1320,3 +1320,82 @@ endmodule
 "#;
     check(SRC, &["T|1 55 51 55 55 51 55", "T|2 66 66"]);
 }
+/// §7.2.1, §23.3.3: a store to a member of a packed struct variable under a
+/// force of the port it drives reaches the variable, whole or part force,
+/// with a value equal to the forced one or not, in every store form. The
+/// release gives the stores back; they used to be lost. Icarus agrees.
+#[test]
+fn forced_port_keeps_the_member_stores_of_its_struct_variable() {
+    const SRC: &str = r#"
+module lf(input logic [7:0] d, output [7:0] q); assign q = d; endmodule
+module ls(input struct packed { logic [3:0] x, y; } d, output [7:0] q); assign q = d; endmodule
+module top;
+  typedef struct packed { logic [3:0] x, y; } s_t;
+  typedef struct packed { struct packed { logic [1:0] x, y; } a; logic [3:0] b; } n_t;
+  s_t s1 = 8'hff, s2 = 8'hff, s3 = 8'hff, s4 = 8'hff, s5 = 8'hff, s6 = 8'hff, s7 = 8'hff, s8 = 8'hff, s9 = 8'hff, p = 8'hff;
+  n_t n1 = 8'hff, n2 = 8'hff, n3 = 8'hff; logic [3:0] o; int i = 1;
+  wire [7:0] q1, q2, q3, q4, q5, q6, q7, q8, q9, qn1, qn2, qn3, qp;
+  lf u1(s1, q1), u2(s2, q2), u3(s3, q3), u4(s4, q4), u5(s5, q5), u7(s7, q7), u8(s8, q8), u9(s9, q9), un1(n1, qn1), un2(n2, qn2), un3(n3, qn3), up(p, qp);
+  ls u6(s6, q6);
+  task automatic tk(output logic [3:0] z); z = 4'h6; endtask
+  initial begin
+    force u1.d = 8'h00; force u2.d = 8'h00; force u3.d = 8'h00; force u4.d = 8'h00; force u5.d = 8'h00; force u6.d = 8'h00;
+    force u7.d = 8'h00; force u8.d = 8'h00; force u9.d = 8'h00; force un1.d = 8'h00; force un2.d = 8'h00; force un3.d = 8'h00;
+    force up.d[3:0] = 4'h0;
+    #1 s1.y = 4'h7; s2.y = 4'h0; s3.x[1:0] = 2'b01; s4.y[i] = 1'b0; {s5.y, o} = 8'h53; s6.x = 4'h0; s6.y = 4'h7; s7.y <= 4'h3;
+    s8.y <= #1 4'h0; tk(s9.y); n1.a.y = 2'b10; n2.b[i] = 1'b0; n3.a = 4'h0; p.y = 4'h5; p.x = 4'h2;
+    #2 $display("T|1 %h %h %h %h %h %h %h %h %h %h %h %h %h", s1, s2, s3, s4, s5, s6, s7, s8, s9, n1, n2, n3, p);
+    release u1.d; release u2.d; release u3.d; release u4.d; release u5.d; release u6.d; release u7.d;
+    release u8.d; release u9.d; release un1.d; release un2.d; release un3.d; release up.d[3:0];
+    #1 $display("T|2 %h %h %h %h %h %h %h %h %h %h %h %h %h", s1, s2, s3, s4, s5, s6, s7, s8, s9, n1, n2, n3, p);
+    $display("T|3 %h %h %h %h %h %h %h %h %h %h %h %h %h", q1, q2, q3, q4, q5, q6, q7, q8, q9, qn1, qn2, qn3, qp);
+    $finish;
+  end
+endmodule
+"#;
+    check(
+        SRC,
+        &[
+            "T|1 00 00 00 00 00 00 00 00 00 00 00 00 20",
+            "T|2 f7 f0 df fd f5 07 f3 f0 f6 ef fd 0f 25",
+            "T|3 f7 f0 df fd f5 07 f3 f0 f6 ef fd 0f 25",
+        ],
+    );
+}
+
+/// §7.2.1, §23.3.3: the same from a clocked block and a level-sensitive one,
+/// a member select or bit, nested, and delayed. Icarus agrees.
+#[test]
+fn forced_port_keeps_member_stores_from_clocked_and_level_sensitive_blocks() {
+    const SRC: &str = r#"
+module lf(input logic [7:0] d, output [7:0] q); assign q = d; endmodule
+module top;
+  typedef struct packed { logic [3:0] x, y; } s_t;
+  typedef struct packed { struct packed { logic [1:0] x, y; } a; logic [3:0] b; } n_t;
+  s_t f1 = 8'hff, f2 = 8'hff, f3 = 8'hff, f4 = 8'hff, c1 = 8'hff, c2 = 8'hff, c3 = 8'hff, c4 = 8'hff;
+  n_t fn = 8'hff, cn = 8'hff; logic ck = 0, lv = 0; int i = 1;
+  wire [7:0] qf1, qf2, qf3, qf4, qc1, qc2, qc3, qc4, qfn, qcn;
+  lf uf1(f1, qf1), uf2(f2, qf2), uf3(f3, qf3), uf4(f4, qf4), ufn(fn, qfn);
+  lf uc1(c1, qc1), uc2(c2, qc2), uc3(c3, qc3), uc4(c4, qc4), ucn(cn, qcn);
+  always @(posedge ck) begin f1.x[1:0] = 2'b10; f2.y[i] = 1'b0; fn.b[i] = 1'b0; f3.y <= #1 4'h0; f4.x[3:2] = 2'b00; end
+  always @(lv) if (lv) begin c1.x[1:0] = 2'b00; c2.y[i +: 2] = 2'b01; cn.b[i] = 1'b0; c3.y <= #1 4'h5; c4.y[i] = 1'b0; end
+  initial begin
+    force uf1.d = 8'h00; force uf2.d = 8'h00; force uf3.d = 8'h00; force uf4.d[7:4] = 4'h0; force ufn.d = 8'h00;
+    force uc1.d = 8'h00; force uc2.d[3:0] = 4'h0; force uc3.d = 8'h00; force uc4.d = 8'h00; force ucn.d = 8'h00;
+    #1 ck = 1; lv = 1;
+    #3 release uf1.d; release uf2.d; release uf3.d; release uf4.d[7:4]; release ufn.d;
+    release uc1.d; release uc2.d[3:0]; release uc3.d; release uc4.d; release ucn.d;
+    #1 $display("T|1 %h %h %h %h %h %h %h %h %h %h", f1, f2, f3, f4, fn, c1, c2, c3, c4, cn);
+    $display("T|2 %h %h %h %h %h %h %h %h %h %h", qf1, qf2, qf3, qf4, qfn, qc1, qc2, qc3, qc4, qcn);
+    $finish;
+  end
+endmodule
+"#;
+    check(
+        SRC,
+        &[
+            "T|1 ef fd f0 3f fd cf fb f5 fd fd",
+            "T|2 ef fd f0 3f fd cf fb f5 fd fd",
+        ],
+    );
+}

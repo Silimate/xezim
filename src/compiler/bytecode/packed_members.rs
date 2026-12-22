@@ -1161,7 +1161,7 @@ impl<'a> BytecodeCompiler<'a> {
     /// (`logic [-10:20] v; logic [31:0] k = 32'hffff_fff7; v[k]` set label
     /// -9), and at 64 bits no narrower index does. The caller keeps off this
     /// path an index wider than 64 bits, and an unsigned 64-bit one on such
-    /// a vector (`label_slot_fits`).
+    /// a vector.
     pub(super) fn emit_label_slot(
         &mut self,
         dim: (i64, i64),
@@ -1192,16 +1192,6 @@ impl<'a> BytecodeCompiler<'a> {
             Insn::Sub(out, k, idx)
         });
         out
-    }
-
-    /// Whether `emit_label_slot` maps the run-time label `index` exactly:
-    /// an index of 64 bits or fewer, signed when it is 64 bits wide and the
-    /// vector has a negative label.
-    pub(super) fn label_slot_fits(&mut self, dim: (i64, i64), index: &Expression) -> bool {
-        match self.lrm_self_width(index) {
-            64 => dim.0.min(dim.1) >= 0 || self.expr_signedness(index) == Some(true),
-            w => w < 64,
-        }
     }
 
     /// Bit offset `slot * ew + bit` of bit `bit` of the `ew`-bit element in

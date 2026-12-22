@@ -881,6 +881,16 @@ impl<'a> BytecodeCompiler<'a> {
         Some(true)
     }
 
+    /// Whether `emit_label_slot` maps the run-time label `index` of a store
+    /// exactly: an index of 64 bits or fewer, signed when it is 64 bits wide
+    /// and the vector has a negative label.
+    fn label_slot_fits(&mut self, dim: (i64, i64), index: &Expression) -> bool {
+        match self.lrm_self_width(index) {
+            64 => dim.0.min(dim.1) >= 0 || self.expr_signedness(index) == Some(true),
+            w => w < 64,
+        }
+    }
+
     pub(super) fn compile_nba_target(
         &mut self,
         lhs: &Expression,

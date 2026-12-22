@@ -722,3 +722,99 @@ endmodule
         ],
     );
 }
+
+/// A bit-select, a part-select or a packed member among the members of a
+/// forced concatenation is a part force of its variable: its bits take
+/// their bits of the forcing expression against every store, and a release
+/// of the concatenation or of the part lifts them. Before, such a member
+/// was written once and the next store took it. The values are Icarus 13's
+/// up to `mixr`; Icarus evaluates the forcing expression once, so the lines
+/// after it, where the parts follow `a`, `b` and `c` in the width of the
+/// whole concatenation, are Verilator's.
+#[test]
+fn parts_of_variables_hold_as_members_of_a_concatenation() {
+    const SRC: &str = r#"
+typedef struct packed { logic [3:0] x, y; } p_t;
+module top;
+  p_t k1 = 0, k2 = 0, k3 = 0, k4 = 0, k5 = 0, k7 = 0, k8 = 0;
+  logic [7:0] v = 0, w = 0, q = 0;
+  logic [3:0] a = 4'ha, c = 4'hf, d = 4'h1; logic [7:0] b = 8'hbc;
+  int nv = 0; always @(v) nv++;
+  initial begin
+    #1;
+    force {k1.x, k2} = 12'habc; k1 = 0; k2 = 0; #1 $display("T|cat %h %h", k1, k2);
+    force {v[7:4], w[3:0]} = 8'hbb; v = 0; w = 0; #1 $display("T|sel %h %h nv=%0d", v, w, nv);
+    force {k5.x, k5.y} = 8'h3c; k5 = 0; #1 $display("T|both %h", k5);
+    force {q[7:4], k5} = 12'h9de; q = 0; k5 = 0; #1 $display("T|mix %h %h", q, k5);
+    release {k1.x, k2}; k1 = 8'h55; k2 = 8'h66; #1 $display("T|catr %h %h", k1, k2);
+    release w[3:0]; w = 8'h44; v = 8'h33; #1 $display("T|selr %h %h nv=%0d", v, w, nv);
+    release q[7:4]; release k5; q = 1; k5 = 2; #1 $display("T|mixr %h %h", q, k5);
+    force {k3.x, k4} = {a, b}; k3 = 0; k4 = 0; #1 $display("T|e0 %h %h", k3, k4);
+    a = 5; b = 8'h12; #1 $display("T|e1 %h %h", k3, k4);
+    force {k7.y, k8.x} = c + d; k7 = 0; k8 = 0; #1 $display("T|w0 %h %h", k7, k8);
+    c = 4'he; #1 $display("T|w1 %h %h", k7, k8);
+    $finish;
+  end
+endmodule
+"#;
+    check(
+        SRC,
+        &[
+            "T|cat a0 bc",
+            "T|sel b0 0b nv=1",
+            "T|both 3c",
+            "T|mix 90 de",
+            "T|catr 55 66",
+            "T|selr b3 44 nv=2",
+            "T|mixr 01 02",
+            "T|e0 a0 bc",
+            "T|e1 50 12",
+            "T|w0 01 00",
+            "T|w1 00 f0",
+        ],
+    );
+}
+
+/// A release of part of a signal that a force holds whole releases those
+/// bits only: a variable's keep their value until the next store, a net's
+/// take its drivers' value, and the other bits stay forced and follow the
+/// forcing expression, also when the force was of a concatenation. Before,
+/// such a release did nothing. The values are Icarus 13's up to `wall`;
+/// Icarus evaluates the forcing expression once, so the lines after it are
+/// Verilator's.
+#[test]
+fn release_of_part_of_a_whole_force_leaves_the_rest_forced() {
+    const SRC: &str = r#"
+typedef struct packed { logic [3:0] x, y; } p_t;
+module top;
+  p_t k6 = 0, k8 = 0, k9 = 0, k10 = 0;
+  logic [7:0] r = 0; logic [3:0] a = 4'h5; logic [7:0] b = 8'h12;
+  logic [7:0] src = 8'h12; wire [7:0] n = src; wire [7:0] m = src;
+  initial begin
+    #1;
+    force k6 = 8'h77; release k6.x; k6 = 8'h11; #1 $display("T|wrel %h", k6);
+    force r = 8'h77; release r[1:0]; r = 8'h00; #1 $display("T|wsel %h", r);
+    force n = 8'h77; release n[7:4]; #1 src = 8'hab; #1 $display("T|wnet %h", n);
+    release k6; release r; release n; k6 = 8'h22; r = 8'h33; #1 $display("T|wall %h %h %h", k6, r, n);
+    force k8 = {a, b[3:0]}; release k8.x; k8 = 8'h00; #1 $display("T|r0 %h", k8);
+    b = 8'h09; #1 $display("T|r1 %h", k8);
+    force m = src + 8'h01; release m[3:0]; #1 src = 8'h40; #1 $display("T|r2 %h", m);
+    force {k9.x, k10} = {a, b}; release k10.y; k10 = 0; b = 8'h3c; #1 $display("T|r3 %h %h", k9, k10);
+    $finish;
+  end
+endmodule
+"#;
+    check(
+        SRC,
+        &[
+            "T|wrel 17",
+            "T|wsel 74",
+            "T|wnet a7",
+            "T|wall 22 33 ab",
+            "T|r0 02",
+            "T|r1 09",
+            "T|r2 40",
+            "T|r3 50 30",
+        ],
+    );
+}

@@ -532,3 +532,64 @@ const ROW_STRUCT_KEY_EXPECTED: &[&str] = &[
 fn rows_keyed_by_a_struct_name_their_elements_by_the_key() {
     assert_eq!(t_lines(ROW_STRUCT_KEY_DESIGN), ROW_STRUCT_KEY_EXPECTED);
 }
+
+/// §7.8.5, §7.4.5: in a class property whose first key is an unpacked struct
+/// and whose later key is a string (`ue_t m5 [uk_t][string]`), each row is
+/// keyed by its own declared key type, and a row method on the property
+/// (`c.m5[k].num()`, `exists`, `delete`, `foreach`) names the row the writes
+/// filled. Every string key of a row was read as the struct key, so all of a
+/// row's elements shared one entry, and the methods looked for the row under
+/// the key's value as one number and found none. A class property with a
+/// struct key below a string one (`ue_t m2 [string][uk_t][int]`) is checked
+/// alongside. The lines are Verilator 5.046's.
+const CLASS_ROW_STRUCT_KEY_DESIGN: &str = r#"
+typedef struct { int a; int b; } uk_t;
+typedef struct { int p; int q; } ue_t;
+class C;
+  ue_t m5 [uk_t][string];
+  ue_t m2 [string][uk_t][int];
+endclass
+module top;
+  uk_t k1, k2; string s1, s2;
+  C c = new;
+  initial begin
+    k1.a = 1; k1.b = 2; k2.a = 3; k2.b = 4; s1 = "s1"; s2 = "s2";
+    c.m5[k2][s2] = '{q: 47, p: 39};
+    c.m5[k1][s2] = '{22, 64};
+    c.m5[k1][s1] = '{q: 27, p: 5};
+    c.m5[k1]["s3"].q = 9;
+    $display("T|a %0d %0d %0d", c.m5.num(), c.m5[k1].num(), c.m5[k2].num());
+    $display("T|b %0d %0d %0d %0d", c.m5[k1]["s1"].p, c.m5[k1]["s2"].q, c.m5[k2][s2].p, c.m5[k1][s1].q);
+    $display("T|c %0d %0d %0d", c.m5[k1].exists("s2"), c.m5[k2].exists(s1), c.m5.exists(k2));
+    begin
+      int n = 0;
+      foreach (c.m5[k1][s]) n += c.m5[k1][s].q;
+      $display("T|d %0d", n);
+    end
+    c.m5[k1].delete(s2);
+    $display("T|e %0d %0d", c.m5[k1].num(), c.m5[k1].exists("s2"));
+    c.m2["a"][k1][3] = '{7, 8};
+    c.m2["a"][k1][4] = '{q: 2, p: 1};
+    c.m2["a"][k2][3].p = 6;
+    $display("T|f %0d %0d %0d %0d", c.m2["a"].num(), c.m2["a"][k1].num(), c.m2["a"][k1][4].q, c.m2["a"][k2][3].p);
+    $finish;
+  end
+endmodule
+"#;
+
+const CLASS_ROW_STRUCT_KEY_EXPECTED: &[&str] = &[
+    "T|a 2 3 1",
+    "T|b 5 64 39 27",
+    "T|c 1 0 1",
+    "T|d 100",
+    "T|e 2 0",
+    "T|f 2 2 2 6",
+];
+
+#[test]
+fn class_rows_below_a_struct_key_take_their_own_key_type() {
+    assert_eq!(
+        t_lines(CLASS_ROW_STRUCT_KEY_DESIGN),
+        CLASS_ROW_STRUCT_KEY_EXPECTED
+    );
+}

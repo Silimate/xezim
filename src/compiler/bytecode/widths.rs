@@ -184,7 +184,9 @@ impl<'a> BytecodeCompiler<'a> {
                 kind,
             } => {
                 let count = match kind {
-                    RangeKind::IndexedUp | RangeKind::IndexedDown => self.eval_const_expr(right),
+                    RangeKind::IndexedUp | RangeKind::IndexedDown => self
+                        .eval_const_bound(right)
+                        .and_then(|n| u32::try_from(n).ok()),
                     RangeKind::Constant => self
                         .eval_const_bound(left)
                         .zip(self.eval_const_bound(right))

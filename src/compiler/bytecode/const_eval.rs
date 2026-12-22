@@ -272,6 +272,18 @@ impl<'a> BytecodeCompiler<'a> {
     /// 4294967295 and a write like `x[4:-1] = v` was dropped with a width
     /// of -4 (§11.5.1 keeps the in-range bits).
     pub(super) fn eval_const_bound(&self, e: &Expression) -> Option<i64> {
+        // §11.6.1: a bound is evaluated at its own width, so in
+        // `v[(3'd7 + 3'd2):3'd7]` the sum is 1. One that lies outside `i64`
+        // names no bit of any vector and does not fold.
+        match self.fold_self_index(e) {
+            Some(v) => i64::try_from(v).ok(),
+            None => self.eval_const_bound_wide(e),
+        }
+    }
+
+    /// `eval_const_bound` in 64-bit integers, for the operators and casts
+    /// that `fold_self_index` does not model.
+    fn eval_const_bound_wide(&self, e: &Expression) -> Option<i64> {
         match &e.kind {
             ExprKind::Paren(inner) => self.eval_const_bound(inner),
             ExprKind::Unary {
@@ -329,7 +341,7 @@ impl<'a> BytecodeCompiler<'a> {
     /// §11.5.1, §11.6.1, §11.8.1: the value of a constant index or
     /// part-select bound, evaluated at its own self-determined width and
     /// signedness: `P7 + 3'd1` with a 3-bit `P7` of 7 is 0, `-3'd1` is 7,
-    /// `3'sb111` is -1 and `33'h1_0000_0003` keeps bit 32. `eval_const_bound`
+    /// `3'sb111` is -1 and `33'h1_0000_0003` keeps bit 32. `eval_const_bound_wide`
     /// folds in 64-bit integers and `eval_const_expr` in 32 bits, so neither
     /// gives that value. `None` for an operand with an x or z bit, one wider
     /// than 64 bits, and any operator not modelled here; such an index stays

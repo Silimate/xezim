@@ -66,6 +66,7 @@ impl Simulator {
             self.apply_single_pc_override(
                 lvalue,
                 &pv,
+                rv,
                 rvalue,
                 Some((hi as u32, lo as u32, tw)),
                 is_force,
@@ -87,6 +88,7 @@ impl Simulator {
                 self.apply_single_pc_override(
                     part,
                     &pv,
+                    rv,
                     rvalue,
                     Some((p_hi as u32, p_lo as u32, tw)),
                     is_force,
@@ -98,11 +100,14 @@ impl Simulator {
 
     /// Apply one member override of a concat (or a whole-target override
     /// with `slice = None`) through the two-layer proc-assign/force model.
+    /// `whole` is the value of `rvalue` in the concatenation's width, which
+    /// `v`, the member's bits, is part of.
     #[inline(never)]
     fn apply_single_pc_override(
         &mut self,
         lvalue: &Expression,
         v: &Value,
+        whole: &Value,
         rvalue: &Expression,
         slice: Option<(u32, u32, u32)>,
         is_force: bool,
@@ -126,7 +131,7 @@ impl Simulator {
             && let Some((sel, clip)) = self.force_select_part(lvalue)
         {
             let slice = Self::clip_force_slice(slice, clip, sel.3);
-            self.force_partial_slice(sel, rvalue, slice);
+            self.force_partial_slice(sel, rvalue, slice, Some(whole.clone()));
             return;
         }
         let target = self.force_target(lvalue);
@@ -162,7 +167,7 @@ impl Simulator {
                 if self.partial_forces.contains_key(&id) && !self.force_active_ids.contains(&id) {
                     // §10.6.1: the assign drives the bits a part force
                     // leaves free.
-                    self.refresh_partial_force(id, lvalue);
+                    self.refresh_partial_force(id, lvalue, false);
                 } else if !self.force_active_ids.contains(&id)
                     && !self.partial_forces.contains_key(&id)
                 {
@@ -2200,7 +2205,7 @@ impl Simulator {
                         None
                     };
                     if let Some((sel, clip)) = partial_sel {
-                        self.force_partial(sel, rvalue, clip);
+                        self.force_partial(sel, rvalue, clip, Some(v));
                         return;
                     }
                     let target = self.force_target(lvalue);
@@ -2252,7 +2257,7 @@ impl Simulator {
                             {
                                 // §10.6.1: the assign drives the bits a part
                                 // force leaves free.
-                                self.refresh_partial_force(id, lvalue);
+                                self.refresh_partial_force(id, lvalue, false);
                             } else if !self.force_active_ids.contains(&id)
                                 && !self.partial_forces.contains_key(&id)
                             {

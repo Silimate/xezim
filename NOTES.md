@@ -150,6 +150,11 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   value after the release. A force or release of a select with an x or z
   index (`force z[k] = 1;` with `k` x) does nothing, as the select is of
   nothing (§11.5.1); it forced bit 0.
+* The forcing expression of a part force is evaluated once when the force
+  runs, and again only when what it reads changes (§10.6.2): `force {v[0],
+  w} = f();` calls `f` once, and the members of a concatenation take their
+  bits of that one value. It ran once per member, and again at each later
+  force or release of the signal.
 * A release of part of a net that nothing drives (`wire [1:0] w; force w =
   2'b11; release w[0];`) gives the released bits the net's undriven value,
   z or the 0 or 1 of a tri0 or tri1, as a release of the whole net does

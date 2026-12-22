@@ -247,6 +247,23 @@ pub(super) struct PartialForce {
     /// net's driver. `variable` is set, so the stores land on the unforced
     /// bits.
     pub(super) stored: Option<Value>,
+    /// Per piece, the value it took when last evaluated (§10.6.2: a
+    /// forcing expression is evaluated when the statement runs, and again
+    /// when what it reads changes). Not saved: a restored piece is
+    /// evaluated at its next refresh.
+    #[serde(skip)]
+    pub(super) values: Vec<Option<PieceValue>>,
+}
+
+/// The value of a `PartialForce` piece, in the piece's width, with the
+/// signals it reads and their `active_force_signal_epochs` when it was
+/// taken. `reads` is `None` when the piece reads more than signals: a
+/// refresh for a change of the force's inputs evaluates it again.
+#[derive(Clone)]
+pub(super) struct PieceValue {
+    pub(super) value: Value,
+    pub(super) reads: Option<Vec<usize>>,
+    pub(super) epochs: Vec<u64>,
 }
 
 impl PartialForce {

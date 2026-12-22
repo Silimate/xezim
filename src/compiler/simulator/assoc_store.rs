@@ -638,6 +638,29 @@ impl Simulator {
         name.ends_with(']') || self.may_have_struct_assoc_keys()
     }
 
+    /// §7.4.5, §8.9: the declared dimension the row `row` of a static
+    /// collection selects (`m[k]` of `static int m [uk_t][string]`) when the
+    /// collection is stored under its bare name. Such a store has no row
+    /// shape of its own (a `C::m` store has its class's, see
+    /// `root_coll_shape`); its declaring class's shape names each level.
+    /// Walks the classes, so callers ask once per loop level.
+    pub(super) fn static_row_dim(&self, row: &str) -> Option<crate::compiler::elaborate::Dim> {
+        let p = row.find('[')?;
+        let (store, selects) = row.split_at(p);
+        if store.contains(['#', ':', '@', '.']) || self.root_coll_shape(store).is_some() {
+            return None;
+        }
+        let depth = Self::select_count(selects)?;
+        let shape = self.module.classes.values().find_map(|cd| {
+            cd.static_collections
+                .iter()
+                .any(|(n, _, _)| n == store)
+                .then(|| self.class_prop_shape(&cd.name, store))
+                .flatten()
+        })?;
+        shape.dims.get(depth).cloned()
+    }
+
     /// §7.8.5, §7.4.5: the unpacked-struct key type of a row of a nested
     /// collection (`mu[1]` of `s_t mu [int][uk_t]`, `mk[k]` of
     /// `s_t mk [uk_t][uk_t]`), from the declared dimension `dim` it selects.
@@ -666,6 +689,128 @@ impl Simulator {
     fn struct_key_from_canon(&self, dt: &DataType, canon: &str) -> Option<AssocKey> {
         let mut keys = self.canon_key_parses(dt, canon, 2);
         if keys.len() == 1 { keys.pop() } else { None }
+    }
+
+    /// §7.8.5, §12.7.3: binds the `foreach` variable `var` to the key of
+    /// `arr` that `canon` spells, member by member, as a variable of `arr`'s
+    /// unpacked-struct key type holds it. False when `arr` is not keyed by an
+    /// unpacked struct, or when `canon` spells none of its keys.
+    pub(super) fn bind_struct_loop_key(
+        &mut self,
+        arr: &str,
+        var: &crate::ast::Identifier,
+        canon: &str,
+    ) -> bool {
+        if !self.may_key_by_struct(arr) {
+            return false;
+        }
+        let Some(dt) = self.assoc_struct_key_type(arr) else {
+            return false;
+        };
+        let Some(key) = self.struct_key_from_canon(&dt, canon) else {
+            return false;
+        };
+        self.bind_struct_loop_key_as(arr, var, &key, &dt);
+        true
+    }
+
+    /// [`Self::bind_struct_loop_key`] for the key `key` of `arr`, whose
+    /// unpacked-struct key type is `dt`.
+    pub(super) fn bind_struct_loop_key_as(
+        &mut self,
+        arr: &str,
+        var: &crate::ast::Identifier,
+        key: &AssocKey,
+        dt: &DataType,
+    ) {
+        // The variable has the key's type for the loop (`i.a`, `t = i`),
+        // as a local declared with it would; `restore_loop_vars` drops it.
+        if let Some(tn) = self.struct_loop_key_type_name(arr, dt) {
+            class_metadata!(self.var_typedef_types, insert(var.name.clone(), tn));
+            self.fe_trusted_types.insert(var.name.clone());
+        }
+        let lval = Expression::new(
+            ExprKind::Ident(HierarchicalIdentifier {
+                root: None,
+                module_scoped: false,
+                path: vec![HierPathSegment {
+                    name: var.clone(),
+                    selects: Vec::new(),
+                }],
+                span: var.span,
+                cached_signal_id: Default::default(),
+                cached_resolved_name: Default::default(),
+                bound: crate::ast::binding::Bound::UNSET,
+            }),
+            var.span,
+        );
+        self.write_assoc_key_var(&lval, key, None, Some(dt));
+    }
+
+    /// The typedef name of `arr`'s unpacked-struct key type `dt`: its
+    /// declared name, or a row's declared dimension's (§7.4.5).
+    fn struct_loop_key_type_name(&self, arr: &str, dt: &DataType) -> Option<String> {
+        use crate::compiler::elaborate::{Dim, KeyKind};
+        let known = |tn: &String| {
+            self.module.typedefs.contains_key(tn) || self.module.typedef_types.contains_key(tn)
+        };
+        if let DataType::TypeReference { name, .. } = dt
+            && known(&name.name.name)
+        {
+            return Some(name.name.name.clone());
+        }
+        if let Some(Dim::Assoc(KeyKind::Typed(t))) = self.declared_dim(arr)
+            && known(t)
+        {
+            return Some(t.clone());
+        }
+        if let Some(t) = self.module.assoc_key_type_names.get(arr)
+            && known(t)
+        {
+            return Some(t.clone());
+        }
+        // A class property, as the object's class or a base declares it
+        // (`<handle>#m`), or a static one named in its class's methods.
+        let (start, member) = match arr.split_once('#') {
+            Some((h, m)) => (
+                h.parse::<usize>()
+                    .ok()
+                    .and_then(|h| self.heap.get(h))
+                    .and_then(|o| o.as_ref())
+                    .map(|i| i.class_name.to_string()),
+                m,
+            ),
+            None => (self.class_context_stack.last().cloned().flatten(), arr),
+        };
+        let mut cur = start;
+        while let Some(c) = cur {
+            let cd = self.module.classes.get(&c)?;
+            if let Some(t) = cd
+                .assoc_key_types
+                .get(member)
+                .or_else(|| cd.static_assoc_key_types.get(member))
+            {
+                let t = self
+                    .resolve_type_param_binding(t)
+                    .unwrap_or_else(|| t.clone());
+                return known(&t).then_some(t);
+            }
+            cur = cd.extends.clone();
+        }
+        None
+    }
+
+    /// §7.8.5, §12.7.3: puts the keys of `arr` (as
+    /// [`AssocKey::to_canon_string`] spells them) in key order when `arr` is
+    /// keyed by an unpacked struct, member by member in declaration order.
+    pub(super) fn sort_struct_loop_keys(&self, arr: &str, keys: &mut [String]) {
+        if !self.may_key_by_struct(arr) {
+            return;
+        }
+        let Some(dt) = self.assoc_struct_key_type(arr) else {
+            return;
+        };
+        keys.sort_by_cached_key(|k| self.struct_key_from_canon(&dt, k));
     }
 
     /// The keys of type `dt` spelled `canon`, at most `limit` of them.

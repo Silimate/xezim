@@ -66,8 +66,14 @@ impl Simulator {
         // §7.8/§12.7.3: `foreach (aq[k][j])` over a row of an associative
         // array of collections walks that row (`aq[k]`), not `aq`'s keys.
         if indices.len() == 1 && self.is_associative_array(&name) {
-            let kv = self.eval_expr(indices[0]);
-            let row = format!("{}[{}]", name, self.assoc_key_str(&name, &kv));
+            let key =
+                if self.may_key_by_struct(&name) && self.assoc_struct_key_type(&name).is_some() {
+                    self.eval_assoc_key(&name, indices[0])?.to_canon_string()
+                } else {
+                    let kv = self.eval_expr(indices[0]);
+                    self.assoc_key_str(&name, &kv)
+                };
+            let row = format!("{}[{}]", name, key);
             return (self.has_dynamic_array(&row) || self.is_associative_array(&row))
                 .then_some(row);
         }
@@ -94,6 +100,50 @@ impl Simulator {
             name.push_str(&format!("[{value}]"));
         }
         Some(name)
+    }
+
+    /// §12.7.3, §7.8: `foreach (m[k][j])` over a row of a multi-level
+    /// associative array kept as one store (a static property's
+    /// `int m [K1][K2]`, whose rows are no collections of their own): the
+    /// store and the row `m[k]`, whose keys are the level below it, walked
+    /// as the two-variable `foreach (m[k, j])` walks them. `None` for a row
+    /// that is a collection of its own (see `foreach_selected_collection`).
+    fn foreach_flat_assoc_row(&mut self, array: &Expression) -> Option<(String, String)> {
+        let selected = match &array.kind {
+            ExprKind::Ident(h) if h.path.iter().any(|p| !p.selects.is_empty()) => {
+                std::borrow::Cow::Owned(Self::hier_select_chain(h, array.span))
+            }
+            ExprKind::Index { .. } => std::borrow::Cow::Borrowed(array),
+            _ => return None,
+        };
+        let ExprKind::Index { expr: base, index } = &selected.kind else {
+            return None;
+        };
+        let name = match &base.kind {
+            ExprKind::Ident(h) if h.path.iter().all(|p| p.selects.is_empty()) => {
+                let name = self.resolve_hier_name(h).into_owned();
+                self.dyn_name_lookup(&name)
+                    .map(str::to_string)
+                    .unwrap_or(name)
+            }
+            ExprKind::MemberAccess { .. } | ExprKind::Specialization { .. } => {
+                self.expr_assoc_name(base)?
+            }
+            _ => return None,
+        };
+        if !self.is_associative_array(&name) || !self.is_assoc_of_assoc(&name) {
+            return None;
+        }
+        let key = self.nested_level_key_of(&name, &name, index)?;
+        let row = format!("{name}[{key}]");
+        let row_dim = self
+            .declared_dim(&row)
+            .cloned()
+            .or_else(|| self.static_row_dim(&row));
+        (!self.has_dynamic_array(&row)
+            && !self.is_associative_array(&row)
+            && row_dim.is_none_or(|d| matches!(d, crate::compiler::elaborate::Dim::Assoc(_))))
+        .then_some((name, row))
     }
 
     /// §12.7.3: a loop variable runs from its dimension's LEFT bound to its
@@ -231,7 +281,9 @@ impl Simulator {
         }
         let is_str = self.is_string_keyed_array(an);
         if self.is_associative_array(an) {
-            return (self.assoc_top_level_keys(an), is_str);
+            let mut ks = self.assoc_top_level_keys(an);
+            self.sort_struct_loop_keys(an, &mut ks);
+            return (ks, is_str);
         }
         let prefix = format!("{}[", an);
         // An assoc-of-collections member (e.g. `bq_t all[int]`) stores
@@ -325,7 +377,9 @@ impl Simulator {
                 v.is_signed = ks_sign;
                 v
             };
-            self.set_loop_var_aliased(var_scope.as_deref(), &var.name, kv);
+            if !self.bind_struct_loop_key(an, var, &key) {
+                self.set_loop_var_aliased(var_scope.as_deref(), &var.name, kv);
+            }
             self.continue_flag = false;
             self.exec_foreach_nested_dir(
                 &pd_norm,
@@ -777,6 +831,19 @@ impl Simulator {
                 }
                 _ => None,
             };
+            if selected.is_none()
+                && let Some((root, row)) = self.foreach_flat_assoc_row(array)
+            {
+                let mut level_vars = vec![None];
+                level_vars.extend(vars.iter().cloned());
+                self.foreach_assoc_levels(&root, &row, &level_vars, 1, body, iterations);
+                self.auto_loop_vars.truncate(fe_auto_len);
+                self.restore_loop_vars(&fe_saved);
+                if !self.return_flag && self.disable_target.is_none() {
+                    self.break_flag = false;
+                }
+                return;
+            }
             if let Some(an) = selected.or_else(|| self.expr_assoc_name(array)) {
                 // §12.7.3 `foreach (m[i, j])` over a DYNAMIC ARRAY OF
                 // (`<h>#m[i].size`), so the two dimensions cannot be
@@ -998,6 +1065,8 @@ impl Simulator {
                         if let Some(n) = &iv {
                             self.widths.insert(n.clone(), 32);
                         }
+                        let mut akeys = akeys;
+                        self.sort_struct_loop_keys(&an, &mut akeys);
                         'akeys: for key in &akeys {
                             let qn = format!("{}[{}]", an, key);
                             let inner = self.get_queue_size(&qn);
@@ -1005,7 +1074,11 @@ impl Simulator {
                                 if self.finished {
                                     break 'akeys;
                                 }
-                                if let Some(n) = &ov {
+                                if let Some(n) = &ov
+                                    && !vars[0]
+                                        .as_ref()
+                                        .is_some_and(|v| self.bind_struct_loop_key(&an, v, key))
+                                {
                                     let kv = if let Ok(v) = key.parse::<i64>() {
                                         Value::from_u64(v as u64, 32)
                                     } else {
@@ -1125,7 +1198,9 @@ impl Simulator {
                             v.is_signed = ks_sign;
                             v
                         };
-                        self.set_loop_var_aliased(var_scope.as_deref(), &var.name, kv);
+                        if !self.bind_struct_loop_key(&an, var, &key) {
+                            self.set_loop_var_aliased(var_scope.as_deref(), &var.name, kv);
+                        }
                         self.continue_flag = false;
                         *iterations = iterations.saturating_add(1);
                         self.exec_statement(body);
@@ -1589,6 +1664,8 @@ impl Simulator {
                             .get(&*name)
                             .copied()
                             .unwrap_or(false);
+                        let mut akeys = akeys;
+                        self.sort_struct_loop_keys(&name, &mut akeys);
                         'akeys: for key in &akeys {
                             let qn = format!("{}[{}]", name, key);
                             let inner = self.get_queue_size(&qn);
@@ -1596,7 +1673,11 @@ impl Simulator {
                                 if self.finished {
                                     break 'akeys;
                                 }
-                                if let Some(n) = &ov {
+                                if let Some(n) = &ov
+                                    && !vars[0]
+                                        .as_ref()
+                                        .is_some_and(|v| self.bind_struct_loop_key(&name, v, key))
+                                {
                                     let kv = if is_str {
                                         Self::name_key_value(key)
                                     } else {
@@ -1705,27 +1786,7 @@ impl Simulator {
                                 break;
                             }
                             if let Some(dt) = &struct_dt {
-                                let var_lval = Expression::new(
-                                    ExprKind::Ident(HierarchicalIdentifier {
-                                        root: None,
-                                        module_scoped: false,
-                                        path: vec![HierPathSegment {
-                                            name: var.clone(),
-                                            selects: Vec::new(),
-                                        }],
-                                        span: var.span,
-                                        cached_signal_id: Default::default(),
-                                        cached_resolved_name: Default::default(),
-                                        bound: crate::ast::binding::Bound::UNSET,
-                                    }),
-                                    var.span,
-                                );
-                                self.write_assoc_key_var(
-                                    &var_lval,
-                                    &key,
-                                    Some((kw, ks_sign)),
-                                    Some(dt),
-                                );
+                                self.bind_struct_loop_key_as(&name, var, &key, dt);
                             } else {
                                 let kv = key.to_value(kw, ks_sign);
                                 self.set_loop_var_aliased(var_scope.as_deref(), &var.name, kv);
@@ -1763,21 +1824,24 @@ impl Simulator {
                         } else {
                             Self::sort_int_keys(&mut keys, kw > 64);
                         }
+                        self.sort_struct_loop_keys(&name, &mut keys);
                         for key in keys {
                             if self.finished {
                                 break;
                             }
-                            let kv = if is_str {
-                                Self::name_key_value(&key)
-                            } else if kw > 64 {
-                                Value::from_str_radix(&key, 16, kw)
-                            } else {
-                                let mut v =
-                                    Value::from_u64(key.parse::<i64>().unwrap_or(0) as u64, kw);
-                                v.is_signed = ks_sign;
-                                v
-                            };
-                            self.set_loop_var_aliased(var_scope.as_deref(), &var.name, kv);
+                            if !self.bind_struct_loop_key(&name, var, &key) {
+                                let kv = if is_str {
+                                    Self::name_key_value(&key)
+                                } else if kw > 64 {
+                                    Value::from_str_radix(&key, 16, kw)
+                                } else {
+                                    let mut v =
+                                        Value::from_u64(key.parse::<i64>().unwrap_or(0) as u64, kw);
+                                    v.is_signed = ks_sign;
+                                    v
+                                };
+                                self.set_loop_var_aliased(var_scope.as_deref(), &var.name, kv);
+                            }
                             self.continue_flag = false;
                             *iterations = iterations.saturating_add(1);
                             self.exec_statement(body);

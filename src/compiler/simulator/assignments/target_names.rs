@@ -238,12 +238,17 @@ impl Simulator {
                 }
                 _ => base.to_string(),
             }
+        } else if base.ends_with(']') && self.assoc_struct_key_type(base).is_some() {
+            // §7.4.5: a declared row no write has made yet (`m[k1]` of
+            // `int m [uk_t][uk_t]` before `m[k1][k2] = v`) is keyed as its
+            // own dimension is declared.
+            base.to_string()
         } else if !self.no_class_objects()
             && !self.has_array_entry(base)
             && !self.has_dynamic_array(base)
         {
             let st = self.resolve_locator_storage(base);
-            if st == base || !self.is_associative_array(&st) {
+            if st == base || !(self.is_associative_array(&st) || st.ends_with(']')) {
                 return None;
             }
             st

@@ -1203,7 +1203,12 @@ impl Simulator {
         root: &str,
         idx: &Expression,
     ) -> Option<String> {
+        // Only a level keyed by its own declaration: an inner level with no
+        // declared shape (a static property's) is not keyed by the root's
+        // struct type, which it does not share.
         if let Some(n) = self.nested_level_assoc(level, root)
+            && n == level
+            && (level == root || self.declared_dim(level).is_some())
             && self.may_key_by_struct(n)
             && self.assoc_struct_key_type(n).is_some()
         {

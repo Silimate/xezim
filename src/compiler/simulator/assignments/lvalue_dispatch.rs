@@ -231,7 +231,10 @@ impl Simulator {
         if let ExprKind::Index { expr: base, index } = &lhs.kind {
             if !Self::expr_is_stream(base) && self.assoc_struct_key_type_for_expr(base).is_none() {
                 let iv = self.eval_expr(index);
-                if iv.has_xz() && !iv.is_real {
+                // §7.8.5: an unpacked-struct key read as one vector has X
+                // bits; it still names an element (`m[k1][k2]` of
+                // `int m [uk_t][uk_t]`, whose row `m[k1]` no write made yet).
+                if iv.has_xz() && !iv.is_real && self.xz_key_is_invalid(index) {
                     let store = self.expr_assoc_name(base).or_else(|| self.flat_member_name(base));
                     if let Some(name) = store.filter(|n| self.is_queue_store(n)) {
                         self.warn_invalid_queue_write(&name, None, self.get_queue_size(&name));

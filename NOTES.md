@@ -38,6 +38,18 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   `foreach`) names the row as the writes do. The struct key type was used
   for every level, and the methods looked for the row under the key's value
   as one number.
+  A `foreach` variable over a dimension keyed by an unpacked struct is
+  that key, of the key type (`i.b`, `t = i`, `m[i]`, `m[i].num()`), in
+  class, static and module arrays and array formals, with one or two loop
+  variables or nested loops (§12.7.3); it held the key's spelling read as a
+  number. An element of `int m [uk_t][uk_t]` written at module scope is
+  stored. A static property so keyed names the same rows at module scope
+  (`C::m[k]`) as in its class's methods, and its rows are keyed as its
+  declaration names each level.
+* A nested `foreach (m[i][j])` over a row of a static property that is an
+  associative array of associative arrays walks that row's keys, in the
+  class's methods and at module scope (§12.7.3, §8.9); it walked the outer
+  keys. A row that does not exist is empty.
 * A bare immediate assertion in a compiled block counts in its instance's
   `assertion_instances` entry again (§16.14.3). Upstream's `AssertImm`
   lowering tallied only the summed `assertions` entry.

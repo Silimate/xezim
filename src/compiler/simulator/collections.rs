@@ -1333,24 +1333,35 @@ impl Simulator {
                 }
                 Dim::Fixed(Some(bounds)) if !Self::within(idx, *bounds) => return false,
                 Dim::Assoc(kk) => {
-                    let ak = match kk {
-                        KeyKind::String => super::assoc_store::AssocKey::Str(
-                            decode_name_key(idx).into_owned(),
-                        ),
-                        KeyKind::Integral { signed: true, .. } => {
-                            if let Ok(v) = idx.parse::<i64>() {
-                                super::assoc_store::AssocKey::Int64(v)
-                            } else {
-                                super::assoc_store::AssocKey::Str(idx.to_string())
+                    // §7.8.5: a row under an unpacked-struct key is spelled
+                    // canonically, and only the declared key type reads the
+                    // spelling back (a string key `{1,2}` was entered too).
+                    let struct_key = matches!(kk, KeyKind::Typed(_))
+                        .then(|| self.assoc_key_from_canon(parent, idx))
+                        .flatten()
+                        .filter(|k| matches!(k, super::assoc_store::AssocKey::Struct(_)));
+                    let ak = if let Some(k) = struct_key {
+                        k
+                    } else {
+                        match kk {
+                            KeyKind::String => super::assoc_store::AssocKey::Str(
+                                decode_name_key(idx).into_owned(),
+                            ),
+                            KeyKind::Integral { signed: true, .. } => {
+                                if let Ok(v) = idx.parse::<i64>() {
+                                    super::assoc_store::AssocKey::Int64(v)
+                                } else {
+                                    super::assoc_store::AssocKey::Str(idx.to_string())
+                                }
                             }
-                        }
-                        _ => {
-                            if let Ok(v) = idx.parse::<u64>() {
-                                super::assoc_store::AssocKey::UInt64(v)
-                            } else if let Ok(v) = idx.parse::<i64>() {
-                                super::assoc_store::AssocKey::Int64(v)
-                            } else {
-                                super::assoc_store::AssocKey::Str(idx.to_string())
+                            _ => {
+                                if let Ok(v) = idx.parse::<u64>() {
+                                    super::assoc_store::AssocKey::UInt64(v)
+                                } else if let Ok(v) = idx.parse::<i64>() {
+                                    super::assoc_store::AssocKey::Int64(v)
+                                } else {
+                                    super::assoc_store::AssocKey::Str(idx.to_string())
+                                }
                             }
                         }
                     };
@@ -4922,10 +4933,19 @@ impl Simulator {
         body: &Statement,
         iterations: &mut u64,
     ) -> bool {
-        let keys = self.assoc_top_level_keys(prefix);
-        // An inner level's declared key type: a string key stored by value
-        // is turned back into its text (§7.8.1).
-        let declared_str = match self.declared_dim(prefix).filter(|_| level > 0) {
+        let mut keys = self.assoc_top_level_keys(prefix);
+        self.sort_struct_loop_keys(prefix, &mut keys);
+        // An inner level's declared key type (a static collection's row's by
+        // its class's declaration): a string key stored by value is turned
+        // back into its text (§7.8.1).
+        let declared = if level > 0 {
+            self.declared_dim(prefix)
+                .cloned()
+                .or_else(|| self.static_row_dim(prefix))
+        } else {
+            None
+        };
+        let declared_str = match declared {
             Some(Dim::Assoc(KeyKind::String)) => Some(true),
             Some(Dim::Assoc(KeyKind::Integral { .. } | KeyKind::Wildcard)) => Some(false),
             _ => None,
@@ -4987,7 +5007,9 @@ impl Simulator {
             if self.finished {
                 return false;
             }
-            if let Some(v) = vars[level].as_ref() {
+            if let Some(v) = vars[level].as_ref()
+                && !self.bind_struct_loop_key(prefix, v, &key)
+            {
                 // An inner level's keys are stored the way its parent
                 // element is keyed: as text under a string-keyed parent
                 // (an int key 2 is the character 0x02), else by value (a

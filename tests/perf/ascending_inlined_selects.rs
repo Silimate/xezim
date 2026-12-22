@@ -248,3 +248,54 @@ endmodule
         "wrong values:\n{text}"
     );
 }
+
+/// §11.5.1, §11.6.1: a constant index, part-select bound or base that names
+/// only parameters is taken at its own width and sign, and the inlined body
+/// selects the bit it names: `P7 + 3'd1` on a 3-bit `P7` of 7 is label 0,
+/// `-3'd1` label 7, `3'd7 + 3'd4` label 3 and `~2'd1` label 2. Such calls
+/// kept the interpreter. The values match Icarus Verilog 13.0 and Verilator
+/// 5.038.
+#[test]
+fn constant_selects_fold_at_their_own_width() {
+    let src = r#"
+module top;
+  localparam logic [2:0] P7 = 3'd7;
+  localparam logic [1:0] P2 = 2'd2;
+  function [0:7] f1(input [0:7] a);
+    f1 = a;
+    f1[P7 + 3'd1] = ~a[P7 + 3'd1];
+    f1[-3'd1] = 1'b0;
+    f1[(2'd3 + 2'd2) +: 2] = 2'b10;
+  endfunction
+  function [2:0] g1(input [8:1] b);
+    g1 = {b[(3'd7 + 3'd4) : 3'd2], b[P2 + 2'd3]};
+  endfunction
+  function [2:0] g2(input [8:1] b);
+    g2 = b[(4'd9 - 4'd2) -: 3];
+  endfunction
+  function [3:0] g3(input [0:7] a);
+    g3 = {a[3'd6 + 3'd3 +: 2], a[~2'd1 -: 2]};
+  endfunction
+  logic [7:0] x = 8'b1100_1010;
+  wire [0:7] y1 = f1(x);
+  wire [2:0] y2 = g1(x);
+  wire [2:0] y3 = g2(x);
+  wire [3:0] y4 = g3(x);
+  initial begin
+    #1 $display("fb1 %b %b %b %b", y1, y2, y3, y4);
+    x = 8'b0011_0101;
+    #1 $display("fb2 %b %b %b %b", y1, y2, y3, y4);
+  end
+endmodule
+"#;
+    let text = run(src, ("XEZIM_PROFILE_TIMING", "1"));
+    for want in ["fb1 01001010 010 100 1010", "fb2 11010100 101 011 0101"] {
+        assert!(text.contains(want), "missing `{want}`:\n{text}");
+    }
+    let text = run(src, ("XEZIM_COMPILE_FAIL_STATS", "1"));
+    let kept: Vec<&str> = text
+        .lines()
+        .filter(|l| l.starts_with("[COMPILE_FAIL_SAMPLE]"))
+        .collect();
+    assert!(kept.is_empty(), "{text}");
+}

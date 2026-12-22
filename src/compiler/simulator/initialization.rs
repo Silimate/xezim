@@ -5746,6 +5746,7 @@ impl Simulator {
             inst_key_scratch: String::new(),
             settling: false,
             in_edge_block: false,
+            override_rhs_depth: 0,
             in_edge_cont: false,
             edge_pass_depth: 0,
             bitsel_edge_sens: HashMap::default(),

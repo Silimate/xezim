@@ -150,6 +150,14 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   value after the release. A force or release of a select with an x or z
   index (`force z[k] = 1;` with `k` x) does nothing, as the select is of
   nothing (§11.5.1); it forced bit 0.
+* A force or procedural `assign` whose right-hand side calls a function
+  that stores a variable (a local of the function, also one named like a
+  signal, or a module variable: `c = c + 1;`) runs to its end. The store
+  settled, the settle evaluated the override again before its value was
+  taken, and the run overflowed its stack or hung, for a part force of a
+  net or a variable, a whole force and an `assign` alike (§10.6.1,
+  §10.6.2). Overrides are no longer refreshed while one is evaluated; the
+  refresh that runs it takes up what the function stored.
 * A part force whose expression reads other bits of the signal it forces
   (`force w[0] = w[1];`, on a net or a variable) follows those bits: it is
   evaluated again when the bits it reads change, by its own store too,
@@ -161,8 +169,9 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   reads are those its selects pick at their indices' values, which are
   taken again each time the force is checked (`w[P]`; `w[k]`, which
   follows `k`; `w[o.k]` on a class property): none for an index that is x
-  or z or a select outside the signal, the bits inside it for a
-  part-select partly outside (§11.5.1). An enum method reads what its
+  or z or outside its dimension, of a vector, a packed or unpacked array
+  or a member, the bits inside the range for a part-select partly outside
+  it (§11.5.1). An enum method reads what its
   receiver reads (`force s.f = s.e.next() == D;`), and a function that
   reads the signal in its body (`force w[0] = g();`, `g` returning `w[3]`)
   reads all of it. A loop (`force w[0] = ~w[0];`) stops after one pass

@@ -30,11 +30,13 @@ impl Simulator {
         if tw == 0 {
             return true;
         }
-        let mut rv = if Self::rhs_takes_context(rvalue) {
-            self.eval_target_rhs(lvalue, rvalue)
-        } else {
-            self.eval_expr(rvalue)
-        };
+        let mut rv = self.eval_override(|sim| {
+            if Self::rhs_takes_context(rvalue) {
+                sim.eval_target_rhs(lvalue, rvalue)
+            } else {
+                sim.eval_expr(rvalue)
+            }
+        });
         if rv.width != tw {
             rv = if rv.is_real {
                 Value::from_real_wrapped(rv.to_f64(), tw.max(1))
@@ -2223,11 +2225,13 @@ impl Simulator {
                     // target's context (binary/select ops); for literals and
                     // aggregate patterns this equals self-determined eval and a
                     // struct target must keep its own pattern path.
-                    let v = if Self::rhs_takes_context(rvalue) {
-                        self.eval_target_rhs(lvalue, rvalue)
-                    } else {
-                        self.eval_expr(rvalue)
-                    };
+                    let v = self.eval_override(|sim| {
+                        if Self::rhs_takes_context(rvalue) {
+                            sim.eval_target_rhs(lvalue, rvalue)
+                        } else {
+                            sim.eval_expr(rvalue)
+                        }
+                    });
                     let partial_sel = if is_force
                         && matches!(
                             lvalue.kind,

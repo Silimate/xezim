@@ -3011,6 +3011,10 @@ pub struct Simulator {
     randomize_subset: Option<HashSet<String>>,
     settling: bool,
     in_edge_block: bool,
+    /// Above 0 while the right-hand side of a force or a procedural
+    /// continuous assign is evaluated (`eval_override`): a settle then
+    /// refreshes no override.
+    override_rhs_depth: u32,
     /// True while waiter CONTINUATIONS resumed inline in the active region
     /// (blocks-first mode) execute. Their writes happen AFTER this pass's
     /// edge detection, so — exactly like writes made inside an edge block —

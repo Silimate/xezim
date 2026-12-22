@@ -204,14 +204,33 @@ impl Simulator {
         rvalue: &Expression,
         slice: Option<(u32, u32, u32)>,
     ) -> Value {
-        let value = if !Self::rhs_takes_context(rvalue) {
-            self.eval_expr(rvalue)
-        } else if let Some((_, _, width)) = slice {
-            self.eval_expr_ctx(rvalue, width)
-        } else {
-            self.eval_target_rhs(lvalue, rvalue)
-        };
+        let value = self.eval_override(|sim| {
+            if !Self::rhs_takes_context(rvalue) {
+                sim.eval_expr(rvalue)
+            } else if let Some((_, _, width)) = slice {
+                sim.eval_expr_ctx(rvalue, width)
+            } else {
+                sim.eval_target_rhs(lvalue, rvalue)
+            }
+        });
         Self::apply_concat_slice(&value, slice)
+    }
+
+    /// `f`, which evaluates the right-hand side of a force or a procedural
+    /// continuous assign (§10.6.1, §10.6.2), with the refresh of every such
+    /// override held off until it returns. A function in the expression may
+    /// store a variable, and the store settles; that settle evaluated the
+    /// override again before its value was taken, and so on without end. The
+    /// refresh that runs this evaluation, or the next settle, takes up what
+    /// the function stored.
+    pub(in crate::compiler::simulator) fn eval_override<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        self.override_rhs_depth += 1;
+        let v = f(self);
+        self.override_rhs_depth -= 1;
+        v
     }
 
     /// §10.6.2 concat-member: fit `v` to the concat's total width and range-
@@ -233,7 +252,9 @@ impl Simulator {
         }
     }
     pub(in crate::compiler::simulator) fn refresh_active_forces(&mut self) {
-        if self.active_force_exprs.is_empty() {
+        // Not while an override's right-hand side is evaluated
+        // (`eval_override`).
+        if self.active_force_exprs.is_empty() || self.override_rhs_depth > 0 {
             return;
         }
         // Nothing an armed force reads has changed since the last completed
@@ -384,7 +405,9 @@ impl Simulator {
     /// records the fresh assign value in `proc_assign_signals` but does NOT
     /// write it through — it will drive once the force is released.
     pub(in crate::compiler::simulator) fn refresh_proc_assigns(&mut self) {
-        if self.proc_assign_exprs.is_empty() {
+        // Not while an override's right-hand side is evaluated
+        // (`eval_override`).
+        if self.proc_assign_exprs.is_empty() || self.override_rhs_depth > 0 {
             return;
         }
         if self.force_epoch_gen == self.proc_assign_refresh_done_gen
@@ -2319,12 +2342,15 @@ impl Simulator {
         let (rv, w, h) = piece;
         let saved = self.name_resolve_hint.borrow().clone();
         *self.name_resolve_hint.borrow_mut() = h.clone();
-        let v = if Self::rhs_takes_context(rv) {
-            self.eval_expr_ctx(rv, *w)
-        } else {
-            self.eval_expr(rv)
-        }
-        .resize(*w);
+        let v = self
+            .eval_override(|sim| {
+                if Self::rhs_takes_context(rv) {
+                    sim.eval_expr_ctx(rv, *w)
+                } else {
+                    sim.eval_expr(rv)
+                }
+            })
+            .resize(*w);
         *self.name_resolve_hint.borrow_mut() = saved;
         v
     }
@@ -2418,11 +2444,13 @@ impl Simulator {
     /// none when one is x or z or the select is outside it, a method call
     /// (`s.e.next()`, `e.name()`) what its receiver reads; a bare name, an
     /// index with a side effect or that reads `id`, a function that reads
-    /// `id` in its body, or a read of `id` placed otherwise reads all of it.
-    /// What reads all of `id` reads its forced bits too, so such a function
-    /// runs again as the force's own store settles, at most once per forced
-    /// bit and once more (`settle_self_reading_pieces`); one with a side
-    /// effect shows those calls.
+    /// `id` in its body, or a read of `id` placed otherwise reads all of it;
+    /// the indices it found are kept, so that once they have other values
+    /// its bits are found again. What reads all of `id` reads its forced
+    /// bits too, so such a function runs again as the force's own store
+    /// settles, at most once per forced bit and once more
+    /// (`settle_self_reading_pieces`); one with a side effect shows those
+    /// calls.
     fn piece_own_read(&mut self, id: usize, piece: &(Expression, u32, Option<String>)) -> OwnRead {
         let saved = self.name_resolve_hint.borrow().clone();
         *self.name_resolve_hint.borrow_mut() = piece.2.clone();
@@ -2430,7 +2458,6 @@ impl Simulator {
         let mut picks = Vec::new();
         if !self.own_read_ranges(id, &piece.0, &mut ranges, &mut picks) {
             ranges = vec![(0, self.signal_table[id].width)];
-            picks.clear();
         }
         *self.name_resolve_hint.borrow_mut() = saved;
         let seen = self.own_bits_now(id, &ranges);
@@ -2617,10 +2644,13 @@ impl Simulator {
             } else if let Some((sid, _, lo, w)) = self.force_select_range(&at) {
                 Some((sid == id).then_some((lo, w)))
             } else {
-                self.own_vector_clip(id, &at)
+                self.own_select_clip(id, &at)
             };
+            // Also for a select read whole below, whose bits are found once
+            // its indices have other values.
+            let noted = self.note_index_picks(id, e, picks);
             if let Some(bits) = found {
-                return self.note_index_picks(id, e, picks).then_some(bits);
+                return noted.then_some(bits);
             }
         }
         let (ids, unresolved) = self.resolve_override_reads(e);
@@ -2692,57 +2722,58 @@ impl Simulator {
         true
     }
 
-    /// The bits of `id` that `at`, a select of it with literal indices that
-    /// `force_select_range` did not place, reads: the part inside the
-    /// signal of a bit- or part-select that reaches outside it, none for one
-    /// wholly outside (§11.5.1). `None` for any other select.
-    fn own_vector_clip(&mut self, id: usize, at: &Expression) -> Option<Option<(u32, u32)>> {
-        let (base, a, b) = match &at.kind {
-            ExprKind::Index { expr, index } => {
-                let l = self.force_index(index)?;
-                (expr, l, l)
-            }
+    /// The bits of `id` that `at`, a select with literal indices that
+    /// `force_select_range` did not place, reads (§11.5.1): the part inside
+    /// the range of a part-select that reaches outside it
+    /// (`force_select_in_range`), none for a select with an index outside
+    /// its dimension (`select_outside`). `None` for any other select.
+    fn own_select_clip(&mut self, id: usize, at: &Expression) -> Option<Option<(u32, u32)>> {
+        if let Some(((sid, _, lo, w), _, _)) = self.force_select_in_range(at) {
+            return Some((sid == id).then_some((lo, w)));
+        }
+        self.select_outside(at).then_some(None)
+    }
+
+    /// Whether an index of the select chain `at`, whose indices are
+    /// literals, is outside the dimension it selects: wholly outside the
+    /// range that `$low` and `$high` of what it selects from give (§20.7),
+    /// in an unpacked dimension, a packed one or a member's. Such a select
+    /// reads no bit of what it selects from (§11.5.1).
+    fn select_outside(&mut self, at: &Expression) -> bool {
+        let (base, first, last) = match &at.kind {
+            ExprKind::Index { expr, index } => match self.force_index(index) {
+                Some(l) => (expr, l, l),
+                None => return false,
+            },
             ExprKind::RangeSelect {
                 expr,
                 kind,
                 left,
                 right,
             } => {
-                let l = self.force_index(left)?;
-                let r = self.force_index(right)?;
+                let (Some(l), Some(r)) = (self.force_index(left), self.force_index(right)) else {
+                    return false;
+                };
                 match kind {
-                    RangeKind::Constant => (expr, l, r),
-                    RangeKind::IndexedUp if r > 0 => (expr, l + r - 1, l),
-                    RangeKind::IndexedDown if r > 0 => (expr, l, l - r + 1),
-                    _ => return None,
+                    RangeKind::Constant => (expr, l.min(r), l.max(r)),
+                    RangeKind::IndexedUp if r > 0 => (expr, l, l.saturating_add(r - 1)),
+                    RangeKind::IndexedDown if r > 0 => (expr, l.saturating_sub(r - 1), l),
+                    _ => return false,
                 }
             }
-            _ => return None,
+            ExprKind::MemberAccess { expr, .. } | ExprKind::Paren(expr) => {
+                return self.select_outside(expr);
+            }
+            _ => return false,
         };
-        let ExprKind::Ident(h) = &base.kind else {
-            return None;
+        let mut bound = |q: &str| {
+            let v = self.eval_bound_query(q, base, 1);
+            v.to_i64().filter(|_| !v.has_xz())
         };
-        if !h.path.iter().all(|s| s.selects.is_empty()) {
-            return None;
+        match (bound("$low"), bound("$high")) {
+            (Some(lo), Some(hi)) if last < lo || first > hi => true,
+            _ => self.select_outside(base),
         }
-        let name = self.resolve_hier_name(h).to_string();
-        if self.signal_name_to_id.get(name.as_str()) != Some(&id)
-            || self.has_array_entry(&name)
-            || self
-                .module
-                .packed_signal_elem_widths
-                .get(&name)
-                .copied()
-                .unwrap_or(0)
-                > 1
-        {
-            return None;
-        }
-        let (pa, pb) = (self.vector_phys(&name, a), self.vector_phys(&name, b));
-        let w = self.signal_widths[id] as i64;
-        let lo = pa.min(pb).max(0);
-        let hi = pa.max(pb).min(w - 1);
-        Some((lo <= hi).then_some((lo as u32, (hi - lo + 1) as u32)))
     }
 
     /// Whether every index of the select chain `e` is free of side effects
@@ -3198,7 +3229,7 @@ impl Simulator {
         // reads back from the struct itself or its aliases.
         let mut evaluated = Vec::with_capacity(leaves.len());
         for (leaf_name, leaf_lval, leaf_rval) in leaves {
-            let v = self.eval_expr(&leaf_rval);
+            let v = self.eval_override(|sim| sim.eval_expr(&leaf_rval));
             evaluated.push((leaf_name, leaf_lval, leaf_rval, v));
         }
         for (leaf_name, leaf_lval, leaf_rval, v) in evaluated {

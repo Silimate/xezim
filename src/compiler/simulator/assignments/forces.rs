@@ -1327,6 +1327,22 @@ impl Simulator {
         }
     }
 
+    /// The physical bit of the vector `name` that its index `lab` names.
+    fn vector_phys(&self, name: &str, lab: i64) -> i64 {
+        if let Some(&(_, hi_l)) = self.module.ascending_packed.get(name) {
+            hi_l - lab
+        } else {
+            let off = self
+                .module
+                .packed_full_dims
+                .get(name)
+                .and_then(|d| d.first())
+                .map(|&(dl, dr)| dl.min(dr))
+                .unwrap_or(0);
+            lab - off
+        }
+    }
+
     /// `force_select_range` for a vector with one packed dimension, a packed
     /// struct member, and a select of either.
     fn force_vector_select(&mut self, lv: &Expression) -> Option<(usize, Expression, u32, u32)> {
@@ -1383,21 +1399,7 @@ impl Simulator {
         if is_packed_id(id) || id >= self.signal_widths.len() || !self.part_forceable(&name, id) {
             return None;
         }
-        let phys = |lab: i64| -> i64 {
-            if let Some(&(_, hi_l)) = self.module.ascending_packed.get(&name) {
-                hi_l - lab
-            } else {
-                let off = self
-                    .module
-                    .packed_full_dims
-                    .get(&name)
-                    .and_then(|d| d.first())
-                    .map(|&(dl, dr)| dl.min(dr))
-                    .unwrap_or(0);
-                lab - off
-            }
-        };
-        let (pa, pb) = (phys(a), phys(b));
+        let (pa, pb) = (self.vector_phys(&name, a), self.vector_phys(&name, b));
         let lo = pa.min(pb);
         let hi = pa.max(pb);
         let w = self.signal_widths[id] as i64;
@@ -1971,7 +1973,7 @@ impl Simulator {
     /// signals is also taken as changed on a refresh for a change of the
     /// force's inputs (`inputs`).
     fn piece_current(&self, id: usize, c: &PieceValue, inputs: bool) -> bool {
-        c.own.as_ref().is_none_or(|o| self.own_current(id, o))
+        c.own.as_ref().is_none_or(|o| self.own_bits_same(id, o))
             && match &c.reads {
                 None => !inputs,
                 Some(ids) => ids.iter().zip(&c.epochs).all(|(&r, &e)| {
@@ -1981,14 +1983,18 @@ impl Simulator {
             }
     }
 
-    /// Whether the bits `o` reads of signal `id` are those it last read,
-    /// at the same indices.
-    fn own_current(&self, id: usize, o: &OwnRead) -> bool {
-        self.own_bits_same(id, o)
-            && o.keys
-                .iter()
-                .zip(&o.key_epochs)
-                .all(|(&r, &e)| self.active_force_signal_epochs.get(r).copied().unwrap_or(0) == e)
+    /// Whether each index that picked the bits `o` reads still has the
+    /// value it had then (`OwnRead::picks`), under the piece's `hint`. The
+    /// indices are pure, so they are evaluated again without effect.
+    fn own_picks_same(&mut self, o: &OwnRead, hint: &Option<String>) -> bool {
+        if o.picks.is_empty() {
+            return true;
+        }
+        let saved = self.name_resolve_hint.borrow().clone();
+        *self.name_resolve_hint.borrow_mut() = hint.clone();
+        let same = o.picks.iter().all(|(x, v)| self.eval_expr(x) == *v);
+        *self.name_resolve_hint.borrow_mut() = saved;
+        same
     }
 
     /// The codes of the bits `ranges` of signal `id` (see `OwnRead`).
@@ -2227,21 +2233,28 @@ impl Simulator {
                 .get(&id)
                 .and_then(|pf| pf.values.get(pi))
                 .and_then(Option::as_ref);
-            let current = kept
+            let mut current = kept
                 .filter(|c| self.piece_current(id, c, inputs))
                 .map(|c| c.value.clone());
+            // `keep_piece_values` puts it back.
+            let kept_own = self
+                .partial_forces
+                .get_mut(&id)
+                .and_then(|pf| pf.values.get_mut(pi))
+                .and_then(Option::as_mut)
+                .and_then(|c| c.own.take());
             // A piece the statement took (`force_partial_slice`'s `now`)
             // or one split off a whole force has no `own` yet: it read the
             // bits as they are now, unless it is evaluated again below. One
-            // whose indices read something that changed finds its bits again.
-            let found = kept
-                .and_then(|c| c.own.as_ref())
-                .filter(|o| {
-                    o.keys.iter().zip(&o.key_epochs).all(|(&r, &e)| {
-                        self.active_force_signal_epochs.get(r).copied().unwrap_or(0) == e
-                    })
-                })
-                .cloned();
+            // whose indices changed value runs again, at its new bits.
+            let found = match kept_own {
+                Some(o) if self.own_picks_same(&o, &pieces[pi].2) => Some(o),
+                Some(_) => {
+                    current = None;
+                    None
+                }
+                None => None,
+            };
             own[pi] = Some(match found {
                 Some(o) => o,
                 None => self.piece_own_read(id, &pieces[pi]),
@@ -2353,9 +2366,7 @@ impl Simulator {
     /// `id` (`own`) differ from those it last read, and the forced bits are
     /// stored again, until no piece changes: at most once per forced bit and
     /// once more, which settles any chain of such pieces; a loop (`force
-    /// w[0] = ~w[0];`) stops there. The other pieces keep their value. A
-    /// piece that reads `id` only inside a function it calls, not in an
-    /// argument or as a method's receiver, is not seen here.
+    /// w[0] = ~w[0];`) stops there. The other pieces keep their value.
     fn settle_self_reading_pieces(
         &mut self,
         id: usize,
@@ -2404,39 +2415,41 @@ impl Simulator {
     /// The bits piece `piece` of the part force of `id` reads of `id` (see
     /// `OwnRead`; no ranges when it reads none): a select of it whose
     /// indices have no side effect reads the bits the indices select now,
-    /// a method call (`s.e.next()`, `e.name()`) what its receiver reads; a
-    /// bare name, an index with a side effect, or a read of `id` placed
-    /// otherwise reads all of it.
+    /// none when one is x or z or the select is outside it, a method call
+    /// (`s.e.next()`, `e.name()`) what its receiver reads; a bare name, an
+    /// index with a side effect or that reads `id`, a function that reads
+    /// `id` in its body, or a read of `id` placed otherwise reads all of it.
+    /// What reads all of `id` reads its forced bits too, so such a function
+    /// runs again as the force's own store settles, at most once per forced
+    /// bit and once more (`settle_self_reading_pieces`); one with a side
+    /// effect shows those calls.
     fn piece_own_read(&mut self, id: usize, piece: &(Expression, u32, Option<String>)) -> OwnRead {
         let saved = self.name_resolve_hint.borrow().clone();
         *self.name_resolve_hint.borrow_mut() = piece.2.clone();
         let mut ranges = Vec::new();
-        let mut keys = Vec::new();
-        if !self.own_read_ranges(id, &piece.0, &mut ranges, &mut keys) {
+        let mut picks = Vec::new();
+        if !self.own_read_ranges(id, &piece.0, &mut ranges, &mut picks) {
             ranges = vec![(0, self.signal_table[id].width)];
+            picks.clear();
         }
         *self.name_resolve_hint.borrow_mut() = saved;
-        keys.sort_unstable();
-        keys.dedup();
-        let key_epochs = self.force_read_epochs(&keys);
         let seen = self.own_bits_now(id, &ranges);
         OwnRead {
             ranges,
             seen,
-            keys,
-            key_epochs,
+            picks,
         }
     }
 
-    /// Add to `ranges` the bits of `id` that `e` reads, and to `keys` what
-    /// the indices that picked them read; false when it reads `id` in a way
-    /// that reads all of it (see `piece_own_read`).
+    /// Add to `ranges` the bits of `id` that `e` reads, and to `picks` the
+    /// indices that picked them, with their values; false when it reads
+    /// `id` in a way that reads all of it (see `piece_own_read`).
     fn own_read_ranges(
         &mut self,
         id: usize,
         e: &Expression,
         ranges: &mut Vec<(u32, u32)>,
-        keys: &mut Vec<usize>,
+        picks: &mut Vec<(Expression, Value)>,
     ) -> bool {
         match &e.kind {
             ExprKind::Number(_) | ExprKind::StringLiteral(_) => true,
@@ -2444,10 +2457,10 @@ impl Simulator {
             | ExprKind::Index { .. }
             | ExprKind::RangeSelect { .. }
             | ExprKind::MemberAccess { .. } => {
-                if !self.own_read_indices(id, e, ranges, keys) {
+                if !self.own_read_indices(id, e, ranges, picks) {
                     return false;
                 }
-                match self.own_read_target(id, e, keys) {
+                match self.own_read_target(id, e, picks) {
                     Some(Some(bits)) => {
                         ranges.push(bits);
                         true
@@ -2461,9 +2474,9 @@ impl Simulator {
             | ExprKind::NamedArg { expr: Some(x), .. }
             | ExprKind::TypedPattern { pattern: x, .. }
             | ExprKind::Tagged { inner: Some(x), .. }
-            | ExprKind::Matches { expr: x, .. } => self.own_read_ranges(id, x, ranges, keys),
+            | ExprKind::Matches { expr: x, .. } => self.own_read_ranges(id, x, ranges, picks),
             ExprKind::Binary { left, right, .. } | ExprKind::Range(left, right) => {
-                self.own_read_ranges_all(id, [&**left, &**right], ranges, keys)
+                self.own_read_ranges_all(id, [&**left, &**right], ranges, picks)
             }
             ExprKind::Conditional {
                 condition,
@@ -2473,16 +2486,16 @@ impl Simulator {
                 id,
                 [&**condition, &**then_expr, &**else_expr],
                 ranges,
-                keys,
+                picks,
             ),
             ExprKind::Concatenation(xs) | ExprKind::SystemCall { args: xs, .. } => {
-                self.own_read_ranges_all(id, xs, ranges, keys)
+                self.own_read_ranges_all(id, xs, ranges, picks)
             }
             ExprKind::Replication { count, exprs } => {
-                self.own_read_ranges_all(id, std::iter::once(&**count).chain(exprs), ranges, keys)
+                self.own_read_ranges_all(id, std::iter::once(&**count).chain(exprs), ranges, picks)
             }
             ExprKind::Inside { expr, ranges: rs } => {
-                self.own_read_ranges_all(id, std::iter::once(&**expr).chain(rs), ranges, keys)
+                self.own_read_ranges_all(id, std::iter::once(&**expr).chain(rs), ranges, picks)
             }
             ExprKind::StreamOp {
                 slice_size, exprs, ..
@@ -2490,15 +2503,18 @@ impl Simulator {
                 id,
                 slice_size.iter().map(|x| &**x).chain(exprs),
                 ranges,
-                keys,
+                picks,
             ),
             ExprKind::AssignmentPattern(items) => {
-                self.own_read_ranges_all(id, items.iter().map(|i| i.expr()), ranges, keys)
+                self.own_read_ranges_all(id, items.iter().map(|i| i.expr()), ranges, picks)
             }
             ExprKind::Call { func, args } => {
+                if self.callee_body_reads(id, func) {
+                    return false;
+                }
                 // The function's name reads nothing; a method's receiver
                 // does.
-                let receiver = match self.own_read_target(id, func, keys) {
+                let receiver = match self.own_read_target(id, func, picks) {
                     Some(Some(bits)) => {
                         ranges.push(bits);
                         true
@@ -2506,7 +2522,7 @@ impl Simulator {
                     Some(None) => true,
                     None => false,
                 };
-                receiver && self.own_read_ranges_all(id, args, ranges, keys)
+                receiver && self.own_read_ranges_all(id, args, ranges, picks)
             }
             _ => {
                 let (ids, _) = self.resolve_override_reads(e);
@@ -2515,16 +2531,36 @@ impl Simulator {
         }
     }
 
+    /// Whether the function `func` names reads `id` in its body, apart from
+    /// what its name and receiver read (§13.4): its arguments are left out,
+    /// and the reads with its body are set against those without.
+    fn callee_body_reads(&mut self, id: usize, func: &Expression) -> bool {
+        let call = Expression::new(
+            ExprKind::Call {
+                func: Box::new(func.clone()),
+                args: Vec::new(),
+            },
+            func.span,
+        );
+        if !self.resolve_override_reads(&call).0.contains(&id) {
+            return false;
+        }
+        let skip = SKIP_FN_BODY_READS.with(|c| c.replace(true));
+        let named = self.resolve_override_reads(&call).0.contains(&id);
+        SKIP_FN_BODY_READS.with(|c| c.set(skip));
+        !named
+    }
+
     /// `own_read_ranges` of each of `xs`.
     fn own_read_ranges_all<'e>(
         &mut self,
         id: usize,
         xs: impl IntoIterator<Item = &'e Expression>,
         ranges: &mut Vec<(u32, u32)>,
-        keys: &mut Vec<usize>,
+        picks: &mut Vec<(Expression, Value)>,
     ) -> bool {
         xs.into_iter()
-            .all(|x| self.own_read_ranges(id, x, ranges, keys))
+            .all(|x| self.own_read_ranges(id, x, ranges, picks))
     }
 
     /// `own_read_ranges` of the indices of the select chain `e`.
@@ -2533,70 +2569,70 @@ impl Simulator {
         id: usize,
         e: &Expression,
         ranges: &mut Vec<(u32, u32)>,
-        keys: &mut Vec<usize>,
+        picks: &mut Vec<(Expression, Value)>,
     ) -> bool {
         match &e.kind {
             ExprKind::Index { expr, index } => {
-                self.own_read_ranges(id, index, ranges, keys)
-                    && self.own_read_indices(id, expr, ranges, keys)
+                self.own_read_ranges(id, index, ranges, picks)
+                    && self.own_read_indices(id, expr, ranges, picks)
             }
             ExprKind::RangeSelect {
                 expr, left, right, ..
             } => {
-                self.own_read_ranges_all(id, [&**left, &**right], ranges, keys)
-                    && self.own_read_indices(id, expr, ranges, keys)
+                self.own_read_ranges_all(id, [&**left, &**right], ranges, picks)
+                    && self.own_read_indices(id, expr, ranges, picks)
             }
             ExprKind::MemberAccess { expr, .. } | ExprKind::Paren(expr) => {
-                self.own_read_indices(id, expr, ranges, keys)
+                self.own_read_indices(id, expr, ranges, picks)
             }
             ExprKind::Ident(h) => {
                 let selects: Vec<&Expression> =
                     h.path.iter().flat_map(|seg| seg.selects.iter()).collect();
-                self.own_read_ranges_all(id, selects, ranges, keys)
+                self.own_read_ranges_all(id, selects, ranges, picks)
             }
             _ => true,
         }
     }
 
     /// What the select chain `e` (its indices aside) reads of `id`:
-    /// `Some(Some(bits))`, the bits its indices select now (adding to
-    /// `keys` what those indices read); `Some(None)`, nothing of `id`;
-    /// `None`, all of it. A name that does not resolve is taken as a method
-    /// of its receiver (`s.e.next`, `e.name`).
+    /// `Some(Some(bits))`, the bits its indices select now (adding the
+    /// indices to `picks`); `Some(None)`, nothing of `id`, also when an index
+    /// is x or z or selects outside the signal (§11.5.1); `None`, all of it.
+    /// A name that does not resolve is taken as a method of its receiver
+    /// (`s.e.next`, `e.name`).
     fn own_read_target(
         &mut self,
         id: usize,
         e: &Expression,
-        keys: &mut Vec<usize>,
+        picks: &mut Vec<(Expression, Value)>,
     ) -> Option<Option<(u32, u32)>> {
         if Self::select_chain_pure(e) {
             let mut bad = false;
             let lit = |x: &Expression| matches!(x.kind, ExprKind::Number(_));
             let at = self.freeze_select_indices_but(e, &mut bad, lit);
-            if !bad
-                && Self::literal_select_chain(&at)
-                && let Some((sid, _, lo, w)) = self.force_select_range(&at)
-            {
-                if sid != id {
-                    return Some(None);
-                }
-                return self.note_index_reads(id, e, keys).then_some(Some((lo, w)));
+            let found = if bad {
+                Some(None)
+            } else if !Self::literal_select_chain(&at) {
+                None
+            } else if let Some((sid, _, lo, w)) = self.force_select_range(&at) {
+                Some((sid == id).then_some((lo, w)))
+            } else {
+                self.own_vector_clip(id, &at)
+            };
+            if let Some(bits) = found {
+                return self.note_index_picks(id, e, picks).then_some(bits);
             }
         }
         let (ids, unresolved) = self.resolve_override_reads(e);
-        if unresolved || ids.contains(&id) {
+        let receiver = (unresolved || ids.contains(&id))
+            .then(|| Self::select_chain_receiver(e))
+            .flatten()
+            .map(|r| self.own_read_target(id, &r, picks));
+        match receiver {
             // A superset of what a member of the receiver reads.
-            if let Some(r) = Self::select_chain_receiver(e)
-                && let Some(Some(bits)) = self.own_read_target(id, &r, keys)
-            {
-                return Some(Some(bits));
-            }
-        }
-        if ids.contains(&id) {
-            return None;
-        }
-        match Self::select_chain_receiver(e) {
-            Some(r) if unresolved => self.own_read_target(id, &r, keys),
+            Some(Some(Some(bits))) => Some(Some(bits)),
+            _ if ids.contains(&id) => None,
+            Some(r) if unresolved => r,
             _ => Some(None),
         }
     }
@@ -2616,62 +2652,97 @@ impl Simulator {
         }
     }
 
-    /// Add to `keys` the signals the indices of the select chain `e` read,
-    /// which pick the bits it reads; false when one reads `id` itself or a
-    /// name that is neither a signal nor a parameter.
-    fn note_index_reads(&mut self, id: usize, e: &Expression, keys: &mut Vec<usize>) -> bool {
-        let mut names: HashSet<String> = HashSet::default();
+    /// Add to `picks` each index of the select chain `e` that is not a
+    /// literal, with its value now; false when one reads `id` itself, whose
+    /// bits a part force's own store moves.
+    fn note_index_picks(
+        &mut self,
+        id: usize,
+        e: &Expression,
+        picks: &mut Vec<(Expression, Value)>,
+    ) -> bool {
         let mut cur = e;
+        let mut found: Vec<&Expression> = Vec::new();
         loop {
             cur = match &cur.kind {
                 ExprKind::Index { expr, index } => {
-                    Self::collect_expr_reads(index, &self.module, &mut names);
+                    found.push(index);
                     expr
                 }
                 ExprKind::RangeSelect {
                     expr, left, right, ..
                 } => {
-                    Self::collect_expr_reads(left, &self.module, &mut names);
-                    Self::collect_expr_reads(right, &self.module, &mut names);
+                    found.extend([&**left, &**right]);
                     expr
                 }
                 ExprKind::MemberAccess { expr, .. } | ExprKind::Paren(expr) => expr,
                 _ => break,
             };
         }
-        let top_prefix = format!("{}.", self.module.name);
-        let hint = self.name_resolve_hint.borrow().clone();
-        for name in names {
-            let param = |n: &str| self.module.parameters.contains_key(n);
-            if param(&name) || name.strip_prefix(&top_prefix).is_some_and(param) {
+        for x in found {
+            if matches!(x.kind, ExprKind::Number(_)) {
                 continue;
             }
-            match self.resolve_read_hinted(&name, &top_prefix, hint.as_deref()) {
-                Some(r) if r != id => keys.push(r),
-                _ => return false,
+            if self.resolve_override_reads(x).0.contains(&id) {
+                return false;
             }
+            let v = self.eval_expr(x);
+            picks.push((x.clone(), v));
         }
         true
     }
 
-    /// `resolve_read_name` of `read`, then of `read` in `hint` and each
-    /// scope above it (see `resolve_override_reads`).
-    fn resolve_read_hinted(
-        &mut self,
-        read: &str,
-        top_prefix: &str,
-        hint: Option<&str>,
-    ) -> Option<usize> {
-        if let Some(id) = self.resolve_read_name(read, top_prefix) {
-            return Some(id);
-        }
-        let mut scope = hint?;
-        loop {
-            if let Some(id) = self.resolve_read_name(&format!("{}.{}", scope, read), top_prefix) {
-                return Some(id);
+    /// The bits of `id` that `at`, a select of it with literal indices that
+    /// `force_select_range` did not place, reads: the part inside the
+    /// signal of a bit- or part-select that reaches outside it, none for one
+    /// wholly outside (§11.5.1). `None` for any other select.
+    fn own_vector_clip(&mut self, id: usize, at: &Expression) -> Option<Option<(u32, u32)>> {
+        let (base, a, b) = match &at.kind {
+            ExprKind::Index { expr, index } => {
+                let l = self.force_index(index)?;
+                (expr, l, l)
             }
-            scope = scope.rsplit_once('.')?.0;
+            ExprKind::RangeSelect {
+                expr,
+                kind,
+                left,
+                right,
+            } => {
+                let l = self.force_index(left)?;
+                let r = self.force_index(right)?;
+                match kind {
+                    RangeKind::Constant => (expr, l, r),
+                    RangeKind::IndexedUp if r > 0 => (expr, l + r - 1, l),
+                    RangeKind::IndexedDown if r > 0 => (expr, l, l - r + 1),
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        let ExprKind::Ident(h) = &base.kind else {
+            return None;
+        };
+        if !h.path.iter().all(|s| s.selects.is_empty()) {
+            return None;
         }
+        let name = self.resolve_hier_name(h).to_string();
+        if self.signal_name_to_id.get(name.as_str()) != Some(&id)
+            || self.has_array_entry(&name)
+            || self
+                .module
+                .packed_signal_elem_widths
+                .get(&name)
+                .copied()
+                .unwrap_or(0)
+                > 1
+        {
+            return None;
+        }
+        let (pa, pb) = (self.vector_phys(&name, a), self.vector_phys(&name, b));
+        let w = self.signal_widths[id] as i64;
+        let lo = pa.min(pb).max(0);
+        let hi = pa.max(pb).min(w - 1);
+        Some((lo <= hi).then_some((lo as u32, (hi - lo + 1) as u32)))
     }
 
     /// Whether every index of the select chain `e` is free of side effects

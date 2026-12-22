@@ -359,8 +359,9 @@ endmodule
 /// reads, and a constant part-select of a packed element took it at 32
 /// (`e`). A signed parameter compares as signed beside a `$bits` (`k`), a
 /// signed member of a struct parameter keeps its sign (`h`), and a
-/// reduction, a cast, a power and such a member fold too (`g`). The values
-/// match Verilator 5.046.
+/// reduction, a cast, a power and such a member fold too (`g`). A constant
+/// index wraps at its own width and reads x outside the vector (`i`). The
+/// values match Verilator 5.046, and Icarus Verilog 13.0 for the x.
 #[test]
 fn narrow_sums_inside_longer_widths() {
     let text = run(
@@ -376,6 +377,7 @@ module dut #(
   logic [1:0][31:0] e = '0, h = '0;
   logic [15:0] x, y, z;
   logic [31:0] k, g0, g1, g2, g3, g4;
+  logic [7:0] i0, i1;
   wire [31:0] f;
   function automatic logic [31:0] fn(logic [15:0] v);
     logic [31:0] l;
@@ -401,6 +403,8 @@ module dut #(
     g3[0 +: (P + P) + C.w - 10] = 16'hffff;
     g4 = '0;
     g4[0 +: byte'(P + P) + 1] = 16'hffff;
+    i0 = d[(4'd9 + 4'd7)] + 8'd1;
+    i1 = d[33'h1_0000_0000] + 8'd1;
   end
   always @(posedge clk) begin
     n[2][4 +: (P + P) / 1] <= 16'hffff;
@@ -420,6 +424,7 @@ module dut #(
     $display("read %h %h %h", x, y, z);
     $display("signed %h", k);
     $display("fold %h %h %h %h %h", g0, g1, g2, g3, g4);
+    $display("index %h %h", i0, i1);
   end
 endmodule
 module top;
@@ -442,6 +447,7 @@ endmodule
         "read 03ff 07ff 001f",
         "signed 0001ffff",
         "fold 000003ff 000003ff 000003ff 000003ff 000007ff",
+        "index 02 xx",
     ] {
         assert!(text.lines().any(|l| l == want), "missing {want:?}:\n{text}");
     }

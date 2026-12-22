@@ -480,7 +480,15 @@ impl<'a> BytecodeCompiler<'a> {
     /// An index outside the range, or one with an x or z bit, reads x (0 for
     /// a 2-state struct), never a neighbouring element's bits. These reads
     /// used to send the whole statement around them to the interpreter.
-    pub(super) fn compile_formal_elem_member(&mut self, expr: &Expression) -> Option<RegId> {
+    /// The member of an element of a register-bound packed-array-of-struct
+    /// formal that `expr` reads (`ranges[i].first_word`, `ranges[i].p.hi`):
+    /// the formal's register, its declared range, the element width, the
+    /// member, and the element index. The one lookup that compiling the read
+    /// and sizing and typing it as an operand (§11.6.1, §11.8.1) share.
+    pub(super) fn formal_elem_member<'e>(
+        &self,
+        expr: &'e Expression,
+    ) -> Option<(RegId, (i64, i64), u32, &FormalMember, &'e Expression)> {
         if self.local_var_struct_elems.is_empty() {
             return None;
         }
@@ -523,7 +531,27 @@ impl<'a> BytecodeCompiler<'a> {
         }
         let member = members.join(".");
         let (_, m) = layout.fields.iter().find(|f| f.0 == member)?;
-        let (slot, (l, r), ew) = (*slot, layout.dim, layout.elem_w);
+        Some((*slot, layout.dim, layout.elem_w, m, index))
+    }
+
+    /// A bit, part or element select of a formal element's member whose
+    /// labels are not a plain `[w-1:0]` bit range (`ranges[i].arr[1]` on a
+    /// `logic [1:0][2:0] arr`, `ranges[i].h[4 +: 2]` on a `logic [7:4] h`).
+    /// The generic select arms would read such a member as a zero-based bit
+    /// vector, so these stay on the interpreter (§7.4.1, §11.5.1).
+    pub(super) fn formal_elem_member_select_needs_ast(&self, base: &Expression) -> bool {
+        let mut cur = base;
+        while let ExprKind::Index { expr: inner, .. } = &cur.kind {
+            cur = inner;
+        }
+        self.formal_elem_member(cur).is_some_and(|(.., m, _)| {
+            m.elems.is_some() || m.dim.is_some_and(|d| d != (i64::from(m.width) - 1, 0))
+        })
+    }
+
+    pub(super) fn compile_formal_elem_member(&mut self, expr: &Expression) -> Option<RegId> {
+        let (slot, (l, r), ew, m, index) = self.formal_elem_member(expr)?;
+        let m = m.clone();
         let (off, w, signed) = (m.off, m.width, m.signed);
         let count = l.abs_diff(r) + 1;
         let outside = if m.two_state {

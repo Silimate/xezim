@@ -1312,6 +1312,10 @@ impl<'a> BytecodeCompiler<'a> {
                 Some(dest)
             }
             ExprKind::Paren(inner) => self.compile_expr_typed(inner, ctx_width, unsigned_context),
+            ExprKind::Index { expr, .. } if self.formal_elem_member_select_needs_ast(expr) => {
+                self.bail("formal_elem_member_select");
+                None
+            }
             ExprKind::Index { expr, index } => {
                 // A register-bound formal shadows every other reading of
                 // the name (see `compile_formal_member_elem`).
@@ -1967,6 +1971,12 @@ impl<'a> BytecodeCompiler<'a> {
             // §7.4.1: a part-select of a packed-array member of a struct
             // formal above its last dimension selects elements; only the
             // bits of a last-dimension element are compiled.
+            ExprKind::RangeSelect { expr, .. }
+                if self.formal_elem_member_select_needs_ast(expr) =>
+            {
+                self.bail("formal_elem_member_select");
+                None
+            }
             ExprKind::RangeSelect { expr, .. } if self.formal_member_elem_range(expr) => {
                 self.bail("formal_member_elem_range");
                 None

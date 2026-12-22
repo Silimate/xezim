@@ -1030,6 +1030,7 @@ impl Simulator {
                     delay: 0,
                     delay_target: None,
                     delay_exprs: None,
+                    hdl_delay: false,
                 }
             }
         };
@@ -2045,6 +2046,7 @@ impl Simulator {
                 delay,
                 delay_target,
                 delay_exprs,
+                ..
             } = &entry.item
             else {
                 continue;
@@ -2606,6 +2608,22 @@ impl Simulator {
                 }
             }
             let explicit_delay = ca.delay;
+            // §10.3.3, §4.9.1: a delay of zero the source gives (`#0`, a
+            // parameter that is 0, `#(0, 0)`) is not the absence of one:
+            // elaboration keeps it as a zero fall delay beside the zero rise
+            // delay, and its update commits late in the Active region.
+            // `+delay_mode_zero` drops every delay, this one included.
+            let zero_delay = delay_mode() != 1
+                && explicit_delay == 0
+                && ca.delay_exprs().is_none()
+                && (ca.delay_fall() == Some(0) || ca.gate_delay_fall() == Some(0))
+                && ca.delay_off().is_none_or(|t| t == 0);
+            let hdl_delay = delay_mode() != 1
+                && (explicit_delay > 0
+                    || ca.delay_fall().is_some()
+                    || ca.delay_off().is_some()
+                    || ca.delay_exprs().is_some()
+                    || ca.gate_delay_fall().is_some());
             // Captured before `ca.lhs` may be moved into the CombItem below.
             let ca_span = ca.lhs.span;
             // §10.3.2, §4.9.1: an assignment whose evaluation is observable
@@ -2684,6 +2702,7 @@ impl Simulator {
             }
             if !ca.rhs_parent_scoped
                 && explicit_delay == 0
+                && !zero_delay
                 && ca.delay_fall().is_none()
                 && ca.delay_off().is_none()
                 && ca.delay_exprs().is_none()
@@ -2809,7 +2828,7 @@ impl Simulator {
                     .or_else(|| self.infer_scope_from_rw_sets(&writes, &reads))
             };
             // Detect identity assigns: assign dst = src (simple signal-to-signal copy)
-            let direct_copy = if let Some((dst_id, src_id)) = ident_copy_ids {
+            let direct_copy = if let Some((dst_id, src_id)) = ident_copy_ids.filter(|_| !zero_delay) {
                 let width = self.signal_widths[dst_id];
                 let delay = self.sdf_delays.get(dst_id).copied().unwrap_or(0);
                 // A raw-bit copy cannot carry a REAL across a type change:
@@ -2916,8 +2935,8 @@ impl Simulator {
             // An unpacked array element is its own net. Use its cell
             // name for the delayed write, so it cannot be mistaken for a
             // packed bit-select of the (nonexistent) array-wide net.
-            if (explicit_delay > 0 || ca.delay_fall().is_some() || ca.delay_off().is_some()
-                || ca.delay_exprs().is_some())
+            if (explicit_delay > 0 || zero_delay || ca.delay_fall().is_some()
+                || ca.delay_off().is_some() || ca.delay_exprs().is_some())
                 && let Some((base, indices)) = Self::const_elem_ref(&ca.lhs, &self.module)
             {
                 let cell = scope_hint.as_ref().and_then(|scope| {
@@ -3099,7 +3118,7 @@ impl Simulator {
             } else {
                 None
             };
-            let fused = if !has_transition_delay && cov_counter.is_none() {
+            let fused = if !has_transition_delay && !zero_delay && cov_counter.is_none() {
                 self.try_build_fused_gate(&ca.lhs, &ca.rhs, scope_hint.as_deref())
             } else {
                 None
@@ -3178,12 +3197,12 @@ impl Simulator {
             let simple_delayed = (if ca.delay_exprs().is_some() {
                 runtime_rise.is_some() && !self.preserve_sdf_wiring
             } else {
-                explicit_delay > 0
+                explicit_delay > 0 || zero_delay
             })
                 && delayed_ca_bytecode
                 && !primitive_fall
-                && ca.delay_fall().is_none()
-                && ca.delay_off().is_none()
+                && (zero_delay || ca.delay_fall().is_none())
+                && (zero_delay || ca.delay_off().is_none())
                 && !select_target
                 && whole_net_target
                 && !annotatable_path
@@ -3310,7 +3329,13 @@ impl Simulator {
                         rise,
                         precision_diff,
                     ),
-                    _ => compiler.compile_cont_assign(&ca.lhs, &ca.rhs, dst_id, width, comp_delay),
+                    _ => compiler.compile_cont_assign(
+                        &ca.lhs,
+                        &ca.rhs,
+                        dst_id,
+                        width,
+                        Some(comp_delay),
+                    ),
                 };
                 if compiled {
                     CombItem::CompiledContAssign {
@@ -3324,9 +3349,15 @@ impl Simulator {
                         delay: explicit_delay,
                         delay_target: delay_target.map(Box::new),
                         delay_exprs: cont_delay_exprs,
+                        hdl_delay,
                     }
                 }
-            } else if has_transition_delay || packed_array_copy || annotatable_path || annotatable_vector_input {
+            } else if has_transition_delay
+                || zero_delay
+                || packed_array_copy
+                || annotatable_path
+                || annotatable_vector_input
+            {
                 let cont_delay_exprs = ca.take_delay_exprs();
                 CombItem::ContAssign {
                     lhs: Box::new(ca.lhs),
@@ -3334,6 +3365,7 @@ impl Simulator {
                     delay: explicit_delay,
                     delay_target: delay_target.map(Box::new),
                     delay_exprs: cont_delay_exprs,
+                    hdl_delay,
                 }
             } else if let Some(op) = fused {
                 CombItem::FusedGate { op }
@@ -3354,7 +3386,7 @@ impl Simulator {
                 let dst_id = wids[0];
                 let width = self.signal_widths[dst_id];
                 let mut compiler = new_compiler();
-                if compiler.compile_cont_assign(&ca.lhs, &ca.rhs, dst_id, width, 0) {
+                if compiler.compile_cont_assign(&ca.lhs, &ca.rhs, dst_id, width, None) {
                     CombItem::CompiledContAssign {
                         compiled: compiler.finish(),
                     }
@@ -3393,6 +3425,7 @@ impl Simulator {
                             delay: 0,
                             delay_target: None,
                             delay_exprs: None,
+                            hdl_delay: false,
                         }
                     }
                 }
@@ -3486,6 +3519,7 @@ impl Simulator {
                             delay: 0,
                             delay_target: None,
                             delay_exprs: None,
+                            hdl_delay: false,
                         }
                     }
                 }
@@ -3496,6 +3530,7 @@ impl Simulator {
                     delay: 0,
                     delay_target: None,
                     delay_exprs: None,
+                    hdl_delay: false,
                 }
             };
 

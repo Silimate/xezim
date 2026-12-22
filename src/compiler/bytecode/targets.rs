@@ -3327,24 +3327,25 @@ impl<'a> BytecodeCompiler<'a> {
     /// Compile a continuous assign: evaluate RHS, write to pre-resolved LHS.
     /// Returns true if compiled successfully.
     ///
-    /// `delay > 0` compiles a pure explicit-`#N` whole-net assignment to a
+    /// `Some(delay)` compiles a pure explicit-`#N` whole-net assignment to a
     /// `BlockingAssignDelayed` store, whose runtime handler schedules the
     /// write through the delayed-update scheduler instead of committing
-    /// immediately. The RHS is compiled exactly as for the immediate form:
-    /// the real<->int normalization and the glitch/termination comparison all
-    /// happen at schedule time against `signal_table`.
+    /// immediately; `Some(0)` is an explicit zero delay (§4.9.1). The RHS is
+    /// compiled exactly as for the immediate form: the real<->int
+    /// normalization and the glitch/termination comparison all happen at
+    /// schedule time against `signal_table`.
     pub fn compile_cont_assign(
         &mut self,
         lhs: &Expression,
         rhs: &Expression,
         dst_id: usize,
         width: u32,
-        delay: u64,
+        delay: Option<u64>,
     ) -> bool {
         let Some(val_reg) = self.compile_cont_assign_rhs(lhs, rhs, dst_id, width) else {
             return false;
         };
-        if delay > 0 {
+        if let Some(delay) = delay {
             self.emit(Insn::BlockingAssignDelayed(BlockingAssignDelayedData::boxed(
                 as_sig_id(dst_id),
                 val_reg,

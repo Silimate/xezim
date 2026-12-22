@@ -10,6 +10,19 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* A continuous assignment, net declaration assignment or primitive whose
+  delay is zero updates its target late in the Active region, after the
+  Active work already queued at that time and before `#0` continuations
+  and nonblocking assignments (§4.4.2.2, §4.9.1, §10.3.3): `#(0, 0)`, a
+  run-time delay that is 0 when the right-hand side changes
+  (`assign #(d) y = x;` with `d` 0.0), and, with the matching xezim-core
+  change, `#0`, a parameter that is 0, `wire #0` and `buf #0`. A process
+  the source's edge wakes reads the old value of a `#0` copy of a clock,
+  so a flop clocked by the copy samples what the source's flops just
+  wrote, as on Icarus and Verilator. Each hop of a `#0` chain is a round
+  of its own, and a pulse that ends before the round cancels its update.
+  A constant zero delay used to update the target at once, and a run-time
+  one with the other Active-region updates.
 * A bare immediate assertion in a compiled block counts in its instance's
   `assertion_instances` entry again (§16.14.3). Upstream's `AssertImm`
   lowering tallied only the summed `assertions` entry.

@@ -883,6 +883,7 @@ impl Simulator {
                 delay: explicit_delay,
                 delay_target,
                 delay_exprs,
+                hdl_delay,
             } => {
                 if let Some(c) = entry.cold.cov {
                     self.cov_count(c);
@@ -951,6 +952,7 @@ impl Simulator {
                 // evaluate `f(args)` ONCE and scatter its result across every leaf signal,
                 // rather than re-running `f` N times inside per-member drivers.
                 if *explicit_delay == 0
+                    && !*hdl_delay
                     && delay_exprs.is_none()
                     && matches!(rhs.kind, ExprKind::Call(_))
                     && entry.cold.write_signal_ids.len() >= 2
@@ -996,6 +998,7 @@ impl Simulator {
                 // there is no delay — a delayed assign must stay on the
                 // collapse path (which is what it did before).
                 if *explicit_delay == 0
+                    && !*hdl_delay
                     && delay_exprs.is_none()
                     && packed_pattern.is_none()
                     && matches!(rvalue_unpacked.kind, ExprKind::AssignmentPattern(_))
@@ -1012,6 +1015,7 @@ impl Simulator {
                 };
                 if rhs_is_call
                     && *explicit_delay == 0
+                    && !*hdl_delay
                     && delay_exprs.is_none()
                     && self.pending_ret_collection.is_some()
                     && self.assign_pending_ret_collection(lhs)
@@ -1068,7 +1072,7 @@ impl Simulator {
                     let value = self.fit_value_to_signal(id, &val);
                     self.schedule_sdf_interconnect_bits(id, value);
                 } else if !initialize_sdf_input
-                    && (runtime.is_some() || delay > 0
+                    && (runtime.is_some() || delay > 0 || *hdl_delay
                         || delay_target.is_some_and(|t| t.select_delays.is_some())
                         || lhs_id.is_some_and(|id| {
                             self.gate_fall_delay_by_id.contains_key(&id)
@@ -1090,7 +1094,7 @@ impl Simulator {
                         if self.signal_table[id] != val {
                             if !self.delayed_update_pending_is(id, &val) {
                                 self.schedule_delayed_transition(id, val, delay, delay_target,
-                                    runtime.map(|[_, fall, off]| (fall, off)));
+                                    runtime.map(|[_, fall, off]| (fall, off)), *hdl_delay);
                             }
                         } else {
                             self.cancel_delayed(id);
@@ -1102,6 +1106,7 @@ impl Simulator {
                             delay,
                             delay_target,
                             runtime.map(|[_, fall, off]| (fall, off)),
+                            *hdl_delay,
                         );
                     }
                 } else if let Some(id) = lhs_id {
@@ -1185,10 +1190,11 @@ impl Simulator {
         rise: u64,
         target: Option<DelayTarget>,
         runtime: Option<(Option<u64>, Option<u64>)>,
+        hdl: bool,
     ) {
         match &lhs.kind {
             ExprKind::Paren(inner) => {
-                self.schedule_delayed_cont_lhs(inner, value, rise, target, runtime);
+                self.schedule_delayed_cont_lhs(inner, value, rise, target, runtime, hdl);
                 return;
             }
             ExprKind::Concatenation(parts) => {
@@ -1197,7 +1203,7 @@ impl Simulator {
                     let width = self.infer_lhs_width(part) as usize;
                     if width != 0 {
                         let bits = value.range_select(low + width - 1, low);
-                        self.schedule_delayed_cont_lhs(part, &bits, rise, None, runtime);
+                        self.schedule_delayed_cont_lhs(part, &bits, rise, None, runtime, hdl);
                         low += width;
                     }
                 }
@@ -1245,13 +1251,13 @@ impl Simulator {
             } else {
                 rise
             };
-            self.schedule_delayed_slice(id, lo, width, &value, delay);
+            self.schedule_delayed_slice(id, lo, width, &value, delay, hdl);
         } else if let Some(id) = self.get_lhs_signal_id(lhs) {
             let value = self.fit_value_to_signal(id, value);
             if self.signal_table[id] == value {
                 self.cancel_delayed(id);
             } else if !self.delayed_update_pending_is(id, &value) {
-                self.schedule_delayed_transition(id, value, rise, target, runtime);
+                self.schedule_delayed_transition(id, value, rise, target, runtime, hdl);
             }
         }
     }
@@ -1287,7 +1293,7 @@ impl Simulator {
             if self.signal_table[dst] == val {
                 self.cancel_delayed(dst);
             } else if !self.delayed_update_pending_is(dst, &val) {
-                self.schedule_delayed_transition(dst, val, rise, None, None);
+                self.schedule_delayed_transition(dst, val, rise, None, None, false);
             }
             k += 1;
         }

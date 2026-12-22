@@ -303,6 +303,15 @@ impl Simulator {
     /// commercial consensus: an NBA posted before
     /// a `#0` is visible after it in the same time slot.
     pub(super) fn promote_inactive_to_active(&mut self) -> bool {
+        // §4.4.2.2, §4.9.1: the updates explicit zero delays hold run last in
+        // the Active region, before a `#0` continuation resumes. Processes
+        // they queue for this time come first too: say there is Active work.
+        if self.delayed_updates.has_late() {
+            self.drain_late_updates();
+            if self.active_work_queued_now() {
+                return true;
+            }
+        }
         if self.inactive_queue.is_empty() {
             return false;
         }
@@ -349,7 +358,21 @@ impl Simulator {
         // edge-block/continuation writes (save/restore for nesting).
         let __prev_edge_cont = self.in_edge_cont;
         self.in_edge_cont = true;
-        while !self.inactive_queue.is_empty() && fuel > 0 {
+        loop {
+            // §4.4.2.2, §4.9.1: the updates explicit zero delays hold run
+            // last in the Active region, before a `#0` continuation resumes,
+            // each round's fan-out and the processes it wakes included.
+            // Processes they queue for this time are Active work as well: the
+            // caller runs them first.
+            if self.delayed_updates.has_late()
+                && (self.drain_late_updates() || self.delayed_updates.has_late())
+                && self.active_work_queued_now()
+            {
+                break;
+            }
+            if self.inactive_queue.is_empty() || fuel == 0 {
+                break;
+            }
             fuel -= 1;
             let moved = std::mem::take(&mut self.inactive_queue);
             for (pid, cont) in moved {
@@ -410,8 +433,15 @@ impl Simulator {
     /// its own stack) and a run with imported DPI tasks parked on their own
     /// stacks leave it to their loops: running those processes here nested
     /// them inside the waiting activation.
-    fn active_pre_nba_allowed(&self) -> bool {
+    pub(super) fn active_pre_nba_allowed(&self) -> bool {
         self.stmts_depth == 0 && self.dpi_tasks.is_empty()
+    }
+
+    /// Processes queued for this time that `drain_active_pre_nba` runs.
+    pub(super) fn active_work_queued_now(&self) -> bool {
+        self.active_pre_nba_allowed()
+            && !self.zero_delay_defer_pending
+            && self.event_queue.next_time() == Some(self.time)
     }
 
     /// §4.5: the Active and Inactive regions alternate until both are empty,
@@ -427,7 +457,11 @@ impl Simulator {
             self.drain_active_pre_nba();
             self.drain_inactive_pre_nba();
             fuel -= 1;
-            if fuel == 0 || self.finished || self.event_queue.next_time() != Some(self.time) {
+            if fuel == 0
+                || self.finished
+                || (self.event_queue.next_time() != Some(self.time)
+                    && !self.delayed_updates.has_late())
+            {
                 break;
             }
         }
@@ -491,6 +525,7 @@ impl Simulator {
                 && self.pending_nba_triggers.is_empty()
                 && self.pending_nba_instance_triggers.is_empty()
                 && self.inactive_queue.is_empty()
+                && !self.delayed_updates.has_late()
             {
                 break;
             }
@@ -529,6 +564,7 @@ impl Simulator {
                 && self.packed_wide_nba.is_empty()
                 && self.pending_nba_triggers.is_empty()
                 && self.pending_nba_instance_triggers.is_empty()
+                && !self.delayed_updates.has_late()
             {
                 break;
             }
@@ -886,6 +922,7 @@ impl Simulator {
         for (p, c) in inact {
             self.event_queue.schedule(ft, p, c);
         }
+        self.delayed_updates.defer_late(ft);
         // #t0-comb-defer: the abandoned slot's unrun starts are re-dated to
         // `ft` — they are no longer time-0 starts, so reopen the deferred
         // drain (a stuck counter would hold every cont-assign propagation

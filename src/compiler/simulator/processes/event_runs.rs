@@ -364,6 +364,9 @@ impl Simulator {
             // time without applying NBAs yet. Settle first so they observe
             // completed active-region (cont-assign) state.
             vpi_fired |= self.drain_active_delayed_updates();
+            // §4.4.2.2, §4.9.1: the updates explicit zero delays hold, which
+            // run last in the Active region, before `#0` continuations.
+            self.drain_late_updates();
             if self.promote_inactive_to_active() && self.event_queue.next_time() == Some(self.time)
             {
                 if self.dirty_any {

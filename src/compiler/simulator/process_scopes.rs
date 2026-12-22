@@ -5938,33 +5938,101 @@ impl Simulator {
         let was_no_writer = std::mem::replace(&mut self.edge_exec_no_writer, true);
         let mut applied = false;
         let mut from = 0;
-        while let Some((_, id, mut val, mask)) =
-            self.delayed_updates.take_due(&mut from, self.time)
-        {
-            if let Some(mask) = mask {
-                // Merge at maturity, not when the driver first schedules.
-                // Other bits may have changed in the intervening time.
-                for bit in 0..val.width as usize {
-                    if mask.get_bit_code(bit) != 1 {
-                        val.set_bit_code(bit, self.signal_table[id].get_bit_code(bit));
-                    }
-                }
-            }
-            // The committed value carries the TARGET's signedness — a
-            // delayed NBA of a signed 32-bit literal into a plain
-            // `reg [3:0]` must not read back signed (-7 for 4'b1001).
-            val.is_signed = self.signal_signed[id];
-            if self.signal_table[id] != val {
-                write_sig!(self, id, val);
-                self.mark_dirty_id(id);
-                self.table_modified = true;
-                applied = true;
-            }
+        while let Some((_, id, val, mask)) = self.delayed_updates.take_due(&mut from, self.time) {
+            applied |= self.commit_delayed_update(id, val, mask);
         }
         if self.delayed_updates.is_empty() {
             self.delayed_slice_chains = false;
         }
         self.edge_exec_no_writer = was_no_writer;
+        applied
+    }
+
+    /// Write one matured delayed update; returns whether the signal changed.
+    fn commit_delayed_update(&mut self, id: usize, mut val: Value, mask: Option<Value>) -> bool {
+        if let Some(mask) = mask {
+            // Merge at maturity, not when the driver first schedules.
+            // Other bits may have changed in the intervening time.
+            for bit in 0..val.width as usize {
+                if mask.get_bit_code(bit) != 1 {
+                    val.set_bit_code(bit, self.signal_table[id].get_bit_code(bit));
+                }
+            }
+        }
+        // The committed value carries the TARGET's signedness — a
+        // delayed NBA of a signed 32-bit literal into a plain
+        // `reg [3:0]` must not read back signed (-7 for 4'b1001).
+        val.is_signed = self.signal_signed[id];
+        if self.signal_table[id] == val {
+            return false;
+        }
+        write_sig!(self, id, val);
+        self.mark_dirty_id(id);
+        self.table_modified = true;
+        true
+    }
+
+    /// §4.4.2.2, §4.9.1: one round of the updates explicit zero delays hold
+    /// (`assign #0`, a run-time delay that is 0 now). The Active region's
+    /// events run in any order; these run last, so a process the source's
+    /// edge wakes reads its operands before a zero-delay copy of the source
+    /// moves. The round first finishes the Active work already there:
+    /// settling, due updates and edges, until their writes are done, so a
+    /// pulse that ends there cancels its update. Processes queued for this
+    /// time come first as well: the caller runs them and calls again. The
+    /// round then commits its updates together, and runs their fan-out and
+    /// the processes their edges wake. An update that fan-out schedules
+    /// waits for the next round. Returns whether an update was applied.
+    #[inline(never)]
+    pub(super) fn apply_late_updates(&mut self) -> bool {
+        if !self.delayed_updates.has_late() || self.finished {
+            return false;
+        }
+        let mut fuel = 1000u32;
+        loop {
+            if self.dirty_any {
+                self.settle_combinatorial();
+            }
+            self.apply_due_delayed_now();
+            self.check_edges();
+            fuel -= 1;
+            if !self.dirty_any || fuel == 0 || self.finished {
+                break;
+            }
+        }
+        if self.finished || !self.delayed_updates.has_late() || self.active_work_queued_now() {
+            return false;
+        }
+        let was_in_edge_cont = std::mem::replace(&mut self.in_edge_cont, true);
+        let was_no_writer = std::mem::replace(&mut self.edge_exec_no_writer, true);
+        let mut applied = false;
+        while let Some((_, id, val, mask)) = self.delayed_updates.take_late() {
+            applied |= self.commit_delayed_update(id, val, mask);
+        }
+        if self.delayed_updates.is_empty() {
+            self.delayed_slice_chains = false;
+        }
+        self.edge_exec_no_writer = was_no_writer;
+        if applied {
+            self.dirty_any = true;
+            self.settle_combinatorial();
+            self.apply_due_delayed_now();
+            self.drain_edge_exec_rescan();
+        }
+        self.in_edge_cont = was_in_edge_cont;
+        applied
+    }
+
+    /// Late-update rounds (see `apply_late_updates`) until none is left, or
+    /// processes queued for this time have to run first. Returns whether an
+    /// update was applied.
+    pub(super) fn drain_late_updates(&mut self) -> bool {
+        let mut applied = false;
+        let mut fuel = 1000u32;
+        while fuel > 0 && self.apply_late_updates() {
+            applied = true;
+            fuel -= 1;
+        }
         applied
     }
 
@@ -6083,7 +6151,25 @@ impl Simulator {
 
     /// Schedule a delayed signal update with an explicit delay (inertial delay model).
     pub(super) fn schedule_delayed_with_delay(&mut self, id: usize, val: Value, delay: u64) {
-        self.schedule_delayed_transition(id, val, delay, None, None);
+        self.schedule_delayed_transition(id, val, delay, None, None, false);
+    }
+
+    /// Queue a delayed update due `delay` ticks from now. §4.4.2.2, §4.9.1: a
+    /// zero delay the source gives (`hdl`: `assign #0`, a run-time delay that
+    /// is 0 now) commits late in the Active region; one that only an
+    /// annotation or a module path makes zero commits with the other due
+    /// updates.
+    fn push_delayed_update(
+        &mut self,
+        e: super::delayed_queue::DelayedEntry,
+        delay: u64,
+        hdl: bool,
+    ) {
+        if hdl && delay == 0 {
+            self.delayed_updates.push_late(e);
+        } else {
+            self.delayed_updates.push(e);
+        }
     }
 
     /// §10.3.3 / §28.16: the delay of a change from `old` to `new` with the
@@ -6140,6 +6226,7 @@ impl Simulator {
         delay: u64,
         delay_target: Option<DelayTarget>,
         runtime: Option<(Option<u64>, Option<u64>)>,
+        hdl: bool,
     ) {
         // §30.4 path-delayed net: the module paths pick the delay.
         if let Some(k) = self.module_paths.as_ref().and_then(|mp| mp.table_of(id)) {
@@ -6182,7 +6269,7 @@ impl Simulator {
         let target_time = self.time + delay;
         // Inertial delay: remove any pending update for this signal
         self.delayed_updates.cancel(id);
-        self.delayed_updates.push((target_time, id, val, None));
+        self.push_delayed_update((target_time, id, val, None), delay, hdl);
     }
 
     /// Schedule a delayed update to a SLICE of `id`, composing against the
@@ -6209,6 +6296,7 @@ impl Simulator {
         sel_w: u32,
         sel_val: &Value,
         delay: u64,
+        hdl: bool,
     ) {
         let target = self.time + delay;
         let first = self.delayed_updates.first_of(id);
@@ -6234,7 +6322,15 @@ impl Simulator {
                 }
             };
             if !merges {
-                self.schedule_delayed_slice_chain(id, lo as usize, sel_w as usize, sel_val, target);
+                let late = hdl && delay == 0;
+                self.schedule_delayed_slice_chain(
+                    id,
+                    lo as usize,
+                    sel_w as usize,
+                    sel_val,
+                    target,
+                    late,
+                );
                 return;
             }
         }
@@ -6268,7 +6364,7 @@ impl Simulator {
         if merged == self.signal_table[id] {
             self.cancel_delayed(id);
         } else {
-            self.schedule_delayed_with_delay(id, merged, delay);
+            self.schedule_delayed_transition(id, merged, delay, None, None, hdl);
             if !self.module_paths.as_ref().is_some_and(|mp| mp.table_of(id).is_some()) {
                 // Scheduling left `id` exactly one pending update.
                 if let Some(k) = self.delayed_updates.first_of(id) {
@@ -6294,6 +6390,7 @@ impl Simulator {
         sel_w: usize,
         sel_val: &Value,
         target: u64,
+        late: bool,
     ) {
         let mut chain: Vec<(u64, usize)> = self
             .delayed_updates
@@ -6343,7 +6440,12 @@ impl Simulator {
             for bit in lo..lo + sel_w {
                 mask.set_bit_code(bit, 1);
             }
-            self.delayed_updates.push((target, id, base, Some(mask)));
+            let e = (target, id, base, Some(mask));
+            if late {
+                self.delayed_updates.push_late(e);
+            } else {
+                self.delayed_updates.push(e);
+            }
             chain.sort_unstable();
         }
         let mut prev = current;

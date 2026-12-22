@@ -1923,6 +1923,7 @@ impl Simulator {
                 value,
                 reads: (!e.has_unresolved_reads).then(|| e.read_signal_ids.clone()),
                 epochs: e.read_epochs.clone(),
+                own: None,
             };
             self.remove_active_force_expr(name);
             return (piece, first, value);
@@ -1941,6 +1942,7 @@ impl Simulator {
             value: cur,
             reads: Some(Vec::new()),
             epochs: Vec::new(),
+            own: None,
         };
         ((lit, w, None), 0, value)
     }
@@ -1959,20 +1961,48 @@ impl Simulator {
             value,
             reads,
             epochs,
+            own: None,
         }
     }
 
-    /// Whether `c` is still the value of its piece: nothing it reads
-    /// changed. A piece that reads more than signals is taken as changed
-    /// on a refresh for a change of the force's inputs (`inputs`) only.
-    fn piece_current(&self, c: &PieceValue, inputs: bool) -> bool {
+    /// Whether `c` is still the value of its piece of the part force of
+    /// `id`: nothing it reads changed. Of `id` itself, only the bits it
+    /// reads count (`PieceValue::own`). A piece that reads more than
+    /// signals is taken as changed on a refresh for a change of the force's
+    /// inputs (`inputs`) only.
+    fn piece_current(&self, id: usize, c: &PieceValue, inputs: bool) -> bool {
         match &c.reads {
             None => !inputs,
-            Some(ids) => ids
-                .iter()
-                .zip(&c.epochs)
-                .all(|(&r, &e)| self.active_force_signal_epochs.get(r).copied().unwrap_or(0) == e),
+            Some(ids) => {
+                ids.iter().zip(&c.epochs).all(|(&r, &e)| {
+                    (r == id && c.own.is_some())
+                        || self.active_force_signal_epochs.get(r).copied().unwrap_or(0) == e
+                }) && c.own.as_ref().is_none_or(|o| self.own_bits_same(id, o))
+            }
         }
+    }
+
+    /// The codes of the bits `ranges` of signal `id` (see `OwnRead`).
+    fn own_bits_now(&self, id: usize, ranges: &[(u32, u32)]) -> Vec<u8> {
+        let v = &self.signal_table[id];
+        Self::own_bit_indices(ranges, v.width)
+            .map(|b| v.get_bit_code(b))
+            .collect()
+    }
+
+    /// Whether the bits `o` reads of signal `id` are those it last read.
+    fn own_bits_same(&self, id: usize, o: &OwnRead) -> bool {
+        let v = &self.signal_table[id];
+        let mut seen = o.seen.iter();
+        Self::own_bit_indices(&o.ranges, v.width).all(|b| seen.next() == Some(&v.get_bit_code(b)))
+            && seen.next().is_none()
+    }
+
+    /// The bit positions of `ranges` below `width`.
+    fn own_bit_indices(ranges: &[(u32, u32)], width: u32) -> impl Iterator<Item = usize> + '_ {
+        ranges
+            .iter()
+            .flat_map(move |&(lo, n)| lo.min(width) as usize..(lo + n).min(width) as usize)
     }
 
     /// §10.6.2 `release` of a net bit/part-select: those bits return to the
@@ -2177,24 +2207,45 @@ impl Simulator {
         let stored = pf.stored.clone();
         let before = self.signal_table[id].clone();
         let mut vals: Vec<Option<Value>> = vec![None; pieces.len()];
+        let mut own: Vec<Option<OwnRead>> = vec![None; pieces.len()];
         let mut fresh: Vec<usize> = Vec::new();
-        for (pi, _) in bits.iter().flatten() {
-            if vals[*pi].is_some() {
+        for &(pi, _) in bits.iter().flatten() {
+            if vals[pi].is_some() {
                 continue;
             }
-            if let Some(v) = self
+            let kept = self
                 .partial_forces
                 .get(&id)
-                .and_then(|pf| pf.values.get(*pi))
-                .and_then(Option::as_ref)
-                .filter(|c| self.piece_current(c, inputs))
-                .map(|c| c.value.clone())
-            {
-                vals[*pi] = Some(v);
+                .and_then(|pf| pf.values.get(pi))
+                .and_then(Option::as_ref);
+            let current = kept
+                .filter(|c| self.piece_current(id, c, inputs))
+                .map(|c| c.value.clone());
+            // A piece the statement took (`force_partial_slice`'s `now`)
+            // or one split off a whole force has no `own` yet: it read the
+            // bits as they are now, unless it is evaluated again below.
+            let found = kept.map(|c| {
+                c.own
+                    .clone()
+                    .ok_or(c.reads.as_ref().is_none_or(|r| r.contains(&id)))
+            });
+            own[pi] = match found {
+                Some(Ok(o)) => Some(o),
+                Some(Err(false)) => None,
+                _ => self.piece_own_read(id, &pieces[pi]).map(|mut o| {
+                    o.seen = self.own_bits_now(id, &o.ranges);
+                    o
+                }),
+            };
+            if let Some(v) = current {
+                vals[pi] = Some(v);
                 continue;
             }
-            vals[*pi] = Some(self.eval_force_piece(&pieces[*pi]));
-            fresh.push(*pi);
+            if let Some(o) = own[pi].as_mut() {
+                o.seen = self.own_bits_now(id, &o.ranges);
+            }
+            vals[pi] = Some(self.eval_force_piece(&pieces[pi]));
+            fresh.push(pi);
         }
         self.forced_signals.remove(&id);
         self.ctl_note_external_write(id);
@@ -2229,14 +2280,14 @@ impl Simulator {
             self.assign_value(base, &merged);
         }
         if merged != before {
-            self.settle_self_reading_pieces(id, base, &pieces, &bits, &mut vals);
+            self.settle_self_reading_pieces(id, base, &pieces, &bits, &mut vals, &mut own);
         }
         // A gate driving the net must see the override (see the whole-net
         // force path).
         self.ctl_note_deposit(base);
         let stored = self.signal_table[id].clone();
         self.forced_signals.insert(id, stored);
-        self.keep_piece_values(id, &pieces, vals, &fresh);
+        self.keep_piece_values(id, &pieces, vals, own, &fresh);
     }
 
     /// The value of the forcing-expression piece `(rv, w, hint)`, resolved
@@ -2289,13 +2340,13 @@ impl Simulator {
     /// §10.6.2: a forcing expression is evaluated again whenever one of its
     /// operands changes, also when that operand is another bit of the signal
     /// it forces (`force w[0] = w[1];`), which the refresh's own store just
-    /// changed. The pieces of `id` that read `id` run again after the store,
-    /// and their bits are stored again, until no piece changes: at most once
-    /// per forced bit and once more, which settles any chain of such pieces;
-    /// a loop (`force w[0] = ~w[0];`) stops there. The other pieces keep their
-    /// value. A piece that names `id` in an argument of a function it calls
-    /// runs that call once more per change; one that reads `id` only inside
-    /// the function is not seen here.
+    /// changed. A piece runs again after the store when the bits it reads of
+    /// `id` (`own`) differ from those it last read, and the forced bits are
+    /// stored again, until no piece changes: at most once per forced bit and
+    /// once more, which settles any chain of such pieces; a loop (`force
+    /// w[0] = ~w[0];`) stops there. The other pieces keep their value. A
+    /// piece that reads `id` only inside a function it calls, not in an
+    /// argument, is not seen here.
     fn settle_self_reading_pieces(
         &mut self,
         id: usize,
@@ -2303,17 +2354,24 @@ impl Simulator {
         pieces: &[(Expression, u32, Option<String>)],
         bits: &[Option<(usize, u32)>],
         vals: &mut [Option<Value>],
+        own: &mut [Option<OwnRead>],
     ) {
-        let mut own: Vec<usize> = bits.iter().flatten().map(|(pi, _)| *pi).collect();
-        own.sort_unstable();
-        own.dedup();
-        own.retain(|&pi| self.piece_reads_signal(id, pi, &pieces[pi]));
-        if own.is_empty() {
+        let reading: Vec<usize> = (0..pieces.len())
+            .filter(|&pi| vals[pi].is_some() && own[pi].is_some())
+            .collect();
+        if reading.is_empty() {
             return;
         }
         for _ in 0..=bits.iter().flatten().count() {
             let mut changed = false;
-            for &pi in &own {
+            for &pi in &reading {
+                let Some(o) = own[pi].as_mut() else {
+                    continue;
+                };
+                if self.own_bits_same(id, o) {
+                    continue;
+                }
+                o.seen = self.own_bits_now(id, &o.ranges);
                 let v = self.eval_force_piece(&pieces[pi]);
                 if vals[pi].as_ref() != Some(&v) {
                     vals[pi] = Some(v);
@@ -2332,40 +2390,116 @@ impl Simulator {
         }
     }
 
-    /// Whether piece `pi` of the part force of `id` reads `id`: from the
-    /// reads its kept value records, or else from its expression.
-    fn piece_reads_signal(
+    /// The bits piece `piece` of the part force of `id` reads of `id`, if
+    /// it reads `id` (see `OwnRead`): a constant select of it reads the bits
+    /// selected; a bare name, a select with another index, or a read that
+    /// does not resolve reads all of it.
+    fn piece_own_read(
         &mut self,
         id: usize,
-        pi: usize,
         piece: &(Expression, u32, Option<String>),
-    ) -> bool {
-        let kept = self
-            .partial_forces
-            .get(&id)
-            .and_then(|pf| pf.values.get(pi))
-            .and_then(Option::as_ref)
-            .and_then(|c| c.reads.as_ref())
-            .map(|r| r.contains(&id));
-        if let Some(reads) = kept {
-            return reads;
-        }
+    ) -> Option<OwnRead> {
         let saved = self.name_resolve_hint.borrow().clone();
         *self.name_resolve_hint.borrow_mut() = piece.2.clone();
         let (ids, _) = self.resolve_override_reads(&piece.0);
+        let ranges = ids.contains(&id).then(|| {
+            let mut ranges = Vec::new();
+            if !self.own_read_ranges(id, &piece.0, &mut ranges) {
+                ranges = vec![(0, self.signal_table[id].width)];
+            }
+            ranges
+        });
         *self.name_resolve_hint.borrow_mut() = saved;
-        ids.contains(&id)
+        ranges.map(|ranges| OwnRead {
+            ranges,
+            seen: Vec::new(),
+        })
+    }
+
+    /// Add to `ranges` the bits of `id` that `e` reads in constant selects
+    /// (`w[1]`, `w[2:0]`, `s.f[1]`, `m[1][2]`); false when it reads `id`
+    /// otherwise, which reads all of it.
+    fn own_read_ranges(&mut self, id: usize, e: &Expression, ranges: &mut Vec<(u32, u32)>) -> bool {
+        match &e.kind {
+            ExprKind::Number(_) | ExprKind::StringLiteral(_) => true,
+            ExprKind::Ident(_)
+            | ExprKind::Index { .. }
+            | ExprKind::RangeSelect { .. }
+            | ExprKind::MemberAccess { .. } => {
+                if Self::literal_select_chain(e)
+                    && let Some((sid, _, lo, w)) = self.force_select_range(e)
+                {
+                    if sid == id {
+                        ranges.push((lo, w));
+                    }
+                    return true;
+                }
+                let (ids, unresolved) = self.resolve_override_reads(e);
+                !unresolved && !ids.contains(&id)
+            }
+            ExprKind::Paren(x) | ExprKind::Unary { operand: x, .. } => {
+                self.own_read_ranges(id, x, ranges)
+            }
+            ExprKind::Binary { left, right, .. } => {
+                self.own_read_ranges_all(id, [&**left, &**right], ranges)
+            }
+            ExprKind::Conditional {
+                condition,
+                then_expr,
+                else_expr,
+            } => self.own_read_ranges_all(id, [&**condition, &**then_expr, &**else_expr], ranges),
+            ExprKind::Concatenation(xs) => self.own_read_ranges_all(id, xs, ranges),
+            ExprKind::Replication { count, exprs } => {
+                self.own_read_ranges_all(id, std::iter::once(&**count).chain(exprs), ranges)
+            }
+            ExprKind::Call { args, .. } | ExprKind::SystemCall { args, .. } => {
+                self.own_read_ranges_all(id, args, ranges)
+            }
+            _ => {
+                let (ids, unresolved) = self.resolve_override_reads(e);
+                !unresolved && !ids.contains(&id)
+            }
+        }
+    }
+
+    /// `own_read_ranges` of each of `xs`.
+    fn own_read_ranges_all<'e>(
+        &mut self,
+        id: usize,
+        xs: impl IntoIterator<Item = &'e Expression>,
+        ranges: &mut Vec<(u32, u32)>,
+    ) -> bool {
+        xs.into_iter().all(|x| self.own_read_ranges(id, x, ranges))
+    }
+
+    /// Whether `e` is a name with selects, members and parentheses whose
+    /// every index is a literal.
+    fn literal_select_chain(e: &Expression) -> bool {
+        let lit = |x: &Expression| matches!(x.kind, ExprKind::Number(_));
+        let mut cur = e;
+        loop {
+            cur = match &cur.kind {
+                ExprKind::Index { expr, index } if lit(index) => expr,
+                ExprKind::RangeSelect {
+                    expr, left, right, ..
+                } if lit(left) && lit(right) => expr,
+                ExprKind::MemberAccess { expr, .. } | ExprKind::Paren(expr) => expr,
+                ExprKind::Ident(h) => return h.path.iter().all(|s| s.selects.iter().all(lit)),
+                _ => return false,
+            };
+        }
     }
 
     /// After a refresh of the part force of `id`: keep the value each piece
-    /// took (`vals`), and the epochs, after the force's own store, of what
-    /// it reads. A piece evaluated now (`fresh`) without a kept value finds
-    /// what it reads first.
+    /// took (`vals`), the bits it read of `id` (`own`), and the epochs,
+    /// after the force's own store, of what it reads. A piece evaluated now
+    /// (`fresh`) without a kept value finds what it reads first.
     fn keep_piece_values(
         &mut self,
         id: usize,
         pieces: &[(Expression, u32, Option<String>)],
         mut vals: Vec<Option<Value>>,
+        mut own: Vec<Option<OwnRead>>,
         fresh: &[usize],
     ) {
         let mut found: Vec<(usize, PieceValue)> = Vec::new();
@@ -2383,8 +2517,9 @@ impl Simulator {
             };
             let saved = self.name_resolve_hint.borrow().clone();
             *self.name_resolve_hint.borrow_mut() = pieces[pi].2.clone();
-            let pv = self.piece_value_now(&pieces[pi].0, v);
+            let mut pv = self.piece_value_now(&pieces[pi].0, v);
             *self.name_resolve_hint.borrow_mut() = saved;
+            pv.own = own[pi].take();
             found.push((pi, pv));
         }
         let epochs = std::mem::take(&mut self.active_force_signal_epochs);
@@ -2393,6 +2528,7 @@ impl Simulator {
             for (pi, v) in vals.into_iter().enumerate() {
                 if let (Some(v), Some(Some(c))) = (v, pf.values.get_mut(pi)) {
                     c.value = v;
+                    c.own = own[pi].take();
                 }
             }
             for (pi, pv) in found {

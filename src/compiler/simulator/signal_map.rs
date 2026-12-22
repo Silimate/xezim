@@ -258,12 +258,24 @@ pub(super) struct PartialForce {
 /// The value of a `PartialForce` piece, in the piece's width, with the
 /// signals it reads and their `active_force_signal_epochs` when it was
 /// taken. `reads` is `None` when the piece reads more than signals: a
-/// refresh for a change of the force's inputs evaluates it again.
+/// refresh for a change of the force's inputs evaluates it again. `own`:
+/// the bits it reads of the signal it forces, which stand in for that
+/// signal's epoch.
 #[derive(Clone)]
 pub(super) struct PieceValue {
     pub(super) value: Value,
     pub(super) reads: Option<Vec<usize>>,
     pub(super) epochs: Vec<u64>,
+    pub(super) own: Option<OwnRead>,
+}
+
+/// The bits a `PartialForce` piece reads of the signal it forces, as
+/// physical `(lo, width)` ranges, and their codes when it was last
+/// evaluated (`seen`, empty before that).
+#[derive(Clone)]
+pub(super) struct OwnRead {
+    pub(super) ranges: Vec<(u32, u32)>,
+    pub(super) seen: Vec<u8>,
 }
 
 impl PartialForce {

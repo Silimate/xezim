@@ -124,3 +124,5 @@ mod packed_local_chain_stores;
 mod packed_local_element_stores;
 #[path = "perf/two_state_results_and_arrays.rs"]
 mod two_state_results_and_arrays;
+#[path = "perf/local_array_element_kinds.rs"]
+mod local_array_element_kinds;

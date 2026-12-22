@@ -1842,3 +1842,78 @@ endmodule
         ],
     );
 }
+
+/// §10.6.2: a forcing expression is evaluated again whenever an operand
+/// changes, also when the operand is another bit of the signal it forces:
+/// `force w[0] = w[1];` on a net, a variable, an `always_comb` variable and
+/// a flop, a second piece that reads the first's bit (`force w[2] =
+/// ~w[0];`) and a release of the first. Each settles on the signal's new
+/// value. A piece that does not read its signal runs its call no more often
+/// (T|10 to T|13), and one that reads its own bit (`force z[0] = ~z[0];`)
+/// stops. Values from the LRM: Icarus evaluates such an expression once.
+#[test]
+fn part_force_reading_its_own_signal_follows_its_new_value() {
+    const SRC: &str = r#"
+module top;
+  logic [3:0] d = 4'b0010, e = 4'b0101; wire [3:0] w; assign w = d; logic [3:0] v; logic [3:0] c; always_comb c = d ^ e; logic [1:0] k = 0; int calls = 0;
+  reg clk = 0; logic [3:0] q = 0; always @(posedge clk) q <= d;
+  function automatic logic f(input logic x); calls++; return ~x; endfunction
+  wire [3:0] w2, w3; assign w2 = d; assign w3 = d;
+  wire [1:0] z; assign z = 2'b10;
+  initial begin
+    v = 4'b0010; #1;
+    // a part force that reads other bits of its own signal
+    force w[0] = w[1]; force v[0] = v[1]; force c[0] = c[1]; force q[0] = q[1];
+    #1 $display("T|1 %b %b %b %b", w, v, c, q);
+    d = 4'b0100; v = 4'b0100; clk = 1; #1 $display("T|2 %b %b %b %b", w, v, c, q);
+    d = 4'b1011; v = 4'b1011; clk = 0; #1 clk = 1; #1 $display("T|3 %b %b %b %b", w, v, c, q);
+    // two pieces, one reading the other's bit
+    force w[2] = ~w[0]; force v[2] = ~v[0]; #1 $display("T|4 %b %b", w, v);
+    d = 4'b0000; v = 4'b0000; #1 $display("T|5 %b %b", w, v);
+    d = 4'b0010; v = 4'b0010; #1 $display("T|6 %b %b", w, v);
+    release w[0]; release v[0]; #1 $display("T|7 %b %b", w, v);
+    d = 4'b0001; v = 4'b0001; #1 $display("T|8 %b %b", w, v);
+    release w; release v; release c; release q; #1 $display("T|9 %b %b %b %b", w, v, c, q);
+    // an input that changes back and forth in one step, and an unrelated force of the same net
+    force w2[1:0] = {e[0], f(e[1])}; #1 $display("T|10 %b calls %0d", w2, calls);
+    e[1] = 1; #1 $display("T|11 %b calls %0d", w2, calls);
+    force w2[3] = 1'b1; #1 $display("T|12 %b calls %0d", w2, calls);
+    d = 4'b0111; #1 $display("T|13 %b calls %0d", w2, calls);
+    release w2[0]; #1 $display("T|14 %b", w2); e = 4'b1010; #1 $display("T|15 %b", w2);
+    // a whole force, then part forces over it, then its input changes
+    force w3 = e; force w3[1] = d[0]; #1 $display("T|16 %b", w3); e = 4'b0110; #1 $display("T|17 %b", w3); d = 4'b0000; #1 $display("T|18 %b", w3);
+    release w3[1]; #1 $display("T|19 %b", w3); e = 4'b1001; #1 $display("T|20 %b", w3); release w3; #1 $display("T|21 %b", w3);
+    // a piece that reads its own bit: the refresh stops
+    force z[0] = ~z[0]; #1 $display("T|22 %b", z[1]);
+    $finish;
+  end
+endmodule
+"#;
+    check(
+        SRC,
+        &[
+            "T|1 0011 0011 0111 0000",
+            "T|2 0100 0100 0000 0100",
+            "T|3 1011 1011 1111 1011",
+            "T|4 1011 1011",
+            "T|5 0100 0100",
+            "T|6 0011 0011",
+            "T|7 0110 0011",
+            "T|8 0001 0001",
+            "T|9 0001 0001 0100 1011",
+            "T|10 0011 calls 1",
+            "T|11 0010 calls 2",
+            "T|12 1010 calls 2",
+            "T|13 1110 calls 2",
+            "T|14 1111",
+            "T|15 1101",
+            "T|16 1010",
+            "T|17 0110",
+            "T|18 0100",
+            "T|19 0100",
+            "T|20 1001",
+            "T|21 0000",
+            "T|22 1",
+        ],
+    );
+}

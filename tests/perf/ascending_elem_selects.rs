@@ -586,3 +586,37 @@ endmodule
     assert!(text.lines().any(|l| l == want), "missing {want:?}:\n{text}");
     assert_eq!(entry_hist(&text, "contassign_ast"), 0, "{text}");
 }
+
+/// §11.5.1: a continuous assignment of one bit selected by a constant
+/// index is a one-bit copy, also when the index is a signed literal or a
+/// genvar that is not negative: a plain `5`, `3'sd2` and `32'sd6` are
+/// signed. Taking only unsigned literals left such copies as compiled
+/// assignments. The values match Icarus Verilog 13.0.
+#[test]
+fn signed_literal_and_genvar_bit_selects_stay_one_bit_copies() {
+    let text = run(
+        r#"
+module top;
+  logic [0:7] d = 8'b1011_0010;
+  logic [7:0] e = 8'b1011_0010;
+  wire r1 = d[5];
+  wire r2 = d[3'sd2];
+  wire r3 = e[32'sd6];
+  wire [3:0] g;
+  for (genvar i = 0; i < 4; i++) begin : u
+    assign g[i] = e[i];
+  end
+  initial begin
+    #1 $display("T| %b %b %b %b", r1, r2, r3, g);
+    d = ~d; e = ~e;
+    #1 $display("T| %b %b %b %b", r1, r2, r3, g);
+  end
+endmodule
+"#,
+        ("XEZIM_PROFILE_TIMING", "1"),
+    );
+    for want in ["T| 0 1 0 0010", "T| 1 0 1 1101"] {
+        assert!(text.lines().any(|l| l == want), "missing {want:?}:\n{text}");
+    }
+    assert_eq!(entry_hist(&text, "gate"), 7, "{text}");
+}

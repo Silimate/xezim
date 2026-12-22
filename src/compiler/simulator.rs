@@ -290,7 +290,8 @@ thread_local! {}
 // IEEE 1364-2005 §6.2.1: Verilog declaration assignments come from --verilog-2005-initializers.
 // §7.4.1, §11.5.1: stores through selects of ascending-range vectors compile to bytecode.
 // §7.4.1, §11.5.1: selects of ascending-range array elements compile to bytecode.
-const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_31bb;
+// §11.5.1: run-time packed element indices are sign-extended and bounds-checked.
+const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_31c8;
 
 /// Rows of `Simulator::elem_struct_memo`: object class -> member -> (the
 /// specialization's value parameters, the struct laid out with them).
@@ -732,7 +733,8 @@ macro_rules! write_sig {
 // Downstream scheduling, coverage and collection behavior merged with the above.
 // §7.4.1, §11.5.1: stores through selects of ascending-range vectors compile to bytecode.
 // §7.4.1, §11.5.1: selects of ascending-range array elements compile to bytecode.
-const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMB109";
+// §11.5.1: run-time packed element indices are sign-extended and bounds-checked.
+const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMB111";
 
 // Register the actual names written to each table, including dynamically
 // created associative rows and metadata with no corresponding signal value.

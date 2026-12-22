@@ -143,7 +143,10 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   typedef, a struct, an enum, a type parameter, `reg`, `var` or `int`), and
   for a delayed nonblocking store too, and for a store to a member of a
   packed struct (`s.y = e;`, `s.x[1:0] = e;`, `n.a.y = e;`, a task's output
-  argument). The variable used to keep the forced value after the release. A force or release of a select with an x or z
+  argument), and through a `ref` formal bound to the variable. A local,
+  formal, class property or function result with the variable's name is
+  storage of its own (§13.3, §23.9). The variable used to keep the forced
+  value after the release. A force or release of a select with an x or z
   index (`force z[k] = 1;` with `k` x) does nothing, as the select is of
   nothing (§11.5.1); it forced bit 0.
 * A `release` re-evaluates only the released signal's own drivers

@@ -466,3 +466,41 @@ endmodule
     let want = "rt 01 0X e 5 01 xx 00 0X";
     assert!(text.lines().any(|l| l == want), "missing {want:?}:\n{text}");
 }
+
+/// §11.5.1: a signed run-time index keeps its sign, so a negative one
+/// names no bit and reads x. On a vector declared `[N-1:0]` a narrow signed
+/// index was taken unsigned: `v3[s]` with a 6-bit `s` of -29 read bit 35,
+/// and `d[t]` with a 3-bit `t` of -1 read `d[7]`, on elements too. The
+/// values match Icarus Verilog 13.0.
+#[test]
+fn narrow_signed_bit_select_indices_keep_their_sign() {
+    let text = run(
+        r#"
+module top;
+  logic [39:0] v3 = 40'h5c49bf2423;
+  logic [7:0] d = 8'hff;
+  logic [7:0] q [0:1];
+  logic [0:7] r [0:1];
+  logic signed [5:0] s = -6'sd29;
+  logic signed [2:0] t = -3'sd1;
+  logic signed [2:0] t3 = 3'sd3;
+  wire w1 = v3[s];
+  wire w2 = d[t];
+  wire w3 = d[t3];
+  wire w4 = q[1][t];
+  wire w5 = r[1][t];
+  wire [39:0] w6 = v3[s] + 3'd5;
+  logic p1, p2;
+  always_comb begin p1 = v3[s]; p2 = q[0][t]; end
+  initial begin
+    q[0] = '1; q[1] = '1; r[0] = '1; r[1] = '1;
+    #1 $display("sx %b %b %b %b %b %h %b %b", w1, w2, w3, w4, w5, w6, p1, p2);
+  end
+endmodule
+"#,
+        ("XEZIM_PROFILE_TIMING", "1"),
+    );
+    let want = "sx x x 1 x x xxxxxxxxxx x x";
+    assert!(text.lines().any(|l| l == want), "missing {want:?}:\n{text}");
+    assert_eq!(entry_hist(&text, "contassign_ast"), 0, "{text}");
+}

@@ -120,3 +120,5 @@ mod ascending_elem_selects;
 mod ascending_select_stores;
 #[path = "perf/packed_local_chain_stores.rs"]
 mod packed_local_chain_stores;
+#[path = "perf/packed_local_element_stores.rs"]
+mod packed_local_element_stores;

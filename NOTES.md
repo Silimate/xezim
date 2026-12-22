@@ -227,6 +227,12 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 - Visit each type-wide bind target once per directive and resolution pass,
   even when a local bind is declared in many instances (§23.11, #721).
+- A `for (int i ...)` loop whose body calls a package function
+  (`if (pkg::in_range(map, i)) regs[pkg::slot(map, i)] <= 0;`) compiles with
+  its variable in a register, as a loop calling an imported or module
+  function does (§26.3, §12.7.1). It used to run on the interpreter: on the
+  OCA SMU testbench the efuse shadow registers reset and preload this way at
+  every clock, 106 s of a 147 s simulation loop.
 
 ### 0.11.8 — power-aware simulation, scheduling, and SystemVerilog conformance (December 2026)
 

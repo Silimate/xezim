@@ -2651,17 +2651,20 @@ impl<'a> BytecodeCompiler<'a> {
     /// argument-pure body, nothing that suspends) so the loop gate and the
     /// compiler agree on what "call-free after inlining" means.
     fn call_is_inlinable(&self, func: &Expression, args: &[Expression]) -> bool {
-        let ExprKind::Ident(h) = &func.kind else {
+        // §26.3: a package-scoped callee (`pkg::f(...)`) resolves to the
+        // same function-table entry `compile_pure_call` inlines, and its
+        // body may read what `compile_pure_call` lets it read (a package
+        // parameter). Only the bare form was looked up here, and only with
+        // the strict purity rule, so one such call in a loop body sent the
+        // whole loop to the interpreter (For_init_vardecl).
+        let Some(name) = self.resolve_sra_callee(func) else {
             return false;
         };
-        if h.path.len() != 1 || !h.path[0].selects.is_empty() {
-            return false;
-        }
-        let Some(fd_ref) = self.functions.and_then(|f| f.get(&h.path[0].name.name)) else {
+        let Some(fd_ref) = self.functions.and_then(|f| f.get(&name)) else {
             return false;
         };
         let mut owned_fd;
-        let fd = if let Some(items) = self.materialize_deferred_fn(&h.path[0].name.name, fd_ref) {
+        let fd = if let Some(items) = self.materialize_deferred_fn(&name, fd_ref) {
             owned_fd = fd_ref.clone();
             owned_fd.items = items;
             &owned_fd
@@ -2676,8 +2679,8 @@ impl<'a> BytecodeCompiler<'a> {
         {
             return false;
         }
-        let pfx = h.path[0].name.name.rsplit_once('.').map(|(p, _)| p);
-        if !self.fn_is_pure_in(fd, pfx) {
+        let pfx = name.rsplit_once('.').map(|(p, _)| p);
+        if !self.fn_is_pure_in_ext(fd, pfx, self.callee_ext_reads_ok(&name)) {
             return false;
         }
         let items: Vec<Statement> = match fd.items.as_slice() {

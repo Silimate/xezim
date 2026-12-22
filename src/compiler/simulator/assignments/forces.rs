@@ -1461,6 +1461,12 @@ impl Simulator {
         {
             root = expr;
         }
+        if let ExprKind::Ident(h) = &root.kind
+            && h.root.is_none()
+            && self.frame_owns_name(&h.path[0].name.name)
+        {
+            return None;
+        }
         let (name, root_id) = self.force_target(root)?;
         let id = match root_id {
             Some(id) => id,
@@ -1512,6 +1518,18 @@ impl Simulator {
         };
         self.store_partly_forced(id, lo as usize, &piece);
         Some(true)
+    }
+
+    /// §13.3, §23.9: the first name of a store's target is the running
+    /// frame's own when a local or formal of the frame, a local collection
+    /// or a property of `this` has that name, as the store itself resolves
+    /// it: a variable outside with the same name is hidden.
+    fn frame_owns_name(&self, name: &str) -> bool {
+        self.local_stack
+            .last()
+            .is_some_and(|f| f.contains_key(name))
+            || self.dyn_entry(name).is_some()
+            || self.this_prop_hides(name)
     }
 
     /// Store `piece` at bit `lo` of `id`, a variable a force holds in part

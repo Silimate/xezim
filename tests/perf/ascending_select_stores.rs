@@ -4,9 +4,9 @@
 //! on the AST interpreter, so every continuous assign into a part of a
 //! `[0:N]` vector was an AST entry (`contassign_ast`) and every procedural
 //! store a statement fallback (`blocking_sel_base_maps`,
-//! `nba_sel_base_maps`). The values below match Icarus Verilog, including
-//! the stores outside the vector and through an x index, which write
-//! nothing. Icarus rejects or crashes on a few of the constant selects
+//! `nba_sel_base_maps`). The values below match Icarus Verilog 13.0,
+//! including the stores outside the vector and through an x index, which
+//! write nothing. Icarus rejects or crashes on a few of the constant selects
 //! outside the vector, and runs the continuous assigns that reach past its
 //! right end only in procedural form; those values follow §11.5.1.
 

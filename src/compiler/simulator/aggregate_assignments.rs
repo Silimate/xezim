@@ -4604,6 +4604,17 @@ impl Simulator {
         }
     }
 
+    /// §11.6.1, §13.5: whether the width of its formal matters to the actual
+    /// `e`: an operator takes it, unless its result is one bit whatever the
+    /// context (`a < b`, `a && b`).
+    pub(crate) fn actual_takes_context(e: &Expression) -> bool {
+        match &e.kind {
+            ExprKind::Paren(x) => Self::actual_takes_context(x),
+            ExprKind::Binary { op, .. } => !Self::binary_yields_one_bit(*op),
+            _ => Self::rhs_takes_context(e),
+        }
+    }
+
     /// §5.7.1, §6.12.1: an unbased unsized literal stored into a real target
     /// converts at its self-determined one bit (`r <= '1` stores 1.0); the
     /// target's 64-bit storage width would otherwise widen it to 2**64-1

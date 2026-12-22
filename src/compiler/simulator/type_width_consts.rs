@@ -100,6 +100,7 @@ fn for_each_range_expr(dt: &DataType, f: &mut dyn FnMut(&Expression)) {
     }
 }
 
+/// `for_each_range_expr` of the unpacked dimensions `dims`.
 fn for_each_dim_expr(dims: &[UnpackedDimension], f: &mut dyn FnMut(&Expression)) {
     for d in dims {
         match d {
@@ -204,6 +205,7 @@ fn query_arg_text(arg: &ParamValue) -> Option<String> {
     }
 }
 
+/// The integer literal `n`.
 fn int_expr(n: i64) -> Expression {
     use crate::ast::expr::{NumberBase, NumberLiteral};
     Expression::new(
@@ -218,6 +220,7 @@ fn int_expr(n: i64) -> Expression {
     )
 }
 
+/// The expression `l <op> r`.
 fn binary(op: BinaryOp, l: Expression, r: Expression) -> Expression {
     Expression::new(
         ExprKind::Binary {
@@ -229,6 +232,7 @@ fn binary(op: BinaryOp, l: Expression, r: Expression) -> Expression {
     )
 }
 
+/// The expression `c ? t : e`.
 fn choose(c: Expression, t: Expression, e: Expression) -> Expression {
     Expression::new(
         ExprKind::Conditional {
@@ -334,6 +338,7 @@ struct Rewrite<'n> {
 }
 
 impl Rewrite<'_> {
+    /// Rewrite the queries in `e`, those in its operands included.
     fn expr(&mut self, e: &mut Expression) {
         crate::elaborate::for_each_sub_expr_mut(e, &mut |x| {
             if queried_type(x).is_none()
@@ -356,6 +361,7 @@ impl Rewrite<'_> {
         });
     }
 
+    /// Rewrite the queries in a constraint item and the items it holds.
     fn constraint(&mut self, item: &mut ConstraintItem) {
         match item {
             ConstraintItem::Expr(e) => self.expr(e),
@@ -394,6 +400,7 @@ impl Rewrite<'_> {
         }
     }
 
+    /// Rewrite the queries in the bounds of packed dimensions.
     fn packed(&mut self, dims: &mut [PackedDimension]) {
         for d in dims {
             if let PackedDimension::Range { left, right, .. } = d {
@@ -403,6 +410,7 @@ impl Rewrite<'_> {
         }
     }
 
+    /// Rewrite the queries in unpacked dimensions: bounds, sizes, key types.
     fn unpacked(&mut self, dims: &mut [UnpackedDimension]) {
         for d in dims {
             match d {
@@ -461,6 +469,8 @@ impl Rewrite<'_> {
         Some(out)
     }
 
+    /// Rewrite the queries in every range `dt` declares, nested members
+    /// included.
     fn data_type(&mut self, dt: &mut DataType) {
         match dt {
             DataType::IntegerVector { dimensions, .. }
@@ -521,6 +531,8 @@ impl Rewrite<'_> {
         self.used.extend(inner.used);
     }
 
+    /// Rewrite the queries in the declarations of `st` and of the statements
+    /// it holds, the ones `stmt_queries` looks at.
     fn stmt(&mut self, st: &mut Statement) {
         use StatementKind as SK;
         match &mut st.kind {
@@ -586,6 +598,7 @@ impl Rewrite<'_> {
         }
     }
 
+    /// Rewrite the queries in a method's prototype and body declarations.
     fn method(&mut self, kind: &mut ClassMethodKind) {
         let (ret, ports, items) = match kind {
             ClassMethodKind::Function(f)
@@ -604,7 +617,10 @@ impl Rewrite<'_> {
     }
 }
 
-/// Whether a declaration in `st` queries the width of a type name.
+/// Whether a declaration in `st`, or in a statement it holds, queries the
+/// width of a type name (`logic [$bits(T)-1:0] x;`). Only declared types,
+/// typedefs and `for` variables count: a query in an ordinary expression is
+/// evaluated where it runs and needs no hidden constant.
 fn stmt_queries(st: &Statement) -> bool {
     use StatementKind as SK;
     let mut hit = false;
@@ -652,6 +668,9 @@ fn stmt_queries(st: &Statement) -> bool {
     hit || Simulator::sub_stmts(st).into_iter().any(stmt_queries)
 }
 
+/// Whether a method's return type, formals or body declarations query the
+/// width of a type name (see `stmt_queries`): the methods that
+/// `rewrite_type_queries` has to change.
 fn method_queries(kind: &ClassMethodKind) -> bool {
     let (ret, ports, items) = match kind {
         ClassMethodKind::Function(f)
@@ -861,7 +880,7 @@ impl Simulator {
 
     /// Whether the width of `dt`, written in class `cname`, depends on a
     /// parameter of the class or of a class it extends.
-    fn class_type_is_param_sized(&self, cname: &str, dt: &DataType, depth: u32) -> bool {
+    pub(super) fn class_type_is_param_sized(&self, cname: &str, dt: &DataType, depth: u32) -> bool {
         if depth > 16 {
             return false;
         }
@@ -888,6 +907,8 @@ impl Simulator {
         }
     }
 
+    /// `class_type_is_param_sized` of the type `name`: a type parameter, or a
+    /// class typedef by its target.
     fn class_type_name_is_param_sized(&self, cname: &str, name: &str, depth: u32) -> bool {
         match self.class_type_owner(cname, name) {
             Some(cd) if cd.type_param_names.iter().any(|t| t == name) => true,

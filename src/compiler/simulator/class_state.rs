@@ -1835,6 +1835,7 @@ impl ClassInstance {
             .map(|e| e.bindings_id)
     }
 
+    /// Record `id` for `bindings_id` until a type parameter is bound again.
     pub(super) fn set_bindings_id(&mut self, id: u32) {
         if let Some(extra) = &mut self.extra {
             extra.bindings_id = id;

@@ -3581,7 +3581,11 @@ impl Simulator {
         let class_widths: Vec<Option<(u32, bool, bool)>> = match &default_receiver {
             Some((_, class))
                 if self.class_chain_has_value_params(class)
-                    || td.ports.iter().any(|p| self.names_type_param(&p.data_type)) =>
+                    || td.ports.iter().any(|p| {
+                        self.names_type_param(&p.data_type)
+                            || super::type_width_consts::bare_type_name(&p.data_type)
+                                .is_some_and(|n| self.class_local_typedef(class, n).is_some())
+                    }) =>
             {
                 self.in_subroutine_default_scope(
                     default_receiver.as_ref(),
@@ -4075,7 +4079,17 @@ impl Simulator {
                         let width = if method_ctx.is_none() {
                             self.free_actual_context_width(port)
                         } else {
-                            class_width(i).or_else(|| self.actual_context_width(port))
+                            class_width(i)
+                                .or_else(|| self.actual_context_width(port))
+                                .or_else(|| {
+                                    let class = default_receiver.as_ref()?.1.as_str();
+                                    port.dimensions
+                                        .is_empty()
+                                        .then(|| {
+                                            self.typedef_formal_width(Some(class), &port.data_type)
+                                        })
+                                        .flatten()
+                                })
                         };
                         let value = match self.formal_pattern_value(port, &args[i]) {
                             Some(v) => v,

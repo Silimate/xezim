@@ -1575,18 +1575,24 @@ impl Simulator {
     /// First definition in the lexical chain wins: §8.20 binds a non-virtual
     /// bare call to the first defining class, and a virtual override may only
     /// redeclare the same prototype.
-    pub(super) fn class_method_formal_widths(&self, cname: &str) -> HashMap<String, Vec<u32>> {
-        let mut out = self.chain_method_formal_widths(cname);
+    /// The widths are those of the specialization of `handle` (the running
+    /// one when it is 0), the one the calling method is compiled for (§8.25).
+    pub(super) fn class_method_formal_widths(
+        &mut self,
+        handle: usize,
+        cname: &str,
+    ) -> HashMap<String, Vec<u32>> {
+        let mut out = self.chain_method_formal_widths(handle, cname);
         // `super.m` calls the PARENT's `m`, so its widths come from the
         // parent's chain, kept under `super.<m>` apart from an `m` this class
         // hides (§13.5.1).
-        if let Some(parent) = self
+        let parent = self
             .module
             .classes
             .get(cname)
-            .and_then(|cd| cd.extends.as_deref())
-        {
-            for (m, w) in self.chain_method_formal_widths(parent) {
+            .and_then(|cd| cd.extends.clone());
+        if let Some(parent) = parent {
+            for (m, w) in self.chain_method_formal_widths(handle, &parent) {
                 out.insert(format!("super.{m}"), w);
             }
         }
@@ -1594,42 +1600,105 @@ impl Simulator {
     }
 
     /// `class_method_formal_widths` of the class chain from `cname` up.
-    fn chain_method_formal_widths(&self, cname: &str) -> HashMap<String, Vec<u32>> {
-        use crate::ast::decl::ClassMethodKind as Kind;
-        use crate::ast::types::PortDirection;
+    fn chain_method_formal_widths(
+        &mut self,
+        handle: usize,
+        cname: &str,
+    ) -> HashMap<String, Vec<u32>> {
         let mut out: HashMap<String, Vec<u32>> = HashMap::default();
         let mut seen: HashSet<String> = HashSet::default();
-        let mut cur = cname.to_string();
-        while let Some(cd) = self.module.classes.get(&cur) {
-            if !seen.insert(cur.clone()) {
+        let mut cur = Some(cname.to_string());
+        while let Some(class) = cur {
+            let Some(cd) = self.module.classes.get(&class).cloned() else {
+                break;
+            };
+            if !seen.insert(class.clone()) {
                 break;
             }
             for (mname, md) in cd.methods.iter() {
                 if out.contains_key(mname.as_str()) {
                     continue;
                 }
-                let ports = match &md.kind {
-                    Kind::Function(f) | Kind::Extern(f) | Kind::PureVirtual(f) => &f.ports,
-                    Kind::Task(t) => &t.ports,
-                };
-                let widths = ports
+                // The binder has the answers for a method it has called.
+                let called = self.called_class_method(&class, mname);
+                let widths = Self::method_ports(md)
                     .iter()
-                    .map(|p| {
-                        if p.direction == PortDirection::Input && p.dimensions.is_empty() {
-                            self.scalar_formal_integral(&p.data_type)
-                                .map(|(w, _)| w)
-                                .unwrap_or(0)
-                        } else {
-                            0
-                        }
+                    .enumerate()
+                    .map(|(i, p)| {
+                        let called = called.as_ref().map(|m| (m, i));
+                        self.method_actual_width(handle, &class, p, called)
                     })
                     .collect();
                 out.insert(mname.clone(), widths);
             }
-            match &cd.extends {
-                Some(b) => cur = b.clone(),
-                None => break,
+            cur = cd.extends.clone();
+        }
+        out
+    }
+
+    /// The formals of a method of any kind.
+    fn method_ports(md: &crate::ast::decl::ClassMethod) -> &[crate::ast::decl::FunctionPort] {
+        use crate::ast::decl::ClassMethodKind as Kind;
+        match &md.kind {
+            Kind::Function(f) | Kind::Extern(f) | Kind::PureVirtual(f) => &f.ports,
+            Kind::Task(t) => &t.ports,
+        }
+    }
+
+    /// §11.6.1, §13.5: the width that the formal `port` of a method of `cname`
+    /// called on `handle` gives its actual, 0 for a self-determined one.
+    /// `called`: the method as `called_class_method` has it, and the formal's
+    /// position.
+    fn method_actual_width(
+        &mut self,
+        handle: usize,
+        cname: &str,
+        port: &crate::ast::decl::FunctionPort,
+        called: Option<(&std::sync::Arc<crate::ast::decl::ClassMethod>, usize)>,
+    ) -> u32 {
+        use crate::ast::types::PortDirection;
+        let dt = &port.data_type;
+        if port.direction != PortDirection::Input || !port.dimensions.is_empty() {
+            return 0;
+        }
+        let width = if matches!(dt, DataType::TypeReference { .. }) {
+            let named = match called {
+                Some((method, i)) => self.method_named_formal(method, i, handle, cname, dt),
+                None => self.named_formal(handle, cname, dt),
+            };
+            named.actual_width
+        } else if Self::actual_ctx_fixed(port) || !Self::port_is_plain_scalar(port) {
+            None
+        } else {
+            self.method_formal_param_width(handle, cname, dt)
+        };
+        width.unwrap_or_else(|| self.scalar_formal_integral(dt).map_or(0, |(w, _)| w))
+    }
+
+    /// `MethodAdmission::actual_widths` of the methods that `class` declares.
+    fn declared_actual_widths(&mut self, class: &str) -> HashMap<String, Vec<u32>> {
+        let Some(cd) = self.module.classes.get(class).cloned() else {
+            return HashMap::default();
+        };
+        let mut out = HashMap::default();
+        for (mname, md) in cd.methods.iter() {
+            let ports = Self::method_ports(md);
+            if ports.is_empty() {
+                continue;
             }
+            let widths = ports
+                .iter()
+                .map(|p| {
+                    let open = p.dimensions.is_empty()
+                        && self.class_type_is_param_sized(class, &p.data_type, 0);
+                    if open {
+                        super::bytecode::OPEN_WIDTH
+                    } else {
+                        self.method_actual_width(0, class, p, None)
+                    }
+                })
+                .collect();
+            out.insert(mname.clone(), widths);
         }
         out
     }
@@ -2894,7 +2963,7 @@ impl Simulator {
                 // LRM 11.6/11.8.2: declared input widths of every callee
                 // visible from this class, so the CallMethod lowerings can
                 // give each ACTUAL its formal's context width.
-                let method_formal_widths = self.class_method_formal_widths(cname);
+                let method_formal_widths = self.class_method_formal_widths(handle, cname);
                 // Step 9f: parent-chain method names for `super.m` admission.
                 let super_method_set = self.super_method_name_set(cname);
                 // Step 9f: baked dispatch inputs — the defining class's
@@ -3739,6 +3808,11 @@ impl Simulator {
                                 }
                             }
                         }
+                    }
+                    let classes: Vec<String> = self.module.classes.keys().cloned().collect();
+                    for class in classes {
+                        let widths = self.declared_actual_widths(&class);
+                        facts.actual_widths.insert(class, widths);
                     }
                     let facts = std::rc::Rc::new(facts);
                     self.compiled_method_admission = Some(facts.clone());

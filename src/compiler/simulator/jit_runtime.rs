@@ -914,6 +914,10 @@ impl Simulator {
                 if let Some(w) = self.declared_select_width(expr) {
                     return Some(w);
                 }
+                // §11.5.1: a select of a vector of the call frame (`i[7:0]`).
+                if let Some((w, _)) = self.frame_select_width(expr) {
+                    return Some(w);
+                }
                 // §11.6.1 (#564): an element of an array, queue or
                 // associative property reached from a class VARIABLE
                 // (`e.arr[0]`), sized from the declared property.

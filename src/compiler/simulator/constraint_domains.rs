@@ -464,6 +464,18 @@ impl Simulator {
         self.fold_class_packed_if(dt, |dt| !Self::packed_dims_are_literal(dt))
     }
 
+    /// `dt`, declared in the running class, with the bounds that the class's
+    /// parameters give its packed ranges folded to numbers (§7.4.1, §8.25).
+    /// None when the declared type serves as it is.
+    ///
+    /// A bare name (`dimensions.is_empty()`) can be sized by a parameter only
+    /// as a typedef of the class, so its target is folded in place of it. A
+    /// name with ranges of its own (`T [1:0] x`) is a packed array of what `T`
+    /// is bound to: `bound` is that vector, `[1:0]` in front, and stands for
+    /// the declared type from there on, even with nothing left to fold.
+    ///
+    /// `open(dt)` says whether the caller needs these ranges as numbers; the
+    /// bounds are evaluated only then, as most ranges are read as declared.
     fn fold_class_packed_if(
         &mut self,
         dt: &DataType,

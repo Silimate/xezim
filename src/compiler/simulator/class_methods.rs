@@ -155,6 +155,20 @@ impl Simulator {
         target
     }
 
+    /// `cached_class_method` of a method that has been called, without making
+    /// the copy of another one's body.
+    pub(super) fn called_class_method(
+        &self,
+        class_name: &str,
+        method_name: &str,
+    ) -> Option<Arc<crate::ast::decl::ClassMethod>> {
+        self.class_method_cache
+            .borrow()
+            .get(self.class_origin(class_name))?
+            .get(method_name)?
+            .clone()
+    }
+
     pub(super) fn cached_class_method(
         &self,
         class_name: &str,
@@ -1762,6 +1776,57 @@ impl Simulator {
         shape
     }
 
+    /// How the formal of a method of `cname` declared with the type name `dt`
+    /// binds on `handle` (see `NamedFormal`).
+    pub(super) fn named_formal(
+        &mut self,
+        handle: usize,
+        cname: &str,
+        dt: &DataType,
+    ) -> NamedFormal {
+        let class_width = self.method_formal_param_width(handle, cname, dt);
+        let shape = match class_width {
+            None => self.type_param_formal_shape(handle, cname, dt),
+            Some(_) => None,
+        };
+        NamedFormal {
+            class_width,
+            shape,
+            actual_width: class_width
+                .or(shape.map(|(w, ..)| w))
+                .or_else(|| self.typedef_formal_width(Some(cname), dt)),
+        }
+    }
+
+    /// `named_formal` of formal `i` of `method`, worked out once per
+    /// specialization of its class.
+    pub(super) fn method_named_formal(
+        &mut self,
+        method: &Arc<crate::ast::decl::ClassMethod>,
+        i: usize,
+        handle: usize,
+        cname: &str,
+        dt: &DataType,
+    ) -> NamedFormal {
+        let spec = self.instance_spec_id(handle);
+        if self.named_formals_gen != self.type_tables_gen {
+            self.named_formals.clear();
+            self.named_formals_gen = self.type_tables_gen;
+        }
+        let key = (Arc::as_ptr(method) as usize, i, spec);
+        if let Some(n) = self.named_formals.get(&key) {
+            return *n;
+        }
+        let n = self.named_formal(handle, cname, dt);
+        // An object whose specialization isn't known has the id 0 of one
+        // without parameters. A class that declares none fixes those of its
+        // bases, so that its answer holds for every such object.
+        if spec != 0 || !self.class_is_parameterized(cname) {
+            self.named_formals.insert(key, n);
+        }
+        n
+    }
+
     /// §8.25: whether the method's return type, which may be a CLASS TYPE
     /// PARAMETER (`function T get();`), resolves to a class handle in THIS
     /// receiver's specialization. Unlike the type-param resolution done once
@@ -2911,20 +2976,34 @@ impl Simulator {
                     // §8.25/§13.5: a packed formal sized by a class value
                     // parameter (`bit [W-1:0] a`, or a class typedef of one)
                     // is as wide as the receiver's specialization makes it.
-                    let param_w = if plan.ports[i].fixed_width.is_none()
-                        && !plain_class
+                    let named = if !plain_class
+                        && port.dimensions.is_empty()
+                        && matches!(&port.data_type, DataType::TypeReference { .. })
+                    {
+                        self.method_named_formal(&method, i, handle, cname, &port.data_type)
+                    } else {
+                        NamedFormal::default()
+                    };
+                    let param_w = if plan.ports[i].fixed_width.is_some() {
+                        None
+                    } else if !plain_class
                         && (Self::actual_ctx_shape(port)
                             || (port.direction == PortDirection::Inout
-                                && Self::port_is_plain_scalar(port))
-                            || (port.dimensions.is_empty()
-                                && matches!(&port.data_type, DataType::TypeReference { .. })))
+                                && Self::port_is_plain_scalar(port)))
                     {
                         self.method_formal_param_width(handle, cname, &port.data_type)
                     } else {
-                        None
+                        named.class_width
                     };
-                    let actual_ctx = if arg_supplied(i) && Self::actual_ctx_shape(port) {
+                    let actual_ctx = if !arg_supplied(i) {
+                        None
+                    } else if Self::actual_ctx_shape(port) {
                         plan.ports[i].fixed_width.filter(|w| *w > 0).or(param_w)
+                    } else if port.direction == PortDirection::Input
+                        && args.get(i).is_some_and(Self::actual_takes_context)
+                    {
+                        // The value itself is fitted to the type below.
+                        named.actual_width
                     } else {
                         None
                     };
@@ -3074,9 +3153,7 @@ impl Simulator {
                             if two_state && val.has_xz() {
                                 val = val.to_two_state();
                             }
-                        } else if let Some(shape) =
-                            self.type_param_formal_shape(handle, cname, &port.data_type)
-                        {
+                        } else if let Some(shape) = named.shape {
                             // §6.16: no string goes to an integral formal
                             // without a cast, so its text is never cut.
                             if !arg_supplied(i) || !self.expr_is_string_valued(&args[i]) {

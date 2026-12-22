@@ -1014,12 +1014,60 @@ impl Simulator {
         port: &crate::ast::decl::FunctionPort,
     ) -> Option<u32> {
         self.actual_context_width(port).or_else(|| {
-            Self::actual_ctx_shape(port)
-                .then(|| self.scalar_formal_integral(&port.data_type))
-                .flatten()
-                .map(|(w, _)| w)
-                .filter(|w| *w > 0)
+            if Self::actual_ctx_shape(port) {
+                self.scalar_formal_integral(&port.data_type)
+                    .map(|(w, _)| w)
+                    .filter(|w| *w > 0)
+            } else if port.direction == PortDirection::Input && port.dimensions.is_empty() {
+                self.typedef_formal_width(None, &port.data_type)
+            } else {
+                None
+            }
         })
+    }
+
+    /// §11.6.1, §13.5: the width that a formal declared with the type name
+    /// `dt` gives its actual, when no parameter of the method's class `cname`
+    /// sizes that type. None unless it is an integral vector or a packed
+    /// struct: a type parameter of the class is bound to something else then.
+    pub(super) fn typedef_formal_width(&self, cname: Option<&str>, dt: &DataType) -> Option<u32> {
+        let DataType::TypeReference {
+            name, type_args, ..
+        } = dt
+        else {
+            return None;
+        };
+        if !type_args.is_empty() || self.plain_class_ref(dt).is_some() {
+            return None;
+        }
+        if let Some(class) = cname
+            && let Some(leaf) = super::type_width_consts::bare_type_name(dt)
+        {
+            let (owner, target) = self
+                .class_typedef_target_chain(class, leaf)
+                .unwrap_or((class, dt));
+            if let Some(leaf) = super::type_width_consts::bare_type_name(target)
+                && self
+                    .class_up(owner, |cd| cd.type_param_names.iter().any(|t| t == leaf))
+                    .is_some()
+            {
+                return None;
+            }
+            if Self::typedef_dims_via_tables(&self.module, class, leaf)
+                .is_some_and(|dims| !dims.is_empty())
+            {
+                return None;
+            }
+        }
+        if super::elaborate::lookup_scoped_type(name, &self.module.typedef_unpacked_dims)
+            .is_some_and(|dims| !dims.is_empty())
+        {
+            return None;
+        }
+        self.scalar_formal_integral(dt)
+            .map(|(w, _)| w)
+            .or_else(|| self.packed_struct_formal_width(dt))
+            .filter(|w| *w > 0)
     }
 
     /// Parameter-free arithmetic bounds (including macro-expanded `[64-1:0]`)
@@ -1087,6 +1135,25 @@ impl Simulator {
                     }
                 }
             }
+        }
+        if width.is_none()
+            && port.direction == PortDirection::Input
+            && port.dimensions.is_empty()
+            && Self::actual_takes_context(default)
+        {
+            let class = self.class_context_stack.last().cloned().flatten();
+            width = match (&port.data_type, class) {
+                (DataType::TypeReference { .. }, Some(class)) => {
+                    let this = self.this_stack.last().copied().flatten().unwrap_or(0);
+                    self.named_formal(this, &class, &port.data_type)
+                        .actual_width
+                }
+                (DataType::TypeReference { .. }, None) => {
+                    self.typedef_formal_width(None, &port.data_type)
+                }
+                // Several packed dimensions, one sized by a class parameter.
+                _ => self.class_param_sized_width(&port.data_type),
+            };
         }
         match width {
             Some(w) if w > 0 => self.eval_expr_ctx(default, w),

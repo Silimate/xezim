@@ -3411,6 +3411,12 @@ pub struct Simulator {
     decl_type_memo: HashMap<String, HashMap<String, Vec<class_state::DeclTypeMemoEntry>>>,
     #[serde(skip)]
     decl_type_memo_gen: u64,
+    /// §8.25, §13.5: `named_formal` by method address, formal position and
+    /// specialization id, valid for `type_tables_gen == named_formals_gen`.
+    #[serde(skip)]
+    named_formals: HashMap<(usize, usize, u32), call_frames::NamedFormal>,
+    #[serde(skip)]
+    named_formals_gen: u64,
     /// §7.2.1, §8.25 (#1840): the element struct of a collection property,
     /// laid out with an object's value parameters (`packed_struct_elem_type`),
     /// by object class, then member, then the specialization's parameter

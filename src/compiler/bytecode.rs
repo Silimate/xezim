@@ -95,6 +95,9 @@ const MAX_INLINE_DEPTH: usize = 8;
 /// treats UNTYPED receivers with the conservative name-global writeback rule.
 const UNTYPED: &str = "\u{0}";
 
+/// See `MethodAdmission::actual_widths`.
+pub(crate) const OPEN_WIDTH: u32 = u32::MAX;
+
 /// Immutable admission facts shared by all method compiles in one design.
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct MethodAdmission {
@@ -160,6 +163,11 @@ pub(crate) struct MethodAdmission {
     /// Fixed scalar integral return (width, signed) of class methods, keyed by
     /// `(class, method_name)` including inherited methods.
     pub method_return_types: HashMap<(String, String), (u32, bool)>,
+    /// §11.6.1, §13.5: declaring class -> method -> the width each formal
+    /// gives its actual: 0 when the actual is self-determined, `OPEN_WIDTH`
+    /// when a parameter of the class sizes the formal, so that only the
+    /// receiver's specialization tells.
+    pub actual_widths: HashMap<String, HashMap<String, Vec<u32>>>,
     /// Free-function facts the method compiles keep asking for; the function
     /// table they come from is the same for every method compile.
     pub fn_facts: FnFacts,

@@ -2966,6 +2966,7 @@ impl<'a> BytecodeCompiler<'a> {
         let call_start = self.insns.len();
         let call_next = self.next_reg;
         let mut arg_values: Vec<RegId> = Vec::with_capacity(args.len());
+        let callee_widths = self.callee_actual_widths(class, "new");
         // §13.5.3: an empty actual (`new(a, , c)`) takes its default; the
         // positions travel with the class name (`class\0mask`).
         let mut empty_mask: u64 = 0;
@@ -2983,7 +2984,10 @@ impl<'a> BytecodeCompiler<'a> {
                 arg_values.push(r);
                 continue;
             }
-            match self.compile_expr(a, 0) {
+            // §11.6.1, §13.5: the constructor's formal gives the actual its
+            // width, as any method's does.
+            let ctx = self.actual_ctx_in(callee_widths.as_ref(), i, a);
+            match ctx.and_then(|ctx| self.compile_expr(a, ctx)) {
                 Some(r) => arg_values.push(r),
                 None => {
                     self.truncate_insns(call_start);

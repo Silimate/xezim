@@ -5950,8 +5950,18 @@ impl Simulator {
                             }
                             return result;
                         }
-                        FastAccessor::Setter(field) if args.len() == 1 => {
-                            let arg_val = self.eval_expr(&args[0]);
+                        // §11.6.1, §13.5: an operator is evaluated at the
+                        // formal's width; a formal without one in the entry
+                        // takes the full call.
+                        FastAccessor::Setter(field)
+                            if args.len() == 1
+                                && (entry.coerce.first().is_some_and(|c| c.1 > 0)
+                                    || !Self::actual_takes_context(&args[0])) =>
+                        {
+                            let arg_val = match entry.coerce.first() {
+                                Some((_, w, _)) if *w > 0 => self.eval_expr_ctx(&args[0], *w),
+                                _ => self.eval_expr(&args[0]),
+                            };
                             let fitted = {
                                 let mut v = arg_val;
                                 if let Some((_, w, signed)) = entry.coerce.first() {

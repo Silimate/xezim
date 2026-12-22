@@ -4278,6 +4278,7 @@ impl Simulator {
         self.intern_spec_id(spec)
     }
 
+    /// The id of the specialization `spec`, a new one the first time.
     fn intern_spec_id(&mut self, spec: (String, String)) -> u32 {
         if let Some(&id) = self.compiled_spec_intern.get(&spec) {
             return id;

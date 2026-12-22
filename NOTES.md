@@ -26,8 +26,10 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   built that way gets the type its builder's parameter is bound to, not the
   default, and so does one that a static method builds into a static property
   or a method into its return variable. `$bits(T)` works in the arguments of
-  `#(...)` there and in an `extends` clause (§20.6.2, §8.7, §8.9, §8.13,
-  §8.25, §13.4.1, §13.5, §18.5).
+  `#(...)` there and in an `extends` clause. An actual is evaluated at the
+  width of a formal declared with a type name (`T x`, a typedef): with 8-bit
+  `a` and `b`, `f(a + b)` keeps its carry (§20.6.2, §8.7, §8.9, §8.13, §8.25,
+  §11.6.1, §11.8.2, §13.4.1, §13.5, §18.5).
   (Silimate/xezim#619)
 * A bare immediate assertion in a compiled block counts in its instance's
   `assertion_instances` entry again (§16.14.3). Upstream's `AssertImm`

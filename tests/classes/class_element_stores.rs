@@ -1600,3 +1600,165 @@ endmodule
 "#;
     assert_eq!(t_lines(src), ["T|2 3 5 6", "T|5 9 4 5 6", "T|7 9 0"]);
 }
+
+/// §7.4.5, §8.9, §8.25, §10.9.1: the initial value of a class array pairs every
+/// dimension from its left bound, as a copy or an argument then reads it, and
+/// an element of a static one keeps its declared sign (§10.7).
+#[test]
+fn the_initial_value_of_an_array_starts_at_its_left_bound() {
+    let src = r#"
+package pk; class K; static int n [2][1:0] = '{'{1, 2}, '{3, 4}}; endclass endpackage
+class S;
+  static int n [2][1:0] = '{'{1, 2}, '{3, 4}}; static int k [1:0][2] = '{'{1, 2}, '{3, 4}};
+  static int d [1:0][1:0] = '{'{1, 2}, '{3, 4}};
+  static int c [2][2][1:0] = '{'{'{1, 2}, '{3, 4}}, '{'{5, 6}, '{7, 8}}};
+  int i [2][1:0] = '{'{1, 2}, '{3, 4}}; int l [2][1:0];
+  int o [3:1] = '{1, 2, 3}; static logic [7:0] u [1:0][2] = '{'{200, 201}, '{202, 203}}; static byte v [2][1:0] = '{'{200, 1}, '{2, 3}};
+  static function int rd(); return n[0][1] * 10 + n[1][0]; endfunction
+endclass
+class P #(int N = 2, int A = 1);
+  static int n [2][N-1:0] = '{'{A, 2}, '{3, 4}}; static logic [7:0] m [N:1][0:1] = '{'{8'h11, 8'h12}, '{8'h13, 8'h14}};
+endclass
+class E extends P #(2, 9); endclass
+module top;
+  int y [2][2]; int yd [2][1:0]; int c [2][2][2]; int r [2]; int rd [1:0]; S s; P #(2, 5) p; E e;
+  function automatic int f(int x [2][2]);
+    return x[0][0] * 1000 + x[0][1] * 100 + x[1][0] * 10 + x[1][1];
+  endfunction
+  initial begin
+    $display("T|elem %0d %0d %0d %0d", S::n[0][1], S::n[1][0], S::k[1][0], S::k[0][1]);
+    $display("T|elem %0d %0d %0d %0d %0d", S::d[1][1], S::d[0][0], S::c[0][0][1], S::c[1][1][0], S::rd());
+    $display("T|arg %0d %0d %0d", f(S::n), f(S::k), f(S::d));
+    y = S::n; yd = S::n; c = S::c; $display("T|copy %0d %0d %0d %0d %0d", f(y), yd[0][1], yd[1][0], c[0][0][0], c[1][1][1]);
+    s = new; y = s.n; s.l = S::n; $display("T|obj %0d %0d %0d", f(y), s.l[0][1], s.l[1][0]);
+    r = S::n[0]; $display("T|row %0d %0d", r[0], r[1]); r = S::c[1][0]; rd = S::k[1]; $display("T|row %0d %0d %0d %0d", r[0], r[1], rd[1], rd[0]);
+    $display("T|eq %b %b", S::n == s.i, S::n == s.l);
+    $display("T|param %0d %0d %0d %0d", P#(2)::n[0][1], P#()::n[0][0], P#(2, 5)::n[0][1], P#(2)::m[2][1]);
+    p = new; y = p.n; $display("T|param %0d %0d", f(y), f(P#(2)::n)); y = P#(2, 7)::n; $display("T|param %0d", f(y));
+    $display("T|one %0d %0d %0d | %0d %0d %0d", s.o[3], s.o[2], s.o[1], S::u[1][0], S::u[0][1], S::v[0][1]);
+    e = new; y = e.n; $display("T|ext %0d %0d", f(y), e.n[0][1]);
+    y = pk::K::n; $display("T|pkg %0d %0d", f(y), pk::K::n[1][1]);
+    $finish;
+  end
+endmodule
+"#;
+    assert_eq!(
+        t_lines(src),
+        [
+            "T|elem 1 4 1 4",
+            "T|elem 1 4 1 8 14",
+            "T|arg 1234 1234 1234",
+            "T|copy 1234 1 4 1 8",
+            "T|obj 1234 1 4",
+            "T|row 1 2",
+            "T|row 5 6 1 2",
+            "T|eq 1 1",
+            "T|param 1 2 5 18",
+            "T|param 5234 1234",
+            "T|param 7234",
+            "T|one 1 2 3 | 200 203 -56",
+            "T|ext 9234 9",
+            "T|pkg 1234 3",
+        ]
+    );
+}
+
+/// §8.10, §8.16, §8.25, §23.9: a `$cast` destination that is a local, a formal or
+/// a static property of the class is not the module variable of that name. A
+/// bare `P` in `P` is the current specialization; the reference simulator takes
+/// the default one, so the first and last lines are the standard's.
+#[test]
+fn cast_to_a_local_of_the_own_class_beside_a_module_variable() {
+    let src = r#"
+class B; endclass
+module top;
+  typedef class P;
+  typedef logic [7:0] by_t; typedef P #(12) P12; typedef P #(16) P16; typedef P #() PD;
+  by_t q, f; int i; P16 h, m; P16 sq; PD d; P12 g; P #(12) a, b; P16 c; B x; int t;
+  class P #(int W = 8) extends B; int id; static P sq;
+    function int loc(B b); P q; return $cast(q, b) ? q.id : -1; endfunction
+    function int frm(B b, P f); return $cast(f, b) ? f.id : -1; endfunction
+    function int tdh(B b); P h; return $cast(h, b) ? h.id : -1; endfunction
+    function int sig(B b); P i; return $cast(i, b) ? i.id : -1; endfunction
+    function int non(B b); P z; return $cast(z, b) ? z.id : -1; endfunction
+    static function int st(B b); return $cast(sq, b) ? sq.id : -1; endfunction
+    function int blk(B b); if (b != null) begin P h; if ($cast(h, b)) return h.id; end return -1; endfunction
+    function int mod(B b); return $cast(m, b) ? m.id : -1; endfunction
+  endclass
+  function automatic int fn(B b); P #(12) h; return $cast(h, b) ? h.id : -1; endfunction
+  initial begin
+    a = new; b = new; c = new; b.id = 6; c.id = 7;
+    $display("T|own %0d %0d %0d %0d %0d %0d %0d", a.loc(b), a.frm(b, null), a.tdh(b), a.sig(b), a.non(b), P#(12)::st(b), a.blk(b));
+    $display("T|module %0d %0d %0d %0d", a.mod(b), a.mod(c), fn(b), fn(c));
+    x = b; $display("T|handle %0d %0d %0d", $cast(g, x), $cast(h, x), $cast(d, x));
+    x = c; $display("T|handle %0d %0d %0d", $cast(g, x), $cast(h, x), $cast(d, x));
+    t = 0; for (int k = 0; k < 300; k++) t += a.loc(b) + a.frm(b, null) + a.tdh(b) + a.mod(c); $display("T|loop %0d", t);
+    $finish;
+  end
+endmodule
+"#;
+    assert_eq!(
+        t_lines(src),
+        [
+            "T|own 6 6 6 6 6 6 6",
+            "T|module -1 7 6 -1",
+            "T|handle 1 0 0",
+            "T|handle 0 1 0",
+            "T|loop 7500",
+        ]
+    );
+}
+
+/// §6.18, §8.16, §8.25: a module handle declared through a typedef keeps the
+/// specialization of its typedef after a local of the same name has another.
+#[test]
+fn cast_to_a_typedef_handle_uses_its_own_specialization() {
+    let src = r#"
+class B; endclass
+class P #(int W = 8) extends B; int id; static int s [2]; endclass
+module top;
+  typedef P #(12) P12; typedef P #(16) P16; typedef P #() PD; P12 h; P16 g; PD d; P #(12) a = new; P #(16) c = new; P #() e = new; B x;
+  function automatic int fa(B b); P #(16) h; return $cast(h, b); endfunction
+  function automatic int fb(B b); P16 h; return $cast(h, b); endfunction
+  function automatic int fc(B b); P h; return $cast(h, b); endfunction
+  function automatic int fd(B b, P #(12) g); return $cast(g, b); endfunction
+  function automatic int fe(B b); return $cast(h, b); endfunction
+  function automatic int nest(B b); P #(16) h; h = null; return fe(b); endfunction
+  task automatic tk(B b); P #(12) d; #1 $display("T|task %0d", $cast(d, b)); endtask
+  function automatic void all(string t, B b);
+    $display("T|%s local %0d %0d %0d %0d callee %0d %0d", t, fa(b), fb(b), fc(b), fd(b, null), fe(b), nest(b));
+    $display("T|%s module %0d %0d %0d", t, $cast(h, b), $cast(g, b), $cast(d, b));
+  endfunction
+  initial begin
+    all("12", a); all("16", c); all("8", e); tk(a); tk(e);
+    begin automatic P #(16) h; x = c; $display("T|block %0d", $cast(h, x)); x = a; $display("T|block %0d", $cast(h, x)); h = c; h.s[1] = 5; end
+    begin automatic P12 d; x = a; $display("T|block %0d", $cast(d, x)); x = e; $display("T|block %0d", $cast(d, x)); d = a; d.s[1] = 6; end
+    begin automatic P g; x = e; $display("T|block %0d", $cast(g, x)); x = c; $display("T|block %0d", $cast(g, x)); end
+    x = a; $display("T|after %0d %0d %0d", $cast(h, x), $cast(g, x), $cast(d, x)); h.s[1] = 7; g = c; g.s[0] = 8; d = e; d.s[0] = 9;
+    $display("T|store %0d %0d %0d %0d", P#(12)::s[1], P#(16)::s[1], P#(16)::s[0], P#(8)::s[0]);
+    $finish;
+  end
+endmodule
+"#;
+    assert_eq!(
+        t_lines(src),
+        [
+            "T|12 local 0 0 0 1 callee 1 1",
+            "T|12 module 1 0 0",
+            "T|16 local 1 1 0 0 callee 0 0",
+            "T|16 module 0 1 0",
+            "T|8 local 0 0 1 0 callee 0 0",
+            "T|8 module 0 0 1",
+            "T|task 1",
+            "T|task 0",
+            "T|block 1",
+            "T|block 0",
+            "T|block 1",
+            "T|block 0",
+            "T|block 1",
+            "T|block 0",
+            "T|after 1 0 0",
+            "T|store 7 5 8 9",
+        ]
+    );
+}

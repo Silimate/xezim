@@ -33,6 +33,15 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* A terminal of a UDP instance or a timing check selected by a constant
+  index names the bit that index labels, the index taken at its own width
+  and sign (§11.5.1, §11.6.1): a literal of any width (`bus[64'd1]`), a
+  parameter or localparam of the instance's scope or an expression of them
+  (`bus[P - 1]`, `bus[W + 64'd1]`, a genvar expression). A literal past 32
+  bits dropped the instance, its output undriven, and skipped the timing
+  check, and so did a parameter or an expression. An index that
+  names no bit (`bus[33'h1_0000_0002]` of a 4-bit `bus`, `bus[3'sb111]`)
+  reads x on an input, and an output so selected drives nothing.
 * A bit, part or member store into a formal, local or result of an
   inlined function leaves the vector's other bits as they are, z included
   (§11.5.1, §6.3.1). It merged with a mask, `(y & keep) | (v << lo)`, in

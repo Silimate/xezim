@@ -147,8 +147,14 @@ impl Simulator {
                     }
                 );
             }
-            // Resolve output + input terminals to single bit refs.
-            let out_ref = match self.try_resolve_bit_ref(&inst.output, None) {
+            // Resolve output + input terminals to single bit refs. A
+            // constant select index that is not a plain literal
+            // (`bus[P - 1]`, `bus[W + 64'd1]`) is folded to one, at its own
+            // width and sign (§11.5.1, §11.6.1): `try_resolve_bit_ref`
+            // reads only a literal index, as the fused-gate callers, whose
+            // compiled fallback folds any other, need; a terminal has no
+            // fallback.
+            let out_ref = match self.resolve_terminal_bit(&inst.output) {
                 Some(b) => {
                     if pv {
                         eprintln!(
@@ -159,6 +165,17 @@ impl Simulator {
                         );
                     }
                     b
+                }
+                None if self.const_select_names_no_bit(&inst.output) => {
+                    // §11.5.1: an x, negative or out-of-range index names no
+                    // bit; the instance drives nothing.
+                    eprintln!(
+                        "Warning: the output terminal of primitive '{}' instance '{}' names no \
+                         bit of its vector; the instance drives nothing",
+                        inst.udp_name, inst.inst_path
+                    );
+                    pv_dropped += 1;
+                    continue;
                 }
                 None => {
                     eprintln!(
@@ -176,7 +193,7 @@ impl Simulator {
             let mut in_refs = Vec::with_capacity(inst.inputs.len());
             let mut bad: Option<(usize, String)> = None;
             for (ti, e) in inst.inputs.iter().enumerate() {
-                if let Some(b) = self.try_resolve_bit_ref(e, None) {
+                if let Some(b) = self.resolve_terminal_bit(e) {
                     if self
                         .module
                         .implicit_nets
@@ -201,6 +218,24 @@ impl Simulator {
                 // encode it as a sentinel BitRef — sig_id=u32::MAX, bit =
                 // the 4-state code — read directly by eval_udp and skipped
                 // by dependency registration (a constant never changes).
+                // §11.5.1: a constant select that names no bit of its
+                // vector (an x, negative or out-of-range index: `bus[4]`,
+                // `bus[3'sb111]`, `bus[33'h1_0000_0002]` of a 4-bit `bus`)
+                // reads x.
+                if self.const_select_names_no_bit(e) {
+                    if pv {
+                        eprintln!(
+                            "[primitive-verbose]   in#{} -> constant x (the select names no bit)",
+                            ti
+                        );
+                    }
+                    pv_const_terms += 1;
+                    in_refs.push(BitRef {
+                        sig_id: u32::MAX,
+                        bit: 2,
+                    });
+                    continue;
+                }
                 let mut ce: &Expression = e;
                 while let ExprKind::Paren(inner) = &ce.kind {
                     ce = inner;

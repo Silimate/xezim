@@ -2939,6 +2939,135 @@ impl Simulator {
         }
     }
 
+    /// §11.5.1, §11.6.1: the value of a constant select index of a UDP or
+    /// timing-check terminal (`v[P - 1]`, `v[W + 64'd1]`, `v[64'd1]`), its
+    /// literals and parameters taken at their own width and sign. The
+    /// terminal is already in the flat namespace, so a parameter of an
+    /// instance below is named by its path (`u1.P`). None when the index
+    /// is not a constant expression.
+    pub(super) fn const_select_index_value(
+        &self,
+        index: &Expression,
+        scope: &str,
+    ) -> Option<Value> {
+        fn bind(
+            sim: &Simulator,
+            expr: &Expression,
+            scope: &str,
+            params: &mut HashMap<String, Value>,
+        ) -> Option<()> {
+            match &expr.kind {
+                ExprKind::Number(_) => Some(()),
+                ExprKind::Paren(e) | ExprKind::Unary { operand: e, .. } => {
+                    bind(sim, e, scope, params)
+                }
+                ExprKind::Binary { left, right, .. } => {
+                    bind(sim, left, scope, params)?;
+                    bind(sim, right, scope, params)
+                }
+                ExprKind::Ident(h) => {
+                    let value = sim.event_param_value(h, scope)?;
+                    let name = h
+                        .path
+                        .iter()
+                        .map(|segment| segment.name.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(".");
+                    params.insert(name, value.clone());
+                    Some(())
+                }
+                _ => None,
+            }
+        }
+        let mut params = HashMap::default();
+        bind(self, index, scope, &mut params)?;
+        Some(super::elaborate::eval_const_expr_val_env(index, &params))
+    }
+
+    /// Resolve a UDP terminal's constant index under its declared
+    /// SystemVerilog sizing and signedness rules (§11.6.1, §29.8): the
+    /// select with its index folded to a 32-bit literal, which
+    /// `try_resolve_bit_ref` then maps through the declared range. None
+    /// when the index is not constant, or is x, negative or past 32 bits.
+    pub(super) fn fold_const_select_index(
+        &self,
+        expr: &Expression,
+        scope: &str,
+    ) -> Option<Expression> {
+        let mut expr = expr;
+        while let ExprKind::Paren(inner) = &expr.kind {
+            expr = inner;
+        }
+        let ExprKind::Index { expr: base, index } = &expr.kind else {
+            return None;
+        };
+        let value = self.const_select_index_value(index, scope)?;
+        if value.is_real
+            || (32..value.width).any(|bit| value.get_bit(bit as usize) == LogicBit::One)
+        {
+            return None;
+        }
+        let index_value = u32::try_from(value.to_index()?).ok()?;
+        let lit = Expression::new(
+            ExprKind::Number(NumberLiteral::Integer {
+                size: Some(32),
+                signed: false,
+                base: NumberBase::Decimal,
+                value: index_value.to_string(),
+                cached_val: crate::ast::cache::LiteralCache::new(Some((index_value.into(), 0, 32))),
+            }),
+            index.span,
+        );
+        Some(Expression::new(
+            ExprKind::Index {
+                expr: base.clone(),
+                index: Box::new(lit),
+            },
+            expr.span,
+        ))
+    }
+
+    /// A UDP or timing-check terminal as one bit: a 1-bit net, or a bit of
+    /// a vector selected by a literal or by a constant expression folded
+    /// with `fold_const_select_index`.
+    pub(super) fn resolve_terminal_bit(&self, expr: &Expression) -> Option<BitRef> {
+        self.try_resolve_bit_ref(expr, None).or_else(|| {
+            self.fold_const_select_index(expr, "")
+                .and_then(|e| self.try_resolve_bit_ref(&e, None))
+        })
+    }
+
+    /// §11.5.1: is `expr` a constant bit-select of a packed vector that
+    /// names no bit of it (an x, negative or out-of-range index)? A UDP
+    /// input terminal so selected reads x; an output drives nothing.
+    pub(super) fn const_select_names_no_bit(&self, expr: &Expression) -> bool {
+        let mut expr = expr;
+        while let ExprKind::Paren(inner) = &expr.kind {
+            expr = inner;
+        }
+        let ExprKind::Index { expr: base, index } = &expr.kind else {
+            return false;
+        };
+        let ExprKind::Ident(hier) = &base.kind else {
+            return false;
+        };
+        let name = Self::resolve_hier_name_static(hier, &self.module);
+        if self.has_array_entry(&name)
+            || self.has_dynamic_array(&name)
+            || self.has_assoc_entry(&name)
+            || self
+                .module
+                .packed_signal_elem_widths
+                .get(&name)
+                .is_some_and(|&w| w > 1)
+            || self.resolve_ident_id(hier, None).is_none()
+        {
+            return false;
+        }
+        self.const_select_index_value(index, "").is_some()
+            && self.resolve_terminal_bit(expr).is_none()
+    }
+
     /// Try to resolve `expr` to a single-bit reference (sig_id, bit_index).
     /// Handles bare identifiers (1-bit signals) and constant-index bit-selects.
     pub(super) fn try_resolve_bit_ref(
@@ -3008,25 +3137,24 @@ impl Simulator {
                 let id = self.resolve_ident_id(hier, scope_hint)?;
                 // §11.5.1, §11.6.1: the index is taken at its own width and
                 // sign, which `try_const_u64` does not apply: `3'sb111` is
-                // -1, not 7, and `33'h1_0000_0002` is no bit of a 32-bit
-                // offset. Only a literal of 32 bits or fewer whose value
-                // fits its size and, when signed, is not negative is read
-                // here (a genvar's value is a signed one); the compiled
-                // select folds any other.
+                // -1, not 7. A literal of any size is read here when its
+                // value fits that size and, when signed, is not negative (a
+                // genvar's value is a signed one); the range check below
+                // drops one past the vector (`33'h1_0000_0002` names no bit
+                // of a 4-bit `bus`), and `try_const_u64` one past 64 bits.
                 let mut lit = &**index;
                 while let ExprKind::Paren(inner) = &lit.kind {
                     lit = inner;
                 }
                 let (size, signed) = match &lit.kind {
-                    ExprKind::Number(NumberLiteral::Integer { signed, size, .. })
-                        if size.is_none_or(|s| (1..=32).contains(&s)) =>
-                    {
+                    ExprKind::Number(NumberLiteral::Integer { signed, size, .. }) => {
                         (size.unwrap_or(32), *signed)
                     }
                     _ => return None,
                 };
                 let bit = Self::try_const_u64(lit)?;
-                if bit >> (size - u32::from(signed)) != 0 {
+                let bits = size.saturating_sub(u32::from(signed)).min(62);
+                if bit >> bits != 0 {
                     return None;
                 }
                 let bit = bit as i64;

@@ -313,10 +313,7 @@ endmodule
         .map(String::as_str)
         .filter(|l| l.starts_with("T "))
         .collect();
-    assert_eq!(
-        t,
-        ["T violating 1 1 0 1 1 0", "T clean 1 1 0 1 1 0"]
-    );
+    assert_eq!(t, ["T violating 1 1 0 1 1 0", "T clean 1 1 0 1 1 0"]);
     let errors: Vec<&str> = lines
         .iter()
         .map(String::as_str)

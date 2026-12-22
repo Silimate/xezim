@@ -692,7 +692,10 @@ impl Simulator {
         let (sig, bit) = match &e.kind {
             ExprKind::Ident(h) => (self.resolve_ident_id(h, None)?, None),
             ExprKind::Index { .. } => {
-                let b = self.try_resolve_bit_ref(e, None)?;
+                // §11.5.1, §11.6.1: a constant index (`d[64'd1]`, `d[P]`)
+                // is folded at its own width and sign; one that names no
+                // bit leaves the terminal unresolved, and the check unbuilt.
+                let b = self.resolve_terminal_bit(e)?;
                 (b.sig_id as usize, Some(b.bit))
             }
             ExprKind::RangeSelect { expr: base, .. } => match &base.kind {

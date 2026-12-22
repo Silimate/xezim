@@ -1842,8 +1842,17 @@ mod enabled {
                 let n_e = lut.table.len();
                 let mut vt: Vec<u64> = Vec::with_capacity(n_e + 1);
                 let mut xt: Vec<u64> = Vec::with_capacity(n_e + 1);
+                // §10.7: a store extends the entry it picks by that entry's
+                // own sign and width, which one register's facts can hold
+                // only when the signed entries are all of them, and of one
+                // width (`update_reg_meta`).
+                let d0 = &lut.default;
+                let mixed = lut
+                    .table
+                    .iter()
+                    .any(|e| e.is_signed != d0.is_signed || (d0.is_signed && e.width != d0.width));
                 for e in lut.table.iter().chain(std::iter::once(&lut.default)) {
-                    if e.is_fill || e.is_real || e.width > 64 {
+                    if mixed || e.is_fill || e.is_real || e.width > 64 {
                         return Err(());
                     }
                     let (ev, ex) = e.raw_bits();
@@ -3111,9 +3120,17 @@ mod enabled {
         }
     }
 
-    /// Track the width each register holds, in program order. Regs are
-    /// allocated fresh per value by the bytecode compiler, so a linear walk is
-    /// sound; anything not understood records width 0 (= unknown, no mask).
+    /// Track the sign and width each register holds, in program order
+    /// (§11.8.1). The bytecode compiler reuses registers (every `case` arm
+    /// starts from the same one), so each instruction that writes a register
+    /// sets both, and both matches are exhaustive: an instruction added later
+    /// must say what it writes. A register written on both sides of a branch
+    /// and read after it is a local, a return value or a `?:` result, which
+    /// every path fits to one width and stamps with one sign (`Resize` and
+    /// `emit_local_fit`), so the linear walk sees the same facts the
+    /// interpreter's `Value` carries on either path. A result whose sign or
+    /// width is not known here records unsigned and width 0 (unknown, no
+    /// mask); none of those instructions is compiled natively.
     pub fn update_reg_meta(
         insn: &Insn,
         reg_w: &mut [u32],
@@ -3121,53 +3138,95 @@ mod enabled {
         sig_w: &[u32],
         sig_signed: &[bool],
     ) {
+        update_reg_sign(insn, reg_s, sig_signed);
+        update_reg_width_only(insn, reg_w, sig_w);
+    }
+
+    /// The sign half of `update_reg_meta`, after the `Value` method each
+    /// instruction's interpreter arm calls: an operation is signed only when
+    /// every operand is; a load takes the signal's declared signedness; a
+    /// select, a concatenation and a compare are unsigned; `SetSigned` marks
+    /// a register explicitly (parameters, casts, signed locals).
+    fn update_reg_sign(insn: &Insn, reg_s: &mut [bool], sig_signed: &[bool]) {
         use Insn::*;
-        // Signedness propagation mirrors §11.8.1: an operation is signed only
-        // when every operand is; loads take the signal's declared signedness;
-        // `SetSigned` marks a register explicitly (parameters, casts).
-        match insn {
-            LoadConst(d, v) => reg_s[*d as usize] = v.is_signed,
-            LoadSignal(d, _) => reg_s[*d as usize] = false,
-            LoadSignalSigned(d, sid) => {
-                reg_s[*d as usize] = sig_signed.get(*sid as usize).copied().unwrap_or(true)
+        let get = |reg_s: &[bool], r: &u16| reg_s.get(*r as usize).copied().unwrap_or(false);
+        let set = |reg_s: &mut [bool], d: &u16, s: bool| {
+            if let Some(slot) = reg_s.get_mut(*d as usize) {
+                *slot = s;
             }
-            SetSigned(r) => reg_s[*r as usize] = true,
-            ClearSigned(r) => reg_s[*r as usize] = false,
-            Concat(d, _) => reg_s[*d as usize] = false,
-            Replicate(d, ..) | CaseLut(d, ..) => reg_s[*d as usize] = false,
-            MoveResize(d, sr, _) => reg_s[*d as usize] = reg_s[*sr as usize],
-            CmpBranch(_, _, _, tmp, _) | CmpBranchConst(_, _, _, tmp, _) => {
-                reg_s[*tmp as usize] = false
+        };
+        match insn {
+            LoadConst(d, v) => set(reg_s, d, v.is_signed),
+            LoadSignal(d, _) => set(reg_s, d, false),
+            LoadSignalSigned(d, sid) => {
+                let s = sig_signed.get(*sid as usize).copied().unwrap_or(true);
+                set(reg_s, d, s)
+            }
+            SetSigned(r) => set(reg_s, r, true),
+            ClearSigned(r) => set(reg_s, r, false),
+            // `resize_for_assign` extends by the value's own sign and keeps
+            // it; dropping x/z keeps it too.
+            Resize(..) | DropXz(_) => {}
+            MoveResize(d, sr, _) | Move(d, sr) | BitNot(d, sr) | Negate(d, sr) => {
+                let s = get(reg_s, sr);
+                set(reg_s, d, s)
+            }
+            Add(d, l, r)
+            | Sub(d, l, r)
+            | Mul(d, l, r)
+            | Div(d, l, r)
+            | Mod(d, l, r)
+            | BitAnd(d, l, r)
+            | BitOr(d, l, r)
+            | BitXor(d, l, r)
+            | BitXnor(d, l, r) => {
+                let s = get(reg_s, l) && get(reg_s, r);
+                set(reg_s, d, s)
+            }
+            // §11.4.3, §11.8.1: a shift and `**` take the left operand's sign;
+            // the right one is self-determined.
+            Shl(d, l, _) | Shr(d, l, _) | AShr(d, l, _) | Pow(d, l, _) => {
+                let s = get(reg_s, l);
+                set(reg_s, d, s)
             }
             BinOpConst(d, sr, k, kind) => {
                 use crate::compiler::bytecode::BinOpConstKind as K;
-                reg_s[*d as usize] = match kind {
+                let s = match kind {
                     K::Add | K::Xor | K::And | K::Or | K::Mul | K::Sub => {
-                        reg_s[*sr as usize] && k.is_signed
+                        get(reg_s, sr) && k.is_signed
                     }
                     K::Eq | K::CaseEq => false,
-                }
+                };
+                set(reg_s, d, s)
             }
+            BinOpConstAdd2(a) => {
+                let s = get(reg_s, &a.s1) && a.k1.is_signed;
+                set(reg_s, &a.d1, s);
+                let s = get(reg_s, &a.s2) && a.k2.is_signed;
+                set(reg_s, &a.d2, s)
+            }
+            Select(d, _, t, e) => {
+                let s = get(reg_s, t) && get(reg_s, e);
+                set(reg_s, d, s)
+            }
+            // The entry it picks carries its own sign: signed only when every
+            // entry is (`emit_insn` compiles no table that mixes them).
+            CaseLut(d, _, lut) => set(
+                reg_s,
+                d,
+                lut.default.is_signed && lut.table.iter().all(|e| e.is_signed),
+            ),
             LoadArrayElem(d, arr, _) => {
-                reg_s[*d as usize] = match arr.as_ref() {
+                let s = match arr.as_ref() {
                     crate::compiler::bytecode::ArrayOperand::Dense {
                         first_id,
                         elem_signed,
                         ..
                     } => sig_signed.get(*first_id).copied().unwrap_or(*elem_signed),
                     _ => false,
-                }
+                };
+                set(reg_s, d, s)
             }
-            Move(d, s2) => reg_s[*d as usize] = reg_s[*s2 as usize],
-            BitNot(d, s2) | Negate(d, s2) => reg_s[*d as usize] = reg_s[*s2 as usize],
-            Add(d, l, r)
-            | Sub(d, l, r)
-            | Mul(d, l, r)
-            | BitAnd(d, l, r)
-            | BitOr(d, l, r)
-            | BitXor(d, l, r)
-            | BitXnor(d, l, r) => reg_s[*d as usize] = reg_s[*l as usize] && reg_s[*r as usize],
-            Shl(d, l, _) | Shr(d, l, _) | AShr(d, l, _) => reg_s[*d as usize] = reg_s[*l as usize],
             Eq(d, ..)
             | Neq(d, ..)
             | CaseEq(d, ..)
@@ -3184,13 +3243,98 @@ mod enabled {
             | ReduceOr(d, _)
             | ReduceXor(d, _)
             | BitSelect(d, ..)
-            | BitSelectConst(d, ..) => reg_s[*d as usize] = false,
-            Select(d, _, t, e) => reg_s[*d as usize] = reg_s[*t as usize] && reg_s[*e as usize],
-            _ => {}
+            | BitSelectConst(d, ..)
+            | RangeSelect(d, ..)
+            | RangeSelectW(d, ..)
+            | RangeSelectConst(d, ..)
+            | LoadSignalBit(d, ..)
+            | LoadSignalRange(d, ..)
+            | LoadSignalRangeDyn(d, ..)
+            | Concat(d, _)
+            | Replicate(d, ..)
+            | CmpBranch(_, _, _, d, _)
+            | CmpBranchConst(_, _, _, d, _) => set(reg_s, d, false),
+            // Not compiled natively: their results are unknown here.
+            LoadProcessLocal(d, _)
+            | LoadStaticLocal(d, _)
+            | LoadProcessStatus(d, _)
+            | Format(d, _)
+            | StrOp(d, ..)
+            | EvalExprFallback(_, d, _)
+            | RealToInt(d)
+            | LoadClassMember(d, ..)
+            | LoadClassStatic(d, _)
+            | ShallowCopy(d, _)
+            | CallCollMethod(d, ..)
+            | LoadCollElem(d, ..)
+            | LoadDynElem(d, ..)
+            | QueuePop(d, ..) => set(reg_s, d, false),
+            CallMethod(d, _, _, a, n)
+            | CallScopedMethod(d, _, _, a, n)
+            | CallFreeFunction(d, _, a, n)
+            | ConstructObject(d, _, a, n)
+            | CallStaticScoped(d, _, a, n) => {
+                set(reg_s, d, false);
+                for r in *a..a.saturating_add(*n as u16) {
+                    set(reg_s, &r, false);
+                }
+            }
+            Cast(ci, _, out) => {
+                if let crate::compiler::bytecode::CastDest::Reg(r) = &ci.dest {
+                    set(reg_s, r, false);
+                }
+                set(reg_s, out, false)
+            }
+            ForeachNext(ok, _, var) => {
+                set(reg_s, ok, false);
+                set(reg_s, var, false)
+            }
+            StmtFallback(p) => {
+                for l in p.2.iter() {
+                    set(reg_s, &l.reg, false);
+                }
+            }
+            // No register written.
+            StoreStaticLocal(..)
+            | CaseJump(..)
+            | CaseMaskJump(..)
+            | BlockingAssignString(..)
+            | BranchIfFalse(..)
+            | Jump(_)
+            | NbaAssign(..)
+            | NbaAssignRange(..)
+            | NbaAssignRangeDyn(..)
+            | NbaAssignBitDyn(..)
+            | BlockingAssign(..)
+            | BlockingAssignRange(..)
+            | BlockingAssignRangeDyn(..)
+            | BlockingAssignBitDyn(..)
+            | NbaAssignArray(..)
+            | BlockingAssignArray(..)
+            | NbaAssignArrayRange(..)
+            | BlockingAssignArrayRange(..)
+            | InitLocalColl(_)
+            | AssertImm(..)
+            | StoreClassMember(..)
+            | StoreClassStatic(..)
+            | StoreCollElem(..)
+            | ForeachKeys(..)
+            | RetCollection(..)
+            | AssignPendingColl(..)
+            | Nop
+            | NbaAssignConst(..)
+            | BranchUnlessZero(..)
+            | BranchIfSignalFalse(..)
+            | NbaAssignArrayRead(..)
+            | WaitDelayReg(_)
+            | WaitEdge(_)
+            | CovHit(_)
+            | StoreDynElem(..)
+            | BlockingAssignDelayed(..) => {}
         }
-        update_reg_width_only(insn, reg_w, sig_w);
     }
 
+    /// The width half of `update_reg_meta` (0 = unknown, no mask).
     pub fn update_reg_width_only(insn: &Insn, reg_w: &mut [u32], sig_w: &[u32]) {
         use Insn::*;
         let set = |reg_w: &mut [u32], d: &u16, w: u32| {
@@ -3199,6 +3343,8 @@ mod enabled {
             }
         };
         let get = |reg_w: &[u32], r: &u16| reg_w.get(*r as usize).copied().unwrap_or(0);
+        // `a op b` of two known widths is as wide as the wider.
+        let max_of = |lw: u32, rw: u32| if lw == 0 || rw == 0 { 0 } else { lw.max(rw) };
         match insn {
             LoadConst(d, v) => set(reg_w, d, v.width),
             LoadSignal(d, sid) | LoadSignalSigned(d, sid) => {
@@ -3206,19 +3352,23 @@ mod enabled {
             }
             LoadSignalBit(d, _, _) => set(reg_w, d, 1),
             LoadSignalRange(d, _, hi, lo) => set(reg_w, d, hi.abs_diff(*lo) + 1),
+            LoadSignalRangeDyn(d, _, _, w) => set(reg_w, d, *w),
             // Same shape as `LoadSignalRange` (the unfused form of it). Needed
             // for parity with the bytecode compiler's `elide_redundant_resizes`
             // pass: a `Resize` it removes because it proved the width leaves
             // this table to derive that width by the same rules, and only these
             // two and `Select` were missing.
             RangeSelectConst(d, _, hi, lo) => set(reg_w, d, hi.abs_diff(*lo) + 1),
+            RangeSelectW(d, _, _, w, _) => set(reg_w, d, *w),
+            // Bounds known only at run time (the AOT recovers a `+:` width).
+            RangeSelect(d, ..) => set(reg_w, d, 0),
             // Both `?:` outcomes and the X-condition `merge_unknown` are
             // `max(then, else)` wide; unknown unless the two branches agree.
             Select(d, _, t, e) => {
                 let (tw, ew) = (get(reg_w, t), get(reg_w, e));
                 set(reg_w, d, if tw == ew { tw } else { 0 })
             }
-            Move(d, s) => {
+            Move(d, s) | BitNot(d, s) | Negate(d, s) => {
                 let w = get(reg_w, s);
                 set(reg_w, d, w)
             }
@@ -3270,22 +3420,16 @@ mod enabled {
                 match kind {
                     K::Eq | K::CaseEq => set(reg_w, d, 1),
                     K::Add | K::Xor | K::And | K::Or | K::Mul | K::Sub => {
-                        let sw = get(reg_w, sr);
-                        set(
-                            reg_w,
-                            d,
-                            if sw == 0 || k.width == 0 {
-                                0
-                            } else {
-                                sw.max(k.width)
-                            },
-                        )
+                        let w = max_of(get(reg_w, sr), k.width);
+                        set(reg_w, d, w)
                     }
                 }
             }
-            BitNot(d, s) | Negate(d, s) => {
-                let w = get(reg_w, s);
-                set(reg_w, d, w)
+            BinOpConstAdd2(a) => {
+                let w = max_of(get(reg_w, &a.s1), a.k1.width);
+                set(reg_w, &a.d1, w);
+                let w = max_of(get(reg_w, &a.s2), a.k2.width);
+                set(reg_w, &a.d2, w)
             }
             BitAnd(d, l, r)
             | BitOr(d, l, r)
@@ -3293,11 +3437,14 @@ mod enabled {
             | BitXnor(d, l, r)
             | Add(d, l, r)
             | Sub(d, l, r)
-            | Mul(d, l, r) => {
-                let (lw, rw) = (get(reg_w, l), get(reg_w, r));
-                set(reg_w, d, if lw == 0 || rw == 0 { 0 } else { lw.max(rw) })
+            | Mul(d, l, r)
+            | Div(d, l, r)
+            | Mod(d, l, r) => {
+                let w = max_of(get(reg_w, l), get(reg_w, r));
+                set(reg_w, d, w)
             }
-            Shl(d, l, _) | Shr(d, l, _) | AShr(d, l, _) => {
+            // §11.4.3: `**` is as wide as its (pre-resized) left operand.
+            Shl(d, l, _) | Shr(d, l, _) | AShr(d, l, _) | Pow(d, l, _) => {
                 let w = get(reg_w, l);
                 set(reg_w, d, w)
             }
@@ -3315,9 +3462,88 @@ mod enabled {
             | LogNot(d, _)
             | ReduceAnd(d, _)
             | ReduceOr(d, _)
-            | ReduceXor(d, _) => set(reg_w, d, 1),
-            BitSelect(d, ..) | BitSelectConst(d, ..) => set(reg_w, d, 1),
-            _ => {}
+            | ReduceXor(d, _)
+            | BitSelect(d, ..)
+            | BitSelectConst(d, ..) => set(reg_w, d, 1),
+            // The sign stamps and x/z drop keep the width.
+            SetSigned(_) | ClearSigned(_) | DropXz(_) => {}
+            // Not compiled natively: their results are unknown here.
+            LoadProcessLocal(d, _)
+            | LoadStaticLocal(d, _)
+            | LoadProcessStatus(d, _)
+            | Format(d, _)
+            | StrOp(d, ..)
+            | EvalExprFallback(_, d, _)
+            | RealToInt(d)
+            | LoadClassMember(d, ..)
+            | LoadClassStatic(d, _)
+            | ShallowCopy(d, _)
+            | CallCollMethod(d, ..)
+            | LoadCollElem(d, ..)
+            | LoadDynElem(d, ..)
+            | QueuePop(d, ..) => set(reg_w, d, 0),
+            CallMethod(d, _, _, a, n)
+            | CallScopedMethod(d, _, _, a, n)
+            | CallFreeFunction(d, _, a, n)
+            | ConstructObject(d, _, a, n)
+            | CallStaticScoped(d, _, a, n) => {
+                set(reg_w, d, 0);
+                for r in *a..a.saturating_add(*n as u16) {
+                    set(reg_w, &r, 0);
+                }
+            }
+            Cast(ci, _, out) => {
+                if let crate::compiler::bytecode::CastDest::Reg(r) = &ci.dest {
+                    set(reg_w, r, 0);
+                }
+                set(reg_w, out, 0)
+            }
+            ForeachNext(ok, _, var) => {
+                set(reg_w, ok, 0);
+                set(reg_w, var, 0)
+            }
+            StmtFallback(p) => {
+                for l in p.2.iter() {
+                    set(reg_w, &l.reg, 0);
+                }
+            }
+            // No register written.
+            StoreStaticLocal(..)
+            | CaseJump(..)
+            | CaseMaskJump(..)
+            | BlockingAssignString(..)
+            | BranchIfFalse(..)
+            | Jump(_)
+            | NbaAssign(..)
+            | NbaAssignRange(..)
+            | NbaAssignRangeDyn(..)
+            | NbaAssignBitDyn(..)
+            | BlockingAssign(..)
+            | BlockingAssignRange(..)
+            | BlockingAssignRangeDyn(..)
+            | BlockingAssignBitDyn(..)
+            | NbaAssignArray(..)
+            | BlockingAssignArray(..)
+            | NbaAssignArrayRange(..)
+            | BlockingAssignArrayRange(..)
+            | InitLocalColl(_)
+            | AssertImm(..)
+            | StoreClassMember(..)
+            | StoreClassStatic(..)
+            | StoreCollElem(..)
+            | ForeachKeys(..)
+            | RetCollection(..)
+            | AssignPendingColl(..)
+            | Nop
+            | NbaAssignConst(..)
+            | BranchUnlessZero(..)
+            | BranchIfSignalFalse(..)
+            | NbaAssignArrayRead(..)
+            | WaitDelayReg(_)
+            | WaitEdge(_)
+            | CovHit(_)
+            | StoreDynElem(..)
+            | BlockingAssignDelayed(..) => {}
         }
     }
 

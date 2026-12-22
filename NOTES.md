@@ -77,6 +77,25 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   mask, in which `z & 1` and `z | 0` are x, and widened the value with its
   sign first, so `t[2] = x` with `x` an 8-bit -15 set every bit of `t[3]`
   too.
+* Under the JIT, a store zero-extends an unsigned bit, part or indexed
+  select, and a `case` table of constants extends each entry by its own
+  sign (§10.7, §11.8.1). A register that one `case` arm reused after a
+  signed value kept that value's sign when a select was loaded into it:
+  `a[i] <= u8[3:0]` after `a[i] <= s4` wrote 8'hf9 for 8'h09, and a signed
+  8-bit function returning `b[3:0]` extended it from its fourth bit. A
+  table whose signed entries are not all of its entries, or not all of one
+  width, now stays interpreted; the JIT zero-extended every entry.
+* A terminal of a UDP instance or a timing check selected by a constant
+  index names the bit that index labels, the index taken at its own width
+  and sign (§11.5.1, §11.6.1): a literal of any width (`bus[64'd1]`), a
+  parameter or localparam of the instance's scope or an expression of them
+  (`bus[P - 1]`, `bus[W + 64'd1]`, a genvar expression). A literal past 32
+  bits dropped the instance, its output undriven, and skipped the timing
+  check, and so did a parameter or an expression. A negative index names
+  its label when the range has one (`n[-1]`, `n[4'sb1111]`, or `n[S]` with
+  `S = -1`, of `wire [3:-4] n`). An index that names no bit (`bus[33'h1_0000_0002]` or
+  `bus[3'sb111]` of a 4-bit `bus`) reads x on an input, and an output so
+  selected drives nothing.
 * A bit, part or member store into a formal, local or result of an
   inlined function leaves the vector's other bits as they are, z included
   (§11.5.1, §6.3.1). It merged with a mask, `(y & keep) | (v << lo)`, in

@@ -122,3 +122,5 @@ mod ascending_select_stores;
 mod packed_local_chain_stores;
 #[path = "perf/packed_local_element_stores.rs"]
 mod packed_local_element_stores;
+#[path = "perf/two_state_results_and_arrays.rs"]
+mod two_state_results_and_arrays;

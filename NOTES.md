@@ -51,7 +51,11 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   called once (§13.4.1). A static property so keyed names the same rows at
   module scope (`C::m[k]`) as in its class's methods, and its rows are
   keyed as its declaration names each level. A module array of the same
-  name keeps its own key type (§8.9).
+  name keeps its own key type (§8.9). A compiled method keys such an array
+  by the key's members as well, for writes, reads, compound assignments,
+  `exists()` and `delete()` on class and static properties; it keyed them
+  by the key's value as one number, which no `foreach` or interpreted
+  access found.
 * A nested `foreach (m[i][j])` over a row of a static property that is an
   associative array of associative arrays walks that row's keys, in the
   class's methods and at module scope (§12.7.3, §8.9); it walked the outer

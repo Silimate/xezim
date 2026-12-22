@@ -601,11 +601,7 @@ impl Simulator {
         // once and the key is its value's members, not one call per member.
         if let ExprKind::Call { .. } = &unwrapped.kind {
             let v = self.eval_expr(unwrapped);
-            let leaves: HashMap<String, Value> = self
-                .split_packed_struct("$k", &su, &v)
-                .into_iter()
-                .collect();
-            return self.struct_key_of_leaves("$k", &su, &leaves);
+            return self.struct_key_of_packed(&su, &v);
         }
 
         // Read member-by-member using synthesized `MemberAccess` nodes so local,
@@ -637,6 +633,37 @@ impl Simulator {
     /// The key of unpacked-struct type `su` whose members are the `leaves`
     /// under `prefix` (`$k.a`, `$k.u.b`, as `split_packed_struct` names
     /// them); `None` when a member has no leaf or an X or Z integral value.
+    /// The key of unpacked-struct type `su` that `v` holds packed, its
+    /// first member in the most significant bits (a call's result).
+    fn struct_key_of_packed(
+        &mut self,
+        su: &crate::ast::types::StructUnionType,
+        v: &Value,
+    ) -> Option<AssocKey> {
+        let leaves: HashMap<String, Value> =
+            self.split_packed_struct("$k", su, v).into_iter().collect();
+        self.struct_key_of_leaves("$k", su, &leaves)
+    }
+
+    /// [`Self::assoc_key_from_val`] for an index computed as a value, as a
+    /// compiled method computes every index (§7.8.5): a key of `name`'s
+    /// unpacked-struct type arrives packed and is split into its members,
+    /// as the interpreter keys such an index (`eval_assoc_struct_key`).
+    pub(super) fn assoc_key_from_packed_val(
+        &mut self,
+        name: &str,
+        val: &Value,
+    ) -> Option<AssocKey> {
+        if self.may_key_by_struct(name)
+            && let Some(dt) = self.assoc_struct_key_type(name)
+            && let DataType::Struct(su) = self.resolve_dt_ref(&dt).clone()
+            && !su.packed
+        {
+            return self.struct_key_of_packed(&su, val);
+        }
+        self.assoc_key_from_val(name, val)
+    }
+
     fn struct_key_of_leaves(
         &self,
         prefix: &str,

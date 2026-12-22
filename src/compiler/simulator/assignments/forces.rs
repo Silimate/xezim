@@ -1103,24 +1103,29 @@ impl Simulator {
         sel: (usize, Expression, u32, u32),
         rvalue: &Expression,
     ) {
+        self.force_partial_slice(sel, rvalue, None);
+    }
+
+    /// `force_partial` for a member of a concatenation target (`force
+    /// {v[7:4], w} = e`). With `slice` `(msb, lsb, total)`, the forced bits
+    /// take bits `lsb..=msb` of `rvalue` in the concatenation's width
+    /// `total`, as `apply_concat_slice` gives a whole member (§10.6.2).
+    pub(in crate::compiler::simulator) fn force_partial_slice(
+        &mut self,
+        sel: (usize, Expression, u32, u32),
+        rvalue: &Expression,
+        slice: Option<(u32, u32, u32)>,
+    ) {
         let (id, base, lo, width) = sel;
         let w = self.signal_widths[id] as usize;
         let hint = self.name_resolve_hint.borrow().clone();
+        // §10.6.2: a force of part of a signal that a force holds whole
+        // replaces that force on those bits only.
+        self.split_whole_force(id, &base);
         let target = self.force_target(&base);
         let variable = target
             .as_ref()
             .is_some_and(|(name, _)| !self.module.nets.contains(name));
-        // §10.6.2: a force of part of a signal that a force holds whole
-        // replaces that force on those bits only. Carry the whole force over
-        // as a part force on every bit, so a later release of the part
-        // leaves the other bits forced.
-        let whole = if self.force_active_ids.contains(&id) && !self.partial_forces.contains_key(&id)
-        {
-            self.force_active_ids.remove(&id);
-            Some(self.whole_force_piece(target.as_ref().map(|(n, _)| n.as_str()), id, &base))
-        } else {
-            None
-        };
         let pf = self
             .partial_forces
             .entry(id)
@@ -1129,17 +1134,15 @@ impl Simulator {
                 pieces: Vec::new(),
                 variable,
             });
-        if let Some(piece) = whole {
-            pf.pieces.push(piece);
-            for (k, slot) in pf.bits.iter_mut().enumerate() {
-                *slot = Some((0, k as u32));
-            }
-        }
+        let (piece_width, first) = match slice {
+            Some((_, lsb, total)) => (total, lsb),
+            None => (width, 0),
+        };
         let p = pf.pieces.len();
-        pf.pieces.push((rvalue.clone(), width, hint));
+        pf.pieces.push((rvalue.clone(), piece_width, hint));
         for k in 0..width {
             if let Some(slot) = pf.bits.get_mut((lo + k) as usize) {
-                *slot = Some((p, k));
+                *slot = Some((p, first + k));
             }
         }
         self.arm_partial_force(id, &base);
@@ -1150,24 +1153,56 @@ impl Simulator {
         self.prune_partial_pieces(id);
     }
 
+    /// §10.6.2: carry the force that holds `id` whole over as a part force
+    /// on every bit, so a force of part of the signal replaces it on those
+    /// bits only and leaves the others forced. A no-op unless a whole force
+    /// holds `id`.
+    fn split_whole_force(&mut self, id: usize, base: &Expression) {
+        if !self.force_active_ids.contains(&id) || self.partial_forces.contains_key(&id) {
+            return;
+        }
+        self.force_active_ids.remove(&id);
+        let target = self.force_target(base);
+        let variable = target
+            .as_ref()
+            .is_some_and(|(name, _)| !self.module.nets.contains(name));
+        let (piece, first) =
+            self.whole_force_piece(target.as_ref().map(|(n, _)| n.as_str()), id, base);
+        let w = self.signal_widths[id];
+        self.partial_forces.insert(
+            id,
+            PartialForce {
+                bits: (0..w).map(|k| Some((0, first + k))).collect(),
+                pieces: vec![piece],
+                variable,
+            },
+        );
+    }
+
     /// The forcing expression of the whole force that holds `id` (named
-    /// `name`), as a part-force piece over all of its bits: the tracked
-    /// expression, or the forced value as a literal for a constant one.
+    /// `name`), as a part-force piece over all of its bits, and the piece's
+    /// bit that bit 0 of `id` takes: the tracked expression (in the
+    /// concatenation's width, at the member's offset, for a member of a
+    /// concatenation target), or the forced value as a literal for a
+    /// constant one.
     fn whole_force_piece(
         &mut self,
         name: Option<&str>,
         id: usize,
         base: &Expression,
-    ) -> (Expression, u32, Option<String>) {
+    ) -> ((Expression, u32, Option<String>), u32) {
         let w = self.signal_widths[id];
         if let Some(name) = name
             && let Some(pos) = self
                 .active_force_exprs
                 .iter()
-                .position(|e| e.key == name && !e.partial && e.slice.is_none())
+                .position(|e| e.key == name && !e.partial)
         {
             let e = &self.active_force_exprs[pos];
-            let piece = (e.rvalue.clone(), w, e.hint.clone());
+            let piece = match e.slice {
+                Some((_, lsb, total)) => ((e.rvalue.clone(), total, e.hint.clone()), lsb),
+                None => ((e.rvalue.clone(), w, e.hint.clone()), 0),
+            };
             self.remove_active_force_expr(name);
             return piece;
         }
@@ -1186,7 +1221,7 @@ impl Simulator {
             }),
             base.span,
         );
-        (lit, w, None)
+        ((lit, w, None), 0)
     }
 
     /// §10.6.2 `release` of a net bit/part-select: those bits return to the

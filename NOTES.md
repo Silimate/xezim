@@ -119,7 +119,9 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   (§11.6.1): `force c.x = a + b` keeps the carry, on a net too, where it was
   lost before. A procedural `assign` of the variable drives the bits a
   part force leaves free, and holds the variable again once the last forced
-  part is released (§10.6.1).
+  part is released (§10.6.1). A part that is a member of a concatenation
+  (`force {v[7:4], w} = e;`) is held too, with its bits of the
+  concatenation's value; it was written once and then took stores.
 * A `release` re-evaluates only the released signal's own drivers
   (§10.6.2). It marked the drivers' inputs changed, which re-ran every other
   process that reads them: an `always_comb` variable that a force and

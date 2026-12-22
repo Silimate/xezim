@@ -107,6 +107,23 @@ impl Simulator {
         slice: Option<(u32, u32, u32)>,
         is_force: bool,
     ) {
+        // §10.6.2: a member that is part of a signal (`force {v[7:4], w} =
+        // e`) is a part force of that signal, on its bits of the
+        // concatenation's value.
+        if is_force
+            && slice.is_some()
+            && matches!(
+                lvalue.kind,
+                ExprKind::Index { .. }
+                    | ExprKind::RangeSelect { .. }
+                    | ExprKind::MemberAccess { .. }
+                    | ExprKind::Ident(_)
+            )
+            && let Some(sel) = self.force_select_range(lvalue)
+        {
+            self.force_partial_slice(sel, rvalue, slice);
+            return;
+        }
         let target = self.force_target(lvalue);
         let vpi_target = target.as_ref().map(|(_, id)| *id);
 
@@ -193,6 +210,20 @@ impl Simulator {
         for part in parts {
             if let ExprKind::Concatenation(_) = &part.kind {
                 self.release_concat_override(part, is_release);
+                continue;
+            }
+            // §10.6.2: a member that is part of a signal releases those bits.
+            if is_release
+                && matches!(
+                    part.kind,
+                    ExprKind::Index { .. }
+                        | ExprKind::RangeSelect { .. }
+                        | ExprKind::MemberAccess { .. }
+                        | ExprKind::Ident(_)
+                )
+                && let Some(sel) = self.force_select_range(part)
+            {
+                self.release_partial(sel);
                 continue;
             }
             let target = self.force_target(part);

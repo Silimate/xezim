@@ -165,7 +165,9 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   §10.4.2): a whole, bit, part or member store, a store from a task, or the
   release of part of a forced output (#2383). It kept the stored value until
   one of its inputs changed. The flop's own stores and NBAs leave it asleep,
-  so an idle bank of flops stays skipped.
+  so an idle bank of flops stays skipped. That holds with
+  `XEZIM_ARMED_EDGE=0` and `XEZIM_ARMED_EDGE_SHADOW=1` too, whose check of
+  the flop's input values skipped the edge.
 
 **Performance**
 

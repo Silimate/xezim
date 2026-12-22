@@ -19,7 +19,8 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   `$past` at the first tick read, as on the reference simulator (§16.5.1,
   §38.36.3).
 * `--verilog-2005-initializers` is on by default: a `.v` file's declaration
-  assignments run at time 0 (IEEE 1364-2005 §6.2.1). `-sv` turns it off.
+  assignments run at time 0 (IEEE 1364-2005 §6.2.1). `-sv` and `--sv` turn
+  it off.
 * `--sva-or-settle-early` is on by default: a property `or` settles as soon
   as one operand holds vacuously beside one still pending, a nonvacuous
   success only if the pending operand is already known to be nonvacuous,
@@ -28,6 +29,10 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   modules, the event-headed `always` blocks of every top arm before any
   top's other time-0 processes, so an `always @(e)` in one top sees an
   `initial` block in another top write `e` at time 0 (§4.7, §9.2).
+* `--always-rerun-late-inputs` is on by default: a level-sensitive `always`
+  block that reads a variable and then overwrites it runs again when another
+  of its inputs changes later in the same settle, as an event-driven
+  simulator runs it (§4.7, §9.2.2).
 * An instance that leaves an interface port unconnected (absent from a
   named list, `.p()`, or an empty ordered slot) is an elaboration error
   naming the port and the instance, as on Verilator and the reference
@@ -91,7 +96,9 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   designs, the items and terms match the reference simulator's report on 22
   and the covered terms on 18. The items in code that a constant condition
   rules out are left out, like its statements and arms. Off by default; a run
-  without it compiles and runs as before. (#48)
+  without it compiles and runs as before. (#48) It stands in for upstream's
+  condition coverage, which counts each atomic condition's true and false
+  outcomes; the waveform viewer lists the terms that never decided.
 
 **Usability**
 
@@ -157,6 +164,14 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   `xezim_cov.json` gains a `type`, the data type the signal was declared with
   (`logic`, `int`, `enum`, ...), so a report can filter on it (§6.11).
   See docs/coverage-guide.md.
+
+**Performance**
+
+* A process waiting on a replication or a select of one (`posedge ck[0]`
+  where the port is connected to `{8{clk}}`) is examined only when one of
+  its operands is written, like a process waiting on any other expression of
+  names and operators (§9.4.2, §11.4.12.1). It was examined at every
+  scheduling pass.
 
 **Maintenance**
 

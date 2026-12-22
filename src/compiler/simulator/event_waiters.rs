@@ -609,6 +609,11 @@ impl Simulator {
                     && Self::plain_event_expr(else_expr)
             }
             ExprKind::Concatenation(parts) => parts.iter().all(Self::plain_event_expr),
+            // silimate: a clock port connected to a replication parks as a select of it
+            // §11.4.12.1: copies of its operands; the count is a constant.
+            ExprKind::Replication(d) => {
+                Self::plain_event_expr(&d.count) && d.exprs.iter().all(Self::plain_event_expr)
+            }
             _ => false,
         }
     }

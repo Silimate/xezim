@@ -916,3 +916,47 @@ fn class_type_param_bits_declaring_scope() {
         expected
     );
 }
+
+/// §6.20.3, §8.25, §23.9: a constant in the default of a type parameter is the
+/// one that the class sees, and one in an argument is that of the code using
+/// the class, whatever else has its name. Verilator 5.046 fails on the design
+/// with an internal error, so the values are worked out from the standard.
+#[test]
+fn class_type_param_bits_type_argument_scope() {
+    let expected = [
+        "T|10 default 952 952 1904 952 952 10 300",
+        "T|10 argument 952 952 1904 952 952 10 300",
+        "T|10 others 2047 2047 11 | 24 24 5 | 952 952 10",
+        "T|10 derived 952 952 10 | 440 440 9 | 952 952 10",
+        "T|10 second 952 1904 4095 4095",
+        "T|10 package 24 24 5 | 952 952 10 | 56 56 6",
+        "T|10 members 952 952 10 | 24 24 5",
+        "T|10 default 952 952 1904 952 952 10 300",
+        "T|10 argument 952 952 1904 952 952 10 300",
+        "T|10 others 2047 2047 11 | 24 24 5 | 952 952 10",
+        "T|10 derived 952 952 10 | 440 440 9 | 952 952 10",
+        "T|10 second 952 1904 4095 4095",
+        "T|10 package 24 24 5 | 952 952 10 | 56 56 6",
+        "T|10 members 952 952 10 | 24 24 5",
+        "T|12 default 3000 3000 6000 3000 3000 12 300",
+        "T|12 argument 3000 3000 6000 3000 3000 12 300",
+        "T|12 others 8191 8191 13 | 24 24 5 | 3000 3000 12",
+        "T|12 derived 3000 3000 12 | 952 952 11 | 3000 3000 12",
+        "T|12 second 3000 6000 16383 16383",
+        "T|12 package 24 24 5 | 3000 3000 12 | 56 56 6",
+        "T|12 members 3000 3000 12 | 24 24 5",
+        "T|12 default 3000 3000 6000 3000 3000 12 300",
+        "T|12 argument 3000 3000 6000 3000 3000 12 300",
+        "T|12 others 8191 8191 13 | 24 24 5 | 3000 3000 12",
+        "T|12 derived 3000 3000 12 | 952 952 11 | 3000 3000 12",
+        "T|12 second 3000 6000 16383 16383",
+        "T|12 package 24 24 5 | 3000 3000 12 | 56 56 6",
+        "T|12 members 3000 3000 12 | 24 24 5",
+        "T|top 24 24 5 | 8 8 4 | 24 24 5",
+        "T|top 24 24 5 | 8 8 4 | 24 24 5",
+    ];
+    assert_eq!(
+        t_lines(include_str!("class_type_param_bits_type_argument_scope.sv")),
+        expected
+    );
+}

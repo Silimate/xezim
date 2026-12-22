@@ -135,10 +135,10 @@ impl<'a> BytecodeCompiler<'a> {
         // one of them cannot be compiled.
         let mut idx_regs = Vec::with_capacity(idx_exprs.len());
         for e in &idx_exprs {
-            idx_regs.push(self.compile_expr(e, 0)?);
+            idx_regs.push((*e, self.compile_expr(e, 0)?));
         }
         let root_sig = self.lookup_signal_id(hier);
-        let lo_reg = self.emit_packed_chain_offset(&dims, idx_regs)?;
+        let lo_reg = self.emit_packed_chain_offset(&dims, idx_regs, false)?;
         // A signal root is sliced IN PLACE. `compile_expr_root_of` copied
         // the whole vector into a register first, so a loop reading one
         // byte of a 512-bit table cloned all 512 bits on every iteration —
@@ -166,45 +166,82 @@ impl<'a> BytecodeCompiler<'a> {
         dest
     }
 
-    /// Run-time bit offset of the packed element that `idx_regs` (outermost
-    /// first) select out of a vector with packed dimensions `dims`:
+    /// Run-time bit offset of the packed element that the indices `idx`
+    /// (outermost first, each compiled into its register) select out of a
+    /// vector with packed dimensions `dims`:
     /// `off = Σ slot_k * (product of the counts below level k)`.
+    ///
+    /// §11.5.1: an index outside its own dimension selects no element, so
+    /// the offset is then x and the read through it is x. Summed into one
+    /// offset unchecked, `pv[1][i]` with `i` -3 read a bit of `pv[0]`. A
+    /// signed index is sign-extended to the slot arithmetic's width
+    /// (`emit_label_slot`): taken unsigned, a 3-bit -1 named slot 7. An
+    /// index whose every value lies inside its dimension (an unsigned
+    /// `[2:0]` one on `[7:0]`) emits no check. `guarded` is set by a caller
+    /// that has already branched around an index outside its dimension.
+    /// `None` for an index wider than 64 bits or of unknown width, and for
+    /// an unsigned 64-bit one on a dimension with a negative label.
     pub(super) fn emit_packed_chain_offset(
         &mut self,
         dims: &[(i64, i64)],
-        idx_regs: Vec<RegId>,
+        idx: Vec<(&Expression, RegId)>,
+        guarded: bool,
     ) -> Option<RegId> {
         let counts: Vec<i64> = dims.iter().map(|(l, r)| (l - r).abs() + 1).collect();
         let mut off_reg: Option<RegId> = None;
-        for (k, idx_reg) in idx_regs.into_iter().enumerate() {
+        let mut inside: Option<RegId> = None;
+        for (k, (e, idx_reg)) in idx.into_iter().enumerate() {
             let (l, r) = dims[k];
             let (lo_b, hi_b) = (l.min(r), l.max(r));
             let elem_w: i64 = counts[k + 1..].iter().product();
+            let iw = self.lrm_self_width(e);
+            let signed = self.expr_signedness(e);
+            if iw == 0 || iw > 64 || (iw == 64 && signed != Some(true) && lo_b < 0) {
+                return None;
+            }
+            let (vmin, vmax) = match signed {
+                Some(false) => (0i128, (1i128 << iw) - 1),
+                _ => (-(1i128 << (iw - 1)), (1i128 << (iw - 1)) - 1),
+            };
+            let fits = i128::from(lo_b) <= vmin && vmax <= i128::from(hi_b);
             // §7.4.1: descending labels the LEFT bound most-significant, so the
             // slot counts up from the low bound; ascending reverses it.
-            let slot = if l >= r {
-                if lo_b == 0 {
+            let slot = if signed == Some(false) && fits {
+                if l >= r && lo_b == 0 {
                     idx_reg
                 } else {
                     let c = self.alloc_reg();
-                    self.emit(Insn::LoadConst(
-                        c,
-                        Box::new(Value::from_u64(lo_b as u64, 32)),
-                    ));
+                    let b = if l >= r { lo_b } else { hi_b };
+                    self.emit(Insn::LoadConst(c, Box::new(Value::from_u64(b as u64, 32))));
                     let d = self.alloc_reg();
-                    self.emit(Insn::Sub(d, idx_reg, c));
+                    self.emit(if l >= r {
+                        Insn::Sub(d, idx_reg, c)
+                    } else {
+                        Insn::Sub(d, c, idx_reg)
+                    });
                     d
                 }
             } else {
+                self.emit_label_slot((l, r), e, idx_reg)
+            };
+            if !fits && !guarded {
+                // Unsigned, a slot below 0 is past the count too.
                 let c = self.alloc_reg();
                 self.emit(Insn::LoadConst(
                     c,
-                    Box::new(Value::from_u64(hi_b as u64, 32)),
+                    Box::new(Value::from_u64(counts[k] as u64, 32)),
                 ));
-                let d = self.alloc_reg();
-                self.emit(Insn::Sub(d, c, idx_reg));
-                d
-            };
+                let ok = self.alloc_reg();
+                self.emit(Insn::Lt(ok, slot, c));
+                inside = Some(match inside {
+                    None => ok,
+                    Some(acc) => {
+                        let a = self.alloc_reg();
+                        self.emit(Insn::BitAnd(a, acc, ok));
+                        a
+                    }
+                });
+            }
             let term = if elem_w == 1 {
                 slot
             } else {
@@ -226,7 +263,15 @@ impl<'a> BytecodeCompiler<'a> {
                 }
             });
         }
-        off_reg
+        let off = off_reg?;
+        let Some(ok) = inside else {
+            return Some(off);
+        };
+        let x = self.alloc_reg();
+        self.emit(Insn::LoadConst(x, Box::new(Value::new(32))));
+        let out = self.alloc_reg();
+        self.emit(Insn::Select(out, ok, off, x));
+        Some(out)
     }
 
     /// `(lsb, width)` of a chained packed element select, from the root's
@@ -446,9 +491,9 @@ impl<'a> BytecodeCompiler<'a> {
         }
         let mut idx_regs = Vec::with_capacity(packed_idxs.len());
         for e in packed_idxs {
-            idx_regs.push(self.compile_expr(e, 0)?);
+            idx_regs.push((*e, self.compile_expr(e, 0)?));
         }
-        let lo_reg = self.emit_packed_chain_offset(dims, idx_regs)?;
+        let lo_reg = self.emit_packed_chain_offset(dims, idx_regs, false)?;
         Some(self.emit_dyn_slice(elem, lo_reg, width))
     }
 

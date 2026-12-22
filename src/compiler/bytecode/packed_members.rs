@@ -698,9 +698,9 @@ impl<'a> BytecodeCompiler<'a> {
         }
         let mut idx_regs = Vec::with_capacity(idx_exprs.len());
         for e in idx_exprs {
-            idx_regs.push(self.compile_expr(e, 0)?);
+            idx_regs.push((e, self.compile_expr(e, 0)?));
         }
-        let mut lo_reg = self.emit_packed_chain_offset(&dims, idx_regs)?;
+        let mut lo_reg = self.emit_packed_chain_offset(&dims, idx_regs, false)?;
         if field_offset != 0 {
             let off = self.alloc_reg();
             self.emit(Insn::LoadConst(
@@ -1019,7 +1019,8 @@ impl<'a> BytecodeCompiler<'a> {
                 self.emit(Insn::CmpBranch(kind, idx, constant, tmp, 0));
             }
         }
-        let offset = self.emit_packed_chain_offset(&dims, regs)?;
+        let idx = indices.iter().copied().zip(regs).collect();
+        let offset = self.emit_packed_chain_offset(&dims, idx, true)?;
         let selected = self.emit_dyn_slice(value, offset, width);
         self.emit(Insn::Move(dest, selected));
         let end = self.insns.len() as u32;

@@ -23,6 +23,12 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* A run-time index of a packed element (`pv[1][i]`, `um[k][1][i]`,
+  `st.a[1][i]`, `p3[1][i]`) that lies outside its own dimension reads x in
+  compiled code, and a narrow signed index keeps its sign (§11.5.1). The
+  offset summed the indices unchecked, so `pv[1][i]` with `i` -3 read a bit
+  of `pv[0]`, and `pv[1][s3]` with a 3-bit `s3` of -1 read bit 7. An
+  unsigned index whose every value lies inside its dimension emits no check.
 * The operands of `+`, `-` and `*` take the expression's width in compiled
   code even when the target is narrower (§11.4.2, §11.6.1), so an x bit
   above the target's width makes the result x: `{a, b} + c` into one bit

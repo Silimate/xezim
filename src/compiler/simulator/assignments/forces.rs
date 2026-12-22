@@ -1231,6 +1231,10 @@ impl Simulator {
         sel: (usize, Expression, u32, u32),
     ) {
         let (id, base, lo, width) = sel;
+        // §10.6.2: a release of part of a signal that a force holds whole
+        // releases those bits only; the others stay forced.
+        let split = self.force_active_ids.contains(&id) && !self.partial_forces.contains_key(&id);
+        self.split_whole_force(id, &base);
         let Some(pf) = self.partial_forces.get_mut(&id) else {
             return;
         };
@@ -1249,6 +1253,10 @@ impl Simulator {
                 self.reestablish_proc_assign(&target);
             }
             return;
+        }
+        if split {
+            // The bits still forced follow the whole force's expression.
+            self.arm_partial_force(id, &base);
         }
         self.refresh_partial_force(id, &base);
         self.prune_partial_pieces(id);

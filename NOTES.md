@@ -121,7 +121,10 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   part force leaves free, and holds the variable again once the last forced
   part is released (§10.6.1). A part that is a member of a concatenation
   (`force {v[7:4], w} = e;`) is held too, with its bits of the
-  concatenation's value; it was written once and then took stores.
+  concatenation's value; it was written once and then took stores. A
+  release of part of a signal that a force holds whole (`force v = e;
+  release v[7:4];`) releases those bits only and leaves the others forced;
+  it did nothing before.
 * A `release` re-evaluates only the released signal's own drivers
   (§10.6.2). It marked the drivers' inputs changed, which re-ran every other
   process that reads them: an `always_comb` variable that a force and

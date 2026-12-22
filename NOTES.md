@@ -120,6 +120,13 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   lost before. A procedural `assign` of the variable drives the bits a
   part force leaves free, and holds the variable again once the last forced
   part is released (§10.6.1).
+* A `release` re-evaluates only the released signal's own drivers
+  (§10.6.2). It marked the drivers' inputs changed, which re-ran every other
+  process that reads them: an `always_comb` variable that a force and
+  release had left at the forced value took a new value, and a `$display` in
+  such a block printed again. Whole releases did this before part forces of
+  variables were held. A release inside an edge block, or in a
+  level-sensitive block run while settling, still marks the inputs.
 
 **Performance**
 

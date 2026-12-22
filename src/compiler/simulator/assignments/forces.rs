@@ -593,8 +593,17 @@ impl Simulator {
                 }
                 // Re-evaluate continuous drivers (nets). For a variable no
                 // comb entry writes it, so the scan finds nothing and the
-                // value is retained.
-                self.redrive_released_signal(id);
+                // value is retained. §10.6.2: the release re-evaluates the
+                // signal's own drivers only (below); marking their inputs
+                // changed also re-ran every other process reading them. A
+                // release inside a settle or an edge block still marks them.
+                let eager = !self.settling && !self.in_edge_block && !self.comb_entries.is_empty();
+                if eager {
+                    self.packed_array_copy_values
+                        .retain(|&(dst, _), _| dst != id);
+                } else {
+                    self.redrive_released_signal(id);
+                }
                 // A NET with no continuous driver has nothing to re-drive it
                 // after a release, so it falls back to its natural undriven
                 // value (`z`, or the 0/1 pull of a tri0/tri1) — §6.6.1/§10.6.2.
@@ -607,13 +616,11 @@ impl Simulator {
                 }
                 // The net takes its drivers' value at once: the reference
                 // reads the driven value in the statement after `release`.
-                if !self.settling && !self.in_edge_block {
+                if eager {
                     let drivers: Vec<CombEntry> = self
                         .comb_writers_of(id)
                         .into_iter()
-                        .map(|eidx| &self.comb_entries[eidx])
-                        .filter(|e| !e.cold.read_signal_ids.is_empty())
-                        .cloned()
+                        .map(|eidx| self.comb_entries[eidx].clone())
                         .collect();
                     for entry in &drivers {
                         self.eval_released_comb_entry(entry);

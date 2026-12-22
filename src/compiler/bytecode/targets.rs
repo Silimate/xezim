@@ -729,6 +729,168 @@ impl<'a> BytecodeCompiler<'a> {
                     || self.class_shadow_names.contains(name)))
     }
 
+    /// §7.4.6: `arr[i]` on a one-dimensional unpacked array names a whole
+    /// element. The element's packed range, ascending or not, labels bits
+    /// the store does not select, so it needs no label mapping.
+    fn is_unpacked_element_target(&self, lhs: &Expression) -> bool {
+        let ExprKind::Index { expr, .. } = &lhs.kind else {
+            return false;
+        };
+        matches!(&expr.kind, ExprKind::Ident(h)
+            if self.lookup_array_name(h).is_some()
+                && !self.is_multi_dim_array(h)
+                && self.arrays_2d_entry(h).is_none())
+    }
+
+    /// §7.4.1, §11.5.1: a store through a bit-select or a constant
+    /// part-select of a plain vector declared with an ascending range
+    /// (`logic [0:63] v; v[0:7] = …`, `v[i] <= …`). Its labels count from
+    /// the most significant bit: label `l` of `[L:R]` is physical bit
+    /// `R - l`. The store arms below only rebase descending labels, so this
+    /// maps the labels here and emits the physical store. `None` when the
+    /// target is anything else (a descending vector, an array element, a
+    /// multidimensional packed vector, a local) or a part-select with a
+    /// bound or base that does not fold; those keep their existing paths.
+    fn compile_ascending_select_store(
+        &mut self,
+        lhs: &Expression,
+        val_reg: RegId,
+        nba: bool,
+    ) -> Option<bool> {
+        let (ExprKind::Index { expr, .. } | ExprKind::RangeSelect { expr, .. }) = &lhs.kind else {
+            return None;
+        };
+        let ExprKind::Ident(h) = &expr.kind else {
+            return None;
+        };
+        if self.frame_bound_target(lhs)
+            || self.packed_elem_width_of(h).is_some()
+            || self.lookup_array_name(h).is_some()
+            || self.is_assoc_target(h)
+            || self.collection_store_denied(h)
+            || self.signal_is_string_name(h)
+        {
+            return None;
+        }
+        let &[dim] = self.packed_full_dims_of(h)? else {
+            return None;
+        };
+        let (l, r) = dim;
+        let id = self.lookup_signal_id(h)?;
+        let sig_w = i64::from(self.signal_widths[id]);
+        if l >= r || r - l + 1 != sig_w {
+            return None;
+        }
+        // Physical `(high, low)` of a constant select: both labels map, and
+        // the higher label is the lower bit.
+        let phys = |a: i64, b: i64| {
+            let (pa, pb) = (Self::label_to_phys(dim, a), Self::label_to_phys(dim, b));
+            (pa.max(pb), pa.min(pb))
+        };
+        // §11.5.1: an x or z index or bound writes nothing.
+        let xz = |e: &Expression| self.is_xz_literal(e);
+        // A constant label at its self-determined width and sign (§11.6.1).
+        // One that folds but lies 2^62 or more from 0 is outside any vector.
+        let label = |e: &Expression| {
+            self.fold_self_index(e)
+                .map(|c| i64::try_from(c).ok().filter(|c| c.unsigned_abs() < 1 << 62))
+        };
+        let (hi, lo) = match &lhs.kind {
+            ExprKind::Index { index, .. } if xz(index) => return Some(true),
+            ExprKind::RangeSelect { left, right, .. } if xz(left) || xz(right) => {
+                return Some(true);
+            }
+            ExprKind::Index { index, .. } => match label(index) {
+                Some(Some(c)) => phys(c, c),
+                Some(None) => return Some(true),
+                None => {
+                    // A run-time index: `R - i` (`emit_label_slot`). A
+                    // label outside `[L:R]` or an x index lands outside the
+                    // vector, and the bit store writes nothing (§11.5.1). An
+                    // index `emit_label_slot` cannot map exactly keeps the
+                    // interpreter's store.
+                    if !self.label_slot_fits(dim, index) {
+                        return None;
+                    }
+                    let Some(idx) = self.compile_expr(index, 0) else {
+                        return Some(false);
+                    };
+                    let bit = self.emit_label_slot(dim, index, idx);
+                    self.emit(if nba {
+                        Insn::NbaAssignBitDyn(as_sig_id(id), bit, val_reg)
+                    } else {
+                        Insn::BlockingAssignBitDyn(as_sig_id(id), bit, val_reg)
+                    });
+                    return Some(true);
+                }
+            },
+            ExprKind::RangeSelect {
+                left, right, kind, ..
+            } => match kind {
+                RangeKind::Constant => phys(label(left)??, label(right)??),
+                RangeKind::IndexedUp | RangeKind::IndexedDown => {
+                    let w = label(right)?.filter(|&w| w > 0)?;
+                    let c = label(left)??;
+                    if *kind == RangeKind::IndexedUp {
+                        phys(c, c + w - 1)
+                    } else {
+                        phys(c - w + 1, c)
+                    }
+                }
+            },
+            _ => return None,
+        };
+        // §11.5.1: only the bits inside the vector are written, from the
+        // value's corresponding bits; a select wholly outside writes nothing.
+        if hi < 0
+            || lo >= sig_w
+            || ((lo < 0 || hi >= sig_w) && crate::compiler::simulator::oob_select_whole())
+        {
+            return Some(true);
+        }
+        let val_reg = if lo < 0 {
+            // The value is extended to the select's width before its low
+            // bits are dropped, so a narrower signed value fills the bits
+            // that land inside with its sign (§10.7, §11.5.1). Only the
+            // bits up to the vector's top are kept.
+            let ext_w = u32::try_from(hi.min(sig_w - 1) - lo + 1)
+                .ok()
+                .filter(|&w| w <= 1 << 16)?;
+            let ext = self.alloc_reg();
+            self.emit(Insn::MoveResize(ext, val_reg, ext_w));
+            let shifted = self.alloc_reg();
+            let amt = self.alloc_reg();
+            self.emit(Insn::LoadConst(
+                amt,
+                Box::new(Value::from_u64((-lo) as u64, 32)),
+            ));
+            self.emit(Insn::Shr(shifted, ext, amt));
+            shifted
+        } else {
+            val_reg
+        };
+        let (hi, lo) = (hi.min(sig_w - 1) as u32, lo.max(0) as u32);
+        if nba {
+            self.emit(Insn::NbaAssignRange(as_sig_id(id), hi, lo, val_reg));
+        } else {
+            let resized = self.alloc_reg();
+            self.emit(Insn::Move(resized, val_reg));
+            self.emit(Insn::Resize(resized, hi - lo + 1));
+            self.emit(Insn::BlockingAssignRange(as_sig_id(id), hi, lo, resized));
+        }
+        Some(true)
+    }
+
+    /// Whether `emit_label_slot` maps the run-time label `index` of a store
+    /// exactly: an index of 64 bits or fewer, signed when it is 64 bits wide
+    /// and the vector has a negative label.
+    fn label_slot_fits(&mut self, dim: (i64, i64), index: &Expression) -> bool {
+        match self.lrm_self_width(index) {
+            64 => dim.0.min(dim.1) >= 0 || self.expr_signedness(index) == Some(true),
+            w => w < 64,
+        }
+    }
+
     pub(super) fn compile_nba_target(
         &mut self,
         lhs: &Expression,
@@ -740,6 +902,9 @@ impl<'a> BytecodeCompiler<'a> {
             return false;
         }
         let val_reg = self.two_state_select_value(lhs, val_reg);
+        if let Some(done) = self.compile_ascending_select_store(lhs, val_reg, true) {
+            return done;
+        }
         match &lhs.kind {
             ExprKind::Ident(hier) => {
                 if let Some(id) = self.lookup_signal_id(hier) {
@@ -769,7 +934,8 @@ impl<'a> BytecodeCompiler<'a> {
             ExprKind::Index { expr, index } => {
                 // §7.4.1/§11.5.1: ascending or element-of-collection bases
                 // need label mapping the stores below do not emit — AST only.
-                if self.sel_base_needs_ast(expr) {
+                // A whole element of an unpacked array needs none.
+                if self.sel_base_needs_ast(expr) && !self.is_unpacked_element_target(lhs) {
                     self.bail("nba_sel_base_maps");
                     return false;
                 }
@@ -939,7 +1105,7 @@ impl<'a> BytecodeCompiler<'a> {
                                 }
                             }
                             RangeKind::IndexedUp | RangeKind::IndexedDown => {
-                                let width = match self.eval_const_expr(right) {
+                                let width = match self.eval_const_width(right) {
                                     Some(w) if w > 0 => w,
                                     _ => {
                                         self.bail("nba_range_width_nonconst");
@@ -1012,7 +1178,7 @@ impl<'a> BytecodeCompiler<'a> {
                             }
                         }
                         RangeKind::IndexedUp | RangeKind::IndexedDown => {
-                            let width = match self.eval_const_expr(right) {
+                            let width = match self.eval_const_width(right) {
                                 Some(w) if w > 0 => w,
                                 _ => {
                                     self.bail("nba_range_width_nonconst");
@@ -1934,9 +2100,14 @@ impl<'a> BytecodeCompiler<'a> {
             }
         }
         // §7.4.1/§11.5.1: ascending or element-of-collection select bases
-        // need label mapping the stores below do not emit — AST only.
+        // need label mapping the stores below do not emit — AST only, unless
+        // the base is a plain ascending vector whose labels map here, or the
+        // store writes a whole element of an unpacked array.
         if let ExprKind::Index { expr, .. } | ExprKind::RangeSelect { expr, .. } = &lhs.kind {
-            if self.sel_base_needs_ast(expr) {
+            if self.sel_base_needs_ast(expr) && !self.is_unpacked_element_target(lhs) {
+                if let Some(done) = self.compile_ascending_select_store(lhs, val_reg, false) {
+                    return done;
+                }
                 self.bail("blocking_sel_base_maps");
                 return false;
             }
@@ -2505,7 +2676,7 @@ impl<'a> BytecodeCompiler<'a> {
                                 }
                             }
                             RangeKind::IndexedUp | RangeKind::IndexedDown => {
-                                let width = match self.eval_const_expr(right) {
+                                let width = match self.eval_const_width(right) {
                                     Some(w) if w > 0 => w,
                                     _ => {
                                         self.bail("blocking_range_width_nonconst");
@@ -2632,7 +2803,7 @@ impl<'a> BytecodeCompiler<'a> {
                             }
                         }
                         RangeKind::IndexedUp | RangeKind::IndexedDown => {
-                            let width = match self.eval_const_expr(right) {
+                            let width = match self.eval_const_width(right) {
                                 Some(w) if w > 0 => w,
                                 _ => {
                                     self.bail("blocking_range_width_nonconst");
@@ -2693,7 +2864,7 @@ impl<'a> BytecodeCompiler<'a> {
                             .zip(self.eval_const_bound(right))
                             .filter(|(l, r)| l >= r),
                         RangeKind::IndexedUp | RangeKind::IndexedDown => {
-                            let w = self.eval_const_expr(right).filter(|&w| w > 0);
+                            let w = self.eval_const_width(right).filter(|&w| w > 0);
                             self.eval_const_bound(left).zip(w).map(|(b, w)| {
                                 if *kind == RangeKind::IndexedUp {
                                     (b + w as i64 - 1, b)
@@ -2742,7 +2913,7 @@ impl<'a> BytecodeCompiler<'a> {
                                         _ => None,
                                     }
                                 } else {
-                                    match self.eval_const_expr(right) {
+                                    match self.eval_const_width(right) {
                                         Some(width) if width > 0 => {
                                             match self.compile_expr(left, 0) {
                                                 Some(base) if width == 1 => Some((base, base)),

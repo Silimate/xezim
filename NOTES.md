@@ -92,6 +92,11 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   and the covered terms on 18. The items in code that a constant condition
   rules out are left out, like its statements and arms. Off by default; a run
   without it compiles and runs as before. (#48)
+* A `wait` in a method on a `ref` argument that shares its name with a
+  property of the object (`task r(ref int q [$]); wait (q[0] == 1);`) wakes
+  on writes to the caller's variable (§13.5.2, §9.4.3). It waited for writes
+  to the property instead, so a queue, dynamic, fixed or scalar argument
+  never woke unless the property was written.
 
 **Usability**
 
@@ -157,6 +162,14 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   `xezim_cov.json` gains a `type`, the data type the signal was declared with
   (`logic`, `int`, `enum`, ...), so a report can filter on it (§6.11).
   See docs/coverage-guide.md.
+
+**Performance**
+
+* A parked `wait(cond)` that reads an associative-array property of its own
+  object, or a member of one of the array's struct elements
+  (`wait (expected_alert[name].expected == 1)`), is re-checked only after a
+  write to the array (§9.4.3, §7.8). Such a wait was re-checked at every time
+  slot; OpenTitan's `cip_base_scoreboard` parks one per alert.
 
 **Maintenance**
 
@@ -225,11 +238,6 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Performance**
 
-- A parked `wait(cond)` that reads an associative-array property of its own
-  object, or a member of one of the array's struct elements
-  (`wait (expected_alert[name].expected == 1)`), is re-checked only after a
-  write to the array (§9.4.3, §7.8). Such a wait was re-checked at every time
-  slot; OpenTitan's `cip_base_scoreboard` parks one per alert.
 - Visit each type-wide bind target once per directive and resolution pass,
   even when a local bind is declared in many instances (§23.11, #721).
 

@@ -7068,12 +7068,15 @@ impl Simulator {
                     {
                         let n = id.path[0].name.name.as_str();
                         let base = self.method_local_base.last().copied().unwrap_or(0);
-                        if self
-                            .local_stack
-                            .get(base..)
-                            .unwrap_or(&[])
-                            .iter()
-                            .any(|m| m.contains_key(n))
+                        // §13.5.2: a `ref` argument is the caller's variable,
+                        // whatever property of the object shares its name.
+                        if self.cond_formal_shadows(n)
+                            || self
+                                .local_stack
+                                .get(base..)
+                                .unwrap_or(&[])
+                                .iter()
+                                .any(|m| m.contains_key(n))
                         {
                             return None;
                         }
@@ -7134,6 +7137,25 @@ impl Simulator {
         }
     }
 
+    /// §13.5.2: `n` is a `ref` argument of the running subroutine, or one of
+    /// its collection arguments or locals (bound in its rename table). Either
+    /// is the caller's or the frame's storage, which notes its writes under
+    /// another name than a property of the object that shares `n`.
+    fn cond_formal_shadows(&self, n: &str) -> bool {
+        self.ref_alias_stack
+            .last()
+            .is_some_and(|m| m.contains_key(n))
+            || self
+                .ref_binding_stack
+                .last()
+                .is_some_and(|m| m.contains_key(n))
+            || self
+                .ref_identity_stack
+                .last()
+                .is_some_and(|v| v.iter().any(|f| f == n))
+            || self.dyn_name_lookup(n).is_some()
+    }
+
     /// `cond_gate_for`'s operand check.
     pub(super) fn cond_operand_gated(&self, e: &Expression, this_h: usize, this_cls: &str) -> bool {
         let this_member = |n: &str| {
@@ -7148,12 +7170,10 @@ impl Simulator {
                 || self.class_prop_type_name(this_h, n).is_some()
                 || self.static_prop_key(this_cls, n).is_some()
         };
+        let ref_formal = |n: &str| self.cond_formal_shadows(n);
         let method_local = |n: &str| {
             let base = self.method_local_base.last().copied().unwrap_or(0);
-            !self
-                .ref_alias_stack
-                .last()
-                .is_some_and(|m| m.contains_key(n))
+            !ref_formal(n)
                 && self
                     .local_stack
                     .get(base..)
@@ -7184,6 +7204,9 @@ impl Simulator {
                     return false;
                 }
                 let head = h.path[0].name.name.as_str();
+                if ref_formal(head) {
+                    return false;
+                }
                 // `Cls::LIT` / `pkg::LIT` outside a subroutine body.
                 if h.path.len() == 2
                     && h.path.iter().all(|s| s.selects.is_empty())

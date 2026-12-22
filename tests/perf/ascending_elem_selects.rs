@@ -804,3 +804,65 @@ endmodule
     }
     assert!(entry_hist(&text, "alwaysblk_c") > 0, "{text}");
 }
+
+/// §11.5.1: one run-time index of a packed vector selects a whole element,
+/// and the same rules hold there: a signed index keeps its sign and one
+/// outside the dimension reads x or writes nothing. With a 3-bit `s` of -4,
+/// `pv[s]` on `[4:1]` read element 4 and `wb[s] = '1` and `wn[s] <= '1`
+/// wrote it; with `s` -1, `pn[s]` on `[-1:-2]` and the struct member
+/// `st.m[s]` on `[1:-2]` read x. Each `E` line's selects match the `F` line
+/// the procedural code prints, by the interpreter; the in-range values
+/// match Verilator 5.046.
+#[test]
+fn packed_element_selects_and_stores_keep_a_signed_index() {
+    let text = run(
+        r#"
+module top;
+  logic clk = 0; logic signed [2:0] s3; int i;
+  logic [4:1][3:0] pv; logic [-1:-2][3:0] pn; logic [1:4][3:0] pa;
+  typedef struct packed { logic [1:0] h; logic [1:-2][1:0] m; } t_t; t_t st;
+  logic [4:1][3:0] wb, wn; logic [1:4][3:0] wa;
+  wire [3:0] c1 = pv[s3];
+  wire [3:0] c2 = pn[s3];
+  wire [3:0] c3 = pa[s3];
+  wire [1:0] c4 = st.m[s3];
+  wire [3:0] c5 = pv[i];
+  always @(posedge clk) begin
+    wb = 0; wb[s3] = '1;
+    wn <= 0; wn[s3] <= '1;
+    wa = 0; wa[i] = '1;
+  end
+  initial begin
+    pv = 16'h4321; pn = 8'h65; pa = 16'h89ab; st = 10'h2e4;
+    for (int j = -4; j < 4; j++) begin
+      s3 = j; i = j;
+      #1 clk = 1; #1 clk = 0;
+      #1 $display("E %0d %h %h %h %b %h %h %h %h", j, c1, c2, c3, c4, c5, wb, wn, wa);
+      $display("F %0d %h %h %h %b %h", j, pv[s3], pn[s3], pa[s3], st.m[s3], pv[i]);
+    end
+    $finish;
+  end
+endmodule
+"#,
+        ("XEZIM_PROFILE_TIMING", "1"),
+    );
+    for want in [
+        "E -4 x x x xx x 0000 0000 0000",
+        "E -3 x x x xx x 0000 0000 0000",
+        "E -2 x 5 x 00 x 0000 0000 0000",
+        "E -1 x 6 x 01 x 0000 0000 0000",
+        "E 0 x x x 10 x 0000 0000 0000",
+        "E 1 1 x 8 11 1 000f 000f f000",
+        "E 2 2 x 9 xx 2 00f0 00f0 0f00",
+        "E 3 3 x a xx 3 0f00 0f00 00f0",
+    ] {
+        assert!(text.lines().any(|l| l == want), "missing {want:?}:\n{text}");
+        let fields: Vec<&str> = want.split(' ').take(7).collect();
+        let interp = format!("F {}", fields[1..].join(" "));
+        assert!(
+            text.lines().any(|l| l == interp),
+            "missing {interp:?}:\n{text}"
+        );
+    }
+    assert_eq!(entry_hist(&text, "contassign_ast"), 0, "{text}");
+}

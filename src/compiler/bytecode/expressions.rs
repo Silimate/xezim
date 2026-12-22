@@ -1935,21 +1935,20 @@ impl<'a> BytecodeCompiler<'a> {
                     ExprKind::Ident(h) => self.declared_low_bound(h),
                     _ => 0,
                 };
-                if let Some(idx) = self.eval_const_self(index) {
+                if let Some(idx) = self.eval_const_bound(index) {
                     let dest = self.alloc_reg();
-                    // Saturate rather than wrap: an out-of-range declared index
-                    // is already x-valued, and a negative operand would read as
-                    // a huge unsigned bit position.
+                    // An index of more than 32 bits names no bit; neither does
+                    // one below the declared low bound.
                     let phys = match sel_dim {
-                        Some(d) => Self::label_to_phys(d, idx as i64),
-                        None => idx as i64 - base_lo,
+                        _ if idx.unsigned_abs() > u64::from(u32::MAX) => None,
+                        Some(d) => u32::try_from(Self::label_to_phys(d, idx)).ok(),
+                        None => u32::try_from(idx - base_lo).ok(),
                     };
-                    if phys < 0 {
-                        // §11.5.1: below the declared low bound reads x.
-                        self.emit(Insn::LoadConst(dest, Box::new(Value::new(1))));
-                        return Some(dest);
-                    }
-                    self.emit(Insn::BitSelectConst(dest, base, phys as u32));
+                    // §11.5.1: such a select reads x.
+                    self.emit(match phys {
+                        Some(phys) => Insn::BitSelectConst(dest, base, phys),
+                        None => Insn::LoadConst(dest, Box::new(Value::new(1))),
+                    });
                     return Some(dest);
                 }
                 let idx = self.compile_expr(index, 0)?;

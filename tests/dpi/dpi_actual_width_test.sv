@@ -5,6 +5,8 @@
 // the formal's width before the operation. C returns what it received.
 typedef int        my_int_t;
 typedef bit [15:0] u16_t;
+typedef struct packed { bit [3:0] h; bit [7:0] l; } pair_t;
+parameter int W = 9;
 import "DPI-C" function int      dpi_echo_int(input int v);
 import "DPI-C" function shortint dpi_echo_short(input shortint v);
 import "DPI-C" function longint  dpi_echo_long(input longint v);
@@ -12,6 +14,8 @@ import "DPI-C" function int      dpi_echo_td(input my_int_t v);
 import "DPI-C" function int      dpi_echo_u16(input u16_t v);
 import "DPI-C" function int      dpi_echo_b16(input bit [15:0] v);
 import "DPI-C" function int      dpi_echo_l16(input logic [15:0] v);
+import "DPI-C" function int      dpi_echo_w(input bit [W-1:0] v);
+import "DPI-C" function int      dpi_echo_pair(input pair_t v);
 import "DPI-C" function int      dpi_echo_dflt(input int v = 8'd200 + 8'd100);
 import "DPI-C" function int      dpi_add2(input int a, b);
 import "DPI-C" function bit      dpi_echo_bit(input bit v);
@@ -38,6 +42,10 @@ class flags_t;
     check_int("method: named actual",                  dpi_echo_int(.v(x + y)), 300);
     check_int("method: bit [15:0] formal",             dpi_echo_b16(x + y), 300);
     check_int("method: typedef int formal",            dpi_echo_td(x + y), 300);
+    check_int("method: bit [W-1:0] formal",            dpi_echo_w(x + y), 300);
+    check_int("method: packed struct formal",          dpi_echo_pair(x + y), 300);
+    check_int("method: '1, bit [W-1:0] formal",        dpi_echo_w('1), 511);
+    check_int("method: '1, packed struct formal",      dpi_echo_pair('1), 4095);
     dpi_task_echo(x + y, o);
     check_int("method: task input",                    o, 300);
   endtask
@@ -60,6 +68,8 @@ module top;
     check_int("typedef bit [15:0] formal",      dpi_echo_u16(x + y), 300);
     check_int("bit [15:0] formal",              dpi_echo_b16(x + y), 300);
     check_int("logic [15:0] formal",            dpi_echo_l16(x + y), 300);
+    check_int("bit [W-1:0] formal",             dpi_echo_w(x + y), 300);
+    check_int("packed struct formal",           dpi_echo_pair(x + y), 300);
     check_int("default value",                  dpi_echo_dflt(), 300);
     check_int("inherited formal type",          dpi_add2(x + y, x + y), 600);
     check_int("inherited formal type, values",  dpi_add2(3, 5), 8);

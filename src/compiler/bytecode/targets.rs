@@ -970,14 +970,8 @@ impl<'a> BytecodeCompiler<'a> {
                                 // Normalize the index to a 0-based, LSB-first
                                 // slot using the DECLARED outer range.
                                 let dim = self.packed_outer_dim(hier);
-                                let idx_reg = self.emit_packed_slot_index(dim, idx_reg);
-                                let elem_w_reg = self.alloc_reg();
-                                self.emit(Insn::LoadConst(
-                                    elem_w_reg,
-                                    Box::new(Value::from_u64(elem_w as u64, 32)),
-                                ));
-                                let lo_reg = self.alloc_reg();
-                                self.emit(Insn::Mul(lo_reg, idx_reg, elem_w_reg));
+                                let lo_reg =
+                                    self.emit_packed_elem_offset(dim, index, idx_reg, elem_w);
                                 let em1_reg = self.alloc_reg();
                                 self.emit(Insn::LoadConst(
                                     em1_reg,
@@ -2532,14 +2526,8 @@ impl<'a> BytecodeCompiler<'a> {
                                 // lo = slot * elem_w, where `slot` normalizes
                                 // the index against the DECLARED outer range.
                                 let dim = self.packed_outer_dim(hier);
-                                let idx_reg = self.emit_packed_slot_index(dim, idx_reg);
-                                let elem_w_reg = self.alloc_reg();
-                                self.emit(Insn::LoadConst(
-                                    elem_w_reg,
-                                    Box::new(Value::from_u64(elem_w as u64, 32)),
-                                ));
-                                let lo_reg = self.alloc_reg();
-                                self.emit(Insn::Mul(lo_reg, idx_reg, elem_w_reg));
+                                let lo_reg =
+                                    self.emit_packed_elem_offset(dim, index, idx_reg, elem_w);
                                 // hi = lo + elem_w - 1
                                 let em1_reg = self.alloc_reg();
                                 self.emit(Insn::LoadConst(

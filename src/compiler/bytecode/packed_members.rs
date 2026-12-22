@@ -724,15 +724,8 @@ impl<'a> BytecodeCompiler<'a> {
         base_offset: u32,
         width: u32,
     ) -> Option<RegId> {
-        let index = self.compile_expr(index, 0)?;
-        let slot = self.emit_packed_slot_index(dim, index);
-        let stride_reg = self.alloc_reg();
-        self.emit(Insn::LoadConst(
-            stride_reg,
-            Box::new(Value::from_u64(stride as u64, 32)),
-        ));
-        let dynamic_offset = self.alloc_reg();
-        self.emit(Insn::Mul(dynamic_offset, slot, stride_reg));
+        let index_reg = self.compile_expr(index, 0)?;
+        let dynamic_offset = self.emit_packed_elem_offset(dim, index, index_reg, stride);
         let lo = if base_offset == 0 {
             dynamic_offset
         } else {
@@ -1150,6 +1143,41 @@ impl<'a> BytecodeCompiler<'a> {
             self.emit(Insn::Sub(out, k, idx_reg));
             out
         }
+    }
+
+    /// §7.4.1, §11.5.1: the run-time bit offset of the element that `index`
+    /// (compiled into `idx_reg`) selects in a packed vector whose outer
+    /// dimension is `dim` and whose elements are `elem_w` bits wide. Through
+    /// `emit_packed_chain_offset` a signed index keeps its sign and one
+    /// outside `dim` makes the offset x, so a read through it is x and a
+    /// write is discarded: `v[s]` with a 3-bit `s` of -4 on `[4:1]` read
+    /// element 4. Without a declared dimension, or for an index that
+    /// function cannot check, the slot of `emit_packed_slot_index`.
+    pub(super) fn emit_packed_elem_offset(
+        &mut self,
+        dim: Option<(i64, i64)>,
+        index: &Expression,
+        idx_reg: RegId,
+        elem_w: u32,
+    ) -> RegId {
+        if let Some(d) = dim
+            && let Some(off) = self.emit_packed_chain_offset(
+                &[d, (i64::from(elem_w) - 1, 0)],
+                vec![(index, idx_reg)],
+                false,
+            )
+        {
+            return off;
+        }
+        let slot = self.emit_packed_slot_index(dim, idx_reg);
+        let w = self.alloc_reg();
+        self.emit(Insn::LoadConst(
+            w,
+            Box::new(Value::from_u64(u64::from(elem_w), 32)),
+        ));
+        let lo = self.alloc_reg();
+        self.emit(Insn::Mul(lo, slot, w));
+        lo
     }
 
     /// §7.4.1, §11.5.1: `emit_packed_slot_index` for the label `index`

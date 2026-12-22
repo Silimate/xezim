@@ -1399,3 +1399,190 @@ endmodule
         ],
     );
 }
+/// §13.3, §23.9: a local, formal, loop variable, block local, class
+/// property or method local, or package function result named like a
+/// variable behind a forced port is storage of its own: a whole or part
+/// store to it leaves the variable alone, which keeps its own stores. A task
+/// called by hierarchical name stores into its own module's variable, and
+/// `top.s` from a task with a local `s` into the module's. A static or
+/// automatic local used to be taken for the variable. Verilator gives the
+/// same values without the forces.
+#[test]
+fn forced_port_variable_is_not_its_same_named_locals_and_formals() {
+    const SRC: &str = r#"
+// stores to locals, formals and other scopes named like a variable behind a forced port
+package pk; function automatic logic [15:0] m(input logic [15:0] v); m = v; m[3:0] = 4'h0; endfunction endpackage
+module pm(input logic [15:0] p); endmodule
+module other; logic [15:0] s = 16'h1234; pm i(.p(s));
+  task tk(input logic [15:0] v); s = v; s[3:0] = 4'he; endtask
+endmodule
+module mm; logic [15:0] s = 16'h1234; pm i(.p(s)); initial begin #3 s = 16'h0e0e; s[15:12] = 4'h7; end endmodule
+module top;
+  logic [15:0] a = 16'h1234, b = 16'h1234, c = 16'h1234, d = 16'h1234, e = 16'h1234, f = 16'h1234, g = 16'h1234;
+  logic [15:0] h = 16'h1234, k = 16'h1234, m = 16'h1234, q = 16'h1234, w = 16'h1234, x = 16'h1234, y = 16'h1234, z = 16'h1234, s = 16'h1234, n = 16'h1234;
+  logic [15:0] hr = 16'h0, r, o, gg = 16'h5, ww; logic ck = 0;
+  pm ia(.p(a)), ib(.p(b)), ic(.p(c)), id(.p(d)), ie(.p(e)), if_(.p(f)), ig(.p(g)), ih(.p(h)), ik(.p(k)), im(.p(m)), iq(.p(q)), iw(.p(w)), ix(.p(x)), iy(.p(y)), iz(.p(z)), is(.p(s)), in_(.p(n));
+  other ot(); mm m1(), m2();
+  class C; logic [15:0] x; function void st(logic [15:0] v); x = v; x[15:8] = 8'hee; endfunction
+    function void lo(logic [15:0] v); logic [15:0] y; y = v; y[7:0] = 8'h00; x = y; endfunction endclass
+  C cc = new;
+  task ta(input logic [15:0] v, output logic [15:0] rr); logic [15:0] a; a = v; a[7:0] = 8'hee; {a[15:8], o} = {8'h0e, 16'h0}; rr = a; endtask
+  task automatic tb(input logic [15:0] v, output logic [15:0] rr); logic [15:0] b; b = v; b[3:0] = 4'h0; rr = b; endtask
+  function logic [15:0] fc(input logic [15:0] v); logic [15:0] c; c = v; c[15:12] = 4'he; return c; endfunction
+  function automatic logic [15:0] fd(input logic [15:0] v); logic [15:0] d; d = v; d[7:4] = 4'h0; return d; endfunction
+  task te(input logic [15:0] e, output logic [15:0] rr); e = e + 1; e[15:12] = 4'h0; rr = e; endtask
+  task tf(output logic [15:0] f); f = 16'h0; f[3:0] = 4'he; endtask
+  task tg(inout logic [15:0] g); g = g + 16'h10; g[15:12] = 4'he; endtask
+  task automatic th(ref logic [15:0] h); h = 16'h4321; h[3:0] = 4'he; endtask
+  task automatic tk2(ref logic [15:0] zz); zz = 16'h5678; zz[3:0] = 4'he; endtask
+  task tq(output logic [15:0] rr); rr = 0; for (logic [15:0] q = 0; q < 3; q++) rr = rr + q; endtask
+  task ts(input logic [15:0] v); logic [15:0] s; s = 16'h0; top.s[7:0] = v[7:0]; endtask
+  always @(posedge ck) begin logic [15:0] w; w = 16'h0; w[3:0] = 4'h5; ww <= w; end
+  logic [15:0] arr [3];
+  initial begin
+    #1 force ia.p = 16'heeee; force ib.p = 16'heeee; force ic.p[7:0] = 8'hee; force id.p = 16'heeee; force ie.p = 16'heeee; force if_.p = 16'heeee;
+    force ig.p[15:8] = 8'hee; force ih.p = 16'heeee; force ik.p = 16'heeee; force im.p = 16'heeee; force iq.p = 16'heeee; force iw.p = 16'heeee;
+    force ix.p = 16'heeee; force iy.p = 16'heeee; force iz.p = 16'heeee; force is.p = 16'heeee; force ot.i.p = 16'heeee; force m1.i.p = 16'heeee; force in_.p[3:0] = 4'he;
+    #1 ta(16'h3333, r); $display("T|1 %h %h", r, o); tb(16'h4444, r); $display("T|2 %h", r); r = fc(16'h5555); $display("T|3 %h", r); r = fd(16'h6666); $display("T|4 %h", r);
+    te(16'h7777, r); $display("T|5 %h", r); tf(r); $display("T|6 %h", r); tg(gg); $display("T|7 %h", gg); th(hr); $display("T|8 %h", hr); tk2(k); r = pk::m(16'h9999); $display("T|9 %h", r);
+    tq(r); $display("T|10 %h", r); foreach (arr[x]) arr[x] = x; $display("T|11 %h %h", arr[1], arr[2]); begin logic [15:0] y; y = 16'h1111; y[7:0] = 8'hee; $display("T|12 %h", y); end
+    begin : nb logic [15:0] z; z = 16'h2222; z[15:8] = 8'hee; $display("T|13 %h", z); end cc.st(16'h3434); $display("T|14 %h", cc.x); cc.lo(16'h5656); $display("T|15 %h", cc.x);
+    ot.tk(16'h6767); r = 0; for (logic [15:0] n = 1; n < 4; n++) r = r + n; $display("T|20 %h", r); ts(16'h0089); ck = 1; #1 $display("T|16 %h", ww);
+    #2 release ia.p; release ib.p; release ic.p[7:0]; release id.p; release ie.p; release if_.p; release ig.p[15:8]; release ih.p; release ik.p; release im.p;
+    release iq.p; release iw.p; release ix.p; release iy.p; release iz.p; release is.p; release ot.i.p; release m1.i.p; release in_.p[3:0];
+    #1 $display("T|17 %h %h %h %h %h %h %h %h", a, b, c, d, e, f, g, h); $display("T|18 %h %h %h %h %h %h %h %h", k, m, q, w, x, y, z, s);
+    $display("T|19 %h %h %h %h", ot.s, m1.s, m2.s, n); $finish;
+  end
+endmodule
+"#;
+    check(
+        SRC,
+        &[
+            "T|1 0eee 0000",
+            "T|2 4440",
+            "T|3 e555",
+            "T|4 6606",
+            "T|5 0778",
+            "T|6 000e",
+            "T|7 e015",
+            "T|8 432e",
+            "T|9 9990",
+            "T|10 0003",
+            "T|11 0001 0002",
+            "T|12 11ee",
+            "T|13 ee22",
+            "T|14 ee34",
+            "T|15 5600",
+            "T|20 0006",
+            "T|16 0005",
+            "T|17 1234 1234 1234 1234 1234 1234 1234 1234",
+            "T|18 567e 1234 1234 1234 1234 1234 1234 1289",
+            "T|19 676e 7e0e 7e0e 1234",
+        ],
+    );
+}
+
+/// §13.3, §7.2.1: the same for member, select, concatenation and
+/// nonblocking stores to struct locals and formals, under a whole or a part
+/// force. Verilator gives the same values without the forces.
+#[test]
+fn forced_port_variable_is_not_its_same_named_struct_locals() {
+    const SRC: &str = r#"
+// member, concatenation and nonblocking stores to struct locals and formals named like a variable behind a forced port
+typedef struct packed { logic [7:0] x, y; } st_t;
+module pm(input st_t p); endmodule
+module top;
+  st_t a = 16'h1234, b = 16'h1234, c = 16'h1234, d = 16'h1234, e = 16'h1234, f = 16'h1234; st_t r, ra, rb; logic [7:0] o; logic ck = 0; int i = 1;
+  pm ia(.p(a)), ib(.p(b)), ic(.p(c)), id(.p(d)), ie(.p(e)), if_(.p(f));
+  task ta(input logic [7:0] v); st_t a; a = 16'h0; a.y = v; a.x[3:0] = 4'he; {a.x[7:4], o} = 12'h0ee; a.y <= 8'hee; #1 ra = a; endtask
+  task automatic tb(input logic [7:0] v, output st_t rr); st_t b; b = 16'heeee; b.x = v; b.y[i] = 1'b0; {o, b.y[7:4]} = 12'h00e; rr = b; endtask
+  function automatic st_t fc(st_t c, logic [7:0] v); c.y = v; c.x[7:4] = 4'h0; return c; endfunction
+  task td(output st_t d); d = 16'h0; d.x = 8'hee; d.y[0] = 1'b1; endtask
+  task automatic te(ref st_t e); e.y = 8'h21; e.x[3:0] = 4'he; endtask
+  always @(posedge ck) begin st_t f; f = 16'h0; f.y = 8'hee; f.x[i] = 1'b1; rb <= f; end
+  initial begin
+    #1 force ia.p = 16'heeee; force ib.p[7:0] = 8'hee; force ic.p = 16'heeee; force id.p[15:8] = 8'hee; force ie.p = 16'heeee; force if_.p = 16'heeee;
+    #1 ta(8'h33); $display("T|1 %h %h", ra, o); tb(8'h44, r); $display("T|2 %h %h", r, o); r = fc(16'h5555, 8'h66); $display("T|3 %h", r);
+    td(r); $display("T|4 %h", r); te(e); ck = 1; #1 $display("T|5 %h", rb);
+    #2 release ia.p; release ib.p[7:0]; release ic.p; release id.p[15:8]; release ie.p; release if_.p;
+    #1 $display("T|6 %h %h %h %h %h %h", a, b, c, d, e, f); $finish;
+  end
+endmodule
+"#;
+    check(
+        SRC,
+        &[
+            "T|1 0eee ee",
+            "T|2 44ec 00",
+            "T|3 0566",
+            "T|4 ee01",
+            "T|5 02ee",
+            "T|6 1234 1234 1234 1234 1e21 1234",
+        ],
+    );
+}
+
+/// §13.5.2, §23.3.3: a store through a `ref` formal bound to a variable
+/// behind a forced port reaches the variable, whole or in part, equal to the
+/// forced value or not, as an output or inout copy-out does. A whole store
+/// used to keep only the bits that differ from the forced value. Verilator
+/// gives the same values without the forces.
+#[test]
+fn forced_port_variable_takes_stores_through_a_ref_formal() {
+    const SRC: &str = r#"
+// stores through formals whose actual is a variable behind a forced port
+module pm(input logic [15:0] p); endmodule
+module top;
+  logic [15:0] a = 16'h1234, b = 16'h1234, c = 16'h1234, d = 16'h1234, e = 16'h1234, f = 16'h1234, g = 16'h1234, h = 16'h1234;
+  pm ia(.p(a)), ib(.p(b)), ic(.p(c)), id(.p(d)), ie(.p(e)), if_(.p(f)), ig(.p(g)), ih(.p(h));
+  task automatic t1(ref logic [15:0] z); z = 16'h5678; endtask
+  task automatic t2(ref logic [15:0] z); z[3:0] = 4'h9; endtask
+  task automatic t3(ref logic [15:0] z); z = 16'h5678; #1 z[3:0] = 4'h9; endtask
+  task automatic t4(ref logic [15:0] z); z = 16'heeee; endtask
+  task t5(output logic [15:0] z); z = 16'h4321; z[7:0] = 8'hee; endtask
+  task t6(inout logic [15:0] z); z = 16'heeee; z[15:12] = 4'h1; endtask
+  function automatic void f7(output logic [15:0] z); z = 16'heeee; endfunction
+
+  initial begin
+    #1 force ia.p = 16'heeee; force ib.p = 16'heeee; force ic.p[7:0] = 8'hee; force id.p = 16'heeee; force ie.p[15:8] = 8'hee; force if_.p = 16'heeee;
+    force ig.p = 16'heeee; force ih.p = 16'heeee;
+    #1 t1(a); t2(b); t3(c); t4(d); t5(e); t6(f); f7(g);
+    #2 release ia.p; release ib.p; release ic.p[7:0]; release id.p; release ie.p[15:8]; release if_.p; release ig.p; release ih.p;
+    #1 $display("T|1 %h %h %h %h %h %h %h", a, b, c, d, e, f, g); $finish;
+  end
+endmodule
+"#;
+    check(SRC, &["T|1 5678 1239 5679 eeee 43ee 1eee eeee"]);
+}
+/// §13.5.2, §23.3.3: the same through a `ref`, output or inout formal named
+/// like the variable it is bound to, whole, in part or by member. The
+/// output and inout copy-outs used to be lost. Verilator gives the same
+/// values without the forces.
+#[test]
+fn forced_port_variable_takes_stores_through_same_named_formals() {
+    const SRC: &str = r#"
+// formals named like the variable behind a forced port, bound to that variable
+typedef struct packed { logic [7:0] x, y; } st_t;
+module pm(input logic [15:0] p); endmodule
+module top;
+  logic [15:0] a = 16'h1234, b = 16'h1234, c = 16'h1234, d = 16'h1234, e = 16'h1234, f = 16'h1234; st_t g = 16'h1234, h = 16'h1234;
+  pm ia(.p(a)), ib(.p(b)), ic(.p(c)), id(.p(d)), ie(.p(e)), if_(.p(f)), ig(.p(g)), ih(.p(h));
+  task automatic ta(ref logic [15:0] a); a = 16'h5678; a[3:0] = 4'he; endtask
+  task automatic tb(ref logic [15:0] b); b[11:8] = 4'he; endtask
+  task tc(output logic [15:0] c); c = 16'h4321; c[7:0] = 8'hee; endtask
+  task td(inout logic [15:0] d); d = 16'heeee; d[15:12] = 4'h1; endtask
+  function automatic void fe(output logic [15:0] e); e = 16'heeee; endfunction
+  task automatic tf(input logic [15:0] v, ref logic [15:0] f); f = v; endtask
+  task automatic tg(ref st_t g); g.y = 8'hee; g.x[3:0] = 4'h0; endtask
+  task th(output st_t h); h = 16'h0; h.x = 8'h5a; endtask
+  initial begin
+    #1 force ia.p = 16'heeee; force ib.p = 16'heeee; force ic.p[7:0] = 8'hee; force id.p = 16'heeee; force ie.p[15:8] = 8'hee; force if_.p = 16'heeee;
+    force ig.p = 16'heeee; force ih.p[15:8] = 8'hee;
+    #1 ta(a); tb(b); tc(c); td(d); fe(e); tf(16'heeee, f); tg(g); th(h);
+    #2 release ia.p; release ib.p; release ic.p[7:0]; release id.p; release ie.p[15:8]; release if_.p; release ig.p; release ih.p[15:8];
+    #1 $display("T|1 %h %h %h %h %h %h %h %h", a, b, c, d, e, f, g, h); $finish;
+  end
+endmodule
+"#;
+    check(SRC, &["T|1 567e 1e34 43ee 1eee eeee eeee 10ee 5a00"]);
+}

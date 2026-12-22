@@ -2513,6 +2513,7 @@ impl Simulator {
             // we treat `.member` on it as heap access; any doubt keeps the whole
             // method on the AST path (safe).
             let mut formals: Vec<(String, u32)> = Vec::with_capacity(ports.len());
+            let mut type_param_signs = vec![None; ports.len()];
             let mut class_formals: HashSet<String> = Default::default();
             let mut string_formals: HashSet<String> = Default::default();
             for port in ports {
@@ -2622,8 +2623,15 @@ impl Simulator {
                     let keep_source = !matches!(port.data_type, DT::TypeReference { .. })
                         && !matches!(port.data_type, DT::IntegerAtom { .. })
                         && !Self::packed_dims_are_constant(&port.data_type);
-                    let param_w =
+                    let mut param_w =
                         self.method_formal_param_width(handle, cname, &port.data_type);
+                    if param_w.is_none()
+                        && let Some((w, signed, _)) =
+                            self.type_param_formal_shape(handle, cname, &port.data_type)
+                    {
+                        type_param_signs[formals.len()] = Some(signed);
+                        param_w = Some(w);
+                    }
                     if let Some(w) = param_w {
                         w
                     } else if keep_source {
@@ -2675,6 +2683,7 @@ impl Simulator {
                 result_signed,
                 param_able_result,
                 formals,
+                type_param_signs,
             });
             self.compiled_method_plans
                 .insert((cid, mid, spec_id), pre.clone());
@@ -4284,7 +4293,17 @@ impl Simulator {
             for (i, port) in ports.iter().enumerate() {
                 if pre.writeback_formals.iter().any(|n| n == &port.name.name) {
                     let reg = this_reg as usize + 1usize + i;
-                    if let Some(v) = self.vm_regs.get(reg).cloned() {
+                    if let Some(mut v) = self.vm_regs.get(reg).cloned() {
+                        // §6.11.3: the formal keeps its own sign, which its
+                        // copy to a wider actual extends by.
+                        if let Some(old) = self
+                            .local_stack
+                            .last()
+                            .and_then(|fr| fr.get(&port.name.name))
+                            && old.width == v.width
+                        {
+                            v.is_signed = old.is_signed;
+                        }
                         outs.push((port.name.name.clone(), v));
                     }
                 }
@@ -4528,6 +4547,8 @@ impl Simulator {
             let dt = &port.data_type;
             let c = if self.typeref_names_class(dt) || Self::is_string_data_type(dt) {
                 (0, None)
+            } else if let Some(Some(signed)) = pre.type_param_signs.get(i) {
+                (pre.formals[i].1, Some(*signed))
             } else if matches!(dt, DT::TypeReference { .. }) {
                 if let Some((pw, signed)) = self.scalar_formal_integral(dt) {
                     // `scalar_formal_integral` sizes a class typedef from module
@@ -4545,6 +4566,9 @@ impl Simulator {
                     Some(&self.module.typedefs),
                 );
                 (pw.max(1), Some(super::elaborate::is_type_signed(dt)))
+            } else if pre.formals[i].1 > 0 {
+                // §8.25: `[W-1:0]` has this specialization's width.
+                (pre.formals[i].1, Some(super::elaborate::is_type_signed(dt)))
             } else if super::elaborate::is_type_signed(dt) {
                 (0, Some(true))
             } else {
@@ -5599,11 +5623,13 @@ impl Simulator {
                                 };
                                 let fitted = {
                                     let mut v = src.clone();
-                                    if let Some(w) = entry.coerce.first().map(|c| c.1)
-                                        && w > 0
-                                        && v.width != w
-                                    {
-                                        v = v.resize_for_assign(w);
+                                    if let Some((_, w, signed)) = entry.coerce.first() {
+                                        if *w > 0 && v.width != *w {
+                                            v = v.resize_for_assign(*w);
+                                        }
+                                        if let Some(s) = signed {
+                                            v.is_signed = *s;
+                                        }
                                     }
                                     self.fit_class_prop(handle, field.as_ref(), &v)
                                 };
@@ -5686,11 +5712,13 @@ impl Simulator {
                 };
                 let fitted = {
                     let mut v = src.clone();
-                    if let Some(w) = entry.coerce.first().map(|c| c.1)
-                        && w > 0
-                        && v.width != w
-                    {
-                        v = v.resize_for_assign(w);
+                    if let Some((_, w, signed)) = entry.coerce.first() {
+                        if *w > 0 && v.width != *w {
+                            v = v.resize_for_assign(*w);
+                        }
+                        if let Some(s) = signed {
+                            v.is_signed = *s;
+                        }
                     }
                     self.fit_class_prop(handle, field.as_ref(), &v)
                 };
@@ -5827,6 +5855,9 @@ impl Simulator {
                     if let Some((w, signed)) = *fit
                         && !v.is_real
                     {
+                        if let Some((_, _, Some(formal_signed))) = entry.coerce.get(i) {
+                            v.is_signed = *formal_signed;
+                        }
                         if v.width != w {
                             v = v.resize_for_assign(w);
                         }

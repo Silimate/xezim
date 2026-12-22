@@ -1737,6 +1737,31 @@ impl Simulator {
         w
     }
 
+    /// §8.25, §13.5: the width, sign and value set of a formal of a method
+    /// of `cname` declared with a class type parameter (`T io`), as `handle`
+    /// binds it. None unless it is bound to an integral type.
+    pub(super) fn type_param_formal_shape(
+        &mut self,
+        handle: usize,
+        cname: &str,
+        dt: &DataType,
+    ) -> Option<(u32, bool, bool)> {
+        let named = self.names_type_param(dt)
+            || super::type_width_consts::bare_type_name(dt)
+                .is_some_and(|n| self.class_local_typedef(cname, n).is_some());
+        if !named {
+            return None;
+        }
+        let saved = self.seed_callee_spec_from_instance(handle, cname);
+        self.this_stack.push(Some(handle));
+        self.class_context_stack.push(Some(cname.to_string()));
+        let shape = self.type_param_shape_here(dt);
+        self.class_context_stack.pop();
+        self.this_stack.pop();
+        self.restore_spec_pooled(saved);
+        shape
+    }
+
     /// §8.25: whether the method's return type, which may be a CLASS TYPE
     /// PARAMETER (`function T get();`), resolves to a class handle in THIS
     /// receiver's specialization. Unlike the type-param resolution done once
@@ -1783,7 +1808,6 @@ impl Simulator {
         let saved = self.clone_spec_pooled();
         if let Some(inst) = self.heap.get(handle).and_then(|o| o.as_ref()) {
             let cn = &inst.class_name;
-            let bindings = inst.type_bindings();
             // Override the active spec with THIS instance's own
             // specialization when it differs from the active
             // spec's class. Prefer the instance's captured full
@@ -1835,29 +1859,8 @@ impl Simulator {
                         }
                         None => self.current_spec = Some(src.clone()),
                     }
-                } else if let Some(cd) = self.module.classes.get(cn.as_str()) {
-                    let param_names: &[String] = if cd.param_order.is_empty() {
-                        &cd.type_param_names
-                    } else {
-                        &cd.param_order
-                    };
-                    if !param_names.is_empty() {
-                        let sig_frags: Vec<String> = param_names
-                            .iter()
-                            .filter_map(|p| {
-                                if let Some(b) = bindings.get(p) {
-                                    Some(b.clone())
-                                } else if let Some(v) = inst.get_unslotted_prop(p) {
-                                    Some(Self::value_spec_arg(v, cd.string_properties.contains(p)))
-                                } else {
-                                    None
-                                }
-                            })
-                            .collect();
-                        if sig_frags.len() == param_names.len() {
-                            self.current_spec = Some((cn.to_string(), sig_frags.join(",")));
-                        }
-                    }
+                } else if let Some(spec) = self.bound_instance_spec(inst) {
+                    self.current_spec = Some(spec);
                 }
             }
         }
@@ -1873,6 +1876,33 @@ impl Simulator {
             self.current_spec = Some(spec);
         }
         saved
+    }
+
+    /// §8.25: the specialization of an object without a `spec`, from what its
+    /// own type parameters are bound to and the values of the others. None
+    /// for a class without parameters, or before each one is in place.
+    pub(super) fn bound_instance_spec(&self, inst: &ClassInstance) -> Option<(String, String)> {
+        let cn = &inst.class_name;
+        let cd = self.module.classes.get(cn.as_str())?;
+        let param_names: &[String] = if cd.param_order.is_empty() {
+            &cd.type_param_names
+        } else {
+            &cd.param_order
+        };
+        if param_names.is_empty() {
+            return None;
+        }
+        let bindings = inst.type_bindings();
+        let args: Option<Vec<String>> = param_names
+            .iter()
+            .map(|p| {
+                bindings.get(p).cloned().or_else(|| {
+                    let v = inst.get_unslotted_prop(p)?;
+                    Some(Self::value_spec_arg(v, cd.string_properties.contains(p)))
+                })
+            })
+            .collect();
+        Some((cn.to_string(), args?.join(",")))
     }
 
     /// §8.25: the value `v` of a class parameter as an argument of a
@@ -2884,6 +2914,8 @@ impl Simulator {
                     let param_w = if plan.ports[i].fixed_width.is_none()
                         && !plain_class
                         && (Self::actual_ctx_shape(port)
+                            || (port.direction == PortDirection::Inout
+                                && Self::port_is_plain_scalar(port))
                             || (port.dimensions.is_empty()
                                 && matches!(&port.data_type, DataType::TypeReference { .. })))
                     {
@@ -3041,6 +3073,14 @@ impl Simulator {
                             // §6.11.2: x and z become 0 in a 2-state formal.
                             if two_state && val.has_xz() {
                                 val = val.to_two_state();
+                            }
+                        } else if let Some(shape) =
+                            self.type_param_formal_shape(handle, cname, &port.data_type)
+                        {
+                            // §6.16: no string goes to an integral formal
+                            // without a cast, so its text is never cut.
+                            if !arg_supplied(i) || !self.expr_is_string_valued(&args[i]) {
+                                val = self.fit_class_sized_formal(shape, val);
                             }
                         } else if let Some((pw, signed)) =
                             self.scalar_formal_integral(&port.data_type)
@@ -3373,6 +3413,14 @@ impl Simulator {
                     // real report message's set_action/get_action persist so
                     // the report-server `$display` fires natively.
                     if let Some(cn) = plan.ret.as_ref().and_then(|r| r.class.as_deref()) {
+                        // §8.25: and the specialization it names.
+                        if let ClassMethodKind::Function(f) = &method.kind
+                            && let DataType::TypeReference { type_args, .. } = &f.return_type
+                            && (!type_args.is_empty() || self.var_type_args.contains_key(rn))
+                        {
+                            self.meta_note(rn);
+                            self.note_formal_type_args(rn, type_args);
+                        }
                         frame_types.0.insert(rn.to_string(), cn.to_string());
                         if self.var_class_types.get(rn).map(String::as_str) != Some(cn) {
                             self.meta_note(rn);

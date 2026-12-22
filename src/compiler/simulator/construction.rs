@@ -1867,11 +1867,14 @@ impl Simulator {
                     // ALL args positionally, so we index by param_order.
                     if let Some(idx) = acd.param_order.iter().position(|p| p == tn) {
                         // A projection `BASE#[i]` depends on the binding one
-                        // level down: the ancestor-spec path below derives it.
-                        if let Some(arg) = cur_type_args
-                            .get(idx)
-                            .filter(|a| Self::spec_projection(a).is_none())
-                        {
+                        // level down, a vector's bounds may name parameters:
+                        // the ancestor-spec path below derives them.
+                        if let Some(arg) = cur_type_args.get(idx).filter(|a| {
+                            Self::spec_projection(a).is_none()
+                                && (!a.contains('[')
+                                    || a.contains("#(")
+                                    || vector_fragment_width(a).is_some())
+                        }) {
                             let arg = arg.trim();
                             // Check if arg is a type param of the ORIGINAL
                             // spec base class
@@ -2884,6 +2887,16 @@ impl Simulator {
         self.instantiate_class_with_type_args(class_def, args, None)
     }
 
+    /// The class of `this`, or in a static method (§8.10) the class that
+    /// declares the method.
+    fn running_class(&self) -> Option<&str> {
+        let this = self.this_stack.last().copied().flatten();
+        match this.and_then(|h| self.heap.get(h)?.as_ref()) {
+            Some(inst) => Some(inst.class_name.as_str()),
+            None => self.class_context_stack.last()?.as_deref(),
+        }
+    }
+
     /// Resolve a class PROPERTY's declared `#(...)` specialization args by
     /// walking the current `this` instance's class hierarchy. Locals are in
     /// `var_type_args` and module-level decls in `class_type_args`, but a
@@ -2891,15 +2904,10 @@ impl Simulator {
     /// (`special_comp#(1) a1;`) had neither, so `this.a1 = new(...)` bound no
     /// type-args and value parameters defaulted — collapsing `#(1)`/`#(2)`
     /// to `#(0)`. Elaboration now records these in
-    /// `ElaboratedClass::property_type_args`; this looks them up.
+    /// `ElaboratedClass::property_type_args`; this looks them up. In a static
+    /// method (§8.10) the property is a static one of the running class.
     pub(super) fn this_property_type_args(&self, prop_name: &str) -> Option<Vec<Expression>> {
-        let h = self.this_stack.last().copied().flatten()?;
-        let class_name = self
-            .heap
-            .get(h)
-            .and_then(|o| o.as_ref())?
-            .class_name
-            .as_str();
+        let class_name = self.running_class()?;
         let mut cur = self.module.classes.get(class_name).cloned();
         while let Some(c) = cur {
             if let Some(ta) = c.property_type_args.get(prop_name) {
@@ -3036,14 +3044,7 @@ impl Simulator {
             ExprKind::MemberAccess { member, .. } => member.name.clone(),
             _ => return None,
         };
-        let h = self.this_stack.last().copied().flatten()?;
-        let this_cn = self
-            .heap
-            .get(h)
-            .and_then(|o| o.as_ref())?
-            .class_name
-            .as_str();
-        let mut cur = Some(this_cn);
+        let mut cur = Some(self.running_class()?);
         while let Some(cn) = cur {
             let cd = self.module.classes.get(cn)?;
             if let Some(prop) = cd.properties.get(&leaf) {
@@ -3909,6 +3910,14 @@ impl Simulator {
                 None => type_args,
             },
         };
+        let folded_args;
+        let type_args = match type_args.and_then(|t| self.folded_type_args(t)) {
+            Some(a) => {
+                folded_args = a;
+                Some(folded_args.as_slice())
+            }
+            None => type_args,
+        };
         let class_name_owned = class_def.name.clone();
         let active_targets_leaf = self
             .current_spec
@@ -4230,13 +4239,16 @@ impl Simulator {
                                 crate::ast::decl::ParamValue::Type(_) => None,
                             })
                         };
-                        if let Some(e) = expr {
-                            if let Some(v) = crate::elaborate::const_eval_class_param_i64(
-                                e,
-                                Some(&leaf_params),
-                            ) {
-                                binds.insert(pname.clone(), Self::signed_i64_value(v));
-                            }
+                        let v = expr
+                            .and_then(|e| {
+                                crate::elaborate::const_eval_class_param_i64(e, Some(&leaf_params))
+                            })
+                            .or_else(|| {
+                                let leaf = (class_name_owned.as_str(), computed_spec.as_ref());
+                                self.extends_bits_arg(leaf, &parent.name, i, frag)
+                            });
+                        if let Some(v) = v {
+                            binds.insert(pname.clone(), Self::signed_i64_value(v));
                         }
                     }
                 }
@@ -5942,11 +5954,13 @@ impl Simulator {
                             let arg_val = self.eval_expr(&args[0]);
                             let fitted = {
                                 let mut v = arg_val;
-                                if let Some(w) = entry.coerce.first().map(|c| c.1)
-                                    && w > 0
-                                    && v.width != w
-                                {
-                                    v = v.resize_for_assign(w);
+                                if let Some((_, w, signed)) = entry.coerce.first() {
+                                    if *w > 0 && v.width != *w {
+                                        v = v.resize_for_assign(*w);
+                                    }
+                                    if let Some(s) = signed {
+                                        v.is_signed = *s;
+                                    }
                                 }
                                 self.fit_class_prop(handle, field.as_ref(), &v)
                             };

@@ -2233,12 +2233,12 @@ impl Simulator {
                 }
                 nm.to_string()
             };
-            let has_proj = cd
+            let by_text = cd
                 .extends_type_args
                 .iter()
-                .any(|t| Self::spec_projection(t).is_some());
+                .any(|t| Self::spec_projection(t).is_some() || t.contains("$bits("));
             let parent_args: Vec<String> =
-                if !has_proj && cd.extends_args.len() == cd.extends_type_args.len() {
+                if !by_text && cd.extends_args.len() == cd.extends_type_args.len() {
                     cd.extends_args
                         .iter()
                         .map(|e| {
@@ -2302,13 +2302,7 @@ impl Simulator {
                                     sub = Self::replace_ident_token(&sub, p, binding);
                                 }
                             }
-                            if let Some(folded) = self.fold_vector_frag_ranges(&sub) {
-                                folded
-                            } else if let Some(folded) = self.fold_const_spec_text(&sub) {
-                                folded
-                            } else {
-                                sub
-                            }
+                            self.fold_spec_arg_text(&sub).unwrap_or(sub)
                         });
                     }
                     v
@@ -2945,10 +2939,21 @@ impl Simulator {
         folded
     }
 
+    /// The specialization argument `text`, a vector type or a value, with its
+    /// constant expressions folded; None when one does not fold.
+    fn fold_spec_arg_text(&self, text: &str) -> Option<String> {
+        self.fold_vector_frag_ranges(text).or_else(|| {
+            let sized = self.subst_type_param_bits(text);
+            self.fold_const_spec_text(sized.as_deref().unwrap_or(text))
+        })
+    }
+
     /// A `bit`/`logic`/`reg` vector fragment whose packed range bounds are
     /// constant expressions, with each bound folded to a decimal; None when
     /// every bound is already a number or one does not fold.
     pub(super) fn fold_vector_frag_ranges(&self, frag: &str) -> Option<String> {
+        let sized = self.subst_type_param_bits(frag);
+        let frag = sized.as_deref().unwrap_or(frag);
         let kw = ["bit", "logic", "reg"]
             .into_iter()
             .find(|k| frag.starts_with(k))?;
@@ -2963,7 +2968,7 @@ impl Simulator {
         }
         let mut out = head.to_string();
         let mut rest = &frag[open..];
-        let mut changed = false;
+        let mut changed = sized.is_some();
         while let Some(body) = rest.strip_prefix('[') {
             let close = body.find(']')?;
             let (l, r) = body[..close].split_once(':')?;
@@ -4341,7 +4346,17 @@ impl Simulator {
         if self.class_origin(&inst.class_name) == origin {
             return None;
         }
-        if let Some((base, sig)) = inst.spec() {
+        // An object built by another one's initializer has its parameters
+        // bound but often no `spec`.
+        let bound;
+        let spec = match inst.spec() {
+            Some(s) => Some(s),
+            None => {
+                bound = self.bound_instance_spec(inst);
+                bound.as_ref()
+            }
+        };
+        if let Some((base, sig)) = spec {
             let inherited = self.ancestor_spec(base, sig, origin)?;
             return Some((
                 origin.to_string(),
@@ -4391,12 +4406,22 @@ impl Simulator {
                         .filter(|a| Self::spec_projection(a).is_none())
                     {
                         let a = arg.trim();
-                        Some(
-                            carried
-                                .get(a)
-                                .cloned()
-                                .unwrap_or_else(|| Self::carry_spec_arg_names(a, &carried)),
-                        )
+                        Some(carried.get(a).cloned().unwrap_or_else(|| {
+                            // A vector's bounds and a value (`(J+1)`) may name
+                            // the parameters too.
+                            if a.contains(['[', '(']) && !a.contains("#(") && !a.contains('"') {
+                                let mut s = a.to_string();
+                                for (p, b) in &carried {
+                                    s = Self::replace_ident_token(&s, p, b);
+                                }
+                                // One that names none keeps its own spelling,
+                                // which has its width: `(-8'd5)`.
+                                if s != a || a.contains("$bits(") {
+                                    return self.fold_spec_arg_text(&s).unwrap_or(s);
+                                }
+                            }
+                            Self::carry_spec_arg_names(a, &carried)
+                        }))
                     } else if let Some(arg) = cd.extends_type_args.get(i) {
                         // `BASE#[i]`: the argument of this class's binding of
                         // its base type parameter, else the parent's default.

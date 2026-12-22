@@ -10,12 +10,17 @@ impl Simulator {
         run: impl FnOnce(&mut Self) -> R,
     ) -> R {
         let spec = self.heap.get(handle).and_then(|o| o.as_ref()).map(|o| {
-            o.spec().cloned().unwrap_or_else(|| {
-                (
-                    o.class_name.to_string(),
-                    self.canonicalize_spec_sig(&o.class_name, ""),
-                )
-            })
+            // §8.25: an object built by another one's initializer has its
+            // parameters bound but often no `spec`.
+            o.spec()
+                .cloned()
+                .or_else(|| self.bound_instance_spec(o))
+                .unwrap_or_else(|| {
+                    (
+                        o.class_name.to_string(),
+                        self.canonicalize_spec_sig(&o.class_name, ""),
+                    )
+                })
         });
         let signature = spec
             .and_then(|(base, sig)| self.ancestor_spec(&base, &sig, class))

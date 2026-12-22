@@ -3578,24 +3578,36 @@ impl Simulator {
         // §8.25, §13.3: a formal sized by a parameter of the class
         // (`output logic [W-1:0] o`) has its width in the callee's
         // specialization.
-        let class_widths: Vec<Option<(u32, bool)>> = match &default_receiver {
-            Some((_, class)) if self.class_chain_has_value_params(class) => self
-                .in_subroutine_default_scope(
+        let class_widths: Vec<Option<(u32, bool, bool)>> = match &default_receiver {
+            Some((_, class))
+                if self.class_chain_has_value_params(class)
+                    || td.ports.iter().any(|p| self.names_type_param(&p.data_type)) =>
+            {
+                self.in_subroutine_default_scope(
                     default_receiver.as_ref(),
                     default_spec.clone(),
                     |sim| {
                         td.ports
                             .iter()
                             .map(|p| {
-                                (p.dimensions.is_empty()
-                                    && !Self::packed_dims_are_literal(&p.data_type))
-                                .then(|| sim.class_param_sized_width(&p.data_type))
-                                .flatten()
-                                .map(|w| (w, sim.type_is_signed_concrete(&p.data_type)))
+                                if !p.dimensions.is_empty()
+                                    || Self::packed_dims_are_literal(&p.data_type)
+                                {
+                                    return None;
+                                }
+                                let Some(w) = sim.class_param_sized_width(&p.data_type) else {
+                                    return sim.type_param_shape_here(&p.data_type);
+                                };
+                                let two_state = super::elaborate::is_type_two_state_resolved(
+                                    &p.data_type,
+                                    &sim.module.typedef_types,
+                                );
+                                Some((w, sim.type_is_signed_concrete(&p.data_type), two_state))
                             })
                             .collect()
                     },
-                ),
+                )
+            }
             _ => Vec::new(),
         };
         let class_width = |i: usize| Some(class_widths.get(i).copied().flatten()?.0);
@@ -3966,7 +3978,7 @@ impl Simulator {
                         }
                     };
                     let val = match class_widths.get(i).copied().flatten() {
-                        Some(ty) => self.fit_class_sized_formal(port, ty, val),
+                        Some(ty) => self.fit_class_sized_formal(ty, val),
                         None => self.fit_scalar_formal_seed(port, val),
                     };
                     locals.insert(port.name.name.clone(), val);
@@ -4112,7 +4124,7 @@ impl Simulator {
                         Value::zero(32)
                     };
                     val = match class_widths.get(i).copied().flatten() {
-                        Some(ty) => self.fit_class_sized_formal(port, ty, val),
+                        Some(ty) => self.fit_class_sized_formal(ty, val),
                         None => self.fit_scalar_formal_seed(port, val),
                     };
                     // Preserve runtime-bound type-parameter signing, without
@@ -4429,43 +4441,20 @@ impl Simulator {
         let mut spec = None;
         if let Some(h) = handle_opt {
             if let Some(inst) = self.heap.get(h).and_then(|o| o.as_ref()) {
-                let cn = inst.class_name.to_string();
-                let bindings = inst.type_bindings().clone();
                 let differs = match self.current_spec.as_ref() {
                     None => true,
                     Some((b, s)) => {
-                        *b != self.class_origin(&cn)
+                        *b != self.class_origin(&inst.class_name)
                             || inst
                                 .spec()
                                 .is_some_and(|(ib, is)| ib != b || is != s)
                     }
                 };
                 if differs {
-                    if inst.spec().is_some() {
-                        spec = inst.spec().cloned();
-                    } else if let Some(cd) = self.module.classes.get(&cn) {
-                        let mut param_names = cd.param_order.clone();
-                        if param_names.is_empty() {
-                            param_names = cd.type_param_names.clone();
-                        }
-                        if !param_names.is_empty() {
-                            let sig_frags: Vec<String> = param_names
-                                .iter()
-                                .filter_map(|p| {
-                                    if let Some(b) = bindings.get(p) {
-                                        Some(b.clone())
-                                    } else if let Some(v) = inst.get_unslotted_prop(p) {
-                                        Some(v.to_string())
-                                    } else {
-                                        None
-                                    }
-                                })
-                                .collect();
-                            if sig_frags.len() == param_names.len() {
-                                spec = Some((cn, sig_frags.join(",")));
-                            }
-                        }
-                    }
+                    spec = inst
+                        .spec()
+                        .cloned()
+                        .or_else(|| self.bound_instance_spec(inst));
                 }
             }
         }

@@ -199,12 +199,19 @@ impl<'a> BytecodeCompiler<'a> {
                         .filter(|&i| ports[i].dimensions.is_empty())
                         .map(|i| Self::port_effective_type(ports, i).clone())
                 });
+                // §8.25, §11.8.1: a vector sized by a class parameter
+                // (`[W-1:0]`) has its declared sign here, and `w` is its width
+                // in this specialization.
+                let class_sized = dt.as_ref().is_some_and(|dt| {
+                    matches!(dt, crate::ast::types::DataType::IntegerVector { .. })
+                        && self.class_alias_dynamic_width(dt)
+                });
                 if let Some(kind) = dt.as_ref().and_then(|dt| {
                     let unpacked_alias = matches!(dt,
                         crate::ast::types::DataType::TypeReference { name, .. }
                         if self.typedef_entry(&self.typedef_coll_dims, name, None)
                             .is_some_and(|(_, dims)| !dims.is_empty()));
-                    if unpacked_alias || self.class_alias_dynamic_width(dt) {
+                    if unpacked_alias || (!class_sized && self.class_alias_dynamic_width(dt)) {
                         None
                     } else {
                         self.local_kind_of(dt, None)
@@ -236,7 +243,8 @@ impl<'a> BytecodeCompiler<'a> {
                     ) {
                         self.emit(Insn::DropXz(r));
                     }
-                    if let Some(ref dt) = dt
+                    if !class_sized
+                        && let Some(ref dt) = dt
                         && let Some(fields) = self.packed_formal_layout(dt, w)
                     {
                         self.local_var_struct.insert(name.clone(), (r, fields));

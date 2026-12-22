@@ -446,6 +446,9 @@ pub(super) struct PreboundCompiledMethod {
     /// Identity-bound aggregates (ref queues/arrays/structs) are NOT here
     /// — they still decline.
     pub writeback_formals: std::rc::Rc<Vec<String>>,
+    /// §8.25: per formal, the sign of the integral type its class type
+    /// parameter is bound to; None for any other formal.
+    pub type_param_signs: Vec<Option<bool>>,
 }
 
 fn default_true() -> bool {

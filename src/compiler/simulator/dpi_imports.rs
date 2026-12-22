@@ -149,13 +149,12 @@ impl Simulator {
         Some((pw, signed))
     }
 
-    /// `fit_scalar_formal_seed` for a formal whose width and sign a class
-    /// parameter gives (§8.25), in place of those its declaration folds to
-    /// with no parameter bound.
+    /// `fit_scalar_formal_seed` for a formal whose width, sign and value set
+    /// a class parameter gives (§8.25), in place of those its declaration
+    /// folds to with no parameter bound.
     pub(super) fn fit_class_sized_formal(
         &self,
-        port: &crate::ast::decl::FunctionPort,
-        (width, signed): (u32, bool),
+        (width, signed, two_state): (u32, bool, bool),
         mut value: Value,
     ) -> Value {
         if value.is_real {
@@ -164,12 +163,7 @@ impl Simulator {
             value = value.resize_for_assign(width);
         }
         value.is_signed = signed;
-        if value.has_xz()
-            && super::elaborate::is_type_two_state_resolved(
-                &port.data_type,
-                &self.module.typedef_types,
-            )
-        {
+        if two_state && value.has_xz() {
             value = value.to_two_state();
         }
         value

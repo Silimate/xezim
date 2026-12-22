@@ -12,8 +12,8 @@
 //! of a constraint (§18.5) are rewritten too: the solver reads no type.
 
 use super::*;
-use crate::ast::decl::{ClassMethodKind, ConstraintItem};
-use crate::ast::types::{DataType, PackedDimension, UnpackedDimension};
+use crate::ast::decl::{ClassMethodKind, ConstraintItem, ParamValue};
+use crate::ast::types::{DataType, IntegerVectorType, PackedDimension, Signing, UnpackedDimension};
 
 /// How the name of a hidden constant starts. No identifier of a source does.
 const TYPE_WIDTH_PREFIX: &str = "$bits_";
@@ -156,6 +156,51 @@ fn width_is_literal(dt: &DataType) -> bool {
         DataType::Struct(su) => su.members.iter().all(|m| width_is_literal(&m.data_type)),
         DataType::Enum(et) => et.base_type.as_deref().is_none_or(width_is_literal),
         _ => true,
+    }
+}
+
+/// The text of the specialization argument `arg`, a vector type or a value,
+/// that contains a `$bits(T)`.
+fn query_arg_text(arg: &ParamValue) -> Option<String> {
+    let mut dt = match arg {
+        ParamValue::Type(dt) => dt.clone(),
+        ParamValue::Expr(e) => match &e.kind {
+            ExprKind::TypeLiteral(dt) => (**dt).clone(),
+            // A value is spelled as the bound of a vector.
+            _ => DataType::IntegerVector {
+                kind: IntegerVectorType::Bit,
+                signing: None,
+                dimensions: vec![PackedDimension::Range {
+                    left: Box::new(e.clone()),
+                    right: Box::new(int_expr(0)),
+                    span: e.span,
+                }],
+                span: e.span,
+            },
+        },
+    };
+    let DataType::IntegerVector { dimensions, .. } = &mut dt else {
+        return None;
+    };
+    for d in dimensions {
+        let PackedDimension::Range { left, right, .. } = d else {
+            return None;
+        };
+        for e in [left, right] {
+            crate::elaborate::for_each_sub_expr_mut(e, &mut |x| {
+                if let Some(t) = queried_type(x) {
+                    *x = super::vpi_model::ident_expr(&format!("$bits({t})"));
+                }
+            });
+        }
+    }
+    let text = crate::elaborate::data_type_to_spec_fragment(&dt)?;
+    match arg {
+        ParamValue::Expr(e) if !matches!(e.kind, ExprKind::TypeLiteral(_)) => {
+            let value = text.strip_prefix("bit[")?.strip_suffix(":0]")?;
+            Some(value.to_string())
+        }
+        _ => Some(text),
     }
 }
 
@@ -640,6 +685,9 @@ impl Simulator {
             .collect();
         // The constants are numbered in class order, not in table order.
         names.sort_unstable();
+        for cname in &names {
+            self.spell_extends_queries(cname);
+        }
         // `(class, type name)` of each constant, by its number.
         let mut consts: Vec<(String, String)> = Vec::new();
         let mut used: HashSet<String> = HashSet::default();
@@ -709,6 +757,31 @@ impl Simulator {
         }
         if self.has_type_width_consts {
             self.class_member_names_cell = std::cell::OnceCell::new();
+        }
+    }
+
+    /// §8.13, §8.25: elaboration has no text for an argument of `cname`'s
+    /// `extends` clause that queries a type's width
+    /// (`extends box #(logic [$bits(T)-1:0])`). Spell it as `ancestor_spec`
+    /// reads it.
+    fn spell_extends_queries(&mut self, cname: &str) {
+        let Some(cd) = self.module.classes.get_mut(cname) else {
+            return;
+        };
+        let unspelled = |a: &String| a.contains("<unknown>");
+        if !cd.extends_type_args.iter().any(unspelled) {
+            return;
+        }
+        let cd = std::sync::Arc::make_mut(cd);
+        for (text, arg) in cd
+            .extends_type_args
+            .iter_mut()
+            .zip(&cd.extends_param_values)
+            .filter(|(text, _)| unspelled(text))
+        {
+            if let Some(spelled) = query_arg_text(arg) {
+                *text = spelled;
+            }
         }
     }
 
@@ -1199,7 +1272,10 @@ impl Simulator {
         let leaf = inst.class_name.as_str();
         let sig = match inst.spec() {
             Some((b, sig)) => self.ancestor_spec(self.class_entity(b), sig, cls)?,
-            None => self.static_receiver_spec(leaf, cls)?.1,
+            None => match self.bound_instance_spec(inst) {
+                Some((b, sig)) => self.ancestor_spec(&b, &sig, cls)?,
+                None => self.static_receiver_spec(leaf, cls)?.1,
+            },
         };
         Some((cls.to_string(), self.canonicalize_spec_sig(cls, &sig)))
     }
@@ -1283,6 +1359,42 @@ impl Simulator {
                 && self.class_member_names().params.contains(&name.name.name))
     }
 
+    /// §8.25: the width, sign and value set of the integral type that the type
+    /// parameter `dt` names, directly or through a typedef of the class, is
+    /// bound to in the running code.
+    pub(super) fn type_param_shape_here(&mut self, dt: &DataType) -> Option<(u32, bool, bool)> {
+        let ctx = self.class_context_stack.last()?.as_deref()?;
+        let b = if self.names_type_param(dt) {
+            self.type_param_concrete_in(dt, ctx)?
+        } else {
+            let (owner, target) = self.class_typedef_target_chain(ctx, bare_type_name(dt)?)?;
+            self.type_param_concrete_in(target, owner)?
+        };
+        let b = b.trim();
+        if let Some(dt) = self.bound_typedef_dt(b) {
+            let types = &self.module.typedef_types;
+            let resolved = super::elaborate::resolve_typedef_chain(&dt, types);
+            let (w, signed) = match resolved {
+                // An unpacked one is bound member by member.
+                DataType::Struct(s) if s.packed => (
+                    self.concrete_type_width(b)?,
+                    s.signing == Some(Signing::Signed),
+                ),
+                _ => self.scalar_formal_integral(&dt)?,
+            };
+            let two_state = super::elaborate::is_type_two_state_resolved(&dt, types);
+            return Some((w, signed, two_state));
+        }
+        if matches!(b, "string" | "real" | "realtime" | "shortreal") {
+            return None;
+        }
+        let w = atom_type_keyword_width(b)
+            .or_else(|| self.spec_scoped_type_bits(b))
+            .or_else(|| self.concrete_type_width(b))?;
+        let signed = self.concrete_type_signed(b).unwrap_or(false);
+        Some((w, signed, self.concrete_type_two_state(b)))
+    }
+
     /// The width of the type that the running object binds to the type
     /// parameter `dt` names. The active specialization of an `inner #(X)`
     /// being built by an `outer #(type X)` still says `X`.
@@ -1322,6 +1434,104 @@ impl Simulator {
         self.expr_to_spec_fragment(e)
             .or_else(|| self.fold_enclosing_param_expr(e))
             .or_else(|| Self::expr_scoped_chain_key(e))
+    }
+
+    /// `text` with each `$bits(T)` of a type parameter of the running code, or
+    /// of a type written out, replaced by its width; None when it has none.
+    pub(super) fn subst_type_param_bits(&self, text: &str) -> Option<String> {
+        if !text.contains("$bits(") {
+            return None;
+        }
+        let mut parts = text.split("$bits(");
+        let mut out = parts.next()?.to_string();
+        for part in parts {
+            let (name, rest) = part.split_once(')')?;
+            let bound = self.resolve_type_param_binding(name.trim());
+            let b = bound.as_deref().unwrap_or(name).trim();
+            let w = atom_type_keyword_width(b).or_else(|| self.concrete_type_width(b))?;
+            out.push_str(&w.to_string());
+            out.push_str(rest);
+        }
+        Some(out)
+    }
+
+    /// §8.13, §8.25: argument `i` of the base class `parent`, written `text`
+    /// with a `$bits(T)` (`extends box #(T, $bits(T))`), for an object of the
+    /// class and specialization `leaf`.
+    pub(super) fn extends_bits_arg(
+        &self,
+        leaf: (&str, Option<&(String, String)>),
+        parent: &str,
+        i: usize,
+        text: &str,
+    ) -> Option<i64> {
+        if !text.contains("$bits(") {
+            return None;
+        }
+        let sig = match leaf.1 {
+            Some((base, sig)) => self.ancestor_spec(base, sig, parent)?,
+            None => self.static_receiver_spec(leaf.0, parent)?.1,
+        };
+        Self::spec_arg_at(&sig, i)?.trim().parse().ok()
+    }
+
+    /// §8.25, §6.20: the arguments `args` of a class that class code builds,
+    /// with the bounds of a vector type among them (`box #(logic [W-1:0])`)
+    /// and a `$bits(T)` as the running specialization makes them. None when
+    /// none changes.
+    pub(super) fn folded_type_args(&mut self, args: &[Expression]) -> Option<Vec<Expression>> {
+        self.class_context_stack.last()?.as_ref()?;
+        let mut out: Option<Vec<Expression>> = None;
+        for (i, a) in args.iter().enumerate() {
+            let written = match &a.kind {
+                ExprKind::NamedArg { expr: Some(x), .. } => &**x,
+                _ => a,
+            };
+            let open_vector = matches!(&written.kind, ExprKind::TypeLiteral(dt)
+                if matches!(**dt, DataType::IntegerVector { .. }) && !width_is_literal(dt));
+            if !open_vector && !queries_type(written) {
+                continue;
+            }
+            let mut folded = a.clone();
+            let arg = match &mut folded.kind {
+                ExprKind::NamedArg { expr: Some(x), .. } => &mut **x,
+                _ => &mut folded,
+            };
+            if queries_type(arg)
+                && let v = self.eval_expr(arg)
+                && (v.is_signed && v.width == 32)
+                && let Some(n) = v.to_i64()
+            {
+                *arg = int_expr(n);
+                out.get_or_insert_with(|| args.to_vec())[i] = folded;
+                continue;
+            }
+            let ExprKind::TypeLiteral(dt) = &mut arg.kind else {
+                continue;
+            };
+            let DataType::IntegerVector { dimensions, .. } = &mut **dt else {
+                continue;
+            };
+            let known = dimensions.iter_mut().all(|d| {
+                let PackedDimension::Range { left, right, .. } = d else {
+                    return false;
+                };
+                let bounds = (
+                    self.eval_expr(left).to_i64(),
+                    self.eval_expr(right).to_i64(),
+                );
+                let (Some(l), Some(r)) = bounds else {
+                    return false;
+                };
+                **left = int_expr(l);
+                **right = int_expr(r);
+                true
+            });
+            if known {
+                out.get_or_insert_with(|| args.to_vec())[i] = folded;
+            }
+        }
+        out
     }
 
     /// The specialization arguments `sig` with each one that names a type

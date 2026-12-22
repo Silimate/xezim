@@ -4271,7 +4271,10 @@ impl<'a> BytecodeCompiler<'a> {
             || self.arrays_nd.is_some_and(|m| m.contains_key(nm))
             || self.multi_dim_arrays.is_some_and(|m| m.contains(nm));
         let id = *self.signal_name_to_id.get(nm).filter(|_| !is_array)?;
-        Some(self.signal_widths[id])
+        let w = self.signal_widths[id];
+        // §6.16: a continuous assignment is compiled without the string
+        // registry, where a row of a string's storage width may be one.
+        (w != 1024 || self.string_signals.is_some()).then_some(w)
     }
 
     /// `e`, a scope path written as members of a selected scope

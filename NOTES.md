@@ -15,6 +15,11 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   is inlined into compiled code, with each select of those variables
   rewritten from range labels to bit positions (§7.4.1, §11.5.1, §13.4).
   Such calls ran on the AST interpreter.
+* In such a call a constant index, part-select bound or base that names
+  only parameters is folded at its own width and sign and written as its
+  bit position, so `f[P7 + 3'd1]` or `b[(3'd7 + 3'd4) : 3'd2]` no longer
+  sends the call to the interpreter (§11.5.1, §11.6.1). A constant that
+  does not fold that way, or falls outside the range, still does.
 * A bit-select or part-select read of an element of an unpacked array
   whose elements are declared with an ascending range, or one that does
   not start at 0 (`logic [0:7] q [4]; assign b = q[i][2];`), compiles to

@@ -609,42 +609,33 @@ impl<'a> BytecodeCompiler<'a> {
                 span,
             )
         };
-        // §11.5.1: whether the leaves of an index or bound are ones the
-        // compiled select folds exactly. A sized signed literal narrower than
-        // 32 bits, one with x or z bits, one wider than 32 bits, and a
-        // parameter with such a value keep the interpreter: rewritten to
-        // `r - x`, `a[3'sb111]` on `[0:7]` read label 7, and `a[3'bx]` label
-        // 0.
-        let plain = |x: &Expression| -> bool {
-            use crate::ast::expr::NumberLiteral;
-            let mut fine = true;
-            for_each_sub_expr(x, &mut |y| match &y.kind {
-                ExprKind::Number(NumberLiteral::Integer {
-                    size,
-                    signed,
-                    value,
-                    ..
-                }) => {
-                    fine &= !(*signed && size.is_some())
-                        && !size.is_some_and(|s| s > 32)
-                        && !value.contains(['x', 'X', 'z', 'Z', '?']);
-                }
-                ExprKind::Number(_) => fine = false,
-                ExprKind::Ident(h)
-                    if !(h.root.is_none()
+        // §11.5.1, §11.6.1: a label or bound that names only parameters is
+        // folded at its own width and sign (`fold_self_index`, as the
+        // compiled select folds one) and replaced by its bit position:
+        // `a[3'sb111]` on `[0:7]` is label -1, outside the range, and
+        // `a[2'd3 + 2'd2]` label 1. One that does not fold that way (with an
+        // x bit, say) keeps the interpreter. A formal or local shadows a
+        // parameter of its name.
+        let constant = |e: &Expression| {
+            let mut c = true;
+            for_each_sub_expr(e, &mut |y| {
+                if let ExprKind::Ident(h) = &y.kind {
+                    c &= !(h.root.is_none()
                         && h.path.len() == 1
-                        && widths.contains_key(h.path[0].name.name.as_str())) =>
-                {
-                    if let Some(v) = self.lookup_param_value(h) {
-                        fine &= !v.has_xz() && v.width <= 32 && !(v.is_signed && v.width < 32);
-                    }
+                        && widths.contains_key(h.path[0].name.name.as_str()))
+                        && self.lookup_param_value(h).is_some();
                 }
-                _ => {}
             });
-            fine
+            c
         };
-        let fold =
-            |e: &Expression| crate::compiler::elaborate::const_eval_i64_with_params(e, self.params);
+        let fold = |e: &Expression| {
+            constant(e)
+                .then(|| self.fold_self_index(e))
+                .flatten()
+                .and_then(|v| i64::try_from(v).ok())
+        };
+        // The bit position of label `x` inside range `(l, r)`.
+        let bit = |(l, r): (i64, i64), x: i64| if l < r { r - x } else { x - r };
         let mut ok = true;
         let (mut named, mut visited) = (0usize, 0usize);
         let mut on_expr = |e: &mut Expression| {
@@ -670,15 +661,18 @@ impl<'a> BytecodeCompiler<'a> {
                     ok &= var_named(h).is_some();
                 }
                 ExprKind::Index { expr, index } => match var_of(&**expr) {
-                    Some(r) => {
-                        ok &= keeps_value(index, &name_width) && plain(&**index);
+                    Some(r) => match fold(&**index) {
                         // A constant label outside the range keeps the
                         // interpreter too.
-                        if let Some(i) = fold(&**index) {
-                            ok &= r.0.min(r.1) <= i && i <= r.0.max(r.1);
+                        Some(i) if r.0.min(r.1) <= i && i <= r.0.max(r.1) => {
+                            **index = lit(bit(r, i));
                         }
-                        **index = to_bit(r, index);
-                    }
+                        Some(_) => ok = false,
+                        None => {
+                            ok &= keeps_value(index, &name_width) && !constant(&**index);
+                            **index = to_bit(r, index);
+                        }
+                    },
                     None => ok &= !wraps_one(&**expr),
                 },
                 ExprKind::RangeSelect {
@@ -694,33 +688,35 @@ impl<'a> BytecodeCompiler<'a> {
                     let ascending = r.0 < r.1;
                     let inside =
                         |a: i64, b: i64| r.0.min(r.1) <= a.min(b) && a.max(b) <= r.0.max(r.1);
-                    ok &= keeps_value(left, &name_width) && plain(&**left);
-                    if *kind == RangeKind::Constant {
-                        ok &= keeps_value(right, &name_width) && plain(&**right);
-                        // §11.5.1: a constant part-select runs the way its
-                        // range is declared, and is rebased when it lies
-                        // inside the range.
-                        ok &= match (fold(&**left), fold(&**right)) {
-                            (Some(a), Some(b)) => {
-                                (if ascending { a <= b } else { a >= b }) && inside(a, b)
-                            }
-                            _ => false,
-                        };
-                        **right = to_bit(r, right);
-                    } else {
-                        // §11.5.1: an indexed part-select is rebased only
-                        // with a constant base and width that put it inside
-                        // the range. A store through one with a run-time
-                        // base wrote nothing when part of it lay outside
-                        // (`g[k +: 2]` with `k` 0 on `[8:1]` left label 1).
-                        ok &= match (fold(&**left), fold(&**right)) {
-                            (Some(b), Some(w)) if w > 0 => match *kind {
-                                RangeKind::IndexedUp => inside(b, b + w - 1),
-                                _ => inside(b - w + 1, b),
-                            },
-                            _ => false,
-                        };
-                    }
+                    // §11.5.1: a constant part-select runs the way its range
+                    // is declared. A part-select is rebased only with
+                    // constant bounds, or a constant base and width, that put
+                    // it inside the range. A store through one with a
+                    // run-time base wrote nothing when part of it lay outside
+                    // (`g[k +: 2]` with `k` 0 on `[8:1]` left label 1).
+                    let lsb = match (*kind, fold(&**left), fold(&**right)) {
+                        (RangeKind::Constant, Some(a), Some(b))
+                            if (if ascending { a <= b } else { a >= b }) && inside(a, b) =>
+                        {
+                            **right = lit(bit(r, b));
+                            Some(a)
+                        }
+                        (RangeKind::IndexedUp, Some(b), Some(w))
+                            if w > 0 && inside(b, b.saturating_add(w - 1)) =>
+                        {
+                            Some(b)
+                        }
+                        (RangeKind::IndexedDown, Some(b), Some(w))
+                            if w > 0 && inside(b.saturating_sub(w - 1), b) =>
+                        {
+                            Some(b)
+                        }
+                        _ => None,
+                    };
+                    let Some(a) = lsb else {
+                        ok = false;
+                        return;
+                    };
                     if *kind != RangeKind::Constant && ascending {
                         // Labels rising from the base are falling bits.
                         *kind = match *kind {
@@ -728,7 +724,7 @@ impl<'a> BytecodeCompiler<'a> {
                             _ => RangeKind::IndexedUp,
                         };
                     }
-                    **left = to_bit(r, left);
+                    **left = lit(bit(r, a));
                 }
                 _ => {}
             });

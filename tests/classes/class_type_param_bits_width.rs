@@ -327,3 +327,116 @@ fn class_type_param_bits_constraints() {
         expected
     );
 }
+
+/// §13.5, §11.8.1: an `inout` formal sized by a class parameter has its own
+/// width in the method, not the actual's, and only its bits are copied back:
+/// tasks and functions, object and static calls, interpreted and compiled.
+#[test]
+fn class_type_param_bits_inout_formals() {
+    let expected = [
+        "T|a0 0004 0004 0004 000f 0004 0004 0004 000a 5 5 5",
+        "T|b0 0004 0004 0004 000f 0004 0004 0004 0002 5 5 5",
+        "T|c0 0004 0004 0104 0007 0104 0104 0104 000a -3 5 5",
+        "T|static0 0004 0004 0004 0004 0004 0004 5 5",
+        "T|a1 0004 0004 0004 000f 0004 0004 0004 000a 5 5 5",
+        "T|b1 0004 0004 0004 000f 0004 0004 0004 0002 5 5 5",
+        "T|c1 0004 0104 0204 0007 0204 0204 0204 020a -3 261 261",
+        "T|static1 0004 0004 0004 0004 0004 0004 5 5",
+        "T|st2 0004 0204 0304 000f 0304 0304 0304 040a 5 517 517",
+        "T|wide 0002fffffff1",
+        "T|wide 0002fffffff1",
+        "T|calls 0 00063a82",
+        "T|calls 17 0005fbab",
+        "T|calls 34 000a411c",
+        "T|calls 51 0009106d",
+        "T|calls 68 000ea4d6",
+        "T|calls 85 000ac39f",
+        "T|calls 102 000d0738",
+        "T|calls 119 000ea919",
+    ];
+    assert_eq!(
+        t_lines(include_str!("class_type_param_bits_inout_formals.sv")),
+        expected
+    );
+}
+
+/// §8.7, §8.25: objects built two to four deep by property initializers and by
+/// constructors, whose arguments the parameters of the object building them
+/// give (`In #(U)`, `In #(logic [K-1:0], $bits(U))`).
+#[test]
+fn class_type_param_bits_builder_chains() {
+    let expected = [
+        "T|1 ff 3f ff ff ff ff a,b 8|ff ff ff ff ff ff d 8|ffff ff ffff ffff ffff ffff d 16|3f 7f 3f 3f 3f 3f d 6|ff ff ff ff ff ff d 8",
+        "T|2 ff 1f ff ff ff ff a,b 8|ff ff ff ff ff ff d 8|ffff ff ffff ffff ffff ffff d 16|1f 3f 1f 1f 1f 1f d 5|ff ff ff ff ff ff d 8",
+        "T|3 ffff 7f ffff ffff ffff ffff a,b 16|ffff ff ffff ffff ffff ffff d 16|ffffffff ff ffffffff ffffffff ffffffff ffffffff d 32|7f ff 7f 7f 7f 7f d 7|ffff ff ffff ffff ffff ffff d 16",
+        "T|4 ffff 1f ffff ffff ffff ffff a,b 16|ffff ff ffff ffff ffff ffff d 16|ffffffff ff ffffffff ffffffff ffffffff ffffffff d 32|1f 3f 1f 1f 1f 1f d 5|ffff ff ffff ffff ffff ffff d 16",
+        "T|5 3f 7 3f 3f 3f 3f a,b 6|3f ff 3f 3f 3f 3f d 6|fff ff fff fff fff fff d 12|7 f 7 7 7 7 d 3|3f ff 3f 3f 3f 3f d 6",
+        "T|6 3f 1f 3f 3f 3f 3f a,b 6|3f ff 3f 3f 3f 3f d 6|fff ff fff fff fff fff d 12|1f 3f 1f 1f 1f 1f d 5|3f ff 3f 3f 3f 3f d 6",
+        "T|7 7 1ff 7 7 7 7 a,b 3|7 ff 7 7 7 7 d 3|3f ff 3f 3f 3f 3f d 6|1ff 3ff 1ff 1ff 1ff 1ff d 9|7 ff 7 7 7 7 d 3",
+        "T|8 7 1f 7 7 7 7 a,b 3|7 ff 7 7 7 7 d 3|3f ff 3f 3f 3f 3f d 6|1f 3f 1f 1f 1f 1f d 5|7 ff 7 7 7 7 d 3",
+        "T|9 3f 3ff 3f 3f 3f 3f a,b 6|3f ff 3f 3f 3f 3f d 6|fff ff fff fff fff fff d 12|3ff 7ff 3ff 3ff 3ff 3ff d 10|3f ff 3f 3f 3f 3f d 6",
+        "T|10 3f 1f 3f 3f 3f 3f a,b 6|3f ff 3f 3f 3f 3f d 6|fff ff fff fff fff fff d 12|1f 3f 1f 1f 1f 1f d 5|3f ff 3f 3f 3f 3f d 6",
+        "T|11 1ff 7 1ff 1ff 1ff 1ff a,b 9|1ff ff 1ff 1ff 1ff 1ff d 9|3ffff ff 3ffff 3ffff 3ffff 3ffff d 18|7 f 7 7 7 7 d 3|1ff ff 1ff 1ff 1ff 1ff d 9",
+        "T|12 1ff 1f 1ff 1ff 1ff 1ff a,b 9|1ff ff 1ff 1ff 1ff 1ff d 9|3ffff ff 3ffff 3ffff 3ffff 3ffff d 18|1f 3f 1f 1f 1f 1f d 5|1ff ff 1ff 1ff 1ff 1ff d 9",
+        "T|13 1f 7f 1f 1f 1f 1f a,b 5|1f ff 1f 1f 1f 1f d 5|3ff ff 3ff 3ff 3ff 3ff d 10|7f ff 7f 7f 7f 7f d 7|1f ff 1f 1f 1f 1f d 5",
+        "T|14 1f 7f 1f 1f 1f 1f a,b 5|1f ff 1f 1f 1f 1f d 5|3ff ff 3ff 3ff 3ff 3ff d 10|7f ff 7f 7f 7f 7f d 7|1f ff 1f 1f 1f 1f d 5",
+        "T|15 ffff ff ffff ffff ffff ffff d 16 | 7f 3fff 7f 7f 7f 7f d 7 | 1608 714 0000",
+        "T|16 ffffffff ffff ffffffff ffffffff ffffffff ffffffff d 32 | ff 7fffff ff ff ff ff d 8 | 3216 823 0000",
+        "T|17 fff 3f fff fff fff fff d 12 | f 1ff f f f f d 4 | 1206 409 0000",
+        "T|18 3f 7 3f 3f 3f 3f d 6 | 3ff fff 3ff 3ff 3ff 3ff d 10 | 603 1012 0000",
+        "T|19 fff 3f fff fff fff fff d 12 | 7ff ffff 7ff 7ff 7ff 7ff d 11 | 1206 1116 0000",
+        "T|val -5 123456789abcdef01122 7fff",
+        "T|val -5 f0000000000000000001 1f",
+        "T|val -5 123456789abcdef01122 ffffffff",
+        "T|val -5 f0000000000000000001 1f",
+    ];
+    assert_eq!(
+        t_lines(include_str!("class_type_param_bits_builder_chains.sv")),
+        expected
+    );
+}
+
+/// §8.13, §8.25: arguments of an `extends` clause that query the width of a
+/// type parameter (`extends In #(logic [$bits(U)+K-1:0], $bits(U))`).
+#[test]
+fn class_type_param_bits_extends_arguments() {
+    let expected = [
+        "T|a 1f 1fffffffff 37 3705 | 7 7ff 11 1103",
+        "T|b 1f 1fffffffffffffffff 69 6905 | f fffff 20 2004",
+        "T|c f fffff 20 2004 | 1f 1fffffffff 37 3705",
+        "T|d 7f 7ffff 19 1907 | 3ff fffffff 28 2810",
+        "T|e ffff ffff 16 1616 | ff ff 8 808",
+        "T|f ffffffff ffff 16 1632 | ffff ff 8 816",
+        "T|h0 7 3f 6 603 | f 3ff 10 1004 | f 3ff 10 1004",
+        "T|h1 7 7 3 303 | 3f 7 3 306 | f ffff 16 1604",
+        "T|h2 3f 3fff 14 1406 | 7f 7fffff 23 2307 | 7f 7ffff 19 1907",
+        "T|h3 ff ff 8 808 | ffff ff 8 816 | 1ff 1fffffffff 37 3709",
+    ];
+    assert_eq!(
+        t_lines(include_str!("class_type_param_bits_extends_arguments.sv")),
+        expected
+    );
+}
+
+/// §8.9, §8.25: an object that a static method builds into a static property, or
+/// any method into its return variable, has the arguments of that declaration:
+/// a `string` formal of a type parameter keeps its text.
+#[test]
+fn class_type_param_bits_static_builds() {
+    let expected = [
+        "T|int 5 9",
+        "T|byte 6 7",
+        "T|mine 1 2",
+        "T|one 3 4 0",
+        "T|queue 3 4 0",
+        "T|array 3 4 0",
+        "T|alias 3 4 0",
+        "T|plain 3 4 0",
+        "T|make 3 4 0",
+        "T|smake 3 4 0",
+    ];
+    assert_eq!(
+        t_lines(include_str!("class_type_param_bits_static_builds.sv")),
+        expected
+    );
+}

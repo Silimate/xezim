@@ -8306,12 +8306,29 @@ impl Simulator {
             return false;
         }
         let capture = self.pattern_nba_leaves.take();
-        let iv = self.eval_expr(index);
+        // §7.8.5: a struct key is spelled canonically, as a member write
+        // spells it. §7.8.6: an integral key with an X or Z bit names no
+        // element; the general path evaluates the pattern and drops the write.
+        let key =
+            if self.may_have_struct_assoc_keys() && self.assoc_struct_key_type(&bname).is_some() {
+                self.eval_assoc_key(&bname, index)
+                    .map(|k| k.to_canon_string())
+            } else {
+                let iv = self.eval_expr(index);
+                if iv.has_xz()
+                    && self.is_associative_array(&bname)
+                    && self.assoc_key_from_val(&bname, &iv).is_none()
+                {
+                    None
+                } else if self.has_assoc_entry(&*bname) {
+                    Some(self.assoc_key_str(&bname, &iv))
+                } else {
+                    Some(iv.to_i64().unwrap_or(0).to_string())
+                }
+            };
         self.pattern_nba_leaves = capture;
-        let key = if self.has_assoc_entry(&*bname) {
-            self.assoc_key_str(&bname, &iv)
-        } else {
-            iv.to_i64().unwrap_or(0).to_string()
+        let Some(key) = key else {
+            return false;
         };
         self.assign_pattern_into_struct(&format!("{}[{}]", bname, key), &su, items);
         true

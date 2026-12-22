@@ -616,6 +616,116 @@ impl Simulator {
         Some(AssocKey::Struct(fields))
     }
 
+    /// Whether any associative array may be keyed by an unpacked struct
+    /// (§7.8.5), so a key's evaluation must ask [`Self::assoc_struct_key_type`].
+    pub(super) fn may_have_struct_assoc_keys(&self) -> bool {
+        !self.module.assoc_key_struct_types.is_empty() || self.class_assoc_key_kinds().1
+    }
+
+    /// §7.8.5: the key of type `dt` that `canon` spells
+    /// ([`AssocKey::to_canon_string`]). Each field takes the text that keys
+    /// back to the same spelling. A spelling that two keys share (a string
+    /// field holding a comma) names neither, and gives `None`.
+    fn struct_key_from_canon(&self, dt: &DataType, canon: &str) -> Option<AssocKey> {
+        let mut keys = self.canon_key_parses(dt, canon, 2);
+        if keys.len() == 1 { keys.pop() } else { None }
+    }
+
+    /// The keys of type `dt` spelled `canon`, at most `limit` of them.
+    fn canon_key_parses(&self, dt: &DataType, canon: &str, limit: usize) -> Vec<AssocKey> {
+        let resolved = self.resolve_dt_ref(dt);
+        if let DataType::Struct(su) = resolved
+            && !su.packed
+        {
+            let Some(body) = canon.strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
+                return Vec::new();
+            };
+            let fields: Vec<&DataType> = su
+                .members
+                .iter()
+                .flat_map(|m| m.declarators.iter().map(move |_| &m.data_type))
+                .collect();
+            let mut out = Vec::new();
+            self.canon_field_parses(&fields, body, &mut Vec::new(), &mut out, limit);
+            return out;
+        }
+        if matches!(
+            resolved,
+            DataType::Simple {
+                kind: crate::ast::types::SimpleType::String,
+                ..
+            }
+        ) {
+            return vec![AssocKey::Str(decode_name_key(canon).into_owned())];
+        }
+        // An integral field: decimal, or hex digits when wide (`s` marks a
+        // signed one). The spelling of the key a candidate makes decides.
+        let mut cands = Vec::new();
+        if let Ok(i) = canon.parse::<i64>() {
+            let mut v = Value::from_u64(i as u64, 64);
+            v.is_signed = true;
+            cands.push(v);
+        }
+        if let Ok(u) = canon.parse::<u64>() {
+            cands.push(Value::from_u64(u, 64));
+        }
+        let hex = canon.strip_prefix('s').unwrap_or(canon);
+        if !hex.is_empty() && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            cands.push(Value::from_str_radix(
+                hex,
+                16,
+                (hex.len() as u32 * 4).max(1),
+            ));
+        }
+        let mut out: Vec<AssocKey> = Vec::new();
+        for v in cands {
+            if let Some(k) = self.assoc_key_from_dt_val(dt, &v)
+                && k.to_canon_string() == canon
+                && !out.contains(&k)
+            {
+                out.push(k);
+            }
+        }
+        out.truncate(limit);
+        out
+    }
+
+    /// The struct keys whose remaining fields `fields` spell `rest`, after
+    /// the fields in `acc`, added to `out` until it holds `limit`.
+    fn canon_field_parses(
+        &self,
+        fields: &[&DataType],
+        rest: &str,
+        acc: &mut Vec<AssocKey>,
+        out: &mut Vec<AssocKey>,
+        limit: usize,
+    ) {
+        let Some((first, more)) = fields.split_first() else {
+            return;
+        };
+        if more.is_empty() {
+            for k in self.canon_key_parses(first, rest, limit) {
+                if out.len() >= limit {
+                    return;
+                }
+                let mut key = acc.clone();
+                key.push(k);
+                out.push(AssocKey::Struct(key));
+            }
+            return;
+        }
+        for (i, _) in rest.match_indices(',') {
+            for k in self.canon_key_parses(first, &rest[..i], limit) {
+                if out.len() >= limit {
+                    return;
+                }
+                acc.push(k);
+                self.canon_field_parses(more, &rest[i + 1..], acc, out, limit);
+                acc.pop();
+            }
+        }
+    }
+
     fn peel_pattern_parens(mut expr: &Expression) -> &Expression {
         while let ExprKind::Paren(inner) = &expr.kind {
             expr = inner.as_ref();
@@ -2064,6 +2174,11 @@ impl Simulator {
     pub(super) fn assoc_key_from_canon(&self, name: &str, canon: &str) -> Option<AssocKey> {
         if self.is_string_keyed_array(name) {
             return Some(AssocKey::Str(decode_name_key(canon).into_owned()));
+        }
+        // §7.8.5: an element of an array keyed by an unpacked struct is named
+        // by the key's spelling, which only the declared key type reads back.
+        if let Some(dt) = self.assoc_struct_key_type(name) {
+            return self.struct_key_from_canon(&dt, canon);
         }
         if self.is_wildcard_assoc_array(name) {
             if let Ok(u) = canon.parse::<u64>() {

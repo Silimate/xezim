@@ -21,6 +21,16 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   arrays; OpenTitan's `cip_base_scoreboard` writes its expected alerts this
   way. An element that a write below it creates keeps its other members'
   declared defaults.
+* A whole-struct write to an associative array whose integral key has an X
+  or Z bit is ignored (§7.8.6), whether a copy, a pattern or a function
+  result (`aa[xk] = v`), a write below the element (`aa[xk].in = v`) or
+  into a row (`aa[i][xk] = v`); its right-hand side is still evaluated. It
+  used to write element 0, adding it or overwriting it.
+* A struct written whole to an element of an associative array keyed by an
+  unpacked struct (`aa[k] = v`, `aa[k] = '{...}`) is the entry of that key:
+  `exists(k)`, `first()` and `delete(k)` find it and its members read back
+  (§7.8.5). The write was keyed by the struct's value as one number, so
+  `foreach` saw a key that is no struct next to the real one.
 * A bare immediate assertion in a compiled block counts in its instance's
   `assertion_instances` entry again (§16.14.3). Upstream's `AssertImm`
   lowering tallied only the summed `assertions` entry.

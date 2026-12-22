@@ -292,7 +292,8 @@ thread_local! {}
 // §7.4.1, §11.5.1: selects of ascending-range array elements compile to bytecode.
 // §11.5.1: run-time packed element indices are sign-extended and bounds-checked.
 // §7.4.1, §13.4: functions selecting offset-range formals and locals inline into bytecode.
-const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_31e2;
+// §11.5.1, §6.3.1: select stores into locals keep their other bits.
+const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_31e7;
 
 /// Rows of `Simulator::elem_struct_memo`: object class -> member -> (the
 /// specialization's value parameters, the struct laid out with them).
@@ -736,7 +737,8 @@ macro_rules! write_sig {
 // §7.4.1, §11.5.1: selects of ascending-range array elements compile to bytecode.
 // §11.5.1: run-time packed element indices are sign-extended and bounds-checked.
 // §7.4.1, §13.4: functions selecting offset-range formals and locals inline into bytecode.
-const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMB132";
+// §11.5.1, §6.3.1: select stores into locals keep their other bits.
+const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMB137";
 
 // Register the actual names written to each table, including dynamically
 // created associative rows and metadata with no corresponding signal value.

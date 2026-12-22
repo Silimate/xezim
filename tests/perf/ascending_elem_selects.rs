@@ -142,3 +142,55 @@ endmodule
     }
     assert!(!text.contains("[FALLBACK]"), "{text}");
 }
+
+/// §11.5.1, §11.6.1: a constant index or bound of a select of such an
+/// element is taken at its own width and sign (`P7 + 3'd1` on a 3-bit `P7`
+/// of 7 is label 0, `3'sb111` is -1), an x parameter reads x, and a
+/// run-time index maps against a negative bound at its own width. Folding
+/// in 32-bit integers read the wrong bit for those. Icarus reads label -9
+/// for the unsigned index 2^32 - 9; that index is outside `[-10:-3]` and
+/// reads x.
+#[test]
+fn element_select_indices_take_their_own_width() {
+    let text = run(
+        r#"
+module top;
+  localparam logic [2:0] PU = 3'd1;
+  localparam logic [2:0] P7 = 3'd7;
+  localparam logic [3:0] PX = 4'bx;
+  localparam bit [63:0] PW = 64'h1_0000_0003;
+  logic [0:7] m [0:1];
+  logic [-10:-3] n [0:1];
+  longint li = -9;
+  logic [31:0] big = 32'hFFFF_FFF7;
+  wire r1 = m[0][P7 + 3'd1];
+  wire r2 = m[0][-3'd1];
+  wire r3 = m[1][PU - 3'd4];
+  wire r4 = m[0][3'sb111];
+  wire r5 = m[0][33'h1_0000_0003];
+  wire r6 = m[0][PW];
+  wire r7 = m[0][PX];
+  wire [1:0] r8 = m[1][P7 + 3'd2 +: 2];
+  wire [1:0] r9 = m[1][~3'd6 : 3'd2];
+  wire [1:0] r10 = m[0][PX +: 2];
+  wire r11 = n[0][li];
+  wire r12 = n[1][big];
+  wire [1:0] r13 = n[0][li -: 2];
+  logic p1, p2, p3, p4;
+  logic [1:0] p5;
+  initial begin
+    m[0] = 8'b1000_0011; m[1] = 8'b0110_0100; n[0] = 8'b0100_0000; n[1] = 8'b1111_1111;
+    #1;
+    p1 = m[0][P7 + 3'd1]; p2 = m[0][3'sb111]; p3 = m[0][PX]; p4 = n[0][li]; p5 = m[1][P7 + 3'd2 +: 2];
+    $display("v1 %b %b %b %b %b %b %b", r1, r2, r3, r4, r5, r6, r7);
+    $display("v2 %b %b %b %b %b %b", r8, r9, r10, r11, r12, r13);
+    $display("v3 %b %b %b %b %b", p1, p2, p3, p4, p5);
+  end
+endmodule
+"#,
+        ("XEZIM_PROFILE_TIMING", "1"),
+    );
+    for want in ["v1 1 1 1 x x x x", "v2 11 11 xx 1 x 01", "v3 1 x x 1 11"] {
+        assert!(text.lines().any(|l| l == want), "missing {want:?}:\n{text}");
+    }
+}

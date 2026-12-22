@@ -1732,3 +1732,28 @@ endmodule
         ],
     );
 }
+
+/// §10.6, §23.3.3: a whole force of an input port that shares its storage
+/// with the variable connected to it updates the gates that read it before
+/// the next statement, as any whole force does, and so does a force of an
+/// unpacked struct. The gates kept their old value until the time step
+/// ended.
+#[test]
+fn whole_port_and_unpacked_struct_forces_update_their_gates() {
+    const SRC: &str = r#"
+module sub(input logic [3:0] d, output wire g, h); not(g, d[0]); and(h, d[1], d[2]); endmodule
+module top;
+  typedef struct { logic [3:0] a; logic b; } us_t;
+  logic [3:0] v = 0; wire g, h, t; not(t, v[0]); sub u(v, g, h);
+  us_t us = '{4'h1, 1'b0}; wire nb; not(nb, us.b);
+  initial begin
+    #1 force u.d = 4'hf; $display("T|1 %b %b %b", g, h, t);
+    force us = '{4'h7, 1'b1}; $display("T|2 %b", nb);
+    #1 release u.d; release us; us.b = 0;
+    #1 $display("T|3 %b %b %b %b", g, h, t, nb);
+    $finish;
+  end
+endmodule
+"#;
+    check(SRC, &["T|1 0 1 0", "T|2 0", "T|3 1 0 1 1"]);
+}

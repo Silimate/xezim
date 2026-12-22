@@ -1463,7 +1463,10 @@ impl Simulator {
     /// `Some(changed)`; a store to all of it reaches `stored` here and the
     /// table through the usual path (`None`). A store that compares with
     /// the table first would miss a bit it sets to the forced value.
-    /// `None` for any other store, before any index is evaluated.
+    /// `None` for any other store, before any index is evaluated. A member
+    /// of a packed struct (`s.y`, `n.a.y`, `s.x[1:0]`) is a dotted name the
+    /// table does not hold: its storage is the longest prefix that names a
+    /// signal (§7.2.1), so every member store reaches the variable here.
     pub(in crate::compiler::simulator) fn store_into_port_forced(
         &mut self,
         lhs: &Expression,
@@ -1492,8 +1495,19 @@ impl Simulator {
         {
             root = expr;
         }
-        let (_, Some(id)) = self.force_target(root)? else {
-            return None;
+        let (name, root_id) = self.force_target(root)?;
+        let id = match root_id {
+            Some(id) => id,
+            None => {
+                let mut n = name.as_str();
+                loop {
+                    let (head, _) = n.rsplit_once('.')?;
+                    if let Some(&id) = self.signal_name_to_id.get(head) {
+                        break id;
+                    }
+                    n = head;
+                }
+            }
         };
         if !self.partly_forced_variable(id)
             || !self.forced_signals.contains_key(&id)
@@ -1512,7 +1526,7 @@ impl Simulator {
                 v
             }
         };
-        if std::ptr::eq(root, lhs) {
+        if std::ptr::eq(root, lhs) && root_id.is_some() {
             let whole = fit(val.resize(self.signal_widths[id]));
             self.note_port_store(id, 0, &whole, None);
             return None;

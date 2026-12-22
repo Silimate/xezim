@@ -141,8 +141,9 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   takes its stores underneath; the release gives both their value back
   (§23.3.3), as Icarus does. That holds whatever the port's declaration (a
   typedef, a struct, an enum, a type parameter, `reg`, `var` or `int`), and
-  for a delayed nonblocking store too. The variable used to keep the forced
-  value after the release. A force or release of a select with an x or z
+  for a delayed nonblocking store too, and for a store to a member of a
+  packed struct (`s.y = e;`, `s.x[1:0] = e;`, `n.a.y = e;`, a task's output
+  argument). The variable used to keep the forced value after the release. A force or release of a select with an x or z
   index (`force z[k] = 1;` with `k` x) does nothing, as the select is of
   nothing (§11.5.1); it forced bit 0.
 * A `release` re-evaluates only the released signal's own drivers

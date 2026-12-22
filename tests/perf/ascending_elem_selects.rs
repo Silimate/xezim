@@ -346,3 +346,69 @@ endmodule
     }
     assert_eq!(entry_hist(&text, "contassign_ast"), 0, "{text}");
 }
+
+/// §6.8, §13.4: a formal, local or function result declared signed with a
+/// packed range other than `[N-1:0]` is signed, so a value read from it
+/// sign-extends in a wider context. Inlined, such a variable had no type,
+/// and its value kept the sign of whatever was written to it: `return z`
+/// of `logic signed [-2:5] z` into `logic [15:0]` gave `16'h00fe` for
+/// `8'hfe`, `z < 0` was false, and `fr(w)` with a `logic signed [-2:5]`
+/// result zero-extended into a signed 32-bit variable. An addition with an
+/// unsigned operand (`z + 16'h0`) is unsigned and zero-extends. The values
+/// match Icarus Verilog 13.0 and Verilator 5.046.
+#[test]
+fn signed_offset_range_variables_of_inlined_functions_sign_extend() {
+    let text = run(
+        r#"
+function automatic logic [15:0] fz(logic signed [-2:5] z);
+  return z;
+endfunction
+function automatic logic fl(logic signed [8:1] z);
+  return z < 0;
+endfunction
+function automatic logic [15:0] ft(logic [7:0] w);
+  logic signed [-2:5] t;
+  t = w;
+  return t;
+endfunction
+function automatic logic [15:0] fu(logic [7:0] w);
+  logic signed [1:8] t = w;
+  return t;
+endfunction
+function automatic logic signed [-2:5] fr(logic [7:0] w);
+  return w;
+endfunction
+function automatic logic signed [3:10] fs(logic [7:0] w);
+  fs = w;
+endfunction
+function automatic logic [15:0] fa(logic signed [0:7] z);
+  return z + 16'h0;
+endfunction
+module top;
+  logic [7:0] w = 8'hfe;
+  logic [0:7] q [0:1];
+  logic [15:0] o1, o4, o5, o8;
+  logic o2;
+  logic signed [31:0] o6, o7;
+  wire [15:0] o3 = ft(w);
+  wire [15:0] o9 = fz(q[0]);
+  wire signed [31:0] o10 = fr(q[1]);
+  always_comb o1 = fz(w);
+  always_comb o2 = fl(w);
+  always_comb o4 = fu(w);
+  always_comb o5 = fa(w);
+  always_comb o6 = fr(w);
+  always_comb o7 = fs(w);
+  always_comb o8 = fz(q[1]) + fr(q[0]);
+  initial begin
+    q[0] = 8'hfe; q[1] = 8'h7e;
+    #1 $display("s1 %h %b %h %h %h %h %h %h %h %h", o1, o2, o3, o4, o5, o6, o7, o8, o9, o10);
+  end
+endmodule
+"#,
+        ("XEZIM_PROFILE_TIMING", "1"),
+    );
+    let want = "s1 fffe 1 fffe fffe 00fe fffffffe fffffffe 017c fffe 0000007e";
+    assert!(text.lines().any(|l| l == want), "missing {want:?}:\n{text}");
+    assert_eq!(entry_hist(&text, "contassign_ast"), 0, "{text}");
+}

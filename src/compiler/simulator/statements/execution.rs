@@ -107,6 +107,10 @@ impl Simulator {
         slice: Option<(u32, u32, u32)>,
         is_force: bool,
     ) {
+        // §11.5.1: a member with an x or z index selects nothing.
+        if slice.is_some() && self.force_index_xz(lvalue) {
+            return;
+        }
         // §10.6.2: a member that is part of a signal (`force {v[7:4], w} =
         // e`) is a part force of that signal, on its bits of the
         // concatenation's value.
@@ -212,6 +216,10 @@ impl Simulator {
         for part in parts {
             if let ExprKind::Concatenation(_) = &part.kind {
                 self.release_concat_override(part, is_release);
+                continue;
+            }
+            // §11.5.1: a member with an x or z index selects nothing.
+            if self.force_index_xz(part) {
                 continue;
             }
             // §10.6.2: a member that is part of a signal releases those bits.
@@ -2132,9 +2140,15 @@ impl Simulator {
                 ProceduralContinuous::Assign { lvalue, rvalue }
                 | ProceduralContinuous::Force { lvalue, rvalue } => {
                     // §10.6.2: an index that calls a function is evaluated
-                    // once, when the statement runs.
+                    // once, when the statement runs. An x or z index selects
+                    // nothing (§11.5.1), so the statement does nothing.
                     let fixed = self.force_fixed_selects(lvalue);
                     let lvalue = fixed.as_ref().unwrap_or(lvalue);
+                    if !matches!(lvalue.kind, ExprKind::Concatenation(_))
+                        && self.force_index_xz(lvalue)
+                    {
+                        return;
+                    }
                     if self.try_force_unpacked_struct(
                         lvalue,
                         rvalue,
@@ -2313,6 +2327,11 @@ impl Simulator {
                         return;
                     }
                     self.release_target_walks += 1;
+                    if !matches!(lvalue.kind, ExprKind::Concatenation(_))
+                        && self.force_index_xz(lvalue)
+                    {
+                        return;
+                    }
                     if self.try_release_unpacked_struct(
                         lvalue,
                         matches!(pc, ProceduralContinuous::Release(_)),

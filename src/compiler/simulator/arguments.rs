@@ -3883,7 +3883,8 @@ impl Simulator {
     /// `select_indices_plain`) evaluated once, in order, and replaced by its
     /// value (§11.4.1). An index that is x/z or does not fit in 64 bits
     /// selects nothing in a vector (§11.5.1): it sets `bad`, for the caller
-    /// to discard the write, and the indices after it still run.
+    /// to discard the write, and is replaced by an x, so the result does not
+    /// run it again. The indices after it still run.
     pub(super) fn freeze_select_indices(&mut self, e: &Expression, bad: &mut bool) -> Expression {
         let index = |sim: &mut Self, x: &Expression, bad: &mut bool| -> Box<Expression> {
             if Self::init_is_plain(x) {
@@ -3892,7 +3893,10 @@ impl Simulator {
             let v = sim.eval_expr(x);
             let Some(n) = v.to_i64().filter(|_| !v.has_xz()) else {
                 *bad = true;
-                return Box::new(x.clone());
+                return Box::new(Expression::new(
+                    ExprKind::Number(NumberLiteral::UnbasedUnsized('x')),
+                    x.span,
+                ));
             };
             Box::new(Expression::new(
                 ExprKind::Number(NumberLiteral::Integer {

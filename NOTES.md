@@ -139,8 +139,12 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   with the variable connected to it (`leaf u(.d(v));` then `force u.d[1] =
   e;`, or all of `u.d`) holds the net and the variable, and the variable
   takes its stores underneath; the release gives both their value back
-  (§23.3.3), as Icarus does. The variable used to keep the forced value
-  after the release.
+  (§23.3.3), as Icarus does. That holds whatever the port's declaration (a
+  typedef, a struct, an enum, a type parameter, `reg`, `var` or `int`), and
+  for a delayed nonblocking store too. The variable used to keep the forced
+  value after the release. A force or release of a select with an x or z
+  index (`force z[k] = 1;` with `k` x) does nothing, as the select is of
+  nothing (§11.5.1); it forced bit 0.
 * A `release` re-evaluates only the released signal's own drivers
   (§10.6.2). It marked the drivers' inputs changed, which re-ran every other
   process that reads them: an `always_comb` variable that a force and

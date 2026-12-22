@@ -1202,3 +1202,121 @@ endmodule
 "#;
     check(SRC, &["T|1 12 1c 75 27 7c 97"]);
 }
+
+/// §11.5.1: an x or z index selects nothing, so a force or a release of the
+/// select does nothing, on a variable and on a net: an index from a
+/// function call (evaluated once), a variable index, a member of a
+/// concatenation and an indexed part-select's base. An index out of the
+/// range does nothing either. Such an index used to force bit 0.
+#[test]
+fn x_or_z_index_forces_and_releases_nothing() {
+    const SRC: &str = r#"
+module top;
+  logic [7:0] z1 = 0, z2 = 0, z3 = 0, z4 = 0, z5 = 0, z6 = 8'h55, z7 = 0; logic [1:0][3:0] m = 0, m2 = 0;
+  integer kx; int calls = 0; wire [7:0] w; logic [7:0] d = 0; assign w = d;
+  function automatic logic [31:0] xf(int n); calls++; return 'x; endfunction
+  function automatic int ix(int n); return n; endfunction
+  initial begin #1;
+    force z1[xf(0)] = 1; #1 $display("T|1 %h", z1); z1 = 8'h3c; #1 $display("T|2 %h", z1);
+    force z2[kx] = 1; #1 $display("T|3 %h", z2); z2 = 8'h3c; #1 $display("T|4 %h", z2);
+    force z3[ix(9)] = 1; #1 $display("T|5 %h", z3); z3 = 8'h3c; #1 $display("T|6 %h", z3);
+    force z4[9] = 1; #1 $display("T|7 %h", z4); z4 = 8'h3c; #1 $display("T|8 %h", z4);
+    force m[xf(0)] = 4'h5; m = 8'h77; #1 $display("T|9 %h", m);
+    force m2[kx] = 4'h5; m2 = 8'h77; #1 $display("T|10 %h", m2);
+    force w[xf(0)] = 1; d = 8'h3c; #1 $display("T|11 %h", w);
+    force w[kx] = 1; d = 8'hc3; #1 $display("T|12 %h", w);
+    force {z5[xf(0)], z6[1:0]} = 3'h7; z5 = 8'h3c; z6 = 0; #1 $display("T|13 %h %h", z5, z6);
+    force z7[xf(0) +: 2] = 3; z7 = 8'h3c; #1 $display("T|14 %h", z7);
+    release z7[xf(0) +: 2]; release z2[kx]; release {z5[kx], z6[1:0]}; z7 = 8'h3d; z5 = 8'h01; z6 = 8'h04;
+    #1 $display("T|15 %h %h %h %0d", z7, z5, z6, calls);
+    $finish;
+  end
+endmodule
+"#;
+    check(
+        SRC,
+        &[
+            "T|1 00",
+            "T|2 3c",
+            "T|3 00",
+            "T|4 3c",
+            "T|5 00",
+            "T|6 3c",
+            "T|7 00",
+            "T|8 3c",
+            "T|9 77",
+            "T|10 77",
+            "T|11 3c",
+            "T|12 c3",
+            "T|13 3c 03",
+            "T|14 3c",
+            "T|15 3d 01 04 6",
+        ],
+    );
+}
+
+/// §23.2.2.3, §23.3.3: an input port collapsed with the variable it is
+/// connected to gives the variable's stores back on the release of a force,
+/// whole or in part, however the port is declared: with a typedef, a
+/// struct, an enum, a type parameter, `reg`, no type, `wire logic`, `var`
+/// (a variable its connection drives continuously, §10.6.2) or `int`. Only
+/// the ports in the net table used to. Icarus agrees.
+#[test]
+fn forced_port_of_any_declaration_keeps_the_stores_of_its_variable() {
+    const SRC: &str = r#"
+package p; typedef logic [7:0] b_t; typedef struct packed { logic [3:0] x, y; } s_t; typedef enum logic [1:0] {A, B, C} e_t; endpackage
+module m1(input p::b_t d); endmodule
+module m2(input p::s_t d); endmodule
+module m3(input p::e_t d); endmodule
+module m4 #(type T = logic [7:0]) (input T d); endmodule
+module m5(input reg [7:0] d); endmodule
+module m6(d); input [7:0] d; endmodule
+module m7(input wire logic [7:0] d); endmodule
+module m8(input var logic [7:0] d); endmodule
+module li(input int d, output [31:0] o); assign o = d; endmodule
+module top; import p::*;
+  logic [7:0] a = 1, b = 1, d = 1, e = 1, f = 1, g = 1, h = 1; s_t s = 1; e_t c = A; int i = 5; wire [31:0] oi;
+  m1 u1(a); m2 u2(s); m3 u3(c); m4 u4(d); m5 u5(e); m6 u6(f); m7 u7(g); m8 u8(h); m1 u9(b); li u10(i, oi);
+  initial begin #1;
+    force u1.d[7:4] = 4'ha; force u2.d.x = 4'ha; force u3.d = C; force u4.d[7:4] = 4'ha; force u5.d[7:4] = 4'ha;
+    force u6.d[7:4] = 4'ha; force u7.d[7:4] = 4'ha; force u8.d[7:4] = 4'ha; force u9.d = 8'haa; force u10.d = -3;
+    a = 8'h22; s = 8'h22; c = B; d = 8'h22; e = 8'h22; f = 8'h22; g = 8'h22; h = 8'h22; b = 8'h22; i = 9;
+    #1 $display("T|1 %h %h %h %h %h %h %h %h %h %0d %0d", a, s, c, d, e, f, g, h, b, i, oi);
+    s.x = 4'h7; s.y = 4'h1; i = 14;
+    release u1.d[7:4]; release u2.d.x; release u3.d; release u4.d[7:4]; release u5.d[7:4];
+    release u6.d[7:4]; release u7.d[7:4]; release u8.d[7:4]; release u9.d; release u10.d;
+    #1 $display("T|2 %h %h %h %h %h %h %h %h %h %0d %0d", a, s, c, d, e, f, g, h, b, i, oi);
+    $finish;
+  end
+endmodule
+"#;
+    check(
+        SRC,
+        &[
+            "T|1 a2 a2 2 a2 a2 a2 a2 a2 aa -3 4294967293",
+            "T|2 22 71 1 22 22 22 22 22 22 14 14",
+        ],
+    );
+}
+
+/// §23.3.3: a delayed nonblocking store into the variable reaches it under
+/// the force even when it equals the forced value, whole or in part, from
+/// a clocked block or an initial one. It used to be lost. Icarus agrees.
+#[test]
+fn forced_port_net_takes_delayed_stores_equal_to_the_forced_value() {
+    const SRC: &str = r#"
+module lv(input logic [7:0] d, output [7:0] o); assign o = d; endmodule
+module top;
+  logic ck = 0; logic [7:0] a = 0, v1 = 8'h11, v2 = 8'h11, v3 = 8'h11, v4 = 8'h11; wire [7:0] o1, o2, o3, o4;
+  lv u1(v1, o1); lv u2(v2, o2); lv u3(v3, o3); lv u4(v4, o4);
+  always @(posedge ck) begin v1 <= #1 a; v2[7:4] <= #1 a[7:4]; v3 <= a; end
+  initial begin #1;
+    force u1.d = 8'h55; force u2.d[7:4] = 4'h5; force u3.d = 8'h55; a = 8'h55; #1 ck = 1; #3 ck = 0;
+    release u1.d; release u2.d; release u3.d; #1 $display("T|1 %h %h %h %h %h %h", v1, v2, v3, o1, o2, o3);
+    v4 <= #2 8'h66; force u4.d = 8'h66; #3 release u4.d; #1 $display("T|2 %h %h", v4, o4);
+    $finish;
+  end
+endmodule
+"#;
+    check(SRC, &["T|1 55 51 55 55 51 55", "T|2 66 66"]);
+}

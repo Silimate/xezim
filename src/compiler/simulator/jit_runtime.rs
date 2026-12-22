@@ -611,6 +611,10 @@ impl Simulator {
             resized.is_signed = self.signal_signed[id];
             resized
         };
+        // §23.3.3: before the compare (see `note_port_store`).
+        if !self.forced_signals.is_empty() && self.forced_signals.contains_key(&id) {
+            self.note_port_store(id, 0, &resized, None);
+        }
         let changed = self.signal_table[id] != resized;
         if changed {
             write_sig!(self, id, resized);

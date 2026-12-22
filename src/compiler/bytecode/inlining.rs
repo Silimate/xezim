@@ -601,6 +601,42 @@ impl<'a> BytecodeCompiler<'a> {
                 span,
             )
         };
+        // §11.5.1: whether the leaves of an index or bound are ones the
+        // compiled select folds exactly. A sized signed literal narrower than
+        // 32 bits, one with x or z bits, one wider than 32 bits, and a
+        // parameter with such a value keep the interpreter: rewritten to
+        // `r - x`, `a[3'sb111]` on `[0:7]` read label 7, and `a[3'bx]` label
+        // 0.
+        let plain = |x: &Expression| -> bool {
+            use crate::ast::expr::NumberLiteral;
+            let mut fine = true;
+            for_each_sub_expr(x, &mut |y| match &y.kind {
+                ExprKind::Number(NumberLiteral::Integer {
+                    size,
+                    signed,
+                    value,
+                    ..
+                }) => {
+                    fine &= !(*signed && size.is_some())
+                        && !size.is_some_and(|s| s > 32)
+                        && !value.contains(['x', 'X', 'z', 'Z', '?']);
+                }
+                ExprKind::Number(_) => fine = false,
+                ExprKind::Ident(h)
+                    if !(h.root.is_none()
+                        && h.path.len() == 1
+                        && widths.contains_key(h.path[0].name.name.as_str())) =>
+                {
+                    if let Some(v) = self.lookup_param_value(h) {
+                        fine &= !v.has_xz() && v.width <= 32 && !(v.is_signed && v.width < 32);
+                    }
+                }
+                _ => {}
+            });
+            fine
+        };
+        let fold =
+            |e: &Expression| crate::compiler::elaborate::const_eval_i64_with_params(e, self.params);
         let mut ok = true;
         let (mut named, mut visited) = (0usize, 0usize);
         let mut on_expr = |e: &mut Expression| {
@@ -627,7 +663,12 @@ impl<'a> BytecodeCompiler<'a> {
                 }
                 ExprKind::Index { expr, index } => match var_of(&**expr) {
                     Some(r) => {
-                        ok &= keeps_value(index, &name_width);
+                        ok &= keeps_value(index, &name_width) && plain(&**index);
+                        // A constant label outside the range keeps the
+                        // interpreter too.
+                        if let Some(i) = fold(&**index) {
+                            ok &= r.0.min(r.1) <= i && i <= r.0.max(r.1);
+                        }
                         **index = to_bit(r, index);
                     }
                     None => ok &= !wraps_one(&**expr),
@@ -643,19 +684,36 @@ impl<'a> BytecodeCompiler<'a> {
                         return;
                     };
                     let ascending = r.0 < r.1;
-                    ok &= keeps_value(left, &name_width);
+                    let inside =
+                        |a: i64, b: i64| r.0.min(r.1) <= a.min(b) && a.max(b) <= r.0.max(r.1);
+                    ok &= keeps_value(left, &name_width) && plain(&**left);
                     if *kind == RangeKind::Constant {
-                        ok &= keeps_value(right, &name_width);
+                        ok &= keeps_value(right, &name_width) && plain(&**right);
                         // §11.5.1: a constant part-select runs the way its
-                        // range is declared.
-                        let c = |e| {
-                            crate::compiler::elaborate::const_eval_i64_with_params(e, self.params)
+                        // range is declared, and is rebased when it lies
+                        // inside the range.
+                        ok &= match (fold(&**left), fold(&**right)) {
+                            (Some(a), Some(b)) => {
+                                (if ascending { a <= b } else { a >= b }) && inside(a, b)
+                            }
+                            _ => false,
                         };
-                        if let (Some(a), Some(b)) = (c(left), c(right)) {
-                            ok &= if ascending { a <= b } else { a >= b };
-                        }
                         **right = to_bit(r, right);
-                    } else if ascending {
+                    } else {
+                        // §11.5.1: an indexed part-select is rebased only
+                        // with a constant base and width that put it inside
+                        // the range. A store through one with a run-time
+                        // base wrote nothing when part of it lay outside
+                        // (`g[k +: 2]` with `k` 0 on `[8:1]` left label 1).
+                        ok &= match (fold(&**left), fold(&**right)) {
+                            (Some(b), Some(w)) if w > 0 => match *kind {
+                                RangeKind::IndexedUp => inside(b, b + w - 1),
+                                _ => inside(b - w + 1, b),
+                            },
+                            _ => false,
+                        };
+                    }
+                    if *kind != RangeKind::Constant && ascending {
                         // Labels rising from the base are falling bits.
                         *kind = match *kind {
                             RangeKind::IndexedUp => RangeKind::IndexedDown,

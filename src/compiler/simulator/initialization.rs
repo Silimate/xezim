@@ -5290,6 +5290,8 @@ impl Simulator {
             cont_driven: HashSet::default(),
             collapsed_port_children: HashSet::default(),
             port_net_peers: None,
+            port_variable_nets: None,
+            port_shadow_none: false,
             port_formal_two_state,
             collapse_settled: None,
             deferred_always,

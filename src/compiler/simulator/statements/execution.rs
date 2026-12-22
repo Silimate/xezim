@@ -119,8 +119,9 @@ impl Simulator {
                     | ExprKind::MemberAccess { .. }
                     | ExprKind::Ident(_)
             )
-            && let Some(sel) = self.force_select_range(lvalue)
+            && let Some((sel, clip)) = self.force_select_part(lvalue)
         {
+            let slice = Self::clip_force_slice(slice, clip, sel.3);
             self.force_partial_slice(sel, rvalue, slice);
             return;
         }
@@ -222,7 +223,7 @@ impl Simulator {
                         | ExprKind::MemberAccess { .. }
                         | ExprKind::Ident(_)
                 )
-                && let Some(sel) = self.force_select_range(part)
+                && let Some((sel, _)) = self.force_select_part(part)
             {
                 self.release_partial(sel);
                 continue;
@@ -2130,6 +2131,10 @@ impl Simulator {
             StatementKind::ProceduralContinuous(pc) => match pc {
                 ProceduralContinuous::Assign { lvalue, rvalue }
                 | ProceduralContinuous::Force { lvalue, rvalue } => {
+                    // §10.6.2: an index that calls a function is evaluated
+                    // once, when the statement runs.
+                    let fixed = self.force_fixed_selects(lvalue);
+                    let lvalue = fixed.as_ref().unwrap_or(lvalue);
                     if self.try_force_unpacked_struct(
                         lvalue,
                         rvalue,
@@ -2177,12 +2182,12 @@ impl Simulator {
                                 | ExprKind::MemberAccess { .. }
                                 | ExprKind::Ident(_)
                         ) {
-                        self.force_select_range(lvalue)
+                        self.force_select_part(lvalue)
                     } else {
                         None
                     };
-                    if let Some(sel) = partial_sel {
-                        self.force_partial(sel, rvalue);
+                    if let Some((sel, clip)) = partial_sel {
+                        self.force_partial(sel, rvalue, clip);
                         return;
                     }
                     let target = self.force_target(lvalue);
@@ -2294,6 +2299,11 @@ impl Simulator {
                     self.settle_after_proc_write();
                 }
                 ProceduralContinuous::Release(lvalue) | ProceduralContinuous::Deassign(lvalue) => {
+                    // §10.6.2: an index that calls a function is evaluated
+                    // once, when the statement runs, with nothing to release
+                    // too.
+                    let fixed = self.force_fixed_selects(lvalue);
+                    let lvalue = fixed.as_ref().unwrap_or(lvalue);
                     // §10.6.1, §10.6.2: with no override active anywhere there
                     // is nothing to lift, so the target is not even resolved:
                     // a testbench that releases its idle forces at every clock
@@ -2330,7 +2340,7 @@ impl Simulator {
                                 | ExprKind::Ident(_)
                         )
                     {
-                        if let Some(sel) = self.force_select_range(lvalue) {
+                        if let Some((sel, _)) = self.force_select_part(lvalue) {
                             self.release_partial(sel);
                             return;
                         }

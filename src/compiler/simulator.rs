@@ -598,7 +598,7 @@ macro_rules! write_sig {
                         && !$self.proc_assign_signals.contains_key(&__wsig_id)
                         && $self
                             .partial_forces
-                            .get(&__wsig_id)
+                            .get_mut(&__wsig_id)
                             .is_some_and(|__pf| __pf.pin_store(&mut __wsig_val, __wsig_fv))
                 }
             }
@@ -1371,6 +1371,15 @@ pub struct Simulator {
     /// (`vpi_api::port_net_peers`); built on the first VPI deposit.
     #[serde(skip)]
     port_net_peers: Option<HashMap<usize, Rc<[usize]>>>,
+    /// The ids that a collapsed port connection shares between a net and a
+    /// variable (`port_aliases`, §23.3.3); built on first use
+    /// (`port_net_over_variable`).
+    #[serde(skip)]
+    port_variable_nets: Option<HashSet<usize>>,
+    /// Set once no part force keeps the value of a port net's variable
+    /// (`PartialForce::stored`, §23.3.3), so `store_into_port_forced`
+    /// returns at once; cleared when one is made.
+    port_shadow_none: bool,
     /// §23.3.3, §6.8: whether each renamed input port's formal is 2-state,
     /// by the formal's path without the top module's prefix (from
     /// `ElaboratedModule::input_port_actuals`); see `alias_t0_kind`.

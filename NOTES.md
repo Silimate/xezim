@@ -128,7 +128,19 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   than one packed dimension (`force m[1][2:1] = e;`) is held too, on a net,
   on a packed struct member and on an element of an unpacked array, with
   ascending and offset ranges; such a force was written once and taken by
-  the next store.
+  the next store. A member of an element of a packed array of packed
+  structs (`force p[1].x = 3'h0;`), and a bit or part of the member, is held
+  too, alone and over a force of the element. An index that calls a
+  function (`force m[idx()] = e;`) is evaluated once, when the force or
+  release runs. A part-select partly outside the declared range (`force
+  v[9:6] = e;` for `logic [7:0] v`) holds only its bits inside the range, at
+  the matching bits of `e`, and its release releases only those (§11.5.1);
+  it was not held. A force of an input port net that shares its storage
+  with the variable connected to it (`leaf u(.d(v));` then `force u.d[1] =
+  e;`, or all of `u.d`) holds the net and the variable, and the variable
+  takes its stores underneath; the release gives both their value back
+  (§23.3.3), as Icarus does. The variable used to keep the forced value
+  after the release.
 * A `release` re-evaluates only the released signal's own drivers
   (§10.6.2). It marked the drivers' inputs changed, which re-ran every other
   process that reads them: an `always_comb` variable that a force and

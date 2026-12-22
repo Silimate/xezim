@@ -4523,6 +4523,11 @@ impl Simulator {
                     }
                     if !handled {
                         let val = self.fit_value_to_signal(id, &self.vm_regs[*val_reg as usize]);
+                        if forced {
+                            // §23.3.3: before the compare (see
+                            // `note_port_store`).
+                            self.note_port_store(id, 0, &val, None);
+                        }
                         if self.signal_table[id] != val {
                             if !self.dirty_signals[id] {
                                 self.dirty_signals[id] = true;

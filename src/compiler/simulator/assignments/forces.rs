@@ -829,18 +829,233 @@ impl Simulator {
         &mut self,
         lv: &Expression,
     ) -> Option<(usize, Expression, u32, u32)> {
+        // §10.6.2: the selects are taken when the force or release runs: an
+        // index that calls a function is evaluated once, here, and the
+        // select is looked up with its value.
+        let fixed = self.force_fixed_selects(lv);
+        let lv = fixed.as_ref().unwrap_or(lv);
         if let Some(sel) = self.force_vector_select(lv) {
             return Some(sel);
         }
         if matches!(
             lv.kind,
-            ExprKind::Index { .. } | ExprKind::RangeSelect { .. }
-        ) {
-            return self
-                .force_member_dims_select(lv)
-                .or_else(|| self.force_packed_select(lv));
+            ExprKind::Index { .. } | ExprKind::RangeSelect { .. } | ExprKind::MemberAccess { .. }
+        ) && let Some(sel) = self
+            .force_member_dims_select(lv)
+            .or_else(|| self.force_packed_select(lv))
+        {
+            return Some(sel);
         }
-        None
+        self.force_port_whole(lv)
+    }
+
+    /// `force_select_range`, and for a part-select partly outside the
+    /// declared range its part inside (`force_select_in_range`) with the
+    /// offset of that part among the select's bits and the select's width.
+    pub(in crate::compiler::simulator) fn force_select_part(
+        &mut self,
+        lv: &Expression,
+    ) -> Option<((usize, Expression, u32, u32), Option<(u32, u32)>)> {
+        let fixed = self.force_fixed_selects(lv);
+        let lv = fixed.as_ref().unwrap_or(lv);
+        if let Some(sel) = self.force_select_range(lv) {
+            return Some((sel, None));
+        }
+        let (sel, skip, full) = self.force_select_in_range(lv)?;
+        Some((sel, Some((skip, full))))
+    }
+
+    /// The bits of the value that the `width` bits a part force holds take
+    /// (`force_partial_slice`'s `slice`): those of a concatenation member
+    /// (`slice`), narrowed to the part of the select inside the range
+    /// (`clip`, from `force_select_part`).
+    pub(in crate::compiler::simulator) fn clip_force_slice(
+        slice: Option<(u32, u32, u32)>,
+        clip: Option<(u32, u32)>,
+        width: u32,
+    ) -> Option<(u32, u32, u32)> {
+        let last = |lsb: u32| lsb + width.max(1) - 1;
+        match (slice, clip) {
+            (s, None) => s,
+            (Some((_, lsb, total)), Some((skip, _))) => Some((last(lsb + skip), lsb + skip, total)),
+            (None, Some((skip, full))) => Some((last(skip), skip, full)),
+        }
+    }
+
+    /// §11.5.1: a part-select partly outside the declared range writes only
+    /// its bits inside the range, and a force of it holds only those:
+    /// `force v[9:6] = e` for a `logic [7:0] v` holds v[7:6] at bits [1:0]
+    /// of `e`. The part inside the range (as `force_select_range` gives
+    /// it), the offset of its first bit among the select's bits, and the
+    /// select's width. Its elements are looked up one at a time; `None`
+    /// when none is in the range or they are not one run of bits.
+    fn force_select_in_range(
+        &mut self,
+        lv: &Expression,
+    ) -> Option<((usize, Expression, u32, u32), u32, u32)> {
+        let ExprKind::RangeSelect {
+            expr,
+            kind,
+            left,
+            right,
+        } = &lv.kind
+        else {
+            return None;
+        };
+        let (l, r) = (self.eval_expr(left), self.eval_expr(right));
+        if l.has_xz() || r.has_xz() {
+            return None;
+        }
+        let (l, r) = (l.to_i64()?, r.to_i64()?);
+        let (first, last) = match kind {
+            RangeKind::Constant => (l.min(r), l.max(r)),
+            RangeKind::IndexedUp if r > 0 => (l, l.checked_add(r - 1)?),
+            RangeKind::IndexedDown if r > 0 => (l.checked_sub(r - 1)?, l),
+            _ => return None,
+        };
+        let count = u32::try_from(last.checked_sub(first)?.checked_add(1)?)
+            .ok()
+            .filter(|&n| n <= 1 << 12)?;
+        let elem = |sim: &mut Self, lab: i64| {
+            let index = Expression::new(
+                ExprKind::Number(crate::ast::expr::NumberLiteral::Integer {
+                    size: Some(64),
+                    signed: true,
+                    base: crate::ast::expr::NumberBase::Decimal,
+                    value: lab.to_string(),
+                    cached_val: crate::ast::cache::LiteralCache::new(Some((lab as u64, 0, 64))),
+                }),
+                lv.span,
+            );
+            let e = Expression::new(
+                ExprKind::Index {
+                    expr: expr.clone(),
+                    index: Box::new(index),
+                },
+                lv.span,
+            );
+            sim.force_select_range(&e)
+        };
+        let mut found = Vec::new();
+        for k in 0..count {
+            if let Some(sel) = elem(self, first + i64::from(k)) {
+                found.push((k, sel));
+            }
+        }
+        let (k0, (id, base, lo0, ew)) = found.first().cloned()?;
+        // Whether the stored bits rise with the label (a descending range).
+        let up = match found.get(1) {
+            Some((_, (_, _, lo1, _))) => *lo1 > lo0,
+            None => {
+                let lab = first + i64::from(k0);
+                if let Some((_, _, lo, _)) = elem(self, lab - 1) {
+                    lo0 > lo
+                } else {
+                    let (_, _, lo, _) = elem(self, lab + 1)?;
+                    lo > lo0
+                }
+            }
+        };
+        let n = u32::try_from(found.len()).ok()?;
+        for (j, (k, (i, _, lo, w))) in (0u32..).zip(&found) {
+            let want = if up {
+                lo0 + j * ew
+            } else {
+                lo0.checked_sub(j * ew)?
+            };
+            if *k != k0 + j || *i != id || *w != ew || *lo != want {
+                return None;
+            }
+        }
+        let lo = if up { lo0 } else { lo0 - (n - 1) * ew };
+        let skip = if up { k0 * ew } else { (count - k0 - n) * ew };
+        Some(((id, base, lo, n * ew), skip, count * ew))
+    }
+
+    /// `lv` with each index that calls a function evaluated once, now, and
+    /// replaced by its value (`freeze_select_indices`, §10.6.2), in each
+    /// member of a concatenation too, or `None` when no index needs it or
+    /// one is x or z: such an index selects nothing (§11.5.1), and the
+    /// select is left as it is.
+    pub(in crate::compiler::simulator) fn force_fixed_selects(
+        &mut self,
+        lv: &Expression,
+    ) -> Option<Expression> {
+        if let ExprKind::Concatenation(parts) = &lv.kind {
+            let mut fixed = false;
+            let parts = parts
+                .iter()
+                .map(|p| match self.force_fixed_selects(p) {
+                    Some(e) => {
+                        fixed = true;
+                        e
+                    }
+                    None => p.clone(),
+                })
+                .collect();
+            return fixed.then(|| Expression::new(ExprKind::Concatenation(parts), lv.span));
+        }
+        if Self::select_indices_plain(lv) {
+            return None;
+        }
+        let mut bad = false;
+        let fixed = self.freeze_select_indices(lv, &mut bad);
+        (!bad).then_some(fixed)
+    }
+
+    /// §10.6.2, §23.3.3: a whole net that a collapsed port connection shares
+    /// with a variable (`port_net_over_variable`) is forced as a part force
+    /// of all its bits, so the variable's stores are kept for its release.
+    fn force_port_whole(&mut self, lv: &Expression) -> Option<(usize, Expression, u32, u32)> {
+        if !matches!(lv.kind, ExprKind::Ident(_) | ExprKind::MemberAccess { .. }) {
+            return None;
+        }
+        let (name, Some(id)) = self.force_target(lv)? else {
+            return None;
+        };
+        if is_packed_id(id)
+            || id >= self.signal_widths.len()
+            || !self.module.nets.contains(name.as_str())
+            || !self.part_forceable(&name, id)
+            || !self.port_net_over_variable(id)
+        {
+            return None;
+        }
+        Some((id, lv.clone(), 0, self.signal_widths[id]))
+    }
+
+    /// §23.3.3: whether `id` is the storage a collapsed port connection
+    /// shares between a net and a variable (`leaf u(.d(v))` for a variable
+    /// `v` and an input net `d`) that no continuous assignment drives: the
+    /// variable's stores drive the net, and a release of a force of the net
+    /// gives it their value back.
+    fn port_net_over_variable(&mut self, id: usize) -> bool {
+        if self.port_variable_nets.is_none() {
+            let mut ids: HashSet<usize> = HashSet::default();
+            for (formal, actual) in &self.module.port_aliases {
+                let (Some(&f), Some(&a)) = (
+                    self.signal_name_to_id.get(formal.as_str()),
+                    self.signal_name_to_id.get(actual.as_str()),
+                ) else {
+                    continue;
+                };
+                if f == a
+                    && self.module.nets.contains(formal.as_str())
+                        != self.module.nets.contains(actual.as_str())
+                {
+                    ids.insert(f);
+                }
+            }
+            self.port_variable_nets = Some(ids);
+        }
+        if !self
+            .port_variable_nets
+            .as_ref()
+            .is_some_and(|s| s.contains(&id))
+        {
+            return false;
+        }
+        self.part_force_drivers(id, true).is_empty()
     }
 
     /// §10.6.2, §7.2.1, §7.4.5: a select into a packed struct member with
@@ -1197,6 +1412,84 @@ impl Simulator {
             && !self.proc_assign_signals.contains_key(&id)
     }
 
+    /// §10.6.2, §23.3.3: a store into a variable that a collapsed port
+    /// connection shares with a net a force holds in part (`stored`). A
+    /// store to part of it lands at the bits a part force of `lhs` would
+    /// hold, in `stored` and on the bits no force holds, and gives
+    /// `Some(changed)`; a store to all of it reaches `stored` here and the
+    /// table through the usual path (`None`). A store that compares with
+    /// the table first would miss a bit it sets to the forced value.
+    /// `None` for any other store, before any index is evaluated.
+    pub(in crate::compiler::simulator) fn store_into_port_forced(
+        &mut self,
+        lhs: &Expression,
+        val: &Value,
+    ) -> Option<bool> {
+        if self.port_shadow_none
+            || !matches!(
+                lhs.kind,
+                ExprKind::Ident(_)
+                    | ExprKind::Index { .. }
+                    | ExprKind::RangeSelect { .. }
+                    | ExprKind::MemberAccess { .. }
+            )
+        {
+            return None;
+        }
+        if !self.partial_forces.values().any(|pf| pf.stored.is_some()) {
+            self.port_shadow_none = true;
+            return None;
+        }
+        let mut root = lhs;
+        while let ExprKind::Index { expr, .. }
+        | ExprKind::RangeSelect { expr, .. }
+        | ExprKind::MemberAccess { expr, .. }
+        | ExprKind::Paren(expr) = &root.kind
+        {
+            root = expr;
+        }
+        let (_, Some(id)) = self.force_target(root)? else {
+            return None;
+        };
+        if !self.partly_forced_variable(id)
+            || !self.forced_signals.contains_key(&id)
+            || !self
+                .partial_forces
+                .get(&id)
+                .is_some_and(|pf| pf.stored.is_some())
+        {
+            return None;
+        }
+        let two_state = self.signal_two_state.get(id).copied().unwrap_or(false);
+        let fit = |v: Value| {
+            if two_state && v.has_xz() {
+                v.to_two_state()
+            } else {
+                v
+            }
+        };
+        if std::ptr::eq(root, lhs) {
+            let whole = fit(val.resize(self.signal_widths[id]));
+            self.note_port_store(id, 0, &whole, None);
+            return None;
+        }
+        let ((sid, _, lo, width), clip) = self.force_select_part(lhs)?;
+        if sid != id {
+            return None;
+        }
+        let piece = match clip {
+            None => fit(val.resize(width)),
+            Some((skip, full)) => {
+                let all = fit(val.resize(full));
+                let mut piece = all.resize(width);
+                piece.copy_bits_from(0, &all, skip as usize, width as usize);
+                piece
+            }
+        };
+        self.store_partly_forced(id, lo as usize, &piece);
+        Some(true)
+    }
+
     /// Store `piece` at bit `lo` of `id`, a variable a force holds in part
     /// (`partly_forced_variable`): its other bits take the store and the
     /// forced ones keep their value. Bits past the signal's width are
@@ -1209,9 +1502,11 @@ impl Simulator {
     ) {
         let mut v = self.signal_table[id].clone();
         let w = v.width as usize;
-        for k in 0..(piece.width as usize).min(w.saturating_sub(lo)) {
+        let n = (piece.width as usize).min(w.saturating_sub(lo));
+        for k in 0..n {
             v.set_bit_code(lo + k, piece.get_bit_code(k));
         }
+        self.note_port_store(id, lo, piece, None);
         if let (Some(pf), Some(fv)) = (self.partial_forces.get(&id), self.forced_signals.get(&id)) {
             pf.pin(&mut v, fv);
         }
@@ -1219,6 +1514,33 @@ impl Simulator {
             self.mark_dirty_id(id);
             write_sig!(self, id, v);
             self.table_modified = true;
+        }
+    }
+
+    /// §23.3.3: a store of `piece` at bit `lo` of `id` (only the bits set in
+    /// `mask`, when given) reaches `stored`, the value of the variable a
+    /// collapsed port connection shares with a net a force holds. Called
+    /// where the store is made, before any compare with the table, which
+    /// holds the forced value. Nothing for any other id.
+    pub(in crate::compiler::simulator) fn note_port_store(
+        &mut self,
+        id: usize,
+        lo: usize,
+        piece: &Value,
+        mask: Option<&Value>,
+    ) {
+        let Some(s) = self
+            .partial_forces
+            .get_mut(&id)
+            .and_then(|pf| pf.stored.as_mut())
+        else {
+            return;
+        };
+        let n = (piece.width as usize).min((s.width as usize).saturating_sub(lo));
+        for k in 0..n {
+            if mask.is_none_or(|m| m.get_bit_code(k) == 1) {
+                s.set_bit_code(lo + k, piece.get_bit_code(k));
+            }
         }
     }
 
@@ -1261,12 +1583,16 @@ impl Simulator {
     /// variable: those bits take `rvalue` (tracked like a whole-net force
     /// expression); the others keep following the net's drivers, or taking
     /// the variable's stores.
+    /// With `clip` (from `force_select_part`), the select is partly outside
+    /// the declared range and `sel` is its part inside.
     pub(in crate::compiler::simulator) fn force_partial(
         &mut self,
         sel: (usize, Expression, u32, u32),
         rvalue: &Expression,
+        clip: Option<(u32, u32)>,
     ) {
-        self.force_partial_slice(sel, rvalue, None);
+        let slice = Self::clip_force_slice(None, clip, sel.3);
+        self.force_partial_slice(sel, rvalue, slice);
     }
 
     /// `force_partial` for a member of a concatenation target (`force
@@ -1289,13 +1615,19 @@ impl Simulator {
         let variable = target
             .as_ref()
             .is_some_and(|(name, _)| !self.module.nets.contains(name));
+        let stored = (!variable
+            && !self.partial_forces.contains_key(&id)
+            && self.port_net_over_variable(id))
+        .then(|| self.signal_table[id].clone());
+        self.port_shadow_none &= stored.is_none();
         let pf = self
             .partial_forces
             .entry(id)
             .or_insert_with(|| PartialForce {
                 bits: vec![None; w],
                 pieces: Vec::new(),
-                variable,
+                variable: variable || stored.is_some(),
+                stored,
             });
         let (piece_width, first) = match slice {
             Some((_, lsb, total)) => (total, lsb),
@@ -1332,12 +1664,16 @@ impl Simulator {
         let (piece, first) =
             self.whole_force_piece(target.as_ref().map(|(n, _)| n.as_str()), id, base);
         let w = self.signal_widths[id];
+        let stored =
+            (!variable && self.port_net_over_variable(id)).then(|| self.signal_table[id].clone());
+        self.port_shadow_none &= stored.is_none();
         self.partial_forces.insert(
             id,
             PartialForce {
                 bits: (0..w).map(|k| Some((0, first + k))).collect(),
                 pieces: vec![piece],
-                variable,
+                variable: variable || stored.is_some(),
+                stored,
             },
         );
     }
@@ -1407,11 +1743,21 @@ impl Simulator {
             }
         }
         if pf.bits.iter().all(|b| b.is_none()) {
+            let restore = pf.stored.take();
             let target = self.force_target(&base);
             // §10.6.1: a procedural `assign` the force held drives the
             // variable again, as after the release of a whole force.
             let proc_assign_was_active = self.proc_assign_signals.contains_key(&id);
             self.release_override(target.as_ref().map(|(n, id)| (n.as_str(), *id)));
+            // §23.3.3: a net a collapsed port shares with a variable takes
+            // the variable's stores back.
+            if let Some(v) = restore
+                && !proc_assign_was_active
+                && !self.forced_signals.contains_key(&id)
+                && v != self.signal_table[id]
+            {
+                self.assign_value(&base, &v);
+            }
             if proc_assign_was_active {
                 self.reestablish_proc_assign(&target);
             }
@@ -1568,6 +1914,9 @@ impl Simulator {
         let pieces: Vec<(Expression, u32, Option<String>)> = pf.pieces.clone();
         let bits = pf.bits.clone();
         let variable = pf.variable;
+        // §23.3.3: a net a collapsed port shares with a variable takes the
+        // variable's stores on its unforced bits, released ones included.
+        let stored = pf.stored.clone();
         let mut vals: Vec<Option<Value>> = vec![None; pieces.len()];
         for (pi, _) in bits.iter().flatten() {
             if vals[*pi].is_none() {
@@ -1604,7 +1953,9 @@ impl Simulator {
                 self.eval_comb_entry_full(entry);
             }
         }
-        let mut merged = assigned.unwrap_or_else(|| self.signal_table[id].clone());
+        let mut merged = assigned
+            .or(stored)
+            .unwrap_or_else(|| self.signal_table[id].clone());
         for (i, b) in bits.iter().enumerate() {
             if let Some((pi, k)) = b {
                 if let Some(v) = &vals[*pi] {

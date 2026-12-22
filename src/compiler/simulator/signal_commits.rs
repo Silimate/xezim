@@ -1295,7 +1295,8 @@ impl Simulator {
         };
         let cur = &mut self.signal_table[id];
         if partly {
-            if let Some(pf) = self.partial_forces.get(&id) {
+            if let Some(pf) = self.partial_forces.get_mut(&id) {
+                pf.note_direct_store(cur, fv);
                 pf.pin(cur, fv);
             }
             if *fv == *cur {

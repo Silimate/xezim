@@ -88,11 +88,12 @@ impl Simulator {
         let sig_w = self.signal_widths[id];
         let w = if width == 0 { sig_w } else { width };
         let mask = if w >= 64 { u64::MAX } else { (1u64 << w) - 1 };
+        let forced = !self.forced_signals.is_empty() && self.forced_signals.contains_key(&id);
         // No-change fast exit on raw planes — the overwhelmingly common case
         // in a settled design — before any Value is built. Only exact-width
         // Inline storage takes it; everything else falls through to the
         // full compare (resize semantics, Wide, real).
-        if w == sig_w {
+        if w == sig_w && !forced {
             if let Some([ov, ox]) = self.signal_inline_bits.get(id) {
                 if *ov == val_bits & mask && *ox == xz_bits & mask {
                     return;
@@ -108,6 +109,10 @@ impl Simulator {
             new_val = new_val.resize(sig_w);
         }
         new_val.is_signed = self.signal_signed[id];
+        if forced {
+            // §23.3.3: before the compare (see `note_port_store`).
+            self.note_port_store(id, 0, &new_val, None);
+        }
         if self.signal_table[id] != new_val {
             self.mark_dirty_id(id);
             write_sig!(self, id, new_val);
@@ -133,6 +138,10 @@ impl Simulator {
             new_val = new_val.resize(sig_w);
         }
         new_val.is_signed = self.signal_signed[id];
+        if !self.forced_signals.is_empty() && self.forced_signals.contains_key(&id) {
+            // §23.3.3: before the compare (see `note_port_store`).
+            self.note_port_store(id, 0, &new_val, None);
+        }
         if self.signal_table[id] != new_val {
             self.mark_dirty_id(id);
             write_sig!(self, id, new_val);
@@ -172,8 +181,10 @@ impl Simulator {
         // Unchanged-elision, mirroring the interpreter's NbaAssign arm: a
         // value already equal to the signal is not queued — UNLESS an entry
         // for this id is already pending, where §10.4.2 last-write-wins
-        // requires superseding it.
-        if w == sig_w {
+        // requires superseding it, or a force holds the signal, whose table
+        // value is the forced one (§23.3.3, see `note_port_store`).
+        if w == sig_w && (self.forced_signals.is_empty() || !self.forced_signals.contains_key(&id))
+        {
             if let Some([ov, ox]) = self.signal_inline_bits.get(id) {
                 if *ov == val_bits & mask
                     && *ox == xz_bits & mask

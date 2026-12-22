@@ -696,3 +696,111 @@ endmodule
     assert!(text.lines().any(|l| l == want), "missing {want:?}:\n{text}");
     assert_eq!(entry_hist(&text, "contassign_ast"), 0, "{text}");
 }
+
+/// §11.5.1: a run-time index outside its own packed dimension selects no
+/// element and reads x, and a signed index keeps its sign. The compiled
+/// offset summed the indices unchecked, so `pv[1][i]` with `i` -3 read a
+/// bit of `pv[0]`, and took a narrow signed index unsigned, so `pv[1][s3]`
+/// with a 3-bit `s3` of -1 read bit 7. This held for chained selects of
+/// descending, ascending, offset and three-dimensional packed vectors, for
+/// packed selects of unpacked array elements, for members of packed
+/// structures, and for a middle dimension (`p3[1][s3]`). Each `T` line
+/// matches the `I` line the procedural code prints, by the interpreter;
+/// the in-range values match Verilator 5.046.
+#[test]
+fn packed_element_indices_outside_their_dimension_read_x() {
+    let text = run(
+        r#"
+module top;
+  logic signed [2:0] s3; logic signed [5:0] s; logic [2:0] u3; logic [1:0] u2; int k, i;
+  logic [3:0][7:0] pv; logic [0:3][0:7] pa; logic [5:2][9:2] po; logic [3:0][1:0][7:0] p3;
+  logic [3:0][7:0] um [2]; logic [0:3][0:7] ua [2];
+  typedef struct packed { logic [1:0][7:0] a; logic [7:0] b; } st_t; st_t st;
+  wire c01 = pv[1][s3];
+  wire c02 = pv[k][s3];
+  wire c03 = pv[1][s];
+  wire c04 = pv[1][i];
+  wire c05 = pa[1][s3];
+  wire c06 = pa[k][s3];
+  wire c07 = pa[1][i];
+  wire c08 = p3[1][1][s3];
+  wire c09 = p3[1][k][s];
+  wire c10 = um[1][1][s3];
+  wire c11 = um[k][1][i];
+  wire c12 = st.a[1][s3];
+  wire c13 = st.b[s3];
+  wire c14 = pv[1][u3];
+  wire c15 = po[i][s3 + 4];
+  wire c16 = po[3][i];
+  wire c17 = ua[1][1][s3];
+  wire c18 = pv[s3][1];
+  wire c19 = pv[u2][u3];
+  wire c20 = p3[s3][1][1];
+  wire [7:0] e1 = pv[s3];
+  wire [7:0] e2 = pa[s3];
+  wire [7:0] e3 = um[1][s3];
+  wire [15:0] e4 = p3[s3];
+  wire [7:0] e5 = st.a[s3];
+  wire [7:0] e6 = p3[1][s3];
+  wire [7:0] e7 = po[i];
+  initial begin
+    pv = 32'h5a3c_cdef; pa = 32'h12cd_ef34; po = 32'h9876_5432; p3 = 64'h1234_5678_cdef_ffff; um[1] = pv; um[0] = ~pv; ua[1] = pa; ua[0] = ~pa;
+    st = 24'hcdefff; k = 1;
+    for (int j = -4; j < 4; j++) begin
+      s3 = j; s = j; i = j; u3 = j; u2 = j;
+      #1 $display("T %0d %b%b%b%b%b%b%b%b%b%b %b%b%b%b%b%b%b%b%b%b %h %h %h %h %h %h %h", j, c01, c02, c03, c04, c05, c06, c07, c08, c09, c10,
+        c11, c12, c13, c14, c15, c16, c17, c18, c19, c20, e1, e2, e3, e4, e5, e6, e7);
+      $display("I %0d %b%b%b%b%b%b%b%b%b%b %b%b%b%b%b%b%b%b%b%b %h %h %h %h %h %h %h", j,
+        pv[1][s3], pv[k][s3], pv[1][s], pv[1][i], pa[1][s3], pa[k][s3], pa[1][i], p3[1][1][s3], p3[1][k][s], um[1][1][s3],
+        um[k][1][i], st.a[1][s3], st.b[s3], pv[1][u3], po[i][s3 + 4], po[3][i], ua[1][1][s3], pv[s3][1], pv[u2][u3], p3[s3][1][1],
+        pv[s3], pa[s3], um[1][s3], p3[s3], st.a[s3], p3[1][s3], po[i]);
+    end
+    $finish;
+  end
+endmodule
+"#,
+        ("XEZIM_PROFILE_TIMING", "1"),
+    );
+    for want in [
+        "T -4 xxxxxxxxxx xxx0xxxx0x xx xx xx xxxx xx xx xx",
+        "T -3 xxxxxxxxxx xxx0xxxx0x xx xx xx xxxx xx xx xx",
+        "T -2 xxxxxxxxxx xxx1xxxx0x xx xx xx xxxx xx xx xx",
+        "T -1 xxxxxxxxxx xxx1xxxx0x xx xx xx xxxx xx xx xx",
+        "T 0 1111111111 1111xx1111 ef 12 ef ffff ef ef xx",
+        "T 1 0000111000 0010xx1000 cd cd cd cdef cd cd xx",
+        "T 2 1111000111 1111100011 3c ef 3c 5678 xx xx 32",
+        "T 3 1111000111 1111000111 5a 34 5a 1234 xx xx 54",
+    ] {
+        assert!(text.lines().any(|l| l == want), "missing {want:?}:\n{text}");
+        let interp = format!("I{}", &want[1..]);
+        assert!(
+            text.lines().any(|l| l == interp),
+            "missing {interp:?}:\n{text}"
+        );
+    }
+    assert_eq!(entry_hist(&text, "contassign_ast"), 0, "{text}");
+}
+
+/// §11.5.1: a block that also selects from an ascending array element
+/// compiles, and so reads packed elements through the compiled offset; an
+/// index outside its dimension there reads x as well (`pv[1][s3]` with
+/// `s3` -1, `pv[1][i]` with `i` -3).
+#[test]
+fn compiled_blocks_with_element_selects_read_x_outside_a_dimension() {
+    let text = run(
+        r#"
+module top;
+  logic signed [2:0] s3; int i; logic [1:0] ix; logic [2:0] k; logic [3:0][7:0] pv; logic [0:7] qa [4]; logic [1:0] a, b, c;
+  always_comb begin a = {pv[1][s3], qa[ix][k]}; end
+  always_comb begin b = {pv[1][i], qa[ix][k]}; end
+  always_comb begin c = {pv[1][s3], pv[1][i]}; end
+  initial begin pv = 32'h0000_cdef; foreach (qa[j]) qa[j] = 8'h96 + j; ix = 1; k = 3; s3 = -1; i = -3; #1 $display("T %b %b %b", a, b, c); s3 = 2; i = 2; #1 $display("T %b %b %b", a, b, c); $finish; end
+endmodule
+"#,
+        ("XEZIM_PROFILE_TIMING", "1"),
+    );
+    for want in ["T x1 x1 xx", "T 11 11 11"] {
+        assert!(text.lines().any(|l| l == want), "missing {want:?}:\n{text}");
+    }
+    assert!(entry_hist(&text, "alwaysblk_c") > 0, "{text}");
+}

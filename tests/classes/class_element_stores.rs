@@ -621,6 +621,511 @@ endmodule
     );
 }
 
+/// §7.6, §8.9, §8.23, §8.25: a whole static array of a parameterized class is
+/// the store its elements use, whatever names it: a handle, a derived class,
+/// `this`, `super`, a bare name, `P#(..)::s` or a typedef.
+#[test]
+fn whole_static_array_of_a_specialization() {
+    let src = r#"
+typedef logic [11:0] a3_t [3];
+class P #(int W = 8);
+  static logic [W-1:0] s [3];
+  function void bare(logic [W-1:0] v [3]); s = v; endfunction
+  function void ths(logic [W-1:0] v [3]); this.s = v; endfunction
+  static function void stat(logic [W-1:0] v [3]); s = v; endfunction
+  function void get(output logic [W-1:0] v [3]); v = s; endfunction
+endclass
+class E extends P #(12);
+  function void inh(a3_t v); s = v; endfunction
+  function a3_t sup(); return super.s; endfunction
+endclass
+class H; E e; E a [2]; function new(); e = new; a[1] = e; endfunction endclass
+class N; static logic [11:0] s [3]; endclass
+module top;
+  typedef P #(12) alias_t;
+  P n; P #(12) p; E e; H h; N c; a3_t a, b; logic [7:0] a8 [3];
+  function automatic void show(string l);
+    b = p.s;
+    $display("T|%s %h %h %h | %h %h %h", l, p.s[0], p.s[1], p.s[2], b[0], b[1], b[2]);
+  endfunction
+  initial begin
+    n = new; p = new; e = new; h = new; c = new;
+    a8 = '{8'h11, 8'h12, 8'h13}; n.s = a8;
+    a = '{12'h801, 12'h802, 12'h803}; p.s = a; show("handle");
+    a[0]++; e.s = a; show("derived");
+    a[0]++; h.e.s = a; show("nested");
+    a[0]++; h.a[1].s = a; show("element");
+    a[0]++; P#(12)::s = a; show("scope");
+    a[0]++; alias_t::s = a; show("typedef");
+    a[0]++; p.bare(a); show("bare");
+    a[0]++; e.ths(a); show("this");
+    a[0]++; e.inh(a); show("inherited");
+    a[0]++; P#(12)::stat(a); show("static");
+    a = P#(12)::s; $display("T|read %h", a[0]); a = alias_t::s; $display("T|read %h", a[0]);
+    a = e.sup(); $display("T|read %h", a[0]); a = h.a[1].s; $display("T|read %h", a[0]);
+    p.s[0] = 5; p.get(a); $display("T|read %h %h", a[0], a[2]);
+    a8 = n.s; $display("T|other %h %h %h", a8[0], a8[1], a8[2]);
+    c.s = a; b = N::s; $display("T|plain %h %h %h", b[0], c.s[1], b[2]);
+    $finish;
+  end
+endmodule
+"#;
+    assert_eq!(
+        t_lines(src),
+        [
+            "T|handle 801 802 803 | 801 802 803",
+            "T|derived 802 802 803 | 802 802 803",
+            "T|nested 803 802 803 | 803 802 803",
+            "T|element 804 802 803 | 804 802 803",
+            "T|scope 805 802 803 | 805 802 803",
+            "T|typedef 806 802 803 | 806 802 803",
+            "T|bare 807 802 803 | 807 802 803",
+            "T|this 808 802 803 | 808 802 803",
+            "T|inherited 809 802 803 | 809 802 803",
+            "T|static 80a 802 803 | 80a 802 803",
+            "T|read 80a",
+            "T|read 80a",
+            "T|read 80a",
+            "T|read 80a",
+            "T|read 005 803",
+            "T|other 11 12 13",
+            "T|plain 005 802 803",
+        ]
+    );
+}
+
+/// §7.4.5, §7.6, §8.25: so are a static array of several dimensions and a row
+/// of it.
+#[test]
+fn two_dimensional_static_array_and_its_rows() {
+    let src = r#"
+class P #(int W = 8);
+  static logic [W-1:0] m [2][3]; static logic [W-1:0] n [2][2][2];
+  function void put(logic [W-1:0] v [2][3]); m = v; endfunction
+  function void row(logic [W-1:0] v [3]); this.m[0] = v; endfunction
+  function void sh(string l); $display("T|%s %h %h %h %h %h %h", l, m[0][0], m[0][1], m[0][2],
+    m[1][0], m[1][1], m[1][2]); endfunction
+endclass
+class E extends P #(12); endclass
+module top;
+  P g; P #(12) p; E e; logic [11:0] a [2][3]; logic [11:0] r [3]; logic [11:0] n [2][2][2];
+  int k = 1;
+  initial begin
+    g = new; p = new; e = new; foreach (g.m[i, j]) g.m[i][j] = 0;
+    a = '{'{12'h111, 12'h222, 12'h333}, '{12'h444, 12'h555, 12'h666}};
+    r = '{12'h701, 12'h702, 12'h703};
+    p.m = a; p.sh("whole"); a[0][0] = 1; e.m = a; p.sh("derived");
+    a[0][0] = 2; P#(12)::m = a; p.sh("scope"); a[0][0] = 3; e.put(a); p.sh("bare");
+    p.m[1] = r; e.sh("row"); p.row(r); e.sh("this"); r[0] = 4; P#(12)::m[k] = r; p.sh("scope");
+    e.m[1][1] = 5; a = p.m; r = e.m[1];
+    $display("T|read %h %h %h | %h %h %h", a[0][2], a[1][0], a[1][1], r[0], r[1], r[2]);
+    r = P#(12)::m[0]; p.m[1] = p.m[0]; $display("T|rows %h %h", r[0], p.m[1][2]);
+    foreach (n[i, j, l]) n[i][j][l] = 12'h800 + 4 * i + 2 * j + l;
+    e.n = n; n = P#(12)::n; $display("T|3d %h %h", p.n[1][0][1], n[1][1][0]); g.sh("other");
+    $finish;
+  end
+endmodule
+"#;
+    assert_eq!(
+        t_lines(src),
+        [
+            "T|whole 111 222 333 444 555 666",
+            "T|derived 001 222 333 444 555 666",
+            "T|scope 002 222 333 444 555 666",
+            "T|bare 003 222 333 444 555 666",
+            "T|row 003 222 333 701 702 703",
+            "T|this 701 702 703 701 702 703",
+            "T|scope 701 702 703 004 702 703",
+            "T|read 703 004 005 | 004 005 703",
+            "T|rows 701 703",
+            "T|3d 805 806",
+            "T|other 00 00 00 00 00 00",
+        ]
+    );
+}
+
+/// §21.2.1.7, §8.25: `%p` prints the static array the elements are in, a whole
+/// one or a row, and a local array hides a static one of its name (§23.9).
+#[test]
+fn static_array_displayed_with_p() {
+    let src = r#"
+class P #(int W = 8, type T = logic [7:0]);
+  static logic [W-1:0] s [3]; static logic [W-1:0] m [2][3]; static T t [2];
+  function void bare(); $display("T|bare %p %p %p", s, m, m[1]); endfunction
+  function void ths(); $display("T|this %p %p %p", this.s, this.m, this.m[1]); endfunction
+  function void hidden(); logic [3:0] s [2]; s = '{1, 2}; $display("T|local %p", s); endfunction
+endclass
+class E extends P #(12, logic [15:0]);
+  function void sup(); $display("T|super %p %p", super.s, super.m[0]); endfunction
+endclass
+class N; static logic [7:0] s [2]; static logic [7:0] m [2][2]; endclass
+module top;
+  P n; P #(12, logic [15:0]) p; E e; N c;
+  initial begin
+    n = new; p = new; e = new; c = new;
+    foreach (p.s[i]) begin p.s[i] = 12'hf00 + i; n.s[i] = i; end
+    foreach (p.m[i, j]) begin p.m[i][j] = 12'ha00 + 16 * i + j; n.m[i][j] = 0; end
+    foreach (p.t[i]) p.t[i] = 16'hbeef + i;
+    foreach (c.m[i, j]) begin c.s[i] = i; c.m[i][j] = 16 * i + j; end
+    $display("T|handle %p %p %p %p", p.s, p.m, p.m[1], p.t);
+    $display("T|derived %p %p %p %p", e.s, e.m, e.m[0], e.t);
+    $display("T|scope %p %p", P#(12, logic [15:0])::s, P#(12, logic [15:0])::m[1]);
+    p.bare(); e.ths(); e.sup(); p.hidden();
+    $display("T|other %p", n.s);
+    $display("T|plain %p %p %p %p", c.s, c.m, N::m[1], N::s);
+    $finish;
+  end
+endmodule
+"#;
+    assert_eq!(
+        t_lines(src),
+        [
+            "T|handle '{'hf00, 'hf01, 'hf02} '{'{'ha00, 'ha01, 'ha02}, '{'ha10, 'ha11, 'ha12}} '{'ha10, 'ha11, 'ha12} '{'hbeef, 'hbef0}",
+            "T|derived '{'hf00, 'hf01, 'hf02} '{'{'ha00, 'ha01, 'ha02}, '{'ha10, 'ha11, 'ha12}} '{'ha00, 'ha01, 'ha02} '{'hbeef, 'hbef0}",
+            "T|scope '{'hf00, 'hf01, 'hf02} '{'ha10, 'ha11, 'ha12}",
+            "T|bare '{'hf00, 'hf01, 'hf02} '{'{'ha00, 'ha01, 'ha02}, '{'ha10, 'ha11, 'ha12}} '{'ha10, 'ha11, 'ha12}",
+            "T|this '{'hf00, 'hf01, 'hf02} '{'{'ha00, 'ha01, 'ha02}, '{'ha10, 'ha11, 'ha12}} '{'ha10, 'ha11, 'ha12}",
+            "T|super '{'hf00, 'hf01, 'hf02} '{'ha00, 'ha01, 'ha02}",
+            "T|local '{'h1, 'h2}",
+            "T|other '{'h0, 'h1, 'h2}",
+            "T|plain '{'h0, 'h1} '{'{'h0, 'h1}, '{'h10, 'h11}} '{'h10, 'h11} '{'h0, 'h1}",
+        ]
+    );
+}
+
+/// §10.9.1, §8.25: an assignment pattern fills a static array of a class, a row
+/// of it or an unpacked struct in it, at the element type of the
+/// specialization.
+#[test]
+fn assignment_pattern_on_a_static_array() {
+    let src = r#"
+typedef struct { int a; logic [7:0] b; } us_t;
+class P #(int W = 8, type T = logic [7:0]);
+  static logic [W-1:0] s [3]; static logic [W-1:0] d [3:1]; static logic [W-1:0] m [2][3];
+  static T t [2]; static us_t u [2];
+  function void bare(); s = '{3, 2, 1}; this.d = '{12'hc03, 12'hc02, 12'hc01}; endfunction
+endclass
+class E extends P #(12, logic [15:0]); endclass
+class N; static logic [7:0] s [3]; endclass
+module top;
+  P g; P #(12, logic [15:0]) p; E e; N c;
+  function automatic void show(string l);
+    $display("T|%s %h %h %h | %h %h %h", l, p.s[0], p.s[1], p.s[2], p.d[3], p.d[2], p.d[1]);
+  endfunction
+  initial begin
+    g = new; p = new; e = new; c = new; g.s = '{7, 8, 9}; p.d = '{0, 0, 0};
+    p.s = '{3{12'hf07}}; show("repeat"); e.s = '{1: 12'h801, default: 12'h802}; show("default");
+    P#(12, logic [15:0])::s = '{12'hd01, 12'hd02, 12'hd03}; show("scope");
+    e.d = '{12'he03, 12'he02, 12'he01}; show("down"); e.bare(); show("bare");
+    p.m = '{'{1, 2, 12'hf03}, '{3{12'hf04}}}; e.m[0] = '{12'hf05, 6, 7};
+    $display("T|m %h %h %h %h", p.m[0][0], p.m[0][2], p.m[1][0], p.m[1][2]);
+    p.t = '{20'habcde, 1}; $display("T|t %h %h", e.t[0], e.t[1]);
+    p.u = '{'{1, 9'h1ff}, '{3, 4}}; e.u[1] = '{5, 6}; p.u[0].a = 7;
+    $display("T|u %0d %h %0d %h", e.u[0].a, e.u[0].b, p.u[1].a, p.u[1].b);
+    c.s = '{3{8'h07}}; $display("T|plain %h %h %h", c.s[0], c.s[1], N::s[2]);
+    $display("T|other %h %h %h", g.s[0], g.s[1], g.s[2]);
+    $finish;
+  end
+endmodule
+"#;
+    assert_eq!(
+        t_lines(src),
+        [
+            "T|repeat f07 f07 f07 | 000 000 000",
+            "T|default 802 801 802 | 000 000 000",
+            "T|scope d01 d02 d03 | 000 000 000",
+            "T|down d01 d02 d03 | e03 e02 e01",
+            "T|bare 003 002 001 | c03 c02 c01",
+            "T|m f05 007 f04 f04",
+            "T|t bcde 0001",
+            "T|u 7 ff 5 06",
+            "T|plain 07 07 07",
+            "T|other 07 08 09",
+        ]
+    );
+}
+
+/// §13.5, §8.25: a static array or a row of it is passed as an input, output,
+/// inout or `ref` argument.
+#[test]
+fn static_array_as_an_argument() {
+    let src = r#"
+class P #(int W = 8); static logic [W-1:0] s [3]; static logic [W-1:0] m [2][3]; endclass
+class E extends P #(12); endclass
+module top;
+  P g; P #(12) p; E e;
+  function automatic int sum(logic [11:0] v [3]); return v[0] + 3 * v[1] + 5 * v[2]; endfunction
+  function automatic int sum2(logic [11:0] v [2][3]); return v[0][1] + 3 * v[1][2]; endfunction
+  function automatic void put(output logic [11:0] v [3]);
+    foreach (v[i]) v[i] = 32'hffff_f800 + i;
+  endfunction
+  function automatic void inc(inout logic [11:0] v [3]); foreach (v[i]) v[i] += 12'h10; endfunction
+  function automatic void refs(ref logic [11:0] v [3]);
+    v[1] = 32'hffff_ff7f; $display("T|ref %h", p.s[1]); v[2][0] = 1;
+  endfunction
+  function automatic void put2(output logic [11:0] v [2][3]);
+    foreach (v[i, j]) v[i][j] = 12'h900 + 16 * i + j;
+  endfunction
+  function automatic void show(string l); $display("T|%s %h %h %h", l, p.s[0], p.s[1], p.s[2]);
+  endfunction
+  initial begin
+    g = new; p = new; e = new; g.s = '{7, 8, 9}; p.s[0] = 12'h801; p.s[1] = 2; p.s[2] = 3;
+    $display("T|in %0d %0d %0d", sum(p.s), sum(e.s), sum(P#(12)::s));
+    put(e.s); show("out"); inc(P#(12)::s); show("inout"); refs(p.s); show("ref");
+    put2(e.m); $display("T|2d %h %h %0d", p.m[0][1], p.m[1][2], sum2(P#(12)::m));
+    put(p.m[1]); $display("T|row %h %h %0d", e.m[0][2], e.m[1][2], sum(e.m[1]));
+    $display("T|other %h %h %h", g.s[0], g.s[1], g.s[2]);
+    $finish;
+  end
+endmodule
+"#;
+    assert_eq!(
+        t_lines(src),
+        [
+            "T|in 2070 2070 2070",
+            "T|out 800 801 802",
+            "T|inout 810 811 812",
+            "T|ref f7f",
+            "T|ref 810 f7f 813",
+            "T|2d 901 912 9271",
+            "T|row 902 802 18445",
+            "T|other 07 08 09",
+        ]
+    );
+}
+
+/// §7.4.2, §11.4.5, §8.25: `==` and `!=` compare the elements of whole static
+/// arrays and rows.
+#[test]
+fn static_arrays_compare_by_element() {
+    let src = r#"
+class P #(int W = 8);
+  static logic [W-1:0] s [3]; static logic [W-1:0] m [2][3];
+  function bit same(logic [W-1:0] v [3]); return s == v && this.s == v && !(s != v); endfunction
+endclass
+class E extends P #(12); endclass
+module top;
+  P g; P #(12) p; E e; logic [11:0] a [3]; logic [11:0] b [2][3];
+  initial begin
+    g = new; p = new; e = new; foreach (g.s[i]) g.s[i] = 0; foreach (g.m[i, j]) g.m[i][j] = 0;
+    foreach (a[i]) begin a[i] = 12'h800 + i; p.s[i] = a[i]; end
+    foreach (b[i, j]) begin b[i][j] = 12'h800 + 3 * i + j; p.m[i][j] = b[i][j]; end
+    $display("T|1d %b %b %b %b", p.s == a, e.s == p.s, P#(12)::s != a, e.same(a));
+    $display("T|2d %b %b %b %b", p.m == b, e.m == p.m, P#(12)::m != b, p.m[1] == b[1]);
+    p.s[2] = 5; p.m[1][2] = 5;
+    $display("T|1d %b %b %b %b", p.s == a, e.s == p.s, P#(12)::s != a, e.same(a));
+    $display("T|2d %b %b %b %b", p.m == b, e.m == p.m, P#(12)::m != b, p.m[1] == b[1]);
+    $finish;
+  end
+endmodule
+"#;
+    assert_eq!(
+        t_lines(src),
+        [
+            "T|1d 1 1 0 1",
+            "T|2d 1 1 0 1",
+            "T|1d 0 1 1 0",
+            "T|2d 0 1 1 0",
+        ]
+    );
+}
+
+/// §8.15, §8.14, §8.9: `super.s` names the static array of the base class when
+/// the class declares an `s` of its own.
+#[test]
+fn super_names_the_hidden_static_array() {
+    let src = r#"
+typedef logic [11:0] a3_t [3];
+class P #(int W = 8); static logic [W-1:0] s [3]; static logic [W-1:0] m [2][3]; endclass
+class L extends P #(12);
+  static logic [15:0] s [3];
+  function void bits(int v); super.s[1] = v; s[1] = 16'hffff; super.s[2][0] = 1; endfunction
+  function void whole(a3_t v); s = '{1, 2, 3}; super.s = v; super.m[1] = v; endfunction
+  function void pat(); super.s = '{3{12'hf07}}; s[0] = 0; endfunction
+  function a3_t get(); return super.s; endfunction
+endclass
+module top;
+  P #(12) p; L l; a3_t a;
+  function automatic void show(string t);
+    $display("T|%s %h %h %h | %h %h %h", t, p.s[0], p.s[1], p.s[2], l.s[0], l.s[1], l.s[2]);
+  endfunction
+  initial begin
+    p = new; l = new; foreach (p.s[i]) begin p.s[i] = 0; l.s[i] = 0; end
+    l.bits(234); show("bits"); a = '{12'h801, 12'h802, 12'h803}; l.whole(a); show("whole");
+    $display("T|m %h", p.m[1][2]); l.pat(); show("pattern"); a = l.get();
+    $display("T|get %h", a[2]);
+    $finish;
+  end
+endmodule
+"#;
+    assert_eq!(
+        t_lines(src),
+        [
+            "T|bits 000 0ea 001 | 0000 ffff 0000",
+            "T|whole 801 802 803 | 0001 0002 0003",
+            "T|m 803",
+            "T|pattern f07 f07 f07 | 0000 0002 0003",
+            "T|get f07",
+        ]
+    );
+}
+
+/// §7.6: a copy between arrays of classes pairs the elements from the left bound
+/// of each, whatever the ranges and their directions.
+#[test]
+fn class_array_copy_pairs_elements_from_the_left() {
+    let src = r#"
+class C;
+  logic [7:0] up [3]; logic [7:0] down [3:1]; logic [7:0] one [1:3];
+  static logic [7:0] s_up [3]; static logic [7:0] s_down [3:1]; static logic [7:0] s_one [1:3];
+endclass
+module top;
+  C a, b; logic [7:0] m [2:0];
+  function automatic void show(string l, logic [7:0] v [3]);
+    $display("T|%s %h %h %h", l, v[0], v[1], v[2]);
+  endfunction
+  initial begin
+    a = new; b = new; foreach (a.up[i]) begin a.up[i] = i + 1; a.down[3 - i] = i + 17; end
+    b.up = a.down; show("prop", b.up);
+    b.down = a.up; $display("T|down %h %h", b.down[3], b.down[1]);
+    b.one = a.down; $display("T|one %h %h", b.one[1], b.one[3]);
+    C::s_up = a.down; show("static", b.s_up); a.s_down = C::s_up;
+    $display("T|down %h %h", C::s_down[3], C::s_down[1]); C::s_one = a.s_down;
+    $display("T|one %h %h", b.s_one[1], b.s_one[3]); m = a.s_down; show("module", m);
+    b.up = C::s_one; show("prop", b.up); a.s_down = '{5, 6, 7}; show("pattern", C::s_down);
+    $finish;
+  end
+endmodule
+"#;
+    assert_eq!(
+        t_lines(src),
+        [
+            "T|prop 11 12 13",
+            "T|down 01 03",
+            "T|one 11 13",
+            "T|static 11 12 13",
+            "T|down 11 13",
+            "T|one 11 13",
+            "T|module 11 12 13",
+            "T|prop 11 12 13",
+            "T|pattern 05 06 07",
+        ]
+    );
+}
+
+/// §10.7, §8.25: an element of `static T t [N]` has the width and sign of the
+/// type the specialization binds, for an element, whole-array or pattern store.
+#[test]
+fn static_array_element_takes_its_type_parameter() {
+    let src = r#"
+class P #(type T = int, int W = 8);
+  static T t [3]; static logic signed [W-1:0] s [3]; static T m [2][2];
+  function void put(T v [3]); t = v; endfunction
+endclass
+class E extends P #(byte, 4); endclass
+module top;
+  P g; P #(byte, 4) p; E e; byte b [3]; logic signed [3:0] n [3];
+  initial begin
+    g = new; p = new; e = new;
+    g.t[1] = 300; g.t[0] = -1; p.t[1] = 300; e.t[2] = 200; p.m[1][1] = 511;
+    $display("T|elem %0d %0d %0d %0d %0d", g.t[0], g.t[1], p.t[1], p.t[2], e.m[1][1]);
+    b = '{100, -2, 3}; p.t = b; e.t[0] += 100;
+    $display("T|whole %0d %0d %0d", e.t[0], e.t[1], p.t[1] + 1);
+    p.t = '{300, 511, 7}; $display("T|pattern %0d %0d %0d", e.t[0], e.t[1], g.t[1]);
+    n = '{7, -8, 1}; p.s = n; $display("T|signed %0d %0d %0d", e.s[0], e.s[1], p.s[1] < 0);
+    e.put(b); $display("T|method %0d %0d", p.t[0], p.t[1]);
+    $finish;
+  end
+endmodule
+"#;
+    assert_eq!(
+        t_lines(src),
+        [
+            "T|elem -1 300 44 -56 -1",
+            "T|whole -56 -2 -1",
+            "T|pattern 44 -1 300",
+            "T|signed 7 -8 1",
+            "T|method 100 -2",
+        ]
+    );
+}
+
+/// §7.4.6, §6.8: a row store at an invalid index writes nothing, and a copy
+/// keeps x and z bits and unwritten elements. The reference simulator is
+/// two-state, so the values are the standard's.
+#[test]
+fn static_array_with_unknown_bits_and_invalid_rows() {
+    let src = r#"
+class P #(int W = 8);
+  static logic [W-1:0] s [3]; static logic [W-1:0] m [2][3]; logic [W-1:0] i [2][3];
+endclass
+module top;
+  P #(12) p; logic [11:0] r [3]; logic [11:0] a [2][3]; int k; logic [1:0] x;
+  initial begin
+    p = new; r = '{1, 2, 3}; foreach (p.m[i, j]) begin p.m[i][j] = 0; p.i[i][j] = 0; end
+    k = 2; p.m[k] = r; p.m[-1] = '{1, 2, 3}; p.m[x] = '{1, 2, 3}; p.i[x] = '{1, 2, 3};
+    p.m[x] = r; $display("T|write %p %p", p.m, p.i);
+    p.s[1] = 9; r = p.s; $display("T|unwritten %h %h %h %p", r[0], r[1], r[2], p.s);
+    r[0] = 12'b1x0z_1111_0000; p.s = r; $display("T|xz %b %b", p.s[0], P#(12)::s[2]);
+    $display("T|eq %b %b %b", p.s == r, p.s === r, P#(12)::s !== r);
+    $finish;
+  end
+endmodule
+"#;
+    assert_eq!(
+        t_lines(src),
+        [
+            "T|write '{'{'h0, 'h0, 'h0}, '{'h0, 'h0, 'h0}} '{'{'h0, 'h0, 'h0}, '{'h0, 'h0, 'h0}}",
+            "T|unwritten xxx 009 xxx '{'hXXX, 'h9, 'hXXX}",
+            "T|xz 1x0z11110000 xxxxxxxxxxxx",
+            "T|eq x 1 0",
+        ]
+    );
+}
+
+/// §7.6, §13.5, §8.23, §8.25: `P#(..)::s`, `Cls::s` and a typedef scope pass a
+/// static array or queue to a dynamic array or queue formal, from the left
+/// bound. The reference simulator doesn't build this, so the values are the
+/// standard's.
+#[test]
+fn static_array_as_a_dynamic_or_queue_argument() {
+    let src = r#"
+class P #(int W = 8);
+  static logic [W-1:0] s [3]; static logic [W-1:0] d [3:1]; static logic [W-1:0] q [$];
+endclass
+class N; static logic [11:0] s [3]; endclass
+module top;
+  typedef P #(12) alias_t;
+  P #(12) p; N n;
+  function automatic int dyn(logic [11:0] v []);
+    dyn = v.size(); foreach (v[i]) dyn = dyn * 10 + v[i];
+  endfunction
+  function automatic int queue(logic [11:0] v [$]);
+    queue = v.size(); foreach (v[i]) queue = queue * 10 + v[i];
+  endfunction
+  function automatic void push(ref logic [11:0] v [$]); v.push_back(9); endfunction
+  initial begin
+    p = new; n = new; p.q = {12'h5, 12'h6};
+    foreach (p.s[i]) begin p.s[i] = i + 1; p.d[i + 1] = i + 1; n.s[i] = i + 4; end
+    $display("T|handle %0d %0d %0d %0d", dyn(p.s), queue(p.s), dyn(p.d), dyn(n.s));
+    $display("T|scope %0d %0d %0d", dyn(P#(12)::s), queue(P#(12)::d), queue(N::s));
+    $display("T|typedef %0d %0d", dyn(alias_t::s), queue(alias_t::d));
+    push(P#(12)::q); $display("T|queue %0d %0d", queue(P#(12)::q), queue(alias_t::q));
+    $finish;
+  end
+endmodule
+"#;
+    assert_eq!(
+        t_lines(src),
+        [
+            "T|handle 3123 3123 3321 3456",
+            "T|scope 3123 3321 3456",
+            "T|typedef 3123 3321",
+            "T|queue 3569 3569",
+        ]
+    );
+}
+
 struct Dir(PathBuf);
 
 impl Drop for Dir {

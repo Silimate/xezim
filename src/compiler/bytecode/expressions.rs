@@ -2128,7 +2128,7 @@ impl<'a> BytecodeCompiler<'a> {
                     // `sig[idx +: W]` / `sig[idx -: W]` — W must be constant.
                     // Emit idx register, then compute hi/lo via Add/Sub with a
                     // const (W-1), and reuse existing RangeSelect insn.
-                    let width = match self.eval_const_expr(right) {
+                    let width = match self.eval_const_width(right) {
                         Some(w) if w > 0 => w,
                         _ => {
                             self.bail("RangeSelect_width_nonconst");

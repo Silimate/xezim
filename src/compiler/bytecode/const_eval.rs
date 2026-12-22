@@ -281,6 +281,16 @@ impl<'a> BytecodeCompiler<'a> {
         }
     }
 
+    /// §11.5.1, §11.6.1: the width of an indexed part-select, evaluated at
+    /// its own width as a bound is: `(2'd3 + 2'd3)` is 2. `None` unless it
+    /// folds to a value that fits `u32`.
+    pub(super) fn eval_const_width(&self, e: &Expression) -> Option<u32> {
+        match self.fold_self_index(e) {
+            Some(v) => u32::try_from(v).ok(),
+            None => self.eval_const_expr(e),
+        }
+    }
+
     /// `eval_const_bound` in 64-bit integers, for the operators and casts
     /// that `fold_self_index` does not model.
     fn eval_const_bound_wide(&self, e: &Expression) -> Option<i64> {

@@ -1105,7 +1105,7 @@ impl<'a> BytecodeCompiler<'a> {
                                 }
                             }
                             RangeKind::IndexedUp | RangeKind::IndexedDown => {
-                                let width = match self.eval_const_expr(right) {
+                                let width = match self.eval_const_width(right) {
                                     Some(w) if w > 0 => w,
                                     _ => {
                                         self.bail("nba_range_width_nonconst");
@@ -1178,7 +1178,7 @@ impl<'a> BytecodeCompiler<'a> {
                             }
                         }
                         RangeKind::IndexedUp | RangeKind::IndexedDown => {
-                            let width = match self.eval_const_expr(right) {
+                            let width = match self.eval_const_width(right) {
                                 Some(w) if w > 0 => w,
                                 _ => {
                                     self.bail("nba_range_width_nonconst");
@@ -2676,7 +2676,7 @@ impl<'a> BytecodeCompiler<'a> {
                                 }
                             }
                             RangeKind::IndexedUp | RangeKind::IndexedDown => {
-                                let width = match self.eval_const_expr(right) {
+                                let width = match self.eval_const_width(right) {
                                     Some(w) if w > 0 => w,
                                     _ => {
                                         self.bail("blocking_range_width_nonconst");
@@ -2803,7 +2803,7 @@ impl<'a> BytecodeCompiler<'a> {
                             }
                         }
                         RangeKind::IndexedUp | RangeKind::IndexedDown => {
-                            let width = match self.eval_const_expr(right) {
+                            let width = match self.eval_const_width(right) {
                                 Some(w) if w > 0 => w,
                                 _ => {
                                     self.bail("blocking_range_width_nonconst");
@@ -2864,7 +2864,7 @@ impl<'a> BytecodeCompiler<'a> {
                             .zip(self.eval_const_bound(right))
                             .filter(|(l, r)| l >= r),
                         RangeKind::IndexedUp | RangeKind::IndexedDown => {
-                            let w = self.eval_const_expr(right).filter(|&w| w > 0);
+                            let w = self.eval_const_width(right).filter(|&w| w > 0);
                             self.eval_const_bound(left).zip(w).map(|(b, w)| {
                                 if *kind == RangeKind::IndexedUp {
                                     (b + w as i64 - 1, b)
@@ -2913,7 +2913,7 @@ impl<'a> BytecodeCompiler<'a> {
                                         _ => None,
                                     }
                                 } else {
-                                    match self.eval_const_expr(right) {
+                                    match self.eval_const_width(right) {
                                         Some(width) if width > 0 => {
                                             match self.compile_expr(left, 0) {
                                                 Some(base) if width == 1 => Some((base, base)),

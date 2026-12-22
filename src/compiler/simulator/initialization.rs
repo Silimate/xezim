@@ -5883,6 +5883,7 @@ impl Simulator {
             decl_type_memo_gen: 0,
             named_formals: HashMap::default(),
             named_formals_gen: 0,
+            fixed_base_spec_ids: Vec::new(),
             elem_struct_memo: std::cell::RefCell::new((0, HashMap::default())),
             type_clone_rows_count: std::cell::Cell::new(0),
             param_table_rows_copied: std::cell::Cell::new(0),

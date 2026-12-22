@@ -3417,6 +3417,9 @@ pub struct Simulator {
     named_formals: HashMap<(usize, usize, u32), call_frames::NamedFormal>,
     #[serde(skip)]
     named_formals_gen: u64,
+    /// `fixed_base_spec_id` by class layout id, None until asked for.
+    #[serde(skip)]
+    fixed_base_spec_ids: Vec<Option<u32>>,
     /// §7.2.1, §8.25 (#1840): the element struct of a collection property,
     /// laid out with an object's value parameters (`packed_struct_elem_type`),
     /// by object class, then member, then the specialization's parameter

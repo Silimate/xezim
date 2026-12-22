@@ -4253,7 +4253,8 @@ impl Simulator {
     }
 
     /// Phase 2: the interned specialization id for a concrete instance's spec
-    /// `(base, sig)` (0 when unspecialized / unparameterized). Called at every
+    /// `(base, sig)` (0 when unspecialized / unparameterized, except for a class
+    /// that extends a specialization: see `fixed_base_spec_id`). Called at every
     /// plan / skip / fast-call lookup so a parameterized class's caches are keyed
     /// per specialization — two specializations of the same method never share a
     /// compiled plan. The common (non-parameterized) path always returns 0 and is
@@ -4265,7 +4266,13 @@ impl Simulator {
             };
             match (inst.spec(), inst.bindings_id()) {
                 (Some(spec), _) => Some(spec.clone()),
-                (None, None) => None,
+                (None, None) => {
+                    let class = inst.layout.as_deref().map(|l| l.class_id.0 as usize);
+                    return match class.and_then(|c| self.fixed_base_spec_ids.get(c)) {
+                        Some(Some(id)) => *id,
+                        _ => self.intern_fixed_base_spec(handle),
+                    };
+                }
                 (None, Some(0)) => return self.intern_bindings_id(handle),
                 (None, Some(id)) => return id,
             }
@@ -4286,6 +4293,62 @@ impl Simulator {
         let next = self.compiled_spec_intern.len() as u32 + 1; // 0 reserved
         self.compiled_spec_intern.insert(spec, next);
         next
+    }
+
+    /// `fixed_base_spec_id` of the class of `handle`, kept by its layout.
+    #[cold]
+    fn intern_fixed_base_spec(&mut self, handle: usize) -> u32 {
+        let Some(inst) = self.heap.get(handle).and_then(|o| o.as_ref()) else {
+            return 0;
+        };
+        let class = inst.class_name.clone();
+        let slot = inst.layout.as_deref().map(|l| l.class_id.0 as usize);
+        let id = self.fixed_base_spec_id(&class);
+        if let Some(slot) = slot {
+            if self.fixed_base_spec_ids.len() <= slot {
+                self.fixed_base_spec_ids.resize(slot + 1, None);
+            }
+            self.fixed_base_spec_ids[slot] = Some(id);
+        }
+        id
+    }
+
+    /// §8.13, §8.25: the id of an object of `class`, a class without
+    /// parameters. It is 0 unless the class extends a specialization, such as
+    /// `class e extends b #(int)`: the methods it inherits depend on that one,
+    /// so that `class f extends b #(byte)` can't share their compiled bodies.
+    fn fixed_base_spec_id(&mut self, class: &str) -> u32 {
+        // `fixer` is the class whose `extends` clause has the arguments, and
+        // `base` the specialization, which fixes those of its own bases.
+        let mut fixer = class.to_string();
+        let base = loop {
+            if self.class_is_parameterized(&fixer) {
+                return 0;
+            }
+            let Some(base) = self.get_class_def(&fixer).and_then(|cd| cd.extends.clone()) else {
+                return 0;
+            };
+            if self.class_is_parameterized(&base) {
+                break base;
+            }
+            fixer = base;
+        };
+        let origin = self.class_origin(&base).to_string();
+        let sig = match self.static_receiver_spec(&fixer, &origin) {
+            Some((_, sig)) => sig,
+            None => format!("^{fixer}"),
+        };
+        // The arguments are names of the scope that declares `fixer`.
+        let cd = self.get_class_def(&fixer);
+        let scope = [
+            self.module.class_decl_pkg.get(&fixer).map(|p| p.as_str()),
+            cd.and_then(|c| c.declaring_module.as_deref()),
+            cd.and_then(|c| c.enclosing.as_deref()),
+        ]
+        .map(|s| s.unwrap_or(""))
+        .join("|");
+        // The leading `^` keeps this apart from an object of the base itself.
+        self.intern_spec_id((format!("^{origin}|{scope}"), sig))
     }
 
     /// §8.25: the id of an object with bound type parameters but no `spec`,

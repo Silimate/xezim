@@ -1281,6 +1281,7 @@ impl Simulator {
         self.decl_type_memo.clear();
         self.decl_type_memo_gen = self.type_tables_gen;
         self.named_formals.clear();
+        self.fixed_base_spec_ids.clear();
         *self.elem_struct_memo.borrow_mut() = (self.type_tables_gen, HashMap::default());
         self.type_clone_rows_count.set(0);
         self.param_table_rows_copied.set(0);

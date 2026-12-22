@@ -1849,8 +1849,13 @@ impl Simulator {
     /// bytecode compiler as a plan fact — its width inference has no
     /// other table for a member element select, and sized one at 1 bit
     /// when every table missed (a `(base[i] < base[j])` condition in a
-    /// compiled method then compared the elements' LSBs).
-    pub(super) fn class_coll_elem_widths(&self, cname: &str) -> HashMap<String, u32> {
+    /// compiled method then compared the elements' LSBs). An element sized
+    /// by a class parameter has its width in the object `handle` (§8.25).
+    pub(super) fn class_coll_elem_widths(
+        &self,
+        handle: usize,
+        cname: &str,
+    ) -> HashMap<String, u32> {
         let mut out = HashMap::default();
         if cname.starts_with("__free_fn__") {
             return out;
@@ -1870,12 +1875,29 @@ impl Simulator {
             // String collections have no integral element width (their
             // reads lower outside the element path entirely).
             let strings = self.class_string_coll_member_names(&cur);
+            let has_params = self.class_is_parameterized(&cur);
+            let width = |p: &str, w: u32| {
+                if !has_params {
+                    return w;
+                }
+                if let Some(s) = self.spec_member_elem_width(cd, handle, p) {
+                    return if s > 0 { s } else { w };
+                }
+                // A `T` bound to a real type: its values have 64 bits.
+                let is_real = cd.properties.get(p).is_some_and(|s| s.type_name.is_some())
+                    && self
+                        .class_prop_type_name(handle, p)
+                        .is_some_and(|t| matches!(&*t, "real" | "realtime" | "shortreal"));
+                if is_real { 64 } else { w }
+            };
             for (p, &(_, _, w)) in cd.array_properties.iter() {
+                let w = width(p, w);
                 if w > 0 && !declared.contains(p) && !strings.contains(p) {
                     out.insert(p.clone(), w);
                 }
             }
             for (p, &(w, _)) in cd.queue_properties.iter() {
+                let w = width(p, w);
                 if w > 0 && !declared.contains(p) && !strings.contains(p) {
                     out.insert(p.clone(), w);
                 }
@@ -1883,7 +1905,10 @@ impl Simulator {
             for p in cd.assoc_properties.keys() {
                 if !declared.contains(p)
                     && !strings.contains(p)
-                    && let Some(Some(w)) = self.class_prop_width_fixed(&cur, p)
+                    && let w = width(
+                        p,
+                        self.class_prop_width_fixed(&cur, p).flatten().unwrap_or(0),
+                    )
                     && w > 0
                 {
                     out.insert(p.clone(), w);
@@ -1963,6 +1988,10 @@ impl Simulator {
             let mut bindings: Vec<_> = inst.type_bindings().iter().collect();
             bindings.sort_unstable_by(|a, b| a.0.cmp(b.0));
             bindings.hash(&mut h);
+            // §8.13: a class without parameters inherits from a specialization.
+            if self.class_chain_is_parameterized(&inst.class_name) {
+                inst.class_name.as_str().hash(&mut h);
+            }
         }
         self.current_spec.hash(&mut h);
         cname.hash(&mut h);
@@ -2746,7 +2775,7 @@ impl Simulator {
                     self.class_coll_elem_member_names(handle, cname),
                 ),
                 coll_elem_packed_dims: std::rc::Rc::new(self.class_coll_elem_packed_dims(cname)),
-                coll_elem_widths: std::rc::Rc::new(self.class_coll_elem_widths(cname)),
+                coll_elem_widths: std::rc::Rc::new(self.class_coll_elem_widths(handle, cname)),
                 writeback_formals: std::rc::Rc::new(writeback_formals),
                 static_result_width,
                 result_signed,

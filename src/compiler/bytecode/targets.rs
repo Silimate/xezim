@@ -1894,6 +1894,9 @@ impl<'a> BytecodeCompiler<'a> {
         if let Some(done) = self.compile_dyn_elem_store(lhs, val_reg, width) {
             return done;
         }
+        if let Some(done) = self.compile_local_packed_chain_store(lhs, val_reg) {
+            return done;
+        }
         // Packed element WRITE on a register-backed local (`y[i] = v` on a
         // `u8_vec16_t y` inside an inlined function): mask-splice with plain
         // ALU insns — y = (y & ~(elem_mask << i*ew)) | ((v & elem_mask) << i*ew).

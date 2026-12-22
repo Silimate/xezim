@@ -93,6 +93,22 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   rules out are left out, like its statements and arms. Off by default; a run
   without it compiles and runs as before. (#48)
 
+**Performance**
+
+* A blocking store through two or more selects into a packed local of two or
+  more dimensions, a function's formal or declared variable
+  (`b[x][y][z] = v`, `r[x][y] = lane`, `r[x][y][7:0] = v`, `r[x][y] ^= m`),
+  compiles; it sent the function, or the block, to the interpreter, so a
+  function that rearranges a state array bit by bit was interpreted at every
+  call (§7.4.1, §11.5.1). The store keeps the other bits as they are, z
+  included, and checks each index against its own dimension: one out of
+  range (a 64-bit index is not cut to 32 bits), negative, x or z writes
+  nothing (§7.4.6). A local declared signed as a whole, the function's
+  result variable (whose element selects are not yet sized by element), an
+  ascending or offset range, a run-time part-select base, a member of a
+  packed struct, and an index with a side effect are left to the
+  interpreter.
+
 **Usability**
 
 * A name that two wildcard-imported packages both declare, which §26.3

@@ -17,6 +17,7 @@ mod inlining;
 mod locals;
 mod lookup;
 mod loops;
+mod packed_chain_stores;
 mod packed_members;
 mod patterns;
 mod peephole;

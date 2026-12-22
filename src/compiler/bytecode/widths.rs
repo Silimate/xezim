@@ -15,6 +15,11 @@ impl<'a> BytecodeCompiler<'a> {
         if let Some((_, m)) = self.formal_struct_member(lhs) {
             return m.width;
         }
+        // §7.4.1: two or more selects into a register-backed packed local
+        // (`b[x][y] = v`) pick an element or slice of the local, not a signal.
+        if let Some(w) = self.local_packed_chain_width(lhs) {
+            return w;
+        }
         match &lhs.kind {
             ExprKind::Ident(hier) => {
                 // Register-backed locals FIRST — they shadow any same-named

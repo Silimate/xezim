@@ -463,6 +463,11 @@ impl Simulator {
                 Some((_, Some(id))) => {
                     if blocked {
                         self.proc_assign_signals.insert(id, v);
+                        // A force of part of the variable leaves the other
+                        // bits to the assign.
+                        if !self.force_active_ids.contains(&id) {
+                            self.refresh_partial_force(id, &lvalue);
+                        }
                     } else if is_packed_id(id) {
                         self.packed.release_forced(id);
                         self.proc_assign_signals.insert(id, v.clone());
@@ -1194,7 +1199,13 @@ impl Simulator {
         }
         if pf.bits.iter().all(|b| b.is_none()) {
             let target = self.force_target(&base);
+            // §10.6.1: a procedural `assign` the force held drives the
+            // variable again, as after the release of a whole force.
+            let proc_assign_was_active = self.proc_assign_signals.contains_key(&id);
             self.release_override(target.as_ref().map(|(n, id)| (n.as_str(), *id)));
+            if proc_assign_was_active {
+                self.reestablish_proc_assign(&target);
+            }
             return;
         }
         self.refresh_partial_force(id, &base);
@@ -1326,8 +1337,9 @@ impl Simulator {
     }
 
     /// Recompute a partially forced net or variable: lift the override,
-    /// re-evaluate the net's drivers (a variable's continuous ones), then pin
-    /// the forced bits over the driven value.
+    /// re-evaluate the net's drivers (a variable's continuous ones), or take
+    /// the value of the procedural `assign` that holds the variable, then
+    /// pin the forced bits over that value.
     pub(in crate::compiler::simulator) fn refresh_partial_force(
         &mut self,
         id: usize,
@@ -1359,7 +1371,13 @@ impl Simulator {
         }
         self.forced_signals.remove(&id);
         self.ctl_note_external_write(id);
-        if !self.settling && !self.in_edge_block {
+        // §10.6.1: a procedural `assign` on the variable drives the bits the
+        // force does not hold.
+        let assigned = self
+            .proc_assign_signals
+            .get(&id)
+            .map(|v| self.fit_value_to_signal(id, v));
+        if assigned.is_none() && !self.settling && !self.in_edge_block {
             let drivers: Vec<CombEntry> = self
                 .part_force_drivers(id, variable)
                 .into_iter()
@@ -1369,7 +1387,7 @@ impl Simulator {
                 self.eval_comb_entry_full(entry);
             }
         }
-        let mut merged = self.signal_table[id].clone();
+        let mut merged = assigned.unwrap_or_else(|| self.signal_table[id].clone());
         for (i, b) in bits.iter().enumerate() {
             if let Some((pi, k)) = b {
                 if let Some(v) = &vals[*pi] {

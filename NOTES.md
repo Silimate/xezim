@@ -117,7 +117,9 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   only when its inputs change, not again at the force and at each later
   input change. The forcing expression takes the width of the forced bits
   (§11.6.1): `force c.x = a + b` keeps the carry, on a net too, where it was
-  lost before.
+  lost before. A procedural `assign` of the variable drives the bits a
+  part force leaves free, and holds the variable again once the last forced
+  part is released (§10.6.1).
 
 **Performance**
 

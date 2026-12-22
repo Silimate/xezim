@@ -137,7 +137,11 @@ impl Simulator {
             if let Some((_, Some(id))) = &target {
                 let id = *id;
                 self.proc_assign_signals.insert(id, v.clone());
-                if !self.force_active_ids.contains(&id)
+                if self.partial_forces.contains_key(&id) && !self.force_active_ids.contains(&id) {
+                    // §10.6.1: the assign drives the bits a part force
+                    // leaves free.
+                    self.refresh_partial_force(id, lvalue);
+                } else if !self.force_active_ids.contains(&id)
                     && !self.partial_forces.contains_key(&id)
                 {
                     self.unforce_cell(id);
@@ -2193,7 +2197,13 @@ impl Simulator {
                         if let Some((_, Some(id))) = &target {
                             let id = *id;
                             self.proc_assign_signals.insert(id, v.clone());
-                            if !self.force_active_ids.contains(&id)
+                            if self.partial_forces.contains_key(&id)
+                                && !self.force_active_ids.contains(&id)
+                            {
+                                // §10.6.1: the assign drives the bits a part
+                                // force leaves free.
+                                self.refresh_partial_force(id, lvalue);
+                            } else if !self.force_active_ids.contains(&id)
                                 && !self.partial_forces.contains_key(&id)
                             {
                                 self.unforce_cell(id);

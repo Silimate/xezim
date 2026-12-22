@@ -1,9 +1,9 @@
 //! §26.3, §12.7.1: a `for (int i ...)` loop whose body calls package-scoped
 //! functions (`pcl_pkg::in_window(i)`, `win[pcl_pkg::win_idx(i)] <= ...`).
 //! The loop gate looked callees up only by their bare name, so such a call
-//! sent the whole loop to the interpreter (For_init_vardecl). On the OCA SMU
-//! testbench the efuse shadow registers reset and preload this way at every
-//! clock, 106 s of a 147 s loop. The expected lines are Verilator 5.046's.
+//! sent the whole loop to the interpreter (For_init_vardecl), as in a shadow
+//! register file that resets and preloads this way at every clock. The
+//! expected lines are Verilator 5.046's.
 
 use std::path::PathBuf;
 use std::process::Command;

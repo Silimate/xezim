@@ -2986,9 +2986,10 @@ impl Simulator {
 
     /// Resolve a UDP terminal's constant index under its declared
     /// SystemVerilog sizing and signedness rules (§11.6.1, §29.8): the
-    /// select with its index folded to a 32-bit literal, which
+    /// select with its index folded to a signed 64-bit literal of the
+    /// label it names (`n[-1]` of `wire [3:-4] n` keeps -1), which
     /// `try_resolve_bit_ref` then maps through the declared range. None
-    /// when the index is not constant, or is x, negative or past 32 bits.
+    /// when the index is not constant, is x, or does not fit 64 signed bits.
     pub(super) fn fold_const_select_index(
         &self,
         expr: &Expression,
@@ -3002,19 +3003,28 @@ impl Simulator {
             return None;
         };
         let value = self.const_select_index_value(index, scope)?;
-        if value.is_real
-            || (32..value.width).any(|bit| value.get_bit(bit as usize) == LogicBit::One)
-        {
+        if value.is_real || value.has_xz() {
             return None;
         }
-        let index_value = u32::try_from(value.to_index()?).ok()?;
+        // The label must fit an i64: every bit from 63 up repeats the
+        // value's sign (zero for an unsigned value).
+        let width = value.width as usize;
+        let fill = if value.is_signed && width > 0 {
+            value.get_bit(width - 1)
+        } else {
+            LogicBit::Zero
+        };
+        if (63..width).any(|bit| value.get_bit(bit) != fill) {
+            return None;
+        }
+        let label = value.to_index()? as u64;
         let lit = Expression::new(
             ExprKind::Number(NumberLiteral::Integer {
-                size: Some(32),
-                signed: false,
+                size: Some(64),
+                signed: true,
                 base: NumberBase::Decimal,
-                value: index_value.to_string(),
-                cached_val: crate::ast::cache::LiteralCache::new(Some((index_value.into(), 0, 32))),
+                value: label.to_string(),
+                cached_val: crate::ast::cache::LiteralCache::new(Some((label, 0, 64))),
             }),
             index.span,
         );
@@ -3038,7 +3048,7 @@ impl Simulator {
     }
 
     /// §11.5.1: is `expr` a constant bit-select of a packed vector that
-    /// names no bit of it (an x, negative or out-of-range index)? A UDP
+    /// names no bit of it (an x index, or a label its range lacks)? A UDP
     /// input terminal so selected reads x; an output drives nothing.
     pub(super) fn const_select_names_no_bit(&self, expr: &Expression) -> bool {
         let mut expr = expr;
@@ -3137,27 +3147,31 @@ impl Simulator {
                 let id = self.resolve_ident_id(hier, scope_hint)?;
                 // §11.5.1, §11.6.1: the index is taken at its own width and
                 // sign, which `try_const_u64` does not apply: `3'sb111` is
-                // -1, not 7. A literal of any size is read here when its
-                // value fits that size and, when signed, is not negative (a
-                // genvar's value is a signed one); the range check below
-                // drops one past the vector (`33'h1_0000_0002` names no bit
-                // of a 4-bit `bus`), and `try_const_u64` one past 64 bits.
+                // -1, not 7, and names bit -1 of a `[3:-4]` vector. A
+                // literal of any size is read here when its value fits that
+                // size; the range check below drops a label the vector does
+                // not have (`33'h1_0000_0002` names no bit of a 4-bit
+                // `bus`), and `try_const_u64` a value past 64 bits.
                 let mut lit = &**index;
                 while let ExprKind::Paren(inner) = &lit.kind {
                     lit = inner;
                 }
                 let (size, signed) = match &lit.kind {
                     ExprKind::Number(NumberLiteral::Integer { signed, size, .. }) => {
-                        (size.unwrap_or(32), *signed)
+                        (size.unwrap_or(32).max(1), *signed)
                     }
                     _ => return None,
                 };
-                let bit = Self::try_const_u64(lit)?;
-                let bits = size.saturating_sub(u32::from(signed)).min(62);
-                if bit >> bits != 0 {
+                let raw = Self::try_const_u64(lit)?;
+                if size < 64 && raw >> size != 0 {
                     return None;
                 }
-                let bit = bit as i64;
+                let bit = if signed && size <= 64 && (raw >> (size - 1)) & 1 == 1 {
+                    // Sign-extend from the literal's own width.
+                    (raw | (u64::MAX << (size - 1))) as i64
+                } else {
+                    i64::try_from(raw).ok()?
+                };
                 // §7.4.1: `bit` is a DECLARED index but `BitRef` addresses a
                 // PHYSICAL bit. A descending `logic [3:1] w` keeps declared
                 // bit 1 at offset 0. An ascending `logic [0:N] v` mirrors:
@@ -3198,8 +3212,8 @@ impl Simulator {
                             .copied()
                     });
                 let phys = match dim {
-                    Some((l, r)) if l < r => r - bit,
-                    Some((l, r)) => bit - l.min(r),
+                    Some((l, r)) if l < r => r.checked_sub(bit)?,
+                    Some((l, r)) => bit.checked_sub(l.min(r))?,
                     None => bit,
                 };
                 if (0..i64::from(self.signal_widths[id])).contains(&phys) {

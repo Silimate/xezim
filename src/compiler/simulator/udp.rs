@@ -167,8 +167,8 @@ impl Simulator {
                     b
                 }
                 None if self.const_select_names_no_bit(&inst.output) => {
-                    // §11.5.1: an x, negative or out-of-range index names no
-                    // bit; the instance drives nothing.
+                    // §11.5.1: an x index, or a label the declared range
+                    // lacks, names no bit; the instance drives nothing.
                     eprintln!(
                         "Warning: the output terminal of primitive '{}' instance '{}' names no \
                          bit of its vector; the instance drives nothing",
@@ -219,9 +219,9 @@ impl Simulator {
                 // the 4-state code — read directly by eval_udp and skipped
                 // by dependency registration (a constant never changes).
                 // §11.5.1: a constant select that names no bit of its
-                // vector (an x, negative or out-of-range index: `bus[4]`,
+                // vector (an x index or a label its range lacks: `bus[4]`,
                 // `bus[3'sb111]`, `bus[33'h1_0000_0002]` of a 4-bit `bus`)
-                // reads x.
+                // reads x; `n[-1]` of a `[3:-4] n` names a bit.
                 if self.const_select_names_no_bit(e) {
                     if pv {
                         eprintln!(

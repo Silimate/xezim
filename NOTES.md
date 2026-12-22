@@ -32,7 +32,8 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 * `--always-rerun-late-inputs` is on by default: a level-sensitive `always`
   block that reads a variable and then overwrites it runs again when another
   of its inputs changes later in the same settle, as an event-driven
-  simulator runs it (§4.7, §9.2.2).
+  simulator runs it (§4.7, §9.2.2). `XEZIM_ALWAYS_RERUN_LATE_INPUTS=0`
+  turns it off.
 * An instance that leaves an interface port unconnected (absent from a
   named list, `.p()`, or an empty ordered slot) is an elaboration error
   naming the port and the instance, as on Verilator and the reference

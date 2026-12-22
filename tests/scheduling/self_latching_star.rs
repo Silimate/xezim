@@ -26,6 +26,9 @@ module tb;
 
 const FLAG: &str = "--always-rerun-late-inputs";
 
+// silimate: the second run is on by default; 0 turns it off
+const OFF: [(&str, &str); 1] = [("XEZIM_ALWAYS_RERUN_LATE_INPUTS", "0")];
+
 /// Six clocks of `body` with the second run on, printing `show` (a
 /// `$display` argument list).
 fn run(tag: &str, body: &str, show: &str) -> Vec<String> {
@@ -86,7 +89,8 @@ const SCALAR: &str = "reg [7:0] aq = 8'h11, q, d; always @(posedge clk) aq <= d;
 fn without_the_switch_the_block_runs_once() {
     let show = "\"%h %h\", aq, d";
     let once = ["40 11", "11 40", "40 11", "11 44", "44 11", "11 44"];
-    assert_eq!(run_with("off", SCALAR, show, &["--no-cache"], &[]), once);
+    assert_eq!(run_with("off", SCALAR, show, &["--no-cache"], &OFF), once);
+    assert_eq!(run_with("default", SCALAR, show, &["--no-cache"], &[]), HELD);
     let env = [("XEZIM_ALWAYS_RERUN_LATE_INPUTS", "1")];
     assert_eq!(run_with("env", SCALAR, show, &["--no-cache"], &env), HELD);
 }
@@ -100,7 +104,7 @@ fn the_design_cache_keeps_the_settings_apart() {
     let _ = std::fs::remove_dir_all(&cache);
     let dir = cache.to_str().unwrap();
     let on = run_with("cache", SCALAR, show, &["--cache-dir", dir, FLAG], &[]);
-    let off = run_with("cache", SCALAR, show, &["--cache-dir", dir], &[]);
+    let off = run_with("cache", SCALAR, show, &["--cache-dir", dir], &OFF);
     let again = run_with("cache", SCALAR, show, &["--cache-dir", dir, FLAG], &[]);
     let _ = std::fs::remove_dir_all(&cache);
     assert_eq!(on, HELD);

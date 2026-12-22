@@ -744,3 +744,59 @@ fn struct_element_waits_wake_on_whole_struct_writes() {
     // Ungated, every waiter was re-checked at every time slot (7791).
     assert!(rechecks <= 1000, "condition_waiter_rechecks={rechecks}");
 }
+
+/// §13.5.2: a `ref` argument is the caller's variable, whatever property of
+/// the object shares its name. A wait in a method on such an argument (an
+/// associative, queue, dynamic, struct-element, fixed or scalar one, or one
+/// a static property shares its name with) wakes on the caller's writes. The
+/// gate watched the property instead, so these woke late or never. The
+/// expected lines follow §13.5.2 and §9.4.3: the reference simulator takes no
+/// `ref` argument of these types.
+const REF_ARGUMENT_DESIGN: &str = r#"
+typedef struct { bit e; int m; } s_t;
+class sb;
+  int cnt [int]; int q [$]; int fx [0:3]; int sc; int dy []; s_t ea [int]; static int st [int];
+  task automatic r0(ref int zz [int]); wait (zz[1] == 1); $display("T|t=%0t other_name", $time); endtask
+  task automatic r1(ref int cnt [int]); wait (cnt[1] == 1); $display("T|t=%0t assoc", $time); endtask
+  task automatic r2(ref int q [$]); wait (q[0] == 1); $display("T|t=%0t queue_elem", $time); endtask
+  task automatic r3(ref int dy []); wait (dy[1] == 1); $display("T|t=%0t dyn_elem", $time); endtask
+  task automatic r4(ref s_t ea [int]); wait (ea[1].m == 1); $display("T|t=%0t struct_elem", $time); endtask
+  task automatic r5(ref int cnt [int]); wait (cnt.num() == 2); $display("T|t=%0t num", $time); endtask
+  task automatic r6(ref int cnt [int]); wait (cnt.exists(3)); $display("T|t=%0t exists", $time); endtask
+  task automatic r7(ref int st [int]); wait (st[1] == 1); $display("T|t=%0t static_name", $time); endtask
+  task automatic r8(ref int sc); wait (sc == 1); $display("T|t=%0t scalar", $time); endtask
+  task automatic r9(ref int fx [0:3]); wait (fx[1] == 1); $display("T|t=%0t fixed", $time); endtask
+endclass
+module top;
+  sb s; int oc [int], oq [$], od [], ost [int], osc, ofx [0:3], oz [int]; s_t oea [int];
+  initial begin
+    s = new; oq.push_back(0); od = new[2]; s.q.push_back(0); s.dy = new[2];
+    fork s.r0(oz); s.r1(oc); s.r2(oq); s.r3(od); s.r4(oea); s.r5(oc); s.r6(oc); s.r7(ost); s.r8(osc); s.r9(ofx); join_none
+    #10 oc[1] = 1; #1 oq[0] = 1; #1 od[1] = 1; #1 oea[1].m = 1; #1 oc[2] = 1; #1 oc[3] = 1;
+    #1 ost[1] = 1; #1 osc = 1; #1 ofx[1] = 1; #1 oz[1] = 1;
+    // the object's own properties of the same names wake none of them again
+    #1 s.cnt[1] = 1; s.q[0] = 1; s.sc = 1; s.fx[1] = 1; sb::st[1] = 1;
+    #5 $display("T|t=%0t end", $time);
+    $finish;
+  end
+endmodule
+"#;
+
+const REF_ARGUMENT_EXPECTED: &str = "\
+T|t=10 assoc
+T|t=11 queue_elem
+T|t=12 dyn_elem
+T|t=13 struct_elem
+T|t=14 num
+T|t=15 exists
+T|t=16 static_name
+T|t=17 scalar
+T|t=18 fixed
+T|t=19 other_name
+T|t=25 end";
+
+#[test]
+fn ref_argument_waits_wake_on_the_callers_writes() {
+    let (lines, _) = run(REF_ARGUMENT_DESIGN);
+    assert_eq!(lines, expected(REF_ARGUMENT_EXPECTED));
+}

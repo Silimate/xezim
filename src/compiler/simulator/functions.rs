@@ -4079,6 +4079,12 @@ impl Simulator {
                     }
                     let is_vif =
                         vif_formal_indices.contains(&i) && !self.vif_collection_formal(port);
+                    // The formal of a class task, sized by the scope that
+                    // declares the class (`design_sized_formal_width`).
+                    let site_width = default_receiver
+                        .as_ref()
+                        .filter(|_| port.dimensions.is_empty())
+                        .and_then(|(_, class)| self.class_task_formal_width(class, td, i));
                     let mut val = if arg_supplied(i) {
                         // §13.5, §11.6.1: as a function's (`exec_function_call`),
                         // a task's input actual is context-determined by its
@@ -4095,10 +4101,9 @@ impl Simulator {
                                     if !port.dimensions.is_empty() {
                                         return None;
                                     }
-                                    self.design_sized_formal_width(class, &port.data_type)
-                                        .or_else(|| {
-                                            self.typedef_formal_width(class, &port.data_type)
-                                        })
+                                    site_width.or_else(|| {
+                                        self.typedef_formal_width(class, &port.data_type)
+                                    })
                                 })
                         };
                         let value = match self.formal_pattern_value(port, &args[i]) {
@@ -4147,7 +4152,19 @@ impl Simulator {
                     } else {
                         Value::zero(32)
                     };
-                    val = match class_widths.get(i).copied().flatten() {
+                    let class_type = class_widths.get(i).copied().flatten().or_else(|| {
+                        let dt = &port.data_type;
+                        let vector = matches!(
+                            dt,
+                            DataType::IntegerVector { .. } | DataType::Implicit { .. }
+                        );
+                        let signed = super::elaborate::is_type_signed(dt);
+                        let two_state = super::elaborate::is_type_two_state(dt);
+                        site_width
+                            .filter(|_| vector)
+                            .map(|w| (w, signed, two_state))
+                    });
+                    val = match class_type {
                         Some(ty) => self.fit_class_sized_formal(ty, val),
                         None => self.fit_scalar_formal_seed(port, val),
                     };

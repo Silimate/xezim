@@ -4,6 +4,25 @@ use super::*;
 #[allow(unused_imports)]
 use crate::{log_eprintln as eprintln, log_println as println};
 
+/// The name that a table key such as `p::W` or `u.g.W` ends in.
+fn scope_leaf(key: &str) -> &str {
+    key.rsplit(['.', ':']).next().unwrap_or(key)
+}
+
+/// Whether two constants have the same value, of whatever type.
+fn same_number(a: &Value, b: &Value) -> bool {
+    a == b || a.to_i64().is_some_and(|n| b.to_i64() == Some(n))
+}
+
+/// Whether the enum has a member `name`; `A[3]` stands for `A0`, `A1`, `A2`.
+fn enum_declares(et: &crate::ast::types::EnumType, name: &str) -> bool {
+    et.members.iter().any(|m| {
+        name.strip_prefix(m.name.name.as_str()).is_some_and(|n| {
+            n.is_empty() || (m.range.is_some() && n.bytes().all(|b| b.is_ascii_digit()))
+        })
+    })
+}
+
 impl Simulator {
     /// `exec_let_call` in an expression with a context width: a let instance
     /// is its parenthesized body, so it takes part in the width of the
@@ -1110,34 +1129,383 @@ impl Simulator {
             .filter(|w| *w > 0)
     }
 
-    /// §11.6.1, §13.5: the width of a formal of a method of `class` declared
-    /// as a vector whose bounds name parameters of the design and none of the
-    /// class (`input [W-1:0] x`), or with no type at all (`input x`, one
-    /// bit). None for any other type.
+    /// §11.6.1, §13.5: the width of a formal of a method that `class` declares,
+    /// when it is a vector whose bounds name constants of the scope around the
+    /// class (`input [W-1:0] x`), or has no type at all (`input x`, one bit).
+    /// None for any other type, for a bound sized by the class's own
+    /// parameters, and where the tables do not tell what a bound names.
     pub(super) fn design_sized_formal_width(&self, class: &str, dt: &DataType) -> Option<u32> {
+        use crate::ast::types::PackedDimension;
         let (DataType::IntegerVector { dimensions, .. } | DataType::Implicit { dimensions, .. }) =
             dt
         else {
             return None;
         };
-        if matches!(dt, DataType::Implicit { .. }) && dimensions.is_empty() {
-            return Some(1);
+        if dimensions.is_empty() {
+            return matches!(dt, DataType::Implicit { .. }).then_some(1);
         }
-        let params = Some(&self.module.parameters);
-        let folds =
-            |e: &Expression| crate::elaborate::const_eval_i64_with_params(e, params).is_some();
-        let folded = !dimensions.is_empty()
-            && dimensions.iter().all(|d| {
-                matches!(d, crate::ast::types::PackedDimension::Range { left, right, .. }
-                    if folds(left) && folds(right))
-            });
-        if !folded
-            || self.packed_dims_name_class_param(class, dimensions)
+        if self.packed_dims_name_class_param(class, dimensions)
             || self.class_type_is_param_sized(class, dt, 0)
         {
             return None;
         }
-        self.scalar_formal_integral(dt).map(|(w, _)| w)
+        let mut seen = HashMap::default();
+        for d in dimensions {
+            let PackedDimension::Range { left, right, .. } = d else {
+                return None;
+            };
+            if !self.class_site_consts(class, left, &mut seen)
+                || !self.class_site_consts(class, right, &mut seen)
+            {
+                return None;
+            }
+        }
+        let params = crate::elaborate::ParamEnv::Overlay {
+            base: &self.module.parameters,
+            top: &seen,
+        };
+        let folds = |e: &Expression| {
+            crate::elaborate::const_eval_i64_with_params_env(e, Some(&params)).is_some()
+        };
+        let folded = dimensions.iter().all(|d| {
+            matches!(d, PackedDimension::Range { left, right, .. } if folds(left) && folds(right))
+        });
+        let width = folded.then(|| {
+            crate::elaborate::resolve_type_width_env(dt, Some(&params), Some(&self.module.typedefs))
+        });
+        width.filter(|w| *w > 0)
+    }
+
+    /// `design_sized_formal_width` of formal `i` of the task `td` that `class`
+    /// declares, from the method's call plan, which has it.
+    pub(super) fn class_task_formal_width(
+        &self,
+        class: &str,
+        td: &TaskDeclaration,
+        i: usize,
+    ) -> Option<u32> {
+        use crate::ast::decl::ClassMethodKind;
+        match self.called_class_method(class, &td.name.name.name) {
+            Some(m) if matches!(&m.kind, ClassMethodKind::Task(t) if std::ptr::eq(t, td)) => {
+                self.method_call_plan(class, &m).ports[i].fixed_width
+            }
+            _ => self.design_sized_formal_width(class, &td.ports[i].data_type),
+        }
+    }
+
+    /// Adds to `seen` the constants that `e`, written in the body of `class`,
+    /// names, with their values there. False when one is not known, or when
+    /// `e` reads something that only the design's tables answer for and they
+    /// may mean another declaration.
+    fn class_site_consts(
+        &self,
+        class: &str,
+        e: &Expression,
+        seen: &mut HashMap<String, Value>,
+    ) -> bool {
+        match &e.kind {
+            ExprKind::Number(_) => true,
+            ExprKind::Paren(x) | ExprKind::Unary { operand: x, .. } => {
+                self.class_site_consts(class, x, seen)
+            }
+            ExprKind::Binary { left, right, .. } => {
+                self.class_site_consts(class, left, seen)
+                    && self.class_site_consts(class, right, seen)
+            }
+            ExprKind::Conditional {
+                condition,
+                then_expr,
+                else_expr,
+            } => [condition, then_expr, else_expr]
+                .into_iter()
+                .all(|x| self.class_site_consts(class, x, seen)),
+            ExprKind::SystemCall { name, args } if name == "$clog2" => {
+                args.iter().all(|x| self.class_site_consts(class, x, seen))
+            }
+            ExprKind::Ident(h)
+                if h.root.is_none() && h.path.len() == 1 && h.path[0].selects.is_empty() =>
+            {
+                let name = h.path[0].name.name.as_str();
+                let value = self.class_site_const(class, name);
+                value.is_some_and(|v| {
+                    seen.insert(name.to_string(), v);
+                    true
+                })
+            }
+            _ => self.class_site_reads_design(class, e),
+        }
+    }
+
+    /// Whether each name in `e` (a select, a call, a type query, `p::W`),
+    /// written in the body of `class`, means there what the design's tables
+    /// have under it.
+    fn class_site_reads_design(&self, class: &str, e: &Expression) -> bool {
+        let ok = |x: &Expression| self.class_site_reads_design(class, x);
+        match &e.kind {
+            ExprKind::Number(_) => true,
+            ExprKind::Paren(x) | ExprKind::Unary { operand: x, .. } => ok(x),
+            ExprKind::Binary { left, right, .. } => ok(left) && ok(right),
+            ExprKind::TypeLiteral(dt) => Self::packed_dims_are_constant(dt),
+            ExprKind::MemberAccess { expr, member } => match &expr.kind {
+                ExprKind::Ident(h) if h.root.is_none() && h.path.len() == 1 => {
+                    self.scoped_const_is_design(&h.path[0].name.name, &member.name) || ok(expr)
+                }
+                _ => ok(expr),
+            },
+            ExprKind::Index { expr, index } => ok(expr) && ok(index),
+            ExprKind::SystemCall { args, .. } => args.iter().all(ok),
+            ExprKind::Call { func, args } => {
+                let named = match &func.kind {
+                    ExprKind::Ident(h) if h.path.len() == 1 => {
+                        self.class_site_function(class, &h.path[0].name.name)
+                    }
+                    _ => ok(func),
+                };
+                named && args.iter().all(ok)
+            }
+            ExprKind::Ident(h) if h.root.is_none() && h.path.len() == 2 => {
+                h.path.iter().flat_map(|s| &s.selects).all(ok)
+                    && self.scoped_const_is_design(&h.path[0].name.name, &h.path[1].name.name)
+            }
+            ExprKind::Ident(h) if h.root.is_none() && h.path.len() == 1 => {
+                let name = h.path[0].name.name.as_str();
+                let design = self.module.parameters.get(name);
+                h.path[0].selects.iter().all(ok)
+                    && match self.class_site_const(class, name) {
+                        Some(v) => design.is_some_and(|d| same_number(d, &v)),
+                        None => design.is_none() && self.class_site_type(class, name),
+                    }
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether `scope::name` is a package's constant or function, or a
+    /// constant of a class and the same one for every class called `scope`.
+    fn scoped_const_is_design(&self, scope: &str, name: &str) -> bool {
+        if self.module.packages.contains(scope) {
+            return true;
+        }
+        let params = &self.module.parameters;
+        let key = format!("{scope}::{name}");
+        self.module.classes.contains_key(scope)
+            && params.get(&key).is_some_and(|v| {
+                params.iter().all(|(k, other)| {
+                    let outer = k.strip_suffix(key.as_str());
+                    !outer.is_some_and(|o| o.ends_with([':', '.'])) || same_number(other, v)
+                })
+            })
+    }
+
+    /// Whether the type `name` in the body of `class` has the width that the
+    /// design's table has: no other type of the name has a different one.
+    fn class_site_type(&self, class: &str, name: &str) -> bool {
+        let widths = &self.module.typedefs;
+        widths.get(name).is_some_and(|w| {
+            self.class_local_typedef(class, name).is_none()
+                && widths.iter().all(|(k, v)| v == w || scope_leaf(k) != name)
+        })
+    }
+
+    /// Whether the function `name` called in the body of `class` is the only
+    /// one of the name, and no module instance's, whose body reads that
+    /// instance's constants.
+    fn class_site_function(&self, class: &str, name: &str) -> bool {
+        let mut spans = self
+            .module
+            .functions
+            .iter()
+            .filter(|(k, _)| scope_leaf(k) == name)
+            .map(|(k, f)| (k.contains('.'), f.span.start, f.span.end));
+        let first = spans.next();
+        first.is_some_and(|f| !f.0 && spans.all(|s| s == f))
+            && self
+                .class_up(class, |cd| cd.methods.contains_key(name))
+                .is_none()
+    }
+
+    /// The value of the constant `name` in the body of `class` (§23.9): the
+    /// class's or a base's, an enclosing class's (§8.23), then that of the
+    /// module instance, package or compilation unit which declares the class.
+    /// None for a class parameter, and when the tables do not tell which
+    /// declaration the name means.
+    fn class_site_const(&self, class: &str, name: &str) -> Option<Value> {
+        let mut outer = class;
+        for _ in 0..64 {
+            if let Some(own) = self.class_own_const(outer, name) {
+                return own;
+            }
+            match self.module.classes.get(outer)?.enclosing.as_deref() {
+                Some(enclosing) => outer = enclosing,
+                None => break,
+            }
+        }
+        let cd = self.module.classes.get(outer)?;
+        let params = &self.module.parameters;
+        let top = self.module.name.as_str();
+        let packages = &self.module.class_decl_pkg;
+        if let Some(pkg) = packages.get(self.class_origin(&cd.name)) {
+            return match params.get(&format!("{pkg}::{name}")) {
+                Some(v) => Some(v.clone()),
+                None => self
+                    .imported_const(pkg, name)
+                    .unwrap_or_else(|| self.unit_const(name)),
+            };
+        }
+        match cd.declaring_module.as_deref() {
+            Some(m) if m != top => {
+                // An instance's class is `<instance>.C` or `<instance>.m::C`.
+                let within = |key: &str, p: &str| {
+                    let rest = key.strip_prefix(p);
+                    rest.is_some_and(|r| r.starts_with('.'))
+                };
+                let instances = self.module.instances.iter();
+                let paths = instances.filter(|i| i.def_name == m);
+                let paths: Vec<&str> = paths.map(|i| i.path.as_str()).collect();
+                let path = *paths
+                    .iter()
+                    .filter(|p| within(&cd.name, p))
+                    .max_by_key(|p| p.len())?;
+                // A nested class can have the bare name only, one entry for
+                // the classes of all instances.
+                if paths.len() > 1 && !within(class, path) {
+                    return None;
+                }
+                if let Some(v) = params.get(&format!("{path}.{name}")) {
+                    return Some(v.clone());
+                }
+                if let Some(v) = self.imported_const(m, name) {
+                    return v;
+                }
+                // §23.4: a nested module sees the constants of the one around it.
+                let mut up = path;
+                while let Some((parent, _)) = up.rsplit_once('.') {
+                    if params.contains_key(&format!("{parent}.{name}")) {
+                        return None;
+                    }
+                    up = parent;
+                }
+                self.unit_const(name)
+            }
+            None if !cd
+                .name
+                .strip_prefix(top)
+                .is_some_and(|r| r.starts_with("::")) =>
+            {
+                // The unit's, or a generate block's of the top module, whose
+                // name hides the unit's.
+                let unit = self.unit_const(name)?;
+                let bare = params.get(name);
+                bare.is_some_and(|v| same_number(v, &unit)).then_some(unit)
+            }
+            _ => {
+                if !self.module.declared_parameters.contains(name)
+                    && let Some(v) = self.imported_const(top, name)
+                {
+                    return v;
+                }
+                self.top_const(name)
+            }
+        }
+    }
+
+    /// The constant `name` that `class` or a base of it declares: the inner
+    /// None when its value is not known here. The outer None when none of them
+    /// declares the name.
+    fn class_own_const(&self, class: &str, name: &str) -> Option<Option<Value>> {
+        let mut chain = vec![class];
+        let mut next = 0;
+        while next < chain.len() {
+            let c = chain[next];
+            next += 1;
+            // A base that is a type parameter can have any member.
+            let Some(cd) = self.module.classes.get(c) else {
+                return Some(None);
+            };
+            for (td, dt) in &cd.typedef_targets {
+                let DataType::Enum(et) = dt else { continue };
+                let members = self.module.enum_members.get(&format!("{c}::{td}"));
+                if let Some((_, v)) = members.and_then(|m| m.iter().find(|(n, _)| n == name)) {
+                    return Some(Some(Value::from_u64(*v, 64)));
+                }
+                if enum_declares(et, name) {
+                    return Some(None);
+                }
+            }
+            let anonymous =
+                |dt: &DataType| matches!(dt, DataType::Enum(et) if enum_declares(et, name));
+            if cd.param_defaults.iter().any(|(n, _)| n == name)
+                || cd.param_order.iter().any(|n| n == name)
+                || cd.properties.contains_key(name)
+                || cd.property_types.values().any(anonymous)
+            {
+                return Some(None);
+            }
+            for base in cd.extends.iter().chain(&cd.implements) {
+                if chain.len() < 64 && !chain.contains(&base.as_str()) {
+                    chain.push(base);
+                }
+            }
+        }
+        None
+    }
+
+    /// §26.3: the constant `name` that the module or package `scope` imports,
+    /// from an explicit import before a wildcard one. The inner None when
+    /// more than one package has it.
+    fn imported_const(&self, scope: &str, name: &str) -> Option<Option<Value>> {
+        let imports = self.module.def_pkg_imports.get(scope)?;
+        let value = |pkg: &str| self.module.parameters.get(&format!("{pkg}::{name}"));
+        if let Some((pkg, _)) = imports
+            .iter()
+            .find(|(_, item)| item.as_deref() == Some(name))
+        {
+            return Some(value(pkg).cloned());
+        }
+        let mut found = imports
+            .iter()
+            .filter(|(_, item)| item.is_none())
+            .filter_map(|(pkg, _)| value(pkg));
+        let first = found.next()?;
+        Some(found.all(|v| same_number(v, first)).then(|| first.clone()))
+    }
+
+    /// The compilation unit's constant `name` (§3.12.1): `$unit::name` where
+    /// the top module declares the name too, else the bare entry. A name that
+    /// the unit imports and another scope declares is spelled `p::name` by
+    /// now.
+    fn unit_const(&self, name: &str) -> Option<Value> {
+        let unit = self.module.parameters.get(&format!("$unit::{name}"));
+        unit.cloned().or_else(|| self.top_const(name))
+    }
+
+    /// The bare entry of `name`, the top module's constant. An import into an
+    /// instance and an enum of a class write to that entry as well: None when
+    /// its value can be from there.
+    fn top_const(&self, name: &str) -> Option<Value> {
+        let params = &self.module.parameters;
+        let v = params.get(name)?;
+        let declared = self.module.declared_parameters.contains(name);
+        if self
+            .enum_values(name)
+            .any(|other| (Some(other) == v.to_u64()) == declared)
+        {
+            return None;
+        }
+        let imports = self.module.def_pkg_imports.iter();
+        let elsewhere = imports
+            .filter(|(def, _)| **def != self.module.name && !self.module.packages.contains(*def))
+            .flat_map(|(_, list)| list)
+            .filter(|(_, item)| item.as_deref().is_none_or(|i| i == name))
+            .filter_map(|(pkg, _)| params.get(&format!("{pkg}::{name}")))
+            .any(|other| same_number(other, v));
+        (!elsewhere).then(|| v.clone())
+    }
+
+    /// The values of the enum members called `name`, of any enum.
+    fn enum_values<'a>(&'a self, name: &'a str) -> impl Iterator<Item = u64> + 'a {
+        let members = self.module.enum_members.values().flatten();
+        members.filter(move |(n, _)| n == name).map(|(_, v)| *v)
     }
 
     /// Parameter-free arithmetic bounds (including macro-expanded `[64-1:0]`)

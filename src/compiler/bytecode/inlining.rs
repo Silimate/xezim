@@ -1196,6 +1196,14 @@ impl<'a> BytecodeCompiler<'a> {
                     return None;
                 }
                 let elem_kind = self.local_kind_of(&p.data_type, scope);
+                // §7.4, §6.19: an enum or packed-struct element, which has
+                // no kind, still has its type's sign.
+                let elem_sign = match elem_kind {
+                    Some(LocalKind::Int { signed, .. }) => Some(signed),
+                    Some(_) => None,
+                    None if !is_real => self.elem_type_signedness(&p.data_type, scope),
+                    None => None,
+                };
                 let mut regs = Vec::with_capacity(pat_items.len());
                 for it in pat_items {
                     let crate::ast::expr::AssignmentPatternItem::Ordered(e) = it else {
@@ -1219,6 +1227,8 @@ impl<'a> BytecodeCompiler<'a> {
                         if let Some(k) = elem_kind {
                             self.local_kinds.insert(slot, k);
                             self.emit_local_fit(slot);
+                        } else {
+                            self.emit_elem_sign(slot, elem_sign);
                         }
                     }
                     regs.push(slot);
@@ -1230,10 +1240,7 @@ impl<'a> BytecodeCompiler<'a> {
                         lo: 0,
                         elem_w,
                         is_real,
-                        elem_signed: match elem_kind {
-                            Some(LocalKind::Int { signed, .. }) if !is_real => Some(signed),
-                            _ => None,
-                        },
+                        elem_signed: if is_real { None } else { elem_sign },
                     },
                 ));
                 continue;
@@ -1989,6 +1996,14 @@ impl<'a> BytecodeCompiler<'a> {
                 // bare resize left `input int d[]` elements unsigned, so
                 // `d[0] / 2` of -6 read 2147483645.
                 let elem_kind = self.local_kind_of(&p.data_type, Some(&name));
+                // §7.4, §6.19: an enum or packed-struct element, which has
+                // no kind, still has its type's sign.
+                let elem_sign = match elem_kind {
+                    Some(LocalKind::Int { signed, .. }) => Some(signed),
+                    Some(_) => None,
+                    None if !is_real => self.elem_type_signedness(&p.data_type, Some(&name)),
+                    None => None,
+                };
                 let mut regs = Vec::with_capacity(items.len());
                 for it in items {
                     let crate::ast::expr::AssignmentPatternItem::Ordered(e) = it else {
@@ -2007,6 +2022,8 @@ impl<'a> BytecodeCompiler<'a> {
                         if let Some(k) = elem_kind {
                             self.local_kinds.insert(slot, k);
                             self.emit_local_fit(slot);
+                        } else {
+                            self.emit_elem_sign(slot, elem_sign);
                         }
                     }
                     regs.push(slot);
@@ -2018,10 +2035,7 @@ impl<'a> BytecodeCompiler<'a> {
                         lo: 0,
                         elem_w,
                         is_real,
-                        elem_signed: match elem_kind {
-                            Some(LocalKind::Int { signed, .. }) if !is_real => Some(signed),
-                            _ => None,
-                        },
+                        elem_signed: if is_real { None } else { elem_sign },
                     },
                 ));
                 continue;
@@ -2512,17 +2526,26 @@ impl<'a> BytecodeCompiler<'a> {
                 return false;
             }
             let ew = self.decl_width(data_type);
+            let element = self.local_kind_of(data_type, None);
+            // §7.4: the element sign, also for an enum or packed struct.
+            let signed = match element {
+                Some(LocalKind::Int { signed, .. }) => Some(signed),
+                Some(_) => None,
+                None => self.elem_type_signedness(data_type, None),
+            };
             let base = self.next_reg;
             for _ in 0..len {
                 let slot = self.alloc_reg();
-                let init = self.type_default_value(data_type, ew);
+                let mut init = self.type_default_value(data_type, ew);
+                if let Some(signed) = signed {
+                    init.is_signed = signed;
+                }
                 self.emit(Insn::LoadConst(slot, Box::new(init)));
             }
             let Ok(base) = RegId::try_from(base) else {
                 self.bail("VarDecl_array");
                 return false;
             };
-            let element = self.local_kind_of(data_type, None);
             self.local_array_regs.insert(
                 decl.name.name.clone(),
                 LocalArrayBank {
@@ -2532,6 +2555,7 @@ impl<'a> BytecodeCompiler<'a> {
                     lo,
                     descending,
                     element,
+                    signed,
                 },
             );
             return true;

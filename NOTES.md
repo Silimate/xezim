@@ -52,6 +52,14 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   through `>>>` (§7.4, §11.8.1). A read at an x or out-of-range index of a
   2-state element gives 0 (§7.4.6), where it gave x for `int` and a
   2-state packed struct.
+* An element of an enum, signed packed struct or signed packed array type
+  in a compiled function's local array or array formal keeps its type's
+  sign too: after `ei_t f [2]; f[0] = ei_t'(-13);` with `ei_t` an `int`
+  enum, `f[0] < 0` is true, and an enum of a typedef base or of no base
+  type follows its base (§6.19, §7.2.1, §7.4). An array declared in a
+  block, a loop body for one, keeps its element type's sign in an
+  expression: an `int unsigned` element makes `a[1] + c[0]` unsigned, as
+  it does for an array declared at the top of the function (§11.8.1).
 * The result of a compiled function of a 2-state packed array or struct
   type (`function bit [1:0][7:0] f`), and an element of a local array of a
   2-state type (`bit [7:0] ba [4]`), hold no x or z: storing x or z bits

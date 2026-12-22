@@ -525,6 +525,10 @@ struct LocalArrayBank {
     lo: i64,
     descending: bool,
     element: Option<LocalKind>,
+    /// §7.4: the sign of the element type, also for one with no `element`
+    /// kind (an enum, a packed struct); None for a real, string or unknown
+    /// element type.
+    signed: Option<bool>,
 }
 
 /// A member of a packed-struct formal that an inlined body reads as a slice

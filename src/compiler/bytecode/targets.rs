@@ -2362,6 +2362,9 @@ impl<'a> BytecodeCompiler<'a> {
                                 self.local_kinds.insert(v, kind);
                                 self.emit_local_fit(v);
                                 self.emit(Insn::Move(dst, v));
+                            } else if bank.element.is_none() {
+                                // §7.4: an enum or packed-struct element.
+                                self.emit_elem_sign(dst, bank.signed);
                             }
                             return true;
                         }

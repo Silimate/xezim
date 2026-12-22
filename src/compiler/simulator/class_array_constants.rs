@@ -1135,9 +1135,30 @@ impl Simulator {
         shape: &[(i64, i64)],
         width: u32,
     ) {
+        let bounds = self
+            .unpacked_decl_dims_of(key)
+            .filter(|d| d.len() == shape.len())
+            .unwrap_or_else(|| shape.to_vec());
+        self.store_static_nd_items(key, init, &bounds, width);
+    }
+
+    /// `store_static_nd_init` for the elements of `key`, whose remaining
+    /// dimensions have the declared (left, right) `bounds`.
+    fn store_static_nd_items(
+        &mut self,
+        key: &str,
+        init: &Expression,
+        bounds: &[(i64, i64)],
+        width: u32,
+    ) {
         let init = Self::unparen(init.peel_typed_pattern());
-        let Some((&(lo, hi), rest)) = shape.split_first() else {
-            let v = self.eval_expr(init).resize(width);
+        let Some((&(left, right), rest)) = bounds.split_first() else {
+            // §10.7: the element keeps its own sign, not the item's.
+            let signed = self.signals.get(key).is_some_and(|v| v.is_signed);
+            let mut v = self.eval_expr(init).resize(width);
+            if !v.is_real {
+                v.is_signed = signed;
+            }
             self.signals.insert(key.to_string(), v);
             return;
         };
@@ -1151,15 +1172,16 @@ impl Simulator {
                 _ => None,
             })
             .collect();
-        if ordered.len() != items.len() || ordered.len() as i64 != hi - lo + 1 {
+        if ordered.len() != items.len() || ordered.len() as i64 != (left - right).abs() + 1 {
             return;
         }
+        let step = if left > right { -1 } else { 1 };
         for (k, e) in ordered.into_iter().enumerate() {
             let mut elem = key.to_string();
             elem.push('[');
-            Self::push_i64(&mut elem, lo + k as i64);
+            Self::push_i64(&mut elem, left + step * k as i64);
             elem.push(']');
-            self.store_static_nd_init(&elem, e, rest, width);
+            self.store_static_nd_items(&elem, e, rest, width);
         }
     }
 

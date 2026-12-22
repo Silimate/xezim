@@ -2909,7 +2909,35 @@ impl Simulator {
         if let Some(ta) = self.module.class_type_args.get(var) {
             return Some(ta.clone());
         }
+        // The arguments of a module variable declared through a typedef are
+        // the typedef's; the ones below are another scope's local's.
+        if self
+            .module_var_type_name(var, resolved.unwrap_or(var))
+            .is_some_and(|t| !self.module.classes.contains_key(t))
+        {
+            return None;
+        }
         self.var_type_args.get(var).cloned()
+    }
+
+    /// The type name the module-level variable `var`, resolved to `resolved`,
+    /// is declared with. None when `var` names a local or formal of the
+    /// running subroutine or a property of its class, which hide a module
+    /// variable of that name (§8.10, §23.9).
+    fn module_var_type_name(&self, var: &str, resolved: &str) -> Option<&String> {
+        let hidden = self.frame_scalar_shadows(var)
+            || !self.method_local_base.is_empty() && self.method_local_shadows(var)
+            || self.local_class_type_of(var).is_some()
+            || self.local_typedef_type_of(var).is_some()
+            || matches!(self.class_context_stack.last(), Some(Some(cls))
+                if self.prop_owners(cls).contains_key(var));
+        if hidden {
+            return None;
+        }
+        self.signal_name_to_id
+            .get(resolved)
+            .or_else(|| self.signal_name_to_id.get(var))
+            .and_then(|id| self.signal_type_names.get(id))
     }
 
     /// The class variable `var` is declared with, and the specialization
@@ -2932,10 +2960,7 @@ impl Simulator {
             None => {
                 // A variable declared through a typedef of a specialization.
                 let t = self.var_class_types.get(var).cloned().or_else(|| {
-                    self.signal_name_to_id
-                        .get(resolved.unwrap_or(var))
-                        .or_else(|| self.signal_name_to_id.get(var))
-                        .and_then(|id| self.signal_type_names.get(id))
+                    self.module_var_type_name(var, resolved.unwrap_or(var))
                         .cloned()
                 })?;
                 let (b, sig) = self.resolve_typedef_spec(&t)?;
@@ -2963,14 +2988,11 @@ impl Simulator {
                 } else {
                     let typedef_sig = self
                         .local_typedef_type_of(var)
-                        .or_else(|| self.var_typedef_types.get(var).cloned())
                         .or_else(|| {
-                            self.signal_name_to_id
-                                .get(resolved.unwrap_or(var))
-                                .or_else(|| self.signal_name_to_id.get(var))
-                                .and_then(|id| self.signal_type_names.get(id))
+                            self.module_var_type_name(var, resolved.unwrap_or(var))
                                 .cloned()
                         })
+                        .or_else(|| self.var_typedef_types.get(var).cloned())
                         .and_then(|t| self.resolve_typedef_spec(&t))
                         .filter(|(b, _)| b == &base)
                         .and_then(|(b, sig)| {
@@ -3126,9 +3148,7 @@ impl Simulator {
                 let resolved = self.resolve_hier_name(hh);
                 // A typedef of a specialization names its arguments too.
                 let through_typedef = self
-                    .signal_name_to_id
-                    .get(n)
-                    .and_then(|id| self.signal_type_names.get(id))
+                    .module_var_type_name(n, n)
                     .is_some_and(|t| dt.as_ref() != Some(t));
                 let explicit = self
                     .declared_type_args(n, Some(resolved.as_ref()))

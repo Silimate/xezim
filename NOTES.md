@@ -23,6 +23,10 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* Under the JIT and the AOT build, a blocking store through a bit index past
+  32 bits writes nothing, as in the interpreter (§11.5.1). The range bridge
+  cut its bounds to 32 bits, so a 64-bit slot of 2^32 + 1 (`w[k]` on
+  `logic [-10:20] w` with `k` 32'hffff_fff7) wrote bit 1.
 * A run-time index of a packed element (`pv[1][i]`, `um[k][1][i]`,
   `st.a[1][i]`, `p3[1][i]`) that lies outside its own dimension reads x in
   compiled code, and a narrow signed index keeps its sign (§11.5.1). The

@@ -1169,9 +1169,10 @@ fn emit_insn_rust(
             // reached the bridge and the value plane has x bits masked to
             // zero, so an unknown index arrived as bit 0. Hand the bridge a
             // deliberately out-of-range index instead; it already drops those.
+            // So too for an index past 32 bits: the bridge cuts its bounds to 32.
             let _ = writeln!(
                 w,
-                "let bi{idx_r} = if r{idx_r}x != 0 {{ u64::MAX }} else {{ r{idx_r}v }};\n\
+                "let bi{idx_r} = if r{idx_r}x != 0 || r{idx_r}v > u64::from(u32::MAX) {{ u64::MAX }} else {{ r{idx_r}v }};\n\
                  (br().blk_range)(sim, {sig}, bi{idx_r}, bi{idx_r}, r{val}v, r{val}x);"
             );
         }

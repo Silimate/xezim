@@ -2300,6 +2300,12 @@ mod enabled {
                 let (v, x) = ld2(builder, pointer_type, regs, xz, *val_reg);
                 let id = builder.ins().iconst(types::I64, *sig_id as i64);
                 let idx = dyn_bit_index_or_oob(builder, pointer_type, regs, xz, *idx_reg);
+                // §11.5.1: an index past 32 bits names no bit. The range
+                // bridge cuts its bounds to 32 bits, where a 64-bit slot of
+                // 2^32 + 1 named bit 1, so hand it the top 32-bit index.
+                let top = builder.ins().iconst(types::I64, i64::from(u32::MAX));
+                let past = builder.ins().icmp(IntCC::UnsignedGreaterThan, idx, top);
+                let idx = builder.ins().select(past, top, idx);
                 // A 1-bit write at [idx:idx] — same semantics, same bridge.
                 builder
                     .ins()

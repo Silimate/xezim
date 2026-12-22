@@ -16,8 +16,12 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   (`this.p[i][b] = 1`, `h.q[i][b] = 1`) was lost, a concatenation target gave
   each element one bit, and so did a mailbox `get`/`peek`, `$sscanf`,
   `$fscanf`, `$fread` and `$value$plusargs` into one. `this.p[i][j]` of a
-  `[][2]` property now reads and writes its element (§7.4.5, §8.4, §8.11,
-  §8.25, §11.4.12, §11.5.1, §15.4, §21.3.4, §21.6).
+  `[][2]` property now reads and writes its element, and a whole element of a
+  `[][2]` or `[][2][2]` property is stored at its declared width and sign.
+  `class E extends P #(12)` shares the static fixed arrays of `P #(12)`: an
+  object or method of `E` used a separate store, sized by the default
+  parameters (§7.4.5, §8.4, §8.9, §8.11, §8.13, §8.25, §10.7, §11.4.12,
+  §11.5.1, §15.4, §21.3.4, §21.6).
 * A bare immediate assertion in a compiled block counts in its instance's
   `assertion_instances` entry again (§16.14.3). Upstream's `AssertImm`
   lowering tallied only the summed `assertions` entry.

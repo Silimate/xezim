@@ -5517,6 +5517,7 @@ impl Simulator {
             class_prop_dims_memo: std::cell::RefCell::new(HashMap::default()),
             class_prop_signed_memo: std::cell::RefCell::new(HashMap::default()),
             class_elem_layouts: std::cell::RefCell::new((0, HashMap::default())),
+            inherited_static_keys: std::cell::RefCell::new((0, HashMap::default())),
             rand_ranges: HashMap::default(),
             rand_elem_ranges: HashMap::default(),
             class_statics: StaticMap::default(),

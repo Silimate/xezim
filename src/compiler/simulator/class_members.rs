@@ -450,6 +450,66 @@ impl Simulator {
         self.static_fixed_key_in_spec(class_name, member, None)
     }
 
+    /// §8.13, §8.25: the specialization of the parameterized class
+    /// `declaring` that class `class_name` inherits from; `None` when
+    /// `class_name` is parameterized, so its own specialization decides.
+    fn extended_spec(&self, class_name: &str, declaring: &str) -> Option<(String, String)> {
+        // The nearest parameterized ancestor binds the ones above it.
+        let (base, sig) = self.inherited_param_spec(class_name)?;
+        let sig = self.ancestor_spec(&base, &sig, declaring)?;
+        Some((declaring.to_string(), sig))
+    }
+
+    /// §8.9, §8.13: the specialization that class `class_name`, not
+    /// parameterized itself, extends, when it brings in static fixed arrays.
+    pub(super) fn inherited_array_spec(&self, class_name: &str) -> Option<(String, String)> {
+        let mut cur = self.get_class_def(class_name)?.extends.as_deref();
+        for _ in 0..64 {
+            let cd = self.get_class_def(cur?)?;
+            if !cd.static_fixed_arrays.is_empty() && self.class_is_parameterized(&cd.name) {
+                return self.inherited_param_spec(class_name);
+            }
+            cur = cd.extends.as_deref();
+        }
+        None
+    }
+
+    /// §8.9, §8.13, §8.25: the store key of the static `member` that class
+    /// `class_name`, not parameterized itself, inherits from the one
+    /// specialization of `declaring` it extends, whatever runs now.
+    fn inherited_static_key(
+        &self,
+        class_name: &str,
+        declaring: &str,
+        member: &str,
+    ) -> Option<String> {
+        let resolve = || {
+            let spec = self.extended_spec(class_name, declaring)?;
+            self.static_prop_key_spec(declaring, member, Some(&spec))
+        };
+        // §23.9: the key then also names the module instance that runs.
+        if self.any_multi_modclass() {
+            return resolve();
+        }
+        {
+            let mut memo = self.inherited_static_keys.borrow_mut();
+            if memo.0 != self.type_tables_gen {
+                *memo = (self.type_tables_gen, HashMap::default());
+            }
+            if let Some(key) = memo.1.get(class_name).and_then(|m| m.get(member)) {
+                return key.clone();
+            }
+        }
+        let key = resolve();
+        self.inherited_static_keys
+            .borrow_mut()
+            .1
+            .entry(class_name.to_string())
+            .or_default()
+            .insert(member.to_string(), key.clone());
+        key
+    }
+
     pub(super) fn static_fixed_key_in_spec(
         &self,
         class_name: &str,
@@ -461,6 +521,12 @@ impl Simulator {
             let cd = self.module.classes.get(cn)?;
             if cd.static_fixed_arrays.iter().any(|(n, ..)| n == member) {
                 if self.class_is_parameterized(cn) {
+                    if spec.is_none()
+                        && cn != class_name
+                        && let Some(key) = self.inherited_static_key(class_name, cn, member)
+                    {
+                        return Some(key);
+                    }
                     return self.static_prop_key_spec(cn, member, spec);
                 }
                 return Some(format!("{}::{}", cn, member));
@@ -1186,7 +1252,7 @@ impl Simulator {
                         MemberCollKind::Coll(Some(owner)) => {
                             if self.class_is_parameterized(owner) {
                                 return Some(
-                                    self.static_fixed_key_in_spec(owner, name, inst_spec)
+                                    self.static_fixed_key_in_spec(ctx, name, inst_spec)
                                         .unwrap_or_else(|| format!("{}::{}", owner, name)),
                                 );
                             }
@@ -1227,7 +1293,7 @@ impl Simulator {
             return Some(match kind {
                 None => Self::handle_member_key(handle, name),
                 Some(owner) if self.class_is_parameterized(&owner) => self
-                    .static_fixed_key_in_spec(&owner, name, inst_spec)
+                    .static_fixed_key_in_spec(ctx, name, inst_spec)
                     .unwrap_or_else(|| format!("{}::{}", owner, name)),
                 Some(owner) => format!("{}::{}", owner, name),
             });

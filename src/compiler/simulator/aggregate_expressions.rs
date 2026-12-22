@@ -2014,6 +2014,7 @@ impl Simulator {
         }
         // §11.4.1: a receiver that is a call runs once, for the store.
         if let ExprKind::MemberAccess { expr: recv, .. } = &root.kind
+            && !matches!(recv.kind, ExprKind::Specialization { .. })
             && !Self::cond_expr_is_effect_free(recv, false)
         {
             let decl = self.null_receiver_class(recv)?;
@@ -2247,7 +2248,9 @@ impl Simulator {
         };
         let access = (|| {
             if coll {
-                let active = spec.clone().or_else(|| {
+                // §8.13: an inherited static has the specialization extended.
+                let active = spec.clone().or_else(|| self.inherited_param_spec(&class));
+                let active = active.or_else(|| {
                     let this = self.this_stack.last().copied().flatten();
                     let this_spec = this
                         .and_then(|h| self.heap.get(h)?.as_ref())

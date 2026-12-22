@@ -3720,6 +3720,11 @@ pub struct Simulator {
     /// and the rows.
     #[serde(skip)]
     class_elem_layouts: std::cell::RefCell<(u64, call_frames::ClassElemLayouts)>,
+    /// See `inherited_static_key`: the `type_tables_gen` the keys were built
+    /// at, and class -> member -> store key.
+    #[serde(skip)]
+    inherited_static_keys:
+        std::cell::RefCell<(u64, HashMap<String, HashMap<String, Option<String>>>)>,
     /// Per-randomize cache of resolved `dist` geometries in foreach fast
     /// paths, keyed by the object, the constraint item (address and source
     /// span) and its item count. Cleared by each `randomize()`; only a `dist`

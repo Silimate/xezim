@@ -891,3 +891,28 @@ fn class_type_param_bits_free_calls() {
         expected
     );
 }
+
+/// §23.9, §26.3, §13.5: a constant in the bounds of a method's formal is the one
+/// that the scope declaring the class sees, whatever else has its name.
+#[test]
+fn class_type_param_bits_declaring_scope() {
+    let expected = [
+        "T|top.n12.genblk1 2047",
+        "T|top.s12 2047 400 400 400 16 400 | 400 10401 2047 2001 | 400 400 511 400",
+        "T|top.s12 2047 400 400 400 16 400 | 400 10401 2047 2001 | 400 400 511 400",
+        "T|top.s12 t 2047 400 2047 400",
+        "T|top.s4 15 0 16 0 400 0 | 0 10001 15 1 | 400 0 511 400",
+        "T|top.s4 15 0 16 0 400 0 | 0 10001 15 1 | 400 0 511 400",
+        "T|top.s4 t 15 0 15 0",
+        "T|top.s3 7 0 0 0 16 0 | 0 10001 7 1 | 400 0 511 400",
+        "T|top.s3 7 0 0 0 16 0 | 0 10001 7 1 | 400 0 511 400",
+        "T|top.s3 t 7 0 7 0",
+        "T|top 400 400 400 400 511 | 2047 400 | 400 0 800 31 | 400400",
+        "T|top 400 400 400 400 511 | 2047 400 | 400 0 800 31 | 400400",
+        "T|top t 400",
+    ];
+    assert_eq!(
+        t_lines(include_str!("class_type_param_bits_declaring_scope.sv")),
+        expected
+    );
+}

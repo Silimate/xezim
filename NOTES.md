@@ -127,6 +127,12 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   such a block printed again. Whole releases did this before part forces of
   variables were held. A release inside an edge block, or in a
   level-sensitive block run while settling, still marks the inputs.
+* A flop that the edge gate skips while its inputs hold runs again at its
+  next edge once another process stores into what it writes (§4.9.4,
+  §10.4.2): a whole, bit, part or member store, a store from a task, or the
+  release of part of a forced output (#2383). It kept the stored value until
+  one of its inputs changed. The flop's own stores and NBAs leave it asleep,
+  so an idle bank of flops stays skipped.
 
 **Performance**
 

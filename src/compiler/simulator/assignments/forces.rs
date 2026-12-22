@@ -1217,6 +1217,10 @@ impl Simulator {
         }
         self.refresh_partial_force(id, &base);
         self.prune_partial_pieces(id);
+        // A variable keeps the released bits' forced value until its next
+        // store: the flop that writes it must run at its next edge, as on
+        // the release of the whole variable.
+        self.invalidate_edge_blocks_for_release(Some(id));
     }
 
     /// §10.6.2: drop forcing-expression pieces that no bit of the net still

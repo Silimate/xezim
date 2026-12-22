@@ -4933,7 +4933,7 @@ impl Simulator {
         if self.signal_two_state.get(id).copied().unwrap_or(false) && piece.has_xz() {
             piece = piece.to_two_state();
         }
-        if let Some(entry_index) = self.nba_fast_index.get(id) {
+        if let Some(entry_index) = self.nba_slot(id) {
             self.nba_fast[entry_index]
                 .value
                 .copy_bits_from(low, &piece, 0, elem_width as usize);
@@ -5360,8 +5360,12 @@ impl Simulator {
         self.nba_queue_noted = 0;
         let mut nba = std::mem::take(&mut self.nba_fast);
 
-        for entry in nba.drain(..) {
-            self.apply_nba_entry(entry);
+        if self.nba_own_ranges.is_empty() {
+            for entry in nba.drain(..) {
+                self.apply_nba_entry(entry);
+            }
+        } else {
+            self.apply_owned_nba(&mut nba);
         }
         self.nba_fast = nba;
         // Drain nba_queue by-value so the per-entry lhs Expression and value
@@ -5391,6 +5395,39 @@ impl Simulator {
                 self.fire_instance_event(key);
             }
         }
+    }
+
+    /// Commit `nba` with each entry a gateable block queued attributed to
+    /// that block (`arm_own_block`), so its own NBAs leave it asleep
+    /// (§4.9.4, `arm_edge_writers!`).
+    #[inline(never)]
+    fn apply_owned_nba(&mut self, nba: &mut Vec<NbaFast>) {
+        let mut ranges = std::mem::take(&mut self.nba_own_ranges);
+        let mut taint = std::mem::take(&mut self.nba_own_taint);
+        ranges.sort_unstable();
+        taint.sort_unstable();
+        let (mut r, mut t) = (0usize, 0usize);
+        for (i, entry) in nba.drain(..).enumerate() {
+            let i = i as u32;
+            while r < ranges.len() && ranges[r].1 <= i {
+                r += 1;
+            }
+            while t < taint.len() && taint[t] < i {
+                t += 1;
+            }
+            let tainted = t < taint.len() && taint[t] == i;
+            self.arm_own_block = if !tainted && r < ranges.len() && ranges[r].0 <= i {
+                ranges[r].2
+            } else {
+                u32::MAX
+            };
+            self.apply_nba_entry(entry);
+        }
+        self.arm_own_block = u32::MAX;
+        ranges.clear();
+        taint.clear();
+        self.nba_own_ranges = ranges;
+        self.nba_own_taint = taint;
     }
 
     /// Apply a single queued NBA commit. Extracted from the `nba_queue` drain

@@ -417,10 +417,13 @@ impl Simulator {
         if let Some(dt) = self.module.assoc_key_struct_types.get(name) {
             return Some(dt.clone());
         }
+        // §7.4.5: a row of a declared nested collection is keyed as its own
+        // dimension is declared (`m[k]` of `s_t m [uk_t][string]` by string),
+        // whatever the root's key type.
         if name.ends_with(']')
-            && let Some(dt) = self.row_struct_key_type(name)
+            && let Some(dim) = self.declared_dim(name)
         {
-            return Some(dt);
+            return self.row_struct_key_type(dim);
         }
         if !self.class_assoc_key_kinds().1 {
             return None;
@@ -635,12 +638,12 @@ impl Simulator {
         name.ends_with(']') || self.may_have_struct_assoc_keys()
     }
 
-    /// §7.8.5, §7.4.5: the unpacked-struct key type of row `name` of a
-    /// nested collection (`mu[1]` of `s_t mu [int][uk_t]`, `mk[k]` of
-    /// `s_t mk [uk_t][uk_t]`), from the declared dimension it selects to.
-    fn row_struct_key_type(&self, name: &str) -> Option<DataType> {
+    /// §7.8.5, §7.4.5: the unpacked-struct key type of a row of a nested
+    /// collection (`mu[1]` of `s_t mu [int][uk_t]`, `mk[k]` of
+    /// `s_t mk [uk_t][uk_t]`), from the declared dimension `dim` it selects.
+    fn row_struct_key_type(&self, dim: &crate::compiler::elaborate::Dim) -> Option<DataType> {
         use crate::compiler::elaborate::{Dim, KeyKind};
-        let Some(Dim::Assoc(KeyKind::Typed(t))) = self.declared_dim(name) else {
+        let Dim::Assoc(KeyKind::Typed(t)) = dim else {
             return None;
         };
         let dt = self.module.typedef_types.get(t.as_str())?;

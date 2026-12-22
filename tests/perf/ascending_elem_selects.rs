@@ -194,3 +194,44 @@ endmodule
         assert!(text.lines().any(|l| l == want), "missing {want:?}:\n{text}");
     }
 }
+
+/// §7.4.1, §11.5.1: an unsigned run-time index is never negative, so on an
+/// element with negative labels a large one reads x. Taken at the index's
+/// own width, `R - i` wrapped onto a negative label when only the left
+/// bound was negative: `32'hffff_fff7` read label -9 of `[-10:20]`, and
+/// `33'h1_ffff_fffe` and `3'd2 - 32'd4` label -2 of `[-4:3]`. Icarus reads
+/// those labels too; §11.5.1 reads x outside the address range.
+#[test]
+fn unsigned_indices_on_elements_with_negative_labels() {
+    let text = run(
+        r#"
+module top;
+  localparam logic [31:0] P4 = 32'd4;
+  logic [-10:20] v [0:1];
+  logic [-4:3] c [0:1];
+  logic [31:0] k = 32'hffff_fff7;
+  logic [31:0] kp = 32'd5;
+  logic [32:0] u = 33'h1_ffff_fffe;
+  logic [2:0] k3 = 3'd2;
+  wire r1 = v[0][k];
+  wire r2 = v[0][kp];
+  wire r3 = c[1][u];
+  wire r4 = c[1][k3 - P4];
+  wire [1:0] r5 = c[1][u -: 2];
+  logic p1, p2, p3;
+  initial begin
+    v[0] = '1; v[1] = '1; c[0] = '1; c[1] = '1;
+    #1;
+    p1 = v[0][k]; p2 = c[1][u]; p3 = c[1][k3 - P4];
+    $display("w1 %b %b %b %b %b", r1, r2, r3, r4, r5);
+    $display("w2 %b %b %b", p1, p2, p3);
+  end
+endmodule
+"#,
+        ("XEZIM_PROFILE_TIMING", "1"),
+    );
+    for want in ["w1 x 1 x x xx", "w2 x x x"] {
+        assert!(text.lines().any(|l| l == want), "missing {want:?}:\n{text}");
+    }
+    assert_eq!(entry_hist(&text, "contassign_ast"), 0, "{text}");
+}

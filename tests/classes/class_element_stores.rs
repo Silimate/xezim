@@ -360,6 +360,160 @@ endmodule
     );
 }
 
+/// §8.9, §8.13, §8.25: a class that extends one specialization shares its static
+/// arrays, whichever object, method or class name reaches them.
+#[test]
+fn derived_class_shares_the_static_array_it_inherits() {
+    let src = r#"
+class P #(int W = 8);
+  static logic [W-1:0] s [3]; static logic [W-1:0] m [2][2];
+  function void set(int i, int v); s[i] = v; m[1][i % 2] = v; endfunction
+  function void ths(int i, int v); this.s[i] = v; this.m[0][i % 2][3:0] = v; endfunction
+  static function void sset(int i, int v); s[i] = v; m[0][i % 2] = v; endfunction
+  function int get(int i); return s[i]; endfunction
+endclass
+class E extends P;
+  function void eset(int i, int v); s[i] = v; this.m[1][i % 2] = v; super.s[0][0] = 1; endfunction
+  function int eget(int i); return s[i]; endfunction
+endclass
+class F extends P #(12);
+  function void fset(int i, int v); s[i] = v; this.m[1][i % 2] = v; super.s[0][11] = 1;
+    endfunction
+endclass
+class F2 extends F; endclass
+module top;
+  P h = new, h2 = new; E e = new, e2 = new, ea [2]; F f = new; F2 f2 = new; P #(12) g = new;
+  initial begin
+    ea[1] = e2;
+    h.s[0] = 5; h.m[1][0] = 9;
+    $display("T|h %h %h %h %h %h", h2.s[0], e.s[0], e2.s[0], ea[1].s[0], e.m[1][0]);
+    e.s[1] = 6; e.m[0][1] = 'h1a; ea[1].s[2][5] = 1;
+    $display("T|e %h %h %h %h", h.s[1], e2.s[1], h.m[0][1], h.s[2][5]);
+    h.set(2, 7); $display("T|set %h %0d %0d %h", e.s[2], e.get(2), e.eget(2), e.m[1][0]);
+    e.set(0, 'h108); $display("T|eset %h %0d %h", h.s[0], h.get(0), h.m[1][0]);
+    e.ths(1, 'h33); $display("T|ths %h %0d %h", h.s[1], h.get(1), h.m[0][1]);
+    e.eset(2, 'h1c4); $display("T|own %h %h %h", h.s[2], h.m[1][0], h.s[0]);
+    P#()::s[1] = 'h21; E::s[2] = 'h22; P#(8)::m[0][0] = 'h23; E::m[1][1] = 'h24;
+    $display("T|cls %h %h %h %h", e.s[1], h.s[2], e.m[0][0], h.m[1][1]);
+    $display("T|rd %h %h %h %h", P#(8)::s[1], E::s[1], P#()::m[1][1], E::m[0][0]);
+    E::sset(0, 'h77); $display("T|sset %h %h %h", h.s[0], e.s[0], P#()::m[0][0]);
+    f.m[0][0] = 0; f.s[0] = 'h1345; f.m[0][1] = 'h1678; $display("T|f %h %h %h", g.s[0], f2.s[0],
+      g.m[0][1]);
+    g.s[1] = 'habc; f2.s[1][11:8] = 5; $display("T|g %h %h %h", f.s[1], g.s[1], P#(12)::s[1]);
+    f.set(2, 'h1def); f2.fset(1, 'h1321); f.ths(2, 'h2f);
+    $display("T|fm %h %h %h %h %h", g.s[0], g.s[1], g.s[2], g.m[0][0], g.m[1][1]);
+    {f.s[0], e.s[0]} = 20'habcde; $display("T|cc %h %h", g.s[0], h.s[0]);
+    f.s[0] += 'h600; e.s[0]++; $display("T|op %h %h", g.s[0], h.s[0]);
+    {P#(12)::s[2], h.s[1]} = 20'h9a87b; $display("T|sp %h %h", f.s[2], e.s[1]);
+    $finish;
+  end
+endmodule
+"#;
+    assert_eq!(
+        t_lines(src),
+        [
+            "T|h 05 05 05 05 09",
+            "T|e 06 06 1a 1",
+            "T|set 07 7 7 07",
+            "T|eset 08 8 08",
+            "T|ths 33 51 13",
+            "T|own c4 c4 09",
+            "T|cls 21 22 23 24",
+            "T|rd 21 21 24 23",
+            "T|sset 77 77 77",
+            "T|f 345 345 678",
+            "T|g 5bc 5bc 5bc",
+            "T|fm b45 321 02f 00f 321",
+            "T|cc abc de",
+            "T|op 0bc df",
+            "T|sp 9a8 7b",
+        ]
+    );
+}
+
+/// §8.13, §8.25: the same below several levels of inheritance, and for a base
+/// from a package whose specialization no object names.
+#[test]
+fn static_array_of_a_deeper_base_is_shared() {
+    let src = r#"
+class B #(int N = 2, type T = byte);
+  static T a [N]; static int k [3]; static logic [N-1:0] z [2][2][2];
+  function void w(int i, T v); a[i] = v; k[i]++; endfunction
+endclass
+class L extends B #(5, shortint); endclass
+class L2 extends L;
+  static function int sr(int i); return a[i]; endfunction
+  static function void sw(int i, int v); a[i] = v; endfunction
+endclass
+class R #(int Y = 9) extends L; function void rw(int i, int v); a[i] = v; endfunction endclass
+package pk;
+  class PB #(int W = 4); static bit [W-1:0] t [2]; endclass
+  class PE extends PB #(10); endclass
+endpackage
+module top;
+  import pk::*;
+  L l = new; L2 l2 = new; R #(1) r = new; R #(2) r2 = new; B #(5, shortint) b = new; B b0 = new;
+  PE pe = new; PB #(10) pb = new; int sum = 0;
+  initial begin
+    foreach (l.a[i]) b.a[i] = 0; foreach (l.k[i]) l.k[i] = 0; foreach (b0.k[i]) b0.k[i] = 0;
+    l.a[4] = -5; $display("T|a %0d %0d %0d %0d", l2.a[4], r.a[4], r2.a[4], b.a[4]);
+    l2.w(2, 70000); r.rw(3, 33); L2::sw(1, 9);
+    $display("T|b %0d %0d %0d %0d", b.a[2], l.a[3], L2::sr(3), r2.a[1]);
+    $display("T|k %0d %0d %0d", b.k[2], l2.k[2], b0.k[2]);
+    r2.z[1][0][1] = 'h7a; $display("T|z %h %h", l.z[1][0][1], b.z[1][0][1]);
+    $display("T|s %0d %0d", $size(l.a), $size(b0.a));
+    foreach (l2.a[i]) sum += l2.a[i];
+    l.a[5] = 1; l.a[-1] = 1; $display("T|f %0d %0d %0d", sum, b.a[0], b.a[4]);
+    pe.t[1] = 'h1fff; $display("T|p %h %h", pb.t[1], pe.t[1]);
+    $finish;
+  end
+endmodule
+"#;
+    assert_eq!(
+        t_lines(src),
+        [
+            "T|a -5 -5 -5 -5",
+            "T|b 4464 33 33 9",
+            "T|k 1 1 0",
+            "T|z 1a 1a",
+            "T|s 5 2",
+            "T|f 4501 0 -5",
+            "T|p 3ff 3ff",
+        ]
+    );
+}
+
+/// §8.9, §23.9: a class declared in a module has its statics per instance
+/// (values from the standard: the reference simulator cannot build this).
+#[test]
+fn module_class_static_array_is_per_instance() {
+    let src = r#"
+module sub #(int ID = 0, int N = 4);
+  class P #(int W = 6); static logic [W-1:0] v [2]; endclass
+  class E extends P #(9); endclass
+  class F extends P #(N); endclass
+  E e; P #(9) p; F f; P #(N) g;
+  initial begin
+    E::v[1] = 16'hfffe;
+    #(ID) e = new; p = new; f = new; g = new; e.v[0] = 100 + ID; p.v[1] -= ID;
+    f.v[0] = 16'hffff; g.v[1] = 16'hfffe;
+    #10 $display("T|%0d %0d %0d %0d %0d", ID, e.v[0], p.v[0], e.v[1], p.v[1]);
+    $display("T|%0d %b %b", ID, g.v[0], f.v[1]);
+  end
+endmodule
+module top; sub #(1, 5) s1(); sub #(2, 11) s2(); endmodule
+"#;
+    assert_eq!(
+        t_lines(src),
+        [
+            "T|1 101 101 509 509",
+            "T|1 11111 11110",
+            "T|2 102 102 508 508",
+            "T|2 11111111111 11111111110",
+        ]
+    );
+}
+
 /// §7.4.5, §8.11: a whole element below a dynamic, queue or associative
 /// dimension, stored through `this` or an element of an array of handles.
 #[test]
@@ -395,6 +549,74 @@ endmodule
             "T|elem 5a 08 a5 77 3c",
             "T|read 5a a5 3c",
             "T|read 5a a5 3c",
+        ]
+    );
+}
+
+/// §10.7, §6.3.1: a whole element below a dynamic dimension takes the declared
+/// width, sign and state count; a string, real or handle keeps its value.
+#[test]
+fn element_of_a_nested_collection_takes_its_type() {
+    let src = r#"
+typedef struct packed { logic [3:0] a; logic [3:0] b; } st_t;
+class I; int v = 3; endclass
+class C #(type T = logic [7:0]);
+  logic [7:0] d [][2]; logic signed [6:0] h [][2]; bit [3:0] b [][2]; st_t p [][2];
+  logic [3:0] e [][2][2]; byte g [][2][2]; T t [][2];
+  real r [][2]; I i [][2]; string ns [][2][2]; real nr [][2][2];
+  function new();
+    d = new[2]; h = new[2]; b = new[2]; p = new[2]; e = new[2]; g = new[2]; t = new[2];
+    r = new[2]; i = new[2]; ns = new[2]; nr = new[2];
+  endfunction
+  function void bare(); d[0][1] = 16'h1234; h[0][1] = 16'h12f4; b[0][1] = 6'b11xx11;
+    p[1][0] = 12'habc;
+    e[1][0][1] = 8'h5a; g[1][1][0] = 12'h1fe; t[1][1] = 24'h123456; endfunction
+  function void ths(); this.d[0][1] = 16'h1234; this.h[0][1] = 16'h12f4; this.b[0][1] = 6'b11xx11;
+    this.p[1][0] = 12'habc; this.e[1][0][1] = 8'h5a; this.g[1][1][0] = 12'h1fe;
+    this.t[1][1] = 24'h123456; endfunction
+  function void keep(string x, real y, I z); this.r[1][1] = y; this.i[1][1] = z;
+    this.ns[1][0][1] = x; this.nr[1][0][1] = y; endfunction
+  function void show(string x); $display("T|%s %h %h %b %h %h %h %h | %0d %0d %0d", x, d[0][1],
+    h[0][1],
+    b[0][1], p[1][0], e[1][0][1], g[1][1][0], t[1][1], h[0][1], h[0][1] + 1, g[1][1][0]);
+      endfunction
+endclass
+module top;
+  C c, a [2]; C #(logic [15:0]) w; I o; int k = 1;
+  initial begin
+    c = new; c.bare(); c.show("bare"); c = new; c.ths(); c.show("this");
+    c = new; c.d[0][1] = 16'h1234; c.h[0][1] = 16'h12f4; c.b[0][1] = 6'b11xx11;
+      c.p[k][0] = 12'habc;
+    c.e[1][0][k] = 8'h5a; c.g[1][1][0] = 12'h1fe; c.t[1][1] = 24'h123456; c.show("hand");
+    c = new; a[1] = c; a[1].d[0][1] = 16'h1234; a[1].h[0][1] = 16'h12f4; a[k].b[0][1] = 6'b11xx11;
+    a[1].p[1][0] = 12'habc; a[k].e[1][0][1] = 8'h5a; a[1].g[1][1][0] = 12'h1fe;
+    a[1].t[1][1] = 24'h123456; c.show("arr");
+    w = new; w.ths(); $display("T|w %h", w.t[1][1]); w.t[1][1] = 24'habcdef; $display("T|w %h",
+      w.t[1][1]);
+    c.h[1][1] = -3; c.d[1][1] = -3; c.e[0][1][1] = '1; c.d[1][0] = 2.6; c.e[0][0][0] = 2.6;
+    c.d[0][1] += 16'h1f0; c.e[1][0][1]++;
+    $display("T|v %0d %h %h %h %h %h %h", c.h[1][1], c.d[1][1], c.e[0][1][1], c.d[1][0],
+      c.e[0][0][0], c.d[0][1], c.e[1][0][1]);
+    o = new; c.keep("hello", 2.5, o);
+    $display("T|k %0.2f %0d %s %0.2f", c.r[1][1], c.i[1][1].v, c.ns[1][0][1], c.nr[1][0][1]);
+    a[1].r[0][1] = 3; c.i[0][0] = o; a[1].ns[1][1][1] = "three"; a[1].nr[1][1][1] = 7;
+    $display("T|k %0.2f %0d %s %0.2f", c.r[0][1], c.i[0][0].v, c.ns[1][1][1], c.nr[1][1][1]);
+    $finish;
+  end
+endmodule
+"#;
+    assert_eq!(
+        t_lines(src),
+        [
+            "T|bare 34 74 0011 bc a fe 56 | -12 -11 -2",
+            "T|this 34 74 0011 bc a fe 56 | -12 -11 -2",
+            "T|hand 34 74 0011 bc a fe 56 | -12 -11 -2",
+            "T|arr 34 74 0011 bc a fe 56 | -12 -11 -2",
+            "T|w 3456",
+            "T|w cdef",
+            "T|v -3 fd f 03 3 24 b",
+            "T|k 2.50 3 hello 2.50",
+            "T|k 3.00 3 three 7.00",
         ]
     );
 }

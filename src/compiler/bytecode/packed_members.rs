@@ -472,14 +472,6 @@ impl<'a> BytecodeCompiler<'a> {
         None
     }
 
-    /// §7.4.1, §7.2.1, §11.5.1: a member of an element of a packed array of
-    /// packed structs bound to a formal (`ranges[i].first_word`,
-    /// `ranges[i].p.hi`) is a slice of the formal's register: element `i`
-    /// sits at its position in the declared range times the element width,
-    /// the member at its offset in the element, with the member's own sign.
-    /// An index outside the range, or one with an x or z bit, reads x (0 for
-    /// a 2-state struct), never a neighbouring element's bits. These reads
-    /// used to send the whole statement around them to the interpreter.
     /// The member of an element of a register-bound packed-array-of-struct
     /// formal that `expr` reads (`ranges[i].first_word`, `ranges[i].p.hi`):
     /// the formal's register, its declared range, the element width, the
@@ -549,6 +541,14 @@ impl<'a> BytecodeCompiler<'a> {
         })
     }
 
+    /// §7.4.1, §7.2.1, §11.5.1: a member of an element of a packed array of
+    /// packed structs bound to a formal (`ranges[i].first_word`,
+    /// `ranges[i].p.hi`) is a slice of the formal's register: element `i`
+    /// sits at its position in the declared range times the element width,
+    /// the member at its offset in the element, with the member's own sign.
+    /// An index outside the range, or one with an x or z bit, reads x (0 for
+    /// a 2-state struct), never a neighbouring element's bits. These reads
+    /// used to send the whole statement around them to the interpreter.
     pub(super) fn compile_formal_elem_member(&mut self, expr: &Expression) -> Option<RegId> {
         let (slot, (l, r), ew, m, index) = self.formal_elem_member(expr)?;
         let m = m.clone();

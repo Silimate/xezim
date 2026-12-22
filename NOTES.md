@@ -100,8 +100,8 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   bit range of the formal's register at the element's place in the declared
   range, and an index outside the range, or with x/z bits, reads x (0 for a
   2-state struct) (§7.4.1, §7.2.1, §11.5.1). It used to fall to the
-  interpreter at every call: on the OCA SMU testbench the efuse shadow
-  registers scan their range maps this way at every clock, 19% of the run.
+  interpreter at every call: a shadow register file that scans its range map
+  this way at every clock spent 19% of its run there.
   Such a member is sized and typed as an operand like any member (§11.6.1,
   §11.8.1), and a select on one whose labels are not `[w-1:0]` stays on the
   interpreter.

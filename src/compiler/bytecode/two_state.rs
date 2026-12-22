@@ -2463,7 +2463,24 @@ pub fn lower_two_state(
     // four-state VM.
     type Um = (Option<(u64, u64)>, Option<(u8, u8)>, Option<u8>);
     let mut um_join: Vec<bool> = vec![false; cb.num_regs as usize];
-    let mut um_join_live: Vec<RegId> = Vec::new();
+    // How many registers `um_join` marks: an instruction that may read any
+    // register (an AST fallback) reads a marked one when there is one.
+    let mut um_join_count: usize = 0;
+    // One past the last instruction that reads each register, and one past
+    // the last that may read any. A register no later instruction reads
+    // decides nothing more: `um_regs` drops it, and a branch stops carrying
+    // it, so a long `case` does not carry every earlier arm's constants.
+    let mut um_read_end: Vec<usize> = vec![0; cb.num_regs as usize];
+    let mut um_any_end: usize = 0;
+    for (j, ins) in insns.iter().enumerate() {
+        if !BytecodeCompiler::insn_read_regs(ins, &mut |r| {
+            if let Some(e) = um_read_end.get_mut(r as usize) {
+                *e = j + 1;
+            }
+        }) {
+            um_any_end = j + 1;
+        }
+    }
     let mut um_seen: Vec<bool> = vec![false; cb.num_regs as usize];
     let mut um_regs: Vec<RegId> = Vec::new();
     let mut um_at_target: HashMap<usize, Vec<(RegId, Option<Um>)>> = HashMap::default();
@@ -2471,7 +2488,7 @@ pub fn lower_two_state(
     // register a constant, a replicate or a copy of one may fold into. A
     // chain of copies can run against program order (`t = z; z = y;` after
     // `y`'s fold), one pass per link, so the marking runs to a fixed point.
-    let um_cand: Vec<bool> = if back_branch {
+    let um_cand: Vec<RegId> = if back_branch {
         let mut c = vec![false; cb.num_regs as usize];
         let mut changed = true;
         while changed {
@@ -2491,7 +2508,7 @@ pub fn lower_two_state(
                 }
             }
         }
-        c
+        (0..c.len()).filter(|&r| c[r]).map(|r| r as RegId).collect()
     } else {
         Vec::new()
     };
@@ -2503,7 +2520,7 @@ pub fn lower_two_state(
             wfill[r] = None;
             if !um_join[r] {
                 um_join[r] = true;
-                um_join_live.push(r as RegId);
+                um_join_count += 1;
             }
         }};
     }
@@ -2530,7 +2547,10 @@ pub fn lower_two_state(
             def_tc[r] = tcount[cur_i];
             rc[r] = None;
             xc[r] = None;
-            um_join[r] = false;
+            if um_join[r] {
+                um_join[r] = false;
+                um_join_count -= 1;
+            }
         }};
     }
     // Tracking costs one thread-local store per instruction, so it is armed
@@ -2656,8 +2676,8 @@ pub fn lower_two_state(
             }
         }
         if back_branch && is_tgt[ins_i] {
-            for r in 0..um_cand.len() {
-                if um_cand[r] && last_def[r] >= ins_i {
+            for &r in &um_cand {
+                if last_def[r as usize] >= ins_i {
                     um_poison!(r);
                 }
             }
@@ -2703,12 +2723,18 @@ pub fn lower_two_state(
         {
             gate!("x-const consumed");
         }
-        if !um_join_live.is_empty()
-            && um_join_live
-                .iter()
-                .any(|&r| um_join[r as usize] && BytecodeCompiler::insn_reads_reg(insn, r))
-        {
-            gate!("x-const join");
+        if um_join_count > 0 {
+            let mut hit = false;
+            let any = !BytecodeCompiler::insn_read_regs(insn, &mut |r| {
+                hit |= um_join.get(r as usize).copied().unwrap_or(false);
+            });
+            if hit || any {
+                gate!("x-const join");
+            }
+        }
+        if insn.is_branch() && !um_regs.is_empty() {
+            let from = ins_i + 1;
+            um_regs.retain(|&r| um_read_end[r as usize] > from || um_any_end > from);
         }
         if insn.is_branch() && !um_regs.is_empty() {
             let carried: Vec<(RegId, Option<Um>)> = um_regs

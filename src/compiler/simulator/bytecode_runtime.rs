@@ -213,9 +213,13 @@ Insn::ReduceXor(d, s) => {
     $r[*d as usize] = $r[*s as usize].reduce_xor();
 }
 Insn::BitSelect(d, base, idx) => {
-    // §11.5.1: an x/z or negative index reads x.
+    // §11.5.1: an x/z or negative index reads x, and so does one past
+    // 32 bits, which `bit_select` cuts to its low 32 bits: the top
+    // 32-bit index lies outside every vector.
     $r[*d as usize] = match $r[*idx as usize].to_index() {
-        Some(i) if i >= 0 => $r[*base as usize].bit_select(i as usize),
+        Some(i) if i >= 0 => {
+            $r[*base as usize].bit_select(i.min(i64::from(u32::MAX)) as usize)
+        }
         _ => Value::new(1),
     };
 }
@@ -3615,7 +3619,10 @@ impl Simulator {
                         pc += 1;
                         continue;
                     };
-                    let i = i as usize;
+                    // One past 32 bits too: `bit_select` cuts the index to
+                    // its low 32 bits, and the top 32-bit index lies
+                    // outside every vector.
+                    let i = i.min(i64::from(u32::MAX)) as usize;
                     match vm_bit_select(&self.vm_regs[base], i) {
                         Some((v, x)) => vm_store(&mut self.vm_regs[d], v, x, 1, false),
                         None => self.vm_regs[d] = self.vm_regs[base].bit_select(i),

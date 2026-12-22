@@ -33,6 +33,13 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* A run-time index of 64 bits into a formal, local or result of an inlined
+  function selects by its whole value (§11.5.1, §13.4). A name in the
+  inlined body took the width of a module signal of that name before that
+  of the formal, so `v[k]` on `logic [0:7] v` with a `longint k` of
+  2^32 + 5, beside a 4-bit module `k`, read label 2; and a bit-select of a
+  register compared the index's low 32 bits with the width, so on
+  `logic [7:0] v` it read bit 5. Both read x now.
 * A run-time index of a packed element (`pv[1][i]`, `um[k][1][i]`,
   `st.a[1][i]`, `p3[1][i]`) that lies outside its own dimension reads x in
   compiled code, and a narrow signed index keeps its sign (§11.5.1). The

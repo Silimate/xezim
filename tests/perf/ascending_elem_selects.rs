@@ -539,3 +539,50 @@ endmodule
     let want = "se 00000087cd 00000087ce 00000087cd 00000087cc 00000087ce";
     assert!(text.lines().any(|l| l == want), "missing {want:?}:\n{text}");
 }
+
+/// §11.4.2, §11.6.1: an x or z bit anywhere in an operand of `+`, `-` or
+/// `*` makes the whole result x, and the operands take the expression's
+/// width before the result is cut to the target. Compiled at the width of
+/// a narrower target, `{a, b} + c` into one bit dropped the x of `a` and
+/// read 0. The bitwise operators keep the target's width, which gives the
+/// same bits. The values match Icarus Verilog 13.0.
+#[test]
+fn arithmetic_under_a_narrow_target_keeps_the_x_of_high_bits() {
+    let text = run(
+        r#"
+module top;
+  logic [0:8] v1 [0:3];
+  logic [0:8] q;
+  logic [6:0] u, n;
+  logic [2:0] a, m;
+  logic b, c;
+  int i;
+  logic o1, o2, o3, o4, o5, o6;
+  logic [1:0] o7;
+  logic [3:0] o8;
+  wire w1 = a + 3'd1;
+  wire [1:0] w2 = m * 3'd3;
+  wire w3 = {2'bxx, v1[3][1]} - (u + v1[i][6 -: 4]);
+  always_comb begin
+    o1 = ({2'bxx, q[1]} - (u + q[6 -: 4]));
+    o2 = ({a, b} + c);
+    o3 = m * 2'd3;
+    o4 = (a - 1'b1);
+    o5 = {2'bxx, b} & 3'b111;
+    o6 = ({2'bxx, v1[3][1]} - (u + v1[i][6 -: 4]));
+    o7 = n + 7'd1;
+    o8 = u + 7'd5;
+  end
+  initial begin
+    v1[0] = 9'h113; v1[3] = 9'h1de; q = 9'h113; u = 7'd10; n = 7'bx000_011;
+    a = 3'bx10; m = 3'bx01; b = 1'b0; c = 1'b0; i = 0;
+    #1 $display("ar %b %b %b %b %b %b %b %h | %b %b %b", o1, o2, o3, o4, o5, o6, o7, o8, w1, w2, w3);
+  end
+endmodule
+"#,
+        ("XEZIM_PROFILE_TIMING", "1"),
+    );
+    let want = "ar x x x x 0 x xx f | x xx x";
+    assert!(text.lines().any(|l| l == want), "missing {want:?}:\n{text}");
+    assert_eq!(entry_hist(&text, "contassign_ast"), 0, "{text}");
+}

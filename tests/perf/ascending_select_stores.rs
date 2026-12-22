@@ -352,6 +352,107 @@ endmodule
     assert!(!text.contains("[FALLBACK]"), "{text}");
 }
 
+/// §11.6.1, §11.8.1: inside a longer constant expression a narrow sum takes
+/// the width of the whole: with a 3-bit `P` of 5, `(P + P) / 1` is 10, not
+/// 2. An element of an unpacked array (`n`), a packed 2-D vector (`p`, `y`)
+/// and a function's local (`f`) took the sum at 3 bits, in stores and in
+/// reads, and a constant part-select of a packed element took it at 32
+/// (`e`). A signed parameter compares as signed beside a `$bits` (`k`), a
+/// signed member of a struct parameter keeps its sign (`h`), and a
+/// reduction, a cast, a power and such a member fold too (`g`). A constant
+/// index wraps at its own width and reads x outside the vector (`i`). The
+/// values match Verilator 5.046, and Icarus Verilog 13.0 for the x.
+#[test]
+fn narrow_sums_inside_longer_widths() {
+    let text = run(
+        r#"
+module dut #(
+  parameter P = 3'd5,
+  parameter signed [2:0] S = -3
+) (input logic clk, input int b);
+  typedef struct packed {logic [3:0] w; logic [2:0] v; logic signed [2:0] s;} st_t;
+  localparam st_t C = '{w: 10, v: 5, s: -3};
+  logic [31:0] n [3], m [3], d = 32'h89abcdef;
+  logic [2:0][31:0] p = '0, q = '0;
+  logic [1:0][31:0] e = '0, h = '0;
+  logic [15:0] x, y, z;
+  logic [31:0] k, g0, g1, g2, g3, g4;
+  logic [7:0] i0, i1;
+  wire [31:0] f;
+  function automatic logic [31:0] fn(logic [15:0] v);
+    logic [31:0] l;
+    l = '0;
+    l[5 +: (P + P) / 1] = v;
+    l[((P + P) & 4'hf) + 16 : 16] = v;
+    return l;
+  endfunction
+  assign f = fn(16'hffff);
+  always_comb begin
+    x = p[1][4 +: (P + P) / 1];
+    y = {q[1][b -: (P + P) & 4'hf], 1'b1};
+    z = n[2][4 +: (P + P + 4'd0) >> 1];
+    k = '0;
+    k[((S == 5 ? S : $bits(d)) & 63) - 16 : 0] = 32'hffffffff;
+    g0 = '0;
+    g0[0 +: (P + P) + (^P) - 0] = 16'hffff;
+    g1 = '0;
+    g1[0 +: (P + P) + int'(C.v) - 5] = 16'hffff;
+    g2 = '0;
+    g2[0 +: (P + P) + 2 ** 1 - 2] = 16'hffff;
+    g3 = '0;
+    g3[0 +: (P + P) + C.w - 10] = 16'hffff;
+    g4 = '0;
+    g4[0 +: byte'(P + P) + 1] = 16'hffff;
+    i0 = d[(4'd9 + 4'd7)] + 8'd1;
+    i1 = d[33'h1_0000_0000] + 8'd1;
+  end
+  always @(posedge clk) begin
+    n[2][4 +: (P + P) / 1] <= 16'hffff;
+    m[1][b +: P * P % 4'd15] <= 16'hffff;
+    p[1][4 +: (P + P) / 1] = 16'hffff;
+    q[1][b -: (P + P) & 4'hf] = 16'hffff;
+    e[1][((4'd9 * 4'd9) % 2'd3 | 4'd8) : 0] = 16'hffff;
+    h[1][((integer'(C.s) / 2'd3) & 3'd7 | 4'd8) : 0] = 16'hffff;
+  end
+  initial begin
+    n[2] = '0;
+    m[1] = '0;
+    #3 $display("elem %h %h", n[2], m[1]);
+    $display("packed %h %h", p, q);
+    $display("const %h %h", e, h);
+    $display("local %h", f);
+    $display("read %h %h %h", x, y, z);
+    $display("signed %h", k);
+    $display("fold %h %h %h %h %h", g0, g1, g2, g3, g4);
+    $display("index %h %h", i0, i1);
+  end
+endmodule
+module top;
+  logic clk = 0;
+  int b = 12;
+  dut u (.*);
+  initial begin
+    #1 clk = 1;
+    #9 $finish;
+  end
+endmodule
+"#,
+        ("XEZIM_FALLBACK_SITES", "1"),
+    );
+    for want in [
+        "elem 00003ff0 001ff000",
+        "packed 0000000000003ff000000000 0000000000001ff800000000",
+        "const 000003ff00000000 00001fff00000000",
+        "local 07ff7fe0",
+        "read 03ff 07ff 001f",
+        "signed 0001ffff",
+        "fold 000003ff 000003ff 000003ff 000003ff 000007ff",
+        "index 02 xx",
+    ] {
+        assert!(text.lines().any(|l| l == want), "missing {want:?}:\n{text}");
+    }
+}
+
 /// §11.5.1: an index that is x writes nothing, whether it is a literal or
 /// a parameter whose value is x (`localparam logic [3:0] PX = 4'bx`), and
 /// so does an index computed from one. Reading the parameter's x bits as 0

@@ -515,7 +515,7 @@ impl<'a> BytecodeCompiler<'a> {
             let size = l.abs_diff(r) + 1;
             let ew = Self::formal_member_chain_width_of(&dims, j + 1);
             let dest = self.alloc_reg();
-            if let Some(label) = self.fold_const(index).and_then(|v| v.to_index()) {
+            if let Some(label) = self.fold_select_i64(index) {
                 let phys = Self::label_to_phys((l, r), label);
                 if phys < 0 || phys as u64 >= size {
                     // Out of range: x, or 0 for a 2-state struct (§7.4.6);
@@ -680,7 +680,7 @@ impl<'a> BytecodeCompiler<'a> {
             .iter()
             .map(|e| {
                 (!self.is_xz_literal(e))
-                    .then(|| self.eval_const_expr(e).map(|v| v as i64))
+                    .then(|| self.eval_const_self(e).map(i64::from))
                     .flatten()
             })
             .collect();
@@ -975,7 +975,7 @@ impl<'a> BytecodeCompiler<'a> {
             .iter()
             .map(|e| {
                 (!self.is_xz_literal(e))
-                    .then(|| self.fold_const(e).and_then(|v| v.to_i64()))
+                    .then(|| self.fold_select_i64(e))
                     .flatten()
             })
             .collect();
@@ -1492,11 +1492,21 @@ impl<'a> BytecodeCompiler<'a> {
     /// packed structure or union variable `var` holds, from its declared
     /// type. None when the declaration or the member cannot be resolved.
     pub(super) fn packed_member_signed(&self, var: &str, member: &str) -> Option<bool> {
-        use crate::ast::types::DataType as D;
         let decls = self.var_decl_types?;
-        let types = self.typedef_types?;
         let leaf_var = var.rsplit_once('.').map_or(var, |(_, leaf)| leaf);
-        let mut dt = decls.get(var).or_else(|| decls.get(leaf_var))?;
+        let dt = decls.get(var).or_else(|| decls.get(leaf_var))?;
+        self.decl_member_signed(dt, member)
+    }
+
+    /// `packed_member_signed` from the declared type `dt`.
+    pub(super) fn decl_member_signed(
+        &self,
+        dt: &crate::ast::types::DataType,
+        member: &str,
+    ) -> Option<bool> {
+        use crate::ast::types::DataType as D;
+        let types = self.typedef_types?;
+        let mut dt = dt;
         for segment in member.split('.') {
             let D::Struct(su) = crate::compiler::elaborate::resolve_typedef_chain(dt, types) else {
                 return None;

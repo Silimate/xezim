@@ -58,7 +58,14 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   take their own width in every compiled store and read (§11.5.1, §11.6.1):
   `v[3'd7:(3'd7 + 3'd2)]` is `v[7:1]`, and `v[1 +: (2'd3 + 2'd3)]` is two
   bits wide. They were folded in 32 or 64 bits, so such a select read or
-  wrote other bits.
+  wrote other bits. An inner sum takes the width of the whole expression:
+  with a 3-bit parameter `P` of 5, `(P + P) / 1` is 10. On an element of an
+  unpacked array, a packed array of more than one dimension and a
+  function's local it was 2, and a constant part-select of a packed element
+  was sized in 32 bits. Indices, replication counts and cast sizes follow the
+  same rule. A signed parameter compares as signed in a width that also uses
+  `$bits`, and a signed member of a structure parameter keeps its sign
+  (§6.11.3, §11.8.1).
 * A bare immediate assertion in a compiled block counts in its instance's
   `assertion_instances` entry again (§16.14.3). Upstream's `AssertImm`
   lowering tallied only the summed `assertions` entry.

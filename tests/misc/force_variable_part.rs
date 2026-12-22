@@ -1757,3 +1757,88 @@ endmodule
 "#;
     check(SRC, &["T|1 0 1 0", "T|2 0", "T|3 1 0 1 1"]);
 }
+
+/// The hold form, `force b[k] = b[k];` with an index that changes later, as
+/// UPF retention writes it in a loop over an array: the force holds the
+/// element, bit, part or member bit it picked. A force whose right-hand side
+/// is another element (`force c[n] = c[m];`) follows `m`. §10.6.2 rules out
+/// such targets, so these values follow xezim's reading; Icarus gives the
+/// same for the packed forms with constant indices.
+#[test]
+fn force_of_its_own_target_holds_what_it_picked() {
+    const SRC: &str = r#"
+module top;
+  typedef struct packed { logic [3:0] f; logic [3:0] g; } s_t;
+  logic [3:0] ar [0:3];
+  logic [3:0] b [0:2];
+  logic [3:0] c [0:2];
+  logic [7:0] v, p;
+  s_t s;
+  longint i0;
+  int k, j, m, n;
+  // The hold loop UPF retention writes: elements 1 and 2 held.
+  initial begin
+    ar[0] = 1; ar[1] = 2; ar[2] = 3; ar[3] = 4;
+    #1 for (i0 = 0; i0 <= 3; i0 = i0 + 1) if (i0 == 1 || i0 == 2) force ar[i0] = ar[i0];
+    $display("T|1 %0d %0d %0d %0d i0=%0d", ar[0], ar[1], ar[2], ar[3], i0);
+    i0 = 0;
+    #1 $display("T|2 %0d %0d %0d %0d", ar[0], ar[1], ar[2], ar[3]);
+    ar[0] = 9; ar[1] = 9; ar[2] = 9; ar[3] = 9;
+    #1 $display("T|3 %0d %0d %0d %0d", ar[0], ar[1], ar[2], ar[3]);
+    for (i0 = 0; i0 <= 3; i0 = i0 + 1) if (i0 == 1) release ar[i0];
+    #1 $display("T|4 %0d %0d %0d %0d", ar[0], ar[1], ar[2], ar[3]);
+    ar[1] = 7; ar[2] = 7;
+    #1 $display("T|5 %0d %0d %0d %0d", ar[0], ar[1], ar[2], ar[3]);
+  end
+  // An element, a bit, a part-select and a member bit, each held, then the index moves.
+  initial begin
+    b[0] = 1; b[1] = 2; b[2] = 4; v = 8'h01; p = 8'h12; s = 8'h20; k = 0; j = 0;
+    #10 force b[k] = b[k]; force v[k] = v[k]; force p[j +: 4] = p[j +: 4]; force s.f[k + 1] = s.f[k + 1];
+    #1 k = 2; j = 4;
+    #1 $display("T|6 %0d %0d %0d %h %h %h", b[0], b[1], b[2], v, p, s);
+    b[0] = 8; b[2] = 5; v = 8'h00; p = 8'hff; s = 8'h00;
+    #1 $display("T|7 %0d %0d %0d %h %h %h", b[0], b[1], b[2], v, p, s);
+    release b[k]; release v[k]; release p[j +: 4]; release s.f[k + 1];
+    #1 $display("T|8 %0d %0d %0d %h %h %h", b[0], b[1], b[2], v, p, s);
+    k = 0; j = 0;
+    release b[k]; release v[k]; release p[j +: 4]; release s.f[k + 1];
+    b[0] = 6; v = 8'h00; p = 8'hff; s = 8'h00;
+    #1 $display("T|9 %0d %0d %0d %h %h %h", b[0], b[1], b[2], v, p, s);
+  end
+  // Another element on the right: the force follows m.
+  initial begin
+    c[0] = 1; c[1] = 2; c[2] = 3; n = 0; m = 1;
+    #20 force c[n] = c[m];
+    #1 $display("T|10 %0d %0d %0d", c[0], c[1], c[2]);
+    m = 2;
+    #1 $display("T|11 %0d %0d %0d", c[0], c[1], c[2]);
+    c[2] = 7;
+    #1 $display("T|12 %0d %0d %0d", c[0], c[1], c[2]);
+    n = 1; c[1] = 5;
+    #1 $display("T|13 %0d %0d %0d", c[0], c[1], c[2]);
+    release c[0];
+    c[0] = 0;
+    #1 $display("T|14 %0d %0d %0d", c[0], c[1], c[2]);
+  end
+endmodule
+"#;
+    check(
+        SRC,
+        &[
+            "T|1 1 2 3 4 i0=4",
+            "T|2 1 2 3 4",
+            "T|3 9 2 3 9",
+            "T|4 9 2 3 9",
+            "T|5 9 7 3 9",
+            "T|6 1 2 4 01 12 20",
+            "T|7 1 2 5 01 f2 20",
+            "T|8 1 2 5 01 f2 20",
+            "T|9 6 2 5 00 ff 00",
+            "T|10 2 2 3",
+            "T|11 3 2 3",
+            "T|12 7 2 7",
+            "T|13 7 5 7",
+            "T|14 0 5 7",
+        ],
+    );
+}

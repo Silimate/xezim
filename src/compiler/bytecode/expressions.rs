@@ -1778,15 +1778,12 @@ impl<'a> BytecodeCompiler<'a> {
                         // injecting X into whatever it fed (a lane-expander's
                         // per-lane status flops all went X on the first
                         // multi-lane advance).
-                        let idx_reg =
-                            self.emit_packed_slot_index(self.packed_outer_dim(hier), idx_reg);
-                        let elem_w_reg = self.alloc_reg();
-                        self.emit(Insn::LoadConst(
-                            elem_w_reg,
-                            Box::new(Value::from_u64(elem_w as u64, 32)),
-                        ));
-                        let lo_reg = self.alloc_reg();
-                        self.emit(Insn::Mul(lo_reg, idx_reg, elem_w_reg));
+                        let lo_reg = self.emit_packed_elem_offset(
+                            self.packed_outer_dim(hier),
+                            index,
+                            idx_reg,
+                            elem_w,
+                        );
                         if let Some(id) = sig {
                             let dest = self.alloc_reg();
                             self.emit(Insn::LoadSignalRangeDyn(

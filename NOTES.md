@@ -18,8 +18,7 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   two-dimensional array (`aa[i][j].f = v`). The first member write to any
   element used to hide every element such a write had added from `num()`,
   `foreach`, `exists()` and `delete()`, in class, static and module-level
-  arrays; OpenTitan's `cip_base_scoreboard` writes its expected alerts this
-  way. An element that a write below it creates keeps its other members'
+  arrays. An element that a write below it creates keeps its other members'
   declared defaults.
 * A whole-struct write to an associative array whose integral key has an X
   or Z bit is ignored (§7.8.6), whether a copy, a pattern or a function

@@ -1,6 +1,6 @@
 //! §7.4.1, §7.2.1, §11.5.1: a function reads members of the elements of a
 //! formal declared as a packed array of a packed struct (`map[i].valid`),
-//! as the OCA efuse shadow-register block scans its range maps. The inliner
+//! as a shadow-register block scans its range maps. The inliner
 //! knew such a formal only as one register: the member read had no lowering,
 //! the body failed to inline, and every call went to the interpreter
 //! (`Expr_Call_impure`, or `Expr_MemberAccess` for the whole statement). The

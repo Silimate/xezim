@@ -76,7 +76,8 @@ use serde::ser::{SerializeSeq, Serializer};
 // §16.4: deferred reports retain their process and action scope.
 // §9.6.2: task frames and adopted forks retain their fork origins.
 // Downstream assertion counts and coverage state accompany upstream's scheduler state.
-const MAGIC: &[u8; 8] = b"XZCKPT\x00\x3b";
+// §9.4.3, §7.8: ClassLayout::coll_write_bits (saved with inst_templates).
+const MAGIC: &[u8; 8] = b"XZCKPT\x00\x3c";
 
 #[derive(Default)]
 struct Session {

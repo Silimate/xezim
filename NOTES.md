@@ -8,8 +8,130 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 ### Unreleased (Silimate fork)
 
+**Performance**
+
+* A call of a function whose formals, locals or result are declared with
+  a range other than `[N-1:0]` (`function [0:63] fanout; input [0:7] a;`)
+  is inlined into compiled code, with each select of those variables
+  rewritten from range labels to bit positions (§7.4.1, §11.5.1, §13.4).
+  Such calls ran on the AST interpreter.
+* In such a call a constant index, part-select bound or base that names
+  only parameters is folded at its own width and sign and written as its
+  bit position, so `f[P7 + 3'd1]` or `b[(3'd7 + 3'd4) : 3'd2]` no longer
+  sends the call to the interpreter (§11.5.1, §11.6.1). A constant that
+  does not fold that way, or falls outside the range, still does.
+* A bit-select or part-select read of an element of an unpacked array
+  whose elements are declared with an ascending range, or one that does
+  not start at 0 (`logic [0:7] q [4]; assign b = q[i][2];`), compiles to
+  bytecode (§7.4.1, §7.4.2, §11.5.1). It ran on the AST interpreter.
+* A continuous assignment or a procedural store through a bit-select or a
+  constant part-select of a vector declared with an ascending range
+  (`logic [0:63] v; assign v[0:7] = a;`), or into a whole element of an
+  unpacked array of such vectors (`assign q[2] = d;`), compiles to
+  bytecode (§7.4.1, §11.5.1). It ran on the AST interpreter, which on a
+  core whose vectors are all `[0:N]` was most of the run.
+* A blocking store through two or more selects into a packed local of two or
+  more dimensions, a function's formal or declared variable
+  (`b[x][y][z] = v`, `r[x][y] = lane`, `r[x][y][7:0] = v`, `r[x][y] ^= m`),
+  compiles; it sent the function, or the block, to the interpreter, so a
+  function that rearranges a state array bit by bit was interpreted at every
+  call (§7.4.1, §11.5.1). The store keeps the other bits as they are, z
+  included, and checks each index against its own dimension: one out of
+  range (a 64-bit index is not cut to 32 bits), negative, x or z writes
+  nothing (§7.4.6). A local declared signed as a whole, the function's
+  result variable (whose element selects are not yet sized by element), an
+  ascending or offset range, a run-time part-select base, a member of a
+  packed struct, and an index with a side effect are left to the
+  interpreter.
+
 **Correctness**
 
+* A bit, part or member store into a formal, local or result of an
+  inlined function leaves the vector's other bits as they are, z included
+  (§11.5.1, §6.3.1). It merged with a mask, `(y & keep) | (v << lo)`, in
+  which `z & 1` and `z | 0` are x, so `y[k] = d` on 8'bx0z00011 gave
+  x0x0001x, and a z in the stored value became x too. The splice now moves
+  bits with selects, concatenations and shifts. On a local wide enough
+  that its doubled copy passes 64 bits it keeps the mask merge when neither
+  side holds a z.
+* A run-time bit or part store into a 1-bit formal, local or result of an
+  inlined function writes its value (§11.5.1). The splice selected the
+  bits above the field, an empty range for a 1-bit vector, and the store
+  read 0.
+* A run-time index of 64 bits into a formal, local or result of an inlined
+  function selects by its whole value (§11.5.1, §13.4). A name in the
+  inlined body took the width of a module signal of that name before that
+  of the formal, so `v[k]` on `logic [0:7] v` with a `longint k` of
+  2^32 + 5, beside a 4-bit module `k`, read label 2; and a bit-select of a
+  register compared the index's low 32 bits with the width, so on
+  `logic [7:0] v` it read bit 5. Both read x now.
+* Under the JIT and the AOT build, a store extends a signed value narrower
+  than its target by the value's sign, as the interpreter does (§10.7,
+  §11.8.1). Nonblocking stores of a whole variable, a constant range and an
+  array element, and the element read `r <= m[i]` of a signed array,
+  zero-extended it: `v <= s` with a 2-bit `s` of -2 wrote 8'h02.
+* A nonblocking store into an array element extends a signed value whose
+  sign bit is x or z by that bit, as every other store does (§10.7):
+  `m[i] <= s` with `s` of 7'bx01101x filled the bits above it with 0.
+* A nonblocking store into a part of a vector or of an array element
+  (`t[13:6] <= s`, `m[1][j +: 8] <= s`) extends a signed value whose sign
+  bit is x or z by that bit too (§10.7); it filled the part with 0 above
+  the value, where the blocking store filled it with x.
+* A run-time index of a packed element (`pv[1][i]`, `um[k][1][i]`,
+  `st.a[1][i]`, `p3[1][i]`) that lies outside its own dimension reads x in
+  compiled code, and a narrow signed index keeps its sign (§11.5.1). The
+  offset summed the indices unchecked, so `pv[1][i]` with `i` -3 read a bit
+  of `pv[0]`, and `pv[1][s3]` with a 3-bit `s3` of -1 read bit 7. One index
+  that selects a whole element (`v[s]`, `st.m[s]`, and the blocking and
+  nonblocking stores `v[s] = d`, `v[s] <= d`) keeps its sign too: with a
+  3-bit `s` of -4, `v[s]` on `[4:1]` read and wrote element 4. An unsigned
+  index whose every value lies inside its dimension emits no check.
+* The operands of `+`, `-` and `*` take the expression's width in compiled
+  code even when the target is narrower (§11.4.2, §11.6.1), so an x bit
+  above the target's width makes the result x: `{a, b} + c` into one bit
+  with `a = 3'bx10` is x. It was cut to the target first and read 0.
+* A narrow signed run-time bit-select index keeps its sign in compiled
+  code (§11.5.1): `v[s]` with a 6-bit `s` of -29 reads x. It read bit 35.
+* A bit-select of an element of an unpacked array is an unsigned operand
+  (§11.8.1): `q[i] + q[i][3]` of `logic signed [15:0] q [4]` zero-extends
+  `q[i]`. It sign-extended it.
+* A constant bit-select index takes its own width and sign in compiled
+  code before it names a label (§11.5.1, §11.6.1): `v[-3]` on
+  `logic [-3:12] v` reads the left bit and `d[3'd6 + 3'd4]` reads `d[2]`,
+  while `d[3'sb111]` and `d[33'h1_0000_0002]` name no bit and read x. They
+  read x, `d[10]`, `d[7]` and `d[2]`.
+* A constant bit-select index with an x or z bit in a literal or parameter
+  operand (`d[PX]` with `PX = 4'bx`, `d[2'bz1]`, `d[PX + 4'd1]`, a package
+  parameter or a member of a structure parameter) reads x in compiled code
+  (§11.5.1). It read `d[0]`.
+* An inlined function's formal, local or result declared signed with a
+  range other than `[N-1:0]` (`logic signed [-2:5] z`) sign-extends in a
+  wider context (§6.8, §13.4). Its value was read unsigned.
+* A function whose `return` value selects a formal, local or result
+  declared with a range other than `[N-1:0]` is not inlined, so the
+  interpreter maps the label (§7.4.1, §13.4.1). Inlined, `return z[0]` of
+  `logic [0:7] z` read the bit at the other end.
+* The bounds of a constant part-select, and the width of an indexed one,
+  take their own width in every compiled store and read (§11.5.1, §11.6.1):
+  `v[3'd7:(3'd7 + 3'd2)]` is `v[7:1]`, and `v[1 +: (2'd3 + 2'd3)]` is two
+  bits wide. They were folded in 32 or 64 bits, so such a select read or
+  wrote other bits. An inner sum takes the width of the whole expression:
+  with a 3-bit parameter `P` of 5, `(P + P) / 1` is 10. On an element of an
+  unpacked array, a packed array of more than one dimension and a
+  function's local it was 2, and a constant part-select of a packed element
+  was sized in 32 bits. Indices, replication counts and cast sizes follow the
+  same rule. A signed parameter compares as signed in a width that also uses
+  `$bits`, and a signed member of a structure parameter keeps its sign
+  (§6.11.3, §11.8.1).
+* Nonblocking updates of one variable commit in the order they were
+  scheduled, whether compiled code or the interpreter scheduled them (§4.6,
+  §10.4.2). A store through a run-time slice of an ascending vector is
+  interpreted and committed after every compiled one, so
+  `a[i +: 4] <= v; a <= 5;` on `logic [0:31] a` kept the bits of `v`. A
+  part of a structure member followed by the whole structure did the same.
+* Under the JIT and the AOT build, a blocking store through a bit index past
+  32 bits writes nothing, as in the interpreter (§11.5.1). The index was cut
+  to 32 bits, so 2^32 + 1 wrote bit 1.
 * A bare immediate assertion in a compiled block counts in its instance's
   `assertion_instances` entry again (§16.14.3). Upstream's `AssertImm`
   lowering tallied only the summed `assertions` entry.
@@ -102,22 +224,6 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   variable (`logic signed [2:0] k = -1`) read and wrote element 7 of a
   function's packed local; an index out of range now selects nothing
   (§7.4.1, §11.5.1).
-
-**Performance**
-
-* A blocking store through two or more selects into a packed local of two or
-  more dimensions, a function's formal or declared variable
-  (`b[x][y][z] = v`, `r[x][y] = lane`, `r[x][y][7:0] = v`, `r[x][y] ^= m`),
-  compiles; it sent the function, or the block, to the interpreter, so a
-  function that rearranges a state array bit by bit was interpreted at every
-  call (§7.4.1, §11.5.1). The store keeps the other bits as they are, z
-  included, and checks each index against its own dimension: one out of
-  range (a 64-bit index is not cut to 32 bits), negative, x or z writes
-  nothing (§7.4.6). A local declared signed as a whole, the function's
-  result variable (whose element selects are not yet sized by element), an
-  ascending or offset range, a run-time part-select base, a member of a
-  packed struct, and an index with a side effect are left to the
-  interpreter.
 
 **Usability**
 

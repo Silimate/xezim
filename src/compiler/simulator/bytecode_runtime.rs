@@ -213,9 +213,13 @@ Insn::ReduceXor(d, s) => {
     $r[*d as usize] = $r[*s as usize].reduce_xor();
 }
 Insn::BitSelect(d, base, idx) => {
-    // §11.5.1: an x/z or negative index reads x.
+    // §11.5.1: an x/z or negative index reads x, and so does one past
+    // 32 bits, which `bit_select` cuts to its low 32 bits: the top
+    // 32-bit index lies outside every vector.
     $r[*d as usize] = match $r[*idx as usize].to_index() {
-        Some(i) if i >= 0 => $r[*base as usize].bit_select(i as usize),
+        Some(i) if i >= 0 => {
+            $r[*base as usize].bit_select(i.min(i64::from(u32::MAX)) as usize)
+        }
         _ => Value::new(1),
     };
 }
@@ -691,7 +695,7 @@ impl Simulator {
                         continue;
                     }
                     let w = high - low + 1;
-                    let val = vm_regs[*val_reg as usize].resize(w);
+                    let val = vm_regs[*val_reg as usize].resize_for_assign(w);
                     let existing = nba_out.iter().rposition(|n| n.signal_id == *sig_id);
                     if let Some(i) = existing {
                         // In-flight queue entry — merge into it.  Don't try
@@ -865,7 +869,8 @@ impl Simulator {
                         signal_name_to_id,
                     );
                     if let Some(eid) = id {
-                        let val = vm_regs[*val_reg as usize].resize(*width);
+                        // §10.7: a signed value whose sign bit is x or z extends by it.
+                        let val = vm_regs[*val_reg as usize].resize_for_assign(*width);
                         // §10.4.2 last-write-wins: see the NbaAssign arm.
                         if let Some(i) = if nba_dup {
                             nba_out.iter().rposition(|n| n.signal_id == eid)
@@ -1404,7 +1409,7 @@ impl Simulator {
                         continue;
                     }
                     let w = high - low + 1;
-                    let val = vm_regs[*val_reg as usize].resize(w);
+                    let val = vm_regs[*val_reg as usize].resize_for_assign(w);
                     let existing = nba_out.iter().rposition(|n| n.signal_id == *sig_id);
                     if let Some(i) = existing {
                         // In-place range patch (#1872 P2 item 5): no whole-wide
@@ -1506,7 +1511,7 @@ impl Simulator {
                             unsupported = true;
                             break;
                         }
-                        let val = vm_regs[*val_reg as usize].resize(*width);
+                        let val = vm_regs[*val_reg as usize].resize_for_assign(*width);
                         // §10.4.2 last-write-wins: see the NbaAssign arm.
                         if let Some(i) = if nba_dup {
                             nba_out.iter().rposition(|n| n.signal_id == eid)
@@ -3615,7 +3620,10 @@ impl Simulator {
                         pc += 1;
                         continue;
                     };
-                    let i = i as usize;
+                    // One past 32 bits too: `bit_select` cuts the index to
+                    // its low 32 bits, and the top 32-bit index lies
+                    // outside every vector.
+                    let i = i.min(i64::from(u32::MAX)) as usize;
                     match vm_bit_select(&self.vm_regs[base], i) {
                         Some((v, x)) => vm_store(&mut self.vm_regs[d], v, x, 1, false),
                         None => self.vm_regs[d] = self.vm_regs[base].bit_select(i),
@@ -4072,7 +4080,7 @@ impl Simulator {
                         if let Some(i) = self.nba_fast_index.get(sig_id) {
                             self.nba_fast[i].value = val;
                             self.nba_fast[i].mask = None;
-                        } else if self.signal_table[sig_id] != val {
+                        } else if self.signal_table[sig_id] != val || !self.nba_queue.is_empty() {
                             self.nba_fast_index.insert(sig_id, self.nba_fast.len());
                             self.nba_fast.push(NbaFast {
                                 block_index: 0,
@@ -4144,7 +4152,7 @@ impl Simulator {
                         continue;
                     }
                     let w = high - low + 1;
-                    let mut val = self.vm_regs[*val_reg as usize].resize(w);
+                    let mut val = self.vm_regs[*val_reg as usize].resize_for_assign(w);
                     let id = *sig_id;
                     if self.signal_two_state.get(id).copied().unwrap_or(false) && val.has_xz() {
                         val = val.to_two_state();
@@ -4240,7 +4248,7 @@ impl Simulator {
                             .shift_right(&Value::from_u64(below as u64, 32))
                             .resize(w)
                     } else {
-                        self.vm_regs[*val_reg as usize].resize(w)
+                        self.vm_regs[*val_reg as usize].resize_for_assign(w)
                     };
                     let id = *sig_id;
                     if self.signal_two_state.get(id).copied().unwrap_or(false) && val.has_xz() {
@@ -4925,7 +4933,7 @@ impl Simulator {
                         &self.array_first_id,
                         &self.signal_name_to_id,
                     ) {
-                        let val = self.vm_regs[*val_reg as usize].resize(*width);
+                        let val = self.vm_regs[*val_reg as usize].resize_for_assign(*width);
                         // §10.4.2 last-write-wins, THEN eval-time elision: an
                         // earlier NBA in this evaluation must be OVERWRITTEN,
                         // and the elision may only compare against the
@@ -5021,7 +5029,7 @@ impl Simulator {
                         let lo = self.vm_regs[*lo_reg as usize].to_u64().unwrap_or(0) as u32;
                         let (low, high) = if hi >= lo { (lo, hi) } else { (hi, lo) };
                         let w = high - low + 1;
-                        let val = self.vm_regs[*val_reg as usize].resize(w);
+                        let val = self.vm_regs[*val_reg as usize].resize_for_assign(w);
                         if is_packed_id(eid) {
                             // Issue #147: no signal_widths/table slot for an
                             // arena id (the indexing below would panic).

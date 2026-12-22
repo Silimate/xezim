@@ -515,7 +515,7 @@ impl<'a> BytecodeCompiler<'a> {
             let size = l.abs_diff(r) + 1;
             let ew = Self::formal_member_chain_width_of(&dims, j + 1);
             let dest = self.alloc_reg();
-            if let Some(label) = self.fold_const(index).and_then(|v| v.to_index()) {
+            if let Some(label) = self.fold_select_i64(index) {
                 let phys = Self::label_to_phys((l, r), label);
                 if phys < 0 || phys as u64 >= size {
                     // Out of range: x, or 0 for a 2-state struct (§7.4.6);
@@ -680,7 +680,7 @@ impl<'a> BytecodeCompiler<'a> {
             .iter()
             .map(|e| {
                 (!self.is_xz_literal(e))
-                    .then(|| self.eval_const_expr(e).map(|v| v as i64))
+                    .then(|| self.eval_const_self(e).map(i64::from))
                     .flatten()
             })
             .collect();
@@ -698,9 +698,9 @@ impl<'a> BytecodeCompiler<'a> {
         }
         let mut idx_regs = Vec::with_capacity(idx_exprs.len());
         for e in idx_exprs {
-            idx_regs.push(self.compile_expr(e, 0)?);
+            idx_regs.push((e, self.compile_expr(e, 0)?));
         }
-        let mut lo_reg = self.emit_packed_chain_offset(&dims, idx_regs)?;
+        let mut lo_reg = self.emit_packed_chain_offset(&dims, idx_regs, false)?;
         if field_offset != 0 {
             let off = self.alloc_reg();
             self.emit(Insn::LoadConst(
@@ -724,15 +724,8 @@ impl<'a> BytecodeCompiler<'a> {
         base_offset: u32,
         width: u32,
     ) -> Option<RegId> {
-        let index = self.compile_expr(index, 0)?;
-        let slot = self.emit_packed_slot_index(dim, index);
-        let stride_reg = self.alloc_reg();
-        self.emit(Insn::LoadConst(
-            stride_reg,
-            Box::new(Value::from_u64(stride as u64, 32)),
-        ));
-        let dynamic_offset = self.alloc_reg();
-        self.emit(Insn::Mul(dynamic_offset, slot, stride_reg));
+        let index_reg = self.compile_expr(index, 0)?;
+        let dynamic_offset = self.emit_packed_elem_offset(dim, index, index_reg, stride);
         let lo = if base_offset == 0 {
             dynamic_offset
         } else {
@@ -981,7 +974,7 @@ impl<'a> BytecodeCompiler<'a> {
             .iter()
             .map(|e| {
                 (!self.is_xz_literal(e))
-                    .then(|| self.fold_const(e).and_then(|v| v.to_i64()))
+                    .then(|| self.fold_select_i64(e))
                     .flatten()
             })
             .collect();
@@ -1025,7 +1018,8 @@ impl<'a> BytecodeCompiler<'a> {
                 self.emit(Insn::CmpBranch(kind, idx, constant, tmp, 0));
             }
         }
-        let offset = self.emit_packed_chain_offset(&dims, regs)?;
+        let idx = indices.iter().copied().zip(regs).collect();
+        let offset = self.emit_packed_chain_offset(&dims, idx, true)?;
         let selected = self.emit_dyn_slice(value, offset, width);
         self.emit(Insn::Move(dest, selected));
         let end = self.insns.len() as u32;
@@ -1155,6 +1149,84 @@ impl<'a> BytecodeCompiler<'a> {
             self.emit(Insn::Sub(out, k, idx_reg));
             out
         }
+    }
+
+    /// §7.4.1, §11.5.1: the run-time bit offset of the element that `index`
+    /// (compiled into `idx_reg`) selects in a packed vector whose outer
+    /// dimension is `dim` and whose elements are `elem_w` bits wide. Through
+    /// `emit_packed_chain_offset` a signed index keeps its sign and one
+    /// outside `dim` makes the offset x, so a read through it is x and a
+    /// write is discarded: `v[s]` with a 3-bit `s` of -4 on `[4:1]` read
+    /// element 4. Without a declared dimension, or for an index that
+    /// function cannot check, the slot of `emit_packed_slot_index`.
+    pub(super) fn emit_packed_elem_offset(
+        &mut self,
+        dim: Option<(i64, i64)>,
+        index: &Expression,
+        idx_reg: RegId,
+        elem_w: u32,
+    ) -> RegId {
+        if let Some(d) = dim
+            && let Some(off) = self.emit_packed_chain_offset(
+                &[d, (i64::from(elem_w) - 1, 0)],
+                vec![(index, idx_reg)],
+                false,
+            )
+        {
+            return off;
+        }
+        let slot = self.emit_packed_slot_index(dim, idx_reg);
+        let w = self.alloc_reg();
+        self.emit(Insn::LoadConst(
+            w,
+            Box::new(Value::from_u64(u64::from(elem_w), 32)),
+        ));
+        let lo = self.alloc_reg();
+        self.emit(Insn::Mul(lo, slot, w));
+        lo
+    }
+
+    /// §7.4.1, §11.5.1: `emit_packed_slot_index` for the label `index`
+    /// computes at run time into `idx`, done at the index's own width or 32
+    /// bits, whichever is wider, with the bound it subtracts sign-extended to
+    /// that width. A fixed 32-bit bound read a negative one under a 64-bit
+    /// index as 2^32 less (`logic [-10:-3] v; longint i; v[i]`). On a vector
+    /// with a negative label the difference is taken at 64 bits: at the
+    /// index's width a large unsigned index wrapped onto one of those labels
+    /// (`logic [-10:20] v; logic [31:0] k = 32'hffff_fff7; v[k]` set label
+    /// -9), and at 64 bits no narrower index does. The caller keeps off this
+    /// path an index wider than 64 bits, and an unsigned 64-bit one on such
+    /// a vector.
+    pub(super) fn emit_label_slot(
+        &mut self,
+        dim: (i64, i64),
+        index: &Expression,
+        idx: RegId,
+    ) -> RegId {
+        let iw = self.lrm_self_width(index);
+        let w = if dim.0.min(dim.1) < 0 { 64 } else { iw.max(32) };
+        let idx = if iw < w {
+            let wide = self.alloc_reg();
+            self.emit(Insn::MoveResize(wide, idx, w));
+            wide
+        } else {
+            idx
+        };
+        let (l, r) = dim;
+        if l >= r && r == 0 {
+            return idx;
+        }
+        // Descending: `i - R`; ascending: `R - i` (label `R` is bit 0).
+        let k = self.alloc_reg();
+        let bits = (r as u64) & (u64::MAX >> (64 - w.min(64)));
+        self.emit(Insn::LoadConst(k, Box::new(Value::from_u64(bits, w))));
+        let out = self.alloc_reg();
+        self.emit(if l >= r {
+            Insn::Sub(out, idx, k)
+        } else {
+            Insn::Sub(out, k, idx)
+        });
+        out
     }
 
     /// Bit offset `slot * ew + bit` of bit `bit` of the `ew`-bit element in
@@ -1455,11 +1527,21 @@ impl<'a> BytecodeCompiler<'a> {
     /// packed structure or union variable `var` holds, from its declared
     /// type. None when the declaration or the member cannot be resolved.
     pub(super) fn packed_member_signed(&self, var: &str, member: &str) -> Option<bool> {
-        use crate::ast::types::DataType as D;
         let decls = self.var_decl_types?;
-        let types = self.typedef_types?;
         let leaf_var = var.rsplit_once('.').map_or(var, |(_, leaf)| leaf);
-        let mut dt = decls.get(var).or_else(|| decls.get(leaf_var))?;
+        let dt = decls.get(var).or_else(|| decls.get(leaf_var))?;
+        self.decl_member_signed(dt, member)
+    }
+
+    /// `packed_member_signed` from the declared type `dt`.
+    pub(super) fn decl_member_signed(
+        &self,
+        dt: &crate::ast::types::DataType,
+        member: &str,
+    ) -> Option<bool> {
+        use crate::ast::types::DataType as D;
+        let types = self.typedef_types?;
+        let mut dt = dt;
         for segment in member.split('.') {
             let D::Struct(su) = crate::compiler::elaborate::resolve_typedef_chain(dt, types) else {
                 return None;

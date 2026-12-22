@@ -2261,13 +2261,13 @@ mod enabled {
                 st2(builder, pointer_type, regs, xz, *reg, nv, zero);
             }
             BlockingAssign(sig_id, val_reg, width) => {
-                let (v, x) = ld2(builder, pointer_type, regs, xz, *val_reg);
+                let (v, x) = store_planes(builder, pointer_type, regs, xz, reg_w, reg_s, *val_reg)?;
                 let id = builder.ins().iconst(types::I64, *sig_id as i64);
                 let w = builder.ins().iconst(types::I32, *width as i64);
                 builder.ins().call(store_4s_ref, &[sim_ptr, id, v, x, w]);
             }
             BlockingAssignRangeDyn(sig_id, hi_reg, lo_reg, val_reg) => {
-                let (v, x) = ld2(builder, pointer_type, regs, xz, *val_reg);
+                let (v, x) = store_planes(builder, pointer_type, regs, xz, reg_w, reg_s, *val_reg)?;
                 let id = builder.ins().iconst(types::I64, *sig_id as i64);
                 let (hi, hx) = ld2(builder, pointer_type, regs, xz, *hi_reg);
                 let (lo, lx) = ld2(builder, pointer_type, regs, xz, *lo_reg);
@@ -2288,7 +2288,7 @@ mod enabled {
             // Constant-bounds forms of the same stores: materialize the
             // bounds and share the dynamic bridges.
             BlockingAssignRange(sig_id, hi, lo, val_reg) => {
-                let (v, x) = ld2(builder, pointer_type, regs, xz, *val_reg);
+                let (v, x) = store_planes(builder, pointer_type, regs, xz, reg_w, reg_s, *val_reg)?;
                 let id = builder.ins().iconst(types::I64, *sig_id as i64);
                 let hi_v = builder.ins().iconst(types::I64, *hi as i64);
                 let lo_v = builder.ins().iconst(types::I64, *lo as i64);
@@ -2300,13 +2300,20 @@ mod enabled {
                 let (v, x) = ld2(builder, pointer_type, regs, xz, *val_reg);
                 let id = builder.ins().iconst(types::I64, *sig_id as i64);
                 let idx = dyn_bit_index_or_oob(builder, pointer_type, regs, xz, *idx_reg);
+                // §11.5.1: an index past 32 bits names no bit. The range
+                // bridge cuts its bounds to 32 bits, where 2^32 + 1 named
+                // bit 1, so hand it the top 32-bit index.
+                let top = builder.ins().iconst(types::I64, i64::from(u32::MAX));
+                let past = builder.ins().icmp(IntCC::UnsignedGreaterThan, idx, top);
+                let idx = builder.ins().select(past, top, idx);
                 // A 1-bit write at [idx:idx] — same semantics, same bridge.
                 builder
                     .ins()
                     .call(blk_range_ref, &[sim_ptr, id, idx, idx, v, x]);
             }
             NbaAssign(sig_id, val_reg, width) => {
-                let (nv, nx) = ld2(builder, pointer_type, regs, xz, *val_reg);
+                let (nv, nx) =
+                    store_planes(builder, pointer_type, regs, xz, reg_w, reg_s, *val_reg)?;
                 let nid = builder.ins().iconst(types::I64, *sig_id as i64);
                 let nw = builder.ins().iconst(types::I32, *width as i64);
                 builder.ins().call(nba_4s_ref, &[sim_ptr, nid, nv, nx, nw]);
@@ -2314,7 +2321,14 @@ mod enabled {
             // Fused LoadConst + NbaAssign: both planes are compile-time
             // constants. The gate rejected fill/real constants.
             NbaAssignConst(sig_id, k, width) => {
-                let (kv, kx) = k.raw_bits();
+                let (mut kv, mut kx) = k.raw_bits();
+                // §10.7: a signed constant extends by its sign, as
+                // `store_planes` extends a register.
+                if k.is_signed && (1..64).contains(&k.width) {
+                    let sh = 64 - k.width;
+                    kv = (((kv << sh) as i64) >> sh) as u64;
+                    kx = (((kx << sh) as i64) >> sh) as u64;
+                }
                 let vc = builder.ins().iconst(types::I64, kv as i64);
                 let xc = builder.ins().iconst(types::I64, kx as i64);
                 let id = builder.ins().iconst(types::I64, *sig_id as i64);
@@ -2332,7 +2346,8 @@ mod enabled {
                     return Err(());
                 };
                 let (iv, ix) = ld2(builder, pointer_type, regs, xz, *idx_reg);
-                let (vv, vx) = ld2(builder, pointer_type, regs, xz, *val_reg);
+                let (vv, vx) =
+                    store_planes(builder, pointer_type, regs, xz, reg_w, reg_s, *val_reg)?;
                 let nix = builder.ins().bnot(ix);
                 let eff = builder.ins().band(iv, nix);
                 let lo_c = builder.ins().iconst(types::I64, *lo);
@@ -2369,12 +2384,18 @@ mod enabled {
                     first_id,
                     lo,
                     hi,
+                    elem_w,
+                    elem_signed,
                     elem_two_state,
                     ..
                 } = arr.as_ref()
                 else {
                     return Err(());
                 };
+                // §10.7: a signed element narrower than the target extends
+                // by its sign, as `store_planes` extends a register.
+                let ew = sig_w.get(*first_id).copied().unwrap_or(*elem_w);
+                let esigned = *elem_signed;
                 let (iv, ix) = match raw_sig_loads(builder, pointer_type, inline_storage, *idx_sig)
                 {
                     Some(p) => p,
@@ -2414,6 +2435,14 @@ mod enabled {
                         (ev, builder.inst_results(excall)[0])
                     }
                 };
+                let (ev, ex) = if esigned {
+                    if ew == 0 {
+                        return Err(());
+                    }
+                    sext_planes(builder, ev, ex, ew)
+                } else {
+                    (ev, ex)
+                };
                 let zero = builder.ins().iconst(types::I64, 0);
                 let minus1 = builder.ins().iconst(types::I64, -1);
                 let inb_mask = builder.ins().select(inb, minus1, zero);
@@ -2431,7 +2460,7 @@ mod enabled {
                 builder.ins().call(nba_4s_ref, &[sim_ptr, dc, v, x, wc]);
             }
             NbaAssignRange(sig_id, hi, lo, val_reg) => {
-                let (v, x) = ld2(builder, pointer_type, regs, xz, *val_reg);
+                let (v, x) = store_planes(builder, pointer_type, regs, xz, reg_w, reg_s, *val_reg)?;
                 let id = builder.ins().iconst(types::I64, *sig_id as i64);
                 let hi_v = builder.ins().iconst(types::I64, *hi as i64);
                 let lo_v = builder.ins().iconst(types::I64, *lo as i64);
@@ -2440,7 +2469,7 @@ mod enabled {
                     .call(nba_range_ref, &[sim_ptr, id, hi_v, lo_v, v, x]);
             }
             NbaAssignRangeDyn(sig_id, hi_reg, lo_reg, val_reg) => {
-                let (v, x) = ld2(builder, pointer_type, regs, xz, *val_reg);
+                let (v, x) = store_planes(builder, pointer_type, regs, xz, reg_w, reg_s, *val_reg)?;
                 let id = builder.ins().iconst(types::I64, *sig_id as i64);
                 let (hi, hx) = ld2(builder, pointer_type, regs, xz, *hi_reg);
                 let (lo, lx) = ld2(builder, pointer_type, regs, xz, *lo_reg);
@@ -2897,7 +2926,8 @@ mod enabled {
                     return Err(());
                 };
                 let (iv, ix) = ld2(builder, pointer_type, regs, xz, *idx_reg);
-                let (vv, vx) = ld2(builder, pointer_type, regs, xz, *val_reg);
+                let (vv, vx) =
+                    store_planes(builder, pointer_type, regs, xz, reg_w, reg_s, *val_reg)?;
                 // Same index rules as the load.
                 let nix = builder.ins().bnot(ix);
                 let eff = builder.ins().band(iv, nix);
@@ -3293,6 +3323,32 @@ mod enabled {
 
     fn mask_of(w: u32) -> u64 {
         if w >= 64 { !0 } else { (1u64 << w) - 1 }
+    }
+
+    /// §10.7, §11.8.1: the planes of `r`, the value a store writes, with a
+    /// signed value sign-extended from its own width to 64 bits. A store
+    /// extends its value to the target's width by the value's own
+    /// signedness; a JIT register is zero-extended and the store bridges
+    /// take its low bits, so `v <= s` of a 2-bit `s` of -2 wrote 8'h02.
+    /// Err when a signed value's width is unknown.
+    #[allow(clippy::too_many_arguments)]
+    fn store_planes(
+        builder: &mut FunctionBuilder,
+        pointer_type: Type,
+        regs: &[StackSlot],
+        xz: &[StackSlot],
+        reg_w: &[u32],
+        reg_s: &[bool],
+        r: u16,
+    ) -> Result<(Value, Value), ()> {
+        let (v, x) = ld2(builder, pointer_type, regs, xz, r);
+        if !reg_s.get(r as usize).copied().unwrap_or(false) {
+            return Ok((v, x));
+        }
+        match reg_w.get(r as usize).copied().unwrap_or(0) {
+            0 => Err(()),
+            w => Ok(sext_planes(builder, v, x, w)),
+        }
     }
 
     /// Sign-extend both planes of a (v, x) pair from bit `w-1` to 64 bits.

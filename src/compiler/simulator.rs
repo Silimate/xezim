@@ -288,6 +288,11 @@ thread_local! {}
 // §11.8.1: retain unsigned conversions on signed bitwise results.
 // Downstream scheduling, coverage and collection behavior merged with the above.
 // IEEE 1364-2005 §6.2.1: Verilog declaration assignments come from --verilog-2005-initializers.
+// §7.4.1, §11.5.1: stores through selects of ascending-range vectors compile to bytecode.
+// §7.4.1, §11.5.1: selects of ascending-range array elements compile to bytecode.
+// §11.5.1: run-time packed element indices are sign-extended and bounds-checked.
+// §7.4.1, §13.4: functions selecting offset-range formals and locals inline into bytecode.
+// §11.5.1, §6.3.1: select stores into locals keep their other bits.
 // §7.4.1, §11.5.1: stores through two or more selects into packed locals compile to bytecode.
 const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_31e8;
 
@@ -729,6 +734,11 @@ macro_rules! write_sig {
 // §7.4.2, §10.3.2: continuous assignments retain the storage of nested struct array members.
 // §11.4.9: a constant reduction in a select or replication count folds to its result.
 // Downstream scheduling, coverage and collection behavior merged with the above.
+// §7.4.1, §11.5.1: stores through selects of ascending-range vectors compile to bytecode.
+// §7.4.1, §11.5.1: selects of ascending-range array elements compile to bytecode.
+// §11.5.1: run-time packed element indices are sign-extended and bounds-checked.
+// §7.4.1, §13.4: functions selecting offset-range formals and locals inline into bytecode.
+// §11.5.1, §6.3.1: select stores into locals keep their other bits.
 // §7.4.1, §11.5.1: stores through two or more selects into packed locals compile to bytecode.
 const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMB138";
 
@@ -3009,11 +3019,15 @@ pub struct Simulator {
     edge_parallel_work: Vec<usize>,
     edge_sequential_work: Vec<usize>,
     nba_queue: Vec<NbaEntry>,
+    /// §4.6 b): for each entry of `nba_queue`, how many entries of `nba_fast`
+    /// were scheduled before it (`queue_slow_nba`). `apply_nba` commits the
+    /// two queues in that order.
+    nba_queue_after: Vec<u32>,
     /// §4.6 b): signals with a nonblocking update waiting in `nba_queue`
     /// this NBA window, among its first `nba_queue_noted` entries. A later
     /// whole-signal or element nonblocking update to one of them queues
-    /// behind it instead of taking `nba_fast`, which commits first
-    /// (`nba_behind_queued_partial`). Cleared when the window commits.
+    /// behind it instead of taking `nba_fast` (`nba_behind_queued_partial`).
+    /// Cleared when the window commits.
     nba_queued_partial_ids: HashSet<usize>,
     nba_queue_noted: usize,
     /// §15.5.2 `->> e` nonblocking event triggers: fired when the NBA region

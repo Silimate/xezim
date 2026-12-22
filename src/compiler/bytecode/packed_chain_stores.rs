@@ -334,13 +334,13 @@ impl<'a> BytecodeCompiler<'a> {
             }) {
                 return Some(true);
             }
-            let mut regs = Vec::with_capacity(k);
+            let mut regs: Vec<(&Expression, RegId)> = Vec::with_capacity(k);
             let mut guards = Vec::new();
             for (e, &(left, right)) in c.indices.iter().zip(&c.dims) {
                 if let Some(v) = self.chain_const(e) {
                     let r = self.alloc_reg();
                     self.emit(Insn::LoadConst(r, Box::new(Value::from_u64(v as u64, 64))));
-                    regs.push(r);
+                    regs.push((*e, r));
                     continue;
                 }
                 let Some(reg) = self.compile_expr(e, 0) else {
@@ -364,9 +364,10 @@ impl<'a> BytecodeCompiler<'a> {
                     guards.push(self.insns.len());
                     self.emit(Insn::CmpBranch(kind, idx, constant, tmp, 0));
                 }
-                regs.push(reg);
+                regs.push((*e, reg));
             }
-            let Some(mut off) = self.emit_packed_chain_offset(&c.dims, regs) else {
+            // The guards above branch around an index outside its dimension.
+            let Some(mut off) = self.emit_packed_chain_offset(&c.dims, regs, true) else {
                 self.bail("local_chain_offset");
                 return Some(false);
             };

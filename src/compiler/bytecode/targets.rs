@@ -180,7 +180,7 @@ impl<'a> BytecodeCompiler<'a> {
             if elem_w == 0 {
                 return None;
             }
-            if let Some(k) = self.fold_const_i64(index) {
+            if let Some(k) = self.fold_select_i64(index) {
                 let lsb = Self::packed_elem_lsb(Some(dims[level]), k, elem_w);
                 if lsb < 0 {
                     return None;
@@ -271,12 +271,11 @@ impl<'a> BytecodeCompiler<'a> {
                 }
                 RangeKind::IndexedUp | RangeKind::IndexedDown => {
                     let w = self
-                        .fold_const(right)
-                        .and_then(|v| v.to_u64())
-                        .filter(|&w| w > 0 && w <= count as u64)?;
+                        .fold_select_i64(right)
+                        .filter(|&w| w > 0 && w <= count)? as u64;
                     // On an ascending dimension `+:` runs down the slots.
                     let up = (*kind == RangeKind::IndexedUp) != Self::dim_is_ascending(Some(dim));
-                    if let Some(b) = self.fold_const_i64(left) {
+                    if let Some(b) = self.fold_select_i64(left) {
                         let first = Self::label_to_phys(dim, b);
                         let low = if up { first } else { first - (w as i64 - 1) };
                         let high = low.checked_add(w as i64 - 1)?;
@@ -373,8 +372,8 @@ impl<'a> BytecodeCompiler<'a> {
     }
 
     /// Bounds implied by an unsigned width or a constant-count loop.
-    fn packed_index_bounds(&mut self, expr: &Expression) -> Option<(i64, i64)> {
-        if let Some(index) = self.fold_const_i64(expr) {
+    pub(super) fn packed_index_bounds(&mut self, expr: &Expression) -> Option<(i64, i64)> {
+        if let Some(index) = self.fold_select_i64(expr) {
             return Some((index, index));
         }
         if let ExprKind::Ident(h) = &expr.kind
@@ -729,6 +728,168 @@ impl<'a> BytecodeCompiler<'a> {
                     || self.class_shadow_names.contains(name)))
     }
 
+    /// §7.4.6: `arr[i]` on a one-dimensional unpacked array names a whole
+    /// element. The element's packed range, ascending or not, labels bits
+    /// the store does not select, so it needs no label mapping.
+    fn is_unpacked_element_target(&self, lhs: &Expression) -> bool {
+        let ExprKind::Index { expr, .. } = &lhs.kind else {
+            return false;
+        };
+        matches!(&expr.kind, ExprKind::Ident(h)
+            if self.lookup_array_name(h).is_some()
+                && !self.is_multi_dim_array(h)
+                && self.arrays_2d_entry(h).is_none())
+    }
+
+    /// §7.4.1, §11.5.1: a store through a bit-select or a constant
+    /// part-select of a plain vector declared with an ascending range
+    /// (`logic [0:63] v; v[0:7] = …`, `v[i] <= …`). Its labels count from
+    /// the most significant bit: label `l` of `[L:R]` is physical bit
+    /// `R - l`. The store arms below only rebase descending labels, so this
+    /// maps the labels here and emits the physical store. `None` when the
+    /// target is anything else (a descending vector, an array element, a
+    /// multidimensional packed vector, a local) or a part-select with a
+    /// bound or base that does not fold; those keep their existing paths.
+    fn compile_ascending_select_store(
+        &mut self,
+        lhs: &Expression,
+        val_reg: RegId,
+        nba: bool,
+    ) -> Option<bool> {
+        let (ExprKind::Index { expr, .. } | ExprKind::RangeSelect { expr, .. }) = &lhs.kind else {
+            return None;
+        };
+        let ExprKind::Ident(h) = &expr.kind else {
+            return None;
+        };
+        if self.frame_bound_target(lhs)
+            || self.packed_elem_width_of(h).is_some()
+            || self.lookup_array_name(h).is_some()
+            || self.is_assoc_target(h)
+            || self.collection_store_denied(h)
+            || self.signal_is_string_name(h)
+        {
+            return None;
+        }
+        let &[dim] = self.packed_full_dims_of(h)? else {
+            return None;
+        };
+        let (l, r) = dim;
+        let id = self.lookup_signal_id(h)?;
+        let sig_w = i64::from(self.signal_widths[id]);
+        if l >= r || r - l + 1 != sig_w {
+            return None;
+        }
+        // Physical `(high, low)` of a constant select: both labels map, and
+        // the higher label is the lower bit.
+        let phys = |a: i64, b: i64| {
+            let (pa, pb) = (Self::label_to_phys(dim, a), Self::label_to_phys(dim, b));
+            (pa.max(pb), pa.min(pb))
+        };
+        // §11.5.1: an x or z index or bound writes nothing.
+        let xz = |e: &Expression| self.is_xz_literal(e);
+        // A constant label at its self-determined width and sign (§11.6.1).
+        // One that folds but lies 2^62 or more from 0 is outside any vector.
+        let label = |e: &Expression| {
+            self.fold_self_index(e)
+                .map(|c| i64::try_from(c).ok().filter(|c| c.unsigned_abs() < 1 << 62))
+        };
+        let (hi, lo) = match &lhs.kind {
+            ExprKind::Index { index, .. } if xz(index) => return Some(true),
+            ExprKind::RangeSelect { left, right, .. } if xz(left) || xz(right) => {
+                return Some(true);
+            }
+            ExprKind::Index { index, .. } => match label(index) {
+                Some(Some(c)) => phys(c, c),
+                Some(None) => return Some(true),
+                None => {
+                    // A run-time index: `R - i` (`emit_label_slot`). A
+                    // label outside `[L:R]` or an x index lands outside the
+                    // vector, and the bit store writes nothing (§11.5.1). An
+                    // index `emit_label_slot` cannot map exactly keeps the
+                    // interpreter's store.
+                    if !self.label_slot_fits(dim, index) {
+                        return None;
+                    }
+                    let Some(idx) = self.compile_expr(index, 0) else {
+                        return Some(false);
+                    };
+                    let bit = self.emit_label_slot(dim, index, idx);
+                    self.emit(if nba {
+                        Insn::NbaAssignBitDyn(as_sig_id(id), bit, val_reg)
+                    } else {
+                        Insn::BlockingAssignBitDyn(as_sig_id(id), bit, val_reg)
+                    });
+                    return Some(true);
+                }
+            },
+            ExprKind::RangeSelect {
+                left, right, kind, ..
+            } => match kind {
+                RangeKind::Constant => phys(label(left)??, label(right)??),
+                RangeKind::IndexedUp | RangeKind::IndexedDown => {
+                    let w = label(right)?.filter(|&w| w > 0)?;
+                    let c = label(left)??;
+                    if *kind == RangeKind::IndexedUp {
+                        phys(c, c + w - 1)
+                    } else {
+                        phys(c - w + 1, c)
+                    }
+                }
+            },
+            _ => return None,
+        };
+        // §11.5.1: only the bits inside the vector are written, from the
+        // value's corresponding bits; a select wholly outside writes nothing.
+        if hi < 0
+            || lo >= sig_w
+            || ((lo < 0 || hi >= sig_w) && crate::compiler::simulator::oob_select_whole())
+        {
+            return Some(true);
+        }
+        let val_reg = if lo < 0 {
+            // The value is extended to the select's width before its low
+            // bits are dropped, so a narrower signed value fills the bits
+            // that land inside with its sign (§10.7, §11.5.1). Only the
+            // bits up to the vector's top are kept.
+            let ext_w = u32::try_from(hi.min(sig_w - 1) - lo + 1)
+                .ok()
+                .filter(|&w| w <= 1 << 16)?;
+            let ext = self.alloc_reg();
+            self.emit(Insn::MoveResize(ext, val_reg, ext_w));
+            let shifted = self.alloc_reg();
+            let amt = self.alloc_reg();
+            self.emit(Insn::LoadConst(
+                amt,
+                Box::new(Value::from_u64((-lo) as u64, 32)),
+            ));
+            self.emit(Insn::Shr(shifted, ext, amt));
+            shifted
+        } else {
+            val_reg
+        };
+        let (hi, lo) = (hi.min(sig_w - 1) as u32, lo.max(0) as u32);
+        if nba {
+            self.emit(Insn::NbaAssignRange(as_sig_id(id), hi, lo, val_reg));
+        } else {
+            let resized = self.alloc_reg();
+            self.emit(Insn::Move(resized, val_reg));
+            self.emit(Insn::Resize(resized, hi - lo + 1));
+            self.emit(Insn::BlockingAssignRange(as_sig_id(id), hi, lo, resized));
+        }
+        Some(true)
+    }
+
+    /// Whether `emit_label_slot` maps the run-time label `index` of a store
+    /// exactly: an index of 64 bits or fewer, signed when it is 64 bits wide
+    /// and the vector has a negative label.
+    fn label_slot_fits(&mut self, dim: (i64, i64), index: &Expression) -> bool {
+        match self.lrm_self_width(index) {
+            64 => dim.0.min(dim.1) >= 0 || self.expr_signedness(index) == Some(true),
+            w => w < 64,
+        }
+    }
+
     pub(super) fn compile_nba_target(
         &mut self,
         lhs: &Expression,
@@ -740,6 +901,9 @@ impl<'a> BytecodeCompiler<'a> {
             return false;
         }
         let val_reg = self.two_state_select_value(lhs, val_reg);
+        if let Some(done) = self.compile_ascending_select_store(lhs, val_reg, true) {
+            return done;
+        }
         match &lhs.kind {
             ExprKind::Ident(hier) => {
                 if let Some(id) = self.lookup_signal_id(hier) {
@@ -769,7 +933,8 @@ impl<'a> BytecodeCompiler<'a> {
             ExprKind::Index { expr, index } => {
                 // §7.4.1/§11.5.1: ascending or element-of-collection bases
                 // need label mapping the stores below do not emit — AST only.
-                if self.sel_base_needs_ast(expr) {
+                // A whole element of an unpacked array needs none.
+                if self.sel_base_needs_ast(expr) && !self.is_unpacked_element_target(lhs) {
                     self.bail("nba_sel_base_maps");
                     return false;
                 }
@@ -805,14 +970,8 @@ impl<'a> BytecodeCompiler<'a> {
                                 // Normalize the index to a 0-based, LSB-first
                                 // slot using the DECLARED outer range.
                                 let dim = self.packed_outer_dim(hier);
-                                let idx_reg = self.emit_packed_slot_index(dim, idx_reg);
-                                let elem_w_reg = self.alloc_reg();
-                                self.emit(Insn::LoadConst(
-                                    elem_w_reg,
-                                    Box::new(Value::from_u64(elem_w as u64, 32)),
-                                ));
-                                let lo_reg = self.alloc_reg();
-                                self.emit(Insn::Mul(lo_reg, idx_reg, elem_w_reg));
+                                let lo_reg =
+                                    self.emit_packed_elem_offset(dim, index, idx_reg, elem_w);
                                 let em1_reg = self.alloc_reg();
                                 self.emit(Insn::LoadConst(
                                     em1_reg,
@@ -939,7 +1098,7 @@ impl<'a> BytecodeCompiler<'a> {
                                 }
                             }
                             RangeKind::IndexedUp | RangeKind::IndexedDown => {
-                                let width = match self.eval_const_expr(right) {
+                                let width = match self.eval_const_self(right) {
                                     Some(w) if w > 0 => w,
                                     _ => {
                                         self.bail("nba_range_width_nonconst");
@@ -1012,7 +1171,7 @@ impl<'a> BytecodeCompiler<'a> {
                             }
                         }
                         RangeKind::IndexedUp | RangeKind::IndexedDown => {
-                            let width = match self.eval_const_expr(right) {
+                            let width = match self.eval_const_self(right) {
                                 Some(w) if w > 0 => w,
                                 _ => {
                                     self.bail("nba_range_width_nonconst");
@@ -1089,8 +1248,8 @@ impl<'a> BytecodeCompiler<'a> {
                                     RangeKind::IndexedUp | RangeKind::IndexedDown => {
                                         let base = self.compile_expr(left, 0);
                                         let w = self
-                                            .fold_const(right)
-                                            .and_then(|v| v.to_u64())
+                                            .fold_select_i64(right)
+                                            .and_then(|w| u64::try_from(w).ok())
                                             .filter(|&w| w > 0);
                                         match (base, w) {
                                             (Some(b), Some(w)) => {
@@ -1378,15 +1537,15 @@ impl<'a> BytecodeCompiler<'a> {
 
     /// §11.5.1/§11.5.2 bit or part-select STORE into a register-backed
     /// integral local — `v[6:4] = c[3:1]`, `cur[b*8 +: 8] = d`, `x[i] = b` —
-    /// as a mask splice on the register: `x = (x & ~(m << lo)) | ((v & m) << lo)`.
-    /// 4-state exact: the constant mask passes untouched bits through and
-    /// lands x/z of `v` as x/z. None when `lhs` is not such a store (the
-    /// caller's other paths decide); Some(false) on a compile failure.
+    /// as a splice on the register that keeps every other bit as it is, z
+    /// included (see `emit_const_splice` and `emit_dynamic_splice`). None
+    /// when `lhs` is not such a store (the caller's other paths decide);
+    /// Some(false) on a compile failure.
     ///
     /// Only locals whose declared range is `[N-1:0]` qualify (`LocalKind::Int`
-    /// records exactly those), so an index is a bit offset. A constant select
-    /// writes exactly its in-range bits; a dynamic one needs an unsigned
-    /// index, and one with an x/z bit writes nothing.
+    /// records exactly those), so an index is a bit offset. A select writes
+    /// exactly its in-range bits, and one with an x/z bit in its index
+    /// writes nothing.
     fn compile_local_select_store(&mut self, lhs: &Expression, val_reg: RegId) -> Option<bool> {
         // (base ident, lsb expression or constant range, field width)
         enum Sel<'e> {
@@ -1426,12 +1585,12 @@ impl<'a> BytecodeCompiler<'a> {
         }
         // (constant lsb, or dynamic lsb register) and the field width.
         let (lo_const, lo_expr, fw): (Option<i64>, Option<&Expression>, i64) = match sel {
-            Sel::Bit(ix) => match self.fold_const_i64(ix) {
+            Sel::Bit(ix) => match self.fold_select_i64(ix) {
                 Some(c) => (Some(c), None, 1),
                 None => (None, Some(ix), 1),
             },
             Sel::Range(RangeKind::Constant, l, r) => {
-                let (Some(l), Some(r)) = (self.fold_const_i64(l), self.fold_const_i64(r)) else {
+                let (Some(l), Some(r)) = (self.fold_select_i64(l), self.fold_select_i64(r)) else {
                     return None;
                 };
                 if l < r {
@@ -1441,8 +1600,8 @@ impl<'a> BytecodeCompiler<'a> {
                 (Some(r), None, l - r + 1)
             }
             Sel::Range(kind, b, w) => {
-                let w = self.fold_const_i64(w).filter(|&w| w > 0)?;
-                match (kind, self.fold_const_i64(b)) {
+                let w = self.fold_select_i64(w).filter(|&w| w > 0)?;
+                match (kind, self.fold_select_i64(b)) {
                     (RangeKind::IndexedUp, Some(c)) => (Some(c), None, w),
                     (RangeKind::IndexedDown, Some(c)) => (Some(c - w + 1), None, w),
                     (RangeKind::IndexedUp, None) => (None, Some(b), w),
@@ -1455,13 +1614,6 @@ impl<'a> BytecodeCompiler<'a> {
             return None;
         }
         let fw = fw as u32;
-        let ones = |w: u32| -> Value {
-            if w >= 64 {
-                Value::from_u64(u64::MAX, 64)
-            } else {
-                Value::from_u64((1u64 << w) - 1, w)
-            }
-        };
         match (lo_const, lo_expr) {
             (Some(lo), _) => {
                 // Clip the field to the local's bits: below 0 drops the
@@ -1477,14 +1629,6 @@ impl<'a> BytecodeCompiler<'a> {
                 }
                 let fw = fw.min(yw as i64 - lo) as u32;
                 let lo = lo as u32;
-                let mut keep = Value::ones(yw);
-                for b in lo..lo + fw {
-                    keep.set_bit(b as usize, xezim_core::value::LogicBit::Zero);
-                }
-                let keep_reg = self.alloc_reg();
-                self.emit(Insn::LoadConst(keep_reg, Box::new(keep)));
-                let cleared = self.alloc_reg();
-                self.emit(Insn::BitAnd(cleared, yreg, keep_reg));
                 let vex = self.alloc_reg();
                 self.emit(Insn::Move(vex, val_reg));
                 if vshift > 0 {
@@ -1498,17 +1642,7 @@ impl<'a> BytecodeCompiler<'a> {
                 }
                 self.emit(Insn::Resize(vex, fw));
                 self.emit(Insn::ClearSigned(vex));
-                self.emit(Insn::Resize(vex, yw));
-                let merged = self.alloc_reg();
-                if lo > 0 {
-                    let k = self.alloc_reg();
-                    self.emit(Insn::LoadConst(k, Box::new(Value::from_u64(lo as u64, 32))));
-                    let vsh = self.alloc_reg();
-                    self.emit(Insn::Shl(vsh, vex, k));
-                    self.emit(Insn::BitOr(merged, cleared, vsh));
-                } else {
-                    self.emit(Insn::BitOr(merged, cleared, vex));
-                }
+                let merged = self.emit_const_splice(yreg, yw, lo, fw, vex);
                 self.emit(Insn::Move(yreg, merged));
                 self.emit(Insn::Resize(yreg, yw));
                 self.emit_local_fit(yreg);
@@ -1523,47 +1657,35 @@ impl<'a> BytecodeCompiler<'a> {
                 let Some(lo_reg) = self.compile_expr(ix, 0) else {
                     return Some(false);
                 };
-                // §11.5.1: an unknown or out-of-range bit index writes
-                // nothing. Test the full signed value before shifting. A
-                // narrow -1 can otherwise address a valid positive bit, and
-                // a wide positive index can wrap when converted to a shift.
+                // §11.5.1: an unknown index, or one at or past the local's
+                // width, writes nothing. Test the full value before
+                // shifting: a narrow -1 can otherwise address a valid
+                // positive bit, and a wide positive index can wrap when
+                // converted to a shift.
                 let known = self.alloc_reg();
+                let limit = self.alloc_reg();
+                let mut limit_val = Value::from_u64(u64::from(yw), 64);
+                limit_val.is_signed = signed;
+                self.emit(Insn::LoadConst(limit, Box::new(limit_val)));
+                self.emit(Insn::Lt(known, lo_reg, limit));
                 if signed {
                     let zero = self.alloc_reg();
-                    let limit = self.alloc_reg();
                     let mut zero_val = Value::from_u64(0, 64);
-                    let mut limit_val = Value::from_u64(u64::from(yw), 64);
                     zero_val.is_signed = true;
-                    limit_val.is_signed = true;
                     self.emit(Insn::LoadConst(zero, Box::new(zero_val)));
-                    self.emit(Insn::LoadConst(limit, Box::new(limit_val)));
-                    let below_end = self.alloc_reg();
-                    self.emit(Insn::Geq(known, lo_reg, zero));
-                    self.emit(Insn::Lt(below_end, lo_reg, limit));
-                    self.emit(Insn::BitAnd(known, known, below_end));
-                } else {
-                    self.emit(Insn::Eq(known, lo_reg, lo_reg));
+                    let not_below = self.alloc_reg();
+                    self.emit(Insn::Geq(not_below, lo_reg, zero));
+                    self.emit(Insn::BitAnd(known, known, not_below));
                 }
                 let skip = self.insns.len();
                 self.emit(Insn::BranchIfFalse(known, 0));
-                let mask_reg = self.alloc_reg();
-                self.emit(Insn::LoadConst(mask_reg, Box::new(ones(fw).resize(yw))));
-                let shifted = self.alloc_reg();
-                self.emit(Insn::Shl(shifted, mask_reg, lo_reg));
-                let inv = self.alloc_reg();
-                self.emit(Insn::BitNot(inv, shifted));
-                let cleared = self.alloc_reg();
-                self.emit(Insn::BitAnd(cleared, yreg, inv));
                 let vex = self.alloc_reg();
                 self.emit(Insn::Move(vex, val_reg));
                 self.emit(Insn::Resize(vex, fw));
                 self.emit(Insn::ClearSigned(vex));
-                self.emit(Insn::Resize(vex, yw));
-                let vsh = self.alloc_reg();
-                self.emit(Insn::Shl(vsh, vex, lo_reg));
-                let merged = self.alloc_reg();
-                self.emit(Insn::BitOr(merged, cleared, vsh));
-                self.emit(Insn::Move(yreg, merged));
+                // The field starts at `lo`, inside the local; only the bits
+                // up to `yw - 1` are written.
+                self.emit_dynamic_splice(yreg, yw, (lo_reg, None), 0, fw, vex);
                 self.emit(Insn::Resize(yreg, yw));
                 self.emit_local_fit(yreg);
                 let end = self.insns.len() as u32;
@@ -1572,6 +1694,245 @@ impl<'a> BytecodeCompiler<'a> {
             }
             (None, None) => None,
         }
+    }
+
+    /// §11.5.1, §6.3.1: `y` (`yw` bits in `yreg`) with its bits
+    /// `[lo +: fw]` replaced by `vex`, an unsigned `fw`-bit register, and
+    /// every other bit kept as it is: `{y[yw-1:lo+fw], vex, y[lo-1:0]}`.
+    /// A mask merge `(y & keep) | (v << lo)` turns each z of `y` into x,
+    /// since `z & 1` and `z | 0` are x; selects and concatenations move
+    /// bits without changing them. `lo + fw` is at most `yw`.
+    pub(super) fn emit_const_splice(
+        &mut self,
+        yreg: RegId,
+        yw: u32,
+        lo: u32,
+        fw: u32,
+        vex: RegId,
+    ) -> RegId {
+        let mut parts = Vec::with_capacity(3);
+        if lo + fw < yw {
+            let hi = self.alloc_reg();
+            self.emit(Insn::RangeSelectConst(hi, yreg, yw - 1, lo + fw));
+            parts.push(hi);
+        }
+        let field = self.alloc_reg();
+        self.emit(Insn::MoveResize(field, vex, fw));
+        parts.push(field);
+        if lo > 0 {
+            let low = self.alloc_reg();
+            self.emit(Insn::RangeSelectConst(low, yreg, lo - 1, 0));
+            parts.push(low);
+        }
+        if parts.len() == 1 {
+            return field;
+        }
+        let out = self.alloc_reg();
+        self.emit(Insn::Concat(out, Box::new(parts)));
+        out
+    }
+
+    /// §11.5.1, §6.3.1: write `vex`, an unsigned `fw`-bit register, into
+    /// the local `yreg` of `yw` bits from a known run-time bit `b` up,
+    /// leaving every other bit as it is, z included; only the field's bits
+    /// inside `[yw-1:0]` are written. `shifts` is `(up, down)`: `up` holds
+    /// `b + pad_lo` (`b` is at least `-pad_lo` and below `yw`), and `down`,
+    /// for a `b` that may be negative, holds `-b` as an unsigned 64-bit
+    /// count (see `compile_local_signed_part_store`).
+    ///
+    /// The splice rotates `{0, y, 0}` (`pad_lo` zeros below `y`, `fw - 1`
+    /// above) right by `b + pad_lo`, so the field is its low `fw` bits,
+    /// replaces them, and rotates back: concatenations, shifts and constant
+    /// selects, which move bits without changing them. Each rotation
+    /// shifts a doubled copy. When that copy is wider than 64 bits the
+    /// splice would leave a 64-bit register, so the block keeps the mask
+    /// merge (`(y & ~(m << b)) | (v << b)`) for a `y` and `vex` with no z,
+    /// the case it is exact for, and rotates only otherwise; a 2-state
+    /// local holds no z and always takes the merge.
+    fn emit_dynamic_splice(
+        &mut self,
+        yreg: RegId,
+        yw: u32,
+        (up, down): (RegId, Option<RegId>),
+        pad_lo: u32,
+        fw: u32,
+        vex: RegId,
+    ) {
+        let two_state = matches!(
+            self.local_kinds.get(&yreg),
+            Some(LocalKind::Int {
+                two_state: true,
+                ..
+            })
+        );
+        let rot_w = pad_lo + yw + (fw - 1);
+        if !two_state && 2 * rot_w <= 64 {
+            let out = self.emit_rotated_splice(yreg, yw, up, pad_lo, fw, vex);
+            self.emit(Insn::Move(yreg, out));
+            return;
+        }
+        let mut jump_end = None;
+        if !two_state {
+            // z-free `y` and `vex`: each equals itself ANDed with ones,
+            // which turns only a z bit into x.
+            let mut no_z = None;
+            for (r, w) in [(yreg, yw), (vex, fw)] {
+                let ones = self.alloc_reg();
+                self.emit(Insn::LoadConst(ones, Box::new(Value::ones(w))));
+                let anded = self.alloc_reg();
+                self.emit(Insn::BitAnd(anded, r, ones));
+                let same = self.alloc_reg();
+                self.emit(Insn::CaseEq(same, anded, r));
+                no_z = Some(match no_z {
+                    None => same,
+                    Some(prev) => {
+                        let both = self.alloc_reg();
+                        self.emit(Insn::BitAnd(both, prev, same));
+                        both
+                    }
+                });
+            }
+            let no_z = no_z.expect("two operands");
+            let to_slow = self.insns.len();
+            self.emit(Insn::BranchIfFalse(no_z, 0));
+            self.emit_mask_merge(yreg, yw, (up, down), pad_lo, fw, vex);
+            jump_end = Some(self.insns.len());
+            self.emit(Insn::Jump(0));
+            let slow = self.insns.len() as u32;
+            self.insns[to_slow] = Insn::BranchIfFalse(no_z, slow);
+            let out = self.emit_rotated_splice(yreg, yw, up, pad_lo, fw, vex);
+            self.emit(Insn::Move(yreg, out));
+        } else {
+            self.emit_mask_merge(yreg, yw, (up, down), pad_lo, fw, vex);
+        }
+        if let Some(j) = jump_end {
+            let end = self.insns.len() as u32;
+            self.insns[j] = Insn::Jump(end);
+        }
+    }
+
+    /// The splice of `emit_dynamic_splice` by rotation; returns the new
+    /// value of `y`, `yw` bits.
+    fn emit_rotated_splice(
+        &mut self,
+        yreg: RegId,
+        yw: u32,
+        pos: RegId,
+        pad_lo: u32,
+        fw: u32,
+        vex: RegId,
+    ) -> RegId {
+        let pad_hi = fw - 1;
+        let w = pad_lo + yw + pad_hi;
+        let zeros = |c: &mut Self, n: u32| {
+            let z = c.alloc_reg();
+            c.emit(Insn::LoadConst(z, Box::new(Value::from_u64(0, n))));
+            z
+        };
+        let mut padded = Vec::with_capacity(3);
+        if pad_hi > 0 {
+            padded.push(zeros(self, pad_hi));
+        }
+        padded.push(yreg);
+        if pad_lo > 0 {
+            padded.push(zeros(self, pad_lo));
+        }
+        let ext = if padded.len() == 1 {
+            yreg
+        } else {
+            let r = self.alloc_reg();
+            self.emit(Insn::Concat(r, Box::new(padded)));
+            r
+        };
+        // Rotate right by `pos`: the low `w` bits of `{ext, ext} >> pos`.
+        let twice = self.alloc_reg();
+        self.emit(Insn::Concat(twice, Box::new(vec![ext, ext])));
+        let shifted = self.alloc_reg();
+        self.emit(Insn::Shr(shifted, twice, pos));
+        let field = self.alloc_reg();
+        self.emit(Insn::MoveResize(field, vex, fw));
+        // A field as wide as the rotated vector (a 1-bit local) is all of it.
+        let placed = if w > fw {
+            let upper = self.alloc_reg();
+            self.emit(Insn::RangeSelectConst(upper, shifted, w - 1, fw));
+            let placed = self.alloc_reg();
+            self.emit(Insn::Concat(placed, Box::new(vec![upper, field])));
+            placed
+        } else {
+            field
+        };
+        // Rotate left by `pos`: the high `w` bits of `{placed, placed} << pos`.
+        let twice2 = self.alloc_reg();
+        self.emit(Insn::Concat(twice2, Box::new(vec![placed, placed])));
+        let back = self.alloc_reg();
+        self.emit(Insn::Shl(back, twice2, pos));
+        let out = self.alloc_reg();
+        self.emit(Insn::RangeSelectConst(
+            out,
+            back,
+            w + pad_lo + yw - 1,
+            w + pad_lo,
+        ));
+        out
+    }
+
+    /// The splice of `emit_dynamic_splice` as a mask merge, exact when
+    /// neither `y` nor `vex` holds a z: the field and the value are placed
+    /// by `<< up` (`b + pad_lo`, with `pad_lo` 0 here) and, for a `b` that
+    /// may be negative, also by `>> down`; for each sign of `b` one of the
+    /// two counts is past every width and contributes nothing.
+    fn emit_mask_merge(
+        &mut self,
+        yreg: RegId,
+        yw: u32,
+        (up, down): (RegId, Option<RegId>),
+        pad_lo: u32,
+        fw: u32,
+        vex: RegId,
+    ) {
+        // `up` counts from the low pad; the merge counts from bit 0.
+        let up = if pad_lo > 0 {
+            let k = self.alloc_reg();
+            self.emit(Insn::LoadConst(
+                k,
+                Box::new(Value::from_u64(u64::from(pad_lo), 64)),
+            ));
+            let r = self.alloc_reg();
+            self.emit(Insn::Sub(r, up, k));
+            self.emit(Insn::Resize(r, 64));
+            self.emit(Insn::ClearSigned(r));
+            r
+        } else {
+            up
+        };
+        let ones = if fw >= 64 {
+            Value::from_u64(u64::MAX, 64)
+        } else {
+            Value::from_u64((1u64 << fw) - 1, fw)
+        };
+        let mask = self.alloc_reg();
+        self.emit(Insn::LoadConst(mask, Box::new(ones.resize(yw))));
+        let wide = self.alloc_reg();
+        self.emit(Insn::MoveResize(wide, vex, yw));
+        let (mut field, mut placed) = (self.alloc_reg(), self.alloc_reg());
+        self.emit(Insn::Shl(field, mask, up));
+        self.emit(Insn::Shl(placed, wide, up));
+        if let Some(down) = down {
+            let (m_down, v_down) = (self.alloc_reg(), self.alloc_reg());
+            self.emit(Insn::Shr(m_down, mask, down));
+            self.emit(Insn::Shr(v_down, wide, down));
+            let (f, p) = (self.alloc_reg(), self.alloc_reg());
+            self.emit(Insn::BitOr(f, field, m_down));
+            self.emit(Insn::BitOr(p, placed, v_down));
+            (field, placed) = (f, p);
+        }
+        let inv = self.alloc_reg();
+        self.emit(Insn::BitNot(inv, field));
+        let cleared = self.alloc_reg();
+        self.emit(Insn::BitAnd(cleared, yreg, inv));
+        let merged = self.alloc_reg();
+        self.emit(Insn::BitOr(merged, cleared, placed));
+        self.emit(Insn::Move(yreg, merged));
     }
 
     /// §7.5, §7.10: a blocking store of an element of a design-scope dynamic
@@ -1715,12 +2076,9 @@ impl<'a> BytecodeCompiler<'a> {
     /// run-time base `b` (`tmp[(i*8)+:8]` with `int i`). §11.5.1: the bits of
     /// the field inside the local are written and the rest dropped, which a
     /// negative base still overlaps (`y[-4 +: 8]` writes `y[3:0]` from the
-    /// value's high nibble); an x/z base writes nothing. Branch-free: the
-    /// field is placed both by `<< b` and by `>> -b`, and for each sign one of
-    /// the two shift amounts, read as an unsigned 64-bit count, is past every
-    /// width and contributes nothing (for `b == 0` both place it the same).
-    /// Only bases of at most 32 bits, so neither count can wrap to a small
-    /// shift.
+    /// value's high nibble); an x/z base, or one whose field misses the
+    /// local, writes nothing. Only bases of at most 32 bits, so the 64-bit
+    /// counts formed from one cannot wrap to a small shift.
     fn compile_local_signed_part_store(
         &mut self,
         ix: &Expression,
@@ -1735,49 +2093,44 @@ impl<'a> BytecodeCompiler<'a> {
         let Some(b) = self.compile_expr(ix, 0) else {
             return Some(false);
         };
-        let ones = |w: u32| -> Value {
-            if w >= 64 {
-                Value::from_u64(u64::MAX, 64)
-            } else {
-                Value::from_u64((1u64 << w) - 1, w)
-            }
+        let signed64 = |v: i64| {
+            let mut c = Value::from_u64(v as u64, 64);
+            c.is_signed = true;
+            Box::new(c)
         };
-        let known = self.alloc_reg();
-        self.emit(Insn::Eq(known, b, b));
+        let b64 = self.alloc_reg();
+        self.emit(Insn::MoveResize(b64, b, 64));
+        // The field `[b +: fw]` overlaps `[yw-1:0]` when
+        // `-(fw - 1) <= b < yw`; an x/z `b` fails both tests.
+        let pad = fw - 1;
+        let (lo_c, hi_c) = (self.alloc_reg(), self.alloc_reg());
+        self.emit(Insn::LoadConst(lo_c, signed64(-i64::from(pad))));
+        self.emit(Insn::LoadConst(hi_c, signed64(i64::from(yw))));
+        let (from, below, known) = (self.alloc_reg(), self.alloc_reg(), self.alloc_reg());
+        self.emit(Insn::Geq(from, b64, lo_c));
+        self.emit(Insn::Lt(below, b64, hi_c));
+        self.emit(Insn::BitAnd(known, from, below));
         let skip = self.insns.len();
         self.emit(Insn::BranchIfFalse(known, 0));
-        // Both counts as unsigned 64-bit patterns: `up = b`, `down = -b`.
+        // Both counts as unsigned 64-bit patterns: `up = b + pad`, at least
+        // 0, and `down = -b`.
+        let pad_c = self.alloc_reg();
+        self.emit(Insn::LoadConst(pad_c, signed64(i64::from(pad))));
         let up = self.alloc_reg();
-        self.emit(Insn::MoveResize(up, b, 64));
+        self.emit(Insn::Add(up, b64, pad_c));
+        self.emit(Insn::Resize(up, 64));
+        self.emit(Insn::ClearSigned(up));
         let zero = self.alloc_reg();
         self.emit(Insn::LoadConst(zero, Box::new(Value::from_u64(0, 64))));
         let down = self.alloc_reg();
-        self.emit(Insn::Sub(down, zero, up));
+        self.emit(Insn::Sub(down, zero, b64));
         self.emit(Insn::Resize(down, 64));
         self.emit(Insn::ClearSigned(down));
-        self.emit(Insn::ClearSigned(up));
-        let mask = self.alloc_reg();
-        self.emit(Insn::LoadConst(mask, Box::new(ones(fw).resize(yw))));
         let vex = self.alloc_reg();
         self.emit(Insn::Move(vex, val_reg));
         self.emit(Insn::Resize(vex, fw));
         self.emit(Insn::ClearSigned(vex));
-        self.emit(Insn::Resize(vex, yw));
-        let (m_up, m_down, field) = (self.alloc_reg(), self.alloc_reg(), self.alloc_reg());
-        self.emit(Insn::Shl(m_up, mask, up));
-        self.emit(Insn::Shr(m_down, mask, down));
-        self.emit(Insn::BitOr(field, m_up, m_down));
-        let (v_up, v_down, placed) = (self.alloc_reg(), self.alloc_reg(), self.alloc_reg());
-        self.emit(Insn::Shl(v_up, vex, up));
-        self.emit(Insn::Shr(v_down, vex, down));
-        self.emit(Insn::BitOr(placed, v_up, v_down));
-        let inv = self.alloc_reg();
-        self.emit(Insn::BitNot(inv, field));
-        let cleared = self.alloc_reg();
-        self.emit(Insn::BitAnd(cleared, yreg, inv));
-        let merged = self.alloc_reg();
-        self.emit(Insn::BitOr(merged, cleared, placed));
-        self.emit(Insn::Move(yreg, merged));
+        self.emit_dynamic_splice(yreg, yw, (up, Some(down)), pad, fw, vex);
         self.emit(Insn::Resize(yreg, yw));
         self.emit_local_fit(yreg);
         let end = self.insns.len() as u32;
@@ -1937,9 +2290,14 @@ impl<'a> BytecodeCompiler<'a> {
             }
         }
         // §7.4.1/§11.5.1: ascending or element-of-collection select bases
-        // need label mapping the stores below do not emit — AST only.
+        // need label mapping the stores below do not emit — AST only, unless
+        // the base is a plain ascending vector whose labels map here, or the
+        // store writes a whole element of an unpacked array.
         if let ExprKind::Index { expr, .. } | ExprKind::RangeSelect { expr, .. } = &lhs.kind {
-            if self.sel_base_needs_ast(expr) {
+            if self.sel_base_needs_ast(expr) && !self.is_unpacked_element_target(lhs) {
+                if let Some(done) = self.compile_ascending_select_store(lhs, val_reg, false) {
+                    return done;
+                }
                 self.bail("blocking_sel_base_maps");
                 return false;
             }
@@ -2004,8 +2362,8 @@ impl<'a> BytecodeCompiler<'a> {
             if let ExprKind::Ident(h) = &expr.kind {
                 if h.root.is_none() && h.path.len() == 1 && h.path[0].selects.is_empty() {
                     if let Some(&bank) = self.local_array_regs.get(&h.path[0].name.name) {
-                        if let Some(iv) = self.fold_const(index).and_then(|v| v.to_u64()) {
-                            let slot = (iv as i64) - bank.lo;
+                        if let Some(iv) = self.fold_select_i64(index) {
+                            let slot = iv - bank.lo;
                             if slot < 0 || slot as usize >= bank.len {
                                 self.bail("local_array_oob");
                                 return false;
@@ -2070,26 +2428,8 @@ impl<'a> BytecodeCompiler<'a> {
                     self.emit(Insn::DropXz(vex));
                 }
                 self.emit(Insn::ClearSigned(vex));
-                self.emit(Insn::Resize(vex, fields_w));
-                let sh = self.alloc_reg();
-                self.emit(Insn::LoadConst(
-                    sh,
-                    Box::new(Value::from_u64(off as u64, 32)),
-                ));
-                let vsh = self.alloc_reg();
-                self.emit(Insn::Shl(vsh, vex, sh));
-                let mut mask = Value::from_u64(0, fields_w);
-                for b in 0..mw {
-                    mask.set_bit((off + b) as usize, xezim_core::value::LogicBit::One);
-                }
-                let mreg = self.alloc_reg();
-                self.emit(Insn::LoadConst(mreg, Box::new(mask)));
-                let inv = self.alloc_reg();
-                self.emit(Insn::BitNot(inv, mreg));
-                let cleared = self.alloc_reg();
-                self.emit(Insn::BitAnd(cleared, slot, inv));
-                let merged = self.alloc_reg();
-                self.emit(Insn::BitOr(merged, cleared, vsh));
+                // The other members keep their bits, z included.
+                let merged = self.emit_const_splice(slot, fields_w, off, mw, vex);
                 self.emit(Insn::Move(slot, merged));
                 self.emit(Insn::Resize(slot, fields_w));
                 self.emit_local_fit(slot);
@@ -2100,9 +2440,9 @@ impl<'a> BytecodeCompiler<'a> {
             // §13.4.1 `fname.member = …`: a write to a member of the
             // function's own RETURN VARIABLE, which an inlined body holds
             // in a register rather than a signal — so neither the signal
-            // splice above nor the array path applies. Mask-splice the
-            // member's static bit range into that register:
-            //   r = (r & ~(mask << off)) | ((v & mask) << off)
+            // splice above nor the array path applies. Splice the member's
+            // static bit range into that register, `{r[hi], v, r[lo]}`
+            // (`emit_const_splice`), so the other members keep their bits.
             // The layout is registered per function at compile start
             // ("fn ret:<name>"), since the return variable is not a signal
             // and nothing else records one for it.
@@ -2115,33 +2455,16 @@ impl<'a> BytecodeCompiler<'a> {
                 && f.width > 0
                 && rw > 0
             {
-                let (off, mw) = (f.offset, f.width);
                 let fields_w = rw;
-                // value & mask, widened, shifted into place
+                if f.offset >= fields_w {
+                    return true;
+                }
+                let (off, mw) = (f.offset, f.width.min(fields_w - f.offset));
                 let vex = self.alloc_reg();
                 self.emit(Insn::Move(vex, val_reg));
                 self.emit(Insn::Resize(vex, mw));
-                self.emit(Insn::Resize(vex, fields_w));
-                let sh = self.alloc_reg();
-                self.emit(Insn::LoadConst(
-                    sh,
-                    Box::new(Value::from_u64(off as u64, 32)),
-                ));
-                let vsh = self.alloc_reg();
-                self.emit(Insn::Shl(vsh, vex, sh));
-                // clear the destination window
-                let mut mask = Value::from_u64(0, fields_w);
-                for b in 0..mw {
-                    mask.set_bit((off + b) as usize, xezim_core::value::LogicBit::One);
-                }
-                let mreg = self.alloc_reg();
-                self.emit(Insn::LoadConst(mreg, Box::new(mask)));
-                let inv = self.alloc_reg();
-                self.emit(Insn::BitNot(inv, mreg));
-                let cleared = self.alloc_reg();
-                self.emit(Insn::BitAnd(cleared, slot, inv));
-                let merged = self.alloc_reg();
-                self.emit(Insn::BitOr(merged, cleared, vsh));
+                self.emit(Insn::ClearSigned(vex));
+                let merged = self.emit_const_splice(slot, fields_w, off, mw, vex);
                 self.emit(Insn::Move(slot, merged));
                 self.emit(Insn::Resize(slot, fields_w));
                 return true;
@@ -2366,14 +2689,8 @@ impl<'a> BytecodeCompiler<'a> {
                                 // lo = slot * elem_w, where `slot` normalizes
                                 // the index against the DECLARED outer range.
                                 let dim = self.packed_outer_dim(hier);
-                                let idx_reg = self.emit_packed_slot_index(dim, idx_reg);
-                                let elem_w_reg = self.alloc_reg();
-                                self.emit(Insn::LoadConst(
-                                    elem_w_reg,
-                                    Box::new(Value::from_u64(elem_w as u64, 32)),
-                                ));
-                                let lo_reg = self.alloc_reg();
-                                self.emit(Insn::Mul(lo_reg, idx_reg, elem_w_reg));
+                                let lo_reg =
+                                    self.emit_packed_elem_offset(dim, index, idx_reg, elem_w);
                                 // hi = lo + elem_w - 1
                                 let em1_reg = self.alloc_reg();
                                 self.emit(Insn::LoadConst(
@@ -2509,7 +2826,7 @@ impl<'a> BytecodeCompiler<'a> {
                                 }
                             }
                             RangeKind::IndexedUp | RangeKind::IndexedDown => {
-                                let width = match self.eval_const_expr(right) {
+                                let width = match self.eval_const_self(right) {
                                     Some(w) if w > 0 => w,
                                     _ => {
                                         self.bail("blocking_range_width_nonconst");
@@ -2523,8 +2840,7 @@ impl<'a> BytecodeCompiler<'a> {
                                 // the read arm): a ranged store instead of a
                                 // register-computed one.
                                 if self.packed_elem_width_of(hier).filter(|&w| w > 1).is_none() {
-                                    if let Some(c) = self.fold_const(left).and_then(|v| v.to_i64())
-                                    {
+                                    if let Some(c) = self.fold_select_i64(left) {
                                         let (mut l, mut r) = if *kind == RangeKind::IndexedUp {
                                             (c + width as i64 - 1, c)
                                         } else {
@@ -2636,7 +2952,7 @@ impl<'a> BytecodeCompiler<'a> {
                             }
                         }
                         RangeKind::IndexedUp | RangeKind::IndexedDown => {
-                            let width = match self.eval_const_expr(right) {
+                            let width = match self.eval_const_self(right) {
                                 Some(w) if w > 0 => w,
                                 _ => {
                                     self.bail("blocking_range_width_nonconst");
@@ -2697,7 +3013,7 @@ impl<'a> BytecodeCompiler<'a> {
                             .zip(self.eval_const_bound(right))
                             .filter(|(l, r)| l >= r),
                         RangeKind::IndexedUp | RangeKind::IndexedDown => {
-                            let w = self.eval_const_expr(right).filter(|&w| w > 0);
+                            let w = self.eval_const_self(right).filter(|&w| w > 0);
                             self.eval_const_bound(left).zip(w).map(|(b, w)| {
                                 if *kind == RangeKind::IndexedUp {
                                     (b + w as i64 - 1, b)
@@ -2746,7 +3062,7 @@ impl<'a> BytecodeCompiler<'a> {
                                         _ => None,
                                     }
                                 } else {
-                                    match self.eval_const_expr(right) {
+                                    match self.eval_const_self(right) {
                                         Some(width) if width > 0 => {
                                             match self.compile_expr(left, 0) {
                                                 Some(base) if width == 1 => Some((base, base)),

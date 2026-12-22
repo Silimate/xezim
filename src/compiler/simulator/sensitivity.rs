@@ -3006,7 +3006,30 @@ impl Simulator {
                     return None;
                 }
                 let id = self.resolve_ident_id(hier, scope_hint)?;
-                let bit = Self::try_const_u64(index)?;
+                // §11.5.1, §11.6.1: the index is taken at its own width and
+                // sign, which `try_const_u64` does not apply: `3'sb111` is
+                // -1, not 7, and `33'h1_0000_0002` is no bit of a 32-bit
+                // offset. Only a literal of 32 bits or fewer whose value
+                // fits its size and, when signed, is not negative is read
+                // here (a genvar's value is a signed one); the compiled
+                // select folds any other.
+                let mut lit = &**index;
+                while let ExprKind::Paren(inner) = &lit.kind {
+                    lit = inner;
+                }
+                let (size, signed) = match &lit.kind {
+                    ExprKind::Number(NumberLiteral::Integer { signed, size, .. })
+                        if size.is_none_or(|s| (1..=32).contains(&s)) =>
+                    {
+                        (size.unwrap_or(32), *signed)
+                    }
+                    _ => return None,
+                };
+                let bit = Self::try_const_u64(lit)?;
+                if bit >> (size - u32::from(signed)) != 0 {
+                    return None;
+                }
+                let bit = bit as i64;
                 // §7.4.1: `bit` is a DECLARED index but `BitRef` addresses a
                 // PHYSICAL bit. A descending `logic [3:1] w` keeps declared
                 // bit 1 at offset 0. An ascending `logic [0:N] v` mirrors:
@@ -3047,11 +3070,11 @@ impl Simulator {
                             .copied()
                     });
                 let phys = match dim {
-                    Some((l, r)) if l < r => r - bit as i64,
-                    Some((l, r)) => bit as i64 - l.min(r),
-                    None => bit as i64,
+                    Some((l, r)) if l < r => r - bit,
+                    Some((l, r)) => bit - l.min(r),
+                    None => bit,
                 };
-                if phys >= 0 && (phys as u32) < self.signal_widths[id] {
+                if (0..i64::from(self.signal_widths[id])).contains(&phys) {
                     Some(BitRef {
                         sig_id: id as u32,
                         bit: phys as u32,

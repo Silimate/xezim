@@ -31,6 +31,9 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   same rule. A signed parameter compares as signed in a width that also uses
   `$bits`, and a signed member of a structure parameter keeps its sign
   (§6.11.3, §11.8.1).
+* Under the JIT and the AOT build, a blocking store through a bit index past
+  32 bits writes nothing, as in the interpreter (§11.5.1). The index was cut
+  to 32 bits, so 2^32 + 1 wrote bit 1.
 * A bare immediate assertion in a compiled block counts in its instance's
   `assertion_instances` entry again (§16.14.3). Upstream's `AssertImm`
   lowering tallied only the summed `assertions` entry.

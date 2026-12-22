@@ -10,8 +10,10 @@
 //! added before or after it. Keys new and old, integer and string (with
 //! brackets, dots or empty), nested and negative; class, static, module-level
 //! and local arrays. Also: §12.7.3 `foreach` variables over dimensions keyed
-//! by an unpacked struct, and nested loops over rows of static collections.
-//! The `T|` lines are Verilator 5.046's.
+//! by an unpacked struct, local to their loop, and nested loops over rows of
+//! static collections, whose row index is evaluated once; module arrays named
+//! like a struct-keyed static; keys that calls return. The `T|` lines are
+//! Verilator 5.046's but where a test says otherwise.
 
 use xezim::simulate;
 
@@ -902,5 +904,253 @@ fn nested_loops_over_rows_of_static_collections() {
     assert_eq!(
         t_lines(STATIC_NESTED_ROW_LOOPS_DESIGN),
         STATIC_NESTED_ROW_LOOPS_EXPECTED
+    );
+}
+
+// §12.7.3: a loop variable is local to its loop. One named like a local, a
+// formal, a property or a module variable, over a class, static or
+// queue-valued array, leaves that variable as it was, through a nested loop
+// of the same name, an early `return` and a recursive call in the body.
+const FOREACH_SAME_NAME_DESIGN: &str = r#"
+module top;
+  typedef struct { int a; byte b; } uk_t;
+  function automatic uk_t mk(int a, int b); uk_t t; t.a = a; t.b = b; return t; endfunction
+  class C;
+    int cp [uk_t];
+    int cn [uk_t][int];
+    int cq [uk_t][$];
+    static int sp [uk_t];
+    static int sn [uk_t][int];
+    uk_t k;
+    function void fill();
+      uk_t t;
+      t = mk(3, 1);
+      cp[t] = 1; cn[t][7] = 1; cq[t].push_back(1); sp[t] = 1; sn[t][7] = 1;
+    endfunction
+    // a formal
+    function int arg(uk_t k);
+      int n = 0;
+      foreach (cp[k]) n++;
+      foreach (cn[k, j]) n++;
+      foreach (cq[k, j]) n++;
+      foreach (sp[k]) n++;
+      foreach (sn[k, j]) n++;
+      return k.a * 100 + k.b * 10 + n;
+    endfunction
+    // a local
+    function int loc();
+      uk_t k;
+      int n = 0;
+      k.a = 42; k.b = 9;
+      foreach (cp[k]) n++;
+      foreach (cq[k, j]) n++;
+      foreach (sn[k, j]) n++;
+      return k.a * 100 + k.b * 10 + n;
+    endfunction
+    // a property
+    function int prp();
+      int n = 0;
+      k.a = 42; k.b = 9;
+      foreach (cn[k, j]) n++;
+      foreach (sp[k]) n++;
+      return k.a * 100 + k.b * 10 + n + peek();
+    endfunction
+    function int peek(); return k.a * 10000; endfunction
+    // a property read from a method called in the body
+    function int prp_body();
+      int n = 0;
+      k.a = 7; k.b = 1;
+      foreach (cp[k]) n += peek();
+      return n;
+    endfunction
+    // a nested loop rebinding the same name
+    function int nst();
+      int n = 0;
+      cp[mk(5, 2)] = 1;
+      foreach (cp[k]) begin
+        foreach (sp[k]) n += k.a;
+        n += k.a * 10 + k.b;
+      end
+      return n;
+    endfunction
+    // an early return, and a recursive call inside the loop
+    function int early();
+      foreach (cp[k]) if (k.b == 2) return k.a;
+      return -1;
+    endfunction
+    function int rec(int d);
+      int n = 0;
+      if (d == 0) return 0;
+      foreach (cp[k]) begin
+        n += k.a;
+        n += rec(d - 1);
+        n += k.b;
+      end
+      return n;
+    endfunction
+  endclass
+  uk_t k;
+  int n;
+  C c;
+  initial begin
+    c = new;
+    c.fill();
+    $display("T|1 %0d %0d %0d", c.arg(mk(42, 9)), c.loc(), c.prp());
+    $display("T|2 %0d", c.prp_body());
+    // a module variable
+    k.a = 42; k.b = 9; n = 0;
+    foreach (c.cn[k, j]) n++;
+    foreach (C::sp[k]) n++;
+    foreach (c.cq[k, j]) n++;
+    $display("T|3 %0d", k.a * 100 + k.b * 10 + n);
+    $display("T|4 %0d", c.nst());
+    $display("T|5 %0d %0d %0d %0d", c.early(), c.rec(1), c.rec(2), c.rec(3));
+    $finish;
+  end
+endmodule
+"#;
+
+const FOREACH_SAME_NAME_EXPECTED: &[&str] = &[
+    "T|1 4295 4293 424292",
+    "T|2 70000",
+    "T|3 4293",
+    "T|4 89",
+    "T|5 5 11 33 77",
+];
+
+#[test]
+fn struct_key_loop_variables_leave_same_named_variables_alone() {
+    assert_eq!(
+        t_lines(FOREACH_SAME_NAME_DESIGN),
+        FOREACH_SAME_NAME_EXPECTED
+    );
+}
+
+// §8.9, §6.20: a module array named like a class static keyed by an
+// unpacked struct keeps its own key type and shape.
+const STATIC_NAMED_MODULE_ARRAY_DESIGN: &str = r#"
+module top;
+  typedef struct { int a; byte b; } uk_t;
+  class S;
+    static int mi [uk_t];
+    static int mj [uk_t][uk_t];
+    static int ms [uk_t];
+  endclass
+  int mi [int];
+  int mj [int][int];
+  int ms [string];
+  int s;
+  string t;
+  initial begin
+    mi[4] = 1; mi[2] = 2;
+    s = 0;
+    foreach (mi[k]) s = s * 10 + k;
+    $display("T|1 %0d %0d %0d %0d", s, mi.num(), mi[2], mi.exists(4));
+    mj[4][1] = 1; mj[2][3] = 2;
+    s = 0;
+    foreach (mj[k, j]) s = s * 100 + k * 10 + j;
+    $display("T|2 %0d %0d %0d %0d", s, mj.num(), mj[2][3], mj[4].num());
+    ms["x"] = 1; ms["ab"] = 2;
+    t = "";
+    foreach (ms[k]) t = {t, k, ";"};
+    $display("T|3 %s %0d %0d", t, ms.num(), ms["ab"]);
+    $finish;
+  end
+endmodule
+"#;
+
+const STATIC_NAMED_MODULE_ARRAY_EXPECTED: &[&str] =
+    &["T|1 24 2 2 1", "T|2 2341 2 2 1", "T|3 ab;x; 2 2"];
+
+#[test]
+fn module_arrays_named_like_struct_keyed_statics_keep_their_keys() {
+    assert_eq!(
+        t_lines(STATIC_NAMED_MODULE_ARRAY_DESIGN),
+        STATIC_NAMED_MODULE_ARRAY_EXPECTED
+    );
+}
+
+// §7.8.5, §7.4.5: a key a call returns, as the outer key, the inner key or
+// both, names the element it keys, before any write made the row.
+const CALL_KEYED_ROWS_DESIGN: &str = r#"
+module top;
+  typedef struct { int a; byte b; } uk_t;
+  function automatic uk_t mk(int a, int b); uk_t t; t.a = a; t.b = b; return t; endfunction
+  int g [uk_t][uk_t];
+  int h [uk_t][uk_t];
+  int w [uk_t][uk_t];
+  uk_t p, q;
+  initial begin
+    // both keys calls
+    g[mk(1, 1)][mk(2, 2)] = 5;
+    g[mk(1, 1)][mk(0, 2)] = 6;
+    $display("T|1 %0d %0d %0d %0d", g.num(), g[mk(1, 1)].num(), g[mk(1, 1)][mk(2, 2)], g[mk(1, 1)][mk(0, 2)]);
+    // a call as the outer key
+    q = mk(3, 3);
+    h[mk(1, 1)][q] = 7;
+    q = mk(4, 4);
+    h[mk(2, 1)][q] = 8;
+    $display("T|2 %0d %0d %0d", h.num(), h[mk(1, 1)][mk(3, 3)], h[mk(2, 1)][mk(4, 4)]);
+    // a call as the inner key
+    p = mk(1, 1);
+    w[p][mk(2, 2)] = 9;
+    w[p][mk(0, 2)] = 10;
+    $display("T|3 %0d %0d %0d %0d", w.num(), w[p].num(), w[p][mk(2, 2)], w[p][mk(0, 2)]);
+    $finish;
+  end
+endmodule
+"#;
+
+const CALL_KEYED_ROWS_EXPECTED: &[&str] = &["T|1 1 2 5 6", "T|2 2 7 8", "T|3 1 2 9 10"];
+
+#[test]
+fn calls_as_keys_of_struct_keyed_rows_name_their_elements() {
+    assert_eq!(t_lines(CALL_KEYED_ROWS_DESIGN), CALL_KEYED_ROWS_EXPECTED);
+}
+
+// §12.7.3, §11.4.1: the row a nested `foreach (m[f()][j])` walks is selected
+// once, so `f()` runs once. Verilator 5.046 calls it once per pass and walks
+// the row the last call selects; these lines follow the LRM.
+const FOREACH_ROW_CALL_ONCE_DESIGN: &str = r#"
+module top;
+  typedef struct { int a; byte b; } uk_t;
+  function automatic uk_t mk(int a, int b); uk_t t; t.a = a; t.b = b; return t; endfunction
+  class S;
+    static int q [int][int];
+    static int r [uk_t][int];
+  endclass
+  int calls = 0, s;
+  function automatic int ck(); calls++; return calls; endfunction
+  function automatic int c1(); calls++; return 1; endfunction
+  function automatic uk_t cs(); calls++; return mk(1, 1); endfunction
+  int g [int][int];
+  initial begin
+    S::q[1][3] = 5; S::q[1][4] = 5; S::q[2][7] = 5; S::q[3][9] = 5;
+    s = 0;
+    foreach (S::q[ck()][j]) s = s * 10 + j;
+    $display("T|1 %0d %0d", s, calls);
+    calls = 0; s = 0;
+    foreach (S::q[c1()][j]) s = s * 10 + j;
+    $display("T|2 %0d %0d", s, calls);
+    S::r[mk(1, 1)][3] = 5; S::r[mk(1, 1)][4] = 5; S::r[mk(2, 1)][7] = 5;
+    calls = 0; s = 0;
+    foreach (S::r[cs()][j]) s += j;
+    $display("T|3 %0d %0d", s, calls);
+    g[1][3] = 5; g[1][4] = 5; g[2][7] = 5;
+    calls = 0; s = 0;
+    foreach (g[c1()][j]) s = s * 10 + j;
+    $display("T|4 %0d %0d", s, calls);
+    $finish;
+  end
+endmodule
+"#;
+
+const FOREACH_ROW_CALL_ONCE_EXPECTED: &[&str] = &["T|1 34 1", "T|2 34 1", "T|3 7 1", "T|4 34 1"];
+
+#[test]
+fn a_nested_loop_row_index_is_evaluated_once() {
+    assert_eq!(
+        t_lines(FOREACH_ROW_CALL_ONCE_DESIGN),
+        FOREACH_ROW_CALL_ONCE_EXPECTED
     );
 }

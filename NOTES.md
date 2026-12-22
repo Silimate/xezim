@@ -150,6 +150,13 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   value after the release. A force or release of a select with an x or z
   index (`force z[k] = 1;` with `k` x) does nothing, as the select is of
   nothing (§11.5.1); it forced bit 0.
+* A part force whose expression reads other bits of the signal it forces
+  (`force w[0] = w[1];`, on a net or a variable) follows those bits: it is
+  evaluated again after each store of the signal until its bits settle
+  (§10.6.2). It read the signal's value from before the store, one change
+  behind, and a second such force (`force w[2] = ~w[0];`) or a release of
+  the first could leave it stale. A loop (`force w[0] = ~w[0];`) stops
+  after one pass per forced bit.
 * A force whose right-hand side is its target written again, with an index
   that changes later (`force b[k] = b[k];`, as UPF retention writes it in a
   loop over an array), holds the element, bit or part it picked, whatever

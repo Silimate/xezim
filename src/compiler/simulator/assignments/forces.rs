@@ -2175,6 +2175,7 @@ impl Simulator {
         // §23.3.3: a net a collapsed port shares with a variable takes the
         // variable's stores on its unforced bits, released ones included.
         let stored = pf.stored.clone();
+        let before = self.signal_table[id].clone();
         let mut vals: Vec<Option<Value>> = vec![None; pieces.len()];
         let mut fresh: Vec<usize> = Vec::new();
         for (pi, _) in bits.iter().flatten() {
@@ -2192,22 +2193,8 @@ impl Simulator {
                 vals[*pi] = Some(v);
                 continue;
             }
-            {
-                let (rv, w, h) = &pieces[*pi];
-                let saved = self.name_resolve_hint.borrow().clone();
-                *self.name_resolve_hint.borrow_mut() = h.clone();
-                // §10.7, §11.6.1: the forced bits are the context of the
-                // forcing expression, as for a whole force.
-                let v = if Self::rhs_takes_context(rv) {
-                    self.eval_expr_ctx(rv, *w)
-                } else {
-                    self.eval_expr(rv)
-                }
-                .resize(*w);
-                *self.name_resolve_hint.borrow_mut() = saved;
-                vals[*pi] = Some(v);
-                fresh.push(*pi);
-            }
+            vals[*pi] = Some(self.eval_force_piece(&pieces[*pi]));
+            fresh.push(*pi);
         }
         self.forced_signals.remove(&id);
         self.ctl_note_external_write(id);
@@ -2233,10 +2220,51 @@ impl Simulator {
         let undriven = (!variable && assigned.is_none() && stored.is_none())
             .then(|| self.net_undriven_value(id))
             .flatten();
-        let mut merged = assigned
+        let merged = assigned
             .or(stored)
             .or(undriven)
             .unwrap_or_else(|| self.signal_table[id].clone());
+        let merged = self.pin_forced_bits(base, merged, &bits, &vals);
+        if merged != self.signal_table[id] {
+            self.assign_value(base, &merged);
+        }
+        if merged != before {
+            self.settle_self_reading_pieces(id, base, &pieces, &bits, &mut vals);
+        }
+        // A gate driving the net must see the override (see the whole-net
+        // force path).
+        self.ctl_note_deposit(base);
+        let stored = self.signal_table[id].clone();
+        self.forced_signals.insert(id, stored);
+        self.keep_piece_values(id, &pieces, vals, &fresh);
+    }
+
+    /// The value of the forcing-expression piece `(rv, w, hint)`, resolved
+    /// under the force's hint. §10.7, §11.6.1: the forced bits are the
+    /// context of the forcing expression, as for a whole force.
+    fn eval_force_piece(&mut self, piece: &(Expression, u32, Option<String>)) -> Value {
+        let (rv, w, h) = piece;
+        let saved = self.name_resolve_hint.borrow().clone();
+        *self.name_resolve_hint.borrow_mut() = h.clone();
+        let v = if Self::rhs_takes_context(rv) {
+            self.eval_expr_ctx(rv, *w)
+        } else {
+            self.eval_expr(rv)
+        }
+        .resize(*w);
+        *self.name_resolve_hint.borrow_mut() = saved;
+        v
+    }
+
+    /// `merged` with each forced bit (`bits`) set from its piece's value
+    /// (`vals`).
+    fn pin_forced_bits(
+        &mut self,
+        base: &Expression,
+        mut merged: Value,
+        bits: &[Option<(usize, u32)>],
+        vals: &[Option<Value>],
+    ) -> Value {
         for (i, b) in bits.iter().enumerate() {
             if let Some((pi, k)) = b {
                 if let Some(v) = &vals[*pi] {
@@ -2255,15 +2283,78 @@ impl Simulator {
         {
             merged.clear_xz_with_mask(mask);
         }
-        if merged != self.signal_table[id] {
+        merged
+    }
+
+    /// §10.6.2: a forcing expression is evaluated again whenever one of its
+    /// operands changes, also when that operand is another bit of the signal
+    /// it forces (`force w[0] = w[1];`), which the refresh's own store just
+    /// changed. The pieces of `id` that read `id` run again after the store,
+    /// and their bits are stored again, until no piece changes: at most once
+    /// per forced bit and once more, which settles any chain of such pieces;
+    /// a loop (`force w[0] = ~w[0];`) stops there. The other pieces keep their
+    /// value. A piece that names `id` in an argument of a function it calls
+    /// runs that call once more per change; one that reads `id` only inside
+    /// the function is not seen here.
+    fn settle_self_reading_pieces(
+        &mut self,
+        id: usize,
+        base: &Expression,
+        pieces: &[(Expression, u32, Option<String>)],
+        bits: &[Option<(usize, u32)>],
+        vals: &mut [Option<Value>],
+    ) {
+        let mut own: Vec<usize> = bits.iter().flatten().map(|(pi, _)| *pi).collect();
+        own.sort_unstable();
+        own.dedup();
+        own.retain(|&pi| self.piece_reads_signal(id, pi, &pieces[pi]));
+        if own.is_empty() {
+            return;
+        }
+        for _ in 0..=bits.iter().flatten().count() {
+            let mut changed = false;
+            for &pi in &own {
+                let v = self.eval_force_piece(&pieces[pi]);
+                if vals[pi].as_ref() != Some(&v) {
+                    vals[pi] = Some(v);
+                    changed = true;
+                }
+            }
+            if !changed {
+                return;
+            }
+            let merged = self.signal_table[id].clone();
+            let merged = self.pin_forced_bits(base, merged, bits, vals);
+            if merged == self.signal_table[id] {
+                return;
+            }
             self.assign_value(base, &merged);
         }
-        // A gate driving the net must see the override (see the whole-net
-        // force path).
-        self.ctl_note_deposit(base);
-        let stored = self.signal_table[id].clone();
-        self.forced_signals.insert(id, stored);
-        self.keep_piece_values(id, &pieces, vals, &fresh);
+    }
+
+    /// Whether piece `pi` of the part force of `id` reads `id`: from the
+    /// reads its kept value records, or else from its expression.
+    fn piece_reads_signal(
+        &mut self,
+        id: usize,
+        pi: usize,
+        piece: &(Expression, u32, Option<String>),
+    ) -> bool {
+        let kept = self
+            .partial_forces
+            .get(&id)
+            .and_then(|pf| pf.values.get(pi))
+            .and_then(Option::as_ref)
+            .and_then(|c| c.reads.as_ref())
+            .map(|r| r.contains(&id));
+        if let Some(reads) = kept {
+            return reads;
+        }
+        let saved = self.name_resolve_hint.borrow().clone();
+        *self.name_resolve_hint.borrow_mut() = piece.2.clone();
+        let (ids, _) = self.resolve_override_reads(&piece.0);
+        *self.name_resolve_hint.borrow_mut() = saved;
+        ids.contains(&id)
     }
 
     /// After a refresh of the part force of `id`: keep the value each piece

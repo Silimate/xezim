@@ -60,6 +60,10 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 * A nonblocking store into an array element extends a signed value whose
   sign bit is x or z by that bit, as every other store does (§10.7):
   `m[i] <= s` with `s` of 7'bx01101x filled the bits above it with 0.
+* A nonblocking store into a part of a vector or of an array element
+  (`t[13:6] <= s`, `m[1][j +: 8] <= s`) extends a signed value whose sign
+  bit is x or z by that bit too (§10.7); it filled the part with 0 above
+  the value, where the blocking store filled it with x.
 * A run-time index of a packed element (`pv[1][i]`, `um[k][1][i]`,
   `st.a[1][i]`, `p3[1][i]`) that lies outside its own dimension reads x in
   compiled code, and a narrow signed index keeps its sign (§11.5.1). The

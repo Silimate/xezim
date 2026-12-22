@@ -142,3 +142,53 @@ endmodule
     assert_eq!(entry_hist(&text, "contassign_ast"), 0, "{text}");
     assert!(entry_hist(&text, "contassign_c") > 0, "{text}");
 }
+
+/// §11.6.1: an index is self-determined, so `k + 3'd1` on a 3-bit `k` of 7
+/// is label 0 and `-3'd1` is label 7. Rewritten to `7 - (k + 3'd1)`, the
+/// sum would be taken at the 32 bits of the unsized `7` and land outside
+/// the vector; such a call keeps the interpreter, while `t % 8` on an
+/// `integer t` is already 32 bits wide and is rewritten.
+#[test]
+fn narrow_index_expressions_keep_their_width() {
+    let text = run(
+        r#"
+module top;
+  localparam logic [2:0] P7 = 3'd7;
+  function [0:7] f1(input [0:7] a);
+    f1 = a;
+    f1[P7 + 3'd1] = 1'b1;
+    f1[-3'd1] = 1'b1;
+  endfunction
+  function g1(input [0:7] a, input [2:0] k);
+    g1 = a[k + 3'd1];
+  endfunction
+  function [1:0] g2(input [0:7] a, input [2:0] k);
+    g2 = a[k + 3'd1 +: 2];
+  endfunction
+  function g3(input [0:7] a);
+    g3 = a[3'sb111];
+  endfunction
+  function [0:7] g4(input [0:7] a, input integer t);
+    g4 = a;
+    g4[t % 8] = ~a[t % 8];
+  endfunction
+  logic [0:7] x = 8'b1000_0001;
+  logic [2:0] k = 3'd7;
+  wire [0:7] y1 = f1(8'h00);
+  wire y2 = g1(x, k);
+  wire [1:0] y3 = g2(x, k);
+  wire y4 = g3(x);
+  wire [0:7] y5 = g4(x, 9);
+  initial begin
+    #1 $display("q1 %b %b %b %b %b", y1, y2, y3, y4, y5);
+    k = 3'd6;
+    #1 $display("q2 %b %b %b %b %b", y1, y2, y3, y4, y5);
+  end
+endmodule
+"#,
+        ("XEZIM_PROFILE_TIMING", "1"),
+    );
+    for want in ["q1 10000001 1 10 x 11000001", "q2 10000001 1 1x x 11000001"] {
+        assert!(text.contains(want), "missing `{want}`:\n{text}");
+    }
+}

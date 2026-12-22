@@ -497,3 +497,228 @@ endmodule
         ],
     );
 }
+
+/// A force of part of a variable that an `always_comb` or `always @*` block
+/// writes leaves the block to run on its own: neither the force nor a later
+/// input change runs it again, so `n` counts each run once and the
+/// `$display` prints once. Its stores keep the forced bits, and a release
+/// leaves the value until the next store. Expected values from Icarus.
+#[test]
+fn part_force_leaves_a_procedural_writer_to_run_on_its_own() {
+    const SRC: &str = r#"
+typedef struct packed { logic [3:0] x, y; } p_t;
+module top;
+  logic [3:0] a = 1, b = 2; p_t cb, cc, cd; int n = 0;
+  p_t ga; assign ga.x = a & b, ga.y = a ^ b;
+  p_t gb; assign gb = {a, b} & {b, a};
+  p_t al = 0; logic t = 0;
+  always_comb begin cb = {a, b}; n++; end
+  always_comb cc = {a, b};
+  always_comb begin cd = {a, b}; $display("T|run %h %h", a, b); end
+  always @(t) al = {a, b};
+  task show(string s);
+    #1 $display("T|%-4s cb=%h cc=%h cd=%h ga=%h gb=%h al=%h n=%0d", s, cb, cc, cd, ga, gb, al, n);
+  endtask
+  initial begin
+    show("0");
+    force cb.x = 4'hf; force cc.x = 4'he; force cd.x = 4'hd; force ga.x = 4'h3; force gb.x = 4'h4; force al.x = 4'h5;
+    show("f");
+    a = 4; show("a4"); b = 7; show("b7"); a = 6; show("a6");
+    release cb.x; show("rcb"); release cc.x; show("rcc"); release cd.x; show("rcd"); release al.x; show("ral");
+    $finish;
+  end
+endmodule
+"#;
+    check(
+        SRC,
+        &[
+            "T|run 1 2",
+            "T|0    cb=12 cc=12 cd=12 ga=03 gb=00 al=00 n=1",
+            "T|f    cb=f2 cc=e2 cd=d2 ga=33 gb=40 al=50 n=1",
+            "T|run 4 2",
+            "T|a4   cb=f2 cc=e2 cd=d2 ga=36 gb=40 al=50 n=2",
+            "T|run 4 7",
+            "T|b7   cb=f7 cc=e7 cd=d7 ga=33 gb=44 al=50 n=3",
+            "T|run 6 7",
+            "T|a6   cb=f7 cc=e7 cd=d7 ga=31 gb=46 al=50 n=4",
+            "T|rcb  cb=f7 cc=e7 cd=d7 ga=31 gb=46 al=50 n=4",
+            "T|rcc  cb=f7 cc=e7 cd=d7 ga=31 gb=46 al=50 n=4",
+            "T|rcd  cb=f7 cc=e7 cd=d7 ga=31 gb=46 al=50 n=4",
+            "T|ral  cb=f7 cc=e7 cd=d7 ga=31 gb=46 al=50 n=4",
+        ],
+    );
+}
+
+/// The forcing expression of a part takes the forced bits as its context
+/// (§10.7, §11.6.1): `a + b` keeps its carry in an 8-bit member, `~a` is
+/// 8 bits wide, a 12-bit part keeps the whole product, also on a net. The
+/// forced bits follow a change of `a`. Expected values from Verilator (Icarus
+/// evaluates the expression once).
+#[test]
+fn part_forcing_expression_takes_the_width_of_its_bits() {
+    const SRC: &str = r#"
+typedef struct packed { logic [7:0] x, y; } p_t;
+module top;
+  logic [3:0] a = 4'h9, b = 4'h9; p_t c = 0, d = 0, e = 0; logic [15:0] big = 0;
+  wire [15:0] wn; assign wn = 16'h0;
+  logic signed [3:0] s = -4'sd3; logic [7:0] sv = 0;
+  task show(string n); #0 $display("T|%-3s c=%h d=%h e=%h big=%h wn=%h sv=%h", n, c, d, e, big, wn, sv); endtask
+  initial begin
+    #1 force c.x = a + b; force d.x = (a + b) >> 1; force e.x = ~a; force big[15:4] = a * b;
+    force wn[11:4] = a + b; force sv[7:0] = s; show("f");
+    a = 4'hf; #1 show("a");
+    c = 16'hffff; d = 0; big = 0; #0 show("w");
+    $finish;
+  end
+endmodule
+"#;
+    check(
+        SRC,
+        &[
+            "T|f   c=1200 d=0900 e=f600 big=0510 wn=0120 sv=fd",
+            "T|a   c=1800 d=0c00 e=f000 big=0870 wn=0180 sv=fd",
+            "T|w   c=18ff d=0c00 e=f000 big=0870 wn=0180 sv=fd",
+        ],
+    );
+}
+
+/// §10.6.1, §10.6.2: a procedural `assign` drives the bits a force of part
+/// of the variable leaves free, whichever comes first; the release of the
+/// last forced part gives the variable back to the assign, which then still
+/// drops stores; a `deassign` under the part force leaves the value to the
+/// stores. Expected values from Icarus, except `pe`: Icarus evaluates the
+/// assign's expression once, so its values after `fx` changes are from the
+/// LRM.
+#[test]
+fn procedural_assign_drives_the_bits_a_part_force_leaves() {
+    const SRC: &str = r#"
+typedef struct packed { logic [7:0] x, y; } p_t;
+module top;
+  logic [7:0] fx = 8'h11; p_t pa = 0, pd = 0, pe = 0, pf = 0;
+  task show(string n); #0 $display("T|%-4s pa=%h pd=%h pe=%h pf=%h", n, pa, pd, pe, pf); endtask
+  initial begin
+    #1 assign pa = 16'h1234; force pa.x = 8'hee; show("pa"); pa = 0; show("paw");
+    release pa.x; show("par"); pa = 16'h7; show("pah"); deassign pa; pa = 16'h8; show("pad");
+    force pd.y = 8'haa; assign pd = 16'h5678; show("pd"); release pd.y; show("pdr");
+    pd = 16'h9; show("pdw"); deassign pd; pd = 1; show("pdd");
+    assign pe = {fx, fx}; force pe.x = 8'h33; show("pe"); fx = 8'h22; #1 show("pef");
+    release pe.x; show("per"); fx = 8'h44; #1 show("pex");
+    assign pf = 16'h1234; force pf.x = 8'hee; deassign pf; pf = 16'hffff; show("pf");
+    release pf.x; pf = 16'habcd; show("pfr");
+    $finish;
+  end
+endmodule
+"#;
+    check(
+        SRC,
+        &[
+            "T|pa   pa=ee34 pd=0000 pe=0000 pf=0000",
+            "T|paw  pa=ee34 pd=0000 pe=0000 pf=0000",
+            "T|par  pa=1234 pd=0000 pe=0000 pf=0000",
+            "T|pah  pa=1234 pd=0000 pe=0000 pf=0000",
+            "T|pad  pa=0008 pd=0000 pe=0000 pf=0000",
+            "T|pd   pa=0008 pd=56aa pe=0000 pf=0000",
+            "T|pdr  pa=0008 pd=5678 pe=0000 pf=0000",
+            "T|pdw  pa=0008 pd=5678 pe=0000 pf=0000",
+            "T|pdd  pa=0008 pd=0001 pe=0000 pf=0000",
+            "T|pe   pa=0008 pd=0001 pe=3311 pf=0000",
+            "T|pef  pa=0008 pd=0001 pe=3322 pf=0000",
+            "T|per  pa=0008 pd=0001 pe=2222 pf=0000",
+            "T|pex  pa=0008 pd=0001 pe=4444 pf=0000",
+            "T|pf   pa=0008 pd=0001 pe=4444 pf=eeff",
+            "T|pfr  pa=0008 pd=0001 pe=4444 pf=abcd",
+        ],
+    );
+}
+
+/// §10.6.2: a release re-evaluates the released signal's own drivers and
+/// nothing else. A whole or part release of a variable or net driven by an
+/// `assign` left `cb`, an `always_comb` variable that a force and release
+/// left at `f2` and then `ee`, alone, though the drivers read the same `a`
+/// and `b`; this re-ran `cb`'s block before, also for a whole release. A
+/// constant driver takes its value back, a driver whose input changed under
+/// the force gives its current value and its readers wake, and a release in
+/// an edge block or in a level-sensitive block run while settling re-drives
+/// as well. Expected values from Icarus, except `r` after the part release
+/// of `w` (Icarus gives x; Verilator, 4).
+#[test]
+fn release_reevaluates_only_the_released_signals_drivers() {
+    const SRC: &str = r#"
+typedef struct packed { logic [3:0] x, y; } p_t;
+module top;
+  logic [3:0] a = 1, b = 2, e1 = 3, e2 = 4; logic clk = 0, rel = 0, go = 0;
+  p_t cb; int n = 0;
+  always_comb begin cb = {a, b}; n++; end
+  p_t ga; assign ga.x = a & b, ga.y = a ^ b;
+  wire [7:0] gw; assign gw = {a | b, a};
+  logic [3:0] c; assign c = 4'h5;
+  wire [3:0] cw; assign cw = 4'h6;
+  wire [3:0] w; assign w = a;
+  wire [3:0] r; assign r = w + 1;
+  int nw = 0; always @(w) nw++;
+  wire [3:0] we; assign we = e1;
+  wire [3:0] ws; assign ws = e2;
+  wire [3:0] rws; assign rws = ws + 1;
+  always @(posedge clk) if (rel) release we;
+  always @* if (go) release ws;
+  task show(string s);
+    #1 $display("T|%-4s cb=%h n=%0d ga=%h gw=%h c=%h cw=%h w=%h r=%h nw=%0d we=%h ws=%h rws=%h",
+                s, cb, n, ga, gw, c, cw, w, r, nw, we, ws, rws);
+  endtask
+  initial begin
+    #1 nw = 0; show("0");
+    force cb.x = 4'hf; show("fcb"); release cb.x; show("rcb");
+    force ga.x = 4'hc; show("fga"); release ga.x; show("rga");
+    force cb = 8'hee; show("fcbw"); release cb; show("rcbw");
+    force ga = 8'h0; show("fgaw"); release ga; show("rgaw");
+    force gw = 0; show("fgw"); release gw; show("rgw");
+    force gw[3:0] = 4'h9; show("fgwp"); release gw[3:0]; show("rgwp");
+    force c = 0; show("fc"); release c; show("rc");
+    force c[1:0] = 2'b10; show("fcp"); release c[1:0]; show("rcp");
+    force cw = 0; show("fcw"); release cw; show("rcw");
+    force ga.x = 4'hc; a = 5; show("fga5"); release ga.x; show("rga5");
+    force w = 0; show("fw"); a = 7; show("a7"); release w; show("rw");
+    force w[1:0] = 0; a = 3; show("fwp"); release w[1:0]; show("rwp");
+    force we = 4'hd; e1 = 9; show("fwe"); rel = 1; #1 clk = 1; #1 clk = 0; rel = 0; show("rwe");
+    force ws = 4'hd; e2 = 8; show("fws"); go = 1; show("rws"); go = 0; show("end");
+    $finish;
+  end
+endmodule
+"#;
+    check(
+        SRC,
+        &[
+            "T|0    cb=12 n=1 ga=03 gw=31 c=5 cw=6 w=1 r=2 nw=0 we=3 ws=4 rws=5",
+            "T|fcb  cb=f2 n=1 ga=03 gw=31 c=5 cw=6 w=1 r=2 nw=0 we=3 ws=4 rws=5",
+            "T|rcb  cb=f2 n=1 ga=03 gw=31 c=5 cw=6 w=1 r=2 nw=0 we=3 ws=4 rws=5",
+            "T|fga  cb=f2 n=1 ga=c3 gw=31 c=5 cw=6 w=1 r=2 nw=0 we=3 ws=4 rws=5",
+            "T|rga  cb=f2 n=1 ga=03 gw=31 c=5 cw=6 w=1 r=2 nw=0 we=3 ws=4 rws=5",
+            "T|fcbw cb=ee n=1 ga=03 gw=31 c=5 cw=6 w=1 r=2 nw=0 we=3 ws=4 rws=5",
+            "T|rcbw cb=ee n=1 ga=03 gw=31 c=5 cw=6 w=1 r=2 nw=0 we=3 ws=4 rws=5",
+            "T|fgaw cb=ee n=1 ga=00 gw=31 c=5 cw=6 w=1 r=2 nw=0 we=3 ws=4 rws=5",
+            "T|rgaw cb=ee n=1 ga=03 gw=31 c=5 cw=6 w=1 r=2 nw=0 we=3 ws=4 rws=5",
+            "T|fgw  cb=ee n=1 ga=03 gw=00 c=5 cw=6 w=1 r=2 nw=0 we=3 ws=4 rws=5",
+            "T|rgw  cb=ee n=1 ga=03 gw=31 c=5 cw=6 w=1 r=2 nw=0 we=3 ws=4 rws=5",
+            "T|fgwp cb=ee n=1 ga=03 gw=39 c=5 cw=6 w=1 r=2 nw=0 we=3 ws=4 rws=5",
+            "T|rgwp cb=ee n=1 ga=03 gw=31 c=5 cw=6 w=1 r=2 nw=0 we=3 ws=4 rws=5",
+            "T|fc   cb=ee n=1 ga=03 gw=31 c=0 cw=6 w=1 r=2 nw=0 we=3 ws=4 rws=5",
+            "T|rc   cb=ee n=1 ga=03 gw=31 c=5 cw=6 w=1 r=2 nw=0 we=3 ws=4 rws=5",
+            "T|fcp  cb=ee n=1 ga=03 gw=31 c=6 cw=6 w=1 r=2 nw=0 we=3 ws=4 rws=5",
+            "T|rcp  cb=ee n=1 ga=03 gw=31 c=5 cw=6 w=1 r=2 nw=0 we=3 ws=4 rws=5",
+            "T|fcw  cb=ee n=1 ga=03 gw=31 c=5 cw=0 w=1 r=2 nw=0 we=3 ws=4 rws=5",
+            "T|rcw  cb=ee n=1 ga=03 gw=31 c=5 cw=6 w=1 r=2 nw=0 we=3 ws=4 rws=5",
+            "T|fga5 cb=52 n=2 ga=c7 gw=75 c=5 cw=6 w=5 r=6 nw=1 we=3 ws=4 rws=5",
+            "T|rga5 cb=52 n=2 ga=07 gw=75 c=5 cw=6 w=5 r=6 nw=1 we=3 ws=4 rws=5",
+            "T|fw   cb=52 n=2 ga=07 gw=75 c=5 cw=6 w=0 r=1 nw=2 we=3 ws=4 rws=5",
+            "T|a7   cb=72 n=3 ga=25 gw=77 c=5 cw=6 w=0 r=1 nw=2 we=3 ws=4 rws=5",
+            "T|rw   cb=72 n=3 ga=25 gw=77 c=5 cw=6 w=7 r=8 nw=3 we=3 ws=4 rws=5",
+            "T|fwp  cb=32 n=4 ga=21 gw=33 c=5 cw=6 w=0 r=1 nw=4 we=3 ws=4 rws=5",
+            "T|rwp  cb=32 n=4 ga=21 gw=33 c=5 cw=6 w=3 r=4 nw=5 we=3 ws=4 rws=5",
+            "T|fwe  cb=32 n=4 ga=21 gw=33 c=5 cw=6 w=3 r=4 nw=5 we=d ws=4 rws=5",
+            "T|rwe  cb=32 n=4 ga=21 gw=33 c=5 cw=6 w=3 r=4 nw=5 we=9 ws=4 rws=5",
+            "T|fws  cb=32 n=4 ga=21 gw=33 c=5 cw=6 w=3 r=4 nw=5 we=9 ws=d rws=e",
+            "T|rws  cb=32 n=4 ga=21 gw=33 c=5 cw=6 w=3 r=4 nw=5 we=9 ws=8 rws=9",
+            "T|end  cb=32 n=4 ga=21 gw=33 c=5 cw=6 w=3 r=4 nw=5 we=9 ws=8 rws=9",
+        ],
+    );
+}

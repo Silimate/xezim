@@ -419,3 +419,50 @@ endmodule
     }
     assert!(!text.contains("[FALLBACK]"), "{text}");
 }
+
+/// §7.4.1, §11.5.1: an unsigned run-time index is never negative, so on a
+/// vector with negative labels a large one writes nothing. Taken at the
+/// index's own width, `R - i` wrapped onto a negative label when only the
+/// left bound was negative: `32'hffff_fff7` stored to label -9 of
+/// `[-10:20]`, `33'h1_ffff_fffe` and `3'd2 - 32'd4` to label -2 of `[-4:3]`.
+#[test]
+fn unsigned_indices_on_vectors_with_negative_labels() {
+    let text = run(
+        r#"
+module top;
+  localparam logic [31:0] P4 = 32'd4;
+  logic clk = 0;
+  logic [31:0] k = 32'hffff_fff7;
+  logic [31:0] kp = 32'd5;
+  logic [32:0] u = 33'h1_ffff_fffe;
+  logic [2:0] k3 = 3'd2;
+  logic [-10:20] v = '0, nv = '0, pv = '0;
+  logic [-4:3] c = '0, nc = '0, d = '0, nd = '0;
+  always @(posedge clk) begin
+    v[k] = 1'b1;
+    nv[k] <= 1'b1;
+    pv[kp] <= 1'b1;
+    c[u] = 1'b1;
+    nc[u] <= 1'b1;
+    d[k3 - P4] = 1'b1;
+    nd[k3 - P4] <= 1'b1;
+  end
+  initial begin
+    #1 clk = 1;
+    #1 $display("n1 %b %b %b", v, nv, pv);
+    $display("n2 %b %b %b %b", c, nc, d, nd);
+    $finish;
+  end
+endmodule
+"#,
+        ("XEZIM_FALLBACK_SITES", "1"),
+    );
+    for want in [
+        "n1 0000000000000000000000000000000 0000000000000000000000000000000 \
+         0000000000000001000000000000000",
+        "n2 00000000 00000000 00000000 00000000",
+    ] {
+        assert!(text.lines().any(|l| l == want), "missing {want:?}:\n{text}");
+    }
+    assert!(!text.contains("[FALLBACK]"), "{text}");
+}

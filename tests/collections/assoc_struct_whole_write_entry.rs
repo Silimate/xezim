@@ -12,8 +12,12 @@
 //! and local arrays. Also: §12.7.3 `foreach` variables over dimensions keyed
 //! by an unpacked struct, local to their loop, and nested loops over rows of
 //! static collections, whose row index is evaluated once; module arrays named
-//! like a struct-keyed static; keys that calls return. The `T|` lines are
-//! Verilator 5.046's but where a test says otherwise.
+//! like a struct-keyed static; keys that calls return; loops whose body
+//! waits, and a checkpoint saved inside one. The `T|` lines are Verilator
+//! 5.046's but where a test says otherwise.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use xezim::simulate;
 
@@ -1152,5 +1156,157 @@ fn a_nested_loop_row_index_is_evaluated_once() {
     assert_eq!(
         t_lines(FOREACH_ROW_CALL_ONCE_DESIGN),
         FOREACH_ROW_CALL_ONCE_EXPECTED
+    );
+}
+
+// §12.7.3, §9.4.3: a loop whose body waits binds its variable to each key in
+// the process that runs it: a task forked twice, a class task with a local
+// of the same name, exits by `return`, `disable` and `break`, a loop forked
+// off with `join_none`, and a key with a string member. The variable of the
+// same name outside keeps its members, and a continuous assignment that
+// reads one sees none of the loop's values.
+const WAITING_LOOPS_DESIGN: &str = r#"
+module top;
+  typedef struct { int a; byte b; } uk_t;
+  typedef struct { string s; uk_t u; } nk_t;
+  function automatic uk_t mk(int a, int b); uk_t t; t.a = a; t.b = b; return t; endfunction
+  function automatic nk_t mn(string s, int a, int b); nk_t t; t.s = s; t.u.a = a; t.u.b = b; return t; endfunction
+  class C;
+    int cp [uk_t];
+    task walk(int d, string tag, ref string l);
+      uk_t k; k.a = d * 100; k.b = 7;
+      foreach (cp[k]) begin #d l = {l, $sformatf("%s%0d.%0d ", tag, k.a, k.b)}; end
+      l = {l, $sformatf("%s=%0d.%0d ", tag, k.a, k.b)};
+    endtask
+  endclass
+  int h [uk_t]; int hn [nk_t]; uk_t k; nk_t nk; string l, l1, l2; int o, w;
+  C c;
+  assign w = k.a + 1;
+  task automatic walk(int d, string tag);
+    foreach (h[k]) begin #d l = {l, $sformatf("%s%0d.%0d ", tag, k.a, k.b)}; end
+    l = {l, $sformatf("%s=%0d ", tag, k.a)};
+  endtask
+  task automatic r1(); uk_t k; k.a = 60; k.b = 61;
+    foreach (h[k]) begin #1 if (k.a == 3) return; l = {l, $sformatf("r%0d ", k.a)}; end
+  endtask
+  task automatic r2(output int o); uk_t k; k.a = 60; k.b = 61;
+    begin : blk foreach (h[k]) begin #1 if (k.a == 3) disable blk; l = {l, $sformatf("d%0d ", k.a)}; end end
+    o = k.a * 100 + k.b;
+  endtask
+  initial begin
+    k.a = 50; k.b = 51; h[mk(1, 2)] = 1; h[mk(3, 4)] = 1; h[mk(5, 6)] = 1;
+    c = new; c.cp[mk(1, 2)] = 1; c.cp[mk(3, 4)] = 1;
+    #1 foreach (h[k]) begin #1 l = {l, $sformatf("%0d.%0d/%0d ", k.a, k.b, w)}; end
+    $display("T|1 %s| %0d %0d %0d", l, k.a, k.b, w);
+    l = ""; fork walk(2, "x"); walk(5, "y"); join
+    $display("T|2 %s| %0d %0d", l, k.a, k.b);
+    fork c.walk(2, "x", l1); c.walk(3, "y", l2); join
+    $display("T|3 %s| %s", l1, l2);
+    l = ""; r1(); r2(o);
+    begin : mb foreach (h[k]) begin #1 if (k.a == 5) disable mb; l = {l, $sformatf("m%0d ", k.a)}; end end
+    foreach (h[k]) begin #1 if (k.a == 3) break; l = {l, $sformatf("b%0d ", k.a)}; end
+    $display("T|4 %s| %0d %0d %0d", l, o, k.a, k.b);
+    l = ""; fork begin foreach (h[k]) begin #2 l = {l, $sformatf("f%0d ", k.b)}; end end join_none
+    #1 l = {l, $sformatf("p%0d ", k.b)}; wait fork;
+    $display("T|5 %s| %0d", l, k.b);
+    nk.s = "out"; nk.u.a = 1; hn[mn("ab", 1, 2)] = 1; hn[mn("zz", 4, 5)] = 2; l = "";
+    foreach (hn[nk]) begin l = {l, nk.s}; #1 l = {l, $sformatf("%0d%0d ", nk.u.a, nk.u.b)}; end
+    $display("T|6 %s| %s %0d", l, nk.s, nk.u.a);
+  end
+endmodule
+"#;
+
+const WAITING_LOOPS_EXPECTED: &[&str] = &[
+    "T|1 1.2/51 3.4/51 5.6/51 | 50 51 51",
+    "T|2 x1.2 x3.4 y1.2 x5.6 x=50 y3.4 y5.6 y=50 | 50 51",
+    "T|3 x1.2 x3.4 x=200.7 | y1.2 y3.4 y=300.7",
+    "T|4 r1 d1 m1 m3 b1 | 6061 50 51",
+    "T|5 p51 f2 f4 f6 | 51",
+    "T|6 ab12 zz45 | out 1",
+];
+
+#[test]
+fn loops_whose_body_waits_bind_struct_keys_in_their_own_process() {
+    assert_eq!(t_lines(WAITING_LOOPS_DESIGN), WAITING_LOOPS_EXPECTED);
+}
+
+/// Run `design` with xezim and `args`: (its `R ` lines, stderr).
+fn run_r_lines(design: &Path, args: &[&str]) -> (Vec<String>, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_xezim"))
+        .arg("--no-cache")
+        .args(args)
+        .arg(design)
+        .output()
+        .expect("run xezim");
+    let lines = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| l.starts_with("R "))
+        .map(str::to_string)
+        .collect();
+    (lines, String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+// Annex D, §12.7.3: a checkpoint saved while two such loops wait, one in a
+// task with a local of the same name and one beside a module variable of the
+// same name, restores both: the restored run walks the keys left and then
+// prints the outer variables' own values.
+const WAITING_LOOP_CHECKPOINT_DESIGN: &str = r#"
+module top;
+  typedef struct { int a; byte b; } uk_t;
+  function automatic uk_t mk(int a, int b); uk_t t; t.a = a; t.b = b; return t; endfunction
+  int h [uk_t]; uk_t k;
+  task automatic walk();
+    uk_t k; k.a = 70; k.b = 71;
+    foreach (h[k]) begin #10 $display("R t %0t %0d %0d", $time, k.a, k.b); end
+    $display("R t end %0d %0d", k.a, k.b);
+  endtask
+  initial begin
+    k.a = 50; k.b = 51; h[mk(1, 2)] = 1; h[mk(3, 4)] = 1; h[mk(5, 6)] = 1;
+    fork walk(); join_none
+    #5 foreach (h[k]) begin #10 $display("R m %0t %0d %0d", $time, k.a, k.b); end
+    $display("R m end %0d %0d", k.a, k.b);
+  end
+endmodule
+"#;
+
+#[test]
+fn a_checkpoint_inside_loops_over_struct_keys_restores_them() {
+    let d: PathBuf =
+        std::env::temp_dir().join(format!("xezim_ckpt_struct_key_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    let f = d.join("tb.sv");
+    std::fs::write(&f, WAITING_LOOP_CHECKPOINT_DESIGN).unwrap();
+    let ck = d.join("c.ckpt");
+    let (full, _) = run_r_lines(&f, &[]);
+    let spec = format!("22ns,{}", ck.display());
+    let (_, err) = run_r_lines(&f, &["--save-at", &spec]);
+    assert!(err.contains("saved"), "{err}");
+    let (restored, err) = run_r_lines(&f, &["--restore", ck.to_str().unwrap()]);
+    let _ = std::fs::remove_dir_all(&d);
+    assert_eq!(
+        full,
+        [
+            "R t 10 1 2",
+            "R m 15 1 2",
+            "R t 20 3 4",
+            "R m 25 3 4",
+            "R t 30 5 6",
+            "R t end 70 71",
+            "R m 35 5 6",
+            "R m end 50 51",
+        ]
+    );
+    assert!(err.contains("restored"), "{err}");
+    assert_eq!(
+        restored,
+        [
+            "R m 25 3 4",
+            "R t 30 5 6",
+            "R t end 70 71",
+            "R m 35 5 6",
+            "R m end 50 51",
+        ],
+        "{err}"
     );
 }

@@ -288,7 +288,9 @@ thread_local! {}
 // §11.8.1: retain unsigned conversions on signed bitwise results.
 // Downstream scheduling, coverage and collection behavior merged with the above.
 // IEEE 1364-2005 §6.2.1: Verilog declaration assignments come from --verilog-2005-initializers.
-const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_31b7;
+// §20.6.2, §8.25: `$bits(T)` in a class's ranges is sized per specialization, and objects
+// with bound type parameters but no specialization of their own compile their own bodies.
+const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_31ca;
 
 /// Rows of `Simulator::elem_struct_memo`: object class -> member -> (the
 /// specialization's value parameters, the struct laid out with them).
@@ -728,7 +730,8 @@ macro_rules! write_sig {
 // §7.4.2, §10.3.2: continuous assignments retain the storage of nested struct array members.
 // §11.4.9: a constant reduction in a select or replication count folds to its result.
 // Downstream scheduling, coverage and collection behavior merged with the above.
-const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMB105";
+// §20.6.2, §8.25: a static property sized by `$bits(T)` has its specialization's width.
+const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMB113";
 
 // Register the actual names written to each table, including dynamically
 // created associative rows and metadata with no corresponding signal value.
@@ -829,6 +832,7 @@ mod system_tasks;
 mod time0_effects;
 mod two_state;
 mod type_metadata;
+mod type_width_consts;
 mod udp;
 mod unpacked_slices;
 mod value_display;
@@ -2015,6 +2019,11 @@ pub struct Simulator {
     /// fast path so class-only designs with no nested collections pay one
     /// boolean test. Serialized so the fast path stays correct after restore.
     has_extra_class_colls: bool,
+    /// Whether a class has a hidden constant for the width of a type
+    /// (`type_width_consts`).
+    has_type_width_consts: bool,
+    /// Set while such a constant is evaluated.
+    sizing_class_type: bool,
     /// LRM §25.8 virtual-interface bindings.
     /// Key: `(class_instance_handle, property_name)`.
     /// Value: `(bound_iface_inst_name, modport_opt)`. The modport is

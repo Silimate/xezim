@@ -149,6 +149,32 @@ impl Simulator {
         Some((pw, signed))
     }
 
+    /// `fit_scalar_formal_seed` for a formal whose width and sign a class
+    /// parameter gives (§8.25), in place of those its declaration folds to
+    /// with no parameter bound.
+    pub(super) fn fit_class_sized_formal(
+        &self,
+        port: &crate::ast::decl::FunctionPort,
+        (width, signed): (u32, bool),
+        mut value: Value,
+    ) -> Value {
+        if value.is_real {
+            value = Self::real_to_int(value.to_f64(), width);
+        } else if width != value.width {
+            value = value.resize_for_assign(width);
+        }
+        value.is_signed = signed;
+        if value.has_xz()
+            && super::elaborate::is_type_two_state_resolved(
+                &port.data_type,
+                &self.module.typedef_types,
+            )
+        {
+            value = value.to_two_state();
+        }
+        value
+    }
+
     /// §13.5/§10.8: scalar formals own their declared width and signing
     /// before the first frame-local store. Ref/aggregate binding stays with
     /// its identity/member binders; unresolved class types keep their policy.

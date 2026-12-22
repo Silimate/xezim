@@ -10,6 +10,18 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* `$bits` of a class type parameter in a declared range (`logic
+  [$bits(T)*2-1:0] w`) has the width of the type each specialization binds:
+  method locals, formals, return types, properties, class typedefs,
+  collection elements and static properties. It was one bit in a method and
+  the default type's width in a property. A return type sized by a class
+  parameter also gives `return e;` its width and sign, a type parameter's
+  default may name another parameter (`type T = logic [W-1:0]`), objects
+  built inside a parameterized class no longer share method bodies compiled
+  for another specialization, and a constraint reads the class constants of
+  the object's own specialization, not the default one's (§20.6.2, §8.25,
+  §13.4.1, §18.5).
+  (Silimate/xezim#619)
 * A bare immediate assertion in a compiled block counts in its instance's
   `assertion_instances` entry again (§16.14.3). Upstream's `AssertImm`
   lowering tallied only the summed `assertions` entry.

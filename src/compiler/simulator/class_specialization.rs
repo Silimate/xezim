@@ -1658,6 +1658,21 @@ impl Simulator {
         !cd.param_order.is_empty() || !cd.type_param_names.is_empty()
     }
 
+    /// `class_is_parameterized` for `class_name` or a class it extends.
+    pub(super) fn class_chain_is_parameterized(&self, class_name: &str) -> bool {
+        let mut cur = self.get_class_def(class_name);
+        for _ in 0..64 {
+            let Some(cd) = cur else {
+                break;
+            };
+            if !cd.param_order.is_empty() || !cd.type_param_names.is_empty() {
+                return true;
+            }
+            cur = cd.extends.as_deref().and_then(|e| self.get_class_def(e));
+        }
+        false
+    }
+
     /// Check if `derived` extends `ancestor` (directly or transitively).
     pub(super) fn class_extends(&self, derived: &str, ancestor: &str) -> bool {
         let mut cur: Option<&str> = Some(derived);
@@ -2933,7 +2948,7 @@ impl Simulator {
     /// A `bit`/`logic`/`reg` vector fragment whose packed range bounds are
     /// constant expressions, with each bound folded to a decimal; None when
     /// every bound is already a number or one does not fold.
-    fn fold_vector_frag_ranges(&self, frag: &str) -> Option<String> {
+    pub(super) fn fold_vector_frag_ranges(&self, frag: &str) -> Option<String> {
         let kw = ["bit", "logic", "reg"]
             .into_iter()
             .find(|k| frag.starts_with(k))?;
@@ -3573,12 +3588,16 @@ impl Simulator {
             if let Some(v) = bound_of(d) {
                 return Some(v);
             }
-            // A specialized default (`type B = box#(T)`) follows the earlier
-            // parameters it names.
+            // A specialized default (`type B = box#(T)`) or a vector one
+            // (`type T = logic [W-1:0]`) follows the earlier parameters it
+            // names.
             let mut out = d.to_string();
-            if d.contains('#') {
+            if d.contains(['#', '[']) {
                 for (j, p) in earlier.iter().enumerate() {
                     out = Self::replace_ident_token(&out, p, bound[j].trim());
+                }
+                if let Some(folded) = self.fold_vector_frag_ranges(&out) {
+                    out = folded;
                 }
             }
             return Some(out);
@@ -4236,22 +4255,64 @@ impl Simulator {
     /// untouched.
     pub(super) fn instance_spec_id(&mut self, handle: usize) -> u32 {
         let spec = if handle != 0 {
-            self.heap
-                .get(handle)
-                .and_then(|o| o.as_ref())
-                .and_then(|inst| inst.spec().cloned())
+            let Some(inst) = self.heap.get(handle).and_then(|o| o.as_ref()) else {
+                return 0;
+            };
+            match (inst.spec(), inst.bindings_id()) {
+                (Some(spec), _) => Some(spec.clone()),
+                (None, None) => None,
+                (None, Some(0)) => return self.intern_bindings_id(handle),
+                (None, Some(id)) => return id,
+            }
         } else {
             self.current_spec.clone()
         };
         let Some(spec) = spec else {
             return 0;
         };
+        self.intern_spec_id(spec)
+    }
+
+    fn intern_spec_id(&mut self, spec: (String, String)) -> u32 {
         if let Some(&id) = self.compiled_spec_intern.get(&spec) {
             return id;
         }
         let next = self.compiled_spec_intern.len() as u32 + 1; // 0 reserved
         self.compiled_spec_intern.insert(spec, next);
         next
+    }
+
+    /// §8.25: the id of an object with bound type parameters but no `spec`,
+    /// such as an `inner #(T)` built in a method of `outer #(type T)`, from
+    /// what its parameters are bound to. All such objects shared the id 0,
+    /// and with it the method bodies compiled for the first one.
+    #[cold]
+    fn intern_bindings_id(&mut self, handle: usize) -> u32 {
+        use std::fmt::Write;
+        let Some(inst) = self.heap.get(handle).and_then(|o| o.as_ref()) else {
+            return 0;
+        };
+        let mut types: Vec<_> = inst.type_bindings().iter().collect();
+        types.sort_unstable();
+        let mut sig = String::new();
+        for (n, t) in types {
+            let _ = write!(sig, "{n}={t};");
+        }
+        let class = inst.class_name.to_string();
+        let names = self.instance_value_param_names(&class);
+        let values = self.instance_value_params(handle);
+        for (n, v) in &values {
+            let _ = write!(sig, "{n}={v};");
+        }
+        // The leading `=` keeps this apart from every real signature.
+        let id = self.intern_spec_id((format!("={class}"), sig));
+        // A constructor's early steps run before every value is in place.
+        if values.len() == names.len()
+            && let Some(inst) = self.heap.get_mut(handle).and_then(|o| o.as_mut())
+        {
+            inst.set_bindings_id(id);
+        }
+        id
     }
 
     /// §8.25: derive the per-specialization signature of an ANCESTOR class
@@ -4898,7 +4959,42 @@ impl Simulator {
         None
     }
 
+    /// §6.20.4, §8.25: the class constant `prop` as the running object holds
+    /// it. Read where no specialization of its class is active, in a
+    /// constraint or in a method of a class that extends `C #(7)`, the
+    /// shared cell has the value of the default specialization. None for
+    /// any other static.
+    fn object_class_constant(&self, start_class: &str, prop: &str) -> Option<Value> {
+        let this = self.this_stack.last().copied().flatten()?;
+        let inst = self.heap.get(this)?.as_ref()?;
+        let v = inst.get_unslotted_prop(prop)?;
+        let is_const = |cd: &super::elaborate::ElaboratedClass| {
+            cd.param_defaults.iter().any(|(n, _)| n == prop)
+        };
+        let declares = |cd: &super::elaborate::ElaboratedClass| {
+            is_const(cd) || cd.properties.contains_key(prop)
+        };
+        let cd = self.class_up(start_class, declares)?;
+        // The object has one value per name: the class must be the only one
+        // of its chain that declares it.
+        let sole = self
+            .class_up(&inst.class_name, declares)
+            .is_some_and(|c| c.name == cd.name)
+            && cd
+                .extends
+                .as_deref()
+                .is_none_or(|e| self.class_up(e, declares).is_none());
+        let active = self.current_spec.as_ref().is_some_and(|(b, _)| {
+            self.class_is_a(self.class_origin(b), self.class_origin(&cd.name))
+        });
+        (is_const(cd) && sole && !active && self.class_chain_is_parameterized(&cd.name))
+            .then(|| v.clone())
+    }
+
     pub(super) fn class_static_get(&mut self, start_class: &str, prop: &str) -> Option<Value> {
+        if let Some(v) = self.object_class_constant(start_class, prop) {
+            return Some(v);
+        }
         let key = self.static_prop_key(start_class, prop)?;
         if !self.class_statics.contains_key(&key) {
             // Key head is `DeclClass` or `DeclClass#spec`; strip the spec

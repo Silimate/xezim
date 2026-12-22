@@ -613,7 +613,9 @@ impl Simulator {
                         Self::packed_struct_array_width(&su, elem_w, &params).unwrap_or(elem_w)
                     }
                     Some(_) => return None,
-                    None => sig.width,
+                    None => self
+                        .respec_packed_width(&cd.name, sub, &name)
+                        .unwrap_or(sig.width),
                 };
                 let enum_dom = sig
                     .type_name

@@ -1328,7 +1328,10 @@ impl Simulator {
                 key = self.static_prop_key_spec(&spec_base, prop, Some(&spec));
             }
             if let Some(k) = key {
-                let (w, s) = self.static_cell_width(&k, prop).unwrap_or((32, false));
+                let known = self.static_cell_width_cache.borrow().get(&k).copied();
+                let (w, s) = known
+                    .unwrap_or_else(|| self.static_cell_width_uncached(&k, prop))
+                    .unwrap_or((32, false));
                 return Some((k, w.max(1), s));
             }
             base = cls_part;
@@ -1346,6 +1349,11 @@ impl Simulator {
         if let Some(&id) = self.signal_name_to_id.get(proxy.as_str()) {
             return (id, false);
         }
+        // §20.6.2: `$bits(T)` in the static's range.
+        let width = key
+            .rsplit_once("::")
+            .and_then(|(_, prop)| self.type_sized_static_width(key, prop))
+            .map_or(width, |(w, _)| w);
         let id = self.signal_table.len();
         let arc_name: Arc<str> = Arc::from(proxy.as_str());
         self.signal_name_to_id.insert(arc_name.clone(), id);

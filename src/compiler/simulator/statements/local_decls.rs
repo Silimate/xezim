@@ -217,6 +217,7 @@ impl Simulator {
         let w0 = match tp_width
             .or(scoped_class_w)
             .or_else(|| self.bound_agg_width(data_type))
+            .or_else(|| self.bound_type_param_width(data_type))
             .or_else(|| self.class_param_sized_width(data_type))
         {
             Some(w) => w,
@@ -359,6 +360,12 @@ impl Simulator {
             decl_signed,
             default_v,
         };
+        let folded = if plain_class {
+            None
+        } else {
+            self.class_folded_packed(&resolved_dt)
+        };
+        let resolved_dt = folded.map_or(resolved_dt, std::borrow::Cow::Owned);
         (resolved_dt, shape)
     }
 

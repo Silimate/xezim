@@ -13,7 +13,7 @@ impl Simulator {
     /// `v` sized and signed for the static cell `key` (an initializer or a
     /// store is an assignment to it, §10.7; an unsized fill takes the
     /// cell's width, §5.7.1).
-    pub(super) fn fit_static_cell(&self, key: &str, prop: &str, v: Value) -> Value {
+    pub(super) fn fit_static_cell(&mut self, key: &str, prop: &str, v: Value) -> Value {
         match self.static_cell_width(key, prop) {
             // §6.12.2: a real into an integral static rounds to its width; a
             // real (or string, handle, collection) cell has no width here
@@ -259,7 +259,7 @@ impl Simulator {
                             {
                                 return None;
                             }
-                            return Some(b);
+                            return Some(self.sized_type_default(inst, cd, b));
                         }
                         break;
                     }
@@ -322,6 +322,10 @@ impl Simulator {
         };
         let mut spec = match &self.current_spec {
             Some((b, _)) if *b == ctx || self.class_extends(&ctx, b) => self.current_spec.clone(),
+            // `D #(int)::f()` of an `f` that D inherits from this class.
+            Some((b, sig)) if self.class_extends(b, &ctx) => self
+                .ancestor_spec(b, sig, &ctx)
+                .map(|s| (ctx.clone(), self.canonicalize_spec_sig(&ctx, &s))),
             _ => self.inherited_param_spec(&ctx),
         };
         // §6.18/§8.25: an inherited typedef's dimensions use the
@@ -332,19 +336,38 @@ impl Simulator {
         {
             spec = Some((declaring_class.to_string(), sig));
         }
-        let saved = std::mem::replace(&mut self.current_spec, spec);
+        let saved = std::mem::replace(&mut self.current_spec, spec.clone());
         let from_spec = self.class_spec_value_params();
         self.current_spec = saved;
         // The class's own values, stacked on the design parameters rather
         // than copied over them: this runs on every call of a method with
         // such a formal.
         let mut top = from_spec.unwrap_or_default();
+        self.bind_type_width_consts(declaring_class, true, &mut top);
         let mut cur = Some(declaring_class.to_string());
         let mut guard = 0;
         while let Some(cn) = cur {
             guard += 1;
             if guard > 64 {
                 break;
+            }
+            // An ancestor's parameters have the values `extends` gives them.
+            if cn != declaring_class
+                && self.module.classes.get(&cn).is_some_and(|c| {
+                    c.param_order
+                        .iter()
+                        .any(|p| !c.type_param_names.contains(p))
+                })
+                && let Some((base, sig)) = &spec
+                && let Some(anc) = self.ancestor_spec(base, sig, &cn)
+            {
+                let anc = (cn.clone(), self.canonicalize_spec_sig(&cn, &anc));
+                let saved = self.current_spec.replace(anc);
+                let values = self.class_spec_value_params();
+                self.current_spec = saved;
+                for (n, v) in values.unwrap_or_default() {
+                    top.entry(n).or_insert(v);
+                }
             }
             let Some(cd) = self.module.classes.get(&cn) else {
                 break;
@@ -399,6 +422,93 @@ impl Simulator {
             span: *span,
         };
         self.class_param_sized_width(&elem)
+    }
+
+    /// Whether `dt` is a vector with a packed dimension that is neither
+    /// literal nor the lone `[<expr>:0]` the element code assumes.
+    pub(super) fn has_open_packed_range(dt: &DataType) -> bool {
+        use crate::ast::expr::NumberLiteral;
+        use crate::ast::types::PackedDimension;
+        let (DataType::IntegerVector { dimensions, .. } | DataType::Implicit { dimensions, .. }) =
+            dt
+        else {
+            return false;
+        };
+        let literal = |e: &Expression| matches!(e.kind, ExprKind::Number(_));
+        match dimensions.as_slice() {
+            [PackedDimension::Range { right, .. }]
+                if matches!(&right.kind, ExprKind::Number(NumberLiteral::Integer {
+                    value, ..
+                }) if value == "0") =>
+            {
+                false
+            }
+            dims => dims.iter().any(|d| {
+                matches!(d, PackedDimension::Range { left, right, .. }
+                    if !literal(left) || !literal(right))
+            }),
+        }
+    }
+
+    /// §7.4.1, §8.25: the packed type `dt` of the executing class with the
+    /// bounds a class parameter sizes folded for this specialization
+    /// (`logic [1:0][W-1:0]`, `logic [W:1]`, `T [1:0]`), so that its elements
+    /// can be selected. None when the declared bounds serve, as for a plain
+    /// `[W-1:0]`.
+    pub(super) fn class_folded_packed(&mut self, dt: &DataType) -> Option<DataType> {
+        self.fold_class_packed_if(dt, Self::has_open_packed_range)
+    }
+
+    /// `class_folded_packed` with a plain `[W-1:0]` folded too.
+    pub(super) fn fold_class_packed(&mut self, dt: &DataType) -> Option<DataType> {
+        self.fold_class_packed_if(dt, |dt| !Self::packed_dims_are_literal(dt))
+    }
+
+    fn fold_class_packed_if(
+        &mut self,
+        dt: &DataType,
+        open: impl Fn(&DataType) -> bool,
+    ) -> Option<DataType> {
+        let Some(Some(ctx)) = self.class_context_stack.last() else {
+            return None;
+        };
+        let mut bound = None;
+        let (owner, dt) = match dt {
+            DataType::TypeReference {
+                name,
+                dimensions,
+                type_args,
+                ..
+            } if !name.has_scope() && type_args.is_empty() => {
+                if dimensions.is_empty() {
+                    if !self.class_chain_has_value_params(ctx) {
+                        return None;
+                    }
+                    self.class_typedef_target_chain(ctx, &name.name.name)?
+                } else {
+                    let b =
+                        self.bind_type_params_in(dt, &|n| self.resolve_type_param_binding(n))?;
+                    (ctx.as_str(), &*bound.insert(b))
+                }
+            }
+            _ => (ctx.as_str(), dt),
+        };
+        if !open(dt) || !self.class_chain_has_value_params(ctx) {
+            return bound;
+        }
+        let owner = owner.to_string();
+        let mut out = dt.clone();
+        let top = self.class_param_overlay(&owner);
+        let env = super::elaborate::ParamEnv::Overlay {
+            base: &self.module.parameters,
+            top: &top,
+        };
+        if let DataType::IntegerVector { dimensions, .. } | DataType::Implicit { dimensions, .. } =
+            &mut out
+        {
+            *dimensions = Self::fold_packed_dims_env(dimensions, &env, &mut false);
+        }
+        Some(out)
     }
 
     pub(super) fn class_param_sized_width(&mut self, dt: &DataType) -> Option<u32> {

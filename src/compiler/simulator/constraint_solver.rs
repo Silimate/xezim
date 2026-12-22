@@ -945,7 +945,12 @@ impl Simulator {
                                     let b = self.class_prop_type_name(handle, prop)?;
                                     Some((w, self.bound_type_is_signed(b.trim())))
                                 });
-                            let (w, signed) = bound.unwrap_or((sig.width, sig.is_signed));
+                            // So does one sized by a class parameter
+                            // (`rand bit [W-1:0] r;`).
+                            let (w, signed) = bound.unwrap_or_else(|| {
+                                let w = self.respec_packed_width(&class_def.name, handle, prop);
+                                (w.unwrap_or(sig.width), sig.is_signed)
+                            });
                             rand_props.push((prop.clone(), w));
                             if sig.is_real {
                                 real_rand_props.insert(prop.clone());
@@ -4537,11 +4542,14 @@ impl Simulator {
     /// sized by a value parameter resolves against the signature's arguments;
     /// a type-parameter type takes the bound type. `None` for a real, string,
     /// class handle or anything not resolvable, which keeps the value as is.
-    pub(super) fn static_cell_width(&self, key: &str, prop: &str) -> Option<(u32, bool)> {
+    pub(super) fn static_cell_width(&mut self, key: &str, prop: &str) -> Option<(u32, bool)> {
         if let Some(hit) = self.static_cell_width_cache.borrow().get(key) {
             return *hit;
         }
-        let out = self.static_cell_width_uncached(key, prop);
+        let out = match self.type_sized_static_width(key, prop) {
+            Some(w) => Some(w),
+            None => self.static_cell_width_uncached(key, prop),
+        };
         self.static_cell_width_cache
             .borrow_mut()
             .insert(key.to_string(), out);

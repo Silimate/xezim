@@ -942,11 +942,19 @@ impl Simulator {
             }
         }
         let v = self.eval_expr(e);
-        let w = super::elaborate::resolve_type_width(
-            data_type,
-            Some(&self.module.parameters),
-            Some(&self.module.typedefs),
-        );
+        // §8.25: a type of the executing class's parameters (`logic
+        // [W-1:0] i`, `T i`) has its width in this specialization.
+        let class_w = match self.bound_type_param_width(data_type) {
+            Some(w) => Some(w),
+            None => self.class_param_sized_width(data_type),
+        };
+        let w = class_w.unwrap_or_else(|| {
+            super::elaborate::resolve_type_width(
+                data_type,
+                Some(&self.module.parameters),
+                Some(&self.module.typedefs),
+            )
+        });
         self.widths.insert(name.to_string(), w);
         let mut v = v.resize(w);
         v.is_signed = self.type_is_signed_concrete(data_type);

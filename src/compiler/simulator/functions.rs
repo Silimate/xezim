@@ -2438,6 +2438,8 @@ impl Simulator {
         dt: &DataType,
         no_unpacked_dims: bool,
     ) {
+        let folded = self.class_folded_packed(dt);
+        let dt = folded.as_ref().unwrap_or(dt);
         // `clear_formal_metadata` notes `name` before any write.
         self.displace_local_meta(name);
         self.clear_formal_metadata(name);
@@ -3573,6 +3575,30 @@ impl Simulator {
         if let Some(saved) = saved_type_context {
             self.current_spec = saved;
         }
+        // §8.25, §13.3: a formal sized by a parameter of the class
+        // (`output logic [W-1:0] o`) has its width in the callee's
+        // specialization.
+        let class_widths: Vec<Option<(u32, bool)>> = match &default_receiver {
+            Some((_, class)) if self.class_chain_has_value_params(class) => self
+                .in_subroutine_default_scope(
+                    default_receiver.as_ref(),
+                    default_spec.clone(),
+                    |sim| {
+                        td.ports
+                            .iter()
+                            .map(|p| {
+                                (p.dimensions.is_empty()
+                                    && !Self::packed_dims_are_literal(&p.data_type))
+                                .then(|| sim.class_param_sized_width(&p.data_type))
+                                .flatten()
+                                .map(|w| (w, sim.type_is_signed_concrete(&p.data_type)))
+                            })
+                            .collect()
+                    },
+                ),
+            _ => Vec::new(),
+        };
+        let class_width = |i: usize| Some(class_widths.get(i).copied().flatten()?.0);
         // Dedup by borrowed name: the formal list is tiny, so a linear
         // scan beats a HashSet plus one String allocation per formal on
         // EVERY call.
@@ -3640,11 +3666,25 @@ impl Simulator {
             // §13.3: a formal is a variable of its declared type — give it the
             // same structural metadata a local declaration gets, or member and
             // element selects on it silently read 0.
-            self.register_formal_type_metadata(
-                &port.name.name,
-                &data_type,
-                port.dimensions.is_empty(),
-            );
+            if class_widths.is_empty() {
+                self.register_formal_type_metadata(
+                    &port.name.name,
+                    &data_type,
+                    port.dimensions.is_empty(),
+                );
+            } else {
+                self.in_subroutine_default_scope(
+                    default_receiver.as_ref(),
+                    default_spec.clone(),
+                    |sim| {
+                        sim.register_formal_type_metadata(
+                            &port.name.name,
+                            &data_type,
+                            port.dimensions.is_empty(),
+                        )
+                    },
+                );
+            }
             if let Some(b) = bound {
                 let base = b.split('#').next().unwrap_or(b);
                 if self.module.classes.contains_key(base) {
@@ -3853,11 +3893,13 @@ impl Simulator {
                         {
                             Value::zero(32)
                         } else {
-                            let width = super::elaborate::resolve_type_width(
-                                dt,
-                                Some(&self.module.parameters),
-                                Some(&self.module.typedefs),
-                            );
+                            let width = class_width(i).unwrap_or_else(|| {
+                                super::elaborate::resolve_type_width(
+                                    dt,
+                                    Some(&self.module.parameters),
+                                    Some(&self.module.typedefs),
+                                )
+                            });
                             self.formal_type_default(dt, width.max(1))
                         };
                         // §13.3.2: all invocations of a static task share the
@@ -3923,7 +3965,10 @@ impl Simulator {
                             Value::zero(32)
                         }
                     };
-                    let val = self.fit_scalar_formal_seed(port, val);
+                    let val = match class_widths.get(i).copied().flatten() {
+                        Some(ty) => self.fit_class_sized_formal(port, ty, val),
+                        None => self.fit_scalar_formal_seed(port, val),
+                    };
                     locals.insert(port.name.name.clone(), val);
                     if let Some(a) = actual.filter(|a| arg_supplied(i) || Self::is_lvalue_expr(a)) {
                         if arg_supplied(i) {
@@ -4018,7 +4063,7 @@ impl Simulator {
                         let width = if method_ctx.is_none() {
                             self.free_actual_context_width(port)
                         } else {
-                            self.actual_context_width(port)
+                            class_width(i).or_else(|| self.actual_context_width(port))
                         };
                         let value = match self.formal_pattern_value(port, &args[i]) {
                             Some(v) => v,
@@ -4066,7 +4111,10 @@ impl Simulator {
                     } else {
                         Value::zero(32)
                     };
-                    val = self.fit_scalar_formal_seed(port, val);
+                    val = match class_widths.get(i).copied().flatten() {
+                        Some(ty) => self.fit_class_sized_formal(port, ty, val),
+                        None => self.fit_scalar_formal_seed(port, val),
+                    };
                     // Preserve runtime-bound type-parameter signing, without
                     // resolving its width through a module default.
                     if !Self::type_is_plain_scalar(&port.data_type)

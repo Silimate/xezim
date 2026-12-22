@@ -345,6 +345,10 @@ pub(super) struct ClassInstanceExtra {
     /// §23.8 / §23.10.1: instance scope whose process ran `new()`, empty at
     /// top scope.
     pub(super) creation_scope: String,
+    /// `instance_spec_id` of an object without a `spec`, once known (0 until
+    /// then).
+    #[serde(skip)]
+    pub(super) bindings_id: u32,
 }
 
 impl ClassInstanceExtra {
@@ -1816,10 +1820,25 @@ impl ClassInstance {
 
     #[inline]
     pub(super) fn type_bindings_mut(&mut self) -> &mut HashMap<String, String> {
-        &mut self
-            .extra
-            .get_or_insert_with(Default::default)
-            .type_bindings
+        let extra = self.extra.get_or_insert_with(Default::default);
+        extra.bindings_id = 0;
+        &mut extra.type_bindings
+    }
+
+    /// `instance_spec_id` of an object without a `spec`: `None` for one with
+    /// no type parameter bound either, `Some(0)` for one not yet known.
+    #[inline]
+    pub(super) fn bindings_id(&self) -> Option<u32> {
+        self.extra
+            .as_deref()
+            .filter(|e| !e.type_bindings.is_empty())
+            .map(|e| e.bindings_id)
+    }
+
+    pub(super) fn set_bindings_id(&mut self, id: u32) {
+        if let Some(extra) = &mut self.extra {
+            extra.bindings_id = id;
+        }
     }
 
     /// Read instance property `key`.

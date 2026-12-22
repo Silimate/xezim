@@ -625,6 +625,27 @@ impl Simulator {
         self.fold_scoped_type_text(&out, &[]).unwrap_or(out)
     }
 
+    /// §6.20.3, §8.25: the binding `b` of a type parameter of `cd`. If it is
+    /// a declared default and a vector, the value parameters its range names
+    /// (`type T = logic [W-1:0]`) take their values in `inst`.
+    pub(super) fn sized_type_default(
+        &self,
+        inst: &ClassInstance,
+        cd: &super::elaborate::ElaboratedClass,
+        b: String,
+    ) -> String {
+        if !b.contains('[') || !cd.type_param_defaults.iter().any(|(_, d)| d.trim() == b) {
+            return b;
+        }
+        let mut out = b.clone();
+        for p in &cd.param_order {
+            if let Some(v) = inst.get_unslotted_prop(p).and_then(|v| v.to_i64()) {
+                out = Self::replace_ident_token(&out, p, &v.to_string());
+            }
+        }
+        self.fold_vector_frag_ranges(&out).unwrap_or(b)
+    }
+
     /// The CONCRETE type name a property's declared type denotes on this
     /// instance.
     ///
@@ -675,6 +696,7 @@ impl Simulator {
                             {
                                 return None;
                             }
+                            let b = self.sized_type_default(inst, cd, b);
                             return Some(self.own_params_in_scoped_type(handle, chain[0], b));
                         }
                         // `extends comp_base` with the argument left out:
@@ -686,7 +708,7 @@ impl Simulator {
                             .type_param_defaults
                             .iter()
                             .find(|(n, _)| n == tn)
-                            .map(|(_, d)| d.trim().to_string())
+                            .map(|(_, d)| self.sized_type_default(inst, cd, d.trim().into()))
                             .filter(|d| !d.is_empty() && !cd.type_param_names.contains(d));
                     }
                     return inst.type_bindings().get(tn.as_str()).cloned();
@@ -842,6 +864,7 @@ impl Simulator {
                     return inst.type_bindings().get(tp).cloned();
                 }
                 return Self::carried_type_binding(inst.type_bindings(), &buf[..n], k, tp)
+                    .map(|b| self.sized_type_default(inst, cd, b))
                     .or_else(|| inst.type_bindings().get(tp).cloned());
             }
             let e = cd.extends.as_deref()?;

@@ -908,16 +908,18 @@ impl Simulator {
                 .cloned()
                 .collect()
         };
-        if names.is_empty() {
+        if names.is_empty() && !self.has_type_width_consts {
             return None;
         }
+        let none = names.is_empty();
         let mut m = HashMap::default();
         for n in names {
             if let Some(v) = self.resolve_value_param_from_spec(&n) {
                 m.insert(n, v);
             }
         }
-        Some(m)
+        self.bind_type_width_consts(&base, false, &mut m);
+        (!none || !m.is_empty()).then_some(m)
     }
 
     /// §8.5, §6.20.4: the parameters that size a type written inside a class
@@ -932,6 +934,11 @@ impl Simulator {
         let Some(Some(ctx)) = self.class_context_stack.last().cloned() else {
             return env;
         };
+        let mut widths = HashMap::default();
+        self.bind_type_width_consts(&ctx, true, &mut widths);
+        if !widths.is_empty() {
+            env.get_or_insert_with(HashMap::default).extend(widths);
+        }
         let mut names: Vec<String> = Vec::new();
         Self::type_dim_idents(dt, 0, &mut names);
         for n in names {
@@ -3926,14 +3933,23 @@ impl Simulator {
                     // §8.25 (#1842): an argument computed from the enclosing
                     // specialization's parameters (`box #(W + 1)` in a
                     // method of `holder #(2)`) keys by the value it folds to.
+                    // A type named in a package or class scope
+                    // (`box #(pk::word_t)`, §26.3) has no fragment there; a
+                    // class sized by `$bits(T)` needs its name.
+                    let sized = self.class_has_type_width_const(&class_name_owned);
                     let frags: Vec<String> = ta
                         .iter()
                         .filter_map(|e| {
                             self.expr_to_spec_fragment(e)
                                 .or_else(|| self.fold_enclosing_param_expr(e))
+                                .or_else(|| {
+                                    sized.then(|| self.scoped_type_arg_fragment(e)).flatten()
+                                })
                         })
                         .collect();
-                    (frags.len() == ta.len()).then(|| frags.join(","))
+                    // A type parameter of the code running this `new`
+                    // (`box #(T) b = new;`) keys by what it is bound to.
+                    (frags.len() == ta.len()).then(|| self.bind_type_args_here(&frags.join(",")))
                 }
                 // An UNSPECIALIZED `new()` (or a `create()` whose receiver
                 // lost its `#(...)` args) of a parameterized class built
@@ -5117,18 +5133,26 @@ impl Simulator {
                         // §8.25.4(ii): a default may reference a SIBLING type
                         // parameter of the same class (`uvm_sequencer#(type
                         // REQ, type RSP=REQ)`). Resolve it through THIS
-                        // specialization's own concrete bindings — the arg
-                        // map first, then a parameter already bound on the
-                        // instance — so RSP binds REQ's concrete argument
+                        // specialization's own concrete bindings — a
+                        // parameter already bound on the instance first, then
+                        // the arg map — so RSP binds REQ's concrete argument
                         // (e.g. simple_item), not the literal name "REQ";
                         // a $cast against the specialization then matches.
                         let resolved = if class_def.type_param_names.iter().any(|n| n == dflt) {
-                            arg_map
+                            instance
+                                .type_bindings()
                                 .get(dflt)
-                                .and_then(Self::leaf_ident_name)
-                                .or_else(|| instance.type_bindings().get(dflt).cloned())
+                                .cloned()
+                                .or_else(|| arg_map.get(dflt).and_then(Self::leaf_ident_name))
                                 .or_else(|| self.resolve_type_param_binding(dflt))
                                 .unwrap_or_else(|| dflt.to_string())
+                        } else if dflt.contains('[')
+                            && let Some((_, sig)) = &computed_spec
+                            && let Some(i) = class_def.param_order.iter().position(|p| p == tp_name)
+                            && let Some(b) = Self::spec_arg_at(sig, i)
+                        {
+                            // `type T = logic [W-1:0]` with this object's W.
+                            b.trim().to_string()
                         } else {
                             self.resolve_type_param_binding(dflt)
                                 .unwrap_or_else(|| dflt.to_string())

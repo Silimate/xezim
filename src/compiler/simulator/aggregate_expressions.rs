@@ -1865,6 +1865,13 @@ impl Simulator {
                     && self.module.classes.contains_key(&h.path[0].name.name)
                 {
                     (h.path[0].name.name.clone(), None, member.name.clone())
+                } else if matches!(recv.kind, ExprKind::Specialization { .. }) {
+                    // `C #(int)::st[1]`
+                    let spec = self.resolve_call_spec_params(
+                        Self::extract_call_spec(recv),
+                        &self.current_spec,
+                    )?;
+                    (spec.0.clone(), Some(spec), member.name.clone())
                 } else {
                     let (handle, var, resolved) = match &recv.kind {
                         ExprKind::This => (
@@ -1954,10 +1961,18 @@ impl Simulator {
             if self.static_fixed_key_in(&class, &member).is_some() {
                 return None;
             }
-            self.static_prop_key_spec(&class, &member, spec.as_ref())?;
-            let (dt, unpacked) = self.class_property_decl_type(&class, &member)?;
+            let key = self.static_prop_key_spec(&class, &member, spec.as_ref())?;
+            let (mut dt, unpacked) = self.class_property_decl_type(&class, &member)?;
             if !unpacked.is_empty() {
                 return None;
+            }
+            // §8.25: the bounds a class parameter sizes, in the
+            // specialization the cell belongs to.
+            if !Self::packed_dims_are_literal(&dt)
+                && self.class_chain_is_parameterized(&class)
+                && let Some(folded) = self.in_cell_spec(&key, |sim| sim.fold_class_packed(&dt))
+            {
+                dt = folded;
             }
             // §8.9/§7.2.1: a PACKED struct static is one integral cell too;
             // its member and element selects slice it (an unpacked struct
@@ -4673,6 +4688,7 @@ impl Simulator {
                 }
                 Value::zero(n.max(1))
             }
+            super::type_width_consts::CLASS_TYPE_BITS => self.class_type_bits(args),
             "$clog2" => {
                 let log = args
                     .first()
@@ -4713,8 +4729,14 @@ impl Simulator {
                     }
                     // §20.6.2: `$bits(logic [7:0])` — a TYPE operand.
                     if let ExprKind::TypeLiteral(dt) = &arg.kind {
-                        if let Some(w) = self.bound_type_param_width(dt) {
+                        if let Some(w) = self
+                            .scoped_binding_width(dt)
+                            .or_else(|| self.bound_type_param_width(dt))
+                        {
                             return Value::from_u64(w as u64, 32);
+                        }
+                        if let Some(w) = self.class_type_literal_bits_here(dt) {
+                            return w;
                         }
                         if let Some(w) = self.bound_agg_width(dt) {
                             return Value::from_u64(w as u64, 32);
@@ -4786,7 +4808,30 @@ impl Simulator {
                                 type_args: Vec::new(),
                                 span: arg.span,
                             };
-                            if let Some(dflt) = self.class_type_param_default(&as_ty) {
+                            let dflt = self.class_type_param_default(&as_ty);
+                            // §23.9: the class's parameter hides a design
+                            // typedef of its name. A default that names
+                            // another parameter (`type U = T`) is sized by
+                            // what it is bound to.
+                            if hier.path.len() == 1
+                                && dflt.as_ref().is_none_or(|d| self.names_type_param(d))
+                                && let Some(w) = self
+                                    .scoped_binding_width(&as_ty)
+                                    .or_else(|| self.bound_type_param_width(&as_ty))
+                                    .or_else(|| self.object_type_param_width(&as_ty))
+                            {
+                                return Value::from_u64(w as u64, 32);
+                            }
+                            // A type of a module below the top has no entry
+                            // in the width table the lookup after this reads.
+                            if let Some(w) = dflt
+                                .as_ref()
+                                .and_then(super::type_width_consts::bare_type_name)
+                                .and_then(|n| self.concrete_type_width(n))
+                            {
+                                return Value::from_u64(w as u64, 32);
+                            }
+                            if let Some(dflt) = dflt {
                                 let spec = self.class_spec_value_params();
                                 let params = self.spec_param_env(&spec);
                                 let w = super::elaborate::resolve_type_width_env(
@@ -4876,6 +4921,13 @@ impl Simulator {
                                 .map(|(l, h)| (h - l).unsigned_abs() + 1)
                                 .product();
                             return Value::from_u64(n * ew as u64, 32);
+                        }
+                        // §8.25/§6.18: a class typedef whose range reads the
+                        // width of a type parameter (`logic [$bits(T):0]`).
+                        if hier.path.len() == 1
+                            && let Some(w) = self.class_type_name_bits_here(&name)
+                        {
+                            return w;
                         }
                         // §8.25/§6.18: a typedef of a parameterized class
                         // (`typedef logic [W-1:0] r;`) is sized by the

@@ -272,7 +272,7 @@ impl Simulator {
 
     /// Fold packed dimension expressions in `dims` to integer literals under
     /// `env` when they cannot be evaluated without class parameters.
-    fn fold_packed_dims_env(
+    pub(super) fn fold_packed_dims_env(
         dims: &[crate::ast::types::PackedDimension],
         env: &super::elaborate::ParamEnv,
         changed: &mut bool,

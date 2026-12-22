@@ -112,6 +112,7 @@ impl Simulator {
             }
         }
         self.sanitize_class_hierarchy();
+        self.declare_type_width_consts();
         // Answers memoized before the hierarchy was final do not hold.
         self.has_method_cache.borrow_mut().clear();
         self.init_two_state_struct_members();

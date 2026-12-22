@@ -3739,7 +3739,16 @@ impl Simulator {
     ) -> bool {
         let cn = cn.to_string();
         let mut v = val;
-        if let Some(w) = self.class_prop_width(&cn, member) {
+        // §8.25: the cell's own width where a class parameter sizes it, not
+        // the one the default specialization has.
+        let cell_w = if self.class_chain_is_parameterized(&cn) {
+            self.static_prop_key_spec(&cn, member, spec.as_ref())
+                .and_then(|key| self.static_cell_width(&key, member))
+                .map(|(w, _)| w)
+        } else {
+            None
+        };
+        if let Some(w) = cell_w.or_else(|| self.class_prop_width(&cn, member)) {
             if w != v.width && !v.is_real {
                 v = v.resize_for_assign(w);
             }

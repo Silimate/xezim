@@ -749,7 +749,14 @@ impl Simulator {
             let Some(c) = self.module.classes.get(cn) else {
                 break;
             };
-            if c.param_order.iter().any(|p| !c.type_param_names.contains(p)) {
+            // §20.6.2: the width of a parameterized type is such a value too.
+            if c.param_order
+                .iter()
+                .any(|p| !c.type_param_names.contains(p))
+                || c.param_defaults
+                    .first()
+                    .is_some_and(|(n, _)| super::type_width_consts::is_type_width_const(n))
+            {
                 return true;
             }
             cur = c.extends.as_deref();

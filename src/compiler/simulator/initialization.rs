@@ -5490,6 +5490,8 @@ impl Simulator {
             class_gc_runs: 0,
             class_metadata_keys: Default::default(),
             has_extra_class_colls: false,
+            has_type_width_consts: false,
+            sizing_class_type: false,
             virtual_iface_bindings: Default::default(),
             static_vif_bindings: HashMap::default(),
             static_vif_names: HashSet::default(),

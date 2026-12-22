@@ -1,0 +1,1499 @@
+//! §20.6.2, §8.25: `$bits(<type>)` in a declared range of a class, where the
+//! type depends on a parameter of the class (`logic [$bits(T)*2-1:0] w;`).
+//!
+//! One class entry serves every specialization, and a range is folded from
+//! the VALUE parameters and body constants an object or a static call binds.
+//! A type parameter has no value there, so `$bits(T)` folded to one bit, or
+//! to the width of the parameter's default type. At startup each such query
+//! becomes a hidden constant of the class that declares the type, as if the
+//! class had `localparam int N = $bits(T);` and the range read `[N*2-1:0]`:
+//! objects carry its value, static calls evaluate it in their
+//! specialization, and every reader of a class constant sees it. The queries
+//! of a constraint (§18.5) are rewritten too: the solver reads no type.
+
+use super::*;
+use crate::ast::decl::{ClassMethodKind, ConstraintItem};
+use crate::ast::types::{DataType, PackedDimension, UnpackedDimension};
+
+/// How the name of a hidden constant starts. No identifier of a source does.
+const TYPE_WIDTH_PREFIX: &str = "$bits_";
+
+/// The initializer of a hidden constant: the width of its first operand, a
+/// type name, in the class its second operand names.
+pub(super) const CLASS_TYPE_BITS: &str = "$__xz_class_type_bits";
+
+/// The type names a declaration can query, each with the class declaring it
+/// and the hidden constant that stands for its width. A name a scope
+/// redeclares is dropped for that scope.
+type QueryNames = Vec<(String, String)>;
+
+/// Whether `name` is a hidden constant for the width of a type.
+pub(super) fn is_type_width_const(name: &str) -> bool {
+    name.starts_with(TYPE_WIDTH_PREFIX)
+}
+
+/// The type name `$bits` queries in `e`: `$bits(T)`.
+fn queried_type(e: &Expression) -> Option<&str> {
+    let ExprKind::SystemCall { name, args } = &e.kind else {
+        return None;
+    };
+    let ([arg], "$bits") = (args.as_slice(), name.as_str()) else {
+        return None;
+    };
+    match &arg.kind {
+        ExprKind::Ident(h)
+            if h.root.is_none() && h.path.len() == 1 && h.path[0].selects.is_empty() =>
+        {
+            Some(&h.path[0].name.name)
+        }
+        ExprKind::TypeLiteral(dt) => bare_type_name(dt),
+        _ => None,
+    }
+}
+
+/// The name of a type reference with nothing written around it.
+pub(super) fn bare_type_name(dt: &DataType) -> Option<&str> {
+    match dt {
+        DataType::TypeReference {
+            name,
+            dimensions,
+            type_args,
+            ..
+        } if !name.has_scope() && dimensions.is_empty() && type_args.is_empty() => {
+            Some(&name.name.name)
+        }
+        _ => None,
+    }
+}
+
+/// Visit the bounds, sizes and associative keys `dt` declares, nested
+/// members and `$bits(logic [...])` operands included.
+fn for_each_range_expr(dt: &DataType, f: &mut dyn FnMut(&Expression)) {
+    let packed = |dims: &[PackedDimension], f: &mut dyn FnMut(&Expression)| {
+        for d in dims {
+            if let PackedDimension::Range { left, right, .. } = d {
+                f(left);
+                f(right);
+            }
+        }
+    };
+    match dt {
+        DataType::IntegerVector { dimensions, .. }
+        | DataType::Implicit { dimensions, .. }
+        | DataType::TypeReference { dimensions, .. } => packed(dimensions, f),
+        DataType::Struct(su) => {
+            packed(&su.dimensions, f);
+            for m in &su.members {
+                for_each_range_expr(&m.data_type, f);
+                for d in &m.declarators {
+                    for_each_dim_expr(&d.dimensions, f);
+                }
+            }
+        }
+        DataType::Enum(et) => {
+            packed(&et.dimensions, f);
+            if let Some(b) = &et.base_type {
+                for_each_range_expr(b, f);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn for_each_dim_expr(dims: &[UnpackedDimension], f: &mut dyn FnMut(&Expression)) {
+    for d in dims {
+        match d {
+            UnpackedDimension::Range { left, right, .. } => {
+                f(left);
+                f(right);
+            }
+            UnpackedDimension::Expression { expr, .. } => f(expr),
+            UnpackedDimension::Queue {
+                max_size: Some(e), ..
+            } => f(e),
+            UnpackedDimension::Associative {
+                data_type: Some(k), ..
+            } => for_each_range_expr(k, f),
+            _ => {}
+        }
+    }
+}
+
+/// Whether `e` queries the width of a type name or of a written-out type
+/// that `width_expr` expands.
+fn queries_type(e: &Expression) -> bool {
+    let mut hit = false;
+    crate::elaborate::for_each_sub_expr(e, &mut |x| {
+        hit = hit
+            || queried_type(x).is_some()
+            || queried_literal(x).is_some_and(|dt| !width_is_literal(dt))
+    });
+    hit
+}
+
+/// The type `$bits` queries in `e` when it is written out:
+/// `$bits(logic [W-1:0])`, or a class typedef that names a type parameter,
+/// which elaboration replaces by its target at each use.
+fn queried_literal(e: &Expression) -> Option<&DataType> {
+    let ExprKind::SystemCall { name, args } = &e.kind else {
+        return None;
+    };
+    match args.as_slice() {
+        [arg] if name == "$bits" => match &arg.kind {
+            ExprKind::TypeLiteral(dt) => Some(dt),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether the width of `dt` needs neither a constant nor a type name.
+fn width_is_literal(dt: &DataType) -> bool {
+    let mut lit = true;
+    for_each_range_expr(dt, &mut |e| lit &= matches!(e.kind, ExprKind::Number(_)));
+    lit && match dt {
+        DataType::TypeReference { .. } => false,
+        DataType::Struct(su) => su.members.iter().all(|m| width_is_literal(&m.data_type)),
+        DataType::Enum(et) => et.base_type.as_deref().is_none_or(width_is_literal),
+        _ => true,
+    }
+}
+
+fn int_expr(n: i64) -> Expression {
+    use crate::ast::expr::{NumberBase, NumberLiteral};
+    Expression::new(
+        ExprKind::Number(NumberLiteral::Integer {
+            size: None,
+            signed: true,
+            base: NumberBase::Decimal,
+            value: n.to_string(),
+            cached_val: Default::default(),
+        }),
+        crate::ast::Span::dummy(),
+    )
+}
+
+fn binary(op: BinaryOp, l: Expression, r: Expression) -> Expression {
+    Expression::new(
+        ExprKind::Binary {
+            op,
+            left: Box::new(l),
+            right: Box::new(r),
+        },
+        crate::ast::Span::dummy(),
+    )
+}
+
+fn choose(c: Expression, t: Expression, e: Expression) -> Expression {
+    Expression::new(
+        ExprKind::Conditional {
+            condition: Box::new(c),
+            then_expr: Box::new(t),
+            else_expr: Box::new(e),
+        },
+        crate::ast::Span::dummy(),
+    )
+}
+
+/// §20.6.2: the width of the packed type `dt` as an expression over the
+/// bounds and type names it is written with (`$bits(T) + 3` for
+/// `struct packed { T a; logic [2:0] b; }`). None for any other type.
+fn width_expr(dt: &DataType) -> Option<Expression> {
+    let (base, dims) = match dt {
+        DataType::IntegerVector { dimensions, .. } | DataType::Implicit { dimensions, .. } => {
+            (None, dimensions)
+        }
+        DataType::TypeReference {
+            name,
+            dimensions,
+            type_args,
+            ..
+        } if !name.has_scope() && type_args.is_empty() => {
+            let of = super::vpi_model::ident_expr(&name.name.name);
+            let bits = Expression::new(
+                ExprKind::SystemCall {
+                    name: "$bits".to_string(),
+                    args: vec![of],
+                },
+                crate::ast::Span::dummy(),
+            );
+            (Some(bits), dimensions)
+        }
+        DataType::IntegerAtom { .. } => {
+            let w = super::elaborate::resolve_type_width(dt, None, None);
+            return Some(int_expr(i64::from(w)));
+        }
+        DataType::Struct(su) if su.packed && !su.tagged => {
+            let mut w: Option<Expression> = None;
+            for m in &su.members {
+                let mw = width_expr(&m.data_type)?;
+                for d in &m.declarators {
+                    if !d.dimensions.is_empty() {
+                        return None;
+                    }
+                    w = Some(match (w, su.kind) {
+                        (None, _) => mw.clone(),
+                        (Some(w), crate::ast::types::StructUnionKind::Struct) => {
+                            binary(BinaryOp::Add, w, mw.clone())
+                        }
+                        // The members of a packed union have one width.
+                        (Some(w), crate::ast::types::StructUnionKind::Union) => w,
+                    });
+                }
+            }
+            (Some(w?), &su.dimensions)
+        }
+        DataType::Enum(et) => {
+            let w = match &et.base_type {
+                Some(b) => width_expr(b)?,
+                None => int_expr(32),
+            };
+            (Some(w), &et.dimensions)
+        }
+        _ => return None,
+    };
+    let mut w = base;
+    for d in dims {
+        let PackedDimension::Range { left, right, .. } = d else {
+            return None;
+        };
+        let size = |hi: &Expression, lo: &Expression| {
+            let span = binary(BinaryOp::Sub, hi.clone(), lo.clone());
+            binary(BinaryOp::Add, span, int_expr(1))
+        };
+        let n = choose(
+            binary(BinaryOp::Geq, (**left).clone(), (**right).clone()),
+            size(left, right),
+            size(right, left),
+        );
+        w = Some(match w {
+            Some(w) => binary(BinaryOp::Mul, w, n),
+            None => n,
+        });
+    }
+    Some(w.unwrap_or_else(|| int_expr(1)))
+}
+
+/// The class typedefs whose ranges query a type, each with its target.
+type SizedTypedefs = Vec<(String, DataType)>;
+
+/// The rewrite itself: each `$bits(<name>)` in a range becomes a read of the
+/// constant `names` gives for it.
+struct Rewrite<'n> {
+    names: &'n QueryNames,
+    typedefs: &'n SizedTypedefs,
+    /// The constants read, for `declare`.
+    used: HashSet<String>,
+    /// Whether anything was replaced.
+    changed: bool,
+}
+
+impl Rewrite<'_> {
+    fn expr(&mut self, e: &mut Expression) {
+        crate::elaborate::for_each_sub_expr_mut(e, &mut |x| {
+            if queried_type(x).is_none()
+                && let Some(w) = queried_literal(x)
+                    .filter(|dt| !width_is_literal(dt))
+                    .and_then(width_expr)
+            {
+                *x = w;
+                self.changed = true;
+                self.expr(x);
+            } else if let Some(n) = queried_type(x) {
+                if let Some((_, c)) = self.names.iter().find(|(t, _)| t == n) {
+                    self.used.insert(c.clone());
+                    self.changed = true;
+                    *x = super::vpi_model::ident_expr(c);
+                }
+            } else if let ExprKind::TypeLiteral(dt) = &mut x.kind {
+                self.data_type(dt);
+            }
+        });
+    }
+
+    fn constraint(&mut self, item: &mut ConstraintItem) {
+        match item {
+            ConstraintItem::Expr(e) => self.expr(e),
+            ConstraintItem::Inside { expr, range, .. } => {
+                self.expr(expr);
+                for r in range {
+                    r.for_each_expr_mut(&mut |e| self.expr(e));
+                }
+            }
+            ConstraintItem::Implication {
+                condition,
+                constraint,
+                ..
+            } => {
+                self.expr(condition);
+                self.constraint(constraint);
+            }
+            ConstraintItem::IfElse {
+                condition,
+                then_item,
+                else_item,
+                ..
+            } => {
+                self.expr(condition);
+                self.constraint(then_item);
+                if let Some(e) = else_item {
+                    self.constraint(e);
+                }
+            }
+            ConstraintItem::Foreach { item, .. } | ConstraintItem::Soft(item) => {
+                self.constraint(item);
+            }
+            ConstraintItem::Block(items) => items.iter_mut().for_each(|i| self.constraint(i)),
+            ConstraintItem::Unique { exprs, .. } => exprs.iter_mut().for_each(|e| self.expr(e)),
+            ConstraintItem::Solve { .. } => {}
+        }
+    }
+
+    fn packed(&mut self, dims: &mut [PackedDimension]) {
+        for d in dims {
+            if let PackedDimension::Range { left, right, .. } = d {
+                self.expr(left);
+                self.expr(right);
+            }
+        }
+    }
+
+    fn unpacked(&mut self, dims: &mut [UnpackedDimension]) {
+        for d in dims {
+            match d {
+                UnpackedDimension::Range { left, right, .. } => {
+                    self.expr(left);
+                    self.expr(right);
+                }
+                UnpackedDimension::Expression { expr, .. } => self.expr(expr),
+                UnpackedDimension::Queue {
+                    max_size: Some(e), ..
+                } => self.expr(e),
+                UnpackedDimension::Associative {
+                    data_type: Some(k), ..
+                } => self.data_type(k),
+                _ => {}
+            }
+        }
+    }
+
+    /// The type a struct member of the class typedef `dt` has. A struct
+    /// that names a type parameter is written out at each use, and the
+    /// design's typedef table holds one width for the names left in it.
+    fn member_target(&self, dt: &DataType) -> Option<DataType> {
+        let mut outer = Vec::new();
+        let mut dt = dt;
+        for _ in 0..16 {
+            match dt {
+                DataType::TypeReference {
+                    name,
+                    dimensions,
+                    type_args,
+                    ..
+                } if !name.has_scope() && type_args.is_empty() => {
+                    let n = &name.name.name;
+                    if !self.names.iter().any(|(t, _)| t == n) {
+                        return None;
+                    }
+                    outer.extend(dimensions.iter().cloned());
+                    dt = &self.typedefs.iter().find(|(t, _)| t == n)?.1;
+                }
+                DataType::IntegerVector { .. } | DataType::Implicit { .. } => break,
+                DataType::Struct(su) if su.packed => break,
+                _ => return None,
+            }
+        }
+        let mut out = dt.clone();
+        match &mut out {
+            DataType::IntegerVector { dimensions, .. } | DataType::Implicit { dimensions, .. } => {
+                dimensions.splice(0..0, outer);
+            }
+            DataType::Struct(su) => {
+                su.dimensions.splice(0..0, outer);
+            }
+            _ => return None,
+        }
+        Some(out)
+    }
+
+    fn data_type(&mut self, dt: &mut DataType) {
+        match dt {
+            DataType::IntegerVector { dimensions, .. }
+            | DataType::Implicit { dimensions, .. }
+            | DataType::TypeReference { dimensions, .. } => self.packed(dimensions),
+            DataType::Struct(su) => {
+                self.packed(&mut su.dimensions);
+                for m in &mut su.members {
+                    if let Some(t) = self.member_target(&m.data_type) {
+                        m.data_type = t;
+                    }
+                    self.data_type(&mut m.data_type);
+                    for d in &mut m.declarators {
+                        self.unpacked(&mut d.dimensions);
+                    }
+                }
+            }
+            DataType::Enum(et) => {
+                self.packed(&mut et.dimensions);
+                if let Some(b) = &mut et.base_type {
+                    self.data_type(b);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The declarations of a statement list. A name declared in the list
+    /// (`typedef byte T;`) hides the class's for the whole list.
+    fn block(&mut self, stmts: &mut [Statement]) {
+        let hides = |n: &str| {
+            stmts.iter().any(|s| match &s.kind {
+                StatementKind::Typedef(td) => td.name.name == n,
+                StatementKind::VarDecl { declarators, .. }
+                | StatementKind::ParamDecl { declarators, .. } => {
+                    declarators.iter().any(|d| d.name.name == n)
+                }
+                _ => false,
+            })
+        };
+        if !self.names.iter().any(|(t, _)| hides(t)) {
+            stmts.iter_mut().for_each(|s| self.stmt(s));
+            return;
+        }
+        let names: QueryNames = self
+            .names
+            .iter()
+            .filter(|(t, _)| !hides(t))
+            .cloned()
+            .collect();
+        let mut inner = Rewrite {
+            names: &names,
+            typedefs: self.typedefs,
+            used: HashSet::default(),
+            changed: false,
+        };
+        stmts.iter_mut().for_each(|s| inner.stmt(s));
+        self.used.extend(inner.used);
+    }
+
+    fn stmt(&mut self, st: &mut Statement) {
+        use StatementKind as SK;
+        match &mut st.kind {
+            SK::VarDecl {
+                data_type,
+                declarators,
+                ..
+            }
+            | SK::ParamDecl {
+                data_type,
+                declarators,
+                ..
+            } => {
+                self.data_type(data_type);
+                for d in declarators {
+                    self.unpacked(&mut d.dimensions);
+                }
+            }
+            SK::Typedef(td) => {
+                self.data_type(&mut td.data_type);
+                self.unpacked(&mut td.dimensions);
+            }
+            SK::For { init, body, .. } => {
+                for i in init {
+                    if let crate::ast::stmt::ForInit::VarDecl { data_type, .. } = i {
+                        self.data_type(data_type);
+                    }
+                }
+                self.stmt(body);
+            }
+            SK::SeqBlock { stmts, .. } | SK::ParBlock { stmts, .. } => self.block(stmts),
+            SK::If {
+                then_stmt,
+                else_stmt,
+                ..
+            } => {
+                self.stmt(then_stmt);
+                if let Some(e) = else_stmt {
+                    self.stmt(e);
+                }
+            }
+            SK::Case { items, .. } => items.iter_mut().for_each(|i| self.stmt(&mut i.stmt)),
+            SK::RandCase { items } => items.iter_mut().for_each(|(_, s)| self.stmt(s)),
+            SK::Foreach { body, .. }
+            | SK::While { body, .. }
+            | SK::DoWhile { body, .. }
+            | SK::Repeat { body, .. }
+            | SK::Forever { body }
+            | SK::RsAction { body }
+            | SK::TimingControl { stmt: body, .. }
+            | SK::Wait { stmt: body, .. } => self.stmt(body),
+            SK::WaitOrder { pass, fail, .. } => {
+                for s in [pass, fail].into_iter().flatten() {
+                    self.stmt(s);
+                }
+            }
+            SK::Assertion(a) => {
+                for s in [&mut a.action, &mut a.else_action].into_iter().flatten() {
+                    self.stmt(s);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn method(&mut self, kind: &mut ClassMethodKind) {
+        let (ret, ports, items) = match kind {
+            ClassMethodKind::Function(f)
+            | ClassMethodKind::PureVirtual(f)
+            | ClassMethodKind::Extern(f) => (Some(&mut f.return_type), &mut f.ports, &mut f.items),
+            ClassMethodKind::Task(t) => (None, &mut t.ports, &mut t.items),
+        };
+        if let Some(rt) = ret {
+            self.data_type(rt);
+        }
+        for p in ports {
+            self.data_type(&mut p.data_type);
+            self.unpacked(&mut p.dimensions);
+        }
+        self.block(items);
+    }
+}
+
+/// Whether a declaration in `st` queries the width of a type name.
+fn stmt_queries(st: &Statement) -> bool {
+    use StatementKind as SK;
+    let mut hit = false;
+    let mut on = |e: &Expression| hit |= queries_type(e);
+    match &st.kind {
+        SK::VarDecl {
+            data_type,
+            declarators,
+            ..
+        }
+        | SK::ParamDecl {
+            data_type,
+            declarators,
+            ..
+        } => {
+            for_each_range_expr(data_type, &mut on);
+            for d in declarators {
+                for_each_dim_expr(&d.dimensions, &mut on);
+            }
+        }
+        SK::Typedef(td) => {
+            for_each_range_expr(&td.data_type, &mut on);
+            for_each_dim_expr(&td.dimensions, &mut on);
+        }
+        SK::For { init, .. } => {
+            for i in init {
+                if let crate::ast::stmt::ForInit::VarDecl { data_type, .. } = i {
+                    for_each_range_expr(data_type, &mut on);
+                }
+            }
+        }
+        SK::RandCase { items } => return items.iter().any(|(_, s)| stmt_queries(s)),
+        SK::RsAction { body } => return stmt_queries(body),
+        SK::WaitOrder { pass, fail, .. } => {
+            return [pass, fail].into_iter().flatten().any(|s| stmt_queries(s));
+        }
+        SK::Assertion(a) => {
+            return [&a.action, &a.else_action]
+                .into_iter()
+                .flatten()
+                .any(|s| stmt_queries(s));
+        }
+        _ => {}
+    }
+    hit || Simulator::sub_stmts(st).into_iter().any(stmt_queries)
+}
+
+fn method_queries(kind: &ClassMethodKind) -> bool {
+    let (ret, ports, items) = match kind {
+        ClassMethodKind::Function(f)
+        | ClassMethodKind::PureVirtual(f)
+        | ClassMethodKind::Extern(f) => (Some(&f.return_type), &f.ports, &f.items),
+        ClassMethodKind::Task(t) => (None, &t.ports, &t.items),
+    };
+    let mut hit = false;
+    let mut on = |e: &Expression| hit |= queries_type(e);
+    if let Some(rt) = ret {
+        for_each_range_expr(rt, &mut on);
+    }
+    for p in ports {
+        for_each_range_expr(&p.data_type, &mut on);
+        for_each_dim_expr(&p.dimensions, &mut on);
+    }
+    hit || items.iter().any(stmt_queries)
+}
+
+impl Simulator {
+    /// Give every class whose ranges query the width of a parameterized type
+    /// the hidden constants described above. Runs once the class hierarchy
+    /// is final.
+    pub(super) fn declare_type_width_consts(&mut self) {
+        let mut names: Vec<String> = self
+            .module
+            .classes
+            .iter()
+            .filter(|(_, cd)| !cd.param_order.is_empty() || cd.extends.is_some())
+            .map(|(n, _)| n.clone())
+            .collect();
+        // The constants are numbered in class order, not in table order.
+        names.sort_unstable();
+        // `(class, type name)` of each constant, by its number.
+        let mut consts: Vec<(String, String)> = Vec::new();
+        let mut used: HashSet<String> = HashSet::default();
+        // For every class before the first is rewritten: a derived class
+        // reads the declarations of its base.
+        let visible: Vec<_> = names
+            .iter()
+            .map(|cname| {
+                let types = self.param_sized_type_names(cname);
+                let typedefs = self.querying_typedefs(cname, &types);
+                (types, typedefs)
+            })
+            .collect();
+        for (cname, (visible, typedefs)) in names.iter().zip(visible) {
+            if visible.is_empty()
+                && self
+                    .class_up(cname, |cd| !cd.param_order.is_empty())
+                    .is_none()
+            {
+                continue;
+            }
+            let queries: QueryNames = visible
+                .into_iter()
+                .map(|(t, decl)| {
+                    let key = (decl, t);
+                    let i = consts.iter().position(|c| *c == key).unwrap_or_else(|| {
+                        consts.push(key.clone());
+                        consts.len() - 1
+                    });
+                    let c = format!("{TYPE_WIDTH_PREFIX}{i}");
+                    (key.1, c)
+                })
+                .collect();
+            self.rewrite_type_queries(cname, &queries, &typedefs, &mut used);
+        }
+        for (i, (decl, t)) in consts.iter().enumerate() {
+            let c = format!("{TYPE_WIDTH_PREFIX}{i}");
+            if !used.contains(&c) {
+                continue;
+            }
+            for cname in &names {
+                if self.class_entity(cname) != decl {
+                    continue;
+                }
+                let Some(cd) = self
+                    .module
+                    .classes
+                    .get_mut(cname)
+                    .map(std::sync::Arc::make_mut)
+                else {
+                    continue;
+                };
+                let init = Expression::new(
+                    ExprKind::SystemCall {
+                        name: CLASS_TYPE_BITS.to_string(),
+                        args: vec![
+                            super::vpi_model::ident_expr(t),
+                            super::vpi_model::ident_expr(decl),
+                        ],
+                    },
+                    crate::ast::Span::dummy(),
+                );
+                // Before the class's own constants, which may read it.
+                cd.param_defaults.insert(0, (c.clone(), Some(init)));
+                self.has_type_width_consts = true;
+            }
+        }
+        if self.has_type_width_consts {
+            self.class_member_names_cell = std::cell::OnceCell::new();
+        }
+    }
+
+    /// The type names visible in class `cname` whose width a parameter of
+    /// the class or of an ancestor can change, each with the class declaring
+    /// it: the type parameters and the class typedefs built from a parameter.
+    fn param_sized_type_names(&self, cname: &str) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = Vec::new();
+        let mut hidden: HashSet<&str> = HashSet::default();
+        let mut cur = Some(cname);
+        let mut guard = 0;
+        while let Some(cn) = cur {
+            guard += 1;
+            if guard > 64 {
+                break;
+            }
+            let Some(cd) = self.module.classes.get(cn) else {
+                break;
+            };
+            let decl = self.class_entity(cn);
+            for t in &cd.type_param_names {
+                if hidden.insert(t) {
+                    out.push((t.clone(), decl.to_string()));
+                }
+            }
+            // The table has no order: number the constants by name.
+            let mut tds: Vec<&String> = cd
+                .typedef_targets
+                .keys()
+                .filter(|t| hidden.insert(t))
+                .collect();
+            tds.sort_unstable();
+            for t in tds {
+                if cd.typedef_unpacked_dims.get(t).is_none_or(Vec::is_empty)
+                    && self.class_type_is_param_sized(cn, &cd.typedef_targets[t], 0)
+                {
+                    out.push((t.clone(), decl.to_string()));
+                }
+            }
+            // A property or constant of a derived class hides the name too.
+            hidden.extend(cd.property_types.keys().map(String::as_str));
+            hidden.extend(cd.param_defaults.iter().map(|(n, _)| n.as_str()));
+            cur = cd.extends.as_deref();
+        }
+        out
+    }
+
+    /// The class typedefs among `types`, visible in class `cname`, that query
+    /// the width of a type, directly or through one another.
+    fn querying_typedefs(&self, cname: &str, types: &[(String, String)]) -> SizedTypedefs {
+        let mut out = Vec::new();
+        for (n, _) in types {
+            let Some(target) = self.class_typedef_target(cname, n) else {
+                continue;
+            };
+            let (mut dt, mut hit) = (target, false);
+            for _ in 0..16 {
+                for_each_range_expr(dt, &mut |e| hit |= queries_type(e));
+                match bare_type_name(dt).and_then(|t| self.class_typedef_target(cname, t)) {
+                    Some(t) if !hit => dt = t,
+                    _ => break,
+                }
+            }
+            if hit {
+                out.push((n.clone(), target.clone()));
+            }
+        }
+        out
+    }
+
+    /// The target of the class typedef `name` visible in class `cname`.
+    fn class_typedef_target(&self, cname: &str, name: &str) -> Option<&DataType> {
+        let cd = self.class_type_owner(cname, name)?;
+        let is_param = cd.type_param_names.iter().any(|t| t == name);
+        cd.typedef_targets.get(name).filter(|_| !is_param)
+    }
+
+    /// Whether the width of `dt`, written in class `cname`, depends on a
+    /// parameter of the class or of a class it extends.
+    fn class_type_is_param_sized(&self, cname: &str, dt: &DataType, depth: u32) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        let mut hit = false;
+        for_each_range_expr(dt, &mut |e| hit |= self.expr_reads_param(cname, e, depth));
+        if hit {
+            return true;
+        }
+        match dt {
+            DataType::TypeReference {
+                name, type_args, ..
+            } if !name.has_scope() && type_args.is_empty() => {
+                self.class_type_name_is_param_sized(cname, &name.name.name, depth)
+            }
+            DataType::Struct(su) => su
+                .members
+                .iter()
+                .any(|m| self.class_type_is_param_sized(cname, &m.data_type, depth + 1)),
+            DataType::Enum(et) => et
+                .base_type
+                .as_ref()
+                .is_some_and(|b| self.class_type_is_param_sized(cname, b, depth + 1)),
+            _ => false,
+        }
+    }
+
+    fn class_type_name_is_param_sized(&self, cname: &str, name: &str, depth: u32) -> bool {
+        match self.class_type_owner(cname, name) {
+            Some(cd) if cd.type_param_names.iter().any(|t| t == name) => true,
+            Some(cd) => {
+                self.class_type_is_param_sized(&cd.name, &cd.typedef_targets[name], depth + 1)
+            }
+            None => false,
+        }
+    }
+
+    /// Whether the constant expression `e` of class `cname` reads a
+    /// parameter, directly or through a body constant or a queried type.
+    fn expr_reads_param(&self, cname: &str, e: &Expression, depth: u32) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        let mut hit = false;
+        crate::elaborate::for_each_sub_expr(e, &mut |x| match &x.kind {
+            _ if hit => {}
+            ExprKind::Ident(h) if h.path.len() == 1 => {
+                let n = &h.path[0].name.name;
+                hit = match self.class_up(cname, |cd| {
+                    cd.param_order.contains(n) || cd.param_defaults.iter().any(|(p, _)| p == n)
+                }) {
+                    Some(cd) if cd.param_order.contains(n) => true,
+                    Some(cd) => cd
+                        .param_defaults
+                        .iter()
+                        .find(|(p, _)| p == n)
+                        .and_then(|(_, init)| init.as_ref())
+                        .is_some_and(|init| self.expr_reads_param(&cd.name, init, depth + 1)),
+                    // `$bits(word_t)`.
+                    None => self.class_type_name_is_param_sized(cname, n, depth + 1),
+                };
+            }
+            ExprKind::TypeLiteral(dt) => hit = self.class_type_is_param_sized(cname, dt, depth + 1),
+            _ => {}
+        });
+        hit
+    }
+
+    /// The nearest class from `cname` up that `f` holds for.
+    pub(super) fn class_up(
+        &self,
+        cname: &str,
+        f: impl Fn(&super::elaborate::ElaboratedClass) -> bool,
+    ) -> Option<&super::elaborate::ElaboratedClass> {
+        let mut cur = self.module.classes.get(cname);
+        for _ in 0..64 {
+            let cd = cur?;
+            if f(cd) {
+                return Some(cd);
+            }
+            cur = cd
+                .extends
+                .as_deref()
+                .and_then(|e| self.module.classes.get(e));
+        }
+        None
+    }
+
+    /// The declared class the table key `key` stands for. A package class has
+    /// a second key (`pkg::C`), and a base type bound to a type parameter
+    /// gives the class a copy per binding.
+    fn class_entity<'a>(&'a self, key: &'a str) -> &'a str {
+        let name = self.module.classes.get(key).map_or(key, |cd| &cd.name);
+        self.class_origin(name)
+    }
+
+    /// The class, `cname` or one it extends, that declares the type `name`:
+    /// a type parameter or a typedef.
+    fn class_type_owner(
+        &self,
+        cname: &str,
+        name: &str,
+    ) -> Option<&super::elaborate::ElaboratedClass> {
+        self.class_up(cname, |cd| {
+            cd.type_param_names.iter().any(|t| t == name) || cd.typedef_targets.contains_key(name)
+        })
+    }
+
+    /// Rewrite the declarations of class `cname`: its properties, typedefs,
+    /// body constants, formals, return types and method locals.
+    fn rewrite_type_queries(
+        &mut self,
+        cname: &str,
+        names: &QueryNames,
+        typedefs: &SizedTypedefs,
+        used: &mut HashSet<String>,
+    ) {
+        let Some(cd) = self.module.classes.get(cname) else {
+            return;
+        };
+        // Any struct may have a member of such a typedef.
+        let all = !typedefs.is_empty();
+        let mut hit = all;
+        {
+            let mut on = |e: &Expression| hit |= queries_type(e);
+            cd.property_types
+                .values()
+                .chain(cd.typedef_targets.values())
+                .chain(cd.assoc_key_decl_types.values())
+                .chain(cd.assoc_key_struct_props.values())
+                .chain(cd.static_assoc_key_struct_props.values())
+                .for_each(|dt| for_each_range_expr(dt, &mut on));
+            cd.typedef_unpacked_dims
+                .values()
+                .chain(cd.param_sized_props.values())
+                .chain(cd.dynamic_assoc_properties.values())
+                .chain(cd.dynamic_tail_properties.values())
+                .for_each(|d| for_each_dim_expr(d, &mut on));
+            cd.queue_property_bounds.values().for_each(&mut on);
+            cd.param_defaults
+                .iter()
+                .filter(|(n, _)| !cd.param_order.contains(n))
+                .filter_map(|(_, e)| e.as_ref())
+                .for_each(&mut on);
+        }
+        let in_methods = all || cd.methods.values().any(|m| method_queries(&m.kind));
+        let mut rw = Rewrite {
+            names,
+            typedefs,
+            used: HashSet::default(),
+            changed: false,
+        };
+        let mut constraints = Vec::new();
+        for (n, c) in &cd.constraints {
+            let mut c = crate::ast::decl::ClassConstraint::clone(c);
+            rw.changed = false;
+            c.items.iter_mut().for_each(|i| rw.constraint(i));
+            if rw.changed {
+                constraints.push((n.clone(), std::sync::Arc::new(c)));
+            }
+        }
+        if !hit && !in_methods && constraints.is_empty() {
+            return;
+        }
+        // §23.9: a formal of the type's name hides it in that method.
+        let hides = |k: &ClassMethodKind, t: &str| {
+            let ports = match k {
+                ClassMethodKind::Function(f)
+                | ClassMethodKind::PureVirtual(f)
+                | ClassMethodKind::Extern(f) => &f.ports,
+                ClassMethodKind::Task(t) => &t.ports,
+            };
+            ports.iter().any(|p| p.name.name == t)
+        };
+        let Some(cd) = self
+            .module
+            .classes
+            .get_mut(cname)
+            .map(std::sync::Arc::make_mut)
+        else {
+            return;
+        };
+        cd.constraints.extend(constraints);
+        if in_methods {
+            for m in std::sync::Arc::make_mut(&mut cd.methods).values_mut() {
+                if !all && !method_queries(&m.kind) {
+                    continue;
+                }
+                if names.iter().any(|(t, _)| hides(&m.kind, t)) {
+                    let names: QueryNames = names
+                        .iter()
+                        .filter(|(t, _)| !hides(&m.kind, t))
+                        .cloned()
+                        .collect();
+                    let mut inner = Rewrite {
+                        names: &names,
+                        typedefs,
+                        used: HashSet::default(),
+                        changed: false,
+                    };
+                    inner.method(&mut m.kind);
+                    rw.used.extend(inner.used);
+                } else {
+                    rw.method(&mut m.kind);
+                }
+            }
+        }
+        if hit {
+            cd.property_types
+                .values_mut()
+                .chain(cd.typedef_targets.values_mut())
+                .chain(cd.assoc_key_decl_types.values_mut())
+                .chain(cd.assoc_key_struct_props.values_mut())
+                .chain(cd.static_assoc_key_struct_props.values_mut())
+                .for_each(|dt| rw.data_type(dt));
+            cd.typedef_unpacked_dims
+                .values_mut()
+                .chain(cd.param_sized_props.values_mut())
+                .chain(cd.dynamic_assoc_properties.values_mut())
+                .chain(cd.dynamic_tail_properties.values_mut())
+                .for_each(|d| rw.unpacked(d));
+            cd.queue_property_bounds
+                .values_mut()
+                .for_each(|e| rw.expr(e));
+            let order = &cd.param_order;
+            cd.param_defaults
+                .iter_mut()
+                .filter(|(n, _)| !order.contains(n))
+                .filter_map(|(_, e)| e.as_mut())
+                .for_each(|e| rw.expr(e));
+        }
+        used.extend(rw.used);
+    }
+
+    /// Bind in `top` the hidden constants of `start` and of the classes it
+    /// extends. With `object`, the running object's own values come first:
+    /// they were taken from its specialization when it was built.
+    pub(super) fn bind_type_width_consts(
+        &mut self,
+        start: &str,
+        object: bool,
+        top: &mut HashMap<String, Value>,
+    ) {
+        // Nothing sized while a constant is evaluated reads this table.
+        if !self.has_type_width_consts || self.sizing_class_type {
+            return;
+        }
+        let mut todo: Vec<(String, Expression)> = Vec::new();
+        {
+            let inst = object
+                .then(|| self.this_stack.last().copied().flatten())
+                .flatten()
+                .and_then(|h| self.heap.get(h)?.as_ref());
+            let mut cur = self.module.classes.get(start);
+            for _ in 0..64 {
+                let Some(cd) = cur else {
+                    break;
+                };
+                for (n, init) in cd
+                    .param_defaults
+                    .iter()
+                    .take_while(|(n, _)| is_type_width_const(n))
+                {
+                    if let Some(v) = inst.and_then(|i| i.get_unslotted_prop(n)) {
+                        top.insert(n.clone(), v.clone());
+                    } else if !top.contains_key(n)
+                        && let Some(init) = init
+                    {
+                        todo.push((n.clone(), init.clone()));
+                    }
+                }
+                cur = cd
+                    .extends
+                    .as_deref()
+                    .and_then(|e| self.module.classes.get(e));
+            }
+        }
+        for (n, init) in todo {
+            let v = self.eval_expr(&init);
+            top.insert(n, v);
+        }
+    }
+
+    /// The declared width and sign of the static property cell `key`
+    /// (`C#<sig>::prop`) of a class with hidden constants, in the
+    /// specialization the key names. None for any other cell.
+    pub(super) fn type_sized_static_width(&mut self, key: &str, prop: &str) -> Option<(u32, bool)> {
+        if self.sizing_class_type {
+            return None;
+        }
+        let head = key.rsplit_once("::").map_or(key, |(h, _)| h);
+        let decl = head.split_once('#').map_or(head, |(d, _)| d);
+        let cd = self.module.classes.get(decl)?;
+        let ps = cd.properties.get(prop)?;
+        let dt = self.class_prop_decl_type(cd, prop)?;
+        // `T [1:0]`, whose element no constant stands for.
+        let array = matches!(dt, DataType::TypeReference { dimensions, .. }
+            if !dimensions.is_empty());
+        if ps.is_real
+            || !array
+                && cd.type_param_names.is_empty()
+                && !cd
+                    .param_defaults
+                    .first()
+                    .is_some_and(|(n, _)| is_type_width_const(n))
+            || !self.class_type_is_param_sized(decl, dt, 0)
+        {
+            return None;
+        }
+        let (dt, signed) = (dt.clone(), ps.is_signed);
+        self.in_cell_spec(key, |sim| {
+            sim.class_param_sized_width(&dt)
+                .or_else(|| sim.bound_type_param_width(&dt).filter(|_| array))
+        })
+        .map(|w| (w, signed))
+    }
+
+    /// Run `f` in the class and specialization that the static cell `key`
+    /// (`C#<sig>::prop`) belongs to, as one of its static methods would.
+    pub(super) fn in_cell_spec<R>(&mut self, key: &str, f: impl FnOnce(&mut Self) -> R) -> R {
+        let head = key.rsplit_once("::").map_or(key, |(h, _)| h);
+        let (decl, sig) = head.split_once('#').unwrap_or((head, ""));
+        let spec = (decl.to_string(), self.canonicalize_spec_sig(decl, sig));
+        let saved = self.current_spec.replace(spec);
+        self.class_context_stack.push(Some(decl.to_string()));
+        self.this_stack.push(None);
+        let r = f(self);
+        self.this_stack.pop();
+        self.class_context_stack.pop();
+        self.current_spec = saved;
+        r
+    }
+
+    /// §20.6.2: `$bits` of the class type `name` in the running method, when
+    /// a parameter of the class sizes it.
+    pub(super) fn class_type_name_bits_here(&mut self, name: &str) -> Option<Value> {
+        let ctx = self.type_width_class_here()?;
+        if !self.class_type_name_is_param_sized(&ctx, name, 0) {
+            return None;
+        }
+        self.sized_in_running_class(&ctx, |sim, cls| sim.named_class_type_bits(cls, name, 0))
+    }
+
+    /// The same for a type written out whose ranges query a class type
+    /// (`$bits(logic [$bits(T):0])`).
+    pub(super) fn class_type_literal_bits_here(&mut self, dt: &DataType) -> Option<Value> {
+        let ctx = self.type_width_class_here()?;
+        let mut queries = false;
+        for_each_range_expr(dt, &mut |e| queries |= queries_type(e));
+        if !queries || !self.class_type_is_param_sized(&ctx, dt, 0) {
+            return None;
+        }
+        self.sized_in_running_class(&ctx, |sim, cls| sim.class_decl_bits(cls, dt, 0))
+    }
+
+    /// The class whose method is running, in a design with hidden constants.
+    fn type_width_class_here(&self) -> Option<String> {
+        if !self.has_type_width_consts {
+            return None;
+        }
+        self.class_context_stack.last()?.clone()
+    }
+
+    /// The width `f` finds in class `ctx`, whose method is running, under the
+    /// specialization in force there.
+    fn sized_in_running_class(
+        &mut self,
+        ctx: &str,
+        f: impl FnOnce(&mut Self, &str) -> Option<u64>,
+    ) -> Option<Value> {
+        let cls = self.class_entity(ctx).to_string();
+        // No specialization is active in a method of a class without
+        // parameters that extends one: the object's own names it.
+        let spec = match &self.current_spec {
+            Some((b, _)) if self.class_is_a(self.class_entity(b), &cls) => None,
+            _ => self.object_class_spec(&cls),
+        };
+        let spec = spec.unwrap_or_else(|| self.spec_of_class(&cls));
+        self.sized_in_spec(&cls, spec, f)
+            .map(|w| Value::from_u64(w, 32))
+    }
+
+    /// Run `f` in class `cls` under `spec`, with no object and no locals.
+    fn sized_in_spec<R>(
+        &mut self,
+        cls: &str,
+        spec: (String, String),
+        f: impl FnOnce(&mut Self, &str) -> R,
+    ) -> R {
+        let sizing = std::mem::replace(&mut self.sizing_class_type, true);
+        let saved = self.current_spec.replace(spec);
+        let frame = self.take_pooled_frame();
+        self.class_context_stack.push(Some(cls.to_string()));
+        self.this_stack.push(None);
+        self.push_local_frame(frame);
+        let r = f(self, cls);
+        self.pop_local_frame();
+        self.this_stack.pop();
+        self.class_context_stack.pop();
+        self.current_spec = saved;
+        self.sizing_class_type = sizing;
+        r
+    }
+
+    /// The specialization of `cls` that the running object is built from.
+    fn object_class_spec(&self, cls: &str) -> Option<(String, String)> {
+        let this = self.this_stack.last().copied().flatten()?;
+        let inst = self.heap.get(this)?.as_ref()?;
+        let leaf = inst.class_name.as_str();
+        let sig = match inst.spec() {
+            Some((b, sig)) => self.ancestor_spec(self.class_entity(b), sig, cls)?,
+            None => self.static_receiver_spec(leaf, cls)?.1,
+        };
+        Some((cls.to_string(), self.canonicalize_spec_sig(cls, &sig)))
+    }
+
+    /// The width of the type parameter `dt` names when it is bound to such a
+    /// type as `spec_scoped_type_bits` sizes.
+    pub(super) fn scoped_binding_width(&mut self, dt: &DataType) -> Option<u32> {
+        if !self.has_type_width_consts {
+            return None;
+        }
+        let b = self.resolve_type_param_binding(bare_type_name(dt)?)?;
+        self.spec_scoped_type_bits(b.trim())
+    }
+
+    /// The width of a type written `C#(<args>)::<name>`, where a parameter of
+    /// `C` sizes the class typedef `name` through a hidden constant.
+    pub(super) fn spec_scoped_type_bits(&mut self, text: &str) -> Option<u32> {
+        if !self.has_type_width_consts {
+            return None;
+        }
+        let (head, td) = text.rsplit_once("::")?;
+        let (base, args) = head.split_once("#(")?;
+        let (base, args) = (base.trim(), args.trim().strip_suffix(')')?);
+        // A class of a package is under its bare name unless that is taken.
+        let base = if self.module.classes.contains_key(base) {
+            base
+        } else {
+            base.rsplit("::").next()?
+        };
+        // A name several classes declare is qualified in their tables.
+        let own = format!("::{td}");
+        let named = |cd: &super::elaborate::ElaboratedClass| {
+            let mut keys = cd.typedef_targets.keys();
+            keys.find(|k| *k == td || k.ends_with(&own)).cloned()
+        };
+        let td = named(self.class_up(base, |cd| named(cd).is_some())?)?;
+        if !self.class_type_name_is_param_sized(base, &td, 0) {
+            return None;
+        }
+        let cls = self.class_entity(base).to_string();
+        let spec = (cls.clone(), self.canonicalize_spec_sig(&cls, args));
+        let w = self.sized_in_spec(&cls, spec, |sim, cls| {
+            sim.named_class_type_bits(cls, &td, 0)
+        })?;
+        u32::try_from(w).ok()
+    }
+
+    /// The value of a hidden constant: the width of the type name `ty` in
+    /// class `cls`, under the specialization of `cls` the active one implies.
+    pub(super) fn class_type_bits(&mut self, args: &[Expression]) -> Value {
+        let name = |i: usize| match args.get(i).map(|a| &a.kind) {
+            Some(ExprKind::Ident(h)) => h.path.first().map(|s| s.name.name.clone()),
+            _ => None,
+        };
+        let (Some(ty), Some(cls)) = (name(0), name(1)) else {
+            return Value::from_u64(1, 32);
+        };
+        let spec = self.spec_of_class(&cls);
+        let mut v = self.sized_in_spec(&cls, spec, |sim, cls| {
+            match sim.named_class_type_bits(cls, &ty, 0) {
+                Some(w) => Value::from_u64(w, 32),
+                None => sim.eval_expr(&Expression::new(
+                    ExprKind::SystemCall {
+                        name: "$bits".to_string(),
+                        args: vec![super::vpi_model::ident_expr(&ty)],
+                    },
+                    crate::ast::Span::dummy(),
+                )),
+            }
+        });
+        // An `int` constant: `[$bits(T)-9:0]` may have a negative bound.
+        v.is_signed = true;
+        v
+    }
+
+    /// Whether `dt` is the bare name of some class's type parameter.
+    pub(super) fn names_type_param(&self, dt: &DataType) -> bool {
+        matches!(dt, DataType::TypeReference { name, dimensions, .. }
+            if dimensions.is_empty()
+                && !name.has_scope()
+                && self.class_member_names().params.contains(&name.name.name))
+    }
+
+    /// The width of the type that the running object binds to the type
+    /// parameter `dt` names. The active specialization of an `inner #(X)`
+    /// being built by an `outer #(type X)` still says `X`.
+    pub(super) fn object_type_param_width(&self, dt: &DataType) -> Option<u32> {
+        let DataType::TypeReference { name, .. } = dt else {
+            return None;
+        };
+        let this = self.this_stack.last().copied().flatten()?;
+        let inst = self.heap.get(this)?.as_ref()?;
+        let bound = inst.type_bindings().get(&name.name.name)?.trim();
+        atom_type_keyword_width(bound).or_else(|| self.concrete_type_width(bound))
+    }
+
+    /// Whether class `cname` or one it extends has a hidden constant.
+    pub(super) fn class_has_type_width_const(&self, cname: &str) -> bool {
+        self.has_type_width_consts
+            && self
+                .class_up(cname, |cd| {
+                    cd.param_defaults
+                        .first()
+                        .is_some_and(|(n, _)| is_type_width_const(n))
+                })
+                .is_some()
+    }
+
+    /// `expr_to_spec_fragment` that also spells a type named in a package or
+    /// class scope (`pk::word_t`).
+    pub(super) fn scoped_type_arg_fragment(&self, e: &Expression) -> Option<String> {
+        if let ExprKind::NamedArg {
+            name,
+            expr: Some(x),
+        } = &e.kind
+        {
+            let x = self.scoped_type_arg_fragment(x)?;
+            return Some(format!(".{}({x})", name.name));
+        }
+        self.expr_to_spec_fragment(e)
+            .or_else(|| self.fold_enclosing_param_expr(e))
+            .or_else(|| Self::expr_scoped_chain_key(e))
+    }
+
+    /// The specialization arguments `sig` with each one that names a type
+    /// parameter of the running code replaced by its binding: `box #(U)` in
+    /// a method of `holder #(type U)`.
+    pub(super) fn bind_type_args_here(&self, sig: &str) -> String {
+        let args = Self::split_spec_args(sig);
+        let bound: Vec<Option<String>> = args
+            .iter()
+            .map(|a| match Self::named_spec_arg(a.trim()) {
+                Some((n, v)) => self
+                    .resolve_type_param_binding(v.trim())
+                    .map(|b| format!(".{n}({b})")),
+                None => self.resolve_type_param_binding(a.trim()),
+            })
+            .collect();
+        if bound.iter().all(Option::is_none) {
+            return sig.to_string();
+        }
+        args.iter()
+            .zip(bound)
+            .map(|(a, b)| b.unwrap_or_else(|| a.trim().to_string()))
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    /// The specialization of `cls` in force: the active one, the one the
+    /// active one or the executing class binds `cls` to through `extends`,
+    /// else the default.
+    fn spec_of_class(&self, cls: &str) -> (String, String) {
+        let canon = |sig: &str| (cls.to_string(), self.canonicalize_spec_sig(cls, sig));
+        if let Some((b, sig)) = &self.current_spec {
+            if self.class_entity(b) == cls {
+                return (cls.to_string(), sig.clone());
+            }
+            if self.class_extends(b, cls)
+                && let Some(s) = self.ancestor_spec(b, sig, cls)
+            {
+                return canon(&s);
+            }
+        }
+        if let Some(Some(ctx)) = self.class_context_stack.last()
+            && ctx != cls
+            && self.class_extends(ctx, cls)
+            && let Some(s) = self.static_receiver_spec(ctx, cls)
+        {
+            return s;
+        }
+        canon("")
+    }
+
+    /// The width of the type `ty` names in class `cls`, whose specialization
+    /// is active: a type parameter's binding, or a class typedef's target.
+    fn named_class_type_bits(&mut self, cls: &str, ty: &str, depth: u32) -> Option<u64> {
+        let cd = self.class_type_owner(cls, ty)?;
+        let is_param = cd.type_param_names.iter().any(|t| t == ty);
+        let owner = self.class_entity(&cd.name).to_string();
+        let target = cd.typedef_targets.get(ty).filter(|_| !is_param).cloned();
+        // An inherited type is sized in the class that declares it.
+        let inherited = (owner != cls).then(|| self.spec_of_class(&owner));
+        let entered = inherited.is_some();
+        let saved = if entered {
+            self.class_context_stack.push(Some(owner.clone()));
+            std::mem::replace(&mut self.current_spec, inherited)
+        } else {
+            None
+        };
+        let w = match target {
+            Some(t) => self.class_decl_bits(&owner, &t, depth + 1),
+            None => self.type_param_bits(&owner, ty, depth),
+        };
+        if entered {
+            self.current_spec = saved;
+            self.class_context_stack.pop();
+        }
+        w
+    }
+
+    /// The width of the type bound to the type parameter `tp` of `cls`.
+    fn type_param_bits(&mut self, cls: &str, tp: &str, depth: u32) -> Option<u64> {
+        let span = crate::ast::Span::dummy();
+        let as_ref = DataType::TypeReference {
+            name: Box::new(crate::ast::types::TypeName {
+                scopes: Vec::new(),
+                name: crate::ast::Identifier {
+                    name: tp.to_string(),
+                    span,
+                },
+                span,
+                bound: Default::default(),
+            }),
+            dimensions: Vec::new(),
+            type_args: Vec::new(),
+            span,
+        };
+        // §6.20.2: a default type reads the parameters before it.
+        if let Some(d) = self.class_type_param_default(&as_ref) {
+            return self.class_decl_bits(cls, &d, depth + 1);
+        }
+        let b = self.resolve_type_param_binding(tp)?;
+        let b = b.trim();
+        atom_type_keyword_width(b)
+            .or_else(|| self.spec_scoped_type_bits(b))
+            .or_else(|| self.concrete_type_width(b))
+            .map(u64::from)
+    }
+
+    /// The width of the declared type `dt` written in class `cls`, whose
+    /// specialization is active. None for a type with no fixed width.
+    fn class_decl_bits(&mut self, cls: &str, dt: &DataType, depth: u32) -> Option<u64> {
+        if depth > 32 {
+            return None;
+        }
+        let (base, dims) = match dt {
+            DataType::IntegerVector { dimensions, .. } | DataType::Implicit { dimensions, .. } => {
+                (1, dimensions)
+            }
+            DataType::TypeReference {
+                name,
+                dimensions,
+                type_args,
+                ..
+            } if !name.has_scope() && type_args.is_empty() => {
+                let n = &name.name.name;
+                let w = if self.class_type_owner(cls, n).is_some() {
+                    self.named_class_type_bits(cls, n, depth)?
+                } else {
+                    u64::from(self.concrete_type_width(n)?)
+                };
+                (w, dimensions)
+            }
+            DataType::Struct(su) if su.packed && !su.tagged => {
+                let mut w = 0u64;
+                for m in &su.members {
+                    let mw = self.class_decl_bits(cls, &m.data_type, depth + 1)?;
+                    for d in &m.declarators {
+                        if !d.dimensions.is_empty() {
+                            return None;
+                        }
+                        w = match su.kind {
+                            crate::ast::types::StructUnionKind::Struct => w.checked_add(mw)?,
+                            crate::ast::types::StructUnionKind::Union => w.max(mw),
+                        };
+                    }
+                }
+                (w, &su.dimensions)
+            }
+            DataType::Enum(et) => {
+                let w = match &et.base_type {
+                    Some(b) => self.class_decl_bits(cls, b, depth + 1)?,
+                    None => 32,
+                };
+                (w, &et.dimensions)
+            }
+            _ => {
+                let w = super::elaborate::resolve_type_width(
+                    dt,
+                    Some(&self.module.parameters),
+                    Some(&self.module.typedefs),
+                );
+                return (w > 0).then_some(u64::from(w));
+            }
+        };
+        let mut w = base;
+        for d in dims {
+            let PackedDimension::Range { left, right, .. } = d else {
+                return None;
+            };
+            let l = self.eval_expr(left).to_i64()?;
+            let r = self.eval_expr(right).to_i64()?;
+            w = w.checked_mul(l.abs_diff(r) + 1)?;
+        }
+        (w > 0 && u32::try_from(w).is_ok()).then_some(w)
+    }
+}

@@ -119,3 +119,5 @@ mod formal_struct_elem_member;
 mod formal_struct_elem_operands;
 #[path = "perf/case_paren_selector.rs"]
 mod case_paren_selector;
+#[path = "perf/formal_struct_elem_selects.rs"]
+mod formal_struct_elem_selects;

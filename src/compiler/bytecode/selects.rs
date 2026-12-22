@@ -701,6 +701,25 @@ impl<'a> BytecodeCompiler<'a> {
         (c.unsigned_abs() < 1 << 62).then_some(c)
     }
 
+    /// §11.5.1: whether the run-time label `index` of a select of such an
+    /// element maps exactly into the select's slot. `BitSelect` reads a slot
+    /// past 2^32 as a lower bit and `RangeSelectW` reads its base as 32-bit
+    /// signed, so the slot has to be exact at 32 bits: the element has no
+    /// negative label and the index is 32 bits or narrower, and for a
+    /// part-select an unsigned 32-bit index is out too, since its base can
+    /// wrap to just past the element (`logic [0:7] m [2]; logic [31:0] k =
+    /// '1; m[0][k +: 2]` read label 0 as label 2^32).
+    pub(super) fn elem_slot_exact(
+        &mut self,
+        d: (i64, i64),
+        index: &Expression,
+        part: bool,
+    ) -> bool {
+        let w = self.lrm_self_width(index);
+        d.0.min(d.1) >= 0
+            && (w < 32 || w == 32 && (!part || self.expr_signedness(index) == Some(true)))
+    }
+
     /// §7.4.3, §11.5.1: a part-select picks whole ELEMENTS of the declared
     /// dimension that follows the indices already applied — `a[1:0]` on
     /// `logic [3:0][7:0] a` is two 8-bit elements, and `a[0][5:0]` on

@@ -1913,13 +1913,14 @@ impl<'a> BytecodeCompiler<'a> {
                 // §7.4.1, §11.5.1: a select of an element of an unpacked
                 // array of `[0:N]` vectors (`q[i][2]`) takes a constant index
                 // at its own width and sign (§11.6.1), and any other one, x
-                // included, at run time, where a label outside the element
+                // included, at run time when its slot is exact
+                // (`elem_slot_exact`), where a label outside the element
                 // reads x.
                 let elem_dim = self.mapped_array_elem(expr);
                 let elem_label = elem_dim.and_then(|_| self.fold_self_index(index));
                 if let Some(d) = elem_dim
                     && elem_label.is_none()
-                    && !self.label_slot_fits(d, index)
+                    && !self.elem_slot_exact(d, index, false)
                 {
                     self.bail("bit_sel_base_maps");
                     return None;
@@ -2178,14 +2179,15 @@ impl<'a> BytecodeCompiler<'a> {
                     // §7.4.1, §11.6.1: on an element of an unpacked array of
                     // `[0:N]` vectors the width and a constant base are taken
                     // at their own width and sign, and a run-time base maps
-                    // at its own width (`emit_label_slot`); the rest keeps
-                    // the interpreter.
+                    // through `emit_label_slot` when its slot is exact
+                    // (`elem_slot_exact`); the rest keeps the interpreter.
                     let elem_dim = self.mapped_array_elem(expr);
                     let elem_width = match elem_dim {
                         Some(d) => {
-                            let base_ok = self.label_slot_fits(d, left)
-                                && (self.fold_self_index(left).is_none()
-                                    || self.elem_label(left).is_some());
+                            let base_ok = match self.fold_self_index(left) {
+                                Some(_) => self.elem_label(left).is_some(),
+                                None => self.elem_slot_exact(d, left, true),
+                            };
                             let w = self.elem_label(right).and_then(|w| u32::try_from(w).ok());
                             match w.filter(|&w| w > 0 && base_ok) {
                                 Some(w) => Some(w),

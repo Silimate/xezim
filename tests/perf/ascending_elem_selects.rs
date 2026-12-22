@@ -200,7 +200,9 @@ endmodule
 /// own width, `R - i` wrapped onto a negative label when only the left
 /// bound was negative: `32'hffff_fff7` read label -9 of `[-10:20]`, and
 /// `33'h1_ffff_fffe` and `3'd2 - 32'd4` label -2 of `[-4:3]`. Icarus reads
-/// those labels too; §11.5.1 reads x outside the address range.
+/// those labels too; §11.5.1 reads x outside the address range. A select
+/// of an element with a negative label keeps the interpreter
+/// (`elem_slot_exact`).
 #[test]
 fn unsigned_indices_on_elements_with_negative_labels() {
     let text = run(
@@ -233,5 +235,58 @@ endmodule
     for want in ["w1 x 1 x x xx", "w2 x x x"] {
         assert!(text.lines().any(|l| l == want), "missing {want:?}:\n{text}");
     }
-    assert_eq!(entry_hist(&text, "contassign_ast"), 0, "{text}");
+}
+
+/// §11.5.1: the select instructions take a run-time slot as 32 bits, so an
+/// element select whose slot can pass that keeps the interpreter and reads
+/// x, as it did before: a 32-bit unsigned base that wraps to just past the
+/// element (`32'hffff_ffff +: 2` read label 0 as label 2^32), a 33-bit
+/// index (`33'sh1 - 33'h1_0000_0000` read bit 62), a 64-bit one
+/// (`-64'sd4 >> 1` read a byte) and a 32-bit index on an element with a
+/// negative label (`32'hffff_fffc` read label -4 of `[-1:-4]`). Icarus
+/// truncates all four to 32 bits. Signed 32-bit and narrower indices still
+/// compile.
+#[test]
+fn element_slots_past_32_bits_read_x() {
+    let text = run(
+        r#"
+module top;
+  localparam logic [32:0] P4 = 33'h1_0000_0000;
+  logic [0:7] m [0:1];
+  logic [8:1] n [0:1];
+  logic [0:63] w [0:1];
+  logic [0:15] s [0:1];
+  logic [-1:-4] g [0:1];
+  logic [31:0] k = 32'hffff_ffff;
+  logic [31:0] kc = 32'hffff_fffc;
+  logic signed [32:0] k5 = 33'sh1;
+  logic signed [63:0] k3 = -64'sd4;
+  int ki = -1;
+  logic [2:0] j = 3'd6;
+  wire [1:0] r1 = m[0][k +: 2];
+  wire [2:0] r2 = n[0][k +: 3];
+  wire r3 = w[0][k5 - P4];
+  wire [7:0] r4 = s[1][k3 >> 1 +: 8];
+  wire r5 = g[0][kc];
+  wire [1:0] r6 = m[0][ki +: 2];
+  wire r7 = m[1][k];
+  wire [1:0] r8 = m[1][j +: 2];
+  logic [1:0] p1;
+  logic [2:0] p2;
+  logic p3, p4;
+  initial begin
+    m[0] = '1; m[1] = '1; n[0] = '1; n[1] = '1; w[0] = '1; w[1] = '1;
+    s[0] = '1; s[1] = '1; g[0] = '0; g[1] = '0;
+    #1;
+    p1 = m[0][k +: 2]; p2 = n[0][k +: 3]; p3 = w[0][k5 - P4]; p4 = g[0][kc];
+    $display("u1 %b %b %b %b %b %b %b %b", r1, r2, r3, r4, r5, r6, r7, r8);
+    $display("u2 %b %b %b %b", p1, p2, p3, p4);
+  end
+endmodule
+"#,
+        ("XEZIM_PROFILE_TIMING", "1"),
+    );
+    for want in ["u1 xx xxx x xxxxxxxx x x1 x 11", "u2 xx xxx x x"] {
+        assert!(text.lines().any(|l| l == want), "missing {want:?}:\n{text}");
+    }
 }

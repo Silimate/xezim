@@ -5326,6 +5326,11 @@ impl Simulator {
                 match payload {
                     DelayedNba::Whole { id, mut val } => {
                         val.is_signed = self.signal_signed[id];
+                        // §23.3.3: before the compare (see `note_port_store`).
+                        if !self.forced_signals.is_empty() && self.forced_signals.contains_key(&id)
+                        {
+                            self.note_port_store(id, 0, &val, None);
+                        }
                         if self.signal_table[id] != val {
                             write_sig!(self, id, val);
                             self.mark_dirty_id(id);
@@ -5757,6 +5762,10 @@ impl Simulator {
         while let Some((_, id, mut val, mask)) =
             self.delayed_updates.take_due(&mut from, self.time)
         {
+            // §23.3.3: before the merge and the compare (see `note_port_store`).
+            if !self.forced_signals.is_empty() && self.forced_signals.contains_key(&id) {
+                self.note_port_store(id, 0, &val, mask.as_ref());
+            }
             if let Some(mask) = mask {
                 // Merge at maturity, not when the driver first schedules.
                 // Other bits may have changed in the intervening time.

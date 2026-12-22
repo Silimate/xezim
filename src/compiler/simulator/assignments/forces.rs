@@ -868,11 +868,7 @@ impl Simulator {
         else {
             return None;
         };
-        let (l, r) = (self.eval_expr(left), self.eval_expr(right));
-        if l.has_xz() || r.has_xz() {
-            return None;
-        }
-        let (l, r) = (l.to_i64()?, r.to_i64()?);
+        let (l, r) = (self.force_index(left)?, self.force_index(right)?);
         let (first, last) = match kind {
             RangeKind::Constant => (l.min(r), l.max(r)),
             RangeKind::IndexedUp if r > 0 => (l, l.checked_add(r - 1)?),
@@ -939,10 +935,10 @@ impl Simulator {
     }
 
     /// `lv` with each index that calls a function evaluated once, now, and
-    /// replaced by its value (`freeze_select_indices`, §10.6.2), in each
-    /// member of a concatenation too, or `None` when no index needs it or
-    /// one is x or z: such an index selects nothing (§11.5.1), and the
-    /// select is left as it is.
+    /// replaced by its value (`freeze_select_indices`, §10.6.2), or by an x
+    /// when it is x or z, in each member of a concatenation too; `None` when
+    /// no index needs it. An x or z index selects nothing (§11.5.1), which
+    /// `force_index_xz` then tells.
     pub(in crate::compiler::simulator) fn force_fixed_selects(
         &mut self,
         lv: &Expression,
@@ -965,8 +961,45 @@ impl Simulator {
             return None;
         }
         let mut bad = false;
-        let fixed = self.freeze_select_indices(lv, &mut bad);
-        (!bad).then_some(fixed)
+        Some(self.freeze_select_indices(lv, &mut bad))
+    }
+
+    /// §11.5.1, §7.4.6: whether an index of the select `lv` is x or z: the
+    /// select is then of nothing, and a force or a release of it does
+    /// nothing. The indices are plain (`force_fixed_selects` has run), so
+    /// they are evaluated again without effect.
+    pub(in crate::compiler::simulator) fn force_index_xz(&mut self, lv: &Expression) -> bool {
+        let mut cur = lv;
+        loop {
+            cur = match &cur.kind {
+                ExprKind::Index { expr, index } => {
+                    if self.eval_expr(index).has_xz() {
+                        return true;
+                    }
+                    expr
+                }
+                ExprKind::RangeSelect {
+                    expr, left, right, ..
+                } => {
+                    if self.eval_expr(left).has_xz() || self.eval_expr(right).has_xz() {
+                        return true;
+                    }
+                    expr
+                }
+                ExprKind::MemberAccess { expr, .. } | ExprKind::Paren(expr) => expr,
+                _ => return false,
+            };
+        }
+    }
+
+    /// The value of the select index `e`, or `None` when it is x or z: such
+    /// an index selects nothing (§11.5.1), where `to_i64` reads it as 0.
+    fn force_index(&mut self, e: &Expression) -> Option<i64> {
+        let v = self.eval_expr(e);
+        if v.has_xz() {
+            return None;
+        }
+        v.to_i64()
     }
 
     /// §10.6.2, §23.3.3: a whole net that a collapsed port connection shares
@@ -981,7 +1014,7 @@ impl Simulator {
         };
         if is_packed_id(id)
             || id >= self.signal_widths.len()
-            || !self.module.nets.contains(name.as_str())
+            || !self.force_net_like(&name)
             || !self.part_forceable(&name, id)
             || !self.port_net_over_variable(id)
         {
@@ -990,11 +1023,25 @@ impl Simulator {
         Some((id, lv.clone(), 0, self.signal_widths[id]))
     }
 
+    /// §23.2.2.3, §23.3.3: whether `name` is driven as a net is: a net, or
+    /// an input or inout port, which its connection drives. That holds for
+    /// a port declared with a typedef, a struct, an enum or a type
+    /// parameter, which the net table leaves out, and for an `input var`
+    /// port, a variable its connection drives continuously, which a
+    /// release gives the driver's value back (§10.6.2).
+    fn force_net_like(&self, name: &str) -> bool {
+        self.module.nets.contains(name)
+            || matches!(
+                self.vpi_port_directions.get(name),
+                Some(PortDirection::Input | PortDirection::Inout)
+            )
+    }
+
     /// §23.3.3: whether `id` is the storage a collapsed port connection
     /// shares between a net and a variable (`leaf u(.d(v))` for a variable
-    /// `v` and an input net `d`) that no continuous assignment drives: the
-    /// variable's stores drive the net, and a release of a force of the net
-    /// gives it their value back.
+    /// `v` and an input port `d`, see `force_net_like`) that no continuous
+    /// assignment drives: the variable's stores drive the net, and a
+    /// release of a force of the net gives it their value back.
     fn port_net_over_variable(&mut self, id: usize) -> bool {
         if self.port_variable_nets.is_none() {
             let mut ids: HashSet<usize> = HashSet::default();
@@ -1005,10 +1052,7 @@ impl Simulator {
                 ) else {
                     continue;
                 };
-                if f == a
-                    && self.module.nets.contains(formal.as_str())
-                        != self.module.nets.contains(actual.as_str())
-                {
+                if f == a && self.force_net_like(formal) != self.force_net_like(actual) {
                     ids.insert(f);
                 }
             }
@@ -1068,14 +1112,14 @@ impl Simulator {
         for (k, sel) in sels.iter().enumerate() {
             let (a, b) = match &sel.kind {
                 ExprKind::Index { index, .. } => {
-                    let i = self.eval_expr(index).to_i64()?;
+                    let i = self.force_index(index)?;
                     (i, i)
                 }
                 ExprKind::RangeSelect {
                     kind, left, right, ..
                 } if k + 1 == sels.len() => {
-                    let l = self.eval_expr(left).to_i64()?;
-                    let r = self.eval_expr(right).to_i64()?;
+                    let l = self.force_index(left)?;
+                    let r = self.force_index(right)?;
                     match kind {
                         RangeKind::Constant => (l, r),
                         RangeKind::IndexedUp if r > 0 => (l + r - 1, l),
@@ -1143,7 +1187,7 @@ impl Simulator {
         }
         let (base, a, b) = match &lv.kind {
             ExprKind::Index { expr, index } => {
-                let l = self.eval_expr(index).to_i64()?;
+                let l = self.force_index(index)?;
                 (expr, l, l)
             }
             ExprKind::RangeSelect {
@@ -1152,8 +1196,8 @@ impl Simulator {
                 left,
                 right,
             } => {
-                let l = self.eval_expr(left).to_i64()?;
-                let r = self.eval_expr(right).to_i64()?;
+                let l = self.force_index(left)?;
+                let r = self.force_index(right)?;
                 match kind {
                     RangeKind::Constant => (expr, l, r),
                     RangeKind::IndexedUp if r > 0 => (expr, l + r - 1, l),
@@ -1580,7 +1624,7 @@ impl Simulator {
         let target = self.force_target(&base);
         let variable = target
             .as_ref()
-            .is_some_and(|(name, _)| !self.module.nets.contains(name));
+            .is_some_and(|(name, _)| !self.force_net_like(name));
         let stored = (!variable
             && !self.partial_forces.contains_key(&id)
             && self.port_net_over_variable(id))
@@ -1626,7 +1670,7 @@ impl Simulator {
         let target = self.force_target(base);
         let variable = target
             .as_ref()
-            .is_some_and(|(name, _)| !self.module.nets.contains(name));
+            .is_some_and(|(name, _)| !self.force_net_like(name));
         let (piece, first) =
             self.whole_force_piece(target.as_ref().map(|(n, _)| n.as_str()), id, base);
         let w = self.signal_widths[id];

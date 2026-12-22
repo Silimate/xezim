@@ -171,8 +171,16 @@ impl<'a> BytecodeCompiler<'a> {
             return false;
         }
         let mut sc = super::fb_scan::FbScan::new(None);
+        sc.reads_returns = true;
         for s in body {
             sc.stmt(s);
+        }
+        // §13.4.1: the value of a `return` is scanned too; skipping it
+        // inlined `return v[0]` of `logic [0:7] v` as bit 0. A statement the
+        // scan stops at leaves the rest of the body unscanned, so such a
+        // body is not inlined either.
+        if sc.bad.is_some() {
+            return true;
         }
         // The body of an instantiated module's function names its own
         // variables instance-qualified too (`u0.n`).

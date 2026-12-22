@@ -31,6 +31,10 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 * An inlined function's formal, local or result declared signed with a
   range other than `[N-1:0]` (`logic signed [-2:5] z`) sign-extends in a
   wider context (§6.8, §13.4). Its value was read unsigned.
+* A function whose `return` value selects a formal, local or result
+  declared with a range other than `[N-1:0]` is not inlined, so the
+  interpreter maps the label (§7.4.1, §13.4.1). Inlined, `return z[0]` of
+  `logic [0:7] z` read the bit at the other end.
 * The bounds of a constant part-select, and the width of an indexed one,
   take their own width in every compiled store and read (§11.5.1, §11.6.1):
   `v[3'd7:(3'd7 + 3'd2)]` is `v[7:1]`, and `v[1 +: (2'd3 + 2'd3)]` is two

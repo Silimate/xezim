@@ -50,6 +50,10 @@ pub(crate) struct FbScan<'a> {
     pub bad: Option<&'static str>,
     /// Formal directions of the subroutines the fragment calls.
     pub callee_inputs: Option<CalleeInputs<'a>>,
+    /// Walk the value of a `return` rather than refuse it, for a caller
+    /// that wants only the names a subroutine body uses, not a fragment to
+    /// carry locals across (`selects_offset_range_var`).
+    pub reads_returns: bool,
     loop_depth: u32,
     /// Inside the arguments of a deferred system task (see `DEFER`).
     defer: u32,
@@ -639,6 +643,11 @@ impl FbScan<'_> {
             StatementKind::Break | StatementKind::Continue => {
                 if self.loop_depth == 0 {
                     self.refuse("fb_break_outer");
+                }
+            }
+            StatementKind::Return(value) if self.reads_returns => {
+                if let Some(e) = value {
+                    self.expr(e);
                 }
             }
             StatementKind::Return(_) => self.refuse("fb_return"),

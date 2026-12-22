@@ -85,6 +85,9 @@ fn class_leaf(key: &str) -> &str {
     leaf.split(['@', '#']).next().unwrap_or(leaf)
 }
 
+/// `collect_class` for every class declared in `items`, the body of the
+/// module, interface or program `owner`, and in its generate blocks. Every
+/// branch is read, taken or not: `declared_bounds` picks the declaration.
 fn collect_items<'a>(
     owner: &'a str,
     items: &'a [ModuleItem],
@@ -111,6 +114,9 @@ fn collect_items<'a>(
     }
 }
 
+/// Add the static properties of class `c`, declared in `owner`, to `out`
+/// under (class name, property name), and those of its nested classes. Only
+/// a class named in `wanted` is recorded. Classes of one name share an entry.
 fn collect_class<'a>(
     owner: &'a str,
     c: &'a ClassDeclaration,

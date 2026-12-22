@@ -1770,6 +1770,15 @@ impl Simulator {
         layout
     }
 
+    /// `class_elem_layout` worked out from the declaration, without its memo.
+    /// Finds the class in the `extends` chain that declares `prop` (§8.13),
+    /// binds the type and value parameters its type names from the object
+    /// `handle`, or from the specialization `spec` without one (§8.25), and
+    /// resolves that type to its packed dimensions and width.
+    /// None when no class declares `prop`, a type parameter's type has no
+    /// packed layout, a struct element's width depends on the class
+    /// parameters (its members are placed with the design's), or the width
+    /// differs from the one the object stores the element in.
     fn class_elem_layout_uncached(
         &self,
         class: &str,

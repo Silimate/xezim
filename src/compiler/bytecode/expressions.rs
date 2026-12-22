@@ -1971,21 +1971,27 @@ impl<'a> BytecodeCompiler<'a> {
                     }
                     return Some(dest);
                 }
-                if let Some(idx) = self.eval_const_expr(index) {
+                // §11.5.1, §11.6.1: a constant index is folded at its own
+                // width and sign and then mapped to a bit. Folded in 32 bits
+                // with an x bit read as 0 (`eval_const_expr`), `v[-3]` on a
+                // `logic [-3:12] v` read x and `d[3'd6 + 3'd4]` read bit 10,
+                // not 2. One `fold_self_index` cannot fold, an x index
+                // included, is computed at run time, where an x or a label
+                // outside the vector reads x.
+                if let Some(c) = self.fold_self_index(index) {
                     let dest = self.alloc_reg();
-                    // Saturate rather than wrap: an out-of-range declared index
-                    // is already x-valued, and a negative operand would read as
-                    // a huge unsigned bit position.
-                    let phys = match sel_dim {
-                        Some(d) => Self::label_to_phys(d, idx as i64),
-                        None => idx as i64 - base_lo,
-                    };
-                    if phys < 0 {
-                        // §11.5.1: below the declared low bound reads x.
-                        self.emit(Insn::LoadConst(dest, Box::new(Value::new(1))));
-                        return Some(dest);
+                    let phys = i64::try_from(c)
+                        .ok()
+                        .filter(|c| c.unsigned_abs() < 1 << 62)
+                        .map(|c| match sel_dim {
+                            Some(d) => Self::label_to_phys(d, c),
+                            None => c - base_lo,
+                        });
+                    match phys.and_then(|p| u32::try_from(p).ok()) {
+                        Some(p) => self.emit(Insn::BitSelectConst(dest, base, p)),
+                        // §11.5.1: outside the declared range reads x.
+                        None => self.emit(Insn::LoadConst(dest, Box::new(Value::new(1)))),
                     }
-                    self.emit(Insn::BitSelectConst(dest, base, phys as u32));
                     return Some(dest);
                 }
                 let idx = self.compile_expr(index, 0)?;

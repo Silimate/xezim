@@ -12,9 +12,9 @@
 //! prints, except where noted below; the `[PROF]` counters
 //! (`XEZIM_PROFILE_TIMING=1`) count the releases that returned at once and
 //! those that resolved their target. A force that no override table records
-//! (a variable's bit at a run-time index, alone or in a concatenation) lands
-//! as a plain write, and its release must still re-arm the flops whose
-//! output it changed.
+//! (part of an element of an array in the packed memory, alone or in a
+//! concatenation) lands as a plain write, and its release must still re-arm
+//! the flops whose output it changed.
 use std::process::Command;
 
 const DESIGN: &str = r#"
@@ -112,24 +112,27 @@ const UNTRACKED: &str = r#"
 `timescale 1ns/1ns
 module top;
   logic clk = 0, rst = 0;
-  logic [3:0] d = 4'h0, f, g, h, k;
+  logic [3:0] d = 4'h0;
+  // In the packed memory (`XEZIM_PACKED_MEM_MIN_CELLS=2`), which forces
+  // whole elements only: a force of part of an element is a plain write.
+  logic [3:0] f [0:3], g [0:3], h [0:3], k [0:3];
   int i = 1;
-  always_ff @(posedge clk) f <= d;
-  always_ff @(posedge clk or posedge rst) if (rst) g <= 0; else g <= d;
-  always_ff @(posedge clk) h <= d;
-  always_ff @(posedge clk) k <= d;
+  always_ff @(posedge clk) f[0] <= d;
+  always_ff @(posedge clk or posedge rst) if (rst) g[0] <= 0; else g[0] <= d;
+  always_ff @(posedge clk) h[0] <= d;
+  always_ff @(posedge clk) k[0] <= d;
   task tick(); #1 clk = 1; #1 clk = 0; endtask
   initial begin
     rst = 1; #1 rst = 0; repeat (5) tick();
-    force f[i] = 1; #1 release f[i]; #1 tick(); tick();
-    $display("T| plain flop f=%h", f);
-    force g[i] = 1; #1 release g[i]; #1 tick(); tick();
-    $display("T| reset flop g=%h", g);
-    force {h[i], k[i]} = 2'b11; #1 release {h[i], k[i]}; #1 tick(); tick();
-    $display("T| concat h=%h k=%h", h, k);
+    force f[0][i] = 1'b1; #1 release f[0][i]; #1 tick(); tick();
+    $display("T| plain flop f=%h", f[0]);
+    force g[0][i] = 1'b1; #1 release g[0][i]; #1 tick(); tick();
+    $display("T| reset flop g=%h", g[0]);
+    force {h[0][i], k[0][i]} = 2'b11; #1 release {h[0][i], k[0][i]}; #1 tick(); tick();
+    $display("T| concat h=%h k=%h", h[0], k[0]);
     // Two such forces outstanding: the first release re-arms both flops.
-    force f[i] = 1; force g[i] = 1; #1 release f[i]; release g[i]; #1 tick(); tick();
-    $display("T| both f=%h g=%h", f, g);
+    force f[0][i] = 1'b1; force g[0][i] = 1'b1; #1 release f[0][i]; release g[0][i]; #1 tick(); tick();
+    $display("T| both f=%h g=%h", f[0], g[0]);
     $finish;
   end
 endmodule
@@ -137,6 +140,11 @@ endmodule
 
 /// Simulate `design` with the release counters on; stdout and stderr.
 fn simulate(design: &str, tag: &str) -> String {
+    simulate_with(design, tag, &[])
+}
+
+/// `simulate` with extra environment variables.
+fn simulate_with(design: &str, tag: &str, envs: &[(&str, &str)]) -> String {
     let dir = std::env::temp_dir().join(format!("xezim_release_{tag}_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create temporary directory");
@@ -146,6 +154,7 @@ fn simulate(design: &str, tag: &str) -> String {
         .args(["--no-cache", "-s", "top"])
         .arg(&path)
         .env("XEZIM_PROFILE_TIMING", "1")
+        .envs(envs.iter().copied())
         .output()
         .expect("run xezim");
     let _ = std::fs::remove_dir_all(&dir);
@@ -208,22 +217,30 @@ fn release_with_no_override_active_skips_its_target() {
 
 #[test]
 fn release_after_an_untracked_force_rearms_the_flops() {
-    let text = simulate(UNTRACKED, "untracked");
-    let lines: Vec<&str> = text.lines().filter(|l| l.starts_with("T| ")).collect();
-    assert_eq!(
-        lines,
-        [
-            "T| plain flop f=0",
-            "T| reset flop g=0",
-            "T| concat h=0 k=0",
-            "T| both f=0 g=0",
-        ],
-        "{text}"
-    );
-    // Each release after an untracked force takes the full path, and its
-    // re-arming of every flop also covers the second of the two forces
-    // outstanding at the end, whose release then returns at once.
-    assert_eq!(release_counts(&text), (1, 4), "{text}");
+    // Both of the edge gate's modes: armed by writes, and comparing input
+    // snapshots (`XEZIM_ARMED_EDGE=0`).
+    for (mode, gate) in [("armed", "1"), ("snapshot", "0")] {
+        let envs = [
+            ("XEZIM_PACKED_MEM_MIN_CELLS", "2"),
+            ("XEZIM_ARMED_EDGE", gate),
+        ];
+        let text = simulate_with(UNTRACKED, &format!("untracked_{mode}"), &envs);
+        let lines: Vec<&str> = text.lines().filter(|l| l.starts_with("T| ")).collect();
+        assert_eq!(
+            lines,
+            [
+                "T| plain flop f=0",
+                "T| reset flop g=0",
+                "T| concat h=0 k=0",
+                "T| both f=0 g=0",
+            ],
+            "{mode}: {text}"
+        );
+        // Each release after an untracked force takes the full path, and its
+        // re-arming of every flop also covers the second of the two forces
+        // outstanding at the end, whose release then returns at once.
+        assert_eq!(release_counts(&text), (1, 4), "{mode}: {text}");
+    }
 }
 
 /// A bit store into an idle flop's output, then the same into another

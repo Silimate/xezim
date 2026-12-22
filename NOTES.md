@@ -157,8 +157,11 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   the store, one change behind, and a second such force (`force w[2] =
   ~w[0];`) or a release of the first could leave it stale. A change of the
   signal's other bits does not evaluate it again, so a function it calls
-  (`force w[0] = f(w[1]);`) runs once per change of `w[1]`. A loop (`force
-  w[0] = ~w[0];`) stops after one pass per forced bit.
+  (`force w[0] = f(w[1]);`) runs once per change of `w[1]`. The bits it
+  reads are those its selects pick at their indices' values (`w[P]`,
+  `w[k]`, which follows `k`), and what an enum method reads of its
+  receiver (`force s.f = s.e.next() == D;`). A loop (`force w[0] =
+  ~w[0];`) stops after one pass per forced bit.
 * A force whose right-hand side is its target written again, with an index
   that changes later (`force b[k] = b[k];`, as UPF retention writes it in a
   loop over an array), holds the element, bit or part it picked, whatever

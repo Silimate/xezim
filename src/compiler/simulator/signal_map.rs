@@ -271,11 +271,14 @@ pub(super) struct PieceValue {
 
 /// The bits a `PartialForce` piece reads of the signal it forces, as
 /// physical `(lo, width)` ranges, and their codes when it was last
-/// evaluated (`seen`, empty before that).
+/// evaluated (`seen`). The indices that picked them read `keys`, at
+/// `key_epochs`: the bits are found again when one of those changes.
 #[derive(Clone)]
 pub(super) struct OwnRead {
     pub(super) ranges: Vec<(u32, u32)>,
     pub(super) seen: Vec<u8>,
+    pub(super) keys: Vec<usize>,
+    pub(super) key_epochs: Vec<u64>,
 }
 
 impl PartialForce {

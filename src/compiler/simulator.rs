@@ -330,9 +330,13 @@ thread_local! {}
 // §20.8.2, §9.4.5: real math functions compile to `Insn::RealMath`, and `lhs <= #(d) rhs`
 // to a whole variable to `Insn::NbaAssignDelayedReg`.
 // §7.4.1, §13.4: functions that select ascending or offset-range formals, locals and results inline.
+// §7.4.1, §11.5.1: stores through two or more selects into packed locals compile to bytecode.
+// §11.5.1, §6.3.1, §11.6.1: element stores into packed locals keep z and fill only their element.
+// §6.11.1, §7.2.1, §13.4.1: 2-state packed locals, results and local array elements drop x and z.
+// §7.4, §7.4.6, §6.19: local array elements keep their sign; a 2-state one reads 0 out of range.
 // Downstream scheduling, coverage and collection behavior merged with the above.
 // IEEE 1364-2005 §6.2.1: Verilog declaration assignments come from --verilog-2005-initializers.
-const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_3205;
+const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_3206;
 
 /// Rows of `Simulator::elem_struct_memo`: object class -> member -> (the
 /// specialization's value parameters, the struct laid out with them).
@@ -847,9 +851,13 @@ macro_rules! write_sig {
 // §26.3: an inlined package body calls the subroutines its package names.
 // §6.21, §13.4: an inlined body's own names have their declared widths.
 // §7.4.1, §13.4: functions that select ascending or offset-range formals, locals and results inline.
+// §7.4.1, §11.5.1: stores through two or more selects into packed locals compile to bytecode.
+// §11.5.1, §6.3.1, §11.6.1: element stores into packed locals keep z and fill only their element.
+// §6.11.1, §7.2.1, §13.4.1: 2-state packed locals, results and local array elements drop x and z.
+// §7.4, §7.4.6, §6.19: local array elements keep their sign; a 2-state one reads 0 out of range.
 // Downstream scheduling, coverage and collection behavior merged with the above.
 // §11.4.12, §11.5.1: a constant select of a concatenation reads only the operands it names.
-const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMB155";
+const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMB156";
 
 // Register the actual names written to each table, including dynamically
 // created associative rows and metadata with no corresponding signal value.

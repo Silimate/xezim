@@ -1117,6 +1117,16 @@ fn class_type_param_bits_nested_class() {
 
 /// `t_lines` with every method interpreted.
 fn interpreted_t_lines(src: &str) -> Vec<String> {
+    t_lines_with("XEZIM_COMPILE_METHODS", src)
+}
+
+/// The lines when each method is compiled at its first call.
+fn compiled_t_lines(src: &str) -> Vec<String> {
+    t_lines_with("XEZIM_METHOD_TIER", src)
+}
+
+/// The lines of a run with the environment variable `var` set to 0.
+fn t_lines_with(var: &str, src: &str) -> Vec<String> {
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     // Tests run at the same time in one process.
     let run = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1127,7 +1137,7 @@ fn interpreted_t_lines(src: &str) -> Vec<String> {
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_xezim"))
         .args(["--no-cache", "--simulate", "-s", "top"])
         .arg(&path)
-        .env("XEZIM_COMPILE_METHODS", "0")
+        .env(var, "0")
         .output()
         .unwrap();
     let _ = std::fs::remove_file(&path);
@@ -1869,4 +1879,44 @@ fn class_type_param_bits_task_formal() {
     let src = include_str!("class_type_param_bits_task_formal.sv");
     assert_eq!(t_lines(src), expected);
     assert_eq!(interpreted_t_lines(src), expected);
+}
+
+/// §8.7, §23.9: a compiled method builds the class of the variable that is in
+/// scope, not of a property it hides. The values are Verilator 5.046's.
+#[test]
+fn class_type_param_bits_hidden_property() {
+    let expected = [
+        "T|1000000 1000000 1000000",
+        "T|1000000 1000005 1000005",
+        "T|1000000 1000000 1000000",
+        "T|1000000 1000005 1000005",
+    ];
+    let src = include_str!("class_type_param_bits_hidden_property.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}
+
+/// §8.7, §23.9: a function compiled into its caller builds the classes of its
+/// own handles. The values are Verilator 5.046's.
+#[test]
+fn class_type_param_bits_inlined_handle() {
+    let expected = [
+        "T|formal 20 1000000",
+        "T|plain 20 1000000",
+        "T|local 20 1000000",
+        "T|block 20 1000000",
+        "T|caller 5",
+        "T|formal 20 1000000",
+        "T|plain 20 1000000",
+        "T|local 20 1000000",
+        "T|block 20 1000000",
+        "T|module 20 1000000",
+        "T|caller 5 5",
+        "T|after block 20 1000000",
+    ];
+    let src = include_str!("class_type_param_bits_inlined_handle.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
 }

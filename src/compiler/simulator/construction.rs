@@ -3307,10 +3307,14 @@ impl Simulator {
             chain = Self::hier_select_chain_from(h, member.span, 0);
             member = Self::collection_of(&chain);
         }
-        let is_element = match &target.kind {
-            ExprKind::Ident(h) => h.path.last().is_some_and(|s| !s.selects.is_empty()),
-            kind => matches!(kind, ExprKind::Index { .. }),
-        };
+        let mut selects = 0;
+        let mut whole = target;
+        while let ExprKind::Index { expr, .. } = &whole.kind {
+            (whole, selects) = (expr, selects + 1);
+        }
+        if let ExprKind::Ident(h) = &whole.kind {
+            selects += h.path.last().map_or(0, |s| s.selects.len());
+        }
         let split;
         let (of, prop) = match &member.kind {
             // Not a copy: a held call is known by its place.
@@ -3369,8 +3373,12 @@ impl Simulator {
             || cd.assoc_properties.contains_key(&prop)
             || cd.static_collections.iter().any(|(n, ..)| *n == prop)
             || cd.static_fixed_arrays.iter().any(|(n, ..)| *n == prop);
+        // `rows[1] = new[3]` gives a row of an array of arrays its size.
+        let rows = cd.prop_coll_shapes.get(&prop);
+        let is_object =
+            is_collection == (selects > 0) && rows.is_none_or(|shape| shape.dims.len() == selects);
         let decl = cd.name.clone();
-        (is_collection == is_element).then_some(NewTarget {
+        is_object.then_some(NewTarget {
             owner,
             scope,
             decl,

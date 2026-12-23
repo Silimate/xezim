@@ -3595,6 +3595,8 @@ impl Simulator {
             return None;
         }
         let this = self.this_stack.last().copied().flatten();
+        let object = this.and_then(|h| self.heap.get(h)?.as_ref());
+        let open = object.map_or(&[][..], |o| o.open_params());
         let this = this.and_then(|h| {
             let inst = self.heap.get(h)?.as_ref()?;
             let inside = inst.class_name == enc || self.class_extends(&inst.class_name, enc);
@@ -3619,7 +3621,8 @@ impl Simulator {
                             name: p.clone(),
                             span,
                         };
-                        let expr = Some(Box::new(Self::flat_name_ident(p.clone(), span)));
+                        let known = !open.contains(p);
+                        let expr = known.then(|| Box::new(Self::flat_name_ident(p.clone(), span)));
                         Expression::new(
                             ExprKind::NamedArg(Box::new(NamedArgData { name, expr })),
                             span,
@@ -3633,7 +3636,14 @@ impl Simulator {
             if !enc_cd.param_order.contains(p) {
                 break;
             }
-            let e = if enc_cd.type_param_names.contains(p) {
+            let e = if open.contains(p) {
+                let name = crate::ast::Identifier {
+                    name: p.clone(),
+                    span,
+                };
+                let open = NamedArgData { name, expr: None };
+                Expression::new(ExprKind::NamedArg(Box::new(open)), span)
+            } else if enc_cd.type_param_names.contains(p) {
                 let b = self.obj_type_param(h, enc, p)?;
                 let b = b.trim();
                 if b.chars()
@@ -4292,6 +4302,16 @@ impl Simulator {
                 None => type_args,
             },
         };
+        let known_args;
+        let mut open_params = Vec::new();
+        let type_args = match type_args.and_then(|t| self.open_type_args(class_def, t)) {
+            Some((args, names)) => {
+                known_args = args;
+                open_params = names;
+                Some(known_args.as_slice())
+            }
+            None => type_args,
+        };
         let folded_args;
         let type_args = match type_args.and_then(|t| self.folded_type_args(t)) {
             Some(a) => {
@@ -4435,6 +4455,22 @@ impl Simulator {
             .map(|ta| self.class_param_arg_map(class_def, ta))
             .unwrap_or_default();
         self.put_hidden_values(class_def, &mut arg_map);
+        // A value that the running object does not know is open here too, and
+        // so is a default that names it.
+        let given = self.running_open_params();
+        for (p, e) in &arg_map {
+            if Self::names_open(e, &given) {
+                open_params.push(p.clone());
+            }
+        }
+        for (p, default) in &class_def.param_defaults {
+            if let Some(e) = default
+                && !arg_map.contains_key(p)
+                && Self::names_open(e, &open_params)
+            {
+                open_params.push(p.clone());
+            }
+        }
         // The whole ancestor chain used to be DEEP-CLONED here on every
         // `new()` (ElaboratedClass includes method ASTs) — 30% of a UVM
         // testbench run. `module.classes` now stores Arcs, so the chain
@@ -4594,6 +4630,9 @@ impl Simulator {
                     if frag.is_empty() {
                         continue;
                     }
+                    if Self::open_text(frag, &open_params).is_some() {
+                        open_params.push(pname.clone());
+                    }
                     if let Some((p, k)) = Self::spec_projection(frag) {
                         // `BASE#[k]`: argument k of the child's binding of its
                         // base type parameter (`wrap_c #(pbase#(8))`).
@@ -4662,12 +4701,25 @@ impl Simulator {
                         }
                     }
                 }
+                for (p, default) in &parent.param_defaults {
+                    let given = parent.param_order.iter().position(|n| n == p);
+                    let given = given.and_then(|i| child.extends_type_args.get(i));
+                    if given.is_none_or(|a| a.trim().is_empty())
+                        && let Some(e) = default
+                        && Self::names_open(e, &open_params)
+                    {
+                        open_params.push(p.clone());
+                    }
+                }
                 if !binds.is_empty() {
                     out.insert(parent.name.clone(), binds);
                 }
             }
             out
         };
+        if !open_params.is_empty() {
+            instance.set_open_params(open_params.clone());
+        }
         // §8.10: a property redeclared in a derived class is a SEPARATE
         // variable — the chain has one copy per declaring class. Seeding
         // everything under the bare name collapsed them into one slot (the
@@ -5560,7 +5612,9 @@ impl Simulator {
                         // the arg map — so RSP binds REQ's concrete argument
                         // (e.g. simple_item), not the literal name "REQ";
                         // a $cast against the specialization then matches.
-                        let resolved = if class_def.type_param_names.iter().any(|n| n == dflt) {
+                        let resolved = if let Some(open) = Self::open_text(dflt, &open_params) {
+                            open
+                        } else if class_def.type_param_names.iter().any(|n| n == dflt) {
                             instance
                                 .type_bindings()
                                 .get(dflt)

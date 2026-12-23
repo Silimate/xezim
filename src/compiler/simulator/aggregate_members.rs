@@ -644,6 +644,9 @@ impl Simulator {
         if self.type_arg_is_unplaced(&cd.name, tp, &b) {
             return b;
         }
+        if let Some(open) = Self::open_text(&b, inst.open_params()) {
+            return open;
+        }
         let mut out = b.clone();
         for p in &cd.param_order {
             if let Some(v) = inst.get_unslotted_prop(p).and_then(|v| v.to_i64()) {
@@ -966,6 +969,26 @@ impl Simulator {
                 }),
                 dimensions: Vec::new(),
                 type_args: Vec::new(),
+                span,
+            });
+        }
+        // A vector with a bound that is not known (`open_text`) stays one.
+        if b.contains("'x") {
+            let kind = if b.starts_with("bit") {
+                V::Bit
+            } else {
+                V::Logic
+            };
+            let unknown = crate::ast::expr::NumberLiteral::UnbasedUnsized('x');
+            let left = Expression::new(ExprKind::Number(Box::new(unknown)), span);
+            return Some(DataType::IntegerVector {
+                kind,
+                signing: b.contains(" signed").then_some(Signing::Signed),
+                dimensions: vec![crate::ast::types::PackedDimension::Range {
+                    left: Box::new(left),
+                    right: Box::new(super::type_width_consts::int_expr(0)),
+                    span,
+                }],
                 span,
             });
         }

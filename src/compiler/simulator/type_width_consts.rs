@@ -1594,6 +1594,8 @@ impl Simulator {
     pub(super) fn folded_type_args(&mut self, args: &[Expression]) -> Option<Vec<Expression>> {
         self.class_context_stack.last()?.as_ref()?;
         let hidden = self.hidden_value_params().unwrap_or_default();
+        let mut open = self.running_open_params();
+        open.retain(|p| !hidden.contains_key(p));
         let mut out: Option<Vec<Expression>> = None;
         for (i, a) in args.iter().enumerate() {
             let written = match &a.kind {
@@ -1602,6 +1604,16 @@ impl Simulator {
             };
             let open_vector = matches!(&written.kind, ExprKind::TypeLiteral(dt)
                 if matches!(**dt, DataType::IntegerVector { .. }) && !width_is_literal(dt));
+            // A type parameter that is bound to a type with an open bound.
+            if !open.is_empty()
+                && let Some(b) = self.open_binding(written)
+                && let Some(dt) = self.bound_type_dt(&b)
+            {
+                let mut folded = a.clone();
+                arg_expr_mut(&mut folded).kind = ExprKind::TypeLiteral(Box::new(dt));
+                out.get_or_insert_with(|| args.to_vec())[i] = folded;
+                continue;
+            }
             if !open_vector && !queries_type(written) {
                 if hidden.is_empty() || matches!(written.kind, ExprKind::Ident(_)) {
                     continue;
@@ -1633,6 +1645,12 @@ impl Simulator {
                 let PackedDimension::Range { left, right, .. } = d else {
                     return false;
                 };
+                if Self::names_open(left, &open) || Self::names_open(right, &open) {
+                    let unknown = crate::ast::expr::NumberLiteral::UnbasedUnsized('x');
+                    left.kind = ExprKind::Number(Box::new(unknown));
+                    **right = int_expr(0);
+                    return true;
+                }
                 for e in [left, right] {
                     Self::put_constants(e, &hidden);
                     let Some(n) = self.eval_expr(e).to_i64() else {

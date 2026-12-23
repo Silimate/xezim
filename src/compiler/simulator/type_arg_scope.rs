@@ -100,11 +100,6 @@ impl Simulator {
             if aliases.contains(scope_leaf(&name.name.name)))
         };
 
-        // A class whose parameters from around it have values not known here.
-        let mut open: Vec<String> = Vec::new();
-        let mut open_class = |dt: &DataType| {
-            open.extend(self.nested_class(dt).map(|cd| cd.name.clone()));
-        };
         let mut vars = Vec::new();
         for (key, dt) in &self.module.var_decl_types {
             let (at, dt) = if outer_args(dt) {
@@ -118,11 +113,8 @@ impl Simulator {
                 continue;
             };
             if let Some(mut args) = self.scoped_class_type_args(dt) {
-                if self.settle_values(&mut args, dt, self.site_of(at)) {
-                    vars.push((key.clone(), args));
-                } else {
-                    open_class(dt);
-                }
+                self.settle_values(&mut args, dt, self.site_of(at));
+                vars.push((key.clone(), args));
             }
         }
         let mut members = Vec::new();
@@ -150,11 +142,8 @@ impl Simulator {
                 };
                 if let Some(mut args) = self.scoped_class_type_args(dt) {
                     let site = at.map_or(Site::Class(cname), |at| self.site_of(at));
-                    if self.settle_values(&mut args, dt, site) {
-                        members.push((cname.clone(), prop.clone(), args));
-                    } else {
-                        open_class(dt);
-                    }
+                    self.settle_values(&mut args, dt, site);
+                    members.push((cname.clone(), prop.clone(), args));
                 }
             }
         }
@@ -164,11 +153,6 @@ impl Simulator {
                 let cd = std::sync::Arc::make_mut(cd);
                 cd.property_type_args.insert(prop, args);
             }
-        }
-        open.sort_unstable();
-        open.dedup();
-        for class in open {
-            self.note_open_members(&class);
         }
     }
 
@@ -184,47 +168,6 @@ impl Simulator {
         found
             .or_else(|| classes.get(&name.name.name))
             .map(|cd| &**cd)
-    }
-
-    /// Note that the vector types which the properties of `class` give to
-    /// other classes have no known width as its parameters' defaults read.
-    fn note_open_members(&mut self, class: &str) {
-        let Some(cd) = self.module.classes.get(class).cloned() else {
-            return;
-        };
-        let mut values = HashMap::default();
-        for (name, default) in &cd.param_defaults {
-            let eval =
-                |e: &Expression| crate::elaborate::const_eval_i64_with_params(e, Some(&values));
-            if let Some(v) = default.as_ref().and_then(eval) {
-                values.insert(name.clone(), Self::signed_i64_value(v));
-            }
-        }
-        for (prop, args) in &cd.property_type_args {
-            let Some(to) = cd.properties.get(prop).and_then(|p| p.type_name.as_deref()) else {
-                continue;
-            };
-            let mut texts = Vec::new();
-            for dt in args.iter().filter_map(Self::type_arg) {
-                let mut dt = dt.clone();
-                let DataType::IntegerVector { dimensions, .. } = &mut dt else {
-                    continue;
-                };
-                for d in dimensions {
-                    let PackedDimension::Range { left, right, .. } = d else {
-                        continue;
-                    };
-                    for e in [left, right] {
-                        let v = crate::elaborate::const_eval_i64_with_params(e, Some(&values));
-                        if let Some(n) = v {
-                            **e = int_expr(n);
-                        }
-                    }
-                }
-                texts.extend(crate::elaborate::data_type_to_spec_fragment(&dt));
-            }
-            self.note_unplaced(to, texts);
-        }
     }
 
     /// The typedef that `dt`, the type of the declaration `key`, names: its
@@ -255,12 +198,12 @@ impl Simulator {
     }
 
     /// Give the names in the value arguments among `args` of the nested class
-    /// `dt`, written in `site`, their values. Whether every one is known.
-    fn settle_values(&self, args: &mut [Expression], dt: &DataType, site: Site<'_>) -> bool {
+    /// `dt`, written in `site`, their values. An argument with a name that is
+    /// not known is left open (`.W()`), see `open_type_args`.
+    fn settle_values(&self, args: &mut [Expression], dt: &DataType, site: Site<'_>) {
         let class = self.nested_class(dt);
         let is_type = |p: &str| class.is_some_and(|c| c.type_param_names.iter().any(|t| t == p));
         let is_text = |p: &str| class.is_some_and(|c| is_string_param(c, p));
-        let mut known = true;
         for arg in args {
             let ExprKind::NamedArg(d) = &mut arg.kind else {
                 continue;
@@ -272,10 +215,72 @@ impl Simulator {
             if self.place_names(e, site, &mut seen, &mut false) {
                 Self::put_values(e, &seen, is_text(&d.name.name));
             } else {
-                known = false;
+                d.expr = None;
             }
         }
-        known
+    }
+
+    /// §8.23, §8.25: the arguments of `class`, one nested in a class with
+    /// parameters, without the open ones among `args`, and the parameters that
+    /// those are for: their values are not known. None when there are none.
+    pub(super) fn open_type_args(
+        &self,
+        class: &super::elaborate::ElaboratedClass,
+        args: &[Expression],
+    ) -> Option<(Vec<Expression>, Vec<String>)> {
+        let around = self.module.classes.get(class.enclosing.as_deref()?)?;
+        let open = |a: &Expression| match &a.kind {
+            ExprKind::NamedArg(d) if d.expr.is_none() => Some(d.name.name.clone()),
+            _ => None,
+        };
+        let names: Vec<String> = args.iter().filter_map(open).collect();
+        if names.is_empty() || around.param_order.is_empty() {
+            return None;
+        }
+        let known = args.iter().filter(|a| open(a).is_none());
+        Some((known.cloned().collect(), names))
+    }
+
+    /// Whether `e` names one of the parameters `names`.
+    pub(super) fn names_open(e: &Expression, names: &[String]) -> bool {
+        if names.is_empty() {
+            return false;
+        }
+        let one = |n: &String| (n.clone(), Value::zero(1));
+        let seen: HashMap<String, Value> = names.iter().map(one).collect();
+        Self::put_constants(&mut e.clone(), &seen)
+    }
+
+    /// The argument `text` with an unknown value for each of the parameters
+    /// `names` in it. None when it names none.
+    pub(super) fn open_text(text: &str, names: &[String]) -> Option<String> {
+        let mut out = text.to_string();
+        for n in names {
+            out = Self::replace_ident_token(&out, n, "'x");
+        }
+        (out != text).then_some(out)
+    }
+
+    /// The type that the type parameter `e` of the running object is bound to,
+    /// if that has an unknown bound.
+    pub(super) fn open_binding(&self, e: &Expression) -> Option<String> {
+        let ExprKind::Ident(h) = &e.kind else {
+            return None;
+        };
+        let object = self.this_stack.last().copied().flatten()?;
+        let bindings = self.heap.get(object)?.as_ref()?.type_bindings();
+        let bound = bindings.get(&h.path.last()?.name.name)?;
+        bound.contains("'x").then(|| bound.clone())
+    }
+
+    /// The parameters with values that are not known in the running method.
+    pub(super) fn running_open_params(&self) -> Vec<String> {
+        let this = self.this_stack.last().copied().flatten();
+        let this = this.and_then(|h| self.heap.get(h)?.as_ref());
+        match self.class_context_stack.last() {
+            Some(Some(_)) => this.map_or(Vec::new(), |o| o.open_params().to_vec()),
+            _ => Vec::new(),
+        }
     }
 
     /// `settle_type_args` of the typedefs.
@@ -576,6 +581,10 @@ impl Simulator {
     /// Whether the type `text` that the type parameter `tp`, seen in class
     /// `cname`, is bound to can have another width than its text says.
     pub(super) fn type_arg_is_unplaced(&self, cname: &str, tp: &str, text: &str) -> bool {
+        // A bound that an object's open parameter gives (`folded_type_args`).
+        if text.contains("'x") {
+            return true;
+        }
         if self.unplaced_type_args.is_empty() {
             return false;
         }

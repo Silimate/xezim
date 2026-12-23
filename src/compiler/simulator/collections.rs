@@ -1785,6 +1785,8 @@ impl Simulator {
             for (i, arg) in args.iter().enumerate() {
                 match &arg.kind {
                     ExprKind::Empty => {}
+                    // `.W()` is the default, as no `W` is.
+                    ExprKind::NamedArg(d) if d.expr.is_none() => {}
                     ExprKind::NamedArg(_bx_named_arg) => { out.push(arg.clone()) },
                     _ => {
                         let param = params.get(i)?;
@@ -1883,6 +1885,7 @@ impl Simulator {
         for (i, arg) in type_args.iter().enumerate() {
             match &arg.kind {
                 ExprKind::Empty => {}
+                ExprKind::NamedArg(d) if d.expr.is_none() => {}
                 ExprKind::NamedArg(_) => args.push(arg.clone()),
                 _ => args.push(named(own.get(i)?, arg.clone())),
             }
@@ -2226,6 +2229,7 @@ impl Simulator {
                 name.name,
                 self.expr_to_spec_fragment(x)?
             )) },
+            ExprKind::NamedArg(d) => Some(format!(".{}()", d.name.name)),
             ExprKind::AssignmentPattern(_) | ExprKind::TypedPattern { .. } => {
                 self.class_array_arg_fragment(e)
             }

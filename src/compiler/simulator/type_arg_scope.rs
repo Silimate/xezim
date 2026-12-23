@@ -11,7 +11,7 @@
 
 use super::arguments::{same_number, scope_leaf};
 use super::type_width_consts::{
-    arg_expr_mut, int_expr, queried_type, value_expr, width_is_literal,
+    arg_expr_mut, int_expr, is_string_param, queried_type, value_expr, width_is_literal,
 };
 use super::*;
 use crate::ast::decl::ParamValue;
@@ -259,6 +259,7 @@ impl Simulator {
     fn settle_values(&self, args: &mut [Expression], dt: &DataType, site: Site<'_>) -> bool {
         let class = self.nested_class(dt);
         let is_type = |p: &str| class.is_some_and(|c| c.type_param_names.iter().any(|t| t == p));
+        let is_text = |p: &str| class.is_some_and(|c| is_string_param(c, p));
         let mut known = true;
         for arg in args {
             let ExprKind::NamedArg(d) = &mut arg.kind else {
@@ -269,7 +270,7 @@ impl Simulator {
             };
             let mut seen = HashMap::default();
             if self.place_names(e, site, &mut seen, &mut false) {
-                Self::put_constants(e, &seen);
+                Self::put_values(e, &seen, is_text(&d.name.name));
             } else {
                 known = false;
             }
@@ -649,7 +650,10 @@ impl Simulator {
         member: &mut bool,
     ) -> bool {
         match &e.kind {
-            ExprKind::Number(_) => true,
+            ExprKind::Number(_) | ExprKind::StringLiteral(_) => true,
+            ExprKind::Concatenation(parts) => {
+                (parts.iter()).all(|x| self.place_names(x, site, seen, member))
+            }
             ExprKind::Paren(x) | ExprKind::Unary { operand: x, .. } => {
                 self.place_names(x, site, seen, member)
             }

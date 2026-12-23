@@ -1615,3 +1615,19 @@ fn class_type_param_bits_typedef_query() {
     assert_eq!(t_lines(src), expected);
     assert_eq!(interpreted_t_lines(src), expected);
 }
+
+/// §6.18, §8.13: `extends` through a typedef whose argument has no text (a
+/// call, a concatenation) still passes the outer parameters on. Verilator 5.046
+/// fails on this design; the values are worked out by hand.
+#[test]
+fn class_type_param_bits_extends_textless() {
+    let expected = [
+        "T|system call 232",
+        "T|call 232",
+        "T|by name 232",
+        "T|by order 232 K=5",
+    ];
+    let src = include_str!("class_type_param_bits_extends_textless.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+}

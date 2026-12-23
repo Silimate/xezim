@@ -23,6 +23,17 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   `vpi_put_value` (a continuous assignment, a port, an `always_comb`) kept
   the driven value; they see the forced value now, as `uvm_hdl_force`
   already gave them.
+* A force from C of a bit or a range (`vpi_put_value` with `vpiForceFlag`
+  on a bit-select, a part-select or a packed struct member) holds those bits
+  only, as a `force` of the select does, and its release releases those bits
+  only (§10.6.2, §38.34). It held the whole signal, a variable at its value
+  then, and its release lifted the force of the other bits too, whether made
+  by `force`, `vpi_put_value` or `uvm_hdl_force`. On a net a port joins, it
+  replaces a force of the same bits under the other name and leaves the rest
+  of that force (§23.3.3.7). A release from C of such a net gives its other
+  names the driven value at once, or `z` where nothing drives it (§6.6.1):
+  they kept the forced value until their driver changed, so `uvm_hdl_read`
+  of the other name after `uvm_hdl_release_and_read` read the force.
 * A `release` of a member of an element of a packed array member
   (`release v.m[1].nx`, with `v.m` an array of packed structs) gives the
   member's bits back to the variable's continuous assignment again

@@ -601,26 +601,85 @@ impl Simulator {
 
     /// §23.3.3.7: a port that joins two nets by whole-net identifiers makes
     /// them one net, so a force or release of `id` from C (§38.34) is one of
-    /// that net: a force made under another of its names goes. Lift it with
-    /// its records and re-drive that name from its own driver. The re-drive
-    /// only marks the drivers dirty, so it settles after the caller's write.
-    pub(in crate::compiler::simulator) fn lift_port_peer_forces(&mut self, id: usize) {
+    /// that net: a force made under another of its names goes. Release it
+    /// there, which gives that name its driver's value at once; a force of
+    /// `id` the caller made first keeps the net. A release of `id`
+    /// (`released`) re-drives every other name at once, forced or not.
+    pub(in crate::compiler::simulator) fn lift_port_peer_forces(
+        &mut self,
+        id: usize,
+        released: bool,
+    ) {
         let Some(peers) = crate::compiler::simulator::vpi_api::port_net_peers(self, id) else {
             return;
         };
         for &peer in peers.iter() {
             if peer == id
-                || !(self.forced_signals.contains_key(&peer)
+                || !(released
+                    || self.forced_signals.contains_key(&peer)
                     || self.partial_forces.contains_key(&peer)
                     || self.force_active_ids.contains(&peer))
             {
                 continue;
             }
             let name = self.name_for_id(peer).to_string();
-            self.forget_force(&name, Some(peer));
-            self.unforce_cell(peer);
-            self.redrive_released_signal(peer);
+            self.release_override(Some((&name, Some(peer))));
         }
+    }
+
+    /// §38.34, §10.6.2: a force from C of bits `lsb..lsb + width` of `id`
+    /// (a handle to a select; `value` is `None` for its release) forces or
+    /// releases those bits only, as a `force` or `release` of a select does.
+    /// It replaces a force of those bits under the net's other names, and
+    /// leaves their other bits forced (§23.3.3.7). `false` when `id` has no
+    /// lvalue that `force_target` takes back to `id`.
+    pub(in crate::compiler::simulator) fn c_force_bits(
+        &mut self,
+        id: usize,
+        (lsb, width): (u32, u32),
+        value: Option<&Value>,
+    ) -> bool {
+        let Some(base) = self.c_force_base(id) else {
+            return false;
+        };
+        match value {
+            Some(v) => {
+                let v = v.resize(width);
+                let lit = Self::bits_literal(&v, base.span);
+                self.force_partial_slice((id, base, lsb, width), &lit, None, Some(v));
+            }
+            None => self.release_partial((id, base, lsb, width)),
+        }
+        let peers = crate::compiler::simulator::vpi_api::port_net_peers(self, id);
+        for &peer in peers.iter().flat_map(|p| p.iter()) {
+            if peer != id
+                && (self.partial_forces.contains_key(&peer)
+                    || self.force_active_ids.contains(&peer))
+                && let Some(pb) = self.c_force_base(peer)
+            {
+                self.release_partial((peer, pb, lsb, width));
+            }
+        }
+        true
+    }
+
+    /// The lvalue of the whole of `id`, a signal or an element of a fixed
+    /// unpacked array (`m[2]`), if `force_target` takes it back to `id`.
+    fn c_force_base(&mut self, id: usize) -> Option<Expression> {
+        let name = self.name_for_id(id).to_string();
+        let ident = crate::compiler::simulator::vpi_model::ident_expr;
+        let span = crate::ast::Span::dummy();
+        let base = match name.strip_suffix(']').and_then(|n| n.rsplit_once('[')) {
+            Some((array, idx)) => Expression::new(
+                ExprKind::Index {
+                    expr: Box::new(ident(array)),
+                    index: Box::new(Self::int_lit_expr(idx.parse().ok()?, span)),
+                },
+                span,
+            ),
+            None => ident(&name),
+        };
+        matches!(self.force_target(&base), Some((_, Some(t))) if t == id).then_some(base)
     }
 
     /// Forget the records of a force on `id`, named `name`, whole or in
@@ -2088,16 +2147,7 @@ impl Simulator {
             self.remove_active_force_expr(name);
             return (piece, first, value);
         }
-        let lit = Expression::new(
-            ExprKind::Number(Box::new(crate::ast::expr::NumberLiteral::Integer {
-                size: Some(w),
-                signed: false,
-                base: crate::ast::expr::NumberBase::Binary,
-                value: cur.to_bin(),
-                cached_val: Default::default(),
-            })),
-            base.span,
-        );
+        let lit = Self::bits_literal(&cur, base.span);
         let value = PieceValue {
             value: cur,
             reads: Some(Vec::new()),
@@ -2105,6 +2155,20 @@ impl Simulator {
             own: None,
         };
         ((lit, w, None), 0, value)
+    }
+
+    /// `v` as a sized binary literal.
+    fn bits_literal(v: &Value, span: crate::ast::Span) -> Expression {
+        Expression::new(
+            ExprKind::Number(Box::new(crate::ast::expr::NumberLiteral::Integer {
+                size: Some(v.width),
+                signed: false,
+                base: crate::ast::expr::NumberBase::Binary,
+                value: v.to_bin(),
+                cached_val: Default::default(),
+            })),
+            span,
+        )
     }
 
     /// `value`, just taken for the piece expression `rv` under the current

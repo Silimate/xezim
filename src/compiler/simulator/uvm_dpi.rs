@@ -1277,7 +1277,7 @@ impl Simulator {
                 HdlObj::Slot(id) => {
                     self.force_cell(id, v);
                     // §23.3.3.7: and a force under another name of the net.
-                    self.lift_port_peer_forces(id);
+                    self.lift_port_peer_forces(id, false);
                 }
                 HdlObj::Named(_) => {
                     self.forced_names.insert(t.key);
@@ -1315,7 +1315,7 @@ impl Simulator {
         self.release_force(&Some((t.key, id)));
         // §23.3.3.7: the release is one of the whole net a port joins.
         if let Some(id) = id {
-            self.lift_port_peer_forces(id);
+            self.lift_port_peer_forces(id, true);
         }
         true
     }

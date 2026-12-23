@@ -772,8 +772,9 @@ macro_rules! write_sig {
 // and parenthesized case selectors compile.
 // §26.3, §12.7.1: for loops calling package functions compile with a register loop variable.
 // §7.4.1, §11.5.1: stores through selects of ascending-range vectors compile to bytecode.
+// §20.7, §23.6: array queries of a fixed-size array named through the hierarchy fold.
 // Downstream scheduling, coverage and collection behavior merged with the above.
-const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMB140";
+const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMB14C";
 
 // Register the actual names written to each table, including dynamically
 // created associative rows and metadata with no corresponding signal value.

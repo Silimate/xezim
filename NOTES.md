@@ -173,6 +173,10 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   its operands is written, like a process waiting on any other expression of
   names and operators (§9.4.2, §11.4.12.1). It was examined at every
   scheduling pass.
+* An array query of a fixed-size array in another instance
+  (`$size(top.u.mem)`, `$high(u.mem)`) is a constant in compiled code
+  (§20.7, §23.6), so a loop that clears a memory of the design up to its
+  size compiles. It ran on the interpreter, about 60 times slower.
 
 **Maintenance**
 

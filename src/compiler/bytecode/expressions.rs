@@ -4263,6 +4263,85 @@ impl<'a> BytecodeCompiler<'a> {
         }
     }
 
+    /// A declaration (variable, array, collection or parameter) is recorded
+    /// under the flat name `key`.
+    fn names_declared(&self, key: &str) -> bool {
+        self.signal_name_to_id.contains_key(key) || self.names_typed_declaration(key)
+    }
+
+    /// [`Self::names_declared`] by a table other than the signals'.
+    fn names_typed_declaration(&self, key: &str) -> bool {
+        self.arrays.contains_key(key)
+            || self.arrays_2d.is_some_and(|m| m.contains_key(key))
+            || self.arrays_nd.is_some_and(|m| m.contains_key(key))
+            || self.var_decl_types.is_some_and(|m| m.get(key).is_some())
+            || self.params.is_some_and(|p| p.contains_key(key))
+            || self.dynamic_arrays.is_some_and(|d| d.contains(key))
+            || self.queue_vars.is_some_and(|q| q.contains(key))
+            || self.assoc_arrays.is_some_and(|a| a.contains_key(key))
+            || self.string_signals.is_some_and(|s| s.contains(key))
+            || self.coll_shapes.is_some_and(|c| c.contains_key(key))
+    }
+
+    /// §23.6, §23.8: the flat name of the fixed-size unpacked array that the
+    /// dotted name `h` (`top.u.mem`, `u.mem`) reaches from the instance being
+    /// compiled, or from the root for a name marked or spelled `$root`.
+    /// `None` when the first name is a variable (a member of a struct, a
+    /// class object or an interface behind a handle), or unless exactly one
+    /// declaration answers on the way up the hierarchy.
+    fn hier_fixed_array_key(&self, h: &HierarchicalIdentifier) -> Option<String> {
+        let marked = match h.root.as_deref() {
+            None => false,
+            Some("$root") => true,
+            Some(_) => return None,
+        };
+        let spelled = h.path[0].name.name == "$root";
+        let head = h.path[usize::from(spelled)].name.name.as_str();
+        let raw = Self::hier_raw_cow(h);
+        let raw = if spelled { raw.strip_prefix("$root.")? } else { &*raw };
+        let mut found: Option<String> = None;
+        let mut scope = self.scope_hint.as_deref().filter(|_| !marked && !spelled);
+        // Under several tops (§23.3.1) the root holds a one-bit slot named
+        // like each of them.
+        let wrapped = self.top_module_name.as_deref() == Some(xezim_core::MULTI_TOP_WRAPPER);
+        loop {
+            let (key, first) = match scope {
+                Some(sc) => (cat_dot(sc, raw), cat_dot(sc, head)),
+                None => (raw.to_string(), head.to_string()),
+            };
+            let hidden = if wrapped && scope.is_none() {
+                self.names_typed_declaration(&first)
+            } else {
+                self.names_declared(&first)
+            };
+            if hidden {
+                return None;
+            }
+            if self.names_declared(&key) && found.replace(key).is_some() {
+                return None;
+            }
+            match scope {
+                Some(sc) => scope = sc.rsplit_once('.').map(|(up, _)| up),
+                None => break,
+            }
+        }
+        // The top module's own names carry no prefix.
+        if let Some(rest) = self
+            .top_module_name
+            .as_deref()
+            .and_then(|top| raw.strip_prefix(top)?.strip_prefix('.'))
+            && self.names_declared(rest)
+            && found.replace(rest.to_string()).is_some()
+        {
+            return None;
+        }
+        found.filter(|k| {
+            self.arrays.contains_key(k.as_str())
+                || self.arrays_2d.is_some_and(|m| m.contains_key(k.as_str()))
+                || self.arrays_nd.is_some_and(|m| m.contains_key(k.as_str()))
+        })
+    }
+
     /// Constant-fold static §7.11 / §20.7 array queries (`$dimensions`,
     /// `$unpacked_dimensions`, `$left`, `$right`, `$low`, `$high`,
     /// `$increment`, `$size`) over fixed-size types and non-local/non-dynamic
@@ -4344,13 +4423,17 @@ impl<'a> BytecodeCompiler<'a> {
         let ExprKind::Ident(h) = &arg.kind else {
             return None;
         };
-        if h.root.is_some() || h.path.len() != 1 || !h.path[0].selects.is_empty() {
+        if (h.root.is_some() && h.path.len() == 1)
+            || h.path.iter().any(|seg| !seg.selects.is_empty())
+        {
             return None;
         }
         let nm = h.path[0].name.name.as_str();
         // Register-bound 1-D fixed local arrays (`local_var_array` or `local_array_regs`):
         // fold dimension 1 queries and `$unpacked_dimensions` directly to constants.
-        if let Some(ab) = self.local_var_array.get(nm) {
+        if h.path.len() == 1
+            && let Some(ab) = self.local_var_array.get(nm)
+        {
             if name == "$unpacked_dimensions" {
                 return Some(signed_i64_32(1));
             }
@@ -4368,7 +4451,9 @@ impl<'a> BytecodeCompiler<'a> {
             }
             return None;
         }
-        if let Some(bank) = self.local_array_regs.get(nm) {
+        if h.path.len() == 1
+            && let Some(bank) = self.local_array_regs.get(nm)
+        {
             if name == "$unpacked_dimensions" {
                 return Some(signed_i64_32(1));
             }
@@ -4397,20 +4482,11 @@ impl<'a> BytecodeCompiler<'a> {
         {
             return None;
         }
-        let resolved_nm: std::borrow::Cow<'_, str> = if let Some(sc) = &self.scope_hint {
+        let resolved_nm: std::borrow::Cow<'_, str> = if h.path.len() > 1 {
+            std::borrow::Cow::Owned(self.hier_fixed_array_key(h)?)
+        } else if let Some(sc) = &self.scope_hint {
             let scoped = cat_dot(sc, nm);
-            if self.arrays.contains_key(&scoped)
-                || self.arrays_2d.is_some_and(|m| m.contains_key(&scoped))
-                || self.arrays_nd.is_some_and(|m| m.contains_key(&scoped))
-                || self.var_decl_types.is_some_and(|m| m.get(&scoped).is_some())
-                || self.signal_name_to_id.contains_key(&scoped)
-                || self.params.is_some_and(|p| p.contains_key(&scoped))
-                || self.dynamic_arrays.is_some_and(|d| d.contains(&scoped))
-                || self.queue_vars.is_some_and(|q| q.contains(&scoped))
-                || self.assoc_arrays.is_some_and(|a| a.contains_key(&scoped))
-                || self.string_signals.is_some_and(|s| s.contains(&scoped))
-                || self.coll_shapes.is_some_and(|c| c.contains_key(&scoped))
-            {
+            if self.names_declared(&scoped) {
                 std::borrow::Cow::Owned(scoped)
             } else {
                 std::borrow::Cow::Borrowed(nm)

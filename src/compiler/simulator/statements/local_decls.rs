@@ -792,7 +792,7 @@ impl Simulator {
         // process's same-named local may own those entries now.
         if !self.local_stack.is_empty() {
             for d in declarators {
-                self.claim_local_meta(&d.name.name, stmt);
+                self.claim_local_meta(&d.name.name, stmt.span);
             }
         }
         let ctx_bound_udims = self.scope_args_bound_in_ctx(data_type);
@@ -2439,7 +2439,7 @@ impl Simulator {
         {
             for d in declarators {
                 if !self.local_stack.is_empty() {
-                    self.claim_local_meta(&d.name.name, stmt);
+                    self.claim_local_meta(&d.name.name, stmt.span);
                 }
                 let mut v = match &d.init {
                     Some(init_expr) => {

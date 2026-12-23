@@ -335,6 +335,10 @@ pub(super) struct BlockScopeSave {
     /// Legacy checkpoint slot. Collection captures now track which
     /// declarations outlive the block.
     pub(super) pid_mark: usize,
+    /// The length of `local_meta_claims` at entry: the claims of the block's
+    /// declarations end with it.
+    #[serde(default)]
+    pub(super) claims: Option<usize>,
 }
 
 /// Reference-formal routing hidden by a block-local declaration.

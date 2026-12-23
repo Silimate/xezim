@@ -491,17 +491,17 @@ impl Simulator {
         meta
     }
 
-    /// A frame-local `name` declared by `stmt` is being declared in the
+    /// A frame-local `name` declared at `span` is being declared in the
     /// current frame: record the claim in the running process's context, and
     /// when another declaration's metadata is installed under the name, save
     /// it before this one registers its own. Frames running the same
     /// declaration share the installed entries.
-    pub(super) fn claim_local_meta(&mut self, name: &str, stmt: &Statement) {
+    pub(super) fn claim_local_meta(&mut self, name: &str, span: crate::ast::Span) {
         let Some(&g) = self.local_gen_stack.last() else {
             return;
         };
         let origin = MetaOrigin {
-            span: (stmt.span.start as usize, stmt.span.end as usize),
+            span: (span.start as usize, span.end as usize),
             class: self.class_context_stack.last().cloned().flatten(),
             spec: self.current_spec.clone(),
         };
@@ -626,8 +626,10 @@ impl Simulator {
     /// a frame) winning over an earlier one. Only contested names (those with
     /// a `local_meta_cache` entry) are looked at, and a swap moves just the
     /// name's own entries, so the work is bounded by the process's claims of
-    /// contested names, whatever the size of the tables (#943).
-    pub(super) fn reapply_local_meta(&mut self) {
+    /// contested names, whatever the size of the tables (#943). When a call
+    /// returned (`popped`), entries put back from a snapshot are right as they
+    /// are: they can be those of the running frame's formal.
+    pub(super) fn reapply_local_meta(&mut self, popped: bool) {
         if self.local_meta_cache.is_empty() || self.local_meta_claims.is_empty() {
             return;
         }
@@ -636,6 +638,7 @@ impl Simulator {
         for (i, c) in claims.iter().enumerate().rev() {
             if !self.local_meta_cache.contains_key(&c.name)
                 || claims[i + 1..].iter().any(|d| d.name == c.name)
+                || popped && self.local_meta_owner.get(&c.name) == Some(&FORMAL_META_OWNER)
             {
                 continue;
             }
@@ -1160,7 +1163,7 @@ impl Simulator {
         self.recycle_local_types(pair);
         if let Some(g) = self.local_gen_stack.pop() {
             if !self.local_meta_claims.is_empty() && self.release_local_meta(g) {
-                self.reapply_local_meta();
+                self.reapply_local_meta(true);
             }
             if self.task_string_formals.last().is_some_and(|e| e.fgen == g) {
                 self.task_string_formals.pop();
@@ -1181,7 +1184,7 @@ impl Simulator {
         self.recycle_local_types(pair);
         if let Some(g) = self.local_gen_stack.pop() {
             if !self.local_meta_claims.is_empty() && self.release_local_meta(g) {
-                self.reapply_local_meta();
+                self.reapply_local_meta(true);
             }
             if self.task_string_formals.last().is_some_and(|e| e.fgen == g) {
                 self.task_string_formals.pop();

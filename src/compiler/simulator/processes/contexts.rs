@@ -189,7 +189,7 @@ impl Simulator {
         self.task_string_formals = ctx.task_string_formals;
         self.local_meta_claims = ctx.local_meta_claims;
         if !self.local_meta_cache.is_empty() && !self.local_meta_claims.is_empty() {
-            self.reapply_local_meta();
+            self.reapply_local_meta(false);
         }
         if !self.task_cleanup.is_empty() {
             self.reinstall_struct_formal_meta();

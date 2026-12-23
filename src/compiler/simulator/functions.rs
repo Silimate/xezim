@@ -4239,6 +4239,13 @@ impl Simulator {
         }
         self.commit_formal_dyn(formal_dyn);
         self.push_local_frame_typed(locals, frame_types);
+        // A handle formal keeps its class while other processes run, as a
+        // local does.
+        for port in &td.ports {
+            if self.var_class_types.contains_key(&port.name.name) {
+                self.claim_local_meta(&port.name.name, port.name.span);
+            }
+        }
         // §6.21: open a static-local sync frame keyed by this task name.
         let sync_name = self.sync_frame_name(&td.name.name.name);
         self.static_local_syncs.push((sync_name, static_outputs));

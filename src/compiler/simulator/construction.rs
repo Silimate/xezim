@@ -3041,17 +3041,37 @@ impl Simulator {
         None
     }
 
+    /// §23.9: the `#(...)` arguments of `var` as a local of the running
+    /// method or a property of its class declares it, None inside for a
+    /// declaration without any. None when neither has the name, which is then
+    /// one of the module's.
+    pub(super) fn inner_type_args(&self, var: &str) -> Option<Option<Vec<Expression>>> {
+        if self.local_stack.last().is_some_and(|f| f.contains_key(var)) {
+            return Some(self.var_type_args.get(var).cloned());
+        }
+        self.class_up(self.running_class()?, |cd| cd.properties.contains_key(var))
+            .map(|cd| cd.property_type_args.get(var).cloned())
+    }
+
     /// Resolve the declared `#(...)` specialization args to use when
-    /// constructing `lvalue = new(...)`. Checks module-level decls, then
-    /// procedural locals, then class properties of the current `this`
-    /// instance. `resolved_name` is the lvalue's `resolve_hier_name` result
-    /// (used as the key for the first two); the property fallback keys off
-    /// the lvalue's leaf identifier so `this.prop` and bare `prop` both work.
+    /// constructing `lvalue = new(...)`. Checks the locals and properties a
+    /// bare name can mean, then module-level decls, then procedural locals,
+    /// then class properties of the current `this` instance.
+    /// `resolved_name` is the lvalue's `resolve_hier_name` result; the
+    /// property fallback keys off the lvalue's leaf identifier so
+    /// `this.prop` and bare `prop` both work.
     pub(super) fn resolve_ctor_type_args(
         &self,
         lvalue: &Expression,
         resolved_name: Option<&str>,
     ) -> Option<Vec<Expression>> {
+        if let ExprKind::Ident(h) = &lvalue.kind
+            && let [seg] = h.path.as_slice()
+            && seg.selects.is_empty()
+            && let Some(args) = self.inner_type_args(&seg.name.name)
+        {
+            return args;
+        }
         if let Some(n) = resolved_name {
             if let Some(ta) = self.module.class_type_args.get(n) {
                 return Some(ta.clone());
@@ -5364,8 +5384,10 @@ impl Simulator {
                 }
             }
         }
-        // §8.25: retain typed defaults before parameter fields initialize.
-        if caller_spec.is_some() && instance.spec().is_none() {
+        // §8.25: retain typed defaults before parameter fields initialize. An
+        // object of a specialization's own class entry always names it: its
+        // statics are found by the declared class and this signature.
+        if (caller_spec.is_some() || param_vif_entry.is_some()) && instance.spec().is_none() {
             instance.set_spec(computed_spec.clone());
         }
         self.heap.place(handle, Some(Box::new(instance)));

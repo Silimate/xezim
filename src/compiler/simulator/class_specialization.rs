@@ -4863,7 +4863,11 @@ impl Simulator {
             .is_some_and(|ctx| self.class_is_a(ctx, class))
     }
 
+    /// Whether the active specialization is one of `class` or of a class that
+    /// extends it. A specialization is named by its declared class, `class`
+    /// may be the entry made for one (`res<virtual bus_if>`).
     pub(super) fn current_spec_relates_to(&self, class: &str) -> bool {
+        let class = self.class_origin(class);
         self.current_spec.as_ref().is_some_and(|(b, s)| {
             b == class || self.class_extends(&self.spec_entry_cow(b, s), class)
         })

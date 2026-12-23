@@ -1009,3 +1009,27 @@ fn class_type_param_bits_sized_select_bounds() {
         expected
     );
 }
+
+/// §23.9, §8.9, §8.25: `new` gives a class member or a local the arguments of its
+/// own declaration, not those of a module variable of that name; a class whose
+/// property of type `T` is a virtual interface keeps one set of statics.
+#[test]
+fn class_type_param_bits_member_scope() {
+    let expected = [
+        "T|members -60 2500 452 -60",
+        "T|locals 2500 2500 static 2500",
+        "T|inherited -60 module 2500 2500",
+        "T|members -50 2510 462 -50",
+        "T|locals 2510 2510 static 2510",
+        "T|inherited -50 module 2510 2510",
+        "T|interface 1 2 3 3",
+        "T|vector 1 2 3 3",
+        "T|interface 4 5 6 6",
+        "T|direct 7 7",
+        "T|direct 21 21",
+    ];
+    assert_eq!(
+        t_lines(include_str!("class_type_param_bits_member_scope.sv")),
+        expected
+    );
+}

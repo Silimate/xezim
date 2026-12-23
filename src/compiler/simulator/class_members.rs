@@ -5991,8 +5991,7 @@ impl Simulator {
             .flatten()
             .and_then(|inst| {
                 inst.spec().cloned().or_else(|| {
-                    let (cn, sig) = self.bound_instance_spec(inst)?;
-                    let base = self.class_origin(&cn).to_string();
+                    let (base, sig) = self.bound_instance_spec(inst)?;
                     let sig = self.canonicalize_spec_sig(&base, &sig);
                     Some((base, sig))
                 })

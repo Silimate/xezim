@@ -27,7 +27,9 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   bits. An object built by a property initializer or a constructor of an
   object that was itself built that way gets the type its builder's parameter
   is bound to, not the default, and so does one that a static method builds
-  into a static property or a method into its return variable. `$bits(T)`
+  into a static property or a method into its return variable. A member or
+  local that a method builds (`q = new`) gets the arguments of its own
+  declaration, not those of a module variable of that name. `$bits(T)`
   works in the arguments of `#(...)` there and in an `extends` clause. An
   actual is evaluated at the width of a formal declared with a type name (`T
   x`, a typedef, a packed struct) or sized by a parameter (`[W-1:0]`, the `W`

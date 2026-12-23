@@ -2018,7 +2018,9 @@ impl Simulator {
                 })
             })
             .collect();
-        Some((cn.to_string(), args?.join(",")))
+        // A class with a virtual interface property of type `T` has an entry of
+        // its own per interface; its statics are those of the declared class.
+        Some((self.class_origin(cn).to_string(), args?.join(",")))
     }
 
     /// §8.25: the value `v` of a class parameter as an argument of a

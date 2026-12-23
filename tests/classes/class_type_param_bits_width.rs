@@ -1096,3 +1096,28 @@ fn class_type_param_bits_generate_scope() {
         expected
     );
 }
+
+/// §8.23, §8.25: an object of a class nested in a parameterized class
+/// (`P #(10)::N n;`) has the parameters of that specialization, and a base-class
+/// method reads its own parameter, not a derived class's of that name.
+/// Verilator 5.046 fails on this design; the values are worked out by hand.
+#[test]
+fn class_type_param_bits_nested_class() {
+    let expected = [
+        "T|top 1023 2047 1008",
+        "T|top 511 932 63 608 127 703",
+        "T|top 1023 1023",
+        "T|P 255 2047 1023 4095",
+        "T|P 808 8308 8208 8402",
+        "T|Q 511 31 127 63",
+        "T|R 255 2047 1023 4095",
+        "T|R 808 8308 8208 8402",
+        "T|D 405 3",
+        "T|make 1023",
+        "T|sub 31 255 63 127 31 31",
+    ];
+    assert_eq!(
+        t_lines(include_str!("class_type_param_bits_nested_class.sv")),
+        expected
+    );
+}

@@ -1414,3 +1414,21 @@ fn class_type_param_bits_known_elements() {
     assert_eq!(t_lines(src), expected);
     assert_eq!(interpreted_t_lines(src), expected);
 }
+
+/// §8.10, §8.25: a method of an object with an unknown outer argument cuts what
+/// it writes to a property, static or packed struct member of a class with
+/// known arguments, and leaves the layout of that struct right for later. The
+/// elements of a static array that it shares with the default are whole.
+#[test]
+fn class_type_param_bits_open_caller() {
+    let expected = [
+        "T|written by it 44 44 44",
+        "T|by its own method 44 44",
+        "T|from outside 44",
+        "T|static elements 52 52 | 500 500",
+        "T|static elements 52 52",
+    ];
+    let src = include_str!("class_type_param_bits_open_caller.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+}

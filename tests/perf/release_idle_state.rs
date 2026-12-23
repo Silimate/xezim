@@ -4,8 +4,10 @@
 //! override starts or ends: an index with side effects still runs once per
 //! idle release, in a task compiled or interpreted; a checkpoint restores
 //! the overrides active when it was saved; a force made through VPI counts
-//! as an override; and the release right after the last override ends
-//! returns at once without touching the values. The values are those of
+//! as an override; the release right after the last override ends
+//! returns at once without touching the values; and a release takes its
+//! indices once and in order, as its force took them, when one of them
+//! changes a variable another reads or forces something. The values are those of
 //! fork main without the at-once return, except that main runs a call
 //! index of a release in a task twice and an increment index three times
 //! (§10.6.2 takes the indices once, when the statement runs). The
@@ -316,4 +318,90 @@ fn releases_right_after_the_last_override_return_at_once() {
         "{text}"
     );
     assert_eq!(release_counts(&text), (5, 3, 0), "{text}");
+}
+
+const ORDER: &str = r#"
+module top;
+  logic [3:0] a = 4'h0, b = 4'h0;
+  wire [3:0] n = a, m = b;
+  logic [3:0][3:0] c = '0;
+  wire [3:0][3:0] p = c;
+  logic [3:0] d = 4'h3;
+  wire [3:0] q = d, w = d;
+  int k, calls;
+  function automatic int f();
+    k++;
+    return 2;
+  endfunction
+  function automatic int g();
+    calls++;
+    force q[1] = 1'b0;
+    return 1;
+  endfunction
+  function automatic int h();
+    calls++;
+    force w = 4'hc;
+    return 0;
+  endfunction
+  initial begin
+    release q[g()];
+    #1 $display("T| g q=%b calls=%0d", q, calls);
+    release n[h()];
+    #1 $display("T| h n=%b w=%h calls=%0d", n, w, calls);
+    release w;
+    k = 1;
+    force {n[k], m[k++]} = 2'b11;
+    #1 $display("T| cf n=%b m=%b k=%0d", n, m, k);
+    k = 1;
+    release {n[k], m[k++]};
+    #1 $display("T| cr n=%b m=%b k=%0d", n, m, k);
+    k = 1;
+    force p[k][f()] = 1'b1;
+    #1 $display("T| ef p=%h k=%0d", p, k);
+    k = 1;
+    release p[k][f()];
+    #1 $display("T| er p=%h k=%0d", p, k);
+    k = 1;
+    force p[k][k++] = 1'b1;
+    #1 $display("T| kf p=%h k=%0d", p, k);
+    k = 1;
+    release p[k][k++];
+    #1 $display("T| kr p=%h k=%0d", p, k);
+    k = 1;
+    release {n[k], m[k++]};
+    release n[k];
+    #1 $display("T| idle n=%b m=%b k=%0d", n, m, k);
+  end
+endmodule
+"#;
+
+/// A release evaluates the indices of its target once and in order, as its
+/// force did (§10.6.2, §11.4.1), when one index changes a variable that an
+/// index before it reads (`{n[k], m[k++]}`, `p[k][f()]` with `f`
+/// incrementing `k`, `p[k][k++]`): it lifts the bits the force held. An
+/// index function that forces something while nothing is overridden runs
+/// once, and the release then resolves its target: `release q[g()]` lifts
+/// the bit `g` forced, and `release n[h()]` leaves the force `h` made on
+/// `w`. The two releases at the end, with nothing overridden, return at
+/// once; the first still increments `k`. The values are those of fork main
+/// without the at-once return, except that main runs the indices again.
+#[test]
+fn a_release_takes_its_indices_once_and_in_order() {
+    let text = simulate(ORDER, "order", &[]);
+    assert_eq!(
+        lines(&text),
+        [
+            "T| g q=0011 calls=1",
+            "T| h n=0000 w=c calls=2",
+            "T| cf n=0010 m=0010 k=2",
+            "T| cr n=0000 m=0000 k=2",
+            "T| ef p=0040 k=2",
+            "T| er p=0000 k=2",
+            "T| kf p=0020 k=2",
+            "T| kr p=0000 k=2",
+            "T| idle n=0000 m=0000 k=2"
+        ],
+        "{text}"
+    );
+    assert_eq!(release_counts(&text), (2, 6, 6), "{text}");
 }

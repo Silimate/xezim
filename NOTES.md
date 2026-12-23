@@ -26,10 +26,10 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 * A delayed continuous assignment to a select or member inside an
   unpacked array element, an unpacked structure or an interface, also
   through an array of instances or a generate block (`assign #1
-  n[1][3:0] = d;`, `p[0].h`, `u.m = '{a, b}`, `b[1].m[0][3:0]`), updates
-  the bits it names when its delay has passed (§10.3.3, §7.4, §23.3.2).
-  A pattern assigned to an element of an unpacked array of packed
-  structures takes the element's type (§10.9.2). It used to drive
+  n[1][3:0] = d;`, `p[0].h`, `u.m = '{a, b}`, `b[N-1].m[0][3:0]`),
+  updates the bits it names when its delay has passed (§10.3.3, §7.4,
+  §23.3.2). A pattern assigned to an element of an unpacked array of
+  packed structures takes the element's type (§10.9.2). It used to drive
   nothing, or collapse a pattern to one value. A loop of zero-delay
   assignments stops changing its nets at `--settle-limit`, with the
   settle-limit warning naming them, and the run goes on: the other nets

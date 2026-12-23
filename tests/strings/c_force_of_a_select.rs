@@ -348,7 +348,8 @@ endmodule
 /// Forces from C of bits made right after a store to the drivers' operand:
 /// of a net it drives, under one name and two, of a net it drives through
 /// another, of a net that adds 1 to a forced one and of a net with a second
-/// driver; then forces of a watched net with nothing left to settle.
+/// driver; then forces of a watched net with nothing left to settle, and a
+/// force made twice with one more store after it.
 const STEP: &str = r#"
 module pass(inout wire [7:0] p);
 endmodule
@@ -377,7 +378,84 @@ module top;
     #1 show("wc[6]");
     vf("top.wc[5]", 1); vf("top.wc[6]", 1);
     #1 show("again");
+    d = 8'h41; vf("top.w[4]", 1); vf("top.w[4]", 1); d = 8'h42;
+    #1 show("store after");
     $finish;
+  end
+endmodule
+"#;
+
+/// A `release` of a bit while the processes settle and a force from C of a
+/// bit after a store, both in a task whose locals have the nets' names.
+const SCOPED: &str = r#"
+module top;
+  import "DPI-C" context function void vf(input string n, input int v);
+  logic [7:0] d = 8'h08, e = 8'h08;
+  wire [7:0] w = d, v = e;
+  logic r = 0;
+  always @* if (r) release w[5];
+  task automatic go(int k);
+    logic [7:0] w, v;
+    w = k; v = k;
+    r = 1;
+    e = 8'h11; vf("top.v[5]", 1);
+    w = w + 1; v = v + 1;
+    #0 $display("T| locals w=%0d v=%0d nets w=%b v=%b", w, v, top.w, top.v);
+  endtask
+  initial begin
+    force w[0] = 1'b1; force w[5] = 1'b1;
+    #1 go(3);
+    $finish;
+  end
+endmodule
+"#;
+
+/// Releases of a bit, by `release` and from C, in `always_comb` blocks that
+/// read the nets' driver, counting their runs.
+const RERUN: &str = r#"
+module top;
+  import "DPI-C" context function void vr(input string n);
+  logic [7:0] d = 8'h08, y, z;
+  wire [7:0] w = d, s = d;
+  logic r = 0;
+  int n = 0, m = 0;
+  always_comb begin y = d; if (r) release w[5]; n++; end
+  always_comb begin z = d; if (r) vr("top.s[5]"); m++; end
+  initial begin
+    force w[0] = 1'b1; force w[5] = 1'b1; force s[0] = 1'b1; force s[5] = 1'b1;
+    #1 $display("T| start w=%b s=%b n=%0d m=%0d", w, s, n, m);
+    r = 1;
+    #1 $display("T| released w=%b s=%b n=%0d m=%0d", w, s, n, m);
+    d = 8'h18;
+    #1 $display("T| d=18 w=%b s=%b n=%0d m=%0d", w, s, n, m);
+    $finish;
+  end
+endmodule
+"#;
+
+/// Releases of a bit, from C and by `release`, at a clock edge after the
+/// block's nonblocking assignments, shown at the end of that time step and
+/// of the next edge's.
+const CLOCKED: &str = r#"
+module top;
+  import "DPI-C" context function void vr(input string n);
+  logic clk = 0, r = 0;
+  logic [7:0] d = 8'h08, q, q2, pq;
+  wire [7:0] w = d, s = d;
+  always @(posedge clk) begin
+    q <= w; q2 <= s; pq <= $past(w);
+    if (r) begin vr("top.w[5]"); release s[5]; end
+  end
+  initial begin
+    force w[0] = 1'b1; force w[5] = 1'b1; force s[0] = 1'b1; force s[5] = 1'b1;
+    #1 clk = 1;
+    #1 clk = 0; r = 1;
+    #1 clk = 1;
+    $strobe("T| release w=%b s=%b q=%b q2=%b pq=%b", w, s, q, q2, pq);
+    #1 clk = 0; r = 0;
+    #1 clk = 1;
+    $strobe("T| next w=%b s=%b q=%b q2=%b pq=%b", w, s, q, q2, pq);
+    #1 $finish;
   end
 endmodule
 "#;
@@ -584,8 +662,9 @@ fn a_release_of_a_bit_in_a_settle_beside_a_force_gives_the_bit_back() {
 /// §10.6.2, §38.34: a force from C of a bit made after a store to the
 /// driver's operand in the same time step keeps the new driven value on the
 /// other bits, under one name or two, through a chain of assignments and
-/// beside a second driver of the net. §38.36.1: a force of a watched net
-/// reports one change, and a force that changes nothing reports none.
+/// beside a second driver of the net, also when the force is made twice and
+/// one more store follows it. §38.36.1: a force of a watched net reports one
+/// change, and a force that changes nothing reports none.
 #[test]
 fn a_force_from_c_of_a_bit_after_a_store_to_its_driver_keeps_the_new_value() {
     let expected = [
@@ -595,6 +674,43 @@ fn a_force_from_c_of_a_bit_after_a_store_to_its_driver_keeps_the_new_value() {
         "T| cb top.wc = 01110001",
         "T| wc[6] w=00110010 pn=01010010 01010010 ch=10110011 w2=01010010 m=00000010 wc=01110001",
         "T| again w=00110010 pn=01010010 01010010 ch=10110011 w2=01010010 m=00000010 wc=01110001",
+        "T| store after w=01110010 pn=01000010 01000010 ch=11110011 w2=01000010 m=00000010 \
+         wc=01110001",
     ];
     check("step", STEP, &expected);
+}
+
+/// §10.6.2, §38.34: a part force refreshed while the processes settle,
+/// after a `release` of another bit or a force from C after a store, writes
+/// the net and not a local of the task that runs, which has the net's name.
+#[test]
+fn a_part_force_refreshed_while_a_task_runs_writes_the_net_not_its_local() {
+    let expected = ["T| locals w=4 v=4 nets w=00001001 v=00110001"];
+    check("scoped", SCOPED, &expected);
+}
+
+/// §10.6.2, §9.2.2.2: a release of a bit in an `always_comb` block beside a
+/// force of another bit gives the bit back to the driver, and the block
+/// runs once at the release and once for each change of what it reads.
+#[test]
+fn a_release_of_a_bit_in_always_comb_runs_the_block_once_per_change() {
+    let expected = [
+        "T| start w=00101001 s=00101001 n=1 m=1",
+        "T| released w=00001001 s=00001001 n=2 m=2",
+        "T| d=18 w=00011001 s=00011001 n=3 m=3",
+    ];
+    check("rerun", RERUN, &expected);
+}
+
+/// §10.6.2, §38.34: a release of a bit in a clocked block beside a force of
+/// another bit gives the bit back to the driver in that time step. The
+/// block's nonblocking assignments and `$past` (§16.9.3) take the values
+/// from before the release.
+#[test]
+fn a_release_of_a_bit_in_a_clocked_block_gives_the_bit_back_in_that_step() {
+    let expected = [
+        "T| release w=00001001 s=00001001 q=00101001 q2=00101001 pq=00101001",
+        "T| next w=00001001 s=00001001 q=00001001 q2=00001001 pq=00101001",
+    ];
+    check("clocked", CLOCKED, &expected);
 }

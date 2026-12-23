@@ -774,7 +774,8 @@ macro_rules! write_sig {
 // §7.4.1, §11.5.1: stores through selects of ascending-range vectors compile to bytecode.
 // Downstream scheduling, coverage and collection behavior merged with the above.
 // §10.4.1, §12.4, §12.5: a block that reads an x or z preset after a join stays off the two-state path.
-const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMB141";
+// §11.4.12, §11.5.1: a constant select of a concatenation reads only the operands it names.
+const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMB146";
 
 // Register the actual names written to each table, including dynamically
 // created associative rows and metadata with no corresponding signal value.
@@ -827,6 +828,7 @@ mod collections;
 mod conditional_aggregates;
 mod comb_compilation;
 mod comb_dependencies;
+mod concat_selects;
 mod compilation;
 mod compiled_methods;
 mod constraint_domains;

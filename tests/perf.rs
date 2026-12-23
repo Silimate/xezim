@@ -162,3 +162,6 @@ mod pkg_call_scope;
 mod ascending_select_stores;
 #[path = "perf/two_state_x_const_join.rs"]
 mod two_state_x_const_join;
+
+#[path = "perf/concat_port_bit_reads.rs"]
+mod concat_port_bit_reads;

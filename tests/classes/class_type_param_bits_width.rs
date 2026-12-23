@@ -1793,3 +1793,27 @@ fn class_type_param_bits_module_calls() {
     assert_eq!(t_lines(src), expected);
     assert_eq!(interpreted_t_lines(src), expected);
 }
+
+/// §8.25, §23.9: `d = new` builds the class that the `d` of its own scope is
+/// declared with, after a function that has a local, formal or return variable
+/// of the name. The values are Verilator 5.046's.
+#[test]
+fn class_type_param_bits_function_local() {
+    let expected = [
+        "T|plain 15 20 1000000",
+        "T|with new 15 20 1000000",
+        "T|recursive 15 20 1000000",
+        "T|calls 1530 20 1000000",
+        "T|return 15 20 1000000",
+        "T|disable 15 20 1000000",
+        "T|formal 15 20 1000000",
+        "T|result 20 1000000",
+        "T|typedef 10 1000",
+        "T|function 1000000",
+        "T|task 15 20 1000000",
+        "T|again 100",
+    ];
+    let src = include_str!("class_type_param_bits_function_local.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+}

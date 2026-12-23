@@ -3250,16 +3250,17 @@ impl Simulator {
                         return self.exec_method_call(handle, method_name, args);
                     }
                 }
+                let own = self.own_class_named_item(obj_name);
                 let obj_val = if let Some(locals) = self.local_stack.last() {
                     locals.get(obj_name).cloned().or_else(|| {
-                        if let Some(&id) = self.signal_name_to_id.get(obj_name.as_str()) {
+                        if let Some(&id) = self.signal_name_to_id.get(&*own) {
                             Some(self.signal_table[id].clone())
                         } else {
                             self.sig_get(obj_name).cloned()
                         }
                     })
                 } else {
-                    if let Some(&id) = self.signal_name_to_id.get(obj_name.as_str()) {
+                    if let Some(&id) = self.signal_name_to_id.get(&*own) {
                         Some(self.signal_table[id].clone())
                     } else {
                         self.sig_get(obj_name).cloned()

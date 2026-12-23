@@ -1771,6 +1771,14 @@ impl Simulator {
         .then_some(q)
     }
 
+    /// §23.9: the `modclass_item` of a variable that has the name of a class,
+    /// else `name`. The caller can have a variable of the name too.
+    pub(super) fn own_class_named_item<'a>(&self, name: &'a str) -> std::borrow::Cow<'a, str> {
+        let is_class = self.modclass_depth.get() > 0 && self.module.classes.contains_key(name);
+        let own = is_class.then(|| self.modclass_item(name)).flatten();
+        own.map_or(name.into(), Into::into)
+    }
+
     /// Is any class declared inside a module with several instances
     /// (computed once)? Only then do statics key per instance.
     #[inline]

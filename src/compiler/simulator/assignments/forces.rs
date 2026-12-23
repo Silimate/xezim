@@ -645,6 +645,22 @@ impl Simulator {
             let lit = Self::bits_literal(&v, base.span);
             sim.add_part_force_piece((id, base.clone(), lsb, width), &lit, None, Some(v.clone()));
             sim.arm_partial_force(id, &base);
+            // §10.6.2: an operand of a driver written and not settled yet,
+            // or put off by the settle after a process's store (#35), makes
+            // the force just armed due at the settle.
+            let (written, put_off) = (&sim.dirty_signals, &sim.deferred_proc_seen);
+            let unsettled = |r: &usize| {
+                let held = put_off.get(r >> 6).map_or(0, |w| (w >> (r & 63)) & 1);
+                held != 0 || written.get(*r) == Some(&true)
+            };
+            if let Some(e) = sim.active_force_exprs.last_mut()
+                && e.read_signal_ids.iter().any(unsettled)
+            {
+                for n in e.read_epochs.iter_mut() {
+                    *n = n.wrapping_add(1);
+                }
+                sim.force_epoch_gen = sim.force_epoch_gen.wrapping_add(1);
+            }
             sim.prune_partial_pieces(id);
             sim.release_peer_bits(id, lsb, width);
             let bits: Vec<_> = (0..sim.signal_widths[id] as u32)
@@ -722,7 +738,7 @@ impl Simulator {
 
     /// The lvalue of the whole of `id`, a signal or an element of a fixed
     /// unpacked array (`m[2]`), if `force_target` takes it back to `id`.
-    fn c_force_base(&mut self, id: usize) -> Option<Expression> {
+    pub(in crate::compiler::simulator) fn c_force_base(&mut self, id: usize) -> Option<Expression> {
         let name = self.name_for_id(id).to_string();
         let ident = crate::compiler::simulator::vpi_model::ident_expr;
         let span = crate::ast::Span::dummy();
@@ -769,6 +785,30 @@ impl Simulator {
         if proc_assign_was_active {
             self.reestablish_proc_assign(target);
         }
+    }
+
+    /// Whether a comb entry writes `id`. A settle holds the entries in its
+    /// own view; the writers index is built from it once when it was not
+    /// built for those entries.
+    fn net_has_driver(&mut self, id: usize) -> bool {
+        let (p, n) = self.settle_entries_view;
+        if p.is_null() || n == 0 {
+            return !self.comb_writers_of(id).is_empty();
+        }
+        if self
+            .comb_writer_index
+            .as_ref()
+            .is_none_or(|(len, _)| *len != n)
+        {
+            // SAFETY: the settle published the taken vector's buffer, which
+            // is heap-stable and outlives this call (restored before it
+            // returns).
+            let view = unsafe { std::slice::from_raw_parts(p, n) };
+            self.comb_writer_index = Some((n, Self::comb_writer_index_of(view)));
+        }
+        self.comb_writer_index
+            .as_ref()
+            .is_some_and(|(_, index)| index.contains_key(&id))
     }
 
     /// §10.6.2 `release` / §10.6.1 `deassign` of `target` (the name and table
@@ -850,13 +890,9 @@ impl Simulator {
 
     /// The value of net `id` when no continuous assignment drives it: `z`,
     /// or the 0 or 1 of a tri0 or tri1 (§6.6.1). `None` when something
-    /// drives it, when `id` is a variable, or inside a settle, which holds
-    /// the comb entries and leaves no drivers to look up.
+    /// drives it, or when `id` is a variable.
     fn net_undriven_value(&mut self, id: usize) -> Option<Value> {
-        if is_packed_id(id)
-            || self.settle_entries_view.1 != 0
-            || !self.comb_writers_of(id).is_empty()
-        {
+        if is_packed_id(id) || self.net_has_driver(id) {
             return None;
         }
         self.signal_default_values.get(id).cloned().flatten()
@@ -2361,6 +2397,10 @@ impl Simulator {
             self.arm_partial_force(id, &base);
         }
         self.refresh_partial_force(id, &base, false);
+        // In a settle the net's drivers run after it (`pending_release_ids`).
+        if self.settling && self.partial_forces.get(&id).is_some_and(|pf| !pf.variable) {
+            self.redrive_released_signal(id);
+        }
         self.prune_partial_pieces(id);
         // A variable keeps the released bits' forced value until its next
         // store: the flop that writes it must run at its next edge, as on

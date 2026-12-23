@@ -106,6 +106,11 @@ impl Simulator {
             let ids = std::mem::take(&mut self.pending_release_ids);
             for id in ids {
                 self.mark_release_sources_dirty(id);
+                // A part force left on the net pins its bits over what its
+                // drivers give now (§10.6.2).
+                if let Some(base) = self.c_force_base(id) {
+                    self.refresh_partial_force(id, &base, false);
+                }
             }
             if self.dirty_any {
                 self.settle_dispatch();
@@ -171,7 +176,10 @@ impl Simulator {
         self.packed_array_copy_values
             .retain(|&(dst, _), _| dst != id);
         if self.settling || self.comb_entries.is_empty() {
-            self.pending_release_ids.push(id);
+            // Once, when the C release and its part release both queue it.
+            if !self.pending_release_ids.contains(&id) {
+                self.pending_release_ids.push(id);
+            }
             self.dirty_any = true;
             return;
         }
@@ -193,23 +201,28 @@ impl Simulator {
             .as_ref()
             .is_none_or(|(len, _)| *len != n)
         {
-            let mut index: HashMap<usize, Vec<u32>> = HashMap::default();
-            for (eidx, entry) in self.comb_entries.iter().enumerate() {
-                for &w in &entry.cold.write_signal_ids {
-                    let writers = index.entry(w as usize).or_default();
-                    // An entry that lists a signal twice is one writer.
-                    if writers.last() != Some(&(eidx as u32)) {
-                        writers.push(eidx as u32);
-                    }
-                }
-            }
-            self.comb_writer_index = Some((n, index));
+            self.comb_writer_index = Some((n, Self::comb_writer_index_of(&self.comb_entries)));
         }
         self.comb_writer_index
             .as_ref()
             .and_then(|(_, index)| index.get(&id))
             .map(|writers| writers.iter().map(|&e| e as usize).collect())
             .unwrap_or_default()
+    }
+
+    /// The comb entries of `entries` that write each signal, in order.
+    pub(super) fn comb_writer_index_of(entries: &[CombEntry]) -> HashMap<usize, Vec<u32>> {
+        let mut index: HashMap<usize, Vec<u32>> = HashMap::default();
+        for (eidx, entry) in entries.iter().enumerate() {
+            for &w in &entry.cold.write_signal_ids {
+                let writers = index.entry(w as usize).or_default();
+                // An entry that lists a signal twice is one writer.
+                if writers.last() != Some(&(eidx as u32)) {
+                    writers.push(eidx as u32);
+                }
+            }
+        }
+        index
     }
 
     pub(super) fn exec_bulk_array_copy(&mut self, runs: &[super::comb_network::BulkCopyRun]) {

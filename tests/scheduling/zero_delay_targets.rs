@@ -1,9 +1,10 @@
-//! §10.3.3, §7.4, §7.2.1: a delayed continuous assignment to part of an
-//! unpacked array element or structure member updates the bits it names,
-//! with a zero delay as with any other, and takes the same values as its
-//! undelayed form once the delay has passed. Each design here runs
-//! undelayed, with `#0` and with `#1` (the `DLY` token), and the runs are
-//! compared at times when every delay has passed.
+//! §10.3.3, §7.4, §7.2.1, §23.3.2: a delayed continuous assignment to part
+//! of an unpacked array element or structure member, here or in an element
+//! of an array of instances, updates the bits it names, with a zero delay
+//! as with any other, and takes the same values as its undelayed form once
+//! the delay has passed. Each design here runs undelayed, with `#0` and
+//! with `#1` (the `DLY` token), and the runs are compared at times when
+//! every delay has passed.
 use xezim::simulate;
 
 fn run(src: &str, delay: &str) -> Vec<String> {
@@ -33,14 +34,24 @@ fn same_in_every_form(src: &str) -> Vec<String> {
 }
 
 /// Selects and members of unpacked array elements, multi-dimensional
-/// elements, unpacked structures and interface members, and an unpacked
-/// array member written by an assignment pattern (§10.9.1).
+/// elements, unpacked structures and interface members, also through an
+/// array of interfaces, an array of modules and a generate block, an
+/// unpacked array member written by an assignment pattern (§10.9.1), and
+/// patterns written to elements of an unpacked array of packed structures,
+/// which take the element's type (§10.9.2).
 #[test]
 fn delayed_targets_inside_elements_and_members() {
     let out = same_in_every_form(
         r#"
 `timescale 1ns/1ns
-interface ifc; logic [3:0] m [2]; endinterface
+interface ifc;
+  typedef struct packed { logic [1:0] h; logic [1:0] l; } t;
+  logic [3:0] m [2]; t s [2];
+endinterface
+module hold;
+  typedef struct packed { logic [3:0] h; logic [3:0] l; } t;
+  logic [7:0] n [2]; t s [2];
+endmodule
 module top;
   typedef struct packed { logic [3:0] h; logic [3:0] l; } ps_t;
   typedef struct { ps_t p; logic [7:0] m [2]; } us_t;
@@ -48,6 +59,13 @@ module top;
   logic [7:0] n1 [2]; logic [3:0] md [2][2]; ps_t pa [2]; ps_t [1:0] pp;
   us_t ua [2], u; logic [0:7] asc [2]; logic [7:0] ca, cb [2]; real ra [2]; int ia [2];
   ifc i0 ();
+  ifc ib [2] ();
+  ps_t pk [2], pr [2:1], pg [2];
+  hold w [2] ();
+  for (genvar j = 0; j < 2; j++) begin : gb
+    hold x ();
+    assign DLY pg[j] = '{default: d[4:0]};
+  end
   assign DLY n1[0][3:0] = d[7:4];
   assign DLY n1[0][7:4] = d[3:0];
   assign DLY n1[1][7-:4] = ~d[3:0];
@@ -76,6 +94,17 @@ module top;
   assign DLY ia[0] = d - 3;
   assign DLY i0.m[1][1:0] = d[1:0];
   assign DLY i0.m[1][3:2] = d[3:2];
+  assign DLY pk[1] = '{h: d[3:0], l: d[7:4]};
+  assign DLY pr[2] = '{l: ~d[3:0], h: d[7:4]};
+  assign DLY ib[1].m[1][1:0] = d[1:0];
+  assign DLY ib[1].m[1][3:2] = d[3:2];
+  assign DLY ib[0].m[0] = d[7:4];
+  assign DLY ib[1].s[0].l = d[1:0];
+  assign DLY ib[1].s[0].h = d[3:2];
+  assign DLY w[1].n[1][3:0] = d[3:0];
+  assign DLY w[1].n[1][7:4] = d[7:4];
+  assign DLY w[0].s[1].l = ~d[3:0];
+  assign DLY gb[1].x.n[0][7:4] = d[3:0];
   initial begin
     for (int k = 0; k < 4; k++) begin
       d = 8'h3c + 8'(k * 71);
@@ -83,14 +112,19 @@ module top;
                   k, n1[0], n1[1], md[1][0], md[0][1], md[0][0], pa[0], pa[1], pp[1], pp[0],
                   ua[0].p, ua[0].m[0], ua[0].m[1], ua[1].p, ua[1].m[0], ua[1].m[1], u.m[0], u.m[1],
                   asc[0], ca, cb[0], ra[1], ia[0], i0.m[1]);
+      $display("U%0d %h %h %h %h | %h %h %h | %h %h %h", k, pk[1], pr[2], pg[0], pg[1],
+               ib[1].m[1], ib[0].m[0], ib[1].s[0], w[1].n[1], w[0].s[1], gb[1].x.n[0]);
     end
   end
 endmodule
 "#,
     );
-    assert_eq!(out.len(), 4);
+    assert_eq!(out.len(), 8);
     // `d` = 3c: the pattern member holds `{d, ~d}`, the default `d ^ 5a`.
     assert!(out[0].contains("| 3c c3 | 66 66 |"), "{out:?}");
+    // The patterns take the members' types: `'{default: d[4:0]}` writes
+    // `d[3:0]` to each member.
+    assert_eq!(out[1], "U0 c3 33 cc cc | c 3 c | 3c x3 cx", "{out:?}");
 }
 
 /// The bits a delayed target names are found without anything outside

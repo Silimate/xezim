@@ -1283,3 +1283,14 @@ fn class_type_param_bits_open_outer() {
     assert_eq!(t_lines(src), expected);
     assert_eq!(interpreted_t_lines(src), expected);
 }
+
+/// §5.9, §6.20.2: a string argument of a class nested in one with parameters
+/// keeps its text, where that has the name of a parameter and characters of
+/// more than one byte.
+#[test]
+fn class_type_param_bits_default_text() {
+    let expected = ["T|W = µm é", "T|W = µm é"];
+    let src = include_str!("class_type_param_bits_default_text.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+}

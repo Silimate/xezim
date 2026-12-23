@@ -1568,3 +1568,13 @@ fn class_type_param_bits_named_like_class() {
     assert_eq!(t_lines(src), expected);
     assert_eq!(interpreted_t_lines(src), expected);
 }
+
+/// §6.11.1, §8.9: an object with an unknown outer argument keeps the value set
+/// and the sign of the elements of a static array.
+#[test]
+fn class_type_param_bits_open_two_state() {
+    let expected = ["T|open 321 321 | -5 -5", "T|known 321 321 | -5 -5"];
+    let src = include_str!("class_type_param_bits_open_two_state.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+}

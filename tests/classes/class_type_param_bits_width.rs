@@ -1182,3 +1182,37 @@ fn class_type_param_bits_handle_static() {
     assert_eq!(t_lines(src), expected);
     assert_eq!(interpreted_t_lines(src), expected);
 }
+
+/// §8.13, §8.25, §23.9: the parameters that a class passes on in a method
+/// (`item #(G, S, M)`) keep their type and value, a real, a string, a
+/// negative or a 64-bit one, when the object's class has one of the same name
+/// as one of them. Such a specialization is the same as one written out.
+#[test]
+fn class_type_param_bits_values_passed_on() {
+    let expected = [
+        "T|base a 2.75 base f000000000000001 -5 4",
+        "T|base b 5.50 base! f000000000000002 -20 4",
+        "T|base c 2.75 none 00000000fffffff0 4 32",
+        "T|base d 1.50 base 0ffffffffffffffe -9 32",
+        "T|base e -2.75 none 0000000000000000 15 32",
+        "T|derived a 2.75 base f000000000000001 -5 7",
+        "T|derived b 5.50 base! f000000000000002 -35 7",
+        "T|derived c 2.75 none 00000000fffffff0 7 32",
+        "T|derived d 1.50 base 0ffffffffffffffe -12 32",
+        "T|derived e -2.75 none 0000000000000000 15 32",
+        "T|renamed a 2.75 base f000000000000001 -5 4",
+        "T|renamed b 5.50 base! f000000000000002 -20 4",
+        "T|renamed c 2.75 none 00000000fffffff0 4 32",
+        "T|renamed d 1.50 base 0ffffffffffffffe -9 32",
+        "T|renamed e -2.75 none 0000000000000000 15 32",
+        "T|real a -1.25 real_base f000000000000001 -5 5",
+        "T|real b -2.50 real_base! f000000000000002 -25 1",
+        "T|real c -1.25 none 00000000fffffff0 5 32",
+        "T|real d 1.50 real_base 0ffffffffffffffe -10 32",
+        "T|real e 1.25 none 0000000000000000 15 32",
+        "T|shared 2 1 1",
+    ];
+    let src = include_str!("class_type_param_bits_values_passed_on.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+}

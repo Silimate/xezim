@@ -1758,3 +1758,21 @@ fn class_type_param_bits_extends_static_call() {
     assert_eq!(t_lines(src), expected);
     assert_eq!(interpreted_t_lines(src), expected);
 }
+
+/// §8.13, §23.9: the names in an argument of `extends` are those that the class
+/// sees, not those of the code that calls `new`. The values are Verilator
+/// 5.046's.
+#[test]
+fn class_type_param_bits_extends_caller_names() {
+    let expected = [
+        "T|block 10 11 12 17 14",
+        "T|cut 672 1696 1696 100000 1696",
+        "T|whole 100000 100000 100000",
+        "T|method 10 11 12 17 14",
+        "T|cut 672 1696 1696 100000 1696",
+        "T|whole 100000 100000 100000",
+    ];
+    let src = include_str!("class_type_param_bits_extends_caller_names.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+}

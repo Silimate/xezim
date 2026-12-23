@@ -423,14 +423,17 @@ endmodule
 "#;
 
 /// Releases of a bit, by `release` and from C, in `always_comb` blocks that
-/// read the nets' driver, counting their runs.
+/// read the nets' driver, counting their runs; then a release of a bit
+/// replaced by a whole force at a clock edge.
 const RERUN: &str = r#"
 module top;
   import "DPI-C" context function void vr(input string n);
   logic [7:0] d = 8'h08, y, z;
   wire [7:0] w = d, s = d;
-  logic r = 0;
+  logic r = 0, clk = 0;
   int n = 0, m = 0;
+  wire [7:0] f = d;
+  always @(posedge clk) begin release f[5]; force f = 8'hff; end
   always_comb begin y = d; if (r) release w[5]; n++; end
   always_comb begin z = d; if (r) vr("top.s[5]"); m++; end
   initial begin
@@ -440,13 +443,16 @@ module top;
     #1 $display("T| released w=%b s=%b n=%0d m=%0d", w, s, n, m);
     d = 8'h18;
     #1 $display("T| d=18 w=%b s=%b n=%0d m=%0d", w, s, n, m);
+    force f[0] = 1'b1; force f[5] = 1'b1;
+    #1 clk = 1;
+    #1 $display("T| edge f=%b n=%0d m=%0d", f, n, m);
     $finish;
   end
 endmodule
 "#;
 
 /// Releases of a bit, from C and by `release`, at a clock edge after the
-/// block's nonblocking assignments, also of an element of a 2-D array of
+/// block's nonblocking assignments and before it triggers an event, also of an element of a 2-D array of
 /// nets and of a member of an element of an array of packed structs that a
 /// continuous assignment drives from another variable, shown at the end of
 /// that time step and of the next edge's.
@@ -461,9 +467,12 @@ module top;
   typedef struct packed { logic [7:0] h, l; } ps;
   ps pa [0:1];
   assign pa[1] = {e, e};
+  event ev;
+  int k = 0;
+  always @(ev) k++;
   always @(posedge clk) begin
     q <= w; q2 <= s; pq <= $past(w);
-    if (r) begin vr("top.w[5]"); release s[5]; release m[1][2][5]; release pa[1].l[5]; end
+    if (r) begin vr("top.w[5]"); release s[5]; release m[1][2][5]; release pa[1].l[5]; ->ev; end
   end
   initial begin
     force w[0] = 1'b1; force w[5] = 1'b1; force s[0] = 1'b1; force s[5] = 1'b1;
@@ -717,13 +726,15 @@ fn a_part_force_refreshed_while_a_task_runs_writes_the_net_not_its_local() {
 
 /// §10.6.2, §9.2.2.2: a release of a bit in an `always_comb` block beside a
 /// force of another bit gives the bit back to the driver, and the block
-/// runs once at the release and once for each change of what it reads.
+/// runs once at the release and once for each change of what it reads, and
+/// not for a release of a bit of another net that a whole force replaces.
 #[test]
 fn a_release_of_a_bit_in_always_comb_runs_the_block_once_per_change() {
     let expected = [
         "T| start w=00101001 s=00101001 n=1 m=1",
         "T| released w=00001001 s=00001001 n=2 m=2",
         "T| d=18 w=00011001 s=00011001 n=3 m=3",
+        "T| edge f=11111111 n=3 m=3",
     ];
     check("rerun", RERUN, &expected);
 }

@@ -778,12 +778,13 @@ macro_rules! write_sig {
 // §26.3, §12.7.1: for loops calling package functions compile with a register loop variable.
 // §7.4.1, §11.5.1: stores through selects of ascending-range vectors compile to bytecode.
 // Downstream scheduling, coverage and collection behavior merged with the above.
+// §11.4.12, §11.5.1: a constant select of a concatenation reads only the operands it names.
 // §26.3: an inlined package subroutine's bare calls resolve in its package.
 // §11.4.13: a function testing `inside` against constants is pure and inlines.
 // §26.3: a package function's body is judged pure in its package.
 // §6.21, §13.4: an inlined body's own names have their declared widths.
 // §26.3: subroutine declarations are told apart by a record taken before any copy.
-const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMB14F";
+const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMB148";
 
 // Register the actual names written to each table, including dynamically
 // created associative rows and metadata with no corresponding signal value.
@@ -836,6 +837,7 @@ mod collections;
 mod conditional_aggregates;
 mod comb_compilation;
 mod comb_dependencies;
+mod concat_selects;
 mod compilation;
 mod compiled_methods;
 mod constraint_domains;

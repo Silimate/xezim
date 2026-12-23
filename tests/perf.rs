@@ -169,3 +169,6 @@ mod inlined_name_widths;
 
 #[path = "perf/pkg_decl_offsets.rs"]
 mod pkg_decl_offsets;
+
+#[path = "perf/concat_port_bit_reads.rs"]
+mod concat_port_bit_reads;

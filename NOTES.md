@@ -44,6 +44,17 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   the net's name runs, when its drivers or its expression change, writes
   the net (§10.6.2): the local took the value and the net lost the forced
   bits.
+* A force of part of a net made while the processes settle (by `force` or
+  from C, in `always_comb` or in a function a continuous assignment calls),
+  or a `release` of part of a net a whole force holds made there, leaves
+  the other bits to the drivers (§10.6.2): they kept the value they had
+  until the release, also when the drivers' operand was stored in the same
+  time step.
+* A release of a net a port joins to another, by `uvm_hdl_release`,
+  `uvm_hdl_release_and_read` or from C (§38.34), when only another name of
+  the net holds the force, gives each name the driven value at once
+  (§10.6.2, §23.3.3.7): the released name kept the forced value, and
+  `uvm_hdl_release_and_read` returned it.
 * A `release` of a member of an element of a packed array member
   (`release v.m[1].nx`, with `v.m` an array of packed structs) gives the
   member's bits back to the variable's continuous assignment again

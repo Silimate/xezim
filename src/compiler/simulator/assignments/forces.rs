@@ -628,6 +628,34 @@ impl Simulator {
             let name = self.name_for_id(peer).to_string();
             self.release_override(Some((&name, Some(peer))));
         }
+        // §10.6.2: each name takes its drivers' value once no name is
+        // forced; one re-driven while another was still forced took the
+        // forced value. Each pass runs the drivers of every name in order,
+        // until a pass changes nothing: one pass per name at most.
+        if !released || self.settling || self.in_edge_block || self.comb_entries.is_empty() {
+            return;
+        }
+        for _ in 0..peers.len() {
+            let mut changed = false;
+            for &name in peers.iter() {
+                if is_packed_id(name) || self.forced_signals.contains_key(&name) {
+                    continue;
+                }
+                let before = self.signal_table[name].clone();
+                let drivers: Vec<CombEntry> = self
+                    .comb_writers_of(name)
+                    .into_iter()
+                    .map(|eidx| self.comb_entries[eidx].clone())
+                    .collect();
+                for entry in &drivers {
+                    self.eval_released_comb_entry(entry);
+                }
+                changed |= self.signal_table[name] != before;
+            }
+            if !changed {
+                break;
+            }
+        }
     }
 
     /// §38.34, §10.6.2: a force from C of bits `lsb..lsb + width` of `id`
@@ -817,28 +845,44 @@ impl Simulator {
         })
     }
 
-    /// Whether a comb entry writes `id`. A settle holds the entries in its
-    /// own view; the writers index is built from it once when it was not
-    /// built for those entries.
+    /// Whether a comb entry writes `id`, also in a settle.
     fn net_has_driver(&mut self, id: usize) -> bool {
+        !self.comb_writers_in_view(id).is_empty()
+    }
+
+    /// The comb entries: a settle holds them in its own view
+    /// (`settle_entries_view`), the table otherwise.
+    fn comb_entries_view(&self) -> &[CombEntry] {
         let (p, n) = self.settle_entries_view;
         if p.is_null() || n == 0 {
-            return !self.comb_writers_of(id).is_empty();
+            return &self.comb_entries;
+        }
+        // SAFETY: the settle published the taken vector's buffer, which is
+        // heap-stable and outlives this call (restored before it returns).
+        unsafe { std::slice::from_raw_parts(p, n) }
+    }
+
+    /// The comb entries that write `id`, in order, as indices into
+    /// `comb_entries_view`. In a settle the writers index is built from its
+    /// view once when it was not built for those entries.
+    fn comb_writers_in_view(&mut self, id: usize) -> Vec<usize> {
+        let n = self.settle_entries_view.1;
+        if self.settle_entries_view.0.is_null() || n == 0 {
+            return self.comb_writers_of(id);
         }
         if self
             .comb_writer_index
             .as_ref()
             .is_none_or(|(len, _)| *len != n)
         {
-            // SAFETY: the settle published the taken vector's buffer, which
-            // is heap-stable and outlives this call (restored before it
-            // returns).
-            let view = unsafe { std::slice::from_raw_parts(p, n) };
-            self.comb_writer_index = Some((n, Self::comb_writer_index_of(view)));
+            let index = Self::comb_writer_index_of(self.comb_entries_view());
+            self.comb_writer_index = Some((n, index));
         }
         self.comb_writer_index
             .as_ref()
-            .is_some_and(|(_, index)| index.contains_key(&id))
+            .and_then(|(_, index)| index.get(&id))
+            .map(|writers| writers.iter().map(|&e| e as usize).collect())
+            .unwrap_or_default()
     }
 
     /// §10.6.2 `release` / §10.6.1 `deassign` of `target` (the name and table
@@ -2488,15 +2532,24 @@ impl Simulator {
         let Some((key, _)) = self.force_target(base) else {
             return;
         };
+        let earlier = self
+            .active_force_exprs
+            .iter()
+            .find(|e| e.partial && e.key == key)
+            .map(|e| (e.read_signal_ids.clone(), e.read_epochs.clone()));
         self.remove_active_force_expr(&key);
         // §10.6.2: the net's drivers from the writers index, as the release
-        // paths find them; a scan of every entry here ran on each force of
-        // part of the net. A variable's procedural writers are left out: they
-        // run on their own, and their stores keep the forced bits.
+        // paths find them, in a settle from its own view of the entries; a
+        // scan of every entry here ran on each force of part of the net. A
+        // variable's procedural writers are left out: they run on their own,
+        // and their stores keep the forced bits.
         let variable = self.partial_forces.get(&id).is_some_and(|pf| pf.variable);
+        let drivers = self.part_force_drivers(id, variable);
+        let entries = self.comb_entries_view();
         let mut ids: Vec<usize> = Vec::new();
-        for eidx in self.part_force_drivers(id, variable) {
-            ids.extend(self.comb_entries[eidx].cold.read_signal_ids.iter().map(|&x| x as usize));
+        for eidx in drivers {
+            let driver_reads = &entries[eidx].cold.read_signal_ids;
+            ids.extend(driver_reads.iter().map(|&x| x as usize));
         }
         let mut reads: HashSet<String> = HashSet::default();
         if let Some(pf) = self.partial_forces.get(&id) {
@@ -2531,10 +2584,18 @@ impl Simulator {
         }
         ids.sort_unstable();
         ids.dedup();
-        let read_epochs = ids
-            .iter()
-            .map(|&r| self.active_force_signal_epochs.get(r).copied().unwrap_or(0))
-            .collect();
+        // A force armed again with the same reads (its block runs again)
+        // keeps the epochs it had: a read written since its last refresh
+        // still makes it due.
+        let again = earlier
+            .filter(|(reads, _)| *reads == ids)
+            .map(|(_, epochs)| epochs);
+        let rearmed = again.is_some();
+        let read_epochs = again.unwrap_or_else(|| {
+            ids.iter()
+                .map(|&r| self.active_force_signal_epochs.get(r).copied().unwrap_or(0))
+                .collect()
+        });
         self.push_active_force_expr(ActiveForceExpr {
             key,
             lvalue: base.clone(),
@@ -2546,16 +2607,30 @@ impl Simulator {
             partial: true,
             slice: None,
         });
+        // In a settle or a clocked block the refresh of the force runs no
+        // driver, and the force drops the drivers' stores: the drain after
+        // it (`pending_repin_ids`) runs them and pins the forced bits, under
+        // the net's own name.
+        if !rearmed
+            && (self.settling || self.in_edge_block)
+            && !self.pending_repin_ids.contains(&id)
+            && self.rooted_base(id).is_some()
+        {
+            self.pending_repin_ids.push(id);
+            self.dirty_any = true;
+        }
     }
 
-    /// The comb entries that drive `id` under a part force: all of a net's,
-    /// and only the continuous ones of a variable (`variable`). A variable's
-    /// procedural writer (`always_comb`, `always @*`) runs on its own, and
-    /// its stores keep the forced bits (§10.6.2).
+    /// The comb entries that drive `id` under a part force, as indices into
+    /// `comb_entries_view`: all of a net's, and only the continuous ones of
+    /// a variable (`variable`). A variable's procedural writer
+    /// (`always_comb`, `always @*`) runs on its own, and its stores keep the
+    /// forced bits (§10.6.2).
     fn part_force_drivers(&mut self, id: usize, variable: bool) -> Vec<usize> {
-        let mut writers = self.comb_writers_of(id);
+        let mut writers = self.comb_writers_in_view(id);
         if variable {
-            writers.retain(|&e| !Self::comb_entry_is_procedural(&self.comb_entries[e]));
+            let entries = self.comb_entries_view();
+            writers.retain(|&e| !Self::comb_entry_is_procedural(&entries[e]));
         }
         writers
     }
@@ -2682,11 +2757,9 @@ impl Simulator {
             .get(&id)
             .map(|v| self.fit_value_to_signal(id, v));
         if assigned.is_none() && !self.settling && !self.in_edge_block {
-            let drivers: Vec<CombEntry> = self
-                .part_force_drivers(id, variable)
-                .into_iter()
-                .map(|eidx| self.comb_entries[eidx].clone())
-                .collect();
+            let writers = self.part_force_drivers(id, variable);
+            let entries = self.comb_entries_view();
+            let drivers: Vec<CombEntry> = writers.iter().map(|&e| entries[e].clone()).collect();
             for entry in &drivers {
                 self.eval_comb_entry_full(entry);
             }

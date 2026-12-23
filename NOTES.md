@@ -33,8 +33,10 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   nothing, or collapse a pattern to one value. A loop of zero-delay
   assignments stops changing its nets at `--settle-limit`, with the
   settle-limit warning naming them, and the run goes on: the other nets
-  still change, and a loop through `#0` waits or nonblocking assignments
-  runs as it does with no delay (§4.4.2.2).
+  still change, a loop through a process (an event or `wait` control, a
+  `#0` wait, a nonblocking assignment or trigger) runs as it does with
+  no delay while it gives its nets new values, and a write that ends a
+  stopped loop takes effect in the same time slot (§4.4.2.2).
 * A delayed continuous assignment to a 2-state target, element or member
   drops the x and z bits of its value, as the undelayed one does (§6.11.2,
   §10.3.3). It used to keep them.

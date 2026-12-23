@@ -315,7 +315,6 @@ impl Simulator {
         if self.inactive_queue.is_empty() {
             return false;
         }
-        self.restart_late_rounds();
         let moved = std::mem::take(&mut self.inactive_queue);
         for (pid, cont) in moved {
             self.event_queue.schedule(self.time, pid, cont);
@@ -375,7 +374,6 @@ impl Simulator {
                 break;
             }
             fuel -= 1;
-            self.restart_late_rounds();
             let moved = std::mem::take(&mut self.inactive_queue);
             for (pid, cont) in moved {
                 if self.finished {
@@ -3205,6 +3203,12 @@ impl Simulator {
                 self.t0_starts_remaining = 0;
                 self.release_time0_held();
                 self.drain_deferred_proc_settle();
+                continue;
+            }
+            // §4.4.2.2: every region through NBA is empty. The writes held
+            // back from zero-delay nets stopped for good commit, and may add
+            // work to the slot.
+            if next_time > self.time && self.commit_held_late_updates() {
                 continue;
             }
             // §4.5, §16.4.1: a report matures in the Observed region (or

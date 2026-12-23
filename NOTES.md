@@ -10,6 +10,9 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* Sized and based literals work as the bounds of a part-select of a formal or
+  a block variable (`d[4'd7:4'd4]`). They ended the run with an internal
+  error (§11.5.1, §5.7.1).
 * A bare immediate assertion in a compiled block counts in its instance's
   `assertion_instances` entry again (§16.14.3). Upstream's `AssertImm`
   lowering tallied only the summed `assertions` entry.

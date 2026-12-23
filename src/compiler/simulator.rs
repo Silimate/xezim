@@ -1871,16 +1871,24 @@ pub struct Simulator {
     /// §5 diagnosability: how many settles exhausted the cap, and when last.
     settle_limit_hits: u64,
     settle_limit_last_time: u64,
-    /// §4.4.2.2: the time slot of the late-update rounds counted below.
-    late_round_time: u64,
-    /// That slot's rounds that committed a net already committed in it,
+    /// §4.4.2.2: the time slot of the late-update rounds counted below,
+    /// which follow each other with no `#0` continuation resumed and no
+    /// nonblocking assignment committed between them. None restarts the
+    /// count (`restart_late_rounds`).
+    late_round_time: Option<u64>,
+    /// Those rounds that committed a net they had already committed,
     /// against `settle_limit` (`apply_late_updates`).
     late_rounds: u64,
-    /// The nets that slot's rounds committed.
+    /// The nets those rounds committed.
     late_seen: HashSet<usize>,
-    /// (net, driving entry) of the commits in the last counted rounds, for
-    /// the settle-limit warning.
-    late_churn: Vec<(usize, usize)>,
+    /// (net, driving entry) of the commits in the last counted rounds of a
+    /// net committed before: the nets still changing, for the settle-limit
+    /// warning and `late_frozen`.
+    late_churn: Vec<(usize, Option<usize>)>,
+    /// The nets still changing when the counted rounds reached the settle
+    /// limit. Their late updates are dropped until the count restarts; the
+    /// other nets' updates go on.
+    late_frozen: HashSet<usize>,
     /// §5.5/§10.3 (#35): when set, the running settle DEFERS cont-assign
     /// family entries (the writing PROCESS must not observe its own write's
     /// propagation until it yields); UDP/gate/always entries stay eager.

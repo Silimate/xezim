@@ -28,9 +28,10 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   (`assign #1 n[1][3:0] = d;`, `p[0].h`, `u.m = '{a, b}`) updates the
   bits it names when its delay has passed (§10.3.3, §7.4). It used to
   drive nothing, or collapse a pattern to one value. A loop of zero-delay
-  assignments ends its time slot at `--settle-limit` with the
-  settle-limit warning, naming the nets still changing, and the run goes
-  on (§4.4.2.2).
+  assignments stops changing its nets at `--settle-limit`, with the
+  settle-limit warning naming them, and the run goes on: the other nets
+  still change, and a loop through `#0` waits or nonblocking assignments
+  runs as it does with no delay (§4.4.2.2).
 * A delayed continuous assignment to a 2-state target, element or member
   drops the x and z bits of its value, as the undelayed one does (§6.11.2,
   §10.3.3). It used to keep them.

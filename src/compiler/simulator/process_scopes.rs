@@ -5480,6 +5480,18 @@ impl Simulator {
         if self.finished {
             return;
         }
+        // §4.4.2.2: the late rounds after a nonblocking commit start a new
+        // count against the settle limit.
+        if self.late_round_time.is_some()
+            && (!self.nba_fast.is_empty()
+                || !self.nba_queue.is_empty()
+                || !self.packed_nba.is_empty()
+                || !self.packed_wide_nba.is_empty()
+                || self.jit_nba_side_len != 0
+                || self.delayed_nba_due())
+        {
+            self.restart_late_rounds();
+        }
         // Value-trace attribution: NBA commits run outside the scheduling
         // process, so current_pid is stale here -- stamp the phase so the
         // drain prints "nba" instead of a misleading process origin.
@@ -6006,20 +6018,24 @@ impl Simulator {
         if self.finished || !self.delayed_updates.has_late() || self.active_work_queued_now() {
             return false;
         }
-        // A round that commits a net this slot's rounds already committed
+        // A round that commits a net the rounds before it already committed
         // counts against the settle limit, whichever loop runs it: a
         // zero-delay loop stops there, and a chain of `#0` hops, each net
-        // committed once, runs to its end.
-        if self.late_round_time != self.time {
-            self.late_round_time = self.time;
+        // committed once, runs to its end. The count covers the rounds
+        // that follow each other with no `#0` continuation resumed and no
+        // nonblocking assignment committed between them (see
+        // `restart_late_rounds`): a loop through those is a loop of the
+        // processes, as it is with no delay.
+        if self.late_round_time != Some(self.time) {
+            self.late_round_time = Some(self.time);
             self.late_rounds = 0;
             self.late_seen.clear();
             self.late_churn.clear();
+            self.late_frozen.clear();
         }
-        let limit = u64::from(self.settle_limit);
+        let limit = u64::from(self.settle_limit.max(1));
         if self.late_rounds >= limit {
             self.give_up_late_updates(limit);
-            return false;
         }
         let was_in_edge_cont = std::mem::replace(&mut self.in_edge_cont, true);
         let was_no_writer = std::mem::replace(&mut self.edge_exec_no_writer, true);
@@ -6027,11 +6043,17 @@ impl Simulator {
         let mut again = false;
         let tail = self.late_rounds + LATE_CHURN_TAIL >= limit;
         while let Some((_, id, val, mask)) = self.delayed_updates.take_late() {
+            if !self.late_frozen.is_empty() && self.late_frozen.contains(&id) {
+                continue;
+            }
             if self.commit_delayed_update(id, val, mask) {
                 applied = true;
-                again |= !self.late_seen.insert(id);
-                if tail && let Some(&w) = self.comb_writers_of(id).first() {
-                    self.late_churn.push((id, w));
+                if !self.late_seen.insert(id) {
+                    again = true;
+                    if tail {
+                        let writer = self.comb_writers_of(id).first().copied();
+                        self.late_churn.push((id, writer));
+                    }
                 }
             }
         }
@@ -6056,6 +6078,14 @@ impl Simulator {
         applied
     }
 
+    /// §4.4.2.2: a `#0` continuation resuming, or a nonblocking assignment
+    /// committing, ends the late rounds counted against the settle limit
+    /// (`apply_late_updates`); the rounds after it start a new count.
+    #[inline]
+    pub(super) fn restart_late_rounds(&mut self) {
+        self.late_round_time = None;
+    }
+
     /// Settle, apply the updates due now and run the edges, until their
     /// writes are done.
     fn finish_active_writes(&mut self) {
@@ -6075,7 +6105,8 @@ impl Simulator {
 
     /// Late-update rounds (see `apply_late_updates`) until none is left, or
     /// processes queued for this time have to run first. Returns whether an
-    /// update was applied. The settle limit on the slot's rounds bounds it.
+    /// update was applied. The settle limit bounds it: each time the counted
+    /// rounds reach it, one more net stops changing.
     pub(super) fn drain_late_updates(&mut self) -> bool {
         let mut applied = false;
         while self.apply_late_updates() {
@@ -6084,20 +6115,23 @@ impl Simulator {
         applied
     }
 
-    /// The slot's late rounds reached the settle limit: warn as a settle
-    /// does, naming the nets still changing, then drop the late updates
-    /// still pending, and any more this slot queues.
+    /// The counted late rounds reached the settle limit: warn as a settle
+    /// does, naming the nets still changing, and drop those nets' late
+    /// updates until the count restarts. The other nets' updates still
+    /// commit, those queued later in the slot and the ones they cause
+    /// included, in a new count. Each time the limit is reached it stops at
+    /// least one more net, so the slot's rounds end.
     #[cold]
     fn give_up_late_updates(&mut self, limit: u64) {
-        if self.late_rounds == limit {
-            self.late_rounds += 1;
-            let churn = std::mem::take(&mut self.late_churn);
-            self.note_settle_limit(limit, &churn, LATE_CHURN_TAIL);
-        }
-        while self.delayed_updates.take_late().is_some() {}
-        if self.delayed_updates.is_empty() {
-            self.delayed_slice_chains = false;
-        }
+        let churn = std::mem::take(&mut self.late_churn);
+        let named: Vec<(usize, usize)> = churn
+            .iter()
+            .filter_map(|&(id, writer)| Some((id, writer?)))
+            .collect();
+        self.note_settle_limit(limit, &named, LATE_CHURN_TAIL);
+        self.late_frozen.extend(churn.iter().map(|&(id, _)| id));
+        self.late_rounds = 0;
+        self.late_seen.clear();
     }
 
     /// §4.4, §30.4: a delayed update already due now (a module path or SDF

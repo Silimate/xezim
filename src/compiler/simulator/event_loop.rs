@@ -315,6 +315,7 @@ impl Simulator {
         if self.inactive_queue.is_empty() {
             return false;
         }
+        self.restart_late_rounds();
         let moved = std::mem::take(&mut self.inactive_queue);
         for (pid, cont) in moved {
             self.event_queue.schedule(self.time, pid, cont);
@@ -374,6 +375,7 @@ impl Simulator {
                 break;
             }
             fuel -= 1;
+            self.restart_late_rounds();
             let moved = std::mem::take(&mut self.inactive_queue);
             for (pid, cont) in moved {
                 if self.finished {

@@ -10,12 +10,12 @@
 //! event or `wait` control, `#0`, a nonblocking assignment, a `->>`
 //! trigger) runs as it does with no delay, up to 100 times the settle
 //! limit of rounds in a slot. Past that every update counts, and the nets
-//! of such a loop run their drivers again before time moves on. A change
-//! that reaches a stopped net runs its own zero-delay drivers again, so a
-//! write that ends the loop takes effect, after a restore from a checkpoint
-//! too; past that bound, each net does so once in the slot. A chain of
-//! zero-delay hops, through the bits of one vector too, changes each bit
-//! once or twice and runs to its end.
+//! it stops run their drivers again before time moves on or the run ends.
+//! A change that reaches a stopped net runs its own zero-delay drivers
+//! again, so a write that ends the loop takes effect, after a restore from
+//! a checkpoint too; past that bound, each net does so once in the slot. A
+//! chain of zero-delay hops, through the bits of one vector too, changes
+//! each bit once or twice and runs to its end.
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -981,4 +981,152 @@ endmodule
     );
     assert_eq!(t_lines(&out), ["T a=1 b=1", "T a=0 b=0"], "{out}");
     assert_loop_warned("forced", &err, &["a"]);
+}
+
+/// A ring on a cycle of zero-delay drivers that a process starts and stops
+/// many times in one slot, past the slot's bound: its nets have their
+/// drivers' values once the slot ends, and a ring left running still ends
+/// its slot and warns in no later one.
+#[test]
+fn a_ring_stopped_past_the_slots_bound_follows_its_drivers_after_it() {
+    let dir = temp_dir("ring_stale");
+    std::fs::write(
+        dir.join("t.sv"),
+        r#"
+`timescale 1ns/1ns
+module top;
+  logic e = 0; wire a, b, c;
+  assign #(0, 0) a = e & ~b;
+  assign #(0, 0) b = a;
+  assign #(0, 0) c = b;
+  task pulses;
+    for (int i = 0; i < 2000; i++) begin e = 1; repeat (3) #0; e = 0; repeat (6) #0; end
+  endtask
+  initial begin
+    #1 pulses;
+    #1 $display("T a=%b b=%b c=%b", a, b, c);
+    #5 $display("T a=%b b=%b c=%b", a, b, c);
+    pulses;
+    e = 1;
+    repeat (20) #1;
+    $display("T e=%b", e);
+    $finish;
+  end
+endmodule
+"#,
+    )
+    .expect("write source");
+    let (out, err) = run_in(&dir, "ring_stale", &["--settle-limit", "10"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(
+        t_lines(&out),
+        ["T a=0 b=0 c=0", "T a=0 b=0 c=0", "T e=1"],
+        "{out}"
+    );
+    assert_loop_warned("ring_stale", &err, &["a", "b"]);
+    assert!(err.contains("(last at time 7)"), "{err}");
+    let hits: u32 = err
+        .lines()
+        .find_map(|l| {
+            l.split("exhausted ")
+                .nth(1)?
+                .split(' ')
+                .next()?
+                .parse()
+                .ok()
+        })
+        .unwrap_or(0);
+    assert!(hits < 100, "{hits} warnings:\n{err}");
+}
+
+/// Past the slot's bound, the nets of a stopped loop catch up in the run's
+/// last slot, before the `final` blocks.
+#[test]
+fn stopped_nets_catch_up_in_the_last_slot() {
+    let dir = temp_dir("last_slot");
+    std::fs::write(
+        dir.join("t.sv"),
+        r#"
+`timescale 1ns/1ns
+module top;
+  bit t = 0; wire q;
+  assign #(0, 0) q = t;
+  initial #1 for (int i = 0; i < 3001; i++) begin t = ~t; #0; #0; end
+  final $display("T t=%b q=%b", t, q);
+endmodule
+"#,
+    )
+    .expect("write source");
+    let (out, err) = run_in(&dir, "last_slot", &["--settle-limit", "10"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(t_lines(&out), ["T t=1 q=1"], "{out}");
+    assert!(err.contains("settle limit hit"), "no warning:\n{err}");
+}
+
+/// Past the slot's bound, stopped nets catch up before time moves on in the
+/// scheduler nested in a C call too: an exported task that an imported
+/// function calls (§35.8) waits out its delay there, through the slot of
+/// the loops and a later one.
+#[test]
+fn stopped_nets_catch_up_inside_a_delay_entered_from_c() {
+    let dir = temp_dir("from_c");
+    std::fs::write(
+        dir.join("from_c.c"),
+        "extern int wait5(void);\nvoid from_c(void) { wait5(); }\n",
+    )
+    .expect("write C source");
+    let include = Path::new(env!("CARGO_MANIFEST_DIR")).join("include");
+    let mut cc = Command::new(std::env::var_os("CC").unwrap_or_else(|| "clang".into()));
+    cc.args(["-shared", "-fPIC"]);
+    if cfg!(target_os = "macos") {
+        cc.arg("-Wl,-undefined,dynamic_lookup");
+    }
+    let built = cc
+        .arg("-I")
+        .arg(&include)
+        .args(["from_c.c", "-o", "from_c.so"])
+        .current_dir(&dir)
+        .status()
+        .expect("run cc")
+        .success();
+    assert!(built, "cc failed in {}", dir.display());
+    std::fs::write(
+        dir.join("t.sv"),
+        r#"
+`timescale 1ns/1ns
+module top;
+  logic e = 0; bit t = 0; wire a, b, c, q;
+  assign #(0, 0) a = e & ~b;
+  assign #(0, 0) b = a;
+  assign #(0, 0) c = b;
+  assign #(0, 0) q = t;
+  task automatic wait5(); #5; endtask
+  export "DPI-C" task wait5;
+  import "DPI-C" function void from_c();
+  initial begin
+    #1 from_c();
+    $display("T after t=%0t a=%b b=%b c=%b t=%b q=%b", $time, a, b, c, t, q);
+  end
+  initial #2 begin
+    for (int i = 0; i < 2000; i++) begin e = 1; repeat (3) #0; e = 0; repeat (6) #0; end
+    for (int i = 0; i < 3001; i++) begin t = ~t; #0; #0; end
+  end
+  initial #4 $display("T in a=%b b=%b c=%b t=%b q=%b", a, b, c, t, q);
+endmodule
+"#,
+    )
+    .expect("write source");
+    let lib = dir.join("from_c.so");
+    let lib = lib.to_str().expect("library path");
+    let (out, err) = run_in(&dir, "from_c", &["--dpi-lib", lib, "--settle-limit", "10"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(
+        t_lines(&out),
+        [
+            "T in a=0 b=0 c=0 t=1 q=1",
+            "T after t=6 a=0 b=0 c=0 t=1 q=1"
+        ],
+        "{out}"
+    );
+    assert_loop_warned("from_c", &err, &["a", "b"]);
 }

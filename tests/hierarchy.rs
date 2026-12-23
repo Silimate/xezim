@@ -655,3 +655,6 @@ mod unconnected_interface_port;
 
 #[path = "hierarchy/wreal_port_time0_no_change_2285.rs"]
 mod wreal_port_time0_no_change_2285;
+
+#[path = "hierarchy/concat_port_selects.rs"]
+mod concat_port_selects;

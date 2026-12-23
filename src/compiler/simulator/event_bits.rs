@@ -161,7 +161,7 @@ pub(super) fn label_to_phys(dim: (i64, i64), label: i64) -> i64 {
 }
 
 /// The declared label of physical bit `phys` (inverse of `label_to_phys`).
-fn phys_to_label(dim: (i64, i64), phys: i64) -> i64 {
+pub(super) fn phys_to_label(dim: (i64, i64), phys: i64) -> i64 {
     if dim.0 >= dim.1 {
         dim.1 + phys
     } else {
@@ -405,7 +405,7 @@ fn parts_width(module: &ElaboratedModule, parts: &[Expression], scope: &str) -> 
     parts.iter().map(|p| value_width(module, p, scope)).sum()
 }
 
-fn int_literal(v: i64, span: crate::ast::Span) -> Expression {
+pub(super) fn int_literal(v: i64, span: crate::ast::Span) -> Expression {
     let (neg, mag) = (v < 0, v.unsigned_abs());
     let lit = Expression::new(
         ExprKind::Number(Box::new(NumberLiteral::Integer {

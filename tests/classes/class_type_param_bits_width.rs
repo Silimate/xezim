@@ -1432,3 +1432,18 @@ fn class_type_param_bits_open_caller() {
     assert_eq!(t_lines(src), expected);
     assert_eq!(interpreted_t_lines(src), expected);
 }
+
+/// §8.25, §13.5: the `output T` and `inout T` of a task, with a delay or
+/// without, are whole in an object whose outer argument is unknown.
+#[test]
+fn class_type_param_bits_open_task_output() {
+    let expected = [
+        "T|open 300 301 300 303 304 305",
+        "T|known 44 45 44 47 48 49",
+        "T|open from outside 301 300",
+        "T|known from outside 45 44",
+    ];
+    let src = include_str!("class_type_param_bits_open_task_output.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+}

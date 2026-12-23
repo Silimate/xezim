@@ -4793,16 +4793,9 @@ impl Simulator {
                                 crate::ast::decl::ParamValue::Type(_) => None,
                             })
                         };
-                        // §8.13: a real one in the values of the child.
-                        if let Some(e) = expr
-                            && super::type_width_consts::is_real_param(parent, pname)
-                        {
-                            let mut e = e.clone();
-                            Self::put_constants(&mut e, leaf_params);
-                            binds.insert(pname.clone(), self.eval_expr(&e));
-                            continue;
-                        }
+                        let is_real = super::type_width_consts::is_real_param(parent, pname);
                         let v = expr
+                            .filter(|_| !is_real)
                             .and_then(|e| {
                                 crate::elaborate::const_eval_class_param_i64(e, Some(&leaf_params))
                             })
@@ -4810,9 +4803,19 @@ impl Simulator {
                                 let leaf = (class_name_owned.as_str(), computed_spec.as_ref());
                                 self.extends_bits_arg(leaf, &parent.name, i, frag)
                             });
-                        if let Some(v) = v {
-                            binds.insert(pname.clone(), Self::signed_i64_value(v));
-                        }
+                        // §8.13: a real, a string or the call of a static
+                        // method in the values of the child, if it has them.
+                        let v = v.map(Self::signed_i64_value).or_else(|| {
+                            let mut e = expr?.clone();
+                            Self::put_constants(&mut e, leaf_params);
+                            let mut names = Vec::new();
+                            Self::arg_names(&e, &mut names);
+                            let is_known = !names.iter().any(|n| child.param_order.contains(n));
+                            let v = is_known.then(|| self.eval_expr(&e))?;
+                            (is_real || !v.has_xz()).then_some(v)
+                        });
+                        is_open |= v.is_none();
+                        binds.extend(v.map(|v| (pname.clone(), v)));
                     }
                 }
                 if !binds.is_empty() {

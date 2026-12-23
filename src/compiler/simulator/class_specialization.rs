@@ -2270,7 +2270,8 @@ impl Simulator {
                             {
                                 return n.to_string();
                             }
-                            self.expr_to_spec_fragment(e).unwrap_or_default()
+                            let text = self.expr_to_spec_fragment(e);
+                            text.unwrap_or_else(|| "<unknown>".to_string())
                         })
                         .collect()
                 } else {

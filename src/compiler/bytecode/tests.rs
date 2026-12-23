@@ -56,9 +56,16 @@ fn function_scope_index_matches_suffix_guard_and_resets_with_table() {
 }
 
 /// §26.3: the design's package-subroutine index answers as the table walks
-/// it replaces, also for a body two packages hold (an `export` registers it
-/// again), and a compiler given another table walks that table instead: a
-/// copy of it, not a clone, which shares its map.
+/// it replaces, and a compiler given another table walks that table
+/// instead: a copy of it, not a clone, which shares its map. Which
+/// declaration a key holds comes from the `SubrDecls` record taken while
+/// the entries of one declaration share its body: an `export`'s second
+/// entry is that declaration, and another file's at the same offsets is
+/// another. Once a pass has given every entry a body of its own, as the
+/// coverage pass does, the record still tells them apart; without it,
+/// entries at one span cannot be told apart, and nothing is assumed. A
+/// design read back from an artifact starts so, and the record written
+/// after it is read back only for the design it was taken from.
 #[test]
 fn pkg_subr_index_matches_table_walks() {
     let (_, module) = xezim_core::parse_and_elaborate_multi(
@@ -73,12 +80,18 @@ fn pkg_subr_index_matches_table_walks() {
         &[],
     )
     .expect("elaborate packages");
+    let owners = |v: &[&str]| Some(v.iter().map(|p| p.to_string()).collect::<Vec<_>>());
     let mut functions = module.functions.clone();
     let g = functions.get("pa::g").expect("pa::g").clone();
     functions.insert("pc::g".to_string(), g.clone());
     functions.insert("g".to_string(), g.clone());
+    // Another file's `pd::g`, at the same offsets: another declaration.
+    let mut other_file = g.clone();
+    other_file.items = g.items.clone().into_vec().into();
+    functions.insert("pd::g".to_string(), other_file);
     let tasks: HashMap<String, TaskDeclaration> = HashMap::default();
-    let index = std::sync::Arc::new(PkgSubrIndex::new(&functions, &tasks));
+    let decls = std::sync::Arc::new(SubrDecls::new(&functions, &tasks));
+    let index = std::sync::Arc::new(PkgSubrIndex::new(&functions, &tasks, decls.clone()));
     let signals = NameMap::default();
     let arrays = HashMap::default();
     let widths = HashMap::default();
@@ -91,17 +104,24 @@ fn pkg_subr_index_matches_table_walks() {
     indexed.set_pkg_subr_index(index.clone());
     assert!(indexed.pkg_subr_index_for(false).is_some());
     assert!(indexed.pkg_subr_index_for(true).is_some());
-    for fd in functions.values() {
-        let name = &fd.name.name.name;
+    for key in functions.keys() {
         for task in [false, true] {
-            assert_eq!(
-                indexed.subr_pkg_owners(name, fd.span, task),
-                walk.subr_pkg_owners(name, fd.span, task),
-                "{name}"
-            );
+            // What the walk tells, the index tells alike.
+            if let Some(w) = walk.subr_pkg_owners(key, task) {
+                assert_eq!(indexed.subr_pkg_owners(key, task), Some(w), "{key}");
+            }
         }
     }
-    assert_eq!(indexed.subr_pkg_owners("g", g.span, false), ["pa", "pc"]);
+    assert_eq!(indexed.subr_pkg_owners("g", false), owners(&["pa", "pc"]));
+    assert_eq!(indexed.subr_pkg_owners("pd::g", false), owners(&["pd"]));
+    assert_eq!(indexed.subr_pkg_owners("pa::f", false), owners(&["pa"]));
+    assert_eq!(indexed.same_subr_decl("g", "pc::g", false), Some(true));
+    assert_eq!(indexed.same_subr_decl("g", "pd::g", false), Some(false));
+    assert_eq!(indexed.same_subr_decl("pa::f", "pb::f", false), Some(false));
+    // The walk cannot tell `pd::g` from a copy of `pa::g`.
+    assert_eq!(walk.subr_pkg_owners("g", false), None);
+    assert_eq!(walk.same_subr_decl("g", "pd::g", false), None);
+    assert_eq!(walk.subr_pkg_owners("pa::f", false), owners(&["pa"]));
     for bare in ["f", "g", "h", "pa", "::f", ":f"] {
         assert_eq!(
             indexed.has_pkg_entry(bare),
@@ -109,6 +129,36 @@ fn pkg_subr_index_matches_table_walks() {
             "{bare}"
         );
     }
+    // Every entry with a body of its own, as the coverage pass leaves them.
+    let rewritten: HashMap<String, FunctionDeclaration> = functions
+        .iter()
+        .map(|(k, fd)| {
+            let mut fd = fd.clone();
+            fd.items = fd.items.clone().into_vec().into();
+            (k.clone(), fd)
+        })
+        .collect();
+    let mut after = BytecodeCompiler::new(&signals, &[], &[], &arrays, &widths);
+    after.set_functions(&rewritten);
+    after.set_tasks(&tasks);
+    after.set_pkg_subr_index(std::sync::Arc::new(PkgSubrIndex::new(
+        &rewritten,
+        &tasks,
+        decls.clone(),
+    )));
+    assert_eq!(after.subr_pkg_owners("g", false), owners(&["pa", "pc"]));
+    assert_eq!(after.subr_pkg_owners("pd::g", false), owners(&["pd"]));
+    let mut unrecorded = BytecodeCompiler::new(&signals, &[], &[], &arrays, &widths);
+    unrecorded.set_functions(&rewritten);
+    unrecorded.set_tasks(&tasks);
+    unrecorded.set_pkg_subr_index(std::sync::Arc::new(PkgSubrIndex::new(
+        &rewritten,
+        &tasks,
+        std::sync::Arc::default(),
+    )));
+    assert_eq!(unrecorded.subr_pkg_owners("g", false), None);
+    assert_eq!(unrecorded.same_subr_decl("g", "pa::g", false), None);
+    assert_eq!(unrecorded.subr_pkg_owners("pa::f", false), owners(&["pa"]));
     // A clone of the table shares its map until either is written, so it
     // is the same table; a copy is another one.
     let shared = functions.clone();
@@ -125,7 +175,70 @@ fn pkg_subr_index_matches_table_walks() {
     copied.set_tasks(&tasks);
     copied.set_pkg_subr_index(index);
     assert!(copied.pkg_subr_index_for(false).is_none());
-    assert_eq!(copied.subr_pkg_owners("g", g.span, false), ["pa", "pc"]);
+    assert_eq!(copied.subr_pkg_owners("g", false), None);
+    assert_eq!(copied.subr_pkg_owners("pa::f", false), owners(&["pa"]));
+    // A design read back from an artifact has a body of its own in every
+    // entry: the record saved from the elaborated design tells them apart,
+    // and is that design's alone.
+    let saved = SubrDecls::save(&functions, &tasks);
+    let loaded_index = |record: Option<SubrDecls>, table: &HashMap<String, FunctionDeclaration>| {
+        let decls = DesignOrigin::Loaded(record).record(table, &tasks);
+        std::sync::Arc::new(PkgSubrIndex::new(table, &tasks, std::sync::Arc::new(decls)))
+    };
+    let mut loaded = BytecodeCompiler::new(&signals, &[], &[], &arrays, &widths);
+    loaded.set_functions(&rewritten);
+    loaded.set_tasks(&tasks);
+    let record = SubrDecls::load(&saved, &rewritten, &tasks);
+    assert!(record.is_some());
+    loaded.set_pkg_subr_index(loaded_index(record, &rewritten));
+    assert_eq!(loaded.subr_pkg_owners("g", false), owners(&["pa", "pc"]));
+    assert_eq!(loaded.subr_pkg_owners("pd::g", false), owners(&["pd"]));
+    loaded.set_pkg_subr_index(loaded_index(None, &rewritten));
+    assert_eq!(loaded.subr_pkg_owners("g", false), None);
+    assert_eq!(loaded.same_subr_decl("g", "pd::g", false), None);
+    assert_eq!(loaded.subr_pkg_owners("pa::f", false), owners(&["pa"]));
+    let unreadable: [&[u8]; 3] = [&saved[..saved.len() - 1], b"XZDECL01", b"garbage"];
+    for bytes in unreadable {
+        assert!(SubrDecls::load(bytes, &rewritten, &tasks).is_none());
+    }
+    let mut more_keys = rewritten.clone();
+    more_keys.insert("pe::g".to_string(), rewritten["pd::g"].clone());
+    assert!(SubrDecls::load(&saved, &more_keys, &tasks).is_none());
+    let mut fewer_keys = rewritten.clone();
+    fewer_keys.remove("pc::g");
+    assert!(SubrDecls::load(&saved, &fewer_keys, &tasks).is_none());
+    let mut moved = rewritten.clone();
+    moved.get_mut("pd::g").unwrap().span.start += 1;
+    assert!(SubrDecls::load(&saved, &moved, &tasks).is_none());
+    // Instance copies are no package's, and the record holds none.
+    let mut instance = rewritten.clone();
+    instance.insert("u0.g".to_string(), rewritten["g"].clone());
+    assert!(SubrDecls::load(&saved, &instance, &tasks).is_some());
+    // The record follows an artifact, and comes back from its end.
+    let mut artifact = b"XEZIMBC0design".to_vec();
+    artifact.extend(SubrDecls::trailer(&functions, &tasks));
+    assert!(SubrDecls::load_trailing(&artifact, &rewritten, &tasks).is_some());
+    let cut = &artifact[..artifact.len() - 1];
+    assert!(SubrDecls::load_trailing(cut, &rewritten, &tasks).is_none());
+    assert!(SubrDecls::load_trailing(b"XEZIMBC0design", &rewritten, &tasks).is_none());
+    // One design writes one record, however its tables were filled.
+    let mut keys: Vec<&String> = functions.keys().collect();
+    keys.sort();
+    keys.reverse();
+    let refilled: HashMap<String, FunctionDeclaration> = keys
+        .into_iter()
+        .map(|k| (k.clone(), functions[k].clone()))
+        .collect();
+    assert_eq!(SubrDecls::save(&refilled, &tasks), saved);
+    // Only entries of one name at one span need it.
+    assert!(SubrDecls::needed(&functions, &tasks));
+    let mut apart: HashMap<String, FunctionDeclaration> = HashMap::default();
+    for key in ["pa::f", "pb::f", "pa::g"] {
+        apart.insert(key.to_string(), functions[key].clone());
+    }
+    assert!(!SubrDecls::needed(&apart, &tasks));
+    apart.insert("f".to_string(), functions["pa::f"].clone());
+    assert!(SubrDecls::needed(&apart, &tasks));
 }
 
 #[test]

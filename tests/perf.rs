@@ -166,3 +166,6 @@ mod inside_and_package_purity;
 
 #[path = "perf/inlined_name_widths.rs"]
 mod inlined_name_widths;
+
+#[path = "perf/pkg_decl_offsets.rs"]
+mod pkg_decl_offsets;

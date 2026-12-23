@@ -2961,7 +2961,12 @@ impl<'a> BytecodeCompiler<'a> {
             && h.path.len() == 1
             && h.path[0].selects.is_empty()
         {
-            return self.new_type_map.get(h.path[0].name.name.as_str()).cloned();
+            let name = h.path[0].name.name.as_str();
+            // Outside the block that declares the local, another variable.
+            if self.class_local_names.contains(name) && !self.local_var_regs.contains_key(name) {
+                return None;
+            }
+            return self.new_type_map.get(name).cloned();
         }
         None
     }

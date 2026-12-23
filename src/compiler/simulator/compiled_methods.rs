@@ -3440,11 +3440,18 @@ impl Simulator {
                 // Step 9g locals: VarDecls at ANY nesting depth (a
                 // `ctxt = new;` inside `else begin…end` — uvm_objection::
                 // m_drop — has the same declared class as a top-level one).
-                for (n, t) in self.class_typed_local_types(body) {
-                    if !self.class_is_parameterized(&t) {
-                        new_type_map.entry(n).or_insert(t);
-                    }
+                // Not one that also is a variable of another class in another scope.
+                let mut locals = self.class_typed_local_types(body);
+                for (n, t) in &locals {
+                    new_type_map.entry(n.clone()).or_insert_with(|| t.clone());
                 }
+                locals.extend(ports.iter().filter_map(|p| {
+                    Some((p.name.name.clone(), self.typeref_class_name(&p.data_type)?))
+                }));
+                new_type_map.retain(|n, c| {
+                    let mut same_name = locals.iter().filter(|(l, _)| l == n);
+                    same_name.all(|(_, t)| t == c && !self.class_is_parameterized(t))
+                });
                 // Step 9h: receiver names admitted for CLASS-SCOPE static
                 // calls `X.m(args)` — every elaborated class name, the
                 // declaring chain's typedef aliases and type parameters, and

@@ -2655,6 +2655,11 @@ impl<'a> BytecodeCompiler<'a> {
             let saved_const_kinds = std::mem::take(&mut self.local_const_kinds);
             let saved_const_binds = std::mem::take(&mut self.const_var_binds);
             let saved_decl_locals = std::mem::take(&mut self.decl_local_regs);
+            // Nor the caller's class for a handle of the same name.
+            let saved_handles = std::mem::take(&mut self.method_handle_names);
+            let saved_handle_types = std::mem::take(&mut self.method_handle_local_types);
+            let saved_class_locals = std::mem::take(&mut self.class_local_names);
+            let saved_new_types = std::mem::take(&mut self.new_type_map);
             let saved_loop_depth = std::mem::replace(&mut self.reg_var_loop_depth, 0);
             // `%m` inside the body names the task: a scope-printing fallback
             // is wrapped in a block carrying the task's own name.
@@ -2768,6 +2773,10 @@ impl<'a> BytecodeCompiler<'a> {
             self.local_var_struct = saved_local_structs;
             self.local_var_struct_elems = saved_local_struct_elems;
             self.local_var_array = saved_local_arrays;
+            self.method_handle_names = saved_handles;
+            self.method_handle_local_types = saved_handle_types;
+            self.class_local_names = saved_class_locals;
+            self.new_type_map = saved_new_types;
             self.local_array_regs = saved_banks;
             self.local_const_vars = saved_consts;
             self.local_const_kinds = saved_const_kinds;

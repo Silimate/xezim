@@ -1776,3 +1776,20 @@ fn class_type_param_bits_extends_caller_names() {
     assert_eq!(t_lines(src), expected);
     assert_eq!(interpreted_t_lines(src), expected);
 }
+
+/// §23.9: a method of a class of a module reads, writes and calls the same
+/// object through a variable, also if the caller has one of the name. The values
+/// are those of Verilator 5.046, for which the class `held` needs another name.
+#[test]
+fn class_type_param_bits_module_calls() {
+    let expected = [
+        "T|a 7 8",
+        "T|b 9 10",
+        "T|static 11 12",
+        "T|objects 11 12 100",
+        "T|other 13 14",
+    ];
+    let src = include_str!("class_type_param_bits_module_calls.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+}

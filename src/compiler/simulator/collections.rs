@@ -1754,7 +1754,7 @@ impl Simulator {
             return None;
         };
         if !name.scopes.iter().any(|s| !s.type_args.is_empty()) {
-            return self.sibling_class_type_args(self.running_class()?, data_type);
+            return self.sibling_class_type_args(self.writing_class()?, data_type);
         }
         let own_params = |class: &crate::compiler::elaborate::ElaboratedClass| {
             let inherited = class
@@ -1844,6 +1844,13 @@ impl Simulator {
             }
             outer = self.module.classes.get(outer)?.enclosing.as_deref()?;
         };
+        // §23.9: the name can stand for a class outside those.
+        let scope = super::arguments::scope_leaf;
+        let around = class.enclosing.as_deref().map(scope);
+        let meant = self.module.classes.get(&name.name.name);
+        if meant.is_some_and(|m| m.enclosing.as_deref().map(scope) != around) {
+            return None;
+        }
         let around = self.module.classes.get(class.enclosing.as_deref()?)?;
         let own = class
             .param_order

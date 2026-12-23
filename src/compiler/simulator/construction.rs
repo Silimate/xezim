@@ -3017,6 +3017,12 @@ impl Simulator {
         }
     }
 
+    /// §8.14, §8.23: the class whose method runs, which writes the types of
+    /// its locals, whatever class derived from it the object has.
+    pub(super) fn writing_class(&self) -> Option<&str> {
+        self.class_context_stack.last()?.as_deref()
+    }
+
     /// Resolve a class PROPERTY's declared `#(...)` specialization args by
     /// walking the current `this` instance's class hierarchy. Locals are in
     /// `var_type_args` and module-level decls in `class_type_args`, but a

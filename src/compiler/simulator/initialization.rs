@@ -43,7 +43,7 @@ fn seed_computed_edge_value(rhs: &Expression, module: &elaborate::ElaboratedModu
             Number(n) => {
                 // A deterministic constant literal; a real or time literal is
                 // not suitable for a 1-bit edge net.
-                let v = match n {
+                let v = match &**n {
                     NumberLiteral::Integer { size, base, value, .. } => {
                         let radix = match base {
                             crate::ast::expr::NumberBase::Binary => 2,
@@ -393,17 +393,14 @@ impl Simulator {
             let named = scope
                 .type_args
                 .iter()
-                .all(|a| matches!(a.kind, ExprKind::NamedArg { .. }));
+                .all(|a| matches!(a.kind, ExprKind::NamedArg(_)));
             scope
                 .type_args
                 .iter()
                 .enumerate()
                 .all(|(i, a)| match &a.kind {
-                    ExprKind::NamedArg {
-                        name: pn,
-                        expr: Some(inner),
-                    } => named && cd.param_order.contains(&pn.name) && reads(inner, &pn.name),
-                    ExprKind::NamedArg { .. } => false,
+                    ExprKind::NamedArg(bx_named_arg) if bx_named_arg.expr.is_some() => { let Some(inner) = bx_named_arg.expr.as_ref() else { unreachable!() }; let pn = &bx_named_arg.name; named && cd.param_order.contains(&pn.name) && reads(inner, &pn.name) },
+                    ExprKind::NamedArg(_bx_named_arg1) => { false },
                     _ => !named && reads(a, &cd.param_order[i]),
                 })
         }
@@ -477,6 +474,127 @@ impl Simulator {
                 for (tn, dt) in per_class {
                     cd_mut.typedef_targets.insert(tn, dt);
                 }
+            }
+        }
+    }
+
+    /// §6.19/§18.4: register every class's anonymous-enum domains
+    /// eagerly, under the synthetic keys the randomizer looks up
+    /// (`Class::prop`, `Class::prop.member` for a struct member,
+    /// `Class::typedef.member`), evaluated in the declaring class's
+    /// constant scope. Lazy registration during a class's own
+    /// `randomize()` left every earlier lookup — a rand sub-object, a
+    /// collection, a struct member — with no domain, so those drew
+    /// unconstrained integers. On-demand registration in
+    /// `prop_enum_type`/`struct_member_enum_key` remains as the
+    /// fallback for classes registered after initialization.
+    pub(super) fn register_anon_enum_domains(module: &mut ElaboratedModule) {
+        // Disjoint fields, so a scope borrowed from
+        // `module.parameters` needs no clone (see
+        // `class_enum_const_scope_owned_in`).
+        #[allow(clippy::too_many_arguments)]
+        fn register(
+            enum_members: &mut HashMap<String, Vec<(String, u64)>>,
+            typedefs: &HashMap<String, u32>,
+            typedef_types: &HashMap<String, DataType>,
+            cd: &crate::compiler::elaborate::ElaboratedClass,
+            key: &str,
+            dt: &DataType,
+            scope: &HashMap<String, Value>,
+            depth: u32,
+        ) {
+            if depth > 8 {
+                return;
+            }
+            match dt {
+                DataType::Enum(et) => {
+                    if enum_members.contains_key(key) {
+                        return;
+                    }
+                    let w = super::elaborate::resolve_type_width(
+                        dt,
+                        Some(scope),
+                        Some(typedefs),
+                    )
+                    .max(1);
+                    let signed =
+                        super::elaborate::is_type_signed_resolved(dt, typedef_types);
+                    let members = super::elaborate::enum_members_values(et, w, signed, scope)
+                        .into_iter()
+                        .map(|(n, v, _)| (n, v))
+                        .collect();
+                    enum_members.insert(key.to_string(), members);
+                }
+                DataType::Struct(su) => {
+                    for m in &su.members {
+                        for d in &m.declarators {
+                            register(
+                                enum_members,
+                                typedefs,
+                                typedef_types,
+                                cd,
+                                &format!("{key}.{}", d.name.name),
+                                &m.data_type,
+                                scope,
+                                depth + 1,
+                            );
+                        }
+                    }
+                }
+                DataType::TypeReference { name, .. } => {
+                    let target = cd
+                        .typedef_targets
+                        .get(&name.name.name)
+                        .or_else(|| typedef_types.get(&name.name.name))
+                        .cloned();
+                    if let Some(target) = target
+                        && matches!(target, DataType::Struct(_))
+                    {
+                        register(enum_members, typedefs, typedef_types, cd, key, &target, scope, depth + 1);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut classes: Vec<String> = module.classes.keys().cloned().collect();
+        classes.sort();
+        for cn in classes {
+            let Some(cd) = module.classes.get(&cn).cloned() else {
+                continue;
+            };
+            let mut entries: Vec<(String, DataType)> = Vec::new();
+            for (prop, dt) in &cd.property_types {
+                entries.push((format!("{cn}::{prop}"), dt.clone()));
+            }
+            for (td, dt) in &cd.typedef_targets {
+                if matches!(dt, DataType::Struct(_)) {
+                    entries.push((format!("{cn}::{td}"), dt.clone()));
+                }
+            }
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            let has_anon = entries.iter().any(|(_, dt)| {
+                Self::dt_has_anon_enum(dt)
+                    || matches!(dt, DataType::TypeReference { name, .. }
+                        if cd.typedef_targets.get(&name.name.name)
+                            .or_else(|| module.typedef_types.get(&name.name.name))
+                            .is_some_and(Self::dt_has_anon_enum))
+            });
+            if !has_anon {
+                continue;
+            }
+            let owned = Self::class_enum_const_scope_owned_in(module, &cd);
+            let scope = owned.as_ref().unwrap_or(&module.parameters);
+            for (key, dt) in &entries {
+                register(
+                    &mut module.enum_members,
+                    &module.typedefs,
+                    &module.typedef_types,
+                    &cd,
+                    key,
+                    dt,
+                    scope,
+                    0,
+                );
             }
         }
     }
@@ -1096,7 +1214,7 @@ impl Simulator {
             if let Some(b) = module.static_init_blocks.get_mut(idx) {
                 if let StatementKind::BlockingAssign { lvalue, .. } = &mut b.stmt.kind {
                     *lvalue = Expression::new(
-                        ExprKind::Ident(HierarchicalIdentifier {
+                        ExprKind::Ident(Box::new(HierarchicalIdentifier {
                             root: None,
                             module_scoped: false,
                             path: vec![crate::ast::expr::HierPathSegment {
@@ -1110,7 +1228,7 @@ impl Simulator {
                             cached_signal_id: crate::ast::cache::SignalCache::new(None),
                             cached_resolved_name: crate::ast::cache::NameCache::new(),
                             bound: crate::ast::binding::Bound::UNSET,
-                        }),
+                        })),
                         lvalue.span,
                     );
                 }
@@ -1285,29 +1403,32 @@ impl Simulator {
     /// shows up in enum encodings.
     pub(super) fn const_expr_u64(e: &Expression, params: &HashMap<String, Value>) -> Option<u64> {
         match &e.kind {
-            ExprKind::Number(num @ NumberLiteral::Integer {
-                base,
-                value,
-                cached_val,
-                ..
-            }) => {
-                let r = match base {
-                    NumberBase::Binary => 2,
-                    NumberBase::Octal => 8,
-                    NumberBase::Hex => 16,
-                    NumberBase::Decimal => 10,
-                };
-                // §5.7.1 self-determined literal width from the shared oracle
-                // (Part 3.2 ConstEnv consolidation) — identical to
-                // `Value::unsized_integer_width` for unsized literals.
-                let w = super::elaborate::number_literal_width(num);
-                if let Some((vb, xz, cw)) = cached_val.get() {
-                    if cw == w {
-                        return Value::from_inline(vb, xz, w).to_u64();
+            ExprKind::Number(num) => match &**num {
+                NumberLiteral::Integer {
+                    base,
+                    value,
+                    cached_val,
+                    ..
+                } => {
+                    let r = match base {
+                        NumberBase::Binary => 2,
+                        NumberBase::Octal => 8,
+                        NumberBase::Hex => 16,
+                        NumberBase::Decimal => 10,
+                    };
+                    // §5.7.1 self-determined literal width from the shared oracle
+                    // (Part 3.2 ConstEnv consolidation) — identical to
+                    // `Value::unsized_integer_width` for unsized literals.
+                    let w = super::elaborate::number_literal_width(num);
+                    if let Some((vb, xz, cw)) = cached_val.get() {
+                        if cw == w {
+                            return Value::from_inline(vb, xz, w).to_u64();
+                        }
                     }
+                    Value::from_literal_text(value, r, w).to_u64()
                 }
-                Value::from_literal_text(value, r, w).to_u64()
-            }
+                _ => return None,
+            },
             ExprKind::Paren(inner) => Self::const_expr_u64(inner, params),
             ExprKind::Ident(h) => params
                 .get(&h.path.last()?.name.name)
@@ -1440,9 +1561,12 @@ impl Simulator {
                         .join(".");
                     out.insert(name);
                 }
-                ExprKind::Index { expr: base, .. } | ExprKind::RangeSelect { expr: base, .. } => {
+                ExprKind::Index { expr: base, .. } => {
                     collect_lhs_leaves(base, out);
-                }
+                 },
+            ExprKind::RangeSelect(bx_range_select) => {let base = &bx_range_select.expr;
+                    collect_lhs_leaves(base, out);
+                 }
                 ExprKind::Concatenation(items) => {
                     for item in items {
                         collect_lhs_leaves(item, out);
@@ -1615,7 +1739,7 @@ impl Simulator {
             scope: &str,
         ) -> Option<i64> {
             match &e.kind {
-                ExprKind::Number(NumberLiteral::Integer { value, .. }) => {
+                ExprKind::Number(bx_number) if matches!(&**bx_number, NumberLiteral::Integer { .. }) => {let NumberLiteral::Integer {  value, ..  } = &**bx_number else { unreachable!() };
                     value.replace('_', "").parse::<i64>().ok()
                 }
                 ExprKind::Paren(inner) => const_index(inner, params, scope),
@@ -1747,7 +1871,7 @@ impl Simulator {
         }
         let mk_ident = |name: &str, span: crate::ast::Span| -> Expression {
             Expression::new(
-                ExprKind::Ident(HierarchicalIdentifier {
+                ExprKind::Ident(Box::new(HierarchicalIdentifier {
                     root: None,
                     module_scoped: false,
                     path: vec![HierPathSegment {
@@ -1761,7 +1885,7 @@ impl Simulator {
                     cached_signal_id: crate::ast::cache::SignalCache::new(None),
                     cached_resolved_name: crate::ast::cache::NameCache::new(),
                     bound: crate::ast::binding::Bound::UNSET,
-                }),
+                })),
                 span,
             )
         };
@@ -1884,23 +2008,23 @@ impl Simulator {
                     let alias = aliases.entry(canon).or_insert_with(|| {
                         let lit = |v: i64| {
                             Box::new(Expression::new(
-                                ExprKind::Number(NumberLiteral::Integer {
+                                ExprKind::Number(Box::new(NumberLiteral::Integer {
                                     size: None,
                                     signed: false,
                                     base: NumberBase::Decimal,
                                     value: v.to_string(),
                                     cached_val: crate::ast::cache::LiteralCache::new(None),
-                                }),
+                                })),
                                 span,
                             ))
                         };
                         let rhs = Expression::new(
-                            ExprKind::RangeSelect {
+                            ExprKind::RangeSelect(Box::new(RangeSelectData {
                                 expr: Box::new(mk_ident(&vector, span)),
                                 kind: RangeKind::Constant,
                                 left: lit(off + width as i64 - 1),
                                 right: lit(off),
-                            },
+                            })),
                             span,
                         );
                         let alias = allocate_edge_alias();
@@ -2056,13 +2180,13 @@ impl Simulator {
                         ExprKind::Index {
                             expr: Box::new(rhs),
                             index: Box::new(Expression::new(
-                                ExprKind::Number(NumberLiteral::Integer {
+                                ExprKind::Number(Box::new(NumberLiteral::Integer {
                                     size: None,
                                     signed: false,
                                     base: NumberBase::Decimal,
                                     value: ix.to_string(),
                                     cached_val: crate::ast::cache::LiteralCache::new(None),
-                                }),
+                                })),
                                 span,
                             )),
                         },
@@ -2151,7 +2275,7 @@ impl Simulator {
         use edgesel_writers::{base_ident, leaf};
         fn const_val(e: &Expression, params: &HashMap<String, Value>) -> Option<i64> {
             match &e.kind {
-                ExprKind::Number(NumberLiteral::Integer { value, .. }) => {
+                ExprKind::Number(bx_number1) if matches!(&**bx_number1, NumberLiteral::Integer { .. }) => {let NumberLiteral::Integer {  value, ..  } = &**bx_number1 else { unreachable!() };
                     value.replace('_', "").parse::<i64>().ok()
                 }
                 ExprKind::Paren(inner) => const_val(inner, params),
@@ -2230,12 +2354,7 @@ impl Simulator {
                         None => writes.push(None),
                     }
                 }
-                ExprKind::RangeSelect {
-                    expr,
-                    kind,
-                    left,
-                    right,
-                } if whole(expr).as_deref() == Some(v) => {
+                ExprKind::RangeSelect(bx_range_select1) if whole(&bx_range_select1.expr).as_deref() == Some(v) => {let (_expr, kind, left, right) = (&bx_range_select1.expr, &bx_range_select1.kind, &bx_range_select1.left, &bx_range_select1.right);
                     let (Some(l), Some(r)) = (const_val(left, params), const_val(right, params))
                     else {
                         writes.push(None);
@@ -2247,7 +2366,7 @@ impl Simulator {
                         RangeKind::IndexedDown => (l - r + 1, l),
                     };
                     let repl = rhs.is_some_and(|rhs| match &rhs.kind {
-                        ExprKind::Replication { count, exprs } => {
+                        ExprKind::Replication(bx_replication) => {let (count, exprs) = (&bx_replication.count, &bx_replication.exprs);
                             exprs.len() == 1
                                 && const_val(count, params) == Some(hi - lo + 1)
                                 && one_bit(&exprs[0])
@@ -2302,7 +2421,7 @@ impl Simulator {
                 )
             };
             let lhs = p.materialize_lhs();
-            let rhs = matches!(p.rhs_source.kind, ExprKind::Replication { .. })
+            let rhs = matches!(p.rhs_source.kind, ExprKind::Replication(_))
                 .then(|| rw(&p.rhs_source));
             classify(&lhs, rhs.as_ref());
         }
@@ -2633,6 +2752,7 @@ impl Simulator {
             .collect();
         Self::inline_class_member_typedefs(&mut module);
         Self::hoist_class_local_typedefs(&mut module);
+        Self::register_anon_enum_domains(&mut module);
         // §6.18/§7.2.1: struct members typed by a collection typedef take
         // the direct `elem m[$]` form every struct-collection path reads.
         Self::inline_struct_member_coll_typedefs(&mut module);
@@ -2842,6 +2962,7 @@ impl Simulator {
                 // their values between calls.
                 // (A class method, here when defined out of its class, is
                 // automatic, §8.6.)
+                let suspending = Self::suspending_task_names(&module);
                 let mut static_mark_cache: HashMap<usize, (bool, bool)> = HashMap::default();
                 let mut needs_static_mark =
                     |items: &crate::ast::shared_vec::SharedVec<Statement>,
@@ -2851,7 +2972,7 @@ impl Simulator {
                         let (mark, has_typeref) =
                             *static_mark_cache.entry(ptr).or_insert_with(|| {
                                 (
-                                    Self::static_locals_to_mark(items),
+                                    Self::static_locals_to_mark(items, &suspending),
                                     body_has_typeref_decl(items),
                                 )
                             });
@@ -2871,7 +2992,7 @@ impl Simulator {
                     Self::materialize_task_fields(&mut module.tasks, &mut module.deferred_task_bodies, &module.packages, &key);
                     if let Some(td) = module.tasks.get_mut(&key) {
                         crate::ast::cache::without_scope_caches(|| {
-                            Self::mark_static_locals(&mut td.items)
+                            Self::mark_static_locals(&mut td.items, &suspending)
                         });
                     }
                 }
@@ -2890,7 +3011,7 @@ impl Simulator {
                     if let Some(fd) = module.functions.get(&key) {
                         let mut fd = fd.clone();
                         crate::ast::cache::without_scope_caches(|| {
-                            Self::mark_static_locals(&mut fd.items)
+                            Self::mark_static_locals(&mut fd.items, &suspending)
                         });
                         module.functions.insert(key, fd);
                     }
@@ -3089,7 +3210,7 @@ impl Simulator {
             }
             let mk_ident = |nm: &str, span| {
                 Expression::new(
-                    ExprKind::Ident(crate::ast::expr::HierarchicalIdentifier {
+                    ExprKind::Ident(Box::new(crate::ast::expr::HierarchicalIdentifier {
                         root: None,
                         module_scoped: false,
                         path: vec![crate::ast::expr::HierPathSegment {
@@ -3103,7 +3224,7 @@ impl Simulator {
                         cached_signal_id: crate::ast::cache::SignalCache::new(None),
                         cached_resolved_name: crate::ast::cache::NameCache::new(),
                         bound: crate::ast::binding::Bound::UNSET,
-                    }),
+                    })),
                     span,
                 )
             };
@@ -3533,8 +3654,9 @@ impl Simulator {
         }
 
         // §26.3: package enum members under their qualified spelling, for
-        // the bytecode compiler (see `Simulator::pkg_enum_consts`).
-        let pkg_enum_consts: HashMap<String, (u64, u32)> = module
+        // the bytecode compiler (see `Simulator::pkg_enum_consts`). The
+        // parameter table has each one with its type's sign (§6.19).
+        let pkg_enum_consts: HashMap<String, Value> = module
             .package_enum_members
             .iter()
             .flat_map(|(pkg, members)| {
@@ -3542,6 +3664,13 @@ impl Simulator {
                     .iter()
                     .filter(|(_, (_, w))| *w > 0 && *w <= 64)
                     .map(move |(m, (v, w))| (format!("{}::{}", pkg, m), (*v, *w)))
+            })
+            .map(|(key, (val, width))| {
+                let typed = module.parameters.get(&key).filter(|v| v.width == width);
+                let v = typed
+                    .cloned()
+                    .unwrap_or_else(|| Value::from_u64(val, width));
+                (key, v)
             })
             .collect();
 
@@ -5055,9 +5184,66 @@ impl Simulator {
         // ~8x per cycle and its interpreted evaluation was 43% of a 3M-cycle
         // run. Real-typed targets are deliberately absent (interpreter path).
         let cast_widths: HashMap<String, (u32, bool)> = {
+            // §6.24.1: only an INTEGRAL target (keyword, enum, packed
+            // struct, or a typedef chain ending in one) imposes its width
+            // as the cast operand's context. A real, string, or unpacked
+            // aggregate target's operand stays self-determined, so such a
+            // name must not enter this table at all — the typedefs table
+            // records a storage width for it (64 for `real`), and a
+            // compiled cast then widened the operand to that width.
+            fn cast_target_is_integral(
+                dt: &crate::ast::types::DataType,
+                typedef_types: &super::elaborate::SharedMap<crate::ast::types::DataType>,
+            ) -> bool {
+                use crate::ast::types::DataType;
+                let mut cur = dt;
+                for _ in 0..16 {
+                    match cur {
+                        DataType::IntegerAtom { .. } | DataType::IntegerVector { .. } => {
+                            return true;
+                        }
+                        DataType::Enum(_) => return true,
+                        DataType::Struct(su) => return su.packed,
+                        DataType::TypeReference { name, .. } => {
+                            let key = &name.name.name;
+                            match typedef_types.get(key) {
+                                Some(next)
+                                    if !matches!(next, DataType::TypeReference { name: n, .. }
+                                        if &n.name.name == key) =>
+                                {
+                                    cur = next
+                                }
+                                _ => return false,
+                            }
+                        }
+                        _ => return false,
+                    }
+                }
+                false
+            }
+            // Whether `scope` (all but the leaf of a scoped typedef key)
+            // resolves to a parameterized class, allowing a package
+            // qualifier before the class (`pkg::db`, `pkg::Outer::Inner`).
+            fn scope_is_parameterized_class(
+                module: &super::elaborate::ElaboratedModule,
+                scope: &str,
+            ) -> bool {
+                let mut cand = scope;
+                loop {
+                    if let Some(cd) = module.classes.get(cand) {
+                        return !cd.param_order.is_empty() || !cd.type_param_names.is_empty();
+                    }
+                    match cand.split_once("::") {
+                        Some((_, rest)) => cand = rest,
+                        None => return false,
+                    }
+                }
+            }
             let mut m: HashMap<String, (u32, bool)> = HashMap::default();
             for (name, dt) in &module.typedef_types {
-                if super::elaborate::is_type_real_resolved(dt, &module.typedef_types) {
+                if !cast_target_is_integral(dt, &module.typedef_types)
+                    || module.typedef_unpacked_dims.contains_key(name)
+                {
                     continue;
                 }
                 let w = super::elaborate::resolve_type_width(
@@ -5066,6 +5252,23 @@ impl Simulator {
                     Some(&module.typedefs),
                 )
                 .max(1);
+                // A parameterized-class-scoped key (`db::T`, `pkg::db::T`)
+                // names the DEFAULT specialization in compiled process
+                // code; its stored type still carries the class parameter
+                // in its dimensions (`logic [W-1:0]`), which the design
+                // parameter table cannot size. The typedefs table holds
+                // that specialization's width. A package-scoped or
+                // non-parameterized class-scoped typedef sizes from its
+                // stored type, as before.
+                let w = match name.rsplit_once("::") {
+                    Some((scope, _)) if scope_is_parameterized_class(&module, scope) => module
+                        .typedefs
+                        .get(name)
+                        .copied()
+                        .filter(|&tw| tw > 0)
+                        .unwrap_or(w),
+                    _ => w,
+                };
                 m.insert(
                     name.clone(),
                     (
@@ -5075,6 +5278,15 @@ impl Simulator {
                 );
             }
             for (name, &w) in module.typedefs.iter() {
+                // A width-only entry whose stored type is not integral
+                // (a real or unpacked-struct typedef) stays out, above.
+                if module
+                    .typedef_types
+                    .get(name)
+                    .is_some_and(|dt| !cast_target_is_integral(dt, &module.typedef_types))
+                {
+                    continue;
+                }
                 m.entry(name.clone()).or_insert((w.max(1), false));
             }
             m
@@ -5155,6 +5367,7 @@ impl Simulator {
         let addressed_statics = Self::addressed_subroutine_statics(&module, &deferred_always);
         let (hoisted_sub_static_names, hoisted_static_subroutines) =
             Self::hoist_subroutine_statics(&mut module, &addressed_statics);
+        Self::split_same_named_statics(&mut module);
         let port_formal_two_state: HashMap<String, bool> = {
             let top = format!("{}.", module.name);
             module
@@ -5328,6 +5541,7 @@ impl Simulator {
             seq_monitor_wake: false,
             seq_endpoint_leaves: HashSet::default(),
             sva_lv: Vec::new(),
+            sva_consts: Vec::new(),
             sva_lv_types: Vec::new(),
             sva_proc_pending: Vec::new(),
             sva_default_disable: HashMap::default(),
@@ -5482,6 +5696,7 @@ impl Simulator {
             local_meta_origins: Vec::new(),
             local_meta_origin_ids: HashMap::default(),
             local_meta_cache: HashMap::default(),
+            formal_meta_keys: HashMap::default(),
             local_meta_claims: Vec::new(),
             class_gc_live: 0,
             class_gc_live_signals: 0,
@@ -5515,6 +5730,7 @@ impl Simulator {
             dist_geometry_memo: std::cell::RefCell::new(HashMap::default()),
             dist_dealt: Vec::new(),
             class_prop_dims_memo: std::cell::RefCell::new(HashMap::default()),
+            class_param_dims_memo: std::cell::RefCell::new(HashMap::default()),
             class_prop_signed_memo: std::cell::RefCell::new(HashMap::default()),
             rand_ranges: HashMap::default(),
             rand_elem_ranges: HashMap::default(),
@@ -5679,6 +5895,8 @@ impl Simulator {
                 v.parse().ok().map(|t| (t, t))
             }),
             timescale_scope_override: None,
+            timescale_exp_by_scope: std::cell::RefCell::default(),
+            timescale_scope_walks: std::cell::Cell::new(0),
             strength_resolve_scratch: Vec::new(),
             pending_ret_collection: None,
             pending_call_static_class: None,
@@ -5708,6 +5926,7 @@ impl Simulator {
             hoisted_static_subroutines,
             static_local_first: [false; 256],
             static_local_keys: HashSet::default(),
+            static_frame_copies: false,
             static_local_syncs: Vec::new(),
             in_const_param_eval: false,
             return_value: None,
@@ -5958,6 +6177,7 @@ impl Simulator {
             prop_owner_index: std::cell::RefCell::new(HashMap::default()),
             prop_width_memo: std::cell::RefCell::new(HashMap::default()),
             struct_member_offset_memo: std::cell::RefCell::new(HashMap::default()),
+            instance_packed_types: std::cell::RefCell::new((0, HashMap::default())),
             packed_struct_member_memo: std::cell::RefCell::new(HashMap::default()),
             formal_parts_pool: Vec::new(),
             queue_save_pool: Vec::new(),
@@ -6132,6 +6352,7 @@ impl Simulator {
             comb_level: Vec::new(),
             comb_has_nba: Vec::new(),
             comb_self_exempt: Vec::new(),
+            self_latch: Default::default(),
             comb_observer: Vec::new(),
             comb_has_observer: false,
             comb_par_safe: Vec::new(),
@@ -6253,6 +6474,7 @@ impl Simulator {
             edge_group_memo: Vec::new(),
             edge_group_generation: 0,
             edge_group_count: 0,
+            edge_group_resync: false,
             clktree_probe: std::env::var_os("XEZIM_CLKTREE_PROBE").is_some(),
             clktree_probe_hits: 0,
             clktree_probe_mismatch: 0,
@@ -6470,6 +6692,7 @@ impl Simulator {
             checkpoint_ops: Vec::new(),
             checkpoint_requested,
             checkpoint_save_at: Vec::new(),
+            control: None,
             checkpoint_restored: false,
             checkpoint_muted: false,
             checkpoint_audit: None,
@@ -6514,6 +6737,7 @@ impl Simulator {
             time0_wide_port_edges: Vec::new(),
             time0_alias_edges: Vec::new(),
             time0_wide_alias_edges: Vec::new(),
+            time0_expr_port_events: Vec::new(),
             t0_deferred_ran: HashSet::default(),
             edge_t0_pending: Vec::new(),
             edge_forced_fire: Vec::new(),

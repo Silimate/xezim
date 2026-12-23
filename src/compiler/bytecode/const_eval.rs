@@ -39,6 +39,25 @@ impl<'a> BytecodeCompiler<'a> {
                 self.bind_relational_constants(then_expr, bindings)?;
                 self.bind_relational_constants(else_expr, bindings)
             }
+            ExprKind::SystemCall(call) if call.name == "$__xz_type_cast" => {
+                use crate::ast::types::{DataType, PackedDimension};
+                let [target, operand] = call.args.as_slice() else { return None };
+                let ExprKind::TypeLiteral(target) = &target.kind else { return None };
+                match target.as_ref() {
+                    DataType::IntegerAtom { .. } => {}
+                    DataType::IntegerVector { dimensions, .. } => {
+                        for dimension in dimensions {
+                            let PackedDimension::Range { left, right, .. } = dimension else {
+                                return None;
+                            };
+                            self.bind_relational_constants(left, bindings)?;
+                            self.bind_relational_constants(right, bindings)?;
+                        }
+                    }
+                    _ => return None,
+                }
+                self.bind_relational_constants(operand, bindings)
+            }
             _ => None,
         }
     }
@@ -121,16 +140,23 @@ impl<'a> BytecodeCompiler<'a> {
                     _ => return None,
                 }
             }
-            ExprKind::MemberAccess { expr, member } => {
+            ExprKind::MemberAccess(bx_member_access) => {let (expr, member) = (&bx_member_access.expr, &bx_member_access.member);
                 self.const_param_member(expr, &member.name)?
             }
             // §20.8.1: as the interpreter computes it, a 32-bit result, signed
             // as `system_function_result` types it (`$clog2(1) - 1 < 0`).
-            ExprKind::SystemCall { name, args } if name == "$clog2" && args.len() == 1 => {
+            ExprKind::SystemCall(bx_system_call) if bx_system_call.name == "$clog2" && bx_system_call.args.len() == 1 => {let (_name, args) = (&bx_system_call.name, &bx_system_call.args);
                 let log = self.fold_clog2(&args[0])?;
                 let mut r = Value::from_u64(u64::from(log), 32);
                 r.is_signed = true;
                 r
+            }
+            // §6.24.1: evaluate the operand in the target's width, then
+            // apply the target's signedness using the elaborator's evaluator.
+            ExprKind::SystemCall(call) if call.name == "$__xz_type_cast" => {
+                let mut bindings = HashMap::default();
+                self.bind_relational_constants(e, &mut bindings)?;
+                crate::compiler::elaborate::eval_const_expr_val_env(e, &bindings)
             }
             _ => return None,
         };
@@ -154,10 +180,10 @@ impl<'a> BytecodeCompiler<'a> {
         fn simple(e: &Expression) -> bool {
             match &e.kind {
                 ExprKind::Paren(inner) => simple(inner),
-                ExprKind::Number(_)
-                | ExprKind::Ident(_)
-                | ExprKind::MemberAccess { .. }
-                | ExprKind::SystemCall { .. } => true,
+                ExprKind::Number(_) => true,
+            ExprKind::Ident(_) => true,
+            ExprKind::MemberAccess(_bx_member_access1) => true,
+            ExprKind::SystemCall(_bx_system_call1) => true,
                 ExprKind::Unary {
                     op: UnaryOp::Minus | UnaryOp::Plus,
                     operand,
@@ -316,8 +342,8 @@ impl<'a> BytecodeCompiler<'a> {
                 .lookup_param_value(h)
                 .or_else(|| self.const_param_member_path(h))
                 .is_some_and(|v| v.has_xz()),
-            ExprKind::MemberAccess { expr, member } => self
-                .const_param_member(expr, &member.name)
+            ExprKind::MemberAccess(m) => self
+                .const_param_member(&m.expr, &m.member.name)
                 .is_some_and(|v| v.has_xz()),
             ExprKind::Paren(inner) | ExprKind::Unary { operand: inner, .. } => {
                 self.const_has_xz(inner)
@@ -398,7 +424,7 @@ impl<'a> BytecodeCompiler<'a> {
                 }
             }
             // §20.8.1: `$clog2` of a constant is a constant (`a[$clog2(N)-1:3]`).
-            ExprKind::SystemCall { name, args } if name == "$clog2" && args.len() == 1 => {
+            ExprKind::SystemCall(bx_system_call2) if bx_system_call2.name == "$clog2" && bx_system_call2.args.len() == 1 => {let (_name, args) = (&bx_system_call2.name, &bx_system_call2.args);
                 Some(i64::from(self.fold_clog2(&args[0])?))
             }
             // §6.24.1, §11.2.1: a cast of a constant is a constant
@@ -407,13 +433,16 @@ impl<'a> BytecodeCompiler<'a> {
             // under `unsigned'`, one that fits the target under an integer
             // type cast. A bound that did not fold sized the target as 32
             // bits, so `assign a[unsigned'(63):0] = v` wrote half of `a`.
-            ExprKind::SystemCall { name, args } if name == "$unsigned" && args.len() == 1 => {
-                self.eval_const_bound_wide(&args[0]).filter(|&v| v >= 0)
+            ExprKind::SystemCall(bx_system_call3) if bx_system_call3.name.as_str() == "$unsigned" && bx_system_call3.args.len() == 1 => {
+                self.eval_const_bound_wide(&bx_system_call3.args[0]).filter(|&v| v >= 0)
             }
-            ExprKind::SystemCall { name, args } if name == "$__xz_type_cast" && args.len() == 2 => {
-                let bits = cast_target_int_bits(&args[0])?;
-                let v = self.eval_const_bound_wide(&args[1])?;
-                (v >= 0 && (bits >= 64 || v < (1i64 << (bits - 1)))).then_some(v)
+            ExprKind::SystemCall(call) if call.name == "$__xz_type_cast" => {
+                let value = self.fold_const(e)?;
+                if value.is_signed {
+                    value.to_i64()
+                } else {
+                    i64::try_from(value.to_u64()?).ok()
+                }
             }
             _ => self.eval_const_expr(e).map(|v| v as i64),
         }
@@ -456,9 +485,7 @@ impl<'a> BytecodeCompiler<'a> {
             ExprKind::Ident(h) => self
                 .lookup_param_value(h)
                 .or_else(|| self.const_param_member_path(h))?,
-            ExprKind::MemberAccess { expr, member } => {
-                self.const_param_member(expr, &member.name)?
-            }
+            ExprKind::MemberAccess(m) => self.const_param_member(&m.expr, &m.member.name)?,
             _ => return None,
         };
         if v.has_xz() || v.is_real || v.is_fill || v.width == 0 || v.width > 64 {
@@ -471,7 +498,7 @@ impl<'a> BytecodeCompiler<'a> {
     /// constant index expression `fold_self_index` evaluates.
     fn self_index_type(&self, e: &Expression) -> Option<(u32, bool)> {
         let t = match &e.kind {
-            ExprKind::Number(_) | ExprKind::Ident(_) | ExprKind::MemberAccess { .. } => {
+            ExprKind::Number(_) | ExprKind::Ident(_) | ExprKind::MemberAccess(_) => {
                 let (_, w, s) = self.self_index_leaf(e)?;
                 (w, s)
             }
@@ -553,20 +580,30 @@ impl<'a> BytecodeCompiler<'a> {
                 }
                 (w, false)
             }
-            ExprKind::SystemCall { name, args } if args.len() == 1 => match name.as_str() {
+            ExprKind::SystemCall(call) if call.args.len() == 1 => match call.name.as_str() {
                 "$clog2" => (32, true),
-                "$signed" | "$unsigned" => (self.self_index_type(&args[0])?.0, name == "$signed"),
-                _ if Self::is_int_query(name) => (32, true),
+                name @ ("$signed" | "$unsigned") => {
+                    (self.self_index_type(&call.args[0])?.0, name == "$signed")
+                }
+                name if Self::is_int_query(name) => (32, true),
                 _ => return None,
             },
-            ExprKind::SystemCall { name, .. } if Self::is_int_query(name) => (32, true),
-            ExprKind::SystemCall { name, args } if name == "$__xz_type_cast" && args.len() == 2 => {
-                self.self_index_type(&args[1])?;
-                let ExprKind::TypeLiteral(dt) = &args[0].kind else {
+            ExprKind::SystemCall(call) if Self::is_int_query(call.name.as_str()) => (32, true),
+            ExprKind::SystemCall(call)
+                if call.name.as_str() == "$__xz_type_cast" && call.args.len() == 2 =>
+            {
+                self.self_index_type(&call.args[1])?;
+                let ExprKind::TypeLiteral(dt) = &call.args[0].kind else {
                     return None;
                 };
-                let signed = crate::compiler::elaborate::is_type_signed(dt);
-                (cast_target_int_bits(&args[0])?, signed)
+                if !matches!(
+                    dt.as_ref(),
+                    crate::ast::types::DataType::IntegerAtom { .. }
+                ) {
+                    return None;
+                }
+                let width = crate::compiler::elaborate::resolve_type_width(dt, self.params, None);
+                (width, crate::compiler::elaborate::is_type_signed(dt))
             }
             _ => return None,
         };
@@ -591,7 +628,7 @@ impl<'a> BytecodeCompiler<'a> {
             Some((self.self_index_value(x, xw, xs)?, xw))
         };
         Some(match &e.kind {
-            ExprKind::Number(_) | ExprKind::Ident(_) | ExprKind::MemberAccess { .. } => {
+            ExprKind::Number(_) | ExprKind::Ident(_) | ExprKind::MemberAccess(_) => {
                 let (bits, lw, _) = self.self_index_leaf(e)?;
                 let v = i128::from(bits);
                 // Signed only when the whole expression is (§11.8.1).
@@ -753,16 +790,16 @@ impl<'a> BytecodeCompiler<'a> {
                 }
                 fit(v)
             }
-            ExprKind::SystemCall { name, args } => match name.as_str() {
-                "$clog2" => fit(i128::from(self.fold_clog2(&args[0])?)),
-                _ if Self::is_int_query(name) => return None,
+            ExprKind::SystemCall(call) => match call.name.as_str() {
+                "$clog2" => fit(i128::from(self.fold_clog2(&call.args[0])?)),
+                name if Self::is_int_query(name) => return None,
                 // §6.24.1: the value a variable of the type holds once the
                 // operand is assigned to it, so the operand is evaluated at
                 // the wider of the two (§10.7).
                 "$__xz_type_cast" => {
                     let (tw, ts) = self.self_index_type(e)?;
-                    let (xw, xs) = self.self_index_type(&args[1])?;
-                    let v = self.self_index_value(&args[1], tw.max(xw), xs)?;
+                    let (xw, xs) = self.self_index_type(&call.args[1])?;
+                    let v = self.self_index_value(&call.args[1], tw.max(xw), xs)?;
                     let bits = v & ((1i128 << tw) - 1);
                     // Signed only when the whole expression is (§11.8.1).
                     if ts && signed && (bits >> (tw - 1)) & 1 == 1 {
@@ -772,7 +809,7 @@ impl<'a> BytecodeCompiler<'a> {
                     }
                 }
                 _ => {
-                    let (v, aw) = own(&args[0])?;
+                    let (v, aw) = own(&call.args[0])?;
                     let bits = v & ((1i128 << aw) - 1);
                     if signed && (bits >> (aw - 1)) & 1 == 1 {
                         fit(bits - (1i128 << aw))
@@ -859,10 +896,10 @@ impl<'a> BytecodeCompiler<'a> {
                     .to_u64()
                     .map(|u| u as u32)
             }
-            ExprKind::MemberAccess { expr, member } => self
+            ExprKind::MemberAccess(bx_member_access2) => { let (expr, member) = (&bx_member_access2.expr, &bx_member_access2.member); self
                 .const_param_member(expr, &member.name)?
                 .to_u64()
-                .map(|u| u as u32),
+                .map(|u| u as u32) },
             // Fold simple parameter arithmetic so slice bounds like
             // `[ENTRY_NUM-1:0]` resolve. Without this, expr_max_width on a
             // sliced range returned 1 (unwrap_or(0)), which then clobbered
@@ -1023,15 +1060,13 @@ impl<'a> BytecodeCompiler<'a> {
             }
             // §6.24.1: `unsigned'(e)` / `signed'(e)` keep the operand's bits,
             // and an integer type cast keeps the bits the type holds.
-            ExprKind::SystemCall { name, args }
-                if (name == "$unsigned" || name == "$signed") && args.len() == 1 =>
+            ExprKind::SystemCall(bx_system_call5)
+                if (bx_system_call5.name.as_str() == "$unsigned" || bx_system_call5.name.as_str() == "$signed") && bx_system_call5.args.len() == 1 =>
             {
-                self.eval_const_expr(&args[0])
+                self.eval_const_expr(&bx_system_call5.args[0])
             }
-            ExprKind::SystemCall { name, args } if name == "$__xz_type_cast" && args.len() == 2 => {
-                let bits = cast_target_int_bits(&args[0])?;
-                let v = self.eval_const_expr(&args[1])?;
-                Some(if bits >= 32 { v } else { v & ((1u32 << bits) - 1) })
+            ExprKind::SystemCall(call) if call.name == "$__xz_type_cast" => {
+                self.fold_const(e)?.to_i64().map(|value| value as u32)
             }
             _ => None,
         }
@@ -1096,23 +1131,5 @@ impl<'a> BytecodeCompiler<'a> {
             // binary ops and resize replicate it to the consuming context.
             NumberLiteral::UnbasedUnsized(c) => Some(Value::fill_of(*c)),
         }
-    }
-}
-
-/// §6.11, §6.24.1: the width of the integer atom type a cast names
-/// (`int'(e)`, `byte'(e)`); `None` for any other cast target.
-fn cast_target_int_bits(t: &Expression) -> Option<u32> {
-    use crate::ast::types::{DataType, IntegerAtomType};
-    let ExprKind::TypeLiteral(dt) = &t.kind else {
-        return None;
-    };
-    match &**dt {
-        DataType::IntegerAtom { kind, .. } => Some(match kind {
-            IntegerAtomType::Byte => 8,
-            IntegerAtomType::ShortInt => 16,
-            IntegerAtomType::Int | IntegerAtomType::Integer => 32,
-            IntegerAtomType::LongInt | IntegerAtomType::Time => 64,
-        }),
-        _ => None,
     }
 }

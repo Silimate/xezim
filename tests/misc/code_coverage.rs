@@ -3730,3 +3730,29 @@ endmodule
     }
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// §12.6: a condition coverage counts keeps the names its pattern binds.
+#[test]
+fn a_match_condition_keeps_its_binding() {
+    let d = scratch("match_binding");
+    let src = r#"
+module top;
+  typedef union tagged { void Empty; int Data; } item_t;
+  item_t item;
+  initial begin
+    item = tagged Data (42);
+    repeat (2) begin
+      if (item matches tagged Data .n) $display("binding=%0d", n);
+      else $display("miss");
+      item = tagged Empty;
+    end
+    $finish;
+  end
+endmodule
+"#;
+    let out = run(&d, src, &["--code-coverage"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("binding=42") && text.contains("miss"), "{text}");
+    let _ = std::fs::remove_dir_all(&d);
+}

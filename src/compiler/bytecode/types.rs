@@ -191,10 +191,10 @@ impl<'a> BytecodeCompiler<'a> {
                 )
             }
             Some(ExprKind::Ident(h)) if h.path.len() == 1 => (None, h.path[0].name.name.as_str()),
-            Some(ExprKind::MemberAccess { expr, member }) => match &expr.kind {
+            Some(ExprKind::MemberAccess(__z)) => match &__z.expr.kind {
                 ExprKind::Ident(h) => (
                     h.path.last().map(|s| s.name.name.as_str()),
-                    member.name.as_str(),
+                    __z.member.name.as_str(),
                 ),
                 _ => return false,
             },
@@ -261,7 +261,7 @@ impl<'a> BytecodeCompiler<'a> {
                     out.extend(h.path.iter().map(|p| p.name.clone()));
                     true
                 }
-                ExprKind::MemberAccess { expr, member } => {
+                ExprKind::MemberAccess(bx_member_access) => {let (expr, member) = (&bx_member_access.expr, &bx_member_access.member);
                     if !names(expr, out) {
                         return false;
                     }
@@ -547,6 +547,21 @@ impl<'a> BytecodeCompiler<'a> {
         crate::compiler::elaborate::packed_full_dims_of(dt, p)
             .or_else(|| crate::compiler::elaborate::packed_full_dims_chained(dt, p, tt))
             .and_then(|d| d.first().copied())
+            // §7.4.1: an array of packed structs or enums (`s_t [4:1] a`)
+            // has its outer dimension in the declaration only.
+            .or_else(|| {
+                use crate::ast::types::{DataType, PackedDimension};
+                let DataType::TypeReference { dimensions, .. } = dt else {
+                    return None;
+                };
+                let PackedDimension::Range { left, right, .. } = dimensions.first()? else {
+                    return None;
+                };
+                let eval = |e: &Expression| {
+                    crate::compiler::elaborate::const_eval_i64_with_params(e, Some(p))
+                };
+                Some((eval(left)?, eval(right)?))
+            })
             .is_some_and(|(l, r)| l < r || l.min(r) != 0)
     }
 
@@ -635,7 +650,7 @@ impl<'a> BytecodeCompiler<'a> {
                     CastDest::Scope
                 }
             }
-            ExprKind::MemberAccess { expr: base, member } if self.method_handle_chain_ok(base) => {
+            ExprKind::MemberAccess(bx_member_access1) if self.method_handle_chain_ok(&bx_member_access1.expr) => {let (base, member) = (&bx_member_access1.expr, &bx_member_access1.member);
                 if !self.method_instance_field_ok(base, &member.name) {
                     self.bail("cast_receiver_field");
                     return None;
@@ -672,7 +687,7 @@ impl<'a> BytecodeCompiler<'a> {
         };
         let src_reg = self.compile_expr(&args[1], 0)?;
         let out = self.alloc_reg();
-        self.emit(Insn::Cast(
+        self.emit(Insn::Cast(CastData::boxed(
             Box::new(CastInsn {
                 dest,
                 expr: Box::new(args[0].clone()),
@@ -685,7 +700,7 @@ impl<'a> BytecodeCompiler<'a> {
             }),
             src_reg,
             out,
-        ));
+        )));
         if ctx_width > 0 {
             self.emit(Insn::Resize(out, ctx_width));
         }

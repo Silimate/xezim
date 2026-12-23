@@ -1064,3 +1064,35 @@ fn class_type_param_bits_local_elements() {
         expected
     );
 }
+
+/// §27.6, §23.6, §8.25: an object built through the name of a generate block
+/// (`h[2].ha = new`), by code of the running instance or from above it, has the
+/// arguments of its declaration, and so has an element of a collection there.
+#[test]
+fn class_type_param_bits_generate_scope() {
+    let expected = [
+        "T|in 232 8 232 8 8 488",
+        "T|iq 232 1 4095 12 232 1",
+        "T|nq 488 3 232 1 4095 1",
+        "T|tk 232 8 232 8 488",
+        "T|fx 232 8 8 1",
+        "T|tq 232 1 4095 12 232 1",
+        "T|in 232 8 232 8 8 488",
+        "T|iq 232 1 31 5 232 1",
+        "T|nq 488 3 232 1 31 1",
+        "T|tk 232 8 232 8 488",
+        "T|fx 232 8 8 1",
+        "T|tq 232 1 31 5 232 1",
+        "T|top 40 6 40 6",
+        "T|sib 1 15 1",
+        "T|sib 2 255 2",
+        "T|sib 1 15 1",
+        "T|sib 2 255 2",
+        "T|dn 232 8",
+        "T|dq 232",
+    ];
+    assert_eq!(
+        t_lines(include_str!("class_type_param_bits_generate_scope.sv")),
+        expected
+    );
+}

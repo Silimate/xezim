@@ -3297,12 +3297,7 @@ impl Simulator {
                     if plan.ports[i].two_state && val.has_xz() {
                         val = val.to_two_state();
                     }
-                    if let DataType::TypeReference {
-                        name: tn,
-                        type_args,
-                        ..
-                    } = &port.data_type
-                    {
+                    if let DataType::TypeReference { name: tn, .. } = &port.data_type {
                         let type_name = if Self::is_process_state_type_ref(tn) {
                             "process::state".to_string()
                         } else {
@@ -3328,7 +3323,7 @@ impl Simulator {
                             frame_types
                                 .0
                                 .insert(port.name.name.clone(), type_name.clone());
-                            self.note_formal_type_args(&port.name.name, type_args);
+                            self.note_formal_type_args(&port.name.name, &port.data_type);
                             if self.var_class_types.get(port.name.name.as_str()) != Some(&type_name)
                             {
                                 self.meta_note(&port.name.name);
@@ -3556,11 +3551,15 @@ impl Simulator {
                     if let Some(cn) = plan.ret.as_ref().and_then(|r| r.class.as_deref()) {
                         // §8.25: and the specialization it names.
                         if let ClassMethodKind::Function(f) = &method.kind
-                            && let DataType::TypeReference { type_args, .. } = &f.return_type
-                            && (!type_args.is_empty() || self.var_type_args.contains_key(rn))
+                            && let DataType::TypeReference {
+                                name, type_args, ..
+                            } = &f.return_type
+                            && (!type_args.is_empty()
+                                || !name.scopes.is_empty()
+                                || self.var_type_args.contains_key(rn))
                         {
                             self.meta_note(rn);
-                            self.note_formal_type_args(rn, type_args);
+                            self.note_formal_type_args(rn, &f.return_type);
                         }
                         frame_types.0.insert(rn.to_string(), cn.to_string());
                         if self.var_class_types.get(rn).map(String::as_str) != Some(cn) {

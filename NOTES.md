@@ -32,7 +32,10 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   declaration, not those of a module variable of that name, and an element
   of a method's own collection not those of a class property. An object
   built through the name of a generate block (`h[2].c = new`) gets them too,
-  not the defaults. `$bits(T)`
+  not the defaults. A class nested in a parameterized class has the
+  parameters of the specialization it is named through (`P #(10)::N n;`), and
+  a base-class method builds with its own parameters where a derived class
+  has one of the same name. `$bits(T)`
   works in the arguments of `#(...)` there and in an `extends` clause. An
   actual is evaluated at the width of a formal declared with a type name (`T
   x`, a typedef, a packed struct) or sized by a parameter (`[W-1:0]`, the `W`

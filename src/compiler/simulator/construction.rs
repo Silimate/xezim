@@ -3009,7 +3009,7 @@ impl Simulator {
 
     /// The class of `this`, or in a static method (§8.10) the class that
     /// declares the method.
-    fn running_class(&self) -> Option<&str> {
+    pub(super) fn running_class(&self) -> Option<&str> {
         let this = self.this_stack.last().copied().flatten();
         match this.and_then(|h| self.heap.get(h)?.as_ref()) {
             Some(inst) => Some(inst.class_name.as_str()),
@@ -3565,23 +3565,53 @@ impl Simulator {
     /// declared inside a parameterized class, which the elaborator gives the
     /// enclosing class's parameters first — from inside a method of the
     /// enclosing object: that object's binding of each such parameter.
-    /// `None` when `nested` is no such class or `this` is not an object of
-    /// the enclosing class.
+    /// Without one, in a static method or a class beside `nested`, the
+    /// running specialization has them. `None` when `nested` is no such class
+    /// or neither has its parameters.
     pub(super) fn enclosing_param_args(
-        &self,
+        &mut self,
         nested: &crate::compiler::elaborate::ElaboratedClass,
     ) -> Option<Vec<Expression>> {
         let enc = nested.enclosing.as_deref()?;
+        let hidden = self.hidden_value_params();
         let enc_cd = self.module.classes.get(enc)?;
         if enc_cd.param_order.is_empty() {
             return None;
         }
-        let h = self.this_stack.last().copied().flatten()?;
-        let inst = self.heap.get(h)?.as_ref()?;
-        if inst.class_name != enc && !self.class_extends(&inst.class_name, enc) {
-            return None;
-        }
+        let this = self.this_stack.last().copied().flatten();
+        let this = this.and_then(|h| {
+            let inst = self.heap.get(h)?.as_ref()?;
+            let inside = inst.class_name == enc || self.class_extends(&inst.class_name, enc);
+            inside.then_some((h, inst))
+        });
         let span = crate::ast::Span::dummy();
+        let Some((h, inst)) = this else {
+            let running = self.running_class()?;
+            let inside = self.class_is_a(running, enc)
+                || self.module.classes.get(running)?.enclosing == nested.enclosing;
+            let shared = nested
+                .param_order
+                .strip_prefix(enc_cd.param_order.as_slice());
+            if !inside || shared.is_none() {
+                return None;
+            }
+            let outer = enc_cd.param_order.iter();
+            return Some(
+                outer
+                    .map(|p| {
+                        let name = crate::ast::Identifier {
+                            name: p.clone(),
+                            span,
+                        };
+                        let expr = Some(Box::new(Self::flat_name_ident(p.clone(), span)));
+                        Expression::new(
+                            ExprKind::NamedArg(Box::new(NamedArgData { name, expr })),
+                            span,
+                        )
+                    })
+                    .collect(),
+            );
+        };
         let mut out = Vec::new();
         for p in &nested.param_order {
             if !enc_cd.param_order.contains(p) {
@@ -3618,7 +3648,8 @@ impl Simulator {
                     )
                 }
             } else {
-                let v = inst.get_unslotted_prop(p)?;
+                let own = hidden.as_ref().and_then(|h| h.get(p));
+                let v = own.or_else(|| inst.get_unslotted_prop(p))?;
                 if v.has_xz() {
                     return None;
                 }

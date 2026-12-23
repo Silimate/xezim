@@ -2682,14 +2682,12 @@ impl Simulator {
         (!effective.is_empty()).then_some(effective)
     }
 
-    /// Record a class-typed formal's declared `#(...)` arguments, as a local
-    /// declaration records its own (§8.25: they name its specialization).
-    pub(super) fn note_formal_type_args(&mut self, name: &str, type_args: &[Expression]) {
-        if !type_args.is_empty() {
-            class_metadata!(
-                self.var_type_args,
-                insert(name.to_string(), type_args.to_vec())
-            );
+    /// Record the `#(...)` arguments in the declared type `dt` of the
+    /// class-typed formal `name`, as a local declaration records its own
+    /// (§8.25: they name its specialization).
+    pub(super) fn note_formal_type_args(&mut self, name: &str, dt: &crate::ast::types::DataType) {
+        if let Some(args) = self.written_type_args(dt) {
+            class_metadata!(self.var_type_args, insert(name.to_string(), args));
         } else if !self.var_type_args.is_empty() {
             class_metadata!(self.var_type_args, remove(name));
         }

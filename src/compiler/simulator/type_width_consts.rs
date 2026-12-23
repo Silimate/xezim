@@ -1500,12 +1500,39 @@ impl Simulator {
         Self::spec_arg_at(&sig, i)?.trim().parse().ok()
     }
 
+    /// §8.13, §23.9: the value parameters of the class whose method runs, when
+    /// a class derived from it, which the object is, has one of the same name:
+    /// the object has the value of that one only.
+    pub(super) fn hidden_value_params(&mut self) -> Option<HashMap<String, Value>> {
+        let class = self.class_context_stack.last()?.as_ref()?;
+        let object = self.this_stack.last().copied().flatten()?;
+        let object = self.heap.get(object)?.as_ref()?.class_name.as_str();
+        if object == class.as_str() {
+            return None;
+        }
+        let own = &self.module.classes.get(class)?.param_order;
+        let mut below = self.module.classes.get(object)?;
+        for _ in 0..64 {
+            if below.name == *class {
+                return None;
+            }
+            if below.param_order.iter().any(|p| own.contains(p)) {
+                return self.enclosing_value_params();
+            }
+            below = self.module.classes.get(below.extends.as_deref()?)?;
+        }
+        None
+    }
+
     /// §8.25, §6.20: the arguments `args` of a class that class code builds,
     /// with the bounds of a vector type among them (`box #(logic [W-1:0])`)
     /// and a `$bits(T)` as the running specialization makes them. None when
     /// none changes.
     pub(super) fn folded_type_args(&mut self, args: &[Expression]) -> Option<Vec<Expression>> {
         self.class_context_stack.last()?.as_ref()?;
+        let hidden = self.hidden_value_params();
+        let known =
+            |e: &Expression| crate::elaborate::const_eval_i64_with_params(e, hidden.as_ref());
         let mut out: Option<Vec<Expression>> = None;
         for (i, a) in args.iter().enumerate() {
             let written = match &a.kind {
@@ -1515,6 +1542,14 @@ impl Simulator {
             let open_vector = matches!(&written.kind, ExprKind::TypeLiteral(dt)
                 if matches!(**dt, DataType::IntegerVector { .. }) && !width_is_literal(dt));
             if !open_vector && !queries_type(written) {
+                if hidden.is_some()
+                    && !matches!(written.kind, ExprKind::Number(_))
+                    && let Some(n) = known(written)
+                {
+                    let mut folded = a.clone();
+                    *arg_expr_mut(&mut folded) = int_expr(n);
+                    out.get_or_insert_with(|| args.to_vec())[i] = folded;
+                }
                 continue;
             }
             let mut folded = a.clone();
@@ -1538,15 +1573,13 @@ impl Simulator {
                 let PackedDimension::Range { left, right, .. } = d else {
                     return false;
                 };
-                let bounds = (
-                    self.eval_expr(left).to_i64(),
-                    self.eval_expr(right).to_i64(),
-                );
-                let (Some(l), Some(r)) = bounds else {
-                    return false;
-                };
-                **left = int_expr(l);
-                **right = int_expr(r);
+                for e in [left, right] {
+                    let own = hidden.as_ref().and_then(|_| known(e));
+                    let Some(n) = own.or_else(|| self.eval_expr(e).to_i64()) else {
+                        return false;
+                    };
+                    **e = int_expr(n);
+                }
                 true
             });
             if known {

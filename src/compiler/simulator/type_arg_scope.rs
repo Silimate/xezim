@@ -42,6 +42,7 @@ impl Simulator {
     /// Give the bounds of the design's type parameter defaults and class type
     /// arguments their values (see the module's text).
     pub(super) fn settle_type_args(&mut self) {
+        self.settle_nested_class_args();
         let mut names: Vec<String> = self.module.classes.keys().cloned().collect();
         names.sort_unstable();
         for cname in &names {
@@ -80,6 +81,199 @@ impl Simulator {
         }
 
         self.settle_typedef_args();
+    }
+
+    /// §8.23, §8.25: note the arguments of the classes around a nested class
+    /// (`P #(10)::N n;`) as those of the variable or property that has it as
+    /// its type: a nested class has the parameters of the class around it.
+    fn settle_nested_class_args(&mut self) {
+        let outer_args = |dt: &DataType| {
+            matches!(dt, DataType::TypeReference { name, .. }
+            if name.scopes.iter().any(|s| !s.type_args.is_empty()))
+        };
+        let types = &self.module.typedef_types;
+        let nested = types.iter().filter(|(_, dt)| outer_args(dt));
+        let aliases: HashSet<&str> = nested.map(|(k, _)| scope_leaf(k)).collect();
+        let is_alias = |dt: &DataType| {
+            matches!(dt, DataType::TypeReference { name, .. }
+            if aliases.contains(scope_leaf(&name.name.name)))
+        };
+
+        // A class whose parameters from around it have values not known here.
+        let mut open: Vec<String> = Vec::new();
+        let mut open_class = |dt: &DataType| {
+            open.extend(self.nested_class(dt).map(|cd| cd.name.clone()));
+        };
+        let mut vars = Vec::new();
+        for (key, dt) in &self.module.var_decl_types {
+            let (at, dt) = if outer_args(dt) {
+                (key.as_str(), dt)
+            } else if is_alias(dt)
+                && let Some((at, target)) = self.typedef_around(key, dt)
+                && outer_args(target)
+            {
+                (at, target)
+            } else {
+                continue;
+            };
+            if let Some(mut args) = self.scoped_class_type_args(dt) {
+                if self.settle_values(&mut args, dt, self.site_of(at)) {
+                    vars.push((key.clone(), args));
+                } else {
+                    open_class(dt);
+                }
+            }
+        }
+        let mut members = Vec::new();
+        for (cname, cd) in &self.module.classes {
+            for (prop, dt) in &cd.property_types {
+                if let Some(args) = self.sibling_class_type_args(cname, dt) {
+                    members.push((cname.clone(), prop.clone(), args));
+                    continue;
+                }
+                let (at, dt) = if outer_args(dt) {
+                    (None, dt)
+                } else if is_alias(dt)
+                    && let DataType::TypeReference { name, .. } = dt
+                    && let Some(target) = cd.typedef_targets.get(&name.name.name)
+                    && outer_args(target)
+                {
+                    (None, target)
+                } else if is_alias(dt)
+                    && let Some((at, target)) = self.typedef_around(cname, dt)
+                    && outer_args(target)
+                {
+                    (Some(at), target)
+                } else {
+                    continue;
+                };
+                if let Some(mut args) = self.scoped_class_type_args(dt) {
+                    let site = at.map_or(Site::Class(cname), |at| self.site_of(at));
+                    if self.settle_values(&mut args, dt, site) {
+                        members.push((cname.clone(), prop.clone(), args));
+                    } else {
+                        open_class(dt);
+                    }
+                }
+            }
+        }
+        self.module.class_type_args.extend(vars);
+        for (cname, prop, args) in members {
+            if let Some(cd) = self.module.classes.get_mut(&cname) {
+                let cd = std::sync::Arc::make_mut(cd);
+                cd.property_type_args.insert(prop, args);
+            }
+        }
+        open.sort_unstable();
+        open.dedup();
+        for class in open {
+            self.note_open_members(&class);
+        }
+    }
+
+    /// The class that the scoped name `dt` stands for. The name of a nested
+    /// class can hold its scope already (`N` of `P` where another class has
+    /// an `N` too).
+    fn nested_class(&self, dt: &DataType) -> Option<&crate::compiler::elaborate::ElaboratedClass> {
+        let DataType::TypeReference { name, .. } = dt else {
+            return None;
+        };
+        let classes = &self.module.classes;
+        let found = classes.get(&name.qualified());
+        found
+            .or_else(|| classes.get(&name.name.name))
+            .map(|cd| &**cd)
+    }
+
+    /// Note that the vector types which the properties of `class` give to
+    /// other classes have no known width as its parameters' defaults read.
+    fn note_open_members(&mut self, class: &str) {
+        let Some(cd) = self.module.classes.get(class).cloned() else {
+            return;
+        };
+        let mut values = HashMap::default();
+        for (name, default) in &cd.param_defaults {
+            let eval =
+                |e: &Expression| crate::elaborate::const_eval_i64_with_params(e, Some(&values));
+            if let Some(v) = default.as_ref().and_then(eval) {
+                values.insert(name.clone(), Self::signed_i64_value(v));
+            }
+        }
+        for (prop, args) in &cd.property_type_args {
+            let Some(to) = cd.properties.get(prop).and_then(|p| p.type_name.as_deref()) else {
+                continue;
+            };
+            let mut texts = Vec::new();
+            for dt in args.iter().filter_map(Self::type_arg) {
+                let mut dt = dt.clone();
+                let DataType::IntegerVector { dimensions, .. } = &mut dt else {
+                    continue;
+                };
+                for d in dimensions {
+                    let PackedDimension::Range { left, right, .. } = d else {
+                        continue;
+                    };
+                    for e in [left, right] {
+                        let v = crate::elaborate::const_eval_i64_with_params(e, Some(&values));
+                        if let Some(n) = v {
+                            **e = int_expr(n);
+                        }
+                    }
+                }
+                texts.extend(crate::elaborate::data_type_to_spec_fragment(&dt));
+            }
+            self.note_unplaced(to, texts);
+        }
+    }
+
+    /// The typedef that `dt`, the type of the declaration `key`, names: its
+    /// name in the table and its type.
+    fn typedef_around(&self, key: &str, dt: &DataType) -> Option<(&str, &DataType)> {
+        let DataType::TypeReference { name, .. } = dt else {
+            return None;
+        };
+        let name = name.qualified();
+        let types = &self.module.typedef_types;
+        let entry = |k: &str| types.get_key_value(k).map(|(k, dt)| (k.as_str(), dt));
+        let mut scope = key;
+        while let Some(at) = scope.rfind(['.', ':']) {
+            if let Some(found) = entry(&format!("{}{name}", &scope[..=at])) {
+                return Some(found);
+            }
+            scope = scope[..at].trim_end_matches(':');
+        }
+        entry(&name)
+    }
+
+    /// The scope that writes the typedef or variable `key`.
+    fn site_of<'a>(&self, key: &'a str) -> Site<'a> {
+        match key.rsplit_once("::") {
+            Some((c, _)) if self.module.classes.contains_key(c) => Site::Class(c),
+            _ => Site::Around(key),
+        }
+    }
+
+    /// Give the names in the value arguments among `args` of the nested class
+    /// `dt`, written in `site`, their values. Whether every one is known.
+    fn settle_values(&self, args: &mut [Expression], dt: &DataType, site: Site<'_>) -> bool {
+        let class = self.nested_class(dt);
+        let is_type = |p: &str| class.is_some_and(|c| c.type_param_names.iter().any(|t| t == p));
+        let mut known = true;
+        for arg in args {
+            let ExprKind::NamedArg(d) = &mut arg.kind else {
+                continue;
+            };
+            let Some(e) = d.expr.as_deref_mut().filter(|_| !is_type(&d.name.name)) else {
+                continue;
+            };
+            let mut seen = HashMap::default();
+            if self.place_names(e, site, &mut seen, &mut false) {
+                Self::put_constants(e, &seen);
+            } else {
+                known = false;
+            }
+        }
+        known
     }
 
     /// `settle_type_args` of the typedefs.

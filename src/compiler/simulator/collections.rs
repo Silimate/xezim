@@ -1718,13 +1718,15 @@ impl Simulator {
                 Some(dt) => dt,
                 None => break,
             };
-            match dt {
+            match &dt {
                 DataType::TypeReference {
                     name: inner,
                     type_args,
                     ..
                 } => {
-                    if !type_args.is_empty() {
+                    if let Some(args) = self.scoped_class_type_args(&dt) {
+                        found_ta = Some(args);
+                    } else if !type_args.is_empty() {
                         found_ta = Some(type_args.clone());
                     }
                     if let Some(c) = base_class(&inner.name.name) {
@@ -1752,7 +1754,7 @@ impl Simulator {
             return None;
         };
         if !name.scopes.iter().any(|s| !s.type_args.is_empty()) {
-            return None;
+            return self.sibling_class_type_args(self.running_class()?, data_type);
         }
         let own_params = |class: &crate::compiler::elaborate::ElaboratedClass| {
             let inherited = class
@@ -1809,6 +1811,67 @@ impl Simulator {
         // concatenating positional lists would shift inner arguments into
         // those omitted slots.
         Some(out)
+    }
+
+    /// §8.23, §8.25: the arguments of `M #(3) m;` written in `class`, where
+    /// `M` is a class nested in `class` or a class around or below it, and
+    /// that one has parameters: `M` has them before its own.
+    pub(super) fn sibling_class_type_args(
+        &self,
+        class: &str,
+        data_type: &crate::ast::types::DataType,
+    ) -> Option<Vec<Expression>> {
+        let crate::ast::types::DataType::TypeReference {
+            name, type_args, ..
+        } = data_type
+        else {
+            return None;
+        };
+        if type_args.is_empty() || !name.scopes.is_empty() {
+            return None;
+        }
+        // Where another class has an `M` too, the name holds its scope.
+        let nested = name.name.name.rsplit("::").next()?;
+        let mut outer = class;
+        let class = loop {
+            let own = |cd: &super::elaborate::ElaboratedClass| {
+                self.module
+                    .classes
+                    .contains_key(&format!("{}::{nested}", cd.name))
+            };
+            if let Some(cd) = self.class_up(outer, own) {
+                break self.module.classes.get(&format!("{}::{nested}", cd.name))?;
+            }
+            outer = self.module.classes.get(outer)?.enclosing.as_deref()?;
+        };
+        let around = self.module.classes.get(class.enclosing.as_deref()?)?;
+        let own = class
+            .param_order
+            .strip_prefix(around.param_order.as_slice())?;
+        if around.param_order.is_empty() {
+            return None;
+        }
+        let named = |param: &str, expr: Expression| {
+            let (name, span) = (param.to_string(), expr.span);
+            let name = crate::ast::Identifier { name, span };
+            let expr = Some(Box::new(expr));
+            Expression::new(
+                ExprKind::NamedArg(Box::new(NamedArgData { name, expr })),
+                span,
+            )
+        };
+        let outer = around.param_order.iter();
+        let mut args: Vec<Expression> = outer
+            .map(|p| named(p, Self::flat_name_ident(p.clone(), name.name.span)))
+            .collect();
+        for (i, arg) in type_args.iter().enumerate() {
+            match &arg.kind {
+                ExprKind::Empty => {}
+                ExprKind::NamedArg(_) => args.push(arg.clone()),
+                _ => args.push(named(own.get(i)?, arg.clone())),
+            }
+        }
+        Some(args)
     }
 
     /// §6.18 compile-time assignment type-check: assigning a non-class value

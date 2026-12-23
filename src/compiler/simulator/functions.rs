@@ -506,12 +506,7 @@ impl Simulator {
                 Value::zero(32)
             };
             val = self.fit_scalar_formal_seed(port, val);
-            if let DataType::TypeReference {
-                name: tn,
-                type_args,
-                ..
-            } = &port.data_type
-            {
+            if let DataType::TypeReference { name: tn, .. } = &port.data_type {
                 let type_name = if Self::is_process_state_type_ref(tn) {
                     "process::state".to_string()
                 } else {
@@ -529,7 +524,7 @@ impl Simulator {
                         self.var_class_types,
                         insert(port.name.name.clone(), type_name)
                     );
-                    self.note_formal_type_args(&port.name.name, type_args);
+                    self.note_formal_type_args(&port.name.name, &port.data_type);
                 } else if self.module.enum_members.contains_key(&type_name)
                     || self.module.typedefs.contains_key(&type_name)
                 {
@@ -834,12 +829,7 @@ impl Simulator {
         let caller_static_task = self.current_static_task.take();
         self.open_decl_shadow_frame();
         for port in &fd.ports {
-            if let DataType::TypeReference {
-                name: tn,
-                type_args,
-                ..
-            } = &port.data_type
-            {
+            if let DataType::TypeReference { name: tn, .. } = &port.data_type {
                 let type_name = if Self::is_process_state_type_ref(tn) {
                     "process::state".to_string()
                 } else {
@@ -847,7 +837,7 @@ impl Simulator {
                 };
                 if self.module.classes.contains_key(&type_name) {
                     self.record_local_class_type(&port.name.name, &type_name);
-                    self.note_formal_type_args(&port.name.name, type_args);
+                    self.note_formal_type_args(&port.name.name, &port.data_type);
                 } else if self.module.enum_members.contains_key(&type_name)
                     || self.module.typedefs.contains_key(&type_name)
                 {
@@ -2466,9 +2456,7 @@ impl Simulator {
             insert(name.to_string(), dt.clone())
         );
         if let DataType::TypeReference {
-            name: type_name,
-            type_args,
-            ..
+            name: type_name, ..
         } = dt
         {
             let type_name = type_name.name.name.clone();
@@ -2477,7 +2465,7 @@ impl Simulator {
             // typedef maps (`class_of_var` missed them).
             if self.module.classes.contains_key(&type_name) {
                 class_metadata!(self.var_class_types, insert(name.to_string(), type_name));
-                self.note_formal_type_args(name, type_args);
+                self.note_formal_type_args(name, dt);
             } else if self.module.enum_members.contains_key(&type_name)
                 || self.module.typedefs.contains_key(&type_name)
             {

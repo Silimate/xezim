@@ -464,13 +464,8 @@ impl Simulator {
                             crate::ast::types::DataType::TypeReference {
                                 name, type_args, ..
                             } if type_args.is_empty() => {
-                                match self.lookup_typedef_target(&name.name.name) {
-                                    Some(crate::ast::types::DataType::TypeReference {
-                                        type_args: t2,
-                                        ..
-                                    }) if !t2.is_empty() => Some(t2.clone()),
-                                    _ => None,
-                                }
+                                let target = self.lookup_typedef_target(&name.name.name);
+                                target.and_then(|dt| self.written_type_args(&dt))
                             }
                             _ => None,
                         };

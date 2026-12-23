@@ -630,13 +630,14 @@ module top;
 endmodule
 "#;
 
-/// §38.36.1, §23.3.3: a whole force or release of an input port that shares
-/// its storage with the variable connected to it reports cbForce and
-/// cbRelease, alone and as a member of a concatenation; a part force of it
-/// reports neither, as for any part force. A release of a concatenation
-/// reports cbRelease for each whole member, as its force reports cbForce.
-/// The port's force and release, and every release of a concatenation,
-/// reported nothing.
+/// §38.36.1, §23.3.3.2: a whole force or release of an input port connected
+/// to a variable reports cbForce and cbRelease on the port, alone and as a
+/// member of a concatenation; a part force of it reports neither, as for
+/// any part force. A release of a concatenation reports cbRelease for each
+/// whole member, as its force reports cbForce. The port's force and
+/// release, and every release of a concatenation, reported nothing. Icarus
+/// 13 prints the same `t=` lines and takes no cbForce or cbRelease, so the
+/// callback lines rest on §38.36.1 alone: the object is the one forced.
 #[test]
 fn vpi_cb_force_release_of_ports_and_concatenations() {
     let (out, ok) = run("portoverride", OVERRIDE_C, PORT_OVERRIDE_SV, &[]);
@@ -644,13 +645,13 @@ fn vpi_cb_force_release_of_ports_and_concatenations() {
     let got = lines_with(&out, &["CB ", "t=", "disable "]);
     let want = vec![
         "disable on a net: NULL",
-        "CB Force#all obj=pv val=9 t=1",
+        "CB Force#all obj=d val=9 t=1",
         "t=1 q=c",
         "t=2 q=6",
-        "CB Release#all obj=pv val=3 t=2",
+        "CB Release#all obj=d val=3 t=2",
         "CB Force#all obj=w val=10 t=3",
-        "CB Force#all obj=pv val=5 t=3",
-        "CB Release#all obj=pv val=3 t=4",
+        "CB Force#all obj=d val=5 t=3",
+        "CB Release#all obj=d val=3 t=4",
         "CB Release#all obj=w val=10 t=4",
         "CB Force#all obj=w val=3 t=7",
         "CB Force#all obj=nt val=18 t=7",

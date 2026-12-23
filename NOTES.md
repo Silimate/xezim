@@ -144,11 +144,14 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   the declared range (`force
   v[9:6] = e;` for `logic [7:0] v`) holds only its bits inside the range, at
   the matching bits of `e`, and its release releases only those (§11.5.1);
-  it was not held. A force of an input port net that shares its storage
-  with the variable connected to it (`leaf u(.d(v));` then `force u.d[1] =
-  e;`, or all of `u.d`) holds the net and the variable, and the variable
-  takes its stores underneath; the release gives both their value back
-  (§23.3.3), as Icarus does. That holds whatever the port's declaration (a
+  it was not held. A force of an input port connected to a variable
+  (`leaf u(.d(v));` then `force u.d[1] = e;`, or all of `u.d`) holds the
+  port alone, the copy of the variable that §23.3.3.2 makes it: the
+  variable takes its stores, and the release gives the port their value. A
+  force that names only a member of a struct port (`force u.d.x = e;`)
+  still leaves the port sharing the variable's storage; it holds both, the
+  variable takes its stores underneath, and the release gives both their
+  value back (§23.3.3). That holds whatever the port's declaration (a
   typedef, a struct, an enum, a type parameter, `reg`, `var` or `int`), and
   for a delayed nonblocking store too, and for a store to a member of a
   packed struct (`s.y = e;`, `s.x[1:0] = e;`, `n.a.y = e;`, a task's output
@@ -197,8 +200,8 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   w} = f();` calls `f` once, and the members of a concatenation take their
   bits of that one value. It ran once per member, and again at each later
   force or release of the signal.
-* A whole force of an input port that shares its storage with the variable
-  connected to it updates the gates it drives before the next statement,
+* A whole force of an input port connected to a variable updates the gates
+  the port drives before the next statement,
   and its force and release report cbForce and cbRelease (§38.36.1), as for
   any whole force; they did neither. A release of a concatenation reports
   cbRelease for each whole member, as its force reports cbForce, and a force

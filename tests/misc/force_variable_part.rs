@@ -1120,12 +1120,15 @@ endmodule
     );
 }
 
-/// §10.6.2, §23.3.3: a force of an input port net that shares its storage
-/// with the variable connected to it holds the net and the variable, which
-/// takes its stores underneath; the release gives both their value back. One
-/// and two packed dimensions, a `wire` port, whole and part forces, a member
-/// of a concatenation, and flops the variable feeds in two instances. The
-/// variable used to keep the forced value after the release. Icarus agrees.
+/// §10.6.2, §23.3.3.2: an input port connected to a variable is a
+/// continuous assignment from the variable to the port net, so a force of
+/// the port net holds the net alone: the variable takes its stores, and the
+/// release gives the net the variable's value again. One and two packed
+/// dimensions, a `wire` port, whole and part forces, a member of a
+/// concatenation, and the flops of two instances, of which only the one
+/// whose port is forced takes the forced bits. Verilator 5.046 agrees;
+/// Icarus 13 collapses the port into the variable and shows the forced bits
+/// in the variable too.
 #[test]
 fn forced_port_net_keeps_the_stores_of_its_variable() {
     const SRC: &str = r#"
@@ -1169,20 +1172,20 @@ endmodule
     check(
         SRC,
         &[
-            "T|1 2c 2c 2c 2c 2c 2c 2c 2c 2c",
-            "T|2 9c 9c 9c 9c 9c 9c 9c 9c 9c",
+            "T|1 2c 2c 2c 2c 2c 2c 20 20 20",
+            "T|2 9c 9c 9c 9c 9c 9c 99 99 99",
             "T|3 99 99 99 99 99 99 99 99 99",
-            "T|4 aa aa aa",
+            "T|4 aa aa 22",
             "T|5 22 22 22",
-            "T|6 3c 3c 3c",
-            "T|7 dc dc dc",
-            "T|8 d4 d4 d4",
-            "T|9 d5 d5 d5",
+            "T|6 3c 3c 33",
+            "T|7 dc dc 44",
+            "T|8 d4 d4 44",
+            "T|9 d5 d5 55",
             "T|10 55 55 55",
-            "T|11 03 03 f0 f0",
+            "T|11 03 00 f0 00",
             "T|12 00 00 00 00",
-            "T|13 a1 a1 a1 a1",
-            "T|14 a2 a2 a2 a2",
+            "T|13 a1 a1 11 11",
+            "T|14 a2 a2 22 22",
             "T|15 22 22",
             "T|16 33 33 33 33",
         ],
@@ -1269,12 +1272,16 @@ endmodule
     );
 }
 
-/// §23.2.2.3, §23.3.3: an input port collapsed with the variable it is
-/// connected to gives the variable's stores back on the release of a force,
-/// whole or in part, however the port is declared: with a typedef, a
-/// struct, an enum, a type parameter, `reg`, no type, `wire logic`, `var`
-/// (a variable its connection drives continuously, §10.6.2) or `int`. Only
-/// the ports in the net table used to. Icarus agrees.
+/// §23.2.2.3, §23.3.3.2: a force of an input port, whole or in part, holds
+/// the port alone and leaves the variable connected to it its stores, which
+/// the port takes again on the release, however the port is declared: with
+/// a typedef, a struct, an enum, a type parameter, `reg`, no type, `wire
+/// logic`, `var` (a variable its connection drives continuously, §10.6.2)
+/// or `int`. Only the ports in the net table used to. A force of a member of
+/// a struct port (`u2.d.x`) still leaves the port sharing its variable's
+/// storage, so the variable shows the forced member too; the first line
+/// leaves `s` out. Verilator 5.046 agrees; Icarus 13 collapses every port
+/// into its variable.
 #[test]
 fn forced_port_of_any_declaration_keeps_the_stores_of_its_variable() {
     const SRC: &str = r#"
@@ -1295,7 +1302,7 @@ module top; import p::*;
     force u1.d[7:4] = 4'ha; force u2.d.x = 4'ha; force u3.d = C; force u4.d[7:4] = 4'ha; force u5.d[7:4] = 4'ha;
     force u6.d[7:4] = 4'ha; force u7.d[7:4] = 4'ha; force u8.d[7:4] = 4'ha; force u9.d = 8'haa; force u10.d = -3;
     a = 8'h22; s = 8'h22; c = B; d = 8'h22; e = 8'h22; f = 8'h22; g = 8'h22; h = 8'h22; b = 8'h22; i = 9;
-    #1 $display("T|1 %h %h %h %h %h %h %h %h %h %0d %0d", a, s, c, d, e, f, g, h, b, i, oi);
+    #1 $display("T|1 %h %h %h %h %h %h %h %h %0d %0d", a, c, d, e, f, g, h, b, i, oi);
     s.x = 4'h7; s.y = 4'h1; i = 14;
     release u1.d[7:4]; release u2.d.x; release u3.d; release u4.d[7:4]; release u5.d[7:4];
     release u6.d[7:4]; release u7.d[7:4]; release u8.d[7:4]; release u9.d; release u10.d;
@@ -1307,10 +1314,45 @@ endmodule
     check(
         SRC,
         &[
-            "T|1 a2 a2 2 a2 a2 a2 a2 a2 aa -3 4294967293",
+            "T|1 22 1 22 22 22 22 22 22 9 4294967293",
             "T|2 22 71 1 22 22 22 22 22 22 14 14",
         ],
     );
+}
+
+/// §10.6.2, §23.3.3: a force that names only members of a struct port
+/// (`force u.d.x`) leaves the port sharing the storage of the variable
+/// connected to it. The variable's stores under such a force are kept
+/// underneath (`PartialForce::stored`), and once the members are released
+/// the port and the variable have them; they were lost. Only those lines
+/// are printed: they are the same when the port is a copy of the variable
+/// (§23.3.3.2), as Verilator 5.046 makes it. Icarus 13 agrees.
+#[test]
+fn member_forces_of_a_shared_struct_port_keep_the_variable_stores() {
+    const SRC: &str = r#"
+package p; typedef struct packed { logic [3:0] x, y; } s_t; endpackage
+module m(input p::s_t d, output [7:0] q); assign q = d; endmodule
+module top; import p::*;
+  s_t s = 8'h11; wire [7:0] q;
+  m u(s, q);
+  initial begin
+    #1 force u.d.x = 4'ha;
+    s = 8'h22;
+    #1 force u.d.y = 4'hb;
+    s.y = 4'h3;
+    #1 release u.d.x;
+    s.x = 4'h4;
+    #1 release u.d.y;
+    #1 $display("T|1 %h %h %h", s, u.d, q);
+    force u.d.y = 4'h5;
+    s = 8'h66;
+    #1 release u.d.y;
+    #1 $display("T|2 %h %h %h", s, u.d, q);
+    $finish;
+  end
+endmodule
+"#;
+    check(SRC, &["T|1 43 43 43", "T|2 66 66 66"]);
 }
 
 /// §23.3.3: a delayed nonblocking store into the variable reaches it under
@@ -1334,10 +1376,12 @@ endmodule
 "#;
     check(SRC, &["T|1 55 51 55 55 51 55", "T|2 66 66"]);
 }
-/// §7.2.1, §23.3.3: a store to a member of a packed struct variable under a
-/// force of the port it drives reaches the variable, whole or part force,
-/// with a value equal to the forced one or not, in every store form. The
-/// release gives the stores back; they used to be lost. Icarus agrees.
+/// §7.2.1, §23.3.3.2: a store to a member of a packed struct variable under
+/// a force of the port it drives reaches the variable, whole or part force,
+/// with a value equal to the forced one or not, in every store form: the
+/// port is a copy of the variable, so the force holds the port alone, and
+/// the release gives the port the stores; they used to be lost. Verilator
+/// 5.046 agrees; Icarus 13 rejects the select at a run-time index.
 #[test]
 fn forced_port_keeps_the_member_stores_of_its_struct_variable() {
     const SRC: &str = r#"
@@ -1370,7 +1414,7 @@ endmodule
     check(
         SRC,
         &[
-            "T|1 00 00 00 00 00 00 00 00 00 00 00 00 20",
+            "T|1 f7 f0 df fd f5 07 f3 f0 f6 ef fd 0f 25",
             "T|2 f7 f0 df fd f5 07 f3 f0 f6 ef fd 0f 25",
             "T|3 f7 f0 df fd f5 07 f3 f0 f6 ef fd 0f 25",
         ],
@@ -1747,11 +1791,17 @@ endmodule
     );
 }
 
-/// §10.6, §23.3.3: a whole force of an input port that shares its storage
-/// with the variable connected to it updates the gates that read it before
-/// the next statement, as any whole force does, and so does a force of an
-/// unpacked struct. The gates kept their old value until the time step
-/// ended.
+/// §10.6, §23.3.3.2: a whole force of an input port connected to a variable
+/// updates the gates that read the port before the next statement, as any
+/// whole force does, and leaves the gate that reads the variable alone; a
+/// force of an unpacked struct updates the gate that reads it so too. The
+/// gates kept their old value until the time step ended. Icarus 13 and
+/// Verilator 5.046 run the gates after the `$display`, which §4.7 allows,
+/// and agree on the variable's gate; Icarus agrees on the values after the
+/// release. Neither takes a force of an unpacked struct, which xezim takes
+/// beyond §10.6.2 (whose left-hand side is a singular variable, a net or a
+/// constant select of a net) as a whole force: that line rests on §10.6.2
+/// and §4.7 alone.
 #[test]
 fn whole_port_and_unpacked_struct_forces_update_their_gates() {
     const SRC: &str = r#"
@@ -1769,7 +1819,7 @@ module top;
   end
 endmodule
 "#;
-    check(SRC, &["T|1 0 1 0", "T|2 0", "T|3 1 0 1 1"]);
+    check(SRC, &["T|1 0 1 1", "T|2 0", "T|3 1 0 1 1"]);
 }
 
 /// The hold form, `force b[k] = b[k];` with an index that changes later, as

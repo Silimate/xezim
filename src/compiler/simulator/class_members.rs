@@ -3295,7 +3295,7 @@ impl Simulator {
         }
         // A class sees the variables of a module only if it is declared there,
         // and one of a package those that the package has or imports (§26.3).
-        let mut in_module = around.is_none();
+        let mut scope = around.is_none().then(|| self.running_instance_scope());
         while let Some(class) = around {
             if let Some(pkg) = self.module.class_decl_pkg.get(class) {
                 let vars = &self.module.pkg_var_decls;
@@ -3307,7 +3307,11 @@ impl Simulator {
                     });
             }
             let cd = self.module.classes.get(class);
-            in_module |= cd.is_some_and(|cd| cd.declaring_module.is_some());
+            // Its name begins with the instance, and the block, that it is in,
+            // which need not be those that call the method.
+            if let Some(cd) = cd.filter(|cd| cd.declaring_module.is_some()) {
+                scope = Some(cd.name.rsplit_once('.').map_or("", |(scope, _)| scope));
+            }
             around = cd.and_then(|cd| cd.enclosing.as_deref());
         }
         // One of the compilation unit goes by its plain name, as those of the
@@ -3316,12 +3320,11 @@ impl Simulator {
         let of = id.and_then(|id| self.class_through_typedefs(self.signal_type_names.get(id)?));
         let has = |cd: &super::elaborate::ElaboratedClass| cd.properties.contains_key(member);
         let of = of.and_then(|t| self.class_up(t.split('#').next()?, has));
-        in_module && self.module_declares(name) || of.is_some()
+        scope.is_some_and(|scope| self.module_declares(scope, name)) || of.is_some()
     }
 
-    /// Whether the module instance that runs, or a block of it, declares `name`.
-    fn module_declares(&self, name: &str) -> bool {
-        let mut scope = self.running_instance_scope();
+    /// Whether `scope` or a scope around it in its module instance declares `name`.
+    fn module_declares(&self, mut scope: &str, name: &str) -> bool {
         loop {
             let key = format!("{scope}.{name}");
             let key = key.trim_start_matches('.');

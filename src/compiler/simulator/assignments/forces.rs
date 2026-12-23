@@ -1756,6 +1756,10 @@ impl Simulator {
                     self.member_chain_base(expr, base_name)
                 }
             }
+            // §7.4.5: an element of a packed array member (`v.m[1]` of
+            // `v.m[1].nx`) lies inside the storage; the storage is a prefix
+            // of the array member.
+            ExprKind::Index { expr, .. } => self.member_chain_base(expr, base_name),
             ExprKind::Ident(h) => {
                 for k in (1..h.path.len()).rev() {
                     // Fresh caches: a cloned name cache would keep the

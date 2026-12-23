@@ -10,6 +10,12 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* A `release` of a member of an element of a packed array member
+  (`release v.m[1].nx`, with `v.m` an array of packed structs) gives the
+  member's bits back to the variable's continuous assignment again
+  (§10.6.2, §7.4.5). The force and the release looked for the variable
+  among the member chain's prefixes and stopped at the element, so the
+  forced value stayed until the driver changed.
 * A `force` of an input port no longer reaches the variable connected to it
   when the force stands in an `initial` block of an instance below the top,
   a program block, or the action block of an assertion or `wait_order`

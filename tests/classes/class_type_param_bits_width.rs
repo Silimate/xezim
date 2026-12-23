@@ -1356,3 +1356,22 @@ fn class_type_param_bits_open_order() {
     assert_eq!(t_lines(src), expected);
     assert_eq!(interpreted_t_lines(src), expected);
 }
+
+/// §8.13, §8.14, §8.25: an inherited property built in a derived class that has
+/// a parameter with the name of the base's keeps the width the base gives it,
+/// declared with the type or with a typedef of it.
+#[test]
+fn class_type_param_bits_inherited_property() {
+    let expected = [
+        "T|other 200 200 200 200",
+        "T|same 200 200 200 200 own 0",
+        "T|two up 200 200 200 200 own 8 | 200 200",
+        "T|other 232 232 232 232",
+        "T|same 232 232 232 232 own 0",
+        "T|two up 232 232 232 232 own 8 | 232 232",
+        "T|outside 232 232",
+    ];
+    let src = include_str!("class_type_param_bits_inherited_property.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+}

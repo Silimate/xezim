@@ -323,6 +323,8 @@ mod runtime_error_exit_status;
 mod select_depth;
 #[path = "misc/select_semantics_11_5_1.rs"]
 mod select_semantics_11_5_1;
+#[path = "misc/select_width_of_element_member.rs"]
+mod select_width_of_element_member;
 #[path = "misc/shadow_name_matrix.rs"]
 mod shadow_name_matrix;
 #[path = "misc/simulation_version_banner.rs"]

@@ -1747,6 +1747,7 @@ impl Simulator {
                                     path: vec![crate::ast::expr::HierPathSegment {
                                         name: d.name.clone(),
                                         selects: vec![],
+                                        scoped: false,
                                     }],
                                     span: d.span,
                                     cached_signal_id: crate::ast::cache::SignalCache::new(None),
@@ -4300,6 +4301,7 @@ impl Simulator {
             // before the assignment paths evaluate the object handle.
             ExprKind::MemberAccess(bx_member_access15) => { let (expr, member) = (&bx_member_access15.expr, &bx_member_access15.member); Expression::new(
                 ExprKind::MemberAccess(Box::new(MemberAccessData {
+                    scoped: bx_member_access15.scoped,
                     expr: Box::new(self.resolve_dollar_in_lvalue(expr)),
                     member: member.clone(),
                 })),
@@ -4626,6 +4628,7 @@ impl Simulator {
             // the NBA region and every such write was silently dropped.
             ExprKind::MemberAccess(bx_member_access19) => { let (expr, member) = (&bx_member_access19.expr, &bx_member_access19.member); Expression::new(
                 ExprKind::MemberAccess(Box::new(MemberAccessData {
+                    scoped: bx_member_access19.scoped,
                     expr: Box::new(self.freeze_lvalue_indices(expr)),
                     member: member.clone(),
                 })),
@@ -4770,11 +4773,7 @@ impl Simulator {
                 // that leaf-capture shape: a resolution that kept the full
                 // name (a real flattened signal, a virtual-interface
                 // rewrite) still takes the fast path below.
-                if hier.path.len() > 1
-                    && name.as_ref() == hier.path[hier.path.len() - 1].name.name
-                    && !self.no_class_objects()
-                    && self.head_denotes_class_object(hier)
-                {
+                if self.leaf_captures_property(hier) {
                     return None;
                 }
                 if let Some(&id) = self.signal_name_to_id.get(name.as_ref()) {
@@ -4808,7 +4807,7 @@ impl Simulator {
                     root = expr;
                 }
                 if let ExprKind::Ident(h) = &root.kind
-                    && self.nba_root_is_this_prop(h)
+                    && (self.nba_root_is_this_prop(h) || self.leaf_captures_property(h))
                 {
                     return None;
                 }
@@ -5139,7 +5138,7 @@ impl Simulator {
         if self.signal_two_state.get(id).copied().unwrap_or(false) && piece.has_xz() {
             piece = piece.to_two_state();
         }
-        if let Some(entry_index) = self.nba_fast_index.get(id) {
+        if let Some(entry_index) = self.nba_slot(id) {
             self.nba_fast[entry_index]
                 .value
                 .copy_bits_from(low, &piece, 0, elem_width as usize);
@@ -5538,6 +5537,11 @@ impl Simulator {
                 match payload {
                     DelayedNba::Whole { id, mut val } => {
                         val.is_signed = self.signal_signed[id];
+                        // §23.3.3: before the compare (see `note_port_store`).
+                        if !self.forced_signals.is_empty() && self.forced_signals.contains_key(&id)
+                        {
+                            self.note_port_store(id, 0, &val, None);
+                        }
                         if self.signal_table[id] != val {
                             write_sig!(self, id, val);
                             self.mark_dirty_id(id);
@@ -5572,12 +5576,16 @@ impl Simulator {
         self.nba_queue_noted = 0;
         let mut nba = std::mem::take(&mut self.nba_fast);
 
-        let mut fast = nba.drain(..);
-        if !self.nba_queue.is_empty() {
-            self.apply_slow_nbas(&mut fast);
-        }
-        for entry in fast {
-            self.apply_nba_entry(entry);
+        if self.nba_own_ranges.is_empty() {
+            let mut fast = nba.drain(..);
+            if !self.nba_queue.is_empty() {
+                self.apply_slow_nbas(&mut fast);
+            }
+            for entry in fast {
+                self.apply_nba_entry(entry);
+            }
+        } else {
+            self.apply_owned_nba(&mut nba);
         }
         self.nba_fast = nba;
         // §15.5.2 deferred `->>` triggers fire with the NBA flush.
@@ -5597,6 +5605,55 @@ impl Simulator {
                 self.fire_instance_event(key);
             }
         }
+    }
+
+    /// Commit `nba` with each entry a gateable block queued attributed to
+    /// that block (`arm_own_block`), so its own NBAs leave it asleep
+    /// (§4.9.4, `arm_edge_writers!`), and the entries of `nba_queue` among
+    /// them in schedule order, as `apply_slow_nbas` does (§4.6 b), §10.4.2).
+    #[inline(never)]
+    fn apply_owned_nba(&mut self, nba: &mut Vec<NbaFast>) {
+        let mut ranges = std::mem::take(&mut self.nba_own_ranges);
+        let mut taint = std::mem::take(&mut self.nba_own_taint);
+        ranges.sort_unstable();
+        taint.sort_unstable();
+        let queue = std::mem::take(&mut self.nba_queue);
+        let after = std::mem::take(&mut self.nba_queue_after);
+        debug_assert_eq!(queue.len(), after.len());
+        let mut slow = queue.into_iter().zip(after).peekable();
+        let (mut r, mut t) = (0usize, 0usize);
+        for (i, entry) in nba.drain(..).enumerate() {
+            let i = i as u32;
+            // The entries of `nba_queue` scheduled before this one.
+            while let Some(&(_, after)) = slow.peek()
+                && after <= i
+            {
+                let (queued, _) = slow.next().expect("peeked");
+                self.arm_own_block = u32::MAX;
+                self.drain_nba_entry(queued);
+            }
+            while r < ranges.len() && ranges[r].1 <= i {
+                r += 1;
+            }
+            while t < taint.len() && taint[t] < i {
+                t += 1;
+            }
+            let tainted = t < taint.len() && taint[t] == i;
+            self.arm_own_block = if !tainted && r < ranges.len() && ranges[r].0 <= i {
+                ranges[r].2
+            } else {
+                u32::MAX
+            };
+            self.apply_nba_entry(entry);
+        }
+        self.arm_own_block = u32::MAX;
+        for (queued, _) in slow {
+            self.drain_nba_entry(queued);
+        }
+        ranges.clear();
+        taint.clear();
+        self.nba_own_ranges = ranges;
+        self.nba_own_taint = taint;
     }
 
     /// §4.6 b), §10.4.2: commit `nba_queue`, each entry after the entries of
@@ -5865,6 +5922,10 @@ impl Simulator {
         if val.is_signed != signed {
             val.is_signed = signed;
         }
+        // §23.3.3: before the merge and the compare (see `note_port_store`).
+        if !self.forced_signals.is_empty() && self.forced_signals.contains_key(&id) {
+            self.note_port_store(id, 0, &val, entry.mask.as_ref());
+        }
         // §10.4.2: a PARTIAL NBA (bit / range select) commits only its
         // masked bits, merged against the LIVE vector at commit time. The
         // snapshot carried the pre-edge value, so committing it wholesale
@@ -5941,6 +6002,10 @@ impl Simulator {
         while let Some((_, id, mut val, mask)) =
             self.delayed_updates.take_due(&mut from, self.time)
         {
+            // §23.3.3: before the merge and the compare (see `note_port_store`).
+            if !self.forced_signals.is_empty() && self.forced_signals.contains_key(&id) {
+                self.note_port_store(id, 0, &val, mask.as_ref());
+            }
             if let Some(mask) = mask {
                 // Merge at maturity, not when the driver first schedules.
                 // Other bits may have changed in the intervening time.
@@ -6069,6 +6134,11 @@ impl Simulator {
     /// the pulse was narrower than the delay — the pending update must be
     /// dropped (no visible glitch), not left to fire.
     pub(super) fn cancel_delayed(&mut self, id: usize) {
+        // §30.7: a pulse-controlled path output may show the pulse.
+        if self.pulsed_path_net(id) {
+            self.end_path_pulse(id);
+            return;
+        }
         self.delayed_updates.cancel(id);
     }
 
@@ -6078,7 +6148,8 @@ impl Simulator {
     /// update keeps its time. Rescheduling it pushed the change a whole delay
     /// later for every such re-evaluation.
     pub(super) fn delayed_update_pending_is(&self, id: usize, val: &Value) -> bool {
-        self.delayed_updates.pending_is(id, val)
+        // `schedule_pulse_path` compares with the net's last pending change.
+        !self.pulsed_path_net(id) && self.delayed_updates.pending_is(id, val)
     }
 
     /// Schedule a delayed signal update with an explicit delay (inertial delay model).
@@ -6362,10 +6433,7 @@ impl Simulator {
         if chain.len() > drop.len() + 1 {
             self.delayed_slice_chains = true;
         }
-        drop.sort_unstable();
-        for k in drop.into_iter().rev() {
-            self.delayed_updates.remove(k);
-        }
+        self.delayed_updates.remove_all(&drop);
     }
 
     /// Base signal id + (physical lo bit, width) for a CONSTANT select LHS —

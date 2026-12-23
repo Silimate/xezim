@@ -203,6 +203,68 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+- Keep the declared widths of a function's or task's formals, locals and
+  result where the calling module has wider signals of those names, in
+  compiled and in interpreted calls: with an 8-bit formal `w`, `~w == 4'h3`
+  inverted the 14 bits of the module's `w` (§6.21, §13.4).
+- Preserve signed expression widths and merge unknown conditional outcomes
+  using the declared operand type, including strings and class handles
+  (§11.4.11, §11.6, §11.8).
+- Keep imported subroutines in their declaring package and resolve
+  hierarchical array queries through generated instances (§20.7, §23.6,
+  §26.3).
+- Wake listeners on class property changes, including stores from compiled
+  methods. Commit partial nonblocking updates in scheduling order
+  (§4.6, §9.4.2, §10.4.2).
+- Resolve class-array assignment targets through their declared storage,
+  size property declarations in the enclosing module instance, and bind
+  associative key types to the receiver's specialization (§7.8.5, §8.9,
+  §8.25, §23.9).
+- Preserve the string type through nested collection selects and update
+  packed fields of unpacked struct collection elements (§6.16, §7.2.2,
+  §7.4.5, §11.5.1).
+- Validate UPF supply, isolation, and retention options and restrict
+  PARTIAL_ON translation to supply-set and domain state evaluation
+  (IEEE 1801 §6.14, §6.26, §6.41, §6.46, §6.49).
+- Preserve signed and wide bit-select indices, including driver targets,
+  event controls, and array element writes. Avoid overflowing signed
+  constant division and remainder during elaboration (§5.7.1, §11.4.3,
+  §11.5.1).
+- Keep the unreleased bits of a forced net driven by its forcing expression
+  after a partial release (§10.6.2).
+- A force from `vpi_put_value` reaches what reads the signal. It and
+  `uvm_hdl_force` replace a `force` made through another name of a
+  port-connected net (§10.6.2, §23.3.3.7, §38.34).
+- Construct class handles in event-controlled assignments and clear the
+  old rows when a dynamic collection is replaced (§7.5.1, §8.7).
+- Record associative-array entries created by struct writes and preserve
+  unpacked struct keys through nested rows and `foreach` loops
+  (§7.8.5, §7.8.6, §12.7.3).
+- Read and write hierarchical multidimensional arrays from subroutines.
+  Wake waiters on an automatic variable when it changes in a parent frame
+  or through a `ref` formal (§7.4.5, §9.4.3, §13.5.2, §23.6).
+- Resolve string collection writes by the selected class property, even
+  when a struct field has the same name (§6.16, §7.4).
+- Keep nested interface global clocks in their declaring scope, resolve
+  constant-function fields using the local declaration, and lower fixed
+  unpacked array conditionals element by element (§7.6, §11.4.11, §13.4.3,
+  §14.14).
+- Preserve packed typedef widths in UPF retention, exclude continuously
+  driven signals from snapshot writeback, and resolve isolation lane
+  indices in the instantiating generate scope. Declare supply nets by
+  their own names even when a port has the same name (IEEE 1801 §6.21,
+  §6.41, §6.49, §9.7).
+- Retain the packed shape of struct members selected through unpacked
+  subroutine formals and traverse typedef-declared collections by their
+  unpacked bounds in compiled `foreach` loops (§7.2, §12.7.3, §13.5.1).
+- Resolve static class constants and packed property types using the
+  declaring specialization, including collection elements (§8.25).
+- Validate named ports in selected generate branches, retain lexical names
+  for nested definitions, and apply the declared element type to unpacked
+  input defaults (§7.6, §10.9.1, §23.2.2.4, §23.4, §27.4).
+- Propagate driver strengths across chained resistive switches and corrupt
+  parameter-sized unpacked arrays when their UPF domain turns off
+  (IEEE 1800 §28.8, §28.14 and IEEE 1801 §9.4).
 - Keep anonymous class enum members in their class scope and preserve X/Z
   bits in enum values. Require integral numbers in enum name ranges
   (§6.19, §8.23, Annex A.2.4).
@@ -256,6 +318,13 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   `cbReadWriteSynch` (cocotb's default writes). Such a write was taken for
   the block's own write, so `always_ff @(posedge clk or negedge rst_n)`
   driven over VPI stayed X (§9.4.2, §38.34, #2265; regression in 0.11.8).
+- Honor `showcancelled`, `noshowcancelled`, `pulsestyle_onevent` and
+  `pulsestyle_ondetect`: a pulse whose trailing edge would reach a path
+  output before its leading edge shows as x. They were ignored (§30.7.4).
+- Add `+pathpulse`, which applies the `PATHPULSE$` reject and error limits of
+  specify blocks (§30.7.1). Without it they are ignored, as before. An
+  ordinary specparam declared in one list with a `PATHPULSE$a$b` is no longer
+  lost.
 - Keep `$unsigned` on signed bitwise results so a wider assignment zero-extends
   the value, including when one operand is a signed constant (§11.8.1).
 - Accept a covergroup `iff` guard without parentheses on a coverpoint, a
@@ -327,8 +396,67 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   shifts by 64 in a no-op guard, and `0 ** negative` yields all-x per
   Table 11-4 instead of `0`.
 
+- A flop that the edge gate skips while its inputs hold runs again at its next
+  edge once another process stores into what it writes: a whole, bit, part or
+  member store, a store from a task, or the release of part of a forced output.
+  It kept the stored value until one of its inputs changed. Its own stores and
+  NBAs leave it asleep, so an idle bank of flops stays skipped (§4.9.4,
+  §10.4.2).
+
+- A `force` of part of a variable holds until its release: a bit- or
+  part-select, a member of a packed struct, or part of an unpacked array
+  element. The forced bits keep the forced value against every store and the
+  others take stores. §10.6.2 bars such a target; xezim accepts it, as Icarus
+  and Verilator do. It held only until the next store. It also works for
+  selects into several packed dimensions, for a member of a concatenation
+  target, and beside a procedural `assign` (§10.6.1, §10.6.2).
+- A force's or release's indices are taken once, when the statement runs, and
+  its expression is evaluated again only when something it reads changes. An
+  x index, or a bit outside the declared range, forces nothing (§10.6.2,
+  §11.5.1).
+- A `release` of part of a vector or of a struct member gives those bits back
+  to the continuous assignment that drives them (§10.6.2, #2509).
+- A `release` re-evaluates only the released signal's own drivers. It re-ran
+  every process that reads what those drivers read (§10.6.2).
+- A force of part of an input port connected to a variable outlasts the
+  variable's stores, also for a port with several packed dimensions and in a
+  concatenation target (§10.6.2, §23.3.3.2). A force of a whole port updates
+  the gates the port drives, and reports `cbForce` and `cbRelease` (§38.36.1).
+- A force of a whole signal from `vpi_put_value` or `uvm_hdl_force`, or of a
+  whole unpacked struct, replaces a part force, and a later part force replaces
+  it on its own bits only. A procedural `assign` below a force from C drives
+  the signal again at the release (§10.6.1, §10.6.2, §38.34).
+- A force or procedural `assign` whose expression calls a function that stores
+  a variable runs to its end. It overflowed the stack or hung (§10.6.1,
+  §10.6.2).
+
 **Performance**
 
+- A `release` or `deassign` returns at once while no `force` and no procedural
+  `assign` is active anywhere (§10.6.1, §10.6.2). A testbench that releases
+  idle forces at every clock no longer resolves each target.
+- Compile `$time`, `$stime` and `$realtime` reads, so a timed process that
+  reads the time can run as a process state machine under
+  `XEZIM_PROC_FSM=1` (§20.3).
+- Compile the real math functions (`$exp`, `$sqrt`, `$pow`, ...) and
+  `lhs <= #(d) rhs` to a whole variable, so an event-driven block that
+  re-arms itself with a delayed nonblocking assignment, and a timed loop
+  that calls them, run without interpreter fallbacks (§20.8.2, §9.4.5).
+  The delayed assignment also runs on the two-state executor, so an integer
+  block that re-arms itself stays there.
+  `XEZIM_REAL_MATH_BYTECODE=0` and `XEZIM_NBA_DELAY_BYTECODE=0` restore the
+  interpreter for A/B checks.
+- Compile edge blocks with `real` arithmetic, `$time`/`$stime`/`$realtime`,
+  the real math functions and `lhs <= #(d) rhs` to native code under
+  `XEZIM_JIT=1` (`--features jit`). Every register gets a static real or
+  integral type; a block that cannot be typed stays on the VM. An
+  event-driven exact-update block runs about 1.6x faster per wake
+  (§6.12, §20.3, §20.8.2, §9.4.5).
+- Keep compilation-unit binds in one elaboration pass when their only
+  blockers are in definitions outside the selected design (§23.10.1,
+  §23.11, #721).
+- Answer `vpiSize` for whole packed signals from elaboration metadata
+  without building the VPI object model (§37.17, #1723).
 - Order supported fixed-bit driver chains using their packed-bit dependencies,
   with compact joins for high fan-in whole-vector readers.
 - Compile single-delay continuous drivers, more packed-member reads and stores,
@@ -343,6 +471,8 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Command line**
 
+- Preserve the terminating signal's exit status when saving the transcript
+  with `--tee`.
 - Open FST dumps in the optional `xezim-wave` viewer or launch a live view
   with `--gui`. FST scopes identify their design units. The `--control`
   option uses a Unix socket for run control and signal inspection.

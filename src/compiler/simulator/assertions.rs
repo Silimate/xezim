@@ -221,6 +221,7 @@ impl Simulator {
             expr: Self::hier_ident_expr(vec![HierPathSegment {
                 name: crate::ast::Identifier { name: clk.clone(), span },
                 selects: Vec::new(),
+                scoped: false,
             }], span),
             edge,
             iff: None,
@@ -342,6 +343,7 @@ impl Simulator {
                 let seg = crate::ast::expr::HierPathSegment {
                     name: crate::ast::Identifier { name, span },
                     selects: Vec::new(),
+                    scoped: false,
                 };
                 *e = Self::hier_ident_expr(vec![seg], span);
                 return;
@@ -3373,6 +3375,7 @@ impl Simulator {
                                 span: crate::ast::Span::dummy(),
                             },
                             selects: Vec::new(),
+                            scoped: false,
                         }],
                         crate::ast::Span::dummy(),
                     ),
@@ -3599,6 +3602,9 @@ impl Simulator {
         self.push_queue_frame();
         self.open_decl_shadow_frame();
         self.exec_statement(&stmt);
+        // §4.4.2, §16.14.1: what the action writes reaches its readers in
+        // this slot. This is past the slot's settle and edge pass.
+        self.clocking_edge_drive_dirty = true;
         self.close_decl_shadow_frame();
         self.pop_and_restore_queue_frame();
         self.pop_local_frame();

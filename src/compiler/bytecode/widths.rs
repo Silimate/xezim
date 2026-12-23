@@ -524,6 +524,17 @@ impl<'a> BytecodeCompiler<'a> {
             // regardless of their operands (§11.8.1).
             ExprKind::Index { .. } if self.packed_named_select_signed(e) => Some(true),
             ExprKind::Index { expr, .. } => {
+                // §11.8.1: a select inside an element of a one-dimensional
+                // unpacked array (`q[i][3]`) is unsigned, whatever the
+                // element's sign: `q[i] + q[i][3]` of `logic signed [15:0]
+                // q [4]` sign-extended `q[i]`.
+                if let ExprKind::Index { expr: arr, .. } = &expr.kind
+                    && let ExprKind::Ident(h) = &arr.kind
+                    && self.lookup_array_name(h).is_some()
+                    && !self.is_multi_dim_array(h)
+                {
+                    return Some(false);
+                }
                 // §7.4: an unpacked element retains its declared type; only
                 // a packed bit-select is necessarily unsigned (§11.8.1).
                 if let ExprKind::Ident(h) = &expr.kind
@@ -873,6 +884,21 @@ impl<'a> BytecodeCompiler<'a> {
         }
     }
 
+    /// The width of a name the code being compiled declares itself, which
+    /// hides a design signal of that name (§6.21, §13.4): an unrolled loop
+    /// variable, or a register-backed local, formal or result of an inlined
+    /// body. Without it, `arr[(i << 6) + off]` sized `i` at one bit.
+    fn bound_name_width(&self, hier: &HierarchicalIdentifier) -> Option<u32> {
+        if !hier.module_scoped && hier.root.is_none()
+            && let [seg] = hier.path.as_slice()
+            && seg.selects.is_empty()
+            && let Some(v) = self.local_const_vars.get(&seg.name.name)
+        {
+            return (!v.is_real).then_some(v.width);
+        }
+        self.local_var_reg_of(hier).map(|(_, w)| w)
+    }
+
     pub(super) fn expr_max_width(&self, expr: &Expression) -> u32 {
         if let Some(q) = self.own_pkg_qualified(expr) {
             return self.expr_max_width(&q);
@@ -889,25 +915,27 @@ impl<'a> BytecodeCompiler<'a> {
             return Self::formal_member_chain_width_of(dims, idx.len());
         }
         match &expr.kind {
+            // A BLOCK-LOCAL declaration — a `for (int i = ...)` header
+            // variable, a `begin`-block temp, an inlined function's formal or
+            // result — is a REGISTER, not a signal. The old fallback of 0
+            // made every self-determined use of it 1 bit wide. In an array
+            // INDEX (compiled at ctx_width 0) that collapsed a shift's
+            // operand width to `max(0, 0).max(1)` = 1, so
+            // `arr[(i << 6) + off]` truncated `i` to one bit and the shift
+            // masked the result away: every iteration read `arr[off]`.
+            // `local_var_regs` already carries the declared width. §23.9: it
+            // shadows a signal of its name, as `compile_expr` reads it, so it
+            // is looked up first: a `longint k` formal beside a 4-bit module
+            // `k` sized `(k - 1) >> 32` at 32 bits.
             ExprKind::Ident(hier) => self
-                .lookup_signal_id(hier)
-                .map(|id| self.signal_widths[id])
+                .bound_name_width(hier)
+                .or_else(|| self.lookup_signal_id(hier).map(|id| self.signal_widths[id]))
                 // A packed-struct MEMBER read (`req.addr`) is not a signal of
                 // its own, so the lookup above misses and the old fallback of
                 // 0 made every SELF-DETERMINED use of it 1 bit wide: inside a
                 // concatenation, `{(req.addr >> 5), lsbs}` resized the shift's
                 // operand to 1 bit and the whole term evaluated to 0.
                 .or_else(|| self.packed_struct_member_target(hier).map(|(_, _, mw)| mw))
-                // A BLOCK-LOCAL declaration — a `for (int i = ...)` header
-                // variable or a `begin`-block temp — is a REGISTER, not a
-                // signal, so both lookups above miss. The old fallback of 0
-                // then made every self-determined use of it 1 bit wide. In an
-                // array INDEX (compiled at ctx_width 0) that collapsed a
-                // shift's operand width to `max(0, 0).max(1)` = 1, so
-                // `arr[(i << 6) + off]` truncated `i` to one bit and the shift
-                // masked the result away: every iteration read `arr[off]`.
-                // `local_var_regs` already carries the declared width.
-                .or_else(|| self.local_var_reg_of(hier).map(|(_, w)| w))
                 // A bare instance member in a method body has its declared
                 // width too; 0 here sized `(burst << 3) != line` (members on
                 // both sides) at one bit and truncated the shift.
@@ -1174,6 +1202,7 @@ impl<'a> BytecodeCompiler<'a> {
                 h.path.push(crate::ast::expr::HierPathSegment {
                     name: member.clone(),
                     selects: Vec::new(),
+                    scoped: false,
                 });
                 self.packed_struct_member_target(&h)
                     .map(|(_, _, mw)| mw)

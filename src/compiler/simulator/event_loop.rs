@@ -82,6 +82,36 @@ impl Simulator {
         self.promote_condition_waiters_for_names(&target_names);
     }
 
+    /// §9.4.3: `check_condition_waiters_for_write` for a store to the class
+    /// property `name` from compiled method code (`StoreClassMember`, the
+    /// compiled fast setter). The interpreter's `obj.p = v` / `p = v` goes
+    /// through `assign_value`, which promotes a parked `wait (p == ...)` now
+    /// true straight to `ready_condition_waiters`. The compiled store only
+    /// noted the name in the store-write mask, so a waiter released by an
+    /// edge-woken writer stayed parked until the next full drain, after the
+    /// NBA region: once `uvm_sequencer::item_done` was compiled, the
+    /// sequence in `finish_item` resumed after the other drivers'
+    /// `uvm_wait_for_nba_region` settle (aionhw/xezim#2444).
+    pub(super) fn check_condition_waiters_for_member_write(&mut self, name: &str) {
+        if self.condition_waiters.is_empty() {
+            return;
+        }
+        // A shadowed member's resolved key is `Class::name`; a waiter reads
+        // the bare name.
+        let name = name.rsplit("::").next().unwrap_or(name);
+        if self.cond_read_union_dirty {
+            self.cond_read_union.clear();
+            for reads in self.cond_waiter_reads.values() {
+                self.cond_read_union.extend(reads.iter().cloned());
+            }
+            self.cond_read_union_dirty = false;
+        }
+        if !self.cond_read_union.contains(name) {
+            return;
+        }
+        self.promote_condition_waiters_for_names(&[name.to_string()]);
+    }
+
     /// Whether `lhs` (`x`, `x[i]`, `x[a:b]`) writes an automatic that lives
     /// in the running process's current call frame and is not bound by
     /// `ref` to another variable.
@@ -1905,11 +1935,11 @@ impl Simulator {
                             !dirty_sigs.is_empty() && Self::cond_sigs_hit_dirty(sigs, &dirty_sigs);
                         let name_hit = matches!(
                             self.cond_waiter_gate.get(cpid),
-                            Some(Some(bits)) if bits.iter().any(|&b| written & b == b)
+                            Some(Some(keys)) if keys.iter().any(|&k| written.may_have(k))
                         );
                         sig_hit || name_hit
-                    } else if let Some(Some(bits)) = self.cond_waiter_gate.get(cpid) {
-                        bits.iter().any(|&b| written & b == b)
+                    } else if let Some(Some(keys)) = self.cond_waiter_gate.get(cpid) {
+                        keys.iter().any(|&k| written.may_have(k))
                     } else {
                         !(from_repass && self.cond_repass_recheck.get(cpid) == Some(&self.time))
                     }
@@ -3535,6 +3565,12 @@ impl Simulator {
             "[PROF] local_meta_swaps={} local_meta_scans={}",
             self.local_meta_swaps,
             self.local_meta_scans
+        );
+        chatter!(
+            "[PROF] release_noop_skips={} release_target_walks={} release_index_evals={}",
+            self.release_noop_skips,
+            self.release_target_walks,
+            self.release_index_evals
         );
         chatter!(
             "[PROF] edge_waiters={:.1}ms edge_cg={:.1}ms waiter_iters={}",

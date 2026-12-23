@@ -963,7 +963,7 @@ impl Simulator {
                         crate::elaborate::const_eval_i64_with_params(l, None).is_none()
                             || crate::elaborate::const_eval_i64_with_params(r, None).is_none()
                     }),
-                    _ => dims.iter().any(|d| {
+                    _ => self.packed_dims_name_class_param(decl_class, dims) || dims.iter().any(|d| {
                         matches!(d, crate::ast::types::PackedDimension::Range { left, right, .. }
                             if crate::elaborate::const_eval_i64_with_params(left, None).is_none()
                                 || crate::elaborate::const_eval_i64_with_params(right, None).is_none())
@@ -1158,6 +1158,11 @@ impl Simulator {
                     return Some(w);
                 }
                 if let Some(h) = handle {
+                    if let Some(instance) = self.heap.get(h).and_then(Option::as_deref)
+                        && let Some(width) = self.instance_scoped_property_width(cd, prop, instance)
+                    {
+                        return Some(width);
+                    }
                     // §8.25/§7.2: a packed struct or enum whose members name
                     // a type parameter is sized by this object's bindings.
                     if Self::agg_names_type_param(cd, prop)
@@ -1218,6 +1223,9 @@ impl Simulator {
         }
         let raw_dt = cd.property_types.get(prop);
         let decl_dt = self.class_prop_decl_type(cd, prop);
+        if Self::property_type_names_specialization(decl_dt) {
+            return None;
+        }
         let resolved_typedef = matches!(raw_dt, Some(DataType::TypeReference { dimensions, type_args, .. }) if dimensions.is_empty() && type_args.is_empty())
             && decl_dt.is_some_and(|resolved| !std::ptr::eq(resolved, raw_dt.unwrap()));
         let dims = match decl_dt {
@@ -1230,7 +1238,7 @@ impl Simulator {
             _ => None,
         };
         let has_param_dims = dims.is_some_and(|dims| {
-            dims.iter().any(|d| {
+            self.packed_dims_name_class_param(cn, dims) || dims.iter().any(|d| {
                 matches!(d, crate::ast::types::PackedDimension::Range { left, right, .. }
                     if crate::elaborate::const_eval_i64_with_params(left, None).is_none()
                         || crate::elaborate::const_eval_i64_with_params(right, None).is_none())
@@ -1365,11 +1373,13 @@ impl Simulator {
                             name: key,
                             span: member.span,
                         },
+                        scoped: false,
                     }))
                 } else {
                     ExprKind::MemberAccess(Box::new(MemberAccessData {
                         expr: Box::new(self.class_qualified_canon(inner)?),
                         member: member.clone(),
+                        scoped: false,
                     }))
                 }
             }

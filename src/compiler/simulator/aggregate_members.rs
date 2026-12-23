@@ -400,18 +400,43 @@ impl Simulator {
             self.aggregate_type_generation.set(self.type_tables_gen);
         }
         let inst = self.heap.get(handle)?.as_ref()?;
-        if let Some(entries) = self.class_prop_struct_cache.borrow().get(inst.class_name.as_str())
-            && let Some((_, props)) = entries
+        let cached = |key: &str| {
+            let cache = self.class_prop_struct_cache.borrow();
+            let (_, props) = cache
+                .get(key)?
                 .iter()
-                .find(|(bindings, _)| bindings == inst.type_bindings())
-            && let Some(su) = props.get(prop)
-        {
-            return Some(Rc::clone(su));
+                .find(|(bindings, _)| bindings == inst.type_bindings())?;
+            props.get(prop).cloned()
+        };
+        if let Some(su) = cached(&inst.class_name) {
+            return Some(su);
         }
-        let su = Rc::new(self.class_prop_struct_uncached(handle, prop)?);
+        let owners = self.prop_owners(&inst.class_name);
+        let mut scoped_key = None;
+        let mut specialized = None;
+        if let Some((_, cd)) = owners.get(prop)
+            && Self::property_type_names_specialization(self.class_prop_decl_type(cd, prop))
+            && !cd.assoc_properties.contains_key(prop)
+            && !cd.queue_properties.contains_key(prop)
+            && !cd.static_collections.iter().any(|(name, ..)| name == prop)
+            && !cd.static_fixed_arrays.iter().any(|(name, ..)| name == prop)
+        {
+            scoped_key = inst.spec().map(|(_, sig)| format!("{}#({sig})", inst.class_name));
+            if let Some(su) = scoped_key.as_deref().and_then(cached) {
+                return Some(su);
+            }
+            if let Some(DataType::Struct(su)) = self.instance_scoped_property_type(cd, prop, inst) {
+                specialized = Some(su);
+            }
+        }
+        let su = Rc::new(match specialized {
+            Some(su) => su,
+            None => self.class_prop_struct_uncached(handle, prop)?,
+        });
+        let key = scoped_key.as_deref().unwrap_or(inst.class_name.as_str());
         self.aggregate_type_work[0].set(self.aggregate_type_work[0].get() + 1);
         let mut cache = self.class_prop_struct_cache.borrow_mut();
-        let entries = cache.entry(inst.class_name.to_string()).or_default();
+        let entries = cache.entry(key.to_string()).or_default();
         let index = entries
             .iter()
             .position(|(bindings, _)| bindings == inst.type_bindings())
@@ -766,6 +791,13 @@ impl Simulator {
             return Some(w).filter(|w| *w > 0);
         }
         None
+    }
+
+    /// §8.25: the width of the type that the active object or specialization
+    /// binds to the class type parameter `name`.
+    pub(super) fn bound_type_name_width(&self, name: &str) -> Option<u32> {
+        let bound = self.resolve_type_param_binding(name)?;
+        self.concrete_type_width(bound.trim())
     }
 
     /// §8.25/§7.4.1: the width of a type naming a class TYPE PARAMETER that
@@ -1538,35 +1570,44 @@ impl Simulator {
                 // (`struct packed {..} arr [2];`, or a struct named through a
                 // class specialization) has no type name; its declared type
                 // is the struct.
-                let dt = match cd.properties.get(&member)?.type_name.as_deref() {
-                    Some(tn) => {
-                        let mut tn = tn.clone();
-                        // §8.25: an element typed by a class type parameter
-                        // has the type this object bound to it (not a row of
-                        // the memo above, which keys value parameters only).
-                        if cd.type_param_names.contains(&tn) {
-                            memo_type_param = true;
-                            tn = self.class_prop_type_name(handle, &member)?;
-                            self.module.typedef_types.get(tn.as_str())?
-                        } else {
-                            // §6.18: a typedef of the class (or an ancestor)
-                            // before a design typedef of the same name.
-                            match self.class_prop_decl_type(cd, &member) {
-                                Some(dt @ DataType::Struct(_)) => dt,
-                                _ => self.module.typedef_types.get(tn.as_str())?,
+                let specialized = self.instance_scoped_property_type(cd, &member, inst);
+                let dt = if let Some(dt) = specialized.as_ref() {
+                    dt
+                } else {
+                    match cd.properties.get(&member)?.type_name.as_deref() {
+                        Some(tn) => {
+                            let mut tn = tn.clone();
+                            // §8.25: an element typed by a class type parameter
+                            // has the type this object bound to it (not a row of
+                            // the memo above, which keys value parameters only).
+                            if cd.type_param_names.contains(&tn) {
+                                memo_type_param = true;
+                                tn = self.class_prop_type_name(handle, &member)?;
+                                self.module.typedef_types.get(tn.as_str())?
+                            } else {
+                                // §6.18: a typedef of the class (or an ancestor)
+                                // before a design typedef of the same name.
+                                match self.class_prop_decl_type(cd, &member) {
+                                    Some(dt @ DataType::Struct(_)) => dt,
+                                    _ => self.module.typedef_types.get(tn.as_str())?,
+                                }
                             }
                         }
+                        None => match cd.property_types.get(&member)? {
+                            dt @ DataType::Struct(_) => dt,
+                            _ => return None,
+                        },
                     }
-                    None => match cd.property_types.get(&member)? {
-                        dt @ DataType::Struct(_) => dt,
-                        _ => return None,
-                    },
                 };
                 if let DataType::Struct(su) = Self::resolve_type_ref(dt, &self.module.typedef_types)
                 {
                     if !Self::spreads_member_wise(&su) {
                         // §7.2.1, §8.25: laid out with this object's values.
-                        let su = self.struct_for_object(handle, su);
+                        let su = if specialized.is_some() {
+                            su
+                        } else {
+                            self.struct_for_object(handle, su)
+                        };
                         if memo_values && !memo_type_param {
                             const ELEM_STRUCT_MEMO_WAYS: usize = 16;
                             let values = self.instance_value_params(handle);
@@ -1613,6 +1654,7 @@ impl Simulator {
                         span,
                     },
                     selects: Vec::new(),
+                    scoped: false,
                 }],
                 span,
                 cached_signal_id: crate::ast::cache::SignalCache::new(None),
@@ -1629,6 +1671,7 @@ impl Simulator {
                         name: seg.name.name.clone(),
                         span,
                     },
+                    scoped: false,
                 })),
                 span,
             );
@@ -1685,6 +1728,7 @@ impl Simulator {
             ExprKind::MemberAccess(Box::new(MemberAccessData {
                 expr: Box::new(sb.clone()),
                 member: member.clone(),
+                scoped: false,
             })),
             sb.span,
         );
@@ -1938,7 +1982,7 @@ impl Simulator {
     /// that so the struct gate sees the declaration.
     pub(super) fn class_param_decl_type(&self, decl_class: &str, name: &str) -> Option<DataType> {
         let cd = self.module.classes.get(decl_class)?;
-        if let Some(dt) = cd.property_types.get(name) {
+        if let Some(dt) = cd.param_types.get(name).or_else(|| cd.property_types.get(name)) {
             return Some(dt.clone());
         }
         let tn = cd.properties.get(name).and_then(|s| s.type_name.as_ref())?;
@@ -2441,6 +2485,7 @@ impl Simulator {
                         span,
                     },
                     selects: Vec::new(),
+                    scoped: false,
                 });
                 h2.cached_signal_id = crate::ast::cache::SignalCache::new(None);
                 h2.cached_resolved_name = crate::ast::cache::NameCache::new();
@@ -2453,6 +2498,7 @@ impl Simulator {
                         name: member.to_string(),
                         span,
                     },
+                    scoped: false,
                 })),
                 span,
             ),
@@ -2509,6 +2555,7 @@ impl Simulator {
                         name: member.to_string(),
                         span: expr.span,
                     },
+                    scoped: false,
                 })),
                 expr.span,
             );
@@ -4371,6 +4418,7 @@ impl Simulator {
                             span: e.span,
                         },
                         selects: Vec::new(),
+                        scoped: false,
                     })
                     .collect(),
                 span: e.span,
@@ -4539,13 +4587,17 @@ impl Simulator {
         // The root's declared type; for an array root this is already the
         // ELEMENT type, so the root's own selects are consumed.
         let root = segs[0].0.as_str();
-        let mut dt: DataType = match self.module.var_decl_types.get(root) {
-            Some(d) => d.clone(),
-            None => self.class_member_coll_type(root)?.clone(),
+        let mut su = match self
+            .module
+            .var_decl_types
+            .get(root)
+            .or_else(|| self.class_member_coll_type(root))
+        {
+            Some(dt) => self.unpacked_struct_of(dt)?,
+            None => self.queue_elem_struct(root)?,
         };
         let last = segs.len() - 1;
         for (j, (seg, nidx)) in segs.iter().enumerate().skip(1) {
-            let su = self.unpacked_struct_of(&dt)?;
             let (mdt, dims) = Self::struct_member_decl(&su, seg)?;
             let dims = self.member_dims(&mdt, &dims);
             if j == last {
@@ -4554,7 +4606,7 @@ impl Simulator {
             if *nidx != dims.len() {
                 return None;
             }
-            dt = mdt;
+            su = self.unpacked_struct_of(&mdt)?;
         }
         None
     }
@@ -4863,11 +4915,8 @@ impl Simulator {
                 if !self.struct_coll_member_possible(last) {
                     return None;
                 }
-                if !self.root_may_hold_struct(e) {
-                    return None;
-                }
                 let chain = Self::hier_select_chain(h, e.span);
-                self.flat_member_name(&chain)?
+                return self.struct_member_coll_name(&chain);
             }
             _ => return None,
         };
@@ -4884,67 +4933,15 @@ impl Simulator {
         match &e.kind {
             ExprKind::Index { .. } => {
                 let (base, indices) = Self::split_row_selects(e);
-                let (cls, prop) = match &base.kind {
-                    ExprKind::Ident(h) if h.path.len() == 1 && h.path[0].selects.is_empty() => {
-                        let name = h.path[0].name.name.as_str();
-                        if self.method_local_shadows(name) {
-                            return None;
-                        }
-                        let cls = self
-                            .this_stack
-                            .last()
-                            .copied()
-                            .flatten()
-                            .and_then(|hd| self.heap.get(hd).and_then(|o| o.as_ref()))
-                            .map(|i| i.class_name.to_string())
-                            .or_else(|| self.class_context_stack.last().cloned().flatten())?;
-                        (cls, name.to_string())
-                    }
-                    ExprKind::MemberAccess(bx_member_access22) => {let (recv, member) = (&bx_member_access22.expr, &bx_member_access22.member);
-                        let cls = if matches!(recv.kind, ExprKind::This) {
-                            self.this_stack
-                                .last()
-                                .copied()
-                                .flatten()
-                                .and_then(|hd| self.heap.get(hd).and_then(|o| o.as_ref()))
-                                .map(|i| i.class_name.to_string())?
-                        } else if let Some(hd) = self.eval_handle_expr(recv).filter(|&hd| hd != 0)
-                        {
-                            self.heap.get(hd)?.as_ref()?.class_name.to_string()
-                        } else if let ExprKind::Ident(rh) = &recv.kind
-                            && rh.path.len() == 1
-                            && rh.path[0].selects.is_empty()
-                            && self.module.classes.contains_key(&rh.path[0].name.name)
-                        {
-                            rh.path[0].name.name.clone()
-                        } else {
-                            return None;
-                        };
-                        (cls, member.name.clone())
-                    }
-                    ExprKind::Ident(h)
-                        if h.path.len() >= 2
-                            && h.path.last().is_some_and(|s| s.selects.is_empty()) =>
-                    {
-                        let recv = Self::hier_receiver_expr(h, base.span);
-                        let prop = h.path.last().unwrap().name.name.clone();
-                        let cls = if let Some(hd) =
-                            self.eval_handle_expr(&recv).filter(|&hd| hd != 0)
-                        {
-                            self.heap.get(hd)?.as_ref()?.class_name.to_string()
-                        } else if h.path.len() == 2
-                            && h.path[0].selects.is_empty()
-                            && self.module.classes.contains_key(&h.path[0].name.name)
-                        {
-                            h.path[0].name.name.clone()
-                        } else {
-                            return None;
-                        };
-                        (cls, prop)
-                    }
-                    _ => return None,
-                };
-                let mut key = self.static_fixed_key_in(&cls, &prop)?;
+                if let ExprKind::Ident(h) = &base.kind
+                    && h.path.len() == 1
+                    && self.method_local_shadows(&h.path[0].name.name)
+                {
+                    return None;
+                }
+                let mut key = self
+                    .expr_assoc_name(&base)
+                    .filter(|k| self.is_static_class_array(k))?;
                 for index in &indices {
                     let value = self.eval_expr(index);
                     let idx = value.to_index()?;
@@ -4966,25 +4963,59 @@ impl Simulator {
     /// members below that element (§7.2.1).
     pub(super) fn class_struct_element_path(&mut self, e: &Expression) -> Option<String> {
         match &e.kind {
+            ExprKind::Ident(h) if h.path.iter().any(|seg| !seg.selects.is_empty()) => {
+                self.class_struct_element_path(&Self::hier_select_chain(h, e.span))
+            }
             ExprKind::Index { .. } => {
                 let (base, indices) = Self::split_row_selects(e);
-                let mut key = self.expr_assoc_name(&base)?;
                 // §8.9: a static fixed array of structs keeps its elements in
                 // the class-qualified store (`C::sarr[k].<m>`), which a bare
                 // `sarr[k]` in a method names too.
-                if Self::class_storage_owner(&key).is_none() && !key.contains("::") {
-                    return None;
-                }
+                let is_struct_collection = |sim: &Self, key: &str| {
+                    Self::class_storage_owner(key).is_some()
+                        || key.contains("::")
+                        || (sim.is_associative_array(key)
+                            && sim.queue_elem_struct_cow(key).is_some())
+                };
+                let mut key = self
+                    .expr_assoc_name(&base)
+                    .filter(|key| is_struct_collection(self, key))
+                    .or_else(|| match &base.kind {
+                        ExprKind::Ident(h)
+                            if h.path.iter().all(|part| part.selects.is_empty()) =>
+                        {
+                            self.flat_member_name(&base)
+                                .filter(|key| is_struct_collection(self, key))
+                        }
+                        _ if Self::cond_expr_is_effect_free(&base, false) => {
+                            self.class_struct_element_path(&base).filter(|key| {
+                                self.struct_member_path_decl(key).is_some()
+                                    || is_struct_collection(self, key)
+                            })
+                        }
+                        _ => None,
+                    })?;
                 for index in &indices {
-                    let value = if Self::expr_contains_dollar(index) {
-                        self.eval_index_of_queue(&key, index)
+                    let index = if self.is_associative_array(&key)
+                        || self.assoc_struct_key_type(&key).is_some()
+                    {
+                        self.eval_assoc_key(&key, index)?.to_canon_string()
                     } else {
-                        self.eval_expr(index)
-                    };
-                    let index = if self.is_associative_array(&key) {
-                        self.assoc_key_str(&key, &value)
-                    } else {
-                        value.to_index()?.to_string()
+                        let value = if Self::expr_contains_dollar(index) {
+                            self.eval_index_of_queue(&key, index)
+                        } else {
+                            self.eval_expr(index)
+                        };
+                        let label = value.to_index()?;
+                        if key.contains("].")
+                            && let Some((_, dims, used)) = self.struct_member_path_decl(&key)
+                            && let Some((l, r)) =
+                                dims.get(used).and_then(|d| self.fixed_dim_bounds(d))
+                            && !(l.min(r)..=l.max(r)).contains(&label)
+                        {
+                            return None;
+                        }
+                        label.to_string()
                     };
                     key.push('[');
                     key.push_str(&index);
@@ -5097,6 +5128,7 @@ impl Simulator {
                     ExprKind::MemberAccess(Box::new(MemberAccessData {
                         expr: Box::new(e),
                         member: seg.name.clone(),
+                        scoped: false,
                     })),
                     span,
                 );
@@ -5783,15 +5815,14 @@ impl Simulator {
     pub(super) fn instance_param_scope(&self, handle: usize) -> HashMap<String, Value> {
         let mut params = self.copy_param_table();
         for (n, v) in self.instance_value_params(handle) {
-            params.entry(n).or_insert(v);
+            params.insert(n, v);
         }
         params
     }
 
     /// `instance_param_scope` borrowed rather than copied, for a lookup on
-    /// every method call (#1276): `values` holds `instance_value_params`
-    /// of the object, and a design parameter of the same name keeps its
-    /// precedence, as there.
+    /// every method call (#1276). The object's class parameters take
+    /// precedence over names in the enclosing design scope.
     pub(super) fn instance_param_env<'a>(
         &'a self,
         values: &'a HashMap<String, Value>,
@@ -5800,8 +5831,8 @@ impl Simulator {
             super::elaborate::ParamEnv::Single(&self.module.parameters)
         } else {
             super::elaborate::ParamEnv::Overlay {
-                base: values,
-                top: &self.module.parameters,
+                base: &self.module.parameters,
+                top: values,
             }
         }
     }
@@ -6134,7 +6165,7 @@ impl Simulator {
         }
     }
 
-    fn expr_has_call_or_side_effect(e: &Expression) -> bool {
+    pub(super) fn expr_has_call_or_side_effect(e: &Expression) -> bool {
         match &e.kind {
             ExprKind::Call(_bx_call5) => true,
             ExprKind::SystemCall(_bx_system_call) => true,
@@ -6950,6 +6981,7 @@ impl Simulator {
             }
             ExprKind::MemberAccess(bx_member_access36) => { let (expr, member) = (&bx_member_access36.expr, &bx_member_access36.member); Some(Expression::new(
                 ExprKind::MemberAccess(Box::new(MemberAccessData {
+                    scoped: bx_member_access36.scoped,
                     expr: Box::new(self.hold_elem_ref_indices(expr)?),
                     member: member.clone(),
                 })),
@@ -7271,10 +7303,29 @@ impl Simulator {
         &mut self,
         element: &Expression,
     ) -> Option<(String, crate::ast::types::StructUnionType)> {
+        // A struct element can itself be a selected member of an outer
+        // associative element, including a fixed array of unpacked structs.
+        if let ExprKind::Index { expr: base, .. } = &element.kind
+            && (matches!(base.kind, ExprKind::MemberAccess(_))
+                || matches!(&base.kind, ExprKind::Ident(h)
+                    if h.path.iter().any(|part| !part.selects.is_empty())))
+            && Self::cond_expr_is_effect_free(element, false)
+            && let Some(key) = self.class_struct_element_path(element)
+            && let Some((dt, dims, used)) = self.struct_member_path_decl(&key)
+            && dims.len() == used
+            && let Some(su) = self.unpacked_struct_of(&dt)
+        {
+            return Some((key, su));
+        }
         // compound key `base[K1][K2]...[Kn]` (assoc key-stringified).
         let key = self.nested_index_name(element)?;
         let scoped = key.split('[').next().unwrap_or("");
-        let (hstr, prop) = scoped.split_once('#')?;
+        let Some((hstr, prop)) = scoped.split_once('#') else {
+            if self.is_associative_array(scoped) {
+                return self.queue_elem_struct(scoped).map(|su| (key, su));
+            }
+            return None;
+        };
         let handle: usize = hstr.parse().ok()?;
         // `class_prop_struct` deliberately refuses COLLECTION (assoc/queue)
         // properties (issue #113: their element leaves go through the
@@ -7491,6 +7542,9 @@ impl Simulator {
             }
             let cd = self.module.classes.get(&cn)?;
             if let Some(dt) = cd.property_types.get(prop).cloned() {
+                if let Some(DataType::Struct(su)) = self.instance_scoped_property_type(cd, prop, inst) {
+                    return Some(su);
+                }
                 if let DataType::Struct(su) = self.resolve_dt(&dt) {
                     return Some(su.clone());
                 }
@@ -7738,7 +7792,7 @@ impl Simulator {
     }
 
     /// Fit `val` to the declared member type `dt` (used by `#1801` and `#1802`).
-    fn fit_value_for_decl_dt(&self, dt: &DataType, leaf: &str, val: &Value) -> Value {
+    pub(super) fn fit_value_for_decl_dt(&self, dt: &DataType, leaf: &str, val: &Value) -> Value {
         let resolved = self.resolve_dt_ref(dt);
         if matches!(
             resolved,
@@ -7840,8 +7894,9 @@ impl Simulator {
                 cur = cd.extends.as_deref();
             }
             found?
-        } else if let Some((cls, prop)) = coll.split_once("::") {
-            let mut cur: Option<&str> = Some(cls);
+        } else if let Some((scope, prop)) = coll.rsplit_once("::") {
+            // §8.25: `Cls#sig::prop` is the store of a specialization.
+            let mut cur: Option<&str> = scope.split('#').next();
             let mut found = None;
             for _ in 0..64 {
                 let cn = cur?;
@@ -7952,94 +8007,36 @@ impl Simulator {
             nested.push(m.name.as_str());
             cur = inner;
         }
-        // Extract `(cls_name, prop_name, index_expr)` for `Box::sr[1]`,
-        // `h.sr[1]`, `this.sr[1]`, or bare `sr[1]` in a class method.
-        let (cls_name, prop_name, index_expr): (String, String, &Expression) = match &cur.kind {
-            ExprKind::Index {
-                expr: arr_expr,
-                index,
-            } => {
-                let (cn, pn) = self.static_fixed_array_owner(arr_expr)?;
-                (cn, pn, index.as_ref())
-            }
-            ExprKind::Ident(h)
-                if h.path.last().is_some_and(|s| s.selects.len() == 1)
-                    && h.path[..h.path.len() - 1]
-                        .iter()
-                        .all(|s| s.selects.is_empty()) =>
-            {
-                let last = h.path.last().unwrap();
-                let ix = &last.selects[0];
-                let pn = last.name.name.clone();
-                let cn = if h.path.len() == 1 {
-                    self.this_stack
-                        .last()
-                        .copied()
-                        .flatten()
-                        .and_then(|hd| {
-                            self.heap
-                                .get(hd)
-                                .and_then(|o| o.as_ref())
-                                .map(|i| i.class_name.to_string())
-                        })
-                        .or_else(|| self.class_context_stack.last().cloned().flatten())?
-                } else if h.path.len() == 2 {
-                    let head = &h.path[0].name.name;
-                    if self.module.classes.contains_key(head) {
-                        head.clone()
-                    } else if head == "this" {
-                        self.this_stack
-                            .last()
-                            .copied()
-                            .flatten()
-                            .and_then(|hd| {
-                                self.heap
-                                    .get(hd)
-                                    .and_then(|o| o.as_ref())
-                                    .map(|i| i.class_name.to_string())
-                            })?
-                    } else {
-                        let hd = self.eval_ident_handle(head).filter(|&x| x != 0)?;
-                        self.heap.get(hd)?.as_ref()?.class_name.to_string()
-                    }
-                } else {
-                    return None;
-                };
-                (cn, pn, ix)
-            }
-            _ => return None,
-        };
-        if cls_name.contains('#') {
+        // `Box::sr[1]`, `h.sr[1]`, `this.sr[1]`, or a bare `sr[1]` in a class
+        // method.
+        let (base, indices) = Self::split_row_selects(cur);
+        let leaf = Self::receiver_prop_name(&base)?;
+        if indices.is_empty()
+            || !self
+                .module
+                .classes
+                .values()
+                .any(|cd| cd.static_fixed_arrays.iter().any(|(n, ..)| n == leaf))
+        {
             return None;
         }
-        // Walk `extends` to find the declaring class of `static_fixed_arrays`.
-        let mut decl_cls: Option<String> = None;
-        let mut dt_opt: Option<DataType> = None;
-        let mut walk_cls: Option<&str> = Some(cls_name.as_str());
-        for _ in 0..64 {
-            let cn = walk_cls?;
-            let cd = self.module.classes.get(cn)?;
-            if cd.static_fixed_arrays.iter().any(|(n, ..)| n == &prop_name) {
-                decl_cls = Some(cn.to_string());
-                dt_opt = cd.property_types.get(&prop_name).cloned();
-                break;
-            }
-            walk_cls = cd.extends.as_deref();
+        let storage = self
+            .expr_assoc_name(&base)
+            .filter(|k| self.is_static_class_array(k))?;
+        let dims = self.static_class_array_dims(&storage)?;
+        if indices.len() != dims.len() {
+            return None;
         }
-        let decl_cls = decl_cls?;
-        let dt = dt_opt?;
+        let dt = self.static_class_array_elem_type(&storage)?;
         let su = self.unpacked_struct_of(&dt)?;
-        let storage = format!("{decl_cls}::{prop_name}");
-        let (lo, hi, _) = self.array_bounds_opt(&storage)?;
-        let iv = self.eval_expr(index_expr);
-        if iv.has_xz() {
-            return None;
+        let mut elem_key = storage;
+        for (index, &(l, r)) in indices.iter().zip(&dims) {
+            let i = self
+                .eval_expr(index)
+                .to_index()
+                .filter(|i| (l.min(r)..=l.max(r)).contains(i))?;
+            elem_key = Self::name_with_index(&elem_key, i);
         }
-        let idx = iv.to_i64()?;
-        if idx < lo.min(hi) || idx > lo.max(hi) {
-            return None;
-        }
-        let elem_key = format!("{storage}[{idx}]");
         let mut suffix = String::new();
         for m in nested.iter().rev() {
             suffix.push('.');
@@ -8074,80 +8071,5 @@ impl Simulator {
             return None;
         }
         Some(v)
-    }
-
-    fn static_fixed_array_owner(&self, arr_expr: &Expression) -> Option<(String, String)> {
-        let leaf = match &arr_expr.kind {
-            ExprKind::Ident(h) => h.path.last().map(|s| s.name.name.as_str()),
-            ExprKind::MemberAccess(bx_member_access40) => { let m = &bx_member_access40.member; Some(m.name.as_str()) },
-            _ => None,
-        }?;
-        if !self.module.classes.values().any(|cd| {
-            cd.static_fixed_arrays
-                .iter()
-                .any(|(n, ..)| n == leaf)
-        }) {
-            return None;
-        }
-        match &arr_expr.kind {
-            ExprKind::Ident(h)
-                if h.path.len() == 1 && h.path[0].selects.is_empty() =>
-            {
-                let cn = self
-                    .this_stack
-                    .last()
-                    .copied()
-                    .flatten()
-                    .and_then(|hd| {
-                        self.heap
-                            .get(hd)
-                            .and_then(|o| o.as_ref())
-                            .map(|i| i.class_name.to_string())
-                    })
-                    .or_else(|| self.class_context_stack.last().cloned().flatten())?;
-                Some((cn, h.path[0].name.name.clone()))
-            }
-            ExprKind::Ident(h)
-                if h.path.len() == 2 && h.path.iter().all(|s| s.selects.is_empty()) =>
-            {
-                let head = &h.path[0].name.name;
-                let prop = h.path[1].name.name.clone();
-                if self.module.classes.contains_key(head) {
-                    Some((head.clone(), prop))
-                } else {
-                    let hd = self.eval_ident_handle(head).filter(|&x| x != 0)?;
-                    let cn = self.heap.get(hd)?.as_ref()?.class_name.to_string();
-                    Some((cn, prop))
-                }
-            }
-            ExprKind::MemberAccess(bx_member_access41) => {let (recv, member) = (&bx_member_access41.expr, &bx_member_access41.member);
-                let cn = match &recv.kind {
-                    ExprKind::This => self
-                        .this_stack
-                        .last()
-                        .copied()
-                        .flatten()
-                        .and_then(|hd| {
-                            self.heap
-                                .get(hd)
-                                .and_then(|o| o.as_ref())
-                                .map(|i| i.class_name.to_string())
-                        })?,
-                    ExprKind::Ident(rh)
-                        if rh.path.len() == 1
-                            && rh.path[0].selects.is_empty()
-                            && self.module.classes.contains_key(&rh.path[0].name.name) =>
-                    {
-                        rh.path[0].name.name.clone()
-                    }
-                    _ => {
-                        let hd = self.eval_handle_expr(recv).filter(|&x| x != 0)?;
-                        self.heap.get(hd)?.as_ref()?.class_name.to_string()
-                    }
-                };
-                Some((cn, member.name.clone()))
-            }
-            _ => None,
-        }
     }
 }

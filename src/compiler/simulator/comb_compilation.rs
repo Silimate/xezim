@@ -843,7 +843,6 @@ impl Simulator {
             || ca.delay_off().is_some()
             || ca.delay_exprs().is_some()
             || ca.gate_delay_fall().is_some()
-            || ca.rhs_parent_scoped
         {
             return None;
         }
@@ -903,6 +902,7 @@ impl Simulator {
         bool,
         Option<Arc<str>>,
         HashSet<String>,
+        bool,
     )> {
         let (ca0, _, base_name, _) = run.first()?;
         let mut cur = &ca0.rhs;
@@ -925,7 +925,15 @@ impl Simulator {
         for &(_, id, _, _) in run {
             writes.insert(self.name_for_id(id).to_string());
         }
-        let scope_hint = if self.signal_name_to_id.contains_key(base_name.as_str()) {
+        // §6.6.7: the nettype pass folds every driver of a user-defined
+        // nettype net into one resolver call per member,
+        // `n.m = res('{d0, d1, ...}).m`, with the actuals named in the scope
+        // that declares the net (`rhs_parent_scoped`). Those names resolve
+        // as written, exactly as the uncoalesced path resolves them.
+        let parent_scoped = ca0.rhs_parent_scoped;
+        let scope_hint = if parent_scoped {
+            None
+        } else if self.signal_name_to_id.contains_key(base_name.as_str()) {
             base_name
                 .rsplit_once('.')
                 .map(|(sc, _)| sc.to_string())
@@ -1002,7 +1010,28 @@ impl Simulator {
         };
 
         let item = match item {
+            // §6.6.7: a compiled (so pure) resolver whose members each depend
+            // only on the same member of the drivers is better left one
+            // assign per member, each pruned to its own inputs
+            // (`udn_fieldwise`): a write to one driver member then re-runs
+            // one member's sum, not the whole resolver.
+            Some(CombItem::CompiledContAssign { ref compiled })
+                if parent_scoped
+                    && std::env::var_os("XEZIM_NO_UDN_FIELDWISE").is_none()
+                    && super::udn_fieldwise::store_slices(&compiled.instructions).is_some_and(
+                        |s| s.len() == run.len() && super::udn_fieldwise::disjoint(&s),
+                    ) =>
+            {
+                for &(_, id, _, _) in run {
+                    self.udn_fieldwise_leaves.insert(id);
+                }
+                return None;
+            }
             Some(compiled) => compiled,
+            // A resolver the compiled form declined (an impure one among
+            // them) keeps one assign per member, so it is called as often
+            // as it was before members were coalesced.
+            None if parent_scoped => return None,
             None => {
                 // Interpreted single-eval fallback: evaluate `f(args)` ONCE in
                 // `CombItem::ContAssign` via `spread_into_unpacked_struct`,
@@ -1058,6 +1087,7 @@ impl Simulator {
             ca_time0_effects,
             origin_scope,
             frame_local_reads,
+            parent_scoped,
         ))
     }
 
@@ -1126,7 +1156,7 @@ impl Simulator {
         Some(Self::flat_name_ident(name, expr.span))
     }
 
-    fn selected_path_storage(&self, expr: &Expression, modport: bool) -> Option<String> {
+    fn constant_path_spelling(&self, expr: &Expression) -> Option<(String, bool)> {
         fn append(
             e: &Expression,
             module: &ElaboratedModule,
@@ -1180,6 +1210,61 @@ impl Simulator {
         let mut path = String::new();
         let mut selected = false;
         append(expr, &self.module, &mut path, &mut selected)?;
+        Some((path, selected))
+    }
+
+    /// §20.7, §23.6: resolve storage named through a selected generate or
+    /// instance scope. An array root may have no scalar signal ID.
+    pub(super) fn query_hier_storage(&self, expr: &Expression) -> Option<String> {
+        match &expr.kind {
+            ExprKind::MemberAccess(_) => {}
+            ExprKind::Ident(h) if h.path.len() > 1
+                && h.path.last().is_some_and(|seg| seg.selects.is_empty()) => {}
+            _ => return None,
+        }
+        let (path, selected) = self.constant_path_spelling(expr)?;
+        if !selected {
+            return None;
+        }
+        let declared = |key: &str| {
+            self.has_fixed_array_dims(key)
+                || self.coll_shape_of(key).is_some()
+                || self.has_dynamic_array(key)
+                || self.has_queue_var(key)
+                || self.module.packed_full_dims.contains_key(key)
+                || self.signal_name_to_id.contains_key(key)
+        };
+        let rooted = path.strip_prefix("$root.");
+        let raw = rooted.unwrap_or(&path);
+        if rooted.is_none()
+            && let Some(first) = raw.split(['.', '[']).next()
+            && (self.method_local_shadows(first)
+                || self.dyn_name_lookup(first).is_some()
+                || self.module.var_decl_types.contains_key(first)
+                || self.hint_scoped(first).is_some_and(|key| {
+                    self.module.var_decl_types.contains_key(&key)
+                }))
+        {
+            return None;
+        }
+        if rooted.is_none()
+            && let Some(scope) = self.name_resolve_hint.borrow().as_deref()
+            && !scope.is_empty()
+        {
+            let scoped = format!("{scope}.{raw}");
+            if declared(&scoped) {
+                return Some(scoped);
+            }
+        }
+        if declared(raw) {
+            return Some(raw.to_owned());
+        }
+        let relative = raw.strip_prefix(&self.module.name)?.strip_prefix('.')?;
+        declared(relative).then(|| relative.to_owned())
+    }
+
+    fn selected_path_storage(&self, expr: &Expression, modport: bool) -> Option<String> {
+        let (path, selected) = self.constant_path_spelling(expr)?;
         if !selected {
             return None;
         }
@@ -1313,6 +1398,7 @@ impl Simulator {
                 path: vec![crate::ast::expr::HierPathSegment {
                     name: crate::ast::Identifier { name: flat, span },
                     selects: Vec::new(),
+                    scoped: false,
                 }],
                 span,
                 cached_signal_id: crate::ast::cache::SignalCache::new(None),
@@ -1542,6 +1628,7 @@ impl Simulator {
         path.push(crate::ast::expr::HierPathSegment {
             name: member.clone(),
             selects: Vec::new(),
+            scoped: false,
         });
         let rooted = path.len() > 1 && path[0].name.name == "$root";
         if rooted {
@@ -1600,6 +1687,7 @@ impl Simulator {
                 path.push(crate::ast::expr::HierPathSegment {
                     name: member.clone(),
                     selects: Vec::new(),
+                    scoped: false,
                 });
                 true
             }
@@ -1943,6 +2031,12 @@ impl Simulator {
             let Some((cls_part, prop)) = base.rsplit_once('.') else {
                 break;
             };
+            let array_member = prop.split('[').next().unwrap_or(prop);
+            if let Some(key) = self.static_fixed_key_in(cls_part, array_member) {
+                // Fixed class arrays have no signal ID for their elements.
+                // Their writes dirty a proxy shared by readers of the array.
+                return Some((key, 1, false));
+            }
             let mut key: Option<String> = None;
             if self.module.classes.contains_key(cls_part) {
                 key = self.static_prop_key(cls_part, prop);
@@ -2438,6 +2532,7 @@ impl Simulator {
                                             span: crate::ast::Span::dummy(),
                                         },
                                         selects: Vec::new(),
+                                        scoped: false,
                                     }],
                                     span: crate::ast::Span::dummy(),
                                     cached_signal_id: crate::ast::cache::SignalCache::new(None),
@@ -2477,6 +2572,7 @@ impl Simulator {
                                 path: vec![crate::ast::expr::HierPathSegment {
                                     name: crate::ast::Identifier { name: leaf, span },
                                     selects: Vec::new(),
+                                    scoped: false,
                                 }],
                                 span,
                                 cached_signal_id: crate::ast::cache::SignalCache::new(None),
@@ -2511,6 +2607,7 @@ impl Simulator {
                             call0 = expr;
                         }
                         if basek == *base0
+                            && ca.rhs_parent_scoped == ca0.rhs_parent_scoped
                             && Self::exprs_structurally_eq(call0, callk)
                             && !pending_run
                                 .iter()
@@ -2569,6 +2666,7 @@ impl Simulator {
                     ca_time0_effects,
                     origin_scope_preset,
                     frame_local_reads,
+                    parent_scoped,
                 )) = coalesced
                 {
                     (
@@ -2580,7 +2678,7 @@ impl Simulator {
                         ca_span,
                         ca_time0_effects,
                         None,
-                        false,
+                        parent_scoped,
                         origin_scope_preset,
                         frame_local_reads,
                     )
@@ -3277,6 +3375,7 @@ impl Simulator {
                     .set_collection_denies(&self.module.dynamic_arrays, &self.module.queue_vars);
                 compiler.set_array_first_id(&self.array_first_id);
                 compiler.set_array_nd_first_id(&self.array_nd_first_id);
+                compiler.set_string_signals(&self.module.string_signals);
                 // Without the function table, `compile_pure_call` cannot even
                 // LOOK UP a callee, so any RHS containing a function call
                 // bailed to the AST interpreter (`Expr_Call`) — dragging the
@@ -3369,9 +3468,23 @@ impl Simulator {
                 let width = self.signal_widths[dst_id];
                 let mut compiler = new_compiler();
                 if compiler.compile_cont_assign(&ca.lhs, &ca.rhs, dst_id, width, 0) {
-                    CombItem::CompiledContAssign {
-                        compiled: compiler.finish(),
+                    let mut compiled = compiler.finish();
+                    // §6.6.7: one member of a field-separable resolver (see
+                    // `try_coalesce_struct_call_run`): keep only the
+                    // instructions feeding this member's store, and depend
+                    // only on the driver members they load.
+                    if self.udn_fieldwise_leaves.contains(&dst_id)
+                        && let Some(slice) =
+                            super::udn_fieldwise::store_slices(&compiled.instructions)
+                                .and_then(|s| s.into_iter().find(|s| s.sig == dst_id))
+                    {
+                        compiled.instructions = slice.insns;
+                        reads.clear();
+                        for id in slice.loads {
+                            reads.insert(self.name_for_id(id).to_string());
+                        }
                     }
+                    CombItem::CompiledContAssign { compiled }
                 } else {
                     if std::env::var("XEZIM_COMPILE_FAIL_STATS").is_ok()
                         && !self.cont_assign_lhs_is_noop(&ca.lhs)
@@ -3444,6 +3557,7 @@ impl Simulator {
                 compiler.set_packed_struct_layouts(&self.packed_struct_layouts);
                 compiler.set_array_first_id(&self.array_first_id);
                 compiler.set_array_nd_first_id(&self.array_nd_first_id);
+                compiler.set_string_signals(&self.module.string_signals);
                 // Same omission as the single-dest site above: without the
                 // function table a concat-LHS decode assign
                 // (`assign {a,b} = ({N{hit}} & f(w)) | ...`) could never
@@ -3772,6 +3886,7 @@ impl Simulator {
                                     span: crate::ast::Span::dummy(),
                                 },
                                 selects: Vec::new(),
+                                scoped: false,
                             })
                             .collect(),
                         span: crate::ast::Span::dummy(),
@@ -4146,6 +4261,7 @@ impl Simulator {
                                     span,
                                 },
                                 selects: Vec::new(),
+                                scoped: false,
                             }],
                             span,
                             cached_signal_id: crate::ast::cache::SignalCache::new(None),
@@ -4823,6 +4939,9 @@ impl Simulator {
                             i,
                             I::StmtFallback(..)
                                 | I::EvalExprFallback(..)
+                                | I::TimeRead(..)
+                                | I::RealMath(..)
+                                | I::NbaAssignDelayedReg(..)
                                 | I::LoadDynElem(..)
                                 | I::QueuePop(..)
                                 | I::StoreDynElem(..)
@@ -6600,6 +6719,9 @@ impl Simulator {
                             | RIns::CovHit(..)
                             | RIns::AssertImm(..)
                             | RIns::EvalExprFallback(..)
+                            | RIns::TimeRead(..)
+                            | RIns::RealMath(..)
+                            | RIns::NbaAssignDelayedReg(..)
                             | RIns::LoadDynElem(..)
                             | RIns::QueuePop(..)
                             | RIns::StoreDynElem(..)

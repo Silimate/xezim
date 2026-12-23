@@ -118,6 +118,10 @@ mod class_spec_caching;
 mod struct_operand_type_probe;
 #[path = "perf/struct_member_read_copies.rs"]
 mod struct_member_read_copies;
+#[path = "perf/release_idle_state.rs"]
+mod release_idle_state;
+#[path = "perf/release_without_overrides.rs"]
+mod release_without_overrides;
 #[path = "perf/instance_packed_member_reads.rs"]
 mod instance_packed_member_reads;
 #[path = "perf/array_elem_dyn_bit_store.rs"]
@@ -160,6 +164,26 @@ mod pkg_call_scope;
 
 #[path = "perf/ascending_select_stores.rs"]
 mod ascending_select_stores;
+#[path = "perf/inlined_name_widths.rs"]
+mod inlined_name_widths;
+#[path = "perf/local_stores_keep_z.rs"]
+mod local_stores_keep_z;
 
+#[path = "perf/hier_array_query_fold.rs"]
+mod hier_array_query_fold;
+
+#[path = "perf/ascending_elem_selects.rs"]
+mod ascending_elem_selects;
+#[path = "perf/type_param_new_compiled.rs"]
+mod type_param_new_compiled;
+#[path = "perf/unpacked_array_copy_compiled.rs"]
+mod unpacked_array_copy_compiled;
+#[path = "perf/two_state_x_const_join.rs"]
+mod two_state_x_const_join;
+#[path = "perf/package_purity.rs"]
+mod package_purity;
+
+#[path = "perf/inside_purity.rs"]
+mod inside_purity;
 #[path = "perf/concat_port_bit_reads.rs"]
 mod concat_port_bit_reads;

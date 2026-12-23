@@ -1528,6 +1528,16 @@ impl Simulator {
         if rev_indices.len() != shape.len() {
             return None;
         }
+        // Sparse rows have no dense array signal to fall back to when
+        // a variable select covers more than 64 elements. Only enumerate
+        // shapes whose rows have already been materialized.
+        let assoc_rows = !module.associative_arrays.is_empty() && {
+            let mut first = name.clone();
+            for &(lo, hi) in &shape {
+                first.push_str(&format!("[{}]", lo.min(hi)));
+            }
+            module.associative_arrays.contains_key(&first)
+        };
         let mut total: u64 = 1;
         let choices: Vec<Vec<i64>> = shape
             .iter()
@@ -1540,7 +1550,7 @@ impl Simulator {
                     Some(_) => Some(Vec::new()),
                     None => {
                         total = total.saturating_mul(lo.abs_diff(hi) + 1);
-                        if total > 64 {
+                        if total > 64 && (!assoc_rows || total > module.associative_arrays.len() as u64) {
                             None
                         } else {
                             Some((lo..=hi).collect())
@@ -2064,13 +2074,19 @@ impl Simulator {
                             }
                         }
                     } else if let Some((lo, hi, _)) = module.arrays.get(&name) {
+                        // §9.2.2.2.1: a fixed array of associative arrays has
+                        // no scalar row signals. Each row has its own proxy,
+                        // dirtied on insertion, replacement and deletion.
+                        let assoc_rows = !module.associative_arrays.is_empty()
+                            && module.associative_arrays.contains_key(&format!("{name}[{lo}]"));
+                        let suffix = if assoc_rows { ".size" } else { "" };
                         if let Some(i) = Self::constant_array_index(index, module) {
                             if (*lo..=*hi).contains(&i) {
-                                reads.insert(format!("{}[{}]", name, i));
+                                reads.insert(format!("{name}[{i}]{suffix}"));
                             }
-                        } else if lo.abs_diff(*hi) < 64 {
+                        } else if assoc_rows || lo.abs_diff(*hi) < 64 {
                             for i in *lo..=*hi {
-                                reads.insert(format!("{}[{}]", name, i));
+                                reads.insert(format!("{name}[{i}]{suffix}"));
                             }
                         } else {
                             note_whole_read(&name);
@@ -2081,7 +2097,10 @@ impl Simulator {
                         reads.insert(name);
                     }
                 } else if let Some(elems) = Self::multi_dim_elem_names(base, index, module) {
-                    for e in elems {
+                    for mut e in elems {
+                        if module.associative_arrays.contains_key(&e) {
+                            e.push_str(".size");
+                        }
                         reads.insert(e);
                     }
                     let mut cur = base.as_ref();
@@ -2307,6 +2326,18 @@ impl Simulator {
                 // life of the run. Measured on Ibex: 9 of 10 permanently
                 // unresolved comb entries were exactly this shape
                 // (`csr_num_e`, `pmp_cfg_t`, `ibex_mubi_t`, ...).
+                if matches!(name.as_str(), "$size" | "$left" | "$right" | "$low" | "$high" | "$increment")
+                    && let Some(array) = args.first().and_then(crate::compiler::scoped_arrays::operand_name)
+                    && (module.dynamic_arrays.contains(&array)
+                        || module.queue_vars.contains(&array)
+                        || module.associative_arrays.contains_key(&array))
+                {
+                    reads.insert(format!("{array}.size"));
+                    for arg in &args[1..] {
+                        Self::collect_expr_reads(arg, module, reads);
+                    }
+                    return;
+                }
                 let skip_first = name == "$__xz_named_cast";
                 for a in args.iter().skip(usize::from(skip_first)) {
                     Self::collect_expr_reads(a, module, reads);
@@ -3048,31 +3079,36 @@ impl Simulator {
         None
     }
 
-    /// Try to evaluate `expr` as a constant non-negative u64 (for bit-select indices).
-    pub(super) fn try_const_u64(expr: &Expression) -> Option<u64> {
-        match &expr.kind {
-            ExprKind::Paren(inner) => Self::try_const_u64(inner),
-            ExprKind::Number(bx_number) if matches!(&**bx_number, NumberLiteral::Integer { .. }) => {let NumberLiteral::Integer {  value, base, ..  } = &**bx_number else { unreachable!() };
-                let r = match base {
-                    NumberBase::Binary => 2,
-                    NumberBase::Octal => 8,
-                    NumberBase::Hex => 16,
-                    NumberBase::Decimal => 10,
-                };
-                let cleaned: String = value.chars().filter(|c| *c != '_').collect();
-                u64::from_str_radix(&cleaned, r).ok()
-            }
-            _ => None,
-        }
+    /// Read an integer literal at its own size and signedness (§5.7.1).
+    fn const_integer_literal(expr: &Expression) -> Option<Value> {
+        let expr = Self::unparen(expr);
+        let ExprKind::Number(number) = &expr.kind else {
+            return None;
+        };
+        matches!(&**number, NumberLiteral::Integer { .. })
+            .then(|| super::elaborate::eval_const_expr_val_env(expr, &HashMap::default()))
     }
 
-    /// Resolve a UDP terminal's constant index under its declared
-    /// SystemVerilog sizing and signedness rules (§11.6.1, §29.8).
-    pub(super) fn fold_const_select_index(
-        &self,
-        expr: &Expression,
-        scope: &str,
-    ) -> Option<Expression> {
+    pub(super) fn try_const_i64(expr: &Expression) -> Option<i64> {
+        Self::const_integer_literal(expr)?.to_index()
+    }
+
+    /// Read a nonnegative literal that fits an unsigned array index.
+    pub(super) fn try_const_u64(expr: &Expression) -> Option<u64> {
+        let value = Self::const_integer_literal(expr)?;
+        if value.is_signed {
+            return u64::try_from(value.to_index()?).ok();
+        }
+        if value.has_xz() || (64..value.width).any(|bit| value.get_bit(bit as usize) == LogicBit::One) {
+            return None;
+        }
+        value.to_u64()
+    }
+
+    /// The value of a constant select index (`v[P - 1]`, `v[64'd1]`), its
+    /// literals and parameters taken at their own width and sign (§11.6.1).
+    /// None when the index is not a constant integral expression.
+    fn const_select_index_value(&self, index: &Expression, scope: &str) -> Option<Value> {
         fn bind(
             sim: &Simulator,
             expr: &Expression,
@@ -3101,25 +3137,31 @@ impl Simulator {
             }
         }
 
-        let ExprKind::Index { expr: base, index } = &Self::unparen(expr).kind else {
-            return None;
-        };
         let mut params = HashMap::default();
         bind(self, index, scope, &mut params)?;
         let value = super::elaborate::eval_const_expr_val_env(index, &params);
-        if value.is_real
-            || (32..value.width).any(|bit| value.get_bit(bit as usize) == LogicBit::One)
-        {
+        (!value.is_real).then_some(value)
+    }
+
+    /// Fold the constant index of a UDP or timing-check terminal to a signed
+    /// 64-bit literal of the label it names, which may be negative (`n[-1]`
+    /// of `wire [3:-4] n`) (§11.6.1, §29.8, §31.3).
+    pub(super) fn fold_const_select_index(
+        &self,
+        expr: &Expression,
+        scope: &str,
+    ) -> Option<Expression> {
+        let ExprKind::Index { expr: base, index } = &Self::unparen(expr).kind else {
             return None;
-        }
-        let index_value = u32::try_from(value.to_index()?).ok()?;
+        };
+        let label = self.const_select_index_value(index, scope)?.to_index()? as u64;
         let lit = Expression::new(
             ExprKind::Number(Box::new(NumberLiteral::Integer {
-                size: Some(32),
-                signed: false,
+                size: Some(64),
+                signed: true,
                 base: NumberBase::Decimal,
-                value: index_value.to_string(),
-                cached_val: crate::ast::cache::LiteralCache::new(Some((index_value.into(), 0, 32))),
+                value: label.to_string(),
+                cached_val: crate::ast::cache::LiteralCache::new(Some((label, 0, 64))),
             })),
             index.span,
         );
@@ -3127,6 +3169,47 @@ impl Simulator {
             ExprKind::Index { expr: base.clone(), index: Box::new(lit) },
             expr.span,
         ))
+    }
+
+    /// A UDP or timing-check terminal as one bit: a 1-bit net, or a bit of a
+    /// vector selected by a constant expression.
+    pub(super) fn resolve_terminal_bit(&self, expr: &Expression) -> Option<BitRef> {
+        match self.fold_const_select_index(expr, "") {
+            Some(folded) => self.try_resolve_bit_ref(&folded, None),
+            None => self.try_resolve_bit_ref(expr, None),
+        }
+    }
+
+    /// §11.5.1: is `expr` a constant bit-select of a packed vector whose
+    /// index is x or a label its range lacks? Such a select reads x.
+    pub(super) fn const_select_names_no_bit(&self, expr: &Expression) -> bool {
+        let ExprKind::Index { expr: base, index } = &Self::unparen(expr).kind else {
+            return false;
+        };
+        let ExprKind::Ident(hier) = &base.kind else {
+            return false;
+        };
+        let name = Self::resolve_hier_name_static(hier, &self.module);
+        let Some(id) = self.resolve_ident_id(hier, None) else {
+            return false;
+        };
+        let elem_w = self.module.packed_signal_elem_widths.get(&name).or_else(|| {
+            self.module.packed_signal_elem_widths.get(self.bare_signal_name(hier, id)?)
+        });
+        !self.has_array_entry(&name)
+            && !self.has_dynamic_array(&name)
+            && !self.has_assoc_entry(&name)
+            && elem_w.is_none_or(|&w| w <= 1)
+            && self.const_select_index_value(index, "").is_some()
+            && self.resolve_terminal_bit(expr).is_none()
+    }
+
+    /// The last segment of `hier`, which names signal `id`, as a key to its
+    /// packed dimensions. None when another signal has that name: `u.bus`
+    /// must not take the dimensions of the top's own `bus` (§23.6).
+    fn bare_signal_name<'a>(&self, hier: &'a HierarchicalIdentifier, id: usize) -> Option<&'a str> {
+        let bare = hier.path.last()?.name.name.as_str();
+        self.signal_name_to_id.get(bare).is_none_or(|&i| i == id).then_some(bare)
     }
 
     /// Try to resolve `expr` to a single-bit reference (sig_id, bit_index).
@@ -3179,24 +3262,18 @@ impl Simulator {
                 // index came out wrong and no output valid ever asserted. Let
                 // these fall through to compile_cont_assign_lhs, which emits a
                 // correct elem_w-wide range read/write.
+                let id = self.resolve_ident_id(hier, scope_hint)?;
+                let bare = self.bare_signal_name(hier, id);
                 let elem_w = self
                     .module
                     .packed_signal_elem_widths
                     .get(&name)
-                    .copied()
-                    .or_else(|| {
-                        hier.path.last().and_then(|s| {
-                            self.module
-                                .packed_signal_elem_widths
-                                .get(s.name.name.as_str())
-                                .copied()
-                        })
-                    });
+                    .or_else(|| self.module.packed_signal_elem_widths.get(bare?))
+                    .copied();
                 if elem_w.map_or(false, |w| w > 1) {
                     return None;
                 }
-                let id = self.resolve_ident_id(hier, scope_hint)?;
-                let bit = Self::try_const_u64(index)?;
+                let bit = Self::try_const_i64(index)?;
                 // §7.4.1: `bit` is a DECLARED index but `BitRef` addresses a
                 // PHYSICAL bit. A descending `logic [3:1] w` keeps declared
                 // bit 1 at offset 0. An ascending `logic [0:N] v` mirrors:
@@ -3213,11 +3290,7 @@ impl Simulator {
                             .as_ref()
                             .and_then(|k| self.module.packed_full_dims.get(k))
                     })
-                    .or_else(|| {
-                        hier.path
-                            .last()
-                            .and_then(|s| self.module.packed_full_dims.get(s.name.name.as_str()))
-                    })
+                    .or_else(|| self.module.packed_full_dims.get(bare?))
                     .and_then(|d| d.first())
                     .copied()
                     .or_else(|| {
@@ -3229,19 +3302,15 @@ impl Simulator {
                                     .as_ref()
                                     .and_then(|k| self.module.ascending_packed.get(k))
                             })
-                            .or_else(|| {
-                                hier.path.last().and_then(|s| {
-                                    self.module.ascending_packed.get(s.name.name.as_str())
-                                })
-                            })
+                            .or_else(|| self.module.ascending_packed.get(bare?))
                             .copied()
                     });
                 let phys = match dim {
-                    Some((l, r)) if l < r => r - bit as i64,
-                    Some((l, r)) => bit as i64 - l.min(r),
-                    None => bit as i64,
+                    Some((l, r)) if l < r => r.checked_sub(bit)?,
+                    Some((l, r)) => bit.checked_sub(l.min(r))?,
+                    None => bit,
                 };
-                if phys >= 0 && (phys as u32) < self.signal_widths[id] {
+                if (0..i64::from(self.signal_widths[id])).contains(&phys) {
                     Some(BitRef {
                         sig_id: id as u32,
                         bit: phys as u32,
@@ -3745,6 +3814,7 @@ impl Simulator {
                             span,
                         },
                         selects: Vec::new(),
+                        scoped: false,
                     }],
                     span,
                     cached_signal_id: crate::ast::cache::SignalCache::new(None),
@@ -4154,16 +4224,24 @@ impl Simulator {
     /// (`ca[1].v`) lives in the object, not in a signal of the handle array,
     /// so it is waited on as a class property and not through a select.
     pub(super) fn event_member_of_class_handle(&self, e: &Expression) -> bool {
-        let ExprKind::MemberAccess(bx_member_access12) = &Self::peel_parens(e).kind else {
-            return false;
-        };let expr = &bx_member_access12.expr;
-        self.get_expr_type_name(expr)
-            .is_some_and(|class| self.module.classes.contains_key(&class))
-    }
-
-    fn event_is_class_scoped_static(&self, e: &Expression) -> bool {
         let e = Self::peel_parens(e);
         match &e.kind {
+            ExprKind::MemberAccess(m) => self.expr_is_class_handle(&m.expr),
+            ExprKind::Ident(h) if h.root.is_none() && h.path.len() >= 2 => {
+                self.expr_is_class_handle(&Expression::new(
+                    ExprKind::Ident(Box::new(hier_prefix(h))),
+                    e.span,
+                ))
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn event_is_class_scoped_static(&self, e: &Expression) -> bool {
+        let e = Self::peel_parens(e);
+        match &e.kind {
+            ExprKind::Index { expr, .. } => self.event_is_class_scoped_static(expr),
+            ExprKind::RangeSelect(r) => self.event_is_class_scoped_static(&r.expr),
             ExprKind::MemberAccess(bx_member_access13) => {let base = &bx_member_access13.expr;
                 if let ExprKind::Ident(h) = &Self::peel_parens(base).kind
                     && h.path.len() == 1
@@ -4202,8 +4280,7 @@ impl Simulator {
             return false;
         }
         let selected = |expr: &Expression| {
-            (Self::event_expr_needs_value_wait(expr) && self.event_member_of_class_handle(expr))
-                || self.event_is_class_scoped_static(expr)
+            self.event_member_of_class_handle(expr) || self.event_is_class_scoped_static(expr)
         };
         match event {
             EventControl::EventExpr(terms) => terms.iter().any(|term| selected(&term.expr)),
@@ -4310,7 +4387,7 @@ impl Simulator {
     pub(super) fn event_const_index(&self, e: &Expression, scope: &str) -> Option<i64> {
         match &e.kind {
             ExprKind::Paren(x) => self.event_const_index(x, scope),
-            ExprKind::Number(_) => Self::try_const_u64(e).and_then(|v| i64::try_from(v).ok()),
+            ExprKind::Number(_) => Self::try_const_i64(e),
             ExprKind::Ident(h) => self
                 .event_param_value(h, scope)
                 .and_then(|v| if v.has_xz() { None } else { v.to_u64() })
@@ -5316,6 +5393,7 @@ impl Simulator {
                     Insn::BlockingAssignRange(d) if d.signal_id as usize == sig_id => true,
                     Insn::BlockingAssignRangeDyn(d) if d.signal_id as usize == sig_id => true,
                     Insn::NbaAssignArrayRead(d) if d.dst_sig as usize == sig_id => true,
+                    Insn::NbaAssignDelayedReg(d) if d.signal_id as usize == sig_id => true,
                     _ => false,
                 }
             });
@@ -5450,6 +5528,7 @@ impl Simulator {
                     Insn::BlockingAssignRange(d) if d.signal_id as usize == sig_id => true,
                     Insn::BlockingAssignRangeDyn(d) if d.signal_id as usize == sig_id => true,
                     Insn::NbaAssignArrayRead(d) if d.dst_sig as usize == sig_id => true,
+                    Insn::NbaAssignDelayedReg(d) if d.signal_id as usize == sig_id => true,
                     _ => false,
                 }
             });
@@ -6501,13 +6580,13 @@ impl Simulator {
 
     /// Resolve a `wait(expr)` condition that `cond_gate_for` declined into a
     /// sorted, deduplicated list of `signal_table` `signal_id`s (plus any
-    /// handle/property `name_bit`s for virtual-interface receivers or hybrid
+    /// handle/property `name_key`s for virtual-interface receivers or hybrid
     /// class-property operands). Returns `None` if any operand cannot be
     /// safely resolved or has side effects, leaving the waiter ungated.
     pub(super) fn cond_signal_gate(
         &mut self,
         cond: &Expression,
-    ) -> Option<(Vec<usize>, Option<Box<[u64]>>)> {
+    ) -> Option<(Vec<usize>, Option<Box<[NameKey]>>)> {
         if !Self::cond_triggered_monotone(cond) {
             return None;
         }
@@ -6546,7 +6625,7 @@ impl Simulator {
         let extra_bits = if extra_names.is_empty() {
             None
         } else {
-            Some(extra_names.iter().map(|n| name_bit(n)).collect())
+            Some(extra_names.iter().map(|n| name_key(n)).collect())
         };
         Some((sig_ids, extra_bits))
     }
@@ -7484,17 +7563,17 @@ impl Simulator {
     /// Can the bulk re-schedule skip this waiter until a write notes one of
     /// the names its condition reads? Only when every operand lives in the
     /// string-keyed stores, whose every mutation notes its name in
-    /// `STORE_WRITE_MASK`: a property or static of the parking process's
+    /// `STORE_WRITES`: a property or static of the parking process's
     /// `this` object, a local of the running method (fork children note
     /// their writes into it on merge), a property reached through such a
     /// handle, or a collection builtin on one of them. Anything else (an RTL
     /// signal, a `ref` formal, a call, a system function) keeps the
-    /// unconditional re-schedule. Returns the `name_bit`s of each of `reads`.
+    /// unconditional re-schedule. Returns the `name_key` of each of `reads`.
     pub(super) fn cond_gate_for(
         &self,
         cond: &Expression,
         reads: &HashSet<String>,
-    ) -> Option<Box<[u64]>> {
+    ) -> Option<Box<[NameKey]>> {
         // The running method's object, or (in a static method) none: then
         // only the class's statics count as its members.
         let handle = self
@@ -7517,7 +7596,7 @@ impl Simulator {
         {
             return None;
         }
-        Some(reads.iter().map(|n| name_bit(n)).collect())
+        Some(reads.iter().map(|n| name_key(n)).collect())
     }
 
     /// `<ev>.triggered` as a whole operand: a two-or-more segment name ending
@@ -7891,6 +7970,7 @@ mod tests {
                     name: name.to_string(),
                     span,
                 },
+                scoped: false,
             })),
             span,
         )

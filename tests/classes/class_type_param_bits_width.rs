@@ -1662,3 +1662,28 @@ fn class_type_param_bits_hidden_class() {
     assert_eq!(t_lines(src), expected);
     assert_eq!(interpreted_t_lines(src), expected);
 }
+
+/// §8.13, §8.25: through a null handle that a base class declares with its own
+/// parameter, a method has the type that `extends` gives. Other simulators stop
+/// at such a call (§8.4).
+#[test]
+fn class_type_param_bits_null_inherited() {
+    let expected = [
+        "T|by value 44 44 44",
+        "T|by type 44 44 44",
+        "T|from outside 44 44",
+    ];
+    let src = include_str!("class_type_param_bits_null_inherited.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+}
+
+/// §23.9: a null local or formal hides a property of a base class with its
+/// name, and so does a local queue. Other simulators stop at a call through a null handle (§8.4).
+#[test]
+fn class_type_param_bits_null_local() {
+    let expected = ["T|local 12 formal 12 property 44", "T|queue 12"];
+    let src = include_str!("class_type_param_bits_null_local.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+}

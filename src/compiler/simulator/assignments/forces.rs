@@ -863,6 +863,9 @@ impl Simulator {
         // select is looked up with its value.
         let fixed = self.force_fixed_selects(lv);
         let lv = fixed.as_ref().unwrap_or(lv);
+        if let Some(sel) = self.force_indexed_member_select(lv) {
+            return Some(sel);
+        }
         if let Some(sel) = self.force_vector_select(lv) {
             return Some(sel);
         }
@@ -1493,6 +1496,67 @@ impl Simulator {
         Some((id, base, lo, width))
     }
 
+    /// IEEE 1800-2023 §10.6.2, §7.4.5: a constant select of a member below an
+    /// element of a packed array member (`force v.m[1].nx[0] = 1`,
+    /// `v.m[1].nx[1][0]`, `v.m[1].s.nx[5-:2]`): the storage's id and base
+    /// expression, as `force_member_range` finds them for the member, and
+    /// the bits the select names in the member's declared type (§7.4.1), as
+    /// a store into it places them. The elaborator records no dimensions for
+    /// such a member, so its labels cannot be read as bits. `None` for any
+    /// other target, and for a select outside the member.
+    fn force_indexed_member_select(
+        &mut self,
+        lv: &Expression,
+    ) -> Option<(usize, Expression, u32, u32)> {
+        let mut member = lv;
+        while let ExprKind::Index { expr, .. } = &member.kind {
+            member = expr;
+        }
+        if let ExprKind::RangeSelect(r) = &member.kind {
+            member = &r.expr;
+            while let ExprKind::Index { expr, .. } = &member.kind {
+                member = expr;
+            }
+        }
+        if std::ptr::eq(member, lv)
+            || !matches!(member.kind, ExprKind::MemberAccess { .. })
+            || !Self::member_chain_indexed(member)
+        {
+            return None;
+        }
+        let key = self.flat_member_name(member)?;
+        if self.module.packed_full_dims.contains_key(&key) {
+            return None;
+        }
+        let (id, base, mlo, mw) = self.force_member_range(member)?;
+        let access = self.declared_packed_access(lv)?;
+        if access.invalid
+            || access.unpacked != 0
+            || access.width == 0
+            || access.static_target.is_some()
+            || access.assoc_target.is_some()
+            || self.signal_name_to_id.get(access.storage.as_str()) != Some(&id)
+            || access.offset < mlo
+            || access.offset.checked_add(access.width)? > mlo + mw
+        {
+            return None;
+        }
+        Some((id, base, access.offset, access.width))
+    }
+
+    /// Whether the member chain `e` passes through an index (`v.m[1].nx`).
+    fn member_chain_indexed(e: &Expression) -> bool {
+        match &e.kind {
+            ExprKind::MemberAccess(m) => match &m.expr.kind {
+                ExprKind::Index { .. } | ExprKind::RangeSelect(_) => true,
+                _ => Self::member_chain_indexed(&m.expr),
+            },
+            ExprKind::Paren(x) => Self::member_chain_indexed(x),
+            ExprKind::Ident(h) => h.path.iter().any(|seg| !seg.selects.is_empty()),
+            _ => false,
+        }
+    }
+
     /// IEEE 1800-2023 §10.6.2: a constant bit- or part-select, labels `a`
     /// and `b`, of a packed-struct member (`force st.x[1] = 1`): the
     /// storage's id, its base expression, and the physical (lo bit, width)
@@ -1513,6 +1577,12 @@ impl Simulator {
         }
         let (id, base, mlo, mw) = self.force_member_range(member)?;
         let key = self.flat_member_name(member)?;
+        // §7.4.5: a member below an element of a packed array member
+        // (`v.m[1].nx`) has no recorded dimensions, and its labels are not
+        // its bits (`force_indexed_member_select` places its selects).
+        if Self::member_chain_indexed(member) && !self.module.packed_full_dims.contains_key(&key) {
+            return None;
+        }
         if self
             .module
             .packed_signal_elem_widths

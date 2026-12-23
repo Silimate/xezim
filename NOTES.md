@@ -16,6 +16,12 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   (§10.6.2, §7.4.5). The force and the release looked for the variable
   among the member chain's prefixes and stopped at the element, so the
   forced value stayed until the driver changed.
+* A `force` of a select of a member below an element of a packed array
+  member (`force v.m[1].nx[0] = 1`, `v.m[i].s.nx[k+:2]`) holds the bits the
+  select names in the member's declared range, and its `release` gives them
+  back (§10.6.2, §7.4.1). The labels were read as bits for a member like
+  `logic [0:3]`, `logic [5:2]` or `logic [1:0][1:0]`, and a select outside
+  that reading was written instead of forced.
 * A `force` of an input port no longer reaches the variable connected to it
   when the force stands in an `initial` block of an instance below the top,
   a program block, or the action block of an assertion or `wait_order`

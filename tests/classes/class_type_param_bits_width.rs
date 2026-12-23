@@ -1263,3 +1263,23 @@ fn class_type_param_bits_module_values() {
     assert_eq!(t_lines(src), expected);
     assert_eq!(interpreted_t_lines(src), expected);
 }
+
+/// §8.23, §8.25: an argument of the class around a nested one that is the
+/// result of a function (`outer #(f())::inner o;`) leaves the widths of that
+/// object's types open, and those of no other declaration. Verilator 5.046
+/// fails on the classes `user` and `passing`; their values are worked out by
+/// hand.
+#[test]
+fn class_type_param_bits_open_outer() {
+    let expected = [
+        "T|open 300 300 300",
+        "T|known 7 63 7 63 63",
+        "T|passed 300 300 44 | 4 12 44 | 300 300 44 | 300",
+        "T|passed 8 44 300 44 | 4 12 44 | 44 300 44 | 44",
+        "T|own 300 300 44 300 300 4",
+        "T|item 63",
+    ];
+    let src = include_str!("class_type_param_bits_open_outer.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+}

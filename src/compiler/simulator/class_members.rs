@@ -2684,9 +2684,15 @@ impl Simulator {
 
     /// Record the `#(...)` arguments in the declared type `dt` of the
     /// class-typed formal `name`, as a local declaration records its own
-    /// (§8.25: they name its specialization).
-    pub(super) fn note_formal_type_args(&mut self, name: &str, dt: &crate::ast::types::DataType) {
-        if let Some(args) = self.written_type_args(dt) {
+    /// (§8.25: they name its specialization). `class` declares the called
+    /// method, which does not run yet; a function of a module has none.
+    pub(super) fn note_formal_type_args(
+        &mut self,
+        class: Option<&str>,
+        name: &str,
+        dt: &crate::ast::types::DataType,
+    ) {
+        if let Some(args) = self.type_args_written_in(class, dt) {
             class_metadata!(self.var_type_args, insert(name.to_string(), args));
         } else if !self.var_type_args.is_empty() {
             class_metadata!(self.var_type_args, remove(name));

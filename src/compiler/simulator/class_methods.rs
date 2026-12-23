@@ -1707,7 +1707,7 @@ impl Simulator {
         let saved_spec = self.seed_callee_spec_from_instance(handle, cname);
         self.this_stack.push(Some(handle));
         self.class_context_stack.push(Some(cname.to_string()));
-        self.register_formal_type_metadata(name, dt, no_unpacked_dims);
+        self.register_formal_type_metadata(Some(cname), name, dt, no_unpacked_dims);
         self.class_context_stack.pop();
         self.this_stack.pop();
         self.restore_spec_pooled(saved_spec);
@@ -3323,7 +3323,11 @@ impl Simulator {
                             frame_types
                                 .0
                                 .insert(port.name.name.clone(), type_name.clone());
-                            self.note_formal_type_args(&port.name.name, &port.data_type);
+                            self.note_formal_type_args(
+                                Some(cname),
+                                &port.name.name,
+                                &port.data_type,
+                            );
                             if self.var_class_types.get(port.name.name.as_str()) != Some(&type_name)
                             {
                                 self.meta_note(&port.name.name);
@@ -3559,7 +3563,7 @@ impl Simulator {
                                 || self.var_type_args.contains_key(rn))
                         {
                             self.meta_note(rn);
-                            self.note_formal_type_args(rn, &f.return_type);
+                            self.note_formal_type_args(Some(cname), rn, &f.return_type);
                         }
                         frame_types.0.insert(rn.to_string(), cn.to_string());
                         if self.var_class_types.get(rn).map(String::as_str) != Some(cn) {

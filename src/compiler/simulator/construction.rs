@@ -3059,12 +3059,22 @@ impl Simulator {
             .map(|cd| cd.property_type_args.get(var).cloned())
     }
 
-    /// The `#(...)` arguments in the declared type `dt`.
+    /// The `#(...)` arguments in the type `dt` that the running method, or the
+    /// module, declares.
     pub(super) fn written_type_args(
         &self,
         dt: &crate::ast::types::DataType,
     ) -> Option<Vec<Expression>> {
-        if let Some(args) = self.scoped_class_type_args(dt) {
+        self.type_args_written_in(self.writing_class(), dt)
+    }
+
+    /// The `#(...)` arguments in the type `dt`, written in `class`.
+    pub(super) fn type_args_written_in(
+        &self,
+        class: Option<&str>,
+        dt: &crate::ast::types::DataType,
+    ) -> Option<Vec<Expression>> {
+        if let Some(args) = self.class_type_args_in(class, dt) {
             return Some(args);
         }
         match dt {

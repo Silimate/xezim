@@ -1747,6 +1747,15 @@ impl Simulator {
         &self,
         data_type: &crate::ast::types::DataType,
     ) -> Option<Vec<Expression>> {
+        self.class_type_args_in(self.writing_class(), data_type)
+    }
+
+    /// `scoped_class_type_args` of a type written in `class`.
+    pub(super) fn class_type_args_in(
+        &self,
+        class: Option<&str>,
+        data_type: &crate::ast::types::DataType,
+    ) -> Option<Vec<Expression>> {
         let crate::ast::types::DataType::TypeReference {
             name, type_args, ..
         } = data_type
@@ -1754,7 +1763,7 @@ impl Simulator {
             return None;
         };
         if !name.scopes.iter().any(|s| !s.type_args.is_empty()) {
-            return self.sibling_class_type_args(self.writing_class()?, data_type);
+            return self.sibling_class_type_args(class?, data_type);
         }
         let own_params = |class: &crate::compiler::elaborate::ElaboratedClass| {
             let inherited = class

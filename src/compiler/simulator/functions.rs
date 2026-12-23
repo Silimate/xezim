@@ -286,6 +286,7 @@ impl Simulator {
                         // the RHS evaluated to a zeroed container instead of the
                         // members. Register the same struct metadata here too.
                         self.register_formal_type_metadata(
+                            None,
                             &port.name.name,
                             &port.data_type,
                             port.dimensions.is_empty(),
@@ -347,7 +348,7 @@ impl Simulator {
                 );
                 // §7.4.1 / §13.5 / §21.2.1.7: every unpacked formal
                 // retains its element type, including packed geometry.
-                self.register_formal_type_metadata(&port.name.name, &port.data_type, false);
+                self.register_formal_type_metadata(None, &port.name.name, &port.data_type, false);
                 if is_out {
                     if !info.1.is_empty() {
                         array_writebacks.push(info);
@@ -404,7 +405,7 @@ impl Simulator {
                 };
                 self.note_event_handle_live();
                 let val = Self::encode_event_handle_value(&canon);
-                self.register_formal_type_metadata(&port.name.name, &port.data_type, true);
+                self.register_formal_type_metadata(None, &port.name.name, &port.data_type, true);
                 locals.insert(port.name.name.clone(), val);
                 continue;
             }
@@ -478,6 +479,7 @@ impl Simulator {
                             let p = &fd.ports[j];
                             let saved = sim.snapshot_formal_metadata(&p.name.name);
                             sim.register_formal_type_metadata(
+                                None,
                                 &p.name.name,
                                 &p.data_type,
                                 p.dimensions.is_empty(),
@@ -524,7 +526,7 @@ impl Simulator {
                         self.var_class_types,
                         insert(port.name.name.clone(), type_name)
                     );
-                    self.note_formal_type_args(&port.name.name, &port.data_type);
+                    self.note_formal_type_args(None, &port.name.name, &port.data_type);
                 } else if self.module.enum_members.contains_key(&type_name)
                     || self.module.typedefs.contains_key(&type_name)
                 {
@@ -573,6 +575,7 @@ impl Simulator {
         for i in scalar_formals {
             let port = &fd.ports[i];
             self.register_formal_type_metadata(
+                None,
                 &port.name.name,
                 &port.data_type,
                 port.dimensions.is_empty(),
@@ -687,7 +690,7 @@ impl Simulator {
         // for the function name and was dropped, while the identical write to a
         // local of that type worked. For an UNPACKED return type the members
         // live in the frame under `<fn>.<member>`, like any other local.
-        self.register_formal_type_metadata(&ret_name, &fd.return_type, true);
+        self.register_formal_type_metadata(None, &ret_name, &fd.return_type, true);
         if let Some(su) = self.unpacked_struct_of(&fd.return_type) {
             for (k, seed) in self.struct_return_leaf_seeds(&ret_name, &su) {
                 locals.insert(k, seed);
@@ -837,7 +840,7 @@ impl Simulator {
                 };
                 if self.module.classes.contains_key(&type_name) {
                     self.record_local_class_type(&port.name.name, &type_name);
-                    self.note_formal_type_args(&port.name.name, &port.data_type);
+                    self.note_formal_type_args(None, &port.name.name, &port.data_type);
                 } else if self.module.enum_members.contains_key(&type_name)
                     || self.module.typedefs.contains_key(&type_name)
                 {
@@ -2425,8 +2428,11 @@ impl Simulator {
         }
     }
 
+    /// The metadata of the formal or return variable `name`, declared `dt`, of
+    /// a method of `class`, or of a subroutine of no class.
     pub(super) fn register_formal_type_metadata(
         &mut self,
+        class: Option<&str>,
         name: &str,
         dt: &DataType,
         no_unpacked_dims: bool,
@@ -2465,7 +2471,7 @@ impl Simulator {
             // typedef maps (`class_of_var` missed them).
             if self.module.classes.contains_key(&type_name) {
                 class_metadata!(self.var_class_types, insert(name.to_string(), type_name));
-                self.note_formal_type_args(name, dt);
+                self.note_formal_type_args(class, name, dt);
             } else if self.module.enum_members.contains_key(&type_name)
                 || self.module.typedefs.contains_key(&type_name)
             {
@@ -3496,6 +3502,7 @@ impl Simulator {
         let default_receiver = method_ctx
             .as_ref()
             .map(|(_, handle, class)| (*handle, class.clone()));
+        let method_class = default_receiver.as_ref().map(|(_, class)| class.as_str());
         let normalized = Self::normalize_call_args(&td.ports, args);
         let supplied = normalized
             .as_ref()
@@ -3680,6 +3687,7 @@ impl Simulator {
             // element selects on it silently read 0.
             if class_widths.is_empty() {
                 self.register_formal_type_metadata(
+                    method_class,
                     &port.name.name,
                     &data_type,
                     port.dimensions.is_empty(),
@@ -3690,6 +3698,7 @@ impl Simulator {
                     default_spec.clone(),
                     |sim| {
                         sim.register_formal_type_metadata(
+                            method_class,
                             &port.name.name,
                             &data_type,
                             port.dimensions.is_empty(),

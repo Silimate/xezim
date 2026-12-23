@@ -3286,7 +3286,7 @@ impl Simulator {
     /// this code can see, hides the class `name` of `name::member` (§23.9).
     /// Inside that class the name is its own.
     fn hides_class(&self, name: &str, member: &str) -> bool {
-        let mut around = self.writing_class();
+        let around = self.writing_class();
         let is_nearer = |cd: &super::elaborate::ElaboratedClass| {
             cd.name == name || cd.properties.contains_key(name)
         };
@@ -3296,7 +3296,7 @@ impl Simulator {
         // A class sees the variables of a module only if it is declared there,
         // and one of a package those that the package has or imports (§26.3).
         let mut scope = around.is_none().then(|| self.running_instance_scope());
-        while let Some(class) = around {
+        for class in around.into_iter().flat_map(|c| self.classes_around(c)) {
             if let Some(pkg) = self.module.class_decl_pkg.get(class) {
                 let vars = &self.module.pkg_var_decls;
                 let has = |pkg: &str| vars.contains_key(&format!("{pkg}::{name}"));
@@ -3312,7 +3312,6 @@ impl Simulator {
             if let Some(cd) = cd.filter(|cd| cd.declaring_module.is_some()) {
                 scope = Some(cd.name.rsplit_once('.').map_or("", |(scope, _)| scope));
             }
-            around = cd.and_then(|cd| cd.enclosing.as_deref());
         }
         // One of the compilation unit goes by its plain name, as those of the
         // top module do: there, only a handle that has the member counts.

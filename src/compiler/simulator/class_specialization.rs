@@ -2268,7 +2268,9 @@ impl Simulator {
                             if let Some(n) =
                                 super::elaborate::const_eval_class_param_i64(e, Some(&ptab))
                             {
-                                return n.to_string();
+                                // One that can be wrong only tells bases apart.
+                                let is_own = self.names_own(&cd.name, e);
+                                return format!("{}{n}", if is_own { "" } else { "<unknown>" });
                             }
                             let text = self.expr_to_spec_fragment(e);
                             text.unwrap_or_else(|| "<unknown>".to_string())
@@ -2387,29 +2389,17 @@ impl Simulator {
         }
         let in_name = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
         let mut out = String::with_capacity(s.len());
-        let mut rest = s;
-        let mut last = None;
         // §5.9: a name in a string literal is text.
-        let mut quoted = false;
-        while let Some(c) = rest.chars().next() {
-            if !quoted
-                && !last.is_some_and(in_name)
-                && let Some(after) = rest.strip_prefix(target)
-                && !after.starts_with(in_name)
-            {
-                out.push_str(replacement);
-                last = target.chars().last();
-                rest = after;
-                continue;
-            }
-            let escaped = quoted && last == Some('\\');
-            if c == '"' && !escaped {
-                quoted = !quoted;
-            }
-            // A second backslash in a row escapes nothing.
-            last = if escaped && c == '\\' { None } else { Some(c) };
-            out.push(c);
-            rest = &rest[c.len_utf8()..];
+        let (mut quoted, mut escaped) = (false, false);
+        for part in s.split_inclusive(|c| !in_name(c)) {
+            let name = part.trim_end_matches(|c| !in_name(c));
+            let end = &part[name.len()..];
+            let is_param = name == target && !quoted;
+            out.push_str(if is_param { replacement } else { name });
+            out.push_str(end);
+            let is_text = escaped && name.is_empty();
+            quoted ^= end == "\"" && !is_text;
+            escaped = quoted && end == "\\" && !is_text;
         }
         out
     }

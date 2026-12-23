@@ -1421,7 +1421,7 @@ impl Simulator {
     /// Whether the function `name` called in the body of `class` is the only
     /// one of the name, and no module instance's, whose body reads that
     /// instance's constants.
-    fn class_site_function(&self, class: &str, name: &str) -> bool {
+    pub(super) fn class_site_function(&self, class: &str, name: &str) -> bool {
         let mut spans = self
             .module
             .functions
@@ -1433,6 +1433,42 @@ impl Simulator {
             && self
                 .class_up(class, |cd| cd.methods.contains_key(name))
                 .is_none()
+    }
+
+    /// Whether the functions that `arg`, written in the class `child`, calls are
+    /// those that `child` means, as are the constants. A constant function is
+    /// found by its last name, and a `localparam` of a class by its plain one.
+    pub(super) fn names_own(&self, child: &str, arg: &Expression) -> bool {
+        let mut names = Vec::new();
+        Self::arg_names(arg, &mut names);
+        let is_local = names.iter().any(|name| {
+            let mut around = self
+                .classes_around(child)
+                .filter_map(|c| self.module.classes.get(c));
+            let class = around.find(|cd| cd.param_defaults.iter().any(|(n, _)| n == name));
+            class.is_some_and(|cd| !cd.param_order.contains(name))
+        });
+        // The text of a class without parameters is read in the class itself.
+        let mut all_own = !is_local || !self.class_is_parameterized(child);
+        Self::walk_operands(arg, &mut |e| {
+            if let ExprKind::Call(call) = &e.kind {
+                let path = Self::flatten_member_path(&call.func).unwrap_or_default();
+                all_own &= match &path[..] {
+                    _ if is_local => false,
+                    [f] => self.class_site_function(child, f),
+                    [scope, _] if self.module.packages.contains(scope) => true,
+                    [_, f] => !self.module.functions.contains_key(f),
+                    _ => false,
+                };
+            }
+        });
+        all_own
+    }
+
+    /// The class `class` and those that it is nested in, from the inner one.
+    pub(super) fn classes_around<'a>(&'a self, class: &'a str) -> impl Iterator<Item = &'a str> {
+        let outer = |c: &&'a str| self.module.classes.get(*c)?.enclosing.as_deref();
+        std::iter::successors(Some(class), outer)
     }
 
     /// The value of the constant `name` in the body of `class` (§23.9): the

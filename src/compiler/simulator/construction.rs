@@ -23,6 +23,7 @@ type PropertyType = (
 );
 
 /// The property that a `new` is assigned to.
+#[derive(Default)]
 struct NewTarget {
     /// The object that has it, 0 for a class.
     owner: usize,
@@ -1390,8 +1391,10 @@ impl Simulator {
         // split would break on commas inside a string literal or a nested
         // call), then evaluate the fragment at `name`'s position.
         let frags = Self::split_spec_args(&sig);
-        // The text has no real value of an `extends`: the object has it.
-        if frags.get(idx).is_some_and(|f| f.trim() == "<unknown>") {
+        // The object has a real value or call of an `extends`. The text has a mark
+        // for it, outside of any string: that of a string parameter can have it too.
+        let mut unquoted = frags.get(idx).map_or("", |f| f).split('"').step_by(2);
+        if unquoted.any(|text| text.contains("<unknown>")) {
             return None;
         }
         // A slot spelled as the parameter's own name is one a named list
@@ -3334,9 +3337,12 @@ impl Simulator {
                 (of, Self::leaf_ident_name(member)?)
             }
         };
-        let mut owner = self.this_stack.last().copied().flatten().unwrap_or(0);
-        let mut scope = None;
-        let class = match of {
+        let this = self.this_stack.last().copied().flatten().unwrap_or(0);
+        let of_class = |class: String, spec: Option<(String, String)>| {
+            let scope = spec.unwrap_or((class, String::new()));
+            (0, scope.0.clone(), Some(scope))
+        };
+        let (owner, class, scope) = match of {
             Some(of) => {
                 let head = match &of.kind {
                     ExprKind::Specialization(_) => Self::leaf_ident_name(of),
@@ -3346,22 +3352,19 @@ impl Simulator {
                     _ => None,
                 };
                 if head.is_some() && head.as_deref() == self.writing_class() {
-                    head?
+                    (this, head?, None)
                 } else if let Some(head) = head {
-                    owner = 0;
                     let spec = self.resolve_typedef_spec(&head);
                     let spec = spec.or_else(|| self.extract_spec_from_string(&head));
-                    scope = spec.or(Some((head, String::new())));
-                    scope.as_ref()?.0.clone()
-                } else if let Some(object) = self.receiver_object(member, of) {
-                    owner = object;
+                    of_class(head, spec)
+                } else if let Some(owner) = self.receiver_object(member, of) {
                     let own = self.heap[owner].as_ref()?.class_name.to_string();
                     // §8.14: a member is the one that the declared class has.
                     let view = self.ref_view_class(of).filter(|c| {
                         let view = self.module.classes.get(c);
                         view.is_some_and(|v| self.class_up(&own, |cd| cd.name == v.name).is_some())
                     });
-                    view.unwrap_or(own)
+                    (owner, view.unwrap_or(own), None)
                 } else {
                     // §8.9: a static property needs no object. The declaration
                     // of the null handle gives the class.
@@ -3380,13 +3383,11 @@ impl Simulator {
                         None => self.declared_class_own_spec(&var, None)?,
                     };
                     self.class_up(&class, |cd| cd.static_properties.contains(&prop))?;
-                    owner = 0;
-                    scope = spec.or(Some((class, String::new())));
-                    scope.as_ref()?.0.clone()
+                    of_class(class, spec)
                 }
             }
             None if self.is_local_name(&prop) => return None,
-            None => self.writing_class()?.to_string(),
+            None => (this, self.writing_class()?.to_string(), None),
         };
         let cd = self.class_up(&class, |cd| cd.properties.contains_key(&prop))?;
         let is_collection = cd.array_properties.contains_key(&prop)
@@ -3409,11 +3410,8 @@ impl Simulator {
     }
 
     /// `a` of `a[i][j]`, and any other expression itself.
-    pub(super) fn collection_of(mut e: &Expression) -> &Expression {
-        while let ExprKind::Index { expr, .. } = &e.kind {
-            e = expr;
-        }
-        e
+    pub(super) fn collection_of(e: &Expression) -> &Expression {
+        Self::select_chain_base(e).unwrap_or(e)
     }
 
     /// The object that `of` names in the target `member`, `of.prop`.
@@ -3512,17 +3510,14 @@ impl Simulator {
         self.push_local_frame(frame);
         self.this_stack.push((owner != 0).then_some(owner));
         let saved = self.current_spec.clone();
-        if let Some(object) = self.heap.get(owner).and_then(|o| o.as_ref()) {
-            let (own, spec) = (object.class_name.to_string(), object.spec().cloned());
-            self.current_spec = spec;
-            self.class_context_stack.push(Some(own));
-        } else if let Some(spec) = &place.scope {
-            self.class_context_stack.push(Some(spec.0.clone()));
-            self.current_spec = Some(spec.clone());
-        } else {
-            self.class_context_stack
-                .push(self.writing_class().map(str::to_string));
-        }
+        let object = self.heap.get(owner).and_then(|o| o.as_ref());
+        let (own, spec) = match (object, &place.scope) {
+            (Some(o), _) => (Some(o.class_name.to_string()), o.spec().cloned()),
+            (None, Some(spec)) => (Some(spec.0.clone()), Some(spec.clone())),
+            (None, None) => (self.writing_class().map(str::to_string), saved.clone()),
+        };
+        self.current_spec = spec;
+        self.class_context_stack.push(own);
         // The arguments of a base class are read as those of the object's.
         let spec = self.object_class_spec(class);
         self.current_spec = Some(spec.unwrap_or_else(|| self.spec_of_class(class)));
@@ -3584,10 +3579,8 @@ impl Simulator {
                 }
                 ExprKind::Ident(h) if h.path.len() == 1 => {
                     let name = &h.path[0].name.name;
-                    let vector = self
-                        .class_typedef_target_chain(decl, name)
-                        .map(|(_, dt)| dt);
-                    if let Some(dt @ DataType::IntegerVector { .. }) = vector {
+                    let target = self.class_typedef_target_chain(decl, name);
+                    if let Some((_, dt @ DataType::IntegerVector { .. })) = target {
                         arg.kind = ExprKind::TypeLiteral(Box::new(dt.clone()));
                         None
                     } else if let Some((base, sig)) = self.resolve_typedef_spec(name) {
@@ -3598,18 +3591,52 @@ impl Simulator {
                 }
                 _ => None,
             };
-            match text {
-                Some(text) => {
-                    let text = self.substitute_spec_params(&text);
-                    arg = self.static_spec_arg_expr(&text, arg.span);
-                }
-                None => {
-                    Self::put_values(&mut arg, &values, is_string_param(class, &param));
-                }
+            if let Some(text) = text {
+                let text = self.substitute_spec_params(&text);
+                arg = self.static_spec_arg_expr(&text, arg.span);
+            } else {
+                Self::put_values(&mut arg, &values, is_string_param(class, &param));
             }
             named.push(Self::named_arg(param, arg));
         }
         self.folded_type_args(&named).unwrap_or(named)
+    }
+
+    /// §8.13, §23.9: the value of `arg`, which `child` writes in its `extends`,
+    /// with the `values` of its parameters. None if it has a name that is not
+    /// surely known there: the code that calls `new` can have another.
+    fn extends_arg_value(
+        &mut self,
+        child: &str,
+        arg: &Expression,
+        mut values: HashMap<String, Value>,
+    ) -> Option<Value> {
+        let mut is_known = true;
+        Self::walk_operands(arg, &mut |e| {
+            is_known &= match &e.kind {
+                ExprKind::Ident(h) => {
+                    let name = h.path[0].name.name.as_str();
+                    let value = self.class_site_const(child, name);
+                    values.extend(value.map(|v| (name.to_string(), v)));
+                    values.contains_key(name) && h.path.len() == 1
+                        || self.module.packages.contains(name)
+                        || self.module.classes.contains_key(name)
+                            && !self.names_param(child, &[name.to_string()], 0)
+                        || self.class_site_function(child, name)
+                }
+                ExprKind::TypeLiteral(dt) => {
+                    matches!(**dt, DataType::IntegerAtom { .. } | DataType::Real { .. })
+                }
+                kind => !matches!(kind, ExprKind::Specialization(_)),
+            };
+        });
+        let mut arg = is_known.then(|| arg.clone())?;
+        Self::put_constants(&mut arg, &values);
+        let place = NewTarget {
+            decl: child.to_string(),
+            ..Default::default()
+        };
+        Some(self.in_declaring_class(&place, |sim| sim.eval_expr(&arg))).filter(|v| !v.has_xz())
     }
 
     /// Value parameters of the running instance, for a specialization
@@ -4669,21 +4696,14 @@ impl Simulator {
             // disagreed with the specialization `$cast` checks.
             let enclosing_params = self.enclosing_value_params();
             let mut leaf_params: HashMap<String, Value> = HashMap::default();
+            let literal = |e: &&Expression| matches!(e.kind, ExprKind::Number(_));
             for (pname, pdefault) in class_def.param_defaults.iter() {
                 // An actual argument belongs to the specialization site's
                 // scope; a default to the class's, where the parameters
                 // before it are visible (§6.20.2, `int B = A*2`).
-                // A real one is no integer.
-                if super::type_width_consts::is_real_param(class_def, pname) {
-                    let literal = |e: &&Expression| matches!(e.kind, ExprKind::Number(_));
-                    let default = pdefault.as_ref().filter(literal);
-                    if let Some(e) = arg_map.get(pname).or(default) {
-                        let v = self.eval_expr(e);
-                        leaf_params.insert(pname.clone(), v);
-                    }
-                    continue;
-                }
+                let is_real = super::type_width_consts::is_real_param(class_def, pname);
                 let v = match (arg_map.get(pname), pdefault) {
+                    _ if is_real => None,
                     (Some(e), _) => {
                         crate::elaborate::const_eval_class_param_i64(e, enclosing_params.as_ref())
                     }
@@ -4694,10 +4714,10 @@ impl Simulator {
                 };
                 if let Some(v) = v {
                     leaf_params.insert(pname.clone(), Self::signed_i64_value(v));
-                } else if let Some(e) = arg_map.get(pname)
+                } else if let Some(e) = arg_map.get(pname).or(pdefault.as_ref().filter(literal))
                     && !class_def.type_param_names.contains(pname)
                 {
-                    // A string, or one of 64 bits, is no `i64`.
+                    // A real, a string, or one of 64 bits, is no `i64`.
                     let v = self.eval_expr(e);
                     if !v.has_xz() {
                         leaf_params.insert(pname.clone(), v);
@@ -4793,6 +4813,7 @@ impl Simulator {
                                 crate::ast::decl::ParamValue::Type(_) => None,
                             })
                         };
+                        // A real is no `i64`; a function can be another of its name.
                         let is_real = super::type_width_consts::is_real_param(parent, pname);
                         let v = expr
                             .filter(|_| !is_real)
@@ -4802,20 +4823,15 @@ impl Simulator {
                             .or_else(|| {
                                 let leaf = (class_name_owned.as_str(), computed_spec.as_ref());
                                 self.extends_bits_arg(leaf, &parent.name, i, frag)
-                            });
-                        // §8.13: a real, a string or the call of a static
-                        // method in the values of the child, if it has them.
-                        let v = v.map(Self::signed_i64_value).or_else(|| {
-                            let mut e = expr?.clone();
-                            Self::put_constants(&mut e, leaf_params);
-                            let mut names = Vec::new();
-                            Self::arg_names(&e, &mut names);
-                            let is_known = !names.iter().any(|n| child.param_order.contains(n));
-                            let v = is_known.then(|| self.eval_expr(&e))?;
-                            (is_real || !v.has_xz()).then_some(v)
+                            })
+                            .map(Self::signed_i64_value);
+                        let is_own = |e| self.names_own(&child.name, e);
+                        let is_sure = v.is_some() && expr.is_none_or(is_own);
+                        let own = expr.filter(|_| !is_sure).and_then(|e| {
+                            self.extends_arg_value(&child.name, e, leaf_params.clone())
                         });
-                        is_open |= v.is_none();
-                        binds.extend(v.map(|v| (pname.clone(), v)));
+                        is_open |= !is_sure && own.is_none();
+                        binds.extend(own.or(v).map(|v| (pname.clone(), v)));
                     }
                 }
                 if !binds.is_empty() {

@@ -178,20 +178,18 @@ impl Simulator {
                 around = classes.get(around.enclosing.as_ref()?)?;
                 continue;
             };
-            let DataType::TypeReference {
-                name: to,
-                type_args,
-                ..
-            } = target
-            else {
-                return None;
-            };
-            if to.has_scope() {
-                return None;
-            }
-            name = &to.name.name;
-            if classes.contains_key(name) {
-                return Some((name.clone(), type_args.clone()));
+            match target {
+                DataType::TypeReference {
+                    name: to,
+                    type_args,
+                    ..
+                } if !to.has_scope() => {
+                    name = &to.name.name;
+                    if classes.contains_key(name) {
+                        return Some((name.clone(), type_args.clone()));
+                    }
+                }
+                _ => return None,
             }
         }
         None
@@ -206,14 +204,12 @@ impl Simulator {
             let alias = self.extends_alias(sub);
             let base = classes.get(alias.as_ref().map_or(sub.extends.as_deref()?, |(b, _)| b))?;
             let outer = &classes.get(base.enclosing.as_deref()?)?.param_order;
-            let mut around = sub.enclosing.as_ref();
-            while around.is_some() && around != base.enclosing.as_ref() {
-                around = classes.get(around?)?.enclosing.as_ref();
-            }
+            let common = base.enclosing.as_deref();
+            let mut around = self.classes_around(sub.enclosing.as_deref()?);
             let passed = !outer.is_empty()
                 && base.param_order.starts_with(outer)
                 && sub.param_order.starts_with(outer);
-            (around.is_some() && passed).then(|| (outer.clone(), alias))
+            (passed && around.any(|c| Some(c) == common)).then(|| (outer.clone(), alias))
         };
         let found = classes.iter();
         let found = found.filter_map(|(n, sub)| Some((n.clone(), outer(sub)?)));
@@ -463,21 +459,18 @@ impl Simulator {
 
     /// Whether one of `names`, written in `class`, is a parameter of the class
     /// or of one it extends, the class itself, or a typedef that names one.
-    fn names_param(&self, class: &str, names: &[String], depth: u32) -> bool {
+    pub(super) fn names_param(&self, class: &str, names: &[String], depth: u32) -> bool {
         names.iter().any(|n| {
             let is_param = self.class_up(class, |cd| cd.param_order.contains(n));
             if n == class || is_param.is_some() {
                 return true;
             }
-            let mut around = Some(class);
-            while let Some(c) = around.filter(|_| depth < 16) {
-                if let Some((c, dt)) = self.class_local_typedef_decl(c, n) {
+            for around in self.classes_around(class).filter(|_| depth < 16) {
+                if let Some((c, dt)) = self.class_local_typedef_decl(around, n) {
                     let mut names = Vec::new();
                     Self::type_names(dt, &mut names);
                     return self.names_param(c, &names, depth + 1);
                 }
-                let cd = self.module.classes.get(c);
-                around = cd.and_then(|cd| cd.enclosing.as_deref());
             }
             false
         })

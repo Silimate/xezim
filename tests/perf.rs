@@ -163,3 +163,6 @@ mod ascending_select_stores;
 
 #[path = "perf/inside_and_package_purity.rs"]
 mod inside_and_package_purity;
+
+#[path = "perf/inlined_name_widths.rs"]
+mod inlined_name_widths;

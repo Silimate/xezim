@@ -6260,7 +6260,8 @@ impl Simulator {
     /// a new count. A net that a process's write in the last rounds reaches
     /// through comb drivers changes again because of that write, as it does
     /// with no delay: it is no loop of its own and goes on. Each time the
-    /// limit is reached otherwise it stops at least one more net.
+    /// limit is reached otherwise it stops at least one more net. The nets a
+    /// saturated slot stops also wait in `late_stale` for the slot's end.
     #[cold]
     fn give_up_late_updates(&mut self, limit: u64) {
         let mut churn = std::mem::take(&mut self.late_churn);
@@ -6292,8 +6293,13 @@ impl Simulator {
             .collect();
         if !cyclic.is_empty() {
             nets = cyclic;
-        } else if self.late_slot_saturated() {
-            self.late_stale.extend(&nets);
+        }
+        if self.late_slot_saturated() {
+            for &id in &nets {
+                if !self.late_stale.contains(&id) {
+                    self.late_stale.push(id);
+                }
+            }
         }
         for id in nets {
             self.late_frozen.insert(id);
@@ -6301,10 +6307,12 @@ impl Simulator {
         }
     }
 
-    /// §4.4.2.2: the nets of a loop through a process, on no cycle of comb
-    /// drivers, that a saturated slot stopped (`late_stale`) run their
-    /// drivers again once a slot, before time moves on. Returns whether
-    /// they did.
+    /// §4.4.2.2: the nets a saturated slot stopped (`late_stale`), which
+    /// changes that reach them no longer start, run their drivers again once
+    /// a slot, in a new count, before time moves on or the run ends. A loop
+    /// that has not ended stops again: one through a process goes on in the
+    /// next slot, and the nets of one on a cycle of comb drivers wait for a
+    /// change that reaches them. Returns whether they ran.
     pub(super) fn catch_up_saturated_late_nets(&mut self) -> bool {
         if self.late_stale.is_empty() || self.late_caught_up == self.time {
             return false;
@@ -6315,9 +6323,16 @@ impl Simulator {
         if nets.is_empty() {
             return false;
         }
+        self.late_rounds = 0;
+        self.late_seen.clear();
+        self.late_churn.clear();
+        self.late_written.clear();
         self.run_late_drivers(&nets);
         self.settle_combinatorial();
         self.drain_late_updates();
+        let mut stale = std::mem::take(&mut self.late_stale);
+        stale.retain(|&id| !self.on_comb_cycle(id));
+        self.late_stale = stale;
         true
     }
 

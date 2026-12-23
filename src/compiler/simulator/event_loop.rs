@@ -3125,6 +3125,12 @@ impl Simulator {
                 && self.deferred_asserts.is_empty()
                 && !start
             {
+                // §4.4.2.2: the nets a saturated slot stopped catch up
+                // before the run ends too.
+                if self.catch_up_saturated_late_nets() {
+                    start = true;
+                    continue;
+                }
                 // The slot still ends: its cbAtEndOfSimTime/cbReadOnlySynch
                 // run, and may schedule more.
                 if self.vpi_cb_mask != 0 && self.vpi_slot_end() {
@@ -3144,6 +3150,10 @@ impl Simulator {
                 && self.deferred_asserts.is_empty()
                 && !start
             {
+                if self.catch_up_saturated_late_nets() {
+                    start = true;
+                    continue;
+                }
                 if self.vpi_cb_mask != 0 && self.vpi_slot_end() {
                     continue;
                 }

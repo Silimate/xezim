@@ -2382,32 +2382,31 @@ impl Simulator {
         if !s.contains(target) || target.is_empty() {
             return s.to_string();
         }
-        let mut out = String::new();
-        let bytes = s.as_bytes();
-        let t_len = target.len();
-        let mut i = 0;
-        while i < bytes.len() {
-            if i + t_len <= bytes.len() && &s[i..i + t_len] == target {
-                let prev_ok = if i == 0 {
-                    true
-                } else {
-                    let b = bytes[i - 1];
-                    !(b.is_ascii_alphanumeric() || b == b'_')
-                };
-                let next_ok = if i + t_len == bytes.len() {
-                    true
-                } else {
-                    let b = bytes[i + t_len];
-                    !(b.is_ascii_alphanumeric() || b == b'_')
-                };
-                if prev_ok && next_ok {
-                    out.push_str(replacement);
-                    i += t_len;
-                    continue;
-                }
+        let in_name = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
+        let mut out = String::with_capacity(s.len());
+        let mut rest = s;
+        let mut last = None;
+        // §5.9: a name in a string literal is text.
+        let mut quoted = false;
+        while let Some(c) = rest.chars().next() {
+            if !quoted
+                && !last.is_some_and(in_name)
+                && let Some(after) = rest.strip_prefix(target)
+                && !after.starts_with(in_name)
+            {
+                out.push_str(replacement);
+                last = target.chars().last();
+                rest = after;
+                continue;
             }
-            out.push(bytes[i] as char);
-            i += 1;
+            let escaped = quoted && last == Some('\\');
+            if c == '"' && !escaped {
+                quoted = !quoted;
+            }
+            // A second backslash in a row escapes nothing.
+            last = if escaped && c == '\\' { None } else { Some(c) };
+            out.push(c);
+            rest = &rest[c.len_utf8()..];
         }
         out
     }

@@ -3267,6 +3267,10 @@ impl Simulator {
                             // `scalar_formal_integral` falls through; still
                             // stamp the resolved signedness so `%p`/`%0d` on a
                             // `T=int` formal renders signed like the reference.
+                            if !val.is_signed && self.call_is_open(handle) {
+                                // The width is the actual's: the sign needs a bit.
+                                val = val.resize(val.width + 1);
+                            }
                             val.is_signed = true;
                         }
                     } else if plan.ports[i].fixed_width.is_some() {

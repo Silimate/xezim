@@ -1183,7 +1183,7 @@ impl Simulator {
     /// `bit signed [7:0]`, a typedef name) is signed.
     pub(super) fn bound_type_is_signed(&self, b: &str) -> bool {
         matches!(b, "byte" | "shortint" | "int" | "longint" | "integer")
-            || b.split_whitespace().nth(1) == Some("signed")
+            || b.split([' ', '[']).nth(1) == Some("signed")
             || self
                 .module
                 .typedef_types

@@ -4680,6 +4680,11 @@ impl Simulator {
                     // scope; the plan's width is this specialization's.
                     (pre.formal_widths.get(i).copied().unwrap_or(pw), Some(signed))
                 } else if self.type_is_signed_concrete(dt) {
+                    if self.names_type_param(dt) {
+                        // An open object's: only the full call widens it.
+                        never(self);
+                        return None;
+                    }
                     (0, Some(true))
                 } else {
                     (0, None)

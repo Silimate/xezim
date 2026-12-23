@@ -1,19 +1,21 @@
 //! §4.4.2.2, §10.3.3: zero-delay loops end at the settle limit. A loop of
 //! zero-delay assignments, or of zero-delay gates or primitives, changes
-//! its nets in every late round of the time slot. Once the rounds that
-//! change a net again reach the settle limit, the run warns as a settle
-//! does, naming the nets still changing and their drivers, stops updating
-//! those on a cycle and goes on: the other nets' updates, those queued
-//! later in the slot included, still commit. The updates that zero-delay
-//! drivers queue count. An update that a process's write queues starts its
-//! net's chain again, as a settle does with no delay, so a loop through a
-//! process (an event or `wait` control, `#0`, a nonblocking assignment, a
-//! `->>` trigger) runs as it does with no delay, up to 100 times the
-//! settle limit of rounds in a slot. Past that every update counts. A
-//! change that reaches a stopped net runs its drivers again, so a write
-//! that ends the loop takes effect, after a restore from a checkpoint too;
-//! past that bound, each net's change does so once in the slot. A chain of
-//! zero-delay hops changes each net once and runs to its end.
+//! its nets in every late round of the time slot. Once a bit has changed
+//! as often as the settle limit, the run warns as a settle does, naming
+//! the nets still changing and their drivers, stops updating those on a
+//! cycle and goes on: the other nets' updates, those queued later in the
+//! slot included, still commit. The changes that zero-delay drivers make
+//! count. An update that a process's write queues starts its net's count
+//! again, as a settle does with no delay, so a loop through a process (an
+//! event or `wait` control, `#0`, a nonblocking assignment, a `->>`
+//! trigger) runs as it does with no delay, up to 100 times the settle
+//! limit of rounds in a slot. Past that every update counts, and the nets
+//! of such a loop run their drivers again before time moves on. A change
+//! that reaches a stopped net runs its own zero-delay drivers again, so a
+//! write that ends the loop takes effect, after a restore from a checkpoint
+//! too; past that bound, each net does so once in the slot. A chain of
+//! zero-delay hops, through the bits of one vector too, changes each bit
+//! once or twice and runs to its end.
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -744,4 +746,239 @@ endmodule
         assert!(wants.contains(&lines), "{name}: {out}");
         assert_loop_warned(&name, &err, &["a"]);
     }
+}
+
+/// A loop through a process that toggles a zero-delay net past the slot's
+/// bound, and a serial loader clocking 200 bytes through one: the nets the
+/// bound stopped run their drivers again before time moves on, so their
+/// copies are right after the slot and the loader goes on after it.
+#[test]
+fn nets_a_saturated_slot_stopped_follow_their_drivers_after_it() {
+    let dir = temp_dir("stale");
+    std::fs::write(
+        dir.join("t.sv"),
+        r#"
+`timescale 1ns/1ns
+module top;
+  bit t = 0, s = 0, sd = 0; wire q, q2, sc; logic [7:0] sh; int bits = 0, got = 0;
+  assign #(0, 0) q = t;
+  assign #(0, 0) q2 = q;
+  assign #(0, 0) sc = s;
+  always @(posedge sc) begin sh = {sh[6:0], sd}; bits++; end
+  task send(input logic [7:0] v);
+    for (int k = 7; k >= 0; k--) begin sd = v[k]; s = 1; @(posedge sc); s = 0; @(negedge sc); end
+  endtask
+  initial begin
+    #1 for (int i = 0; i < 3001; i++) begin t = ~t; #0; #0; end
+    #1 $display("T t=%b q=%b q2=%b", t, q, q2);
+    t = 0;
+    #1 $display("T t=%b q=%b q2=%b", t, q, q2);
+    #7 for (int j = 0; j < 200; j++) begin send(8'(j * 37)); got++; end
+  end
+  initial begin
+    #11 $display("T got=%0d", got);
+    #1 $display("T got=%0d bits=%0d sh=%h", got, bits, sh);
+    $finish;
+  end
+endmodule
+"#,
+    )
+    .expect("write source");
+    let (out, err) = run_in(&dir, "stale", &["--settle-limit", "20"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    let lines = t_lines(&out);
+    assert_eq!(lines.len(), 4, "{out}");
+    assert_eq!(lines[..2], ["T t=1 q=1 q2=1", "T t=0 q=0 q2=0"], "{out}");
+    assert_eq!(lines[3], "T got=200 bits=1600 sh=c3", "{out}");
+    assert!(err.contains("settle limit"), "no warning:\n{err}");
+}
+
+/// A ring of zero-delay nets fed by an element of a large array with a
+/// run-time index stops, and follows the element once it falls.
+#[test]
+fn a_ring_fed_by_an_array_with_a_run_time_index_follows_it() {
+    let (out, err) = run(
+        "array_fed",
+        r#"
+`timescale 1ns/1ns
+module top;
+  logic [7:0] m [0:299]; int idx = 5; wire a, b, c;
+  assign #(0, 0) a = m[idx][0] & ~b;
+  assign #(0, 0) b = a;
+  assign #(0, 0) c = b;
+  initial begin
+    for (int i = 0; i < 300; i++) m[i] = 0;
+    #1 m[5] = 1;
+    #1 m[5] = 0;
+    #1 $display("T a=%b b=%b c=%b", a, b, c);
+    #5 $display("T a=%b b=%b c=%b", a, b, c);
+    $finish;
+  end
+endmodule
+"#,
+    );
+    assert_eq!(t_lines(&out), ["T a=0 b=0 c=0"; 2], "{out}");
+    assert_loop_warned("array_fed", &err, &["a", "b"]);
+}
+
+/// Stopped oscillators that a clock reaches, through a gate and through an
+/// `always_comb`, without changing their inputs stay stopped.
+#[test]
+fn a_stopped_oscillator_stays_stopped_while_its_inputs_hold() {
+    let (out, err) = run(
+        "inputs_hold",
+        r#"
+`timescale 1ns/1ns
+module top;
+  bit e = 0, clk = 0, off = 0; wire g, a, a2; logic sel, other; int n = 0;
+  assign g = clk & off;
+  assign #(0, 0) a = (e | g) & ~a;
+  always_comb begin sel = e; other = clk; end
+  assign #(0, 0) a2 = sel & ~a2;
+  always @(a or a2) n++;
+  initial begin
+    #1 e = 1;
+    #1 $display("T %0d", n > 0);
+    n = 0;
+    repeat (200) #1 clk = ~clk;
+    #1 $display("T n=%0d", n);
+    $finish;
+  end
+endmodule
+"#,
+    );
+    assert_eq!(t_lines(&out), ["T 1", "T n=0"], "{out}");
+    assert_loop_warned("inputs_hold", &err, &["a", "a2"]);
+}
+
+/// A bit that stops oscillating, its input started again: an `always_comb`
+/// writing another bit of the vector does not run again.
+#[test]
+fn a_stopped_bit_runs_only_its_own_zero_delay_driver() {
+    let (out, err) = run(
+        "own_bit",
+        r#"
+`timescale 1ns/1ns
+module top;
+  bit e = 0, z = 0; logic [2:0] v; int nc = 0; wire c;
+  function automatic void hit(); nc++; endfunction
+  assign #(0, 0) v[0] = e & ~v[0];
+  always_comb begin v[1] = z; hit(); end
+  assign v[2] = z;
+  assign #(0, 0) c = v[0];
+  initial begin
+    #1 nc = 0;
+    repeat (10) begin e = 1; #1 e = 0; #1; end
+    $display("T v=%b c=%b nc=%0d", v, c, nc);
+    $finish;
+  end
+endmodule
+"#,
+    );
+    assert_eq!(t_lines(&out), ["T v=000 c=0 nc=0"], "{out}");
+    assert_loop_warned("own_bit", &err, &["v"]);
+}
+
+/// A ripple through 100 bits of one vector and through an adder's carry,
+/// each bit a zero-delay hop, runs to its end past a settle limit of 20,
+/// though a carry bit changes twice; a loop between two bits of a vector
+/// still stops.
+#[test]
+fn a_ripple_through_one_vector_runs_to_its_end() {
+    let dir = temp_dir("ripple");
+    std::fs::write(
+        dir.join("t.sv"),
+        r#"
+`timescale 1ns/1ns
+module top;
+  localparam N = 100;
+  bit c0 = 0; wire [N:0] c; assign c[0] = c0;
+  for (genvar i = 0; i < N; i++) assign #(0, 0) c[i+1] = c[i];
+  logic [N-1:0] x = 0, y = 0; wire [N:0] k; wire [N-1:0] s;
+  assign #(0, 0) k[0] = 1'b1;
+  for (genvar i = 0; i < N; i++) begin
+    assign #(0, 0) s[i] = x[i] ^ y[i] ^ k[i];
+    assign #(0, 0) k[i+1] = (x[i] & y[i]) | (k[i] & (x[i] ^ y[i]));
+  end
+  bit e = 0; wire [3:0] r; int n = 0;
+  assign #(0, 0) r[0] = e & ~r[1];
+  assign #(0, 0) r[1] = r[0];
+  always @(r) n++;
+  initial begin
+    #1 c0 = 1; x = '1;
+    #1 $display("T c=%b%b k=%b s=%0d", c[1], c[N], k[N], s == '0);
+    c0 = 0; e = 1;
+    #1 $display("T c=%b%b loop=%0d", c[1], c[N], n > 0 && n < 200);
+    $finish;
+  end
+endmodule
+"#,
+    )
+    .expect("write source");
+    let (out, err) = run_in(&dir, "ripple", &["--settle-limit", "20"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(t_lines(&out), ["T c=11 k=1 s=1", "T c=00 loop=1"], "{out}");
+    assert_loop_warned("ripple", &err, &["r"]);
+    assert!(
+        !err.contains("         c = ") && !err.contains("         k = "),
+        "{err}"
+    );
+}
+
+/// A write in a task ends a loop through a process past the slot's bound,
+/// and the settle after the write leaves zero-delay drivers for later: the
+/// stopped net still follows it.
+#[test]
+fn a_write_in_a_task_ends_a_loop_past_the_slots_bound() {
+    let (out, err) = run(
+        "task_end",
+        r#"
+`timescale 1ns/1ns
+module top;
+  bit e = 0, t = 0, z = 0; wire a, b; int k = 0;
+  assign #(0, 0) a = e ? ~a ^ (t & z) : 1'b0;
+  assign #(0, 0) b = a;
+  always @(a) #0 begin t = ~t; k++; end
+  task automatic pulse();
+    #1 e = 1;
+    for (int i = 0; i < 4000; i++) begin t = ~t; #0; end
+    e = 0;
+    repeat (3) #0;
+    $strobe("T a=%b b=%b", a, b);
+    #1 $display("T a=%b b=%b", a, b);
+  endtask
+  initial begin pulse(); pulse(); $finish; end
+endmodule
+"#,
+    );
+    assert_eq!(t_lines(&out), ["T a=0 b=0"; 4], "{out}");
+    assert!(err.contains("settle limit"), "no warning:\n{err}");
+}
+
+/// A forced net on a zero-delay loop: the commits the force holds count, so
+/// the loop stops, and the net follows its driver once released.
+#[test]
+fn a_forced_net_on_a_zero_delay_loop_stops() {
+    let (out, err) = run(
+        "forced",
+        r#"
+`timescale 1ns/1ns
+module top;
+  bit e = 0; wire a, b;
+  assign #(0, 0) a = e & ~a;
+  assign #(0, 0) b = a;
+  initial begin
+    #1 e = 1; force a = 1;
+    repeat (3) #0;
+    $display("T a=%b b=%b", a, b);
+    release a;
+    #1 e = 0;
+    #1 $display("T a=%b b=%b", a, b);
+    $finish;
+  end
+endmodule
+"#,
+    );
+    assert_eq!(t_lines(&out), ["T a=1 b=1", "T a=0 b=0"], "{out}");
+    assert_loop_warned("forced", &err, &["a"]);
 }

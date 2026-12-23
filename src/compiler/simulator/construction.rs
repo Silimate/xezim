@@ -3331,8 +3331,14 @@ impl Simulator {
             Some(of) => {
                 let head = match &of.kind {
                     ExprKind::Specialization(_) => Self::leaf_ident_name(of),
+                    // `cfg #(7) cfg;`: a property hides the class of its name.
                     ExprKind::Ident(h) if h.path.len() == 1 => {
-                        Self::leaf_ident_name(of).filter(|n| self.class_scope_head(n))
+                        let class = Self::leaf_ident_name(of).filter(|n| self.class_scope_head(n));
+                        class.filter(|n| {
+                            let running = self.writing_class();
+                            let is_prop = |c| self.class_up(c, |cd| cd.properties.contains_key(n));
+                            running.and_then(is_prop).is_none()
+                        })
                     }
                     _ => None,
                 };

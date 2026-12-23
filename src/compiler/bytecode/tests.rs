@@ -55,6 +55,68 @@ fn function_scope_index_matches_suffix_guard_and_resets_with_table() {
     assert!(compiler.callee_ext_reads_ok("calc"));
 }
 
+/// §26.3: the design's package-subroutine index answers as the table walks
+/// it replaces, also for a body two packages hold (an `export` registers it
+/// again), and a compiler given another table walks that table instead.
+#[test]
+fn pkg_subr_index_matches_table_walks() {
+    let (_, module) = xezim_core::parse_and_elaborate_multi(
+        &["package pa; function int f(int x); return x; endfunction \
+           function int g(int x); return x + 1; endfunction endpackage \
+           package pb; function int f(int x); return x + 2; endfunction endpackage \
+           module top; endmodule"
+            .into()],
+        Some("top"),
+        &[],
+        &[],
+        &[],
+    )
+    .expect("elaborate packages");
+    let mut functions = module.functions.clone();
+    let g = functions.get("pa::g").expect("pa::g").clone();
+    functions.insert("pc::g".to_string(), g.clone());
+    functions.insert("g".to_string(), g.clone());
+    let tasks: HashMap<String, TaskDeclaration> = HashMap::default();
+    let index = std::sync::Arc::new(PkgSubrIndex::new(&functions, &tasks));
+    let signals = NameMap::default();
+    let arrays = HashMap::default();
+    let widths = HashMap::default();
+    let mut walk = BytecodeCompiler::new(&signals, &[], &[], &arrays, &widths);
+    walk.set_functions(&functions);
+    walk.set_tasks(&tasks);
+    let mut indexed = BytecodeCompiler::new(&signals, &[], &[], &arrays, &widths);
+    indexed.set_functions(&functions);
+    indexed.set_tasks(&tasks);
+    indexed.set_pkg_subr_index(index.clone());
+    assert!(indexed.pkg_subr_index_for(false).is_some());
+    assert!(indexed.pkg_subr_index_for(true).is_some());
+    for fd in functions.values() {
+        let name = &fd.name.name.name;
+        for task in [false, true] {
+            assert_eq!(
+                indexed.subr_pkg_owners(name, fd.span, task),
+                walk.subr_pkg_owners(name, fd.span, task),
+                "{name}"
+            );
+        }
+    }
+    assert_eq!(indexed.subr_pkg_owners("g", g.span, false), ["pa", "pc"]);
+    for bare in ["f", "g", "h", "pa", "::f", ":f"] {
+        assert_eq!(
+            indexed.has_pkg_entry(bare),
+            walk.has_pkg_entry(bare),
+            "{bare}"
+        );
+    }
+    let other = functions.clone();
+    let mut moved = BytecodeCompiler::new(&signals, &[], &[], &arrays, &widths);
+    moved.set_functions(&other);
+    moved.set_tasks(&tasks);
+    moved.set_pkg_subr_index(index);
+    assert!(moved.pkg_subr_index_for(false).is_none());
+    assert_eq!(moved.subr_pkg_owners("g", g.span, false), ["pa", "pc"]);
+}
+
 #[test]
 fn function_scope_index_preserves_method_fact_cache() {
     let (_, module) = xezim_core::parse_and_elaborate_multi(

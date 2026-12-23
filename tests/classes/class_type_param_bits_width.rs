@@ -1566,11 +1566,27 @@ fn class_type_param_bits_null_handle() {
     assert_eq!(interpreted_t_lines(src), expected);
 }
 
-/// §23.9: a property with the name of its class hides the class in
-/// `cfg.two[1] = new`. Verilator 5.046 rejects the declaration.
+/// §23.9: a property, or a variable of a module, a block or the compilation
+/// unit, with the name of its class hides the class in `cfg.two[1] = new`;
+/// `cfg#(8)::shared` still names the class. Verilator 5.046 rejects the
+/// declarations; the values are worked out by hand.
 #[test]
 fn class_type_param_bits_named_like_class() {
-    let expected = ["T|property 3 cut 7 44 | 4 cut 7 44"];
+    let expected = [
+        "T|property 1 cut 104",
+        "T|property 2 cut 104",
+        "T|inherited 4 cut 104",
+        "T|inherited 5 cut 104",
+        "T|unit, class 3 cut 104",
+        "T|unit, module 8 cut 104",
+        "T|null handle 9 cut 104",
+        "T|task 7 cut 104",
+        "T|module 10 cut 104",
+        "T|queue 11 cut 104",
+        "T|class 12 cut 232",
+        "T|block 13 cut 40",
+        "T|submodule 6 cut 488",
+    ];
     let src = include_str!("class_type_param_bits_named_like_class.sv");
     assert_eq!(t_lines(src), expected);
     assert_eq!(interpreted_t_lines(src), expected);

@@ -35,9 +35,10 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   its nets at `--settle-limit`, with the settle-limit warning naming
   them, and the run goes on: the other nets still change, a loop through
   a process (an event or `wait` control, a `#0` wait, a nonblocking
-  assignment or trigger) runs as it does with no delay while it gives
-  its nets new values, and a write that ends a stopped loop takes effect
-  in the same time slot (§4.4.2.2).
+  assignment or trigger) runs as it does with no delay, up to 100 times
+  the settle limit of rounds in a time slot, and a change that reaches a
+  stopped loop's nets runs their drivers again, after a restore from a
+  checkpoint too (§4.4.2.2).
 * A delayed continuous assignment to a 2-state target, element or member
   drops the x and z bits of its value, as the undelayed one does (§6.11.2,
   §10.3.3). It used to keep them.

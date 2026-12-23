@@ -3205,12 +3205,6 @@ impl Simulator {
                 self.drain_deferred_proc_settle();
                 continue;
             }
-            // §4.4.2.2: every region through NBA is empty. The writes held
-            // back from zero-delay nets stopped for good commit, and may add
-            // work to the slot.
-            if next_time > self.time && self.commit_held_late_updates() {
-                continue;
-            }
             // §4.5, §16.4.1: a report matures in the Observed region (or
             // Postponed), which the slot reaches only once every region
             // through Post-NBA is empty. A cbNBASynch or cbReadWriteSynch

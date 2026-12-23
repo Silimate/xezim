@@ -85,6 +85,7 @@ use serde::ser::{SerializeSeq, Serializer};
 // §9.4.3, §7.8: ClassLayout::coll_write_bits (saved with inst_templates).
 // Downstream assertion counts and coverage state accompany upstream's scheduler state.
 // §4.9.1, §10.3.3: CombItem::ContAssign records whether the source gives a delay.
+// §4.4.2.2: Simulator::late_dirty, the nets a zero-delay loop left stopped.
 const MAGIC: &[u8; 8] = b"XZCKPT\x00\x64";
 
 #[derive(Default)]
@@ -1731,6 +1732,7 @@ checkpoint_state!(
     join_waiters,
     killed_pids,
     last_vif_return,
+    late_dirty,
     late_resume_epoch,
     lhs_leaf_width_cache,
     local_coll_rows_live,

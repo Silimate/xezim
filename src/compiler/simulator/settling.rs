@@ -75,6 +75,12 @@ impl Simulator {
         if self.finished {
             return;
         }
+        // §4.4.2.2: a change that reaches nets a zero-delay loop left
+        // stopped runs their drivers again, unless a late round's fan-out
+        // made it.
+        if !self.late_dirty.is_empty() && !self.late_fanout && !self.settling {
+            self.redrive_changed_late_nets();
+        }
         // §9.2.2.2: an entry held for the time-0 start batch does not stay
         // held past time zero, whichever loop moved the time on.
         if !self.comb_time0_held.is_empty() && self.time != 0 {

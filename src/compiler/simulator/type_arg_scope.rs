@@ -223,7 +223,10 @@ impl Simulator {
             let text = |a: &Expression| {
                 let known = self.expr_to_spec_fragment(a);
                 let known = known.or_else(|| query_arg_text(&ParamValue::Expr(a.clone())));
-                known.unwrap_or_else(|| "<unknown>".to_string())
+                known.unwrap_or_else(|| match &a.kind {
+                    ExprKind::NamedArg(arg) => format!(".{}(<unknown>)", arg.name.name),
+                    _ => "<unknown>".to_string(),
+                })
             };
             let args = alias.iter().flat_map(|(_, args)| args);
             let texts: Vec<String> = args.map(text).collect();

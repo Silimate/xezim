@@ -3874,6 +3874,30 @@ impl Simulator {
         Some((name, value.trim()))
     }
 
+    /// Whether the arguments `active` and `own` of `class` name one
+    /// specialization, as far as `own` tells: a type argument of a `new` can
+    /// lose its own `#(...)` there (`box` for `box #(4)`).
+    pub(super) fn same_spec_args(&self, class: &str, active: &str, own: &str) -> bool {
+        if active == own {
+            return true;
+        }
+        let bare = |sig: &str| {
+            let mut out = String::with_capacity(sig.len());
+            let mut depth = 0u32;
+            for c in self.canonicalize_spec_sig(class, sig).chars() {
+                match c {
+                    '#' => {}
+                    '(' => depth += 1,
+                    ')' => depth = depth.saturating_sub(1),
+                    c if depth == 0 && !c.is_whitespace() => out.push(c),
+                    _ => {}
+                }
+            }
+            out
+        };
+        bare(active) == bare(own)
+    }
+
     pub(super) fn canonicalize_spec_sig(&self, class_name: &str, sig: &str) -> String {
         let ctx = self.class_context_stack.last().and_then(|c| c.as_deref());
         let Some(ctx) = ctx else {

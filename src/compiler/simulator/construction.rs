@@ -5579,6 +5579,27 @@ impl Simulator {
         } else {
             self.current_spec.as_ref().or(computed_spec.as_ref())
         };
+        // §8.25: a `res #(byte, 2)` built in a method of `res #(T, N)`, or of
+        // a class that extends it, is no object of the running one.
+        let active_spec = match (active_spec, computed_spec.as_ref()) {
+            (Some((b, sig)), Some(own)) if explicit_args => {
+                let active = if active_targets_leaf || b == c_base {
+                    Some(std::borrow::Cow::Borrowed(sig.as_str()))
+                } else if self.class_extends(b, c_base) {
+                    self.ancestor_spec(b, sig, c_base).map(Into::into)
+                } else {
+                    None
+                };
+                let own_differs =
+                    |a: std::borrow::Cow<str>| !self.same_spec_args(&class_name_owned, &a, &own.1);
+                if active.is_some_and(own_differs) {
+                    Some(own)
+                } else {
+                    active_spec
+                }
+            }
+            _ => active_spec,
+        };
         if let Some((b, sig)) = active_spec {
             if active_targets_leaf || b == c_base {
                 instance.set_spec(Some((c_base.to_string(), sig.clone())));

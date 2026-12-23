@@ -639,6 +639,9 @@ mod outside_top_generate_branch_unchecked;
 #[path = "hierarchy/case_enum_label_instance_scope.rs"]
 mod case_enum_label_instance_scope;
 
+#[path = "hierarchy/array_query_dotted_name.rs"]
+mod array_query_dotted_name;
+
 #[path = "hierarchy/array_query_instance_param_range.rs"]
 mod array_query_instance_param_range;
 

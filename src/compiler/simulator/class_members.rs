@@ -3261,7 +3261,9 @@ impl Simulator {
     }
 
     /// Does `head` name a class (or a typedef of one) rather than a variable,
-    /// as the head of `head::member`?
+    /// as the head of `head::member`? The tree has the same form for
+    /// `head.member`, so a variable that is visible hides a class of its name
+    /// (`cfg #(7) cfg;`, §23.9).
     pub(super) fn class_scope_head(&self, head: &str) -> bool {
         if self
             .local_stack
@@ -3270,11 +3272,24 @@ impl Simulator {
         {
             return false;
         }
-        self.module.classes.contains_key(head)
-            || self
-                .resolve_typeref_class_name_str(head)
-                .is_some_and(|c| self.module.classes.contains_key(&c))
-                && !self.signal_name_to_id.contains_key(head)
+        if self.module.classes.contains_key(head) {
+            return !self.hides_class(head);
+        }
+        self.resolve_typeref_class_name_str(head)
+            .is_some_and(|c| self.module.classes.contains_key(&c))
+            && !self.signal_name_to_id.contains_key(head)
+    }
+
+    /// Whether a property of the running method's class, or a variable of the
+    /// module, package or compilation unit, hides the class `name` (§23.9).
+    /// Inside that class the name is its own, whatever a module declares.
+    fn hides_class(&self, name: &str) -> bool {
+        let running = self.writing_class();
+        let up = |f: &dyn Fn(&super::elaborate::ElaboratedClass) -> bool| {
+            running.is_some_and(|c| self.class_up(c, f).is_some())
+        };
+        up(&|cd| cd.properties.contains_key(name))
+            || !up(&|cd| cd.name == name) && self.is_value_name_in_scope(name)
     }
 
     /// The declared class of a handle VARIABLE `name` (a local, a module

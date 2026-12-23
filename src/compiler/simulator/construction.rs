@@ -3331,14 +3331,8 @@ impl Simulator {
             Some(of) => {
                 let head = match &of.kind {
                     ExprKind::Specialization(_) => Self::leaf_ident_name(of),
-                    // `cfg #(7) cfg;`: a property hides the class of its name.
                     ExprKind::Ident(h) if h.path.len() == 1 => {
-                        let class = Self::leaf_ident_name(of).filter(|n| self.class_scope_head(n));
-                        class.filter(|n| {
-                            let running = self.writing_class();
-                            let is_prop = |c| self.class_up(c, |cd| cd.properties.contains_key(n));
-                            running.and_then(is_prop).is_none()
-                        })
+                        Self::leaf_ident_name(of).filter(|n| self.class_scope_head(n))
                     }
                     _ => None,
                 };
@@ -3352,8 +3346,8 @@ impl Simulator {
                         .insert(spec.unwrap_or((head, String::new())))
                         .0
                         .clone()
-                } else {
-                    owner = self.receiver_object(member, of)?;
+                } else if let Some(object) = self.receiver_object(member, of) {
+                    owner = object;
                     let own = self.heap[owner].as_ref()?.class_name.to_string();
                     // §8.14: a member is the one that the declared class has.
                     let view = self.ref_view_class(of).filter(|c| {
@@ -3361,6 +3355,29 @@ impl Simulator {
                         view.is_some_and(|v| self.class_up(&own, |cd| cd.name == v.name).is_some())
                     });
                     view.unwrap_or(own)
+                } else {
+                    // §8.9: a static property needs no object. The declaration
+                    // of the null handle gives the class.
+                    let var = Self::plain_ident_name(of)?;
+                    // `class_of_var` takes a name for the class, if it is one.
+                    let local = self.local_class_type_of(&var);
+                    let local = local.or_else(|| self.var_class_types.get(&var).cloned());
+                    let is_class = |c: &String| self.module.classes.contains_key(c);
+                    let is_prop = self.this_property_decl(&var).is_some();
+                    let (class, spec) = match local.filter(|c| !is_prop && is_class(c)) {
+                        Some(class) => {
+                            let args = self.declared_type_args(&var, None);
+                            let sig = self.spec_sig_for_args(&class, args.as_deref());
+                            (class.clone(), sig.map(|s| (class, s)))
+                        }
+                        None => self.declared_class_own_spec(&var, None)?,
+                    };
+                    self.class_up(&class, |cd| cd.static_properties.contains(&prop))?;
+                    owner = 0;
+                    scope
+                        .insert(spec.unwrap_or((class, String::new())))
+                        .0
+                        .clone()
                 }
             }
             None => {

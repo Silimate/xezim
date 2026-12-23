@@ -3,35 +3,38 @@
 //! its nets in every late round of the time slot. Once the rounds that
 //! change a net again reach the settle limit, the run warns as a settle
 //! does, naming the nets still changing and their drivers, stops updating
-//! those nets in that slot and goes on: the other nets' updates, those
-//! queued later in the slot included, still commit. The updates that
-//! zero-delay drivers queue count, and a process's write that gives a net
-//! a value it had before in the count. Otherwise an update that a process's
-//! write queues starts its net's chain again, as a settle does with no
-//! delay, so a loop through a process (an event or `wait` control, `#0`, a
-//! nonblocking assignment, a `->>` trigger) runs as it does with no delay
-//! as long as it moves on. A net stopped twice in a slot stays stopped for
-//! the rest of it, so a process that the loop wakes and that writes the
-//! loop's inputs comes to an end, and a write that ends the loop still
-//! takes effect, by the end of the slot at the latest. Once time moves on,
-//! the stopped nets' drivers run again. A chain of zero-delay hops changes
-//! each net once and runs to its end.
-use std::path::PathBuf;
+//! those on a cycle and goes on: the other nets' updates, those queued
+//! later in the slot included, still commit. The updates that zero-delay
+//! drivers queue count. An update that a process's write queues starts its
+//! net's chain again, as a settle does with no delay, so a loop through a
+//! process (an event or `wait` control, `#0`, a nonblocking assignment, a
+//! `->>` trigger) runs as it does with no delay, up to 100 times the
+//! settle limit of rounds in a slot. Past that every update counts. A
+//! change that reaches a stopped net runs its drivers again, so a write
+//! that ends the loop takes effect, after a restore from a checkpoint too;
+//! past that bound, each net's change does so once in the slot. A chain of
+//! zero-delay hops changes each net once and runs to its end.
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// Run `src` in the binary; fails if it does not finish within a minute.
-fn run(name: &str, src: &str) -> (String, String) {
-    let dir: PathBuf =
-        std::env::temp_dir().join(format!("xezim_zd_loop_{}_{name}", std::process::id()));
+/// A fresh directory for the runs of test `name`.
+fn temp_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("xezim_zd_loop_{}_{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("temp directory");
-    let sv = dir.join("t.sv");
-    std::fs::write(&sv, src).expect("write source");
-    let out_path = dir.join("out");
-    let err_path = dir.join("err");
+    dir
+}
+
+/// Run `t.sv` in `dir` with `args`; fails if it does not finish within a
+/// minute.
+fn run_in(dir: &Path, name: &str, args: &[&str]) -> (String, String) {
+    let out_path = dir.join(format!("{name}.out"));
+    let err_path = dir.join(format!("{name}.err"));
     let mut child = Command::new(env!("CARGO_BIN_EXE_xezim"))
-        .args(["--simulate", "--no-cache", "-s", "top"])
-        .arg(&sv)
+        .args(["--simulate", "--no-cache", "-s", "top", "t.sv"])
+        .args(args)
+        .current_dir(dir)
         .stdout(Stdio::from(std::fs::File::create(&out_path).unwrap()))
         .stderr(Stdio::from(std::fs::File::create(&err_path).unwrap()))
         .spawn()
@@ -43,16 +46,24 @@ fn run(name: &str, src: &str) -> (String, String) {
         }
         if start.elapsed() > Duration::from_secs(60) {
             let _ = child.kill();
-            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::remove_dir_all(dir);
             panic!("{name}: the run did not finish");
         }
         std::thread::sleep(Duration::from_millis(20));
     };
     let out = std::fs::read_to_string(&out_path).unwrap_or_default();
     let err = std::fs::read_to_string(&err_path).unwrap_or_default();
-    let _ = std::fs::remove_dir_all(&dir);
     assert!(status.success(), "{name}: {status}\n{out}\n{err}");
     (out, err)
+}
+
+/// Run `src` in the binary; fails if it does not finish within a minute.
+fn run(name: &str, src: &str) -> (String, String) {
+    let dir = temp_dir(name);
+    std::fs::write(dir.join("t.sv"), src).expect("write source");
+    let res = run_in(&dir, name, &[]);
+    let _ = std::fs::remove_dir_all(&dir);
+    res
 }
 
 fn t_lines(out: &str) -> Vec<&str> {
@@ -437,9 +448,9 @@ endmodule
 
 /// Processes that the oscillator wakes write a net the oscillator reads:
 /// after a `#0`, by a nonblocking assignment, or after an event control.
-/// Each write starts the oscillator again. The second time the settle
-/// limit stops it, it stays stopped for the rest of the slot, the writes
-/// moving it no more than `--settle-limit` times, and the run goes on.
+/// Each write starts the oscillator again, until the slot's late rounds
+/// pass 100 times the settle limit: the writes then start it once more at
+/// most, and the run goes on.
 #[test]
 fn an_oscillator_a_process_starts_again_stays_stopped() {
     let event = "initial forever begin @(a); #0; t = ~t; k++; end";
@@ -470,10 +481,11 @@ endmodule
     }
 }
 
-/// A write that ends the oscillation in the slot that stopped it for good
-/// takes effect, by a blocking or a nonblocking assignment, and a
-/// zero-delay copy of the oscillator follows it. So does a ring of two
-/// stopped nets and a copy of the ring, stopped once or for good.
+/// A write that ends the oscillation in the slot that stopped it, after a
+/// process the oscillator wakes has started it again, takes effect, by a
+/// blocking or a nonblocking assignment, and a zero-delay copy of the
+/// oscillator follows it. So does a ring of two stopped nets and a copy of
+/// the ring.
 #[test]
 fn a_write_that_ends_a_stopped_oscillation_takes_effect() {
     let one = |end: &str| {
@@ -542,5 +554,194 @@ endmodule
         let (out, err) = run(name, &src);
         assert_eq!(t_lines(&out), want, "{name}: {out}");
         assert!(err.contains("settle limit"), "{name}: no warning:\n{err}");
+    }
+}
+
+/// A write that ends a stopped ring of two zero-delay nets but leaves the
+/// ring's first net as it is: the second net and a copy of the ring follow
+/// it, by a blocking or a nonblocking assignment, in the slot and after it.
+#[test]
+fn a_write_that_leaves_a_stopped_rings_first_net_as_it_is_ends_the_ring() {
+    for (name, end) in [("ring_low", "e = 0;"), ("ring_low_nba", "e <= 0; @(e);")] {
+        let src = format!(
+            r#"
+`timescale 1ns/1ns
+module top;
+  bit e = 0; wire a, b, d;
+  assign #(0, 0) a = e & ~b;
+  assign #(0, 0) b = a;
+  assign #(0, 0) d = b;
+  initial begin
+    #1 e = 1;
+    repeat (4) #0;
+    {end}
+    repeat (20) #0;
+    $display("T a=%b b=%b d=%b", a, b, d);
+    #1 $display("T a=%b b=%b d=%b", a, b, d);
+    $finish;
+  end
+endmodule
+"#
+        );
+        let (out, err) = run(name, &src);
+        assert_eq!(t_lines(&out), ["T a=0 b=0 d=0"; 2], "{name}: {out}");
+        assert_loop_warned(name, &err, &["a", "b"]);
+    }
+}
+
+/// A serial loader clocks 256 bytes through a zero-delay net in one slot,
+/// and a loop then toggles another zero-delay net 6000 times waiting on
+/// it: both run to their ends in the slot, though the nets' values repeat.
+#[test]
+fn long_loops_through_toggled_zero_delay_nets_run_to_their_ends() {
+    let (out, err) = run(
+        "loader",
+        r#"
+`timescale 1ns/1ns
+module top;
+  bit s = 0, sd = 0, c = 0; wire sc, d; logic [7:0] mem [0:255]; logic [7:0] sh;
+  int bits = 0, n = 0;
+  assign #(0, 0) sc = s;
+  assign #(0, 0) d = c;
+  always @(posedge sc) begin sh = {sh[6:0], sd}; bits++; end
+  task send(input logic [7:0] v);
+    for (int k = 7; k >= 0; k--) begin sd = v[k]; s = 1; @(posedge sc); s = 0; @(negedge sc); end
+  endtask
+  initial begin
+    #1;
+    for (int j = 0; j < 256; j++) begin send(8'(j * 37)); mem[j] = sh; end
+    for (int i = 0; i < 6000; i++) begin c = ~c; @(d); n++; end
+  end
+  initial begin
+    #2 $display("T bits=%0d mem=%h %h n=%0d d=%b", bits, mem[1], mem[255], n, d);
+    $finish;
+  end
+endmodule
+"#,
+    );
+    assert_eq!(t_lines(&out), ["T bits=2048 mem=25 db n=6000 d=0"], "{out}");
+    assert!(!err.contains("settle limit"), "{err}");
+}
+
+/// An oscillator that the process it wakes starts again runs only its own
+/// driver again: an `always_comb` and an `always_latch` reading the
+/// oscillator's inputs run when those change, and only then.
+#[test]
+fn an_oscillator_started_again_runs_only_its_own_driver() {
+    let (out, err) = run(
+        "comb_runs",
+        r#"
+`timescale 1ns/1ns
+module top;
+  bit e = 0, t = 0, z = 0; wire a; int k = 0, nc = 0, nl = 0; logic y, yl;
+  assign #(0, 0) a = e ? ~a ^ (t & z) : 1'b0;
+  always @(a) #0 begin t = ~t; k++; end
+  function automatic void hit(); nc++; endfunction
+  always_comb begin y = e; hit(); end
+  always_latch if (e) begin yl = z; nl++; end
+  initial begin
+    #1 e = 1;
+    #1 $display("T comb=%0d latch=%0d k=%0d", nc, nl, k > 0);
+    e = 0;
+    #1 $display("T comb=%0d latch=%0d a=%b", nc, nl, a);
+    $finish;
+  end
+endmodule
+"#,
+    );
+    assert_eq!(
+        t_lines(&out),
+        ["T comb=2 latch=1 k=1", "T comb=3 latch=1 a=0"],
+        "{out}"
+    );
+    assert_loop_warned("comb_runs", &err, &["a"]);
+}
+
+/// A run restored from a checkpoint saved while a ring of zero-delay nets
+/// is stopped apart from its drivers ends the ring as the run straight
+/// through does, once a write reaches it.
+#[test]
+fn a_restored_run_ends_a_ring_stopped_before_its_checkpoint() {
+    let dir = temp_dir("restore");
+    std::fs::write(
+        dir.join("t.sv"),
+        r#"
+`timescale 1ns/1ns
+module top;
+  bit e = 0; wire a, b, d;
+  assign #(0, 0) a = e & ~b;
+  assign #(0, 0) b = a;
+  assign #(0, 0) d = b;
+  initial begin
+    #3 e = 1;
+    #4 e = 0;
+    #1 $display("T8 a=%b b=%b d=%b", a, b, d);
+    #5 $display("T13 a=%b b=%b d=%b", a, b, d);
+    $finish;
+  end
+endmodule
+"#,
+    )
+    .expect("write source");
+    let want = ["T8 a=0 b=0 d=0", "T13 a=0 b=0 d=0"];
+    for at in ["4ns", "6ns"] {
+        let (out, err) = run_in(&dir, "save", &["--save-at", &format!("{at},ck")]);
+        assert_eq!(t_lines(&out), want, "{at}: {out}");
+        assert_loop_warned("save", &err, &["a", "b"]);
+        let (out, _) = run_in(&dir, "restore", &["--restore", "ck"]);
+        assert_eq!(t_lines(&out), want, "restored at {at}: {out}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A write that ends the oscillation after the slot's late rounds have
+/// passed 100 times the settle limit takes effect at once, though the
+/// loop's own writes no longer start it again. With no such write the loop
+/// stays stopped in the slots after, until a change reaches it.
+#[test]
+fn a_write_after_the_slots_rounds_saturate_takes_effect() {
+    for end in ["c = 0; e = 0;", "c = 1; e = 0;", ""] {
+        let name = format!("late_end_{}", end.len());
+        let dir = temp_dir(&name);
+        std::fs::write(
+            dir.join("t.sv"),
+            format!(
+                r#"
+`timescale 1ns/1ns
+module top;
+  bit c = 0, e = 0, t = 0, z = 0; wire a, b; int n = 0;
+  assign #(0, 0) a = e ? ~a ^ (t & z) : c;
+  assign #(0, 0) b = a;
+  always @(a) #0 t = ~t;
+  always @(a) if ($time > 1) n++;
+  initial #2 z = 0;
+  initial begin
+    #1 e = 1;
+    for (int i = 0; i < 4000; i++) begin t = ~t; #0; end
+    {end}
+    repeat (20) #0;
+    $display("T a=%b b=%b", a, b);
+    #2 $display("T a=%b b=%b n=%0d", a, b, n);
+    $finish;
+  end
+endmodule
+"#
+            ),
+        )
+        .expect("write source");
+        let (out, err) = run_in(&dir, &name, &["--settle-limit", "20"]);
+        let _ = std::fs::remove_dir_all(&dir);
+        let ends: &[char] = match end {
+            "c = 0; e = 0;" => &['0'],
+            "c = 1; e = 0;" => &['1'],
+            _ => &['0', '1'],
+        };
+        let wants: Vec<Vec<String>> = ends
+            .iter()
+            .map(|v| vec![format!("T a={v} b={v}"), format!("T a={v} b={v} n=0")])
+            .collect();
+        let lines: Vec<String> = t_lines(&out).into_iter().map(String::from).collect();
+        assert!(wants.contains(&lines), "{name}: {out}");
+        assert_loop_warned(&name, &err, &["a"]);
     }
 }

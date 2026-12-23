@@ -2719,7 +2719,12 @@ impl Simulator {
                 }
                 let frag = match self.expr_to_spec_fragment(e) {
                     Some(f) => f,
-                    None => self.fold_enclosing_param_expr(e)?,
+                    // `$bits(T)` has text only once `T` is known.
+                    None => self.fold_enclosing_param_expr(e).or_else(|| {
+                        let arg = crate::ast::decl::ParamValue::Expr(e.clone());
+                        let text = super::type_width_consts::query_arg_text(&arg)?;
+                        self.subst_type_param_bits(&text)
+                    })?,
                 };
                 let frag = self.substitute_spec_params(&frag);
                 // Check if frag is a type/value param of the spec base

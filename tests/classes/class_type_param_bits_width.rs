@@ -1447,3 +1447,14 @@ fn class_type_param_bits_open_task_output() {
     assert_eq!(t_lines(src), expected);
     assert_eq!(interpreted_t_lines(src), expected);
 }
+
+/// §8.13, §8.23: `extends` through a typedef of a class nested in the same one,
+/// with its argument by order or by name, keeps the outer argument. Verilator
+/// 5.046 fails on this design; the values are worked out by hand.
+#[test]
+fn class_type_param_bits_extends_typedef() {
+    let expected = ["T|by order 100 4 W=8 K=4", "T|by name 100 4 W=8 K=4"];
+    let src = include_str!("class_type_param_bits_extends_typedef.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+}

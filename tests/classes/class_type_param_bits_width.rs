@@ -1243,3 +1243,23 @@ fn class_type_param_bits_called_method_types() {
     assert_eq!(t_lines(src), expected);
     assert_eq!(interpreted_t_lines(src), expected);
 }
+
+/// §6.20, §8.23, §8.25: the arguments of the class around a nested one
+/// (`outer #(W, S, G)::inner a;`) that name string, real and 64-bit
+/// parameters of a module, or are such literals, keep their values.
+#[test]
+fn class_type_param_bits_module_values() {
+    let expected = [
+        "T|property 8 keeper 0.50 0000000000000003 8",
+        "T|property 8 given -2.25 0000000000000003 8",
+        "T|scoped 5 five 4.50 f000000000000009 8",
+        "T|named 6 five! 0.50 0000000000000003 8",
+        "T|literal -3 text 1.25 0000000000000003 8",
+        "T|computed 6 five? 9.00 0ffffffffffffff6 8",
+        "T|typedef 5 five 4.50 f000000000000009 16",
+        "T|queue 5 five 4.50 f000000000000009 16",
+    ];
+    let src = include_str!("class_type_param_bits_module_values.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+}

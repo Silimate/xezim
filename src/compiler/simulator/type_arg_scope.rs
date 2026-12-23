@@ -424,6 +424,24 @@ impl Simulator {
                 .is_some_and(|c| self.names_param(c, &words(text).collect::<Vec<_>>(), 0))
     }
 
+    /// The names in the declared type of the property `prop` of `cd`.
+    fn prop_type_names(cd: &super::elaborate::ElaboratedClass, prop: &str) -> Vec<String> {
+        let mut names = Vec::from_iter(cd.properties[prop].type_name.as_deref().cloned());
+        let args = cd.property_type_args.get(prop);
+        (args.into_iter().flatten()).for_each(|a| Self::arg_names(a, &mut names));
+        names
+    }
+
+    /// Whether the type of the property `prop` names parameters of a base of
+    /// the running method's class: they do not stand for those of its own.
+    pub(super) fn names_base_params(&self, prop: &str) -> bool {
+        self.writing_class().is_some_and(|class| {
+            let decl = self.class_up(class, |cd| cd.properties.contains_key(prop));
+            decl.filter(|cd| cd.name != class)
+                .is_some_and(|cd| self.names_param(&cd.name, &Self::prop_type_names(cd, prop), 0))
+        })
+    }
+
     /// Whether `target = new`, where the declaration of `target` has the type
     /// `name`, builds an open object: the one that has or runs `target` is
     /// open, and the type names a parameter of the class that declares it.
@@ -451,9 +469,7 @@ impl Simulator {
             }
         } else if let Some(cd) = self.class_up(class, |cd| cd.properties.contains_key(&prop)) {
             decl = &cd.name;
-            names.extend(cd.properties[&prop].type_name.as_deref().cloned());
-            let args = cd.property_type_args.get(&prop);
-            (args.into_iter().flatten()).for_each(|a| Self::arg_names(a, &mut names));
+            names.extend(Self::prop_type_names(cd, &prop));
         }
         owner.map_or_else(|| self.runs_open(), |h| self.is_open_at(h))
             && self.names_param(decl, &names, 0)

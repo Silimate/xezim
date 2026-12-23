@@ -6024,9 +6024,10 @@ impl Simulator {
         let saved = self
             .spec_for_null_receiver(var, decl)
             .map(|s| std::mem::replace(&mut self.current_spec, Some(s)));
-        // No object binds a type here, so none cuts a value.
-        self.has_open_objects = true;
-        let called = Some((self.this_stack.len(), true));
+        // With no object and no known specialization, nothing cuts a value.
+        let is_open = saved.is_none() || var.is_some_and(|v| self.names_base_params(v));
+        self.has_open_objects |= is_open;
+        let called = Some((self.this_stack.len(), is_open));
         let caller = std::mem::replace(&mut self.static_open, called);
         let v = self.exec_method_in_class_hierarchy(0, &target, method_name, args);
         self.static_open = caller;

@@ -234,7 +234,7 @@ impl Simulator {
     /// A statement-coverage marker inserted by `--code-coverage`.
     fn is_cov_marker(s: &Statement) -> bool {
         matches!(&s.kind, StatementKind::Expr(e)
-            if matches!(&e.kind, ExprKind::SystemCall { name, .. } if name == super::COV_HIT_TASK))
+            if matches!(&e.kind, ExprKind::SystemCall(__z) if matches!(&**__z, SystemCallData { name, .. } if name == super::COV_HIT_TASK)))
     }
 
     pub fn exec_statement(&mut self, stmt: &Statement) {
@@ -455,7 +455,7 @@ impl Simulator {
                         _ => None,
                     })
                     .collect();
-                let fv_saved = self.snapshot_loop_vars(&fv_names);
+                let fv_saved = self.open_loop_vars(&fv_names);
                 // An init-declared loop variable is automatic and loop-scoped
                 // (§12.7/§6.21): it always gets its own frame when the
                 // process has none. Probing for same-named outer signals only
@@ -543,19 +543,12 @@ impl Simulator {
                         _ => None,
                     })
                     .collect();
-                static LOOP_LIMIT_ENV: std::sync::OnceLock<Option<u64>> =
-                    std::sync::OnceLock::new();
-                let loop_limit: u64 = (*LOOP_LIMIT_ENV.get_or_init(|| {
-                    std::env::var("XEZIM_LOOP_LIMIT")
-                        .ok()
-                        .and_then(|s| s.parse().ok())
-                }))
-                .unwrap_or(10_000_000);
+                let loop_limit = procedural_loop_limit();
                 let between: Vec<&Expression> = condition.iter().chain(step.iter()).collect();
                 let body_scope = self.loop_scope_open(body, &between, &fv_names);
                 let mut iters: u64 = 0;
                 loop {
-                    if iters > loop_limit || self.finished {
+                    if self.finished {
                         break;
                     }
                     iters += 1;
@@ -568,6 +561,10 @@ impl Simulator {
                         if !self.eval_expr(c).is_true() {
                             break;
                         }
+                    }
+                    if iters > loop_limit {
+                        self.report_loop_limit("for", stmt, loop_limit);
+                        break;
                     }
                     self.break_flag = false;
                     self.continue_flag = false;
@@ -638,18 +635,11 @@ impl Simulator {
                 self.loop_scope_close(body, body_scope);
             }
             StatementKind::While { condition, body } => {
-                static LOOP_LIMIT_ENV: std::sync::OnceLock<Option<u64>> =
-                    std::sync::OnceLock::new();
-                let loop_limit: u64 = (*LOOP_LIMIT_ENV.get_or_init(|| {
-                    std::env::var("XEZIM_LOOP_LIMIT")
-                        .ok()
-                        .and_then(|s| s.parse().ok())
-                }))
-                .unwrap_or(10_000_000);
+                let loop_limit = procedural_loop_limit();
                 let body_scope = self.loop_scope_open(body, &[condition], &[]);
                 let mut i: u64 = 0;
                 loop {
-                    if i > loop_limit || self.finished {
+                    if self.finished {
                         break;
                     }
                     i += 1;
@@ -658,7 +648,12 @@ impl Simulator {
                         break;
                     }
                     self.reset_hint_to_process_scope();
-                    if !self.eval_expr(condition).is_true() {
+                    let go_on = self.eval_expr(condition).is_true();
+                    if go_on && i > loop_limit {
+                        self.report_loop_limit("while", stmt, loop_limit);
+                        break;
+                    }
+                    if !go_on {
                         // §12.7.2: a `continue` on the FINAL iteration reaches
                         // this exit with the flag still set (the `for` arm
                         // clears it after the body; `while` re-tests the
@@ -690,18 +685,16 @@ impl Simulator {
                 self.record_ast_loop_heat(i);
             }
             StatementKind::DoWhile { body, condition } => {
-                static LOOP_LIMIT_ENV: std::sync::OnceLock<Option<u64>> =
-                    std::sync::OnceLock::new();
-                let loop_limit: u64 = (*LOOP_LIMIT_ENV.get_or_init(|| {
-                    std::env::var("XEZIM_LOOP_LIMIT")
-                        .ok()
-                        .and_then(|s| s.parse().ok())
-                }))
-                .unwrap_or(10_000_000);
+                let loop_limit = procedural_loop_limit();
                 let body_scope = self.loop_scope_open(body, &[condition], &[]);
                 let mut i: u64 = 0;
                 loop {
-                    if i > loop_limit || self.finished {
+                    if self.finished {
+                        break;
+                    }
+                    // The condition held at the end of the previous pass.
+                    if i >= loop_limit {
+                        self.report_loop_limit("do-while", stmt, loop_limit);
                         break;
                     }
                     i += 1;
@@ -1469,7 +1462,7 @@ impl Simulator {
                             .last()
                             .copied()
                             .unwrap_or(false)
-                        && matches!(Self::unparen(e).kind, ExprKind::RangeSelect { .. })
+                        && matches!(Self::unparen(e).kind, ExprKind::RangeSelect(_))
                     {
                         if let Some((src, idx, width)) =
                             self.collection_slice_indices(Self::unparen(e))
@@ -1550,7 +1543,7 @@ impl Simulator {
                         && matches!(
                             e.kind,
                             ExprKind::Ident(_)
-                                | ExprKind::MemberAccess { .. }
+                                | ExprKind::MemberAccess(_)
                                 | ExprKind::Index { .. }
                         )
                         && self.root_may_hold_struct(e)
@@ -1647,7 +1640,12 @@ impl Simulator {
                 // (`p2.outer.inner`) resolves to None here and falls through
                 // to `disable_remote_block_of` below (only unwinding the
                 // nested block, leaving p2 alive).
-                if let Some(pid) = self.disable_label_pid(target) {
+                // §23.9: a plain name is the block this process is inside,
+                // before another process's of that label.
+                let own = target.root.is_none()
+                    && target.path.len() == 1
+                    && self.m_scope_stack.iter().any(|n| n == name);
+                if let Some(pid) = self.disable_label_pid(target).filter(|_| !own) {
                     if pid != self.current_pid {
                         self.proc_kill(pid);
                         return;
@@ -1885,9 +1883,9 @@ impl Simulator {
                 if a.is_property {
                     // §16.15 `default disable iff <guard>;` (a marker item
                     // the parser emits in the declaring scope).
-                    if let ExprKind::SystemCall { name, args } = &a.expr.kind
-                        && name == "$sva_default_disable"
-                    {
+                    if let ExprKind::SystemCall(bx_system_call) = &a.expr.kind
+                        && bx_system_call.name == "$sva_default_disable"
+                    {let (_name, args) = (&bx_system_call.name, &bx_system_call.args);
                         if let Some(g) = args.first() {
                             let mut g = g.clone();
                             self.sva_resolve_signals(&mut g);
@@ -1916,7 +1914,7 @@ impl Simulator {
                     // (common `@(clk) <expr>` shape) and stored in
                     // `module.property_decls`.
                     let resolved_expr: Expression = match &a.expr.kind {
-                        ExprKind::Ident(_) | ExprKind::MemberAccess { .. }
+                        ExprKind::Ident(_) | ExprKind::MemberAccess(_)
                             if let Some(name) = self.sva_named_key(&a.expr) =>
                         {
                             if let Some(body) = self.sva_body_with_defaults(&name) {
@@ -1934,7 +1932,7 @@ impl Simulator {
                         // this shape fell through unresolved and the assert
                         // was silently dropped: it never passed, never
                         // failed, and read as always-true.
-                        ExprKind::Call { func, args } => {
+                        ExprKind::Call(bx_call) => {let (func, args) = (&bx_call.func, &bx_call.args);
                             // §26.3: `pkg::p(...)` names that package's
                             // property; any other dotted name its leaf.
                             let pname: Option<String> =
@@ -1979,12 +1977,12 @@ impl Simulator {
                     // into the unclocked (boolean observed-probe) path, which
                     // silently drops a temporal property.
                     let mut clocked: Option<(Vec<EventExpr>, Expression)> = None;
-                    if !matches!(resolved_expr.kind, ExprKind::SvaClocked { .. }) {
+                    if !matches!(resolved_expr.kind, ExprKind::SvaClocked(_)) {
                         clocked = self.sva_lift_embedded_clock(&resolved_expr);
                     }
                     if clocked.is_none() {
                         clocked = match &resolved_expr.kind {
-                            ExprKind::SvaClocked { events, body } => {
+                            ExprKind::SvaClocked(bx_sva_clocked) => {let (events, body) = (&bx_sva_clocked.events, &bx_sva_clocked.body);
                                 let mut events = events.clone();
                                 self.sva_resolve_inferred_events(
                                     &mut events, a.inferred_clock.as_deref(), a.span,
@@ -1998,10 +1996,9 @@ impl Simulator {
                     if let Some((events, body)) = clocked {
                         let span_key = a.span.start as usize;
                         let here = self.running_instance_scope();
-                        let existing = self
-                            .sva_sites
-                            .iter()
-                            .position(|s| s.span_key == span_key && s.dedup_scope == here);
+                        let existing = self.sva_sites.iter().position(|s| {
+                            s.span_key == span_key && s.dedup_scope == here
+                        });
                         let idx = match existing {
                             Some(i) => i,
                             None => {
@@ -2137,8 +2134,8 @@ impl Simulator {
                         && matches!(
                             lvalue.kind,
                             ExprKind::Index { .. }
-                                | ExprKind::RangeSelect { .. }
-                                | ExprKind::MemberAccess { .. }
+                                | ExprKind::RangeSelect(_)
+                                | ExprKind::MemberAccess(_)
                                 | ExprKind::Ident(_)
                         ) {
                         self.force_select_range(lvalue)
@@ -2273,8 +2270,8 @@ impl Simulator {
                         && matches!(
                             lvalue.kind,
                             ExprKind::Index { .. }
-                                | ExprKind::RangeSelect { .. }
-                                | ExprKind::MemberAccess { .. }
+                                | ExprKind::RangeSelect(_)
+                                | ExprKind::MemberAccess(_)
                                 | ExprKind::Ident(_)
                         )
                     {
@@ -2398,33 +2395,10 @@ impl Simulator {
                         .typedef_unpacked_dims
                         .insert(td.name.name.clone(), td.dimensions.clone());
                 }
-                if let crate::ast::types::DataType::Enum(et) = &td.data_type {
-                    let base_w = et
-                        .base_type
-                        .as_ref()
-                        .map(|bt| {
-                            super::elaborate::resolve_type_width(
-                                bt,
-                                Some(&self.module.parameters),
-                                Some(&self.module.typedefs),
-                            )
-                        })
-                        .unwrap_or(32);
-                    let mut next: u64 = 0;
-                    let mut members: Vec<(String, u64)> = Vec::new();
-                    for m in &et.members {
-                        let v = match &m.init {
-                            Some(e) => self.eval_expr(e).to_u64().unwrap_or(next),
-                            None => next,
-                        };
-                        next = v.wrapping_add(1);
-                        self.declare_enum_constant(&m.name.name, Value::from_u64(v, base_w));
-                        members.push((m.name.name.clone(), v));
-                    }
+                if let Some(members) = self.register_local_enum_members(&td.data_type) {
                     self.module
                         .enum_members
                         .insert(td.name.name.clone(), members);
-                    // The member values were evaluated after the first bump.
                     self.type_tables_gen += 1;
                 }
             }
@@ -2688,7 +2662,7 @@ impl Simulator {
         // (`lhs <= [repeat(n)] @(edge sig) rhs`): capture RHS now into
         // `PendingIntraWrite` and park directly without virtual PIDs or AST
         // synthesis.
-        if matches!(&rvalue.kind, ExprKind::SystemCall { .. })
+        if matches!(&rvalue.kind, ExprKind::SystemCall(_))
             && let Some((n, event, rhs)) = self.intra_event_parts(rvalue, stmt.span)
         {
             let frozen_lvalue = self.freeze_lvalue_indices(lvalue);
@@ -2822,10 +2796,12 @@ impl Simulator {
                 // Fixed arrays and records use stable leaf storage. Runtime-sized
                 // collections retain their own size/default update path.
                 let mut root = lvalue;
-                while let ExprKind::Index { expr, .. }
-                | ExprKind::MemberAccess { expr, .. } = &root.kind
-                {
-                    root = expr;
+                loop {
+                    match &root.kind {
+                        ExprKind::Index { expr, .. } => root = expr,
+                        ExprKind::MemberAccess(__z) => root = &__z.expr,
+                        _ => break,
+                    }
                 }
                 let capture = if let ExprKind::Ident(h) = &root.kind {
                     let name = self.resolve_hier_name(h);
@@ -2956,9 +2932,18 @@ impl Simulator {
         // edge (output skew) instead of driving now.
         let mut cb_sels: Vec<&Expression> = Vec::new();
         let mut cb_base = lvalue;
-        while let ExprKind::Index { expr, .. } | ExprKind::RangeSelect { expr, .. } = &cb_base.kind {
-            cb_sels.push(cb_base);
-            cb_base = expr;
+        loop {
+            match &cb_base.kind {
+                ExprKind::Index { expr, .. } => {
+                    cb_sels.push(cb_base);
+                    cb_base = expr;
+                }
+                ExprKind::RangeSelect(__z) => {
+                    cb_sels.push(cb_base);
+                    cb_base = &__z.expr;
+                }
+                _ => break,
+            }
         }
         let cb_base_flat;
         if let Some(f) = Self::member_chain_as_flat_ident(cb_base) {
@@ -3010,7 +2995,7 @@ impl Simulator {
                         .cloned();
                     let net_ident = |selects| {
                         Expression::new(
-                            ExprKind::Ident(crate::ast::expr::HierarchicalIdentifier {
+                            ExprKind::Ident(Box::new(crate::ast::expr::HierarchicalIdentifier {
                                 root: None,
                                 module_scoped: false,
                                 path: vec![crate::ast::expr::HierPathSegment {
@@ -3024,7 +3009,7 @@ impl Simulator {
                                 cached_signal_id: crate::ast::cache::SignalCache::new(None),
                                 cached_resolved_name: crate::ast::cache::NameCache::new(),
                                 bound: crate::ast::binding::Bound::UNSET,
-                            }),
+                            })),
                             lvalue.span,
                         )
                     };
@@ -3033,10 +3018,10 @@ impl Simulator {
                         for (depth, seg) in hier.path[sig_at..].iter().enumerate() {
                             if depth != 0 {
                                 target = Expression::new(
-                                    ExprKind::MemberAccess {
+                                    ExprKind::MemberAccess(Box::new(MemberAccessData {
                                         expr: Box::new(target),
                                         member: seg.name.clone(),
-                                    },
+                                    })),
                                     lvalue.span,
                                 );
                             }
@@ -3061,10 +3046,10 @@ impl Simulator {
                     let target = base.map(|mut t| {
                         for layer in cb_sels.iter().rev() {
                             let mut l = (*layer).clone();
-                            if let ExprKind::Index { expr, .. }
-                            | ExprKind::RangeSelect { expr, .. } = &mut l.kind
-                            {
-                                *expr = Box::new(t);
+                            match &mut l.kind {
+                                ExprKind::Index { expr, .. } => *expr = Box::new(t),
+                                ExprKind::RangeSelect(__z) => *__z.expr = t,
+                                _ => {}
                             }
                             t = l;
                         }
@@ -3259,5 +3244,42 @@ impl Simulator {
                 d,
             );
         }
+    }
+}
+
+/// §12.7: a `for`, `while` or `do-while` loop runs until its condition is
+/// false, however many passes that takes. `XEZIM_LOOP_LIMIT=<n>` opts into a
+/// guard against a zero-delay loop that never ends; without it there is no
+/// limit. Ctrl-C still stops a loop that never ends.
+fn procedural_loop_limit() -> u64 {
+    static LOOP_LIMIT_ENV: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *LOOP_LIMIT_ENV.get_or_init(|| {
+        std::env::var("XEZIM_LOOP_LIMIT")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(u64::MAX)
+    })
+}
+
+impl Simulator {
+    /// The `XEZIM_LOOP_LIMIT` guard tripped. Cutting the loop short and
+    /// running on would leave whatever state the unfinished loop had made,
+    /// so end the run with an error that names the loop, as a timing-free
+    /// `forever` that never yields does.
+    #[cold]
+    #[inline(never)]
+    fn report_loop_limit(&mut self, kind: &str, stmt: &Statement, limit: u64) {
+        let at = self
+            .span_file_line_in(stmt.span, None)
+            .map(|loc| format!(" at {loc}"))
+            .unwrap_or_default();
+        eprintln!(
+            "[xezim][error] a `{kind}` loop{at} was still running after XEZIM_LOOP_LIMIT={limit} passes at time {}; stopping the simulation.",
+            self.time
+        );
+        eprintln!(
+            "               Unset XEZIM_LOOP_LIMIT, or raise it, to let the loop run to its end (§12.7)."
+        );
+        self.abort_run();
     }
 }

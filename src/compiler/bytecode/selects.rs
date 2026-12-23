@@ -1,5 +1,6 @@
 //! Index chains, element selects and part-selects.
 
+use super::instructions::{RangeSelectData, SelectData};
 use super::*;
 
 /// A packed dimension a select takes (`BytecodeCompiler::local_select_dim`):
@@ -190,12 +191,12 @@ impl<'a> BytecodeCompiler<'a> {
         // the copy, not the select, was the cost.
         if let Some(sig) = root_sig {
             let dest = self.alloc_reg();
-            self.emit(Insn::LoadSignalRangeDyn(
+            self.emit(Insn::LoadSignalRangeDyn(LoadSignalRangeDynData::boxed(
                 dest,
                 as_sig_id(sig),
                 lo_reg,
                 width as u32,
-            ));
+            )));
             return Some(dest);
         }
         let root = self.compile_expr_root_of(base)?;
@@ -207,7 +208,7 @@ impl<'a> BytecodeCompiler<'a> {
     /// lost it (`00x` for `s.f0[i][j]` of 3-bit elements).
     pub(super) fn emit_dyn_slice(&mut self, src: RegId, lo_reg: RegId, width: u32) -> RegId {
         let dest = self.alloc_reg();
-        self.emit(Insn::RangeSelectW(dest, src, lo_reg, width, true));
+        self.emit(Insn::RangeSelectW(RangeSelectWData::boxed(dest, src, lo_reg, width, true)));
         dest
     }
 
@@ -339,7 +340,7 @@ impl<'a> BytecodeCompiler<'a> {
             Box::new(Value::from_u64(1 << 30, 32)),
         ));
         let out = self.alloc_reg();
-        self.emit(Insn::Select(out, ok, off, none));
+        self.emit(Insn::Select(SelectData::boxed(out, ok, off, none)));
         Some(out)
     }
 
@@ -552,7 +553,7 @@ impl<'a> BytecodeCompiler<'a> {
         if let Some(consts) = consts {
             let dest = self.alloc_reg();
             match Self::packed_chain_offset(dims, &consts) {
-                Some((lo, w)) => self.emit(Insn::RangeSelectConst(dest, elem, lo + w - 1, lo)),
+                Some((lo, w)) => self.emit(Insn::RangeSelectConst(RangeSelectConstData::boxed(dest, elem, lo + w - 1, lo))),
                 // §11.5.1: an index outside the declared range reads x.
                 None => self.emit(Insn::LoadConst(dest, Box::new(Value::new(width)))),
             }
@@ -809,7 +810,9 @@ impl<'a> BytecodeCompiler<'a> {
         let hi = self.alloc_reg();
         self.emit(Insn::Add(hi, lo, ewm1));
         self.emit(Insn::Resize(hi, 32));
-        self.emit(Insn::RangeSelect(dest, value, hi, lo));
+        self.emit(Insn::RangeSelect(RangeSelectData::boxed(
+            dest, value, hi, lo,
+        )));
         self.insns[skip] = Insn::BranchIfFalse(valid, self.insns.len() as u32);
         Some(dest)
     }
@@ -842,7 +845,9 @@ impl<'a> BytecodeCompiler<'a> {
                 return None;
             }
             let (lo, hi) = (lo as u32 * ew, (hi as u32 + 1) * ew - 1);
-            me.emit(Insn::RangeSelectConst(dest, value, hi, lo));
+            me.emit(Insn::RangeSelectConst(RangeSelectConstData::boxed(
+                dest, value, hi, lo,
+            )));
             Some(dest)
         };
         if kind == RangeKind::Constant {
@@ -895,7 +900,9 @@ impl<'a> BytecodeCompiler<'a> {
         let bit = self.emit_slot_bit(wide, ew, if up { 0 } else { ew - 1 });
         self.emit(Insn::Resize(bit, 32));
         self.emit(Insn::SetSigned(bit));
-        self.emit(Insn::RangeSelectW(dest, value, bit, total, up));
+        self.emit(Insn::RangeSelectW(RangeSelectWData::boxed(
+            dest, value, bit, total, up,
+        )));
         // The elements out of range read as the default value too.
         if two_state {
             self.emit(Insn::DropXz(dest));
@@ -1047,7 +1054,7 @@ impl<'a> BytecodeCompiler<'a> {
             cur = inner;
             layers += 1;
         }
-        if let Some((_, m)) = self.formal_struct_member(cur) {
+        if let Some((_, m)) = self.formal_member_of(cur) {
             return match &m.elems {
                 Some(dims) => dims.get(layers).copied(),
                 None if layers == 0 => m.dim,
@@ -1216,7 +1223,7 @@ impl<'a> BytecodeCompiler<'a> {
     pub(super) fn sel_base_is_interpreted(&self, from: usize, base: &Expression) -> bool {
         matches!(
             base.kind,
-            ExprKind::Ident(_) | ExprKind::MemberAccess { .. }
+            ExprKind::Ident(_) | ExprKind::MemberAccess(_)
         ) && self.insns[from..]
             .iter()
             .any(|i| matches!(i, Insn::EvalExprFallback(..)))

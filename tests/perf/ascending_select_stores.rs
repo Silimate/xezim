@@ -632,7 +632,7 @@ endmodule
 
 /// §11.5.1: under the JIT a blocking store through a bit index past 32
 /// bits writes nothing, as in the interpreter. The range bridge it goes
-/// through cuts its bounds to 32 bits, so `w[big]` on `logic [-10:20] w`
+/// through once cut its bounds to 32 bits, so `w[big]` on `logic [-10:20] w`
 /// with `big` 32'hffff_fff7, a 64-bit slot of 2^32 + 1, wrote bit 1, and
 /// `c[u]` with a 33-bit `u` and `d[k3 - P4]` wrote too. The values match
 /// Icarus Verilog 13.0.

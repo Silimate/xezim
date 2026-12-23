@@ -75,6 +75,8 @@ mod tolerance_ranges;
 mod cast_class_member_enum_range;
 #[path = "types/cast_operand_context.rs"]
 mod cast_operand_context;
+#[path = "types/const_cast_signedness_2245.rs"]
+mod const_cast_signedness_2245;
 #[path = "types/cast_typeparam.rs"]
 mod cast_typeparam;
 #[path = "types/cast_valparam_typeparam_static.rs"]
@@ -101,6 +103,8 @@ mod constructor_new_property_type;
 mod constructor_typedef_dispatch;
 #[path = "types/continuous_aggregate_pattern_defaults.rs"]
 mod continuous_aggregate_pattern_defaults;
+#[path = "types/continuous_multidim_slice_patterns.rs"]
+mod continuous_multidim_slice_patterns;
 #[path = "types/continuous_nested_array_leaves.rs"]
 mod continuous_nested_array_leaves;
 #[path = "types/copy_constructor_decl_init.rs"]
@@ -319,6 +323,8 @@ mod shift_context_width;
 mod shift_width_and_scope_hint;
 #[path = "types/compiled_member_operand_width.rs"]
 mod compiled_member_operand_width;
+#[path = "types/package_constant_operand.rs"]
+mod package_constant_operand;
 #[path = "types/shortreal_binary32.rs"]
 mod shortreal_binary32;
 #[path = "types/shortreal_parameters.rs"]
@@ -350,6 +356,8 @@ mod struct_return_variable_whole_struct;
 mod struct_unpacked_array_member;
 #[path = "types/submodule_packed_struct_member_contassign.rs"]
 mod submodule_packed_struct_member_contassign;
+#[path = "types/cont_assign_packed_member_targets.rs"]
+mod cont_assign_packed_member_targets;
 #[path = "types/subroutine_local_struct_defaults.rs"]
 mod subroutine_local_struct_defaults;
 #[path = "types/subroutine_aggregate_defaults.rs"]
@@ -1053,3 +1061,11 @@ mod packed_struct_local_member_store;
 mod nested_string_concat_param;
 #[path = "types/submodule_struct_array_member_writes.rs"]
 mod submodule_struct_array_member_writes;
+#[path = "types/loop_variable_from_x.rs"]
+mod loop_variable_from_x;
+
+#[path = "types/sized_select_bounds.rs"]
+mod sized_select_bounds;
+
+#[path = "types/native_signed_stores.rs"]
+mod native_signed_stores;

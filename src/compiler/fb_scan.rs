@@ -54,6 +54,8 @@ pub(crate) struct FbScan<'a> {
     /// that wants only the names a subroutine body uses, not a fragment to
     /// carry locals across (`selects_offset_range_var`).
     pub reads_returns: bool,
+    /// Inside the value of a `return` read that way.
+    in_return: bool,
     loop_depth: u32,
     /// Inside the arguments of a deferred system task (see `DEFER`).
     defer: u32,
@@ -214,7 +216,7 @@ impl FbScan<'_> {
             // so a register local that shares a member's name is not used.
             // A select applied to the name (`foreach (p.q[i])`) selects
             // the last segment, not the head.
-            let sel = if head.selects.is_empty() { 0 } else { SEL };
+            let sel = if head.selects.is_empty() || self.in_return { 0 } else { SEL };
             self.note(&head.name.name, (flags & !SEL) | sel | HIER);
         }
         for seg in &h.path {
@@ -232,14 +234,12 @@ impl FbScan<'_> {
                 self.lvalue(expr, SEL | flags);
                 self.expr(index);
             }
-            ExprKind::RangeSelect {
-                expr, left, right, ..
-            } => {
+            ExprKind::RangeSelect(bx_range_select) => {let (expr, left, right) = (&bx_range_select.expr, &bx_range_select.left, &bx_range_select.right);
                 self.lvalue(expr, SEL | flags);
                 self.expr(left);
                 self.expr(right);
             }
-            ExprKind::MemberAccess { expr, .. } => {
+            ExprKind::MemberAccess(bx_member_access) => {let expr = &bx_member_access.expr;
                 self.lvalue(expr, HIER | flags);
             }
             ExprKind::Paren(inner) => self.lvalue(inner, flags),
@@ -248,9 +248,7 @@ impl FbScan<'_> {
                     self.lvalue(p, flags);
                 }
             }
-            ExprKind::StreamOp {
-                slice_size, exprs, ..
-            } => {
+            ExprKind::StreamOp(bx_stream_op) => {let (slice_size, exprs) = (&bx_stream_op.slice_size, &bx_stream_op.exprs);
                 if let Some(s) = slice_size {
                     self.expr(s);
                 }
@@ -326,7 +324,7 @@ impl FbScan<'_> {
                     self.expr(p);
                 }
             }
-            ExprKind::Replication { count, exprs } => {
+            ExprKind::Replication(bx_replication) => {let (count, exprs) = (&bx_replication.count, &bx_replication.exprs);
                 self.expr(count);
                 for p in exprs {
                     self.expr(p);
@@ -343,7 +341,7 @@ impl FbScan<'_> {
                     }
                 }
             }
-            ExprKind::Call { func, args } => {
+            ExprKind::Call(bx_call) => {let (func, args) = (&bx_call.func, &bx_call.args);
                 // The callee is a subroutine name, not a variable — except a
                 // method call through a variable (`s.len()`), whose receiver
                 // the interpreter resolves by name.
@@ -365,7 +363,7 @@ impl FbScan<'_> {
                             }
                         }
                     }
-                    ExprKind::MemberAccess { member, .. } => {
+                    ExprKind::MemberAccess(bx_member_access1) => {let member = &bx_member_access1.member;
                         if method_reads_args(&member.name) {
                             inputs = Some(vec![true; args.len()]);
                         }
@@ -375,7 +373,7 @@ impl FbScan<'_> {
                 }
                 // An argument may bind to an `output`/`ref` formal.
                 for (i, a) in args.iter().enumerate() {
-                    let input = matches!(&a.kind, ExprKind::NamedArg { .. })
+                    let input = matches!(&a.kind, ExprKind::NamedArg(_))
                         .then_some(false)
                         .or_else(|| inputs.as_ref().and_then(|v| v.get(i).copied()))
                         .unwrap_or(false);
@@ -386,7 +384,7 @@ impl FbScan<'_> {
                     }
                 }
             }
-            ExprKind::SystemCall { name, args } => {
+            ExprKind::SystemCall(bx_system_call) => {let (name, args) = (&bx_system_call.name, &bx_system_call.args);
                 if matches!(
                     name.as_str(),
                     "$past" | "$rose" | "$fell" | "$stable" | "$changed" | "$sampled"
@@ -413,28 +411,35 @@ impl FbScan<'_> {
                     }
                 }
             }
-            ExprKind::NamedArg { expr, .. } => {
+            ExprKind::NamedArg(bx_named_arg) => {let expr = &bx_named_arg.expr;
                 if let Some(x) = expr {
                     self.call_arg(x);
                 }
             }
-            ExprKind::Inside { expr, ranges } => {
+            ExprKind::Inside(bx_inside) => {let (expr, ranges) = (&bx_inside.expr, &bx_inside.ranges);
                 self.expr(expr);
                 for r in ranges {
                     self.expr(r);
                 }
             }
-            ExprKind::MemberAccess { expr, .. } => {
-                self.expr_with(expr, HIER);
+            ExprKind::MemberAccess(bx_member_access2) => {
+                let mut base = &bx_member_access2.expr;
+                // §7.4.1: a member of an element (`return a[i].s`) compiles with
+                // the element's label mapped, so the array is not `SEL` here.
+                while self.in_return
+                    && let ExprKind::Index { expr, index } = &base.kind
+                {
+                    self.expr(index);
+                    base = expr;
+                }
+                self.expr_with(base, HIER);
             }
-            ExprKind::Specialization { base, .. } => self.expr_with(base, HIER),
+            ExprKind::Specialization(bx_specialization) => { let base = &bx_specialization.base; self.expr_with(base, HIER) },
             ExprKind::Index { expr, index } => {
                 self.expr_with(expr, SEL | flags);
                 self.expr(index);
             }
-            ExprKind::RangeSelect {
-                expr, left, right, ..
-            } => {
+            ExprKind::RangeSelect(bx_range_select1) => {let (expr, left, right) = (&bx_range_select1.expr, &bx_range_select1.left, &bx_range_select1.right);
                 self.expr_with(expr, SEL | flags);
                 self.expr(left);
                 self.expr(right);
@@ -448,9 +453,7 @@ impl FbScan<'_> {
                 self.lvalue(lvalue, 0);
                 self.expr(rvalue);
             }
-            ExprKind::StreamOp {
-                slice_size, exprs, ..
-            } => {
+            ExprKind::StreamOp(bx_stream_op1) => {let (slice_size, exprs) = (&bx_stream_op1.slice_size, &bx_stream_op1.exprs);
                 if let Some(s) = slice_size {
                     self.expr(s);
                 }
@@ -458,7 +461,7 @@ impl FbScan<'_> {
                     self.expr(p);
                 }
             }
-            ExprKind::Tagged { inner, .. } => {
+            ExprKind::Tagged(bx_tagged) => {let inner = &bx_tagged.inner;
                 if let Some(i) = inner {
                     self.expr(i);
                 }
@@ -467,9 +470,9 @@ impl FbScan<'_> {
             ExprKind::TypedPattern { pattern, .. } => self.expr(pattern),
             // Implicit iterator / pattern / constraint names.
             ExprKind::WithClause { .. } => self.refuse("fb_with_clause"),
-            ExprKind::RandomizeWith { .. } => self.refuse("fb_randomize_with"),
+            ExprKind::RandomizeWith(_bx_randomize_with) => { self.refuse("fb_randomize_with") },
             ExprKind::Matches { .. } => self.refuse("fb_matches"),
-            ExprKind::SvaClocked { .. } => self.refuse("fb_sva"),
+            ExprKind::SvaClocked(_bx_sva_clocked) => { self.refuse("fb_sva") },
         }
     }
 
@@ -479,11 +482,11 @@ impl FbScan<'_> {
 
     fn call_arg(&mut self, a: &Expression) {
         match &a.kind {
-            ExprKind::Ident(_)
-            | ExprKind::Index { .. }
-            | ExprKind::RangeSelect { .. }
-            | ExprKind::MemberAccess { .. }
-            | ExprKind::Concatenation(_) => self.lvalue(a, 0),
+            ExprKind::Ident(_) => self.lvalue(a, 0),
+            ExprKind::Index { .. } => self.lvalue(a, 0),
+            ExprKind::RangeSelect(_bx_range_select2) => self.lvalue(a, 0),
+            ExprKind::MemberAccess(_bx_member_access3) => self.lvalue(a, 0),
+            ExprKind::Concatenation(_) => self.lvalue(a, 0),
             _ => self.expr(a),
         }
     }
@@ -506,7 +509,7 @@ impl FbScan<'_> {
             StatementKind::Null => {}
             StatementKind::Expr(e) => self.expr(e),
             StatementKind::BlockingAssign { lvalue, rvalue } => {
-                if let ExprKind::SystemCall { name, .. } = &rvalue.kind {
+                if let ExprKind::SystemCall(bx_system_call1) = &rvalue.kind {let name = &bx_system_call1.name;
                     if name == crate::intra_delay::INTRA_DELAY_MARKER
                         || name == crate::intra_delay::INTRA_EVENT_MARKER
                         || name == crate::intra_delay::INTRA_EVENT_LIST_MARKER
@@ -647,7 +650,9 @@ impl FbScan<'_> {
             }
             StatementKind::Return(value) if self.reads_returns => {
                 if let Some(e) = value {
+                    self.in_return = true;
                     self.expr(e);
+                    self.in_return = false;
                 }
             }
             StatementKind::Return(_) => self.refuse("fb_return"),

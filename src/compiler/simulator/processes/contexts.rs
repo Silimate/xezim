@@ -118,6 +118,9 @@ impl Simulator {
         // §13.5.2: the aliased leaves of a `ref` struct formal reach their
         // actuals before another process runs.
         self.ref_frame_flush();
+        if self.static_frame_copies {
+            self.sync_static_frames(true);
+        }
         // The ref stacks leave with the context; nothing can redirect until
         // a context is restored or a new ref frame is pushed.
         self.ref_redirect_hot = false;
@@ -187,6 +190,9 @@ impl Simulator {
         if !self.task_cleanup.is_empty() {
             self.reinstall_struct_formal_meta();
         }
+        if self.static_frame_copies {
+            self.sync_static_frames(false);
+        }
         self.ref_frame_refresh();
     }
 
@@ -241,7 +247,7 @@ impl Simulator {
                 if last
                     .selects
                     .iter()
-                    .any(|x| matches!(x.kind, ExprKind::Range(..) | ExprKind::RangeSelect { .. }))
+                    .any(|x| matches!(x.kind, ExprKind::Range(..) | ExprKind::RangeSelect(_)))
                 {
                     return None;
                 }
@@ -250,7 +256,7 @@ impl Simulator {
                 hb.path.last_mut()?.selects.clear();
                 hb.cached_signal_id = crate::ast::cache::SignalCache::new(None);
                 hb.cached_resolved_name = crate::ast::cache::NameCache::new();
-                return Some((Expression::new(ExprKind::Ident(hb), cur.span), k));
+                return Some((Expression::new(ExprKind::Ident(Box::new(*hb)), cur.span), k));
             }
         }
         (k > 0).then(|| (cur.clone(), k))
@@ -261,13 +267,13 @@ impl Simulator {
         span: crate::ast::Span,
     ) -> Expression {
         Expression::new(
-            ExprKind::Number(crate::ast::expr::NumberLiteral::Integer {
+            ExprKind::Number(Box::new(crate::ast::expr::NumberLiteral::Integer {
                 size: None,
                 signed: true,
                 base: crate::ast::expr::NumberBase::Decimal,
                 value: n.to_string(),
                 cached_val: Default::default(),
-            }),
+            })),
             span,
         )
     }

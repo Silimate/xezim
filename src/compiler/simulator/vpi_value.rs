@@ -743,7 +743,15 @@ pub unsafe extern "C" fn vpi_put_value(
             if sim.vpi_cb_mask != 0 {
                 sim.vpi_queue_release(vpi_cb::CB_RELEASE, Some(sig_id));
             }
-            // Release: remove from forced_signals and trigger settle
+            // §10.6.2: lift the force, whole or in part, with its records,
+            // and one made under another name of the net (§23.3.3.7).
+            let name = sim.name_for_id(sig_id).to_string();
+            sim.forget_force(&name, Some(sig_id));
+            sim.lift_port_peer_forces(sig_id);
+            let proc_assign = sim
+                .proc_assign_signals
+                .contains_key(&sig_id)
+                .then(|| Some((sim.name_for_id(sig_id).to_string(), Some(sig_id))));
             sim.forced_signals.remove(&sig_id);
             // Drop the deposited contribution on this port or selected bits.
             if !sim.sticky_net_deposits.is_empty() {
@@ -768,6 +776,10 @@ pub unsafe extern "C" fn vpi_put_value(
             // output still reflects its last sampled inputs. Re-arm only the
             // blocks whose clock/data/output depends on the released signal.
             sim.invalidate_edge_blocks_for_release(Some(sig_id));
+            // §10.6.1: a procedural `assign` below the force drives again.
+            if let Some(target) = proc_assign {
+                sim.reestablish_proc_assign(&target);
+            }
             sim.dirty_any = true;
             return std::ptr::null_mut();
         }
@@ -855,11 +867,16 @@ pub unsafe extern "C" fn vpi_put_value(
         } else {
             value
         };
+        // §10.6.2: the force replaces any force on the signal, whole or in
+        // part, and holds it whole (`lift_for_whole_force`).
+        let name = sim.name_for_id(sig_id).to_string();
+        sim.lift_for_whole_force(&name, Some(sig_id));
         // Record the force before publishing the write so sticky deposits
         // cannot fill any high-impedance bits of the forced value.
         sim.forced_signals.insert(sig_id, value.clone());
         // Write directly to signal_table (write_sig! skips forced signals).
         if sig_id < sim.signal_table.len() {
+            let changed = sim.signal_table[sig_id] != value;
             sim.signal_table[sig_id] = value.clone();
             sim.sync_mirror(sig_id);
             if sig_id < sim.signal_has_xz.len() {
@@ -870,12 +887,24 @@ pub unsafe extern "C" fn vpi_put_value(
                 sim.signal_inline_bits[sig_id] = [v, x];
             }
             sim.after_signal_write(sig_id);
+            // §10.6.2: the readers of a forced net see the forced value, as
+            // they see a deposit (§38.34). A force that leaves the value as
+            // it was wakes nothing.
+            if changed {
+                if sig_id < sim.dirty_signals.len() && !sim.dirty_signals[sig_id] {
+                    sim.dirty_signals[sig_id] = true;
+                    sim.dirty_list.push(sig_id);
+                }
+                sim.dirty_any = true;
+            }
             // `--vpi-start-sampled-defaults`: a write before the time-0 slot.
             if let Some(w) = sim.start_of_simulation_writes.as_mut() {
                 w.push((sig_id, target.slice));
             }
         }
         sim.ctl_note_external_write(sig_id);
+        // §23.3.3.7: it replaces a force made under another name of the net.
+        sim.lift_port_peer_forces(sig_id);
         // §38.36.1 cbForce.
         if sim.vpi_cb_mask != 0 {
             sim.vpi_notify_override(vpi_cb::CB_FORCE, Some(sig_id));

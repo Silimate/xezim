@@ -1262,19 +1262,22 @@ impl Simulator {
             return true;
         }
         if force {
-            // A second force replaces the first (§10.6.2): lift it so the
-            // guarded write below lands, then re-arm with the new value.
-            if let HdlObj::Slot(id) = t.obj {
-                self.unforce_cell(id);
-            }
-            self.forced_names.remove(&t.key);
-            self.remove_active_force_expr(&t.key);
+            // A force replaces any force on the signal, whole or in part
+            // (§10.6.2): lift it so the guarded write below lands, then pin
+            // the new value as a force of the whole signal.
+            let id = match t.obj {
+                HdlObj::Slot(id) => Some(id),
+                HdlObj::Named(_) => None,
+            };
+            self.lift_for_whole_force(&t.key, id);
         }
         self.uvm_hdl_store(&t.obj, &v);
         if force {
             match t.obj {
                 HdlObj::Slot(id) => {
                     self.force_cell(id, v);
+                    // §23.3.3.7: and a force under another name of the net.
+                    self.lift_port_peer_forces(id);
                 }
                 HdlObj::Named(_) => {
                     self.forced_names.insert(t.key);
@@ -1308,7 +1311,12 @@ impl Simulator {
             HdlObj::Slot(id) => Some(id),
             HdlObj::Named(_) => None,
         };
-        self.release_override(Some((t.key.as_str(), id)));
+        // §10.6.1: a procedural `assign` below the force drives again.
+        self.release_force(&Some((t.key, id)));
+        // §23.3.3.7: the release is one of the whole net a port joins.
+        if let Some(id) = id {
+            self.lift_port_peer_forces(id);
+        }
         true
     }
 }

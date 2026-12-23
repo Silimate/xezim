@@ -10,6 +10,19 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* A force from C (`vpi_put_value` with `vpiForceFlag`, or `uvm_hdl_force`)
+  is a force of the whole signal, as a `force` statement is (§10.6.2,
+  §38.34). On a net, beside a force of part of the net made under either
+  name a port gives the net (§23.3.3.7), the driver took the net back at its
+  next change, all but the part force's bits, and those bits stayed forced
+  after the release; a part force after it lifted it. A force of a packed
+  struct member or of a bit of an array element after it was ignored. It
+  left a `force e = a;` driving `e`, even after its release. A procedural
+  `assign` below it wrote through it; now the `assign` waits, and drives
+  again after the release (§10.6.1). The readers of a net forced through
+  `vpi_put_value` (a continuous assignment, a port, an `always_comb`) kept
+  the driven value; they see the forced value now, as `uvm_hdl_force`
+  already gave them.
 * A `release` of a member of an element of a packed array member
   (`release v.m[1].nx`, with `v.m` an array of packed structs) gives the
   member's bits back to the variable's continuous assignment again
@@ -149,8 +162,10 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   part of an unpacked array element (`force a[1][3] = 1'b0;`). The forced
   bits keep the forced value, which follows its expression, against every
   store; the other bits take stores, and only their changes wake processes.
-  A part force over a whole force leaves the other bits forced; a 2-state
-  member holds no x or z. A release leaves the variable's value until its
+  A part force over a whole force leaves the other bits forced, also over a
+  force from C (`vpi_put_value`, `uvm_hdl_force`) and over a member of an
+  unpacked struct forced whole; a force from C over a part force replaces
+  it whole. A 2-state member holds no x or z. A release leaves the variable's value until its
   next store. §10.6.2 bars such a target ("shall not be a bit-select or a
   part-select of a variable"); xezim accepts it as Icarus and Verilator do.
   Such a force used to hold only until the next store, and a part of a

@@ -579,6 +579,82 @@ impl Simulator {
         self.dirty_any = true;
     }
 
+    /// §10.6.2: a force of the whole of `id`, named `name` (a `force`
+    /// statement, `vpi_put_value` with `vpiForceFlag`, `uvm_hdl_force`),
+    /// replaces any force on it, whole or in part. Lift that force with its
+    /// records, so the new force's own write lands, and record `id` as
+    /// forced whole: a later part force splits it (`split_whole_force`), a
+    /// procedural `assign` below it stops driving (§10.6.1), and its release
+    /// lifts it. Nothing is written or notified here, so the replacement is
+    /// one change; the caller writes the value and pins it (`force_cell`).
+    pub(in crate::compiler::simulator) fn lift_for_whole_force(
+        &mut self,
+        name: &str,
+        id: Option<usize>,
+    ) {
+        self.forget_force(name, id);
+        if let Some(id) = id {
+            self.unforce_cell(id);
+            self.force_active_ids.insert(id);
+        }
+    }
+
+    /// §23.3.3.7: a port that joins two nets by whole-net identifiers makes
+    /// them one net, so a force or release of `id` from C (§38.34) is one of
+    /// that net: a force made under another of its names goes. Lift it with
+    /// its records and re-drive that name from its own driver. The re-drive
+    /// only marks the drivers dirty, so it settles after the caller's write.
+    pub(in crate::compiler::simulator) fn lift_port_peer_forces(&mut self, id: usize) {
+        let Some(peers) = crate::compiler::simulator::vpi_api::port_net_peers(self, id) else {
+            return;
+        };
+        for &peer in peers.iter() {
+            if peer == id
+                || !(self.forced_signals.contains_key(&peer)
+                    || self.partial_forces.contains_key(&peer)
+                    || self.force_active_ids.contains(&peer))
+            {
+                continue;
+            }
+            let name = self.name_for_id(peer).to_string();
+            self.forget_force(&name, Some(peer));
+            self.unforce_cell(peer);
+            self.redrive_released_signal(peer);
+        }
+    }
+
+    /// Forget the records of a force on `id`, named `name`, whole or in
+    /// part: its part force, its whole-force mark, its name-keyed entry and
+    /// its tracked forcing expression (§10.6.2). The write guard
+    /// (`forced_signals`) is the caller's.
+    pub(in crate::compiler::simulator) fn forget_force(&mut self, name: &str, id: Option<usize>) {
+        if let Some(id) = id {
+            self.partial_forces.remove(&id);
+            self.force_active_ids.remove(&id);
+        }
+        self.forced_names.remove(name);
+        self.remove_active_force_expr(name);
+    }
+
+    /// §10.6.2 `release` of the force on `target` (as `force_target`
+    /// resolves it), by a `release` statement or `uvm_hdl_release`: lift the
+    /// force, and give a procedural continuous `assign` that it held below
+    /// it the signal again (§10.6.1).
+    pub(in crate::compiler::simulator) fn release_force(
+        &mut self,
+        target: &Option<(String, Option<usize>)>,
+    ) {
+        let proc_assign_was_active = match target {
+            Some((_, Some(id))) => self.proc_assign_signals.contains_key(id),
+            Some((name, None)) => self.proc_assign_names.contains(name),
+            None => false,
+        };
+        self.release_override(target.as_ref().map(|(n, id)| (n.as_str(), *id)));
+        if proc_assign_was_active {
+            self.reestablish_proc_assign(target);
+        }
+    }
+
     /// §10.6.2 `release` / §10.6.1 `deassign` of `target` (the name and table
     /// slot `force_target` resolved, if any).
     pub(in crate::compiler::simulator) fn release_override(
@@ -586,12 +662,7 @@ impl Simulator {
         target: Option<(&str, Option<usize>)>,
     ) {
         if let Some((name, id)) = target {
-            if let Some(id) = id {
-                self.partial_forces.remove(&id);
-                self.force_active_ids.remove(&id);
-            }
-            self.forced_names.remove(name);
-            self.remove_active_force_expr(name);
+            self.forget_force(name, id);
             if let Some(id) = id.filter(|&id| is_packed_id(id)) {
                 // A packed-arena cell is always a variable: it keeps the
                 // forced value and takes ordinary stores again (§10.6.2).
@@ -3326,11 +3397,17 @@ impl Simulator {
         }
         for (leaf_name, leaf_lval, leaf_rval, v) in evaluated {
             let id = self.signal_name_to_id.get(leaf_name.as_str()).copied();
-            if let Some(id) = id {
-                self.unforce_cell(id);
-                self.partial_forces.remove(&id);
+            if is_force {
+                // §10.6.2: each member is forced whole, so a later force of
+                // part of it leaves its other bits forced.
+                self.lift_for_whole_force(&leaf_name, id);
+            } else {
+                if let Some(id) = id {
+                    self.unforce_cell(id);
+                    self.partial_forces.remove(&id);
+                }
+                self.forced_names.remove(&leaf_name);
             }
-            self.forced_names.remove(&leaf_name);
             self.assign_value(&leaf_lval, &v);
             self.ctl_note_deposit(&leaf_lval);
             match id {

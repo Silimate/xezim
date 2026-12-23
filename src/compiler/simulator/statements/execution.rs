@@ -144,14 +144,8 @@ impl Simulator {
         let vpi_target = target.as_ref().map(|(_, id)| *id);
 
         if is_force {
-            if let Some((_, Some(id))) = &target {
-                let id = *id;
-                self.unforce_cell(id);
-                self.partial_forces.remove(&id);
-                self.force_active_ids.insert(id);
-            }
-            if let Some((name, _)) = &target {
-                self.forced_names.remove(name);
+            if let Some((name, id)) = &target {
+                self.lift_for_whole_force(name, *id);
             }
             self.assign_value(lvalue, v);
             self.ctl_note_deposit(lvalue);
@@ -252,15 +246,7 @@ impl Simulator {
             }
             let target = self.force_target(part);
             if is_release {
-                let proc_assign_was_active = match &target {
-                    Some((_, Some(id))) => self.proc_assign_signals.contains_key(id),
-                    Some((name, None)) => self.proc_assign_names.contains(name),
-                    None => false,
-                };
-                self.release_override(target.as_ref().map(|(n, id)| (n.as_str(), *id)));
-                if proc_assign_was_active {
-                    self.reestablish_proc_assign(&target);
-                }
+                self.release_force(&target);
             } else {
                 let force_still_active = match &target {
                     Some((_, Some(id))) => {
@@ -2270,14 +2256,8 @@ impl Simulator {
                         // (The proc-assign layer is NOT lifted here: a force
                         // merely supersedes a surviving procedural assign,
                         // which resumes on release — §10.6.1/§10.6.2.)
-                        if let Some((_, Some(id))) = &target {
-                            let id = *id;
-                            self.unforce_cell(id);
-                            self.partial_forces.remove(&id);
-                            self.force_active_ids.insert(id);
-                        }
-                        if let Some((name, _)) = &target {
-                            self.forced_names.remove(name);
+                        if let Some((name, id)) = &target {
+                            self.lift_for_whole_force(name, *id);
                         }
                         self.assign_value(lvalue, &v);
                         self.ctl_note_deposit(lvalue);
@@ -2414,21 +2394,7 @@ impl Simulator {
                     if is_release {
                         // Lift the FORCE layer. The proc-assign layer (if
                         // any) survives and resumes driving now.
-                        let proc_assign_was_active = match &target {
-                            Some((_, Some(id))) => self.proc_assign_signals.contains_key(id),
-                            Some((name, None)) => self.proc_assign_names.contains(name),
-                            None => false,
-                        };
-                        self.release_override(
-                            target.as_ref().map(|(n, id)| (n.as_str(), *id)),
-                        );
-                        if proc_assign_was_active {
-                            // Re-establish the procedural assign as the new
-                            // effective override. Its value is current (the
-                            // assign layer kept re-evaluating while forced),
-                            // or re-derive it from the expression below.
-                            self.reestablish_proc_assign(&target);
-                        }
+                        self.release_force(&target);
                     } else {
                         // Remove the PROC-ASSIGN layer. If a force still
                         // holds the target it is untouched (release is the

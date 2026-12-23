@@ -31,12 +31,10 @@ impl<'a> BytecodeCompiler<'a> {
     /// two or more selects. One select keeps the existing paths.
     fn local_packed_chain<'e>(&self, lhs: &'e Expression) -> Option<LocalPackedChain<'e>> {
         let (chain, slice) = match &lhs.kind {
-            ExprKind::RangeSelect {
-                expr,
-                kind,
-                left,
-                right,
-            } => (expr.as_ref(), Some((*kind, left.as_ref(), right.as_ref()))),
+            ExprKind::RangeSelect(d) => (
+                d.expr.as_ref(),
+                Some((d.kind, d.left.as_ref(), d.right.as_ref())),
+            ),
             _ => (lhs, None),
         };
         let mut indices = Vec::new();
@@ -202,13 +200,17 @@ impl<'a> BytecodeCompiler<'a> {
                 let mut parts = Vec::with_capacity(3);
                 if lo + fw < bw {
                     let hi = self.alloc_reg();
-                    self.emit(Insn::RangeSelectConst(hi, base, bw - 1, lo + fw));
+                    self.emit(Insn::RangeSelectConst(RangeSelectConstData::boxed(
+                        hi, base, bw - 1, lo + fw,
+                    )));
                     parts.push(hi);
                 }
                 parts.push(val);
                 if lo > 0 {
                     let low = self.alloc_reg();
-                    self.emit(Insn::RangeSelectConst(low, base, lo - 1, 0));
+                    self.emit(Insn::RangeSelectConst(RangeSelectConstData::boxed(
+                        low, base, lo - 1, 0,
+                    )));
                     parts.push(low);
                 }
                 self.emit(Insn::Concat(dest, Box::new(parts)));
@@ -217,9 +219,13 @@ impl<'a> BytecodeCompiler<'a> {
                 let twice = self.alloc_reg();
                 self.emit(Insn::Concat(twice, Box::new(vec![base, base])));
                 let rotated = self.alloc_reg();
-                self.emit(Insn::RangeSelectW(rotated, twice, pos, bw, true));
+                self.emit(Insn::RangeSelectW(RangeSelectWData::boxed(
+                    rotated, twice, pos, bw, true,
+                )));
                 let kept = self.alloc_reg();
-                self.emit(Insn::RangeSelectConst(kept, rotated, bw - 1, fw));
+                self.emit(Insn::RangeSelectConst(RangeSelectConstData::boxed(
+                    kept, rotated, bw - 1, fw,
+                )));
                 let placed = self.alloc_reg();
                 self.emit(Insn::Concat(placed, Box::new(vec![kept, val])));
                 let twice2 = self.alloc_reg();
@@ -231,7 +237,9 @@ impl<'a> BytecodeCompiler<'a> {
                 ));
                 let back = self.alloc_reg();
                 self.emit(Insn::Sub(back, full, pos));
-                self.emit(Insn::RangeSelectW(dest, twice2, back, bw, true));
+                self.emit(Insn::RangeSelectW(RangeSelectWData::boxed(
+                    dest, twice2, back, bw, true,
+                )));
             }
         }
         dest
@@ -310,12 +318,12 @@ impl<'a> BytecodeCompiler<'a> {
             vex
         } else {
             let part = self.alloc_reg();
-            self.emit(Insn::RangeSelectConst(
+            self.emit(Insn::RangeSelectConst(RangeSelectConstData::boxed(
                 part,
                 vex,
                 val_lo + elem_fw - 1,
                 val_lo,
-            ));
+            )));
             part
         };
         let consts: Option<Vec<i64>> = c.indices.iter().map(|e| self.chain_const(e)).collect();
@@ -362,7 +370,9 @@ impl<'a> BytecodeCompiler<'a> {
                     self.emit(Insn::LoadConst(constant, Box::new(v.resize(iw))));
                     let tmp = self.alloc_reg();
                     guards.push(self.insns.len());
-                    self.emit(Insn::CmpBranch(kind, idx, constant, tmp, 0));
+                    self.emit(Insn::CmpBranch(CmpBranchData::boxed(
+                        kind, idx, constant, tmp, 0,
+                    )));
                 }
                 regs.push((*e, reg));
             }
@@ -385,8 +395,8 @@ impl<'a> BytecodeCompiler<'a> {
             self.emit_chain_fit(yreg, merged, yw, c.two_state);
             let end = self.insns.len() as u32;
             for guard in guards {
-                if let Insn::CmpBranch(_, _, _, _, target) = &mut self.insns[guard] {
-                    *target = end;
+                if let Insn::CmpBranch(d) = &mut self.insns[guard] {
+                    d.target = end;
                 }
             }
             return Some(true);

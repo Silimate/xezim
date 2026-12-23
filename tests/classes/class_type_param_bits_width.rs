@@ -1507,3 +1507,23 @@ fn class_type_param_bits_new_targets() {
     assert_eq!(t_lines(src), expected);
     assert_eq!(interpreted_t_lines(src), expected);
 }
+
+/// §7.5, §8.25: `new[n]` for a row of an array of arrays gives the row its size,
+/// and `new(i)` for an element of the row builds an object with the arguments of
+/// the declaration.
+#[test]
+fn class_type_param_bits_rows() {
+    let expected = [
+        "T|dynamic 2 3 id 46 cut 44 7",
+        "T|typedef 2 3 id 7 cut 44",
+        "T|fixed 4 id 8 cut 44",
+        "T|queue 6 id 9 cut 44",
+        "T|by key 4 id 10 cut 44",
+        "T|three 3 4 id 11 cut 44",
+        "T|own method 2 3 id 46 cut 44",
+        "T|static 2 5 6 44",
+    ];
+    let src = include_str!("class_type_param_bits_rows.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+}

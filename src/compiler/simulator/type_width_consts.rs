@@ -163,7 +163,7 @@ pub(super) fn width_is_literal(dt: &DataType) -> bool {
 
 /// The text of the specialization argument `arg`, a vector type or a value,
 /// that contains a `$bits(T)`.
-fn query_arg_text(arg: &ParamValue) -> Option<String> {
+pub(super) fn query_arg_text(arg: &ParamValue) -> Option<String> {
     let mut dt = match arg {
         ParamValue::Type(dt) => dt.clone(),
         ParamValue::Expr(e) => match &e.kind {

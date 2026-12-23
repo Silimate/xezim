@@ -11,7 +11,8 @@
 
 use super::arguments::{same_number, scope_leaf};
 use super::type_width_consts::{
-    arg_expr_mut, int_expr, is_string_param, queried_type, value_expr, width_is_literal,
+    arg_expr_mut, int_expr, is_string_param, queried_type, query_arg_text, value_expr,
+    width_is_literal,
 };
 use super::*;
 use crate::ast::decl::ParamValue;
@@ -218,9 +219,15 @@ impl Simulator {
             .iter()
             .filter_map(|(n, sub)| Some((n.clone(), outer(sub)?)));
         for (name, (outer, alias)) in found.collect::<Vec<_>>() {
-            let texts = alias.iter().flat_map(|(_, args)| args);
-            let texts = texts.map(|a| self.expr_to_spec_fragment(a).unwrap_or_default());
-            let texts: Vec<String> = texts.collect();
+            // A computed argument (`W-4`) is spelled as in `extends inner #(W-4)`.
+            let text = |a: &Expression| {
+                let known = self.expr_to_spec_fragment(a);
+                known.or_else(|| query_arg_text(&ParamValue::Expr(a.clone())))
+            };
+            let args = alias.iter().flat_map(|(_, args)| args);
+            let Some(texts) = args.map(text).collect::<Option<Vec<String>>>() else {
+                continue;
+            };
             let Some(sub) = self.module.classes.get_mut(&name) else {
                 continue;
             };

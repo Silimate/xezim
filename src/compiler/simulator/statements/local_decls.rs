@@ -377,7 +377,7 @@ impl Simulator {
             // constructor form once; consumed by both the
             // class and covergroup branches below.
             let is_new = match &init_expr.kind {
-                ExprKind::Call { func, args } => {
+                ExprKind::Call(bx_call) => {let (func, args) = (&bx_call.func, &bx_call.args);
                     if let ExprKind::Ident(h) = &func.kind {
                         if h.path.last().is_some_and(|s| s.name.name == "new") {
                             Some(args.clone())
@@ -435,49 +435,8 @@ impl Simulator {
             }
             if let Some(class_def) = self.module.classes.get(cn).cloned() {
                 if let Some(call_args) = is_new {
-                    // §8.12 copy constructor: `T x = new src;`
-                    // with a single CLASS-HANDLE argument
-                    // shallow-copies `src`, it does NOT run
-                    // the constructor. The assignment path
-                    // handles this; the decl-init path used
-                    // to fall straight through to construction
-                    // (passing the handle as an ignored ctor
-                    // arg), so `T x = new src;` silently ran
-                    // `new()` and produced a fresh object.
-                    if call_args.len() == 1
-                        && matches!(
-                            &call_args[0].kind,
-                            ExprKind::Ident(_)
-                                | ExprKind::MemberAccess { .. }
-                                | ExprKind::Index { .. }
-                                // `new this` in a clone
-                                // method copies the
-                                // CURRENT object (§8.12)
-                                | ExprKind::This
-                        )
-                        && self.expr_is_class_handle(&call_args[0])
-                    {
-                        let src_h = self.eval_expr(&call_args[0]).to_u64().unwrap_or(0) as usize;
-                        // §8.12: `T x = new src;` shallow-copies
-                        // `src` ONLY when src is of type T (or a
-                        // subclass of T). A single class-handle
-                        // arg of a DIFFERENT, unrelated class is
-                        // a constructor ARGUMENT, not a copy
-                        // source — e.g. `factory f = new(b)` where
-                        // b is a base_cls must call
-                        // factory::new(b), not copy-construct b.
-                        // Without this type check, the loose
-                        // `expr_is_class_handle` test treated any
-                        // class-typed arg as a copy source,
-                        // silently skipping the constructor body
-                        // (so field assignments like
-                        // `reg_type = t` never ran).
-                        let is_copy_src = src_h != 0
-                            && matches!(self.heap.get(src_h), Some(Some(src_inst))
-                                if self.class_extends(&src_inst.class_name, cn));
-                        if is_copy_src {
-                            produced = Some(self.copy_construct(src_h));
-                        }
+                    if produced.is_none() {
+                        produced = self.copy_for_handle_new(cn, &call_args);
                     }
                     if produced.is_none() {
                         // Pass the declared type's `#(...)` args
@@ -685,9 +644,19 @@ impl Simulator {
                     crate::ast::types::DataType::Struct(su) => su.tagged,
                     _ => false,
                 };
-            if via_assign {
+            // §6.21: a `static` virtual-interface local's initializer
+            // runs once. On later calls the persisted binding (restored
+            // below from `static_local_vars`) stands; re-running
+            // `name = init` would rebind it to whatever the initializer
+            // names now.
+            let persisted_vif = is_vif
+                && matches!(lifetime, Some(crate::ast::types::Lifetime::Static))
+                && self
+                    .static_local_storage_key(&d.name.name)
+                    .is_some_and(|key| self.static_local_vars.contains_key(&key));
+            if via_assign && !persisted_vif {
                 let lvalue = crate::ast::expr::Expression::new(
-                    crate::ast::expr::ExprKind::Ident(crate::ast::expr::HierarchicalIdentifier {
+                    crate::ast::expr::ExprKind::Ident(Box::new(crate::ast::expr::HierarchicalIdentifier {
                         root: None,
                         module_scoped: false,
                         path: vec![crate::ast::expr::HierPathSegment {
@@ -698,7 +667,7 @@ impl Simulator {
                         cached_signal_id: crate::ast::cache::SignalCache::new(None),
                         cached_resolved_name: crate::ast::cache::NameCache::new(),
                         bound: crate::ast::binding::Bound::UNSET,
-                    }),
+                    })),
                     d.name.span,
                 );
                 let assign = crate::ast::stmt::Statement::new(
@@ -718,7 +687,10 @@ impl Simulator {
     /// dispatcher recursed with a 7.8 KB frame per level).
     /// §6.21/§8.25: a subroutine's static cell is shared across calls of
     /// the same specialization.
-    fn static_local_storage_key(&self, name: &str) -> Option<String> {
+    pub(in crate::compiler::simulator) fn static_local_storage_key(
+        &self,
+        name: &str,
+    ) -> Option<String> {
         if self.in_const_param_eval {
             return None;
         }
@@ -735,6 +707,16 @@ impl Simulator {
                 _ => format!("{sub}::{name}"),
             },
         )
+    }
+
+    /// §8.25: `cn` names a class, or a specialization of one (`C#(1)`,
+    /// what a type parameter bound to it resolves to), which is not itself
+    /// a key of `module.classes`.
+    fn class_or_specialization(&self, cn: &str) -> bool {
+        self.module.classes.contains_key(cn)
+            || cn
+                .split_once('#')
+                .is_some_and(|(base, _)| self.module.classes.contains_key(base))
     }
 
     fn static_local_collection_key(&self, name: &str) -> Option<String> {
@@ -1114,29 +1096,13 @@ impl Simulator {
                         }
                     }
                 }
-                // §6.19.6: an inline-enum LOCAL (a typedef'd enum
-                // local arrives here already folded to its enum
-                // type) keys its member list by its own name.
-                if matches!(data_type, crate::ast::types::DataType::Enum(_)) {
-                    if let Some(m) = super::elaborate::anon_enum_members_ordered(
-                        data_type,
-                        &self.module.parameters,
-                    ) {
-                        // §6.19: its member names are constants of the block.
-                        let base_w = super::elaborate::resolve_type_width(
-                            data_type,
-                            Some(&self.module.parameters),
-                            Some(&self.module.typedefs),
-                        )
-                        .max(1);
-                        for (n, v) in &m {
-                            self.declare_enum_constant(n, Value::from_u64(*v, base_w));
-                        }
-                        self.type_tables_gen += 1;
-                        self.module.enum_members.insert(d.name.name.clone(), m);
-                        if let Some(set) = self.plain_class_types.borrow_mut().as_mut() {
-                            set.remove(&d.name.name);
-                        }
+                // §6.19: only an inline type declares enum members here.
+                // A named typedef already declared its constants in its own scope.
+                if let Some(members) = self.register_local_enum_members(data_type) {
+                    self.type_tables_gen += 1;
+                    self.module.enum_members.insert(d.name.name.clone(), members);
+                    if let Some(set) = self.plain_class_types.borrow_mut().as_mut() {
+                        set.remove(&d.name.name);
                     }
                 }
                 if let Some(fields) = self.packed_struct_layout_in_ctx(data_type) {
@@ -2013,10 +1979,30 @@ impl Simulator {
                     && !plain
                     && self.is_virtual_iface_type(data_type);
                 let eff_w = w;
-                let saved_static = if explicit_static
+                // §6.21: a static local's initializer runs once; a later call
+                // takes the persisted value instead. That holds for a class
+                // handle and a string too: `static C h = new;` used to run
+                // the constructor again on every call, then drop the object.
+                let run_once = explicit_static
                     && d.init.is_some()
-                    && (Self::integral_dt(self.resolve_dt_ref(data_type)) || is_real_type)
-                {
+                    && (Self::integral_dt(self.resolve_dt_ref(data_type))
+                        || is_real_type
+                        || (is_scalar_decl
+                            && !is_event_decl
+                            && !struct_init_later
+                            && !vif_init_later
+                            && (plain_class
+                                || class_name
+                                    .as_deref()
+                                    .is_some_and(|c| self.class_or_specialization(c))
+                                || matches!(
+                                    self.resolve_dt_ref(data_type),
+                                    crate::ast::types::DataType::Simple {
+                                        kind: crate::ast::types::SimpleType::String,
+                                        ..
+                                    }
+                                ))));
+                let saved_static = if run_once {
                     self.static_local_storage_key(&d.name.name)
                         .and_then(|key| self.static_local_vars.get(&key))
                         .cloned()
@@ -2168,13 +2154,8 @@ impl Simulator {
                     // `module.classes`. Accept it when its base class
                     // is real, so the var's type is recorded and
                     // `$cast`/`new` resolve the specialization later.
-                    let cn_is_class = self.module.classes.contains_key(cn)
-                        || self.module.covergroups.contains_key(cn)
-                        || (cn.contains('#')
-                            && self
-                                .module
-                                .classes
-                                .contains_key(cn.split('#').next().unwrap_or(cn)));
+                    let cn_is_class = self.class_or_specialization(cn)
+                        || self.module.covergroups.contains_key(cn);
                     if cn_is_class {
                         class_typed = true;
                         self.record_local_class_type(&d.name.name, cn);
@@ -2378,6 +2359,20 @@ impl Simulator {
                     continue;
                 };
                 if let Some(pv) = self.static_local_vars.get(&key).cloned() {
+                    // §6.21/§25.9: a static virtual-interface local's
+                    // binding lives in the per-call alias frame, which
+                    // was popped on return; the persisted value is the
+                    // interface token, so rehydrate the binding from it
+                    // or the local reads as unbound (`null`) on call 2+.
+                    if self.is_virtual_iface_type(data_type)
+                        && let Some(bound) = pv
+                            .to_u64()
+                            .and_then(|t| self.iface_by_token(t))
+                            .map(str::to_string)
+                        && let Some(aliases) = self.local_vif_frame_mut()
+                    {
+                        aliases.bindings.insert(nm.clone(), bound);
+                    }
                     if let Some(l) = self.local_stack.last_mut() {
                         l.make_mut().insert(nm.clone(), pv);
                     }
@@ -2393,6 +2388,15 @@ impl Simulator {
                 if let Some((_n, syncs)) = self.static_local_syncs.last_mut() {
                     syncs.push((nm.clone(), key.clone()));
                 }
+                // Member, method and string reads use the frame copy.
+                self.static_frame_copies = self.static_frame_copies
+                    || !matches!(
+                        self.resolve_dt_ref(data_type),
+                        DataType::IntegerAtom { .. }
+                            | DataType::IntegerVector { .. }
+                            | DataType::Real { .. }
+                            | DataType::Enum(_)
+                    );
                 // Route to the live shared cell only for scalar
                 // integral/real statics (the re-entrant/recursive
                 // case this fixes). Strings and other aggregates keep
@@ -2700,13 +2704,13 @@ impl Simulator {
         use crate::ast::types::UnpackedDimension as UD;
         fn lit(n: i64, span: crate::ast::Span) -> Box<Expression> {
             Box::new(Expression::new(
-                ExprKind::Number(NumberLiteral::Integer {
+                ExprKind::Number(Box::new(NumberLiteral::Integer {
                     size: None,
                     signed: true,
                     base: NumberBase::Decimal,
                     value: n.to_string(),
                     cached_val: Default::default(),
-                }),
+                })),
                 span,
             ))
         }
@@ -2755,7 +2759,7 @@ impl Simulator {
                             && self.resolve_type_param_binding(&name.name.name).is_none() =>
                     {
                         let id = Expression::new(
-                            ExprKind::Ident(crate::ast::expr::HierarchicalIdentifier {
+                            ExprKind::Ident(Box::new(crate::ast::expr::HierarchicalIdentifier {
                                 root: None,
                                 module_scoped: false,
                                 path: vec![crate::ast::expr::HierPathSegment {
@@ -2766,7 +2770,7 @@ impl Simulator {
                                 cached_signal_id: crate::ast::cache::SignalCache::new(None),
                                 cached_resolved_name: crate::ast::cache::NameCache::new(),
                                 bound: crate::ast::binding::Bound::UNSET,
-                            }),
+                            })),
                             name.span,
                         );
                         let v = self.eval_expr(&id);
@@ -2804,7 +2808,7 @@ impl Simulator {
     ) {
         let init_expr = init_expr.clone();
         let lv = crate::ast::expr::Expression::new(
-            crate::ast::expr::ExprKind::Ident(crate::ast::expr::HierarchicalIdentifier {
+            crate::ast::expr::ExprKind::Ident(Box::new(crate::ast::expr::HierarchicalIdentifier {
                 root: None,
                 module_scoped: false,
                 path: vec![crate::ast::expr::HierPathSegment {
@@ -2818,7 +2822,7 @@ impl Simulator {
                 cached_signal_id: crate::ast::cache::SignalCache::new(None),
                 cached_resolved_name: crate::ast::cache::NameCache::new(),
                 bound: crate::ast::binding::Bound::UNSET,
-            }),
+            })),
             d.name.span,
         );
         if self

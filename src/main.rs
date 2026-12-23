@@ -245,6 +245,10 @@ fn print_usage() {
                    an always_comb/always_latch/always_ff variable written by
                    another process; §6.5, §9.2.2) as a warning instead of an
                    error. Also enabled by XEZIM_RELAX_DRIVER_CONFLICTS=1.
+  --relax-format-zero-pad  Zero-pad a leading-zero decimal field width
+                   (`%02d` of 0 is `00`, as in C and UVM env naming) instead
+                   of the §21.2.1.3 space-pad (` 0`). Also enabled by
+                   XEZIM_RELAX_FORMAT_ZERO_PAD=1.
   --compat         Other simulators' defaults in one flag: no time cap (an
                    explicit --max-time or -do run time still sets one),
                    --relax-implicit-static, --relax-driver-conflicts and
@@ -262,6 +266,13 @@ fn print_usage() {
     eprintln!("                   top's other time-0 processes (§4.7, §9.2).");
     eprintln!("                   Also enabled by XEZIM_TIME0_ARM_ALL_ROOTS_FIRST=1.");
     // silimate: the fork arms every top's event-headed always blocks first by default
+    eprintln!("                   On by default.");
+    eprintln!("  --always-rerun-late-inputs  Run a level-sensitive always block that reads a");
+    eprintln!("                   variable and then overwrites it again when another input");
+    eprintln!("                   changes two or more logic levels later in the same time");
+    eprintln!("                   step, so the second run reads the new value (§4.7, §9.2.2).");
+    eprintln!("                   Also enabled by XEZIM_ALWAYS_RERUN_LATE_INPUTS=1.");
+    // silimate: the fork reruns self-latching always blocks for late inputs by default
     eprintln!("                   On by default.");
     eprintln!("  --keywords <ver> Keyword set outside `begin_keywords` regions (§22.14):");
     eprintln!("                   1364-1995 ... 1800-2023, each also with -noconfig.");
@@ -455,6 +466,12 @@ fn print_usage() {
     eprintln!("                   active dump forces loops onto the slower AST path and");
     eprintln!("                   builds a per-signal trace table, so a run that never");
     eprintln!("                   dumps should not pay for it. `--fst`/`--xtrace` imply it.");
+    eprintln!("  --control <socket>  Wait for a client on a Unix socket before time 0 and");
+    eprintln!("                   stop at the end of time slots to take run/examine commands");
+    eprintln!("                   (used by the xezim-wave console; see docs/command-line.md).");
+    eprintln!("  --gui            Run the design and show its waveforms live in the xezim-wave");
+    eprintln!("                   viewer (a separate program, see xezim-wave/). Takes the usual");
+    eprintln!("                   arguments; do not combine with --fst.");
     eprintln!("  --fst <file>     Emit an FST (GTKWave binary) waveform dump to <file>.");
     eprintln!("  --fst-scope <hier>  Restrict the FST dump to signals under <hier>");
     eprintln!("                   (exact name or '<hier>.' prefix). Repeatable.");
@@ -481,6 +498,16 @@ fn print_usage() {
     eprintln!("                   setenv NAME value, unsetenv NAME. Overrides the shell.");
     eprintln!("  --sv2017         Parse as IEEE 1800-2017 (default is 1800-2023)");
     eprintln!("  --sv2023         Parse as IEEE 1800-2023 (default; kept for back-compat)");
+    eprintln!("  -sv, --sv        Read every file as SystemVerilog. By default a .v/.vh");
+    eprintln!("                   file uses the Verilog-2005 keyword set (§22.14), so a");
+    eprintln!("                   name SystemVerilog later reserved (`int`, `logic`, ...)");
+    eprintln!("                   is an identifier there, and a .sv/.svh file is");
+    eprintln!("                   SystemVerilog; mixed lists work per file. An `include");
+    eprintln!("                   takes its includer's mode. An explicit --keywords");
+    eprintln!("                   choice wins over -sv");
+    eprintln!("  --v2001          Read every file with the Verilog-2001 keyword set");
+    eprintln!("                   (also -v2001, --verilog-2001). The last of -sv/--v2001");
+    eprintln!("                   given wins");
     eprintln!("  --no-strict      Disable strict negative-test diagnostics (accept LRM-illegal");
     eprintln!("                   constructs instead of erroring; default is strict/on)");
     eprintln!("Compatibility:");
@@ -531,10 +558,10 @@ fn print_usage() {
     eprintln!("                   expr, T = toggle, F = fsm; U adds nothing");
     eprintln!("  -covworkdir <dir>, -covscope <name>, -covtest <name>  Write the results to");
     eprintln!("                   <dir>/<scope>/<test>/xezim_cov.json (cov_work/scope/test)");
-    eprintln!("  -sv              Read .v files as SystemVerilog too: turn off");
+    eprintln!("  -sv              Read every file as SystemVerilog (see --sv), and turn off");
     eprintln!("                   --verilog-2005-initializers, given before or after it, so a");
-    eprintln!("                   declaration assignment (`reg clk = 0;`) sets the value");
-    eprintln!("                   before time 0 with no event (§6.8)");
+    eprintln!("                   .v file's declaration assignment (`reg clk = 0;`) sets the");
+    eprintln!("                   value before time 0 with no event (§6.8)");
     eprintln!("  -mfcu, -quiet, -64, -batch, -nologo, +acc[=..], -access <spec>,");
     eprintln!("  +access+<spec>, -<step>args=.., -suppress <ids>, -nowarn <id>, +fcover,");
     eprintln!("  -sva, -assertdebug, -covoverwrite, -licqueue, -R,");
@@ -824,6 +851,21 @@ fn handle_relax_flag(flag: &str) -> bool {
     }
     if flag == "--no-config-keywords" {
         sv_parser::lexer::scanner::set_no_config_keywords(true);
+        return true;
+    }
+    // Language mode (§22.14): `.v` defaults to the Verilog-2005 keyword
+    // set, `.sv` to SystemVerilog; these force one mode for every file.
+    // The `-sv`/`-v2001` spellings live in cli_compat.
+    if flag == "--sv" {
+        sv_parser::lexer::scanner::set_language_mode_override(Some(
+            sv_parser::lexer::LanguageMode::SystemVerilog,
+        ));
+        return true;
+    }
+    if flag == "--v2001" || flag == "--verilog-2001" {
+        sv_parser::lexer::scanner::set_language_mode_override(Some(
+            sv_parser::lexer::LanguageMode::Verilog2001,
+        ));
         return true;
     }
     if let Some(v) = flag.strip_prefix("--keywords=") {
@@ -1294,6 +1336,9 @@ fn process_command_file(
                 }
                 "--relax-driver-conflicts" => {
                     xezim_core::elaborate::set_relax_driver_conflicts(true);
+                }
+                "--relax-format-zero-pad" => {
+                    xezim::compiler::simulator::set_relax_format_zero_pad(true);
                 }
                 _ if t.starts_with("+define+") => {
                     push_plus_define(t, defines);
@@ -1777,6 +1822,21 @@ fn emit_run_stats(
     }
 }
 
+/// One file's section of a `--dump-merged-sv` dump. A file read with a
+/// reduced keyword set (a `.v` file's Verilog-2005 set, every file under
+/// `--v2001`, an explicit `--keywords`) is wrapped in a `begin_keywords`
+/// region of that version (§22.14), so the merged `.sv` re-compiles
+/// standalone instead of reserving its `int`/`logic` names.
+fn merged_section(text: &str, label: &str) -> String {
+    match sv_parser::lexer::scanner::keywords_version_for_file(Some(label)) {
+        Some(version) => {
+            let sep = if text.ends_with('\n') { "" } else { "\n" };
+            format!("`begin_keywords \"{version}\"\n{text}{sep}`end_keywords\n")
+        }
+        None => text.to_string(),
+    }
+}
+
 /// Design units DECLARED at the top level of one preprocessed file, plus every
 /// identifier the file mentions. Both come from one lexer pass, so comments and
 /// string literals can never contribute a false name.
@@ -1785,9 +1845,15 @@ fn emit_run_stats(
 /// but `package`s, which is where classes normally live) — otherwise an ANSI
 /// port list's `interface foo_if.mp p` would register `foo_if` as *defined* by
 /// the instantiating file and misroute every reference to it.
-fn scan_units_and_refs(text: &str) -> (Vec<String>, std::collections::HashSet<String>, bool) {
+fn scan_units_and_refs(
+    text: &str,
+    label: Option<&str>,
+) -> (Vec<String>, std::collections::HashSet<String>, bool) {
     use xezim::lexer::TokenKind as TK;
-    let toks = xezim::lexer::Lexer::new(text).tokenize();
+    // Lex in the file's own language mode (§22.14): a `.v` file may declare
+    // or reference a unit named `logic`/`int`, which SystemVerilog lexing
+    // would read as a keyword and drop from both lists.
+    let toks = xezim::lexer::Lexer::new_for_file(text, label).tokenize();
     let mut declared = Vec::new();
     let mut refs = std::collections::HashSet::new();
     // §23.11: a top-level `bind` attaches instances to a module named
@@ -1879,8 +1945,12 @@ fn scan_units_and_refs(text: &str) -> (Vec<String>, std::collections::HashSet<St
 /// along), never less. Returns None when `top` is not declared by any input
 /// file — it may come from a `-v`/`-y` library, and dumping everything is the
 /// safe answer.
-fn merged_sv_files_for_top(top: &str, texts: &[String]) -> Option<Vec<usize>> {
-    let scanned: Vec<_> = texts.iter().map(|t| scan_units_and_refs(t)).collect();
+fn merged_sv_files_for_top(top: &str, texts: &[String], labels: &[String]) -> Option<Vec<usize>> {
+    let scanned: Vec<_> = texts
+        .iter()
+        .enumerate()
+        .map(|(i, t)| scan_units_and_refs(t, labels.get(i).map(String::as_str)))
+        .collect();
     // First declaration wins, matching the elaborator's own resolution.
     let mut owner: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
     for (fi, (declared, _, _)) in scanned.iter().enumerate() {
@@ -1933,9 +2003,12 @@ fn merged_sv_files_for_top(top: &str, texts: &[String]) -> Option<Vec<usize>> {
 /// dump that still compiles standalone (§3.13, §6.18).
 fn strip_duplicate_unit_typedefs(
     text: &str,
+    label: Option<&str>,
     seen: &mut std::collections::HashSet<String>,
 ) -> (String, usize) {
-    let tokens = xezim::lexer::Lexer::new(text).tokenize();
+    // The file's own language mode (§22.14): in a `.v` file `typedef` is a
+    // name, not a declaration to strip.
+    let tokens = xezim::lexer::Lexer::new_for_file(text, label).tokenize();
     let mut parser = sv_parser::parse::Parser::new(tokens);
     let ast = parser.parse_source_text();
     let mut spans: Vec<(usize, usize, String)> = Vec::new();
@@ -2127,7 +2200,7 @@ fn append_adopted_libs_to_merged(
     let mut seen_typedefs: std::collections::HashSet<String> = std::collections::HashSet::new();
     if let Ok(primary) = std::fs::read_to_string(merged_out) {
         let _ = strip_duplicate_unit_subroutines(&primary, &mut seen_subs);
-        let _ = strip_duplicate_unit_typedefs(&primary, &mut seen_typedefs);
+        let _ = strip_duplicate_unit_typedefs(&primary, None, &mut seen_typedefs);
     }
     for (path, mods) in &adopted {
         // The text the -v/-y indexing pass preprocessed the file to (run
@@ -2160,10 +2233,14 @@ fn append_adopted_libs_to_merged(
         nfiles += 1;
         nmods += mods.len();
         {
-            let (_decl, refs, _bind) = scan_units_and_refs(&text);
+            let (_decl, refs, _bind) = scan_units_and_refs(&text, Some(&path.display().to_string()));
             lib_refs.extend(refs);
         }
-        let (text, nt) = strip_duplicate_unit_typedefs(&text, &mut seen_typedefs);
+        let (text, nt) = strip_duplicate_unit_typedefs(
+            &text,
+            Some(&path.display().to_string()),
+            &mut seen_typedefs,
+        );
         let (text, ns) = strip_duplicate_unit_subroutines(&text, &mut seen_subs);
         nstripped += nt + ns;
         extra.push_str(&format!(
@@ -2174,7 +2251,7 @@ fn append_adopted_libs_to_merged(
         ));
         // Each adopted library starts its own directive context (§22.2).
         extra.push_str("`default_nettype wire\n");
-        extra.push_str(&text);
+        extra.push_str(&merged_section(&text, &path.display().to_string()));
         if !extra.ends_with('\n') {
             extra.push('\n');
         }
@@ -2189,7 +2266,8 @@ fn append_adopted_libs_to_merged(
     if let Some(kept) = kept {
         let scanned: Vec<_> = primary_texts
             .iter()
-            .map(|t| scan_units_and_refs(t))
+            .enumerate()
+            .map(|(i, t)| scan_units_and_refs(t, primary_labels.get(i).map(String::as_str)))
             .collect();
         let mut owner: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
         for (fi, (declared, _, _)) in scanned.iter().enumerate() {
@@ -2216,7 +2294,11 @@ fn append_adopted_libs_to_merged(
         }
         added.sort_unstable();
         for fi in &added {
-            let (text, nt) = strip_duplicate_unit_typedefs(&primary_texts[*fi], &mut seen_typedefs);
+            let (text, nt) = strip_duplicate_unit_typedefs(
+                &primary_texts[*fi],
+                Some(&primary_labels[*fi]),
+                &mut seen_typedefs,
+            );
             let (text, ns) = strip_duplicate_unit_subroutines(&text, &mut seen_subs);
             nstripped += nt + ns;
             extra.push_str(&format!(
@@ -2225,7 +2307,7 @@ fn append_adopted_libs_to_merged(
 ",
                 primary_labels[*fi]
             ));
-            extra.push_str(&text);
+            extra.push_str(&merged_section(&text, &primary_labels[*fi]));
             if !extra.ends_with('\n') {
                 extra.push('\n');
             }
@@ -2286,11 +2368,34 @@ fn smaller_worker_stack_ladder() {
     }
 }
 
+/// Run `xezim-wave` (next to this binary, else on PATH) with every argument
+/// but `--gui`. Returns the process exit code.
+fn launch_gui() -> i32 {
+    let args: Vec<String> = env::args().skip(1).filter(|a| a != "--gui").collect();
+    let sibling = env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("xezim-wave")));
+    let viewer = match sibling {
+        Some(p) if p.exists() => p,
+        _ => "xezim-wave".into(),
+    };
+    match std::process::Command::new(&viewer).args(&args).status() {
+        Ok(st) => st.code().unwrap_or(1),
+        Err(e) => {
+            eprintln!("xezim: --gui needs the xezim-wave viewer ({e}); build it with `cargo build --release` in xezim-wave/ and put it next to xezim or on PATH");
+            1
+        }
+    }
+}
+
 fn main() {
     // `-xezim_env <file>` before anything reads an `XEZIM_*` variable (this
     // very function reads XEZIM_HUGEPAGE and XEZIM_STACK_MB). The process is
     // still single-threaded here, so setting the environment is sound.
     apply_xezim_env_files();
+    // `--gui`: hand the rest of the command line to the xezim-wave viewer, which
+    // runs this binary with its own `--fst` and shows the dump live.
+    if env::args().skip(1).any(|a| a == "--gui") {
+        std::process::exit(launch_gui());
+    }
     // Standalone informational commands need neither compilation nor a worker
     // stack. Keep their output available even under a tight address-space limit.
     if env::args().len() == 1
@@ -2404,6 +2509,10 @@ fn run_main() -> i32 {
     // silimate: the fork settles a property `or` early and arms every top's event-headed always blocks first by default
     xezim::compiler::simulator::set_sva_or_settle_early(true);
     xezim::compiler::simulator::set_time0_arm_all_roots_first(true);
+    // silimate: the fork reruns self-latching always blocks for late inputs unless the variable is 0
+    xezim::compiler::simulator::set_always_rerun_late_inputs(
+        env::var("XEZIM_ALWAYS_RERUN_LATE_INPUTS").map_or(true, |v| v != "0"),
+    );
 
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
@@ -2884,6 +2993,13 @@ fn run_main() -> i32 {
             "--relax-driver-conflicts" => {
                 xezim_core::elaborate::set_relax_driver_conflicts(true);
             }
+            // §21.2.1.3: opt-in C-style zero-fill for a leading-zero
+            // decimal field width (`%02d` -> `00`); the default is the
+            // LRM space-pad. For flows whose UVM env naming relies on
+            // the zero-filled shape (`master_agent[00]`).
+            "--relax-format-zero-pad" => {
+                xezim::compiler::simulator::set_relax_format_zero_pad(true);
+            }
             // The end-of-run [PROF] report (edge-block, settle and timing
             // counters). The CLI flag and environment share the same check.
             "--profile" => {
@@ -3276,6 +3392,16 @@ fn run_main() -> i32 {
                     }
                 }
             }
+            "--control" => {
+                i += 1;
+                match args.get(i) {
+                    Some(p) => xezim::compiler::simulator::set_control(Some(p.clone())),
+                    None => {
+                        eprintln!("Error: --control needs a socket path");
+                        std::process::exit(1);
+                    }
+                }
+            }
             "--fst" => {
                 i += 1;
                 if i < args.len() {
@@ -3541,6 +3667,10 @@ fn run_main() -> i32 {
             // §4.7, §9.2: every top's event-headed always blocks arm first.
             "--time0-arm-all-roots-first" => {
                 xezim::compiler::simulator::set_time0_arm_all_roots_first(true);
+            }
+            // §4.7, §9.2.2: rerun a self-latching always block for a late input.
+            "--always-rerun-late-inputs" => {
+                xezim::compiler::simulator::set_always_rerun_late_inputs(true);
             }
             // Retain source texts, macro line maps, and adopted-library records
             // in `--compile -o` artifacts so artifact runs keep `file:line`
@@ -4329,7 +4459,7 @@ suppressed but the explicit SDF annotation still applies."
         // re-runnable repro, and for a shared `-f` list most of those files
         // belong to some other top.
         let keep: Vec<usize> = match top_module.as_deref() {
-            Some(top) => match merged_sv_files_for_top(top, &preprocessed_sources) {
+            Some(top) => match merged_sv_files_for_top(top, &preprocessed_sources, &file_labels) {
                 Some(sel) => sel,
                 None => {
                     eprintln!(
@@ -4373,8 +4503,8 @@ suppressed but the explicit SDF annotation still applies."
                 file_labels[i]
             ));
             let text = &preprocessed_sources[i];
-            out.push_str(text);
-            if !text.ends_with('\n') {
+            out.push_str(&merged_section(text, &file_labels[i]));
+            if !out.ends_with('\n') {
                 out.push('\n');
             }
         }
@@ -4436,7 +4566,7 @@ suppressed but the explicit SDF annotation still applies."
                 .enumerate()
             {
                 println!("=== Tokens: {} ===", label);
-                let tokens = xezim::tokenize_file(source, None);
+                let tokens = xezim::tokenize_file(source, Some(std::path::Path::new(label)));
                 for tok in &tokens {
                     println!(
                         "{:?} '{}' @ {}..{}",
@@ -4464,7 +4594,7 @@ suppressed but the explicit SDF annotation still applies."
                 file_labels.len(),
                 label.rsplit('/').next().unwrap_or(label)
             ));
-            let tokens = xezim::lexer::Lexer::new(source).tokenize();
+            let tokens = xezim::lexer::Lexer::new_for_file(source, Some(label)).tokenize();
             let mut parser = sv_parser::parse::Parser::new(tokens);
             let source_ast = parser.parse_source_text();
             let diags = parser.diagnostics().to_vec();

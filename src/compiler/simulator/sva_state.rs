@@ -64,6 +64,11 @@ pub(super) struct SvaClockEvent {
     /// fallback, so this derived index is omitted from the saved state.
     #[serde(skip)]
     pub(super) scalar_clock_id: Option<usize>,
+    /// The bit of `scalar_clock_id`'s cell that is the clock: `None` for a
+    /// one-bit signal, `Some(lsb)` for a one-bit member of a packed struct
+    /// signal (§7.2.1), such as a port bound to `clocks_o.clk_main`.
+    #[serde(skip)]
+    pub(super) scalar_clock_bit: Option<u32>,
 }
 
 /// The remembered result of a `disable iff` guard made of signal reads and
@@ -233,6 +238,19 @@ pub(super) struct SvaClockedSite {
     /// §16.13.6: the end-point sites whose `matched` the body reads; each
     /// tick of this site is recorded on them (`seq_note_reader_tick`).
     pub(super) seq_reads: Vec<usize>,
+    /// §16.9.4: the body reads future global clock samples; its ticks wait
+    /// for them here (`sva_future.rs`).
+    pub(super) future: Option<Box<sva_future::SvaFuture>>,
+}
+
+impl SvaClockedSite {
+    /// Nothing a `disable iff` could cancel: no attempt in flight, no
+    /// matured procedural instance and no tick waiting for a future sample.
+    pub(super) fn idle(&self) -> bool {
+        self.attempts.is_empty()
+            && self.matured.is_empty()
+            && self.future.as_ref().is_none_or(|f| f.queue.is_empty())
+    }
 }
 
 /// A sequence (§16.9) as parsed, before it is turned into an automaton.
@@ -592,13 +610,13 @@ impl SvaNfaBuilder {
 
     pub(super) fn true_lit(span: crate::ast::Span) -> Expression {
         Expression::new(
-            ExprKind::Number(crate::ast::expr::NumberLiteral::Integer {
+            ExprKind::Number(Box::new(crate::ast::expr::NumberLiteral::Integer {
                 size: None,
                 signed: false,
                 base: crate::ast::expr::NumberBase::Decimal,
                 value: "1".to_string(),
                 cached_val: crate::ast::cache::LiteralCache::new(None),
-            }),
+            })),
             span,
         )
     }
@@ -879,7 +897,9 @@ impl SvaNfaBuilder {
 
     fn false_lit(span: crate::ast::Span) -> Expression {
         let mut e = Self::true_lit(span);
-        if let ExprKind::Number(crate::ast::expr::NumberLiteral::Integer { value, .. }) = &mut e.kind {
+        if let ExprKind::Number(__n) = &mut e.kind
+            && let crate::ast::expr::NumberLiteral::Integer { value, .. } = &mut **__n
+        {
             *value = "0".to_string();
         }
         e

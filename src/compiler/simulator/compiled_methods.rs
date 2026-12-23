@@ -832,6 +832,11 @@ impl Simulator {
                         }
                     }
                 }
+                // §6.19: anonymous-enum property members are class-scope
+                // constants too (`Cls::LOW` in compiled code).
+                for (member, v) in self.property_enum_members(cd) {
+                    out.entry(format!("{cn}::{member}")).or_insert(v);
+                }
                 cur = cd.extends.clone();
             }
         }
@@ -3027,19 +3032,6 @@ impl Simulator {
                 }
                 // Step 9e: typed handle-chain admission inputs — the
                 // method's own class and every class's handle-member types.
-                // class-perf P2: flat `pkg::name` -> (value,width) snapshot
-                // of the package enum table (report-macro constants).
-                let pkg_enum_consts: HashMap<String, (u64, u32)> = self
-                    .module
-                    .package_enum_members
-                    .iter()
-                    .flat_map(|(pkg, members)| {
-                        members
-                            .iter()
-                            .filter(|(_, (_, w))| *w <= 64)
-                            .map(move |(m, (v, w))| (format!("{}::{}", pkg, m), (*v, *w)))
-                    })
-                    .collect();
                 // class-perf P2: Rc snapshot of the free-function table
                 // (lazy, shared across every method compile).
                 let free_fn_table = self.free_fn_table.clone().unwrap_or_else(|| {
@@ -3809,6 +3801,18 @@ impl Simulator {
                             });
                             local_typedef_types.insert(format!("{cn}::{name}"), dt.clone());
                         }
+                        // §6.19: bare anonymous-enum property members in a
+                        // compiled method body resolve in the class scope,
+                        // like typedef-enum members above.
+                        for (member, _) in self.property_enum_members(cd) {
+                            if !instance_props.contains(&member)
+                                && !static_members.contains(&member)
+                                && !const_names.contains(&member)
+                                && let Some(value) = self.class_enum_member(cname, &member)
+                            {
+                                method_enum_constants.entry(member).or_insert(value);
+                            }
+                        }
                         cur = cd.extends.clone();
                     }
                     let mut compiler = BytecodeCompiler::new(
@@ -3933,7 +3937,7 @@ impl Simulator {
                         &handle_local_types,
                         &string_method_names,
                         &free_fn_table,
-                        &pkg_enum_consts,
+                        &self.pkg_enum_consts,
                         cname,
                         &base_handle_member_types,
                         &shadow_names,
@@ -3983,13 +3987,8 @@ impl Simulator {
                 let uses_this = |i: &super::bytecode::Insn| {
                     use super::bytecode::Insn as I;
                     match i {
-                        I::CallScopedMethod(_, t, ..) => *t as usize == this_reg as usize,
-                        I::CallMethod(_, h, ..)
-                        | I::CallCollMethod(_, h, ..)
-                        | I::LoadClassMember(_, h, _)
-                        | I::StoreClassMember(h, ..)
-                        | I::LoadCollElem(_, h, ..)
-                        | I::StoreCollElem(h, ..) => *h as usize == this_reg as usize,
+                        I::CallScopedMethod(b_call_scoped_method) => { let (_, t, _, _, _) = (&b_call_scoped_method.dest, &b_call_scoped_method.this_reg, &b_call_scoped_method.target, &b_call_scoped_method.arg_start, &b_call_scoped_method.n_args); *t as usize == this_reg as usize},
+                        I::CallMethod(b_call_method) => { let (_, h, _, _, _) = (&b_call_method.dest, &b_call_method.handle_reg, &b_call_method.target, &b_call_method.arg_start, &b_call_method.n_args); *h as usize == this_reg as usize }, I::CallCollMethod(b_call_coll_method) => { let (_, h, _, _, _, _) = (&b_call_coll_method.dest, &b_call_coll_method.handle_reg, &b_call_coll_method.target, &b_call_coll_method.arg_start, &b_call_coll_method.n_args, &b_call_coll_method.bare); *h as usize == this_reg as usize }, I::LoadClassMember(b_load_class_member) => { let (_, h, _) = (&b_load_class_member.reg0, &b_load_class_member.reg1, &b_load_class_member.r#ref); *h as usize == this_reg as usize }, I::StoreClassMember(b_store_class_member) => { let (h, _, _) = (&b_store_class_member.reg0, &b_store_class_member.reg1, &b_store_class_member.r#ref); *h as usize == this_reg as usize }, I::LoadCollElem(b_load_coll_elem) => { let (_, h, _, _) = (&b_load_coll_elem.dest, &b_load_coll_elem.handle_reg, &b_load_coll_elem.member, &b_load_coll_elem.index_reg); *h as usize == this_reg as usize }, I::StoreCollElem(b_store_coll_elem) => { let (h, _, _, _) = (&b_store_coll_elem.handle_reg, &b_store_coll_elem.member, &b_store_coll_elem.index_reg, &b_store_coll_elem.value_reg); *h as usize == this_reg as usize },
                         _ => false,
                     }
                 };
@@ -3998,7 +3997,10 @@ impl Simulator {
                 // out of the block could re-enter this same subroutine
                 // (recursion) and see the stale stored value, which the
                 // interpreter's write-through cell never shows; keep such
-                // bodies on the interpreter.
+                // bodies on the interpreter. A `new` counts: the constructor
+                // (§8.7) may call this subroutine back. A static the block
+                // loads itself (`frozen`, not in `static_locals`) is written
+                // only by its run-once initializer, so it cannot go stale.
                 let calls_out = |i: &super::bytecode::Insn| {
                     use super::bytecode::Insn as I;
                     matches!(
@@ -4007,6 +4009,7 @@ impl Simulator {
                             | I::CallScopedMethod(..)
                             | I::CallFreeFunction(..)
                             | I::CallStaticScoped(..)
+                            | I::ConstructObject(..)
                             | I::StmtFallback(..)
                             | I::EvalExprFallback(..)
                             | I::LoadDynElem(..)
@@ -4580,31 +4583,31 @@ impl Simulator {
             .collect();
         let getter_field = if coerce.is_empty() {
             match meaningful.as_slice() {
-                [Insn::LoadClassMember(d, h, mref)]
-                    if *h == rc_entry.this_reg && *d == rc_entry.result_reg =>
+                [Insn::LoadClassMember(bx)]
+                    if bx.reg1 == rc_entry.this_reg && bx.reg0 == rc_entry.result_reg =>
                 {
-                    Some(mref.field.as_ref())
+                    Some(bx.r#ref.field.as_ref())
                 }
-                [Insn::LoadClassMember(d, h, mref), Insn::Move(rd, s)]
-                    if *h == rc_entry.this_reg && *rd == rc_entry.result_reg && *s == *d =>
+                [Insn::LoadClassMember(bx), Insn::Move(rd, s)]
+                    if bx.reg1 == rc_entry.this_reg && *rd == rc_entry.result_reg && *s == bx.reg0 =>
                 {
-                    Some(mref.field.as_ref())
+                    Some(bx.r#ref.field.as_ref())
                 }
-                [Insn::LoadClassMember(d, h, mref), Insn::Resize(rd, _)]
-                    if *h == rc_entry.this_reg && *rd == rc_entry.result_reg && *rd == *d =>
+                [Insn::LoadClassMember(bx), Insn::Resize(rd, _)]
+                    if bx.reg1 == rc_entry.this_reg && *rd == rc_entry.result_reg && *rd == bx.reg0 =>
                 {
-                    Some(mref.field.as_ref())
+                    Some(bx.r#ref.field.as_ref())
                 }
                 [
-                    Insn::LoadClassMember(d, h, mref),
+                    Insn::LoadClassMember(bx),
                     Insn::Move(rd, s),
                     Insn::Resize(rrd, _),
-                ] if *h == rc_entry.this_reg
+                ] if bx.reg1 == rc_entry.this_reg
                     && *rd == rc_entry.result_reg
-                    && *s == *d
+                    && *s == bx.reg0
                     && *rrd == *rd =>
                 {
-                    Some(mref.field.as_ref())
+                    Some(bx.r#ref.field.as_ref())
                 }
                 _ => None,
             }
@@ -4616,20 +4619,20 @@ impl Simulator {
                 // A struct member cell (`p.a = x`) is fitted to the member
                 // width by the instruction itself, which the setter shortcut
                 // skips.
-                [Insn::StoreClassMember(h, v, mref)]
-                    if *h == rc_entry.this_reg
-                        && *v == rc_entry.this_reg + 1
-                        && mref.agg_width.is_none() =>
+                [Insn::StoreClassMember(bx)]
+                    if bx.reg0 == rc_entry.this_reg
+                        && bx.reg1 == rc_entry.this_reg + 1
+                        && bx.r#ref.agg_width.is_none() =>
                 {
-                    Some(mref.field.as_ref())
+                    Some(bx.r#ref.field.as_ref())
                 }
-                [Insn::Move(v2, v1), Insn::StoreClassMember(h, v, mref)]
-                    if *h == rc_entry.this_reg
+                [Insn::Move(v2, v1), Insn::StoreClassMember(bx)]
+                    if bx.reg0 == rc_entry.this_reg
                         && *v1 == rc_entry.this_reg + 1
-                        && *v == *v2
-                        && mref.agg_width.is_none() =>
+                        && *v2 == bx.reg1
+                        && bx.r#ref.agg_width.is_none() =>
                 {
-                    Some(mref.field.as_ref())
+                    Some(bx.r#ref.field.as_ref())
                 }
                 _ => None,
             }
@@ -5972,7 +5975,7 @@ impl Simulator {
         use crate::ast::expr::NumberLiteral;
         if v.is_real {
             return Expression::new(
-                ExprKind::Number(NumberLiteral::Real(v.to_f64())),
+                ExprKind::Number(Box::new(NumberLiteral::Real(v.to_f64()))),
                 crate::ast::Span::dummy(),
             );
         }
@@ -5991,13 +5994,13 @@ impl Simulator {
             .filter(|_| v.width <= 64)
             .map(|(vb, xz)| (vb, xz, v.width));
         Expression::new(
-            ExprKind::Number(NumberLiteral::Integer {
+            ExprKind::Number(Box::new(NumberLiteral::Integer {
                 size: Some(v.width.max(1)),
                 signed: v.is_signed,
                 base: NumberBase::Hex,
                 value: v.to_hex(),
                 cached_val: crate::ast::cache::LiteralCache::new(inline),
-            }),
+            })),
             crate::ast::Span::dummy(),
         )
     }
@@ -6161,7 +6164,7 @@ impl Simulator {
                 };
                 let span = crate::ast::Span::dummy();
                 let expr = Expression::new(
-                    ExprKind::Ident(HierarchicalIdentifier {
+                    ExprKind::Ident(Box::new(HierarchicalIdentifier {
                         root: None,
                         module_scoped: false,
                         path: vec![HierPathSegment {
@@ -6175,7 +6178,7 @@ impl Simulator {
                         cached_signal_id: crate::ast::cache::SignalCache::new(None),
                         cached_resolved_name: crate::ast::cache::NameCache::new(),
                         bound: crate::ast::binding::Bound::UNSET,
-                    }),
+                    })),
                     span,
                 );
                 if let Some(fr) = self.local_stack.last_mut() {
@@ -6397,7 +6400,7 @@ impl Simulator {
                     cached_resolved_name: crate::ast::cache::NameCache::new(),
                     bound: crate::ast::binding::Bound::UNSET,
                 };
-                let e = Expression::new(ExprKind::Ident(bare), lvalue.span);
+                let e = Expression::new(ExprKind::Ident(Box::new(bare)), lvalue.span);
                 if let Some(k) = self.lvalue_container_kind(&e) {
                     return Some(k);
                 }
@@ -6408,7 +6411,7 @@ impl Simulator {
             // Read the declared type off the receiver's runtime class.
             // Both spellings occur: a MemberAccess node, and the FLATTENED
             // multi-segment Ident the parser produces for `u.h.mb`.
-            ExprKind::MemberAccess { expr: recv, member } => {
+            ExprKind::MemberAccess(bx_member_access) => {let (recv, member) = (&bx_member_access.expr, &bx_member_access.member);
                 if let ExprKind::Ident(rh) = &recv.kind
                     && let Some(hnd) = self.eval_ident_handle(&self.resolve_hier_name(rh))
                     && let Some(k) = self.handle_prop_container_kind(hnd, &member.name)
@@ -6440,7 +6443,7 @@ impl Simulator {
                 }
                 // A chain of handles (`o.in.mb`) is walked, not read by name.
                 let hnd = self.eval_ident_handle(&head).or_else(|| {
-                    let recv = Expression::new(ExprKind::Ident(hier_prefix(h)), lvalue.span);
+                    let recv = Expression::new(ExprKind::Ident(Box::new(hier_prefix(h))), lvalue.span);
                     self.eval_handle_expr(&recv)
                 });
                 if let Some(hnd) = hnd
@@ -6453,7 +6456,7 @@ impl Simulator {
         }
         let prop: Option<String> = match &lvalue.kind {
             ExprKind::Ident(h) if h.path.len() == 1 => Some(h.path[0].name.name.clone()),
-            ExprKind::MemberAccess { expr, member } if matches!(expr.kind, ExprKind::This) => {
+            ExprKind::MemberAccess(bx_member_access1) if matches!(bx_member_access1.expr.kind, ExprKind::This) => {let (_expr, member) = (&bx_member_access1.expr, &bx_member_access1.member);
                 Some(member.name.clone())
             }
             _ => None,
@@ -6523,7 +6526,7 @@ impl Simulator {
                     out.extend(h.path.iter().map(|s| s.name.name.as_str()));
                     true
                 }
-                ExprKind::MemberAccess { expr, member } => {
+                ExprKind::MemberAccess(bx_member_access2) => {let (expr, member) = (&bx_member_access2.expr, &bx_member_access2.member);
                     collect(expr, out) && {
                         out.push(member.name.as_str());
                         true
@@ -6723,7 +6726,7 @@ impl Simulator {
         match &expr.kind {
             ExprKind::Ident(h) => h.path.last().map(|s| s.name.name.clone()),
             ExprKind::Index { expr: base, .. } => Self::foreach_array_root_name(base),
-            ExprKind::MemberAccess { member, .. } => Some(member.name.clone()),
+            ExprKind::MemberAccess(bx_member_access3) => { let member = &bx_member_access3.member; Some(member.name.clone()) },
             _ => None,
         }
     }
@@ -6808,6 +6811,74 @@ impl Simulator {
             let t = self.resolve_type_param_binding(&t).unwrap_or(t);
             self.module.classes.contains_key(&t)
         })
+    }
+
+    /// §8.7, §8.12: `new(h)` runs the constructor; only `new h` copies. A
+    /// handle `h` passed to a constructor that cannot take one is no legal
+    /// call, and is taken for a copy of `h`: the copy, if `args` is one such
+    /// handle of class `cn`.
+    pub(super) fn copy_for_handle_new(&mut self, cn: &str, args: &[Expression]) -> Option<Value> {
+        let [src] = args else {
+            return None;
+        };
+        if !matches!(
+            src.kind,
+            ExprKind::Ident(_)
+                | ExprKind::MemberAccess { .. }
+                | ExprKind::Index { .. }
+                | ExprKind::This
+        ) || self.ctor_may_take_handle(cn)
+            || self.hides_a_handle(src)
+            || !self.expr_is_class_handle(src)
+        {
+            return None;
+        }
+        let h = self.eval_expr(src).to_u64().unwrap_or(0) as usize;
+        let copies = h != 0
+            && matches!(self.heap.get(h), Some(Some(inst))
+                if self.class_extends(&inst.class_name, cn));
+        copies.then(|| self.copy_construct(h))
+    }
+
+    /// §12.7.1: is `e` a variable of the current frame with no class type,
+    /// such as a loop's `int`? `expr_is_class_handle` may then answer for a
+    /// handle of the same name further out.
+    fn hides_a_handle(&self, e: &Expression) -> bool {
+        let ExprKind::Ident(h) = &e.kind else {
+            return false;
+        };
+        let [seg] = h.path.as_slice() else {
+            return false;
+        };
+        let name = seg.name.name.as_str();
+        seg.selects.is_empty()
+            && self.frame_get(name).is_some()
+            && !self
+                .local_type_stack
+                .last()
+                .is_some_and(|(classes, _)| classes.contains_key(name))
+    }
+
+    /// Can the first formal of class `cn`'s constructor be a handle? A class
+    /// without a constructor has its base's, or one with no formals (§8.7).
+    fn ctor_may_take_handle(&self, cn: &str) -> bool {
+        use crate::ast::decl::ClassMethodKind;
+        let mut class = self.module.classes.get(cn);
+        while let Some(cd) = class {
+            let Some(m) = cd.methods.get("new") else {
+                class = cd.extends.as_ref().and_then(|b| self.module.classes.get(b));
+                continue;
+            };
+            let ports = match &m.kind {
+                ClassMethodKind::Function(f) => &f.ports,
+                ClassMethodKind::Task(t) => &t.ports,
+                _ => return true,
+            };
+            return ports.first().is_some_and(|p| {
+                !p.dimensions.is_empty() || !Self::type_is_plain_scalar(&p.data_type)
+            });
+        }
+        false
     }
 
     /// True when `expr`'s DECLARED type is the given built-in class (`"mailbox"`,

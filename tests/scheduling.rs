@@ -115,6 +115,8 @@ mod deferred_immediate_assertions;
 mod deferred_assertion_actions;
 #[path = "scheduling/procedural_assert_after_delay.rs"]
 mod procedural_assert_after_delay;
+#[path = "scheduling/procedural_assert_per_instance.rs"]
+mod procedural_assert_per_instance;
 #[path = "scheduling/procedural_assert_woken_off_tick.rs"]
 mod procedural_assert_woken_off_tick;
 #[path = "scheduling/wait_released_by_edge_woken_writer.rs"]
@@ -387,6 +389,8 @@ mod release_redrive_writers_each_clock;
 mod partial_force_redrive_each_clock;
 #[path = "scheduling/release_from_level_sensitive_block.rs"]
 mod release_from_level_sensitive_block;
+#[path = "scheduling/release_keeps_copy_edges.rs"]
+mod release_keeps_copy_edges;
 #[path = "scheduling/static_recursion_shared_cell.rs"]
 mod static_recursion_shared_cell;
 #[path = "scheduling/sva_context_width.rs"]
@@ -580,6 +584,8 @@ mod function_call_assign_reads_1126;
 mod instance_array_member_reads_1108;
 #[path = "scheduling/instance_array_member_arrays_1108.rs"]
 mod instance_array_member_arrays_1108;
+#[path = "scheduling/edge_on_concatenation_bit.rs"]
+mod edge_on_concatenation_bit;
 #[path = "scheduling/struct_array_actual_paths_1110.rs"]
 mod struct_array_actual_paths_1110;
 
@@ -683,6 +689,8 @@ mod scope_time_positions;
 #[path = "scheduling/sva_idle_guard_exactness.rs"]
 mod sva_idle_guard_exactness;
 
+#[path = "scheduling/sequence_event_local_variables.rs"]
+mod sequence_event_local_variables;
 #[path = "scheduling/procedural_timing_controls_1717.rs"]
 mod procedural_timing_controls_1717;
 #[path = "scheduling/pending_intra_write_checkpoint.rs"]
@@ -708,6 +716,8 @@ mod sva_empty_repetition;
 #[path = "scheduling/inferred_clock_default_argument.rs"]
 mod inferred_clock_default_argument;
 
+#[path = "scheduling/global_clocking_future_functions.rs"]
+mod global_clocking_future_functions;
 #[path = "scheduling/global_clocking_sampled_functions.rs"]
 mod global_clocking_sampled_functions;
 
@@ -731,6 +741,8 @@ mod semaphore_put_after_wait_wakeup;
 #[path = "scheduling/armed_shadow_wide_read.rs"]
 mod armed_shadow_wide_read;
 
+#[path = "scheduling/property_local_variables.rs"]
+mod property_local_variables;
 #[path = "scheduling/sva_local_var_sampled_rhs.rs"]
 mod sva_local_var_sampled_rhs;
 
@@ -759,5 +771,16 @@ mod lazy_initial_order;
 mod lazy_initial_unrolled_1056;
 #[path = "scheduling/time0_startup.rs"]
 mod time0_startup;
+#[path = "scheduling/star_dead_branch_writes.rs"]
+mod star_dead_branch_writes;
 #[path = "scheduling/process_condition_effects.rs"]
 mod process_condition_effects;
+#[path = "scheduling/static_task_locals_across_waits.rs"]
+mod static_task_locals_across_waits;
+#[path = "scheduling/port_packed_comb_sensitivity.rs"]
+mod port_packed_comb_sensitivity;
+#[path = "scheduling/always_star_const_port_time0.rs"]
+mod always_star_const_port_time0;
+
+#[path = "scheduling/self_latching_star.rs"]
+mod self_latching_star;

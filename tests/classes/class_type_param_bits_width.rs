@@ -1648,3 +1648,17 @@ fn class_type_param_bits_open_signed() {
     assert_eq!(t_lines(src), expected);
     assert_eq!(interpreted_t_lines(src), expected);
 }
+
+/// §23.9, §26.3: a variable hides a class of its name only from code that can
+/// see it. Verilator 5.046 rejects the package; its values are worked out by hand.
+#[test]
+fn class_type_param_bits_hidden_class() {
+    let expected = [
+        "T|unit 5 cut 104, variable 7",
+        "T|number 1000",
+        "T|package 4 cut 104",
+    ];
+    let src = include_str!("class_type_param_bits_hidden_class.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+}

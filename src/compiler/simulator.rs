@@ -319,7 +319,8 @@ thread_local! {}
 // §26.3: an inlined package subroutine's bare calls resolve in its package.
 // §11.4.13: a function testing `inside` against constants is pure and inlines.
 // §26.3: a package function's body is judged pure in its package.
-const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_31fb;
+// §6.21, §13.4: an inlined body's own names have their declared widths.
+const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_31fc;
 
 /// Rows of `Simulator::elem_struct_memo`: object class -> member -> (the
 /// specialization's value parameters, the struct laid out with them).
@@ -779,7 +780,8 @@ macro_rules! write_sig {
 // §26.3: an inlined package subroutine's bare calls resolve in its package.
 // §11.4.13: a function testing `inside` against constants is pure and inlines.
 // §26.3: a package function's body is judged pure in its package.
-const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMB14B";
+// §6.21, §13.4: an inlined body's own names have their declared widths.
+const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMB14C";
 
 // Register the actual names written to each table, including dynamically
 // created associative rows and metadata with no corresponding signal value.

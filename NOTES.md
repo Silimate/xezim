@@ -18,6 +18,10 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   the calling module declares its own of that name (§26.3). Both used to
   name the module's. A body two packages hold through an `export` keeps
   the call on the interpreter.
+* An inlined function keeps the declared widths of its own formals, locals
+  and result where the calling module has wider signals of those names:
+  with an 8-bit formal `w`, `~w == 4'h3` inverts 8 bits, not the 14 of the
+  module's `w` (§6.21, §13.4). The operand took the module signal's width.
 * Sized and based literals work as the bounds of a part-select of a formal or
   a block variable (`d[4'd7:4'd4]`). They ended the run with an internal
   error (§11.5.1, §5.7.1).

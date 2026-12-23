@@ -8,6 +8,9 @@ use crate::{log_eprintln as eprintln, log_println as println};
 // independently after a checkpoint. Keep their derived frame cache cold.
 pub(super) const SYNCHRONOUS_FORK_FRAME_KIND: u8 = 9;
 
+/// The late rounds before the settle limit whose commits the warning names.
+const LATE_CHURN_TAIL: u64 = 3;
+
 impl Simulator {
     /// §9.6.2: identity of a statement frame (its address).
     pub(super) fn frame_key(f: &Arc<[Statement]>) -> usize {
@@ -5988,6 +5991,63 @@ impl Simulator {
         if !self.delayed_updates.has_late() || self.finished {
             return false;
         }
+        self.finish_active_writes();
+        if self.finished || !self.delayed_updates.has_late() || self.active_work_queued_now() {
+            return false;
+        }
+        // A round that commits a net this slot's rounds already committed
+        // counts against the settle limit, whichever loop runs it: a
+        // zero-delay loop stops there, and a chain of `#0` hops, each net
+        // committed once, runs to its end.
+        if self.late_round_time != self.time {
+            self.late_round_time = self.time;
+            self.late_rounds = 0;
+            self.late_seen.clear();
+            self.late_churn.clear();
+        }
+        let limit = u64::from(self.settle_limit);
+        if self.late_rounds >= limit {
+            self.give_up_late_updates(limit);
+            return false;
+        }
+        let was_in_edge_cont = std::mem::replace(&mut self.in_edge_cont, true);
+        let was_no_writer = std::mem::replace(&mut self.edge_exec_no_writer, true);
+        let mut applied = false;
+        let mut again = false;
+        let tail = self.late_rounds + LATE_CHURN_TAIL >= limit;
+        while let Some((_, id, val, mask)) = self.delayed_updates.take_late() {
+            if self.commit_delayed_update(id, val, mask) {
+                applied = true;
+                again |= !self.late_seen.insert(id);
+                if tail && let Some(&w) = self.comb_writers_of(id).first() {
+                    self.late_churn.push((id, w));
+                }
+            }
+        }
+        self.late_rounds += u64::from(again);
+        if self.delayed_updates.is_empty() {
+            self.delayed_slice_chains = false;
+        }
+        self.edge_exec_no_writer = was_no_writer;
+        if applied {
+            self.dirty_any = true;
+            self.settle_combinatorial();
+            self.apply_due_delayed_now();
+            self.drain_edge_exec_rescan();
+        }
+        self.in_edge_cont = was_in_edge_cont;
+        if applied && !self.finished {
+            // The processes the round woke have run; their writes' fan-out
+            // is Active work too, and an update it schedules is the next
+            // round's.
+            self.finish_active_writes();
+        }
+        applied
+    }
+
+    /// Settle, apply the updates due now and run the edges, until their
+    /// writes are done.
+    fn finish_active_writes(&mut self) {
         let mut fuel = 1000u32;
         loop {
             if self.dirty_any {
@@ -6000,40 +6060,33 @@ impl Simulator {
                 break;
             }
         }
-        if self.finished || !self.delayed_updates.has_late() || self.active_work_queued_now() {
-            return false;
-        }
-        let was_in_edge_cont = std::mem::replace(&mut self.in_edge_cont, true);
-        let was_no_writer = std::mem::replace(&mut self.edge_exec_no_writer, true);
-        let mut applied = false;
-        while let Some((_, id, val, mask)) = self.delayed_updates.take_late() {
-            applied |= self.commit_delayed_update(id, val, mask);
-        }
-        if self.delayed_updates.is_empty() {
-            self.delayed_slice_chains = false;
-        }
-        self.edge_exec_no_writer = was_no_writer;
-        if applied {
-            self.dirty_any = true;
-            self.settle_combinatorial();
-            self.apply_due_delayed_now();
-            self.drain_edge_exec_rescan();
-        }
-        self.in_edge_cont = was_in_edge_cont;
-        applied
     }
 
     /// Late-update rounds (see `apply_late_updates`) until none is left, or
     /// processes queued for this time have to run first. Returns whether an
-    /// update was applied.
+    /// update was applied. The settle limit on the slot's rounds bounds it.
     pub(super) fn drain_late_updates(&mut self) -> bool {
         let mut applied = false;
-        let mut fuel = 1000u32;
-        while fuel > 0 && self.apply_late_updates() {
+        while self.apply_late_updates() {
             applied = true;
-            fuel -= 1;
         }
         applied
+    }
+
+    /// The slot's late rounds reached the settle limit: warn as a settle
+    /// does, naming the nets still changing, then drop the late updates
+    /// still pending, and any more this slot queues.
+    #[cold]
+    fn give_up_late_updates(&mut self, limit: u64) {
+        if self.late_rounds == limit {
+            self.late_rounds += 1;
+            let churn = std::mem::take(&mut self.late_churn);
+            self.note_settle_limit(limit, &churn, LATE_CHURN_TAIL);
+        }
+        while self.delayed_updates.take_late().is_some() {}
+        if self.delayed_updates.is_empty() {
+            self.delayed_slice_chains = false;
+        }
     }
 
     /// §4.4, §30.4: a delayed update already due now (a module path or SDF

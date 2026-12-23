@@ -23,6 +23,14 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   of its own, and a pulse that ends before the round cancels its update.
   A constant zero delay used to update the target at once, and a run-time
   one with the other Active-region updates.
+* A delayed continuous assignment to a select or member inside an
+  unpacked array element, an unpacked structure or an interface
+  (`assign #1 n[1][3:0] = d;`, `p[0].h`, `u.m = '{a, b}`) updates the
+  bits it names when its delay has passed (§10.3.3, §7.4). It used to
+  drive nothing, or collapse a pattern to one value. A loop of zero-delay
+  assignments ends its time slot at `--settle-limit` with the
+  settle-limit warning, naming the nets still changing, and the run goes
+  on (§4.4.2.2).
 * A bare immediate assertion in a compiled block counts in its instance's
   `assertion_instances` entry again (§16.14.3). Upstream's `AssertImm`
   lowering tallied only the summed `assertions` entry.

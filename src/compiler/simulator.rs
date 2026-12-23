@@ -1871,6 +1871,16 @@ pub struct Simulator {
     /// §5 diagnosability: how many settles exhausted the cap, and when last.
     settle_limit_hits: u64,
     settle_limit_last_time: u64,
+    /// §4.4.2.2: the time slot of the late-update rounds counted below.
+    late_round_time: u64,
+    /// That slot's rounds that committed a net already committed in it,
+    /// against `settle_limit` (`apply_late_updates`).
+    late_rounds: u64,
+    /// The nets that slot's rounds committed.
+    late_seen: HashSet<usize>,
+    /// (net, driving entry) of the commits in the last counted rounds, for
+    /// the settle-limit warning.
+    late_churn: Vec<(usize, usize)>,
     /// §5.5/§10.3 (#35): when set, the running settle DEFERS cont-assign
     /// family entries (the writing PROCESS must not observe its own write's
     /// propagation until it yields); UDP/gate/always entries stay eager.
@@ -3450,6 +3460,18 @@ pub struct Simulator {
     /// large) real delay value, keyed by the delay expression's source offset —
     /// warn once per site so a spiking clock names itself without spamming.
     warned_delay_spikes: HashSet<usize>,
+    /// Delayed targets `drive_unplaced_delayed` warned about, by span.
+    warned_unplaced_delays: HashSet<(u32, u32)>,
+    /// §10.3.3: where the bits of a delayed continuous-assignment target
+    /// that `schedule_delayed_placed` places go, by target (its address and
+    /// span), scope and the values of its non-constant selects: the target's
+    /// width and its runs as (cell, lowest bit, width, offset in the value);
+    /// None if it cannot be placed.
+    #[allow(clippy::type_complexity)]
+    delayed_target_bits: HashMap<
+        (usize, u32, u32, Option<String>, Vec<i64>),
+        Option<Rc<(u32, Vec<(usize, u32, u32, u32)>)>>,
+    >,
     /// Assignment patterns already warned about an uncovered member.
     #[serde(skip)]
     warned_uncovered_patterns: HashSet<(usize, usize)>,

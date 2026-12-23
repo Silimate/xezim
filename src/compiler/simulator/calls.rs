@@ -2052,22 +2052,12 @@ impl Simulator {
             // §8.4: a non-virtual method through a null receiver runs on the
             // declared class (see `call_on_null_receiver`); it returned a
             // silent zero here and ran nothing.
-            let recv_var = match &expr.kind {
-                ExprKind::Ident(h) if h.path.len() == 1 && h.path[0].selects.is_empty() => {
-                    Some(h.path[0].name.name.clone())
-                }
-                _ => None,
-            };
             // Only a receiver that is null: one whose value read as 0 here but
             // that names a live object is left to the paths below.
             if self.eval_handle_expr(expr).unwrap_or(0) == 0
                 && let Some(decl) = self.null_receiver_class(expr)
-                && let Some(v) = self.call_on_null_receiver_of(
-                    recv_var.as_deref(),
-                    &decl,
-                    &member.name,
-                    args,
-                )
+                && let Some(v) =
+                    self.call_on_null_receiver_of(Some(expr), &decl, &member.name, args)
             {
                 return v;
             }
@@ -2105,7 +2095,7 @@ impl Simulator {
                     && self.eval_expr(&recv).to_u64() == Some(0)
                     && let Some(decl) = self.null_receiver_class(&recv)
                     && let Some(v) = self.call_on_null_receiver_of(
-                        (len == 2).then(|| path[0].name.name.as_str()),
+                        Some(&recv),
                         &decl,
                         &path[len - 1].name.name,
                         args,
@@ -3231,9 +3221,13 @@ impl Simulator {
                                 }
                             }
                             // §8.4: a non-virtual method of the declared class.
-                            if let Some(v) =
-                                self.call_on_null_receiver(&decl_full, method_name, args)
-                            {
+                            let recv = self.method_receiver_expr(hier, last_seg);
+                            if let Some(v) = self.call_on_null_receiver_of(
+                                Some(&recv),
+                                &decl_full,
+                                method_name,
+                                args,
+                            ) {
                                 return v;
                             }
                         }
@@ -3546,12 +3540,9 @@ impl Simulator {
                         && let Some(decl) = self.null_receiver_class(&recv_expr)
                     {
                         let mname = hier.path.last().unwrap().name.name.clone();
-                        if let Some(v) = self.call_on_null_receiver_of(
-                            (hier.path.len() == 2).then(|| hier.path[0].name.name.as_str()),
-                            &decl,
-                            &mname,
-                            args,
-                        ) {
+                        if let Some(v) =
+                            self.call_on_null_receiver_of(Some(&recv_expr), &decl, &mname, args)
+                        {
                             return v;
                         }
                         let base = decl.split('#').next().unwrap_or(&decl).to_string();

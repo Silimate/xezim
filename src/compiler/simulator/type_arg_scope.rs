@@ -458,24 +458,6 @@ impl Simulator {
             && self.names_param(decl, &names, 0)
     }
 
-    /// Whether the type of the property `prop` names parameters of a base of
-    /// the running method's class: they do not stand for those of its own.
-    pub(super) fn names_base_params(&self, prop: &str) -> bool {
-        self.writing_class().is_some_and(|class| {
-            let decl = self.class_up(class, |cd| cd.properties.contains_key(prop));
-            decl.filter(|cd| cd.name != class)
-                .is_some_and(|cd| self.names_param(&cd.name, &Self::prop_type_names(cd, prop), 0))
-        })
-    }
-
-    /// The names in the declared type of the property `prop` of `cd`.
-    fn prop_type_names(cd: &super::elaborate::ElaboratedClass, prop: &str) -> Vec<String> {
-        let mut names = Vec::from_iter(cd.properties[prop].type_name.as_deref().cloned());
-        let args = cd.property_type_args.get(prop);
-        (args.into_iter().flatten()).for_each(|a| Self::arg_names(a, &mut names));
-        names
-    }
-
     /// Whether one of `names`, written in `class`, is a parameter of the class
     /// or of one it extends, the class itself, or a typedef that names one.
     fn names_param(&self, class: &str, names: &[String], depth: u32) -> bool {

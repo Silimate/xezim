@@ -13,6 +13,15 @@ enum VifParamKind {
     Value,
 }
 
+/// The class of a property, the arguments of its declaration if that has them,
+/// the text of its specialization, and whether an object of the type is open.
+type PropertyType = (
+    std::sync::Arc<super::elaborate::ElaboratedClass>,
+    Option<Vec<Expression>>,
+    Option<String>,
+    bool,
+);
+
 /// The property that a `new` is assigned to.
 struct NewTarget {
     /// The object that has it, 0 for a class.
@@ -3342,10 +3351,8 @@ impl Simulator {
                     owner = 0;
                     let spec = self.resolve_typedef_spec(&head);
                     let spec = spec.or_else(|| self.extract_spec_from_string(&head));
-                    scope
-                        .insert(spec.unwrap_or((head, String::new())))
-                        .0
-                        .clone()
+                    scope = spec.or(Some((head, String::new())));
+                    scope.as_ref()?.0.clone()
                 } else if let Some(object) = self.receiver_object(member, of) {
                     owner = object;
                     let own = self.heap[owner].as_ref()?.class_name.to_string();
@@ -3374,20 +3381,12 @@ impl Simulator {
                     };
                     self.class_up(&class, |cd| cd.static_properties.contains(&prop))?;
                     owner = 0;
-                    scope
-                        .insert(spec.unwrap_or((class, String::new())))
-                        .0
-                        .clone()
+                    scope = spec.or(Some((class, String::new())));
+                    scope.as_ref()?.0.clone()
                 }
             }
-            None => {
-                let is_local = self
-                    .local_stack
-                    .last()
-                    .is_some_and(|f| f.contains_key(&prop))
-                    || self.dyn_name_lookup(&prop).is_some_and(|key| key != prop);
-                self.writing_class().filter(|_| !is_local)?.to_string()
-            }
+            None if self.is_local_name(&prop) => return None,
+            None => self.writing_class()?.to_string(),
         };
         let cd = self.class_up(&class, |cd| cd.properties.contains_key(&prop))?;
         let is_collection = cd.array_properties.contains_key(&prop)
@@ -3445,6 +3444,23 @@ impl Simulator {
         target: &Expression,
         args: &[Expression],
     ) -> Option<Value> {
+        let (class, given, sig, is_open) = self.property_type(target)?;
+        if let Some(copy) = self.copy_for_handle_new(&class.name, args) {
+            return Some(copy);
+        }
+        let saved = self.current_spec.clone();
+        if let (None, Some(sig)) = (&given, sig) {
+            self.ensure_spec_statics(&class.name, &sig);
+            self.current_spec = Some((class.name.clone(), sig));
+        }
+        self.new_is_open = is_open;
+        let object = self.instantiate_class_with_type_args(&class, args, given.as_deref());
+        self.current_spec = saved;
+        Some(object)
+    }
+
+    /// The type of the property `target`. None if it has no arguments.
+    fn property_type(&mut self, target: &Expression) -> Option<PropertyType> {
         let place = self.target_property(target)?;
         let (decl, prop) = (&place.decl, &place.prop);
         let cd = self.module.classes.get(decl)?.clone();
@@ -3473,11 +3489,8 @@ impl Simulator {
             is_open |= names.iter().any(|n| is_param(n).is_some());
             // An argument that fits no parameter is not understood.
             is_open |= self.class_param_arg_map(&class, &given).len() < count;
-            if let Some(copy) = self.copy_for_handle_new(&class.name, args) {
-                return Some(copy);
-            }
-            self.new_is_open = is_open;
-            return Some(self.instantiate_class_with_type_args(&class, args, Some(&given)));
+            let sig = self.spec_sig_for_args(&class.name, Some(&given));
+            return Some((class, Some(given), sig, is_open));
         }
 
         // A typedef of a specialization, or a parameter bound to one.
@@ -3488,15 +3501,7 @@ impl Simulator {
             sim.extract_spec_from_string(&sim.resolve_type_param_binding(name)?)
         })?;
         let class = self.module.classes.get(&base)?.clone();
-        if let Some(copy) = self.copy_for_handle_new(&base, args) {
-            return Some(copy);
-        }
-        self.ensure_spec_statics(&base, &sig);
-        let saved = self.current_spec.replace((base, sig));
-        self.new_is_open = is_open;
-        let object = self.instantiate_class(&class, args);
-        self.current_spec = saved;
-        Some(object)
+        Some((class, None, Some(sig), is_open))
     }
 
     /// Run `f` as a method of the class that declares `place`, on the object
@@ -6023,11 +6028,11 @@ impl Simulator {
         self.call_on_null_receiver_of(None, decl, method_name, args)
     }
 
-    /// `call_on_null_receiver` for a receiver that is the variable `var`,
+    /// `call_on_null_receiver` for the receiver `receiver`,
     /// whose declaration names its specialization (`C #(8) h`).
     pub(super) fn call_on_null_receiver_of(
         &mut self,
-        var: Option<&str>,
+        receiver: Option<&Expression>,
         decl: &str,
         method_name: &str,
         args: &[Expression],
@@ -6045,11 +6050,16 @@ impl Simulator {
         // handling (a report, or its later fallbacks) stays in charge.
         let target = self.nonvirtual_target_class(base, method_name)?;
         // §8.25: the declared specialization supplies the body's parameters.
-        let saved = self
-            .spec_for_null_receiver(var, decl)
-            .map(|s| std::mem::replace(&mut self.current_spec, Some(s)));
-        // With no object and no known specialization, nothing cuts a value.
-        let is_open = saved.is_none() || var.is_some_and(|v| self.names_base_params(v));
+        let (spec, is_open) = match receiver.and_then(|r| self.property_type(r)) {
+            Some((class, _, Some(sig), is_open)) => (Some((class.name.clone(), sig)), is_open),
+            // With no object and no known specialization, nothing cuts a value.
+            _ => {
+                let var = receiver.and_then(Self::plain_ident_name);
+                let spec = self.spec_for_null_receiver(var.as_deref(), decl);
+                (spec.clone(), spec.is_none())
+            }
+        };
+        let saved = spec.map(|s| std::mem::replace(&mut self.current_spec, Some(s)));
         self.has_open_objects |= is_open;
         let called = Some((self.this_stack.len(), is_open));
         let caller = std::mem::replace(&mut self.static_open, called);

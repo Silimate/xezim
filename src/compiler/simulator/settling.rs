@@ -1426,6 +1426,10 @@ impl Simulator {
         let bits = match self.delayed_target_bits.get(&key) {
             Some(bits) => bits.clone(),
             None => {
+                // A scope the path selects by a constant expression is named
+                // by its value, wherever the target is read.
+                let folded = self.delayed_scope_selects_folded(lhs);
+                let lhs = folded.as_ref().unwrap_or(lhs);
                 let bits = if self.delayed_selects_have_xz(lhs) {
                     Some((0, Vec::new()))
                 } else {

@@ -749,6 +749,25 @@ impl Simulator {
         (dt, true)
     }
 
+    /// §7.4: the element type of typedef `name` when it has unpacked
+    /// dimensions (`p_t` for `typedef p_t arr_t [2];`); None for any other
+    /// type.
+    fn pattern_typedef_elem_type(&self, name: &TypeName) -> Option<DataType> {
+        let unpacked = |key: &str| {
+            self.typedef_unpacked_dims_of(key)
+                .is_some_and(|d| !d.is_empty())
+        };
+        if name.has_scope() {
+            let dt = super::elaborate::lookup_scoped_type(name, &self.module.typedef_types)?;
+            return unpacked(&name.qualified()).then(|| dt.clone());
+        }
+        if unpacked(&name.name.name) {
+            return self.lookup_typedef_target(&name.name.name);
+        }
+        let (scoped_key, dt) = self.lookup_hint_scoped_typedef(&name.name.name)?;
+        unpacked(&scoped_key).then_some(dt)
+    }
+
     /// The target of a named packed type: a class-scope typedef first, then
     /// the design's tables, then a bound type parameter. None for a typedef
     /// with unpacked dimensions (§7.4).
@@ -1133,6 +1152,24 @@ impl Simulator {
             0
         };
         let packed_selects = index_count.checked_sub(unpacked)?;
+        // §7.4: the unpacked dimensions of a typedef (`typedef p_t arr_t
+        // [2]; arr_t at;`) are the variable's, all selected here: an element
+        // has the typedef's element type.
+        let mut dt = dt;
+        if unpacked > 0 {
+            for _ in 0..64 {
+                let elem = match &dt {
+                    DataType::TypeReference {
+                        name, dimensions, ..
+                    } if dimensions.is_empty() => self.pattern_typedef_elem_type(name),
+                    _ => None,
+                };
+                let Some(elem) = elem else {
+                    break;
+                };
+                dt = elem;
+            }
+        }
         let peeled = packed_assignment_pattern_plan::peel_packed_dims(&dt, packed_selects, self)?;
         packed_assignment_pattern_plan::is_packed(&peeled, self).then_some(peeled)
     }

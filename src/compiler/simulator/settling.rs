@@ -1108,7 +1108,7 @@ impl Simulator {
                         } else if val.is_real {
                             Self::real_to_int(val.to_f64(), self.signal_widths[id])
                         } else {
-                            val
+                            self.two_state_fit(id, val)
                         };
                         if self.signal_table[id] != val {
                             if !self.delayed_update_pending_is(id, &val) {
@@ -1299,7 +1299,7 @@ impl Simulator {
         runtime: Option<(Option<u64>, Option<u64>)>,
         hdl: bool,
     ) {
-        let value = value.resize(width);
+        let value = self.two_state_fit(id, value.resize(width));
         let fall_off = runtime
             .or(target.and_then(|t| t.select_delays))
             .or_else(|| {

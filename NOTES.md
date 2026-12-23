@@ -31,6 +31,9 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   assignments ends its time slot at `--settle-limit` with the
   settle-limit warning, naming the nets still changing, and the run goes
   on (§4.4.2.2).
+* A delayed continuous assignment to a 2-state target, element or member
+  drops the x and z bits of its value, as the undelayed one does (§6.11.2,
+  §10.3.3). It used to keep them.
 * A bare immediate assertion in a compiled block counts in its instance's
   `assertion_instances` entry again (§16.14.3). Upstream's `AssertImm`
   lowering tallied only the summed `assertions` entry.

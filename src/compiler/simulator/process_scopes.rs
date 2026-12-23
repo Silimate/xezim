@@ -5727,6 +5727,17 @@ impl Simulator {
         }
     }
 
+    /// §6.11.2: `v` as 2-state signal `id` holds it, its x and z bits 0;
+    /// `v` itself for any other signal.
+    #[inline]
+    pub(super) fn two_state_fit(&self, id: usize, v: Value) -> Value {
+        if v.has_xz() && self.signal_two_state.get(id).copied().unwrap_or(false) {
+            v.to_two_state()
+        } else {
+            v
+        }
+    }
+
     /// §10.7 implicit-conversion fit: coerce `val` to the type of signal `id`
     /// (real target, 2-state X/Z drop, sign/X-Z-aware width padding, signedness)
     /// exactly as an assignment / continuous-assign RHS is converted to its LHS.
@@ -6281,6 +6292,7 @@ impl Simulator {
         runtime: Option<(Option<u64>, Option<u64>)>,
         hdl: bool,
     ) {
+        let val = self.two_state_fit(id, val);
         // §30.4 path-delayed net: the module paths pick the delay.
         if let Some(k) = self.module_paths.as_ref().and_then(|mp| mp.table_of(id)) {
             self.schedule_module_path(id, k, val);

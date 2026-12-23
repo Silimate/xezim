@@ -820,7 +820,8 @@ macro_rules! write_sig {
 // §26.3, §12.7.1: for loops calling package functions compile with a register loop variable.
 // §7.4.1, §11.5.1: stores through selects of ascending-range vectors compile to bytecode.
 // Downstream scheduling, coverage and collection behavior merged with the above.
-const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMB140";
+// §11.4.12, §11.5.1: a constant select of a concatenation reads only the operands it names.
+const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMB14D";
 
 // Register the actual names written to each table, including dynamically
 // created associative rows and metadata with no corresponding signal value.
@@ -873,6 +874,7 @@ mod collections;
 mod conditional_aggregates;
 mod comb_compilation;
 mod comb_dependencies;
+mod concat_selects;
 mod compilation;
 mod compiled_methods;
 mod constraint_domains;

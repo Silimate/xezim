@@ -1121,3 +1121,71 @@ fn class_type_param_bits_nested_class() {
         expected
     );
 }
+
+/// `t_lines` with every method interpreted.
+fn interpreted_t_lines(src: &str) -> Vec<String> {
+    let name = format!("xezim_class_type_param_bits_{}.sv", std::process::id());
+    let path = std::env::temp_dir().join(name);
+    std::fs::write(&path, src).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_xezim"))
+        .args(["--no-cache", "--simulate", "-s", "top"])
+        .arg(&path)
+        .env("XEZIM_COMPILE_METHODS", "0")
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&path);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let lines = stdout.lines().filter(|l| l.starts_with("T|"));
+    lines.map(str::to_string).collect()
+}
+
+/// §8.9, §8.25: a static reached through a handle (`o.n`, `o.cnt()`, `o.q`) is
+/// that of the object's own specialization, in a class that extends another
+/// specialization of it or is one itself.
+#[test]
+fn class_type_param_bits_handle_static() {
+    let expected = [
+        "T|n 2 3 2 14 8 4 14",
+        "T|c 21 31 21 142 81 41 142",
+        "T|q 1 1 2 1 1 2",
+        "T|a 2 3 7 8 4 7",
+        "T|w 8002 32003 64007 64008 16004 64007",
+        "T|wr 57 3 57 14 97 77 14",
+        "T|sc 57 3 771",
+        "T|n 59 6 59 18 10 81 18",
+        "T|c 592 62 592 182 101 812 182",
+        "T|q 2 2 2 1 2 2",
+        "T|a 2 3 9 10 4 9",
+        "T|w 8002 32003 8009 8010 16004 8009",
+        "T|wr 59 6 59 18 99 79 18",
+        "T|sc 59 6 792",
+        "T|n 61 9 61 22 12 83 22",
+        "T|c 613 93 613 222 121 833 222",
+        "T|q 3 3 2 1 3 2",
+        "T|a 2 3 11 12 4 11",
+        "T|w 8002 32003 32011 32012 16004 32011",
+        "T|wr 61 9 61 22 101 81 22",
+        "T|sc 61 9 813",
+        "T|n 63 12 63 28 105 85 28",
+        "T|c 634 124 634 284 1052 854 284",
+        "T|q 4 4 4 2 4 4",
+        "T|a 2 3 7 8 4 7",
+        "T|w 8002 32003 64007 64008 16004 64007",
+        "T|wr 57 12 57 28 97 77 28",
+        "T|sc 57 12 774",
+        "T|sg 59 135 135",
+        "T|sg 61 127 127",
+        "T|t2 15 33 6 | 33 6",
+        "T|t2 18 44 12 | 44 12",
+        "T|ow 2 3 10 10",
+        "T|ow 45 3 10",
+        "T|ow 51 6 51 51",
+        "T|ow 42 6 42",
+        "T|v 2 3 7",
+        "T|v 4 6 9",
+        "T|out 135 127 44 61",
+    ];
+    let src = include_str!("class_type_param_bits_handle_static.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+}

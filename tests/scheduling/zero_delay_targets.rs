@@ -1,0 +1,197 @@
+//! §10.3.3, §7.4, §7.2.1: a delayed continuous assignment to part of an
+//! unpacked array element or structure member updates the bits it names,
+//! with a zero delay as with any other, and takes the same values as its
+//! undelayed form once the delay has passed. Each design here runs
+//! undelayed, with `#0` and with `#1` (the `DLY` token), and the runs are
+//! compared at times when every delay has passed.
+use xezim::simulate;
+
+fn run(src: &str, delay: &str) -> Vec<String> {
+    let src = src.replace("DLY", delay);
+    let sim = simulate(&src, 1_000).unwrap_or_else(|e| panic!("{e}\n{src}"));
+    sim.output.iter().map(|l| l.message.clone()).collect()
+}
+
+/// Runs `src` in its three forms; the `#1` run leaves out the lines a
+/// `$monitor` prints, which come a time step later.
+fn same_in_every_form(src: &str) -> Vec<String> {
+    let plain = run(src, "");
+    assert!(!plain.is_empty(), "no output:\n{src}");
+    assert_eq!(
+        run(src, "#0"),
+        plain,
+        "`#0` differs from the undelayed form"
+    );
+    let late =
+        |v: Vec<String>| -> Vec<String> { v.into_iter().filter(|l| !l.starts_with('M')).collect() };
+    assert_eq!(
+        late(run(src, "#1")),
+        late(plain.clone()),
+        "`#1` differs from the undelayed form"
+    );
+    plain
+}
+
+/// Selects and members of unpacked array elements, multi-dimensional
+/// elements, unpacked structures and interface members, and an unpacked
+/// array member written by an assignment pattern (§10.9.1).
+#[test]
+fn delayed_targets_inside_elements_and_members() {
+    let out = same_in_every_form(
+        r#"
+`timescale 1ns/1ns
+interface ifc; logic [3:0] m [2]; endinterface
+module top;
+  typedef struct packed { logic [3:0] h; logic [3:0] l; } ps_t;
+  typedef struct { ps_t p; logic [7:0] m [2]; } us_t;
+  logic [7:0] d = 0;
+  logic [7:0] n1 [2]; logic [3:0] md [2][2]; ps_t pa [2]; ps_t [1:0] pp;
+  us_t ua [2], u; logic [0:7] asc [2]; logic [7:0] ca, cb [2]; real ra [2]; int ia [2];
+  ifc i0 ();
+  assign DLY n1[0][3:0] = d[7:4];
+  assign DLY n1[0][7:4] = d[3:0];
+  assign DLY n1[1][7-:4] = ~d[3:0];
+  assign DLY n1[1][0+:4] = d[5:2];
+  assign DLY md[1][0][1:0] = d[1:0];
+  assign DLY md[1][0][3:2] = d[3:2];
+  assign DLY md[0][1] = d[7:4];
+  assign DLY pa[0].h = d[3:0];
+  assign DLY pa[0].l = d[7:4];
+  assign DLY pa[1] = ~d;
+  assign DLY pp[1].h = d[6:3];
+  assign DLY pp[0] = d;
+  assign DLY ua[0].p.h = d[3:0];
+  assign DLY ua[0].p.l = ~d[3:0];
+  assign DLY ua[0].m[0] = d + 1;
+  assign DLY ua[0].m[1][5:0] = d[7:2];
+  assign DLY ua[0].m[1][7:6] = d[1:0];
+  assign DLY ua[1].p = d;
+  assign DLY ua[1].m = '{d, ~d};
+  assign DLY u.m = '{default: d ^ 8'h5a};
+  assign DLY asc[0][0:3] = d[3:0];
+  assign DLY asc[0][4:7] = d[7:4];
+  assign DLY {ca[3:0], cb[0][3:0]} = d;
+  assign DLY {cb[0][7:4], ca[7:4]} = ~d;
+  assign DLY ra[1] = d * 0.5;
+  assign DLY ia[0] = d - 3;
+  assign DLY i0.m[1][1:0] = d[1:0];
+  assign DLY i0.m[1][3:2] = d[3:2];
+  initial begin
+    for (int k = 0; k < 4; k++) begin
+      d = 8'h3c + 8'(k * 71);
+      #5 $display("T%0d %h %h | %h %h %h | %h %h | %h %h | %h %h %h %h | %h %h | %h %h | %h %h %h | %0.1f %0d %h",
+                  k, n1[0], n1[1], md[1][0], md[0][1], md[0][0], pa[0], pa[1], pp[1], pp[0],
+                  ua[0].p, ua[0].m[0], ua[0].m[1], ua[1].p, ua[1].m[0], ua[1].m[1], u.m[0], u.m[1],
+                  asc[0], ca, cb[0], ra[1], ia[0], i0.m[1]);
+    end
+  end
+endmodule
+"#,
+    );
+    assert_eq!(out.len(), 4);
+    // `d` = 3c: the pattern member holds `{d, ~d}`, the default `d ^ 5a`.
+    assert!(out[0].contains("| 3c c3 | 66 66 |"), "{out:?}");
+}
+
+/// The bits a delayed target names are found without anything outside
+/// seeing it: a process waiting on the element, a `$monitor` of it and its
+/// change count see the same changes as for the undelayed form. A forced
+/// element holds; a wide one is placed bit for bit.
+#[test]
+fn placing_a_delayed_target_is_not_seen_outside() {
+    same_in_every_form(
+        r#"
+`timescale 1ns/1ns
+module top;
+  logic [7:0] d = 0;
+  logic [7:0] n [2]; logic [199:0] wd [2]; logic [7:0] fz [2];
+  int c0 = 0, c1 = 0;
+  assign DLY n[0][5:2] = d[3:0];
+  assign DLY n[1][3:0] = d[7:4];
+  assign DLY wd[1][150:91] = {8{d[7:1], d[0]}} >> 4;
+  assign DLY fz[1][3:0] = d[3:0];
+  always @(n[0]) c0++;
+  always @(n[1]) c1++;
+  initial $monitor("M %0t %h %h", $time, n[0], n[1]);
+  initial begin
+    for (int k = 0; k < 4; k++) begin
+      d = 8'h17 * 8'(k + 1);
+      if (k == 1) force fz[1] = 8'h5a;
+      if (k == 3) release fz[1];
+      #5 $display("T%0d %0d %0d %h %h %h", k, c0, c1, wd[1][150:91], wd[1][90:80], fz[1]);
+    end
+  end
+endmodule
+"#,
+    );
+}
+
+/// §10.3, §11.5.1, §7.4.6: a delayed target's selects are constant: a
+/// constant function call or a genvar places it like a literal, and an x
+/// or out-of-range select writes nothing.
+#[test]
+fn delayed_targets_with_constant_selects() {
+    let out = same_in_every_form(
+        r#"
+`timescale 1ns/1ns
+module top;
+  localparam logic PX = 1'bx;
+  logic [7:0] d = 0;
+  logic [7:0] n [2], nx [2], no [2], ng [4];
+  function automatic int cf(int k); return k - 2; endfunction
+  assign DLY n[cf(3)][3:0] = d[3:0];
+  assign DLY nx[PX][3:0] = d[3:0];
+  assign DLY no[2][7:4] = d[7:4];
+  for (genvar j = 0; j < 4; j++) begin : g
+    assign DLY ng[3 - j][2*j +: 2] = d[2*j +: 2];
+  end
+  initial begin
+    for (int k = 0; k < 4; k++) begin
+      d = 8'h29 * 8'(k + 1);
+      #5 $display("T%0d %h %h %h %h %h %h %h", k, n[1], nx[0], nx[1], no[0], no[1], ng[0], ng[3]);
+    end
+  end
+endmodule
+"#,
+    );
+    assert_eq!(out[0], "T0 x9 xx xx xx xx Xx xX", "{out:?}");
+}
+
+/// §10.3: a target's selects are constant expressions; xezim also takes a
+/// call of an ordinary function there. A delayed target calls it once or
+/// more per update, and no more often than the undelayed form does; a
+/// select that is x writes nothing.
+#[test]
+fn a_call_in_a_delayed_targets_select_runs_once_per_update() {
+    let src = r#"
+`timescale 1ns/1ns
+module top;
+  logic [7:0] d = 0; logic [7:0] n [2]; logic [7:0] m [2]; int calls = 0;
+  function automatic int f(input int i); calls++; return i; endfunction
+  function automatic logic [1:0] gx(input int i); return 2'bx; endfunction
+  assign DLY n[f(1)][3:0] = d[3:0];
+  assign DLY m[gx(1)][3:0] = d[3:0];
+  assign DLY m[0][7:4] = d[7:4];
+  initial begin
+    #2 d = 8'h5a;
+    #3 d = 8'hc3;
+    #3 $display("T calls=%0d", calls);
+    $display("T n1=%h m=%h/%h", n[1], m[0], m[1]);
+  end
+endmodule
+"#;
+    let calls = |out: &[String]| -> u32 {
+        out[0]
+            .strip_prefix("T calls=")
+            .and_then(|c| c.parse().ok())
+            .unwrap_or_else(|| panic!("{out:?}"))
+    };
+    let plain = run(src, "");
+    assert_eq!(plain[1], "T n1=x3 m=cx/xx", "{plain:?}");
+    for delay in ["#0", "#1"] {
+        let out = run(src, delay);
+        assert_eq!(out[1], plain[1], "`{delay}`");
+        let (n, p) = (calls(&out), calls(&plain));
+        assert!((3..=p).contains(&n), "`{delay}`: {n} calls, undelayed {p}");
+    }
+}

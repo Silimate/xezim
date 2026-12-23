@@ -1578,3 +1578,17 @@ fn class_type_param_bits_open_two_state() {
     assert_eq!(t_lines(src), expected);
     assert_eq!(interpreted_t_lines(src), expected);
 }
+
+/// §6.18, §20.6.2: a typedef's argument that asks for the width of a parameter
+/// (`item #(T, $bits(T))`) has that width in an object built through it.
+#[test]
+fn class_type_param_bits_typedef_query() {
+    let expected = [
+        "T|own method 44 7 7 | 44 7 7 | 44 8 8",
+        "T|from outside 44 7 7 | 44 7 7 | 44 8 8",
+        "T|inherited 12 5 5 | 12 5 5 | 44 6 6",
+    ];
+    let src = include_str!("class_type_param_bits_typedef_query.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+}

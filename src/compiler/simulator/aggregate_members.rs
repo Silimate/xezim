@@ -400,7 +400,12 @@ impl Simulator {
             self.aggregate_type_generation.set(self.type_tables_gen);
         }
         let inst = self.heap.get(handle)?.as_ref()?;
-        if let Some(entries) = self.class_prop_struct_cache.borrow().get(inst.class_name.as_str())
+        // An open object can have the bindings of one that isn't.
+        let class = match inst.is_open() {
+            true => format!("{} open", inst.class_name),
+            false => inst.class_name.to_string(),
+        };
+        if let Some(entries) = self.class_prop_struct_cache.borrow().get(&class)
             && let Some((_, props)) = entries
                 .iter()
                 .find(|(bindings, _)| bindings == inst.type_bindings())
@@ -411,7 +416,7 @@ impl Simulator {
         let su = Rc::new(self.class_prop_struct_uncached(handle, prop)?);
         self.aggregate_type_work[0].set(self.aggregate_type_work[0].get() + 1);
         let mut cache = self.class_prop_struct_cache.borrow_mut();
-        let entries = cache.entry(inst.class_name.to_string()).or_default();
+        let entries = cache.entry(class).or_default();
         let index = entries
             .iter()
             .position(|(bindings, _)| bindings == inst.type_bindings())
@@ -532,7 +537,12 @@ impl Simulator {
                     if !cd.type_param_names.is_empty()
                         && let Some(DataType::Struct(b)) = self
                             .bind_type_params_in(&DataType::Struct(su.clone()), &|n| {
-                                self.obj_type_param(handle, cn, n)
+                                let b = self.obj_type_param(handle, cn, n)?;
+                                Some(if self.is_open_at(handle) {
+                                    Self::open_binding(b)
+                                } else {
+                                    b
+                                })
                             })
                     {
                         return Some(b);
@@ -641,11 +651,8 @@ impl Simulator {
         let Some((tp, _)) = defaults.find(|(_, d)| b.contains('[') && d.trim() == b) else {
             return b;
         };
-        if self.type_arg_is_unplaced(&cd.name, tp, &b) {
+        if inst.is_open() || self.type_arg_is_unplaced(&cd.name, tp, &b) {
             return b;
-        }
-        if let Some(open) = Self::open_text(&b, inst.open_params()) {
-            return open;
         }
         let mut out = b.clone();
         for p in &cd.param_order {
@@ -674,6 +681,14 @@ impl Simulator {
     /// the leaf's bindings alone found nothing, so `T data` kept the width of
     /// `T`'s default type in every derived class (§8.25, §6.20.2).
     pub(super) fn class_prop_type_name(&self, handle: usize, prop: &str) -> Option<String> {
+        let name = self.bound_prop_type_name(handle, prop)?;
+        if self.has_open_objects && self.is_open_at(handle) {
+            return Some(Self::open_binding(name));
+        }
+        Some(name)
+    }
+
+    fn bound_prop_type_name(&self, handle: usize, prop: &str) -> Option<String> {
         let inst = self.heap.get(handle)?.as_ref()?;
         let (owner, prop) = prop
             .rsplit_once("::")
@@ -760,7 +775,8 @@ impl Simulator {
         // A vector argument that kept its literal range (`bit[5:0]`, the
         // form `extends C #(bit [5:0])` records).
         if let Some(w) = vector_fragment_width(name) {
-            return Some(w);
+            // In an open object, the default of a parameter can size it.
+            return (!self.runs_open()).then_some(w);
         }
         if name.contains("#(")
             && name.contains("::")
@@ -969,26 +985,6 @@ impl Simulator {
                 }),
                 dimensions: Vec::new(),
                 type_args: Vec::new(),
-                span,
-            });
-        }
-        // A vector with a bound that is not known (`open_text`) stays one.
-        if b.contains("'x") {
-            let kind = if b.starts_with("bit") {
-                V::Bit
-            } else {
-                V::Logic
-            };
-            let unknown = crate::ast::expr::NumberLiteral::UnbasedUnsized('x');
-            let left = Expression::new(ExprKind::Number(Box::new(unknown)), span);
-            return Some(DataType::IntegerVector {
-                kind,
-                signing: b.contains(" signed").then_some(Signing::Signed),
-                dimensions: vec![crate::ast::types::PackedDimension::Range {
-                    left: Box::new(left),
-                    right: Box::new(super::type_width_consts::int_expr(0)),
-                    span,
-                }],
                 span,
             });
         }

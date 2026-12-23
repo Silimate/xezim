@@ -1811,6 +1811,9 @@ impl Simulator {
         cname: &str,
         dt: &DataType,
     ) -> Option<(u32, bool, bool)> {
+        if self.call_is_open(handle) {
+            return None;
+        }
         let named = self.names_type_param(dt)
             || super::type_width_consts::bare_type_name(dt)
                 .is_some_and(|n| self.class_local_typedef(cname, n).is_some());
@@ -3095,8 +3098,14 @@ impl Simulator {
                         } else if self.method_dt_is_real(handle, cname, dt) {
                             Value::from_f64(0.0)
                         } else {
+                            let is_open =
+                                self.call_is_open(handle) && self.names_type_param(&port.data_type);
                             let width = match plan.ports[i].fixed_width.filter(|w| *w > 0) {
                                 Some(w) => w,
+                                // A type of no known width: as its actual.
+                                None if is_open && arg_supplied(i) => {
+                                    self.infer_lhs_width(&args[i])
+                                }
                                 None => self
                                     .method_formal_param_width(handle, cname, dt)
                                     .unwrap_or_else(|| {

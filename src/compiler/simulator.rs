@@ -2076,6 +2076,14 @@ pub struct Simulator {
     /// Whether a class has a hidden constant for the width of a type
     /// (`type_width_consts`).
     has_type_width_consts: bool,
+    /// Whether some object `is_open`, and whether the next one built is.
+    has_open_objects: bool,
+    new_is_open: bool,
+    /// Whether the object or the type that the next static method is called
+    /// through is open, and that of the running one, with its position in
+    /// `this_stack`.
+    next_static_open: bool,
+    static_open: Option<(usize, bool)>,
     /// Set while such a constant is evaluated.
     sizing_class_type: bool,
     /// The types given to the type parameters of each class whose bounds name

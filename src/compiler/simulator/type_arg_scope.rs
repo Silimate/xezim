@@ -40,6 +40,12 @@ enum Settled {
     Unplaced,
 }
 
+/// The names in the text of a type.
+fn words(text: &str) -> impl Iterator<Item = String> + '_ {
+    let around = |c: char| !(c.is_alphanumeric() || c == '_' || c == '$');
+    text.split(around).map(str::to_string)
+}
+
 impl Simulator {
     /// Give the bounds of the design's type parameter defaults and class type
     /// arguments their values (see the module's text).
@@ -220,66 +226,161 @@ impl Simulator {
         }
     }
 
-    /// §8.23, §8.25: the arguments of `class`, one nested in a class with
-    /// parameters, without the open ones among `args`, and the parameters that
-    /// those are for: their values are not known. None when there are none.
+    /// §8.23, §8.25: the arguments `args` of `class`, one nested in a class
+    /// with parameters, without those that are not known. None when all are.
     pub(super) fn open_type_args(
         &self,
         class: &super::elaborate::ElaboratedClass,
         args: &[Expression],
-    ) -> Option<(Vec<Expression>, Vec<String>)> {
+    ) -> Option<Vec<Expression>> {
         let around = self.module.classes.get(class.enclosing.as_deref()?)?;
-        let open = |a: &Expression| match &a.kind {
-            ExprKind::NamedArg(d) if d.expr.is_none() => Some(d.name.name.clone()),
-            _ => None,
-        };
-        let names: Vec<String> = args.iter().filter_map(open).collect();
-        if names.is_empty() || around.param_order.is_empty() {
-            return None;
-        }
-        let known = args.iter().filter(|a| open(a).is_none());
-        Some((known.cloned().collect(), names))
+        let known = |a: &&Expression| !matches!(&a.kind, ExprKind::NamedArg(d) if d.expr.is_none());
+        let known: Vec<Expression> = args.iter().filter(known).cloned().collect();
+        (known.len() < args.len() && !around.param_order.is_empty()).then_some(known)
     }
 
-    /// Whether `e` names one of the parameters `names`.
-    pub(super) fn names_open(e: &Expression, names: &[String]) -> bool {
-        if names.is_empty() {
+    /// Whether the running method is one of an object that `is_open`, or a
+    /// static one called through such an object or its type.
+    pub(super) fn runs_open(&self) -> bool {
+        let running = || self.this_stack.iter().rposition(Option::is_some);
+        self.has_open_objects
+            && running().is_some_and(|at| match self.this_stack[at] {
+                Some(0) => self.static_open == Some((at, true)),
+                this => this.is_some_and(|h| self.is_open_at(h)),
+            })
+    }
+
+    /// Whether the formals of a method called now on `handle`, 0 for a static
+    /// one, are those of an open object.
+    pub(super) fn call_is_open(&self, handle: usize) -> bool {
+        self.has_open_objects
+            && match (handle, self.static_open) {
+                (0, Some((at, is_open))) if at == self.this_stack.len() => is_open,
+                (0, _) => self.runs_open(),
+                _ => self.is_open_at(handle),
+            }
+    }
+
+    pub(super) fn is_open_at(&self, handle: usize) -> bool {
+        matches!(self.heap.get(handle), Some(Some(o)) if o.is_open())
+    }
+
+    /// Whether the class type arguments `args` that the running method writes
+    /// name a parameter of its class, in an object that `is_open`.
+    pub(super) fn args_are_open(&self, args: &[Expression]) -> bool {
+        let mut names = Vec::new();
+        self.runs_open()
+            && self.writing_class().is_some_and(|class| {
+                args.iter().for_each(|a| Self::arg_names(a, &mut names));
+                self.names_param(class, &names, 0)
+            })
+    }
+
+    /// `args_are_open` of the type `text`.
+    pub(super) fn type_is_open(&self, text: &str) -> bool {
+        self.runs_open()
+            && (self.writing_class())
+                .is_some_and(|c| self.names_param(c, &words(text).collect::<Vec<_>>(), 0))
+    }
+
+    /// Whether `target = new`, where the declaration of `target` has the type
+    /// `name`, builds an open object: the one that has or runs `target` is
+    /// open, and the type names a parameter of the class that declares it.
+    pub(super) fn target_is_open(&self, mut target: &Expression, name: &str) -> bool {
+        if !self.has_open_objects {
             return false;
         }
-        let one = |n: &String| (n.clone(), Value::zero(1));
-        let seen: HashMap<String, Value> = names.iter().map(one).collect();
-        Self::put_constants(&mut e.clone(), &seen)
-    }
-
-    /// The argument `text` with an unknown value for each of the parameters
-    /// `names` in it. None when it names none.
-    pub(super) fn open_text(text: &str, names: &[String]) -> Option<String> {
-        let mut out = text.to_string();
-        for n in names {
-            out = Self::replace_ident_token(&out, n, "'x");
+        while let ExprKind::Index { expr, .. } = &target.kind {
+            target = expr;
         }
-        (out != text).then_some(out)
-    }
-
-    /// The type that the type parameter `e` of the running object is bound to,
-    /// if that has an unknown bound.
-    pub(super) fn open_binding(&self, e: &Expression) -> Option<String> {
-        let ExprKind::Ident(h) = &e.kind else {
-            return None;
+        let member = Self::split_trailing_member(target);
+        let owner = member.and_then(|(of, _)| self.eval_handle_expr(&of));
+        let class = match owner.and_then(|h| self.heap.get(h)?.as_ref()) {
+            Some(object) => Some(object.class_name.as_str()),
+            None => self.writing_class(),
         };
-        let object = self.this_stack.last().copied().flatten()?;
-        let bindings = self.heap.get(object)?.as_ref()?.type_bindings();
-        let bound = bindings.get(&h.path.last()?.name.name)?;
-        bound.contains("'x").then(|| bound.clone())
+        let (Some(class), Some(prop)) = (class, Self::leaf_ident_name(target)) else {
+            return false;
+        };
+        let mut names = vec![name.to_string()];
+        let mut decl = class;
+        let is_local = |f: &LocalFrame| owner.is_none() && f.contains_key(&prop);
+        if self.local_stack.last().is_some_and(is_local) {
+            // `T x;` has the class that `T` is bound to, and no arguments.
+            if name.contains('#') && !self.var_type_args.contains_key(&prop) {
+                return self.runs_open();
+            }
+        } else if let Some(cd) = self.class_up(class, |cd| cd.properties.contains_key(&prop)) {
+            decl = &cd.name;
+            names.extend(cd.properties[&prop].type_name.as_deref().cloned());
+            let args = cd.property_type_args.get(&prop);
+            (args.into_iter().flatten()).for_each(|a| Self::arg_names(a, &mut names));
+        }
+        owner.map_or_else(|| self.runs_open(), |h| self.is_open_at(h))
+            && self.names_param(decl, &names, 0)
     }
 
-    /// The parameters with values that are not known in the running method.
-    pub(super) fn running_open_params(&self) -> Vec<String> {
-        let this = self.this_stack.last().copied().flatten();
-        let this = this.and_then(|h| self.heap.get(h)?.as_ref());
-        match self.class_context_stack.last() {
-            Some(Some(_)) => this.map_or(Vec::new(), |o| o.open_params().to_vec()),
-            _ => Vec::new(),
+    /// Whether one of `names`, written in `class`, is a parameter of the class
+    /// or of one it extends, the class itself, or a typedef that names one.
+    fn names_param(&self, class: &str, names: &[String], depth: u32) -> bool {
+        names.iter().any(|n| {
+            if n == class
+                || self
+                    .class_up(class, |cd| cd.param_order.contains(n))
+                    .is_some()
+            {
+                return true;
+            }
+            let mut around = Some(class);
+            while let Some(c) = around.filter(|_| depth < 16) {
+                if let Some((c, dt)) = self.class_local_typedef_decl(c, n) {
+                    let mut names = Vec::new();
+                    Self::type_names(dt, &mut names);
+                    return self.names_param(c, &names, depth + 1);
+                }
+                around = self
+                    .module
+                    .classes
+                    .get(c)
+                    .and_then(|cd| cd.enclosing.as_deref());
+            }
+            false
+        })
+    }
+
+    fn type_names(dt: &DataType, out: &mut Vec<String>) {
+        Self::type_dim_idents(dt, 0, out);
+        if let DataType::TypeReference {
+            name, type_args, ..
+        } = dt
+        {
+            out.push(name.name.name.clone());
+            type_args.iter().for_each(|a| Self::arg_names(a, out));
+        }
+    }
+
+    /// The names in the class type argument `arg`.
+    fn arg_names(arg: &Expression, out: &mut Vec<String>) {
+        let arg = match &arg.kind {
+            ExprKind::NamedArg(d) => d.expr.as_deref().unwrap_or(arg),
+            _ => arg,
+        };
+        Self::walk_operands(arg, &mut |e| match &e.kind {
+            ExprKind::Ident(h) => out.extend(h.path.iter().map(|s| s.name.name.clone())),
+            ExprKind::TypeLiteral(dt) => Self::type_names(dt, out),
+            ExprKind::Specialization(d) => {
+                out.extend(words(&d.type_args_text));
+            }
+            _ => {}
+        });
+    }
+
+    /// The type `text` that an open object binds, without the bounds that
+    /// the default of a parameter gave a vector.
+    pub(super) fn open_binding(text: String) -> String {
+        match text.split([' ', '[']).next() {
+            Some(kind) if vector_fragment_width(&text).is_some() => kind.to_string(),
+            _ => text,
         }
     }
 
@@ -581,10 +682,6 @@ impl Simulator {
     /// Whether the type `text` that the type parameter `tp`, seen in class
     /// `cname`, is bound to can have another width than its text says.
     pub(super) fn type_arg_is_unplaced(&self, cname: &str, tp: &str, text: &str) -> bool {
-        // A bound that an object's open parameter gives (`folded_type_args`).
-        if text.contains("'x") {
-            return true;
-        }
         if self.unplaced_type_args.is_empty() {
             return false;
         }

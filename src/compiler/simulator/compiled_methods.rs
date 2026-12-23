@@ -1992,7 +1992,7 @@ impl Simulator {
         context.hash(&mut h);
         // §8.25: identical formal widths can still have different local T types.
         if let Some(inst) = self.heap.get(handle).and_then(|inst| inst.as_ref()) {
-            inst.spec().hash(&mut h);
+            (inst.spec(), inst.is_open()).hash(&mut h);
             let mut bindings: Vec<_> = inst.type_bindings().iter().collect();
             bindings.sort_unstable_by(|a, b| a.0.cmp(b.0));
             bindings.hash(&mut h);
@@ -2727,9 +2727,12 @@ impl Simulator {
                     // §13.5.1 / §8.25: mirror the interpreter's declared
                     // formal width, resolving class parameters in this
                     // specialization rather than through module defaults.
-                    let keep_source = !matches!(port.data_type, DT::TypeReference { .. })
-                        && !matches!(port.data_type, DT::IntegerAtom { .. })
-                        && !Self::packed_dims_are_constant(&port.data_type);
+                    let is_open =
+                        self.names_type_param(&port.data_type) && self.call_is_open(handle);
+                    let keep_source = is_open
+                        || !matches!(port.data_type, DT::TypeReference { .. })
+                            && !matches!(port.data_type, DT::IntegerAtom { .. })
+                            && !Self::packed_dims_are_constant(&port.data_type);
                     let mut param_w =
                         self.method_formal_param_width(handle, cname, &port.data_type);
                     if param_w.is_none()
@@ -2739,7 +2742,7 @@ impl Simulator {
                         type_param_signs[formals.len()] = Some(signed);
                         param_w = Some(w);
                     }
-                    if param_w.is_none() {
+                    if param_w.is_none() && !is_open {
                         // The binder narrows the actual to this width; `pw`
                         // is the default specialization's for a type such as
                         // `box#(8)::vec_t`.

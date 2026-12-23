@@ -5854,6 +5854,20 @@ impl Simulator {
         method_name: &str,
         args: &[Expression],
     ) -> Option<Value> {
+        let is_open = std::mem::take(&mut self.next_static_open);
+        let called = Some((self.this_stack.len(), is_open));
+        let caller = std::mem::replace(&mut self.static_open, called);
+        let v = self.exec_static_method_body(class_name, method_name, args);
+        self.static_open = caller;
+        v
+    }
+
+    fn exec_static_method_body(
+        &mut self,
+        class_name: &str,
+        method_name: &str,
+        args: &[Expression],
+    ) -> Option<Value> {
         // Constructors (`new`) are never static — they always require an
         // instance to be allocated first. If we dispatch them through the
         // static path, the constructor body executes with `this`=0 (null),
@@ -6019,6 +6033,9 @@ impl Simulator {
                     self.inherited_method_spec(handle, &declaring)
                 }
             });
+        if handle != 0 {
+            self.next_static_open = self.is_open_at(handle);
+        }
         match spec {
             Some(spec) => {
                 let saved = std::mem::replace(&mut self.current_spec, Some(spec));

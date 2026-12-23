@@ -234,6 +234,10 @@ impl Simulator {
                         .get(&pname)
                         .and_then(|s| s.type_name.as_deref().cloned())
                 });
+                let declared = cdef.properties.get(&pname);
+                let declared = declared.and_then(|s| s.type_name.as_deref().cloned());
+                let target = Self::flat_name_ident(pname.clone(), init.span);
+                let is_open = declared.is_some_and(|tn| self.target_is_open(&target, &tn));
                 if let Some(tn) = prop_tn {
                     // §8.25: a bound type can itself name a specialization.
                     // Construct that type, rather than dispatching a bare new
@@ -244,6 +248,7 @@ impl Simulator {
                         let sig = self.canonicalize_spec_sig(&base, &sig);
                         self.ensure_spec_statics(&base, &sig);
                         let saved = self.current_spec.replace((base, sig));
+                        self.new_is_open = is_open;
                         let value = self.instantiate_class(&cd2, ctor_args);
                         self.current_spec = saved;
                         if let Some(Some(inst)) = self.heap.get_mut(handle) {
@@ -262,6 +267,7 @@ impl Simulator {
                             self.ensure_spec_statics(&base, &sig);
                             let saved_spec = self.current_spec.clone();
                             self.current_spec = Some((base, sig));
+                            self.new_is_open = is_open;
                             let v = self.instantiate_class(&cd2, ctor_args);
                             self.current_spec = saved_spec;
                             if let Some(Some(inst)) = self.heap.get_mut(handle) {
@@ -283,6 +289,7 @@ impl Simulator {
                             // Resolve any type-parameter bindings the
                             // ctor args may need from the active spec.
                             let ta = self.this_property_type_args(&pname);
+                            self.new_is_open = is_open;
                             let v = self.instantiate_class_with_type_args(
                                 &cd2,
                                 ctor_args,

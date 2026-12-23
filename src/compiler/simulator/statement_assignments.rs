@@ -3385,6 +3385,8 @@ impl Simulator {
                                 break;
                             }
                         }
+                        let is_open =
+                            (mtn.as_ref()).is_some_and(|tn| self.target_is_open(lvalue, tn));
                         // §8.25: an element type that is a class type
                         // parameter takes this object's binding (#576).
                         if mtn
@@ -3442,6 +3444,7 @@ impl Simulator {
                                 .filter(|ta| !ta.is_empty())
                                 .cloned();
                             if let Some(cd) = self.module.classes.get(&cn).cloned() {
+                                self.new_is_open = is_open;
                                 let v = if let Some(ta) = type_args {
                                     self.instantiate_class_with_type_args(
                                         &cd,
@@ -3666,6 +3669,8 @@ impl Simulator {
                     // type lives under the instance scope (`u.lp`). Try that
                     // name before the bare one.
                     let elem_cls = self.instance_scoped_elem_type(bh, elem_cls);
+                    let is_open =
+                        (elem_cls.as_ref()).is_some_and(|tn| self.target_is_open(lvalue, tn));
                     if let Some(t) = elem_cls.as_deref()
                         && self.construct_covergroup_into(t, lvalue, rvalue)
                     {
@@ -3765,6 +3770,7 @@ impl Simulator {
                             // mirroring the plain `lvalue = new()`
                             // path via `instantiate_class_with_type_args`.
                             let ta = self.element_type_args(bh);
+                            self.new_is_open = is_open;
                             let v = if let Some(ta_args) = ta {
                                 self.instantiate_class_with_type_args(
                                     &cd,
@@ -4781,6 +4787,7 @@ impl Simulator {
                 return;
             }
             let type_name = struct_member_cls.or_else(|| self.get_expr_type_name(lvalue));
+            let is_open = (type_name.as_ref()).is_some_and(|tn| self.target_is_open(lvalue, tn));
             // §6.20.3 type-parameter construction: if the declared
             // type is a class type parameter (e.g. `T obj = new;`),
             // resolve it through the current instance's bindings to
@@ -4809,6 +4816,7 @@ impl Simulator {
                         self.ensure_spec_statics(&base, &sig);
                         let saved_spec = self.current_spec.clone();
                         self.current_spec = Some((base.clone(), sig));
+                        self.new_is_open = is_open;
                         let handle = self.instantiate_class(&class_def, ctor_args);
                         self.current_spec = saved_spec;
                         self.assign_value(lvalue, &handle.resize(w));
@@ -4841,6 +4849,7 @@ impl Simulator {
                         self.ensure_spec_statics(&base, &sig);
                         let saved_spec = self.current_spec.clone();
                         self.current_spec = Some((base.clone(), sig));
+                        self.new_is_open = is_open;
                         let handle = self.instantiate_class(&class_def, ctor_args);
                         self.current_spec = saved_spec;
                         self.assign_value(lvalue, &handle.resize(w));
@@ -4862,6 +4871,7 @@ impl Simulator {
                         None
                     };
                     let ta_cloned = self.resolve_ctor_type_args(lvalue, lname_opt.as_deref());
+                    self.new_is_open = is_open;
                     let handle = self.instantiate_class_with_type_args(
                         &class_def,
                         ctor_args,
@@ -5118,6 +5128,8 @@ impl Simulator {
                         return;
                     }
                     let type_name = self.get_expr_type_name(lvalue);
+                    let is_open =
+                        (type_name.as_ref()).is_some_and(|tn| self.target_is_open(lvalue, tn));
                     // §6.20.3 type-parameter construction: resolve a
                     // declared type that is a class type parameter (e.g.
                     // `T obj; obj = new(n);`) through the current
@@ -5162,6 +5174,7 @@ impl Simulator {
                             };
                             let ta_cloned =
                                 self.resolve_ctor_type_args(lvalue, lname_opt.as_deref());
+                            self.new_is_open = is_open;
                             self.instantiate_class_with_type_args(
                                 &class_def,
                                 args,

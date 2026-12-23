@@ -347,11 +347,10 @@ pub(super) struct ClassInstanceExtra {
     /// §23.8 / §23.10.1: instance scope whose process ran `new()`, empty at
     /// top scope.
     pub(super) creation_scope: String,
-    /// §8.23, §8.25: the parameters of a nested class, its own and those of
-    /// the class around it, to which the declaration of this object gives
-    /// values that are not known (`P #(f())::N n;`).
-    /// They read as their defaults, but size no type argument.
-    pub(super) open_params: Vec<String>,
+    /// §8.23, §8.25: whether an argument of this object's declaration, or of
+    /// the class around it, is not known (`P #(f())::N n;`). Parameters
+    /// have their defaults then, but a type that names one has no width.
+    pub(super) is_open: bool,
     /// `instance_spec_id` of an object without a `spec`, once known (0 until
     /// then).
     #[serde(skip)]
@@ -364,7 +363,7 @@ impl ClassInstanceExtra {
         self.type_bindings.is_empty()
             && self.spec.is_none()
             && self.creation_scope.is_empty()
-            && self.open_params.is_empty()
+            && !self.is_open
     }
 }
 
@@ -1870,14 +1869,14 @@ impl ClassInstance {
         &mut extra.type_bindings
     }
 
-    /// The parameters of this object with values that are not known.
+    /// Whether the arguments of this object are not all known.
     #[inline]
-    pub(super) fn open_params(&self) -> &[String] {
-        self.extra.as_deref().map_or(&[], |e| &e.open_params)
+    pub(super) fn is_open(&self) -> bool {
+        self.extra.as_deref().is_some_and(|e| e.is_open)
     }
 
-    pub(super) fn set_open_params(&mut self, names: Vec<String>) {
-        self.extra.get_or_insert_with(Default::default).open_params = names;
+    pub(super) fn set_open(&mut self) {
+        self.extra.get_or_insert_with(Default::default).is_open = true;
     }
 
     /// `instance_spec_id` of an object without a `spec`: `None` for one with

@@ -1604,7 +1604,9 @@ impl Simulator {
             if !self.initialized_spec_statics.insert((b.clone(), s.clone())) {
                 continue;
             }
+            let next_static_open = self.next_static_open;
             self.run_one_spec_statics(&b, &s);
+            self.next_static_open = next_static_open;
         }
         self.spec_init_depth = 0;
     }
@@ -4422,6 +4424,15 @@ impl Simulator {
     /// compiled plan. The common (non-parameterized) path always returns 0 and is
     /// untouched.
     pub(super) fn instance_spec_id(&mut self, handle: usize) -> u32 {
+        let id = self.known_spec_id(handle);
+        if self.call_is_open(handle) {
+            self.intern_spec_id((String::new(), id.to_string()))
+        } else {
+            id
+        }
+    }
+
+    fn known_spec_id(&mut self, handle: usize) -> u32 {
         let spec = if handle != 0 {
             let Some(inst) = self.heap.get(handle).and_then(|o| o.as_ref()) else {
                 return 0;

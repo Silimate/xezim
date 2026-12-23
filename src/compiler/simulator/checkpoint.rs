@@ -84,7 +84,8 @@ use serde::ser::{SerializeSeq, Serializer};
 // §6.21, §13.5: Simulator::formal_meta_keys.
 // §9.4.3, §7.8: ClassLayout::coll_write_bits (saved with inst_templates).
 // Downstream assertion counts and coverage state accompany upstream's scheduler state.
-const MAGIC: &[u8; 8] = b"XZCKPT\x00\x60";
+// §8.25: ClassInstanceExtra::is_open, ProcessContext::static_open, Simulator::has_open_objects.
+const MAGIC: &[u8; 8] = b"XZCKPT\x00\x65";
 
 #[derive(Default)]
 struct Session {
@@ -1717,6 +1718,7 @@ checkpoint_state!(
     has_coll_rows,
     has_extra_class_colls,
     has_modclass,
+    has_open_objects,
     heap,
     hint_key_scratch,
     hint_string_pool,

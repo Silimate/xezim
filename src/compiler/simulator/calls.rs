@@ -4,6 +4,12 @@ use super::*;
 
 impl Simulator {
     pub(super) fn eval_call(&mut self, func: &Expression, args: &[Expression]) -> Value {
+        if self.has_open_objects {
+            self.next_static_open = match &func.kind {
+                ExprKind::Ident(h) if h.path.len() == 1 => self.runs_open(),
+                _ => self.args_are_open(std::slice::from_ref(func)),
+            };
+        }
         // For a `C#(params)::method()` static call, make the specialization
         // active across the whole call (so the method body's static accesses
         // key per-spec) — a wrapper here covers all of eval_call_inner's early

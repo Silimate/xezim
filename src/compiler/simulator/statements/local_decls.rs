@@ -428,6 +428,13 @@ impl Simulator {
                     produced = Some(Value::from_u64(handle as u64, 32));
                 }
             }
+            let is_open = self.runs_open() && {
+                let dt = Expression::new(
+                    ExprKind::TypeLiteral(Box::new(data_type.clone())),
+                    init_expr.span,
+                );
+                self.args_are_open(&[dt])
+            };
             if produced.is_none() && is_new.is_some() && !self.module.classes.contains_key(cn) {
                 if let Some((base, sig)) = self.extract_spec_from_string(cn) {
                     if let Some(class_def) = self.module.classes.get(&base).cloned() {
@@ -435,6 +442,7 @@ impl Simulator {
                         self.ensure_spec_statics(&base, &sig);
                         let saved_spec = self.current_spec.clone();
                         self.current_spec = Some((base.clone(), sig));
+                        self.new_is_open = is_open;
                         produced = Some(self.instantiate_class(&class_def, &call_args));
                         self.current_spec = saved_spec;
                     }
@@ -479,6 +487,7 @@ impl Simulator {
                             }
                             _ => td_args.as_deref(),
                         };
+                        self.new_is_open = is_open;
                         produced = Some(self.instantiate_class_with_type_args(
                             &class_def,
                             &call_args,

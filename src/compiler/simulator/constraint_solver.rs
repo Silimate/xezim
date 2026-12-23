@@ -4655,13 +4655,20 @@ impl Simulator {
     /// a type-parameter type takes the bound type. `None` for a real, string,
     /// class handle or anything not resolvable, which keeps the value as is.
     pub(super) fn static_cell_width(&mut self, key: &str, prop: &str) -> Option<(u32, bool)> {
-        if let Some(hit) = self.static_cell_width_cache.borrow().get(key) {
+        // An open object can share the cell with others.
+        let is_open = self.runs_open();
+        if let Some(hit) = self.static_cell_width_cache.borrow().get(key)
+            && !is_open
+        {
             return *hit;
         }
         let out = match self.type_sized_static_width(key, prop) {
             Some(w) => Some(w),
             None => self.static_cell_width_uncached(key, prop),
         };
+        if is_open {
+            return out;
+        }
         self.static_cell_width_cache
             .borrow_mut()
             .insert(key.to_string(), out);

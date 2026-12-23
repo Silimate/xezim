@@ -302,3 +302,38 @@ endmodule
     );
     assert_eq!(out[0], "T0 31 26 21 31", "{out:?}");
 }
+
+/// §23.3.2, §7.4: part of an element of a two-dimensional unpacked array,
+/// in an element of an array of instances that a constant expression
+/// selects, is driven as one a literal selects is, also with zero rise and
+/// fall delays.
+#[test]
+fn delayed_targets_in_two_dimensional_arrays_of_selected_instances() {
+    let src = r#"
+`timescale 1ns/1ns
+module hold; logic [7:0] n [2][3]; endmodule
+module top;
+  localparam [3:0] N4 = 15; localparam int NI = 15; localparam [1:0] K = 3;
+  logic [7:0] d = 0;
+  hold a [15:14] (), b [15:14] (), c [15:14] (), i [3:0] ();
+  assign DLY a[15].n[1][2][3:0] = d[3:0];
+  assign DLY b[N4].n[1][2][3:0] = d[3:0];
+  assign DLY c[NI].n[1][2][7:4] = d[7:4];
+  assign DLY i[K-1].n[0][1][7:4] = d[3:0];
+  initial begin
+    for (int k = 0; k < 3; k++) begin
+      d = 8'h31 + 8'(k * 71);
+      #5 $display("T%0d %h %h %h %h", k, a[15].n[1][2], b[15].n[1][2], c[15].n[1][2],
+                  i[2].n[0][1]);
+    end
+  end
+endmodule
+"#;
+    let out = same_in_every_form(src);
+    assert_eq!(
+        run(src, "#(0, 0)"),
+        out,
+        "`#(0, 0)` differs from the undelayed form"
+    );
+    assert_eq!(out[0], "T0 x1 x1 3x 1x", "{out:?}");
+}

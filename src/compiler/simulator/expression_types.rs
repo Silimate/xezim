@@ -1480,6 +1480,11 @@ impl Simulator {
                 }
             }
         }
+        // §23.9: a method of a module's class sees the variable of its own
+        // instance, not one that the caller has by that name.
+        let in_module = self.modclass_depth.get() > 0;
+        let item = in_module.then(|| self.modclass_item(name)).flatten();
+        let name = item.as_deref().unwrap_or(name);
         if let Some(&id) = self.signal_name_to_id.get(name) {
             return self.signal_table[id].to_u64().map(|h| h as usize);
         }

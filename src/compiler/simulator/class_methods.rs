@@ -3695,9 +3695,13 @@ impl Simulator {
                 // host signals even when the call comes from the top level.
                 // §8/§23.9: an object of a class declared inside a module
                 // runs in its instance (`modclass_instance`), whichever scope
-                // made the call.
+                // made the call. A static method has the one its class is in.
                 let modclass_inst = if self.any_modclass() {
-                    self.modclass_instance(handle)
+                    self.modclass_instance(handle).or_else(|| {
+                        let class = self.module.classes.get(cname).filter(|_| handle == 0)?;
+                        let (inst, _) = class.name.rsplit_once('.')?;
+                        self.instance_by_path(inst).map(|_| inst.to_string())
+                    })
                 } else {
                     None
                 };

@@ -1687,3 +1687,19 @@ fn class_type_param_bits_null_local() {
     assert_eq!(t_lines(src), expected);
     assert_eq!(interpreted_t_lines(src), expected);
 }
+
+/// §23.9: a class of a module, an interface or a generate block sees the
+/// variables declared there, whichever module calls it. Verilator 5.046 rejects
+/// such a variable in an interface; the values are worked out by hand.
+#[test]
+fn class_type_param_bits_hidden_in_module() {
+    let expected = [
+        "T|instances 40 1000 104",
+        "T|again 104 40 1000",
+        "T|interface 104",
+        "T|block 232",
+    ];
+    let src = include_str!("class_type_param_bits_hidden_in_module.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+}

@@ -51,6 +51,7 @@ impl Simulator {
     /// arguments their values (see the module's text).
     pub(super) fn settle_type_args(&mut self) {
         self.settle_nested_class_args();
+        self.pass_outer_params_on();
         let mut names: Vec<String> = self.module.classes.keys().cloned().collect();
         names.sort_unstable();
         for cname in &names {
@@ -159,6 +160,56 @@ impl Simulator {
                 let cd = std::sync::Arc::make_mut(cd);
                 cd.property_type_args.insert(prop, args);
             }
+        }
+    }
+
+    /// §8.13, §8.23: `class sub extends inner #(3)`, both nested in one class
+    /// with parameters: `inner` has those before its own, and `sub` passes
+    /// the ones it has on.
+    fn pass_outer_params_on(&mut self) {
+        let classes = &self.module.classes;
+        let outer = |sub: &super::elaborate::ElaboratedClass| {
+            let base = classes.get(sub.extends.as_deref()?)?;
+            let outer = &classes.get(base.enclosing.as_deref()?)?.param_order;
+            let mut around = sub.enclosing.as_ref();
+            while around.is_some() && around != base.enclosing.as_ref() {
+                around = classes.get(around?)?.enclosing.as_ref();
+            }
+            let passed = !outer.is_empty()
+                && base.param_order.starts_with(outer)
+                && sub.param_order.starts_with(outer);
+            (around.is_some() && passed).then(|| outer.clone())
+        };
+        let found = classes
+            .iter()
+            .filter_map(|(n, sub)| Some((n.clone(), outer(sub)?)));
+        for (name, outer) in found.collect::<Vec<_>>() {
+            let Some(sub) = self.module.classes.get_mut(&name) else {
+                continue;
+            };
+            let sub = std::sync::Arc::make_mut(sub);
+            let named = (sub.extends_type_args.iter()).any(|a| Self::named_spec_arg(a).is_some());
+            let arg = |p: &String| {
+                let value = Self::flat_name_ident(p.clone(), crate::ast::Span::dummy());
+                if named {
+                    Self::named_arg(p.clone(), value)
+                } else {
+                    value
+                }
+            };
+            let text = |p: &String| {
+                if named {
+                    format!(".{p}({p})")
+                } else {
+                    p.clone()
+                }
+            };
+            if sub.extends_args.len() == sub.extends_type_args.len() {
+                sub.extends_args.splice(0..0, outer.iter().map(arg));
+            }
+            sub.extends_type_args.splice(0..0, outer.iter().map(text));
+            let values = outer.iter().map(|p| ParamValue::Expr(arg(p)));
+            sub.extends_param_values.splice(0..0, values);
         }
     }
 

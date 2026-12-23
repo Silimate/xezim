@@ -10,6 +10,13 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* A `force` of an input port no longer reaches the variable connected to it
+  when the force stands in an `initial` block of an instance below the top,
+  a program block, or the action block of an assertion or `wait_order`
+  (§10.6.2, §23.3.3.2, aionhw/xezim#2485). The buffer pass, which folds a
+  port's copy of its variable into the variable, missed those override
+  targets and folded the copy, so the force held the variable and every
+  other reader of it.
 * A part force of an input port that another pass folded into its variable
   no longer overflows the stack when a process stores to the variable
   (§10.6.2). The force took the variable's procedural writers for the

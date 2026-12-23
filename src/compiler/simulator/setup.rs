@@ -3254,7 +3254,7 @@ impl Simulator {
             }
         }
         let deferred = &self.deferred_always;
-        let sets = super::elaborate::collect_write_target_sets(
+        let mut sets = super::elaborate::collect_write_target_sets(
             &self.module,
             &mut |visit: &mut dyn FnMut(&Statement)| {
                 for d in deferred {
@@ -3267,7 +3267,151 @@ impl Simulator {
                 }
             },
         );
+        self.override_target_census(&mut sets.0);
         (sets, extra_writes)
+    }
+
+    /// §10.6.1, §10.6.2: every name on the path of each `force`, `release`,
+    /// procedural `assign` and `deassign` target in the design's procedural
+    /// code, for the buffer pass's override rule (a net such a statement
+    /// names keeps its own storage). The walk above leaves out four: the
+    /// `initial` blocks of instances below the top (`pending_initial`, read
+    /// for their writes only), program `initial` blocks (§24.3), the action
+    /// blocks of an assertion, and the names above a target's leaf
+    /// (`force u.d.f[1].we` names the port `d`).
+    /// Missing any of them let `assign i.u.d = i.s`, the copy an input port
+    /// that a force names keeps of its variable (§23.3.3.2), alias onto `s`,
+    /// so the force reached the variable (aionhw/xezim#2485). Names, not
+    /// instance paths, as the walk above: an over-approximation that only
+    /// keeps a net's storage.
+    fn override_target_census(&self, out: &mut HashSet<String>) {
+        fn names(e: &Expression, out: &mut HashSet<String>) {
+            match &e.kind {
+                ExprKind::Ident(h) => {
+                    for seg in &h.path {
+                        out.extend(seg.name.name.split('.').map(str::to_string));
+                    }
+                }
+                ExprKind::MemberAccess(m) => {
+                    out.insert(m.member.name.clone());
+                    names(&m.expr, out);
+                }
+                ExprKind::Index { expr, .. } => names(expr, out),
+                ExprKind::RangeSelect(r) => names(&r.expr, out),
+                ExprKind::Paren(inner) => names(inner, out),
+                ExprKind::Concatenation(parts) => {
+                    for part in parts {
+                        names(part, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        fn walk(stmt: &Statement, out: &mut HashSet<String>) {
+            use crate::ast::stmt::ProceduralContinuous as PC;
+            use crate::ast::stmt::StatementKind as K;
+            match &stmt.kind {
+                K::ProceduralContinuous(PC::Assign { lvalue, .. } | PC::Force { lvalue, .. }) => {
+                    names(lvalue, out)
+                }
+                K::ProceduralContinuous(PC::Deassign(e) | PC::Release(e)) => names(e, out),
+                K::If {
+                    then_stmt,
+                    else_stmt,
+                    ..
+                } => {
+                    walk(then_stmt, out);
+                    if let Some(e) = else_stmt {
+                        walk(e, out);
+                    }
+                }
+                K::Case { items, .. } => {
+                    for it in items {
+                        walk(&it.stmt, out);
+                    }
+                }
+                K::For { body, .. }
+                | K::Foreach { body, .. }
+                | K::While { body, .. }
+                | K::DoWhile { body, .. }
+                | K::Repeat { body, .. }
+                | K::Forever { body }
+                | K::ForeverTail { body }
+                | K::RsAction { body } => walk(body, out),
+                K::ForeachTail(ft) => walk(&ft.body, out),
+                K::SeqBlock { stmts, .. } | K::ParBlock { stmts, .. } => {
+                    for st in stmts.iter() {
+                        walk(st, out);
+                    }
+                }
+                K::TimingControl { stmt, .. } | K::Wait { stmt, .. } => walk(stmt, out),
+                K::RandCase { items } => {
+                    for (_, st) in items {
+                        walk(st, out);
+                    }
+                }
+                K::Assertion(a) => {
+                    for action in [&a.action, &a.else_action].into_iter().flatten() {
+                        walk(action, out);
+                    }
+                }
+                K::WaitOrder { pass, fail, .. } => {
+                    for action in [pass, fail].into_iter().flatten() {
+                        walk(action, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let m = &self.module;
+        // Instances of one definition share their source statements.
+        let mut seen: HashSet<usize> = HashSet::default();
+        let mut shared = |src: &std::rc::Rc<Statement>, out: &mut HashSet<String>| {
+            if seen.insert(std::rc::Rc::as_ptr(src) as usize) {
+                walk(src, out);
+            }
+        };
+        for d in &self.deferred_always {
+            match d {
+                DeferredAlways::Eager(ab) => walk(&ab.stmt, out),
+                DeferredAlways::Lazy { lazy, .. } => shared(&lazy.src.source, out),
+            }
+        }
+        for p in &m.pending_always {
+            shared(&p.source, out);
+        }
+        for p in &m.pending_initial {
+            shared(&p.source, out);
+        }
+        for b in &m.always_blocks {
+            walk(&b.stmt, out);
+        }
+        let initial = m.initial_blocks.iter().chain(&m.program_initial_blocks);
+        for b in initial.chain(&m.final_blocks) {
+            walk(&b.stmt, out);
+        }
+        for t in m.tasks.values() {
+            for st in t.items.iter() {
+                walk(st, out);
+            }
+        }
+        for (_, f) in m.functions.iter() {
+            for st in f.items.iter() {
+                walk(st, out);
+            }
+        }
+        for c in m.classes.values() {
+            for method in c.methods.values() {
+                use crate::ast::decl::ClassMethodKind as CMK;
+                let items = match &method.kind {
+                    CMK::Function(f) | CMK::Extern(f) | CMK::PureVirtual(f) => &f.items,
+                    CMK::Task(t) => &t.items,
+                };
+                for st in items.iter() {
+                    walk(st, out);
+                }
+            }
+        }
     }
 
     /// Materialize every deferred always block onto `module.always_blocks`,

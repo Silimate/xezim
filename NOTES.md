@@ -22,6 +22,15 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   back (§10.6.2, §7.4.1). The labels were read as bits for a member like
   `logic [0:3]`, `logic [5:2]` or `logic [1:0][1:0]`, and a select outside
   that reading was written instead of forced.
+* An assignment, continuous assignment or `force` to a part-select of a member
+  below an array element (`v.m[1].nx[0+:1] = a + b`, `v[1].nx[1:0]`, with
+  `logic [1:0][1:0] nx`, or after an index of the member,
+  `v.a[1].tw[1][0+:1]`) evaluates its right-hand side at the width of the
+  elements the select names (§11.6.1, §7.4.1), also when part of the select is
+  outside the member's range (§11.5.1). It was evaluated at the number of the
+  select's labels, so a carry into its top bit was lost, and in a
+  concatenation the select took too few bits and the bits of its neighbours
+  moved.
 * A `force` of an input port no longer reaches the variable connected to it
   when the force stands in an `initial` block of an instance below the top,
   a program block, or the action block of an assertion or `wait_order`

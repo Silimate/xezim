@@ -1502,7 +1502,7 @@ impl Simulator {
     }
 
     /// Whether the member chain `e` passes through an index (`v.m[1].nx`).
-    fn member_chain_indexed(e: &Expression) -> bool {
+    pub(in crate::compiler::simulator) fn member_chain_indexed(e: &Expression) -> bool {
         match &e.kind {
             ExprKind::MemberAccess(m) => match &m.expr.kind {
                 ExprKind::Index { .. } | ExprKind::RangeSelect(_) => true,

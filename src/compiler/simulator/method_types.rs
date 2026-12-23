@@ -564,6 +564,38 @@ impl Simulator {
                         }
                     }
                 }
+                // §7.4.1, §11.6.1: a part-select of a member reached through
+                // an index (`v.m[1].nx[0+:1]`, `v[1].nx[1:0]` on
+                // `logic [1:0][1:0] nx`, also after an index of the member,
+                // `v.a[1].tw[1][0+:1]`) counts elements of the member's
+                // declared type, which elaboration records no dimensions
+                // for, so the label count is not its width. Each element is
+                // as wide as the declared type of the select's base makes it,
+                // and the select is `count` of them, the part outside the
+                // range too (§11.5.1). Only this shape pays for the lookup; it
+                // evaluates no select with a side effect.
+                let mut member: &Expression = rs_base;
+                while let ExprKind::Index { expr: inner, .. } = &member.kind {
+                    member = inner;
+                }
+                if matches!(member.kind, ExprKind::MemberAccess(_))
+                    && Self::member_chain_indexed(member)
+                    && let Some(access) = self.declared_packed_access(rs_base)
+                    && access.unpacked == 0
+                    && access.width > 0
+                {
+                    let (dl, dr) = access
+                        .dimensions
+                        .first()
+                        .copied()
+                        .unwrap_or((i64::from(access.width) - 1, 0));
+                    if let Ok(elems) = u32::try_from(dl.abs_diff(dr) + 1)
+                        && elems > 0
+                        && access.width % elems == 0
+                    {
+                        return count.saturating_mul(access.width / elems);
+                    }
+                }
                 // §7.4.3: after an index the labels count ELEMENTS of the
                 // next dimension — `a[1][4:2]` on `logic [3:0][5:0][7:0] a`
                 // is 24 bits, the context its RHS is evaluated in (§11.6.1).

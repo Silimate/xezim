@@ -36,10 +36,10 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   of the other name after `uvm_hdl_release_and_read` read the force. A bit
   of a 2-state variable forced so to `x` or `z` holds 0 (§6.11): it held
   the `x` or `z`.
-* A `release` of part of a net run while the processes settle (from
-  `always_comb` or `always @*`) or in a clocked block, beside a force of
-  other bits, gives the released bits back to the net's drivers (§10.6.2):
-  they kept the forced value.
+* A `release` of part of a net, or of a variable a continuous assignment
+  drives, run while the processes settle (from `always_comb` or `always
+  @*`) or in a clocked block, beside a force of other bits, gives the
+  released bits back to the drivers (§10.6.2): they kept the forced value.
 * A force of part of a net refreshed while a task with a local variable of
   the net's name runs, when its drivers or its expression change, writes
   the net (§10.6.2): the local took the value and the net lost the forced

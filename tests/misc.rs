@@ -287,6 +287,8 @@ mod parameter_value_references;
 mod parser_gaps2;
 #[path = "misc/parser_stmt_gaps.rs"]
 mod parser_stmt_gaps;
+#[path = "misc/part_force_on_variable_storage.rs"]
+mod part_force_on_variable_storage;
 #[path = "misc/part_select_constant_bounds.rs"]
 mod part_select_constant_bounds;
 #[path = "misc/part_select_negative_bound_compiled.rs"]

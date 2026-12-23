@@ -3914,13 +3914,20 @@ impl Simulator {
                         {
                             Value::zero(32)
                         } else {
-                            let width = class_width(i).unwrap_or_else(|| {
-                                super::elaborate::resolve_type_width(
+                            let receiver = default_receiver.as_ref();
+                            // A type of no known width: as its actual.
+                            let is_open = arg_supplied(i)
+                                && self.names_type_param(&port.data_type)
+                                && receiver.is_some_and(|(h, _)| self.call_is_open(h.unwrap_or(0)));
+                            let width = match class_width(i) {
+                                Some(w) => w,
+                                None if is_open => self.infer_lhs_width(&args[i]),
+                                None => super::elaborate::resolve_type_width(
                                     dt,
                                     Some(&self.module.parameters),
                                     Some(&self.module.typedefs),
-                                )
-                            });
+                                ),
+                            };
                             self.formal_type_default(dt, width.max(1))
                         };
                         // §13.3.2: all invocations of a static task share the

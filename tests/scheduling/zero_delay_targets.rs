@@ -337,3 +337,43 @@ endmodule
     );
     assert_eq!(out[0], "T0 x1 x1 3x 1x", "{out:?}");
 }
+
+/// §10.6.2, §10.3.3: while bits of a net are forced, the updates of its
+/// delayed drivers still reach the other bits, and a release gives the
+/// forced bits back to the drivers; with `#0`, `#3` and a run-time delay.
+#[test]
+fn delayed_drivers_reach_the_unforced_bits_of_a_partly_forced_net() {
+    let src = r#"
+module top;
+  logic a = 0, b = 0; logic [3:0] d = 0; int dl = 3; wire [7:0] w;
+  assign DLY w[0] = a;
+  assign DLY w[7:4] = d;
+  assign DLY w[3:1] = {a, b, a};
+  initial begin
+    #10 force w[0] = 1;
+    #10 a = 1;
+    #10 $display("T %b", w); d = 5; b = 1;
+    #10 $display("T %b", w); a = 0;
+    #10 $display("T %b", w); release w[0];
+    #10 $display("T %b", w); force w[7:4] = 4'hf;
+    #1 a = 1;
+    #10 $display("T %b", w); b = 0;
+    #10 $display("T %b", w); release w[7:4];
+    #10 $display("T %b", w);
+    $finish;
+  end
+endmodule
+"#;
+    let want = [
+        "T 00001011",
+        "T 01011111",
+        "T 01010101",
+        "T 01010100",
+        "T 11111111",
+        "T 11111011",
+        "T 01011011",
+    ];
+    for delay in ["#0", "#3", "#(dl)"] {
+        assert_eq!(run(src, delay), want, "{delay}");
+    }
+}

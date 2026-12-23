@@ -6,16 +6,17 @@ impl BytecodeCompiler<'_> {
     /// True when `fd`'s body reads only its formals, its own declared locals
     /// and compile-time constants — i.e. its result depends on nothing but the
     /// arguments. Conservative: any construct not understood here says "no".
-    /// `prefix` is the instance scope the function was registered under
-    /// (`u0` for a key `u0.onehot`). Elaboration rewrites an instantiated
+    /// `key` is the function-table key it was registered under, whose
+    /// instance scope (`u0` for a key `u0.onehot`) is its prefix, and whose
+    /// entry tells its package (§26.3). Elaboration rewrites an instantiated
     /// module's function body to instance-qualified names, so its OWN
     /// formals and result come back as `u0.c` / `u0.onehot`. Judging those
     /// as free names made every function inside an instantiated module look
     /// impure — i.e. inlinable only at the top level, which is nowhere in
     /// real RTL. Stripping the function's own prefix restores the intended
     /// test: is every name a formal, a local, or a constant?
-    pub(super) fn fn_is_pure_in(&self, fd: &FunctionDeclaration, prefix: Option<&str>) -> bool {
-        self.fn_is_pure_in_ext(fd, prefix, false)
+    pub(super) fn fn_is_pure_in(&self, key: &str, fd: &FunctionDeclaration) -> bool {
+        self.fn_is_pure_in_ext(key, fd, false)
     }
 
     /// `allow_ext_reads`: additionally accept free names as module-state
@@ -24,18 +25,35 @@ impl BytecodeCompiler<'_> {
     /// rule: an inlined body must not write module state.
     pub(super) fn fn_is_pure_in_ext(
         &self,
+        key: &str,
         fd: &FunctionDeclaration,
-        prefix: Option<&str>,
         allow_ext_reads: bool,
     ) -> bool {
+        let prefix = key.rsplit_once('.').map(|(p, _)| p);
         const MAX_PURITY_DEPTH: u32 = 8;
         if self.purity_depth.get() >= MAX_PURITY_DEPTH {
             self.purity_cut.set(true);
             return false;
         }
+        // §26.3: a body one package declares names that package's functions
+        // and parameters by their bare names. One whose package cannot be
+        // told stays on the interpreter.
+        let Some(owners) = self.subr_pkg_owners(key, false) else {
+            return false;
+        };
+        let pkg = match owners.as_slice() {
+            [pkg] => Some(pkg.clone()),
+            _ => None,
+        };
         let facts = self.method_admission.as_ref().map(|a| &a.fn_facts);
+        // Two packages in two files can declare a function of one name at
+        // the same offsets: its package tells their verdicts apart.
+        let name = match &pkg {
+            Some(p) => format!("{p}::{}", fd.name.name.name),
+            None => fd.name.name.name.clone(),
+        };
         let key = (
-            fd.name.name.name.clone(),
+            name,
             fd.span.start as usize,
             fd.span.end as usize,
             prefix.map(str::to_string),
@@ -46,15 +64,6 @@ impl BytecodeCompiler<'_> {
         }
         let outer_cut = self.purity_cut.replace(false);
         self.purity_depth.set(self.purity_depth.get() + 1);
-        // §26.3: a body one package declares names that package's functions
-        // and parameters by their bare names.
-        let pkg = match self
-            .subr_pkg_owners(&fd.name.name.name, fd.span, false)
-            .as_slice()
-        {
-            [pkg] => Some(pkg.clone()),
-            _ => None,
-        };
         let outer_pkg = self.purity_pkg.replace(pkg);
         let ok = self.fn_is_pure_in_inner(fd, prefix, allow_ext_reads);
         self.purity_pkg.replace(outer_pkg);
@@ -309,14 +318,13 @@ impl BytecodeCompiler<'_> {
                         // function body names its own result and its
                         // module's parameters instance-qualified (`u0.f`,
                         // `u0.W`), which the bare walk took for module state.
-                        let pfx2 = key.rsplit_once('.').map(|(p, _)| p);
                         return input_only
                             && args_ok
                             // Delegation (CallFreeFunction) exists in method
                             // mode only; module code keeps inlining pure
                             // callees alone.
                             && ((me.method_mode && scalar_ports && arity_le)
-                                || me.fn_is_pure_in(fd2, pfx2));
+                                || me.fn_is_pure_in(key, fd2));
                     }
                     // Not a declared function — a DPI IMPORT is still a
                     // legitimate callee: the interpreter executes it through

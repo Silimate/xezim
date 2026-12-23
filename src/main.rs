@@ -4308,7 +4308,11 @@ suppressed but the explicit SDF annotation still applies."
                         // The exclusion list applies to a compiled artifact's
                         // dumps as well.
                         xezim::compiler::simulator::set_wave_suppress(&wave_suppress);
-                        let mut sim = xezim::compiler::Simulator::new(elab, max_time);
+                        let mut sim = xezim::compiler::Simulator::new_from_artifact(
+                            std::path::Path::new(sf),
+                            elab,
+                            max_time,
+                        );
                         if let Some(limit) = settle_limit {
                             sim.settle_limit = limit;
                         }
@@ -4747,8 +4751,16 @@ suppressed but the explicit SDF annotation still applies."
                     elab.artifact_delay_mode =
                         xezim::compiler::simulator::configured_delay_mode();
                     elab.artifact_nospecify = nospecify;
-                    match xezim::write_compiled(&elab, out) {
-                        Ok(()) => println!("Wrote compiled artifact to {}", out),
+                    match xezim::write_compiled_with_record(&elab, out) {
+                        Ok(None) => println!("Wrote compiled artifact to {}", out),
+                        Ok(Some(why)) => {
+                            println!("Wrote compiled artifact to {}", out);
+                            eprintln!(
+                                "Warning: {out} has no record of its subroutine declarations \
+                                 ({why}), so a run of it calls package subroutines imported \
+                                 by name on the interpreter, more slowly"
+                            );
+                        }
                         Err(e) => {
                             eprintln!("Error writing '{}': {}", out, e);
                             std::process::exit(1);

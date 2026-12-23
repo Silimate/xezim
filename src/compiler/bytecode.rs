@@ -104,17 +104,288 @@ pub(crate) struct PkgSubrIndex {
     task_table: (usize, usize),
     /// The `P::name` function keys by `name` (the text after the last `::`).
     fn_pkg_keys: HashMap<String, Vec<String>>,
-    /// Each `P::name` function entry whose declaration is named `name`, by
-    /// `name`: the declaration's span and `P`.
-    fn_owners: HashMap<String, Vec<(crate::ast::Span, String)>>,
+    /// The `P::name` function keys whose entry is declared `name`, by `name`.
+    fn_owners: HashMap<String, Vec<String>>,
     /// The same for tasks.
-    task_owners: HashMap<String, Vec<(crate::ast::Span, String)>>,
+    task_owners: HashMap<String, Vec<String>>,
+    /// Which declaration each key holds.
+    decls: Arc<SubrDecls>,
+}
+
+/// §26.3: which declaration each function and task table key holds,
+/// recorded when the simulator is built from the elaborated design, while
+/// every entry elaboration made of one declaration (its bare and `P::`
+/// keys, the one an `export` adds) still shares that declaration's body.
+/// Later passes rewrite bodies one key at a time (static locals, shadowed
+/// names, the coverage pass), after which a body no longer tells two keys'
+/// declarations apart, and a span never does: two files can declare
+/// subroutines at the same offsets. A design read back from an artifact has
+/// a body of its own in every entry from the start, so its record is the one
+/// written after it (`trailer`, `load_trailing`), or none. Instance copies
+/// (`u0.f`) are left out, being no package's.
+#[derive(Default)]
+pub(crate) struct SubrDecls {
+    fns: HashMap<String, u32>,
+    tasks: HashMap<String, u32>,
+}
+
+/// §26.3: where the design a simulator is built from comes from, which says
+/// where its `SubrDecls` record comes from.
+pub(crate) enum DesignOrigin {
+    /// Elaborated in this process: the record is taken from the design.
+    Elaborated,
+    /// Read back from an artifact, with the record saved beside it, if one
+    /// matches it. Without one, no two entries at one span with bodies of
+    /// their own are known to hold one declaration, or two.
+    Loaded(Option<SubrDecls>),
+}
+
+impl DesignOrigin {
+    /// The record for a design with these tables.
+    pub(crate) fn record(
+        self,
+        functions: &HashMap<String, FunctionDeclaration>,
+        tasks: &HashMap<String, TaskDeclaration>,
+    ) -> SubrDecls {
+        match self {
+            Self::Elaborated => SubrDecls::new(functions, tasks),
+            Self::Loaded(record) => record.unwrap_or_default(),
+        }
+    }
+}
+
+/// The first bytes of a saved `SubrDecls` record.
+const SUBR_DECLS_MAGIC: &[u8; 8] = b"XZDECL01";
+
+/// The last bytes of an artifact followed by a `SubrDecls` record.
+const SUBR_DECLS_TRAILER: &[u8; 8] = b"XZDECLT1";
+
+/// A saved `SubrDecls` record: each key, with the declared name and span
+/// of its entry to check the record against the design it is loaded with,
+/// and its declaration.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SavedSubrDecls {
+    fns: Vec<(String, String, u32, u32, u32)>,
+    tasks: Vec<(String, String, u32, u32, u32)>,
+}
+
+/// The declared name and span of each key `SubrDecls` records.
+fn subr_sigs<'t, T>(
+    table: &'t HashMap<String, T>,
+    sig: impl Fn(&'t T) -> (&'t str, crate::ast::Span),
+) -> HashMap<&'t str, (&'t str, u32, u32)> {
+    table
+        .iter()
+        .filter(|(k, _)| !k.contains('.'))
+        .map(|(k, v)| {
+            let (name, span) = sig(v);
+            (k.as_str(), (name, span.start, span.end))
+        })
+        .collect()
+}
+
+fn fn_sig(fd: &FunctionDeclaration) -> (&str, crate::ast::Span) {
+    (fd.name.name.name.as_str(), fd.span)
+}
+
+fn task_sig(td: &TaskDeclaration) -> (&str, crate::ast::Span) {
+    (td.name.name.name.as_str(), td.span)
+}
+
+impl SubrDecls {
+    pub(crate) fn new(
+        functions: &HashMap<String, FunctionDeclaration>,
+        tasks: &HashMap<String, TaskDeclaration>,
+    ) -> Self {
+        let mut ids: HashMap<(usize, usize, usize), u32> = HashMap::default();
+        let mut id = |span: crate::ast::Span, body: usize| {
+            let next = ids.len() as u32;
+            *ids.entry((span.start as usize, span.end as usize, body))
+                .or_insert(next)
+        };
+        let fns = functions
+            .iter()
+            .filter(|(k, _)| !k.contains('.'))
+            .map(|(k, fd)| (k.clone(), id(fd.span, body_addr(&fd.items))))
+            .collect();
+        let tasks = tasks
+            .iter()
+            .filter(|(k, _)| !k.contains('.'))
+            .map(|(k, td)| (k.clone(), id(td.span, body_addr(&td.items))))
+            .collect();
+        Self { fns, tasks }
+    }
+
+    fn get(&self, key: &str, task: bool) -> Option<u32> {
+        if task { &self.tasks } else { &self.fns }.get(key).copied()
+    }
+
+    /// The record of an elaborated design with these tables, in the form
+    /// `load` reads back.
+    pub(crate) fn save(
+        functions: &HashMap<String, FunctionDeclaration>,
+        tasks: &HashMap<String, TaskDeclaration>,
+    ) -> Vec<u8> {
+        let record = Self::new(functions, tasks);
+        fn entries(
+            ids: &HashMap<String, u32>,
+            sigs: HashMap<&str, (&str, u32, u32)>,
+        ) -> Vec<(String, String, u32, u32, u32)> {
+            let mut v: Vec<_> = sigs
+                .into_iter()
+                .map(|(k, (name, start, end))| {
+                    (k.to_string(), name.to_string(), start, end, ids[k])
+                })
+                .collect();
+            v.sort();
+            // Declarations numbered in key order: one design, one record.
+            let mut renumbered: HashMap<u32, u32> = HashMap::default();
+            for entry in &mut v {
+                let next = renumbered.len() as u32;
+                entry.4 = *renumbered.entry(entry.4).or_insert(next);
+            }
+            v
+        }
+        let saved = SavedSubrDecls {
+            fns: entries(&record.fns, subr_sigs(functions, fn_sig)),
+            tasks: entries(&record.tasks, subr_sigs(tasks, task_sig)),
+        };
+        let mut bytes = SUBR_DECLS_MAGIC.to_vec();
+        bytes.extend(
+            bincode::serde::encode_to_vec(&saved, xezim_core::xez_bincode_config())
+                .expect("encode a subroutine declaration record"),
+        );
+        bytes
+    }
+
+    /// The record `save` wrote for a design loaded with these tables, or
+    /// `None` if it cannot be read or is not that design's: it holds other
+    /// keys, a key with another name or span, or one declaration under two
+    /// names or at two spans.
+    pub(crate) fn load(
+        bytes: &[u8],
+        functions: &HashMap<String, FunctionDeclaration>,
+        tasks: &HashMap<String, TaskDeclaration>,
+    ) -> Option<Self> {
+        let body = bytes.strip_prefix(&SUBR_DECLS_MAGIC[..])?;
+        let (saved, used): (SavedSubrDecls, usize) =
+            bincode::serde::decode_from_slice(body, xezim_core::xez_bincode_decode_config())
+                .ok()?;
+        if used != body.len() {
+            return None;
+        }
+        fn check(
+            saved: Vec<(String, String, u32, u32, u32)>,
+            sigs: HashMap<&str, (&str, u32, u32)>,
+        ) -> Option<HashMap<String, u32>> {
+            if saved.len() != sigs.len() {
+                return None;
+            }
+            let mut decls: HashMap<u32, (String, u32, u32)> = HashMap::default();
+            let mut ids = HashMap::default();
+            for (key, name, start, end, id) in saved {
+                if sigs.get(key.as_str()) != Some(&(name.as_str(), start, end)) {
+                    return None;
+                }
+                let sig = (name, start, end);
+                if *decls.entry(id).or_insert_with(|| sig.clone()) != sig {
+                    return None;
+                }
+                if ids.insert(key, id).is_some() {
+                    return None;
+                }
+            }
+            Some(ids)
+        }
+        Some(Self {
+            fns: check(saved.fns, subr_sigs(functions, fn_sig))?,
+            tasks: check(saved.tasks, subr_sigs(tasks, task_sig))?,
+        })
+    }
+
+    /// What follows an artifact written from an elaborated design with
+    /// these tables: its record (`save`), the record's length and a marker.
+    /// The artifact readers stop at the end of the design, before it.
+    pub(crate) fn trailer(
+        functions: &HashMap<String, FunctionDeclaration>,
+        tasks: &HashMap<String, TaskDeclaration>,
+    ) -> Vec<u8> {
+        let mut bytes = Self::save(functions, tasks);
+        let len = bytes.len() as u64;
+        bytes.extend(len.to_le_bytes());
+        bytes.extend(SUBR_DECLS_TRAILER);
+        bytes
+    }
+
+    /// The length of the record whose trailer is `tail`, the last 16 bytes
+    /// of an artifact of `len` bytes, if they are one.
+    fn trailing_len(tail: &[u8], len: u64) -> Option<u64> {
+        let (n, marker) = tail.split_at_checked(8)?;
+        if marker != SUBR_DECLS_TRAILER {
+            return None;
+        }
+        let n = u64::from_le_bytes(n.try_into().ok()?);
+        // After the artifact's own 8-byte header.
+        (n <= len.checked_sub(16 + 8)?).then_some(n)
+    }
+
+    /// The record that follows the artifact `bytes`, for the design read
+    /// from them (`load`).
+    pub(crate) fn load_trailing(
+        bytes: &[u8],
+        functions: &HashMap<String, FunctionDeclaration>,
+        tasks: &HashMap<String, TaskDeclaration>,
+    ) -> Option<Self> {
+        let end = bytes.len().checked_sub(16)?;
+        let n = usize::try_from(Self::trailing_len(&bytes[end..], bytes.len() as u64)?).ok()?;
+        Self::load(&bytes[end - n..end], functions, tasks)
+    }
+
+    /// The record that follows the artifact at `path`, for the design read
+    /// from it (`load`).
+    pub(crate) fn load_trailing_file(
+        path: &std::path::Path,
+        functions: &HashMap<String, FunctionDeclaration>,
+        tasks: &HashMap<String, TaskDeclaration>,
+    ) -> Option<Self> {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut f = std::fs::File::open(path).ok()?;
+        let len = f.metadata().ok()?.len();
+        let mut tail = [0u8; 16];
+        f.seek(SeekFrom::Start(len.checked_sub(16)?)).ok()?;
+        f.read_exact(&mut tail).ok()?;
+        let n = Self::trailing_len(&tail, len)?;
+        let mut record = vec![0u8; usize::try_from(n).ok()?];
+        f.seek(SeekFrom::Start(len - 16 - n)).ok()?;
+        f.read_exact(&mut record).ok()?;
+        Self::load(&record, functions, tasks)
+    }
+
+    /// Whether a design with these tables needs its record: whether two of
+    /// its keys hold entries of one name at one span.
+    pub(crate) fn needed(
+        functions: &HashMap<String, FunctionDeclaration>,
+        tasks: &HashMap<String, TaskDeclaration>,
+    ) -> bool {
+        fn twice(sigs: HashMap<&str, (&str, u32, u32)>) -> bool {
+            let mut seen = HashSet::default();
+            !sigs.into_values().all(|sig| seen.insert(sig))
+        }
+        twice(subr_sigs(functions, fn_sig)) || twice(subr_sigs(tasks, task_sig))
+    }
+}
+
+/// The address of a subroutine body: one for every table entry that shares
+/// it.
+pub(super) fn body_addr(items: &crate::ast::shared_vec::SharedVec<Statement>) -> usize {
+    Arc::as_ptr(items.as_arc()) as usize
 }
 
 impl PkgSubrIndex {
     pub(crate) fn new(
         functions: &HashMap<String, FunctionDeclaration>,
         tasks: &HashMap<String, TaskDeclaration>,
+        decls: Arc<SubrDecls>,
     ) -> Self {
         fn owner<'k>(key: &'k str, name: &str) -> Option<&'k str> {
             key.strip_suffix(name)?.strip_suffix("::")
@@ -122,6 +393,7 @@ impl PkgSubrIndex {
         let mut idx = Self {
             fn_table: Self::table_id(functions),
             task_table: Self::table_id(tasks),
+            decls,
             ..Self::default()
         };
         for (k, fd) in functions {
@@ -132,23 +404,36 @@ impl PkgSubrIndex {
                     .push(k.clone());
             }
             let n = &fd.name.name.name;
-            if let Some(p) = owner(k, n) {
-                idx.fn_owners
-                    .entry(n.clone())
-                    .or_default()
-                    .push((fd.span, p.to_string()));
+            if owner(k, n).is_some() {
+                idx.fn_owners.entry(n.clone()).or_default().push(k.clone());
             }
         }
         for (k, td) in tasks {
             let n = &td.name.name.name;
-            if let Some(p) = owner(k, n) {
+            if owner(k, n).is_some() {
                 idx.task_owners
                     .entry(n.clone())
                     .or_default()
-                    .push((td.span, p.to_string()));
+                    .push(k.clone());
             }
         }
         idx
+    }
+
+    /// The `P::name` keys of the function (`task`: task) table whose entry
+    /// is declared `name`.
+    pub(super) fn owner_keys(&self, name: &str, task: bool) -> &[String] {
+        let table = if task {
+            &self.task_owners
+        } else {
+            &self.fn_owners
+        };
+        table.get(name).map_or(&[][..], Vec::as_slice)
+    }
+
+    /// The declaration `SubrDecls` records for `key`.
+    pub(super) fn decl(&self, key: &str, task: bool) -> Option<u32> {
+        self.decls.get(key, task)
     }
 
     fn table_id<T>(table: &HashMap<String, T>) -> (usize, usize) {
@@ -251,8 +536,9 @@ pub(crate) struct ClassColls {
 /// Memoized free-function facts (see `MethodAdmission::fn_facts`).
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct FnFacts {
-    /// (declaration name and source span, instance prefix, external reads
-    /// allowed) -> `fn_is_pure_in_ext`. Only verdicts that do not depend on
+    /// (declaration name, as `P::name` when the package `P` declares it, and
+    /// source span, instance prefix, external reads allowed) ->
+    /// `fn_is_pure_in_ext`. Only verdicts that do not depend on
     /// the recursion-depth cutoff are kept.
     #[allow(clippy::type_complexity)]
     pure: std::cell::RefCell<HashMap<(String, usize, usize, Option<String>, bool), bool>>,

@@ -1208,6 +1208,7 @@ impl Simulator {
                 std::sync::Arc::new(super::bytecode::PkgSubrIndex::new(
                     &self.module.functions,
                     &self.module.tasks,
+                    self.subr_decls.clone(),
                 ))
             })
             .clone()

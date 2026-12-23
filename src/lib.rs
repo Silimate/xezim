@@ -281,6 +281,9 @@ fn design_cache_key_for(
     hash.text("static-method-loop-shadow-lint-v1");
     // §21.2.1.3: prepared bytecode's `$sformatf` segments carry a zero-pad flag.
     hash.text("format-template-zero-pad-v1");
+    // §26.3: an entry keeps which declaration each subroutine key holds
+    // after the design (`write_compiled_with_record`).
+    hash.text("subroutine-declaration-record-v1");
     hash.text(env!("CARGO_PKG_VERSION"));
     hash.text(&config.semantic_salt);
     hash.bytes(&xezim_core::elaborate::max_packed_width().to_le_bytes());
@@ -430,7 +433,49 @@ fn design_cache_key_for(
     (hash.finish(), preprocessed_texts, line_maps)
 }
 
-fn read_design_cache(config: &DesignCacheConfig, key: &str) -> Option<elaborate::ElaboratedModule> {
+/// Write `elab` to the compiled artifact at `path` (`write_compiled`), then
+/// the record of which declaration each subroutine table key holds (§26.3),
+/// taken while the entries of one declaration still share its body: a
+/// design read back has a body of its own in every entry. The artifact
+/// readers stop at the end of the design, before the record. Errs if the
+/// artifact cannot be written; says why if the record cannot be added, the
+/// artifact then going without it.
+pub fn write_compiled_with_record(
+    elab: &elaborate::ElaboratedModule,
+    path: &str,
+) -> Result<Option<String>, String> {
+    use std::io::Write;
+    let trailer = compiler::bytecode::SubrDecls::trailer(&elab.functions, &elab.tasks);
+    // A pipe or a device is held open from before the artifact is written,
+    // so that its reader sees the record before the end. A regular file is
+    // opened again afterwards: opening it first could keep the artifact
+    // from being written at all, where its mode (`umask`) lets only the
+    // handle that creates it write it.
+    let mut held = std::fs::metadata(path)
+        .is_ok_and(|m| !m.is_file())
+        .then(|| std::fs::OpenOptions::new().write(true).open(path).ok())
+        .flatten();
+    write_compiled(elab, path)?;
+    let added = match held.as_mut() {
+        Some(f) => f.write_all(&trailer),
+        None => std::fs::OpenOptions::new()
+            .append(true)
+            .open(path)
+            .and_then(|mut f| f.write_all(&trailer)),
+    };
+    Ok(added.err().map(|e| format!("append to '{}': {}", path, e)))
+}
+
+/// A design from the cache, with the record of its subroutine
+/// declarations written after it, if that record can be read and is this
+/// design's.
+fn read_design_cache(
+    config: &DesignCacheConfig,
+    key: &str,
+) -> Option<(
+    elaborate::ElaboratedModule,
+    Option<compiler::bytecode::SubrDecls>,
+)> {
     let path = config.directory.join(format!("{}.xezbc", key));
     if !path.is_file() {
         chatter!("[CACHE] miss {}", key);
@@ -439,7 +484,15 @@ fn read_design_cache(config: &DesignCacheConfig, key: &str) -> Option<elaborate:
     match read_compiled(path.to_string_lossy().as_ref()) {
         Ok(Some(elab)) => {
             chatter!("[CACHE] hit {} ({})", key, path.display());
-            Some(elab)
+            let record = compiler::bytecode::SubrDecls::load_trailing_file(
+                &path,
+                &elab.functions,
+                &elab.tasks,
+            );
+            if record.is_none() {
+                chatter!("[CACHE] no declaration record in {}", path.display());
+            }
+            Some((elab, record))
         }
         Ok(None) => {
             eprintln!("[CACHE] invalid artifact {}; rebuilding", path.display());
@@ -485,12 +538,18 @@ fn write_design_cache(
     // preprocess pass; omit them from the cache artifact to keep it compact.
     let saved_texts = std::mem::take(&mut elab.source_texts);
     let saved_maps = std::mem::take(&mut elab.source_line_maps);
-    let write_res = write_compiled(elab, temp_path.to_string_lossy().as_ref());
+    let write_res = write_compiled_with_record(elab, temp_path.to_string_lossy().as_ref());
     elab.source_texts = saved_texts;
     elab.source_line_maps = saved_maps;
-    if let Err(err) = write_res {
-        eprintln!("[CACHE] cannot write {}: {}", temp_path.display(), err);
-        return;
+    match write_res {
+        Ok(None) => {}
+        // §26.3: a hit without the record leaves calls whose callee cannot
+        // be told apart from another declaration on the interpreter.
+        Ok(Some(err)) => eprintln!("[CACHE] no declaration record in {}: {}", key, err),
+        Err(err) => {
+            eprintln!("[CACHE] cannot write {}: {}", temp_path.display(), err);
+            return;
+        }
     }
     if let Err(err) = std::fs::rename(&temp_path, &final_path) {
         // A concurrent process may have populated the same content key first.
@@ -1591,10 +1650,14 @@ fn simulate_multi_inner(
         cache_line_maps = maps;
         key
     });
-    let cached_elab = cache
+    let (cached_elab, origin) = match cache
         .as_ref()
         .zip(cache_key.as_deref())
-        .and_then(|(config, key)| read_design_cache(config, key));
+        .and_then(|(config, key)| read_design_cache(config, key))
+    {
+        Some((elab, record)) => (Some(elab), compiler::bytecode::DesignOrigin::Loaded(record)),
+        None => (None, compiler::bytecode::DesignOrigin::Elaborated),
+    };
 
     let elab = if let Some(mut elab) = cached_elab {
         drop(rewritten_sources);
@@ -1725,7 +1788,7 @@ fn simulate_multi_inner(
         elab
     };
 
-    let mut sim = compiler::Simulator::new_for_sdf(elab, max_time, sdf_file.is_some());
+    let mut sim = compiler::Simulator::new_from(elab, max_time, sdf_file.is_some(), origin);
     rss_trace("simulator constructed");
     if let Some((config, key)) = cache.as_ref().zip(cache_key.as_deref()) {
         sim.set_prepared_comb_cache_path(Some(config.directory.join(format!("{}.xezcomb", key))));

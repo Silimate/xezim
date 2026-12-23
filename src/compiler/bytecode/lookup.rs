@@ -248,96 +248,117 @@ impl<'a> BytecodeCompiler<'a> {
         wildcard.and_then(contested)
     }
 
-    /// §26.3: the package that declares the subroutine `name` being inlined
-    /// (`None` for a subroutine declared outside a package, or one whose
-    /// body two packages' entries hold): `P` of a `P::name` call, else the
-    /// one package whose `P::name` entry is this very declaration.
-    pub(super) fn inlined_callee_pkg(
-        &self,
-        name: &str,
-        span: crate::ast::Span,
-        task: bool,
-    ) -> Option<String> {
+    /// §26.3: the package that declares the subroutine inlined under the
+    /// table key `name`: `Some(Some(P))` for a `P::name` call, or when one
+    /// package's `P::name` entry holds the declaration the key holds;
+    /// `Some(None)` for one declared outside a package, or one two packages'
+    /// entries hold (an `export` registers it again); `None` when which
+    /// declaration the key holds cannot be told, and the call stays on the
+    /// interpreter. Asked of the table's entry, not of the body being
+    /// inlined, which may be a rewritten copy of it (a deferred body, a
+    /// structure call's scalarized one).
+    pub(super) fn inlined_callee_pkg(&self, name: &str, task: bool) -> Option<Option<String>> {
         if let Some((pkg, _)) = name.rsplit_once("::") {
-            return Some(pkg.to_string());
+            return Some(Some(pkg.to_string()));
         }
-        match self.subr_pkg_owners(name, span, task).as_slice() {
+        Some(match self.subr_pkg_owners(name, task)?.as_slice() {
             [pkg] => Some(pkg.clone()),
             _ => None,
-        }
+        })
     }
 
-    /// §26.3: every package whose `P::name` entry is the declaration of
-    /// `name` at `span` (an imported subroutine's body, or one an `export`
-    /// also re-registers), sorted.
-    pub(super) fn subr_pkg_owners(
-        &self,
-        name: &str,
-        span: crate::ast::Span,
-        task: bool,
-    ) -> Vec<String> {
-        if let Some(idx) = self.pkg_subr_index_for(task) {
-            let table = if task {
-                &idx.task_owners
-            } else {
-                &idx.fn_owners
-            };
-            let mut owners: Vec<String> = table
-                .get(name)
-                .into_iter()
-                .flatten()
-                .filter(|(s, _)| *s == span)
-                .map(|(_, p)| p.clone())
-                .collect();
-            owners.sort();
-            owners.dedup();
-            debug_assert_eq!(
-                owners,
-                self.walk_subr_pkg_owners(name, span, task),
-                "stale package-subroutine index: {name}"
-            );
-            return owners;
+    /// §26.3: every package whose `P::name` entry holds the declaration the
+    /// function (`task`: task) table holds under `key`, sorted: the package
+    /// of an imported subroutine, two when an `export` registers it again,
+    /// none for one declared outside a package. `None` when that cannot be
+    /// told (`same_subr_decl`), or the table has no `key`.
+    pub(super) fn subr_pkg_owners(&self, key: &str, task: bool) -> Option<Vec<String>> {
+        let (name, _, _) = self.subr_entry(key, task)?;
+        // An instance's copy (`u0.f`) is no package's.
+        if key.contains('.') {
+            return Some(Vec::new());
         }
-        self.walk_subr_pkg_owners(name, span, task)
-    }
-
-    /// `subr_pkg_owners` by walking the function or task table.
-    fn walk_subr_pkg_owners(&self, name: &str, span: crate::ast::Span, task: bool) -> Vec<String> {
         let suffix = format!("::{name}");
-        let owner = |k: &String| k.strip_suffix(suffix.as_str()).map(str::to_string);
-        let mut owners: Vec<String> = if task {
-            self.tasks
-                .into_iter()
-                .flatten()
-                .filter(|(k, td)| {
-                    td.span == span && td.name.name.name == name && owner(k).is_some()
-                })
-                .filter_map(|(k, _)| owner(k))
-                .collect()
-        } else {
-            self.functions
-                .into_iter()
-                .flatten()
-                .filter(|(k, fd)| {
-                    fd.span == span && fd.name.name.name == name && owner(k).is_some()
-                })
-                .filter_map(|(k, _)| owner(k))
-                .collect()
-        };
+        let mut owners = Vec::new();
+        for k in self.subr_owner_keys(name, task) {
+            if self.same_subr_decl(key, &k, task)? {
+                owners.push(k[..k.len() - suffix.len()].to_string());
+            }
+        }
         owners.sort();
         owners.dedup();
-        owners
+        Some(owners)
+    }
+
+    /// §26.3: whether the function (`task`: task) table's keys `a` and `b`
+    /// hold one declaration. Entries of other names or at other spans hold
+    /// others, and entries sharing a body hold one; between entries at one
+    /// span with bodies of their own, the design's `SubrDecls` record
+    /// decides, and without one (another table, a key the record does not
+    /// hold) the answer is `None`: two files can declare subroutines at the
+    /// same offsets, and a pass can copy one declaration's bodies.
+    pub(super) fn same_subr_decl(&self, a: &str, b: &str, task: bool) -> Option<bool> {
+        let (an, aspan, abody) = self.subr_entry(a, task)?;
+        let (bn, bspan, bbody) = self.subr_entry(b, task)?;
+        if an != bn || aspan != bspan {
+            return Some(false);
+        }
+        if abody == bbody {
+            return Some(true);
+        }
+        let idx = self.pkg_subr_index_for(task)?;
+        Some(idx.decl(a, task)? == idx.decl(b, task)?)
+    }
+
+    /// The declared name, span and body address of the function (`task`:
+    /// task) table's entry `key`.
+    fn subr_entry(&self, key: &str, task: bool) -> Option<(&str, crate::ast::Span, usize)> {
+        if task {
+            let td = self.tasks?.get(key)?;
+            Some((td.name.name.name.as_str(), td.span, body_addr(&td.items)))
+        } else {
+            let fd = self.functions?.get(key)?;
+            Some((fd.name.name.name.as_str(), fd.span, body_addr(&fd.items)))
+        }
+    }
+
+    /// The `P::name` keys of the function (`task`: task) table whose entry is
+    /// declared `name`, sorted: from the design's index when it was built
+    /// from this table, else by walking the table.
+    fn subr_owner_keys(&self, name: &str, task: bool) -> Vec<String> {
+        let suffix = format!("::{name}");
+        let walk = || {
+            let mut keys: Vec<String> = if task {
+                self.tasks
+                    .into_iter()
+                    .flatten()
+                    .filter(|(k, td)| k.ends_with(suffix.as_str()) && td.name.name.name == name)
+                    .map(|(k, _)| k.clone())
+                    .collect()
+            } else {
+                self.functions
+                    .into_iter()
+                    .flatten()
+                    .filter(|(k, fd)| k.ends_with(suffix.as_str()) && fd.name.name.name == name)
+                    .map(|(k, _)| k.clone())
+                    .collect()
+            };
+            keys.sort();
+            keys
+        };
+        let Some(idx) = self.pkg_subr_index_for(task) else {
+            return walk();
+        };
+        let mut keys = idx.owner_keys(name, task).to_vec();
+        keys.sort();
+        debug_assert_eq!(keys, walk(), "stale package-subroutine index: {name}");
+        keys
     }
 
     /// `subr_pkg_owners` of the function or task inlined under `key`.
-    pub(super) fn callee_pkg_owners(&self, key: &str) -> Vec<String> {
-        if let Some(fd) = self.functions.and_then(|f| f.get(key)) {
-            return self.subr_pkg_owners(key, fd.span, false);
-        }
-        if let Some(td) = self.tasks.and_then(|t| t.get(key)) {
-            return self.subr_pkg_owners(key, td.span, true);
-        }
-        Vec::new()
+    pub(super) fn callee_pkg_owners(&self, key: &str) -> Option<Vec<String>> {
+        let task = !self.functions.is_some_and(|f| f.contains_key(key));
+        self.subr_pkg_owners(key, task)
     }
 
     /// §26.3: the package whose names a bare name in the code being

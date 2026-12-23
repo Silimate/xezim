@@ -2535,9 +2535,71 @@ impl Simulator {
         Self::new_for_sdf(module, max_time, false)
     }
 
-    pub(crate) fn new_for_sdf(mut module: ElaboratedModule, max_time: u64, cli_sdf: bool) -> Self {
+    /// A simulator for the design read back from the compiled artifact at
+    /// `path` (`read_compiled`) rather than elaborated in this process.
+    /// §26.3: such a design has a body of its own in every subroutine table
+    /// entry, and which declaration each holds is the record `--compile`
+    /// writes after the design. Without one that is this design's, a call
+    /// whose callee cannot be told apart from another declaration at its
+    /// span stays on the interpreter, and a warning says so.
+    pub fn new_from_artifact(
+        path: &std::path::Path,
+        module: ElaboratedModule,
+        max_time: u64,
+    ) -> Self {
+        let record =
+            super::bytecode::SubrDecls::load_trailing_file(path, &module.functions, &module.tasks);
+        Self::new_loaded(&path.display().to_string(), module, max_time, record)
+    }
+
+    /// `new_from_artifact` for an artifact in memory (`read_compiled_bytes`).
+    pub fn new_from_artifact_bytes(bytes: &[u8], module: ElaboratedModule, max_time: u64) -> Self {
+        let record =
+            super::bytecode::SubrDecls::load_trailing(bytes, &module.functions, &module.tasks);
+        Self::new_loaded("the artifact", module, max_time, record)
+    }
+
+    fn new_loaded(
+        artifact: &str,
+        module: ElaboratedModule,
+        max_time: u64,
+        record: Option<super::bytecode::SubrDecls>,
+    ) -> Self {
+        if record.is_none() && super::bytecode::SubrDecls::needed(&module.functions, &module.tasks)
+        {
+            eprintln!(
+                "Warning: {artifact} holds no usable record of its subroutine declarations, \
+                 so calls of package subroutines imported by name run on the interpreter, \
+                 more slowly; compile it again to add one"
+            );
+        }
+        Self::new_from(
+            module,
+            max_time,
+            false,
+            super::bytecode::DesignOrigin::Loaded(record),
+        )
+    }
+
+    pub(crate) fn new_for_sdf(module: ElaboratedModule, max_time: u64, cli_sdf: bool) -> Self {
+        Self::new_from(
+            module,
+            max_time,
+            cli_sdf,
+            super::bytecode::DesignOrigin::Elaborated,
+        )
+    }
+
+    pub(crate) fn new_from(
+        mut module: ElaboratedModule,
+        max_time: u64,
+        cli_sdf: bool,
+        origin: super::bytecode::DesignOrigin,
+    ) -> Self {
         let _oom_scope = xezim_core::oom_trace::scope("construct simulator", "", &module.name, "");
         let phase_total = std::time::Instant::now();
+        // §26.3: before any pass rewrites a subroutine body.
+        let subr_decls = std::sync::Arc::new(origin.record(&module.functions, &module.tasks));
         let startup_tasks = checkpoint_calls::startup_system_tasks(
             &module,
             checkpoint_calls::StartupSystemTasks {
@@ -5460,6 +5522,7 @@ impl Simulator {
             fb_two_state_marks: Vec::new(),
             param_leaf_index_cell: std::cell::OnceCell::new(),
             pkg_subr_index_cell: std::cell::OnceCell::new(),
+            subr_decls,
             var_decl_leaf_index_cell: std::cell::OnceCell::new(),
             forced_names: HashSet::default(),
             static_fn_ret: HashMap::default(),

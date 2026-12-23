@@ -310,12 +310,13 @@ impl<'a> BytecodeCompiler<'a> {
     /// §26.3: `scoped_callee_name` in module code inside the inlined body of
     /// a subroutine called by its bare name. When that body is one
     /// package's (`inline_pkg_stack`), a name the package declares names its
-    /// declaration: the bare key when it holds that very body, else
+    /// declaration: the bare key when it holds that very declaration, else
     /// `P::name`. A name the package does not declare keeps the bare key
-    /// only when every `X::name` entry is the bare key's own body (the one
-    /// declaration there is); otherwise, or when the body's package is not
-    /// known (two packages hold it, as an `export` makes), a contested name
-    /// returns `None` and the call stays on the interpreter.
+    /// only when every `X::name` entry holds the bare key's declaration (the
+    /// one declaration there is); otherwise, when the body's package is not
+    /// known (two packages hold it, as an `export` makes), or when which
+    /// declaration an entry holds cannot be told (`same_subr_decl`), a
+    /// contested name returns `None` and the call stays on the interpreter.
     fn bare_callee_pkg_name(&self, bare: String) -> Option<String> {
         let Some(callee) = self.inlining_stack.last() else {
             return Some(bare);
@@ -327,36 +328,40 @@ impl<'a> BytecodeCompiler<'a> {
             return Some(bare);
         };
         let suffix = format!("::{bare}");
-        let entries: Vec<&FunctionDeclaration> = match self.indexed_pkg_keys(&bare) {
-            Some(keys) => keys.iter().filter_map(|k| f.get(k)).collect(),
-            None => f
-                .iter()
-                .filter(|(k, _)| k.ends_with(suffix.as_str()))
-                .map(|(_, fd)| fd)
-                .collect(),
+        let entries: Vec<&String> = match self.indexed_pkg_keys(&bare) {
+            Some(keys) => keys.iter().collect(),
+            None => f.keys().filter(|k| k.ends_with(suffix.as_str())).collect(),
         };
         if entries.is_empty() {
             return Some(bare);
         }
-        let same = |a: &FunctionDeclaration, b: &FunctionDeclaration| {
-            a.span == b.span && a.name.name.name == b.name.name.name
-        };
-        let bare_fd = f.get(&bare);
         match self.inline_pkg_stack.last() {
             Some(Some(pkg)) => {
                 let qualified = format!("{pkg}{suffix}");
-                if let Some(own) = f.get(&qualified) {
-                    return Some(if bare_fd.is_some_and(|b| same(b, own)) {
+                if f.contains_key(&qualified) {
+                    if !f.contains_key(&bare) {
+                        return Some(qualified);
+                    }
+                    return Some(if self.same_subr_decl(&bare, &qualified, false)? {
                         bare
                     } else {
                         qualified
                     });
                 }
-                let b = bare_fd?;
-                entries.iter().all(|e| same(e, b)).then_some(bare)
+                if !f.contains_key(&bare) {
+                    return None;
+                }
+                for e in entries {
+                    if !self.same_subr_decl(e, &bare, false)? {
+                        return None;
+                    }
+                }
+                Some(bare)
             }
             // Outside a package: the body resolves in the calling module.
-            Some(None) if self.callee_pkg_owners(callee).is_empty() => Some(bare),
+            Some(None) if self.callee_pkg_owners(callee).is_some_and(|o| o.is_empty()) => {
+                Some(bare)
+            }
             _ => None,
         }
     }
@@ -665,9 +670,10 @@ impl<'a> BytecodeCompiler<'a> {
         }
         let qpfx = name.rsplit_once('.').map(|(p, _)| p.to_string());
         let ext = self.callee_ext_reads_ok(&name);
-        if !self.fn_is_pure_in_ext(&sfd, qpfx.as_deref(), ext) {
+        if !self.fn_is_pure_in_ext(&name, &sfd, ext) {
             return None;
         }
+        let callee_pkg = self.inlined_callee_pkg(&name, false)?;
         let items: Vec<Statement> = match sfd.items.as_slice() {
             [one] => match &one.kind {
                 StatementKind::SeqBlock { stmts, .. } => stmts.to_vec(),
@@ -872,7 +878,6 @@ impl<'a> BytecodeCompiler<'a> {
             self.local_var_is_real.insert(n.clone());
         }
 
-        let callee_pkg = self.inlined_callee_pkg(&name, sfd.span, false);
         let saved_hint = self.enter_pkg_callee_scope(callee_pkg.is_some());
         self.inline_pkg_stack.push(callee_pkg);
         // #1991 : same callee-scope attribution as the task
@@ -1160,7 +1165,7 @@ impl<'a> BytecodeCompiler<'a> {
         let mut fn_pure = |me: &Self| -> bool {
             *fn_pure_memo.get_or_insert_with(|| {
                 let ext = me.callee_ext_reads_ok(&name);
-                me.fn_is_pure_in_ext(&fd, name.rsplit_once('.').map(|(p, _)| p), ext)
+                me.fn_is_pure_in_ext(&name, &fd, ext)
             })
         };
         // class-perf delegation: a callee that cannot be INLINED (impure, or
@@ -1394,14 +1399,20 @@ impl<'a> BytecodeCompiler<'a> {
             self.bail("Expr_Call_impure");
             return None;
         }
+        let Some(callee_pkg) = self.inlined_callee_pkg(&name, false) else {
+            if std::env::var_os("XEZIM_PROBE_INLINE").is_some() {
+                eprintln!("[INLINE-FAIL] fn {} reason=pkg_unknown", name);
+            }
+            self.bail("Expr_Call_pkg_unknown");
+            return None;
+        };
         // §13.5.2 (#1867): an inlined callee holds its `ref` formals in
         // registers and writes them back on return, which is copy-in/copy-out.
         // Admit it only when the callee cannot observe any external state
         // (`allow_ext_reads = false`) and no other writable actual can alias
         // the same variable or mutate a `ref` actual's index.
         if fd.ports.iter().any(|p| p.direction == PortDirection::Ref) {
-            let prefix = name.rsplit_once('.').map(|(p, _)| p);
-            if !self.fn_is_pure_in_ext(&fd, prefix, false)
+            if !self.fn_is_pure_in_ext(&name, &fd, false)
                 || Self::ref_actuals_may_overlap(&fd.ports, args)
             {
                 self.bail("Expr_Call_ref_alias");
@@ -1735,7 +1746,6 @@ impl<'a> BytecodeCompiler<'a> {
             self.local_var_struct
                 .insert(fd.name.name.name.clone(), (ret_slot, fields));
         }
-        let callee_pkg = self.inlined_callee_pkg(&name, fd.span, false);
         let saved_hint = self.enter_pkg_callee_scope(callee_pkg.is_some());
         self.inline_pkg_stack.push(callee_pkg);
         // #1991 : same callee-scope attribution and leaf-named
@@ -2610,6 +2620,12 @@ impl<'a> BytecodeCompiler<'a> {
         } else {
             return false;
         };
+        // §26.3: a void function enabled as a statement is the function
+        // table's entry.
+        let is_task = self.tasks.is_some_and(|t| t.contains_key(task_name));
+        let Some(callee_pkg) = self.inlined_callee_pkg(task_name, is_task) else {
+            return false;
+        };
         if self.selects_offset_range_var(&ports, None, &body) {
             return false;
         }
@@ -2804,10 +2820,6 @@ impl<'a> BytecodeCompiler<'a> {
             // interpreter carrying the formals and locals it names (see
             // `fb_carry`); one that cannot be carried fails the inline, and
             // the call keeps the ordinary interpreted path.
-            let callee_pkg = self
-                .tasks
-                .and_then(|t| t.get(task_name))
-                .and_then(|td| self.inlined_callee_pkg(task_name, td.span, true));
             self.inline_pkg_stack.push(callee_pkg);
             // #1991 : the spelling this call was reached through.
             // A dotted raw names the target itself (its prefix is the
@@ -3003,8 +3015,7 @@ impl<'a> BytecodeCompiler<'a> {
         {
             return false;
         }
-        let pfx = name.rsplit_once('.').map(|(p, _)| p);
-        if !self.fn_is_pure_in_ext(fd, pfx, self.callee_ext_reads_ok(&name)) {
+        if !self.fn_is_pure_in_ext(&name, fd, self.callee_ext_reads_ok(&name)) {
             return false;
         }
         let items: Vec<Statement> = match fd.items.as_slice() {

@@ -17,7 +17,10 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   `h` too), and `state` reads or writes the package's variable, even when
   the calling module declares its own of that name (§26.3). Both used to
   name the module's. A body two packages hold through an `export` keeps
-  the call on the interpreter.
+  the call on the interpreter. The design cache and a `--compile -o`
+  artifact keep which declaration each subroutine name holds after the
+  design; a run of an artifact without that record, as an older xezim
+  wrote, warns and keeps such calls on the interpreter.
 * An inlined function keeps the declared widths of its own formals, locals
   and result where the calling module has wider signals of those names:
   with an 8-bit formal `w`, `~w == 4'h3` inverts 8 bits, not the 14 of the

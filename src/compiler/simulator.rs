@@ -320,7 +320,8 @@ thread_local! {}
 // §11.4.13: a function testing `inside` against constants is pure and inlines.
 // §26.3: a package function's body is judged pure in its package.
 // §6.21, §13.4: an inlined body's own names have their declared widths.
-const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_31fc;
+// §26.3: subroutine declarations are told apart by a record taken before any copy.
+const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_31ff;
 
 /// Rows of `Simulator::elem_struct_memo`: object class -> member -> (the
 /// specialization's value parameters, the struct laid out with them).
@@ -781,7 +782,8 @@ macro_rules! write_sig {
 // §11.4.13: a function testing `inside` against constants is pure and inlines.
 // §26.3: a package function's body is judged pure in its package.
 // §6.21, §13.4: an inlined body's own names have their declared widths.
-const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMB14C";
+// §26.3: subroutine declarations are told apart by a record taken before any copy.
+const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMB14F";
 
 // Register the actual names written to each table, including dynamically
 // created associative rows and metadata with no corresponding signal value.
@@ -1178,6 +1180,11 @@ pub struct Simulator {
     /// `module.functions` and `module.tasks` (`pkg_subr_index`), built once.
     #[serde(skip)]
     pkg_subr_index_cell: std::cell::OnceCell<Arc<super::bytecode::PkgSubrIndex>>,
+    /// §26.3: which declaration each subroutine table key holds, recorded
+    /// before construction rewrites any body, or saved with a design read
+    /// back from an artifact (`SubrDecls`).
+    #[serde(skip)]
+    subr_decls: Arc<super::bytecode::SubrDecls>,
     /// Lazily-built leaf (`::`-suffix) index over `module.var_decl_types`
     /// for `declared_collection_elem_class`'s package-qualified fallback.
     /// The id-collision-in-heap gates consult that fallback on EVERY

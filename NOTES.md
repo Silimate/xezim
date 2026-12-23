@@ -110,6 +110,10 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Performance**
 
+* A design whose packages declare thousands of functions compiles
+  faster: resolving a bare call in a package (§26.3), and finding the
+  package of an inlined package function or task, read one index built
+  for the design, where each call walked the whole function or task table.
 * A function whose body tests set membership against constants
   (`v inside {A, B}`, `~(val inside {On, Off})`) is pure when its operand
   is, so it compiles inline; `inside` made the whole function impure, and

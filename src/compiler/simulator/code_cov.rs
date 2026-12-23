@@ -4442,6 +4442,9 @@ impl Simulator {
             self.module.final_blocks = fin;
             self.module.functions = xezim_core::elaborate::FuncTable::from_map(functions);
             self.module.tasks = tasks;
+            // The tables now hold the materialized bodies too: an index a
+            // compiler built from the old ones is stale.
+            self.pkg_subr_index_cell = std::cell::OnceCell::new();
             self.cov_instrument_classes(&mut cov);
         }
         if let Some(f) = &cov.fsm {

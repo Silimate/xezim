@@ -963,6 +963,7 @@ impl Simulator {
         compiler.set_array_first_id(&self.array_first_id);
         compiler.set_array_nd_first_id(&self.array_nd_first_id);
         compiler.set_functions(&self.module.functions);
+        compiler.set_pkg_subr_index(self.pkg_subr_index());
         compiler.set_signal_real(&self.signal_real);
         compiler.set_deferred_callables(
             &self.module.deferred_function_bodies,
@@ -3270,6 +3271,7 @@ impl Simulator {
                 // helpers) onto the slowest path. Every other compiler
                 // instantiation passes it; this one simply never did.
                 compiler.set_functions(&self.module.functions);
+                compiler.set_pkg_subr_index(self.pkg_subr_index());
                 // §6.12.1: which operands are real decides the conversions
                 // (an integral net driven by a real rounds it).
                 compiler.set_signal_real(&self.signal_real);
@@ -3435,6 +3437,7 @@ impl Simulator {
                 // (`assign {a,b} = ({N{hit}} & f(w)) | ...`) could never
                 // inline its calls and stayed on the AST interpreter.
                 compiler.set_functions(&self.module.functions);
+                compiler.set_pkg_subr_index(self.pkg_subr_index());
                 compiler.set_signal_real(&self.signal_real);
                 compiler.set_deferred_callables(
                     &self.module.deferred_function_bodies,
@@ -4277,6 +4280,7 @@ impl Simulator {
                     compiler.set_pkg_enum_consts(&self.pkg_enum_consts);
                     compiler.set_tasks(&self.module.tasks);
                     compiler.set_functions(&self.module.functions);
+                    compiler.set_pkg_subr_index(self.pkg_subr_index());
                     compiler.set_deferred_callables(
                         &self.module.deferred_function_bodies,
                         &self.module.deferred_task_bodies,

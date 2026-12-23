@@ -276,6 +276,33 @@ impl<'a> BytecodeCompiler<'a> {
         span: crate::ast::Span,
         task: bool,
     ) -> Vec<String> {
+        if let Some(idx) = self.pkg_subr_index_for(task) {
+            let table = if task {
+                &idx.task_owners
+            } else {
+                &idx.fn_owners
+            };
+            let mut owners: Vec<String> = table
+                .get(name)
+                .into_iter()
+                .flatten()
+                .filter(|(s, _)| *s == span)
+                .map(|(_, p)| p.clone())
+                .collect();
+            owners.sort();
+            owners.dedup();
+            debug_assert_eq!(
+                owners,
+                self.walk_subr_pkg_owners(name, span, task),
+                "stale package-subroutine index: {name}"
+            );
+            return owners;
+        }
+        self.walk_subr_pkg_owners(name, span, task)
+    }
+
+    /// `subr_pkg_owners` by walking the function or task table.
+    fn walk_subr_pkg_owners(&self, name: &str, span: crate::ast::Span, task: bool) -> Vec<String> {
         let suffix = format!("::{name}");
         let owner = |k: &String| k.strip_suffix(suffix.as_str()).map(str::to_string);
         let mut owners: Vec<String> = if task {

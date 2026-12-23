@@ -1199,6 +1199,20 @@ impl Simulator {
         self.frame_pool.pop().unwrap_or_default()
     }
 
+    /// §26.3: the package-subroutine index over `module.functions` and
+    /// `module.tasks` that every bytecode compiler of the design shares
+    /// (built once). A compiler given other tables does not read it.
+    pub(super) fn pkg_subr_index(&self) -> std::sync::Arc<super::bytecode::PkgSubrIndex> {
+        self.pkg_subr_index_cell
+            .get_or_init(|| {
+                std::sync::Arc::new(super::bytecode::PkgSubrIndex::new(
+                    &self.module.functions,
+                    &self.module.tasks,
+                ))
+            })
+            .clone()
+    }
+
     /// Leaf-segment index over `module.parameters` (built once).
     pub(super) fn param_leaf_index(&self) -> &HashMap<String, Vec<String>> {
         self.param_leaf_index_cell.get_or_init(|| {

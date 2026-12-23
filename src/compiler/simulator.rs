@@ -1172,6 +1172,10 @@ pub struct Simulator {
     /// once — parameters are final before any bytecode compilation runs.
     #[serde(skip)]
     param_leaf_index_cell: std::cell::OnceCell<HashMap<String, Vec<String>>>,
+    /// §26.3: the bytecode compilers' package-subroutine index over
+    /// `module.functions` and `module.tasks` (`pkg_subr_index`), built once.
+    #[serde(skip)]
+    pkg_subr_index_cell: std::cell::OnceCell<Arc<super::bytecode::PkgSubrIndex>>,
     /// Lazily-built leaf (`::`-suffix) index over `module.var_decl_types`
     /// for `declared_collection_elem_class`'s package-qualified fallback.
     /// The id-collision-in-heap gates consult that fallback on EVERY

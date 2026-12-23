@@ -5459,6 +5459,7 @@ impl Simulator {
             fb_two_state_names: Vec::new(),
             fb_two_state_marks: Vec::new(),
             param_leaf_index_cell: std::cell::OnceCell::new(),
+            pkg_subr_index_cell: std::cell::OnceCell::new(),
             var_decl_leaf_index_cell: std::cell::OnceCell::new(),
             forced_names: HashSet::default(),
             static_fn_ret: HashMap::default(),

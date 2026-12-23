@@ -88,6 +88,74 @@ impl<'a> FunctionScopeIndex<'a> {
     }
 }
 
+/// §26.3: where one design's package subroutines live, built once per
+/// design from its function and task tables (`Simulator::pkg_subr_index`)
+/// for every compiler of that design. `subr_pkg_owners` and the bare-call
+/// resolution (`scoped_callee_name`, `bare_callee_pkg_name`) read it instead
+/// of walking a whole table at every purity check, inlined callee and call.
+/// A compiler reads it only for the very tables it was built from (their
+/// address and length), and walks the table otherwise. The tables cannot
+/// change under it: after the simulator is built only the coverage pass
+/// rewrites them, and it drops the index; a compiler borrows its tables for
+/// its whole life. Debug builds check each answer against the walk.
+#[derive(Default)]
+pub(crate) struct PkgSubrIndex {
+    fn_table: (usize, usize),
+    task_table: (usize, usize),
+    /// The `P::name` function keys by `name` (the text after the last `::`).
+    fn_pkg_keys: HashMap<String, Vec<String>>,
+    /// Each `P::name` function entry whose declaration is named `name`, by
+    /// `name`: the declaration's span and `P`.
+    fn_owners: HashMap<String, Vec<(crate::ast::Span, String)>>,
+    /// The same for tasks.
+    task_owners: HashMap<String, Vec<(crate::ast::Span, String)>>,
+}
+
+impl PkgSubrIndex {
+    pub(crate) fn new(
+        functions: &HashMap<String, FunctionDeclaration>,
+        tasks: &HashMap<String, TaskDeclaration>,
+    ) -> Self {
+        fn owner<'k>(key: &'k str, name: &str) -> Option<&'k str> {
+            key.strip_suffix(name)?.strip_suffix("::")
+        }
+        let mut idx = Self {
+            fn_table: Self::table_id(functions),
+            task_table: Self::table_id(tasks),
+            ..Self::default()
+        };
+        for (k, fd) in functions {
+            if let Some((_, leaf)) = k.rsplit_once("::") {
+                idx.fn_pkg_keys
+                    .entry(leaf.to_string())
+                    .or_default()
+                    .push(k.clone());
+            }
+            let n = &fd.name.name.name;
+            if let Some(p) = owner(k, n) {
+                idx.fn_owners
+                    .entry(n.clone())
+                    .or_default()
+                    .push((fd.span, p.to_string()));
+            }
+        }
+        for (k, td) in tasks {
+            let n = &td.name.name.name;
+            if let Some(p) = owner(k, n) {
+                idx.task_owners
+                    .entry(n.clone())
+                    .or_default()
+                    .push((td.span, p.to_string()));
+            }
+        }
+        idx
+    }
+
+    fn table_id<T>(table: &HashMap<String, T>) -> (usize, usize) {
+        (std::ptr::from_ref(table) as usize, table.len())
+    }
+}
+
 const MAX_INLINE_DEPTH: usize = 8;
 
 /// Sentinel for a method receiver whose declared class could not be resolved
@@ -1152,6 +1220,8 @@ pub struct BytecodeCompiler<'a> {
     tasks: Option<&'a HashMap<String, TaskDeclaration>>,
     functions: Option<&'a HashMap<String, FunctionDeclaration>>,
     function_scope_index: Option<&'a FunctionScopeIndex<'a>>,
+    /// §26.3: the design's package-subroutine index (`PkgSubrIndex`).
+    pkg_subr_index: Option<std::sync::Arc<PkgSubrIndex>>,
     /// Deferred per-instance callable rewrite contexts (#193), materialized
     /// on demand when bytecode inspects or inlines an instance subroutine.
     deferred_functions: Option<&'a HashMap<String, std::rc::Rc<super::elaborate::CallableRewriteCtx>>>,
@@ -1525,6 +1595,7 @@ impl<'a> BytecodeCompiler<'a> {
             tasks: None,
             functions: None,
             function_scope_index: None,
+            pkg_subr_index: None,
             deferred_functions: None,
             deferred_tasks: None,
             deferred_packages: None,
@@ -1909,6 +1980,26 @@ impl<'a> BytecodeCompiler<'a> {
 
     pub fn set_tasks(&mut self, tasks: &'a HashMap<String, TaskDeclaration>) {
         self.tasks = Some(tasks);
+    }
+
+    /// The design's package-subroutine index. Read only while the function
+    /// or task table is the one it was built from.
+    pub(crate) fn set_pkg_subr_index(&mut self, index: std::sync::Arc<PkgSubrIndex>) {
+        self.pkg_subr_index = Some(index);
+    }
+
+    /// `pkg_subr_index` when it was built from this compiler's function
+    /// table (`task`: its task table).
+    pub(super) fn pkg_subr_index_for(&self, task: bool) -> Option<&PkgSubrIndex> {
+        let idx = self.pkg_subr_index.as_deref()?;
+        let ok = if task {
+            self.tasks
+                .is_some_and(|t| PkgSubrIndex::table_id(t) == idx.task_table)
+        } else {
+            self.functions
+                .is_some_and(|f| PkgSubrIndex::table_id(f) == idx.fn_table)
+        };
+        ok.then_some(idx)
     }
 
     pub fn set_deferred_callables(

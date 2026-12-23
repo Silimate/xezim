@@ -297,7 +297,7 @@ impl<'a> BytecodeCompiler<'a> {
             return Some(bare);
         };
         let suffix = format!("::{bare}");
-        if !f.keys().any(|k| k.ends_with(suffix.as_str())) {
+        if !self.has_pkg_entry(&bare) {
             return Some(bare);
         }
         if inlined_pkg.is_none() && !self.inlining_stack.is_empty() {
@@ -327,11 +327,14 @@ impl<'a> BytecodeCompiler<'a> {
             return Some(bare);
         };
         let suffix = format!("::{bare}");
-        let entries: Vec<&FunctionDeclaration> = f
-            .iter()
-            .filter(|(k, _)| k.ends_with(suffix.as_str()))
-            .map(|(_, fd)| fd)
-            .collect();
+        let entries: Vec<&FunctionDeclaration> = match self.indexed_pkg_keys(&bare) {
+            Some(keys) => keys.iter().filter_map(|k| f.get(k)).collect(),
+            None => f
+                .iter()
+                .filter(|(k, _)| k.ends_with(suffix.as_str()))
+                .map(|(_, fd)| fd)
+                .collect(),
+        };
         if entries.is_empty() {
             return Some(bare);
         }
@@ -355,6 +358,44 @@ impl<'a> BytecodeCompiler<'a> {
             // Outside a package: the body resolves in the calling module.
             Some(None) if self.callee_pkg_owners(callee).is_empty() => Some(bare),
             _ => None,
+        }
+    }
+
+    /// §26.3: the `P::bare` keys of the function table, from the design's
+    /// index (`PkgSubrIndex`); `None` without one, and for a name holding a
+    /// `:`, where the text after a key's last `::` need not be `bare`.
+    fn indexed_pkg_keys(&self, bare: &str) -> Option<&[String]> {
+        if bare.contains(':') {
+            return None;
+        }
+        let idx = self.pkg_subr_index_for(false)?;
+        let keys = idx.fn_pkg_keys.get(bare).map_or(&[][..], Vec::as_slice);
+        #[cfg(debug_assertions)]
+        {
+            let suffix = format!("::{bare}");
+            let mut walked: Vec<&String> = self
+                .functions
+                .into_iter()
+                .flat_map(|f| f.keys())
+                .filter(|k| k.ends_with(suffix.as_str()))
+                .collect();
+            let mut indexed: Vec<&String> = keys.iter().collect();
+            walked.sort();
+            indexed.sort();
+            assert_eq!(indexed, walked, "stale package-subroutine index: {bare}");
+        }
+        Some(keys)
+    }
+
+    /// Whether the function table has a `P::bare` key.
+    pub(super) fn has_pkg_entry(&self, bare: &str) -> bool {
+        match self.indexed_pkg_keys(bare) {
+            Some(keys) => !keys.is_empty(),
+            None => {
+                let suffix = format!("::{bare}");
+                self.functions
+                    .is_some_and(|f| f.keys().any(|k| k.ends_with(suffix.as_str())))
+            }
         }
     }
 

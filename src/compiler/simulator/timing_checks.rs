@@ -975,6 +975,7 @@ impl Simulator {
         compiler.set_ast_fallback(false);
         compiler.set_pkg_enum_consts(&self.pkg_enum_consts);
         compiler.set_functions(&self.module.functions);
+        compiler.set_pkg_subr_index(self.pkg_subr_index());
         compiler.set_deferred_callables(
             &self.module.deferred_function_bodies,
             &self.module.deferred_task_bodies,

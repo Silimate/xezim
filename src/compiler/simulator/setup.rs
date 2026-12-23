@@ -2927,6 +2927,7 @@ impl Simulator {
         compiler.set_scope_hint(scope_hint);
         compiler.set_tasks(&self.module.tasks);
         compiler.set_functions(&self.module.functions);
+        compiler.set_pkg_subr_index(self.pkg_subr_index());
         compiler.set_deferred_callables(
             &self.module.deferred_function_bodies,
             &self.module.deferred_task_bodies,

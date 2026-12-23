@@ -1881,7 +1881,7 @@ pub struct Simulator {
     /// (`apply_late_updates`).
     late_rounds: u64,
     /// For each net those rounds committed with such updates, how many
-    /// times they changed each of its bits.
+    /// times the commits after its first changed each of its bits.
     late_seen: HashMap<usize, Vec<u32>>,
     /// Set while a late round settles the fan-out of its commits: an update
     /// queued then comes from zero-delay drivers alone.

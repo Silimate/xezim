@@ -6070,25 +6070,30 @@ impl Simulator {
             }
             let from_fanout = saturated
                 || (!self.late_from_fanout.is_empty() && self.late_from_fanout.contains(&id));
-            let old = from_fanout.then(|| self.signal_table[id].clone());
+            // A net's first commit in a count is only noted; from the second
+            // on, each bit counts its changes.
+            let old = (from_fanout && self.late_seen.contains_key(&id))
+                .then(|| self.signal_table[id].clone());
             if !self.commit_delayed_update(id, val, mask) {
                 continue;
             }
             applied = true;
-            let Some(old) = old else {
+            if !from_fanout {
                 self.late_seen.remove(&id);
                 if tail {
                     self.late_written.push(id);
                 }
                 continue;
+            }
+            let Some(old) = old else {
+                self.late_seen.insert(id, Vec::new());
+                continue;
             };
             // A forced net the commit leaves as it was counts on every bit.
             let new = &self.signal_table[id];
             let held = old == *new;
-            let counts = self
-                .late_seen
-                .entry(id)
-                .or_insert_with(|| vec![0; new.width as usize]);
+            let counts = self.late_seen.entry(id).or_default();
+            counts.resize(new.width as usize, 0);
             let mut most = 0;
             for (i, n) in counts.iter_mut().enumerate() {
                 if held || old.get_bit_code(i) != new.get_bit_code(i) {

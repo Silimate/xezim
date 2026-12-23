@@ -1400,3 +1400,17 @@ fn class_type_param_bits_nested_extends() {
     assert_eq!(t_lines(src), expected);
     assert_eq!(interpreted_t_lines(src), expected);
 }
+
+/// §7.2.1, §7.8, §8.25: an element of an associative array of `T` has the sign
+/// of `T`, and a member of type `T` of a static packed struct its width.
+#[test]
+fn class_type_param_bits_known_elements() {
+    let expected = [
+        "T|nested 1000 1000 14 | -24 -24 14",
+        "T|plain 1000 1000 14",
+        "T|default 40 40 10",
+    ];
+    let src = include_str!("class_type_param_bits_known_elements.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+}

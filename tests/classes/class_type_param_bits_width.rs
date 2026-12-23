@@ -1296,7 +1296,10 @@ fn class_type_param_bits_open_outer() {
 fn class_type_param_bits_default_text() {
     let expected = ["T|W = µm é", "T|W = µm é"];
     let src = include_str!("class_type_param_bits_default_text.sv");
-    assert_eq!(t_lines(src), expected);
+    // A recorded message has one character for each byte.
+    let bytes = |l: &String| l.chars().map(|c| c as u8).collect::<Vec<_>>();
+    let recorded = t_lines(src).iter().map(bytes).collect::<Vec<_>>();
+    assert_eq!(recorded, expected.map(str::as_bytes));
     assert_eq!(interpreted_t_lines(src), expected);
 }
 

@@ -1527,3 +1527,19 @@ fn class_type_param_bits_rows() {
     assert_eq!(t_lines(src), expected);
     assert_eq!(interpreted_t_lines(src), expected);
 }
+
+/// §6.18, §8.13: `extends` through a typedef of a nested class keeps a computed
+/// argument and the string next to it. Verilator 5.046 fails on this design; the
+/// values are worked out by hand.
+#[test]
+fn class_type_param_bits_extends_computed() {
+    let expected = [
+        "T|by name 4 W=9 K=5 q",
+        "T|by order 4 W=9 K=5 q",
+        "T|text only 4 W=9 K=3 a,b",
+        "T|direct 4 W=9 K=5 q",
+    ];
+    let src = include_str!("class_type_param_bits_extends_computed.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+}

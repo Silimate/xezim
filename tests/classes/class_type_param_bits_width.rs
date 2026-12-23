@@ -1543,3 +1543,18 @@ fn class_type_param_bits_extends_computed() {
     assert_eq!(t_lines(src), expected);
     assert_eq!(interpreted_t_lines(src), expected);
 }
+
+/// §8.25: a method that uses no property, called through a null handle, has the
+/// types that the declaration of the handle gives. Other simulators stop at such
+/// a call (§8.4).
+#[test]
+fn class_type_param_bits_null_handle() {
+    let expected = [
+        "T|variable 44 44 44",
+        "T|property 40 40 40",
+        "T|inherited 100 100 100",
+    ];
+    let src = include_str!("class_type_param_bits_null_handle.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+}

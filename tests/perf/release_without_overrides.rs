@@ -271,3 +271,111 @@ endmodule
     assert_eq!(lines, ["T| a4=0 a6=0"], "{text}");
     assert_eq!(release_counts(&text), (1, 0), "{text}");
 }
+
+/// `[PROF] release_index_evals`: the releases that evaluated an index of
+/// their target.
+fn release_index_evals(text: &str) -> u64 {
+    text.lines()
+        .find(|l| l.starts_with("[PROF] release_noop_skips="))
+        .and_then(|l| {
+            l.split_whitespace()
+                .find_map(|w| w.strip_prefix("release_index_evals="))
+        })
+        .and_then(|n| n.parse::<u64>().ok())
+        .unwrap_or_else(|| panic!("missing release_index_evals:\n{text}"))
+}
+
+/// §10.6.2: a release takes its target's indices when it runs. With nothing
+/// overridden its bits are not even resolved, so an index that only reads
+/// (`release n[k]`) is not evaluated, while one that calls a function or
+/// increments (`release n[f()]`, `release n[j++]`) still runs once per
+/// release: 10 idle clocks of three releases run `f` and `j++` 10 times
+/// each and evaluate 20 indices (`[PROF] release_index_evals`). Under a
+/// force each of the three evaluates its index once and releases its bit;
+/// bit 0 stays forced. Icarus 13 rejects a release at a run-time index, so
+/// the values follow §10.6.2.
+#[test]
+fn idle_release_evaluates_only_indices_with_side_effects() {
+    const SRC: &str = r#"
+`timescale 1ns/1ns
+module top;
+  logic clk = 0;
+  always #5 clk = ~clk;
+  logic [3:0] x = 4'h5;
+  wire [3:0] n = x;
+  int k = 1, j = 0, calls = 0, idle = 0;
+  bit quiet = 1;
+  function automatic int f();
+    calls++;
+    return 2;
+  endfunction
+  always @(posedge clk)
+    if (quiet) begin
+      release n[k];
+      release n[f()];
+      release n[j++];
+      idle++;
+    end
+  initial begin
+    #100 $display("T| idle=%0d calls=%0d j=%0d n=%b", idle, calls, j, n);
+    quiet = 0;
+    force n = 4'ha;
+    j = 3;
+    #1 release n[k];
+    release n[f()];
+    release n[j++];
+    #1 $display("T| released calls=%0d j=%0d n=%b", calls, j, n);
+    $finish;
+  end
+endmodule
+"#;
+    let text = simulate(SRC, "index_effects");
+    let lines: Vec<&str> = text.lines().filter(|l| l.starts_with("T| ")).collect();
+    assert_eq!(
+        lines,
+        [
+            "T| idle=10 calls=10 j=10 n=0101",
+            "T| released calls=11 j=4 n=0100",
+        ],
+        "{text}"
+    );
+    assert_eq!(release_counts(&text), (30, 3), "{text}");
+    assert_eq!(release_index_evals(&text), 23, "{text}");
+}
+
+/// §10.6.2: while a force is active elsewhere, a release of a target that
+/// nothing forces (`release n[f()]`, `y` forced) resolves it, and its call
+/// index runs exactly once per release: the call made before the check
+/// for an idle release is not made again. `n` keeps its driver's value.
+#[test]
+fn release_of_an_unforced_target_runs_its_call_index_once() {
+    const SRC: &str = r#"
+module top;
+  logic [3:0] x = 4'h5, y = 0;
+  wire [3:0] n = x;
+  int calls = 0;
+  function automatic int f();
+    calls++;
+    return 2;
+  endfunction
+  initial begin
+    force y = 4'h3;
+    release n[f()];
+    #1 $display("T| calls=%0d n=%b y=%b", calls, n, y);
+    release n[f()];
+    release n[f()];
+    #1 $display("T| calls=%0d n=%b y=%b", calls, n, y);
+    $finish;
+  end
+endmodule
+"#;
+    let text = simulate(SRC, "unforced_call_index");
+    let lines: Vec<&str> = text.lines().filter(|l| l.starts_with("T| ")).collect();
+    assert_eq!(
+        lines,
+        ["T| calls=1 n=0101 y=0011", "T| calls=3 n=0101 y=0011"],
+        "{text}"
+    );
+    assert_eq!(release_counts(&text), (0, 3), "{text}");
+    assert_eq!(release_index_evals(&text), 3, "{text}");
+}

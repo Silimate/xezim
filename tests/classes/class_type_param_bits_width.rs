@@ -1227,3 +1227,19 @@ fn class_type_param_bits_same_name_below() {
     assert_eq!(t_lines(src), expected);
     assert_eq!(interpreted_t_lines(src), expected);
 }
+
+/// §8.23, §8.25: the class in the type of a formal or of the result of a
+/// method is looked up where the method is declared, whatever class calls it.
+/// Verilator 5.046 fails on this design; the values are worked out by hand.
+#[test]
+fn class_type_param_bits_called_method_types() {
+    let expected = [
+        "T|module 903 3 7 907 4",
+        "T|plain 903 905 3 7 907 4",
+        "T|static 902 902 902",
+        "T|nested 903 905 3 7 907 4",
+    ];
+    let src = include_str!("class_type_param_bits_called_method_types.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+}

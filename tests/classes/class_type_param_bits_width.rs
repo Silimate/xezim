@@ -1742,3 +1742,19 @@ fn class_type_param_bits_extends_named() {
     assert_eq!(t_lines(src), expected);
     assert_eq!(interpreted_t_lines(src), expected);
 }
+
+/// §8.13, §8.25: an argument of `extends` that calls a static method or joins
+/// strings has its value, not the default of the parameter. Verilator 5.046
+/// fails on this design; the values are worked out by hand.
+#[test]
+fn class_type_param_bits_extends_static_call() {
+    let expected = [
+        "T|plain 200 200 K=8 S=ab",
+        "T|direct 200 W=8 K=16 S=none made 1",
+        "T|named 200 W=8 K=8 S=ab made 1",
+        "T|default 0 W=8 K=3 S=none made 1",
+    ];
+    let src = include_str!("class_type_param_bits_extends_static_call.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+}

@@ -67,6 +67,8 @@ mod bind_upward_refs;
 mod blocking_task_call;
 #[path = "misc/broken_pipe_exit_status.rs"]
 mod broken_pipe_exit_status;
+#[path = "misc/buf_collapse_override_census.rs"]
+mod buf_collapse_override_census;
 #[path = "misc/c910_create_en_cont_assign.rs"]
 mod c910_create_en_cont_assign;
 #[path = "misc/c910_create_en_full_path.rs"]

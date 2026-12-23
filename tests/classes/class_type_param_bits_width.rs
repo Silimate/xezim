@@ -1216,3 +1216,14 @@ fn class_type_param_bits_values_passed_on() {
     assert_eq!(t_lines(src), expected);
     assert_eq!(interpreted_t_lines(src), expected);
 }
+
+/// §8.23, §23.9: `leaf #(4) m;` in a base class names the class seen there,
+/// not a nested `leaf` of the object's class. Verilator 5.046 fails on this
+/// design; the values are worked out by hand.
+#[test]
+fn class_type_param_bits_same_name_below() {
+    let expected = ["T|base 4 5 8 6 9", "T|derived 4 5 8 6 9", "T|own 503501"];
+    let src = include_str!("class_type_param_bits_same_name_below.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+}

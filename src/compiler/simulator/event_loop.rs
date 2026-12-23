@@ -3205,6 +3205,12 @@ impl Simulator {
                 self.drain_deferred_proc_settle();
                 continue;
             }
+            // §4.4.2.2: every region through NBA is empty; the slot goes on
+            // with what the nets a saturated slot stopped wake.
+            if next_time > self.time && self.catch_up_saturated_late_nets() {
+                start = true;
+                continue;
+            }
             // §4.5, §16.4.1: a report matures in the Observed region (or
             // Postponed), which the slot reaches only once every region
             // through Post-NBA is empty. A cbNBASynch or cbReadWriteSynch

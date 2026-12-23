@@ -1876,12 +1876,13 @@ pub struct Simulator {
     /// restarts the count, unless the slot has saturated
     /// (`late_slot_saturated`).
     late_round_time: Option<u64>,
-    /// Those rounds that committed again a net they had already committed,
-    /// with an update from zero-delay drivers alone, against
-    /// `settle_limit` (`apply_late_updates`).
+    /// The most times those rounds changed one bit again, with updates from
+    /// zero-delay drivers alone, against `settle_limit`
+    /// (`apply_late_updates`).
     late_rounds: u64,
-    /// The nets those rounds committed with such updates.
-    late_seen: HashSet<usize>,
+    /// For each net those rounds committed with such updates, how many
+    /// times they changed each of its bits.
+    late_seen: HashMap<usize, Vec<u32>>,
     /// Set while a late round settles the fan-out of its commits: an update
     /// queued then comes from zero-delay drivers alone.
     late_fanout: bool,
@@ -1891,27 +1892,33 @@ pub struct Simulator {
     /// The nets the last counted rounds committed with an update a
     /// process's write queued.
     late_written: Vec<usize>,
-    /// (net, driving entry) of the commits in the last counted rounds of a
-    /// net committed before: the nets still changing, for the settle-limit
+    /// (net, driving entry) of the commits in the last counted rounds that
+    /// changed a bit again: the nets still changing, for the settle-limit
     /// warning and `late_frozen`.
     late_churn: Vec<(usize, Option<usize>)>,
-    /// The nets on a cycle still changing when the counted rounds reached
-    /// the settle limit. Their late updates are dropped until the count
+    /// The nets on a cycle still changing when a bit's count reached the
+    /// settle limit. Their late updates are dropped until the count
     /// restarts, or a change reaches them; the other nets' updates go on.
     late_frozen: HashSet<usize>,
     /// The time slot of the late rounds, and how many of them committed an
     /// update (`late_slot_saturated`).
     late_slot: (u64, u64),
-    /// The nets whose change ran stopped nets' drivers again once the slot
-    /// saturated (`redrive_reached_late_nets`).
+    /// The signals that changed once the slot saturated, how many, and that
+    /// count when each stopped net last ran its drivers again
+    /// (`redrive_reached_late_nets`).
     late_slot_inputs: HashSet<usize>,
+    late_fresh: u64,
+    late_slot_redriven: HashMap<usize, u64>,
     /// The nets the late rounds stopped, whose drivers have not run since.
     /// A change that reaches one runs them again
     /// (`redrive_reached_late_nets`).
     late_dirty: HashSet<usize>,
-    /// The signals that reach a net of `late_dirty` through comb drivers;
-    /// None until needed again.
-    late_feeders: Option<HashSet<usize>>,
+    /// The nets of `late_dirty` whose drivers the running settle ran.
+    late_noted: Vec<usize>,
+    /// The nets a saturated slot stopped, and when they last caught up
+    /// (`catch_up_saturated_late_nets`).
+    late_stale: Vec<usize>,
+    late_caught_up: u64,
     /// §5.5/§10.3 (#35): when set, the running settle DEFERS cont-assign
     /// family entries (the writing PROCESS must not observe its own write's
     /// propagation until it yields); UDP/gate/always entries stay eager.

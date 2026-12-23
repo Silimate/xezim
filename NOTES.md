@@ -32,13 +32,16 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   packed structures, declared directly or through a typedef, takes the
   element's type (§10.9.2). It used to drive nothing, or collapse a
   pattern to one value. A loop of zero-delay assignments stops changing
-  its nets at `--settle-limit`, with the settle-limit warning naming
-  them, and the run goes on: the other nets still change, a loop through
-  a process (an event or `wait` control, a `#0` wait, a nonblocking
-  assignment or trigger) runs as it does with no delay, up to 100 times
-  the settle limit of rounds in a time slot, and a change that reaches a
-  stopped loop's nets runs their drivers again, after a restore from a
-  checkpoint too (§4.4.2.2).
+  its nets once a bit has changed `--settle-limit` times, with the
+  settle-limit warning naming them, and the run goes on: a chain of
+  zero-delay hops through the bits of a vector, an adder's carry too,
+  runs to its end, the other nets still change, a loop through a process
+  (an event or `wait` control, a `#0` wait, a nonblocking assignment or
+  trigger) runs as it does with no delay, up to 100 times the settle
+  limit of rounds in a time slot, after which its nets catch up before
+  time moves on, and a change that reaches a stopped loop's nets runs
+  their own zero-delay drivers again, after a restore from a checkpoint
+  too (§4.4.2.2).
 * A delayed continuous assignment to a 2-state target, element or member
   drops the x and z bits of its value, as the undelayed one does (§6.11.2,
   §10.3.3). It used to keep them.

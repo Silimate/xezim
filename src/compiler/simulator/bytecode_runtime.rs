@@ -4672,6 +4672,7 @@ impl Simulator {
                     // re-evaluation when it matures). No forced-signal check:
                     // a delayed CA never drives a forced target.
                     let id = *sig_id as usize;
+                    self.note_late_driver(id);
                     let src = &self.vm_regs[*val_reg as usize];
                     let val = if self.signal_real[id] {
                         self.fit_value_to_signal(id, src)
@@ -4696,6 +4697,7 @@ impl Simulator {
                     // `eval_driver_delays` does. A zero delay still goes
                     // through the scheduler, as it does there.
                     let id = d.signal_id as usize;
+                    self.note_late_driver(id);
                     let delay_val = self.vm_regs[d.delay_reg as usize].clone();
                     let delay = apply_delay_mode(self.compiled_delay_ticks(
                         &delay_val,
@@ -4724,6 +4726,7 @@ impl Simulator {
                     // schedules it: one delay for every transition, merged
                     // into the net's pending update by the slice scheduler.
                     let id = d.signal_id as usize;
+                    self.note_late_driver(id);
                     let delay_val = self.vm_regs[d.delay_reg as usize].clone();
                     let delay = apply_delay_mode(self.compiled_delay_ticks(
                         &delay_val,

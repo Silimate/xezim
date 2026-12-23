@@ -75,12 +75,6 @@ impl Simulator {
         if self.finished {
             return;
         }
-        // §4.4.2.2: a change that reaches nets a zero-delay loop left
-        // stopped runs their drivers again, unless a late round's fan-out
-        // made it.
-        if !self.late_dirty.is_empty() && !self.late_fanout && !self.settling {
-            self.redrive_changed_late_nets();
-        }
         // §9.2.2.2: an entry held for the time-0 start batch does not stay
         // held past time zero, whichever loop moved the time on.
         if !self.comb_time0_held.is_empty() && self.time != 0 {
@@ -98,6 +92,16 @@ impl Simulator {
         // below force) likewise track their operands.
         if !self.proc_assign_exprs.is_empty() {
             self.refresh_proc_assigns();
+        }
+        // §4.4.2.2: once the slot's late rounds saturate, each signal that
+        // changes for the first time lets the stopped nets run their drivers
+        // again (`redrive_reached_late_nets`).
+        if !self.settling && !self.late_dirty.is_empty() && self.late_slot_saturated() {
+            for &id in &self.dirty_list {
+                if self.dirty_signals[id] && self.late_slot_inputs.insert(id) {
+                    self.late_fresh += 1;
+                }
+            }
         }
         // §29: sequential UDPs mutate per-instance state during evaluation,
         // which the parallel/BSP isolated eval (`&self`, view-based) cannot do.
@@ -128,6 +132,11 @@ impl Simulator {
         // released net has been re-driven.
         if self.vpi_cb_mask != 0 {
             self.vpi_checkpoint();
+        }
+        // §4.4.2.2: the settle ran the drivers of nets a zero-delay loop
+        // left stopped.
+        if !self.late_noted.is_empty() && !self.settling {
+            self.redrive_reached_late_nets();
         }
     }
 
@@ -891,6 +900,11 @@ impl Simulator {
                 delay_exprs,
                 hdl_delay,
             } => {
+                if *hdl_delay {
+                    for &w in &entry.cold.write_signal_ids {
+                        self.note_late_driver(w as usize);
+                    }
+                }
                 if let Some(c) = entry.cold.cov {
                     self.cov_count(c);
                 }

@@ -3394,8 +3394,9 @@ impl<'a> BytecodeCompiler<'a> {
     /// [`Self::compile_cont_assign_delay_reg`] for a constant bit- or
     /// part-select of a plain vector, bits `lo .. lo + width` of `dst_id`
     /// (`assign #(d) v[3] = rhs;`), to a `BlockingAssignDelayedSliceReg`
-    /// store. The RHS is sized to the select, as the interpreter sizes it.
-    /// A real or assignment-pattern RHS stays on the interpreter.
+    /// store; with no delay expression, `#0` (§4.9.1). The RHS is sized to
+    /// the select, as the interpreter sizes it. A real or
+    /// assignment-pattern RHS stays on the interpreter.
     #[allow(clippy::too_many_arguments)]
     pub fn compile_cont_assign_delay_slice_reg(
         &mut self,
@@ -3404,11 +3405,11 @@ impl<'a> BytecodeCompiler<'a> {
         dst_id: usize,
         lo: u16,
         width: u16,
-        delay: &Expression,
+        delay: Option<&Expression>,
         precision_diff: i32,
     ) -> bool {
         if width == 0
-            || Self::is_one_step_delay(delay)
+            || delay.is_some_and(Self::is_one_step_delay)
             || self.value_may_be_real(rhs)
             || crate::compiler::packed_assignment_pattern_plan::has_pattern(rhs)
         {
@@ -3417,7 +3418,14 @@ impl<'a> BytecodeCompiler<'a> {
         let Some(val_reg) = self.compile_cont_assign_rhs(lhs, rhs, dst_id, u32::from(width)) else {
             return false;
         };
-        let Some(delay_reg) = self.compile_delay_reg(delay) else {
+        let Some(delay_reg) = (match delay {
+            Some(delay) => self.compile_delay_reg(delay),
+            None => {
+                let r = self.alloc_reg();
+                self.emit(Insn::LoadConst(r, Box::new(Value::from_u64(0, 32))));
+                (!self.register_overflow).then_some(r)
+            }
+        }) else {
             return false;
         };
         self.emit(Insn::BlockingAssignDelayedSliceReg(BlockingAssignDelayedSliceRegData::boxed(

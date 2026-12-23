@@ -577,21 +577,34 @@ impl Simulator {
         })
     }
 
-    /// §5.7.1, §11.5.1: the value of a literal select index as
-    /// `drive_select_bits` evaluates it: at the literal's own width and
-    /// signedness, so `2'sb11` is -1 and `2'd6` is 2. None for anything else,
-    /// and for a literal with x or z bits or a value that does not fit an
-    /// `i64`, which stay on the interpreter.
+    /// §5.7.1, §11.5.1: the value of a literal select index, or of a sum
+    /// or difference of them (a generate loop's `i + 1`), as
+    /// `drive_select_bits` evaluates it: self-determined, so `2'sb11` is -1
+    /// and `2'd6` is 2. None for anything else, and for a value with x or z
+    /// bits or that does not fit an `i64`, which stay on the interpreter.
     fn const_select_index(&self, e: &Expression) -> Option<i64> {
+        let v = self.const_select_value(e)?;
+        if v.has_xz() || v.width > 64 {
+            return None;
+        }
+        let i = v.to_i64()?;
+        (v.is_signed || i >= 0).then_some(i)
+    }
+
+    fn const_select_value(&self, e: &Expression) -> Option<Value> {
         match &e.kind {
-            ExprKind::Paren(inner) => self.const_select_index(inner),
+            ExprKind::Paren(inner) => self.const_select_value(inner),
             ExprKind::Number(n) if matches!(**n, NumberLiteral::Integer { .. }) => {
-                let v = self.eval_number(n);
-                if v.has_xz() || v.width > 64 {
-                    return None;
+                Some(self.eval_number(n))
+            }
+            ExprKind::Binary { op, left, right } => {
+                let l = self.const_select_value(left)?;
+                let r = self.const_select_value(right)?;
+                match op {
+                    BinaryOp::Add => Some(l.add(&r)),
+                    BinaryOp::Sub => Some(l.sub(&r)),
+                    _ => None,
                 }
-                let i = v.to_i64()?;
-                (v.is_signed || i >= 0).then_some(i)
             }
             _ => None,
         }
@@ -3221,14 +3234,15 @@ impl Simulator {
             // `schedule_delayed_cont_lhs` does: with one delay value every
             // transition takes it, so the select's fall and turn-off rules
             // never apply.
-            let delayed_slice = if runtime_rise.is_some()
+            let delayed_slice = if (runtime_rise.is_some() || zero_delay)
                 && delayed_ca_bytecode
                 && !self.preserve_sdf_wiring
                 && select_target
                 && !primitive_fall
-                && ca.delay_fall().is_none()
-                && ca.delay_off().is_none()
-                && delay_target.is_some_and(|t| t.select_delays == Some((None, None)))
+                && (zero_delay
+                    || ca.delay_fall().is_none()
+                        && ca.delay_off().is_none()
+                        && delay_target.is_some_and(|t| t.select_delays == Some((None, None))))
                 && !annotatable_path
                 && !annotatable_vector_input
                 && !packed_array_copy
@@ -3310,7 +3324,7 @@ impl Simulator {
                 let mut compiler = new_compiler();
                 let comp_delay = explicit_delay as u64;
                 let compiled = match (runtime_rise, runtime_precision_diff, delayed_slice) {
-                    (Some(rise), Some(precision_diff), Some((lo, sel_width))) => {
+                    (rise, Some(precision_diff), Some((lo, sel_width))) => {
                         compiler.compile_cont_assign_delay_slice_reg(
                             &ca.lhs,
                             &ca.rhs,

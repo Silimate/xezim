@@ -3332,7 +3332,7 @@ impl Simulator {
                 let head = match &of.kind {
                     ExprKind::Specialization(_) => Self::leaf_ident_name(of),
                     ExprKind::Ident(h) if h.path.len() == 1 => {
-                        Self::leaf_ident_name(of).filter(|n| self.class_scope_head(n))
+                        Self::leaf_ident_name(of).filter(|n| self.class_scope_head(n, &prop))
                     }
                     _ => None,
                 };
@@ -3419,7 +3419,8 @@ impl Simulator {
 
     /// The object that `of` names in the target `member`, `of.prop`.
     fn receiver_object(&mut self, member: &Expression, of: &Expression) -> Option<usize> {
-        if let Some(h) = self.eval_handle_expr(of).filter(|h| *h != 0) {
+        let is_object = |sim: &Self, h: &usize| sim.heap.get(*h).is_some_and(Option::is_some);
+        if let Some(h) = self.eval_handle_expr(of).filter(|h| is_object(self, h)) {
             return Some(h);
         }
         // The statement holds the result of a call that the target starts with.
@@ -3432,7 +3433,7 @@ impl Simulator {
             }
         };
         let handle = is_readable.then(|| self.eval_expr(of).to_u64())?? as usize;
-        self.heap.get(handle)?.is_some().then_some(handle)
+        Some(handle).filter(|h| is_object(self, h))
     }
 
     /// §8.8, §8.25: the object that `target = new(args)` builds for a property

@@ -3211,7 +3211,9 @@ impl Simulator {
                 let ctx = self.lexical_class()?;
                 self.module.classes.get(&ctx)?.extends.clone()?
             }
-            _ if !rest.is_empty() && path[0].selects.is_empty() && self.class_scope_head(head) => {
+            _ if path[0].selects.is_empty()
+                && (rest.first()).is_some_and(|m| self.class_scope_head(head, &m.name.name)) =>
+            {
                 // `Class::static_prop...`: the class itself, through a
                 // typedef of a specialization as well.
                 let c = self
@@ -3242,7 +3244,7 @@ impl Simulator {
             return None;
         }
         let head = h.path[0].name.name.as_str();
-        if !self.class_scope_head(head) {
+        if !self.class_scope_head(head, &h.path[1].name.name) {
             return None;
         }
         let cls = self
@@ -3264,7 +3266,7 @@ impl Simulator {
     /// as the head of `head::member`? The tree has the same form for
     /// `head.member`, so a variable that is visible hides a class of its name
     /// (`cfg #(7) cfg;`, §23.9).
-    pub(super) fn class_scope_head(&self, head: &str) -> bool {
+    pub(super) fn class_scope_head(&self, head: &str, member: &str) -> bool {
         if self
             .local_stack
             .last()
@@ -3273,23 +3275,67 @@ impl Simulator {
             return false;
         }
         if self.module.classes.contains_key(head) {
-            return !self.hides_class(head);
+            return !self.hides_class(head, member);
         }
         self.resolve_typeref_class_name_str(head)
             .is_some_and(|c| self.module.classes.contains_key(&c))
             && !self.signal_name_to_id.contains_key(head)
     }
 
-    /// Whether a property of the running method's class, or a variable of the
-    /// module, package or compilation unit, hides the class `name` (§23.9).
-    /// Inside that class the name is its own, whatever a module declares.
-    fn hides_class(&self, name: &str) -> bool {
-        let running = self.writing_class();
-        let up = |f: &dyn Fn(&super::elaborate::ElaboratedClass) -> bool| {
-            running.is_some_and(|c| self.class_up(c, f).is_some())
+    /// Whether a property of the running method's class, or a variable that
+    /// this code can see, hides the class `name` of `name::member` (§23.9).
+    /// Inside that class the name is its own.
+    fn hides_class(&self, name: &str, member: &str) -> bool {
+        let mut around = self.writing_class();
+        let is_nearer = |cd: &super::elaborate::ElaboratedClass| {
+            cd.name == name || cd.properties.contains_key(name)
         };
-        up(&|cd| cd.properties.contains_key(name))
-            || !up(&|cd| cd.name == name) && self.is_value_name_in_scope(name)
+        if let Some(cd) = around.and_then(|c| self.class_up(c, is_nearer)) {
+            return cd.properties.contains_key(name);
+        }
+        // A class sees the variables of a module only if it is declared there,
+        // and one of a package those that the package has or imports (§26.3).
+        let mut in_module = around.is_none();
+        while let Some(class) = around {
+            if let Some(pkg) = self.module.class_decl_pkg.get(class) {
+                let vars = &self.module.pkg_var_decls;
+                let has = |pkg: &str| vars.contains_key(&format!("{pkg}::{name}"));
+                let imports = self.module.def_pkg_imports.get(pkg);
+                return has(pkg)
+                    || imports.into_iter().flatten().any(|(from, item)| {
+                        item.as_deref().is_none_or(|item| item == name) && has(from)
+                    });
+            }
+            let cd = self.module.classes.get(class);
+            in_module |= cd.is_some_and(|cd| cd.declaring_module.is_some());
+            around = cd.and_then(|cd| cd.enclosing.as_deref());
+        }
+        // One of the compilation unit goes by its plain name, as those of the
+        // top module do: there, only a handle that has the member counts.
+        let id = self.signal_name_to_id.get(name);
+        let of = id.and_then(|id| self.class_through_typedefs(self.signal_type_names.get(id)?));
+        let has = |cd: &super::elaborate::ElaboratedClass| cd.properties.contains_key(member);
+        let of = of.and_then(|t| self.class_up(t.split('#').next()?, has));
+        in_module && self.module_declares(name) || of.is_some()
+    }
+
+    /// Whether the module instance that runs, or a block of it, declares `name`.
+    fn module_declares(&self, name: &str) -> bool {
+        let mut scope = self.running_instance_scope();
+        loop {
+            let key = format!("{scope}.{name}");
+            let key = key.trim_start_matches('.');
+            if self.signal_name_to_id.contains_key(key)
+                || self.sig_contains_key(key)
+                || self.module.parameters.contains_key(key)
+            {
+                return true;
+            }
+            if scope.is_empty() || self.instance_by_path(scope).is_some() {
+                return false;
+            }
+            scope = scope.rsplit_once('.').map_or("", |(outer, _)| outer);
+        }
     }
 
     /// The declared class of a handle VARIABLE `name` (a local, a module

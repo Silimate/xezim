@@ -6760,7 +6760,7 @@ impl Simulator {
         self.pattern_type_matches(&leaf_elem, &target)
     }
 
-    pub(super) fn is_value_name_in_scope(&self, name: &str) -> bool {
+    fn is_value_name_in_scope(&self, name: &str) -> bool {
         if self.frame_scalar_shadows(name)
             || self.module.parameters.contains_key(name)
             || self.sig_contains_key(name)

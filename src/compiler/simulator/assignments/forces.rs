@@ -1021,21 +1021,11 @@ impl Simulator {
         &mut self,
         lv: &Expression,
     ) -> Option<Expression> {
-        self.force_fixed_selects_but(lv, |e| matches!(e.kind, ExprKind::Number(_)))
-    }
-
-    /// `force_fixed_selects`, keeping the indices `keep` accepts as they
-    /// are.
-    pub(in crate::compiler::simulator) fn force_fixed_selects_but(
-        &mut self,
-        lv: &Expression,
-        keep: fn(&Expression) -> bool,
-    ) -> Option<Expression> {
         if let ExprKind::Concatenation(parts) = &lv.kind {
             let mut fixed = false;
             let parts = parts
                 .iter()
-                .map(|p| match self.force_fixed_selects_but(p, keep) {
+                .map(|p| match self.force_fixed_selects(p) {
                     Some(e) => {
                         fixed = true;
                         e
@@ -1045,11 +1035,32 @@ impl Simulator {
                 .collect();
             return fixed.then(|| Expression::new(ExprKind::Concatenation(parts), lv.span));
         }
-        if Self::select_indices_all(lv, keep) {
+        let literal = |e: &Expression| matches!(e.kind, ExprKind::Number(_));
+        if Self::select_indices_all(lv, literal) {
             return None;
         }
         let mut bad = false;
-        Some(self.freeze_select_indices_but(lv, &mut bad, keep))
+        Some(self.freeze_select_indices_but(lv, &mut bad, literal))
+    }
+
+    /// Whether evaluating each index of the `release` or `deassign` target
+    /// `lv` only gives its value (`index_is_pure`), in each member of a
+    /// concatenation and in the selects of a hierarchical name too.
+    pub(in crate::compiler::simulator) fn release_indices_pure(lv: &Expression) -> bool {
+        match &lv.kind {
+            ExprKind::Concatenation(parts) => parts.iter().all(Self::release_indices_pure),
+            ExprKind::Index { expr, index } => {
+                Self::index_is_pure(index) && Self::release_indices_pure(expr)
+            }
+            ExprKind::RangeSelect(r) => {
+                Self::index_is_pure(&r.left)
+                    && Self::index_is_pure(&r.right)
+                    && Self::release_indices_pure(&r.expr)
+            }
+            ExprKind::MemberAccess(m) => Self::release_indices_pure(&m.expr),
+            ExprKind::Paren(expr) => Self::release_indices_pure(expr),
+            _ => Self::index_is_pure(lv),
+        }
     }
 
     /// Whether `rv`, the right-hand side of a force, is its target `lv`

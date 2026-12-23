@@ -276,6 +276,112 @@ module top;
 endmodule
 "#;
 
+/// Releases of nets nothing drives, run while the processes settle: by an
+/// `always` block, and by a function a continuous assignment calls.
+const UNDRIVEN: &str = r#"
+module top;
+  wire [3:0] n, un;
+  tri1 t;
+  tri0 [3:0] t0;
+  logic r = 0, b = 0;
+  logic [3:0] seen;
+  logic [1:0] y;
+  int runs = 0;
+  always @* begin
+    seen = n;
+    runs++;
+  end
+  always @* if (r) begin release n; release t; end
+  function automatic logic rel(input logic en);
+    if (en) begin release un; release t0; end
+    return en;
+  endfunction
+  assign y[1] = rel(b);
+  initial begin
+    #1 force n = 4'h3; force t = 0; force un = 4'h5; force t0 = 4'h6;
+    #1 $display("T| forced n=%b t=%b seen=%b un=%b t0=%b", n, t, seen, un, t0);
+    runs = 0; r = 1;
+    #1 $display("T| always n=%b t=%b seen=%b runs=%0d", n, t, seen, runs);
+    b = 1;
+    #1 $display("T| function un=%b t0=%b", un, t0);
+    $finish;
+  end
+endmodule
+"#;
+
+/// Forces and releases of high bits made while the processes settle, from
+/// C and by `force`, beside a `force` of bit 0, on driven nets under one
+/// name and two, each with a reader.
+const BESIDE: &str = r#"
+module pass(inout wire [7:0] p);
+endmodule
+module top;
+  import "DPI-C" context function void vf(input string n, input int v);
+  import "DPI-C" context function void vr(input string n);
+  logic [7:0] d = 8'h08;
+  wire [7:0] w = d, s = d, pn;
+  assign pn = d;
+  pass pp(pn);
+  wire [7:0] wy = w, sy = s, py = pn;
+  logic a = 0, b = 0, c = 0, e = 0, f = 0, g = 0;
+  always_comb if (a) vf("top.w[5]", 1);
+  always_comb if (b) vr("top.w[5]");
+  always @* if (c) force s[5] = 1'b1;
+  always @* if (e) release s[5];
+  always_comb if (f) vf("top.pp.p[6]", 1);
+  always_comb if (g) vr("top.pn[6]");
+  task show(string t);
+    $display("T| %s w=%b %b s=%b %b pn=%b %b %b", t, w, wy, s, sy, pn, pp.p, py);
+  endtask
+  initial begin
+    force w[0] = 1'b1; force s[0] = 1'b1; force pn[0] = 1'b1;
+    #1 show("bit 0");
+    a = 1; c = 1; f = 1;
+    #1 show("high bits");
+    a = 0; c = 0; f = 0; b = 1; e = 1; g = 1;
+    #1 show("rel high");
+    $finish;
+  end
+endmodule
+"#;
+
+/// Forces from C of bits made right after a store to the drivers' operand:
+/// of a net it drives, under one name and two, of a net it drives through
+/// another, of a net that adds 1 to a forced one and of a net with a second
+/// driver; then forces of a watched net with nothing left to settle.
+const STEP: &str = r#"
+module pass(inout wire [7:0] p);
+endmodule
+module top;
+  import "DPI-C" context function void vf(input string n, input int v);
+  import "DPI-C" context function void vcp(input string n);
+  logic [7:0] d = 8'h08, e = 8'h00, dc = 8'h08;
+  wire [7:0] w = d, pn, x = d, w2 = x, m, wc = dc;
+  assign pn = d;
+  pass pp(pn);
+  assign m[3:0] = d[3:0];
+  assign m[7:4] = e[7:4];
+  wire [7:0] ch = w + 8'd1;
+  task show(string t);
+    $display("T| %s w=%b pn=%b %b ch=%b w2=%b m=%b wc=%b", t, w, pn, pp.p, ch, w2, m, wc);
+  endtask
+  initial begin
+    #1 d = 8'h11; dc = 8'h11;
+    vf("top.w[5]", 1); vf("top.pp.p[6]", 1); vf("top.ch[7]", 1); vf("top.w2[6]", 1);
+    vf("top.m[0]", 0); vf("top.wc[5]", 1);
+    #1 show("d=11 + force");
+    d = 8'h12;
+    #1 show("d=12");
+    vcp("top.wc");
+    vf("top.wc[6]", 1);
+    #1 show("wc[6]");
+    vf("top.wc[5]", 1); vf("top.wc[6]", 1);
+    #1 show("again");
+    $finish;
+  end
+endmodule
+"#;
+
 fn scratch(tag: &str) -> PathBuf {
     let made = Command::new("mktemp")
         .arg("-d")
@@ -446,4 +552,49 @@ fn a_force_from_c_of_a_bit_at_start_of_simulation_is_sampled() {
         "T| past w=xxxx1xxx v=00101001",
     ];
     assert_eq!(run("start", PAST, "--vpi-lib", "0"), expected);
+}
+
+/// §10.6.2: a `release` of a net nothing drives, run while the processes
+/// settle, by an `always` block or by a function a continuous assignment
+/// calls, leaves the net undriven: `z`, or the pull value of a `tri1` or
+/// `tri0` net. The block that reads the net sees it.
+#[test]
+fn a_release_in_a_settle_of_a_net_nothing_drives_leaves_it_undriven() {
+    let expected = [
+        "T| forced n=0011 t=0 seen=0011 un=0101 t0=0110",
+        "T| always n=zzzz t=1 seen=zzzz runs=1",
+        "T| function un=zzzz t0=0000",
+    ];
+    check("undriven", UNDRIVEN, &expected);
+}
+
+/// §10.6.2: a release of a bit made while the processes settle, from C or
+/// by `release`, gives the bit back to the driver while a `force` holds bit
+/// 0, under one name or two, and the readers see it.
+#[test]
+fn a_release_of_a_bit_in_a_settle_beside_a_force_gives_the_bit_back() {
+    let expected = [
+        "T| bit 0 w=00001001 00001001 s=00001001 00001001 pn=00001001 00001001 00001001",
+        "T| high bits w=00101001 00101001 s=00101001 00101001 pn=01001001 01001001 01001001",
+        "T| rel high w=00001001 00001001 s=00001001 00001001 pn=00001001 00001001 00001001",
+    ];
+    check("beside", BESIDE, &expected);
+}
+
+/// §10.6.2, §38.34: a force from C of a bit made after a store to the
+/// driver's operand in the same time step keeps the new driven value on the
+/// other bits, under one name or two, through a chain of assignments and
+/// beside a second driver of the net. §38.36.1: a force of a watched net
+/// reports one change, and a force that changes nothing reports none.
+#[test]
+fn a_force_from_c_of_a_bit_after_a_store_to_its_driver_keeps_the_new_value() {
+    let expected = [
+        "T| d=11 + force w=00110001 pn=01010001 01010001 ch=10110010 w2=01010001 m=00000000 \
+         wc=00110001",
+        "T| d=12 w=00110010 pn=01010010 01010010 ch=10110011 w2=01010010 m=00000010 wc=00110001",
+        "T| cb top.wc = 01110001",
+        "T| wc[6] w=00110010 pn=01010010 01010010 ch=10110011 w2=01010010 m=00000010 wc=01110001",
+        "T| again w=00110010 pn=01010010 01010010 ch=10110011 w2=01010010 m=00000010 wc=01110001",
+    ];
+    check("step", STEP, &expected);
 }

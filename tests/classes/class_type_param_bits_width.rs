@@ -1817,3 +1817,56 @@ fn class_type_param_bits_function_local() {
     assert_eq!(t_lines(src), expected);
     assert_eq!(interpreted_t_lines(src), expected);
 }
+
+/// §6.21, §8.25: a variable has its class again after a nested block that
+/// declares another one of the name. The values are Verilator 5.046's.
+#[test]
+fn class_type_param_bits_nested_block() {
+    let expected = [
+        "T|arguments 20 1000000",
+        "T|call 20 1000000",
+        "T|class 20 1000000",
+        "T|plain 20 1000000",
+        "T|loop 20 1000000",
+        "T|formal 20 1000000",
+        "T|middle 15",
+        "T|outer 20 1000000",
+        "T|module 20 1000000",
+        "T|one 20 1000000",
+        "T|one later 20 1000000",
+        "T|two 20 1000000",
+        "T|plain 20 1000000",
+        "T|two later 20 1000000",
+    ];
+    let src = include_str!("class_type_param_bits_nested_block.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+}
+
+/// §8.25, §13.3: the formal of a task keeps its class through a delay, whatever
+/// the caller or another process declares. The values are Verilator 5.046's.
+#[test]
+fn class_type_param_bits_task_formal() {
+    let expected = [
+        "T|process 20 1000000",
+        "T|other 5",
+        "T|process later 20 1000000",
+        "T|default 10 1000",
+        "T|other 5",
+        "T|module 20 1000000",
+        "T|other 5",
+        "T|called 20 1000000",
+        "T|called later 20 1000000",
+        "T|caller 5",
+        "T|function between 20 1000000",
+        "T|module called 20 1000000",
+        "T|module caller 5",
+        "T|called 20 1000000",
+        "T|other 5",
+        "T|called later 20 1000000",
+        "T|caller 5",
+    ];
+    let src = include_str!("class_type_param_bits_task_formal.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+}

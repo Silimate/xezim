@@ -43,6 +43,8 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   (§10.6.2). The force took the variable's procedural writers for the
   port's drivers, and its refresh ran them, which settled back into the
   same refresh.
+* A continuous assignment of a select of a concatenation whose index is x
+  or z (`{a, b}[1'bx]`) reads x (§11.5.1). Compiled code read bit 0.
 * Sized and based literals work as the bounds of a part-select of a formal or
   a block variable (`d[4'd7:4'd4]`). They ended the run with an internal
   error (§11.5.1, §5.7.1).
@@ -329,6 +331,15 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Performance**
 
+* A continuous assignment that reads a constant bit or part of an input
+  port connected to a concatenation (`i_clk` of a port wired to
+  `i_clkph[j]`, with `i_clkph` connected to `{p15, ..., p0}`) reads only the
+  operands that select names (§11.5.1, §23.3.3). Inlining substitutes the
+  connection, and the assignment read every operand: it woke on a change of
+  any of them and evaluated each of them every time. Sixteen eight-output
+  clock generators fed that way evaluated 130 entries per phase change and
+  now evaluate 3, or 10.5 with nonzero delays; 4000 changes took 4.0 s and
+  now take 0.06 s.
 * A process waiting on a replication or a select of one (`posedge ck[0]`
   where the port is connected to `{8{clk}}`) is examined only when one of
   its operands is written, like a process waiting on any other expression of

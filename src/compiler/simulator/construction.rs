@@ -4415,9 +4415,10 @@ impl Simulator {
         // class's parameters BY NAME (type and value params interleave in
         // `param_order`), so value-parameter overrides land on the right
         // parameter and type args never clobber a value parameter.
-        let arg_map: HashMap<String, Expression> = type_args
+        let mut arg_map: HashMap<String, Expression> = type_args
             .map(|ta| self.class_param_arg_map(class_def, ta))
             .unwrap_or_default();
+        self.put_hidden_values(class_def, &mut arg_map);
         // The whole ancestor chain used to be DEEP-CLONED here on every
         // `new()` (ElaboratedClass includes method ASTs) — 30% of a UVM
         // testbench run. `module.classes` now stores Arcs, so the chain
@@ -4503,6 +4504,16 @@ impl Simulator {
                 // An actual argument belongs to the specialization site's
                 // scope; a default to the class's, where the parameters
                 // before it are visible (§6.20.2, `int B = A*2`).
+                // A real one is no integer.
+                if super::type_width_consts::is_real_param(class_def, pname) {
+                    let literal = |e: &&Expression| matches!(e.kind, ExprKind::Number(_));
+                    let default = pdefault.as_ref().filter(literal);
+                    if let Some(e) = arg_map.get(pname).or(default) {
+                        let v = self.eval_expr(e);
+                        leaf_params.insert(pname.clone(), v);
+                    }
+                    continue;
+                }
                 let v = match (arg_map.get(pname), pdefault) {
                     (Some(e), _) => {
                         crate::elaborate::const_eval_class_param_i64(e, enclosing_params.as_ref())
@@ -4514,6 +4525,14 @@ impl Simulator {
                 };
                 if let Some(v) = v {
                     leaf_params.insert(pname.clone(), Self::signed_i64_value(v));
+                } else if let Some(e) = arg_map.get(pname)
+                    && !class_def.type_param_names.contains(pname)
+                {
+                    // A string, or one of 64 bits, is no `i64`.
+                    let v = self.eval_expr(e);
+                    if !v.has_xz() {
+                        leaf_params.insert(pname.clone(), v);
+                    }
                 }
             }
             let mut out: HashMap<String, HashMap<String, Value>> = HashMap::default();
@@ -4605,6 +4624,15 @@ impl Simulator {
                                 crate::ast::decl::ParamValue::Type(_) => None,
                             })
                         };
+                        // §8.13: a real one in the values of the child.
+                        if let Some(e) = expr
+                            && super::type_width_consts::is_real_param(parent, pname)
+                        {
+                            let mut e = e.clone();
+                            Self::put_constants(&mut e, leaf_params);
+                            binds.insert(pname.clone(), self.eval_expr(&e));
+                            continue;
+                        }
                         let v = expr
                             .and_then(|e| {
                                 crate::elaborate::const_eval_class_param_i64(e, Some(&leaf_params))

@@ -221,6 +221,63 @@ pub(super) fn int_expr(n: i64) -> Expression {
     )
 }
 
+/// The literal that has the value `v` of a parameter, a string one's if
+/// `text`.
+pub(super) fn value_expr(v: &Value, text: bool) -> Expression {
+    use crate::ast::expr::{NumberBase, NumberLiteral};
+    let literal = |n| {
+        let span = crate::ast::Span::dummy();
+        Expression::new(ExprKind::Number(Box::new(n)), span)
+    };
+    if v.is_real {
+        return literal(NumberLiteral::Real(v.to_f64()));
+    }
+    let chars = if text || v.width == 0 {
+        v.to_sv_string()
+    } else {
+        String::new()
+    };
+    let plain = |c: char| (' '..='~').contains(&c) && c != '"' && c != '\\';
+    if (text || v.width == 0) && chars.chars().all(plain) {
+        let span = crate::ast::Span::dummy();
+        return Expression::new(ExprKind::StringLiteral(chars), span);
+    }
+    match v.to_i64() {
+        Some(n) if v.is_signed && v.width == 32 => int_expr(n),
+        _ => {
+            let (base, value) = if v.has_xz() {
+                (NumberBase::Binary, v.to_bin())
+            } else {
+                (NumberBase::Hex, v.to_hex())
+            };
+            literal(NumberLiteral::Integer {
+                size: Some(v.width),
+                signed: v.is_signed,
+                base,
+                value,
+                cached_val: Default::default(),
+            })
+        }
+    }
+}
+
+/// Whether the value parameter `param` of `class` is a `string`.
+pub(super) fn is_string_param(class: &super::elaborate::ElaboratedClass, param: &str) -> bool {
+    use crate::ast::types::SimpleType;
+    matches!(
+        class.property_types.get(param),
+        Some(DataType::Simple {
+            kind: SimpleType::String,
+            ..
+        })
+    )
+}
+
+/// Whether the value parameter `param` of `class` is a real one.
+pub(super) fn is_real_param(class: &super::elaborate::ElaboratedClass, param: &str) -> bool {
+    matches!(class.property_types.get(param), Some(DataType::Real { .. }))
+}
+
 /// The system function call `name(args)`.
 fn system_call(name: &str, args: Vec<Expression>) -> Expression {
     let name = name.to_string();
@@ -1502,7 +1559,7 @@ impl Simulator {
 
     /// §8.13, §23.9: the value parameters of the class whose method runs, when
     /// a class derived from it, which the object is, has one of the same name:
-    /// the object has the value of that one only.
+    /// the object has the value of that one only. It has the others.
     pub(super) fn hidden_value_params(&mut self) -> Option<HashMap<String, Value>> {
         let class = self.class_context_stack.last()?.as_ref()?;
         let object = self.this_stack.last().copied().flatten()?;
@@ -1511,28 +1568,32 @@ impl Simulator {
             return None;
         }
         let own = &self.module.classes.get(class)?.param_order;
+        let mut hidden: Vec<String> = Vec::new();
         let mut below = self.module.classes.get(object)?;
         for _ in 0..64 {
             if below.name == *class {
-                return None;
+                break;
             }
-            if below.param_order.iter().any(|p| own.contains(p)) {
-                return self.enclosing_value_params();
-            }
+            let same = below.param_order.iter().filter(|p| own.contains(p));
+            hidden.extend(same.cloned());
             below = self.module.classes.get(below.extends.as_deref()?)?;
         }
-        None
+        if hidden.is_empty() {
+            return None;
+        }
+        let mut values = self.enclosing_value_params()?;
+        values.retain(|p, _| hidden.contains(p));
+        Some(values)
     }
 
     /// §8.25, §6.20: the arguments `args` of a class that class code builds,
     /// with the bounds of a vector type among them (`box #(logic [W-1:0])`)
     /// and a `$bits(T)` as the running specialization makes them. None when
-    /// none changes.
+    /// none changes. An argument that is a parameter alone stays: it names a
+    /// specialization as it is, see `put_hidden_values`.
     pub(super) fn folded_type_args(&mut self, args: &[Expression]) -> Option<Vec<Expression>> {
         self.class_context_stack.last()?.as_ref()?;
-        let hidden = self.hidden_value_params();
-        let known =
-            |e: &Expression| crate::elaborate::const_eval_i64_with_params(e, hidden.as_ref());
+        let hidden = self.hidden_value_params().unwrap_or_default();
         let mut out: Option<Vec<Expression>> = None;
         for (i, a) in args.iter().enumerate() {
             let written = match &a.kind {
@@ -1542,12 +1603,11 @@ impl Simulator {
             let open_vector = matches!(&written.kind, ExprKind::TypeLiteral(dt)
                 if matches!(**dt, DataType::IntegerVector { .. }) && !width_is_literal(dt));
             if !open_vector && !queries_type(written) {
-                if hidden.is_some()
-                    && !matches!(written.kind, ExprKind::Number(_))
-                    && let Some(n) = known(written)
-                {
-                    let mut folded = a.clone();
-                    *arg_expr_mut(&mut folded) = int_expr(n);
+                if hidden.is_empty() || matches!(written.kind, ExprKind::Ident(_)) {
+                    continue;
+                }
+                let mut folded = a.clone();
+                if Self::put_constants(arg_expr_mut(&mut folded), &hidden) {
                     out.get_or_insert_with(|| args.to_vec())[i] = folded;
                 }
                 continue;
@@ -1574,8 +1634,8 @@ impl Simulator {
                     return false;
                 };
                 for e in [left, right] {
-                    let own = hidden.as_ref().and_then(|_| known(e));
-                    let Some(n) = own.or_else(|| self.eval_expr(e).to_i64()) else {
+                    Self::put_constants(e, &hidden);
+                    let Some(n) = self.eval_expr(e).to_i64() else {
                         return false;
                     };
                     **e = int_expr(n);
@@ -1587,6 +1647,28 @@ impl Simulator {
             }
         }
         out
+    }
+
+    /// §8.13, §23.9: in the arguments `args` that class code gives the
+    /// parameters of `class`, the value of each `hidden_value_params` for its
+    /// name.
+    pub(super) fn put_hidden_values(
+        &mut self,
+        class: &super::elaborate::ElaboratedClass,
+        args: &mut HashMap<String, Expression>,
+    ) {
+        let names = |e: &Expression| matches!(e.kind, ExprKind::Ident(_));
+        if !args.values().any(names) {
+            return;
+        }
+        let Some(hidden) = self.hidden_value_params() else {
+            return;
+        };
+        for (param, e) in args {
+            if !class.type_param_names.contains(param) {
+                Self::put_values(e, &hidden, is_string_param(class, param));
+            }
+        }
     }
 
     /// The specialization arguments `sig` with each one that names a type

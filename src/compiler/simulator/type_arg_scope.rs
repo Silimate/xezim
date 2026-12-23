@@ -10,7 +10,9 @@
 //! as it is, and is noted: values of that type are not cut to a width.
 
 use super::arguments::{same_number, scope_leaf};
-use super::type_width_consts::{arg_expr_mut, int_expr, queried_type, width_is_literal};
+use super::type_width_consts::{
+    arg_expr_mut, int_expr, queried_type, value_expr, width_is_literal,
+};
 use super::*;
 use crate::ast::decl::ParamValue;
 use crate::ast::types::{DataType, PackedDimension};
@@ -719,9 +721,21 @@ impl Simulator {
 
     /// `e` with the value of each constant in `seen` for its name. Whether it
     /// names one.
-    fn put_constants(e: &mut Expression, seen: &HashMap<String, Value>) -> bool {
+    pub(super) fn put_constants(e: &mut Expression, seen: &HashMap<String, Value>) -> bool {
+        Self::put_values(e, seen, false)
+    }
+
+    /// `put_constants` in the argument `e` of a parameter, a string one if
+    /// `text`.
+    pub(super) fn put_values(
+        e: &mut Expression,
+        seen: &HashMap<String, Value>,
+        text: bool,
+    ) -> bool {
         match &mut e.kind {
-            ExprKind::Paren(x) | ExprKind::Unary { operand: x, .. } => Self::put_constants(x, seen),
+            ExprKind::Paren(x) | ExprKind::Unary { operand: x, .. } => {
+                Self::put_values(x, seen, text)
+            }
             ExprKind::Binary { left, right, .. } => {
                 Self::put_constants(left, seen) | Self::put_constants(right, seen)
             }
@@ -731,16 +745,35 @@ impl Simulator {
                 else_expr,
             } => {
                 Self::put_constants(condition, seen)
-                    | Self::put_constants(then_expr, seen)
-                    | Self::put_constants(else_expr, seen)
+                    | Self::put_values(then_expr, seen, text)
+                    | Self::put_values(else_expr, seen, text)
             }
             ExprKind::SystemCall(d) => {
                 (d.args.iter_mut()).fold(false, |hit, x| Self::put_constants(x, seen) | hit)
             }
-            ExprKind::Ident(h) if h.path.len() == 1 => {
-                let value = seen.get(&h.path[0].name.name).and_then(|v| v.to_i64());
-                value.is_some_and(|n| {
-                    *e = int_expr(n);
+            ExprKind::Concatenation(parts) => {
+                (parts.iter_mut()).fold(false, |hit, x| Self::put_values(x, seen, text) | hit)
+            }
+            ExprKind::Replication(d) => {
+                let hit = Self::put_constants(&mut d.count, seen);
+                (d.exprs.iter_mut()).fold(hit, |hit, x| Self::put_values(x, seen, text) | hit)
+            }
+            ExprKind::Call(d) => {
+                (d.args.iter_mut()).fold(false, |hit, x| Self::put_constants(x, seen) | hit)
+            }
+            ExprKind::Index { expr, index } => {
+                Self::put_constants(expr, seen) | Self::put_constants(index, seen)
+            }
+            ExprKind::RangeSelect(d) => {
+                Self::put_constants(&mut d.expr, seen)
+                    | Self::put_constants(&mut d.left, seen)
+                    | Self::put_constants(&mut d.right, seen)
+            }
+            ExprKind::Ident(h) if h.path.len() == 1 && h.path[0].selects.is_empty() => {
+                let value = seen.get(&h.path[0].name.name);
+                let value = value.map(|v| value_expr(v, text));
+                value.is_some_and(|v| {
+                    *e = v;
                     true
                 })
             }

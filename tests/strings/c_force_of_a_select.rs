@@ -386,7 +386,8 @@ endmodule
 "#;
 
 /// A `release` of a bit while the processes settle and a force from C of a
-/// bit after a store, both in a task whose locals have the nets' names.
+/// bit after a store, both in a task whose locals have the nets' names; then
+/// forces of bits in a task from its formal and from its local.
 const SCOPED: &str = r#"
 module top;
   import "DPI-C" context function void vf(input string n, input int v);
@@ -402,9 +403,20 @@ module top;
     w = w + 1; v = v + 1;
     #0 $display("T| locals w=%0d v=%0d nets w=%b v=%b", w, v, top.w, top.v);
   endtask
+  wire [7:0] x = d;
+  task st(input logic b);
+    logic [7:0] loc;
+    loc = d;
+    force x[5] = b; force x[6] = loc[3];
+    #1 b = ~b;
+    #1 $display("T| formal b=%b loc=%b x=%b", b, loc, x);
+    loc = 0;
+    #1 $display("T| local x=%b", x);
+  endtask
   initial begin
     force w[0] = 1'b1; force w[5] = 1'b1;
     #1 go(3);
+    st(1);
     $finish;
   end
 endmodule
@@ -434,27 +446,36 @@ endmodule
 "#;
 
 /// Releases of a bit, from C and by `release`, at a clock edge after the
-/// block's nonblocking assignments, shown at the end of that time step and
-/// of the next edge's.
+/// block's nonblocking assignments, also of an element of a 2-D array of
+/// nets and of a member of an element of an array of packed structs that a
+/// continuous assignment drives from another variable, shown at the end of
+/// that time step and of the next edge's.
 const CLOCKED: &str = r#"
 module top;
   import "DPI-C" context function void vr(input string n);
   logic clk = 0, r = 0;
-  logic [7:0] d = 8'h08, q, q2, pq;
+  logic [7:0] d = 8'h08, e = 8'h08, q, q2, pq;
   wire [7:0] w = d, s = d;
+  wire [7:0] m [0:1][0:2];
+  assign m[1][2] = e;
+  typedef struct packed { logic [7:0] h, l; } ps;
+  ps pa [0:1];
+  assign pa[1] = {e, e};
   always @(posedge clk) begin
     q <= w; q2 <= s; pq <= $past(w);
-    if (r) begin vr("top.w[5]"); release s[5]; end
+    if (r) begin vr("top.w[5]"); release s[5]; release m[1][2][5]; release pa[1].l[5]; end
   end
   initial begin
     force w[0] = 1'b1; force w[5] = 1'b1; force s[0] = 1'b1; force s[5] = 1'b1;
+    force m[1][2][0] = 1'b1; force m[1][2][5] = 1'b1;
+    force pa[1].l[0] = 1'b1; force pa[1].l[5] = 1'b1;
     #1 clk = 1;
     #1 clk = 0; r = 1;
     #1 clk = 1;
-    $strobe("T| release w=%b s=%b q=%b q2=%b pq=%b", w, s, q, q2, pq);
+    $strobe("T| release w=%b s=%b q=%b q2=%b pq=%b m=%b pa=%b", w, s, q, q2, pq, m[1][2], pa[1].l);
     #1 clk = 0; r = 0;
     #1 clk = 1;
-    $strobe("T| next w=%b s=%b q=%b q2=%b pq=%b", w, s, q, q2, pq);
+    $strobe("T| next w=%b s=%b q=%b q2=%b pq=%b m=%b pa=%b", w, s, q, q2, pq, m[1][2], pa[1].l);
     #1 $finish;
   end
 endmodule
@@ -682,10 +703,15 @@ fn a_force_from_c_of_a_bit_after_a_store_to_its_driver_keeps_the_new_value() {
 
 /// §10.6.2, §38.34: a part force refreshed while the processes settle,
 /// after a `release` of another bit or a force from C after a store, writes
-/// the net and not a local of the task that runs, which has the net's name.
+/// the net and not a local of the task that runs, which has the net's name;
+/// a forcing expression that reads the task's formal or local follows it.
 #[test]
 fn a_part_force_refreshed_while_a_task_runs_writes_the_net_not_its_local() {
-    let expected = ["T| locals w=4 v=4 nets w=00001001 v=00110001"];
+    let expected = [
+        "T| locals w=4 v=4 nets w=00001001 v=00110001",
+        "T| formal b=0 loc=00001000 x=01001000",
+        "T| local x=00001000",
+    ];
     check("scoped", SCOPED, &expected);
 }
 
@@ -703,14 +729,17 @@ fn a_release_of_a_bit_in_always_comb_runs_the_block_once_per_change() {
 }
 
 /// §10.6.2, §38.34: a release of a bit in a clocked block beside a force of
-/// another bit gives the bit back to the driver in that time step. The
-/// block's nonblocking assignments and `$past` (§16.9.3) take the values
-/// from before the release.
+/// another bit gives the bit back to the driver in that time step, also of
+/// an element of a 2-D array of nets and of a variable a continuous
+/// assignment drives. The block's nonblocking assignments and `$past`
+/// (§16.9.3) take the values from before the release.
 #[test]
 fn a_release_of_a_bit_in_a_clocked_block_gives_the_bit_back_in_that_step() {
     let expected = [
-        "T| release w=00001001 s=00001001 q=00101001 q2=00101001 pq=00101001",
-        "T| next w=00001001 s=00001001 q=00001001 q2=00001001 pq=00101001",
+        "T| release w=00001001 s=00001001 q=00101001 q2=00101001 pq=00101001 m=00001001 \
+         pa=00001001",
+        "T| next w=00001001 s=00001001 q=00001001 q2=00001001 pq=00101001 m=00001001 \
+         pa=00001001",
     ];
     check("clocked", CLOCKED, &expected);
 }

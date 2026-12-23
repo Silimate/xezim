@@ -537,12 +537,7 @@ impl Simulator {
                     if !cd.type_param_names.is_empty()
                         && let Some(DataType::Struct(b)) = self
                             .bind_type_params_in(&DataType::Struct(su.clone()), &|n| {
-                                let b = self.obj_type_param(handle, cn, n)?;
-                                Some(if self.is_open_at(handle) {
-                                    Self::open_binding(b)
-                                } else {
-                                    b
-                                })
+                                Some(self.type_at(handle, self.obj_type_param(handle, cn, n)?))
                             })
                     {
                         return Some(b);
@@ -682,10 +677,7 @@ impl Simulator {
     /// `T`'s default type in every derived class (§8.25, §6.20.2).
     pub(super) fn class_prop_type_name(&self, handle: usize, prop: &str) -> Option<String> {
         let name = self.bound_prop_type_name(handle, prop)?;
-        if self.has_open_objects && self.is_open_at(handle) {
-            return Some(Self::open_binding(name));
-        }
-        Some(name)
+        Some(self.type_at(handle, name))
     }
 
     fn bound_prop_type_name(&self, handle: usize, prop: &str) -> Option<String> {
@@ -775,8 +767,7 @@ impl Simulator {
         // A vector argument that kept its literal range (`bit[5:0]`, the
         // form `extends C #(bit [5:0])` records).
         if let Some(w) = vector_fragment_width(name) {
-            // In an open object, the default of a parameter can size it.
-            return (!self.runs_open()).then_some(w);
+            return Some(w);
         }
         if name.contains("#(")
             && name.contains("::")
@@ -831,7 +822,7 @@ impl Simulator {
             return None;
         }
         let b = self.resolve_type_param_binding(&name.name.name)?;
-        let base = self.concrete_type_width(b.trim())?;
+        let base = self.width_here(b.trim())?;
         if dimensions.is_empty() {
             return Some(base);
         }
@@ -1069,7 +1060,7 @@ impl Simulator {
         if !matches!(dt, DataType::Struct(_)) || !self.in_parameterized_class() {
             return None;
         }
-        self.bind_type_params_in(dt, &|n| self.resolve_type_param_binding(n))
+        self.bind_type_params_in(dt, &|n| self.binding_here(n))
     }
 
     /// Whether the executing method's object or specialization is that of a
@@ -1104,7 +1095,7 @@ impl Simulator {
         if !in_param_class {
             return None;
         }
-        let b = self.bind_type_params_in(dt, &|n| self.resolve_type_param_binding(n))?;
+        let b = self.bind_type_params_in(dt, &|n| self.binding_here(n))?;
         let spec = self.class_spec_value_params();
         let params = self.spec_param_env(&spec);
         let w = super::elaborate::resolve_type_width_env(

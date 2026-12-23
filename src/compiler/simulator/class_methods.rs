@@ -3793,10 +3793,7 @@ impl Simulator {
                         {
                             self.type_param_concrete_in(&f.return_type, &cname)
                                 .and_then(|c| {
-                                    Some((
-                                        self.concrete_type_width(&c)?,
-                                        self.concrete_type_signed(&c),
-                                    ))
+                                    Some((self.width_here(&c)?, self.concrete_type_signed(&c)))
                                 })
                         }
                         _ => None,

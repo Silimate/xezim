@@ -497,8 +497,7 @@ impl Simulator {
                     }
                     self.class_typedef_target_chain(ctx, &name.name.name)?
                 } else {
-                    let b =
-                        self.bind_type_params_in(dt, &|n| self.resolve_type_param_binding(n))?;
+                    let b = self.bind_type_params_in(dt, &|n| self.binding_here(n))?;
                     (ctx.as_str(), &*bound.insert(b))
                 }
             }

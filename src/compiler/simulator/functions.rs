@@ -595,7 +595,7 @@ impl Simulator {
         // get();`) returns the type bound in this specialization.
         let ret_tp = self
             .local_type_param_concrete(&fd.return_type)
-            .and_then(|c| Some((self.concrete_type_width(&c)?, c)));
+            .and_then(|c| Some((self.width_here(&c)?, c)));
         let ret_w = match &ret_tp {
             Some((w, _)) => *w,
             None => match self.class_param_sized_width(&fd.return_type) {

@@ -312,6 +312,46 @@ impl Simulator {
             }
     }
 
+    /// Whether the static `prop`, stored as `key`, is one of the open object
+    /// or class whose method runs.
+    pub(super) fn cell_is_open(&self, key: &str, prop: &str) -> bool {
+        self.runs_open() && {
+            let this = self.this_stack.last().copied().flatten();
+            let own = match this.and_then(|h| self.heap.get(h)?.as_ref()) {
+                Some(o) => self.static_prop_key_spec(&o.class_name, prop, o.spec()),
+                None => self.static_prop_key(self.writing_class().unwrap_or(""), prop),
+            };
+            own.as_deref() == Some(key)
+        }
+    }
+
+    /// `concrete_type_width` of the type `name` that the running method gives
+    /// something of its own: in an open object, the default of a parameter
+    /// can size it.
+    pub(super) fn width_here(&self, name: &str) -> Option<u32> {
+        if self.runs_open() && vector_fragment_width(name).is_some() {
+            return None;
+        }
+        self.concrete_type_width(name)
+    }
+
+    /// The type parameter `name` of the running method, as `width_here`.
+    pub(super) fn binding_here(&self, name: &str) -> Option<String> {
+        let bound = self.resolve_type_param_binding(name)?;
+        Some(match self.runs_open() {
+            true => Self::open_binding(bound),
+            false => bound,
+        })
+    }
+
+    /// The type `text` that the object `handle` binds, see `open_binding`.
+    pub(super) fn type_at(&self, handle: usize, text: String) -> String {
+        match self.has_open_objects && self.is_open_at(handle) {
+            true => Self::open_binding(text),
+            false => text,
+        }
+    }
+
     pub(super) fn is_open_at(&self, handle: usize) -> bool {
         matches!(self.heap.get(handle), Some(Some(o)) if o.is_open())
     }

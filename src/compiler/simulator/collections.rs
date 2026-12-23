@@ -866,7 +866,7 @@ impl Simulator {
 
     pub(super) fn assoc_elem_width(&self, name: &str) -> Option<u32> {
         if let Some(&w) = self.module.assoc_elem_widths.get(name) {
-            return Some(w);
+            return (!self.static_elem_is_open(name)).then_some(w);
         }
         // §7.8 / §7.13: a class collection element is stored under the scoped
         // `<handle>#<member>` name. The declared element width for an

@@ -450,7 +450,7 @@ impl Simulator {
         }
         let dt = self.class_prop_decl_type(&cd, leaf)?.clone();
         let dt = self
-            .bind_type_params_in(&dt, &|n| self.resolve_type_param_binding(n))
+            .bind_type_params_in(&dt, &|n| self.binding_here(n))
             .unwrap_or(dt);
         let resolved = self.resolve_dt(&dt);
         let env = super::elaborate::ParamEnv::Overlay {
@@ -795,6 +795,23 @@ impl Simulator {
         Some((cd, member))
     }
 
+    /// Whether the elements of the static collection `key`, one of the running
+    /// method's own, have a type that an open object does not cut values to.
+    pub(super) fn static_elem_is_open(&self, key: &str) -> bool {
+        let class = self.runs_open().then(|| self.static_array_store_class(key));
+        class
+            .flatten()
+            .is_some_and(|(cd, prop)| match self.class_prop_decl_type(cd, prop) {
+                Some(DataType::TypeReference { name, .. }) => {
+                    let bound = self.resolve_type_param_binding(&name.name.name);
+                    bound.is_none_or(|b| vector_fragment_width(&b).is_some())
+                        && self.type_is_open(&name.name.name)
+                        && self.cell_is_open(key, prop)
+                }
+                _ => false,
+            })
+    }
+
     /// §8.9, §10.7, §6.11.1: a value stored into the element cell `elem` of
     /// the static class array store `key` (`Cls::S`), fitted to the declared
     /// element type: its width, its signedness and, for a two-state type,
@@ -814,6 +831,9 @@ impl Simulator {
         }
         let (cd, member) = self.static_array_store_class(key)?;
         let (signed, two_state) = self.static_array_integral_elem(cd, member)?;
+        if self.static_elem_is_open(key) {
+            return Some(val.clone());
+        }
         let w = self.widths.get(elem).copied().filter(|&w| w > 0)?;
         let mut fitted = if val.is_real {
             Self::real_to_int(val.to_f64(), w)

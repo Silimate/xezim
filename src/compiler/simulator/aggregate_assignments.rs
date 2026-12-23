@@ -6594,6 +6594,9 @@ impl Simulator {
             {
                 return None;
             }
+            if self.cell_is_open(coll, member) && vector_fragment_width(&b).is_some() {
+                return None;
+            }
             let w = self.concrete_type_width(&b)?;
             return Some((
                 w,

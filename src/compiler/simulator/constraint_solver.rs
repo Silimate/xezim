@@ -4655,17 +4655,21 @@ impl Simulator {
     /// a type-parameter type takes the bound type. `None` for a real, string,
     /// class handle or anything not resolvable, which keeps the value as is.
     pub(super) fn static_cell_width(&mut self, key: &str, prop: &str) -> Option<(u32, bool)> {
-        // An open object can share the cell with others.
-        let is_open = self.runs_open();
+        // An open object can share the cell with others: only its own
+        // methods leave the value whole.
+        let is_open = self.cell_is_open(key, prop);
         if let Some(hit) = self.static_cell_width_cache.borrow().get(key)
             && !is_open
         {
             return *hit;
         }
+        let open_objects = self.has_open_objects;
+        self.has_open_objects = is_open;
         let out = match self.type_sized_static_width(key, prop) {
             Some(w) => Some(w),
             None => self.static_cell_width_uncached(key, prop),
         };
+        self.has_open_objects = open_objects;
         if is_open {
             return out;
         }
@@ -4714,7 +4718,7 @@ impl Simulator {
                     .find(|(n, _)| n == tn)
                     .map(|(_, d)| d.trim().to_string())
             })?;
-            let w = self.concrete_type_width(&concrete)?;
+            let w = self.width_here(&concrete)?;
             return Some((w, self.concrete_type_signed(&concrete).unwrap_or(false)));
         }
         let pdt = self.class_prop_decl_type(cd, prop);

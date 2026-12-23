@@ -1169,8 +1169,9 @@ impl Simulator {
                     // a type parameter is sized by this object's bindings.
                     if Self::agg_names_type_param(cd, prop)
                         && let Some(dt) = cd.property_types.get(prop)
-                        && let Some(b) =
-                            self.bind_type_params_in(dt, &|n| self.obj_type_param(h, cn, n))
+                        && let Some(b) = self.bind_type_params_in(dt, &|n| {
+                            Some(self.type_at(h, self.obj_type_param(h, cn, n)?))
+                        })
                     {
                         let params = self.instance_param_scope(h);
                         let w = resolve_type_width(&b, Some(&params), Some(&self.module.typedefs));

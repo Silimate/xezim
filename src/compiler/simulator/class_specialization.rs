@@ -1911,6 +1911,10 @@ impl Simulator {
             }
             self.class_context_stack.push(Some(cname.clone()));
             self.this_stack.push(None);
+            // The width of the type, whichever object comes first.
+            let open_objects = std::mem::take(&mut self.has_open_objects);
+            let layout = self.class_array_layout(&cname, &prop);
+            self.has_open_objects = open_objects;
             // §7.4.5: a multi-dimensional static array has its full shape.
             let nd = self
                 .module
@@ -1933,16 +1937,12 @@ impl Simulator {
                     .unwrap_or(default_shape);
                 // §8.25: so does an element width that names one
                 // (`logic [W-1:0]`, a type parameter `T`).
-                let width = self
-                    .class_array_layout(&cname, &prop)
-                    .map(|l| l.width)
-                    .filter(|&w| w > 0)
-                    .unwrap_or(width);
+                let width = layout.map(|l| l.width).filter(|&w| w > 0).unwrap_or(width);
                 self.register_static_nd_store(&cname, &prop, &spec_key, &shape, width);
                 if let Some(init) = init {
                     self.store_static_nd_init(&spec_key, &init, &shape, width);
                 }
-            } else if let Some(layout) = self.class_array_layout(&cname, &prop) {
+            } else if let Some(layout) = layout {
                 let default = layout.default_value();
                 class_metadata!(
                     self.module.arrays,

@@ -166,9 +166,7 @@ impl Simulator {
             },
         };
         let data_type: &DataType = resolved_dt.as_ref();
-        let tp_width = tp_concrete
-            .as_deref()
-            .and_then(|c| self.concrete_type_width(c));
+        let tp_width = tp_concrete.as_deref().and_then(|c| self.width_here(c));
         let scoped_class_w = if let Some(res) = spec_res.as_ref().filter(|_| spec_res_used) {
             Some(res.width)
         } else {

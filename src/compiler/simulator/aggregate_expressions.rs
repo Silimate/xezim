@@ -6305,7 +6305,7 @@ impl Simulator {
                     // casts to the type the active object or specialization
                     // binds to it.
                     if let Some(b) = self.resolve_type_param_binding(&nm)
-                        && let Some(w) = self.concrete_type_width(b.trim())
+                        && let Some(w) = self.width_here(b.trim())
                     {
                         let mut out = inner_v.resize(w.max(1));
                         out.is_signed = self.bound_type_is_signed(b.trim());

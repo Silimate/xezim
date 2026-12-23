@@ -1857,7 +1857,7 @@ impl Simulator {
         let b = b.trim();
         atom_type_keyword_width(b)
             .or_else(|| self.spec_scoped_type_bits(b))
-            .or_else(|| self.concrete_type_width(b))
+            .or_else(|| self.width_here(b))
             .map(u64::from)
     }
 

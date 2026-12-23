@@ -3876,6 +3876,7 @@ impl Simulator {
                         for name in &cd.type_param_names {
                             let binding = self.obj_type_param(handle, &cn, name).and_then(
                                 |binding| {
+                                    let binding = self.type_at(handle, binding);
                                     self.bound_type_dt(&binding)
                                         .or_else(|| self.bound_non_integral_dt(&binding))
                                 },

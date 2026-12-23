@@ -307,7 +307,11 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   `assign` is active anywhere returns without resolving its target
   (§10.6.1, §10.6.2). A testbench that releases its idle forces at every
   clock, in hundreds of generate blocks, spent a fifth of its run
-  resolving those hierarchical member paths.
+  resolving those hierarchical member paths. An index of its target is
+  evaluated then only when it calls a function or increments or assigns
+  something (`release x[f()]`), which happens once, as when an override
+  is active; `release x[k]` with nothing overridden does not read `k`
+  (§10.6.2).
 
 **Maintenance**
 

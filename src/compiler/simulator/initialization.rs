@@ -6233,6 +6233,7 @@ impl Simulator {
             local_meta_scans: 0,
             release_noop_skips: 0,
             release_target_walks: 0,
+            release_index_evals: 0,
             untracked_override_write: false,
             mailbox_get_waiters: WaiterQueueMap::default(),
             fork_baselines: HashMap::default(),

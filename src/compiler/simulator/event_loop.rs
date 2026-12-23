@@ -3537,9 +3537,10 @@ impl Simulator {
             self.local_meta_scans
         );
         chatter!(
-            "[PROF] release_noop_skips={} release_target_walks={}",
+            "[PROF] release_noop_skips={} release_target_walks={} release_index_evals={}",
             self.release_noop_skips,
-            self.release_target_walks
+            self.release_target_walks,
+            self.release_index_evals
         );
         chatter!(
             "[PROF] edge_waiters={:.1}ms edge_cg={:.1}ms waiter_iters={}",

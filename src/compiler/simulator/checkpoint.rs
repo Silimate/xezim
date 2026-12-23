@@ -85,8 +85,8 @@ use serde::ser::{SerializeSeq, Serializer};
 // §9.4.3, §7.8: ClassLayout::coll_write_bits (saved with inst_templates).
 // Downstream assertion counts and coverage state accompany upstream's scheduler state.
 // §10.6.2: PartialForce::variable (a part force of a variable). §10.6.1,
-// §10.6.2: Simulator::untracked_override_write and the release_noop_skips and
-// release_target_walks counters. §10.6.2, §23.3.3: PartialForce::stored (a
+// §10.6.2: Simulator::untracked_override_write and the release_noop_skips,
+// release_target_walks and release_index_evals counters. §10.6.2, §23.3.3: PartialForce::stored (a
 // port net a variable drives). 0x62: upstream main takes the numbers up to
 // 0x60, fix/flop-rearm-on-store 0x61, and the open branch after this one 0x63.
 const MAGIC: &[u8; 8] = b"XZCKPT\x00\x62";
@@ -1915,6 +1915,7 @@ checkpoint_state!(
     ref_identity_stack,
     ref_park_flags,
     ref_redirect_hot,
+    release_index_evals,
     release_noop_skips,
     release_target_walks,
     return_flag,

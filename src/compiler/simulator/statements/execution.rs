@@ -2366,20 +2366,29 @@ impl Simulator {
                     self.settle_after_proc_write();
                 }
                 ProceduralContinuous::Release(lvalue) | ProceduralContinuous::Deassign(lvalue) => {
-                    // §10.6.2: an index that calls a function is evaluated
-                    // once, when the statement runs, with nothing to release
-                    // too.
-                    let fixed = self.force_fixed_selects(lvalue);
-                    let lvalue = fixed.as_ref().unwrap_or(lvalue);
+                    // §10.6.2: an index that calls a function, or increments
+                    // or assigns something, is evaluated once, when the
+                    // statement runs, also with nothing to release.
+                    let called = self.force_fixed_selects_but(lvalue, Self::index_is_pure);
+                    let evaluated = called.is_some();
+                    let lvalue = called.as_ref().unwrap_or(lvalue);
                     // §10.6.1, §10.6.2: with no override active anywhere there
                     // is nothing to lift, so the target is not even resolved:
                     // a testbench that releases its idle forces at every clock
-                    // spent most of its run resolving those paths.
+                    // spent most of its run resolving those paths. Its other
+                    // indices pick no bits then, and are not evaluated
+                    // (`[PROF] release_index_evals`).
                     if self.overrides_idle() {
                         self.release_noop_skips += 1;
+                        self.release_index_evals += u64::from(evaluated);
                         return;
                     }
                     self.release_target_walks += 1;
+                    // §10.6.2: the release takes the bits its indices select
+                    // when it runs.
+                    let fixed = self.force_fixed_selects(lvalue);
+                    self.release_index_evals += u64::from(evaluated || fixed.is_some());
+                    let lvalue = fixed.as_ref().unwrap_or(lvalue);
                     if !matches!(lvalue.kind, ExprKind::Concatenation(_))
                         && self.force_index_xz(lvalue)
                     {

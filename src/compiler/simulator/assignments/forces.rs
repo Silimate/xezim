@@ -1018,11 +1018,21 @@ impl Simulator {
         &mut self,
         lv: &Expression,
     ) -> Option<Expression> {
+        self.force_fixed_selects_but(lv, |e| matches!(e.kind, ExprKind::Number(_)))
+    }
+
+    /// `force_fixed_selects`, keeping the indices `keep` accepts as they
+    /// are.
+    pub(in crate::compiler::simulator) fn force_fixed_selects_but(
+        &mut self,
+        lv: &Expression,
+        keep: fn(&Expression) -> bool,
+    ) -> Option<Expression> {
         if let ExprKind::Concatenation(parts) = &lv.kind {
             let mut fixed = false;
             let parts = parts
                 .iter()
-                .map(|p| match self.force_fixed_selects(p) {
+                .map(|p| match self.force_fixed_selects_but(p, keep) {
                     Some(e) => {
                         fixed = true;
                         e
@@ -1032,12 +1042,11 @@ impl Simulator {
                 .collect();
             return fixed.then(|| Expression::new(ExprKind::Concatenation(parts), lv.span));
         }
-        let literal = |e: &Expression| matches!(e.kind, ExprKind::Number(_));
-        if Self::select_indices_all(lv, literal) {
+        if Self::select_indices_all(lv, keep) {
             return None;
         }
         let mut bad = false;
-        Some(self.freeze_select_indices_but(lv, &mut bad, literal))
+        Some(self.freeze_select_indices_but(lv, &mut bad, keep))
     }
 
     /// Whether `rv`, the right-hand side of a force, is its target `lv`

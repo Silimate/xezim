@@ -807,6 +807,8 @@ mod relax_untyped_output_port;
 mod relax_wildcard_import_conflict;
 #[path = "misc/release_lock.rs"]
 mod release_lock;
+#[path = "misc/release_member_of_packed_element.rs"]
+mod release_member_of_packed_element;
 #[path = "misc/lifetime_virtual_interface.rs"]
 mod lifetime_virtual_interface;
 

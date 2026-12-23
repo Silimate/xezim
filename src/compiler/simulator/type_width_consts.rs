@@ -1256,6 +1256,11 @@ impl Simulator {
         }
         let (dt, signed) = (dt.clone(), ps.is_signed);
         self.in_cell_spec(key, |sim| {
+            // `struct packed { T a; }`, with the width of `T`.
+            if matches!(dt, DataType::Struct(_)) {
+                let class = sim.class_context_stack.last()?.clone()?;
+                return u32::try_from(sim.class_decl_bits(&class, &dt, 0)?).ok();
+            }
             sim.class_param_sized_width(&dt)
                 .or_else(|| sim.bound_type_param_width(&dt).filter(|_| array))
         })

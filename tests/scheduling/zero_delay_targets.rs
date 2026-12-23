@@ -229,3 +229,39 @@ endmodule
         assert!((3..=p).contains(&n), "`{delay}`: {n} calls, undelayed {p}");
     }
 }
+
+/// §23.3.2, §11.2.1: an element of an array of instances that a constant
+/// expression selects (`w[N-1]`, `z[j+1]` for a genvar `j`) holds the
+/// target as one a literal selects does.
+#[test]
+fn delayed_targets_in_instances_selected_by_expressions() {
+    let out = same_in_every_form(
+        r#"
+`timescale 1ns/1ns
+interface ifc; logic [7:0] m [2]; endinterface
+module hold; logic [7:0] n [2]; logic [7:0] v; endmodule
+module top;
+  localparam N = 2;
+  logic [7:0] d = 0;
+  ifc ib [2] ();
+  hold w [2] (), z [3] ();
+  assign DLY w[N-1].n[1][3:0] = d[3:0];
+  assign DLY w[N-1].n[1][7:4] = d[7:4];
+  assign DLY w[N-1].n[0] = ~d;
+  assign DLY w[N-1].v[3:0] = d[7:4];
+  assign DLY ib[N-2].m[1][3:0] = d[3:0];
+  for (genvar j = 0; j < 2; j++) begin : g
+    assign DLY z[j+1].n[j][5:2] = d[3:0];
+  end
+  initial begin
+    for (int k = 0; k < 4; k++) begin
+      d = 8'h3c + 8'(k * 71);
+      #5 $display("T%0d %h %h %h | %h | %h %h", k, w[1].n[1], w[1].n[0], w[1].v, ib[0].m[1],
+                  z[1].n[0], z[2].n[1]);
+    end
+  end
+endmodule
+"#,
+    );
+    assert_eq!(out[0], "T0 3c c3 x3 | xc | XX XX", "{out:?}");
+}

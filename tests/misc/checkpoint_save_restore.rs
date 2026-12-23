@@ -520,3 +520,72 @@ endmodule
     assert_eq!(restored, saved, "{err}");
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// Annex D.9, §8.25: an object with an unknown outer argument, saved while a
+/// static task that it called waits, still cuts nothing after the restore.
+#[test]
+fn a_restored_object_keeps_its_open_type() {
+    let d = dir("open_type");
+    let f = d.join("tb.sv");
+    std::fs::write(
+        &f,
+        r#"
+`timescale 1ns/1ns
+class item #(type T = logic [5:0]);
+  T v;
+  static function int cut(T x); return x; endfunction
+  function int keep(int x); v = x; return v; endfunction
+  static task slow(string n, int x);
+    $display("R %s before %0d", n, cut(x));
+    #4 $display("R %s delayed %0d", n, cut(x));
+  endtask
+endclass
+class outer #(int W = 6);
+  class inner;
+    item #(logic [W-1:0]) a;
+    function void make(); a = new; endfunction
+    task wait_in_static(string n, int x); item#(logic [W-1:0])::slow(n, x); a.slow(n, x); endtask
+  endclass
+endclass
+module tb;
+  function int f(); return 9; endfunction
+  outer #(f())::inner open;
+  outer #(8)::inner known;
+  initial begin
+    open = new; known = new;
+    open.make(); known.make();
+    fork
+      open.wait_in_static("open", 500);
+      known.wait_in_static("known", 500);
+    join
+    $display("R after %0d %0d", open.a.cut(500), known.a.cut(500));
+    open.make(); known.make();
+    $display("R again %0d %0d %0d %0d", open.a.cut(500), known.a.cut(500), open.a.keep(500), known.a.keep(500));
+    $finish;
+  end
+endmodule
+"#,
+    )
+    .unwrap();
+    let ck = d.join("open.ckpt");
+    let spec = format!("2ns,{}", ck.display());
+    let (saved, err) = run(&f, &["--save-at", &spec], &[]);
+    assert!(err.contains("saved"), "{err}");
+    let expected = [
+        "R open before 500",
+        "R known before 244",
+        "R open delayed 500",
+        "R open before 500",
+        "R known delayed 244",
+        "R known before 244",
+        "R open delayed 500",
+        "R known delayed 244",
+        "R after 500 244",
+        "R again 500 244 500 244",
+    ];
+    assert_eq!(saved, expected, "{err}");
+    let (restored, err) = run(&f, &["--restore", ck.to_str().unwrap()], &[]);
+    assert!(err.contains("restored"), "{err}");
+    assert_eq!(restored, expected[2..], "{err}");
+    let _ = std::fs::remove_dir_all(&d);
+}

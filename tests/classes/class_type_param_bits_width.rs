@@ -1266,17 +1266,18 @@ fn class_type_param_bits_module_values() {
 
 /// §8.23, §8.25: an argument of the class around a nested one that is the
 /// result of a function (`outer #(f())::inner o;`) leaves the widths of that
-/// object's types open, and those of no other declaration. Verilator 5.046
+/// object's types open, also those that its known arguments give, and those of
+/// no other declaration. Verilator 5.046
 /// fails on the classes `user` and `passing`; their values are worked out by
 /// hand.
 #[test]
 fn class_type_param_bits_open_outer() {
     let expected = [
         "T|open 300 300 300",
-        "T|known 7 63 7 63 63",
-        "T|passed 300 300 44 | 4 12 44 | 300 300 44 | 300",
+        "T|known 65535 63 7 63 63",
+        "T|passed 300 300 44 | 300 300 44 | 300 300 44 | 300",
         "T|passed 8 44 300 44 | 4 12 44 | 44 300 44 | 44",
-        "T|own 300 300 44 300 300 4",
+        "T|own 300 300 300 300 300 300",
         "T|item 63",
     ];
     let src = include_str!("class_type_param_bits_open_outer.sv");
@@ -1291,6 +1292,67 @@ fn class_type_param_bits_open_outer() {
 fn class_type_param_bits_default_text() {
     let expected = ["T|W = µm é", "T|W = µm é"];
     let src = include_str!("class_type_param_bits_default_text.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+}
+
+/// §8.23, §8.25: an object whose outer argument is the result of a function
+/// cuts nothing to the default's width, however the type that names the
+/// parameter is declared: a property, typedef, collection element, local,
+/// static method or argument of another class. Verilator 5.046 fails on the
+/// class `pass` and gives `c` of `known` another width; those values are worked
+/// out by hand.
+#[test]
+fn class_type_param_bits_open_object() {
+    let expected = [
+        "T|known 244 244 244 244 244 244 244 | 244 244 244 | -56 244 244 244 244 literal 52",
+        "T|open 500 500 500 500 500 500 500 | 500 500 500 | 200 500 500 500 500 literal 52",
+        "T|passed 244 244 244 | 500 500 500",
+        "T|known 244 244 244 244 244 244 244",
+        "T|default 52 52 52 52",
+        "T|count 1",
+        "T|count 2",
+        "T|count 3",
+    ];
+    let src = include_str!("class_type_param_bits_open_object.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+}
+
+/// §8.10, §8.25, §9.3.2: static methods that an object with an unknown outer
+/// argument calls, with a call of a class with a known type, a delay and other
+/// processes in between.
+#[test]
+fn class_type_param_bits_open_statics() {
+    let expected = [
+        "T|open 500 116 500 500 | 500 116 500 500 | 500 116 500",
+        "T|known 244 116 244 244 | 244 116 244 244 | 244 116 244",
+        "T|default 52 116 52 52",
+        "T|slow open 500 500 500 116 500 500",
+        "T|slow known 244 244 244 116 244 244",
+        "T|slow default 52 52 52 116 52",
+        "T|shared open 500 500",
+        "T|shared default 52 52",
+        "T|shared open 500 500",
+        "T|shared default 52 52",
+    ];
+    let src = include_str!("class_type_param_bits_open_statics.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+}
+
+/// §7.2.1, §8.9, §8.25: a static and a packed struct member of type `T`, used
+/// first by an object with an unknown outer argument or first by one of the
+/// default type.
+#[test]
+fn class_type_param_bits_open_order() {
+    let expected = [
+        "T|open first 500 500 | 52 52",
+        "T|open first 500 500 | 52 52",
+        "T|default first 52 52 | 500 500",
+        "T|default first 52 52 | 500 500",
+    ];
+    let src = include_str!("class_type_param_bits_open_order.sv");
     assert_eq!(t_lines(src), expected);
     assert_eq!(interpreted_t_lines(src), expected);
 }

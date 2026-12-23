@@ -10,13 +10,14 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
-* In module code, the inlined body of a package function called by its
-  bare, imported name (`import pb::*;` then `g1(x)`) resolves its bare
-  calls in that package, as a `pb::g1(x)` call already did: `helper(a)`
-  calls the package's `helper` (through a chain `gg` → `g` → `h` too),
-  even when the calling module declares its own (§26.3). It used to call
-  the module's. A body two packages hold through an `export` keeps the
-  call on the interpreter.
+* In module code, the inlined body of a package function or task called
+  by its bare, imported name (`import pb::*;` then `g1(x)`) resolves its
+  bare names in that package, as a `pb::g1(x)` call already did:
+  `helper(a)` calls the package's `helper` (through a chain `gg` → `g` →
+  `h` too), and `state` reads or writes the package's variable, even when
+  the calling module declares its own of that name (§26.3). Both used to
+  name the module's. A body two packages hold through an `export` keeps
+  the call on the interpreter.
 * A bare immediate assertion in a compiled block counts in its instance's
   `assertion_instances` entry again (§16.14.3). Upstream's `AssertImm`
   lowering tallied only the summed `assertions` entry.

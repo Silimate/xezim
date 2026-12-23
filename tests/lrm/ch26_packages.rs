@@ -104,3 +104,37 @@ fn c26_3_pkg_body_bare_names_inst() {
         &[],
     );
 }
+
+// §26.3: an imported package function or task, inlined in module code, reads
+// its package's own variables, ahead of the calling instance's or the top's
+// variables of the same names.
+#[test]
+fn c26_3_pkg_body_own_variables() {
+    check(
+        "26.3_pkg_body_own_variables",
+        include_str!("sv/26.3_pkg_body_own_variables.sv"),
+        "top",
+        Order::Exact,
+        &[
+            "T|1 u 8 3 14 6 2 | 8 11 33 1008 203",
+            "T|1 b 8 3 14 6 | 8 11 33 z 8",
+            "T|7 u 14 11 20 12 14 | 14 25 39 1014 211",
+            "T|7 b 14 11 20 12 | 14 25 39 z 14",
+            "T|13 u 20 15 25 18 26 | 20 35 45 1020 215",
+            "T|13 b 20 15 25 18 | 20 35 45 z 20",
+            "T|19 u 26 23 31 24 38 | 26 49 51 1026 223",
+            "T|19 b 26 23 31 24 | 26 49 51 z 26",
+            "T|25 u 75 27 38 30 50 | 75 102 57 1075 227",
+            "T|25 b 75 27 38 30 | 75 102 57 z 75",
+            "T|31 u 81 35 44 36 62 | 81 116 63 1081 235",
+            "T|31 b 81 35 44 36 | 81 116 63 z 81",
+            "T|37 u 87 39 49 42 74 | 87 126 69 1087 239",
+            "T|37 b 87 39 49 42 | 87 126 69 z 87",
+            "T|38 u 88 41 51 43 76 | 88 129 70 1088 241",
+            "T|38 b 88 41 51 43 | 88 129 70 z 88",
+            "T|39 u 89 43 52 44 78 | 89 132 71 1089 243",
+            "T|39 b 89 43 52 44 | 89 132 71 z 89",
+        ],
+        &[],
+    );
+}

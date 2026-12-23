@@ -3732,7 +3732,7 @@ impl Simulator {
                             .filter(|c| self.module.classes.contains_key(c))
                             .map(|c| (c, None))
                             .or_else(|| {
-                                self.resolve_typedef_spec(&cn)
+                                self.where_declared(lvalue, |s| s.resolve_typedef_spec(&cn))
                                     .filter(|(b, _)| self.module.classes.contains_key(b))
                                     .map(|(b, s)| (b.clone(), Some((b, s))))
                             })
@@ -3769,7 +3769,9 @@ impl Simulator {
                             // (its `type_name`/`get_object_type`),
                             // mirroring the plain `lvalue = new()`
                             // path via `instantiate_class_with_type_args`.
-                            let ta = self.element_type_args(bh);
+                            let ta = self
+                                .element_type_args(bh)
+                                .map(|ta| self.declared_args(lvalue, &cd, ta));
                             self.new_is_open = is_open;
                             let v = if let Some(ta_args) = ta {
                                 self.instantiate_class_with_type_args(
@@ -4840,9 +4842,10 @@ impl Simulator {
                 // and every call through it was silently dropped.
                 let member_spec = match self.receiver_member_spec(lvalue) {
                     Some(s) => Some(s),
-                    None => self
-                        .this_member_typedef_spec(lvalue)
-                        .or_else(|| self.resolve_typedef_spec(&tname)),
+                    None => self.where_declared(lvalue, |s| {
+                        s.this_member_typedef_spec(lvalue)
+                            .or_else(|| s.resolve_typedef_spec(&tname))
+                    }),
                 };
                 if let Some((base, sig)) = member_spec {
                     if let Some(class_def) = self.module.classes.get(&base).cloned() {
@@ -4870,7 +4873,9 @@ impl Simulator {
                     } else {
                         None
                     };
-                    let ta_cloned = self.resolve_ctor_type_args(lvalue, lname_opt.as_deref());
+                    let ta_cloned = self
+                        .resolve_ctor_type_args(lvalue, lname_opt.as_deref())
+                        .map(|ta| self.declared_args(lvalue, &class_def, ta));
                     self.new_is_open = is_open;
                     let handle = self.instantiate_class_with_type_args(
                         &class_def,
@@ -5172,8 +5177,9 @@ impl Simulator {
                             } else {
                                 None
                             };
-                            let ta_cloned =
-                                self.resolve_ctor_type_args(lvalue, lname_opt.as_deref());
+                            let ta_cloned = self
+                                .resolve_ctor_type_args(lvalue, lname_opt.as_deref())
+                                .map(|ta| self.declared_args(lvalue, &class_def, ta));
                             self.new_is_open = is_open;
                             self.instantiate_class_with_type_args(
                                 &class_def,

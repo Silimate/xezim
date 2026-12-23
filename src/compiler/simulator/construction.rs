@@ -3436,15 +3436,22 @@ impl Simulator {
                 decl = Some((
                     sig.type_name.clone()?,
                     cd.property_type_args.get(&prop).cloned(),
+                    cd.name.clone(),
                 ));
                 break;
             }
             cur = cd.extends.as_deref();
         }
-        let (tn, args) = decl?;
+        let (tn, args, decl) = decl?;
         let saved_spec = std::mem::replace(&mut self.current_spec, spec);
         self.this_stack.push(Some(h));
-        self.class_context_stack.push(Some(cls));
+        self.class_context_stack.push(Some(cls.clone()));
+        // §8.14: a base class that declares the member reads its own names.
+        if decl != cls {
+            self.current_spec = Some(self.spec_of_class(&decl));
+            self.class_context_stack.pop();
+            self.class_context_stack.push(Some(decl));
+        }
         let out = match args.filter(|a| !a.is_empty()) {
             // `G#(T) m;`: the arguments resolved through `obj`'s bindings.
             Some(type_args) => {

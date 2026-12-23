@@ -1,10 +1,14 @@
 //! §4.4.2.2, §10.3.3: zero-delay loops end at the settle limit. A loop of
 //! zero-delay assignments, or of zero-delay gates or primitives, changes
-//! its nets in every late round of the time slot. Once the slot's rounds
-//! that change a net again reach the settle limit, the run warns as a
-//! settle does, naming the nets still changing and their drivers, drops
-//! the updates still pending in that slot and goes on. A chain of
-//! zero-delay hops changes each net once and runs to its end.
+//! its nets in every late round of the time slot. Once the rounds that
+//! change a net again reach the settle limit, the run warns as a settle
+//! does, naming the nets still changing and their drivers, stops updating
+//! those nets in that slot and goes on: the other nets' updates, those
+//! queued later in the slot included, still commit. The count covers the
+//! rounds with no `#0` continuation resumed and no nonblocking assignment
+//! committed between them, so a loop through those runs as it does with
+//! no delay. A chain of zero-delay hops changes each net once and runs to
+//! its end.
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -215,5 +219,140 @@ endmodule
 "#,
     );
     assert_eq!(t_lines(&out), ["T chain 1 1", "T chain 0 0"], "{out}");
+    assert!(!err.contains("settle limit"), "{err}");
+}
+
+/// The nets a loop does not drive keep changing after the loop stops at
+/// the settle limit: an update queued later in the slot, after the
+/// nonblocking assignments commit, and the update it causes.
+#[test]
+fn a_zero_delay_loop_stops_only_its_own_nets() {
+    let (out, err) = run(
+        "others",
+        r#"
+`timescale 1ns/1ns
+module top;
+  logic e = 0, ck = 0; logic [7:0] d = 1, q = 0; wire a; wire [7:0] y, z, qy, qz;
+  assign #(0, 0) a = e ? ~a : 1'b0;
+  assign #(0, 0) y = d;
+  assign #(0, 0) z = y + 1;
+  assign #(0, 0) qy = q;
+  assign #(0, 0) qz = qy + 1;
+  always @(posedge ck) q <= d;
+  initial begin
+    #1 $display("T y=%0d z=%0d qy=%0d qz=%0d", y, z, qy, qz);
+    d = 9; ck = 1; e = 1;
+    #1 $display("T y=%0d z=%0d q=%0d qy=%0d qz=%0d", y, z, q, qy, qz);
+    ck = 0;
+    #1 e = 0;
+    #1 $display("T y=%0d z=%0d q=%0d qy=%0d qz=%0d a=%b", y, z, q, qy, qz, a);
+    $finish;
+  end
+endmodule
+"#,
+    );
+    assert_eq!(
+        t_lines(&out),
+        [
+            "T y=1 z=2 qy=0 qz=1",
+            "T y=9 z=10 q=9 qy=9 qz=10",
+            "T y=9 z=10 q=9 qy=9 qz=10 a=0"
+        ],
+        "{out}"
+    );
+    assert_loop_warned("others", &err, &["a"]);
+}
+
+/// A test loop changes zero-delay nets many more times in one slot than
+/// the settle limit, waiting with `#0` after each change: the nets follow
+/// every change, with no warning.
+#[test]
+fn a_long_loop_waiting_with_zero_delays_is_followed_to_its_end() {
+    let (out, err) = run(
+        "waits",
+        r#"
+`timescale 1ns/1ns
+module top;
+  logic [15:0] x = 0; wire [15:0] y, w; wire p; int bad = 0;
+  assign #(0, 0) y = x;
+  assign #(0, 0) w = y + 1;
+  assign #(0, 0) p = ^x;
+  initial begin
+    #1;
+    for (int k = 1; k <= 1500; k++) begin
+      x = k; #0; #0;
+      if (y !== x || w !== x + 16'd1 || p !== ^x) bad++;
+    end
+    $display("T x=%0d y=%0d w=%0d bad=%0d", x, y, w, bad);
+    x = 7;
+    #1 $display("T x=%0d y=%0d w=%0d p=%b", x, y, w, p);
+    $finish;
+  end
+endmodule
+"#,
+    );
+    assert_eq!(
+        t_lines(&out),
+        ["T x=1500 y=1500 w=1501 bad=0", "T x=7 y=7 w=8 p=1"],
+        "{out}"
+    );
+    assert!(!err.contains("settle limit"), "{err}");
+}
+
+/// A clock through a zero-delay copy, toggled 2400 times in one slot with
+/// `#0` waits: every rising edge runs the flop, and its zero-delay output
+/// and the process reading it follow.
+#[test]
+fn a_clock_toggled_with_zero_delay_waits_clocks_every_edge() {
+    let (out, err) = run(
+        "clock",
+        r#"
+`timescale 1ns/1ns
+module top;
+  logic ck = 0; logic [15:0] n = 0, m = 0; wire g; wire [15:0] y; int c = 0;
+  assign #(0, 0) g = ck;
+  assign #(0, 0) y = n;
+  always @(posedge g) begin n <= n + 1; c++; end
+  always @(y) m = y;
+  initial begin
+    #1;
+    for (int k = 0; k < 1200; k++) begin ck = 1; #0; #0; ck = 0; #0; #0; end
+    $display("T n=%0d c=%0d", n, c);
+    #1 $display("T n=%0d y=%0d m=%0d g=%b", n, y, m, g);
+    $finish;
+  end
+endmodule
+"#,
+    );
+    assert_eq!(
+        t_lines(&out),
+        ["T n=0 c=1200", "T n=1 y=1 m=1 g=0"],
+        "{out}"
+    );
+    assert!(!err.contains("settle limit"), "{err}");
+}
+
+/// A relay of nonblocking assignments through a zero-delay net, longer
+/// than the settle limit, runs to its end in its slot as it does with no
+/// delay.
+#[test]
+fn a_nonblocking_relay_through_a_zero_delay_runs_to_its_end() {
+    let (out, err) = run(
+        "relay",
+        r#"
+`timescale 1ns/1ns
+module top;
+  logic [15:0] q = 0; wire [15:0] y; int c = 0;
+  assign #(0, 0) y = q;
+  always @(y) if (y != 0 && y < 3000) begin c++; q <= y + 1; end
+  initial begin
+    #1 q = 1;
+    #1 $display("T c=%0d q=%0d y=%0d", c, q, y);
+    $finish;
+  end
+endmodule
+"#,
+    );
+    assert_eq!(t_lines(&out), ["T c=2999 q=3000 y=3000"], "{out}");
     assert!(!err.contains("settle limit"), "{err}");
 }

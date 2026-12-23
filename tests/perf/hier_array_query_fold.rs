@@ -494,3 +494,101 @@ fn bits_of_a_string_through_the_hierarchy_follows_its_contents_in_an_assign() {
         "{text}"
     );
 }
+
+/// §27.5, §23.10: a packed range declared in a generate block names the
+/// parameters of the block and of every scope around it, up to its instance.
+/// The top and a module between declare the same names with other values, and
+/// so do the file scope and a package, whose own constants stay theirs.
+const SCOPED: &str = r#"
+parameter int UW = 9;
+package pk; parameter int PW = 11; endpackage
+module gl #(parameter int D = 6, W = 8) (input int z);
+  import pk::*;
+  typedef logic [W-1:0][1:0] t;
+  localparam int L = W + 1;
+  if (1) begin : g
+    logic [W-1:0] mem [D];
+    t tm [D];
+    logic [L-1:0] v;
+    logic [UW-1:0] a;
+    logic [PW-1:0] b;
+    int i1, i2, i3;
+    assign i1 = $size(mem, 2) * 100 + $size(v) + z;
+    assign i2 = $size(tm, 2) + z;
+    assign i3 = $size(a) * 100 + $size(b) + z;
+  end
+  for (genvar k = 0; k < 2; k++) begin : gk
+    localparam int W = 20 + k;
+    logic [W-1:0] m [D];
+    if (1) begin : in
+      logic [W:0] x;
+      logic [D-1:0] y;
+      int k1;
+      assign k1 = $size(x) * 100 + $size(y) + z;
+    end
+  end
+endmodule
+module wrap #(parameter int W = 77, D = 66, L = 55, UW = 44, PW = 33) (input int z);
+  gl #(.D(4), .W(6)) u (z);
+  if (1) begin : b gl #(.W(7)) u (z); end
+  int w1, w2, w3;
+  assign w1 = $size(u.g.mem, 2) * 100 + $size(b.u.g.v) + z;
+  assign w2 = $size(u.gk[1].in.x) * 100 + $size(b.u.gk[0].in.y) + z;
+  assign w3 = $size(u.g.a) * 100 + $size(b.u.g.b) + z;
+endmodule
+module top;
+  parameter int W = 32, D = 40, L = 50, UW = 60, PW = 70;
+  int z = 0, s;
+  gl #(.D(3), .W(5)) q (z);
+  wrap c (z);
+  int s1, s2, s3, s4, s5, s6;
+  assign s1 = $size(q.g.mem, 2) * 100 + $size(q.g.tm, 2) + z;
+  assign s2 = $size(q.g.v) + z;
+  assign s3 = $size(q.g.a) * 100 + $size(q.g.b) + z;
+  assign s4 = $size(q.gk[1].m, 2) * 100 + $size(q.gk[0].in.x) + z;
+  assign s5 = $size(q.gk[1].in.y) + z;
+  assign s6 = $high(c.u.g.mem, 2) * 100 + $size(c.b.u.g.tm, 2) + z;
+  initial begin
+    #5;
+    s = 0;
+    for (int i = 0; i < $size(q.g.mem, 2); i++) s += 1;
+    for (int i = 0; i < $size(c.b.u.g.v); i++) s += 100;
+    $display("T|1 %0d %0d %0d %0d %0d %0d", s1, s2, s3, s4, s5, s6);
+    $display("T|2 %0d %0d %0d %0d %0d", q.g.i1, q.g.i2, q.g.i3, q.gk[0].in.k1, q.gk[1].in.k1);
+    $display("T|3 %0d %0d %0d", c.b.u.g.i1, c.b.u.g.i3, c.b.u.gk[1].in.k1);
+    $display("T|4 %0d %0d %0d", c.w1, c.w2, c.w3);
+    $display("T|5 %0d", s);
+    $finish;
+  end
+endmodule
+module other;
+  initial #1;
+endmodule
+"#;
+
+const SCOPED_LINES: [&str; 5] = [
+    "T|1 505 6 911 2121 3 507",
+    "T|2 506 5 911 2103 2203",
+    "T|3 708 911 2206",
+    "T|4 608 2206 911",
+    "T|5 805",
+];
+
+/// The top's parameters, which no declaration under test names.
+const TOP_PARAMETERS: &str = "  parameter int W = 32, D = 40, L = 50, UW = 60, PW = 70;\n";
+
+/// With and without parameters of the same names in the top. Without the fix
+/// the range takes the top's `W`, `D` or `L`, and 0 when the top has none or
+/// is one of several.
+#[test]
+fn array_queries_of_generate_block_variables_use_the_enclosing_scopes_parameters() {
+    let bare_top = SCOPED.replace(TOP_PARAMETERS, "");
+    assert_ne!(bare_top, SCOPED);
+    for (top, src) in [("same names", SCOPED), ("no parameters", bare_top.as_str())] {
+        for tops in [&["top"][..], &["top", "other"][..]] {
+            let (t, _, declined, text) = run(src, tops);
+            assert_eq!(t, SCOPED_LINES, "top with {top}, tops {tops:?}\n{text}");
+            assert_eq!(declined, 0, "top with {top}, tops {tops:?}\n{text}");
+        }
+    }
+}

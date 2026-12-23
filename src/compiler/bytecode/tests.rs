@@ -57,7 +57,8 @@ fn function_scope_index_matches_suffix_guard_and_resets_with_table() {
 
 /// §26.3: the design's package-subroutine index answers as the table walks
 /// it replaces, also for a body two packages hold (an `export` registers it
-/// again), and a compiler given another table walks that table instead.
+/// again), and a compiler given another table walks that table instead: a
+/// copy of it, not a clone, which shares its map.
 #[test]
 fn pkg_subr_index_matches_table_walks() {
     let (_, module) = xezim_core::parse_and_elaborate_multi(
@@ -108,13 +109,23 @@ fn pkg_subr_index_matches_table_walks() {
             "{bare}"
         );
     }
-    let other = functions.clone();
-    let mut moved = BytecodeCompiler::new(&signals, &[], &[], &arrays, &widths);
-    moved.set_functions(&other);
-    moved.set_tasks(&tasks);
-    moved.set_pkg_subr_index(index);
-    assert!(moved.pkg_subr_index_for(false).is_none());
-    assert_eq!(moved.subr_pkg_owners("g", g.span, false), ["pa", "pc"]);
+    // A clone of the table shares its map until either is written, so it
+    // is the same table; a copy is another one.
+    let shared = functions.clone();
+    let mut sharing = BytecodeCompiler::new(&signals, &[], &[], &arrays, &widths);
+    sharing.set_functions(&shared);
+    sharing.set_pkg_subr_index(index.clone());
+    assert!(sharing.pkg_subr_index_for(false).is_some());
+    let other: HashMap<String, FunctionDeclaration> = functions
+        .iter()
+        .map(|(k, fd)| (k.clone(), fd.clone()))
+        .collect();
+    let mut copied = BytecodeCompiler::new(&signals, &[], &[], &arrays, &widths);
+    copied.set_functions(&other);
+    copied.set_tasks(&tasks);
+    copied.set_pkg_subr_index(index);
+    assert!(copied.pkg_subr_index_for(false).is_none());
+    assert_eq!(copied.subr_pkg_owners("g", g.span, false), ["pa", "pc"]);
 }
 
 #[test]

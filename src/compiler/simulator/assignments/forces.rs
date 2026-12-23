@@ -2429,10 +2429,10 @@ impl Simulator {
         }
         self.refresh_partial_force(id, &base, false);
         // In a settle or a clocked block the drivers run after it
-        // (`pending_release_ids`).
+        // (`pending_repin_ids`).
         if released && (self.settling || self.in_edge_block) {
-            if !self.pending_release_ids.contains(&id) {
-                self.pending_release_ids.push(id);
+            if !self.pending_repin_ids.contains(&id) {
+                self.pending_repin_ids.push(id);
             }
             self.dirty_any = true;
         }

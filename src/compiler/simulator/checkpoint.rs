@@ -1828,6 +1828,7 @@ checkpoint_state!(
     pending_observed,
     pending_reactive,
     pending_release_ids,
+    pending_repin_ids,
     persisted_method_context_hash,
     pid_src_file,
     plain_class_types,

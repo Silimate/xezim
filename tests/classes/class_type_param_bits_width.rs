@@ -1375,3 +1375,28 @@ fn class_type_param_bits_inherited_property() {
     assert_eq!(t_lines(src), expected);
     assert_eq!(interpreted_t_lines(src), expected);
 }
+
+/// §8.13, §8.23: `extends inner #(J)` between two classes nested in one with a
+/// parameter gives `J` to the parameter of `inner`, and the outer one keeps its
+/// value. Verilator 5.046 fails on this design; the values are those it gives
+/// for the same classes with `W` as a parameter of each.
+#[test]
+fn class_type_param_bits_nested_extends() {
+    let expected = [
+        "T|inner 200 8 W=8 K=4",
+        "T|no args 200 0 W=8 K=3",
+        "T|literal 200 8 W=8 K=5",
+        "T|passed 200 8 W=8 K=4",
+        "T|two up 200 72 W=8 K=7",
+        "T|by name 200 8 W=8 K=5",
+        "T|inner 232 8 W=8 K=4",
+        "T|no args 232 0 W=8 K=3",
+        "T|literal 232 8 W=8 K=5",
+        "T|passed 232 8 W=8 K=4",
+        "T|two up 232 104 W=8 K=7",
+        "T|by name 232 8 W=8 K=5",
+    ];
+    let src = include_str!("class_type_param_bits_nested_extends.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+}

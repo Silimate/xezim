@@ -53,17 +53,16 @@ impl Simulator {
         let named = args.filter(|(_, a)| Self::names_constants(a));
         let mut keys: Vec<String> = named.map(|(k, _)| k.clone()).collect();
         keys.sort_unstable();
+        let twins = Self::scoped_twins(&keys, &[':']);
         for key in &keys {
             let mut args = self.module.class_type_args[key].clone();
             let signal = self.module.signals.get(key);
             let class = signal.and_then(|s| s.type_name.clone());
             // A package's variable is in the table under its bare name too.
             let span = |k: &str| Self::arg_span(&self.module.class_type_args[k]);
-            let whole = keys.iter().find(|k| {
-                let scoped = k.strip_suffix(key.as_str());
-                scoped.is_some_and(|p| p.ends_with("::")) && span(k) == span(key)
-            });
-            let site = Site::Around(whole.unwrap_or(key));
+            let mut scoped = twins.get(key.as_str()).into_iter().flatten();
+            let whole = scoped.find(|k| span(k) == span(key));
+            let site = Site::Around(whole.copied().unwrap_or(key));
             if self.settle_args(&mut args, class.as_ref().map(|c| c.as_str()), site) {
                 self.module.class_type_args.insert(key.clone(), args);
             }
@@ -288,43 +287,54 @@ impl Simulator {
             DataType::TypeReference { type_args, .. } => Self::arg_span(type_args),
             _ => None,
         };
+        let rows = self.referenced_class_typedefs.iter().enumerate();
+        let rows: HashMap<String, usize> = rows.map(|(i, (k, _))| (k.clone(), i)).collect();
+        let twins = Self::scoped_twins(&keys, &[':', '.']);
         for key in &keys {
             let mut dt = self.module.typedef_types[key].clone();
-            let mut scoped = keys.iter().filter(|k| {
-                let scope = k.strip_suffix(key.as_str());
-                scope.is_some_and(|p| p.ends_with([':', '.']))
-                    && span(&self.module.typedef_types[*k]) == span(&dt)
-            });
+            let scoped = twins.get(key.as_str()).into_iter().flatten().copied();
+            let mut scoped = scoped.filter(|k| span(&self.module.typedef_types[*k]) == span(&dt));
             if let Some(first) = scoped.next() {
                 let text = |k: &str| Self::args_text(&self.module.typedef_types[k]);
-                if scoped.all(|k| text(k) == text(first)) {
-                    let same = self.module.typedef_types[first].clone();
-                    self.module.typedef_types.insert(key.clone(), same);
+                let same = scoped.all(|k| text(k) == text(first));
+                let first = self.module.typedef_types[first].clone();
+                if let Some(&row) = rows.get(key) {
+                    self.referenced_class_typedefs[row].1 = first.clone();
+                }
+                if same {
+                    self.module.typedef_types.insert(key.clone(), first);
                 }
                 continue;
             }
-            let at = span(&dt);
             let DataType::TypeReference {
                 name, type_args, ..
             } = &mut dt
             else {
                 continue;
             };
-            let site = match key.rsplit_once("::") {
-                Some((c, _)) if self.module.classes.contains_key(c) => Site::Class(c),
-                _ => Site::Around(key),
-            };
+            let site = self.site_of(key);
             let class = name.name.name.clone();
             if !self.settle_args(type_args, Some(&class), site) {
                 continue;
             }
-            for r in &mut self.referenced_class_typedefs {
-                if span(r) == at {
-                    r.clone_from(&dt);
-                }
+            if let Some(&row) = rows.get(key) {
+                self.referenced_class_typedefs[row].1 = dt.clone();
             }
             self.module.typedef_types.insert(key.clone(), dt);
         }
+    }
+
+    /// For each name that the scoped names among `keys` end with after one of
+    /// `ends`, those names, in the order of `keys`.
+    fn scoped_twins<'a>(keys: &'a [String], ends: &[char]) -> HashMap<&'a str, Vec<&'a str>> {
+        let mut twins: HashMap<&str, Vec<&str>> = HashMap::default();
+        for key in keys {
+            for (at, end) in key.match_indices(ends) {
+                let name = &key[at + end.len()..];
+                twins.entry(name).or_default().push(key);
+            }
+        }
+        twins
     }
 
     /// `settle_type_args` of the defaults, properties, typedefs and base of a
@@ -792,13 +802,14 @@ impl Simulator {
     /// The innermost module instance, with its module, that the name `key`
     /// is in.
     fn instance_around(&self, key: &str) -> Option<(&str, &str)> {
-        let around = self.module.instances.iter().filter(|i| {
-            let rest = key.strip_prefix(i.path.as_str());
-            rest.is_some_and(|r| r.starts_with('.'))
-        });
-        around
-            .max_by_key(|i| i.path.len())
-            .map(|i| (i.path.as_str(), i.def_name.as_str()))
+        let mut path = key;
+        while let Some((outer, _)) = path.rsplit_once('.') {
+            if let Some(i) = self.instance_by_path(outer) {
+                return Some((i.path.as_str(), i.def_name.as_str()));
+            }
+            path = outer;
+        }
+        None
     }
 
     fn known_const(&self, key: &str) -> Option<Value> {

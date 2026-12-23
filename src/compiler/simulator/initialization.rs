@@ -2747,7 +2747,7 @@ impl Simulator {
                     // A real module/package alias has a separate declaration span.
                     None => generic_alias_spans.contains(&(key.as_str(), span.start, span.end)),
                 };
-                (!generic_local).then(|| dt.clone())
+                (!generic_local).then(|| (key.clone(), dt.clone()))
             })
             .collect();
         Self::inline_class_member_typedefs(&mut module);

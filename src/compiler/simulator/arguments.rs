@@ -1474,16 +1474,18 @@ impl Simulator {
                     let rest = key.strip_prefix(p);
                     rest.is_some_and(|r| r.starts_with('.'))
                 };
-                let instances = self.module.instances.iter();
-                let paths = instances.filter(|i| i.def_name == m);
-                let paths: Vec<&str> = paths.map(|i| i.path.as_str()).collect();
-                let path = *paths
-                    .iter()
-                    .filter(|p| within(&cd.name, p))
-                    .max_by_key(|p| p.len())?;
+                let mut path = cd.name.as_str();
+                loop {
+                    path = path.rsplit_once('.')?.0;
+                    let instance = self.instance_by_path(path);
+                    if instance.is_some_and(|i| i.def_name == m) {
+                        break;
+                    }
+                }
                 // A nested class can have the bare name only, one entry for
                 // the classes of all instances.
-                if paths.len() > 1 && !within(class, path) {
+                let instances = self.module.instances.iter();
+                if !within(class, path) && instances.filter(|i| i.def_name == m).nth(1).is_some() {
                     return None;
                 }
                 self.instance_const(path, m, name)

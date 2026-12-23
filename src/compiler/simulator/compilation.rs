@@ -1056,7 +1056,8 @@ impl Simulator {
         // precedes initial processes, including a typedef whose only effect
         // is a constructor registering its shared instance. Class-local
         // aliases of a generic class are resolved only under a concrete spec.
-        let mut referenced = self.referenced_class_typedefs.clone();
+        let typedefs = self.referenced_class_typedefs.iter();
+        let mut referenced: Vec<_> = typedefs.map(|(_, dt)| dt.clone()).collect();
         for cd in self.module.classes.values() {
             if !self.class_is_parameterized(&cd.name) {
                 referenced.extend(cd.typedef_targets.values().cloned());

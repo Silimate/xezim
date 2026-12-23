@@ -2270,9 +2270,10 @@ pub struct Simulator {
     /// __deferred_init()`) must run once per specialization — not just once
     /// for the generic class with default params.
     initialized_spec_statics: std::collections::HashSet<(String, String)>,
-    /// Concrete module/package typedef references, excluding aliases hoisted
-    /// from generic class definitions without an active specialization.
-    referenced_class_typedefs: Vec<DataType>,
+    /// Concrete module/package typedef references by their name, excluding
+    /// aliases hoisted from generic class definitions without an active
+    /// specialization.
+    referenced_class_typedefs: Vec<(String, DataType)>,
     /// (handle, class) whose constructor body is currently executing —
     /// unqualified calls on `this` bind within that class's chain (§8.7).
     ctor_class_stack: Vec<(usize, String)>,

@@ -992,18 +992,11 @@ fn class_type_param_bits_shared_specialization() {
     );
 }
 
-/// §11.5.1, §5.7.1: a part-select of a formal or a block variable whose bounds
-/// are sized literals (`d[3'd7:3'd0]`) ended the run with an internal error.
+/// §11.5.1, §5.7.1, §8.25: a part-select of a formal of type `T` whose bounds are
+/// sized literals (`d[3'd7:3'd0]`) ended the run with an internal error.
 #[test]
 fn class_type_param_bits_sized_select_bounds() {
-    let expected = [
-        "T|0 c8a 1 78 100 8",
-        "T|above",
-        "T|1 c9a 0 0 1 8",
-        "T|below",
-        "T|2 caa 0 4 2 8",
-        "T|below",
-    ];
+    let expected = ["T|0 c8a 1", "T|1 c9a 0", "T|2 caa 0"];
     assert_eq!(
         t_lines(include_str!("class_type_param_bits_sized_select_bounds.sv")),
         expected

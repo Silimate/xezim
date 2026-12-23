@@ -49,6 +49,9 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   queue or array member is computed there at the width of the object's
   specialization (§6.20.3, §20.6.2, §23.9, §8.7, §8.9, §8.13, §8.25, §11.6.1,
   §11.8.2, §13.4.1, §13.5, §18.5, §35.5.6). (Silimate/xezim#619)
+* Sized and based literals work as the bounds of a part-select of a formal or
+  a block variable (`d[4'd7:4'd4]`). They ended the run with an internal
+  error (§11.5.1, §5.7.1).
 * A bare immediate assertion in a compiled block counts in its instance's
   `assertion_instances` entry again (§16.14.3). Upstream's `AssertImm`
   lowering tallied only the summed `assertions` entry.

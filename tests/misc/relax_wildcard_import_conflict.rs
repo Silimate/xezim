@@ -148,3 +148,41 @@ fn explicit_imports_and_local_declarations_still_win() {
     assert!(ok && text.contains("R|4 7"), "{text}");
     assert!(!text.contains("[xezim][warning] 'size_e'"), "{text}");
 }
+
+/// A package that wildcard-imports both packages: its constants, typedefs,
+/// functions and classes take the same import as a module's names do.
+#[test]
+fn the_switch_covers_the_imports_of_a_package() {
+    let source = |first: &str, second: &str| {
+        format!(
+            "package a; localparam int Depth = 4; localparam int OnlyA = 1;\n\
+             \x20 typedef logic [2:0] idx_t; endpackage\n\
+             package b; localparam int Depth = 8; localparam int OnlyB = 2;\n\
+             \x20 typedef logic [5:0] idx_t; endpackage\n\
+             package user;\n  import {first}::*;\n  import {second}::*;\n\
+             \x20 localparam int Entries = Depth * 2 + OnlyA + OnlyB;\n\
+             \x20 typedef struct packed {{ idx_t i; logic [Depth-1:0] v; }} entry_t;\n\
+             \x20 function automatic int next(int x); return x + Depth; endfunction\n\
+             \x20 class c; int d = Depth; endclass\nendpackage\n\
+             module sub #(parameter int W = user::Entries) (output logic [W-1:0] o);\n\
+             \x20 assign o = '1;\nendmodule\n\
+             module top;\n  import user::*;\n  wire [Entries-1:0] o;\n  sub u(.o);\n  c h;\n\
+             \x20 initial begin\n    h = new;\n    #1 $display(\"R|%0d %0d %0d %0d %0d\",\n\
+             \x20     Entries, $bits(entry_t), next(1), h.d, $bits(u.o));\n  end\nendmodule\n"
+        )
+    };
+    for (first, second, want) in [("a", "b", "R|11 7 5 4 11"), ("b", "a", "R|19 14 9 8 19")] {
+        let src = source(first, second);
+        let (ok, text) = run(&src, &[], &[]);
+        assert!(
+            !ok && text.contains("'Depth'") && text.contains("§26.3"),
+            "{text}"
+        );
+        let (ok, text) = run(&src, &["--relax-wildcard-import-conflict"], &[]);
+        assert!(ok && text.contains(want), "{first} {want}:\n{text}");
+        assert!(
+            text.contains(&format!("using '{first}::Depth'")),
+            "no warning naming {first}:\n{text}"
+        );
+    }
+}

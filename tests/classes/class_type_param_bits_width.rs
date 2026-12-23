@@ -1727,3 +1727,18 @@ fn class_type_param_bits_module_static() {
     assert_eq!(t_lines(src), expected);
     assert_eq!(interpreted_t_lines(src), expected);
 }
+
+/// §8.13, §23.10.2.2: a named argument of `extends` that has no text keeps its
+/// name. Verilator 5.046 fails on this design; the values are worked out by hand.
+#[test]
+fn class_type_param_bits_extends_named() {
+    let expected = [
+        "T|only 200 8 W=8 K=8 J=4 S=none",
+        "T|first 200 200 W=8 K=16 J=9 S=z",
+        "T|last 200 200 W=8 K=8 J=9 S=none",
+        "T|direct 200 200 W=8 K=16 J=9 S=z",
+    ];
+    let src = include_str!("class_type_param_bits_extends_named.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+}

@@ -73,10 +73,14 @@ mod class_member_operand_width;
 mod class_method_named_put_from_function;
 #[path = "classes/class_scope_array_const_whole_refs.rs"]
 mod class_scope_array_const_whole_refs;
+#[path = "classes/array_concat_call_item_2249.rs"]
+mod array_concat_call_item_2249;
 #[path = "classes/compiled_method_member_array_compare.rs"]
 mod compiled_method_member_array_compare;
 #[path = "classes/compiled_method_static_locals.rs"]
 mod compiled_method_static_locals;
+#[path = "classes/static_local_init_once.rs"]
+mod static_local_init_once;
 #[path = "classes/class_param_default_scope.rs"]
 mod class_param_default_scope;
 #[path = "classes/class_param_string_ref_formal_key_walk.rs"]
@@ -398,6 +402,8 @@ mod covergroup_bins;
 mod covergroup_coverage_query;
 #[path = "classes/covergroup_cross_bins.rs"]
 mod covergroup_cross_bins;
+#[path = "classes/covergroup_iff_unparenthesized.rs"]
+mod covergroup_iff_unparenthesized;
 #[path = "classes/covergroup_illegal_bins.rs"]
 mod covergroup_illegal_bins;
 #[path = "classes/covergroup_implicit_names.rs"]
@@ -524,6 +530,8 @@ mod rand_masked_eq_variable_mask;
 mod randomize_inside_range;
 #[path = "classes/rand_inline_bitand_bool.rs"]
 mod rand_inline_bitand_bool;
+#[path = "classes/rand_logequiv_decode_table.rs"]
+mod rand_logequiv_decode_table;
 #[path = "classes/review_one_bit_logic.rs"]
 mod review_one_bit_logic;
 #[path = "classes/randomize_std_failed_restores_arrays.rs"]
@@ -574,6 +582,8 @@ mod scope_randomize_dist_and_foreach;
 mod shadowed_property_storage;
 #[path = "classes/spec_key_class_spelling_542.rs"]
 mod spec_key_class_spelling;
+#[path = "classes/same_named_class_typedef_spec.rs"]
+mod same_named_class_typedef_spec;
 #[path = "classes/static_member_method_collision.rs"]
 mod static_member_method_collision;
 #[path = "classes/std_randomize_struct.rs"]
@@ -709,6 +719,8 @@ mod ctor_dispatch_and_p_format;
 
 #[path = "classes/assoc_enum_key_class_property.rs"]
 mod assoc_enum_key_class_property;
+#[path = "classes/foreach_key_type_member_chain.rs"]
+mod foreach_key_type_member_chain;
 
 #[path = "classes/array_of_collections_property.rs"]
 mod array_of_collections_property;
@@ -772,6 +784,8 @@ mod compiled_bare_member_store_width;
 
 #[path = "classes/compiled_short_circuit.rs"]
 mod compiled_short_circuit;
+#[path = "classes/conditional_x_class_null.rs"]
+mod conditional_x_class_null;
 #[path = "classes/stale_enum_local_name.rs"]
 mod stale_enum_local_name;
 #[path = "classes/compiled_method_stmt_fallback.rs"]
@@ -1717,3 +1731,27 @@ mod compiled_super_hidden_method_width;
 mod randomize_empty_dyn_foreach;
 #[path = "classes/class_type_param_bits_width.rs"]
 mod class_type_param_bits_width;
+
+#[path = "classes/inout_handle_new_assoc_element.rs"]
+mod inout_handle_new_assoc_element;
+
+#[path = "classes/new_of_own_class_handle.rs"]
+mod new_of_own_class_handle;
+
+#[path = "classes/recycled_handle_property_shape.rs"]
+mod recycled_handle_property_shape;
+
+#[path = "classes/class_param_hides_module_constant.rs"]
+mod class_param_hides_module_constant;
+
+#[path = "classes/anon_enum_class_property.rs"]
+mod anon_enum_class_property;
+
+#[path = "classes/extern_method_class_only.rs"]
+mod extern_method_class_only;
+
+#[path = "classes/bare_param_class_scope_default_spec.rs"]
+mod bare_param_class_scope_default_spec;
+
+#[path = "classes/abstract_factory_registration.rs"]
+mod abstract_factory_registration;

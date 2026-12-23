@@ -48,7 +48,8 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   `$past` at the first tick read, as on the reference simulator (§16.5.1,
   §38.36.3).
 * `--verilog-2005-initializers` is on by default: a `.v` file's declaration
-  assignments run at time 0 (IEEE 1364-2005 §6.2.1). `-sv` turns it off.
+  assignments run at time 0 (IEEE 1364-2005 §6.2.1). `-sv` and `--sv` turn
+  it off.
 * `--sva-or-settle-early` is on by default: a property `or` settles as soon
   as one operand holds vacuously beside one still pending, a nonvacuous
   success only if the pending operand is already known to be nonvacuous,
@@ -57,6 +58,11 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   modules, the event-headed `always` blocks of every top arm before any
   top's other time-0 processes, so an `always @(e)` in one top sees an
   `initial` block in another top write `e` at time 0 (§4.7, §9.2).
+* `--always-rerun-late-inputs` is on by default: a level-sensitive `always`
+  block that reads a variable and then overwrites it runs again when another
+  of its inputs changes later in the same settle, as an event-driven
+  simulator runs it (§4.7, §9.2.2). `XEZIM_ALWAYS_RERUN_LATE_INPUTS=0`
+  turns it off.
 * An instance that leaves an interface port unconnected (absent from a
   named list, `.p()`, or an empty ordered slot) is an elaboration error
   naming the port and the instance, as on Verilator and the reference
@@ -120,7 +126,9 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   designs, the items and terms match the reference simulator's report on 22
   and the covered terms on 18. The items in code that a constant condition
   rules out are left out, like its statements and arms. Off by default; a run
-  without it compiles and runs as before. (#48)
+  without it compiles and runs as before. (#48) It stands in for upstream's
+  condition coverage, which counts each atomic condition's true and false
+  outcomes; the waveform viewer lists the terms that never decided.
 
 **Usability**
 
@@ -187,6 +195,14 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   (`logic`, `int`, `enum`, ...), so a report can filter on it (§6.11).
   See docs/coverage-guide.md.
 
+**Performance**
+
+* A process waiting on a replication or a select of one (`posedge ck[0]`
+  where the port is connected to `{8{clk}}`) is examined only when one of
+  its operands is written, like a process waiting on any other expression of
+  names and operators (§9.4.2, §11.4.12.1). It was examined at every
+  scheduling pass.
+
 **Maintenance**
 
 * Binary releases for x86_64 Linux: a `vVERSION` tag builds xezim in a pinned
@@ -202,6 +218,54 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+- Keep anonymous class enum members in their class scope and preserve X/Z
+  bits in enum values. Require integral numbers in enum name ranges
+  (§6.19, §8.23, Annex A.2.4).
+- Check procedural assertions per instance, preserve attempt-local values
+  through `until`, and sample `$past` in sequence match items (§16.9.3,
+  §16.10, §16.14.6).
+- Link out-of-block class methods before creating instance copies and validate
+  compilation-unit definitions (§8.24). Resolve class constants and property
+  dimensions in their declaring specialization (§6.19, §8.25).
+- Resolve packed-member and inout port selections at their declared bounds.
+  Deliver time-zero events for pulled nets and concatenated input actuals.
+- Diagnose unsupported switch and supply options in UPF and evaluate declared
+  power states at time zero (IEEE 1801 §6.5, §6.22, §9.3).
+- Give each attempt of a sequence used as an event control (`@(seq)`) its
+  own local variables. All attempts, of every sequence with a variable of
+  that name, shared one, and initialisers did not run, so events were
+  missed or happened without a match; a warning named `$sva_local`
+  (§9.4.2.4, §16.10).
+- Evaluate the global clocking future sampled value functions
+  (`$future_gclk`, `$rising_gclk`, `$falling_gclk`, `$steady_gclk`,
+  `$changing_gclk`). An assertion that uses them is decided, and runs its
+  action block, at the next global clock tick (§16.9.4).
+- Read a character from an index into a `string` parameter in a constant
+  expression: `localparam byte C = P[1]` of `"abc"` is `"b"`, not bit 1 of
+  the text (#2272).
+- Commit nonblocking updates of one variable in the order they were scheduled,
+  whether compiled code or the interpreter scheduled them. A run-time slice
+  store followed by a whole store, `a[i +: 4] <= v; a <= 5;` on
+  `logic [0:31] a`, kept the slice's bits (§4.6, §10.4.2).
+- Resolve UDP terminal indices using SystemVerilog expression widths.
+- Resolve each continuous unpacked-slice driver per element and model trireg
+  charge decay.
+- Evaluate independent UPF supply handles and voltage-specific PST states.
+  Apply isolation exclusions per lane.
+- Forget a collected object's packed property shapes when a sweep frees its
+  handle. An object that took the handle could read its packed properties
+  with the old object's dimensions or signedness (§7.4.1, §8.4).
+- Preserve equal strings and handles in unknown conditionals while evaluating
+  both arms. Accept wide positive streaming slice sizes and reject tagged
+  union parameter initializers in child instances (§6.20, §11.4.11, §11.4.14).
+- Keep division, remainder and power results four-state when their operands
+  alone cannot rule out an unknown result (§11.4.3).
+- Give a package constant its own width and sign beside a narrower operand
+  (§11.6.1, §11.8.1, §26.3). `(a + b) > pkg::LIMIT` over 3-bit `a` and `b`
+  added at 3 bits, so 5 + 5 compared as 2. Read `pkg::ENUM` of a signed enum
+  as signed. Let a class property hide a package of the same name in a method
+  (§8.11): `cfg.m` read the constant `cfg::m`.
+
 - Wake an edge-triggered block on a VPI deposit that matures in the
   Active region, such as a zero-delay `vpiInertialDelay` write from
   `cbReadWriteSynch` (cocotb's default writes). Such a write was taken for
@@ -209,6 +273,13 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   driven over VPI stayed X (§9.4.2, §38.34, #2265; regression in 0.11.8).
 - Keep `$unsigned` on signed bitwise results so a wider assignment zero-extends
   the value, including when one operand is a signed constant (§11.8.1).
+- Accept a covergroup `iff` guard without parentheses on a coverpoint, a
+  bin, a cross and a cross bin (`cross ca, cb iff sof === 1;`, §19.5,
+  §19.6), as the reference simulator does; the guard is honored in
+  sampling exactly as the parenthesized form is, on transition,
+  `default`, `wildcard`, `ignore_bins` and `illegal_bins` bins too.
+  Strict mode (the default) warns about the nonstandard spelling;
+  `--no-strict` silences the warning.
 - Apply scoped UPF files independently to every selected instance. Resolve
   supply connections across instance boundaries and preserve distinct supply
   names.
@@ -251,11 +322,60 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   through shared signal storage (§38.16).
 - Queue worker VPI deposits specified in simulation ticks directly through
   the delayed-write scheduler (§38.34).
+- Streaming concatenation targets a fixed-size unpacked array as a
+  fixed-width target rather than a flexible absorber: its element count is
+  counted toward the target total, so a source too short to fill it is a
+  width error, and a fixed array in a non-final position leaves the bits its
+  own elements do not absorb to the targets after it. A stream wider than
+  the fixed targets is legal and discards the excess low-order bits
+  (§11.4.14.3).
+- Algebraic constant-fold and strength-reduction rewrites (`x + 0`, `x - 0`,
+  `x * 1`, `x * 0`, `x * 2**k`, `x ** 1`, `x / 2**k`, `x % 2**k`) fire only
+  when the operand is provably 2-state; on any x/z bit they leave the
+  all-x result IEEE 1800-2023 §11.4.3 requires. A constant `0 - x` is no
+  longer rewritten to `x`.
+- A signed value plus an unsigned constant zero keeps its signedness, so
+  `(-8'sd5 + 8'd0) < 0` evaluates to `0`, and constant folding drops the
+  folded register from the constant table on every rewrite path.
+- Two-state lowering fixes: a positive `>>>` by an amount at least the width
+  yields `0` (not the all-ones fill), an arithmetic right shift no longer
+  shifts by 64 in a no-op guard, and `0 ** negative` yields all-x per
+  Table 11-4 instead of `0`.
 
 **Performance**
 
+- Order supported fixed-bit driver chains using their packed-bit dependencies,
+  with compact joins for high fan-in whole-vector readers.
+- Compile single-delay continuous drivers, more packed-member reads and stores,
+  and loops that call package functions.
+- Recheck a parked associative-property wait when that collection changes.
+- Share UDP definitions and compact UDP lookup tables.
+- Avoid mirroring the full signal table for each `$monitor` time slot.
+- Look up the member names `std::randomize(v)` checks for once per run,
+  not by scanning every signal name of the design on each call (§18.12).
 - Visit each type-wide bind target once per directive and resolution pass,
   even when a local bind is declared in many instances (§23.11, #721).
+
+**Command line**
+
+- Open FST dumps in the optional `xezim-wave` viewer or launch a live view
+  with `--gui`. FST scopes identify their design units. The `--control`
+  option uses a Unix socket for run control and signal inspection.
+- Collect atomic guard outcomes with `--code-coverage=condition`.
+- Use `--relax-format-zero-pad` to enable zero fill for C-style decimal
+  widths such as `%02d`. The default follows IEEE 1800 §21.2.1.3.
+- Use `--always-rerun-late-inputs` to re-evaluate selected level-sensitive
+  blocks after a later input changes in the same settle.
+- Recompile artifacts and regenerate checkpoints for the updated format.
+
+- **BREAKING:** a `.v`/`.vh` file is now read with the Verilog-2005
+  keyword set (§22.14), so a name SystemVerilog later reserved (`int`,
+  `logic`, …) is an identifier there; `.sv`/`.svh` files stay
+  SystemVerilog and a mixed list works per file. A `.v` file that uses
+  SystemVerilog constructs (`logic` declarations, `always_ff`, …) now
+  fails to parse and needs `-sv`/`--sv` (every file as SystemVerilog);
+  `--v2001`/`-v2001` forces the Verilog-2001 set for every file. An
+  explicit `--keywords` choice wins over the extension and over `-sv`.
 
 ### 0.11.8 — power-aware simulation, scheduling, and SystemVerilog conformance (December 2026)
 
@@ -291,6 +411,12 @@ Recompile `.xez` and `.xzc` designs saved with earlier releases. A
 
 **Performance**
 
+- Select static construction-counter dispatch once so normal combinational topology building avoids diagnostic TLS hooks.
+- Report fixed-bit topology construction work and overlapping live storage via
+  the existing `XEZIM_COMPILE_PHASES` diagnostics, including the single-writer
+  shortcut and permutation validation.
+- Reduce temporary fixed-bit ordering storage by consuming write facts once and
+  retaining compact centered-index nodes and endpoint projections.
 - Release the handle of a one-shot VPI callback when it has fired. A client
   that never frees them, such as cocotb, no longer grows by about 290 bytes
   per callback (§38.36, #2094).
@@ -302,6 +428,16 @@ Recompile `.xez` and `.xzc` designs saved with earlier releases. A
 
 **Correctness**
 
+- Order supported zero-delay fixed-bit continuous-assignment chains by actual
+  packed-bit dependencies, including chains wider than the default settle budget
+  (§10.3, §11.5.1). Preserve runtime subscriptions and legacy handling of
+  unreviewed procedural, delayed and opaque paths; invalidate prepared ordering caches.
+- Resolve each index parameter of a fixed-bit continuous assignment in the
+  entry's own scope outwards, and stop tracking constant index facts after any
+  branch in an analysed entry (§10.3, §11.5.1).
+- Keep a bus that is written bit by bit and read whole by many entries on the
+  legacy join instead of expanding it into the writer x reader product
+  (§10.3, §11.5.1); invalidate prepared ordering caches again.
 - Use the object's specialized bounds and declared order for fixed unpacked
   class properties, including fixed arrays of queues and array queries
   (§7.4.2, §8.25, §20.7, core #504).
@@ -747,6 +883,8 @@ Recompile `.xez` and `.xzc` designs saved with earlier releases. A
 - A function or class method that returns a class handle and ends without a `return` or an assignment to its name returns `null`, the default of its return type; it returned an `x` handle, so `if (h == null)` skipped its branch. UVM's `uvm_factory::find_wrapper_by_name` ends this way for a type name that was never registered (§8.4, §13.4.1, #1913)
 - A forced 1-bit destination of a continuous connection (an output port's parent signal, `assign y = a;`, a `buf`) keeps its force when the connection's source is forced or changes; it took the source's value before, while 2-bit connections kept the force (§10.6.2, #1894)
 - Preprocessor, elaboration, aggregate, array, class, `ref`, DPI-C, SVA, and coverage fixes: search explicit `-I`/`+incdir+` directories before the including file's directory (#1849); skip include fragments silently during speculative `-y` library scans without emitting parse diagnostics (#1863); admit packed `struct` typedefs and nested typedef casts in constant functions so packed-struct `localparam`s retain their bit values under part/member selects (core#341); distribute conditional (`?:`) unpacked-struct expressions across leaves in continuous assignments, resolved nettypes, and port actuals (#1861); reject uncovered struct members in assignment patterns by default in strict mode while preserving zero-fill with `--no-strict` (#1864); return `0` on out-of-bounds or `x`/`z` indices for 2-state arrays across interpreter, 4-state/2-state bytecode VMs, JIT, and AOT (#1879); coerce `x`/`z` bits to `0` on top-level 2-state output ports (#1880); return full element width `'x` on `x`-indexed reads of 4-state arrays in parameterized instances (#1882); preserve outer `return_value` across static-method class-property initializers (#1856); support `foreach` over queue properties of local class-handle array elements (#1859) and assignment patterns written to queue properties through array elements (#1860); alias `ref` formals of functions and class methods directly to caller storage with exactness/overlap guards for compiled methods and inlining (#1867); scope `$unit` DPI-C unpacked-array typedefs and shadowed `$unit` DPI exports against module/generate shadowing (#1858); support DPI-C open-array unpacked slices (`a[1:3]`, `a[i+:3]`, `desc[3:1]`) and sub-array rows (`m[1]`) (#1862); propagate `x` for `inside` with unknown left-operand bits while respecting unsigned range bounds (#1866); evaluate SVA `not <bool>` via `$sva_not` so `not x` holds (#1868); track `$past` inside `inside` and range expressions in concurrent assertions (#1881); keep single-item level-sensitive `always @ clk` firing only on `clk` (#1877); and apply procedural writes to covergroup instance `option.at_least`, `option.weight`, and `option.auto_bin_max` (#1883) (§6.6.7, §6.8, §6.11.2, §7.4.5–§7.4.6, §8.9, §9.4.2, §10.3, §10.9–§10.10, §11.4.11, §11.4.13, §12.7.3, §13.5.2, §16.9.3, §16.12.3, §19.7, §22.4, §23.2.2.3, §35.5.6.1).
+- `$bits` of an array query or size function (`$size`, `$left`, `$right`, `$high`, `$low`, `$increment`, `$dimensions`, `$clog2`) is 32, so `logic [$bits($size(data))-1:0] index;` is a 32-bit vector; it was one bit (§20.6.2, §20.7)
+- An output variable port declared in a non-ANSI module body with an initializer (`output logic tx = 1'b1;`, or `output tx; logic tx = 1'b1;`) starts at that value, and the parent signal connected to it sees it at time zero; it was `x` until the module wrote the port (§23.2.2.1, §23.2.2.4)
 - Class value parameters, struct/NBA, `foreach`, clocking-block, DPI-C, and artifact diagnostics fixes: finished class value parameter folding/sign-extension for signed sized literals (`-3'sb101`, `8'shFB`), `$clog2`/cast/`extends` static sharing, `$cast` expression matching, 33–63-bit negative literals, and `typedef c#(int'(5))` parsing (#1798, #1799, #1800); fixed module associative-array packed-struct signedness/two-state masking (#1803), static-only class struct-array NBAs, pattern NBAs, and 2-D static struct-array members without constructed instances (#1806, #1808, #1811), class-queue `$` indexing in whole-struct NBAs (#1809), and compiled free-function 2-D/non-zero-based struct-array copies (#1810); fixed `foreach` local string-collection shadowing and signed loop keys (#1813), array-of-struct formals and method-local struct shadowing (#1814, #1815), selected struct array members (`nm.names[1][i]`, #1816), and nested-struct prefix guards (#1817); fixed clocking-block input bit, element, and part selects inside tasks and functions on sampled snapshots (#1850); verified continuous assignments from queue-returning functions (#1851); lowered DPI-C unpacked-array typedef formals and struct members in declaring scope, fixed `dpi_c_type` infinite recursion on typedef arrays, and disambiguated shadowed `$unit` DPI exports (#1852); and added `--keep-source-maps` for `--compile -o` to retain `source_texts`, `source_line_maps`, and `adopted_libs` in compiled artifacts (#1838) (§5.7.1, §6.18, §6.20.2, §7.2, §7.4, §8.25, §10.4.2, §12.7.3, §14.13, §35.5.5–§35.5.6).
 - A queue, fixed, dynamic or associative array of a packed struct typedef whose members are sized by a class value parameter, as a class property or as a method local named through the class's own specialization (`box#(W)::item_t q[$]`), keeps each element at the object's width and reads its members with the object's layout; `q[0].data` read one bit before. A struct typedef member named through the class's own specialization (`box#(W)::item_t inner`) is the class's own type, not the default specialization's (§7.2.1, §7.4, §8.25, §8.25.1, #1840)
 - A class struct typedef whose member is another typedef of the class is laid out with the object's parameter values: a member write no longer cuts the property to the unbound width, nested member reads and writes land in the right bits, and `$bits` of the type in a method is the specialization's (§6.18, §7.2.1, §8.25, §20.6.2, #1841)

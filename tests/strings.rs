@@ -51,6 +51,8 @@ mod dpi_unit_scope;
 mod fixed_string_array_dims;
 #[path = "strings/format_lrm_compliance.rs"]
 mod format_lrm_compliance;
+#[path = "strings/format_decimal_zero_pad.rs"]
+mod format_decimal_zero_pad;
 #[path = "strings/format_real_integral_889.rs"]
 mod format_real_integral_889;
 #[path = "strings/format_sibling_fixes.rs"]
@@ -127,6 +129,8 @@ mod string_is_dynamic;
 mod string_methods_lrm;
 #[path = "strings/string_parameter_format.rs"]
 mod string_parameter_format;
+#[path = "strings/string_parameter_constant_select.rs"]
+mod string_parameter_constant_select;
 #[path = "strings/string_property_shadowed_by_local.rs"]
 mod string_property_shadowed_by_local;
 #[path = "strings/string_returning_fn_inline.rs"]

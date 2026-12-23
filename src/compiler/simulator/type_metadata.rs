@@ -6,6 +6,18 @@ use super::*;
 /// subroutine formal wrote (see `Simulator::displace_local_meta`).
 const FORMAL_META_OWNER: u32 = u32::MAX;
 
+/// The entries a swap clears under a name before it installs a
+/// declaration's (`Simulator::apply_local_meta`).
+#[derive(Clone, Copy)]
+enum OutgoingMeta<'a> {
+    /// The installed declaration's, just captured.
+    Captured(&'a LocalMeta),
+    /// A formal's: every dotted key they can be under, whatever the table
+    /// (`Simulator::take_formal_displaced_keys`). A key a table lacks is
+    /// skipped.
+    Keys(&'a HashSet<String>),
+}
+
 impl Simulator {
     /// Resolve a VarDecl's declared `DataType` to the class (or class TYPE
     /// parameter) it names — the same resolution the interpreted VarDecl
@@ -228,12 +240,20 @@ impl Simulator {
     /// declaration (`local_typedef_type_of` starts from the top of
     /// `local_type_stack`, which holds only the ACTIVE call frames).
     pub(super) fn local_typedef_type_of(&self, name: &str) -> Option<String> {
+        self.local_typedef_type_of_ref(name).map(str::to_string)
+    }
+
+    /// Borrowed variant of [`Self::local_typedef_type_of`] avoiding allocation on hot paths.
+    pub(super) fn local_typedef_type_of_ref(&self, name: &str) -> Option<&str> {
         let frames = if let Some(&base) = self.method_local_base.last() {
             self.local_type_stack.get(base..).unwrap_or(&[])
         } else {
             &self.local_type_stack[..]
         };
-        frames.iter().rev().find_map(|(_, t)| t.get(name).cloned())
+        frames
+            .iter()
+            .rev()
+            .find_map(|(_, t)| t.get(name).map(String::as_str))
     }
 
     /// The typedef `name` has in the innermost active frame that declares
@@ -257,11 +277,15 @@ impl Simulator {
     /// declaration scans the tables for them; a later one (`known`, the same
     /// declaration's last capture) reads just the keys that one found, so a
     /// swap costs the local's own entries, not the size of the tables (#943).
-    fn capture_local_meta(&self, name: &str, known: Option<&LocalMeta>) -> LocalMeta {
-        let m = &self.module;
-        let members =
-            m.struct_members.contains_key(name) || m.packed_struct_fields.contains_key(name);
+    /// Every capture that scans is counted in `local_meta_scans`.
+    fn capture_local_meta(&mut self, name: &str, known: Option<&LocalMeta>) -> LocalMeta {
+        let members = self.module.struct_members.contains_key(name)
+            || self.module.packed_struct_fields.contains_key(name);
         let known = known.filter(|k| k.members == members);
+        if members && known.is_none() {
+            self.local_meta_scans += 1;
+        }
+        let m = &self.module;
         let pfx = format!("{name}.");
         fn pick_name_map<V: Clone, W>(
             map: &xezim_core::shared_names::SharedNameMap<V>,
@@ -378,8 +402,8 @@ impl Simulator {
     }
 
     /// Make `meta` the name-keyed metadata of local `name` again, replacing
-    /// `out`, the installed declaration's entries just captured.
-    fn apply_local_meta(&mut self, name: &str, meta: &LocalMeta, out: &LocalMeta) {
+    /// `out`, the installed entries.
+    fn apply_local_meta(&mut self, name: &str, meta: &LocalMeta, out: OutgoingMeta<'_>) {
         macro_rules! restore {
             ($($field:ident).+, $value:expr) => {
                 if let Some(value) = $value {
@@ -413,41 +437,40 @@ impl Simulator {
 
         // Clear the outgoing shape, then install the saved shape.
         macro_rules! replace_members {
-            ($field:ident, $old:expr, $new:expr, $insert:ident) => {
+            ($field:ident, $old:ident, $new:expr, $insert:ident) => {
                 class_metadata!(self.module.$field, remove(name));
-                for (key, _) in $old {
-                    class_metadata!(self.module.$field, remove(key.as_str()));
+                match out {
+                    OutgoingMeta::Captured(out) => {
+                        for (key, _) in &out.$old {
+                            class_metadata!(self.module.$field, remove(key.as_str()));
+                        }
+                    }
+                    OutgoingMeta::Keys(keys) => {
+                        for key in keys {
+                            class_metadata!(self.module.$field, remove(key.as_str()));
+                        }
+                    }
                 }
                 for (key, value) in $new {
                     class_metadata!(self.module.$field, $insert(key.clone(), value.clone()));
                 }
             };
         }
-        replace_members!(
-            var_decl_types,
-            &out.decl_types,
-            &meta.decl_types,
-            insert_shared
-        );
-        replace_members!(
-            struct_members,
-            &out.struct_members,
-            &meta.struct_members,
-            insert
-        );
+        replace_members!(var_decl_types, decl_types, &meta.decl_types, insert_shared);
+        replace_members!(struct_members, struct_members, &meta.struct_members, insert);
         replace_members!(
             packed_struct_fields,
-            &out.packed_fields,
+            packed_fields,
             &meta.packed_fields,
             insert
         );
         replace_members!(
             packed_signal_elem_widths,
-            &out.elem_widths,
+            elem_widths,
             &meta.elem_widths,
             insert
         );
-        replace_members!(packed_full_dims, &out.full_dims, &meta.full_dims, insert);
+        replace_members!(packed_full_dims, full_dims, &meta.full_dims, insert);
     }
 
     /// Capture the installed metadata of `name`, which declaration `origin`
@@ -457,9 +480,6 @@ impl Simulator {
         let at = list.iter().position(|(o, _)| *o == origin);
         let known = at.map(|i| std::mem::take(&mut list[i].1));
         let meta = self.capture_local_meta(name, known.as_ref());
-        if meta.members && known.is_none_or(|k| k.members != meta.members) {
-            self.local_meta_scans += 1;
-        }
         let list = self
             .local_meta_cache
             .get_mut(name)
@@ -558,6 +578,48 @@ impl Simulator {
         }
     }
 
+    /// A formal is writing the dotted key `key` under `name`. When the name's
+    /// local is displaced, record it: the swap that installs the local again
+    /// clears it without scanning the tables (`take_formal_displaced_keys`).
+    pub(super) fn note_formal_meta_key(&mut self, name: &str, key: &str) {
+        if self.local_meta_owner.get(name) != Some(&FORMAL_META_OWNER) {
+            return;
+        }
+        let keys = self.formal_meta_keys.entry(name.to_string()).or_default();
+        if !keys.contains(key) {
+            keys.insert(key.to_string());
+        }
+    }
+
+    /// Every key a formal-displaced `name` can hold besides the bare name, in
+    /// any table: those of the name's declarations the cache knows, which
+    /// their first capture found by scanning, and those formals wrote since a
+    /// local was displaced (`formal_meta_keys`, taken). Only the keys are
+    /// read, once each.
+    fn take_formal_displaced_keys(&mut self, name: &str) -> HashSet<String> {
+        let mut keys = self.formal_meta_keys.remove(name).unwrap_or_default();
+        // No struct is installed: only the bare name holds entries.
+        if !self.module.struct_members.contains_key(name)
+            && !self.module.packed_struct_fields.contains_key(name)
+        {
+            keys.clear();
+            return keys;
+        }
+        for (_, meta) in self.local_meta_cache.get(name).into_iter().flatten() {
+            let cached = (meta.decl_types.iter().map(|(k, _)| k))
+                .chain(meta.struct_members.iter().map(|(k, _)| k))
+                .chain(meta.packed_fields.iter().map(|(k, _)| k))
+                .chain(meta.elem_widths.iter().map(|(k, _)| k))
+                .chain(meta.full_dims.iter().map(|(k, _)| k));
+            for key in cached {
+                if key != name && !keys.contains(key) {
+                    keys.insert(key.clone());
+                }
+            }
+        }
+        keys
+    }
+
     /// The running process's frames may hold locals whose metadata another
     /// process's declaration displaced since: install them again, a later
     /// claim of a name (an inner frame's, or the declaration executed last in
@@ -598,15 +660,22 @@ impl Simulator {
         };
         // A formal's entries are installed (see `displace_local_meta`): they
         // belong to the formal's call, which restores its own on return, so
-        // they are only cleared here, not cached.
+        // they are only cleared here, not captured or cached. Clear just the
+        // keys they can be under (`take_formal_displaced_keys`), not the
+        // tables' `name.*`: a struct formal named like its caller's local
+        // (UVM's `format_row(row)`, §13.5) made every return scan the whole
+        // design.
+        let (keys, captured);
         let out = if cur == FORMAL_META_OWNER {
-            self.capture_local_meta(name, None)
+            keys = self.take_formal_displaced_keys(name);
+            OutgoingMeta::Keys(&keys)
         } else {
-            self.save_installed_meta(name, cur)
+            captured = self.save_installed_meta(name, cur);
+            OutgoingMeta::Captured(&captured)
         };
         let list = self.local_meta_cache.get_mut(name).expect("checked above");
         let meta = std::mem::take(&mut list[at].1);
-        self.apply_local_meta(name, &meta, &out);
+        self.apply_local_meta(name, &meta, out);
         let list = self.local_meta_cache.get_mut(name).expect("checked above");
         list[at].1 = meta;
         if let Some(o) = self.local_meta_owner.get_mut(name) {
@@ -957,6 +1026,12 @@ impl Simulator {
         });
         self.widths.insert(name.to_string(), w);
         let mut v = v.resize(w);
+        // §6.11.2: a 2-state variable takes an x or z bit as 0.
+        if v.has_xz()
+            && super::elaborate::is_type_two_state_resolved(data_type, &self.module.typedef_types)
+        {
+            v = v.to_two_state();
+        }
         v.is_signed = self.type_is_signed_concrete(data_type);
         if v.is_signed {
             class_metadata!(self.signed_signals, insert(name.to_string()));
@@ -1564,7 +1639,7 @@ impl Simulator {
                     .is_some_and(|c| self.module.classes.contains_key(&c)),
                 _ => true,
             },
-            ExprKind::MemberAccess { expr, .. } => {
+            ExprKind::MemberAccess(bx_member_access) => {let expr = &bx_member_access.expr;
                 // A frame-dotted local member holding a handle
                 // (`stor.handle`, the §4c automatic-struct precedent) or a
                 // registered class-typed composed signal (`mod.h`) — the
@@ -2141,7 +2216,7 @@ impl Simulator {
                 let mut parts = Vec::with_capacity(type_args.len());
                 for a in type_args {
                     let (named, e) = match &a.kind {
-                        ExprKind::NamedArg { name, expr } => (Some(&name.name), expr.as_deref()),
+                        ExprKind::NamedArg(bx_named_arg) => { let (name, expr) = (&bx_named_arg.name, &bx_named_arg.expr); (Some(&name.name), expr.as_deref()) },
                         _ => (None, Some(a)),
                     };
                     let v = match e {
@@ -2392,7 +2467,7 @@ impl Simulator {
                     out.push("this");
                     Some(())
                 }
-                ExprKind::MemberAccess { expr, member } => {
+                ExprKind::MemberAccess(bx_member_access1) => {let (expr, member) = (&bx_member_access1.expr, &bx_member_access1.member);
                     path(expr, out)?;
                     out.push(member.name.as_str());
                     Some(())
@@ -2465,7 +2540,7 @@ impl Simulator {
                     steps.push(Step::Select);
                     cur = expr;
                 }
-                ExprKind::MemberAccess { expr, member } => {
+                ExprKind::MemberAccess(bx_member_access2) => {let (expr, member) = (&bx_member_access2.expr, &bx_member_access2.member);
                     steps.push(Step::Field(member.name.as_str()));
                     cur = expr;
                 }
@@ -2964,7 +3039,8 @@ impl Simulator {
         dim: usize,
     ) -> Option<Value> {
         match &arg.kind {
-            ExprKind::Index { .. } | ExprKind::MemberAccess { .. } => {}
+            ExprKind::Index { .. } => { },
+            ExprKind::MemberAccess(_bx_member_access3) => { }
             ExprKind::Ident(h) if h.path.len() >= 2 => {}
             _ => return None,
         }
@@ -3107,9 +3183,12 @@ impl Simulator {
     pub(crate) fn expr_root_first_seg(e: &Expression) -> Option<&str> {
         match &e.kind {
             ExprKind::Ident(h) => h.path.first().map(|s| s.name.name.as_str()),
-            ExprKind::MemberAccess { expr, .. } | ExprKind::Index { expr, .. } => {
+            ExprKind::MemberAccess(bx_member_access4) => {let expr = &bx_member_access4.expr;
                 Self::expr_root_first_seg(expr)
-            }
+             },
+            ExprKind::Index { expr, .. } => {
+                Self::expr_root_first_seg(expr)
+             }
             _ => None,
         }
     }
@@ -3203,7 +3282,7 @@ impl Simulator {
     /// constraint body produces) and a flattened `Ident([a, b])`.
     pub(super) fn split_trailing_member(e: &Expression) -> Option<(Expression, String)> {
         match &e.kind {
-            ExprKind::MemberAccess { expr, member } => {
+            ExprKind::MemberAccess(bx_member_access5) => {let (expr, member) = (&bx_member_access5.expr, &bx_member_access5.member);
                 Some(((**expr).clone(), member.name.clone()))
             }
             ExprKind::Ident(h) if h.path.len() >= 2 => {
@@ -3216,7 +3295,7 @@ impl Simulator {
                 base.cached_resolved_name = crate::ast::cache::NameCache::new();
                 Some((
                     Expression {
-                        kind: ExprKind::Ident(base),
+                        kind: ExprKind::Ident(Box::new(*base)),
                         span: e.span,
                         cached_width: crate::ast::cache::WidthCache::new(None),
                     },

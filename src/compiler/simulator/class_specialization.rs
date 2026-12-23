@@ -107,8 +107,11 @@ impl Simulator {
         }
         fn is_const_extends_expr(e: &Expression) -> bool {
             match &e.kind {
-                ExprKind::Number(NumberLiteral::Integer { .. })
-                | ExprKind::Number(NumberLiteral::UnbasedUnsized(_)) => true,
+                ExprKind::Number(__n)
+                    if matches!(
+                        &**__n,
+                        NumberLiteral::Integer { .. } | NumberLiteral::UnbasedUnsized(_)
+                    ) => true,
                 ExprKind::Paren(x) | ExprKind::Unary { operand: x, .. } => is_const_extends_expr(x),
                 ExprKind::Binary { left, right, .. } => {
                     is_const_extends_expr(left) && is_const_extends_expr(right)
@@ -122,9 +125,9 @@ impl Simulator {
                         && is_const_extends_expr(then_expr)
                         && is_const_extends_expr(else_expr)
                 }
-                ExprKind::SystemCall { name, args }
+                ExprKind::SystemCall(bx_system_call)
                     if matches!(
-                        name.as_str(),
+                        bx_system_call.name.as_str(),
                         "$clog2"
                             | "$signed"
                             | "$unsigned"
@@ -132,7 +135,7 @@ impl Simulator {
                             | "$__xz_size_cast"
                             | "$__xz_named_cast"
                     ) =>
-                {
+                {let (name, args) = (&bx_system_call.name, &bx_system_call.args);
                     let start = if matches!(name.as_str(), "$__xz_type_cast" | "$__xz_named_cast") {
                         1
                     } else {
@@ -145,13 +148,16 @@ impl Simulator {
         }
         fn expr_has_based_literal(e: &Expression) -> bool {
             match &e.kind {
-                ExprKind::Number(NumberLiteral::Integer {
-                    size,
-                    signed,
-                    base,
-                    ..
-                }) => !(matches!(base, NumberBase::Decimal) && size.is_none() && *signed),
-                ExprKind::Number(NumberLiteral::UnbasedUnsized(_)) => true,
+                ExprKind::Number(bx_number) => match &**bx_number {
+                    NumberLiteral::Integer {
+                        size,
+                        signed,
+                        base,
+                        ..
+                    } => !(matches!(base, NumberBase::Decimal) && size.is_none() && *signed),
+                    NumberLiteral::UnbasedUnsized(_) => true,
+                    _ => false,
+                },
                 ExprKind::Paren(x) | ExprKind::Unary { operand: x, .. } => {
                     expr_has_based_literal(x)
                 }
@@ -167,18 +173,21 @@ impl Simulator {
                         || expr_has_based_literal(then_expr)
                         || expr_has_based_literal(else_expr)
                 }
-                ExprKind::SystemCall { args, .. } => args.iter().any(expr_has_based_literal),
+                ExprKind::SystemCall(bx_system_call1) => { let args = &bx_system_call1.args; args.iter().any(expr_has_based_literal) },
                 _ => false,
             }
         }
         fn spec_literal_text(e: &Expression) -> Option<String> {
-            let ExprKind::Number(NumberLiteral::Integer {
+            let ExprKind::Number(__n) = &e.kind else {
+                return None;
+            };
+            let NumberLiteral::Integer {
                 size,
                 signed,
                 base,
                 value,
                 ..
-            }) = &e.kind
+            } = &**__n
             else {
                 return None;
             };
@@ -215,9 +224,7 @@ impl Simulator {
                 None => (None, text.trim()),
             };
             let inner = match &expr.kind {
-                ExprKind::NamedArg {
-                    expr: Some(x), ..
-                } => x.as_ref(),
+                ExprKind::NamedArg(bx_named_arg) if bx_named_arg.expr.is_some() => { let Some(x) = bx_named_arg.expr.as_ref() else { unreachable!() }; x.as_ref() },
                 _ => expr,
             };
             // §20.6.2: `extends mem #($bits(addr_t))` sizes by the width of
@@ -393,20 +400,19 @@ impl Simulator {
         }
         let mut exprs: Vec<Option<Expression>> = vec![None; order.len()];
         for e in &cd.extends_args {
-            if let ExprKind::NamedArg {
-                name,
-                expr: Some(x),
-            } = &e.kind
+            if let ExprKind::NamedArg(__z) = &e.kind
             {
-                if let Some(i) = order.iter().position(|p| *p == name.name) {
-                    exprs[i] = Some((**x).clone());
+                if let Some(x) = __z.expr.as_ref() {
+                    if let Some(i) = order.iter().position(|p| *p == __z.name.name) {
+                        exprs[i] = Some((**x).clone());
+                    }
                 }
             }
         }
         let used = texts.iter().rposition(|t| t.is_some()).map_or(0, |i| i + 1);
         let ident = |name: &str| {
             Expression::new(
-                ExprKind::Ident(crate::ast::expr::HierarchicalIdentifier {
+                ExprKind::Ident(Box::new(crate::ast::expr::HierarchicalIdentifier {
                     root: None,
                     module_scoped: false,
                     path: vec![crate::ast::expr::HierPathSegment {
@@ -420,7 +426,7 @@ impl Simulator {
                     cached_signal_id: crate::ast::cache::SignalCache::new(None),
                     cached_resolved_name: crate::ast::cache::NameCache::new(),
                     bound: crate::ast::binding::Bound::UNSET,
-                }),
+                })),
                 crate::ast::Span::dummy(),
             )
         };
@@ -443,7 +449,7 @@ impl Simulator {
                     let e = match Self::parse_spec_number(body) {
                         Some(n) => {
                             let lit =
-                                Expression::new(ExprKind::Number(n), crate::ast::Span::dummy());
+                                Expression::new(ExprKind::Number(Box::new(n)), crate::ast::Span::dummy());
                             if neg {
                                 Expression::new(
                                     ExprKind::Unary {
@@ -2021,10 +2027,10 @@ impl Simulator {
     /// Bare class constructors need a declared destination type (§8.8).
     pub(super) fn static_new_args(init: &Expression) -> Option<&[Expression]> {
         match &init.kind {
-            ExprKind::Call { func, args }
-                if matches!(&func.kind, ExprKind::Ident(h)
+            ExprKind::Call(bx_call)
+                if matches!(&bx_call.func.kind, ExprKind::Ident(h)
                 if h.path.len() == 1 && h.path[0].name.name == "new") =>
-            {
+            {let (_func, args) = (&bx_call.func, &bx_call.args);
                 Some(args)
             }
             ExprKind::Ident(h) if h.path.len() == 1 && h.path[0].name.name == "new" => Some(&[]),
@@ -2087,14 +2093,14 @@ impl Simulator {
     /// Freeze constructor type arguments while their declaring class is
     /// active. Keep named assignments and type literals intact.
     pub(super) fn freeze_static_type_arg(&self, e: &Expression) -> Expression {
-        if let ExprKind::NamedArg { name, expr } = &e.kind {
+        if let ExprKind::NamedArg(bx_named_arg1) = &e.kind {let (name, expr) = (&bx_named_arg1.name, &bx_named_arg1.expr);
             return Expression::new(
-                ExprKind::NamedArg {
+                ExprKind::NamedArg(Box::new(NamedArgData {
                     name: name.clone(),
                     expr: expr
                         .as_ref()
                         .map(|e| Box::new(self.freeze_static_type_arg(e))),
-                },
+                })),
                 e.span,
             );
         }
@@ -2114,7 +2120,7 @@ impl Simulator {
             return Expression::new(ExprKind::StringLiteral(text.to_string()), span);
         }
         if let Some(number) = Self::parse_spec_number(text.trim_start_matches('-')) {
-            let literal = Expression::new(ExprKind::Number(number), span);
+            let literal = Expression::new(ExprKind::Number(Box::new(number)), span);
             return if text.starts_with('-') {
                 Expression::new(
                     ExprKind::Unary {
@@ -2130,10 +2136,10 @@ impl Simulator {
         let ident = |name: &str| Self::hier_ident_expr(Self::iface_path_segs(name, span), span);
         if let Some((base, sig)) = self.extract_spec_from_string(text) {
             return Expression::new(
-                ExprKind::Specialization {
+                ExprKind::Specialization(Box::new(SpecializationData {
                     base: Box::new(ident(&base)),
                     type_args_text: sig,
-                },
+                })),
                 span,
             );
         }
@@ -2476,7 +2482,8 @@ impl Simulator {
             }
         } else if let Some(t) = self.unpacked_typedef_rep(frag_norm) {
             // §6.22.1: typedefs of the same unpacked array type are one type
-            // argument.
+            // argument; with no design-level typedef spelling the type, the
+            // type's own text (dimensions included) is the key.
             t
         } else if let Some(t) = self.typedef_alias_frag(frag_norm) {
             // §6.18: a typedef stands for its target type.
@@ -3059,11 +3066,17 @@ impl Simulator {
         let literal_only = |e: &Expression| -> bool {
             fn walk(e: &Expression, ok_name: &dyn Fn(&str) -> bool) -> bool {
                 match &e.kind {
-                    ExprKind::Number(NumberLiteral::Integer { .. })
-                    | ExprKind::Number(NumberLiteral::UnbasedUnsized(_)) => true,
-                    ExprKind::Ident(_) | ExprKind::MemberAccess { .. } => {
+                    ExprKind::Number(__n)
+                        if matches!(
+                            &**__n,
+                            NumberLiteral::Integer { .. } | NumberLiteral::UnbasedUnsized(_)
+                        ) => true,
+                    ExprKind::Ident(_) => {
                         spec_operand_name(e).is_some_and(|n| ok_name(&n))
-                    }
+                     },
+            ExprKind::MemberAccess(_bx_member_access) => {
+                        spec_operand_name(e).is_some_and(|n| ok_name(&n))
+                     }
                     ExprKind::Paren(x) | ExprKind::Unary { operand: x, .. } => walk(x, ok_name),
                     ExprKind::Binary { left, right, .. } => {
                         walk(left, ok_name) && walk(right, ok_name)
@@ -3077,9 +3090,9 @@ impl Simulator {
                             && walk(then_expr, ok_name)
                             && walk(else_expr, ok_name)
                     }
-                    ExprKind::SystemCall { name, args }
+                    ExprKind::SystemCall(bx_system_call2)
                         if matches!(
-                            name.as_str(),
+                            bx_system_call2.name.as_str(),
                             "$clog2"
                                 | "$signed"
                                 | "$unsigned"
@@ -3087,7 +3100,7 @@ impl Simulator {
                                 | "$__xz_size_cast"
                                 | "$__xz_named_cast"
                         ) =>
-                    {
+                    {let (name, args) = (&bx_system_call2.name, &bx_system_call2.args);
                         let start = if matches!(name.as_str(), "$__xz_type_cast" | "$__xz_named_cast")
                         {
                             1
@@ -3121,12 +3134,12 @@ impl Simulator {
                             .join("::"),
                     )
                 }
-                ExprKind::MemberAccess { expr, member } => match &expr.kind {
+                ExprKind::MemberAccess(bx_member_access1) => { let (expr, member) = (&bx_member_access1.expr, &bx_member_access1.member); match &expr.kind {
                     ExprKind::Ident(h) if h.root.is_none() && h.path.len() == 1 => {
                         Some(format!("{}::{}", h.path[0].name.name, member.name))
                     }
                     _ => None,
-                },
+                } },
                 _ => None,
             }
         }
@@ -3154,9 +3167,12 @@ impl Simulator {
         let mut ptab: HashMap<String, Value> = HashMap::default();
         fn names_in(e: &Expression, out: &mut Vec<String>) {
             match &e.kind {
-                ExprKind::Ident(_) | ExprKind::MemberAccess { .. } => {
+                ExprKind::Ident(_) => {
                     out.extend(spec_operand_name(e))
-                }
+                 },
+            ExprKind::MemberAccess(_bx_member_access2) => {
+                    out.extend(spec_operand_name(e))
+                 }
                 ExprKind::Paren(x) | ExprKind::Unary { operand: x, .. } => names_in(x, out),
                 ExprKind::Binary { left, right, .. } => {
                     names_in(left, out);
@@ -3171,7 +3187,7 @@ impl Simulator {
                     names_in(then_expr, out);
                     names_in(else_expr, out);
                 }
-                ExprKind::SystemCall { name, args } => {
+                ExprKind::SystemCall(bx_system_call3) => {let (name, args) = (&bx_system_call3.name, &bx_system_call3.args);
                     let start = if matches!(name.as_str(), "$__xz_type_cast" | "$__xz_named_cast") {
                         1
                     } else {
@@ -3237,26 +3253,26 @@ impl Simulator {
     /// `e` with each `$bits(type)` that `spec_bits_of_type` sizes replaced
     /// by its width as a decimal literal.
     fn fold_spec_bits_of_types(&self, e: &Expression, shadowed: &[&str]) -> Expression {
-        if let ExprKind::SystemCall { name, args } = &e.kind
-            && name == "$bits"
-            && args.len() == 1
-            && let Some(w) = self.spec_bits_of_type(&args[0], shadowed)
+        if let ExprKind::SystemCall(bx_system_call4) = &e.kind
+            && bx_system_call4.name.as_str() == "$bits"
+            && bx_system_call4.args.len() == 1
+            && let Some(w) = self.spec_bits_of_type(&bx_system_call4.args[0], shadowed)
         {
             return Expression::new(
-                ExprKind::Number(NumberLiteral::Integer {
+                ExprKind::Number(Box::new(NumberLiteral::Integer {
                     size: None,
                     signed: true,
                     base: NumberBase::Decimal,
                     value: w.to_string(),
                     cached_val: crate::ast::cache::LiteralCache::new(None),
-                }),
+                })),
                 e.span,
             );
         }
         let mut out = e.clone();
         match &mut out.kind {
-            ExprKind::SystemCall { args, .. } => {
-                for a in args.iter_mut() {
+            ExprKind::SystemCall(bx_system_call5) => {
+                for a in bx_system_call5.args.iter_mut() {
                     *a = self.fold_spec_bits_of_types(a, shadowed);
                 }
             }
@@ -3298,7 +3314,9 @@ impl Simulator {
         fn operands(sim: &Simulator, e: &Expression, named: &mut bool) -> bool {
             use crate::ast::types::{DataType, IntegerAtomType};
             match &e.kind {
-                ExprKind::Number(crate::ast::expr::NumberLiteral::Integer { .. }) => true,
+                ExprKind::Number(__n)
+                    if matches!(&**__n, crate::ast::expr::NumberLiteral::Integer { .. }) =>
+                    true,
                 ExprKind::Paren(x) | ExprKind::Unary { operand: x, .. } => operands(sim, x, named),
                 ExprKind::Binary { left, right, .. } => {
                     operands(sim, left, named) && operands(sim, right, named)
@@ -3312,14 +3330,14 @@ impl Simulator {
                         && operands(sim, then_expr, named)
                         && operands(sim, else_expr, named)
                 }
-                ExprKind::SystemCall { name, args }
-                    if matches!(name.as_str(), "$clog2" | "$signed" | "$unsigned") =>
+                ExprKind::SystemCall(bx_system_call6)
+                    if matches!(bx_system_call6.name.as_str(), "$clog2" | "$signed" | "$unsigned") =>
                 {
-                    args.iter().all(|a| operands(sim, a, named))
+                    bx_system_call6.args.iter().all(|a| operands(sim, a, named))
                 }
                 // §20.6.2: `$bits` of a named type is a constant.
-                ExprKind::SystemCall { name, args } if name == "$bits" && args.len() == 1 => {
-                    let ok = sim.spec_bits_of_type(&args[0], &[]).is_some();
+                ExprKind::SystemCall(bx_system_call7) if bx_system_call7.name.as_str() == "$bits" && bx_system_call7.args.len() == 1 => {
+                    let ok = sim.spec_bits_of_type(&bx_system_call7.args[0], &[]).is_some();
                     *named |= ok;
                     ok
                 }
@@ -3377,14 +3395,14 @@ impl Simulator {
         fn eval(sim: &Simulator, e: &Expression, real: &mut bool) -> Option<f64> {
             use crate::ast::expr::{BinaryOp, NumberLiteral, UnaryOp};
             match &e.kind {
-                ExprKind::Number(NumberLiteral::Integer { .. }) => {
+                ExprKind::Number(__n) if matches!(&**__n, NumberLiteral::Integer { .. }) => {
                     super::elaborate::const_eval_i64_with_params(e, None).map(|n| n as f64)
                 }
-                ExprKind::Number(NumberLiteral::Real(r)) => {
+                ExprKind::Number(__n) if let NumberLiteral::Real(r) = &**__n => {
                     *real = true;
                     Some(*r)
                 }
-                ExprKind::Number(NumberLiteral::Time(secs)) => {
+                ExprKind::Number(__n) if let NumberLiteral::Time(secs) = &**__n => {
                     *real = true;
                     let (unit_exp, prec_exp) = sim.current_timescale_exp();
                     Some(super::elaborate::time_literal_in_units(*secs, unit_exp, prec_exp))
@@ -3464,7 +3482,7 @@ impl Simulator {
                 | ExprKind::Unary { .. }
                 | ExprKind::Paren(_)
                 | ExprKind::Conditional { .. }
-                | ExprKind::SystemCall { .. }
+                | ExprKind::SystemCall(_)
         ) {
             return None;
         }
@@ -3643,11 +3661,107 @@ impl Simulator {
         if !integral {
             return None;
         }
+        // A `$bits(type)` default (`int W = $bits(pkg::byte_t)`): the
+        // operand is a type, not a value the fold below can bind, so it
+        // fell through to the parameter's own name in the signature
+        // (`C#(W)`), splitting the default specialization's statics from
+        // `C#(8)`'s and reading the ancestor's default width. Size the
+        // named type from the typedef tables, with the earlier
+        // parameters bound for a dimension that names one.
+        if let ExprKind::SystemCall(call) = &init.kind
+            && call.name == "$bits"
+            && let Some(arg) = call.args.first()
+        {
+            let width = match &arg.kind {
+                ExprKind::TypeLiteral(dt) => {
+                    let mut ptab: HashMap<String, Value> = HashMap::default();
+                    for (j, p) in earlier.iter().enumerate() {
+                        if let Some(n) = self.spec_number_i64(bound[j].trim()) {
+                            ptab.insert(p.clone(), Value::from_u64(n as u64, 64));
+                        }
+                    }
+                    let env = super::elaborate::ParamEnv::Overlay {
+                        base: &self.module.parameters,
+                        top: &ptab,
+                    };
+                    super::elaborate::resolve_type_width_env(
+                        dt,
+                        Some(&env),
+                        Some(&self.module.typedefs),
+                    )
+                }
+                ExprKind::Ident(h) if h.path.iter().all(|s| s.selects.is_empty()) => {
+                    let joined = h
+                        .path
+                        .iter()
+                        .map(|s| s.name.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join("::");
+                    self.bits_of_named_type(&joined, earlier, bound)
+                }
+                // `pkg::byte_t` also parses as a member-access chain.
+                ExprKind::MemberAccess { .. } => {
+                    let mut links: Vec<&str> = Vec::new();
+                    let mut cur = arg;
+                    while let ExprKind::MemberAccess(access) = &cur.kind {
+                        links.push(access.member.name.as_str());
+                        cur = &access.expr;
+                    }
+                    match &cur.kind {
+                        ExprKind::Ident(h)
+                            if h.path.len() == 1 && h.path[0].selects.is_empty() =>
+                        {
+                            links.push(h.path[0].name.name.as_str());
+                            links.reverse();
+                            self.bits_of_named_type(&links.join("::"), earlier, bound)
+                        }
+                        _ => 0,
+                    }
+                }
+                _ => 0,
+            };
+            if width > 0 {
+                return Some(width.to_string());
+            }
+        }
         let mut ptab: HashMap<String, Value> = HashMap::default();
         if !self.bind_default_operands(init, earlier, bound, &mut ptab) {
             return None;
         }
         super::elaborate::const_eval_i64_with_params(init, Some(&ptab)).map(|n| n.to_string())
+    }
+
+    /// `$bits(<named type>)` for `param_default_fragment`: the typedef
+    /// tables' width for the joined scoped name, or an earlier type
+    /// parameter's bound fragment. 0 when neither names a sized type.
+    fn bits_of_named_type(&self, joined: &str, earlier: &[String], bound: &[String]) -> u32 {
+        // An earlier type parameter bound to a type fragment
+        // (`type T = logic [7:0], int W = $bits(T)`).
+        if !joined.contains("::")
+            && let Some(j) = earlier.iter().position(|p| p == joined)
+        {
+            let frag = bound[j].trim();
+            if let Some(n) = self.spec_number_i64(frag) {
+                return n.max(0) as u32;
+            }
+            if let Some(&w) = self.module.typedefs.get(frag) {
+                return w;
+            }
+        }
+        self.module
+            .typedefs
+            .get(joined)
+            .copied()
+            .or_else(|| {
+                self.module.typedef_types.get(joined).map(|dt| {
+                    super::elaborate::resolve_type_width(
+                        dt,
+                        Some(&self.module.parameters),
+                        Some(&self.module.typedefs),
+                    )
+                })
+            })
+            .unwrap_or(0)
     }
 
     /// The operands of a parameter default `e` for constant folding, keyed as
@@ -3681,9 +3795,9 @@ impl Simulator {
                     && self.bind_default_operands(then_expr, earlier, bound, ptab)
                     && self.bind_default_operands(else_expr, earlier, bound, ptab)
             }
-            ExprKind::SystemCall { name, args }
+            ExprKind::SystemCall(bx_system_call8)
                 if matches!(
-                    name.as_str(),
+                    bx_system_call8.name.as_str(),
                     "$clog2"
                         | "$signed"
                         | "$unsigned"
@@ -3691,7 +3805,7 @@ impl Simulator {
                         | "$__xz_size_cast"
                         | "$__xz_named_cast"
                 ) =>
-            {
+            {let (name, args) = (&bx_system_call8.name, &bx_system_call8.args);
                 let start = if matches!(name.as_str(), "$__xz_type_cast" | "$__xz_named_cast") {
                     1
                 } else {
@@ -3730,7 +3844,7 @@ impl Simulator {
                 }
             }
             // `pkg::P` in a type's argument list parses as a member access.
-            ExprKind::MemberAccess { expr, member } => match &expr.kind {
+            ExprKind::MemberAccess(bx_member_access3) => { let (expr, member) = (&bx_member_access3.expr, &bx_member_access3.member); match &expr.kind {
                 ExprKind::Ident(h) if h.path.len() == 1 && h.path[0].selects.is_empty() => {
                     let key = format!("{}::{}", h.path[0].name.name, member.name);
                     match self.module.parameters.get(&key) {
@@ -3742,7 +3856,7 @@ impl Simulator {
                     }
                 }
                 _ => false,
-            },
+            } },
             _ => false,
         }
     }
@@ -4153,6 +4267,31 @@ impl Simulator {
                         .or(self.current_spec.as_ref())
                         .cloned()
                         .or_else(|| self.derive_static_spec(start_class, &cname));
+                    // An active specialization of an UNRELATED class (a
+                    // bare `wc::cnt` read inside `other#(9)`) does not bind
+                    // this access: the bare scope names `cname`'s default
+                    // specialization, the cell `wc#()::cnt` uses. Keying
+                    // it unspecialized split the storage. The caller's own
+                    // specialization still wins when the lexical context
+                    // is `cname` or a subclass of it (the §13.5 case
+                    // below), as does an explicit override.
+                    let active_spec = match active_spec {
+                        Some((b, s))
+                            if spec_override.is_none()
+                                && b != cname
+                                && self.class_is_parameterized(&cname)
+                                && !self.class_extends(&self.spec_entry_cow(&b, &s), &cname)
+                                && !self
+                                    .class_context_stack
+                                    .last()
+                                    .and_then(|c| c.as_deref())
+                                    .is_some_and(|ctx| self.class_is_a(ctx, &cname)) =>
+                        {
+                            self.derive_static_spec(start_class, &cname)
+                                .or(Some((b, s)))
+                        }
+                        other => other,
+                    };
                     // §8.25 / §13.5: the actuals of `D#(X)::m(cb)` are
                     // evaluated in the caller's scope, but the callee's
                     // specialization is already active. A static of the
@@ -4435,8 +4574,21 @@ impl Simulator {
         receiver: &str,
         ancestor: &str,
     ) -> Option<(String, String)> {
-        let mut carried: std::collections::HashMap<String, String> =
-            std::collections::HashMap::new();
+        self.static_receiver_spec_seeded(receiver, ancestor, std::collections::HashMap::new())
+    }
+
+    /// `static_receiver_spec` with the receiver's own parameter bindings
+    /// already carried — a bare scope on a parameterized receiver
+    /// (`D::cnt` where `D #(int W = 8) extends C #(W)`) binds the
+    /// receiver's DEFAULT specialization, so its defaults seed the walk
+    /// instead of leaking the parameter names into the ancestor signature.
+    pub(super) fn static_receiver_spec_seeded(
+        &self,
+        receiver: &str,
+        ancestor: &str,
+        seed: std::collections::HashMap<String, String>,
+    ) -> Option<(String, String)> {
+        let mut carried: std::collections::HashMap<String, String> = seed;
         let mut cur: Option<&str> = Some(receiver);
         let mut level = 0;
         while let Some(cn) = cur {
@@ -4580,13 +4732,217 @@ impl Simulator {
         start_class: &str,
         cname: &str,
     ) -> Option<(String, String)> {
-        if self.class_is_parameterized(start_class) || !self.class_is_parameterized(cname) {
+        if !self.class_is_parameterized(cname) {
             return None;
+        }
+        if self.class_is_parameterized(start_class) {
+            // A bare scope on the parameterized class itself (`db::exists`)
+            // binds its default specialization — the same storage
+            // `db#()::exists` and `db#(int)::exists` (the default spelled
+            // out) use, never a separate unspecialized cell. A bare scope
+            // on a parameterized SUBCLASS binds that subclass's default
+            // specialization, mapped through its extends clause.
+            if self.class_origin(start_class) == cname {
+                return self
+                    .default_spec_sig(cname)
+                    .map(|sig| (cname.to_string(), sig));
+            }
+            if !self.class_extends(start_class, cname) {
+                return None;
+            }
+            let seed = self.default_param_bindings(start_class)?;
+            return self.static_receiver_spec_seeded(start_class, cname, seed);
         }
         if !self.class_extends(start_class, cname) {
             return None;
         }
         self.static_receiver_spec(start_class, cname)
+    }
+
+    /// The specialization signature of `class`'s DEFAULT specialization
+    /// (every parameter at its declared default, exactly what
+    /// `class#()::member` canonicalizes to), or `None` when the class is
+    /// not parameterized or some parameter has no default — then no
+    /// default specialization exists for a bare scope to bind.
+    pub(super) fn default_spec_sig(&self, class: &str) -> Option<String> {
+        let bindings = self.default_param_bindings(class)?;
+        let _ = bindings;
+        Some(self.canonicalize_spec_sig(class, ""))
+    }
+
+    /// Each header parameter of `class` bound to its declared default
+    /// fragment, in declaration order; `None` when the class is not
+    /// parameterized or a parameter has no default.
+    pub(super) fn default_param_bindings(
+        &self,
+        class: &str,
+    ) -> Option<std::collections::HashMap<String, String>> {
+        if let Some(cached) = self
+            .spec_sig_cache
+            .borrow()
+            .default_bindings
+            .get(class)
+            .cloned()
+        {
+            return cached;
+        }
+        let result = self.default_param_bindings_uncached(class);
+        self.spec_sig_cache
+            .borrow_mut()
+            .default_bindings
+            .insert(class.to_string(), result.clone());
+        result
+    }
+
+    fn default_param_bindings_uncached(
+        &self,
+        class: &str,
+    ) -> Option<std::collections::HashMap<String, String>> {
+        let cd = self.module.classes.get(class)?;
+        let order: &[String] = if cd.param_order.is_empty() {
+            &cd.type_param_names
+        } else {
+            &cd.param_order
+        };
+        if order.is_empty() {
+            return None;
+        }
+        let mut bound: Vec<String> = Vec::with_capacity(order.len());
+        let mut out: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        for (i, pname) in order.iter().enumerate() {
+            let has_default = cd.type_param_defaults.iter().any(|(n, _)| n == pname)
+                || cd
+                    .param_defaults
+                    .iter()
+                    .any(|(n, init)| n == pname && init.is_some());
+            if !has_default {
+                return None;
+            }
+            // A default that cannot be reduced to a fragment here keeps
+            // its spelled form (earlier parameters substituted), which
+            // canonicalization resolves the same way the explicit
+            // spelling does. The parameter's own NAME is never a
+            // fragment: it keyed the default specialization as `C#(W)`,
+            // a cell no explicit specialization shares.
+            let frag = self.param_default_fragment(cd, i, &bound).unwrap_or_else(|| {
+                let spelled = cd
+                    .param_defaults
+                    .iter()
+                    .find(|(n, _)| n == pname)
+                    .and_then(|(_, init)| init.as_ref())
+                    .and_then(|init| self.expr_to_spec_fragment(init));
+                match spelled {
+                    Some(mut text) => {
+                        for (j, p) in order[..i.min(bound.len())].iter().enumerate() {
+                            text = Self::replace_ident_token(&text, p, bound[j].trim());
+                        }
+                        text
+                    }
+                    None => pname.clone(),
+                }
+            });
+            bound.push(frag.clone());
+            out.insert(pname.clone(), frag);
+        }
+        Some(out)
+    }
+
+    /// Whether the active specialization is one of `class` or of a
+    /// subclass of it — the accesses whose statics key by that
+    /// specialization rather than by a bare scope's default.
+    /// Whether the lexically enclosing class is `class` or a subclass of
+    /// it — inside its own declaration a bare scope (or an unqualified
+    /// static) is the CURRENT specialization (§8.25.1), even while a
+    /// callee specialization is active for argument evaluation (§13.5:
+    /// `registry#(cb_t)::add(cb)` inside `seq#(real)` reads
+    /// `seq#(real)`'s `cb`, not the default specialization's).
+    pub(super) fn lexical_context_is_a(&self, class: &str) -> bool {
+        self.class_context_stack
+            .last()
+            .and_then(|c| c.as_deref())
+            .is_some_and(|ctx| self.class_is_a(ctx, class))
+    }
+
+    pub(super) fn current_spec_relates_to(&self, class: &str) -> bool {
+        self.current_spec.as_ref().is_some_and(|(b, s)| {
+            b == class || self.class_extends(&self.spec_entry_cow(b, s), class)
+        })
+    }
+
+    /// Run the per-specialization static initializers for the
+    /// specialization a bare `class::member` access binds: the active one
+    /// when it relates to `class`, else `class`'s default specialization.
+    /// Without this, a first bare access (`db::q.size()`) read a
+    /// collection store that was never created while `db#(int)::q` held
+    /// the initializer's contents.
+    pub(super) fn ensure_bare_scope_statics(&mut self, class: &str) {
+        if self.lexical_context_is_a(class) {
+            // The current specialization's statics, which may be the
+            // caller's on the scope stack while a callee spec is active.
+            let spec = self
+                .current_spec
+                .clone()
+                .filter(|(b, s)| {
+                    b == class || self.class_extends(&self.spec_entry_cow(b, s), class)
+                })
+                .or_else(|| {
+                    self.spec_scope_stack
+                        .iter()
+                        .rev()
+                        .find(|(b, s)| {
+                            b == class
+                                || self.class_extends(&self.spec_entry_cow(b, s), class)
+                        })
+                        .cloned()
+                });
+            if let Some((b, s)) = spec {
+                self.ensure_spec_statics(&b, &s);
+            }
+            return;
+        }
+        if let Some((b, s)) = self.current_spec.clone()
+            && (b == class || self.class_extends(&self.spec_entry_cow(&b, &s), class))
+        {
+            self.ensure_spec_statics(&b, &s);
+            return;
+        }
+        if let Some(sig) = self.default_spec_sig(class) {
+            self.ensure_spec_statics(class, &sig);
+        }
+    }
+
+    /// Bind the default specialization of `class` as the active one for a
+    /// bare-scope access (`db::exists(...)`, `db::cnt`) when no relating
+    /// specialization is active, so the access shares storage with
+    /// `db#()::`/`db#(int)::` and a static method body sees the default
+    /// type/value parameters. Returns the saved specialization to pass to
+    /// `restore_bare_scope_spec`, or `None` when nothing was bound (a
+    /// relating specialization is active — inside `C#(32)`, `C::member`
+    /// is the current specialization, §8.25.1 — or the class has no
+    /// default specialization).
+    pub(super) fn bind_bare_scope_spec(
+        &mut self,
+        class: &str,
+    ) -> Option<Option<(String, String)>> {
+        if self.current_spec_relates_to(class) || self.lexical_context_is_a(class) {
+            return None;
+        }
+        let sig = self.default_spec_sig(class)?;
+        self.ensure_spec_statics(class, &sig);
+        let saved = self.current_spec.replace((class.to_string(), sig));
+        if let Some(cs) = &saved {
+            self.spec_scope_stack.push(cs.clone());
+        }
+        Some(saved)
+    }
+
+    pub(super) fn restore_bare_scope_spec(&mut self, saved: Option<Option<(String, String)>>) {
+        if let Some(saved) = saved {
+            if saved.is_some() {
+                self.spec_scope_stack.pop();
+            }
+            self.current_spec = saved;
+        }
     }
 
     /// Resolve a CLASS-SCOPED constant `ClassName::member` — an enum literal
@@ -4605,6 +4961,171 @@ impl Simulator {
     /// is the CLASS-SCOPED half of `class_scoped_const`, split out so a BARE
     /// reference inside a class body can consult its own scope before the
     /// flat design-wide map (§6.19).
+    /// Whether a type declares an anonymous enum (§6.19), directly or
+    /// inside a struct member's type.
+    pub(super) fn dt_has_anon_enum(dt: &DataType) -> bool {
+        match dt {
+            DataType::Enum(_) => true,
+            DataType::Struct(su) => su.members.iter().any(|m| Self::dt_has_anon_enum(&m.data_type)),
+            _ => false,
+        }
+    }
+
+    /// §6.19/§8.25: the constant scope an anonymous enum declared in
+    /// class `cd` is evaluated in — the design table overlaid with the
+    /// class chain's value-parameter defaults and body
+    /// `parameter`/`localparam` values (ancestors first). Evaluating
+    /// against the design table alone collapsed a base sized by a class
+    /// parameter (`enum logic [W-1:0] {LOW = K, HIGH}` in
+    /// `class cfg #(int W = 8); localparam int K = 5;`) to 1 bit and
+    /// seeded `LOW` from an unbound `K` as 0, so `HIGH` read 1 not 6.
+    /// This is the default specialization's scope; a non-default
+    /// specialization's member VALUES that depend on its arguments are
+    /// resolved through the instance paths, not this table.
+    pub(super) fn class_enum_const_scope_in<'a>(
+        module: &'a crate::compiler::elaborate::ElaboratedModule,
+        cd: &crate::compiler::elaborate::ElaboratedClass,
+    ) -> std::borrow::Cow<'a, HashMap<String, Value>> {
+        let mut chain: Vec<&crate::compiler::elaborate::ElaboratedClass> = Vec::new();
+        let mut cur: Option<&crate::compiler::elaborate::ElaboratedClass> = Some(cd);
+        let mut seen: HashSet<&str> = HashSet::default();
+        while let Some(c) = cur {
+            if !seen.insert(c.name.as_str()) || chain.len() >= 64 {
+                break;
+            }
+            chain.push(c);
+            cur = c.extends.as_deref().and_then(|e| module.classes.get(e).map(|a| a.as_ref()));
+        }
+        if let Some(enc) = cd.enclosing.as_deref().and_then(|e| module.classes.get(e)) {
+            if !seen.contains(enc.name.as_str()) {
+                chain.push(enc.as_ref());
+            }
+        }
+        if chain.iter().all(|c| c.param_defaults.is_empty()) {
+            return std::borrow::Cow::Borrowed(&module.parameters);
+        }
+        let mut scope = module.parameters.clone();
+        for c in chain.iter().rev() {
+            for (name, init) in &c.param_defaults {
+                if let Some(init) = init {
+                    let v = super::elaborate::eval_const_expr_val_env(init, &scope);
+                    // A default that cannot fold here (a type-parameter
+                    // `$bits(T)`, an unbound name) must not clobber a
+                    // value the design table already resolved.
+                    if v.has_xz() && scope.get(name).is_some_and(|old| !old.has_xz()) {
+                        continue;
+                    }
+                    scope.insert(name.clone(), v);
+                }
+            }
+        }
+        std::borrow::Cow::Owned(scope)
+    }
+
+    pub(super) fn class_enum_const_scope<'a>(
+        &'a self,
+        cd: &crate::compiler::elaborate::ElaboratedClass,
+    ) -> std::borrow::Cow<'a, HashMap<String, Value>> {
+        Self::class_enum_const_scope_in(&self.module, cd)
+    }
+
+    /// Owned form of [`Self::class_enum_const_scope`] for callers that
+    /// must mutate another `module` field (domain registration) while
+    /// the scope is live: `None` when the scope IS the design table
+    /// (no class-chain parameters), so the caller borrows
+    /// `module.parameters` directly instead of deep-cloning the whole
+    /// table on every `randomize()` via `Cow::into_owned`.
+    pub(super) fn class_enum_const_scope_owned(
+        &self,
+        cd: &crate::compiler::elaborate::ElaboratedClass,
+    ) -> Option<HashMap<String, Value>> {
+        Self::class_enum_const_scope_owned_in(&self.module, cd)
+    }
+
+    pub(super) fn class_enum_const_scope_owned_in(
+        module: &crate::compiler::elaborate::ElaboratedModule,
+        cd: &crate::compiler::elaborate::ElaboratedClass,
+    ) -> Option<HashMap<String, Value>> {
+        match Self::class_enum_const_scope_in(module, cd) {
+            std::borrow::Cow::Borrowed(_) => None,
+            std::borrow::Cow::Owned(scope) => Some(scope),
+        }
+    }
+
+    /// §6.19/§8.23: members of every anonymous enum `cd` declares as a
+    /// property type, a parameter/localparam type, or inside a
+    /// `typedef struct` member — all class-scope constants. Scanning
+    /// only `property_types` missed the parameter form
+    /// (`localparam enum {LA, LB} LP`) and the typedef-struct form, so
+    /// those members fell back to the flat design-wide bare table,
+    /// where another class's same-named member silently won.
+    pub(super) fn property_enum_members(
+        &self,
+        cd: &crate::compiler::elaborate::ElaboratedClass,
+    ) -> Vec<(String, Value)> {
+        fn collect(
+            sim: &Simulator,
+            dt: &DataType,
+            scope: &HashMap<String, Value>,
+            out: &mut Vec<(String, Value)>,
+        ) {
+            match dt {
+                DataType::Enum(et) => {
+                    let w = super::elaborate::resolve_type_width(
+                        dt,
+                        Some(scope),
+                        Some(&sim.module.typedefs),
+                    )
+                    .max(1);
+                    let signed =
+                        super::elaborate::is_type_signed_resolved(dt, &sim.module.typedef_types);
+                    out.extend(
+                        super::elaborate::enum_members_values(et, w, signed, scope)
+                            .into_iter()
+                            .map(|(n, _, v)| (n, v)),
+                    );
+                }
+                DataType::Struct(su) => {
+                    for m in &su.members {
+                        collect(sim, &m.data_type, scope, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let dts: Vec<&DataType> = cd
+            .property_types
+            .values()
+            .chain(cd.param_types.values())
+            .chain(
+                cd.typedef_targets
+                    .values()
+                    .filter(|dt| matches!(dt, DataType::Struct(_))),
+            )
+            .filter(|dt| Self::dt_has_anon_enum(dt))
+            .collect();
+        if dts.is_empty() {
+            return Vec::new();
+        }
+        let scope = self.class_enum_const_scope(cd);
+        let mut out = Vec::new();
+        for dt in dts {
+            collect(self, dt, &scope, &mut out);
+        }
+        out
+    }
+
+    fn property_enum_member(
+        &self,
+        cd: &crate::compiler::elaborate::ElaboratedClass,
+        member: &str,
+    ) -> Option<Value> {
+        self.property_enum_members(cd)
+            .into_iter()
+            .find(|(n, _)| n == member)
+            .map(|(_, v)| v)
+    }
+
     pub(super) fn class_enum_member(&self, start_class: &str, member: &str) -> Option<Value> {
         let mut cur: Option<&str> = Some(start_class);
         let mut seen: HashSet<String> = HashSet::default();
@@ -4653,6 +5174,9 @@ impl Simulator {
                     }
                 }
             }
+            if let Some(v) = self.property_enum_member(cd, member) {
+                return Some(v);
+            }
             cur = cd.extends.as_deref();
         }
         None
@@ -4686,14 +5210,13 @@ impl Simulator {
     /// returned 0. Consulting the package's own member list fixes both.
     pub(super) fn package_enum_member(&self, pkg: &str, member: &str) -> Option<Value> {
         let (val, width) = *self.module.package_enum_members.get(pkg)?.get(member)?;
-        // §6.19 wide base: the table stores u64; elaboration parks the full
-        // Value under the qualified spelling in `parameters` for these.
-        if width > 64 {
-            if let Some(v) = self.module.parameters.get(&format!("{}::{}", pkg, member)) {
-                return Some(v.clone());
-            }
-        }
-        Some(Value::from_u64(val, width.max(1)))
+        // §6.19: the table stores u64 and no sign; elaboration parks the
+        // typed Value under the qualified spelling in `parameters`.
+        let typed = self.module.parameters.get(&format!("{}::{}", pkg, member));
+        Some(match typed {
+            Some(v) if width > 64 || v.width == width => v.clone(),
+            _ => Value::from_u64(val, width.max(1)),
+        })
     }
 
     pub(super) fn class_scoped_const(&mut self, start_class: &str, member: &str) -> Option<Value> {
@@ -4788,21 +5311,27 @@ impl Simulator {
                         super::elaborate::is_type_signed_resolved(dt, &self.module.typedef_types);
                     return Some(v);
                 }
+                // §6.19/§8.25: a class-local typedef enum may size/seed
+                // from the class's own parameters/localparams.
+                let scope = self.class_enum_const_scope(cd);
                 let w = super::elaborate::resolve_type_width(
                     dt,
-                    Some(&self.module.parameters),
+                    Some(&scope),
                     Some(&self.module.typedefs),
                 )
                 .max(1);
                 let signed =
                     super::elaborate::is_type_signed_resolved(dt, &self.module.typedef_types);
                 if let Some((_, _, v)) =
-                    super::elaborate::enum_members_values(et, w, signed, &self.module.parameters)
+                    super::elaborate::enum_members_values(et, w, signed, &scope)
                         .into_iter()
                         .find(|(n, _, _)| n == member)
                 {
                     return Some(v);
                 }
+            }
+            if let Some(v) = self.property_enum_member(cd, member) {
+                return Some(v);
             }
             cur = cd.extends.as_deref();
         }
@@ -4830,7 +5359,7 @@ impl Simulator {
         if !self.class_member_names().constant_arrays.contains(leaf) {
             // Qualified package arrays also use this path inside methods.
             // Ordinary literals, ranges, and bare scalar names return here.
-            let ExprKind::MemberAccess { .. } = &expr.kind else {
+            let ExprKind::MemberAccess(_bx_member_access4) = &expr.kind else {
                 return None;
             };
         }
@@ -5084,6 +5613,16 @@ impl Simulator {
         if let Some(v) = self.object_class_constant(start_class, prop) {
             return Some(v);
         }
+        // A bare-scope read (`db::cnt`) binds the default specialization
+        // (see `bind_bare_scope_spec`): same cell as `db#()::cnt`, with
+        // its initializers run.
+        let saved = self.bind_bare_scope_spec(start_class);
+        let v = self.class_static_get_inner(start_class, prop);
+        self.restore_bare_scope_spec(saved);
+        v
+    }
+
+    fn class_static_get_inner(&mut self, start_class: &str, prop: &str) -> Option<Value> {
         let key = self.static_prop_key(start_class, prop)?;
         if !self.class_statics.contains_key(&key) {
             // Key head is `DeclClass` or `DeclClass#spec`; strip the spec
@@ -5344,7 +5883,7 @@ impl Simulator {
                     &rvalue.kind,
                     ExprKind::Null
                         | ExprKind::Ident(_)
-                        | ExprKind::MemberAccess { .. }
+                        | ExprKind::MemberAccess(_)
                         | ExprKind::Index { .. }
                 ) {
                     return false;
@@ -5689,6 +6228,12 @@ pub(super) struct SpecSigCache {
     no_ctx: HashMap<String, HashMap<String, String>>,
     last_in_ctx: Option<(SpecSigCtxKey, HashMap<String, HashMap<String, String>>)>,
     in_ctx: HashMap<SpecSigCtxKey, HashMap<String, HashMap<String, String>>>,
+    /// `default_param_bindings` per class: a pure function of the class
+    /// declaration, rebuilt on every bare-scope access before this cache
+    /// (a HashMap and a signature per static read of a parameterized
+    /// class).
+    default_bindings:
+        HashMap<String, Option<std::collections::HashMap<String, String>>>,
 }
 
 impl SpecSigCache {
@@ -6136,7 +6681,7 @@ impl<'a> ConstSpecExprParser<'a> {
 
         if b0.is_ascii_digit() || b0 == b'\'' {
             let num = self.parse_number()?;
-            return Ok(Expression::new(ExprKind::Number(num), span));
+            return Ok(Expression::new(ExprKind::Number(Box::new(num)), span));
         }
 
         if Self::is_ident_start(b0) {
@@ -6162,7 +6707,7 @@ impl<'a> ConstSpecExprParser<'a> {
                 }
             }
             let ident_expr = Expression::new(
-                ExprKind::Ident(crate::ast::expr::HierarchicalIdentifier {
+                ExprKind::Ident(Box::new(crate::ast::expr::HierarchicalIdentifier {
                     root: None,
                     module_scoped: false,
                     path,
@@ -6170,7 +6715,7 @@ impl<'a> ConstSpecExprParser<'a> {
                     cached_signal_id: crate::ast::cache::SignalCache::new(None),
                     cached_resolved_name: crate::ast::cache::NameCache::new(),
                     bound: crate::ast::binding::Bound::UNSET,
-                }),
+                })),
                 span,
             );
             self.skip_ws_and_comments()?;
@@ -6178,10 +6723,10 @@ impl<'a> ConstSpecExprParser<'a> {
                 self.pos += 1;
                 let mem = self.parse_ident()?;
                 return Ok(Expression::new(
-                    ExprKind::MemberAccess {
+                    ExprKind::MemberAccess(Box::new(MemberAccessData {
                         expr: Box::new(ident_expr),
                         member: crate::ast::Identifier { name: mem, span },
-                    },
+                    })),
                     span,
                 ));
             }

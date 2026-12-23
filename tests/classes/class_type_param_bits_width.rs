@@ -960,3 +960,34 @@ fn class_type_param_bits_type_argument_scope() {
         expected
     );
 }
+
+/// §6.22.1, §8.25, §13.5: arguments that name one type in different ways (a
+/// typedef, a class typedef, the vector itself) select one specialization, whose
+/// objects share what is worked out for a formal, whichever is called first.
+#[test]
+fn class_type_param_bits_shared_specialization() {
+    let expected = [
+        "T|a 511 000 9 1022 511",
+        "T|b 511 000 9 1022 511",
+        "T|c 511 000 9 1022 511",
+        "T|d 511 000 9 1022 511",
+        "T|e -1 000 9 -2 -1",
+        "T|f -1 000 9 -2 -1",
+        "T|g 511 000 9 1022 511",
+        "T|h 511 000 9 1022 511",
+        "T|a 510 1c0 9 1021 511",
+        "T|b 510 1c0 9 1021 511",
+        "T|c 510 1c0 9 1021 511",
+        "T|d 510 1c0 9 1021 511",
+        "T|e -2 1c0 9 -3 -1",
+        "T|f -2 1c0 9 -3 -1",
+        "T|g 510 1c0 9 1021 511",
+        "T|h 510 1c0 9 1021 511",
+    ];
+    assert_eq!(
+        t_lines(include_str!(
+            "class_type_param_bits_shared_specialization.sv"
+        )),
+        expected
+    );
+}

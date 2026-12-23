@@ -11,18 +11,651 @@ use crate::{log_eprintln as eprintln, log_println as println};
 /// (`Vec<Value>`) would exhaust memory orders of magnitude sooner — so this
 /// cast is lossless. The `debug_assert!` catches a hypothetical future overflow
 /// in debug builds rather than silently truncating.
-fn signal_id_u32(id: usize) -> u32 {
+pub(super) fn signal_id_u32(id: usize) -> u32 {
     debug_assert!(id <= u32::MAX as usize, "signal id {id} exceeds u32");
     id as u32
 }
 
 impl Simulator {
+    /// One algorithm, statically specialized at the diagnostic boundary before
+    /// writer-map construction. No COUNT=false hook or key callback touches TLS.
+    fn order_comb_entries<const COUNT: bool>(
+        &mut self,
+        mut entries: Vec<CombEntry>,
+        num_signals: usize,
+    ) -> Vec<CombEntry> {
+        let n = entries.len();
+        // writers_by_sig was previously `Vec<Vec<usize>>` sized to
+        // num_signals — a HashMap is cheaper here because at most
+        // a few percent of signal_ids are ever written by a comb
+        // entry (most are pure inputs / clock / RAM cells).
+        // 36 M × 24 B Vec<usize> headers = 864 MB transient on c910;
+        // HashMap drops to a few hundred MB at most.
+        use super::comb_dependencies::metrics::{Key, Profile, Usage, WriterMap, add};
+        let _construction_profile = Profile::<COUNT>::start(n);
+        let mut writers_by_sig: WriterMap<COUNT> = HashMap::default();
+        for (idx, entry) in entries.iter().enumerate() {
+            for &sig_id in &entry.cold.write_signal_ids {
+                let sig_id = sig_id as usize;
+                if sig_id < num_signals {
+                    writers_by_sig.entry(Key(sig_id)).or_default().push(idx);
+                }
+            }
+        }
+        // §20.14 (#1839): retain per-net combinational writer counts for
+        // `$countdrivers` before `writers_by_sig` is dropped.
+        self.comb_writer_counts = writers_by_sig
+            .iter()
+            .map(|(sid, ws)| (sid.0, ws.len() as u32))
+            .collect();
+        Profile::<COUNT>::writers_built();
+        if Profile::<COUNT>::enabled() {
+            Profile::<COUNT>::census(Usage::map(&self.comb_writer_counts));
+            let inputs = entries.iter().fold(Usage::default(), |u, e| {
+                u.plus(Usage::vector(&e.cold.read_signal_ids))
+                    .plus(Usage::vector(&e.cold.write_signal_ids))
+                    .plus(Usage::vector(&e.cold.read_sig_ranges))
+            });
+            Profile::<COUNT>::inputs(inputs);
+            Profile::<COUNT>::storage(0, Usage::default());
+        }
+        // Build forward graph: for each entry B, predecessors = writers of its read signals.
+        // Store successors as a compact CSR adjacency list. The previous
+        // `Vec<Vec<usize>>` paid a Vec header for every comb entry and
+        // produced many small allocations on large flattened designs.
+        // Historical compatibility limit only. Legal disjoint bit drivers
+        // can share one SID. The precise path never applies this cap;
+        // legacy omission/conservative cycles have no finite-budget guarantee.
+        // The cap exists because a parameter-underflow generate loop aliases
+        // every `bus[i]` to one signal id, and a named design's
+        // `10000 x 20000 = 200 M` whole-SID edges (1.6 GB) OOMed the compile.
+        // Bound direct dependency edges for nets whose many writers
+        // also read the net. Independent readers can still retain all
+        // their predecessors through a join node below.
+        use super::comb_dependencies::{
+            BuildOutcome, MAX_WRITERS_PER_NET, Reason, TOPO_JOIN_MIN_EDGES, build_static_graph,
+        };
+        // The legacy join switch and the writer probe are needed both by the
+        // legacy construction below and by the cycle cutter's outside-read
+        // census, so both live at function scope.
+        // The legacy join threshold is shared with the precise path's
+        // dense-admission boundary, so the two can never drift.
+        let topo_join_on = !matches!(std::env::var("XEZIM_TOPO_JOIN").as_deref(), Ok("0"));
+        // `writers` is ascending (pushed in entry order).
+        fn is_writer(writers: &[usize], b: usize) -> bool {
+            let (mut lo, mut hi) = (0usize, writers.len());
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                if writers[mid] < b {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            lo < writers.len() && writers[lo] == b
+        }
+        let outcome = if !self.sdf_delays.is_empty() {
+            BuildOutcome::PreserveLegacy(Reason::Scheduled)
+        } else {
+            build_static_graph(
+                &entries,
+                &self.signal_widths,
+                &writers_by_sig,
+                topo_join_on,
+                |expr, scope| self.static_bit_ref(expr, scope),
+            )
+        };
+        let precise_graph = matches!(&outcome, BuildOutcome::Built(_));
+        let single_writer_graph =
+            matches!(&outcome, BuildOutcome::PreserveLegacy(Reason::SingleWriter));
+        let (mut indeg, succ_offsets, succ_entries) = match outcome {
+            BuildOutcome::Built(graph) => (graph.indegrees, graph.offsets, graph.successors),
+            BuildOutcome::PreserveLegacy(reason) => {
+                if COUNT {
+                    eprintln!(
+                        "[COMPILE-PHASE]   static dependencies: preserve legacy ({reason:?})"
+                    );
+                }
+                // A net with W writers and R readers contributes W × R
+                // writer -> reader edges. A vector written bit by bit and read
+                // whole by many entries makes that product explode (a DRAM mat's
+                // 128 per-row `rs[r]` drivers × 4,480 readers: 27 M edges at 64k
+                // cells, most of the compile's peak memory). Such a net gets ONE
+                // join node instead: writers -> join -> readers, W + R edges that
+                // carry exactly the same ordering constraints transitively. Join
+                // nodes are ordered like entries but never emitted. A reader that
+                // is itself one of the net's writers keeps its direct edges (a
+                // join edge back to it would close a false cycle). Nets below the
+                // product threshold keep the plain edges, so ordinary graphs, and
+                // their tie-breaks in cyclic regions, are unchanged.
+                // Keyed by a type of its own: sharing the monomorphized maps the
+                // run-time paths use (`HashMap<usize, u32>` is the NBA index)
+                // moved their inlining and cost the simulation ~1% on c906.
+                #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+                struct NetKey(usize);
+                // A multi-writer net's (writers, readers), then its join node:
+                // u32::MAX until the first reader creates it.
+                let mut join_of: HashMap<Key<NetKey, false, COUNT>, u32> = HashMap::default();
+                if topo_join_on {
+                    let mut counts: HashMap<Key<NetKey, false, COUNT>, (usize, usize)> =
+                        HashMap::default();
+                    for entry in entries.iter() {
+                        for &sid in &entry.cold.write_signal_ids {
+                            let sid = sid as usize;
+                            if sid < num_signals {
+                                counts.entry(Key(NetKey(sid))).or_insert((0, 0)).0 += 1;
+                            }
+                        }
+                    }
+                    for entry in entries.iter() {
+                        for &sid in &entry.cold.read_signal_ids {
+                            if let Some(c) = counts.get_mut(&Key(NetKey(sid as usize))) {
+                                c.1 += 1;
+                            }
+                        }
+                    }
+                    if Profile::<COUNT>::enabled() {
+                        Profile::<COUNT>::storage(
+                            2,
+                            Usage::map(&counts).plus(Usage::map(&join_of)),
+                        );
+                    }
+                    for (key, (w, r)) in counts {
+                        if w >= 2
+                            && r != 0
+                            && (w > MAX_WRITERS_PER_NET
+                                || w.saturating_mul(r) >= TOPO_JOIN_MIN_EDGES)
+                        {
+                            join_of.insert(key, u32::MAX);
+                        }
+                    }
+                }
+                if Profile::<COUNT>::enabled() {
+                    Profile::<COUNT>::storage(2, Usage::map(&join_of));
+                }
+                let has_sig_ranges = entries.iter().any(|e| !e.cold.read_sig_ranges.is_empty());
+                let sorted_writers: Vec<(usize, u32)> = if has_sig_ranges {
+                    let mut sw: Vec<(usize, u32)> = writers_by_sig
+                        .iter()
+                        .flat_map(|(sid, ws)| {
+                            ws.iter().map(move |&w| {
+                                Profile::<COUNT>::count(|c| {
+                                    add(&mut c.populated_sid_range_work, 1)
+                                });
+                                (sid.0, w as u32)
+                            })
+                        })
+                        .collect();
+                    sw.sort_unstable_by(|a, b| {
+                        Profile::<COUNT>::count(|c| add(&mut c.populated_sid_range_work, 1));
+                        a.cmp(b)
+                    });
+                    sw
+                } else {
+                    Vec::new()
+                };
+                let mut indeg = vec![0usize; n];
+                // Use a temporary visited matrix row-by-row to avoid double-counting edges.
+                let mut seen_pred: Vec<u32> = vec![u32::MAX; n];
+                let mut edges: Vec<(u32, u32)> = Vec::new();
+                if Profile::<COUNT>::enabled() {
+                    Profile::<COUNT>::storage(
+                        2,
+                        Usage::map(&join_of).plus(Usage::vector(&sorted_writers)),
+                    );
+                    Profile::<COUNT>::storage(3, Usage::vector(&seen_pred));
+                    Profile::<COUNT>::storage(5, Usage::vector(&indeg));
+                }
+                let mut capped_warned = false;
+                for b in 0..n {
+                    for &sid in &entries[b].cold.read_signal_ids {
+                        let sid = sid as usize;
+                        if sid >= num_signals {
+                            continue;
+                        }
+                        if let Some(writers) = writers_by_sig.get(&Key(sid)) {
+                            if single_writer_graph {
+                                Profile::<COUNT>::count(|c| {
+                                    add(&mut c.single_writer_sid_references, 1)
+                                });
+                            }
+                            if let Some(slot) = join_of.get_mut(&Key(NetKey(sid))) {
+                                if !is_writer(writers, b) {
+                                    if *slot == u32::MAX {
+                                        let j = indeg.len();
+                                        *slot = j as u32;
+                                        indeg.push(0);
+                                        seen_pred.push(u32::MAX);
+                                        let mut prev = usize::MAX;
+                                        for &a in writers {
+                                            if a != prev {
+                                                edges.push((a as u32, j as u32));
+                                                indeg[j] += 1;
+                                                prev = a;
+                                            }
+                                        }
+                                    }
+                                    let j = *slot as usize;
+                                    if seen_pred[j] != b as u32 {
+                                        seen_pred[j] = b as u32;
+                                        edges.push((j as u32, b as u32));
+                                        indeg[b] += 1;
+                                    }
+                                    continue;
+                                }
+                            }
+                            if writers.len() > MAX_WRITERS_PER_NET {
+                                if !capped_warned {
+                                    capped_warned = true;
+                                    std::eprintln!(
+                                        "[xezim][warning] net sid={} has {} combinational \
+                                        writers (> {}); skipping direct dependency edges",
+                                        sid,
+                                        writers.len(),
+                                        MAX_WRITERS_PER_NET
+                                    );
+                                }
+                                continue;
+                            }
+                            for &a in writers {
+                                Profile::<COUNT>::count(|c| {
+                                    add(&mut c.direct_matches, 1);
+                                    add(&mut c.raw_matches, 1);
+                                    add(&mut c.self_exclusion_tests, 1);
+                                });
+                                if a == b {
+                                    Profile::<COUNT>::count(|c| {
+                                        add(&mut c.self_exclusions, 1);
+                                        if single_writer_graph {
+                                            add(&mut c.single_writer_self_exclusions, 1);
+                                        }
+                                    });
+                                    continue;
+                                }
+                                Profile::<COUNT>::count(|c| add(&mut c.dedup_work, 1));
+                                if seen_pred[a] == b as u32 {
+                                    continue;
+                                }
+                                Profile::<COUNT>::count(|c| {
+                                    add(&mut c.distinct_predecessors, 1);
+                                    if single_writer_graph {
+                                        add(&mut c.single_writer_conservative_relations, 1);
+                                    }
+                                });
+                                seen_pred[a] = b as u32;
+                                edges.push((a as u32, b as u32));
+                                indeg[b] += 1;
+                            }
+                        }
+                    }
+                    for &(lo, hi) in &entries[b].cold.read_sig_ranges {
+                        Profile::<COUNT>::count(|c| add(&mut c.distinct_query_requests, 1));
+                        let start = sorted_writers.partition_point(|&(sid, _)| {
+                            Profile::<COUNT>::count(|c| add(&mut c.populated_sid_range_work, 1));
+                            sid < lo
+                        });
+                        for &(sid, a_u32) in &sorted_writers[start..] {
+                            Profile::<COUNT>::count(|c| add(&mut c.populated_sid_range_work, 1));
+                            if sid >= hi {
+                                break;
+                            }
+                            let a = a_u32 as usize;
+                            Profile::<COUNT>::count(|c| {
+                                add(&mut c.sid_range_matches, 1);
+                                add(&mut c.raw_matches, 1);
+                                add(&mut c.self_exclusion_tests, 1);
+                                if a != b {
+                                    add(&mut c.dedup_work, 1);
+                                }
+                            });
+                            if a == b {
+                                Profile::<COUNT>::count(|c| add(&mut c.self_exclusions, 1));
+                            }
+                            if a != b && seen_pred[a] != b as u32 {
+                                Profile::<COUNT>::count(|c| add(&mut c.distinct_predecessors, 1));
+                                seen_pred[a] = b as u32;
+                                edges.push((a_u32, b as u32));
+                                indeg[b] += 1;
+                            }
+                        }
+                    }
+                }
+                if Profile::<COUNT>::enabled() {
+                    Profile::<COUNT>::storage(
+                        2,
+                        Usage::map(&join_of).plus(Usage::vector(&sorted_writers)),
+                    );
+                    Profile::<COUNT>::storage(3, Usage::vector(&seen_pred));
+                    Profile::<COUNT>::storage(4, Usage::vector(&edges));
+                    Profile::<COUNT>::storage(5, Usage::vector(&indeg));
+                }
+                drop(join_of);
+                drop(seen_pred);
+                Profile::<COUNT>::storage(2, Usage::vector(&sorted_writers));
+                Profile::<COUNT>::storage(3, Usage::default());
+                let n_nodes = indeg.len();
+                if COUNT {
+                    eprintln!(
+                        "[COMPILE-PHASE]   topo-order graph: {} entries, {} join nodes, {} edges ({:.1} MB)",
+                        n,
+                        n_nodes - n,
+                        edges.len(),
+                        edges.capacity() as f64 * 8.0 / 1048576.0
+                    );
+                }
+                crate::rss_trace("bce: topo edges built");
+                let mut succ_offsets = vec![0u32; n_nodes + 1];
+                for &(a, _) in &edges {
+                    succ_offsets[a as usize + 1] += 1;
+                }
+                for i in 1..succ_offsets.len() {
+                    succ_offsets[i] += succ_offsets[i - 1];
+                }
+                let mut succ_entries = vec![0u32; edges.len()];
+                let mut succ_cursor = succ_offsets[..n_nodes].to_vec();
+                if Profile::<COUNT>::enabled() {
+                    Profile::<COUNT>::storage(
+                        5,
+                        Usage::vector(&indeg)
+                            .plus(Usage::vector(&succ_offsets))
+                            .plus(Usage::vector(&succ_entries))
+                            .plus(Usage::vector(&succ_cursor)),
+                    );
+                    Profile::<COUNT>::count(|c| {
+                        c.graph_nodes = n_nodes as u64;
+                        c.graph_edges = edges.len() as u64;
+                        c.join_nodes = (n_nodes - n) as u64;
+                        // Stored edges equal logical relations only for a
+                        // direct CSR: a join carries W + R edges for a W x R
+                        // relation, and a net above MAX_WRITERS_PER_NET drops
+                        // its direct edges. Report the logical count where it
+                        // is exact and leave it zero where the legacy route
+                        // cannot state it, rather than emitting a stored-edge
+                        // count under a logical-relation name.
+                        if single_writer_graph || ((n_nodes - n) == 0 && !capped_warned) {
+                            c.logical_nonself_relations = edges.len() as u64;
+                        }
+                    });
+                }
+                for (a, b) in edges {
+                    let pos = succ_cursor[a as usize] as usize;
+                    succ_entries[pos] = b;
+                    succ_cursor[a as usize] += 1;
+                }
+                (indeg, succ_offsets, succ_entries)
+            }
+        };
+        let n_nodes = indeg.len();
+        // Kahn's topological sort with a degree-bucketed selector. Always
+        // emits a ready (indegree 0) node while one is left; when none is,
+        // the remaining graph is cyclic and `CombCycleCutter` picks the
+        // node that breaks it.
+        //
+        // The previous version scanned all n entries for the min on every
+        // stall (O(n) per cycle break → O(n²) on designs with many small
+        // combinational loops). Buckets give the same min-indegree choice
+        // in O(V+E): `buckets[d]` holds candidates believed to have indegree
+        // `d`; entries are lazily invalidated (a node placed, or whose
+        // indegree has since dropped, is skipped on pop). `min_d` tracks the
+        // lowest bucket that may hold a live node and only moves down when a
+        // decrement creates a lower-degree node.
+        let mut new_order: Vec<usize> = Vec::with_capacity(n);
+        let mut placed = vec![false; n_nodes];
+        let max_d = indeg.iter().copied().max().unwrap_or(0);
+        let mut buckets: Vec<Vec<u32>> = vec![Vec::new(); max_d + 1];
+        for i in 0..n_nodes {
+            buckets[indeg[i]].push(i as u32);
+        }
+        let mut min_d = 0usize;
+        let mut n_placed = 0usize;
+        // §4.7 leaves the order of a cycle open. A stall used to place
+        // the lowest-indegree, highest-index node, often an instance
+        // that reads the cycle's driver (children are elaborated before
+        // their parent), or an entry downstream of the cycle, which then
+        // ran once on the driver's previous value. The cutter, built at
+        // the first stall, picks the driver of a cycle every outside
+        // writer of which is placed (`CombCycleCutter`).
+        let mut cutter: Option<CombCycleCutter> = None;
+        while n_placed < n_nodes {
+            // Advance to the lowest bucket holding a live (unplaced,
+            // current-indegree-matches) node, discarding stale entries.
+            let mut a = usize::MAX;
+            while min_d <= max_d {
+                while let Some(&top) = buckets[min_d].last() {
+                    let t = top as usize;
+                    if placed[t] || indeg[t] != min_d {
+                        buckets[min_d].pop();
+                    } else {
+                        a = t;
+                        break;
+                    }
+                }
+                if a != usize::MAX {
+                    break;
+                }
+                min_d += 1;
+            }
+            if a == usize::MAX {
+                break;
+            }
+            let bucket_top = a;
+            if min_d > 0 {
+                // A stall: no ready node is left.
+                let cut = cutter.get_or_insert_with(|| {
+                    // Reads no combinational entry writes: the inputs
+                    // through which a change enters a cycle.
+                    let outside_reads: Vec<u32> = entries
+                        .iter()
+                        .enumerate()
+                        .map(|(reader, e)| {
+                            let read = &e.cold.read_signal_ids;
+                            read.iter()
+                                .filter(|&&sid| {
+                                    let sid = sid as usize;
+                                    sid < num_signals
+                                        && writers_by_sig.get(&Key(sid)).is_none_or(|w| {
+                                            !precise_graph
+                                                && w.len() > MAX_WRITERS_PER_NET
+                                                && (!topo_join_on || is_writer(w, reader))
+                                        })
+                                })
+                                .count() as u32
+                        })
+                        .collect();
+                    CombCycleCutter::new(n, &succ_offsets, &succ_entries, &placed, &outside_reads)
+                });
+                if let Some(t) = cut.pick(&placed) {
+                    a = t;
+                }
+            }
+            if a == bucket_top {
+                buckets[min_d].pop();
+            }
+            placed[a] = true;
+            n_placed += 1;
+            if a < n {
+                new_order.push(a);
+            }
+            let lo = succ_offsets[a] as usize;
+            let hi = succ_offsets[a + 1] as usize;
+            if let Some(cut) = cutter.as_mut() {
+                cut.placed(a, &succ_entries[lo..hi]);
+            }
+            for &b_u32 in &succ_entries[lo..hi] {
+                let b = b_u32 as usize;
+                if placed[b] {
+                    continue;
+                }
+                if indeg[b] > 0 {
+                    indeg[b] -= 1;
+                    let nb = indeg[b];
+                    buckets[nb].push(b as u32);
+                    if nb < min_d {
+                        min_d = nb;
+                    }
+                }
+            }
+        }
+        if COUNT {
+            let h = new_order.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &i| {
+                (h ^ i as u64).wrapping_mul(0x0100_0000_01b3)
+            });
+            eprintln!("[COMPILE-PHASE]   topo-order hash: {h:016x}");
+        }
+        // Apply permutation only if we got a real full permutation.
+        let valid_permutation = if new_order.len() == n {
+            let mut seen = vec![false; n];
+            let mut ok = true;
+            for &i in &new_order {
+                if i >= n || seen[i] {
+                    ok = false;
+                    break;
+                }
+                seen[i] = true;
+            }
+            ok
+        } else {
+            false
+        };
+        if Profile::<COUNT>::enabled() {
+            Profile::<COUNT>::count(|c| {
+                c.permutation_valid = u64::from(valid_permutation);
+                c.emitted_entries = new_order.len() as u64;
+            });
+            Profile::<COUNT>::finish(if precise_graph {
+                "precise"
+            } else if single_writer_graph {
+                "single-writer"
+            } else {
+                "legacy-incomplete"
+            });
+        }
+        if valid_permutation {
+            let mut permuted: Vec<CombEntry> = Vec::with_capacity(n);
+            // Take entries out via swap_remove would mangle indices; rebuild by index.
+            // Use an Option<CombEntry> trick.
+            let mut slots: Vec<Option<CombEntry>> = entries.into_iter().map(Some).collect();
+            for &i in &new_order {
+                permuted.push(slots[i].take().unwrap());
+            }
+            entries = permuted;
+        } else if !new_order.is_empty() && n > 0 {
+            eprintln!(
+                "[xezim][comb] skipping invalid reorder permutation: len={} entries={}",
+                new_order.len(),
+                n
+            );
+        }
+        entries
+    }
+
+    /// §20.3: the scope whose module authored a continuous assignment's
+    /// right-hand side and delays: its origin, else the owner of its first
+    /// target. For synthesized input connections the expression belongs to
+    /// the port's parent; a synthesized resolver runs in its net's own scope.
+    fn cont_assign_time_scope(
+        &self,
+        origin: Option<Arc<str>>,
+        first_wid: Option<usize>,
+        rhs_parent_scoped: bool,
+    ) -> Option<Arc<str>> {
+        origin.or_else(|| {
+            let name = self.name_opt(first_wid?)?;
+            let (owner, _) = name.rsplit_once('.')?;
+            let input_port = rhs_parent_scoped
+                && matches!(
+                    self.vpi_port_directions.get(name),
+                    Some(PortDirection::Input | PortDirection::Inout)
+                );
+            let scope = if input_port {
+                self.instance_by_path(owner)
+                    .map_or(owner, |inst| inst.parent.as_str())
+            } else {
+                owner
+            };
+            Some(Arc::from(scope))
+        })
+    }
+
+    /// §5.7.1, §11.5.1: the value of a literal select index as
+    /// `drive_select_bits` evaluates it: at the literal's own width and
+    /// signedness, so `2'sb11` is -1 and `2'd6` is 2. None for anything else,
+    /// and for a literal with x or z bits or a value that does not fit an
+    /// `i64`, which stay on the interpreter.
+    fn const_select_index(&self, e: &Expression) -> Option<i64> {
+        match &e.kind {
+            ExprKind::Paren(inner) => self.const_select_index(inner),
+            ExprKind::Number(n) if matches!(**n, NumberLiteral::Integer { .. }) => {
+                let v = self.eval_number(n);
+                if v.has_xz() || v.width > 64 {
+                    return None;
+                }
+                let i = v.to_i64()?;
+                (v.is_signed || i >= 0).then_some(i)
+            }
+            _ => None,
+        }
+    }
+
+    /// §7.4.1, §11.5.1: the physical bits `(lo, width)` of signal `id` that
+    /// the constant bit- or part-select `lhs` drives, when `id` is a plain
+    /// vector: the bits the interpreter's `drive_select_bits` finds for it.
+    /// None for any other select (an element of a packed array, a select of
+    /// a select, a non-literal index).
+    fn const_vector_select(&self, lhs: &Expression, id: usize) -> Option<(u16, u16)> {
+        let lit = |e: &Expression| self.const_select_index(e);
+        let (base, a, b) = match &lhs.kind {
+            ExprKind::Index { expr, index } => {
+                let i = lit(index)?;
+                (expr, i, i)
+            }
+            ExprKind::RangeSelect(sel) => {
+                let (expr, l, r) = (&sel.expr, lit(&sel.left)?, lit(&sel.right)?);
+                match sel.kind {
+                    crate::ast::expr::RangeKind::Constant => (expr, l, r),
+                    crate::ast::expr::RangeKind::IndexedUp if r > 0 => (expr, l, l + r - 1),
+                    crate::ast::expr::RangeKind::IndexedDown if r > 0 => (expr, l, l - r + 1),
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        let ExprKind::Ident(h) = &base.kind else {
+            return None;
+        };
+        if h.path.iter().any(|s| !s.selects.is_empty()) {
+            return None;
+        }
+        let width = self.signal_widths[id];
+        let dim = super::event_bits::vector_decl_dim(&self.module, self.name_for_id(id), width)?;
+        let pa = super::event_bits::label_to_phys(dim, a);
+        let pb = super::event_bits::label_to_phys(dim, b);
+        let (lo, hi) = (pa.min(pb), pa.max(pb));
+        if lo < 0 || hi >= i64::from(width) {
+            return None;
+        }
+        Some((u16::try_from(lo).ok()?, u16::try_from(hi - lo + 1).ok()?))
+    }
+
+    /// §3.14.3: a delay evaluated in `scope` rounds to its module's
+    /// precision, `10^n` ticks; this is that `n`, as `eval_delay_ticks`
+    /// finds it for an interpreted continuous assignment, whose entry runs
+    /// its delays with the time scope installed (`None` is the top).
+    fn delay_precision_diff_in(&mut self, scope: Option<&str>) -> i32 {
+        let saved = self
+            .timescale_scope_override
+            .replace(scope.unwrap_or_default().to_owned());
+        let (_, prec_exp) = self.current_timescale_exp();
+        self.timescale_scope_override = saved;
+        prec_exp - Self::secs_to_exp(self.tick_s)
+    }
+
     fn exprs_structurally_eq(a: &Expression, b: &Expression) -> bool {
         if std::mem::discriminant(&a.kind) != std::mem::discriminant(&b.kind) {
             return false;
         }
         match (&a.kind, &b.kind) {
-            (ExprKind::Number(na), ExprKind::Number(nb)) => match (na, nb) {
+            (ExprKind::Number(na), ExprKind::Number(nb)) => match (&**na, &**nb) {
                 (
                     NumberLiteral::Integer {
                         size: sa,
@@ -100,15 +733,10 @@ impl Simulator {
             }
             (ExprKind::Paren(xa), ExprKind::Paren(xb)) => Self::exprs_structurally_eq(xa, xb),
             (
-                ExprKind::MemberAccess {
-                    expr: ea,
-                    member: ma,
-                },
-                ExprKind::MemberAccess {
-                    expr: eb,
-                    member: mb,
-                },
-            ) => ma.name == mb.name && Self::exprs_structurally_eq(ea, eb),
+                ExprKind::MemberAccess(__a),
+                ExprKind::MemberAccess(bx_member_access),
+            ) => __a.member.name == bx_member_access.member.name
+                && Self::exprs_structurally_eq(&__a.expr, &bx_member_access.expr),
             (
                 ExprKind::Index {
                     expr: ea,
@@ -120,23 +748,13 @@ impl Simulator {
                 },
             ) => Self::exprs_structurally_eq(ea, eb) && Self::exprs_structurally_eq(ia, ib),
             (
-                ExprKind::RangeSelect {
-                    expr: ea,
-                    kind: ka,
-                    left: la,
-                    right: ra,
-                },
-                ExprKind::RangeSelect {
-                    expr: eb,
-                    kind: kb,
-                    left: lb,
-                    right: rb,
-                },
+                ExprKind::RangeSelect(__a),
+                ExprKind::RangeSelect(bx_range_select),
             ) => {
-                ka == kb
-                    && Self::exprs_structurally_eq(ea, eb)
-                    && Self::exprs_structurally_eq(la, lb)
-                    && Self::exprs_structurally_eq(ra, rb)
+                __a.kind == bx_range_select.kind
+                    && Self::exprs_structurally_eq(&__a.expr, &bx_range_select.expr)
+                    && Self::exprs_structurally_eq(&__a.left, &bx_range_select.left)
+                    && Self::exprs_structurally_eq(&__a.right, &bx_range_select.right)
             }
             (ExprKind::Concatenation(va), ExprKind::Concatenation(vb)) => {
                 va.len() == vb.len()
@@ -146,42 +764,39 @@ impl Simulator {
                         .all(|(x, y)| Self::exprs_structurally_eq(x, y))
             }
             (
-                ExprKind::Replication {
-                    count: ca,
-                    exprs: va,
-                },
-                ExprKind::Replication {
-                    count: cb,
-                    exprs: vb,
-                },
+                ExprKind::Replication(__a),
+                ExprKind::Replication(bx_replication),
             ) => {
-                Self::exprs_structurally_eq(ca, cb)
-                    && va.len() == vb.len()
-                    && va
+                Self::exprs_structurally_eq(&__a.count, &bx_replication.count)
+                    && __a.exprs.len() == bx_replication.exprs.len()
+                    && __a
+                        .exprs
                         .iter()
-                        .zip(vb)
+                        .zip(&bx_replication.exprs)
                         .all(|(x, y)| Self::exprs_structurally_eq(x, y))
             }
             (
-                ExprKind::Call { func: fa, args: aa },
-                ExprKind::Call { func: fb, args: ab },
+                ExprKind::Call(__a),
+                ExprKind::Call(bx_call),
             ) => {
-                Self::exprs_structurally_eq(fa, fb)
-                    && aa.len() == ab.len()
-                    && aa
+                Self::exprs_structurally_eq(&__a.func, &bx_call.func)
+                    && __a.args.len() == bx_call.args.len()
+                    && __a
+                        .args
                         .iter()
-                        .zip(ab)
+                        .zip(&bx_call.args)
                         .all(|(x, y)| Self::exprs_structurally_eq(x, y))
             }
             (
-                ExprKind::SystemCall { name: na, args: aa },
-                ExprKind::SystemCall { name: nb, args: ab },
+                ExprKind::SystemCall(__a),
+                ExprKind::SystemCall(bx_system_call),
             ) => {
-                na == nb
-                    && aa.len() == ab.len()
-                    && aa
+                __a.name == bx_system_call.name
+                    && __a.args.len() == bx_system_call.args.len()
+                    && __a
+                        .args
                         .iter()
-                        .zip(ab)
+                        .zip(&bx_system_call.args)
                         .all(|(x, y)| Self::exprs_structurally_eq(x, y))
             }
             (ExprKind::AssignmentPattern(ia), ExprKind::AssignmentPattern(ib)) => {
@@ -201,11 +816,11 @@ impl Simulator {
                     })
             }
             (
-                ExprKind::NamedArg { name: na, expr: ea },
-                ExprKind::NamedArg { name: nb, expr: eb },
+                ExprKind::NamedArg(__a),
+                ExprKind::NamedArg(bx_named_arg),
             ) => {
-                na.name == nb.name
-                    && match (ea, eb) {
+                __a.name.name == bx_named_arg.name.name
+                    && match (&__a.expr, &bx_named_arg.expr) {
                         (Some(xa), Some(xb)) => Self::exprs_structurally_eq(xa, xb),
                         (None, None) => true,
                         _ => false,
@@ -243,11 +858,11 @@ impl Simulator {
         // name resolution below.
         let mut chain = Vec::new();
         let mut cur = &ca.rhs;
-        while let ExprKind::MemberAccess { expr, member } = &cur.kind {
+        while let ExprKind::MemberAccess(bx_member_access1) = &cur.kind {let (expr, member) = (&bx_member_access1.expr, &bx_member_access1.member);
             chain.push(member.name.as_str());
             cur = expr;
         }
-        if chain.is_empty() || !matches!(cur.kind, ExprKind::Call { .. }) {
+        if chain.is_empty() || !matches!(cur.kind, ExprKind::Call(_)) {
             return None;
         }
         let leaf_name = Self::resolve_hier_name_static(lhs_hier, &self.module);
@@ -291,12 +906,12 @@ impl Simulator {
     )> {
         let (ca0, _, base_name, _) = run.first()?;
         let mut cur = &ca0.rhs;
-        while let ExprKind::MemberAccess { expr, .. } = &cur.kind {
+        while let ExprKind::MemberAccess(bx_member_access2) = &cur.kind {let expr = &bx_member_access2.expr;
             cur = expr;
         }
-        let ExprKind::Call { func, args } = &cur.kind else {
+        let ExprKind::Call(bx_call1) = &cur.kind else {
             return None;
-        };
+        };let (func, args) = (&bx_call1.func, &bx_call1.args);
         let ca_span = ca0.lhs.span;
         let call_expr = cur.clone();
 
@@ -476,13 +1091,17 @@ impl Simulator {
         if let Some(flat) = self.constant_selected_storage(e) {
             return Some(Self::flat_name_ident(flat, e.span));
         }
-        let (ExprKind::Index { expr, .. } | ExprKind::RangeSelect { expr, .. }) = &e.kind else {
-            return None;
+        let expr = match &e.kind {
+            ExprKind::Index { expr, .. } => expr,
+            ExprKind::RangeSelect(__z) => &__z.expr,
+            _ => return None,
         };
         let base = self.fold_indexed_hier_path(expr)?;
         let mut out = e.clone();
-        if let ExprKind::Index { expr, .. } | ExprKind::RangeSelect { expr, .. } = &mut out.kind {
-            **expr = base;
+        match &mut out.kind {
+            ExprKind::Index { expr, .. } => **expr = base,
+            ExprKind::RangeSelect(__z) => *__z.expr = base,
+            _ => {}
         }
         Some(out)
     }
@@ -544,7 +1163,7 @@ impl Simulator {
                         }
                     }
                 }
-                ExprKind::MemberAccess { expr, member } => {
+                ExprKind::MemberAccess(bx_member_access3) => {let (expr, member) = (&bx_member_access3.expr, &bx_member_access3.member);
                     append(expr, module, name, selected)?;
                     name.push('.');
                     name.push_str(&member.name);
@@ -620,11 +1239,15 @@ impl Simulator {
             return;
         }
         match &mut expr.kind {
-            ExprKind::Unary { operand, .. }
-            | ExprKind::Paren(operand)
-            | ExprKind::MemberAccess { expr: operand, .. } => {
+            ExprKind::Unary { operand, .. } => {
                 self.fold_indexed_scope_reads(operand);
-            }
+             },
+            ExprKind::Paren(operand) => {
+                self.fold_indexed_scope_reads(operand);
+             },
+            ExprKind::MemberAccess(bx_member_access4) => {let operand = &mut bx_member_access4.expr;
+                self.fold_indexed_scope_reads(operand);
+             }
             ExprKind::Binary { left, right, .. }
             | ExprKind::Index {
                 expr: left,
@@ -643,25 +1266,33 @@ impl Simulator {
                     self.fold_indexed_scope_reads(part);
                 }
             }
-            ExprKind::RangeSelect { expr, left, right, .. } => {
+            ExprKind::RangeSelect(bx_range_select1) => {let (expr, left, right) = (&mut bx_range_select1.expr, &mut bx_range_select1.left, &mut bx_range_select1.right);
                 for part in [expr, left, right] {
                     self.fold_indexed_scope_reads(part);
                 }
             }
-            ExprKind::Replication { count, exprs } => {
+            ExprKind::Replication(bx_replication1) => {let (count, exprs) = (&mut bx_replication1.count, &mut bx_replication1.exprs);
                 self.fold_indexed_scope_reads(count);
                 for part in exprs {
                     self.fold_indexed_scope_reads(part);
                 }
             }
-            ExprKind::Concatenation(parts)
-            | ExprKind::Call { args: parts, .. }
-            | ExprKind::SystemCall { args: parts, .. } => {
+            ExprKind::Concatenation(parts) => {
                 for part in parts {
                     self.fold_indexed_scope_reads(part);
                 }
-            }
-            ExprKind::NamedArg { expr: Some(value), .. } => {
+             },
+            ExprKind::Call(bx_call2) => {let parts = &mut bx_call2.args;
+                for part in parts {
+                    self.fold_indexed_scope_reads(part);
+                }
+             },
+            ExprKind::SystemCall(bx_system_call1) => {let parts = &mut bx_system_call1.args;
+                for part in parts {
+                    self.fold_indexed_scope_reads(part);
+                }
+             }
+            ExprKind::NamedArg(bx_named_arg1) if bx_named_arg1.expr.is_some() => {let Some(value) = bx_named_arg1.expr.as_mut() else { unreachable!() };
                 self.fold_indexed_scope_reads(value);
             }
             _ => {}
@@ -676,7 +1307,7 @@ impl Simulator {
     /// (re-resolving a `[0]`-selecting path truncated it back to the leaf).
     pub(super) fn flat_name_ident(flat: String, span: crate::ast::Span) -> Expression {
         Expression::new(
-            ExprKind::Ident(crate::ast::expr::HierarchicalIdentifier {
+            ExprKind::Ident(Box::new(crate::ast::expr::HierarchicalIdentifier {
                 root: None,
                 module_scoped: false,
                 path: vec![crate::ast::expr::HierPathSegment {
@@ -687,7 +1318,7 @@ impl Simulator {
                 cached_signal_id: crate::ast::cache::SignalCache::new(None),
                 cached_resolved_name: crate::ast::cache::NameCache::new(),
                 bound: crate::ast::binding::Bound::UNSET,
-            }),
+            })),
             span,
         )
     }
@@ -755,8 +1386,9 @@ impl Simulator {
         let mut cur = e;
         loop {
             match &cur.kind {
-                ExprKind::Index { expr, .. } | ExprKind::RangeSelect { expr, .. } => cur = expr,
-                ExprKind::MemberAccess { expr, .. } => {
+                ExprKind::Index { expr, .. } => { cur = expr },
+            ExprKind::RangeSelect(bx_range_select2) => { let expr = &bx_range_select2.expr; cur = expr },
+                ExprKind::MemberAccess(bx_member_access5) => {let expr = &bx_member_access5.expr;
                     if matches!(expr.kind, ExprKind::Index { .. }) {
                         return true;
                     }
@@ -795,17 +1427,27 @@ impl Simulator {
 
     fn inst_array_member_canon_inner(&self, e: &Expression) -> Option<Expression> {
         match &e.kind {
-            ExprKind::Index { expr, .. } | ExprKind::RangeSelect { expr, .. } => {
+            ExprKind::Index { expr, .. } => {
                 let base = self.inst_array_member_canon_inner(expr)?;
                 let mut out = e.clone();
-                if let ExprKind::Index { expr, .. } | ExprKind::RangeSelect { expr, .. } =
-                    &mut out.kind
-                {
-                    **expr = base;
+                match &mut out.kind {
+                    ExprKind::Index { expr, .. } => **expr = base,
+                    ExprKind::RangeSelect(__z) => *__z.expr = base,
+                    _ => {}
                 }
                 Some(out)
-            }
-            ExprKind::MemberAccess { expr, member } => {
+             },
+            ExprKind::RangeSelect(bx_range_select3) => {let expr = &bx_range_select3.expr;
+                let base = self.inst_array_member_canon_inner(expr)?;
+                let mut out = e.clone();
+                match &mut out.kind {
+                    ExprKind::Index { expr, .. } => **expr = base,
+                    ExprKind::RangeSelect(__z) => *__z.expr = base,
+                    _ => {}
+                }
+                Some(out)
+             }
+            ExprKind::MemberAccess(bx_member_access6) => {let (expr, member) = (&bx_member_access6.expr, &bx_member_access6.member);
                 let flat = self.select_entered_array_name(expr, member)?;
                 Some(Self::flat_name_ident(flat, e.span))
             }
@@ -951,7 +1593,7 @@ impl Simulator {
                 path.extend(h.path.iter().cloned());
                 true
             }
-            ExprKind::MemberAccess { expr, member } => {
+            ExprKind::MemberAccess(bx_member_access7) => {let (expr, member) = (&bx_member_access7.expr, &bx_member_access7.member);
                 if !Self::fold_hier_path_segments(expr, path) {
                     return false;
                 }
@@ -1593,7 +2235,7 @@ impl Simulator {
     /// Interpret a small integer constant literal.
     fn const_small_int(e: &Expression) -> Option<i64> {
         match &e.kind {
-            ExprKind::Number(NumberLiteral::Integer { value, .. }) => value.parse().ok(),
+            ExprKind::Number(bx_number) if matches!(&**bx_number, NumberLiteral::Integer { .. }) => { let NumberLiteral::Integer {  value, ..  } = &**bx_number else { unreachable!() }; value.parse().ok() },
             _ => None,
         }
     }
@@ -1795,7 +2437,7 @@ impl Simulator {
                         for n in names {
                             let mut c = ca.clone();
                             c.lhs = Expression::new(
-                                ExprKind::Ident(crate::ast::expr::HierarchicalIdentifier {
+                                ExprKind::Ident(Box::new(crate::ast::expr::HierarchicalIdentifier {
                                     root: None,
                                     module_scoped: false,
                                     path: vec![crate::ast::expr::HierPathSegment {
@@ -1809,7 +2451,7 @@ impl Simulator {
                                     cached_signal_id: crate::ast::cache::SignalCache::new(None),
                                     cached_resolved_name: crate::ast::cache::NameCache::new(),
                                     bound: crate::ast::binding::Bound::UNSET,
-                                }),
+                                })),
                                 ca.lhs.span,
                             );
                             expanded_cas.push(c);
@@ -1820,11 +2462,11 @@ impl Simulator {
             // Normalize `n.V` member targets and indexed paths up front so
             // multi-leaf struct driver coalescing sees canonical leaf idents.
             for ca in &mut expanded_cas {
-                if let ExprKind::MemberAccess { expr: base, member } = &ca.lhs.kind
-                    && let ExprKind::Ident(h) = &base.kind
+                if let ExprKind::MemberAccess(bx_member_access8) = &ca.lhs.kind
+                    && let ExprKind::Ident(h) = &bx_member_access8.expr.kind
                     && h.root.is_none()
                     && h.path.iter().all(|s| s.selects.is_empty())
-                {
+                {let (_base, member) = (&bx_member_access8.expr, &bx_member_access8.member);
                     let leaf = format!(
                         "{}.{}",
                         h.path
@@ -1837,7 +2479,7 @@ impl Simulator {
                     if self.signal_name_to_id.contains_key(leaf.as_str()) {
                         let span = ca.lhs.span;
                         ca.lhs = Expression::new(
-                            ExprKind::Ident(crate::ast::expr::HierarchicalIdentifier {
+                            ExprKind::Ident(Box::new(crate::ast::expr::HierarchicalIdentifier {
                                 root: None,
                                 module_scoped: false,
                                 path: vec![crate::ast::expr::HierPathSegment {
@@ -1848,7 +2490,7 @@ impl Simulator {
                                 cached_signal_id: crate::ast::cache::SignalCache::new(None),
                                 cached_resolved_name: crate::ast::cache::NameCache::new(),
                                 bound: crate::ast::binding::Bound::UNSET,
-                            }),
+                            })),
                             span,
                         );
                     }
@@ -1873,7 +2515,7 @@ impl Simulator {
                         }
                         let (ca0, _, base0, _) = &pending_run[0];
                         let mut call0 = &ca0.rhs;
-                        while let ExprKind::MemberAccess { expr, .. } = &call0.kind {
+                        while let ExprKind::MemberAccess(bx_member_access9) = &call0.kind {let expr = &bx_member_access9.expr;
                             call0 = expr;
                         }
                         if basek == *base0
@@ -2082,9 +2724,11 @@ impl Simulator {
                             cov: None,
                             time0_effects: false,
                             alias_t0_reads: None,
+                            time0_const_port_reads: None,
                             read_packed_segs: Vec::new(),
                             read_sig_ranges: Vec::new(),
                             always_pid: None,
+                            self_latch: None,
                         }),
                         has_unresolved_reads: false,
                         defer_at_time0: false,
@@ -2135,12 +2779,18 @@ impl Simulator {
             let lhs_base_hier: Option<&crate::ast::expr::HierarchicalIdentifier> =
                 match &ca.lhs.kind {
                     ExprKind::Ident(h) => Some(h),
-                    ExprKind::Index { expr: b, .. } | ExprKind::RangeSelect { expr: b, .. } => {
+                    ExprKind::Index { expr: b, .. } => {
                         match &b.kind {
                             ExprKind::Ident(h) => Some(h),
                             _ => None,
                         }
-                    }
+                     },
+            ExprKind::RangeSelect(bx_range_select4) => {let b = &bx_range_select4.expr;
+                        match &b.kind {
+                            ExprKind::Ident(h) => Some(h),
+                            _ => None,
+                        }
+                     }
                     _ => None,
                 };
             // Applies to select-form LHS too: a port hop whose actual shares
@@ -2315,34 +2965,42 @@ impl Simulator {
             // readers re-fire when the member changes.
             let struct_member_base_id: Option<usize> = if let ExprKind::Ident(h) = &ca.lhs.kind {
                 if h.path.len() >= 2 && h.path.iter().all(|s| s.selects.is_empty()) {
-                    let member = h.path.last().unwrap().name.name.as_str();
-                    let base: String = h.path[..h.path.len() - 1]
+                    // §7.2.1: the member may sit any number of levels down
+                    // (`assign s.r.resp = …`). The layout records a nested
+                    // member under its dotted path, so try every split point,
+                    // longest container first, as `packed_leaf_of_hier` does.
+                    // Splitting only at the last dot left a nested target with
+                    // no container, and the interpreted write then fell back
+                    // to the leaf name and drove a same-named signal of the
+                    // top module instead.
+                    let full: String = h
+                        .path
                         .iter()
                         .map(|s| s.name.name.as_str())
                         .collect::<Vec<_>>()
                         .join(".");
-                    let base_id =
-                        self.signal_name_to_id
-                            .get(base.as_str())
-                            .copied()
+                    let container_id = |base: &str, member: &str| -> Option<usize> {
+                        let scoped = scope_hint.as_ref().map(|sc| format!("{}.{}", sc, base));
+                        let has_field = self
+                            .packed_struct_layouts
+                            .get(base)
                             .or_else(|| {
-                                scope_hint.as_ref().and_then(|sc| {
-                                    self.signal_name_to_id
-                                        .get(format!("{}.{}", sc, base).as_str())
-                                        .copied()
-                                })
-                            });
-                    let has_field = self
-                        .packed_struct_layouts
-                        .get(base.as_str())
-                        .or_else(|| {
-                            scope_hint.as_ref().and_then(|sc| {
-                                self.packed_struct_layouts
-                                    .get(&format!("{}.{}", sc, base))
+                                scoped
+                                    .as_ref()
+                                    .and_then(|s| self.packed_struct_layouts.get(s))
                             })
+                            .is_some_and(|l| l.get(member).is_some());
+                        if !has_field {
+                            return None;
+                        }
+                        self.signal_name_to_id.get(base).copied().or_else(|| {
+                            scoped
+                                .as_ref()
+                                .and_then(|s| self.signal_name_to_id.get(s.as_str()).copied())
                         })
-                        .is_some_and(|l| l.get(member).is_some());
-                    base_id.filter(|_| has_field)
+                    };
+                    full.rmatch_indices('.')
+                        .find_map(|(dot, _)| container_id(&full[..dot], &full[dot + 1..]))
                 } else {
                     None
                 }
@@ -2395,7 +3053,7 @@ impl Simulator {
             // it follows the structural delay mode.
             let select_target = matches!(
                 ca.lhs.kind,
-                ExprKind::Index { .. } | ExprKind::RangeSelect { .. }
+                ExprKind::Index { .. } | ExprKind::RangeSelect(_)
             );
             let select_fall = ca.delay_fall().or_else(|| {
                 ca.gate_delay_fall()
@@ -2443,7 +3101,7 @@ impl Simulator {
                     lo: 0,
                     width: 0,
                     vector: ca.origin().is_some()
-                        && matches!(ca.lhs.kind, ExprKind::RangeSelect { .. }),
+                        && matches!(ca.lhs.kind, ExprKind::RangeSelect(_)),
                     select_delays: Some((select_fall, ca.delay_off())),
                 })
             } else {
@@ -2494,23 +3152,48 @@ impl Simulator {
                 && self.module_paths.as_ref().is_some_and(|paths| {
                     wids.iter().any(|&id| paths.is_path_net(id))
                 });
-            // A pure explicit-`#N` whole-net continuous assignment (no
-            // rise/fall/off, no delay_exprs, no select / part-select target,
-            // no SDF or gate per-driver maps, no vector-net coalescing stage)
-            // can drive its destination through the `BlockingAssignDelayed`
-            // bytecode store instead of the AST interpreter: the RHS is
-            // compiled exactly as for the immediate form and the run-time
-            // handler schedules the write through the delayed-update
-            // scheduler (inertial cancellation + transition selection).
+            // A whole-net continuous assignment with one delay value (no
+            // fall/off, no select / part-select target, no SDF or gate
+            // per-driver maps, no vector-net coalescing stage) can drive its
+            // destination through the `BlockingAssignDelayed` bytecode store
+            // instead of the AST interpreter: the RHS is compiled exactly as
+            // for the immediate form and the run-time handler schedules the
+            // write through the delayed-update scheduler (inertial
+            // cancellation + transition selection). The delay is the
+            // explicit `#N`, or one run-time expression (`#(d)`, §10.3.3)
+            // that `BlockingAssignDelayedReg` evaluates on every execution.
             // Everything else keeps the correct AST delayed path.
-            let simple_delayed = explicit_delay > 0
-                && !matches!(std::env::var("XEZIM_DELAYED_CA_BYTECODE").as_deref(), Ok("0"))
+            let runtime_rise = match ca.delay_exprs().map(|e| &**e) {
+                Some([Some(rise), None, None]) => Some(rise),
+                _ => None,
+            };
+            // §10.3.3, §28.16: with one delay value every transition takes
+            // it (`transition_delay`), so a delay target that names the
+            // whole net selects nothing. Designs read with SDF keep the
+            // interpreter, which also applies interconnect delays.
+            let whole_net_target = match &delay_target {
+                None => true,
+                Some(t) => {
+                    !self.preserve_sdf_wiring
+                        && t.select_delays.is_none()
+                        && t.lo == 0
+                        && wids.len() == 1
+                        && t.width == self.signal_widths[wids[0]]
+                }
+            };
+            let delayed_ca_bytecode =
+                !matches!(std::env::var("XEZIM_DELAYED_CA_BYTECODE").as_deref(), Ok("0"));
+            let simple_delayed = (if ca.delay_exprs().is_some() {
+                runtime_rise.is_some() && !self.preserve_sdf_wiring
+            } else {
+                explicit_delay > 0
+            })
+                && delayed_ca_bytecode
                 && !primitive_fall
                 && ca.delay_fall().is_none()
                 && ca.delay_off().is_none()
-                && ca.delay_exprs().is_none()
                 && !select_target
-                && delay_target.is_none()
+                && whole_net_target
                 && !annotatable_path
                 && !annotatable_vector_input
                 && !packed_array_copy
@@ -2521,6 +3204,41 @@ impl Simulator {
                 && !self.gate_fall_delay_by_id.contains_key(&wids[0])
                 && !self.gate_off_delay_by_id.contains_key(&wids[0])
                 && !self.name_for_id(wids[0]).contains("$netbit");
+            // §10.3.3: a constant bit- or part-select of a plain vector with
+            // one run-time delay (`assign #(d) v[3] = rhs;`) schedules its
+            // bits through the delayed-slice scheduler, as the interpreter's
+            // `schedule_delayed_cont_lhs` does: with one delay value every
+            // transition takes it, so the select's fall and turn-off rules
+            // never apply.
+            let delayed_slice = if runtime_rise.is_some()
+                && delayed_ca_bytecode
+                && !self.preserve_sdf_wiring
+                && select_target
+                && !primitive_fall
+                && ca.delay_fall().is_none()
+                && ca.delay_off().is_none()
+                && delay_target.is_some_and(|t| t.select_delays == Some((None, None)))
+                && !annotatable_path
+                && !annotatable_vector_input
+                && !packed_array_copy
+                && wids.len() == 1
+                && struct_member_base_id.is_none()
+                && !self.name_for_id(wids[0]).contains("$netbit")
+            {
+                self.const_vector_select(&ca.lhs, wids[0])
+            } else {
+                None
+            };
+            let runtime_precision_diff = if (simple_delayed && runtime_rise.is_some()) || delayed_slice.is_some() {
+                let scope = self.cont_assign_time_scope(
+                    origin_scope_preset.clone(),
+                    wids.first().copied(),
+                    rhs_parent_scoped,
+                );
+                Some(self.delay_precision_diff_in(scope.as_deref()))
+            } else {
+                None
+            };
             // Shared bytecode-compiler construction for the immediate and
             // simple-delayed whole-net paths. Captures `&self` immutably;
             // `scope_hint`/`cov_counter` are cloned/copied into it.
@@ -2575,14 +3293,34 @@ impl Simulator {
                 }
                 compiler
             };
-            let item = if simple_delayed {
+            let item = if simple_delayed || delayed_slice.is_some() {
                 let dst_id = wids[0];
                 let width = self.signal_widths[dst_id];
                 let mut compiler = new_compiler();
                 let comp_delay = explicit_delay as u64;
-                if compiler
-                    .compile_cont_assign(&ca.lhs, &ca.rhs, dst_id, width, comp_delay)
-                {
+                let compiled = match (runtime_rise, runtime_precision_diff, delayed_slice) {
+                    (Some(rise), Some(precision_diff), Some((lo, sel_width))) => {
+                        compiler.compile_cont_assign_delay_slice_reg(
+                            &ca.lhs,
+                            &ca.rhs,
+                            dst_id,
+                            lo,
+                            sel_width,
+                            rise,
+                            precision_diff,
+                        )
+                    }
+                    (Some(rise), Some(precision_diff), None) => compiler.compile_cont_assign_delay_reg(
+                        &ca.lhs,
+                        &ca.rhs,
+                        dst_id,
+                        width,
+                        rise,
+                        precision_diff,
+                    ),
+                    _ => compiler.compile_cont_assign(&ca.lhs, &ca.rhs, dst_id, width, comp_delay),
+                };
+                if compiled {
                     CombItem::CompiledContAssign {
                         compiled: compiler.finish(),
                     }
@@ -3139,22 +3877,11 @@ impl Simulator {
             let rhs_time_scope = if matches!(&item, CombItem::ContAssign { .. })
                 || matches!(&item, CombItem::CompiledContAssign { compiled } if compiled.has_fallback)
             {
-                origin_scope_preset.or_else(|| {
-                    let name = self.name_opt(*wids.first()?)?;
-                    let (owner, _) = name.rsplit_once('.')?;
-                    let input_port = rhs_parent_scoped
-                        && matches!(
-                            self.vpi_port_directions.get(name),
-                            Some(PortDirection::Input | PortDirection::Inout)
-                        );
-                    let scope = if input_port {
-                        self.instance_by_path(owner)
-                            .map_or(owner, |inst| inst.parent.as_str())
-                    } else {
-                        owner
-                    };
-                    Some(Arc::from(scope))
-                })
+                self.cont_assign_time_scope(
+                    origin_scope_preset,
+                    wids.first().copied(),
+                    rhs_parent_scoped,
+                )
             } else {
                 None
             };
@@ -3174,9 +3901,11 @@ impl Simulator {
                     cov,
                     time0_effects: ca_time0_effects,
                     alias_t0_reads: None,
+                    time0_const_port_reads: None,
                     read_packed_segs,
                     read_sig_ranges,
                     always_pid: None,
+                    self_latch: None,
                 }),
                 has_unresolved_reads,
                 defer_at_time0: false,
@@ -3200,6 +3929,29 @@ impl Simulator {
                 entries.len()
             );
         }
+        // A literal actual has no read-signal IDs for the time-0 input-port
+        // wake. The elaborator preserves its source span when substituting it
+        // into the child statement, so index constant actuals once and let each
+        // always block record exactly the ports whose expressions it contains.
+        let mut time0_const_ports: HashMap<String, Vec<(u32, crate::ast::Span)>> =
+            HashMap::default();
+        for (port_idx, port) in self.module.input_port_actuals.iter().enumerate() {
+            if port.actual().span == crate::ast::Span::dummy() {
+                continue;
+            }
+            let mut actual_reads = HashSet::default();
+            Self::collect_expr_reads(port.actual(), &self.module, &mut actual_reads);
+            if !actual_reads.is_empty() {
+                continue;
+            }
+            time0_const_ports
+                .entry(Self::port_formal_inst(port.formal()).to_string())
+                .or_default()
+                .push((
+                    u32::try_from(port_idx).expect("input port index exceeds u32"),
+                    port.actual().span,
+                ));
+        }
         let mut pending_static_proxies: Vec<(usize, String, u32, bool)> = Vec::new();
         let mut next_always_pid = self.next_pid;
         let mut new_always_pids: Vec<usize> = Vec::new();
@@ -3215,8 +3967,7 @@ impl Simulator {
                 if !is_always_comb {
                     SKIP_FN_BODY_READS.with(|c| c.set(true));
                 }
-                let whole =
-                    Self::collect_stmt_reads_whole(&ab.stmt, &self.module, &mut reads, &mut writes);
+                let (whole, _) = self.collect_stmt_reads_sized(&ab.stmt, &mut reads, &mut writes);
                 SKIP_FN_BODY_READS.with(|c| c.set(false));
                 // Top-prefix-strip helper: `<top>.<rest>` → `<rest>`. Used
                 // to resolve hierarchical refs whose path includes the
@@ -3316,7 +4067,14 @@ impl Simulator {
                 };
                 let mut read_packed_segs: Vec<usize> = Vec::new();
                 let mut read_sig_ranges: Vec<(usize, usize)> = Vec::new();
+                let latch_names = if is_always_comb || !always_rerun_late_inputs() {
+                    Vec::new()
+                } else {
+                    self_latch::self_latch_sources(&ab.stmt)
+                };
+                let mut latch_ids: Vec<usize> = Vec::new();
                 for r in sens_reads.iter() {
+                    let first_rid = rids.len();
                     if let Some(scope) = &scope_hint {
                         let q = format!("{}.{}", scope, r);
                         if let Some(&id) = self.signal_name_to_id.get(q.as_str()) {
@@ -3452,6 +4210,10 @@ impl Simulator {
                             }
                         }
                     }
+                    let name = r.split_once('[').map_or(r.as_str(), |(base, _)| base);
+                    if latch_names.iter().any(|n| n == name) {
+                        latch_ids.extend(&rids[first_rid..]);
+                    }
                 }
                 // §9.2.2.2.1 + §7.2: a WHOLE unpacked struct read (`l = t;`)
                 // resolves to the container signal, which never changes, or
@@ -3582,6 +4344,28 @@ impl Simulator {
                 rids.shrink_to_fit();
                 wids.shrink_to_fit();
                 alias_t0_reads.shrink_to_fit();
+                let self_latch = self_latch::self_latch_of(&rids, &latch_ids);
+                let time0_const_port_reads = if is_always_comb {
+                    None
+                } else {
+                    scope_hint
+                        .as_deref()
+                        .map(|s| s.strip_prefix(top_prefix.as_str()).unwrap_or(s))
+                        .and_then(|inst| time0_const_ports.get(inst))
+                        .and_then(|ports| {
+                            let mut hits = Vec::new();
+                            super::elaborate::for_each_stmt_expr(&ab.stmt, &mut |e| {
+                                super::elaborate::for_each_sub_expr(e, &mut |x| {
+                                    for &(port_idx, span) in ports {
+                                        if x.span == span && !hits.contains(&port_idx) {
+                                            hits.push(port_idx);
+                                        }
+                                    }
+                                });
+                            });
+                            (!hits.is_empty()).then(|| Box::new(hits))
+                        })
+                };
                 let always_pid = next_always_pid;
                 next_always_pid += 1;
                 new_always_pids.push(always_pid);
@@ -3597,9 +4381,11 @@ impl Simulator {
                         time0_effects: ab_time0_effects,
                         alias_t0_reads: (!alias_t0_reads.is_empty())
                             .then(|| Box::new(alias_t0_reads)),
+                        time0_const_port_reads,
                         read_packed_segs,
                         read_sig_ranges,
                         always_pid: Some(always_pid),
+                        self_latch,
                     }),
                     has_unresolved_reads,
                     // §9.2.2.1: a level-only `always @(sensitivity)` block
@@ -3665,370 +4451,13 @@ impl Simulator {
         // where possible. This collapses feedforward chains to 1 settle iter.
         // Cycles are broken arbitrarily; feedback still needs multi-iter.
         let num_signals = self.signal_table.len();
-        {
-            let n = entries.len();
-            // writers_by_sig was previously `Vec<Vec<usize>>` sized to
-            // num_signals — a HashMap is cheaper here because at most
-            // a few percent of signal_ids are ever written by a comb
-            // entry (most are pure inputs / clock / RAM cells).
-            // 36 M × 24 B Vec<usize> headers = 864 MB transient on c910;
-            // HashMap drops to a few hundred MB at most.
-            let mut writers_by_sig: HashMap<usize, Vec<usize>> = HashMap::default();
-            for (idx, entry) in entries.iter().enumerate() {
-                for &sig_id in &entry.cold.write_signal_ids {
-                    let sig_id = sig_id as usize;
-                    if sig_id < num_signals {
-                        writers_by_sig.entry(sig_id).or_default().push(idx);
-                    }
-                }
-            }
-            // §20.14 (#1839): retain per-net combinational writer counts for
-            // `$countdrivers` before `writers_by_sig` is dropped.
-            self.comb_writer_counts = writers_by_sig
-                .iter()
-                .map(|(&sid, ws)| (sid, ws.len() as u32))
-                .collect();
-            // Build forward graph: for each entry B, predecessors = writers of its read signals.
-            // Store successors as a compact CSR adjacency list. The previous
-            // `Vec<Vec<usize>>` paid a Vec header for every comb entry and
-            // produced many small allocations on large flattened designs.
-            // Bound direct dependency edges for nets whose many writers
-            // also read the net. Independent readers can still retain all
-            // their predecessors through a join node below.
-            const MAX_WRITERS_PER_NET: usize = 1024;
-            // A net with W writers and R readers contributes W × R
-            // writer -> reader edges. A vector written bit by bit and read
-            // whole by many entries makes that product explode (a DRAM mat's
-            // 128 per-row `rs[r]` drivers × 4,480 readers: 27 M edges at 64k
-            // cells, most of the compile's peak memory). Such a net gets ONE
-            // join node instead: writers -> join -> readers, W + R edges that
-            // carry exactly the same ordering constraints transitively. Join
-            // nodes are ordered like entries but never emitted. A reader that
-            // is itself one of the net's writers keeps its direct edges (a
-            // join edge back to it would close a false cycle). Nets below the
-            // product threshold keep the plain edges, so ordinary graphs, and
-            // their tie-breaks in cyclic regions, are unchanged.
-            const TOPO_JOIN_MIN_EDGES: usize = 1 << 14;
-            let topo_join_on = !matches!(std::env::var("XEZIM_TOPO_JOIN").as_deref(), Ok("0"));
-            // Keyed by a type of its own: sharing the monomorphized maps the
-            // run-time paths use (`HashMap<usize, u32>` is the NBA index)
-            // moved their inlining and cost the simulation ~1% on c906.
-            #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-            struct NetKey(usize);
-            // A multi-writer net's (writers, readers), then its join node:
-            // u32::MAX until the first reader creates it.
-            let mut join_of: HashMap<NetKey, u32> = HashMap::default();
-            if topo_join_on {
-                let mut counts: HashMap<NetKey, (usize, usize)> = HashMap::default();
-                for entry in entries.iter() {
-                    for &sid in &entry.cold.write_signal_ids {
-                        let sid = sid as usize;
-                        if sid < num_signals {
-                            counts.entry(NetKey(sid)).or_insert((0, 0)).0 += 1;
-                        }
-                    }
-                }
-                for entry in entries.iter() {
-                    for &sid in &entry.cold.read_signal_ids {
-                        if let Some(c) = counts.get_mut(&NetKey(sid as usize)) {
-                            c.1 += 1;
-                        }
-                    }
-                }
-                for (key, (w, r)) in counts {
-                    if w >= 2 && r != 0
-                        && (w > MAX_WRITERS_PER_NET
-                            || w.saturating_mul(r) >= TOPO_JOIN_MIN_EDGES)
-                    {
-                        join_of.insert(key, u32::MAX);
-                    }
-                }
-            }
-            // `writers` is ascending (pushed in entry order).
-            fn is_writer(writers: &[usize], b: usize) -> bool {
-                let (mut lo, mut hi) = (0usize, writers.len());
-                while lo < hi {
-                    let mid = (lo + hi) / 2;
-                    if writers[mid] < b {
-                        lo = mid + 1;
-                    } else {
-                        hi = mid;
-                    }
-                }
-                lo < writers.len() && writers[lo] == b
-            }
-            let has_sig_ranges = entries.iter().any(|e| !e.cold.read_sig_ranges.is_empty());
-            let sorted_writers: Vec<(usize, u32)> = if has_sig_ranges {
-                let mut sw: Vec<(usize, u32)> = writers_by_sig
-                    .iter()
-                    .flat_map(|(&sid, ws)| ws.iter().map(move |&w| (sid, w as u32)))
-                    .collect();
-                sw.sort_unstable();
-                sw
-            } else {
-                Vec::new()
-            };
-            let mut indeg = vec![0usize; n];
-            // Use a temporary visited matrix row-by-row to avoid double-counting edges.
-            let mut seen_pred: Vec<u32> = vec![u32::MAX; n];
-            let mut edges: Vec<(u32, u32)> = Vec::new();
-            let mut capped_warned = false;
-            for b in 0..n {
-                for &sid in &entries[b].cold.read_signal_ids {
-                    let sid = sid as usize;
-                    if sid >= num_signals {
-                        continue;
-                    }
-                    if let Some(writers) = writers_by_sig.get(&sid) {
-                        if let Some(slot) = join_of.get_mut(&NetKey(sid)) {
-                            if !is_writer(writers, b) {
-                                if *slot == u32::MAX {
-                                    let j = indeg.len();
-                                    *slot = j as u32;
-                                    indeg.push(0);
-                                    seen_pred.push(u32::MAX);
-                                    let mut prev = usize::MAX;
-                                    for &a in writers {
-                                        if a != prev {
-                                            edges.push((a as u32, j as u32));
-                                            indeg[j] += 1;
-                                            prev = a;
-                                        }
-                                    }
-                                }
-                                let j = *slot as usize;
-                                if seen_pred[j] != b as u32 {
-                                    seen_pred[j] = b as u32;
-                                    edges.push((j as u32, b as u32));
-                                    indeg[b] += 1;
-                                }
-                                continue;
-                            }
-                        }
-                        if writers.len() > MAX_WRITERS_PER_NET {
-                            if !capped_warned {
-                                capped_warned = true;
-                                std::eprintln!(
-                                    "[xezim][warning] net sid={} has {} combinational \
-                                    writers (> {}); skipping direct dependency edges",
-                                    sid,
-                                    writers.len(),
-                                    MAX_WRITERS_PER_NET
-                                );
-                            }
-                            continue;
-                        }
-                        for &a in writers {
-                            if a == b {
-                                continue;
-                            }
-                            if seen_pred[a] == b as u32 {
-                                continue;
-                            }
-                            seen_pred[a] = b as u32;
-                            edges.push((a as u32, b as u32));
-                            indeg[b] += 1;
-                        }
-                    }
-                }
-                for &(lo, hi) in &entries[b].cold.read_sig_ranges {
-                    let start = sorted_writers.partition_point(|&(sid, _)| sid < lo);
-                    for &(sid, a_u32) in &sorted_writers[start..] {
-                        if sid >= hi {
-                            break;
-                        }
-                        let a = a_u32 as usize;
-                        if a != b && seen_pred[a] != b as u32 {
-                            seen_pred[a] = b as u32;
-                            edges.push((a_u32, b as u32));
-                            indeg[b] += 1;
-                        }
-                    }
-                }
-            }
-            drop(join_of);
-            drop(seen_pred);
-            let n_nodes = indeg.len();
-            if std::env::var_os("XEZIM_COMPILE_PHASES").is_some() {
-                eprintln!(
-                    "[COMPILE-PHASE]   topo-order graph: {} entries, {} join nodes, {} edges ({:.1} MB)",
-                    n,
-                    n_nodes - n,
-                    edges.len(),
-                    edges.capacity() as f64 * 8.0 / 1048576.0
-                );
-            }
-            crate::rss_trace("bce: topo edges built");
-            let mut succ_offsets = vec![0u32; n_nodes + 1];
-            for &(a, _) in &edges {
-                succ_offsets[a as usize + 1] += 1;
-            }
-            for i in 1..succ_offsets.len() {
-                succ_offsets[i] += succ_offsets[i - 1];
-            }
-            let mut succ_entries = vec![0u32; edges.len()];
-            let mut succ_cursor = succ_offsets[..n_nodes].to_vec();
-            for (a, b) in edges {
-                let pos = succ_cursor[a as usize] as usize;
-                succ_entries[pos] = b;
-                succ_cursor[a as usize] += 1;
-            }
-            // Kahn's topological sort with a degree-bucketed selector. Always
-            // emits a ready (indegree 0) node while one is left; when none is,
-            // the remaining graph is cyclic and `CombCycleCutter` picks the
-            // node that breaks it.
-            //
-            // The previous version scanned all n entries for the min on every
-            // stall (O(n) per cycle break → O(n²) on designs with many small
-            // combinational loops). Buckets give the same min-indegree choice
-            // in O(V+E): `buckets[d]` holds candidates believed to have indegree
-            // `d`; entries are lazily invalidated (a node placed, or whose
-            // indegree has since dropped, is skipped on pop). `min_d` tracks the
-            // lowest bucket that may hold a live node and only moves down when a
-            // decrement creates a lower-degree node.
-            let mut new_order: Vec<usize> = Vec::with_capacity(n);
-            let mut placed = vec![false; n_nodes];
-            let max_d = indeg.iter().copied().max().unwrap_or(0);
-            let mut buckets: Vec<Vec<u32>> = vec![Vec::new(); max_d + 1];
-            for i in 0..n_nodes {
-                buckets[indeg[i]].push(i as u32);
-            }
-            let mut min_d = 0usize;
-            let mut n_placed = 0usize;
-            // §4.7 leaves the order of a cycle open. A stall used to place
-            // the lowest-indegree, highest-index node, often an instance
-            // that reads the cycle's driver (children are elaborated before
-            // their parent), or an entry downstream of the cycle, which then
-            // ran once on the driver's previous value. The cutter, built at
-            // the first stall, picks the driver of a cycle every outside
-            // writer of which is placed (`CombCycleCutter`).
-            let mut cutter: Option<CombCycleCutter> = None;
-            while n_placed < n_nodes {
-                // Advance to the lowest bucket holding a live (unplaced,
-                // current-indegree-matches) node, discarding stale entries.
-                let mut a = usize::MAX;
-                while min_d <= max_d {
-                    while let Some(&top) = buckets[min_d].last() {
-                        let t = top as usize;
-                        if placed[t] || indeg[t] != min_d {
-                            buckets[min_d].pop();
-                        } else {
-                            a = t;
-                            break;
-                        }
-                    }
-                    if a != usize::MAX {
-                        break;
-                    }
-                    min_d += 1;
-                }
-                if a == usize::MAX {
-                    break;
-                }
-                let bucket_top = a;
-                if min_d > 0 {
-                    // A stall: no ready node is left.
-                    let cut = cutter.get_or_insert_with(|| {
-                        // Reads no combinational entry writes: the inputs
-                        // through which a change enters a cycle.
-                        let outside_reads: Vec<u32> = entries
-                            .iter()
-                            .enumerate()
-                            .map(|(reader, e)| {
-                                let read = &e.cold.read_signal_ids;
-                                read.iter()
-                                    .filter(|&&sid| {
-                                        let sid = sid as usize;
-                                        sid < num_signals
-                                            && writers_by_sig
-                                                .get(&sid)
-                                                .is_none_or(|w| {
-                                                    w.len() > MAX_WRITERS_PER_NET
-                                                        && (!topo_join_on || is_writer(w, reader))
-                                                })
-                                    })
-                                    .count() as u32
-                            })
-                            .collect();
-                        CombCycleCutter::new(
-                            n,
-                            &succ_offsets,
-                            &succ_entries,
-                            &placed,
-                            &outside_reads,
-                        )
-                    });
-                    if let Some(t) = cut.pick(&placed) {
-                        a = t;
-                    }
-                }
-                if a == bucket_top {
-                    buckets[min_d].pop();
-                }
-                placed[a] = true;
-                n_placed += 1;
-                if a < n {
-                    new_order.push(a);
-                }
-                let lo = succ_offsets[a] as usize;
-                let hi = succ_offsets[a + 1] as usize;
-                if let Some(cut) = cutter.as_mut() {
-                    cut.placed(a, &succ_entries[lo..hi]);
-                }
-                for &b_u32 in &succ_entries[lo..hi] {
-                    let b = b_u32 as usize;
-                    if placed[b] {
-                        continue;
-                    }
-                    if indeg[b] > 0 {
-                        indeg[b] -= 1;
-                        let nb = indeg[b];
-                        buckets[nb].push(b as u32);
-                        if nb < min_d {
-                            min_d = nb;
-                        }
-                    }
-                }
-            }
-            if std::env::var_os("XEZIM_COMPILE_PHASES").is_some() {
-                let h = new_order.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &i| {
-                    (h ^ i as u64).wrapping_mul(0x0100_0000_01b3)
-                });
-                eprintln!("[COMPILE-PHASE]   topo-order hash: {h:016x}");
-            }
-            // Apply permutation only if we got a real full permutation.
-            let valid_permutation = if new_order.len() == n {
-                let mut seen = vec![false; n];
-                let mut ok = true;
-                for &i in &new_order {
-                    if i >= n || seen[i] {
-                        ok = false;
-                        break;
-                    }
-                    seen[i] = true;
-                }
-                ok
-            } else {
-                false
-            };
-            if valid_permutation {
-                let mut permuted: Vec<CombEntry> = Vec::with_capacity(n);
-                // Take entries out via swap_remove would mangle indices; rebuild by index.
-                // Use an Option<CombEntry> trick.
-                let mut slots: Vec<Option<CombEntry>> = entries.into_iter().map(Some).collect();
-                for &i in &new_order {
-                    permuted.push(slots[i].take().unwrap());
-                }
-                entries = permuted;
-            } else if !new_order.is_empty() && n > 0 {
-                eprintln!(
-                    "[xezim][comb] skipping invalid reorder permutation: len={} entries={}",
-                    new_order.len(),
-                    n
-                );
-            }
-        }
+        entries = if std::env::var_os("XEZIM_COMPILE_PHASES").is_some() {
+            self.order_comb_entries::<true>(entries, num_signals)
+        } else {
+            self.order_comb_entries::<false>(entries, num_signals)
+        };
         entries.extend(deferred_udp_entries);
+        self_latch::set_self_latch_cone(&mut entries);
 
         // Collapse replicated exact-width copies with a common source into a
         // single worklist entry. Only single-writer destinations qualify: a
@@ -4299,12 +4728,16 @@ impl Simulator {
                     continue;
                 };
                 let [
-                    I::LoadSignalRange(reg, src, src_hi, src_lo),
-                    I::BlockingAssignRange(dst, dst_hi, dst_lo, value_reg),
+                    I::LoadSignalRange(bx1),
+                    I::BlockingAssignRange(bx2_r),
                 ] = compiled.instructions.as_slice()
                 else {
                     continue;
                 };
+                let (reg, src, src_hi, src_lo) =
+                    (&bx1.dest, &bx1.signal_id, &bx1.left, &bx1.right);
+                let (dst, dst_hi, dst_lo, value_reg) =
+                    (&bx2_r.signal_id, &bx2_r.hi, &bx2_r.lo, &bx2_r.value_reg);
                 if reg != value_reg || src_hi < src_lo || dst_hi < dst_lo {
                     continue;
                 }
@@ -4474,8 +4907,15 @@ impl Simulator {
             let n = entries.len();
             // An entry with unresolved reads re-runs every settle pass; the
             // merged entry would drop that flag for its absorbed members.
+            let latch_cone = self_latch::self_latch_cone_signals(&entries);
             let mergeable = |e: &CombEntry| {
                 !e.has_unresolved_reads
+                    && e.cold.self_latch.is_none()
+                    && !e
+                        .cold
+                        .write_signal_ids
+                        .iter()
+                        .any(|w| latch_cone.contains(w))
                     && matches!(
                         e.item,
                         CombItem::CompiledContAssign { .. } | CombItem::CompiledAlwaysBlock { .. }
@@ -4491,6 +4931,10 @@ impl Simulator {
                                         // fused chain would drop the linking
                                         // write and mis-schedule it.
                                         super::bytecode::Insn::BlockingAssignDelayed(..)
+                                            | super::bytecode::Insn::BlockingAssignDelayedReg(..)
+                                            | super::bytecode::Insn::BlockingAssignDelayedSliceReg(
+                                                ..
+                                            )
                                     )
                                 })
                         }
@@ -4729,14 +5173,18 @@ impl Simulator {
                     Some(cb) => {
                         for ins in cb.instructions.iter() {
                             match ins {
-                                DI::LoadSignal(_, sig)
-                                | DI::LoadSignalSigned(_, sig)
-                                | DI::LoadSignalBit(_, sig, _)
-                                | DI::LoadSignalRange(_, sig, _, _)
-                                | DI::BranchIfSignalFalse(sig, _, _) => {
+                                DI::LoadSignal(_, sig) => {
+                                    observed.insert(*sig as usize);
+                                }, DI::LoadSignalSigned(_, sig) => {
+                                    observed.insert(*sig as usize);
+                                }, DI::LoadSignalBit(_, sig, _) => {
+                                    observed.insert(*sig as usize);
+                                }, DI::LoadSignalRange(b_load_signal_range) => { let (_, sig, _, _) = (&b_load_signal_range.dest, &b_load_signal_range.signal_id, &b_load_signal_range.left, &b_load_signal_range.right); {
+                                    observed.insert(*sig as usize);
+                                } }, DI::BranchIfSignalFalse(sig, _, _) => {
                                     observed.insert(*sig as usize);
                                 }
-                                DI::NbaAssignArrayRead(_, _, idx, _) => {
+                                DI::NbaAssignArrayRead(b_nba_assign_array_read) => {let (_, _, idx, _) = (&b_nba_assign_array_read.dst_sig, &b_nba_assign_array_read.array, &b_nba_assign_array_read.idx_sig, &b_nba_assign_array_read.width);
                                     observed.insert(*idx as usize);
                                 }
                                 _ => {}
@@ -4920,23 +5368,30 @@ impl Simulator {
                     Some(cb) => {
                         for ins in cb.instructions.iter() {
                             match ins {
-                                CI::NbaAssign(sig, ..)
-                                | CI::NbaAssignConst(sig, ..)
-                                | CI::NbaAssignRange(sig, ..)
-                                | CI::NbaAssignRangeDyn(sig, ..)
-                                | CI::NbaAssignBitDyn(sig, ..)
-                                | CI::NbaAssignArrayRead(sig, ..)
-                                | CI::BlockingAssign(sig, ..)
-                                | CI::BlockingAssignRange(sig, ..)
-                                | CI::BlockingAssignRangeDyn(sig, ..)
-                                | CI::BlockingAssignBitDyn(sig, ..)
-                                | CI::BlockingAssignString(sig, ..) => {
+                                CI::NbaAssign(sig, ..) => {
+                                    edge_written.insert(*sig as usize);
+                                }, CI::NbaAssignConst(b_nba_assign_const) => { let (sig, _, _) = (&b_nba_assign_const.signal_id, &b_nba_assign_const.val, &b_nba_assign_const.width); {
+                                    edge_written.insert(*sig as usize);
+                                } }, CI::NbaAssignRange(b_nba_assign_range) => { let (sig, _, _, _) = (&b_nba_assign_range.signal_id, &b_nba_assign_range.hi, &b_nba_assign_range.lo, &b_nba_assign_range.value_reg); {
+                                    edge_written.insert(*sig as usize);
+                                } }, CI::NbaAssignRangeDyn(b_nba_assign_range_dyn) => { let (sig, _, _, _) = (&b_nba_assign_range_dyn.signal_id, &b_nba_assign_range_dyn.hi_reg, &b_nba_assign_range_dyn.lo_reg, &b_nba_assign_range_dyn.value_reg); {
+                                    edge_written.insert(*sig as usize);
+                                } }, CI::NbaAssignBitDyn(sig, ..) => {
+                                    edge_written.insert(*sig as usize);
+                                }, CI::NbaAssignArrayRead(b_nba_assign_array_read1) => { let (sig, _, _, _) = (&b_nba_assign_array_read1.dst_sig, &b_nba_assign_array_read1.array, &b_nba_assign_array_read1.idx_sig, &b_nba_assign_array_read1.width); {
+                                    edge_written.insert(*sig as usize);
+                                } }, CI::BlockingAssign(sig, ..) => {
+                                    edge_written.insert(*sig as usize);
+                                }, CI::BlockingAssignRange(b_blocking_assign_range) => { let (sig, _, _, _) = (&b_blocking_assign_range.signal_id, &b_blocking_assign_range.hi, &b_blocking_assign_range.lo, &b_blocking_assign_range.value_reg); {
+                                    edge_written.insert(*sig as usize);
+                                } }, CI::BlockingAssignRangeDyn(b_blocking_assign_range_dyn) => { let (sig, _, _, _) = (&b_blocking_assign_range_dyn.signal_id, &b_blocking_assign_range_dyn.hi_reg, &b_blocking_assign_range_dyn.lo_reg, &b_blocking_assign_range_dyn.value_reg); {
+                                    edge_written.insert(*sig as usize);
+                                } }, CI::BlockingAssignBitDyn(sig, ..) => {
+                                    edge_written.insert(*sig as usize);
+                                }, CI::BlockingAssignString(sig, ..) => {
                                     edge_written.insert(*sig as usize);
                                 }
-                                CI::NbaAssignArray(arr, ..)
-                                | CI::NbaAssignArrayRange(arr, ..)
-                                | CI::BlockingAssignArray(arr, ..)
-                                | CI::BlockingAssignArrayRange(arr, ..) => {
+                                CI::NbaAssignArray(b_nba_assign_array) => { let (arr, _, _, _) = (&b_nba_assign_array.array, &b_nba_assign_array.index_reg, &b_nba_assign_array.value_reg, &b_nba_assign_array.width); {
                                     if let super::bytecode::ArrayOperand::Dense {
                                         first_id,
                                         lo,
@@ -4949,7 +5404,46 @@ impl Simulator {
                                             edge_written.insert(first_id + k);
                                         }
                                     }
-                                }
+                                } }, CI::NbaAssignArrayRange(b_nba_assign_array_range) => { let (arr, _, _, _, _) = (&b_nba_assign_array_range.array, &b_nba_assign_array_range.index_reg, &b_nba_assign_array_range.hi_reg, &b_nba_assign_array_range.lo_reg, &b_nba_assign_array_range.value_reg); {
+                                    if let super::bytecode::ArrayOperand::Dense {
+                                        first_id,
+                                        lo,
+                                        hi,
+                                        ..
+                                    } = arr.as_ref()
+                                    {
+                                        let n = (hi - lo).unsigned_abs() as usize + 1;
+                                        for k in 0..n {
+                                            edge_written.insert(first_id + k);
+                                        }
+                                    }
+                                } }, CI::BlockingAssignArray(b_blocking_assign_array) => { let (arr, _, _, _) = (&b_blocking_assign_array.array, &b_blocking_assign_array.index_reg, &b_blocking_assign_array.value_reg, &b_blocking_assign_array.width); {
+                                    if let super::bytecode::ArrayOperand::Dense {
+                                        first_id,
+                                        lo,
+                                        hi,
+                                        ..
+                                    } = arr.as_ref()
+                                    {
+                                        let n = (hi - lo).unsigned_abs() as usize + 1;
+                                        for k in 0..n {
+                                            edge_written.insert(first_id + k);
+                                        }
+                                    }
+                                } }, CI::BlockingAssignArrayRange(b_blocking_assign_array_range) => { let (arr, _, _, _, _) = (&b_blocking_assign_array_range.array, &b_blocking_assign_array_range.index_reg, &b_blocking_assign_array_range.hi_reg, &b_blocking_assign_array_range.lo_reg, &b_blocking_assign_array_range.value_reg); {
+                                    if let super::bytecode::ArrayOperand::Dense {
+                                        first_id,
+                                        lo,
+                                        hi,
+                                        ..
+                                    } = arr.as_ref()
+                                    {
+                                        let n = (hi - lo).unsigned_abs() as usize + 1;
+                                        for k in 0..n {
+                                            edge_written.insert(first_id + k);
+                                        }
+                                    }
+                                } }
                                 _ => {}
                             }
                         }
@@ -5005,10 +5499,7 @@ impl Simulator {
                 let mut hit = 0usize;
                 for ins in cb.instructions.iter() {
                     let sig = match ins {
-                        CI::LoadSignal(_, sig)
-                        | CI::LoadSignalSigned(_, sig)
-                        | CI::LoadSignalBit(_, sig, _)
-                        | CI::LoadSignalRange(_, sig, _, _) => Some(*sig as usize),
+                        CI::LoadSignal(_, sig) => Some(*sig as usize), CI::LoadSignalSigned(_, sig) => Some(*sig as usize), CI::LoadSignalBit(_, sig, _) => Some(*sig as usize), CI::LoadSignalRange(b_load_signal_range1) => { let (_, sig, _, _) = (&b_load_signal_range1.dest, &b_load_signal_range1.signal_id, &b_load_signal_range1.left, &b_load_signal_range1.right); Some(*sig as usize) },
                         _ => None,
                     };
                     if let Some(sig) = sig {
@@ -5719,6 +6210,15 @@ impl Simulator {
                                 "udp3".to_string(),
                                 Vec::new(),
                             ),
+                            FusedGate::UdpCombLut { dst, inputs, .. } => (
+                                gate_dst(dst).0,
+                                gate_dst(dst).1,
+                                "udpComb".to_string(),
+                                inputs
+                                    .iter()
+                                    .map(|i| (i.sig_id, i.bit))
+                                    .collect(),
+                            ),
                         };
                         let dw = self.signal_widths.get(dst as usize).copied().unwrap_or(1);
                         if dw <= 1 {
@@ -5746,7 +6246,7 @@ impl Simulator {
                         for ins in compiled.instructions.iter() {
                             match ins {
                                 VI::LoadSignalBit(_, id, b) => loads.push((*id, *b)),
-                                VI::LoadSignalRange(_, id, l, r) if l == r => loads.push((*id, *l)),
+                                VI::LoadSignalRange(b_load_signal_range2) if b_load_signal_range2.left == b_load_signal_range2.right => { let (_, id, l, _r) = (&b_load_signal_range2.dest, &b_load_signal_range2.signal_id, &b_load_signal_range2.left, &b_load_signal_range2.right); loads.push((*id, *l))},
                                 VI::LoadSignal(_, id)
                                     if self
                                         .signal_widths
@@ -5760,7 +6260,7 @@ impl Simulator {
                                 VI::BitXor(..) => shape.push('^'),
                                 VI::BitNot(..) => shape.push('~'),
                                 VI::Move(..) | VI::MoveResize(..) | VI::Resize(..) => {}
-                                VI::BlockingAssignRange(id, hi, lo, _) if hi == lo => {
+                                VI::BlockingAssignRange(b_blocking_assign_range1) if b_blocking_assign_range1.hi == b_blocking_assign_range1.lo => {let (id, hi, _lo, _) = (&b_blocking_assign_range1.signal_id, &b_blocking_assign_range1.hi, &b_blocking_assign_range1.lo, &b_blocking_assign_range1.value_reg);
                                     store = Some((*id, *hi));
                                 }
                                 VI::BlockingAssign(id, _, w)
@@ -5933,11 +6433,15 @@ impl Simulator {
                 let Some(cb) = cb else { continue };
                 for ins in cb.instructions.iter() {
                     match ins {
-                        KI::LoadSignal(_, sg)
-                        | KI::LoadSignalSigned(_, sg)
-                        | KI::LoadSignalBit(_, sg, _)
-                        | KI::LoadSignalRange(_, sg, _, _)
-                        | KI::BranchIfSignalFalse(sg, _, _) => {
+                        KI::LoadSignal(_, sg) => {
+                            edge_reads.insert(*sg as usize);
+                        }, KI::LoadSignalSigned(_, sg) => {
+                            edge_reads.insert(*sg as usize);
+                        }, KI::LoadSignalBit(_, sg, _) => {
+                            edge_reads.insert(*sg as usize);
+                        }, KI::LoadSignalRange(b_load_signal_range3) => { let (_, sg, _, _) = (&b_load_signal_range3.dest, &b_load_signal_range3.signal_id, &b_load_signal_range3.left, &b_load_signal_range3.right); {
+                            edge_reads.insert(*sg as usize);
+                        } }, KI::BranchIfSignalFalse(sg, _, _) => {
                             edge_reads.insert(*sg as usize);
                         }
                         _ => {}
@@ -6099,6 +6603,8 @@ impl Simulator {
                             | RIns::CaseMaskJump(..)
                             | RIns::NbaAssign(..)
                             | RIns::BlockingAssignDelayed(..)
+                            | RIns::BlockingAssignDelayedReg(..)
+                            | RIns::BlockingAssignDelayedSliceReg(..)
                             | RIns::NbaAssignConst(..)
                             | RIns::NbaAssignRange(..)
                             | RIns::NbaAssignRangeDyn(..)
@@ -6227,6 +6733,7 @@ impl Simulator {
                 };
                 let ok = c.is_some()
                     && !e.has_unresolved_reads
+                    && e.cold.self_latch.is_none()
                     && !e.cold.read_signal_ids.is_empty()
                     && e.cold
                         .write_signal_ids
@@ -6466,7 +6973,7 @@ impl Simulator {
                         let gates: Vec<FusedGate> = chunk
                             .iter()
                             .map(|&m| match &entries[m].item {
-                                CombItem::FusedGate { op } => *op,
+                                CombItem::FusedGate { op } => op.clone(),
                                 _ => unreachable!("class 3 admits only FusedGate"),
                             })
                             .collect();
@@ -7180,8 +7687,8 @@ impl Simulator {
             (&lhs.kind, &rhs.kind),
             (ExprKind::Ident(_), ExprKind::Ident(_))
                 | (ExprKind::Ident(_), ExprKind::Index { .. })
-                | (ExprKind::RangeSelect { .. }, _)
-                | (_, ExprKind::RangeSelect { .. })
+                | (ExprKind::RangeSelect(_), _)
+                | (_, ExprKind::RangeSelect(_))
         )
     }
 
@@ -7456,8 +7963,8 @@ impl Simulator {
                 }
             }
             // Case 2: constant 1-D slice `assign dst[a:b] = src[c:d];` (or whole 1-D side).
-            _ if matches!(lhs.kind, ExprKind::RangeSelect { .. })
-                || matches!(rhs.kind, ExprKind::RangeSelect { .. }) =>
+            _ if matches!(lhs.kind, ExprKind::RangeSelect(_))
+                || matches!(rhs.kind, ExprKind::RangeSelect(_)) =>
             {
                 let resolve_1d_slice = |e: &Expression| -> Option<(usize, usize, isize)> {
                     match &e.kind {
@@ -7470,12 +7977,7 @@ impl Simulator {
                             let start = if desc { first + len - 1 } else { first };
                             Some((start, len, if desc { -1 } else { 1 }))
                         }
-                        ExprKind::RangeSelect {
-                            expr: base,
-                            kind,
-                            left,
-                            right,
-                        } => {
+                        ExprKind::RangeSelect(bx_range_select5) => {let (base, kind, left, right) = (&bx_range_select5.expr, &bx_range_select5.kind, &bx_range_select5.left, &bx_range_select5.right);
                             let ExprKind::Ident(h) = &base.kind else {
                                 return None;
                             };

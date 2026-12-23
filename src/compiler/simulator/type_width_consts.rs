@@ -13,6 +13,7 @@
 
 use super::*;
 use crate::ast::decl::{ClassMethodKind, ConstraintItem, ParamValue};
+use crate::ast::expr::SystemCallData;
 use crate::ast::types::{DataType, IntegerVectorType, PackedDimension, Signing, UnpackedDimension};
 
 /// How the name of a hidden constant starts. No identifier of a source does.
@@ -34,10 +35,10 @@ pub(super) fn is_type_width_const(name: &str) -> bool {
 
 /// The type name `$bits` queries in `e`: `$bits(T)`.
 pub(super) fn queried_type(e: &Expression) -> Option<&str> {
-    let ExprKind::SystemCall { name, args } = &e.kind else {
+    let ExprKind::SystemCall(d) = &e.kind else {
         return None;
     };
-    let ([arg], "$bits") = (args.as_slice(), name.as_str()) else {
+    let ([arg], "$bits") = (d.args.as_slice(), d.name.as_str()) else {
         return None;
     };
     match &arg.kind {
@@ -136,11 +137,11 @@ fn queries_type(e: &Expression) -> bool {
 /// `$bits(logic [W-1:0])`, or a class typedef that names a type parameter,
 /// which elaboration replaces by its target at each use.
 fn queried_literal(e: &Expression) -> Option<&DataType> {
-    let ExprKind::SystemCall { name, args } = &e.kind else {
+    let ExprKind::SystemCall(d) = &e.kind else {
         return None;
     };
-    match args.as_slice() {
-        [arg] if name == "$bits" => match &arg.kind {
+    match d.args.as_slice() {
+        [arg] if d.name == "$bits" => match &arg.kind {
             ExprKind::TypeLiteral(dt) => Some(dt),
             _ => None,
         },
@@ -209,15 +210,35 @@ fn query_arg_text(arg: &ParamValue) -> Option<String> {
 pub(super) fn int_expr(n: i64) -> Expression {
     use crate::ast::expr::{NumberBase, NumberLiteral};
     Expression::new(
-        ExprKind::Number(NumberLiteral::Integer {
+        ExprKind::Number(Box::new(NumberLiteral::Integer {
             size: None,
             signed: true,
             base: NumberBase::Decimal,
             value: n.to_string(),
             cached_val: Default::default(),
-        }),
+        })),
         crate::ast::Span::dummy(),
     )
+}
+
+/// The system function call `name(args)`.
+fn system_call(name: &str, args: Vec<Expression>) -> Expression {
+    let name = name.to_string();
+    Expression::new(
+        ExprKind::SystemCall(Box::new(SystemCallData { name, args })),
+        crate::ast::Span::dummy(),
+    )
+}
+
+/// The argument `a` of a specialization without the name in front of it.
+pub(super) fn arg_expr_mut(a: &mut Expression) -> &mut Expression {
+    if !matches!(&a.kind, ExprKind::NamedArg(d) if d.expr.is_some()) {
+        return a;
+    }
+    let ExprKind::NamedArg(d) = &mut a.kind else {
+        unreachable!()
+    };
+    d.expr.as_deref_mut().unwrap()
 }
 
 /// The expression `l <op> r`.
@@ -259,14 +280,7 @@ fn width_expr(dt: &DataType) -> Option<Expression> {
             ..
         } if !name.has_scope() && type_args.is_empty() => {
             let of = super::vpi_model::ident_expr(&name.name.name);
-            let bits = Expression::new(
-                ExprKind::SystemCall {
-                    name: "$bits".to_string(),
-                    args: vec![of],
-                },
-                crate::ast::Span::dummy(),
-            );
-            (Some(bits), dimensions)
+            (Some(system_call("$bits", vec![of])), dimensions)
         }
         DataType::IntegerAtom { .. } => {
             let w = super::elaborate::resolve_type_width(dt, None, None);
@@ -759,16 +773,8 @@ impl Simulator {
                 else {
                     continue;
                 };
-                let init = Expression::new(
-                    ExprKind::SystemCall {
-                        name: CLASS_TYPE_BITS.to_string(),
-                        args: vec![
-                            super::vpi_model::ident_expr(t),
-                            super::vpi_model::ident_expr(decl),
-                        ],
-                    },
-                    crate::ast::Span::dummy(),
-                );
+                let of = [t, decl].map(|n| super::vpi_model::ident_expr(n));
+                let init = system_call(CLASS_TYPE_BITS, of.into());
                 // Before the class's own constants, which may read it.
                 cd.param_defaults.insert(0, (c.clone(), Some(init)));
                 self.has_type_width_consts = true;
@@ -1358,13 +1364,10 @@ impl Simulator {
         let mut v = self.sized_in_spec(&cls, spec, |sim, cls| {
             match sim.named_class_type_bits(cls, &ty, 0) {
                 Some(w) => Value::from_u64(w, 32),
-                None => sim.eval_expr(&Expression::new(
-                    ExprKind::SystemCall {
-                        name: "$bits".to_string(),
-                        args: vec![super::vpi_model::ident_expr(&ty)],
-                    },
-                    crate::ast::Span::dummy(),
-                )),
+                None => {
+                    let of = vec![super::vpi_model::ident_expr(&ty)];
+                    sim.eval_expr(&system_call("$bits", of))
+                }
             }
         });
         // An `int` constant: `[$bits(T)-9:0]` may have a negative bound.
@@ -1447,13 +1450,11 @@ impl Simulator {
     /// `expr_to_spec_fragment` that also spells a type named in a package or
     /// class scope (`pk::word_t`).
     pub(super) fn scoped_type_arg_fragment(&self, e: &Expression) -> Option<String> {
-        if let ExprKind::NamedArg {
-            name,
-            expr: Some(x),
-        } = &e.kind
+        if let ExprKind::NamedArg(d) = &e.kind
+            && let Some(x) = &d.expr
         {
             let x = self.scoped_type_arg_fragment(x)?;
-            return Some(format!(".{}({x})", name.name));
+            return Some(format!(".{}({x})", d.name.name));
         }
         self.expr_to_spec_fragment(e)
             .or_else(|| self.fold_enclosing_param_expr(e))
@@ -1508,7 +1509,7 @@ impl Simulator {
         let mut out: Option<Vec<Expression>> = None;
         for (i, a) in args.iter().enumerate() {
             let written = match &a.kind {
-                ExprKind::NamedArg { expr: Some(x), .. } => &**x,
+                ExprKind::NamedArg(d) => d.expr.as_deref().unwrap_or(a),
                 _ => a,
             };
             let open_vector = matches!(&written.kind, ExprKind::TypeLiteral(dt)
@@ -1517,10 +1518,7 @@ impl Simulator {
                 continue;
             }
             let mut folded = a.clone();
-            let arg = match &mut folded.kind {
-                ExprKind::NamedArg { expr: Some(x), .. } => &mut **x,
-                _ => &mut folded,
-            };
+            let arg = arg_expr_mut(&mut folded);
             if queries_type(arg)
                 && let v = self.eval_expr(arg)
                 && (v.is_signed && v.width == 32)

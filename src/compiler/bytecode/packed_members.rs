@@ -1,6 +1,7 @@
 //! Packed struct members, formal members and packed shapes.
 
 use super::*;
+use super::instructions::RangeSelectData;
 
 impl<'a> BytecodeCompiler<'a> {
     /// If `hier` names a packed-struct member (`base.member`, where the base
@@ -79,7 +80,7 @@ impl<'a> BytecodeCompiler<'a> {
         let mut cur = lhs;
         let hier = loop {
             match &cur.kind {
-                ExprKind::MemberAccess { expr, member } => {
+                ExprKind::MemberAccess(bx_member_access) => {let (expr, member) = (&bx_member_access.expr, &bx_member_access.member);
                     tail.push(format!(".{}", member.name));
                     cur = expr;
                 }
@@ -281,7 +282,7 @@ impl<'a> BytecodeCompiler<'a> {
         let hier = hier.clone();
         let (key, layout) = self.packed_struct_layout_for_hier(&hier)?;
         let value = self.compile_expr(unwrapped, 0)?;
-        Some((value, key, hier, layout))
+        Some((value, key, *hier, layout))
     }
 
     /// The flattened member layout of a packed-struct formal, computed as the
@@ -417,6 +418,269 @@ impl<'a> BytecodeCompiler<'a> {
         })
     }
 
+    /// §7.4.1, §7.2.1: the layout of a formal declared as a packed array of
+    /// a packed struct, directly or through a typedef (`range_t [9:0]`,
+    /// `range_map_t`): one declared dimension over a struct whose members
+    /// `formal[i].m` reads. None for any other shape.
+    pub(super) fn packed_formal_elem_layout(
+        &self,
+        dt: &crate::ast::types::DataType,
+        width: u32,
+    ) -> Option<FormalStructElems> {
+        use crate::ast::types::{DataType as D, PackedDimension as P};
+        use crate::compiler::elaborate as el;
+        let params = self.params?;
+        let mut cur = dt;
+        for _ in 0..16 {
+            let D::TypeReference {
+                name,
+                dimensions,
+                type_args,
+                ..
+            } = cur
+            else {
+                return None;
+            };
+            if !type_args.is_empty() {
+                return None;
+            }
+            if dimensions.is_empty() {
+                cur = self.typedef_type_entry(name, None)?.1;
+                continue;
+            }
+            let [P::Range { left, right, .. }] = dimensions.as_slice() else {
+                return None;
+            };
+            let l = el::const_eval_i64_with_params(left, Some(params))?;
+            let r = el::const_eval_i64_with_params(right, Some(params))?;
+            let mut elem = cur.clone();
+            if let D::TypeReference { dimensions, .. } = &mut elem {
+                dimensions.clear();
+            }
+            let elem_w = self.decl_width(&elem);
+            if elem_w == 0
+                || u64::from(elem_w).checked_mul(l.abs_diff(r) + 1) != Some(u64::from(width))
+            {
+                return None;
+            }
+            let fields = self.packed_formal_layout(&elem, elem_w)?;
+            return Some(FormalStructElems {
+                dim: (l, r),
+                elem_w,
+                fields,
+            });
+        }
+        None
+    }
+
+    /// The member of an element of a register-bound packed-array-of-struct
+    /// formal that `expr` reads (`ranges[i].first_word`, `ranges[i].p.hi`):
+    /// the formal's register, its declared range, the element width, the
+    /// member, and the element index. The one lookup that compiling the read
+    /// and sizing and typing it as an operand (§11.6.1, §11.8.1) share.
+    pub(super) fn formal_elem_member<'e>(
+        &self,
+        expr: &'e Expression,
+    ) -> Option<(RegId, (i64, i64), u32, &FormalMember, &'e Expression)> {
+        if self.local_var_struct_elems.is_empty() {
+            return None;
+        }
+        let mut members: Vec<&str> = Vec::new();
+        let mut cur = expr;
+        while let ExprKind::MemberAccess(access) = &cur.kind {
+            members.push(&access.member.name);
+            cur = &access.expr;
+        }
+        if members.is_empty() {
+            return None;
+        }
+        let (name, index): (String, &Expression) = match &cur.kind {
+            ExprKind::Index { expr: base, index } => (Self::member_chain_name(base)?, index),
+            ExprKind::Ident(hier) if hier.root.is_none() => {
+                let (last, outer) = hier.path.split_last()?;
+                let [index] = last.selects.as_slice() else {
+                    return None;
+                };
+                if outer.iter().any(|s| !s.selects.is_empty())
+                    || matches!(
+                        index.kind,
+                        ExprKind::Range(..) | ExprKind::RangeSelect { .. }
+                    )
+                {
+                    return None;
+                }
+                (Self::hier_raw_name(hier), index)
+            }
+            _ => return None,
+        };
+        members.reverse();
+        let (slot, layout) = self.local_var_struct_elems.get(&name)?;
+        if self.local_var_regs.get(&name).map(|b| b.0) != Some(*slot) {
+            return None;
+        }
+        let member = members.join(".");
+        let (_, m) = layout.fields.iter().find(|f| f.0 == member)?;
+        Some((*slot, layout.dim, layout.elem_w, m, index))
+    }
+
+    /// The legacy index paths cannot apply a zero-based element offset to
+    /// a register-bound struct array with an ascending or displaced range.
+    pub(super) fn unnormalized_struct_formal_base(
+        &self,
+        mut base: &Expression,
+        through_members: bool,
+    ) -> bool {
+        if self.local_var_struct_elems.is_empty() {
+            return false;
+        }
+        let hier = loop {
+            match &base.kind {
+                ExprKind::Paren(inner) | ExprKind::Index { expr: inner, .. } => base = inner,
+                ExprKind::RangeSelect(sel) => base = &sel.expr,
+                ExprKind::MemberAccess(member) if through_members => base = &member.expr,
+                ExprKind::Ident(hier) if hier.root.is_none() => break hier,
+                _ => return false,
+            }
+        };
+        let name = Self::hier_raw_name(hier);
+        self.local_var_struct_elems.get(&name).is_some_and(|(slot, layout)| {
+            let (left, right) = layout.dim;
+            (left < right || right != 0)
+                && self.local_var_regs.get(&name).map(|binding| binding.0) == Some(*slot)
+        })
+    }
+
+    /// The member of a register-bound packed-struct formal (`c.arr`) or of
+    /// an element of a packed-array-of-struct formal (`a[i].arr`) that `expr`
+    /// names, with where its bits are. The select helpers below map labels
+    /// through the member's own `dim` and `elems` either way (§7.4.1).
+    pub(super) fn formal_member_of<'e>(
+        &self,
+        expr: &'e Expression,
+    ) -> Option<(MemberSrc<'e>, &FormalMember)> {
+        if let Some((slot, m)) = self.formal_struct_member(expr) {
+            return Some((MemberSrc::Reg(slot), m));
+        }
+        let (.., m, _) = self.formal_elem_member(expr)?;
+        Some((MemberSrc::Elem(expr), m))
+    }
+
+    /// The member's bits, `[width-1:0]`, in a register: a slice of the
+    /// struct formal's register, or the element member read.
+    pub(super) fn compile_member_src(
+        &mut self,
+        src: MemberSrc<'_>,
+        off: u32,
+        width: u32,
+    ) -> Option<RegId> {
+        match src {
+            MemberSrc::Reg(slot) => {
+                let r = self.alloc_reg();
+                self.emit(Insn::RangeSelectConst(RangeSelectConstData::boxed(
+                    r,
+                    slot,
+                    off + width - 1,
+                    off,
+                )));
+                Some(r)
+            }
+            MemberSrc::Elem(e) => self.compile_formal_elem_member(e),
+        }
+    }
+
+    /// §7.4.1, §7.2.1, §11.5.1: a member of an element of a packed array of
+    /// packed structs bound to a formal (`ranges[i].first_word`,
+    /// `ranges[i].p.hi`) is a slice of the formal's register: element `i`
+    /// sits at its position in the declared range times the element width,
+    /// the member at its offset in the element, with the member's own sign.
+    /// An index outside the range, or one with an x or z bit, reads x (0 for
+    /// a 2-state struct), never a neighbouring element's bits. These reads
+    /// used to send the whole statement around them to the interpreter.
+    pub(super) fn compile_formal_elem_member(&mut self, expr: &Expression) -> Option<RegId> {
+        let (slot, (l, r), ew, m, index) = self.formal_elem_member(expr)?;
+        let m = m.clone();
+        let (off, w, signed) = (m.off, m.width, m.signed);
+        let count = l.abs_diff(r) + 1;
+        let outside = if m.two_state {
+            Value::zero(w)
+        } else {
+            Value::new(w)
+        };
+        let dest = self.alloc_reg();
+        if let Some(label) = self.fold_const(index).and_then(|v| v.to_index()) {
+            let phys = Self::label_to_phys((l, r), label);
+            if phys < 0 || phys as u64 >= count {
+                self.emit(Insn::LoadConst(dest, Box::new(outside)));
+            } else {
+                let lo = phys as u32 * ew + off;
+                self.emit(Insn::RangeSelectConst(RangeSelectConstData::boxed(
+                    dest,
+                    slot,
+                    lo + w - 1,
+                    lo,
+                )));
+            }
+        } else {
+            // The position, `label - lo` on a descending range and
+            // `hi - label` on an ascending one, is formed 64 bits wide with
+            // the index's own sign, so a negative or huge index cannot wrap
+            // into the range; it is checked before it scales to bits.
+            if self.expr_max_width(index) > 64 {
+                return None;
+            }
+            let i = self.compile_expr(index, 0)?;
+            let wide = self.alloc_reg();
+            self.emit(Insn::Move(wide, i));
+            self.emit(Insn::Resize(wide, 64));
+            let k = self.alloc_reg();
+            let pos = self.alloc_reg();
+            if l >= r {
+                self.emit(Insn::LoadConst(
+                    k,
+                    Box::new(Value::from_u64(l.min(r) as u64, 64)),
+                ));
+                self.emit(Insn::Sub(pos, wide, k));
+            } else {
+                self.emit(Insn::LoadConst(
+                    k,
+                    Box::new(Value::from_u64(l.max(r) as u64, 64)),
+                ));
+                self.emit(Insn::Sub(pos, k, wide));
+            }
+            self.emit(Insn::Resize(pos, 64));
+            self.emit(Insn::ClearSigned(pos));
+            let limit = self.alloc_reg();
+            self.emit(Insn::LoadConst(limit, Box::new(Value::from_u64(count, 64))));
+            let valid = self.alloc_reg();
+            self.emit(Insn::Lt(valid, pos, limit));
+            self.emit(Insn::LoadConst(dest, Box::new(outside)));
+            let skip = self.insns.len();
+            self.emit(Insn::BranchIfFalse(valid, 0));
+            let ew_reg = self.alloc_reg();
+            self.emit(Insn::LoadConst(
+                ew_reg,
+                Box::new(Value::from_u64(u64::from(ew), 64)),
+            ));
+            let lo = self.alloc_reg();
+            self.emit(Insn::Mul(lo, pos, ew_reg));
+            if off != 0 {
+                let off_reg = self.alloc_reg();
+                self.emit(Insn::LoadConst(
+                    off_reg,
+                    Box::new(Value::from_u64(u64::from(off), 64)),
+                ));
+                self.emit(Insn::Add(lo, lo, off_reg));
+            }
+            self.emit(Insn::Resize(lo, 32));
+            self.emit(Insn::RangeSelectW(RangeSelectWData::boxed(dest, slot, lo, w, true)));
+            self.insns[skip] = Insn::BranchIfFalse(valid, self.insns.len() as u32);
+        }
+        if signed {
+            self.emit(Insn::SetSigned(dest));
+        }
+        Some(dest)
+    }
+
     /// The dotted name of a select-free member chain (`c.p.hi`), whether it
     /// arrives as nested member accesses or folded into one identifier, as
     /// in an instance's rewritten function body.
@@ -427,7 +691,7 @@ impl<'a> BytecodeCompiler<'a> {
             {
                 Some(Self::hier_raw_name(hier))
             }
-            ExprKind::MemberAccess { expr, member } => {
+            ExprKind::MemberAccess(bx_member_access1) => {let (expr, member) = (&bx_member_access1.expr, &bx_member_access1.member);
                 Some(cat_dot(&Self::member_chain_name(expr)?, &member.name))
             }
             _ => None,
@@ -462,20 +726,21 @@ impl<'a> BytecodeCompiler<'a> {
         let (slot, m) = self.formal_struct_member(expr)?;
         let (off, w, signed) = (m.off, m.width, m.signed);
         let dest = self.alloc_reg();
-        self.emit(Insn::RangeSelectConst(dest, slot, off + w - 1, off));
+        self.emit(Insn::RangeSelectConst(RangeSelectConstData::boxed(dest, slot, off + w - 1, off)));
         if signed {
             self.emit(Insn::SetSigned(dest));
         }
         Some(dest)
     }
 
-    /// An index chain (`c.sh[i]`, `c.m3[i][j]`) on a multi-dimensional
-    /// packed-array member of a register-bound packed-struct formal: the
-    /// formal's register, the member, and the indices, outermost first.
+    /// An index chain (`c.sh[i]`, `c.m3[i][j]`, `a[k].sh[i]`) on a
+    /// multi-dimensional packed-array member of a register-bound
+    /// packed-struct formal or of an element of one: where the member's bits
+    /// are, the member, and the indices, outermost first.
     pub(super) fn formal_member_chain<'e>(
         &self,
         expr: &'e Expression,
-    ) -> Option<(RegId, &FormalMember, Vec<&'e Expression>)> {
+    ) -> Option<(MemberSrc<'e>, &FormalMember, Vec<&'e Expression>)> {
         let mut cur = expr;
         let mut idx = Vec::new();
         while let ExprKind::Index { expr: inner, index } = &cur.kind {
@@ -485,10 +750,10 @@ impl<'a> BytecodeCompiler<'a> {
         if idx.is_empty() {
             return None;
         }
-        let (slot, m) = self.formal_struct_member(cur)?;
+        let (src, m) = self.formal_member_of(cur)?;
         m.elems.as_ref()?;
         idx.reverse();
-        Some((slot, m, idx))
+        Some((src, m, idx))
     }
 
     /// §7.4.1, §11.5.1: an element (or a bit) of a packed-array member of a
@@ -502,20 +767,21 @@ impl<'a> BytecodeCompiler<'a> {
         &mut self,
         expr: &Expression,
     ) -> Option<Option<RegId>> {
-        let (slot, m, idx) = self.formal_member_chain(expr)?;
+        let (src, m, idx) = self.formal_member_chain(expr)?;
         let (off, width, two_state) = (m.off, m.width, m.two_state);
         let dims: Vec<(i64, i64)> = m.elems.as_deref()?.to_vec();
         if idx.len() > dims.len() {
             return Some(None);
         }
-        let mut cur = self.alloc_reg();
-        self.emit(Insn::RangeSelectConst(cur, slot, off + width - 1, off));
+        let Some(mut cur) = self.compile_member_src(src, off, width) else {
+            return Some(None);
+        };
         for (j, index) in idx.iter().enumerate() {
             let (l, r) = dims[j];
             let size = l.abs_diff(r) + 1;
             let ew = Self::formal_member_chain_width_of(&dims, j + 1);
             let dest = self.alloc_reg();
-            if let Some(label) = self.fold_const(index).and_then(|v| v.to_index()) {
+            if let Some(label) = self.fold_select_i64(index) {
                 let phys = Self::label_to_phys((l, r), label);
                 if phys < 0 || phys as u64 >= size {
                     // Out of range: x, or 0 for a 2-state struct (§7.4.6);
@@ -523,7 +789,7 @@ impl<'a> BytecodeCompiler<'a> {
                     return Some(None);
                 }
                 let lo = phys as u32 * ew;
-                self.emit(Insn::RangeSelectConst(dest, cur, lo + ew - 1, lo));
+                self.emit(Insn::RangeSelectConst(RangeSelectConstData::boxed(dest, cur, lo + ew - 1, lo)));
             } else {
                 // A wider index could alias into range in the 32-bit
                 // position arithmetic; a 2-state struct reads 0, not x,
@@ -561,15 +827,16 @@ impl<'a> BytecodeCompiler<'a> {
                 let lo = self.alloc_reg();
                 self.emit(Insn::Mul(lo, pos, ew_reg));
                 self.emit(Insn::Resize(lo, 32));
-                self.emit(Insn::RangeSelectW(dest, cur, lo, ew, true));
+                self.emit(Insn::RangeSelectW(RangeSelectWData::boxed(dest, cur, lo, ew, true)));
             }
             cur = dest;
         }
         Some(Some(cur))
     }
 
-    /// Is `base` of a part-select a packed-array member of a struct formal,
-    /// or an element of it above its last dimension?
+    /// Is `base` of a part-select a packed-array member of a struct formal
+    /// (or of an element of a struct-array formal), or an element of it
+    /// above its last dimension?
     pub(super) fn formal_member_elem_range(&self, base: &Expression) -> bool {
         let mut cur = base;
         let mut layers = 0usize;
@@ -577,7 +844,7 @@ impl<'a> BytecodeCompiler<'a> {
             cur = inner;
             layers += 1;
         }
-        self.formal_struct_member(cur)
+        self.formal_member_of(cur)
             .and_then(|(_, m)| m.elems.as_deref())
             .is_some_and(|dims| layers + 1 != dims.len())
     }
@@ -657,9 +924,9 @@ impl<'a> BytecodeCompiler<'a> {
             return None;
         }
         idx_exprs.reverse();
-        let ExprKind::MemberAccess { expr: root, member } = &cur.kind else {
+        let ExprKind::MemberAccess(bx_member_access2) = &cur.kind else {
             return None;
-        };
+        };let (root, member) = (&bx_member_access2.expr, &bx_member_access2.member);
         let (root_value, root_key, hier, layout) = self.compile_packed_struct_value(root)?;
         let f = layout.get(&member.name)?;
         let (field_offset, field_w) = (f.offset, f.width);
@@ -680,7 +947,7 @@ impl<'a> BytecodeCompiler<'a> {
             .iter()
             .map(|e| {
                 (!self.is_xz_literal(e))
-                    .then(|| self.eval_const_expr(e).map(|v| v as i64))
+                    .then(|| self.eval_const_self(e).map(i64::from))
                     .flatten()
             })
             .collect();
@@ -689,7 +956,7 @@ impl<'a> BytecodeCompiler<'a> {
             match Self::packed_chain_offset(&dims, &consts) {
                 Some((lo, w)) => {
                     let lo = field_offset + lo;
-                    self.emit(Insn::RangeSelectConst(dest, root_value, lo + w - 1, lo));
+                    self.emit(Insn::RangeSelectConst(RangeSelectConstData::boxed(dest, root_value, lo + w - 1, lo)));
                 }
                 // §11.5.1: an index outside the declared range reads x.
                 None => self.emit(Insn::LoadConst(dest, Box::new(Value::new(width)))),
@@ -758,7 +1025,7 @@ impl<'a> BytecodeCompiler<'a> {
             hi
         };
         let dest = self.alloc_reg();
-        self.emit(Insn::RangeSelect(dest, root, hi, lo));
+        self.emit(Insn::RangeSelect(RangeSelectData::boxed(dest, root, hi, lo)));
         Some(dest)
     }
 
@@ -769,9 +1036,9 @@ impl<'a> BytecodeCompiler<'a> {
         base: &Expression,
         index: &Expression,
     ) -> Option<RegId> {
-        let ExprKind::MemberAccess { expr: root, member } = &base.kind else {
+        let ExprKind::MemberAccess(bx_member_access3) = &base.kind else {
             return None;
-        };
+        };let (root, member) = (&bx_member_access3.expr, &bx_member_access3.member);
         // `a.m1[i].m2[j]`: the container is itself an element of an
         // array-of-struct member. Slice that element out first, then the
         // member lane within it (offsets inside the element are relative to
@@ -781,11 +1048,8 @@ impl<'a> BytecodeCompiler<'a> {
             expr: mid,
             index: idx1,
         } = &root.kind
-            && let ExprKind::MemberAccess {
-                expr: r2,
-                member: m1,
-            } = &mid.kind
-        {
+            && let ExprKind::MemberAccess(bx_member_access4) = &mid.kind
+        {let (r2, m1) = (&bx_member_access4.expr, &bx_member_access4.member);
             let (v, key, hier, layout) = self.compile_packed_struct_value(r2)?;
             let m1_off = layout.get(&m1.name)?.offset;
             let (stride1, dim1) = self.packed_member_array_shape(&key, &hier, &m1.name)?;
@@ -827,9 +1091,9 @@ impl<'a> BytecodeCompiler<'a> {
             let member = root_hier.path.pop()?.name.name;
             return self.compile_indexed_folded_member(&root_hier, &member, index, leaf);
         }
-        let ExprKind::MemberAccess { expr: root, member } = &base.kind else {
+        let ExprKind::MemberAccess(bx_member_access5) = &base.kind else {
             return None;
-        };
+        };let (root, member) = (&bx_member_access5.expr, &bx_member_access5.member);
         let (root_value, root_key, hier, layout) = self.compile_packed_struct_value(root)?;
         let (elem_w, dim) = self.packed_member_array_shape(&root_key, &hier, &member.name)?;
         let (_, field_offset, field_width) =
@@ -896,7 +1160,7 @@ impl<'a> BytecodeCompiler<'a> {
         let (elem_w, dim) = self.packed_member_array_shape(&root_key, &bare, member)?;
         let (_, field_offset, field_width) = Self::elem_zero_field(&layout, member, leaf, elem_w)?;
         let root = if root_hier.path.iter().any(|s| !s.selects.is_empty()) {
-            let e = Expression::new(ExprKind::Ident(root_hier.clone()), root_hier.span);
+            let e = Expression::new(ExprKind::Ident(Box::new(root_hier.clone())), root_hier.span);
             self.compile_expr(&e, 0)?
         } else {
             let base_id = self.lookup_signal_id_by_name(&root_key)?;
@@ -923,10 +1187,16 @@ impl<'a> BytecodeCompiler<'a> {
         let (Some(params), Some(types)) = (self.params, self.typedef_types) else {
             return;
         };
+        // §7.4.1: an array of packed structs or enums (`s_t [1:0][3:0]`) has
+        // no vector dimensions to chain, but its type still places a
+        // part-select (`local_packed_range_shape`).
         if crate::compiler::elaborate::packed_full_dims_chained(dt, params, types)
             .is_some_and(|dims| dims.len() > 1)
+            || self.decl_elem_width(dt).is_some_and(|ew| ew > 1)
         {
             self.local_packed_types.insert(reg, dt.clone());
+        } else {
+            self.local_packed_types.remove(&reg);
         }
     }
 
@@ -975,14 +1245,14 @@ impl<'a> BytecodeCompiler<'a> {
             .iter()
             .map(|e| {
                 (!self.is_xz_literal(e))
-                    .then(|| self.fold_const(e).and_then(|v| v.to_i64()))
+                    .then(|| self.fold_select_i64(e))
                     .flatten()
             })
             .collect();
         let dest = self.alloc_reg();
         if let Some(consts) = consts {
             match Self::packed_chain_offset(&dims, &consts) {
-                Some((lo, w)) => self.emit(Insn::RangeSelectConst(dest, value, lo + w - 1, lo)),
+                Some((lo, w)) => self.emit(Insn::RangeSelectConst(RangeSelectConstData::boxed(dest, value, lo + w - 1, lo))),
                 None => self.emit(Insn::LoadConst(dest, Box::new(default))),
             }
             return Some(dest);
@@ -1016,7 +1286,7 @@ impl<'a> BytecodeCompiler<'a> {
                 self.emit(Insn::LoadConst(constant, Box::new(v.resize(iw))));
                 let tmp = self.alloc_reg();
                 guards.push(self.insns.len());
-                self.emit(Insn::CmpBranch(kind, idx, constant, tmp, 0));
+                self.emit(Insn::CmpBranch(CmpBranchData::boxed(kind, idx, constant, tmp, 0)));
             }
         }
         let offset = self.emit_packed_chain_offset(&dims, regs)?;
@@ -1024,8 +1294,8 @@ impl<'a> BytecodeCompiler<'a> {
         self.emit(Insn::Move(dest, selected));
         let end = self.insns.len() as u32;
         for guard in guards {
-            if let Insn::CmpBranch(_, _, _, _, target) = &mut self.insns[guard] {
-                *target = end;
+            if let Insn::CmpBranch(cb) = &mut self.insns[guard] {
+                cb.target = end;
             }
         }
         Some(dest)
@@ -1151,6 +1421,49 @@ impl<'a> BytecodeCompiler<'a> {
         }
     }
 
+    /// §7.4.1, §11.5.1: `emit_packed_slot_index` for the label `index`
+    /// computes at run time into `idx`, done at the index's own width or 32
+    /// bits, whichever is wider, with the bound it subtracts sign-extended to
+    /// that width. A fixed 32-bit bound read a negative one under a 64-bit
+    /// index as 2^32 less (`logic [-10:-3] v; longint i; v[i]`). On a vector
+    /// with a negative label the difference is taken at 64 bits: at the
+    /// index's width a large unsigned index wrapped onto one of those labels
+    /// (`logic [-10:20] v; logic [31:0] k = 32'hffff_fff7; v[k]` set label
+    /// -9), and at 64 bits no narrower index does. The caller keeps off this
+    /// path an index wider than 64 bits, and an unsigned 64-bit one on such
+    /// a vector.
+    pub(super) fn emit_label_slot(
+        &mut self,
+        dim: (i64, i64),
+        index: &Expression,
+        idx: RegId,
+    ) -> RegId {
+        let iw = self.lrm_self_width(index);
+        let w = if dim.0.min(dim.1) < 0 { 64 } else { iw.max(32) };
+        let idx = if iw < w {
+            let wide = self.alloc_reg();
+            self.emit(Insn::MoveResize(wide, idx, w));
+            wide
+        } else {
+            idx
+        };
+        let (l, r) = dim;
+        if l >= r && r == 0 {
+            return idx;
+        }
+        // Descending: `i - R`; ascending: `R - i` (label `R` is bit 0).
+        let k = self.alloc_reg();
+        let bits = (r as u64) & (u64::MAX >> (64 - w.min(64)));
+        self.emit(Insn::LoadConst(k, Box::new(Value::from_u64(bits, w))));
+        let out = self.alloc_reg();
+        self.emit(if l >= r {
+            Insn::Sub(out, idx, k)
+        } else {
+            Insn::Sub(out, k, idx)
+        });
+        out
+    }
+
     /// Bit offset `slot * ew + bit` of bit `bit` of the `ew`-bit element in
     /// run-time slot `slot` (see `emit_packed_slot_index`).
     pub(super) fn emit_slot_bit(&mut self, slot: RegId, ew: u32, bit: u32) -> RegId {
@@ -1162,12 +1475,12 @@ impl<'a> BytecodeCompiler<'a> {
             return scaled;
         }
         let out = self.alloc_reg();
-        self.emit(Insn::BinOpConst(
+        self.emit(Insn::BinOpConst(BinOpConstData::boxed(
             out,
             scaled,
             Box::new(Value::from_u64(bit as u64, 32)),
             BinOpConstKind::Add,
-        ));
+        )));
         out
     }
 
@@ -1193,7 +1506,7 @@ impl<'a> BytecodeCompiler<'a> {
         let root = self.alloc_reg();
         self.emit(Insn::LoadSignal(root, as_sig_id(base_id)));
         let dest = self.alloc_reg();
-        self.emit(Insn::RangeSelectConst(dest, root, off + w - 1, off));
+        self.emit(Insn::RangeSelectConst(RangeSelectConstData::boxed(dest, root, off + w - 1, off)));
         // §7.2.1: the member keeps its declared type's sign.
         if self.packed_member_signed(&key, &member) == Some(true) {
             self.emit(Insn::SetSigned(dest));
@@ -1216,7 +1529,20 @@ impl<'a> BytecodeCompiler<'a> {
         hier: &HierarchicalIdentifier,
     ) -> Option<(usize, String, String, u32, u32)> {
         let fields_tbl = self.packed_struct_layouts?;
-        if hier.root.is_some() || hier.path.iter().any(|s| !s.selects.is_empty()) {
+        // §23.3.3, §23.6: an expression port actual substituted into the
+        // child's body (core's `mark_actual_rooted`) is `$root`-marked and
+        // spelt with the parent's absolute flattened name, so its base is
+        // found as `lookup_signal_id` finds a rooted name: as written, or
+        // without the top module's prefix, and never under the child's
+        // scope, where a same-named variable of the child would capture it.
+        // A member of such an actual used to go to the interpreter
+        // (`ident_lookup`) on every read.
+        let rooted = match hier.root {
+            None => false,
+            Some(crate::ast::expr::HierRoot::Root) => true,
+            Some(_) => return None,
+        };
+        if hier.path.iter().any(|s| !s.selects.is_empty()) {
             return None;
         }
         let raw = Self::hier_raw_name(hier);
@@ -1225,12 +1551,21 @@ impl<'a> BytecodeCompiler<'a> {
             let scoped = self
                 .scope_hint
                 .as_ref()
+                .filter(|_| !rooted)
                 .map(|scope| format!("{}.{}", scope, base))
                 .and_then(|q| Some((*self.signal_name_to_id.get(q.as_str())?, q)));
-            let Some((base_id, key)) = scoped.or_else(|| {
-                let id = *self.signal_name_to_id.get(base)?;
-                Some((id, base.to_string()))
-            }) else {
+            let top_rest = || {
+                let top = self.top_module_name.as_ref().filter(|_| rooted)?;
+                let rest = base.strip_prefix(top.as_str())?.strip_prefix('.')?;
+                Some((*self.signal_name_to_id.get(rest)?, rest.to_string()))
+            };
+            let Some((base_id, key)) = scoped
+                .or_else(|| {
+                    let id = *self.signal_name_to_id.get(base)?;
+                    Some((id, base.to_string()))
+                })
+                .or_else(top_rest)
+            else {
                 continue;
             };
             let Some(layout) = fields_tbl
@@ -1353,11 +1688,11 @@ impl<'a> BytecodeCompiler<'a> {
         }
         // A member of an indexed packed struct keeps the member declaration.
         // Its container index does not consume a dimension of the member.
-        if let ExprKind::MemberAccess { expr: container, member } = &root.kind
-            && let ExprKind::Index { expr: base, .. } = &container.kind
+        if let ExprKind::MemberAccess(bx_member_access6) = &root.kind
+            && let ExprKind::Index { expr: base, .. } = &bx_member_access6.expr.kind
             && let ExprKind::Ident(h) = &base.kind
             && self.local_var_reg_of(h).is_none()
-        {
+        {let (_container, member) = (&bx_member_access6.expr, &bx_member_access6.member);
             let raw = Self::hier_raw_name(h);
             let dt = self.scope_hint.as_ref()
                 .and_then(|scope| decls.get(&format!("{scope}.{raw}")))
@@ -1449,11 +1784,21 @@ impl<'a> BytecodeCompiler<'a> {
     /// packed structure or union variable `var` holds, from its declared
     /// type. None when the declaration or the member cannot be resolved.
     pub(super) fn packed_member_signed(&self, var: &str, member: &str) -> Option<bool> {
-        use crate::ast::types::DataType as D;
         let decls = self.var_decl_types?;
-        let types = self.typedef_types?;
         let leaf_var = var.rsplit_once('.').map_or(var, |(_, leaf)| leaf);
-        let mut dt = decls.get(var).or_else(|| decls.get(leaf_var))?;
+        let dt = decls.get(var).or_else(|| decls.get(leaf_var))?;
+        self.decl_member_signed(dt, member)
+    }
+
+    /// `packed_member_signed` from the declared type `dt`.
+    pub(super) fn decl_member_signed(
+        &self,
+        dt: &crate::ast::types::DataType,
+        member: &str,
+    ) -> Option<bool> {
+        use crate::ast::types::DataType as D;
+        let types = self.typedef_types?;
+        let mut dt = dt;
         for segment in member.split('.') {
             let D::Struct(su) = crate::compiler::elaborate::resolve_typedef_chain(dt, types) else {
                 return None;

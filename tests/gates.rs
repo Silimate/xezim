@@ -46,6 +46,8 @@ mod dumpvars_cross_top_scope;
 mod fn_return_member_inlines;
 #[path = "gates/fst_roundtrip.rs"]
 mod fst_roundtrip;
+#[path = "gates/fst_scope_design_unit.rs"]
+mod fst_scope_design_unit;
 #[path = "gates/fst_time_table_breakeven.rs"]
 mod fst_time_table_breakeven;
 #[path = "gates/interrupt_finalizes_dumps.rs"]
@@ -126,6 +128,14 @@ mod review_select_continuous_delay;
 
 #[path = "gates/ascending_udp_port_1201.rs"]
 mod ascending_udp_port_1201;
+#[path = "gates/udp_initial_state.rs"]
+mod udp_initial_state;
+#[path = "gates/udp_const_index.rs"]
+mod udp_const_index;
+#[path = "gates/udp_force_leaf_clock.rs"]
+mod udp_force_leaf_clock;
+#[path = "gates/udp_instance_array_forms.rs"]
+mod udp_instance_array_forms;
 #[path = "gates/delayed_slice_ownership_1215.rs"]
 mod delayed_slice_ownership_1215;
 #[path = "gates/parameter_wave_scope_1213.rs"]
@@ -149,3 +159,7 @@ mod path_delay_output_reg;
 mod resistive_mos_strength;
 #[path = "gates/resistive_tran_strength.rs"]
 mod resistive_tran_strength;
+#[path = "gates/trireg_charge_decay.rs"]
+mod trireg_charge_decay;
+#[path = "gates/trireg_charge_strength.rs"]
+mod trireg_charge_strength;

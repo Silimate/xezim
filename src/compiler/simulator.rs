@@ -286,11 +286,39 @@ thread_local! {}
 // §23.3.1, §27.5: fold instance-array member paths only when an instance sits in one.
 // §11.4.9: a constant reduction in a select or replication count folds to its result.
 // §11.8.1: retain unsigned conversions on signed bitwise results.
+// §11.4: typed conditionals, compact instructions, and four-state-safe folds.
+// §11.5.1: compiled dynamic stores to bits of unpacked-array elements.
+// §6.21, §25.9: restore a static virtual interface local's binding.
+// §6.21, §13.3.1: locals of static subroutines that wait or fork are static cells.
+// §19.5, §19.6: an unparenthesized covergroup `iff` guard parses and gates sampling.
+// §22.14: a `.v` file lexes with the Verilog-2005 keyword set; `-sv`/`--v2001` force a mode.
+// §6.19, §8.23: anonymous-enum class property members resolve as class constants.
+// §8.24: linked extern bodies change compiled methods for the same source.
+// §6.24.1: a cast to a real or unpacked aggregate typedef imposes no operand
+// context width in compiled code.
+// §8.21: compiled abstract-class creation fatals and stops execution.
+// §8.26.6.2: an interface-class typedef redeclaration resolves against the bases' type parameters.
+// §15.4.2, §6.16: mailbox delivery into a string keeps the whole message.
+// §6.18, §8.23: a class-local typedef resolves in its declaring class.
+// §8.10, §12.7.3: static-method lint scopes foreach/for-init shadows.
+// Compiled `$sformatf` templates carry the leading-zero width flag.
+// §6.21: a class method's static local with an initializer compiles; the initializer runs once.
+// §6.21, §8.7: a constructor call keeps a method whose static local it writes on the interpreter.
+// §23.3.3, §7.2.1: a member of a parent-rooted port actual reads as a compiled bit range.
+// §7.4.1, §7.4.6: member stores into packed struct array elements compile.
+// §7.4.1, §11.8.1, §12.5: members of packed-array-of-struct formal elements, selects on them
+// and parenthesized case selectors compile.
+// §26.3, §12.7.1: for loops calling package functions compile with a register loop variable.
+// §7.4.1, §11.5.1: stores through selects of ascending-range vectors compile to bytecode.
+// §11.6.1, §26.3: a package constant counts in an expression's width.
+// §12.6, §19: condition coverage retains pattern bindings in guarded statements.
+// §7.4.1: inline member reads with the formal array's declared bounds.
+// §6.19: compile with enum constants from their declaring scope.
 // Downstream scheduling, coverage and collection behavior merged with the above.
 // IEEE 1364-2005 §6.2.1: Verilog declaration assignments come from --verilog-2005-initializers.
 // §20.6.2, §8.25: `$bits(T)` in a class's ranges is sized per specialization, and objects
 // with bound type parameters but no specialization of their own compile their own bodies.
-const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_31e3;
+const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_31f3;
 
 /// Rows of `Simulator::elem_struct_memo`: object class -> member -> (the
 /// specialization's value parameters, the struct laid out with them).
@@ -727,11 +755,28 @@ macro_rules! write_sig {
 // edge-engine skip; §16.3 (#1855): instance assertions report their own file.
 // §6.11.3, §7.2 (#1714): StoreClassMember's ClassMemberRef carries agg_width/agg_signed.
 // §11.8.1 (#1921): constant select conditions retain relational operand signedness.
+// Static fixed-bit ordering changed; cached executable order must be rebuilt.
+// Combine precise ordering with updated scope reads and startup/observer semantics;
+// reject upstream XZCMB101, pre-port XZCMB102 and pre-fix XZCMB103 prepared
+// artifacts: a dense whole-reader design now keeps the legacy join.
+// Retain ordering above the direct writer limit through a join node (#1837):
+// reject the pre-merge XZCMB104 prepared artifacts as well.
 // §7.4.2, §10.3.2: continuous assignments retain the storage of nested struct array members.
 // §11.4.9: a constant reduction in a select or replication count folds to its result.
+// §9.4.2.2, §29: literal port wakes, sized select dependencies and UDP LUTs.
+// §9.4.2.2: CombEntryCold::self_latch.
+// §9.4.2: real-valued port expressions start at 0.0.
+// XZCMB105: `FmtSeg::Spec` gained the `zero` flag, changing the bincode
+// layout of `Insn::Format` inside persisted prepared-comb programs.
+// §23.3.3, §7.2.1: a member of a parent-rooted port actual reads as a compiled bit range.
+// §7.4.1, §7.4.6: member stores into packed struct array elements compile.
+// §7.4.1, §11.8.1, §12.5: members of packed-array-of-struct formal elements, selects on them
+// and parenthesized case selectors compile.
+// §26.3, §12.7.1: for loops calling package functions compile with a register loop variable.
+// §7.4.1, §11.5.1: stores through selects of ascending-range vectors compile to bytecode.
 // Downstream scheduling, coverage and collection behavior merged with the above.
 // §20.6.2, §8.25: a static property sized by `$bits(T)` has its specialization's width.
-const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMB133";
+const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMB143";
 
 // Register the actual names written to each table, including dynamically
 // created associative rows and metadata with no corresponding signal value.
@@ -762,11 +807,13 @@ mod aggregate_expressions;
 mod aggregate_members;
 mod arguments;
 mod assertions;
+mod sva_future;
 mod sva_until;
 mod assignments;
 mod bytecode_runtime;
 mod calls;
 mod checkpoint;
+mod control;
 mod checkpoint_calls;
 mod class_access;
 mod class_members;
@@ -781,6 +828,7 @@ mod collection_methods;
 mod collections;
 mod conditional_aggregates;
 mod comb_compilation;
+mod comb_dependencies;
 mod compilation;
 mod compiled_methods;
 mod constraint_domains;
@@ -819,6 +867,7 @@ mod process_control;
 mod process_scopes;
 mod processes;
 mod profiling;
+mod self_latch;
 mod sensitivity;
 mod settling;
 mod setup;
@@ -873,6 +922,7 @@ mod vpi_assert;
 mod vpi_cb;
 mod vpi_model;
 use assert_ctl::{AssertCtl, CtlIdent, CtlSite};
+pub use control::set_control;
 pub use checkpoint::{
     set_restore as set_checkpoint_restore, set_save_at as set_checkpoint_save_at,
 };
@@ -1521,6 +1571,9 @@ pub struct Simulator {
     /// §16.10: the local variables of the attempt thread being evaluated,
     /// read through slot markers (see `sva_bind_locals`).
     sva_lv: Vec<Value>,
+    /// §16.9.4: the operand values taken at the assertion tick being run
+    /// later (`sva_future.rs`); empty otherwise.
+    sva_consts: Vec<Value>,
     /// `(width, signed, two-state)` of each local variable slot of the site
     /// being registered (see `sva_bind_locals`).
     sva_lv_types: Vec<(u32, bool, bool)>,
@@ -2269,6 +2322,11 @@ pub struct Simulator {
     local_meta_origins: Vec<MetaOrigin>,
     local_meta_origin_ids: HashMap<MetaOrigin, u32>,
     local_meta_cache: HashMap<String, Vec<(u32, LocalMeta)>>,
+    /// The `name.member` keys a formal's registration or restore wrote
+    /// under a name whose local it displaced (see `displace_local_meta`).
+    /// With the cached declarations' keys, they are every dotted key the
+    /// name can hold, so installing the local again clears just those.
+    formal_meta_keys: HashMap<String, HashSet<String>>,
     /// The frame-local declarations the running process's live frames
     /// executed, outermost first (see `MetaClaim`); part of its context.
     local_meta_claims: Vec<MetaClaim>,
@@ -2577,6 +2635,13 @@ pub struct Simulator {
     /// per-pid hint so $time/%t scale to the BLOCK's module timescale, not
     /// the last scheduled process's.
     timescale_scope_override: Option<String>,
+    /// Timeunit / precision exponents by instance scope, filled on demand by
+    /// `current_timescale_exp` (instances and their timescales are fixed
+    /// after elaboration).
+    timescale_exp_by_scope: RefCell<HashMap<String, (i32, i32)>>,
+    /// Scopes resolved to their enclosing instance's module definition, for
+    /// the profile (`[PROF] timescale_scope_walks`).
+    timescale_scope_walks: Cell<u64>,
     /// Collection name a `return <collection>` recorded (§13.4: functions may
     /// return arrays/queues). The caller's assign-from-call consumes it with
     /// a whole-collection copy; a plain value return leaves it None.
@@ -2776,13 +2841,13 @@ pub struct Simulator {
     /// may take its memo without hashing the set. Only ever a false-positive
     /// filter: a saturated word falls back to the exact `contains` lookup.
     pkg_ambiguous_filter: u64,
-    /// §26.3: every package enum member as `pkg::member` -> (value, width),
+    /// §26.3: every package enum member as `pkg::member` -> value,
     /// for the bytecode compiler. The inliner spells a member two packages
     /// both declare as `pkg.member`; compiled blocks used to resolve that to
     /// the bare signal twin (last package registered wins), so CVA6's `alu`
     /// compared against `fpnew_pkg::ADD` (2) instead of `ariane_pkg::ADD` (0)
     /// and never took the ADD arm.
-    pkg_enum_consts: HashMap<String, (u64, u32)>,
+    pkg_enum_consts: HashMap<String, Value>,
     /// §26.3: the package VARIABLE names among `pkg_ambiguous_names` (see
     /// `split_contested_package_vars`): only these resolve through a design
     /// unit's imports or a package class's package.
@@ -2820,6 +2885,9 @@ pub struct Simulator {
     /// subroutine's same-named (plain/automatic) local is never wrongly
     /// shared.
     static_local_keys: HashSet<String>,
+    /// Was a `static` local declared that some reads take from the frame copy
+    /// (a string, class handle or packed struct)? See `sync_static_frames`.
+    static_frame_copies: bool,
     /// True while evaluating elaboration-time constant (local)parameter
     /// initializers that call user functions. Each such constant-function call
     /// is independent (§13.4.3), so `static` locals must NOT share the runtime
@@ -2879,11 +2947,19 @@ pub struct Simulator {
     /// Default random number generator — the stream used by any object or
     /// process that has not been given a private one (§18.14).
     rng: SvRng,
-    /// §18.14.1 per-process streams, keyed by pid. A process draws from
-    /// the default stream until explicitly seeded or restored.
+    /// §18.14.1 per-PROCESS random stream. Populated lazily: a process only
+    /// gets a private stream once `process::self().srandom()` /
+    /// `.set_randstate()` / `.get_randstate()` is called on it. Until then it
+    /// draws from `rng`, preserving the historical (entropy) behaviour.
+    /// Keyed by pid, so forked threads are independent of each other and of
+    /// their parent — their `$urandom` sequence no longer depends on the
+    /// scheduling order of the other threads.
     proc_rng: HashMap<usize, SvRng>,
-    /// §18.14.1/§18.14.2 per-object streams, keyed by class handle. A seeded
-    /// or restored object draws independently of the calling process.
+    /// §18.14.1/§18.14.2 per-OBJECT random stream, keyed by class handle.
+    /// Populated lazily by `obj.srandom(seed)` / `obj.set_randstate(s)` /
+    /// `obj.get_randstate()`; `randomize()` on such an object draws from it, so
+    /// the object's sequence is unaffected by any thread reseeding and vice
+    /// versa.
     obj_rng: HashMap<usize, SvRng>,
     /// Handles of the objects whose `randomize()` is currently executing
     /// (a stack — a constraint/post_randomize may randomize another object).
@@ -3020,11 +3096,15 @@ pub struct Simulator {
     edge_parallel_work: Vec<usize>,
     edge_sequential_work: Vec<usize>,
     nba_queue: Vec<NbaEntry>,
+    /// §4.6 b): for each entry of `nba_queue`, how many entries of `nba_fast`
+    /// were scheduled before it (`queue_slow_nba`). `apply_nba` commits the
+    /// two queues in that order.
+    nba_queue_after: Vec<u32>,
     /// §4.6 b): signals with a nonblocking update waiting in `nba_queue`
     /// this NBA window, among its first `nba_queue_noted` entries. A later
     /// whole-signal or element nonblocking update to one of them queues
-    /// behind it instead of taking `nba_fast`, which commits first
-    /// (`nba_behind_queued_partial`). Cleared when the window commits.
+    /// behind it instead of taking `nba_fast` (`nba_behind_queued_partial`).
+    /// Cleared when the window commits.
     nba_queued_partial_ids: HashSet<usize>,
     nba_queue_noted: usize,
     /// §15.5.2 `->> e` nonblocking event triggers: fired when the NBA region
@@ -3704,6 +3784,11 @@ pub struct Simulator {
     prop_width_memo: std::cell::RefCell<HashMap<String, HashMap<String, Option<Option<u32>>>>>,
     #[serde(skip)]
     struct_member_offset_memo: std::cell::RefCell<HashMap<(String, String), (u32, u32)>>,
+    /// See `instance_packed_type`; valid for `type_tables_gen` of the first
+    /// field. `None` marks a variable that is not packed.
+    #[serde(skip)]
+    #[allow(clippy::type_complexity)]
+    instance_packed_types: std::cell::RefCell<(u64, HashMap<Box<str>, Option<LaidOutPackedType>>)>,
     #[serde(skip)]
     #[allow(clippy::type_complexity)]
     packed_struct_member_memo: std::cell::RefCell<
@@ -3732,10 +3817,17 @@ pub struct Simulator {
     /// hierarchy per call (per foreach element) with identical arguments.
     /// The key carries the minimum-dimension count the caller asked for
     /// (`class_prop_packed_dims` vs `class_prop_packed_dims_min1`): a walk
-    /// that finds nothing at two dimensions may still find one.
+    /// that finds nothing at two dimensions may still find one. Emptied when a
+    /// sweep releases objects, as the next object may take a freed handle.
     #[serde(skip)]
     class_prop_dims_memo:
         std::cell::RefCell<HashMap<(usize, String, usize), Option<Vec<(i64, i64)>>>>,
+    /// `class_prop_packed_dims` answers that need the class's value parameters,
+    /// shared by every object of a specialization.
+    #[serde(skip)]
+    class_param_dims_memo: std::cell::RefCell<
+        HashMap<aggregate_expressions::ClassParamDimsKey, Option<Vec<(i64, i64)>>>,
+    >,
     #[serde(skip)]
     class_prop_signed_memo: std::cell::RefCell<HashMap<(usize, String), bool>>,
     /// Per-randomize cache of resolved `dist` geometries in foreach fast
@@ -3956,7 +4048,8 @@ pub struct Simulator {
     /// (`reapply_local_meta`, `[PROF] local_meta_reapplies`), the displaced
     /// declarations installed again (`[PROF] local_meta_swaps`), and the
     /// captures that scanned the tables for a struct local's `name.member`
-    /// keys (`[PROF] local_meta_scans`, one per declaration at most).
+    /// keys, a swap's included (`[PROF] local_meta_scans`, one per
+    /// declaration at most).
     local_meta_reapplies: u64,
     local_meta_swaps: u64,
     local_meta_scans: u64,
@@ -4370,6 +4463,8 @@ pub struct Simulator {
     /// re-queue it. Other drivers of the vector still do. Rebuilt with the
     /// levels and whenever its length differs from `comb_entries`.
     comb_self_exempt: Vec<bool>,
+    /// Built alongside `comb_self_exempt` (`build_self_latch`).
+    self_latch: self_latch::SelfLatchState,
     /// Per comb entry: a level-sensitive `always` whose writes no other
     /// entry reads (an observer, `always @* assert (...)`), which the settle
     /// runs only once every other entry has converged (`build_comb_observer`).
@@ -4693,6 +4788,10 @@ pub struct Simulator {
     edge_group_memo: Vec<EdgeGroupMemo>,
     edge_group_generation: u64,
     edge_group_count: usize,
+    /// Set by a detect pass made while a signal is forced: a member of a group
+    /// may then hold another previous value than the rest, so after the
+    /// release the memo waits until they agree (`edge_group_dedup_allowed`).
+    edge_group_resync: bool,
     /// `XEZIM_CLKTREE_PROBE=1`: instead of trusting the memo, recompute every
     /// member and count how often the leader's answer disagreed. The dedup is
     /// only sound if this is zero, and it is cheaper to measure than to argue.
@@ -5244,6 +5343,9 @@ pub struct Simulator {
     /// `--save-at` times still ahead, in ticks, earliest first.
     #[serde(skip)]
     checkpoint_save_at: Vec<(u64, String)>,
+    /// `--control`: the attached client and its run window.
+    #[serde(skip)]
+    control: Option<control::Control>,
     /// The state came from a checkpoint: the event loop resumes it as is
     /// instead of starting time 0.
     #[serde(skip)]
@@ -5385,6 +5487,10 @@ pub struct Simulator {
     time0_alias_edges: Vec<(usize, (u64, u64))>,
     /// Wide (`width > 64`) counterpart to `time0_alias_edges`.
     time0_wide_alias_edges: Vec<(usize, Value)>,
+    /// §23.3.3: the time-0 update of each input port connected to a
+    /// concatenation: the instance, the actual, and the port's value before
+    /// and after the update.
+    time0_expr_port_events: Vec<(String, Expression, Value, Value)>,
     /// Deferred combinational entries (`defer_at_time0`) that already ran in
     /// the pre-process time-0 settle, so `fire_time0_input_port_blocks` must
     /// not re-fire them at time 0.

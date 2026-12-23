@@ -253,20 +253,23 @@ pub fn parse_kinds(spec: &str) -> Result<u8, String> {
 /// The counter a coverage marker's first argument carries.
 pub(crate) fn marker_id(e: &Expression) -> Option<u32> {
     match &e.kind {
-        ExprKind::Number(NumberLiteral::Integer { value, .. }) => value.parse().ok(),
+        ExprKind::Number(n) => match &**n {
+            NumberLiteral::Integer { value, .. } => value.parse().ok(),
+            _ => None,
+        },
         _ => None,
     }
 }
 
 fn number(n: u32, span: Span) -> Expression {
     Expression::new(
-        ExprKind::Number(NumberLiteral::Integer {
+        ExprKind::Number(Box::new(NumberLiteral::Integer {
             size: None,
             signed: false,
             base: NumberBase::Decimal,
             value: n.to_string(),
             cached_val: crate::ast::cache::LiteralCache::new(None),
-        }),
+        })),
         span,
     )
 }
@@ -274,10 +277,10 @@ fn number(n: u32, span: Span) -> Expression {
 fn hit(counter: u32, span: Span) -> Statement {
     Statement::new(
         StatementKind::Expr(Expression::new(
-            ExprKind::SystemCall {
+            ExprKind::SystemCall(Box::new(SystemCallData {
                 name: HIT_TASK.to_string(),
                 args: vec![number(counter, span)],
-            },
+            })),
             span,
         )),
         span,
@@ -529,8 +532,11 @@ impl Ctx<'_> {
         let path = at.path.as_str();
         let e = unparen(e);
         match &e.kind {
-            ExprKind::Number(NumberLiteral::Integer { size, .. }) => Some(size.unwrap_or(32)),
-            ExprKind::Number(NumberLiteral::UnbasedUnsized(_)) => Some(1),
+            ExprKind::Number(n) => match &**n {
+                NumberLiteral::Integer { size, .. } => Some(size.unwrap_or(32)),
+                NumberLiteral::UnbasedUnsized(_) => Some(1),
+                _ => None,
+            },
             ExprKind::Ident(h) => {
                 let n = Self::ident_name(h)?;
                 if let Some(&(w, _)) = at.locals.get(&n) {
@@ -575,15 +581,16 @@ impl Ctx<'_> {
                 }
                 _ => None,
             },
-            ExprKind::Call { func, .. } => match &func.kind {
+            ExprKind::Call(d) => match &d.func.kind {
                 ExprKind::Ident(h) if h.path.len() == 1 => {
                     self.rets.get(h.path[0].name.name.as_str()).copied()
                 }
                 _ => None,
             },
-            ExprKind::RangeSelect {
-                kind, left, right, ..
-            } => {
+            ExprKind::RangeSelect(d) => {
+                let RangeSelectData {
+                    kind, left, right, ..
+                } = &**d;
                 let (l, r) = (
                     Simulator::try_const_u64(left),
                     Simulator::try_const_u64(right),
@@ -898,9 +905,11 @@ fn strip_parens(s: &str) -> String {
 /// copies of one expression apart (the loop index is put in as a number).
 fn numbers(e: &Expression, out: &mut String) {
     match &e.kind {
-        ExprKind::Number(NumberLiteral::Integer { value, .. }) => {
-            out.push_str(value);
-            out.push(',');
+        ExprKind::Number(n) => {
+            if let NumberLiteral::Integer { value, .. } = &**n {
+                out.push_str(value);
+                out.push(',');
+            }
         }
         ExprKind::Paren(x) | ExprKind::Unary { operand: x, .. } => numbers(x, out),
         ExprKind::Binary { left, right, .. } => {
@@ -920,17 +929,16 @@ fn numbers(e: &Expression, out: &mut String) {
             numbers(expr, out);
             numbers(index, out);
         }
-        ExprKind::RangeSelect {
-            expr, left, right, ..
-        } => {
-            numbers(expr, out);
-            numbers(left, out);
-            numbers(right, out);
+        ExprKind::RangeSelect(d) => {
+            numbers(&d.expr, out);
+            numbers(&d.left, out);
+            numbers(&d.right, out);
         }
         ExprKind::Concatenation(parts) => parts.iter().for_each(|p| numbers(p, out)),
-        ExprKind::Call { args, .. } => args.iter().for_each(|a| numbers(a, out)),
+        ExprKind::Call(d) => d.args.iter().for_each(|a| numbers(a, out)),
         // A coverage marker's first argument is its counter.
-        ExprKind::SystemCall { name, args } => {
+        ExprKind::SystemCall(d) => {
+            let SystemCallData { name, args } = &**d;
             let skip = usize::from(name == COND_FN || name == EXPR_FN);
             args.iter().skip(skip).for_each(|a| numbers(a, out));
         }
@@ -967,7 +975,10 @@ fn show(e: &Expression) -> String {
             .map(|s| s.name.name.as_str())
             .collect::<Vec<_>>()
             .join("."),
-        ExprKind::Number(NumberLiteral::Integer { value, .. }) => value.clone(),
+        ExprKind::Number(n) => match &**n {
+            NumberLiteral::Integer { value, .. } => value.clone(),
+            _ => "?".to_string(),
+        },
         ExprKind::Unary { op, operand } => {
             let o = match op {
                 UnaryOp::LogNot => "!",
@@ -993,18 +1004,18 @@ fn show(e: &Expression) -> String {
             show(else_expr)
         ),
         ExprKind::Index { expr, index } => format!("{}[{}]", show(expr), show(index)),
-        ExprKind::SystemCall { name, args } if (name == COND_FN || name == EXPR_FN) => {
-            args.get(1).map(show).unwrap_or_default()
+        ExprKind::SystemCall(d) if (d.name == COND_FN || d.name == EXPR_FN) => {
+            d.args.get(1).map(show).unwrap_or_default()
         }
-        ExprKind::SystemCall { name, args } => format!(
+        ExprKind::SystemCall(d) => format!(
             "{}({})",
-            name,
-            args.iter().map(show).collect::<Vec<_>>().join(", ")
+            d.name,
+            d.args.iter().map(show).collect::<Vec<_>>().join(", ")
         ),
-        ExprKind::Call { func, args } => format!(
+        ExprKind::Call(d) => format!(
             "{}({})",
-            show(func),
-            args.iter().map(show).collect::<Vec<_>>().join(", ")
+            show(&d.func),
+            d.args.iter().map(show).collect::<Vec<_>>().join(", ")
         ),
         _ => "?".to_string(),
     }
@@ -1100,7 +1111,7 @@ fn leaves_of<'e>(nodes: &[Node], i: u32, e: &'e Expression, out: &mut Vec<(u32, 
             },
         ) => {
             let c = match &unparen(condition).kind {
-                ExprKind::SystemCall { name, args } if name == COND_FN && args.len() == 2 => &args[1],
+                ExprKind::SystemCall(d) if d.name == COND_FN && d.args.len() == 2 => &d.args[1],
                 _ => &**condition,
             };
             leaves_of(nodes, k0, c, out);
@@ -1241,17 +1252,17 @@ fn pure(e: &Expression) -> bool {
             else_expr,
         } => pure(condition) && pure(then_expr) && pure(else_expr),
         ExprKind::Concatenation(v) => v.iter().all(pure),
-        ExprKind::Replication { count, exprs } => pure(count) && exprs.iter().all(pure),
-        ExprKind::Inside { expr, ranges } => pure(expr) && ranges.iter().all(pure),
+        ExprKind::Replication(d) => pure(&d.count) && d.exprs.iter().all(pure),
+        ExprKind::Inside(d) => pure(&d.expr) && d.ranges.iter().all(pure),
         ExprKind::Range(a, b) => pure(a) && pure(b),
-        ExprKind::MemberAccess { expr, .. } | ExprKind::Paren(expr) => pure(expr),
+        ExprKind::MemberAccess(d) => pure(&d.expr),
+        ExprKind::Paren(expr) => pure(expr),
         ExprKind::Index { expr, index } => pure(expr) && pure(index),
-        ExprKind::RangeSelect {
-            expr, left, right, ..
-        } => pure(expr) && pure(left) && pure(right),
+        ExprKind::RangeSelect(d) => pure(&d.expr) && pure(&d.left) && pure(&d.right),
         // System functions that only compute a value from their arguments
         // (§20.6–§20.9), such as the `$clog2` in a part-select's width.
-        ExprKind::SystemCall { name, args } => {
+        ExprKind::SystemCall(d) => {
+            let SystemCallData { name, args } = &**d;
             matches!(
                 name.as_str(),
                 COND_FN
@@ -2028,18 +2039,17 @@ impl Instr<'_> {
             ExprKind::Concatenation(parts) => {
                 known(!parts.is_empty() && parts.iter().all(|p| self.split(p).is_ok()))
             }
-            ExprKind::Replication { count, exprs } => {
-                known(self.split(count).is_ok() && exprs.iter().all(|p| self.split(p).is_ok()))
+            ExprKind::Replication(d) => {
+                known(self.split(&d.count).is_ok() && d.exprs.iter().all(|p| self.split(p).is_ok()))
             }
             ExprKind::Index { expr, index } => {
                 known(matches!(&expr.kind, ExprKind::Ident(h) if self.param(h)) && all(&[index]))
             }
-            ExprKind::RangeSelect {
-                expr, left, right, ..
-            } => known(
-                matches!(&expr.kind, ExprKind::Ident(h) if self.param(h)) && all(&[left, right]),
+            ExprKind::RangeSelect(d) => known(
+                matches!(&d.expr.kind, ExprKind::Ident(h) if self.param(h))
+                    && all(&[&d.left, &d.right]),
             ),
-            ExprKind::SystemCall { name, args } => match (name.as_str(), &args[..]) {
+            ExprKind::SystemCall(d) => match (d.name.as_str(), &d.args[..]) {
                 (
                     "$clog2" | "$signed" | "$unsigned" | "$countones" | "$onehot" | "$onehot0",
                     [a],
@@ -2448,8 +2458,8 @@ impl Instr<'_> {
             StatementKind::Expr(mut e) => {
                 self.count(span, "statement", out);
                 match &mut e.kind {
-                    ExprKind::Call { args, .. } => {
-                        for a in args.iter_mut() {
+                    ExprKind::Call(d) => {
+                        for a in d.args.iter_mut() {
                             self.expr(a);
                         }
                     }
@@ -2461,10 +2471,8 @@ impl Instr<'_> {
                     } => self.expr(right),
                     // A `?:` in a message is not a branch, but its condition
                     // is a condition, as in the reference simulator.
-                    ExprKind::SystemCall { name, args }
-                        if DISPLAY_TASKS.contains(&name.as_str()) =>
-                    {
-                        for a in args.iter_mut() {
+                    ExprKind::SystemCall(d) if DISPLAY_TASKS.contains(&d.name.as_str()) => {
+                        for a in d.args.iter_mut() {
                             self.message(a);
                         }
                     }
@@ -2791,10 +2799,10 @@ impl Instr<'_> {
         let cspan = condition.span;
         let cond = std::mem::replace(&mut **condition, Expression::new(ExprKind::Empty, cspan));
         **condition = Expression::new(
-            ExprKind::SystemCall {
+            ExprKind::SystemCall(Box::new(SystemCallData {
                 name: COND_FN.to_string(),
                 args: vec![number(tc, cspan), cond],
-            },
+            })),
             cspan,
         );
     }
@@ -2857,8 +2865,8 @@ impl Instr<'_> {
                     self.expr(p);
                 }
             }
-            ExprKind::Replication { exprs, .. } => {
-                for p in exprs.iter_mut() {
+            ExprKind::Replication(d) => {
+                for p in d.exprs.iter_mut() {
                     self.expr(p);
                 }
             }
@@ -2866,8 +2874,8 @@ impl Instr<'_> {
                 self.expr(expr);
                 self.expr(index);
             }
-            ExprKind::Call { args, .. } => {
-                for a in args.iter_mut() {
+            ExprKind::Call(d) => {
+                for a in d.args.iter_mut() {
                     self.expr(a);
                 }
             }
@@ -2897,10 +2905,10 @@ pub(super) fn context_free(e: &Expression) -> bool {
         | ExprKind::StringLiteral(_)
         | ExprKind::Ident(_)
         | ExprKind::Index { .. }
-        | ExprKind::RangeSelect { .. }
+        | ExprKind::RangeSelect(_)
         | ExprKind::Concatenation(_)
-        | ExprKind::Replication { .. }
-        | ExprKind::SystemCall { .. } => true,
+        | ExprKind::Replication(_)
+        | ExprKind::SystemCall(_) => true,
         ExprKind::Unary { op, .. } => {
             !matches!(op, UnaryOp::Plus | UnaryOp::Minus | UnaryOp::BitNot)
         }
@@ -2932,11 +2940,10 @@ fn has_ternary(e: &Expression) -> bool {
         ExprKind::Conditional { .. } => true,
         ExprKind::Unary { operand, .. } | ExprKind::Paren(operand) => has_ternary(operand),
         ExprKind::Binary { left, right, .. } => has_ternary(left) || has_ternary(right),
-        ExprKind::Concatenation(parts) | ExprKind::Replication { exprs: parts, .. } => {
-            parts.iter().any(has_ternary)
-        }
+        ExprKind::Concatenation(parts) => parts.iter().any(has_ternary),
+        ExprKind::Replication(d) => d.exprs.iter().any(has_ternary),
         ExprKind::Index { expr, index } => has_ternary(expr) || has_ternary(index),
-        ExprKind::Call { args, .. } => args.iter().any(has_ternary),
+        ExprKind::Call(d) => d.args.iter().any(has_ternary),
         _ => false,
     }
 }
@@ -3314,7 +3321,7 @@ impl Instr<'_> {
                 }
             }
             ExprKind::Binary { op, .. } if Ctx::relational(*op) => p.relational[i] = true,
-            ExprKind::SystemCall { .. } => p.system = true,
+            ExprKind::SystemCall(_) => p.system = true,
             _ => {}
         }
         let text = named.unwrap_or_else(|| strip_parens(&show(e)));
@@ -3428,10 +3435,10 @@ impl Instr<'_> {
         let span = e.span;
         let inner = std::mem::replace(e, Expression::new(ExprKind::Empty, span));
         *e = Expression::new(
-            ExprKind::SystemCall {
+            ExprKind::SystemCall(Box::new(SystemCallData {
                 name: EXPR_FN.to_string(),
                 args: vec![number(id, span), inner],
-            },
+            })),
             span,
         );
     }
@@ -4628,10 +4635,9 @@ impl Simulator {
                     .collect::<Vec<_>>()
                     .join("."),
             ),
-            ExprKind::Index { expr, .. }
-            | ExprKind::RangeSelect { expr, .. }
-            | ExprKind::MemberAccess { expr, .. }
-            | ExprKind::Paren(expr) => Self::cov_lhs_base(expr),
+            ExprKind::Index { expr, .. } | ExprKind::Paren(expr) => Self::cov_lhs_base(expr),
+            ExprKind::RangeSelect(d) => Self::cov_lhs_base(&d.expr),
+            ExprKind::MemberAccess(d) => Self::cov_lhs_base(&d.expr),
             _ => None,
         }
     }
@@ -5613,8 +5619,8 @@ impl Simulator {
             ) => {
                 // The condition may carry its branch counters (`COND_FN`).
                 let (c, arm) = match &unparen(condition).kind {
-                    ExprKind::SystemCall { name, args } if name == COND_FN && args.len() == 2 => {
-                        (&args[1], marker_id(&args[0]))
+                    ExprKind::SystemCall(d) if d.name == COND_FN && d.args.len() == 2 => {
+                        (&d.args[1], marker_id(&d.args[0]))
                     }
                     _ => (&**condition, None),
                 };
@@ -6065,21 +6071,25 @@ impl Simulator {
         let bit = |v: bool| if v { Tie::One } else { Tie::Zero };
         match &e.kind {
             ExprKind::Paren(x) => self.tie_bits(x, scope),
-            ExprKind::Number(NumberLiteral::UnbasedUnsized(c)) => {
-                let t = match c {
-                    '0' => Tie::Zero,
-                    '1' => Tie::One,
-                    _ => Tie::Other,
+            ExprKind::Number(n) => {
+                let (size, signed, base, value) = match &**n {
+                    NumberLiteral::UnbasedUnsized(c) => {
+                        let t = match c {
+                            '0' => Tie::Zero,
+                            '1' => Tie::One,
+                            _ => Tie::Other,
+                        };
+                        return Some((vec![t], t));
+                    }
+                    NumberLiteral::Integer {
+                        size,
+                        signed,
+                        base,
+                        value,
+                        ..
+                    } => (size, signed, base, value),
+                    _ => return None,
                 };
-                Some((vec![t], t))
-            }
-            ExprKind::Number(NumberLiteral::Integer {
-                size,
-                signed,
-                base,
-                value,
-                ..
-            }) => {
                 let w = size.unwrap_or(32) as usize;
                 let digits: String = value.chars().filter(|&c| c != '_').collect();
                 let bits: Vec<Tie> = match base {
@@ -6138,12 +6148,13 @@ impl Simulator {
                 let b = self.tie_phys(h, scope, self.tie_int(index, scope)?)?;
                 (b < self.signal_widths[id]).then(|| (vec![Tie::Bit(id as u32, b)], Tie::Other))
             }
-            ExprKind::RangeSelect {
-                expr,
-                kind,
-                left,
-                right,
-            } => {
+            ExprKind::RangeSelect(d) => {
+                let RangeSelectData {
+                    expr,
+                    kind,
+                    left,
+                    right,
+                } = &**d;
                 let (l, r) = (self.tie_int(left, scope)?, self.tie_int(right, scope)?);
                 let (lo, hi) = match kind {
                     crate::ast::expr::RangeKind::Constant => (l.min(r), l.max(r)),
@@ -6177,16 +6188,16 @@ impl Simulator {
                 }
                 Some((out, Tie::Zero))
             }
-            ExprKind::Replication { count, exprs } => {
-                let n = usize::try_from(self.tie_int(count, scope)?).ok()?;
+            ExprKind::Replication(d) => {
+                let n = usize::try_from(self.tie_int(&d.count, scope)?).ok()?;
                 let mut one = Vec::new();
-                for p in exprs.iter().rev() {
+                for p in d.exprs.iter().rev() {
                     one.extend(self.tie_bits(p, scope)?.0);
                 }
                 Some((one.repeat(n), Tie::Zero))
             }
-            ExprKind::SystemCall { name, args } if name == "$unsigned" && args.len() == 1 => {
-                self.tie_bits(&args[0], scope).map(|(v, _)| (v, Tie::Zero))
+            ExprKind::SystemCall(d) if d.name == "$unsigned" && d.args.len() == 1 => {
+                self.tie_bits(&d.args[0], scope).map(|(v, _)| (v, Tie::Zero))
             }
             _ => None,
         }
@@ -6268,10 +6279,9 @@ impl Simulator {
     fn tie_bad(&self, e: &Expression, scope: Option<&str>, bad: &mut HashSet<u32>) {
         match &e.kind {
             ExprKind::Ident(h) => bad.extend(self.tie_id(h, scope).map(|i| i as u32)),
-            ExprKind::Index { expr, .. }
-            | ExprKind::RangeSelect { expr, .. }
-            | ExprKind::MemberAccess { expr, .. }
-            | ExprKind::Paren(expr) => self.tie_bad(expr, scope, bad),
+            ExprKind::Index { expr, .. } | ExprKind::Paren(expr) => self.tie_bad(expr, scope, bad),
+            ExprKind::RangeSelect(d) => self.tie_bad(&d.expr, scope, bad),
+            ExprKind::MemberAccess(d) => self.tie_bad(&d.expr, scope, bad),
             ExprKind::Concatenation(v) => {
                 for x in v {
                     self.tie_bad(x, scope, bad);
@@ -6995,18 +7005,16 @@ impl<'a> Census<'a> {
                 }
                 self.expr(operand);
             }
-            ExprKind::Call { func, args } => {
+            ExprKind::Call(d) => {
+                let CallData { func, args } = &**d;
                 // An argument to an input port only reads; to any other
                 // port, or of a call with no known declaration, it may write.
                 let ports = self.ports(func);
                 for (i, a) in args.iter().enumerate() {
                     let (port, a) = match &a.kind {
-                        ExprKind::NamedArg {
-                            name,
-                            expr: Some(x),
-                        } => (
-                            ports.and_then(|p| p.iter().find(|q| q.name.name == name.name)),
-                            &**x,
+                        ExprKind::NamedArg(n) if n.expr.is_some() => (
+                            ports.and_then(|p| p.iter().find(|q| q.name.name == n.name.name)),
+                            n.expr.as_deref().unwrap_or(a),
                         ),
                         _ => (ports.and_then(|p| p.get(i)), a),
                     };
@@ -7016,9 +7024,9 @@ impl<'a> Census<'a> {
                     self.expr(a);
                 }
             }
-            ExprKind::SystemCall { name, args } => {
-                let read = reads_only(name);
-                for a in args {
+            ExprKind::SystemCall(d) => {
+                let read = reads_only(&d.name);
+                for a in &d.args {
                     if !read {
                         self.mark(a, false);
                     }
@@ -7043,21 +7051,24 @@ impl<'a> Census<'a> {
                 self.expr(then_expr);
                 self.expr(else_expr);
             }
-            ExprKind::RangeSelect {
-                expr, left, right, ..
-            } => {
-                self.expr(expr);
-                self.expr(left);
-                self.expr(right);
+            ExprKind::RangeSelect(d) => {
+                self.expr(&d.expr);
+                self.expr(&d.left);
+                self.expr(&d.right);
             }
-            ExprKind::Concatenation(v) | ExprKind::StreamOp { exprs: v, .. } => {
+            ExprKind::Concatenation(v) => {
                 for x in v {
                     self.expr(x);
                 }
             }
-            ExprKind::Replication { count, exprs } => {
-                self.expr(count);
-                for x in exprs {
+            ExprKind::StreamOp(d) => {
+                for x in &d.exprs {
+                    self.expr(x);
+                }
+            }
+            ExprKind::Replication(d) => {
+                self.expr(&d.count);
+                for x in &d.exprs {
                     self.expr(x);
                 }
             }
@@ -7066,21 +7077,21 @@ impl<'a> Census<'a> {
                     self.expr(x.expr());
                 }
             }
-            ExprKind::Inside { expr, ranges } => {
-                self.expr(expr);
-                for x in ranges {
+            ExprKind::Inside(d) => {
+                self.expr(&d.expr);
+                for x in &d.ranges {
                     self.expr(x);
                 }
             }
-            ExprKind::MemberAccess { expr: x, .. }
-            | ExprKind::Paren(x)
+            ExprKind::Paren(x)
             | ExprKind::WithClause { expr: x, .. }
-            | ExprKind::RandomizeWith { call: x, .. }
-            | ExprKind::Specialization { base: x, .. }
             | ExprKind::ShallowCopy { source: x }
-            | ExprKind::Matches { expr: x, .. }
-            | ExprKind::NamedArg { expr: Some(x), .. }
-            | ExprKind::Tagged { inner: Some(x), .. } => self.expr(x),
+            | ExprKind::Matches { expr: x, .. } => self.expr(x),
+            ExprKind::MemberAccess(d) => self.expr(&d.expr),
+            ExprKind::RandomizeWith(d) => self.expr(&d.call),
+            ExprKind::Specialization(d) => self.expr(&d.base),
+            ExprKind::NamedArg(d) => d.expr.iter().for_each(|x| self.expr(x)),
+            ExprKind::Tagged(d) => d.inner.iter().for_each(|x| self.expr(x)),
             _ => {}
         }
     }
@@ -7127,15 +7138,15 @@ impl<'a> Census<'a> {
                 else_expr,
             } => self.constant(condition) && self.constant(then_expr) && self.constant(else_expr),
             ExprKind::Concatenation(v) => v.iter().all(|x| self.constant(x)),
-            ExprKind::Replication { count, exprs } => {
-                self.constant(count) && exprs.iter().all(|x| self.constant(x))
+            ExprKind::Replication(d) => {
+                self.constant(&d.count) && d.exprs.iter().all(|x| self.constant(x))
             }
             // Casts keep their operand last.
-            ExprKind::SystemCall { name, args } => match name.as_str() {
-                "$signed" | "$unsigned" | "$clog2" => args.iter().all(|x| self.constant(x)),
+            ExprKind::SystemCall(d) => match d.name.as_str() {
+                "$signed" | "$unsigned" | "$clog2" => d.args.iter().all(|x| self.constant(x)),
                 "$bits" => true,
                 n if n.starts_with("$__xz_") && n.ends_with("_cast") => {
-                    args.last().is_some_and(|x| self.constant(x))
+                    d.args.last().is_some_and(|x| self.constant(x))
                 }
                 _ => false,
             },
@@ -7156,22 +7167,18 @@ fn dotted(h: &HierarchicalIdentifier) -> String {
 fn paths(e: &Expression, out: &mut Vec<String>) {
     match &e.kind {
         ExprKind::Ident(h) => out.push(dotted(h)),
-        ExprKind::MemberAccess { expr, member } => {
+        ExprKind::MemberAccess(d) => {
             let n = out.len();
-            paths(expr, out);
+            paths(&d.expr, out);
             for p in &mut out[n..] {
                 p.push('.');
-                p.push_str(&member.name);
+                p.push_str(&d.member.name);
             }
         }
-        ExprKind::Index { expr, .. }
-        | ExprKind::RangeSelect { expr, .. }
-        | ExprKind::Paren(expr) => paths(expr, out),
-        ExprKind::Concatenation(v) | ExprKind::StreamOp { exprs: v, .. } => {
-            for x in v {
-                paths(x, out);
-            }
-        }
+        ExprKind::Index { expr, .. } | ExprKind::Paren(expr) => paths(expr, out),
+        ExprKind::RangeSelect(d) => paths(&d.expr, out),
+        ExprKind::Concatenation(v) => v.iter().for_each(|x| paths(x, out)),
+        ExprKind::StreamOp(d) => d.exprs.iter().for_each(|x| paths(x, out)),
         ExprKind::AssignmentPattern(v) => {
             for x in v {
                 paths(x.expr(), out);
@@ -7189,7 +7196,7 @@ fn timed(s: &Statement) -> bool {
         | StatementKind::Wait { .. }
         | StatementKind::WaitFork
         | StatementKind::WaitOrder { .. } => true,
-        StatementKind::Expr(e) => matches!(e.kind, ExprKind::Call { .. }),
+        StatementKind::Expr(e) => matches!(e.kind, ExprKind::Call(_)),
         // `a = #5 b;` and `a = @e b;` (§9.4.5) suspend too.
         StatementKind::BlockingAssign { rvalue, .. } => Simulator::intra_timing_suspends(rvalue),
         StatementKind::SeqBlock { stmts, .. } | StatementKind::ParBlock { stmts, .. } => {

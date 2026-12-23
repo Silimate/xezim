@@ -218,7 +218,7 @@ type ElemPackedDims = (Vec<(i64, i64)>, bool);
 /// variants carry one, and they are what pushed the enum to 24 bytes — an
 /// awkward size that costs a three-instruction `lea/add/lea` to address and
 /// packs only 2.67 instructions per 64-byte cache line.
-type SigId = u32;
+pub type SigId = u32;
 
 /// Narrow a `usize` signal-table index to the in-instruction [`SigId`].
 ///
@@ -526,6 +526,20 @@ struct LocalArrayBind {
     elem_signed: Option<bool>,
 }
 
+/// §6.21: how a method body's static local with an initializer lowers
+/// (`emit_static_local_init`).
+#[derive(Clone, Copy, Debug)]
+struct StaticInitPlan {
+    /// Declared directly in the body: the declaration runs on every call, so
+    /// the dispatch shell may persist the register on exit (the initializer
+    /// has run by then).
+    top_level: bool,
+    /// The body never writes it after the initializer
+    /// (`static_local_never_written`): its value cannot change, so the block
+    /// loads it itself and a call out of the block cannot see it stale.
+    frozen: bool,
+}
+
 /// A fixed unpacked local addressed by constant numeric index.
 #[derive(Clone, Copy)]
 struct LocalArrayBank {
@@ -535,6 +549,17 @@ struct LocalArrayBank {
     lo: i64,
     descending: bool,
     element: Option<LocalKind>,
+}
+
+/// A formal declared as a packed array of a packed struct
+/// (`range_t [9:0] ranges`): its declared range, the width of one element
+/// and the element's members, which `ranges[i].m` reads as a slice of the
+/// formal's register (`compile_formal_elem_member`).
+#[derive(Clone)]
+struct FormalStructElems {
+    dim: (i64, i64),
+    elem_w: u32,
+    fields: Vec<(String, FormalMember)>,
 }
 
 /// A member of a packed-struct formal that an inlined body reads as a slice
@@ -553,6 +578,15 @@ struct FormalMember {
     elems: Option<Box<[(i64, i64)]>>,
     /// The struct is 2-state: an out-of-range element reads 0, not x.
     two_state: bool,
+}
+
+/// Where the bits of a formal's struct member are: in the struct formal's
+/// register at the member's offset, or read from an element of a
+/// packed-array-of-struct formal (the member expression, `a[i].arr`).
+#[derive(Clone, Copy)]
+enum MemberSrc<'e> {
+    Reg(RegId),
+    Elem(&'e Expression),
 }
 
 /// `format!("{}.{}", scope, name)` without the formatting machinery: the
@@ -682,12 +716,17 @@ impl RegLiveness {
                         pc = *target as usize;
                         continue;
                     }
-                    Insn::BranchIfFalse(_, target)
-                    | Insn::BranchUnlessZero(_, target)
-                    | Insn::BranchIfSignalFalse(_, target, _)
-                    | Insn::CmpBranch(_, _, _, _, target)
-                    | Insn::CmpBranchConst(_, _, _, _, target) => {
+                    Insn::BranchIfFalse(_, target) => {
                         self.pending.push(*target as usize);
+                    }, Insn::BranchUnlessZero(_, target) => {
+                        self.pending.push(*target as usize);
+                    }, Insn::BranchIfSignalFalse(_, target, _) => {
+                        self.pending.push(*target as usize);
+                    }, Insn::CmpBranch(b_cmp_branch) => { let (_, _, _, _, target) = (&b_cmp_branch.kind, &b_cmp_branch.l, &b_cmp_branch.r, &b_cmp_branch.r#tmp, &b_cmp_branch.target); {
+                        self.pending.push(*target as usize);
+                    } }
+                    Insn::CmpBranchConst(d) => {
+                        self.pending.push(d.target as usize);
                     }
                     Insn::CaseJump(_, jump) => {
                         self.pending.extend(jump.table.iter().map(|&t| t as usize));
@@ -767,12 +806,12 @@ pub struct BytecodeCompiler<'a> {
     /// with a bare local name (`mem_valid`) is first tried verbatim, then
     /// with this prefix applied (`testbench.mem_valid`).
     pub scope_hint: Option<String>,
-    /// §26.3: `pkg::member` -> (value, width) of every package enum member,
+    /// §26.3: `pkg::member` -> value of every package enum member,
     /// shared by the module-code compilers (`pkg_enum_consts` is the
     /// method-mode snapshot). A member two packages both declare reaches
     /// the compiler as the two-segment `pkg.member` the inliner spells it
     /// with; resolving that by name landed on the bare signal twin.
-    pkg_enum_consts_ref: Option<&'a HashMap<String, (u64, u32)>>,
+    pkg_enum_consts_ref: Option<&'a HashMap<String, Value>>,
     /// Enum literals visible in the method's lexical class (before global names).
     pub(crate) method_enum_constants: HashMap<String, Value>,
     /// `Class::MEMBER` enum literals of every class (method mode).
@@ -829,6 +868,9 @@ pub struct BytecodeCompiler<'a> {
     /// every call. `(name, reg, default)`: `default` is the first-call
     /// seed, exactly the AST declaration's.
     method_static_locals: Vec<(String, RegId, Value)>,
+    /// §6.21: the method body's static locals declared with an
+    /// initializer, by declarator name offset (see `StaticInitPlan`).
+    method_static_inits: HashMap<usize, StaticInitPlan>,
     /// class-perf P2: method names returning `string` in every declaring
     /// class — string-concat operand typing for method-call operands.
     method_string_ret_names: HashSet<String>,
@@ -836,7 +878,7 @@ pub struct BytecodeCompiler<'a> {
     /// for `uvm_pkg::UVM_NONE`-style report-macro arguments. Width>64
     /// entries are omitted (those decline to the AST, which reads the
     /// full Value from the parameter table).
-    pkg_enum_consts: HashMap<String, (u64, u32)>,
+    pkg_enum_consts: HashMap<String, Value>,
     /// Names declared as members/statics by the method's class OR any
     /// ENCLOSING class (so a nested method can lexically reach an outer
     /// static). In method mode a BARE Ident matching one of these names must
@@ -1173,6 +1215,10 @@ pub struct BytecodeCompiler<'a> {
     /// `local_var_regs`, and honored only while the name still resolves to
     /// that register.
     local_var_struct: HashMap<String, (RegId, Vec<(String, FormalMember)>)>,
+    /// Packed-array-of-packed-struct formals of an inlined subroutine: name
+    /// -> (the formal's register, its element layout). Keyed and honored
+    /// like `local_var_struct`.
+    local_var_struct_elems: HashMap<String, (RegId, FormalStructElems)>,
     /// Packed geometry follows a local's register through inlined frames.
     local_packed_types: HashMap<RegId, crate::ast::types::DataType>,
     /// Loop variables bound to COMPILE-TIME constants by the unroller. Read
@@ -1426,6 +1472,7 @@ impl<'a> BytecodeCompiler<'a> {
             method_handle_names: std::collections::HashSet::default(),
             method_handle_local_types: HashMap::default(),
             method_static_locals: Vec::new(),
+            method_static_inits: HashMap::default(),
             method_string_ret_names: HashSet::default(),
             pkg_enum_consts: HashMap::default(),
             class_shadow_names: HashSet::default(),
@@ -1505,6 +1552,7 @@ impl<'a> BytecodeCompiler<'a> {
             unresolved_type_names: HashSet::default(),
             local_var_elem: std::collections::HashMap::new(),
             local_var_struct: HashMap::default(),
+            local_var_struct_elems: HashMap::default(),
             local_packed_types: HashMap::default(),
             cast_widths: None,
             dotted_ident_sign: HashMap::default(),
@@ -1561,7 +1609,10 @@ impl<'a> BytecodeCompiler<'a> {
     pub fn set_process_locals(&mut self, locals: &HashMap<String, Value>) {
         for (name, value) in locals {
             let reg = self.alloc_reg();
-            self.emit(Insn::LoadProcessLocal(reg, name.clone().into_boxed_str()));
+            self.emit(Insn::LoadProcessLocal(LoadProcessLocalData::boxed(
+                reg,
+                name.clone().into_boxed_str(),
+            )));
             self.local_var_regs.insert(name.clone(), (reg, value.width));
             self.process_local_names.insert(name.clone());
         }
@@ -1838,7 +1889,7 @@ impl<'a> BytecodeCompiler<'a> {
         self.scope_hint = scope;
     }
 
-    pub fn set_pkg_enum_consts(&mut self, m: &'a HashMap<String, (u64, u32)>) {
+    pub fn set_pkg_enum_consts(&mut self, m: &'a HashMap<String, Value>) {
         self.pkg_enum_consts_ref = Some(m);
     }
 
@@ -2046,6 +2097,7 @@ impl<'a> BytecodeCompiler<'a> {
         // is what most often separates a `LoadConst` from its consumer. Its
         // pattern is disjoint from `fuse_array_read_nba`'s, so the order
         // between the two does not matter.
+        Self::strength_reduce_shift(&mut self.insns, signal_widths);
         Self::fuse_binop_const(&mut self.insns);
         {
             use std::sync::OnceLock;
@@ -2092,12 +2144,9 @@ impl<'a> BytecodeCompiler<'a> {
         let mut nba_targets: Vec<u32> = Vec::new();
         for i in &self.insns {
             let id = match i {
-                Insn::NbaAssign(id, _, _)
-                | Insn::NbaAssignConst(id, _, _)
-                | Insn::NbaAssignRange(id, _, _, _)
-                | Insn::NbaAssignRangeDyn(id, _, _, _)
-                | Insn::NbaAssignArrayRead(id, _, _, _)
-                | Insn::NbaAssignBitDyn(id, _, _) => Some(*id as u32),
+                Insn::NbaAssign(id, _, _) => Some(*id as u32), Insn::NbaAssignRange(b_nba_assign_range) => { let (id, _, _, _) = (&b_nba_assign_range.signal_id, &b_nba_assign_range.hi, &b_nba_assign_range.lo, &b_nba_assign_range.value_reg); Some(*id as u32) }, Insn::NbaAssignRangeDyn(b_nba_assign_range_dyn) => { let (id, _, _, _) = (&b_nba_assign_range_dyn.signal_id, &b_nba_assign_range_dyn.hi_reg, &b_nba_assign_range_dyn.lo_reg, &b_nba_assign_range_dyn.value_reg); Some(*id as u32) }, Insn::NbaAssignBitDyn(id, _, _) => Some(*id as u32),
+                Insn::NbaAssignConst(d) => Some(d.signal_id as u32),
+                Insn::NbaAssignArrayRead(d) => Some(d.dst_sig as u32),
                 _ => None,
             };
             if let Some(id) = id {
@@ -2182,9 +2231,12 @@ fn real_math_function(name: &str) -> bool {
 /// Whether a member/select chain is rooted at a call (`mk().f0[1]`).
 fn chain_has_call_base(e: &Expression) -> bool {
     match &e.kind {
-        ExprKind::MemberAccess { expr, .. } | ExprKind::Index { expr, .. } => {
-            matches!(expr.kind, ExprKind::Call { .. }) || chain_has_call_base(expr)
-        }
+        ExprKind::MemberAccess(bx_member_access) => {let expr = &bx_member_access.expr;
+            matches!(expr.kind, ExprKind::Call(_)) || chain_has_call_base(expr)
+         },
+            ExprKind::Index { expr, .. } => {
+            matches!(expr.kind, ExprKind::Call(_)) || chain_has_call_base(expr)
+         }
         _ => false,
     }
 }

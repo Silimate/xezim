@@ -440,6 +440,14 @@ impl EventWaiters {
         }
     }
 
+    /// Set the value expression term `k` had when the waiter armed.
+    pub(super) fn set_guard_prev(&mut self, seq: u64, k: usize, prev: Value) {
+        if let Some(p) = self.entries.get_mut(&seq) {
+            p.w.guard_prev[k] = Some(prev);
+            self.scan_all = true;
+        }
+    }
+
     /// Start a drain: re-arm the signals written since the last one and
     /// push their waiters onto `cand`.
     fn take_dirty(&mut self, cand: &mut Vec<u64>) {
@@ -583,9 +591,7 @@ impl Simulator {
             ExprKind::Index { expr, index } => {
                 Self::plain_event_expr(expr) && Self::plain_event_expr(index)
             }
-            ExprKind::RangeSelect {
-                expr, left, right, ..
-            } => {
+            ExprKind::RangeSelect(bx_range_select) => {let (expr, left, right) = (&bx_range_select.expr, &bx_range_select.left, &bx_range_select.right);
                 Self::plain_event_expr(expr)
                     && Self::plain_event_expr(left)
                     && Self::plain_event_expr(right)
@@ -603,6 +609,11 @@ impl Simulator {
                     && Self::plain_event_expr(else_expr)
             }
             ExprKind::Concatenation(parts) => parts.iter().all(Self::plain_event_expr),
+            // silimate: a clock port connected to a replication parks as a select of it
+            // §11.4.12.1: copies of its operands; the count is a constant.
+            ExprKind::Replication(d) => {
+                Self::plain_event_expr(&d.count) && d.exprs.iter().all(Self::plain_event_expr)
+            }
             _ => false,
         }
     }

@@ -10,7 +10,7 @@
 //! as it is, and is noted: values of that type are not cut to a width.
 
 use super::arguments::{same_number, scope_leaf};
-use super::type_width_consts::{int_expr, queried_type, width_is_literal};
+use super::type_width_consts::{arg_expr_mut, int_expr, queried_type, width_is_literal};
 use super::*;
 use crate::ast::decl::ParamValue;
 use crate::ast::types::{DataType, PackedDimension};
@@ -306,7 +306,7 @@ impl Simulator {
     /// The vector type that the class argument `a` is.
     fn type_arg(a: &Expression) -> Option<&DataType> {
         match &a.kind {
-            ExprKind::NamedArg { expr: Some(x), .. } => Self::type_arg(x),
+            ExprKind::NamedArg(d) => Self::type_arg(d.expr.as_deref()?),
             ExprKind::TypeLiteral(dt) if matches!(**dt, DataType::IntegerVector { .. }) => Some(dt),
             _ => None,
         }
@@ -348,11 +348,7 @@ impl Simulator {
                 }
                 Settled::Changed(to) => to,
             };
-            let arg = match &mut a.kind {
-                ExprKind::NamedArg { expr: Some(x), .. } => &mut **x,
-                _ => a,
-            };
-            arg.kind = ExprKind::TypeLiteral(Box::new(to));
+            arg_expr_mut(a).kind = ExprKind::TypeLiteral(Box::new(to));
             changed = true;
         }
         changed
@@ -462,8 +458,8 @@ impl Simulator {
             } => [condition, then_expr, else_expr]
                 .into_iter()
                 .all(|x| self.place_names(x, site, seen, member)),
-            ExprKind::SystemCall { name, args } if name == "$clog2" => {
-                args.iter().all(|x| self.place_names(x, site, seen, member))
+            ExprKind::SystemCall(d) if d.name == "$clog2" => {
+                (d.args.iter()).all(|x| self.place_names(x, site, seen, member))
             }
             ExprKind::Ident(h)
                 if h.root.is_none() && h.path.len() == 1 && h.path[0].selects.is_empty() =>
@@ -481,15 +477,17 @@ impl Simulator {
                     Named::Unplaced => false,
                 }
             }
-            ExprKind::MemberAccess { expr, member: m } => {
-                let ExprKind::Ident(h) = &expr.kind else {
+            ExprKind::MemberAccess(d) => {
+                let ExprKind::Ident(h) = &d.expr.kind else {
                     return false;
                 };
                 let scope = &h.path[0].name.name;
                 h.root.is_none()
                     && h.path.len() == 1
                     && self.module.packages.contains(scope)
-                    && self.known_const(&format!("{scope}::{}", m.name)).is_some()
+                    && self
+                        .known_const(&format!("{scope}::{}", d.member.name))
+                        .is_some()
             }
             // `$bits(U)` of a type of the class follows the specialization.
             _ => {
@@ -532,9 +530,9 @@ impl Simulator {
                     | Self::put_constants(then_expr, seen)
                     | Self::put_constants(else_expr, seen)
             }
-            ExprKind::SystemCall { args, .. } => args
-                .iter_mut()
-                .fold(false, |hit, x| Self::put_constants(x, seen) | hit),
+            ExprKind::SystemCall(d) => {
+                (d.args.iter_mut()).fold(false, |hit, x| Self::put_constants(x, seen) | hit)
+            }
             ExprKind::Ident(h) if h.path.len() == 1 => {
                 let value = seen.get(&h.path[0].name.name).and_then(|v| v.to_i64());
                 value.is_some_and(|n| {

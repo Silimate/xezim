@@ -19,13 +19,18 @@ use xezim_core::ast::decl::{
 };
 use xezim_core::ast::module::ModuleDeclaration;
 use xezim_core::ast::expr::{
-    AssignmentPatternItem, ExprKind, Expression, NumberBase, NumberLiteral, RangeKind,
+    AssignmentPatternItem, ExprKind, Expression, HierPathSegment, HierarchicalIdentifier, NumberBase,
+    NumberLiteral, RangeKind, SystemCallData, UnaryOp,
 };
 use xezim_core::ast::stmt::{ForInit, Statement, StatementKind, VarDeclarator};
 use xezim_core::ast::types::{
-    DataType, EnumType, IntegerAtomType, PackedDimension, PortDirection, Signing, UnpackedDimension,
+    DataType, EnumType, IntegerAtomType, PackedDimension, PortDirection, Signing, SimpleType,
+    UnpackedDimension,
 };
 use xezim_core::elaborate::{ElaboratedModule, ParamEnv, ParamLookup};
+
+mod disable_scopes;
+use disable_scopes::DisableScopes;
 
 /// The elaboration's parameter table type (`ElaboratedModule::parameters`).
 type ParamMap = xezim_core::hasher::HashMap<String, Value>;
@@ -143,6 +148,9 @@ pub fn lint_design(defs: &[&SourceDefinition], elab: &ElaboratedModule) -> LintR
                 check_unpacked_pattern_counts(&m.items, &mut errs);
                 check_stream_widths(&m.items, scope, &mut errs);
                 check_wildcard_cmp(&m.items, elab, &mut errs);
+                check_continuous_assign_ops(&m.items, &mut errs);
+                check_illegal_real_ops(&m.items, &mut errs);
+                check_contextless_tagged(&m.items, &mut errs);
                 if unit.elaborated {
                     check_instantiations(&m.items, &port_map, elab, false, &mut errs);
                     check_implicit_ports(
@@ -189,6 +197,9 @@ pub fn lint_design(defs: &[&SourceDefinition], elab: &ElaboratedModule) -> LintR
                 );
                 check_stream_widths(&m.items, scope, &mut errs);
                 check_wildcard_cmp(&m.items, elab, &mut errs);
+                check_continuous_assign_ops(&m.items, &mut errs);
+                check_illegal_real_ops(&m.items, &mut errs);
+                check_contextless_tagged(&m.items, &mut errs);
                 check_monitor_automatic(&m.items, &mut errs);
                 check_this_in_module(&m.name.name, &m.items, &mut errs);
                 check_unpacked_pattern_counts(&m.items, &mut errs);
@@ -238,6 +249,9 @@ pub fn lint_design(defs: &[&SourceDefinition], elab: &ElaboratedModule) -> LintR
                 );
                 check_stream_widths(&m.items, scope, &mut errs);
                 check_wildcard_cmp(&m.items, elab, &mut errs);
+                check_continuous_assign_ops(&m.items, &mut errs);
+                check_illegal_real_ops(&m.items, &mut errs);
+                check_contextless_tagged(&m.items, &mut errs);
                 check_program_items(&m.items, &mut errs);
                 check_monitor_automatic(&m.items, &mut errs);
                 check_this_in_module(&m.name.name, &m.items, &mut errs);
@@ -293,7 +307,9 @@ pub fn lint_design(defs: &[&SourceDefinition], elab: &ElaboratedModule) -> LintR
     check_undeclared_type_names(defs, elab, &pkg_names, declared, &mut errs);
     check_nettype_partial_drivers(defs, elab, &mut errs);
     check_named_block_refs(defs, &mut errs);
-    check_disable_targets(defs, &mut errs);
+    let disable_scopes = DisableScopes::new(defs);
+    check_disable_targets(defs, &disable_scopes, &mut errs);
+    check_disable_of_repeated_label(&disable_scopes, &mut errs);
     check_forward_typedefs(defs, elab, &mut errs);
     check_unspecialized_class_scopes(defs, &mut errs);
     check_process_restrictions(defs, &global, &mut errs);
@@ -616,7 +632,7 @@ fn check_array_flat_init(d: &VarDeclarator, scope: ConstScope, errs: &mut Vec<St
                     e.kind,
                     ExprKind::AssignmentPattern(_)
                         | ExprKind::TypedPattern { .. }
-                        | ExprKind::Replication { .. }
+                        | ExprKind::Replication(_)
                 ) {
                     return;
                 }
@@ -922,12 +938,18 @@ fn proc_net_write_target(lvalue: &Expression, locals: &[&str], emit: &mut dyn Fn
                 emit(name);
             }
         }
-        ExprKind::Index { expr, .. }
-        | ExprKind::RangeSelect { expr, .. }
-        | ExprKind::MemberAccess { expr, .. }
-        | ExprKind::Paren(expr) => {
+        ExprKind::Index { expr, .. } => {
             proc_net_write_target(expr, locals, emit);
-        }
+         },
+            ExprKind::RangeSelect(bx_range_select) => {let expr = &bx_range_select.expr;
+            proc_net_write_target(expr, locals, emit);
+         },
+            ExprKind::MemberAccess(bx_member_access) => {let expr = &bx_member_access.expr;
+            proc_net_write_target(expr, locals, emit);
+         },
+            ExprKind::Paren(expr) => {
+            proc_net_write_target(expr, locals, emit);
+         }
         _ => {}
     }
 }
@@ -1054,10 +1076,9 @@ fn for_each_assign_pair(stmt: &Statement, f: &mut dyn FnMut(&Expression, &Expres
 fn base_ident(e: &Expression) -> Option<String> {
     match &e.kind {
         ExprKind::Ident(h) if h.path.len() == 1 => Some(h.path[0].name.name.clone()),
-        ExprKind::Index { expr, .. }
-        | ExprKind::RangeSelect { expr, .. }
-        | ExprKind::MemberAccess { expr, .. }
-        | ExprKind::Paren(expr) => base_ident(expr),
+        ExprKind::Index { expr, .. } | ExprKind::Paren(expr) => base_ident(expr),
+        ExprKind::RangeSelect(d) => base_ident(&d.expr),
+        ExprKind::MemberAccess(d) => base_ident(&d.expr),
         _ => None,
     }
 }
@@ -1490,7 +1511,7 @@ impl<'a> ConstScope<'a> {
             ExprKind::Number(_) => true,
             // `pkg::N` names one constant wherever it is read (§26.3). It
             // parses as a member of the package name.
-            ExprKind::MemberAccess { expr: base, .. } => {
+            ExprKind::MemberAccess(bx_member_access1) => {let base = &bx_member_access1.expr;
                 let ExprKind::Ident(h) = &base.kind else {
                     return false;
                 };
@@ -1508,7 +1529,7 @@ impl<'a> ConstScope<'a> {
                 then_expr,
                 else_expr,
             } => only(condition) && only(then_expr) && only(else_expr),
-            ExprKind::SystemCall { args, .. } => args.iter().all(only),
+            ExprKind::SystemCall(bx_system_call) => { let args = &bx_system_call.args; args.iter().all(only) },
             _ => false,
         }
     }
@@ -1549,7 +1570,7 @@ fn width_is_confident(e: &Expression, scope: ConstScope) -> bool {
                 && width_is_confident(then_expr, scope)
                 && width_is_confident(else_expr, scope)
         }
-        ExprKind::SystemCall { args, .. } => args.iter().all(|a| width_is_confident(a, scope)),
+        ExprKind::SystemCall(bx_system_call1) => { let args = &bx_system_call1.args; args.iter().all(|a| width_is_confident(a, scope)) },
         ExprKind::Ident(h) => {
             let raw = h
                 .path
@@ -1565,7 +1586,7 @@ fn width_is_confident(e: &Expression, scope: ConstScope) -> bool {
         }
         // A struct/interface member or an index: only trusted when the exact
         // dotted key was seeded (interface-port parameters do this).
-        ExprKind::MemberAccess { expr: base, member } => {
+        ExprKind::MemberAccess(bx_member_access2) => {let (base, member) = (&bx_member_access2.expr, &bx_member_access2.member);
             let ExprKind::Ident(h) = &base.kind else {
                 return false;
             };
@@ -1579,7 +1600,7 @@ fn width_is_confident(e: &Expression, scope: ConstScope) -> bool {
 }
 
 fn check_zero_slice(e: &Expression, scope: ConstScope, errs: &mut Vec<String>) {
-    if let ExprKind::RangeSelect { kind, right, .. } = &e.kind {
+    if let ExprKind::RangeSelect(bx_range_select1) = &e.kind {let (kind, right) = (&bx_range_select1.kind, &bx_range_select1.right);
         if matches!(kind, RangeKind::IndexedUp | RangeKind::IndexedDown) {
             if !width_is_confident(right, scope) {
                 return;
@@ -1610,27 +1631,25 @@ fn for_each_expr(e: &Expression, f: &mut dyn FnMut(&Expression)) {
             for_each_expr(else_expr, f);
         }
         ExprKind::Concatenation(xs) => xs.iter().for_each(|x| for_each_expr(x, f)),
-        ExprKind::Replication { count, exprs } => {
+        ExprKind::Replication(bx_replication) => {let (count, exprs) = (&bx_replication.count, &bx_replication.exprs);
             for_each_expr(count, f);
             exprs.iter().for_each(|x| for_each_expr(x, f));
         }
-        ExprKind::Call { func, args } => {
+        ExprKind::Call(bx_call) => {let (func, args) = (&bx_call.func, &bx_call.args);
             for_each_expr(func, f);
             args.iter().for_each(|x| for_each_expr(x, f));
         }
-        ExprKind::SystemCall { args, .. } => args.iter().for_each(|x| for_each_expr(x, f)),
-        ExprKind::Inside { expr, ranges } => {
+        ExprKind::SystemCall(bx_system_call2) => { let args = &bx_system_call2.args; args.iter().for_each(|x| for_each_expr(x, f)) },
+        ExprKind::Inside(bx_inside) => {let (expr, ranges) = (&bx_inside.expr, &bx_inside.ranges);
             for_each_expr(expr, f);
             ranges.iter().for_each(|x| for_each_expr(x, f));
         }
-        ExprKind::MemberAccess { expr, .. } => for_each_expr(expr, f),
+        ExprKind::MemberAccess(bx_member_access3) => { let expr = &bx_member_access3.expr; for_each_expr(expr, f) },
         ExprKind::Index { expr, index } => {
             for_each_expr(expr, f);
             for_each_expr(index, f);
         }
-        ExprKind::RangeSelect {
-            expr, left, right, ..
-        } => {
+        ExprKind::RangeSelect(bx_range_select2) => {let (expr, left, right) = (&bx_range_select2.expr, &bx_range_select2.left, &bx_range_select2.right);
             for_each_expr(expr, f);
             for_each_expr(left, f);
             for_each_expr(right, f);
@@ -1726,20 +1745,30 @@ fn for_each_stmt_expr(stmt: &Statement, f: &mut dyn FnMut(&Expression)) {
 /// Visit every statement node, recursing into blocks, loops and branches.
 fn for_each_stmt(stmt: &Statement, f: &mut dyn FnMut(&Statement)) {
     f(stmt);
+    for_each_child_stmt(stmt, &mut |s| for_each_stmt(s, f));
+}
+
+/// Visit the statements directly inside `stmt`.
+fn for_each_child_stmt<'a>(stmt: &'a Statement, f: &mut dyn FnMut(&'a Statement)) {
     match &stmt.kind {
         StatementKind::If {
             then_stmt,
             else_stmt,
             ..
         } => {
-            for_each_stmt(then_stmt, f);
+            f(then_stmt);
             if let Some(e) = else_stmt {
-                for_each_stmt(e, f);
+                f(e);
             }
         }
         StatementKind::Case { items, .. } => {
             for it in items {
-                for_each_stmt(&it.stmt, f);
+                f(&it.stmt);
+            }
+        }
+        StatementKind::RandCase { items } => {
+            for (_, st) in items {
+                f(st);
             }
         }
         StatementKind::For { body, .. }
@@ -1749,9 +1778,9 @@ fn for_each_stmt(stmt: &Statement, f: &mut dyn FnMut(&Statement)) {
         | StatementKind::Repeat { body, .. }
         | StatementKind::Forever { body }
         | StatementKind::TimingControl { stmt: body, .. }
-        | StatementKind::Wait { stmt: body, .. } => for_each_stmt(body, f),
+        | StatementKind::Wait { stmt: body, .. } => f(body),
         StatementKind::SeqBlock { stmts, .. } | StatementKind::ParBlock { stmts, .. } => {
-            stmts.iter().for_each(|s| for_each_stmt(s, f));
+            stmts.iter().for_each(|s| f(s));
         }
         _ => {}
     }
@@ -1842,9 +1871,9 @@ fn check_stream_decl(
         return;
     }
     let Some(init) = init else { return };
-    let ExprKind::StreamOp { exprs, .. } = &init.kind else {
+    let ExprKind::StreamOp(bx_stream_op) = &init.kind else {
         return;
-    };
+    };let exprs = &bx_stream_op.exprs;
     let Some(target_w) = fixed_int_width(dt, scope) else {
         return;
     };
@@ -1974,8 +2003,8 @@ fn check_enum_type(dt: &DataType, scope: ConstScope, errs: &mut Vec<String>) {
         if w != 0 && dim_names_resolve(base, scope) {
             for m in &et.members {
                 if let Some(init) = &m.init {
-                    if let ExprKind::Number(NumberLiteral::Integer { size: Some(s), .. }) =
-                        &init.kind
+                    if let ExprKind::Number(n) = &init.kind
+                        && let NumberLiteral::Integer { size: Some(s), .. } = &**n
                     {
                         if *s != w {
                             errs.push(format!(
@@ -2023,7 +2052,9 @@ fn sized_literal_size(e: &Expression) -> Option<u32> {
         } => operand.as_ref(),
         _ => e,
     };
-    if let ExprKind::Number(NumberLiteral::Integer { size: Some(s), .. }) = &inner.kind {
+    if let ExprKind::Number(n) = &inner.kind
+        && let NumberLiteral::Integer { size: Some(s), .. } = &**n
+    {
         Some(*s)
     } else {
         None
@@ -2032,7 +2063,9 @@ fn sized_literal_size(e: &Expression) -> Option<u32> {
 
 /// True if `e` is a based literal containing an x/z digit (an unknown value).
 fn expr_is_xz_number(e: &Expression) -> bool {
-    if let ExprKind::Number(NumberLiteral::Integer { base, value, .. }) = &e.kind {
+    if let ExprKind::Number(n) = &e.kind
+        && let NumberLiteral::Integer { base, value, .. } = &**n
+    {
         if !matches!(base, NumberBase::Decimal) {
             return value
                 .chars()
@@ -2047,7 +2080,7 @@ fn expr_is_xz_number(e: &Expression) -> bool {
 fn expr_contains_syscall(e: &Expression) -> bool {
     let mut found = false;
     for_each_expr(e, &mut |x| {
-        if matches!(&x.kind, ExprKind::SystemCall { .. }) {
+        if matches!(&x.kind, ExprKind::SystemCall(_)) {
             found = true;
         }
     });
@@ -2442,11 +2475,11 @@ fn check_class(
                         });
                         for_each_stmt_expr(st, &mut |e| {
                             for_each_expr(e, &mut |x| {
-                                if let ExprKind::Call { func, .. } = &x.kind
-                                    && let ExprKind::MemberAccess { expr, member } = &func.kind
-                                    && member.name == "new"
-                                    && expr_is_super(expr)
-                                {
+                                if let ExprKind::Call(bx_call1) = &x.kind
+                                    && let ExprKind::MemberAccess(bx_member_access4) = &bx_call1.func.kind
+                                    && bx_member_access4.member.name == "new"
+                                    && expr_is_super(&bx_member_access4.expr)
+                                {let _func = &bx_call1.func; let (_expr, _member) = (&bx_member_access4.expr, &bx_member_access4.member);
                                     bad_super_new = true;
                                 }
                             });
@@ -2471,7 +2504,8 @@ fn check_class(
                 // §8.10 name resolution is lexical: a bare `Ident` that names
                 // a non-static member is illegal only when it is NOT shadowed
                 // by a formal or local declared in the same method. Collect
-                // the method's own names first.
+                // the method's own names first; loop variables are added by
+                // the scan, scoped to their loop body (§12.7.3).
                 let mut locals: HashSet<String> = HashSet::new();
                 match &m.kind {
                     ClassMethodKind::Function(f) => locals.extend(
@@ -2495,18 +2529,15 @@ fn check_class(
                 }
                 let mut nonstatic_hits: Vec<String> = Vec::new();
                 for st in method_items {
-                    for_each_stmt_expr(st, &mut |e| {
-                        for_each_expr(e, &mut |x| {
-                            uses_this |= expr_is_this(x);
-                            uses_super |= expr_is_super(x);
-                            nonstatic_hits.extend(expr_nonstatic_hits(
-                                x,
-                                &nonstatic_props,
-                                &nonstatic_methods,
-                                &locals,
-                            ));
-                        });
-                    });
+                    scan_static_method_stmt(
+                        st,
+                        &locals,
+                        &nonstatic_props,
+                        &nonstatic_methods,
+                        &mut nonstatic_hits,
+                        &mut uses_this,
+                        &mut uses_super,
+                    );
                 }
                 if uses_this {
                     errs.push(format!(
@@ -2691,12 +2722,12 @@ fn stmt_is_super_new(s: &Statement) -> bool {
     let StatementKind::Expr(e) = &s.kind else {
         return false;
     };
-    let ExprKind::Call { func, .. } = &e.kind else {
+    let ExprKind::Call(bx_call2) = &e.kind else {
         return false;
-    };
-    let ExprKind::MemberAccess { expr, member } = &func.kind else {
+    };let func = &bx_call2.func;
+    let ExprKind::MemberAccess(bx_member_access5) = &func.kind else {
         return false;
-    };
+    };let (expr, member) = (&bx_member_access5.expr, &bx_member_access5.member);
     if member.name != "new" {
         return false;
     }
@@ -3018,34 +3049,164 @@ fn is_builtin_type(n: &str) -> bool {
 // ---------------------------------------------------------------------------
 
 use xezim_core::ast::expr::BinaryOp;
-use xezim_core::ast::types::SimpleType;
 
-/// True if `dt` is a real or string type (non-integral for `==?`/`!=?`).
-fn is_real_or_string(dt: &DataType) -> bool {
-    matches!(
-        dt,
-        DataType::Real { .. }
-            | DataType::Simple {
-                kind: SimpleType::String,
-                ..
-            }
-    )
+/// A conservative, recursive test for whether an expression is REAL-typed.
+/// Returns `true` for a real literal, a declared real variable, a real cast,
+/// and an arithmetic `+`/`-`/`*`/`/` (and `**`) whose result is real (LRM
+/// 1800-2023 §11.3.6: a binary arithmetic op involving a real operand yields
+/// a real). Unary `+`/`-` preserve realness. Everything else is conservatively
+/// treated as NOT real, so this never falsely rejects. Used to reject
+/// operators that require integral operands when a real operand is present.
+fn expr_is_real(e: &Expression, real_names: &std::collections::HashSet<String>) -> bool {
+    match &e.kind {
+        ExprKind::Number(n) => matches!(&**n, NumberLiteral::Real(_)),
+        ExprKind::Ident(h) => {
+            h.root.is_none()
+                && h.path.len() == 1
+                && h.path[0].selects.is_empty()
+                && real_names.contains(&h.path[0].name.name)
+        }
+        ExprKind::Paren(x) => expr_is_real(x, real_names),
+        ExprKind::Unary { op, operand } => {
+            matches!(op, UnaryOp::Plus | UnaryOp::Minus) && expr_is_real(operand, real_names)
+        }
+        ExprKind::Binary { op, left, right } => {
+            matches!(
+                op,
+                BinaryOp::Add
+                    | BinaryOp::Sub
+                    | BinaryOp::Mul
+                    | BinaryOp::Div
+                    | BinaryOp::Power
+            ) && (expr_is_real(left, real_names) || expr_is_real(right, real_names))
+        }
+        _ => false,
+    }
 }
 
-/// One `==?`/`!=?` operand is illegal when it is a real/string literal or a
-/// declared real/string variable.
-fn wildcard_operand_illegal(
+/// §11.3.6 with §11.4.2: an assignment operator (`=`, `+=`, ...) or `++`/`--`
+/// is forbidden in a continuous assignment, a net declaration assignment, an
+/// event expression, and any expression outside a procedural statement. The
+/// reference rejects both `wire w = (a = a + 1);` and `assign w = a++;` with
+/// "Illegal assignment expression in continuous assignment." Covers the
+/// `assign` statement (`ContinuousAssign`) and net-declaration initializers.
+/// Procedural bodies are legal and are NOT scanned here.
+fn check_continuous_assign_ops(items: &[ModuleItem], errs: &mut Vec<String>) {
+    let scan = |e: &Expression, errs: &mut Vec<String>| {
+        for_each_expr(e, &mut |x| match &x.kind {
+            ExprKind::AssignExpr { .. } => errs.push(
+                "assignment expression (=, +=, ...) is illegal in a continuous \
+                 assignment or net declaration assignment (LRM 1800-2023 §11.3.6)"
+                    .to_string(),
+            ),
+            ExprKind::Unary { op, .. }
+                if matches!(
+                    op,
+                    UnaryOp::PreIncr | UnaryOp::PreDecr | UnaryOp::PostIncr | UnaryOp::PostDecr
+                ) =>
+            {
+                errs.push(
+                    "increment/decrement operator (++ / --) is illegal in a continuous \
+                     assignment or net declaration assignment (LRM 1800-2023 §11.4.2)"
+                        .to_string(),
+                )
+            }
+            _ => {}
+        });
+    };
+    for it in items {
+        match it {
+            ModuleItem::ContinuousAssign(ca) => {
+                for (l, r) in &ca.assignments {
+                    scan(l, errs);
+                    scan(r, errs);
+                }
+            }
+            ModuleItem::NetDeclaration(d) => {
+                for decl in &d.declarators {
+                    if let Some(init) = &decl.init {
+                        scan(init, errs);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Names of `real` variables declared directly in a module/interface scope.
+/// Real is what the §11.3.1 operator restrictions care about (strings are
+/// separately rejected by `check_wildcard_cmp`).
+fn real_var_names(items: &[ModuleItem]) -> std::collections::HashSet<String> {
+    let mut real = std::collections::HashSet::new();
+    for it in items {
+        if let ModuleItem::DataDeclaration(d) = it {
+            if matches!(d.data_type, DataType::Real { .. }) {
+                for decl in &d.declarators {
+                    real.insert(decl.name.name.clone());
+                }
+            }
+        }
+    }
+    real
+}
+
+/// §11.4.6: the wildcard-equality operators `==?` and `!=?` require INTEGRAL
+/// operands. A real- or string-typed operand is illegal.
+/// Names of `real` or `string` variables declared directly in a
+/// module/interface scope. Both are non-integral for `==?`/`!=?`.
+fn nonintegral_var_names(items: &[ModuleItem]) -> std::collections::HashSet<String> {
+    let mut names = std::collections::HashSet::new();
+    for it in items {
+        if let ModuleItem::DataDeclaration(d) = it {
+            let is = matches!(d.data_type, DataType::Real { .. })
+                || matches!(
+                    d.data_type,
+                    DataType::Simple {
+                        kind: SimpleType::String,
+                        ..
+                    }
+                );
+            if is {
+                for decl in &d.declarators {
+                    names.insert(decl.name.name.clone());
+                }
+            }
+        }
+    }
+    names
+}
+
+/// Like `expr_is_real`, but ALSO true for a string literal or a declared
+/// string variable — the full set of non-integral `==?`/`!=?` operands.
+fn expr_is_real_or_string(
     e: &Expression,
     nonintegral: &std::collections::HashSet<String>,
 ) -> bool {
     match &e.kind {
-        ExprKind::Number(NumberLiteral::Real(_)) => true,
+        ExprKind::Number(n) => matches!(&**n, NumberLiteral::Real(_)),
         ExprKind::StringLiteral(_) => true,
         ExprKind::Ident(h) => {
             h.root.is_none()
                 && h.path.len() == 1
                 && h.path[0].selects.is_empty()
                 && nonintegral.contains(&h.path[0].name.name)
+        }
+        ExprKind::Paren(x) => expr_is_real_or_string(x, nonintegral),
+        ExprKind::Unary { op, operand } => {
+            matches!(op, UnaryOp::Plus | UnaryOp::Minus)
+                && expr_is_real_or_string(operand, nonintegral)
+        }
+        ExprKind::Binary { op, left, right } => {
+            matches!(
+                op,
+                BinaryOp::Add
+                    | BinaryOp::Sub
+                    | BinaryOp::Mul
+                    | BinaryOp::Div
+                    | BinaryOp::Power
+            ) && (expr_is_real_or_string(left, nonintegral)
+                || expr_is_real_or_string(right, nonintegral))
         }
         _ => false,
     }
@@ -3054,29 +3215,17 @@ fn wildcard_operand_illegal(
 /// §11.4.6: the wildcard-equality operators `==?` and `!=?` require INTEGRAL
 /// operands. A real- or string-typed operand is illegal.
 fn check_wildcard_cmp(items: &[ModuleItem], _elab: &ElaboratedModule, errs: &mut Vec<String>) {
-    // Names of real / string variables declared in this scope.
-    let mut nonintegral: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for it in items {
-        match it {
-            ModuleItem::DataDeclaration(d) if is_real_or_string(&d.data_type) => {
-                for decl in &d.declarators {
-                    nonintegral.insert(decl.name.name.clone());
-                }
-            }
-            ModuleItem::NetDeclaration(d) if is_real_or_string(&d.data_type) => {}
-            _ => {}
-        }
-    }
+    let nonintegral = nonintegral_var_names(items);
     let scan = |e: &Expression, errs: &mut Vec<String>| {
         for_each_expr(e, &mut |x| {
             if let ExprKind::Binary { op, left, right } = &x.kind {
                 if matches!(op, BinaryOp::WildcardEq | BinaryOp::WildcardNeq)
-                    && (wildcard_operand_illegal(left, &nonintegral)
-                        || wildcard_operand_illegal(right, &nonintegral))
+                    && (expr_is_real_or_string(left, &nonintegral)
+                        || expr_is_real_or_string(right, &nonintegral))
                 {
                     errs.push(
-                        "wildcard-equality operator (==? / !=?) requires integral operands; \
-                             a real or string operand is illegal (LRM 1800-2017 §11.4.6)"
+                        "wildcard-equality operator (==? / !=?) requires integral \
+                             operands; a real operand is illegal (LRM 1800-2023 §11.4.6)"
                             .to_string(),
                     );
                 }
@@ -3116,6 +3265,187 @@ fn check_wildcard_cmp(items: &[ModuleItem], _elab: &ElaboratedModule, errs: &mut
             ModuleItem::FinalConstruct(fc) => {
                 for_each_stmt_expr(&fc.stmt, &mut |e| scan(e, errs));
             }
+            _ => {}
+        }
+    }
+}
+
+/// §11.3.1 Table 11-1 / §11.4: the arithmetic/bitwise/reduction/shift operators
+/// are defined only for INTEGRAL operands (plus `+ - * /` and comparisons and
+/// `**` which are legal for real). The reference rejects
+/// "Illegal operator for real values: %." / "...real expression: ~" / "<<".
+/// Empirically the reference ALLOWS `===`/`!==` on real operands (they
+/// compare the bit patterns), so those are not rejected here.
+fn check_illegal_real_ops(items: &[ModuleItem], errs: &mut Vec<String>) {
+    let real = real_var_names(items);
+    let scan = |e: &Expression, errs: &mut Vec<String>| {
+        for_each_expr(e, &mut |x| match &x.kind {
+            // Unary: `~` and the reduction operators require an integral
+            // operand. Unary `+`/`-`/`!` are legal on real.
+            ExprKind::Unary { op, operand } => {
+                if expr_is_real(operand, &real)
+                    && matches!(
+                        op,
+                        UnaryOp::BitNot
+                            | UnaryOp::BitAnd
+                            | UnaryOp::BitNand
+                            | UnaryOp::BitOr
+                            | UnaryOp::BitNor
+                            | UnaryOp::BitXor
+                            | UnaryOp::BitXnor
+                    )
+                {
+                    errs.push(format!(
+                        "operator {op:?} on a real operand is illegal; it requires \
+                         an integral operand (LRM 1800-2023 §11.3.1)"
+                    ));
+                }
+            }
+            // Binary: `%`, bitwise `&|^^~`, and shifts. `%` and bitwise reject
+            // when EITHER operand is real; a shift rejects when its LEFT
+            // (value) operand is real (a real shift-amount is accepted).
+            ExprKind::Binary { op, left, right } => {
+                let l_real = expr_is_real(left, &real);
+                let r_real = expr_is_real(right, &real);
+                let bad = match op {
+                    BinaryOp::Mod
+                    | BinaryOp::BitAnd
+                    | BinaryOp::BitOr
+                    | BinaryOp::BitXor
+                    | BinaryOp::BitXnor => l_real || r_real,
+                    BinaryOp::ShiftLeft
+                    | BinaryOp::ShiftRight
+                    | BinaryOp::ArithShiftLeft
+                    | BinaryOp::ArithShiftRight => l_real,
+                    _ => false,
+                };
+                if bad {
+                    errs.push(format!(
+                        "operator {op:?} with a real operand is illegal; it requires \
+                         integral operands (LRM 1800-2023 §11.3.1)"
+                    ));
+                }
+            }
+            _ => {}
+        });
+    };
+    for it in items {
+        match it {
+            ModuleItem::ParameterDeclaration(p) | ModuleItem::LocalparamDeclaration(p) => {
+                if let xezim_core::ast::decl::ParameterKind::Data { assignments, .. } = &p.kind {
+                    for a in assignments {
+                        if let Some(init) = &a.init {
+                            scan(init, errs);
+                        }
+                    }
+                }
+            }
+            ModuleItem::DataDeclaration(d) => {
+                for decl in &d.declarators {
+                    if let Some(init) = &decl.init {
+                        scan(init, errs);
+                    }
+                }
+            }
+            ModuleItem::ContinuousAssign(ca) => {
+                for (l, r) in &ca.assignments {
+                    scan(l, errs);
+                    scan(r, errs);
+                }
+            }
+            ModuleItem::AlwaysConstruct(a) => {
+                for_each_stmt_expr(&a.stmt, &mut |e| scan(e, errs));
+            }
+            ModuleItem::InitialConstruct(i) => {
+                for_each_stmt_expr(&i.stmt, &mut |e| scan(e, errs));
+            }
+            ModuleItem::FinalConstruct(fc) => {
+                for_each_stmt_expr(&fc.stmt, &mut |e| scan(e, errs));
+            }
+            _ => {}
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// §11.9 — a `tagged` union expression's type must be determined from context.
+// ---------------------------------------------------------------------------
+
+/// An untagged-context `tagged` union expression (`ExprKind::Tagged`) used as
+/// an operand of a binary or unary operator has no determinable type and is
+/// illegal. The reference rejects, e.g., `A == (tagged Valid 8'hA5)` with
+/// "The type of a tagged union expression must be determined from context",
+/// while still accepting `tagged` as a assignment/declaration initializer
+/// RHS and as the pattern of a cast (`some_t'(tagged ...)`, a `TypedPattern`).
+///
+/// Only DIRECT (paren-peeled) operands of `Binary`/`Unary` are rejected so
+/// the legal conditional-assignment arms
+/// (`x = c ? tagged Valid 1 : tagged Invalid`), assignment RHS and cast
+/// patterns are unaffected. `for_each_expr` does not descend into
+/// `Tagged.inner` (the member value), which is typed by the member and may
+/// itself use arithmetic. This matches the reference's behavior on both the
+/// legal and illegal cases above.
+fn check_contextless_tagged(items: &[ModuleItem], errs: &mut Vec<String>) {
+    fn is_tagged_node(e: &Expression) -> bool {
+        match &e.kind {
+            ExprKind::Paren(inner) => is_tagged_node(inner),
+            ExprKind::Tagged(_) => true,
+            _ => false,
+        }
+    }
+    // Inspect a single already-yielded node: a `tagged` union expression must
+    // not be the direct (paren-peeled) operand of a binary or unary operator.
+    fn check_node(e: &Expression, errs: &mut Vec<String>) {
+        match &e.kind {
+            ExprKind::Binary { left, right, .. } => {
+                if is_tagged_node(left) || is_tagged_node(right) {
+                    errs.push(
+                        "The type of a tagged union expression must be determined from context."
+                            .to_string(),
+                    );
+                }
+            }
+            ExprKind::Unary { operand, .. } => {
+                if is_tagged_node(operand) {
+                    errs.push(
+                        "The type of a tagged union expression must be determined from context."
+                            .to_string(),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    let scan = |e: &Expression, errs: &mut Vec<String>| {
+        for_each_expr(e, &mut |x| check_node(x, errs));
+    };
+    for it in items {
+        match it {
+            ModuleItem::ParameterDeclaration(p) | ModuleItem::LocalparamDeclaration(p) => {
+                if let xezim_core::ast::decl::ParameterKind::Data { assignments, .. } = &p.kind {
+                    for a in assignments {
+                        if let Some(init) = &a.init {
+                            scan(init, errs);
+                        }
+                    }
+                }
+            }
+            ModuleItem::DataDeclaration(d) => {
+                for decl in &d.declarators {
+                    if let Some(init) = &decl.init {
+                        scan(init, errs);
+                    }
+                }
+            }
+            ModuleItem::ContinuousAssign(ca) => {
+                for (l, r) in &ca.assignments {
+                    scan(l, errs);
+                    scan(r, errs);
+                }
+            }
+            ModuleItem::AlwaysConstruct(a) => for_each_stmt_expr(&a.stmt, &mut |e| check_node(e, errs)),
+            ModuleItem::InitialConstruct(i) => for_each_stmt_expr(&i.stmt, &mut |e| check_node(e, errs)),
+            ModuleItem::FinalConstruct(fc) => for_each_stmt_expr(&fc.stmt, &mut |e| check_node(e, errs)),
             _ => {}
         }
     }
@@ -3308,7 +3638,7 @@ fn check_named_block_refs(defs: &[&SourceDefinition], errs: &mut Vec<String>) {
                 true
             }
             ExprKind::Index { expr, .. } => segments(expr, out),
-            ExprKind::MemberAccess { expr, member } => {
+            ExprKind::MemberAccess(bx_member_access6) => {let (expr, member) = (&bx_member_access6.expr, &bx_member_access6.member);
                 segments(expr, out) && {
                     out.push(member.name.clone());
                     true
@@ -3318,7 +3648,7 @@ fn check_named_block_refs(defs: &[&SourceDefinition], errs: &mut Vec<String>) {
         }
     }
     let check = |e: &Expression, errs: &mut Vec<String>| {
-        if !matches!(e.kind, ExprKind::Ident(_) | ExprKind::MemberAccess { .. }) {
+        if !matches!(e.kind, ExprKind::Ident(_) | ExprKind::MemberAccess(_)) {
             return;
         }
         let mut segs = Vec::new();
@@ -3360,6 +3690,18 @@ fn check_named_block_refs(defs: &[&SourceDefinition], errs: &mut Vec<String>) {
 // a data object.
 // ---------------------------------------------------------------------------
 
+/// §9.3.4: whether an unnamed block of `stmts` is a scope of its own.
+fn block_declares(stmts: &[Statement]) -> bool {
+    stmts.iter().any(|s| {
+        matches!(
+            s.kind,
+            StatementKind::VarDecl { .. }
+                | StatementKind::ParamDecl { .. }
+                | StatementKind::Typedef(_)
+        )
+    })
+}
+
 /// §9.6.2: "The `disable` statement can be used to disable named blocks within
 /// a function, but cannot be used to disable functions." A variable/net/port
 /// is likewise not a valid `disable` target.
@@ -3369,10 +3711,12 @@ fn check_named_block_refs(defs: &[&SourceDefinition], errs: &mut Vec<String>) {
 /// hierarchical block path, so they are left alone here (the walk stops after
 /// the first segment the same way the named-block ref check does).
 ///
-/// Conservative: blocked by scope. A variable shadowed by a block label does
-/// not trigger, because only names that resolve at definition level are in the
-/// set this function consults.
-fn check_disable_targets(defs: &[&SourceDefinition], errs: &mut Vec<String>) {
+/// A name that a block label in scope hides is left alone (§23.9).
+fn check_disable_targets(
+    defs: &[&SourceDefinition],
+    scopes: &DisableScopes,
+    errs: &mut Vec<String>,
+) {
     // Function names and data-object (variable/net/port/param) names that a
     // single-segment `disable` could wrongly name.
     let mut functions: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -3487,9 +3831,12 @@ fn check_disable_targets(defs: &[&SourceDefinition], errs: &mut Vec<String>) {
     if functions.is_empty() && data.is_empty() {
         return;
     }
+    let blocks = scopes.naming_a_block();
     for st in &stmts {
         for_each_stmt(st, &mut |s| {
-            if let StatementKind::Disable(h) = &s.kind {
+            if let StatementKind::Disable(h) = &s.kind
+                && !blocks.contains(&std::ptr::from_ref(h))
+            {
                 // Only a plain single-segment, unqualified target: hierarchical
                 // block paths are valid `disable` targets and not checked here.
                 if h.root.is_none() && h.path.len() == 1 {
@@ -3516,6 +3863,18 @@ fn check_disable_targets(defs: &[&SourceDefinition], errs: &mut Vec<String>) {
                 }
             }
         });
+    }
+}
+
+/// §9.6.2, §23.8: a `disable` is matched to a running block by its label
+/// alone, so one that would end the wrong of two nested blocks of one label
+/// (`begin : a begin : a`) is refused.
+fn check_disable_of_repeated_label(scopes: &DisableScopes, errs: &mut Vec<String>) {
+    for name in scopes.ambiguous() {
+        errs.push(format!(
+            "`disable` of '{name}' is not supported here: a block of that label holds \
+             another one (IEEE 1800-2023 §9.6.2, §23.8)"
+        ));
     }
 }
 
@@ -3668,7 +4027,7 @@ fn check_unpacked_dims(
 /// True if `e` is a `new`-construction expression (`new(...)` / `new[...]`),
 /// which the parser lowers to `Call { func: Ident("new"), .. }`.
 fn is_new_construction(e: &Expression) -> bool {
-    if let ExprKind::Call { func, .. } = &e.kind {
+    if let ExprKind::Call(bx_call3) = &e.kind {let func = &bx_call3.func;
         if let ExprKind::Ident(h) = &func.kind {
             return h.root.is_none() && h.path.len() == 1 && h.path[0].name.name == "new";
         }
@@ -4114,8 +4473,8 @@ fn check_always_has_timing_control(
         // Intra-assignment delay / event / cycle controls were canonicalized
         // to marker calls by the pre-parse rewrite (`crate::intra_delay`).
         let intra_timed = |rvalue: &crate::ast::expr::Expression| {
-            matches!(&rvalue.kind, ExprKind::SystemCall { name, .. }
-                if name.contains("__xz_intra_"))
+            matches!(&rvalue.kind, ExprKind::SystemCall(__z)
+                if matches!(&**__z, SystemCallData { name, .. } if name.contains("__xz_intra_")))
         };
         match &st.kind {
             SK::TimingControl { .. } | SK::Wait { .. } | SK::WaitFork => true,
@@ -4125,7 +4484,7 @@ fn check_always_has_timing_control(
             // A user task may contain the timing control — cannot prove
             // otherwise here, so treat the block as legal. A task enable
             // without parentheses (`always my_task;`) is a bare name.
-            SK::Expr(e) => matches!(&e.kind, ExprKind::Call { .. } | ExprKind::Ident(_)),
+            SK::Expr(e) => matches!(&e.kind, ExprKind::Call(_) | ExprKind::Ident(_)),
             SK::SeqBlock { stmts, .. } | SK::ParBlock { stmts, .. } => {
                 stmts.iter().any(stmt_may_yield)
             }
@@ -4497,7 +4856,7 @@ fn check_pattern_counts(
             };
             let ordered = pat.iter().all(|p| {
                 matches!(p, AssignmentPatternItem::Ordered(e)
-                    if !matches!(e.kind, ExprKind::Replication { .. }))
+                    if !matches!(e.kind, ExprKind::Replication(_)))
             });
             if ordered && pat.len() as i64 != want {
                 errs.push(format!(
@@ -4540,7 +4899,7 @@ fn scan_ap_context(e: &Expression, allowed: bool, errs: &mut Vec<String>) {
             scan_ap_context(pattern, true, errs);
         }
         ExprKind::Paren(x) => scan_ap_context(x, allowed, errs),
-        ExprKind::SystemCall { name, args } => {
+        ExprKind::SystemCall(bx_system_call3) => {let (name, args) = (&bx_system_call3.name, &bx_system_call3.args);
             // A type-cast wrapper types its value operand; intra-assignment
             // `#delay`/`@event`/`##cycle` markers carry the real RHS in their
             // last argument (except `$__xz_intra_evl(n, rhs, N, ...)`, which
@@ -4562,7 +4921,7 @@ fn scan_ap_context(e: &Expression, allowed: bool, errs: &mut Vec<String>) {
                 scan_ap_context(a, (is_cast || is_evl) && i == 1 || is_intra && last, errs);
             }
         }
-        ExprKind::Call { func, args } => {
+        ExprKind::Call(bx_call4) => {let (func, args) = (&bx_call4.func, &bx_call4.args);
             scan_ap_context(func, false, errs);
             for a in args {
                 // A user function call formal types its arguments, so a bare
@@ -4609,7 +4968,7 @@ fn scan_ap_context(e: &Expression, allowed: bool, errs: &mut Vec<String>) {
             scan_ap_context(then_expr, allowed, errs);
             scan_ap_context(else_expr, allowed, errs);
         }
-        ExprKind::Inside { expr, ranges } => {
+        ExprKind::Inside(bx_inside1) => {let (expr, ranges) = (&bx_inside1.expr, &bx_inside1.ranges);
             scan_ap_context(expr, false, errs);
             for r in ranges {
                 scan_ap_context(r, false, errs);
@@ -4623,13 +4982,13 @@ fn scan_ap_context(e: &Expression, allowed: bool, errs: &mut Vec<String>) {
                 scan_ap_context(x, allowed, errs);
             }
         }
-        ExprKind::Replication { count, exprs } => {
+        ExprKind::Replication(bx_replication1) => {let (count, exprs) = (&bx_replication1.count, &bx_replication1.exprs);
             scan_ap_context(count, false, errs);
             for x in exprs {
                 scan_ap_context(x, allowed, errs);
             }
         }
-        ExprKind::MemberAccess { expr, .. } => scan_ap_context(expr, false, errs),
+        ExprKind::MemberAccess(bx_member_access7) => { let expr = &bx_member_access7.expr; scan_ap_context(expr, false, errs) },
         ExprKind::Index { expr, index } => {
             // The index/selector of an associative-array access is itself a
             // valid key slot, so a struct-key pattern there is reference-
@@ -4638,9 +4997,7 @@ fn scan_ap_context(e: &Expression, allowed: bool, errs: &mut Vec<String>) {
             scan_ap_context(expr, false, errs);
             scan_ap_context(index, true, errs);
         }
-        ExprKind::RangeSelect {
-            expr, left, right, ..
-        } => {
+        ExprKind::RangeSelect(bx_range_select3) => {let (expr, left, right) = (&bx_range_select3.expr, &bx_range_select3.left, &bx_range_select3.right);
             scan_ap_context(expr, false, errs);
             scan_ap_context(left, true, errs);
             scan_ap_context(right, true, errs);
@@ -4803,7 +5160,7 @@ fn check_array_pattern_index_keys(
         let mut cur = lhs;
         loop {
             match &cur.kind {
-                ExprKind::MemberAccess { expr, .. } => cur = expr,
+                ExprKind::MemberAccess(bx_member_access8) => { let expr = &bx_member_access8.expr; cur = expr },
                 ExprKind::Ident(h)
                     if h.root.is_none() && h.path.len() == 1 && h.path[0].selects.is_empty() =>
                 {
@@ -4938,7 +5295,7 @@ fn bare_lhs_name(lhs: &Expression) -> String {
     let mut cur = lhs;
     loop {
         match &cur.kind {
-            ExprKind::MemberAccess { expr, .. } => cur = expr,
+            ExprKind::MemberAccess(bx_member_access9) => { let expr = &bx_member_access9.expr; cur = expr },
             ExprKind::Ident(h) => return h.path[0].name.name.clone(),
             _ => return String::new(),
         }
@@ -5017,7 +5374,7 @@ fn check_struct_pattern_coverage(
         let all_ordered = pat.iter().all(|p| {
             matches!(
                 p,
-                AssignmentPatternItem::Ordered(e) if !matches!(e.kind, ExprKind::Replication { .. })
+                AssignmentPatternItem::Ordered(e) if !matches!(e.kind, ExprKind::Replication(_))
             )
         });
         if all_ordered {
@@ -5144,7 +5501,7 @@ fn check_struct_pattern_coverage(
                                 matches!(
                                     item,
                                     AssignmentPatternItem::Ordered(e)
-                                        if !matches!(e.kind, ExprKind::Replication { .. })
+                                        if !matches!(e.kind, ExprKind::Replication(_))
                                 )
                             })
                 )
@@ -5166,7 +5523,7 @@ fn check_struct_pattern_coverage(
         let mut base = lhs;
         let mut k = 0usize;
         while let ExprKind::Index { expr, index } = &base.kind {
-            if matches!(index.kind, ExprKind::Range(..) | ExprKind::RangeSelect { .. }) {
+            if matches!(index.kind, ExprKind::Range(..) | ExprKind::RangeSelect(_)) {
                 return;
             }
             k += 1;
@@ -5423,10 +5780,14 @@ fn check_select_depth(items: &[ModuleItem], errs: &mut Vec<String>) {
         let mut cur = e;
         loop {
             match &cur.kind {
-                ExprKind::Index { expr, .. } | ExprKind::RangeSelect { expr, .. } => {
+                ExprKind::Index { expr, .. } => {
                     n += 1;
                     cur = expr;
-                }
+                 },
+            ExprKind::RangeSelect(bx_range_select4) => {let expr = &bx_range_select4.expr;
+                    n += 1;
+                    cur = expr;
+                 }
                 _ => break,
             }
         }
@@ -5510,8 +5871,10 @@ fn check_port_actuals<'a>(
     use xezim_core::ast::decl::PortConnection;
     fn assignable(e: &Expression) -> bool {
         match &e.kind {
-            ExprKind::Ident(_) | ExprKind::MemberAccess { .. } => true,
-            ExprKind::Index { expr, .. } | ExprKind::RangeSelect { expr, .. } => assignable(expr),
+            ExprKind::Ident(_) => true,
+            ExprKind::MemberAccess(_bx_member_access10) => true,
+            ExprKind::Index { expr, .. } => { assignable(expr) },
+            ExprKind::RangeSelect(bx_range_select5) => { let expr = &bx_range_select5.expr; assignable(expr) },
             ExprKind::Concatenation(xs) => xs.iter().all(assignable),
             ExprKind::Paren(x) => assignable(x),
             _ => false,
@@ -5520,7 +5883,8 @@ fn check_port_actuals<'a>(
     fn root(e: &Expression) -> Option<&str> {
         match &e.kind {
             ExprKind::Ident(h) if h.path.len() == 1 => Some(h.path[0].name.name.as_str()),
-            ExprKind::Index { expr, .. } | ExprKind::RangeSelect { expr, .. } => root(expr),
+            ExprKind::Index { expr, .. } => { root(expr) },
+            ExprKind::RangeSelect(bx_range_select6) => { let expr = &bx_range_select6.expr; root(expr) },
             _ => None,
         }
     }
@@ -5795,13 +6159,12 @@ fn check_proc_block_name_collisions(items: &[ModuleItem], errs: &mut Vec<String>
         }
     }
 
-    /// Walk one statement at the current scope. `visible` is every name
-    /// (variables, parameters, block labels, subroutines — anything a named
-    /// block may not shadow, §9.3.1); `labels` holds the block labels among
-    /// the visible set, checked when a variable declaration would shadow a
-    /// labelled block (also illegal). A variable that merely shadows an outer
-    /// *variable* is legal. Each block / loop body descends into a fresh scope
-    /// that still sees the enclosing names.
+    /// Walk one statement at the current scope. `visible` is every name the
+    /// scope declares (variables, parameters, block labels, subroutines —
+    /// anything a block label in it may not repeat, §9.3.1); `labels` holds
+    /// the block labels among them, checked when a variable declaration would
+    /// repeat one (also illegal). A name of an enclosing scope may be
+    /// redeclared, so a block that is a scope starts with both sets empty.
     fn walk_stmt(
         st: &Statement,
         visible: &mut HashSet<String>,
@@ -5822,12 +6185,19 @@ fn check_proc_block_name_collisions(items: &[ModuleItem], errs: &mut Vec<String>
                         labels.insert(n.name.clone());
                     }
                 }
-                // The block body is its own scope, but still sees the
-                // enclosing names (lexical scoping).
-                let mut inner_visible = visible.clone();
-                let mut inner_labels = labels.clone();
+                // §9.3.4, §23.9: a named block is a scope of its own, and so
+                // is an unnamed one that declares something, so a label in it
+                // may repeat any enclosing name, the block's own included.
+                // Any other unnamed block's labels go to the enclosing scope.
+                let is_scope = name.is_some() || block_declares(stmts);
+                let mut own: (HashSet<String>, HashSet<String>) = Default::default();
+                let (visible, labels) = if is_scope {
+                    (&mut own.0, &mut own.1)
+                } else {
+                    (visible, labels)
+                };
                 for s in stmts.iter() {
-                    walk_stmt(s, &mut inner_visible, &mut inner_labels, errs);
+                    walk_stmt(s, visible, labels, errs);
                 }
             }
             StatementKind::VarDecl { declarators, .. }
@@ -5845,6 +6215,16 @@ fn check_proc_block_name_collisions(items: &[ModuleItem], errs: &mut Vec<String>
                     visible.insert(d.name.name.clone());
                 }
             }
+            StatementKind::Typedef(td) => {
+                if labels.contains(&td.name.name) {
+                    errs.push(format!(
+                        "'{}' already exists; must not be redefined as a named block \
+                         (§3.13, §9.3.1)",
+                        td.name.name
+                    ));
+                }
+                visible.insert(td.name.name.clone());
+            }
             StatementKind::If {
                 then_stmt,
                 else_stmt,
@@ -5861,24 +6241,34 @@ fn check_proc_block_name_collisions(items: &[ModuleItem], errs: &mut Vec<String>
                 }
             }
             StatementKind::For { init, body, .. } => {
-                let mut loop_visible = visible.clone();
-                let mut loop_labels = labels.clone();
+                // §12.7.1: a loop that declares its variables is a scope.
+                let declares = init.iter().any(|i| matches!(i, ForInit::VarDecl { .. }));
+                let mut own: (HashSet<String>, HashSet<String>) = Default::default();
+                let (visible, labels) = if declares {
+                    (&mut own.0, &mut own.1)
+                } else {
+                    (visible, labels)
+                };
                 for ini in init {
                     if let ForInit::VarDecl { name, .. } = ini {
-                        loop_visible.insert(name.name.clone());
+                        visible.insert(name.name.clone());
                     }
                 }
-                walk_stmt(body, &mut loop_visible, &mut loop_labels, errs);
+                walk_stmt(body, visible, labels, errs);
             }
-            StatementKind::Foreach { body, .. }
-            | StatementKind::While { body, .. }
+            StatementKind::Foreach { vars, body, .. } => {
+                // §12.7.3: a foreach loop declares its variables, so it is a
+                // scope as well.
+                let mut loop_visible: HashSet<String> =
+                    vars.iter().flatten().map(|v| v.name.clone()).collect();
+                walk_stmt(body, &mut loop_visible, &mut HashSet::new(), errs);
+            }
+            StatementKind::While { body, .. }
             | StatementKind::DoWhile { body, .. }
             | StatementKind::Repeat { body, .. }
             | StatementKind::Forever { body }
             | StatementKind::ForeverTail { body } => {
-                let mut loop_visible = visible.clone();
-                let mut loop_labels = labels.clone();
-                walk_stmt(body, &mut loop_visible, &mut loop_labels, errs);
+                walk_stmt(body, visible, labels, errs);
             }
             StatementKind::TimingControl { stmt, .. } | StatementKind::Wait { stmt, .. } => {
                 walk_stmt(stmt, visible, labels, errs);
@@ -5956,9 +6346,9 @@ fn check_system_task_values(items: &[ModuleItem], errs: &mut Vec<String>) {
         TASKS.contains(&n)
     }
     let mut report = |e: &Expression| {
-        if let ExprKind::SystemCall { name, .. } = &e.kind
-            && is_task(name)
-        {
+        if let ExprKind::SystemCall(bx_system_call4) = &e.kind
+            && is_task(&bx_system_call4.name)
+        {let name = &bx_system_call4.name;
             errs.push(format!(
                 "system task '{name}' used as a function: it returns no value (LRM 1800-2017 §20)"
             ));
@@ -6251,8 +6641,9 @@ fn design_declared_names(defs: &[&SourceDefinition]) -> HashSet<String> {
 
 fn note_param_names(pd: &ParameterDeclaration, out: &mut HashSet<String>) {
     match &pd.kind {
-        ParameterKind::Data { assignments, .. } => {
-            out.extend(assignments.iter().map(|a| a.name.name.clone()))
+        ParameterKind::Data { data_type, assignments } => {
+            out.extend(assignments.iter().map(|a| a.name.name.clone()));
+            note_data_type_names(data_type, out);
         }
         ParameterKind::Type { assignments } => {
             out.extend(assignments.iter().map(|a| a.name.name.clone()))
@@ -6281,7 +6672,11 @@ fn note_data_type_names(dt: &DataType, out: &mut HashSet<String>) {
             }
         }
         DataType::Enum(et) => {
-            out.extend(et.members.iter().map(|m| m.name.name.clone()));
+            if let Some(members) =
+                xezim_core::elaborate::anon_enum_members_ordered(dt, &ParamMap::default())
+            {
+                out.extend(members.into_iter().map(|(name, _)| name));
+            }
             if let Some(b) = &et.base_type {
                 note_data_type_names(b, out);
             }
@@ -6468,10 +6863,7 @@ impl<'a> UndeclaredFinder<'a> {
             }
             // The nested list is preserved as text, so its names have to be
             // recovered by spelling — this is the miss at the heart of #888.
-            ExprKind::Specialization {
-                base,
-                type_args_text,
-            } => {
+            ExprKind::Specialization(bx_specialization) => {let (base, type_args_text) = (&bx_specialization.base, &bx_specialization.type_args_text);
                 self.actual(base, what_owner);
                 let what = format!("parameter override of '{what_owner}'");
                 for t in idents_in_type_arg_text(type_args_text) {
@@ -6479,7 +6871,7 @@ impl<'a> UndeclaredFinder<'a> {
                 }
             }
             ExprKind::TypeLiteral(dt) => self.data_type(dt, what_owner),
-            ExprKind::NamedArg { expr: Some(x), .. } => self.actual(x, what_owner),
+            ExprKind::NamedArg(bx_named_arg) if bx_named_arg.expr.is_some() => { let Some(x) = bx_named_arg.expr.as_ref() else { unreachable!() }; self.actual(x, what_owner) },
             ExprKind::Paren(x) => self.actual(x, what_owner),
             ExprKind::Unary { operand, .. } => self.actual(operand, what_owner),
             ExprKind::Binary { left, right, .. } => {
@@ -6832,15 +7224,18 @@ fn check_nettype_partial_drivers(
                     || root
                         .selects
                         .iter()
-                        .any(|s| matches!(s.kind, ExprKind::RangeSelect { .. }));
+                        .any(|s| matches!(s.kind, ExprKind::RangeSelect(_)));
                 partial.then(|| root.name.name.clone())
             }
             ExprKind::Index { expr, .. } => {
                 partial_target(expr, nets, indices + 1, selects_inside_value)
             }
-            ExprKind::MemberAccess { expr, .. } | ExprKind::RangeSelect { expr, .. } => {
+            ExprKind::MemberAccess(bx_member_access11) => {let expr = &bx_member_access11.expr;
                 partial_target(expr, nets, indices, true)
-            }
+             },
+            ExprKind::RangeSelect(bx_range_select7) => {let expr = &bx_range_select7.expr;
+                partial_target(expr, nets, indices, true)
+             }
             ExprKind::Concatenation(xs) => {
                 xs.iter().find_map(|x| partial_target(x, nets, 0, false))
             }
@@ -6951,7 +7346,7 @@ fn check_nettype_partial_drivers(
         // reference (`u.p.V`, `u.p[0]`), as opposed to driving the whole net
         // `u.p` (`root` designates the outermost drive expression).
         match &e.kind {
-            ExprKind::MemberAccess { expr, member } => {
+            ExprKind::MemberAccess(bx_member_access12) => {let (expr, member) = (&bx_member_access12.expr, &bx_member_access12.member);
                 if let Some(n) = hier_partial(expr, instances, module_nets, false) {
                     return Some(n);
                 }
@@ -6969,9 +7364,12 @@ fn check_nettype_partial_drivers(
                 }
                 None
             }
-            ExprKind::Index { expr, .. } | ExprKind::RangeSelect { expr, .. } => {
+            ExprKind::Index { expr, .. } => {
                 hier_partial(expr, instances, module_nets, false)
-            }
+             },
+            ExprKind::RangeSelect(bx_range_select8) => {let expr = &bx_range_select8.expr;
+                hier_partial(expr, instances, module_nets, false)
+             }
             ExprKind::Concatenation(xs) => xs
                 .iter()
                 .find_map(|x| hier_partial(x, instances, module_nets, false)),
@@ -7346,12 +7744,12 @@ fn check_imported_hier_refs<'a>(
     module_exprs(items, &mut |e| {
         for_each_expr(e, &mut |x| {
             let (inst, member) = match &x.kind {
-                ExprKind::MemberAccess { expr, member } => match &expr.kind {
+                ExprKind::MemberAccess(bx_member_access13) => { let (expr, member) = (&bx_member_access13.expr, &bx_member_access13.member); match &expr.kind {
                     ExprKind::Ident(h) if h.path.len() == 1 && h.path[0].selects.is_empty() => {
                         (h.path[0].name.name.as_str(), member.name.as_str())
                     }
                     _ => return,
-                },
+                } },
                 ExprKind::Ident(h) if h.path.len() == 2 && h.path[0].selects.is_empty() => {
                     (h.path[0].name.name.as_str(), h.path[1].name.name.as_str())
                 }
@@ -7533,9 +7931,9 @@ fn check_inherited_local_access(
                 for_each_stmt_expr(st, &mut |e| {
                     let n = match &e.kind {
                         ExprKind::Ident(h) if h.path.len() == 1 => h.path[0].name.name.as_str(),
-                        ExprKind::MemberAccess { expr, member }
-                            if matches!(expr.kind, ExprKind::This) =>
-                        {
+                        ExprKind::MemberAccess(bx_member_access14)
+                            if matches!(bx_member_access14.expr.kind, ExprKind::This) =>
+                        {let (_expr, member) = (&bx_member_access14.expr, &bx_member_access14.member);
                             member.name.as_str()
                         }
                         _ => return,
@@ -8141,10 +8539,21 @@ fn check_forward_typedefs(
     }
 }
 
-/// §8.25.1 & §6.25: outside its own declaration, a parameterized class is named
-/// with a parameter value list (`par_cls#()::member`), never bare, across both
-/// type references (`PC::T`, `pkg::PC::T`) and scoped expressions (`PC::K`,
+/// §8.25.1 & §6.25: outside its own declaration, a parameterized class
+/// whose parameters do not all have defaults is named with a parameter
+/// value list (`par_cls#(...)::member`), never bare, across both type
+/// references (`PC::T`, `pkg::PC::T`) and scoped expressions (`PC::K`,
 /// `PC::T'(x)`, `pkg::PC::K`).
+///
+/// Compatibility divergence: §8.25.1 forbids the bare form even when every
+/// parameter has a default — its own example makes `C::p` illegal and
+/// `C#()::p` legal for `class C #(int p = 1)`. Widely used library code
+/// nevertheless writes the bare form (`uvm_config_db::exists(...)`), and
+/// some reference simulators accept it, so when every parameter has a
+/// default the bare name is accepted here and binds the default
+/// specialization, resolving exactly like `PC#()::K` — same static
+/// storage, same parameter bindings. Inside the class's own declaration
+/// the bare name is the current specialization, as §8.25.1 specifies.
 fn check_unspecialized_class_scopes(defs: &[&SourceDefinition], errs: &mut Vec<String>) {
     use std::collections::{HashMap, HashSet};
     use xezim_core::ast::decl::{
@@ -8168,6 +8577,20 @@ fn check_unspecialized_class_scopes(defs: &[&SourceDefinition], errs: &mut Vec<S
             }
             _ => {}
         }
+    }
+
+    /// True when a bare `Cls::` scope cannot denote a specialization:
+    /// the class is parameterized and at least one parameter has no
+    /// default for §8.25 to supply.
+    fn needs_param_value_list(c: &ClassDeclaration) -> bool {
+        c.params.iter().any(|p| match &p.kind {
+            ParameterKind::Data { assignments, .. } => {
+                assignments.iter().any(|a| a.init.is_none())
+            }
+            ParameterKind::Type { assignments } => {
+                assignments.iter().any(|a| a.init.is_none())
+            }
+        })
     }
 
     struct ScopeEnv<'a> {
@@ -8280,7 +8703,7 @@ fn check_unspecialized_class_scopes(defs: &[&SourceDefinition], errs: &mut Vec<S
                             .get(&(s0, name.scopes[1].name.name.as_str()))
                     {
                         let l1 = &name.scopes[1];
-                        if !c.params.is_empty()
+                        if needs_param_value_list(c)
                             && l1.type_args.is_empty()
                             && !name.bound.has_explicit_empty_spec(1)
                             && !enclosing.contains(&c.name.name.as_str())
@@ -8293,7 +8716,7 @@ fn check_unspecialized_class_scopes(defs: &[&SourceDefinition], errs: &mut Vec<S
                         && let Some(&c) = env.visible.get(s0)
                     {
                         let l0 = &name.scopes[0];
-                        if !c.params.is_empty()
+                        if needs_param_value_list(c)
                             && l0.type_args.is_empty()
                             && !name.bound.has_explicit_empty_spec(0)
                             && !enclosing.contains(&c.name.name.as_str())
@@ -8311,7 +8734,7 @@ fn check_unspecialized_class_scopes(defs: &[&SourceDefinition], errs: &mut Vec<S
                             _ => None,
                         });
                         if let Some(ic) = next {
-                            if !ic.params.is_empty()
+                            if needs_param_value_list(ic)
                                 && link.type_args.is_empty()
                                 && !name.bound.has_explicit_empty_spec(idx)
                                 && !enclosing.contains(&ic.name.name.as_str())
@@ -8437,20 +8860,20 @@ fn check_unspecialized_class_scopes(defs: &[&SourceDefinition], errs: &mut Vec<S
                     }
                 }
             }
-            ExprKind::Specialization { base, .. } => {
+            ExprKind::Specialization(bx_specialization1) => {let base = &bx_specialization1.base;
                 // The immediate class reference inside `base` has `#(...)` applied
                 // to it; still recurse into deeper prefix qualifiers if any.
                 match &base.kind {
                     ExprKind::Ident(_) => {}
-                    ExprKind::MemberAccess { expr: inner, .. }
-                        if matches!(&inner.kind, ExprKind::Ident(h) if h.path.len() == 1) => {}
-                    ExprKind::MemberAccess { expr: inner, .. } => {
+                    ExprKind::MemberAccess(bx_member_access15)
+                        if matches!(&bx_member_access15.expr.kind, ExprKind::Ident(h) if h.path.len() == 1) => {let _inner = &bx_member_access15.expr; }
+                    ExprKind::MemberAccess(bx_member_access16) => {let inner = &bx_member_access16.expr;
                         check_expr(inner, env, enclosing, hits);
                     }
                     _ => check_expr(base, env, enclosing, hits),
                 }
             }
-            ExprKind::MemberAccess { expr, member } => {
+            ExprKind::MemberAccess(bx_member_access17) => {let (expr, member) = (&bx_member_access17.expr, &bx_member_access17.member);
                 if member.name == "new" {
                     return;
                 }
@@ -8461,22 +8884,19 @@ fn check_unspecialized_class_scopes(defs: &[&SourceDefinition], errs: &mut Vec<S
                             && h.path[0].selects.is_empty() =>
                     {
                         let n = h.path[0].name.name.as_str();
-                        if env.visible.get(n).is_some_and(|c| !c.params.is_empty())
+                        if env.visible.get(n).is_some_and(|c| needs_param_value_list(c))
                             && !env.own.contains(n)
                             && !enclosing.contains(&n)
                         {
                             hits.push(n.to_string());
                         }
                     }
-                    ExprKind::MemberAccess {
-                        expr: inner,
-                        member: cls_id,
-                    } if matches!(
-                        &inner.kind,
+                    ExprKind::MemberAccess(bx_member_access18) if matches!(
+                        &bx_member_access18.expr.kind,
                         ExprKind::Ident(h)
                             if h.root.is_none() && h.path.len() == 1 && h.path[0].selects.is_empty()
                     ) =>
-                    {
+                    {let (inner, cls_id) = (&bx_member_access18.expr, &bx_member_access18.member);
                         let ExprKind::Ident(h) = &inner.kind else {
                             unreachable!();
                         };
@@ -8486,20 +8906,20 @@ fn check_unspecialized_class_scopes(defs: &[&SourceDefinition], errs: &mut Vec<S
                             && !env.local_classes.contains(pkg)
                             && let Some(&c) = env.pkg_classes.get(&(pkg, cls))
                         {
-                            if in_type_ctx && !c.params.is_empty() && !enclosing.contains(&cls) {
+                            if in_type_ctx && needs_param_value_list(c) && !enclosing.contains(&cls) {
                                 hits.push(cls.to_string());
                             }
                         } else if !env.own.contains(pkg)
                             && let Some(&outer) = env.visible.get(pkg)
                         {
-                            if !outer.params.is_empty() && !enclosing.contains(&pkg) {
+                            if needs_param_value_list(outer) && !enclosing.contains(&pkg) {
                                 hits.push(pkg.to_string());
                             }
                             if outer.items.iter().any(|it| {
                                 matches!(
                                     it,
                                     ClassItem::Class(ic)
-                                        if ic.name.name == cls && !ic.params.is_empty()
+                                        if ic.name.name == cls && needs_param_value_list(ic)
                                 )
                             }) && !enclosing.contains(&cls)
                             {
@@ -8519,7 +8939,7 @@ fn check_unspecialized_class_scopes(defs: &[&SourceDefinition], errs: &mut Vec<S
             {
                 let first = h.path[0].name.name.as_str();
                 if matches!(h.root, Some(xezim_core::ast::expr::HierRoot::Unit)) {
-                    if env.unit_classes.get(first).is_some_and(|c| !c.params.is_empty())
+                    if env.unit_classes.get(first).is_some_and(|c| needs_param_value_list(c))
                         && !enclosing.contains(&first)
                     {
                         hits.push(first.to_string());
@@ -8529,10 +8949,10 @@ fn check_unspecialized_class_scopes(defs: &[&SourceDefinition], errs: &mut Vec<S
                     if !env.local_classes.contains(first)
                         && let Some(&c) = env.pkg_classes.get(&(first, second))
                     {
-                        if in_type_ctx && !c.params.is_empty() && !enclosing.contains(&second) {
+                        if in_type_ctx && needs_param_value_list(c) && !enclosing.contains(&second) {
                             hits.push(second.to_string());
                         }
-                    } else if env.visible.get(first).is_some_and(|c| !c.params.is_empty())
+                    } else if env.visible.get(first).is_some_and(|c| needs_param_value_list(c))
                         && !enclosing.contains(&first)
                     {
                         hits.push(first.to_string());
@@ -8556,24 +8976,24 @@ fn check_unspecialized_class_scopes(defs: &[&SourceDefinition], errs: &mut Vec<S
             ExprKind::Concatenation(xs) => {
                 xs.iter().for_each(|x| check_expr(x, env, enclosing, hits));
             }
-            ExprKind::Replication { count, exprs } => {
+            ExprKind::Replication(bx_replication2) => {let (count, exprs) = (&bx_replication2.count, &bx_replication2.exprs);
                 check_expr(count, env, enclosing, hits);
                 exprs
                     .iter()
                     .for_each(|x| check_expr(x, env, enclosing, hits));
             }
-            ExprKind::Call { func, args } => {
+            ExprKind::Call(bx_call5) => {let (func, args) = (&bx_call5.func, &bx_call5.args);
                 check_expr(func, env, enclosing, hits);
                 args.iter().for_each(|x| check_expr(x, env, enclosing, hits));
             }
-            ExprKind::SystemCall { name, args } => {
+            ExprKind::SystemCall(bx_system_call5) => {let (name, args) = (&bx_system_call5.name, &bx_system_call5.args);
                 for (idx, x) in args.iter().enumerate() {
                     let is_cast_target = idx == 0 && name == "$__xz_named_cast";
                     check_expr_ctx(x, env, enclosing, is_cast_target, hits);
                 }
             }
-            ExprKind::NamedArg { expr: Some(ex), .. } => check_expr(ex, env, enclosing, hits),
-            ExprKind::Inside { expr, ranges } => {
+            ExprKind::NamedArg(bx_named_arg1) if bx_named_arg1.expr.is_some() => { let Some(ex) = bx_named_arg1.expr.as_ref() else { unreachable!() }; check_expr(ex, env, enclosing, hits) },
+            ExprKind::Inside(bx_inside2) => {let (expr, ranges) = (&bx_inside2.expr, &bx_inside2.ranges);
                 check_expr(expr, env, enclosing, hits);
                 ranges
                     .iter()
@@ -8583,9 +9003,7 @@ fn check_unspecialized_class_scopes(defs: &[&SourceDefinition], errs: &mut Vec<S
                 check_expr(expr, env, enclosing, hits);
                 check_expr(index, env, enclosing, hits);
             }
-            ExprKind::RangeSelect {
-                expr, left, right, ..
-            } => {
+            ExprKind::RangeSelect(bx_range_select9) => {let (expr, left, right) = (&bx_range_select9.expr, &bx_range_select9.left, &bx_range_select9.right);
                 check_expr(expr, env, enclosing, hits);
                 check_expr(left, env, enclosing, hits);
                 check_expr(right, env, enclosing, hits);
@@ -8605,10 +9023,8 @@ fn check_unspecialized_class_scopes(defs: &[&SourceDefinition], errs: &mut Vec<S
                 check_expr(expr, env, enclosing, hits);
                 check_expr(filter, env, enclosing, hits);
             }
-            ExprKind::RandomizeWith { call, .. } => check_expr(call, env, enclosing, hits),
-            ExprKind::StreamOp {
-                slice_size, exprs, ..
-            } => {
+            ExprKind::RandomizeWith(bx_randomize_with) => { let call = &bx_randomize_with.call; check_expr(call, env, enclosing, hits) },
+            ExprKind::StreamOp(bx_stream_op1) => {let (slice_size, exprs) = (&bx_stream_op1.slice_size, &bx_stream_op1.exprs);
                 if let Some(s) = slice_size {
                     check_expr(s, env, enclosing, hits);
                 }
@@ -8616,10 +9032,13 @@ fn check_unspecialized_class_scopes(defs: &[&SourceDefinition], errs: &mut Vec<S
                     .iter()
                     .for_each(|x| check_expr(x, env, enclosing, hits));
             }
-            ExprKind::Tagged { inner: Some(ex), .. } => check_expr(ex, env, enclosing, hits),
-            ExprKind::Matches { expr, .. } | ExprKind::SvaClocked { body: expr, .. } => {
+            ExprKind::Tagged(bx_tagged) if bx_tagged.inner.is_some() => { let Some(ex) = bx_tagged.inner.as_ref() else { unreachable!() }; check_expr(ex, env, enclosing, hits) },
+            ExprKind::Matches { expr, .. } => {
                 check_expr(expr, env, enclosing, hits);
-            }
+             },
+            ExprKind::SvaClocked(bx_sva_clocked) => {let expr = &bx_sva_clocked.body;
+                check_expr(expr, env, enclosing, hits);
+             }
             _ => {}
         }
     }
@@ -9333,9 +9752,9 @@ fn check_member_access_roots(items: &[ModuleItem], errs: &mut Vec<String>) {
     let mut hits: Vec<String> = Vec::new();
     module_exprs(items, &mut |e| {
         for_each_expr(e, &mut |x| {
-            let ExprKind::MemberAccess { expr, member } = &x.kind else {
+            let ExprKind::MemberAccess(bx_member_access19) = &x.kind else {
                 return;
-            };
+            };let (expr, member) = (&bx_member_access19.expr, &bx_member_access19.member);
             let ExprKind::Ident(h) = &expr.kind else {
                 return;
             };
@@ -9445,9 +9864,9 @@ fn check_event_arguments(items: &[ModuleItem], elab: &ElaboratedModule, errs: &m
     let mut hits: Vec<String> = Vec::new();
     module_exprs(items, &mut |e| {
         for_each_expr(e, &mut |x| {
-            let ExprKind::Call { func, args } = &x.kind else {
+            let ExprKind::Call(bx_call6) = &x.kind else {
                 return;
-            };
+            };let (func, args) = (&bx_call6.func, &bx_call6.args);
             let ExprKind::Ident(h) = &func.kind else {
                 return;
             };
@@ -9496,7 +9915,8 @@ fn check_cont_assign_rhs_names(
                 out.push(h.path[0].name.name.clone())
             }
             ExprKind::Concatenation(xs) => xs.iter().for_each(|x| bare(x, out)),
-            ExprKind::Index { expr, .. } | ExprKind::RangeSelect { expr, .. } => bare(expr, out),
+            ExprKind::Index { expr, .. } => { bare(expr, out) },
+            ExprKind::RangeSelect(bx_range_select10) => { let expr = &bx_range_select10.expr; bare(expr, out) },
             ExprKind::Paren(x) => bare(x, out),
             _ => {}
         }
@@ -9521,7 +9941,7 @@ fn check_cont_assign_rhs_names(
                 reads(else_expr, out);
             }
             ExprKind::Concatenation(xs) => xs.iter().for_each(|x| reads(x, out)),
-            ExprKind::Replication { count, exprs } => {
+            ExprKind::Replication(bx_replication3) => {let (count, exprs) = (&bx_replication3.count, &bx_replication3.exprs);
                 reads(count, out);
                 exprs.iter().for_each(|x| reads(x, out));
             }
@@ -9529,17 +9949,18 @@ fn check_cont_assign_rhs_names(
                 reads(expr, out);
                 reads(index, out);
             }
-            ExprKind::RangeSelect {
-                expr, left, right, ..
-            } => {
+            ExprKind::RangeSelect(bx_range_select11) => {let (expr, left, right) = (&bx_range_select11.expr, &bx_range_select11.left, &bx_range_select11.right);
                 reads(expr, out);
                 reads(left, out);
                 reads(right, out);
             }
             ExprKind::Paren(x) => reads(x, out),
-            ExprKind::Call { args, .. } | ExprKind::SystemCall { args, .. } => {
+            ExprKind::Call(bx_call7) => {let args = &bx_call7.args;
                 args.iter().for_each(|a| reads(a, out))
-            }
+             },
+            ExprKind::SystemCall(bx_system_call6) => {let args = &bx_system_call6.args;
+                args.iter().for_each(|a| reads(a, out))
+             }
             _ => {}
         }
     }
@@ -9773,7 +10194,7 @@ fn expr_nonstatic_hits(
                 Vec::new()
             }
         }
-        ExprKind::Call { func, .. } => match &func.kind {
+        ExprKind::Call(bx_call8) => { let func = &bx_call8.func; match &func.kind {
             ExprKind::Ident(h)
                 if h.root.is_none()
                     && h.path.len() == 1
@@ -9787,8 +10208,160 @@ fn expr_nonstatic_hits(
                 }
             }
             _ => Vec::new(),
-        },
+        } },
         _ => Vec::new(),
+    }
+}
+
+/// §8.10 scan of one statement of a static method, collecting bare-name
+/// accesses to non-static members (and `this`/`super` uses). `locals` holds
+/// the names that shadow class members at this point: the method's formals
+/// and declared locals, plus any enclosing loop variables. A `foreach`
+/// index variable is an implicit local declaration (§12.7.3) and a
+/// `for`-init declaration (§12.7.1) likewise, so each shadows a same-named
+/// member inside its loop body only — a genuine member access elsewhere in
+/// the method, or in the loop's own array/init expression, still counts.
+#[allow(clippy::too_many_arguments)]
+fn scan_static_method_stmt(
+    stmt: &Statement,
+    locals: &HashSet<String>,
+    nonstatic_props: &HashSet<&str>,
+    nonstatic_methods: &HashSet<&str>,
+    hits: &mut Vec<String>,
+    uses_this: &mut bool,
+    uses_super: &mut bool,
+) {
+    fn scan_expr(
+        e: &Expression,
+        locals: &HashSet<String>,
+        nonstatic_props: &HashSet<&str>,
+        nonstatic_methods: &HashSet<&str>,
+        hits: &mut Vec<String>,
+        uses_this: &mut bool,
+        uses_super: &mut bool,
+    ) {
+        for_each_expr(e, &mut |x| {
+            *uses_this |= expr_is_this(x);
+            *uses_super |= expr_is_super(x);
+            hits.extend(expr_nonstatic_hits(
+                x,
+                nonstatic_props,
+                nonstatic_methods,
+                locals,
+            ));
+        });
+    }
+    macro_rules! scan {
+        ($st:expr, $locals:expr) => {
+            scan_static_method_stmt(
+                $st,
+                $locals,
+                nonstatic_props,
+                nonstatic_methods,
+                hits,
+                uses_this,
+                uses_super,
+            )
+        };
+    }
+    macro_rules! scan_e {
+        ($e:expr, $locals:expr) => {
+            scan_expr(
+                $e,
+                $locals,
+                nonstatic_props,
+                nonstatic_methods,
+                hits,
+                uses_this,
+                uses_super,
+            )
+        };
+    }
+    match &stmt.kind {
+        StatementKind::Foreach { array, vars, body } => {
+            scan_e!(array, locals);
+            let mut inner = locals.clone();
+            inner.extend(vars.iter().flatten().map(|v| v.name.clone()));
+            scan!(body, &inner);
+        }
+        StatementKind::For {
+            init,
+            condition,
+            step,
+            body,
+        } => {
+            // Each declaration enters scope after its own initializer, so
+            // `for (int i = i; ...)` still reads the member while a later
+            // `j = i` sees the loop variable.
+            let mut inner = locals.clone();
+            for i in init {
+                match i {
+                    ForInit::VarDecl { name, init, .. } => {
+                        scan_e!(init, &inner);
+                        inner.insert(name.name.clone());
+                    }
+                    ForInit::Assign { lvalue, rvalue } => {
+                        scan_e!(lvalue, &inner);
+                        scan_e!(rvalue, &inner);
+                    }
+                }
+            }
+            if let Some(c) = condition {
+                scan_e!(c, &inner);
+            }
+            for s in step {
+                scan_e!(s, &inner);
+            }
+            scan!(body, &inner);
+        }
+        StatementKind::If {
+            condition,
+            then_stmt,
+            else_stmt,
+            ..
+        } => {
+            scan_e!(condition, locals);
+            scan!(then_stmt, locals);
+            if let Some(e) = else_stmt {
+                scan!(e, locals);
+            }
+        }
+        StatementKind::Case { expr, items, .. } => {
+            scan_e!(expr, locals);
+            for it in items {
+                for p in &it.patterns {
+                    scan_e!(p, locals);
+                }
+                if let Some(g) = &it.guard {
+                    scan_e!(g, locals);
+                }
+                scan!(&it.stmt, locals);
+            }
+        }
+        StatementKind::While { condition, body } | StatementKind::DoWhile { body, condition } => {
+            scan_e!(condition, locals);
+            scan!(body, locals);
+        }
+        StatementKind::Repeat { count, body } => {
+            scan_e!(count, locals);
+            scan!(body, locals);
+        }
+        StatementKind::Forever { body } => scan!(body, locals),
+        StatementKind::SeqBlock { stmts, .. } | StatementKind::ParBlock { stmts, .. } => {
+            for st in stmts {
+                scan!(st, locals);
+            }
+        }
+        StatementKind::TimingControl { stmt, .. } => scan!(stmt, locals),
+        StatementKind::Wait { condition, stmt } => {
+            scan_e!(condition, locals);
+            scan!(stmt, locals);
+        }
+        _ => {
+            for_each_stmt_expr(stmt, &mut |e| {
+                scan_e!(e, locals);
+            });
+        }
     }
 }
 
@@ -9866,12 +10439,12 @@ fn monitor_stmt(
             }
         }
         StatementKind::Expr(e) => {
-            if let ExprKind::SystemCall { name, args } = &e.kind
+            if let ExprKind::SystemCall(bx_system_call7) = &e.kind
                 && matches!(
-                    name.as_str(),
+                    bx_system_call7.name.as_str(),
                     "$monitor" | "$monitorb" | "$monitorh" | "$monitoro"
                 )
-            {
+            {let (name, args) = (&bx_system_call7.name, &bx_system_call7.args);
                 let mut seen: Vec<String> = Vec::new();
                 for a in args {
                     let mut ids = Vec::new();
@@ -10018,7 +10591,7 @@ fn check_unpacked_pattern_counts(items: &[ModuleItem], errs: &mut Vec<String>) {
             while let ExprKind::Index { expr, index } = &base.kind {
                 if matches!(
                     index.kind,
-                    ExprKind::Range(..) | ExprKind::RangeSelect { .. }
+                    ExprKind::Range(..) | ExprKind::RangeSelect(_)
                 ) {
                     return;
                 }
@@ -10083,7 +10656,7 @@ fn pattern_count(
     for it in items {
         match it {
             AssignmentPatternItem::Ordered(e)
-                if !matches!(e.kind, ExprKind::Replication { .. }) =>
+                if !matches!(e.kind, ExprKind::Replication(_)) =>
             {
                 ordered.push(e)
             }
@@ -10181,10 +10754,38 @@ struct UndeclaredTypeFinder<'a> {
     /// members — the reference simulator rejects `class C implements I; t1 x;` where `t1` is a
     /// typedef member of interface `I` (`Invalid type 't1'`).
     class_member_types: HashSet<String>,
-    /// Own typedef names per class (keyed by bare class name).
+    /// Typedef/type-parameter names declared OUTSIDE any class body at
+    /// $unit or package scope. When such a declaration shares its name
+    /// with a class-member typedef — the §8.26.6.2 `typedef TYPE T;`
+    /// redeclaration in an interface subclass is the usual source — the
+    /// name is not exclusively class-scoped, and an unrelated class naming
+    /// it refers to the non-class declaration, so the class-member
+    /// restriction must not reject it. Package names stay design-wide
+    /// here (import visibility is not tracked); a module/interface/program
+    /// declaration is scoped to its own unit below, so an unrelated
+    /// module's `typedef int t1;` no longer disables the restriction for
+    /// every class in the design.
+    non_class_types: HashSet<String>,
+    /// The same, per module/interface/program unit (header type parameters
+    /// included), keyed by unit name.
+    unit_non_class_types: HashMap<String, HashSet<String>>,
+    /// The unit whose items are being walked, if any.
+    cur_unit: Option<String>,
+    /// Own typedef and type-parameter names per class (keyed by bare class
+    /// name). A type parameter is visible unqualified throughout its own
+    /// class (§8.25) even when another class declares a typedef of the same
+    /// name — §8.26.6.2 requires exactly that redeclaration in a subclass
+    /// that inherits one name from two interface-class bases, and it must
+    /// not make the bases' own parameter look undeclared.
     class_own_types: HashMap<String, HashSet<String>>,
     /// Per-class base class short name (last `::` segment of `extends`).
     extends_map: HashMap<String, Option<String>>,
+    /// Per-interface-class additional `extends` bases beyond the first
+    /// (§8.26.2). The parser folds these into `implements`, but for an
+    /// interface class they are extended bases, so their typedefs and type
+    /// parameters are inherited like the first base's — unlike a concrete
+    /// class's `implements` interfaces, whose typedefs stay out of scope.
+    interface_extends_map: HashMap<String, Vec<String>>,
     /// Per-class immediate *enclosing* (lexically containing) class name.
     /// A nested class sees its enclosing classes' typedefs unqualified
     /// (§8.13 class scoping), so `visible_types` must also follow these edges.
@@ -10198,7 +10799,15 @@ struct UndeclaredTypeFinder<'a> {
 
 impl<'a> UndeclaredTypeFinder<'a> {
     fn known(&self, n: &str) -> bool {
-        if self.cur_class.is_some() && self.class_member_types.contains(n) {
+        if self.cur_class.is_some()
+            && self.class_member_types.contains(n)
+            && !self.non_class_types.contains(n)
+            && !self
+                .cur_unit
+                .as_ref()
+                .and_then(|u| self.unit_non_class_types.get(u))
+                .is_some_and(|s| s.contains(n))
+        {
             // A class-member typedef is only visible unqualified from a class
             // that can see it: its own body or an `extends` ancestor (§8.13).
             // In particular `implements` does not open a *typedef* into scope
@@ -10227,11 +10836,12 @@ impl<'a> UndeclaredTypeFinder<'a> {
             || self.elab.forward_typedef_names.contains(n)
     }
 
-    /// After collecting all classes' own typedefs, `extends` edges and
-    /// enclosing-class edges, compute the transitive closure of typedefs
-    /// visible unqualified in each class: its own typedefs, its `extends`
-    /// ancestors' typedefs, and — for a nested class — the typedefs visible
-    /// in each enclosing class (own + `extends` closure, recursively).
+    /// After collecting all classes' own typedefs/type parameters, `extends`
+    /// edges and enclosing-class edges, compute the transitive closure of
+    /// type names visible unqualified in each class: its own names, its
+    /// `extends` ancestors' names (for an interface class, every extended
+    /// base, §8.26.2), and — for a nested class — the names visible in each
+    /// enclosing class, recursively.
     fn compute_visible_types(&mut self) {
         use std::collections::HashSet;
         // Include classes that declare no typedefs of their own but can be
@@ -10242,32 +10852,29 @@ impl<'a> UndeclaredTypeFinder<'a> {
             .keys()
             .chain(self.class_own_types.keys())
             .chain(self.enclosing_map.keys())
+            .chain(self.interface_extends_map.keys())
             .cloned()
             .collect();
         for c in &all {
             let mut acc = HashSet::new();
             let mut seen = HashSet::new();
-            // Walk the enclosing-class chain; at each level, also walk that
-            // class's `extends` ancestor chain.
-            let mut cur = Some(c.clone());
-            while let Some(k) = cur {
+            let mut stack = vec![c.clone()];
+            while let Some(k) = stack.pop() {
                 if !seen.insert(k.clone()) {
-                    break;
+                    continue;
                 }
                 if let Some(own) = self.class_own_types.get(&k) {
                     acc.extend(own.iter().cloned());
                 }
-                let mut ex = self.extends_map.get(&k).and_then(|b| b.clone());
-                while let Some(e) = ex {
-                    if let Some(own) = self.class_own_types.get(&e) {
-                        acc.extend(own.iter().cloned());
-                    }
-                    if !seen.insert(e.clone()) {
-                        break;
-                    }
-                    ex = self.extends_map.get(&e).and_then(|b| b.clone());
+                if let Some(base) = self.extends_map.get(&k).and_then(|b| b.clone()) {
+                    stack.push(base);
                 }
-                cur = self.enclosing_map.get(&k).and_then(|p| p.clone());
+                if let Some(bases) = self.interface_extends_map.get(&k) {
+                    stack.extend(bases.iter().cloned());
+                }
+                if let Some(parent) = self.enclosing_map.get(&k).and_then(|p| p.clone()) {
+                    stack.push(parent);
+                }
             }
             self.visible_types.insert(c.clone(), acc);
         }
@@ -10316,9 +10923,36 @@ impl<'a> UndeclaredTypeFinder<'a> {
         self.data_type(dt, &first);
     }
 
+    fn note_non_class_type(&mut self, n: &str) {
+        self.declared.insert(n.to_string());
+        match &self.cur_unit {
+            Some(u) => {
+                self.unit_non_class_types
+                    .entry(u.clone())
+                    .or_default()
+                    .insert(n.to_string());
+            }
+            None => {
+                self.non_class_types.insert(n.to_string());
+            }
+        }
+    }
+
     fn typedef_name(&mut self, td: &TypedefDeclaration) {
         if self.collecting {
-            self.declared.insert(td.name.name.clone());
+            self.note_non_class_type(&td.name.name.clone());
+        }
+    }
+
+    /// Record a non-class type parameter name (`module m #(type T = int)`,
+    /// a package or body `parameter type T = int;`).
+    fn type_params(&mut self, pd: &ParameterDeclaration) {
+        if self.collecting
+            && let ParameterKind::Type { assignments } = &pd.kind
+        {
+            for a in assignments {
+                self.note_non_class_type(&a.name.name.clone());
+            }
         }
     }
 
@@ -10416,6 +11050,27 @@ impl<'a> UndeclaredTypeFinder<'a> {
     fn class(&mut self, c: &ClassDeclaration) {
         if self.collecting {
             self.declared.insert(c.name.name.clone());
+            // §8.25: the class's own type parameters are visible throughout
+            // its body, whatever same-named typedef another class declares
+            // (§8.26.6.2). Record them with its own typedefs.
+            for p in &c.params {
+                if let ParameterKind::Type { assignments } = &p.kind {
+                    for a in assignments {
+                        self.class_own_types
+                            .entry(c.name.name.clone())
+                            .or_default()
+                            .insert(a.name.name.clone());
+                    }
+                }
+            }
+            if c.is_interface && !c.implements.is_empty() {
+                // §8.26.2: an interface class's `implements` list holds the
+                // additional `extends` bases the parser folded into it.
+                self.interface_extends_map.insert(
+                    c.name.name.clone(),
+                    c.implements.iter().map(|i| i.name.clone()).collect(),
+                );
+            }
         }
         if let Some(x) = &c.extends {
             if x.scopes.is_empty() {
@@ -10446,11 +11101,22 @@ impl<'a> UndeclaredTypeFinder<'a> {
                 },
                 ClassItem::Typedef(td) => {
                     if self.collecting {
+                        // Elaboration may have qualified the name (`I::t1`)
+                        // to disambiguate it from a same-named declaration
+                        // elsewhere; the class-scoped spelling a reference
+                        // uses is the leaf, so record both.
+                        let leaf = td
+                            .name
+                            .name
+                            .rsplit("::")
+                            .next()
+                            .unwrap_or(&td.name.name)
+                            .to_string();
                         self.class_member_types.insert(td.name.name.clone());
-                        self.class_own_types
-                            .entry(c.name.name.clone())
-                            .or_default()
-                            .insert(td.name.name.clone());
+                        self.class_member_types.insert(leaf.clone());
+                        let own = self.class_own_types.entry(c.name.name.clone()).or_default();
+                        own.insert(td.name.name.clone());
+                        own.insert(leaf);
                     } else {
                         self.data_type(&td.data_type, &td.name.name);
                     }
@@ -10470,6 +11136,18 @@ impl<'a> UndeclaredTypeFinder<'a> {
                     self.class(inner);
                 }
                 ClassItem::Covergroup(cg) => self.covergroup(cg),
+                ClassItem::Parameter(p) => {
+                    if self.collecting
+                        && let ParameterKind::Type { assignments } = &p.kind
+                    {
+                        for a in assignments {
+                            self.class_own_types
+                                .entry(c.name.name.clone())
+                                .or_default()
+                                .insert(a.name.name.clone());
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -10481,6 +11159,9 @@ impl<'a> UndeclaredTypeFinder<'a> {
             match it {
                 ModuleItem::DataDeclaration(d) => self.declarators(&d.data_type, &d.declarators),
                 ModuleItem::TypedefDeclaration(td) => self.typedef_name(td),
+                ModuleItem::ParameterDeclaration(pd) | ModuleItem::LocalparamDeclaration(pd) => {
+                    self.type_params(pd)
+                }
                 ModuleItem::FunctionDeclaration(f) => self.function(f),
                 ModuleItem::TaskDeclaration(t) => self.task(t),
                 ModuleItem::ClassDeclaration(c) => self.class(c),
@@ -10527,9 +11208,33 @@ impl<'a> UndeclaredTypeFinder<'a> {
                 self.declared.insert(d.name());
             }
             match d {
-                SourceDefinition::Module(m) => self.items(&m.items),
-                SourceDefinition::Interface(m) => self.items(&m.items),
-                SourceDefinition::Program(m) => self.items(&m.items),
+                SourceDefinition::Module(m) => {
+                    self.cur_unit = Some(m.name.name.clone());
+                    // §6.20.1: header type parameters are declared types
+                    // of this unit (`module m #(type T = int)`), visible
+                    // to a class in its body like a body typedef.
+                    for pd in &m.params {
+                        self.type_params(pd);
+                    }
+                    self.items(&m.items);
+                    self.cur_unit = None;
+                }
+                SourceDefinition::Interface(m) => {
+                    self.cur_unit = Some(m.name.name.clone());
+                    for pd in &m.params {
+                        self.type_params(pd);
+                    }
+                    self.items(&m.items);
+                    self.cur_unit = None;
+                }
+                SourceDefinition::Program(m) => {
+                    self.cur_unit = Some(m.name.name.clone());
+                    for pd in &m.params {
+                        self.type_params(pd);
+                    }
+                    self.items(&m.items);
+                    self.cur_unit = None;
+                }
                 SourceDefinition::Package(p) => {
                     for it in &p.items {
                         match it {
@@ -10537,6 +11242,7 @@ impl<'a> UndeclaredTypeFinder<'a> {
                                 self.declarators(&dd.data_type, &dd.declarators)
                             }
                             PackageItem::Typedef(td) => self.typedef_name(td),
+                            PackageItem::Parameter(pd) => self.type_params(pd),
                             PackageItem::Function(f) => self.function(f),
                             PackageItem::Task(t) => self.task(t),
                             PackageItem::Class(c) => self.class(c),
@@ -10551,7 +11257,8 @@ impl<'a> UndeclaredTypeFinder<'a> {
                     }
                 }
                 SourceDefinition::Class(c) => self.class(c),
-                SourceDefinition::Typedef(_) | SourceDefinition::Udp(_) => {}
+                SourceDefinition::Typedef(td) => self.typedef_name(td),
+                SourceDefinition::Udp(_) => {}
             }
         }
     }
@@ -10576,8 +11283,12 @@ fn check_undeclared_type_names(
         seen: HashSet::new(),
         errs: Vec::new(),
         class_member_types: HashSet::new(),
+        non_class_types: HashSet::new(),
+        unit_non_class_types: HashMap::new(),
+        cur_unit: None,
         class_own_types: HashMap::new(),
         extends_map: HashMap::new(),
+        interface_extends_map: HashMap::new(),
         enclosing_map: HashMap::new(),
         visible_types: HashMap::new(),
         cur_class: None,
@@ -10714,10 +11425,10 @@ fn check_interconnect_usage(u: &Unit<'_>, elab: &ElaboratedModule, errs: &mut Ve
                         }
                     }
                 }
-                ExprKind::Unary { operand, .. }
-                | ExprKind::Paren(operand)
-                | ExprKind::MemberAccess { expr: operand, .. }
-                | ExprKind::ShallowCopy { source: operand } => self.expr_in(operand, ctx),
+                ExprKind::Unary { operand, .. } => { self.expr_in(operand, ctx) },
+            ExprKind::Paren(operand) => { self.expr_in(operand, ctx) },
+            ExprKind::MemberAccess(bx_member_access20) => { let operand = &bx_member_access20.expr; self.expr_in(operand, ctx) },
+            ExprKind::ShallowCopy { source: operand } => { self.expr_in(operand, ctx) },
                 ExprKind::Binary { left, right, .. }
                 | ExprKind::Range(left, right)
                 | ExprKind::WithClause {
@@ -10741,7 +11452,7 @@ fn check_interconnect_usage(u: &Unit<'_>, elab: &ElaboratedModule, errs: &mut Ve
                         self.expr_in(x, ctx);
                     }
                 }
-                ExprKind::Replication { count, exprs } => {
+                ExprKind::Replication(bx_replication4) => {let (count, exprs) = (&bx_replication4.count, &bx_replication4.exprs);
                     self.expr_in(count, ctx);
                     for x in exprs {
                         self.expr_in(x, ctx);
@@ -10759,13 +11470,13 @@ fn check_interconnect_usage(u: &Unit<'_>, elab: &ElaboratedModule, errs: &mut Ve
                     }
                 }
                 ExprKind::TypedPattern { pattern, .. } => self.expr_in(pattern, ctx),
-                ExprKind::Call { func, args } => {
+                ExprKind::Call(bx_call9) => {let (func, args) = (&bx_call9.func, &bx_call9.args);
                     self.expr_in(func, ctx);
                     for a in args {
                         self.expr_in(a, ctx);
                     }
                 }
-                ExprKind::SystemCall { name, args } => {
+                ExprKind::SystemCall(bx_system_call8) => {let (name, args) = (&bx_system_call8.name, &bx_system_call8.args);
                     if !matches!(
                         name.as_str(),
                         "$bits"
@@ -10783,9 +11494,9 @@ fn check_interconnect_usage(u: &Unit<'_>, elab: &ElaboratedModule, errs: &mut Ve
                         }
                     }
                 }
-                ExprKind::NamedArg { expr: Some(inner), .. } => self.expr_in(inner, ctx),
-                ExprKind::NamedArg { expr: None, .. } => {}
-                ExprKind::Inside { expr, ranges } => {
+                ExprKind::NamedArg(bx_named_arg2) if bx_named_arg2.expr.is_some() => { let Some(inner) = bx_named_arg2.expr.as_ref() else { unreachable!() }; self.expr_in(inner, ctx) },
+                ExprKind::NamedArg(bx_named_arg3) if bx_named_arg3.expr.is_none() => {}
+                ExprKind::Inside(bx_inside3) => {let (expr, ranges) = (&bx_inside3.expr, &bx_inside3.ranges);
                     self.expr_in(expr, ctx);
                     for r in ranges {
                         self.expr_in(r, ctx);
@@ -10795,26 +11506,22 @@ fn check_interconnect_usage(u: &Unit<'_>, elab: &ElaboratedModule, errs: &mut Ve
                     self.expr_in(expr, ctx);
                     self.visit_pattern_exprs(pattern, ctx);
                 }
-                ExprKind::Specialization { base, .. } => self.expr_in(base, ctx),
+                ExprKind::Specialization(bx_specialization2) => { let base = &bx_specialization2.base; self.expr_in(base, ctx) },
                 ExprKind::Index { expr, index } => {
                     self.expr_in(expr, ctx);
                     self.expr_in(index, ctx);
                 }
-                ExprKind::RangeSelect {
-                    expr, left, right, ..
-                } => {
+                ExprKind::RangeSelect(bx_range_select12) => {let (expr, left, right) = (&bx_range_select12.expr, &bx_range_select12.left, &bx_range_select12.right);
                     self.expr_in(expr, ctx);
                     self.expr_in(left, ctx);
                     self.expr_in(right, ctx);
                 }
-                ExprKind::RandomizeWith { call, .. } => self.expr_in(call, ctx),
+                ExprKind::RandomizeWith(bx_randomize_with1) => { let call = &bx_randomize_with1.call; self.expr_in(call, ctx) },
                 ExprKind::AssignExpr { lvalue, rvalue } => {
                     self.expr_in(lvalue, ctx);
                     self.expr_in(rvalue, ctx);
                 }
-                ExprKind::StreamOp {
-                    slice_size, exprs, ..
-                } => {
+                ExprKind::StreamOp(bx_stream_op2) => {let (slice_size, exprs) = (&bx_stream_op2.slice_size, &bx_stream_op2.exprs);
                     if let Some(s) = slice_size {
                         self.expr_in(s, ctx);
                     }
@@ -10822,9 +11529,9 @@ fn check_interconnect_usage(u: &Unit<'_>, elab: &ElaboratedModule, errs: &mut Ve
                         self.expr_in(x, ctx);
                     }
                 }
-                ExprKind::Tagged { inner: Some(x), .. } => self.expr_in(x, ctx),
-                ExprKind::Tagged { inner: None, .. } => {}
-                ExprKind::SvaClocked { events, body } => {
+                ExprKind::Tagged(bx_tagged1) if bx_tagged1.inner.is_some() => { let Some(x) = bx_tagged1.inner.as_ref() else { unreachable!() }; self.expr_in(x, ctx) },
+                ExprKind::Tagged(bx_tagged2) if bx_tagged2.inner.is_none() => {}
+                ExprKind::SvaClocked(bx_sva_clocked1) => {let (events, body) = (&bx_sva_clocked1.events, &bx_sva_clocked1.body);
                     for ev in events {
                         self.expr_in(&ev.expr, ctx);
                         if let Some(iff) = &ev.iff {
@@ -10833,6 +11540,7 @@ fn check_interconnect_usage(u: &Unit<'_>, elab: &ElaboratedModule, errs: &mut Ve
                     }
                     self.expr_in(body, ctx);
                 }
+                _ => {}
             }
         }
 
@@ -11166,7 +11874,7 @@ fn check_process_restrictions(
                     && h.path[0].selects.is_empty()
                     && h.path[0].name.name == "new"
             }
-            ExprKind::Call { func, .. } => {
+            ExprKind::Call(bx_call10) => {let func = &bx_call10.func;
                 let mut f = func.as_ref();
                 while let ExprKind::Paren(inner) = &f.kind {
                     f = inner;
@@ -11196,7 +11904,7 @@ fn check_process_restrictions(
                     _ => false,
                 }
             }
-            ExprKind::MemberAccess { expr: recv, member } if member.name == "process" => {
+            ExprKind::MemberAccess(bx_member_access21) if bx_member_access21.member.name == "process" => {let (recv, _member) = (&bx_member_access21.expr, &bx_member_access21.member);
                 matches!(
                     &peel_parens(recv).kind,
                     ExprKind::Ident(h)
@@ -11214,11 +11922,11 @@ fn check_process_restrictions(
     fn is_explicit_process_new(e: &Expression, user_defines_process: bool) -> bool {
         let e = peel_parens(e);
         let callee = match &e.kind {
-            ExprKind::Call { func, .. } => peel_parens(func),
+            ExprKind::Call(bx_call11) => { let func = &bx_call11.func; peel_parens(func) },
             _ => e,
         };
         match &callee.kind {
-            ExprKind::MemberAccess { expr: recv, member } if member.name == "new" => {
+            ExprKind::MemberAccess(bx_member_access22) if bx_member_access22.member.name == "new" => {let (recv, _member) = (&bx_member_access22.expr, &bx_member_access22.member);
                 is_process_scope_expr(recv, user_defines_process)
             }
             ExprKind::Ident(h)
@@ -11344,7 +12052,7 @@ fn check_process_restrictions(
                     }
                     Some(cur)
                 }
-                ExprKind::MemberAccess { expr: recv, member } => {
+                ExprKind::MemberAccess(bx_member_access23) => {let (recv, member) = (&bx_member_access23.expr, &bx_member_access23.member);
                     let cls = self.expr_type_key(recv)?;
                     self.lookup_class_prop(&cls, &member.name).map(str::to_string)
                 }

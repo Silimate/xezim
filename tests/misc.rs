@@ -143,6 +143,8 @@ mod for_loop_var_declaration;
 mod force_assign_override_restore;
 #[path = "misc/force_release_semantics.rs"]
 mod force_release_semantics;
+#[path = "misc/force_select_of_element_member.rs"]
+mod force_select_of_element_member;
 #[path = "misc/force_variable_part.rs"]
 mod force_variable_part;
 #[path = "misc/foreach_loop_variable_count.rs"]

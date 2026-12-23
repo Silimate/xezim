@@ -105,11 +105,13 @@ impl Simulator {
             rounds += 1;
             let ids = std::mem::take(&mut self.pending_release_ids);
             for id in ids {
-                self.mark_release_sources_dirty(id);
                 // A part force left on the net pins its bits over what its
-                // drivers give now (§10.6.2).
-                if let Some(base) = self.c_force_base(id) {
-                    self.refresh_partial_force(id, &base, false);
+                // own drivers give now (§10.6.2); a net released whole is
+                // re-driven.
+                if self.partial_forces.get(&id).is_some_and(|pf| !pf.variable) {
+                    self.repin_part_force(id);
+                } else {
+                    self.mark_release_sources_dirty(id);
                 }
             }
             if self.dirty_any {

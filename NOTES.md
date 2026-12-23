@@ -37,9 +37,13 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   of a 2-state variable forced so to `x` or `z` holds 0 (§6.11): it held
   the `x` or `z`.
 * A `release` of part of a net run while the processes settle (from
-  `always_comb` or `always @*`), beside a force of other bits, gives the
-  released bits back to the net's drivers (§10.6.2): they kept the forced
-  value.
+  `always_comb` or `always @*`) or in a clocked block, beside a force of
+  other bits, gives the released bits back to the net's drivers (§10.6.2):
+  they kept the forced value.
+* A force of part of a net refreshed while a task with a local variable of
+  the net's name runs, when its drivers or its expression change, writes
+  the net (§10.6.2): the local took the value and the net lost the forced
+  bits.
 * A `release` of a member of an element of a packed array member
   (`release v.m[1].nx`, with `v.m` an array of packed structs) gives the
   member's bits back to the variable's continuous assignment again

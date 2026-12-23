@@ -327,9 +327,14 @@ impl Simulator {
                 conservative_done[idx] = true;
             }
             if self.active_force_exprs[idx].partial {
-                if let Some((_, Some(id))) = self.force_target(&lvalue) {
-                    self.refresh_partial_force(id, &lvalue, true);
-                }
+                // In the force's scope, not that of a process the settle
+                // interrupts, whose locals may have the net's name.
+                self.in_root_scope(|sim| {
+                    *sim.name_resolve_hint.borrow_mut() = hint;
+                    if let Some((_, Some(id))) = sim.force_target(&lvalue) {
+                        sim.refresh_partial_force(id, &lvalue, true);
+                    }
+                });
                 let ids = self.active_force_exprs[idx].read_signal_ids.clone();
                 self.active_force_exprs[idx].read_epochs = ids
                     .iter()
@@ -657,7 +662,7 @@ impl Simulator {
                 && e.read_signal_ids.iter().any(unsettled)
             {
                 for n in e.read_epochs.iter_mut() {
-                    *n = n.wrapping_add(1);
+                    *n = n.wrapping_sub(1);
                 }
                 sim.force_epoch_gen = sim.force_epoch_gen.wrapping_add(1);
             }
@@ -738,7 +743,7 @@ impl Simulator {
 
     /// The lvalue of the whole of `id`, a signal or an element of a fixed
     /// unpacked array (`m[2]`), if `force_target` takes it back to `id`.
-    pub(in crate::compiler::simulator) fn c_force_base(&mut self, id: usize) -> Option<Expression> {
+    fn c_force_base(&mut self, id: usize) -> Option<Expression> {
         let name = self.name_for_id(id).to_string();
         let ident = crate::compiler::simulator::vpi_model::ident_expr;
         let span = crate::ast::Span::dummy();
@@ -785,6 +790,16 @@ impl Simulator {
         if proc_assign_was_active {
             self.reestablish_proc_assign(target);
         }
+    }
+
+    /// Pin the part force on net `id` over what its drivers give now, in
+    /// the design's scope (§10.6.2).
+    pub(in crate::compiler::simulator) fn repin_part_force(&mut self, id: usize) {
+        self.in_root_scope(|sim| {
+            if let Some(base) = sim.c_force_base(id) {
+                sim.refresh_partial_force(id, &base, false);
+            }
+        });
     }
 
     /// Whether a comb entry writes `id`. A settle holds the entries in its
@@ -2366,9 +2381,10 @@ impl Simulator {
         let Some(pf) = self.partial_forces.get_mut(&id) else {
             return;
         };
+        let mut released = false;
         for k in 0..width {
             if let Some(slot) = pf.bits.get_mut((lo + k) as usize) {
-                *slot = None;
+                released |= slot.take().is_some();
             }
         }
         if pf.bits.iter().all(|b| b.is_none()) {
@@ -2397,9 +2413,14 @@ impl Simulator {
             self.arm_partial_force(id, &base);
         }
         self.refresh_partial_force(id, &base, false);
-        // In a settle the net's drivers run after it (`pending_release_ids`).
-        if self.settling && self.partial_forces.get(&id).is_some_and(|pf| !pf.variable) {
-            self.redrive_released_signal(id);
+        // In a settle or a clocked block the net's drivers run after it
+        // (`pending_release_ids`).
+        let net = self.partial_forces.get(&id).is_some_and(|pf| !pf.variable);
+        if released && net && (self.settling || self.in_edge_block) {
+            if !self.pending_release_ids.contains(&id) {
+                self.pending_release_ids.push(id);
+            }
+            self.dirty_any = true;
         }
         self.prune_partial_pieces(id);
         // A variable keeps the released bits' forced value until its next

@@ -24,6 +24,10 @@ pub static ENV_VARS: &[(&str, &str)] = &[
         "Elab: accept static-lifetime locals with initializers without warning",
     ),
     (
+        "XEZIM_ALWAYS_RERUN_LATE_INPUTS",
+        "Same as --always-rerun-late-inputs: a self-latching level-sensitive always block runs again for a later input (§4.7, §9.2.2; 1 enables)",
+    ),
+    (
         "XEZIM_AOT",
         "AOT: compile eligible blocks to native code via generated Rust + rustc (needs --features jit build)",
     ),
@@ -318,7 +322,7 @@ pub static ENV_VARS: &[(&str, &str)] = &[
     ),
     (
         "XEZIM_DELAYED_CA_BYTECODE",
-        "Continuous assign: set to 0 to force pure explicit-#N whole-net delayed assigns onto the AST interpreter instead of the BlockingAssignDelayed bytecode tier (differential A/B validation)",
+        "Continuous assign: set to 0 to force whole-net delayed assigns with one delay (explicit #N or a run-time #(expr)) onto the AST interpreter instead of the BlockingAssignDelayed / BlockingAssignDelayedReg bytecode tier (differential A/B validation)",
     ),
     (
         "XEZIM_DEPOSIT_STICKY",
@@ -643,7 +647,7 @@ pub static ENV_VARS: &[(&str, &str)] = &[
     ),
     (
         "XEZIM_LOOP_LIMIT",
-        "Runtime guard: max iterations for a zero-delay procedural loop",
+        "Runtime guard, off by default: a `for`/`while`/`do-while` loop still running after this many passes ends the simulation with an error",
     ),
     ("XEZIM_MAX_INST_DEPTH", "Elab: max instance recursion depth"),
     (
@@ -895,6 +899,10 @@ pub static ENV_VARS: &[(&str, &str)] = &[
     (
         "XEZIM_RELAX_EVENT_THIS",
         "Parse: read `@this.ev` as `@(this.ev)` (1 enables)",
+    ),
+    (
+        "XEZIM_RELAX_FORMAT_ZERO_PAD",
+        "Format: zero-pad a leading-zero decimal field width (%02d -> 00) instead of the §21.2.1.3 space-pad (1 enables)",
     ),
     (
         "XEZIM_RELAX_MACRO_SPACE",

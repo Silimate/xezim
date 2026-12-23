@@ -513,9 +513,11 @@ impl Simulator {
                     cov: None,
                     time0_effects: false,
                     alias_t0_reads: None,
+                    time0_const_port_reads: None,
                     read_packed_segs: Vec::new(),
                     read_sig_ranges: Vec::new(),
                     always_pid: None,
+                    self_latch: None,
                 }),
                 has_unresolved_reads: false,
                 defer_at_time0: false,
@@ -692,13 +694,13 @@ impl Simulator {
         let (sig, bit) = match &e.kind {
             ExprKind::Ident(h) => (self.resolve_ident_id(h, None)?, None),
             ExprKind::Index { .. } => {
-                let b = self.try_resolve_bit_ref(e, None)?;
+                let b = self.resolve_terminal_bit(e)?;
                 (b.sig_id as usize, Some(b.bit))
             }
-            ExprKind::RangeSelect { expr: base, .. } => match &base.kind {
+            ExprKind::RangeSelect(bx_range_select) => { let base = &bx_range_select.expr; match &base.kind {
                 ExprKind::Ident(h) => (self.resolve_ident_id(h, None)?, None),
                 _ => return None,
-            },
+            } },
             _ => return None,
         };
         Some(TcTerm {
@@ -1644,9 +1646,12 @@ fn scalar_cond(e: &Expression, bit: u8) -> (&Expression, u8) {
 
 /// §31.7 `scalar_constant`: 1'b0, 1'b1, 'b0, 'b1, 0, 1.
 fn scalar_constant(e: &Expression) -> Option<u8> {
-    let ExprKind::Number(NumberLiteral::Integer {
+    let ExprKind::Number(__n) = &strip_parens(e).kind else {
+        return None;
+    };
+    let NumberLiteral::Integer {
         size, base, value, ..
-    }) = &strip_parens(e).kind
+    } = &**__n
     else {
         return None;
     };

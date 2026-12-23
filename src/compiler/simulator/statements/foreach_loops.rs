@@ -128,7 +128,7 @@ impl Simulator {
         nvars: usize,
     ) -> Option<(Vec<(i64, i64)>, Vec<bool>)> {
         let is_range =
-            |e: &Expression| matches!(e.kind, ExprKind::Range(..) | ExprKind::RangeSelect { .. });
+            |e: &Expression| matches!(e.kind, ExprKind::Range(..) | ExprKind::RangeSelect(_));
         let mut base = array;
         let mut k = 0usize;
         while let ExprKind::Index { expr, index } = &base.kind {
@@ -360,7 +360,7 @@ impl Simulator {
             .iter()
             .filter_map(|v| v.as_ref().map(|id| id.name.clone()))
             .collect();
-        let fe_saved = self.snapshot_loop_vars(&fe_names);
+        let fe_saved = self.open_loop_vars(&fe_names);
         // §6.19.6: when the collection is an associative array whose KEY
         // is a named type (`int cnt [sev_e];`), the index variable HAS
         // that type — `foreach (cnt[s]) s.name()` must resolve against
@@ -372,57 +372,41 @@ impl Simulator {
         // is by value, so drop the type binding on the way out too.
         let fe_key_type_var: Option<String> = (|| {
             let arr_name = Self::foreach_array_root_name(array)?;
-            // A subroutine-local array's key type lives in its frame's
-            // overlay (see the local associative-array declaration); ""
-            // there means an unnamed key type shadowing an outer array.
-            let local_kt = self.local_typedef_type_of(&format!("{}[]", arr_name));
-            if local_kt.as_deref() == Some("") {
-                return None;
-            }
-            // Module/package-scope collections record the key type in
-            // the module map; a CLASS PROPERTY records it on its class
-            // (§3b): walk `this`'s hierarchy when the module map
-            // misses — UVM's `severity_count[uvm_severity]` lives on
-            // uvm_report_server, and without this the summary printed
-            // members of an unrelated enum for every severity.
-            let kt = local_kt
-                .or_else(|| self.module.assoc_key_type_names.get(&arr_name).cloned())
-                .or_else(|| {
-                    // `foreach (c.data[k])`: the property's class is the
-                    // receiver's, not `this`'s.
-                    let recv = match &array.kind {
-                        ExprKind::Index { expr: b, .. } => &**b,
-                        _ => array,
-                    };
-                    let recv_handle = match &recv.kind {
-                        ExprKind::MemberAccess { expr: inner, .. } => self.eval_handle_expr(inner),
-                        ExprKind::Ident(h) if h.path.len() >= 2 => {
-                            self.eval_ident_handle(&h.path[0].name.name)
-                        }
-                        _ => None,
-                    };
-                    let handle = match recv_handle {
-                        Some(h) => h,
-                        None => self.this_stack.last().copied().flatten()?,
-                    };
-                    let mut cur = self
-                        .heap
-                        .get(handle)
-                        .and_then(|o| o.as_ref())
-                        .map(|i| i.class_name.to_string());
-                    let mut seen: HashSet<String> = HashSet::default();
-                    while let Some(cn) = cur {
-                        if !seen.insert(cn.clone()) {
-                            break;
-                        }
-                        let cd = self.module.classes.get(&cn)?;
-                        if let Some(kt) = cd.assoc_key_types.get(&arr_name) {
-                            return Some(kt.clone());
-                        }
-                        cur = cd.extends.clone();
+            // `foreach (c.data[k])`, `foreach (e.cfg.files[k])`: a target
+            // reached through a handle names that object's property, whose
+            // class records its key type; a same-named local or
+            // module-scope array is a different collection (§12.7.3).
+            let receiver = self.foreach_receiver_handle(array);
+            let declared = receiver.and_then(|h| self.property_assoc_key_type(h, &arr_name, false));
+            let kt = match declared {
+                Some(kt) => kt,
+                None => {
+                    // A subroutine-local array's key type lives in its
+                    // frame's overlay (see the local associative-array
+                    // declaration); "" there means an unnamed key type
+                    // shadowing an outer array.
+                    let local_kt = self.local_typedef_type_of(&format!("{}[]", arr_name));
+                    if local_kt.as_deref() == Some("") {
+                        return None;
                     }
-                    None
-                })?;
+                    // Module/package-scope collections record the key type
+                    // in the module map; a CLASS PROPERTY records it on its
+                    // class (§3b): walk `this`'s hierarchy when the module
+                    // map misses — UVM's `severity_count[uvm_severity]`
+                    // lives on uvm_report_server, and without this the
+                    // summary printed members of an unrelated enum for
+                    // every severity.
+                    local_kt
+                        .or_else(|| self.module.assoc_key_type_names.get(&arr_name).cloned())
+                        .or_else(|| {
+                            if receiver.is_some() {
+                                return None;
+                            }
+                            let this = self.this_stack.last().copied().flatten()?;
+                            self.property_assoc_key_type(this, &arr_name, false)
+                        })?
+                }
+            };
             let v = vars.first()?.as_ref()?.name.clone();
             self.meta_note(&v);
             // §7.8.2: a packed-struct key gives the index variable that
@@ -449,32 +433,10 @@ impl Simulator {
             Some(v)
         })();
         let _fe_key_guard = &fe_key_type_var;
-        // §12.7.3: a foreach loop variable over a CLASS-handle collection has
-        // the collection's element class as its declared type
-        // (`foreach (m_successors[succ])` — `succ` is a uvm_phase). Record it
-        // in the frame overlay so member accesses through the loop variable
-        // classify as class-object accesses (id-collision-in-heap receiver
-        // gating); the overlay pops with the frame, so no cleanup is needed.
-        if vars.len() == 1 {
-            if let Some(v) = vars[0].as_ref() {
-                if let Some(arr_name) = Self::foreach_array_root_name(array) {
-                    // An ASSOCIATIVE collection's loop variable is its KEY
-                    // (§12.7.3) — try the key's class before the element
-                    // class: `bit m_successors[uvm_phase]` has an element
-                    // class of `bit` (None) while the key names `uvm_phase`.
-                    // Key first matters when BOTH are classes: the loop var
-                    // still binds the key, not the value type.
-                    if let Some(cls) = self
-                        .assoc_key_class_of_foreach(&arr_name, array)
-                        .or_else(|| self.elem_class_of_arr(&arr_name))
-                    {
-                        if self.module.classes.contains_key(&cls) {
-                            self.record_local_class_type(&v.name, &cls);
-                        }
-                    }
-                }
-            }
-        }
+        // Recorded in the frame overlay, so that member accesses through the
+        // loop variable classify as class-object accesses (id-collision-in-heap
+        // receiver gating).
+        self.bind_foreach_key_class(array, vars);
         // foreach index vars are automatic (§12.7.3); like for-init
         // vars, record them so a `fork … join_none/join_any` in the
         // body captures the per-iteration value by value (§9.3.2).
@@ -1706,7 +1668,7 @@ impl Simulator {
                             }
                             if let Some(dt) = &struct_dt {
                                 let var_lval = Expression::new(
-                                    ExprKind::Ident(HierarchicalIdentifier {
+                                    ExprKind::Ident(Box::new(HierarchicalIdentifier {
                                         root: None,
                                         module_scoped: false,
                                         path: vec![HierPathSegment {
@@ -1717,7 +1679,7 @@ impl Simulator {
                                         cached_signal_id: Default::default(),
                                         cached_resolved_name: Default::default(),
                                         bound: crate::ast::binding::Bound::UNSET,
-                                    }),
+                                    })),
                                     var.span,
                                 );
                                 self.write_assoc_key_var(
@@ -1967,7 +1929,7 @@ impl Simulator {
             array = expr;
         }
         match &array.kind {
-            ExprKind::MemberAccess { member, .. } => Some(member.name.as_str()),
+            ExprKind::MemberAccess(bx_member_access1) => { let member = &bx_member_access1.member; Some(member.name.as_str()) },
             ExprKind::Ident(h) if h.path.len() >= 2 => {
                 Some(h.path.last().unwrap().name.name.as_str())
             }
@@ -1995,7 +1957,7 @@ impl Simulator {
                     h0.cached_signal_id = crate::ast::cache::SignalCache::new(None);
                     h0.cached_resolved_name = crate::ast::cache::NameCache::new();
                     h0.bound = crate::ast::binding::Bound::UNSET;
-                    Expression::new(ExprKind::Ident(h0), span)
+                    Expression::new(ExprKind::Ident(Box::new(*h0)), span)
                 };
                 for ix in sel0 {
                     cur = Expression::new(
@@ -2008,10 +1970,10 @@ impl Simulator {
                 }
                 for seg in &h.path[1..] {
                     cur = Expression::new(
-                        ExprKind::MemberAccess {
+                        ExprKind::MemberAccess(Box::new(MemberAccessData {
                             expr: Box::new(cur),
                             member: seg.name.clone(),
-                        },
+                        })),
                         span,
                     );
                     for ix in &seg.selects {
@@ -2026,13 +1988,13 @@ impl Simulator {
                 }
                 cur
             }
-            ExprKind::MemberAccess { expr, member } => Expression::new(
-                ExprKind::MemberAccess {
+            ExprKind::MemberAccess(bx_member_access2) => { let (expr, member) = (&bx_member_access2.expr, &bx_member_access2.member); Expression::new(
+                ExprKind::MemberAccess(Box::new(MemberAccessData {
                     expr: Box::new(self.foreach_array_value_expr(expr)),
                     member: member.clone(),
-                },
+                })),
                 array.span,
-            ),
+            ) },
             ExprKind::Index { expr, index } => Expression::new(
                 ExprKind::Index {
                     expr: Box::new(self.foreach_array_value_expr(expr)),
@@ -2056,13 +2018,13 @@ impl Simulator {
                 let n = k.parse::<i64>().unwrap_or(0);
                 let lit = |u: u128| {
                     Expression::new(
-                        ExprKind::Number(crate::ast::expr::NumberLiteral::Integer {
+                        ExprKind::Number(Box::new(crate::ast::expr::NumberLiteral::Integer {
                             size: None,
                             signed: true,
                             base: crate::ast::expr::NumberBase::Decimal,
                             value: u.to_string(),
                             cached_val: Default::default(),
-                        }),
+                        })),
                         span,
                     )
                 };
@@ -2178,7 +2140,7 @@ impl Simulator {
                     steps.push(Step::Select);
                     cur = expr;
                 }
-                ExprKind::MemberAccess { expr, member } => {
+                ExprKind::MemberAccess(bx_member_access3) => {let (expr, member) = (&bx_member_access3.expr, &bx_member_access3.member);
                     steps.push(Step::Field(member.name.clone()));
                     cur = expr;
                 }
@@ -2740,7 +2702,7 @@ impl Simulator {
         array: &Expression,
     ) -> bool {
         let leaf: &str = match &array.kind {
-            ExprKind::MemberAccess { member, .. } => member.name.as_str(),
+            ExprKind::MemberAccess(bx_member_access4) => { let member = &bx_member_access4.member; member.name.as_str() },
             ExprKind::Ident(h)
                 if h.path.len() >= 2 && h.path.last().is_some_and(|s| s.selects.is_empty()) =>
             {

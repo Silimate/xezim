@@ -3,6 +3,11 @@
 
 use super::*;
 
+/// The deepest nesting of `<->` that `csp_bool` translates (§11.4.7). Each
+/// level doubles the nodes of its operands; a deeper item is judged whole by
+/// the evaluator, as before `<->` took part in the joint solve.
+const CSP_EQUIV_DEPTH: u32 = 4;
+
 impl Simulator {
     /// Visit `it` and every item nested in it.
 
@@ -148,7 +153,7 @@ impl Simulator {
                 let mut path: Vec<_> = prop.split('.').map(|p| seg(p, span)).collect();
                 path.push(seg(name, span));
                 return Expression::new(
-                    ExprKind::Ident(HierarchicalIdentifier {
+                    ExprKind::Ident(Box::new(HierarchicalIdentifier {
                         root: None,
                         module_scoped: false,
                         path,
@@ -156,13 +161,13 @@ impl Simulator {
                         cached_signal_id: crate::ast::cache::SignalCache::new(None),
                         cached_resolved_name: crate::ast::cache::NameCache::new(),
                         bound: crate::ast::binding::Bound::UNSET,
-                    }),
+                    })),
                     span,
                 );
             }
             // `a.b` (a sub-object of a sub-object) is a member chain.
             let mut base = Expression::new(
-                ExprKind::Ident(HierarchicalIdentifier {
+                ExprKind::Ident(Box::new(HierarchicalIdentifier {
                     root: None,
                     module_scoped: false,
                     path: vec![seg(prop.split('.').next().unwrap_or(prop), span)],
@@ -170,29 +175,29 @@ impl Simulator {
                     cached_signal_id: crate::ast::cache::SignalCache::new(None),
                     cached_resolved_name: crate::ast::cache::NameCache::new(),
                     bound: crate::ast::binding::Bound::UNSET,
-                }),
+                })),
                 span,
             );
             for part in prop.split('.').skip(1) {
                 base = Expression::new(
-                    ExprKind::MemberAccess {
+                    ExprKind::MemberAccess(Box::new(MemberAccessData {
                         expr: Box::new(base),
                         member: crate::ast::Identifier {
                             name: part.to_string(),
                             span,
                         },
-                    },
+                    })),
                     span,
                 );
             }
             Expression::new(
-                ExprKind::MemberAccess {
+                ExprKind::MemberAccess(Box::new(MemberAccessData {
                     expr: Box::new(base),
                     member: crate::ast::Identifier {
                         name: name.to_string(),
                         span,
                     },
-                },
+                })),
                 span,
             )
         };
@@ -234,7 +239,7 @@ impl Simulator {
                 e.cached_width.set(None);
                 true
             }
-            ExprKind::MemberAccess { expr, member } => {
+            ExprKind::MemberAccess(bx_member_access) => {let (expr, member) = (&mut bx_member_access.expr, &mut bx_member_access.member);
                 if matches!(expr.kind, ExprKind::This) && members.contains(&member.name) {
                     let n = member.name.clone();
                     *e = through(&n, e.span);
@@ -258,26 +263,24 @@ impl Simulator {
                 Self::csp_prefix_expr(left, prop, members, bound)
                     && Self::csp_prefix_expr(right, prop, members, bound)
             }
-            ExprKind::RangeSelect {
-                expr, left, right, ..
-            } => {
+            ExprKind::RangeSelect(bx_range_select) => {let (expr, left, right) = (&mut bx_range_select.expr, &mut bx_range_select.left, &mut bx_range_select.right);
                 Self::csp_prefix_expr(expr, prop, members, bound)
                     && Self::csp_prefix_expr(left, prop, members, bound)
                     && Self::csp_prefix_expr(right, prop, members, bound)
             }
-            ExprKind::SystemCall { args, .. } => args
+            ExprKind::SystemCall(bx_system_call) => { let args = &mut bx_system_call.args; args
                 .iter_mut()
-                .all(|a| Self::csp_prefix_expr(a, prop, members, bound)),
-            ExprKind::Call { func, args }
+                .all(|a| Self::csp_prefix_expr(a, prop, members, bound)) },
+            ExprKind::Call(bx_call)
                 if matches!(
-                    &func.kind,
-                    ExprKind::MemberAccess { member, .. }
+                    &bx_call.func.kind,
+                    ExprKind::MemberAccess(__z)
                         if matches!(
-                            member.name.as_str(),
+                            __z.member.name.as_str(),
                             "size" | "num" | "sum" | "and" | "or" | "xor" | "product" | "min" | "max"
                         )
                 ) || matches!(
-                    &func.kind,
+                    &bx_call.func.kind,
                     ExprKind::Ident(h)
                         if h.path.len() >= 2
                             && h.path.last().is_some_and(|s| matches!(
@@ -285,13 +288,13 @@ impl Simulator {
                                 "size" | "num" | "sum" | "and" | "or" | "xor" | "product" | "min" | "max"
                             ))
                 ) =>
-            {
+            {let (func, args) = (&mut bx_call.func, &mut bx_call.args);
                 Self::csp_prefix_expr(func, prop, members, bound)
                     && args
                         .iter_mut()
                         .all(|a| Self::csp_prefix_expr(a, prop, members, bound))
             }
-            ExprKind::Replication { count, exprs } => {
+            ExprKind::Replication(bx_replication) => {let (count, exprs) = (&mut bx_replication.count, &mut bx_replication.exprs);
                 Self::csp_prefix_expr(count, prop, members, bound)
                     && exprs
                         .iter_mut()
@@ -306,7 +309,7 @@ impl Simulator {
                     && Self::csp_prefix_expr(then_expr, prop, members, bound)
                     && Self::csp_prefix_expr(else_expr, prop, members, bound)
             }
-            ExprKind::Inside { expr, ranges } => {
+            ExprKind::Inside(bx_inside) => {let (expr, ranges) = (&mut bx_inside.expr, &mut bx_inside.ranges);
                 Self::csp_prefix_expr(expr, prop, members, bound)
                     && ranges
                         .iter_mut()
@@ -909,7 +912,7 @@ impl Simulator {
                     && h.path.iter().all(|s| s.selects.is_empty())
                     && (h.path.len() == 1 || (h.path.len() == 2 && h.path[0].name.name == "this"))
             }
-            ExprKind::MemberAccess { expr, .. } => matches!(expr.kind, ExprKind::This),
+            ExprKind::MemberAccess(bx_member_access1) => { let expr = &bx_member_access1.expr; matches!(expr.kind, ExprKind::This) },
             _ => false,
         };
         // An associative member has no index range; its element type's
@@ -1263,6 +1266,34 @@ impl Simulator {
                         self.csp_if(csp, left, then, Node::True, env)
                     }
                 }
+                // §11.4.7: `a <-> b` is `(a -> b) && (b -> a)`, which is
+                // `if (a) b else !b` (negated: `if (a) !b else b`). Left to
+                // the evaluator, it was judged only once every variable on
+                // both sides was fixed, so a decode table of `<->` rows
+                // (`(op == LD_W) <-> (opcode == 7'h07 && imm == ...)`) was
+                // searched blind and randomize() gave up although every row
+                // is satisfiable. As an `if` it propagates both ways. Each
+                // side is translated twice, once per polarity, so a `<->`
+                // nested in another doubles its operands' nodes; past
+                // `CSP_EQUIV_DEPTH` levels the item goes to the evaluator.
+                BinaryOp::LogEquiv if Self::csp_equiv_depth(e) <= CSP_EQUIV_DEPTH => {
+                    let cenv = env.optional_mask();
+                    let c = self.csp_bool(csp, left, &cenv, false)?;
+                    let nc = self.csp_bool(csp, left, &cenv, true)?;
+                    let then = self.csp_bool(csp, right, &env.guarded(&c), neg)?;
+                    let els = self.csp_bool(csp, right, &env.guarded(&nc), !neg)?;
+                    Some(match c {
+                        Node::True => then,
+                        Node::False => els,
+                        _ if matches!(then, Node::True) && matches!(els, Node::True) => Node::True,
+                        c => Node::If {
+                            cond: Box::new(c),
+                            ncond: Box::new(nc),
+                            then: Box::new(then),
+                            els: Box::new(els),
+                        },
+                    })
+                }
                 BinaryOp::Eq
                 | BinaryOp::Neq
                 | BinaryOp::CaseEq
@@ -1280,7 +1311,7 @@ impl Simulator {
                     .csp_dyn_expand(csp, e, env, neg)
                     .or_else(|| self.csp_eval_node(csp, SrcItem::Expr(e.clone()), env, neg)),
             },
-            ExprKind::Inside { expr, ranges } => {
+            ExprKind::Inside(bx_inside1) => {let (expr, ranges) = (&bx_inside1.expr, &bx_inside1.ranges);
                 if let Some(n) = self.csp_dyn_expand(csp, e, env, neg) {
                     return Some(n);
                 }
@@ -1302,6 +1333,29 @@ impl Simulator {
         }
     }
 
+    /// The most `<->` operators on any path from the root of `e` to a leaf.
+    /// `csp_bool` translates both operands of a `<->` twice, so its work
+    /// grows as 2 to this power.
+    fn csp_equiv_depth(e: &Expression) -> u32 {
+        match &e.kind {
+            ExprKind::Binary { op, left, right } => {
+                let d = Self::csp_equiv_depth(left).max(Self::csp_equiv_depth(right));
+                d + u32::from(*op == BinaryOp::LogEquiv)
+            }
+            ExprKind::Unary { operand, .. } | ExprKind::Paren(operand) => {
+                Self::csp_equiv_depth(operand)
+            }
+            ExprKind::Conditional {
+                condition,
+                then_expr,
+                else_expr,
+            } => Self::csp_equiv_depth(condition)
+                .max(Self::csp_equiv_depth(then_expr))
+                .max(Self::csp_equiv_depth(else_expr)),
+            _ => 0,
+        }
+    }
+
     /// True when `e` is one bit wide by construction: a comparison, an
     /// `inside`, a logical operator, or a bitwise operator whose operands are
     /// both one bit. `a & b` over such operands is exactly `a && b` (§11.4.5),
@@ -1319,7 +1373,8 @@ impl Simulator {
                 | BinaryOp::Geq
                 | BinaryOp::LogAnd
                 | BinaryOp::LogOr
-                | BinaryOp::LogImplies => true,
+                | BinaryOp::LogImplies
+                | BinaryOp::LogEquiv => true,
                 BinaryOp::BitAnd | BinaryOp::BitOr => {
                     Self::csp_one_bit(left) && Self::csp_one_bit(right)
                 }
@@ -1329,7 +1384,7 @@ impl Simulator {
                 op: UnaryOp::LogNot,
                 ..
             } => true,
-            ExprKind::Inside { .. } => true,
+            ExprKind::Inside(_bx_inside2) => { true },
             _ => false,
         }
     }

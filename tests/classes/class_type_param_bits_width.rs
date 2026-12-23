@@ -1458,3 +1458,52 @@ fn class_type_param_bits_extends_typedef() {
     assert_eq!(t_lines(src), expected);
     assert_eq!(interpreted_t_lines(src), expected);
 }
+
+/// §8.13, §8.25: a property inherited from a base with parameters `T` and `N`
+/// is built with those, under a derived class that has a `T` and an `N` too.
+#[test]
+fn class_type_param_bits_same_name_base() {
+    let expected = [
+        "T|default 104 104 104 104 own 232 in base 104",
+        "T|narrow 104 104 104 104 own 8 in base 104",
+        "T|passed on 8 8 8",
+        "T|from outside 104 8",
+    ];
+    let src = include_str!("class_type_param_bits_same_name_base.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+}
+
+/// §8.8, §8.25, §11.4.2: `target = new` gives the object the arguments that the
+/// property's declaration writes, read in the class that declares it, whichever
+/// way the target reaches it: through handles, elements, a typedef, a base with
+/// a parameter of the same name or a call. The target is evaluated once.
+#[test]
+fn class_type_param_bits_new_targets() {
+    let expected = [
+        "T|element 100 104 100 100",
+        "T|copied 100 104 100 100",
+        "T|typedef 100 104 100 100",
+        "T|this 100 104 100 100",
+        "T|two handles 100 104 100 100",
+        "T|two handles, element 100 104 100 100",
+        "T|array of handles 100 104 100 100",
+        "T|type parameter 100 104 100 100",
+        "T|array of it 1000",
+        "T|value parameter 100 104 100 100",
+        "T|static 100 104 100 100",
+        "T|derived 100 104 100 100",
+        "T|derived, own method 100 104 100 100",
+        "T|same name 100 104 100 100",
+        "T|same name, queue 100 104 100 100",
+        "T|nested 100 104 100 100",
+        "T|sibling 100 104 100 100 | 100 104 100 100",
+        "T|handle of type parameter 100 104 100 100",
+        "T|real 2.75",
+        "T|index 100 104 100 100 i 1",
+        "T|call 1 100 104 100 100",
+    ];
+    let src = include_str!("class_type_param_bits_new_targets.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+}

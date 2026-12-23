@@ -311,10 +311,12 @@ impl<'a> BytecodeCompiler<'a> {
             {
                 return Err("fb_shadowed_handle");
             }
-            // A nested-block handle carries its declared class instead.
+            // A nested-block handle carries its declared class instead. `e = new`
+            // needs the `#(...)` arguments of the declaration as well (§8.25).
             let nested_class = (!bound)
                 .then(|| self.method_handle_local_types.get(name))
                 .flatten()
+                .filter(|c| flags & WRITE == 0 || self.new_type_map.get(name) == Some(c))
                 .filter(|c| !c.contains('#'))
                 .map(|c| Arc::<str>::from(c.as_str()));
             let handle_local = self.method_mode

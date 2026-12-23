@@ -33,6 +33,9 @@ pub(super) struct FormalMetaParts {
     pub(super) packed_dimensions: Option<Vec<(i64, i64)>>,
     pub(super) class_type: Option<String>,
     pub(super) typedef_type: Option<String>,
+    /// The `#(...)` arguments of `class_type` (`var_type_args`).
+    #[serde(default)]
+    pub(super) type_args: Option<Vec<Expression>>,
     #[serde(default)]
     pub(super) mixed_packed: bool,
 }

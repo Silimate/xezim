@@ -2693,8 +2693,10 @@ impl Simulator {
         dt: &crate::ast::types::DataType,
     ) {
         if let Some(args) = self.type_args_written_in(class, dt) {
+            self.meta_note(name);
             class_metadata!(self.var_type_args, insert(name.to_string(), args));
-        } else if !self.var_type_args.is_empty() {
+        } else if self.var_type_args.contains_key(name) {
+            self.meta_note(name);
             class_metadata!(self.var_type_args, remove(name));
         }
     }

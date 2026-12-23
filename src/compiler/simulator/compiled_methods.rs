@@ -4333,6 +4333,8 @@ impl Simulator {
                         .or_else(|| self.resolve_type_param_class_for(handle, cname, data_type));
                     for d in declarators {
                         if d.dimensions.is_empty() {
+                            self.displace_local_meta(&d.name.name);
+                            self.note_decl_shadow(&d.name.name, data_type);
                             self.record_var_decl_type_metadata(
                                 data_type,
                                 &d.name.name,

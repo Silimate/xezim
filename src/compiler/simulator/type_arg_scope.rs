@@ -215,19 +215,18 @@ impl Simulator {
                 && sub.param_order.starts_with(outer);
             (around.is_some() && passed).then(|| (outer.clone(), alias))
         };
-        let found = classes
-            .iter()
-            .filter_map(|(n, sub)| Some((n.clone(), outer(sub)?)));
+        let found = classes.iter();
+        let found = found.filter_map(|(n, sub)| Some((n.clone(), outer(sub)?)));
         for (name, (outer, alias)) in found.collect::<Vec<_>>() {
-            // A computed argument (`W-4`) is spelled as in `extends inner #(W-4)`.
+            // A computed argument (`W-4`) is spelled as in `extends inner #(W-4)`,
+            // and one with no text (`f(W)`) has the same mark as there.
             let text = |a: &Expression| {
                 let known = self.expr_to_spec_fragment(a);
-                known.or_else(|| query_arg_text(&ParamValue::Expr(a.clone())))
+                let known = known.or_else(|| query_arg_text(&ParamValue::Expr(a.clone())));
+                known.unwrap_or_else(|| "<unknown>".to_string())
             };
             let args = alias.iter().flat_map(|(_, args)| args);
-            let Some(texts) = args.map(text).collect::<Option<Vec<String>>>() else {
-                continue;
-            };
+            let texts: Vec<String> = args.map(text).collect();
             let Some(sub) = self.module.classes.get_mut(&name) else {
                 continue;
             };
@@ -241,18 +240,14 @@ impl Simulator {
             let named = (sub.extends_type_args.iter()).any(|a| Self::named_spec_arg(a).is_some());
             let arg = |p: &String| {
                 let value = Self::flat_name_ident(p.clone(), crate::ast::Span::dummy());
-                if named {
-                    Self::named_arg(p.clone(), value)
-                } else {
-                    value
+                match named {
+                    true => Self::named_arg(p.clone(), value),
+                    false => value,
                 }
             };
-            let text = |p: &String| {
-                if named {
-                    format!(".{p}({p})")
-                } else {
-                    p.clone()
-                }
+            let text = |p: &String| match named {
+                true => format!(".{p}({p})"),
+                false => p.clone(),
             };
             if sub.extends_args.len() == sub.extends_type_args.len() {
                 sub.extends_args.splice(0..0, outer.iter().map(arg));
@@ -424,22 +419,9 @@ impl Simulator {
                 .is_some_and(|c| self.names_param(c, &words(text).collect::<Vec<_>>(), 0))
     }
 
-    /// The names in the declared type of the property `prop` of `cd`.
-    fn prop_type_names(cd: &super::elaborate::ElaboratedClass, prop: &str) -> Vec<String> {
-        let mut names = Vec::from_iter(cd.properties[prop].type_name.as_deref().cloned());
-        let args = cd.property_type_args.get(prop);
-        (args.into_iter().flatten()).for_each(|a| Self::arg_names(a, &mut names));
-        names
-    }
-
-    /// Whether the type of the property `prop` names parameters of a base of
-    /// the running method's class: they do not stand for those of its own.
-    pub(super) fn names_base_params(&self, prop: &str) -> bool {
-        self.writing_class().is_some_and(|class| {
-            let decl = self.class_up(class, |cd| cd.properties.contains_key(prop));
-            decl.filter(|cd| cd.name != class)
-                .is_some_and(|cd| self.names_param(&cd.name, &Self::prop_type_names(cd, prop), 0))
-        })
+    /// Whether the running method has a local, scalar or collection, `name`.
+    pub(super) fn is_local_name(&self, name: &str) -> bool {
+        self.frame_scalar_shadows(name) || self.dyn_name_lookup(name).is_some_and(|k| k != name)
     }
 
     /// Whether `target = new`, where the declaration of `target` has the type
@@ -461,29 +443,45 @@ impl Simulator {
         };
         let mut names = vec![name.to_string()];
         let mut decl = class;
-        let is_local = |f: &LocalFrame| owner.is_none() && f.contains_key(&prop);
-        if self.local_stack.last().is_some_and(is_local) {
+        if owner.is_none() && self.is_local_name(&prop) {
             // `T x;` has the class that `T` is bound to, and no arguments.
             if name.contains('#') && !self.var_type_args.contains_key(&prop) {
                 return self.runs_open();
             }
         } else if let Some(cd) = self.class_up(class, |cd| cd.properties.contains_key(&prop)) {
             decl = &cd.name;
-            names.extend(Self::prop_type_names(cd, &prop));
+            names.extend(cd.properties[&prop].type_name.as_deref().cloned());
+            let args = cd.property_type_args.get(&prop);
+            (args.into_iter().flatten()).for_each(|a| Self::arg_names(a, &mut names));
         }
         owner.map_or_else(|| self.runs_open(), |h| self.is_open_at(h))
             && self.names_param(decl, &names, 0)
+    }
+
+    /// Whether the type of the property `prop` names parameters of a base of
+    /// the running method's class: they do not stand for those of its own.
+    pub(super) fn names_base_params(&self, prop: &str) -> bool {
+        self.writing_class().is_some_and(|class| {
+            let decl = self.class_up(class, |cd| cd.properties.contains_key(prop));
+            decl.filter(|cd| cd.name != class)
+                .is_some_and(|cd| self.names_param(&cd.name, &Self::prop_type_names(cd, prop), 0))
+        })
+    }
+
+    /// The names in the declared type of the property `prop` of `cd`.
+    fn prop_type_names(cd: &super::elaborate::ElaboratedClass, prop: &str) -> Vec<String> {
+        let mut names = Vec::from_iter(cd.properties[prop].type_name.as_deref().cloned());
+        let args = cd.property_type_args.get(prop);
+        (args.into_iter().flatten()).for_each(|a| Self::arg_names(a, &mut names));
+        names
     }
 
     /// Whether one of `names`, written in `class`, is a parameter of the class
     /// or of one it extends, the class itself, or a typedef that names one.
     fn names_param(&self, class: &str, names: &[String], depth: u32) -> bool {
         names.iter().any(|n| {
-            if n == class
-                || self
-                    .class_up(class, |cd| cd.param_order.contains(n))
-                    .is_some()
-            {
+            let is_param = self.class_up(class, |cd| cd.param_order.contains(n));
+            if n == class || is_param.is_some() {
                 return true;
             }
             let mut around = Some(class);
@@ -493,11 +491,8 @@ impl Simulator {
                     Self::type_names(dt, &mut names);
                     return self.names_param(c, &names, depth + 1);
                 }
-                around = self
-                    .module
-                    .classes
-                    .get(c)
-                    .and_then(|cd| cd.enclosing.as_deref());
+                let cd = self.module.classes.get(c);
+                around = cd.and_then(|cd| cd.enclosing.as_deref());
             }
             false
         })

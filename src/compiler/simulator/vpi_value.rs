@@ -760,10 +760,16 @@ pub unsafe extern "C" fn vpi_put_value(
                     }
                 }
             }
-            // §10.6.2: the release of a select lifts those bits only.
-            if let Some(slice) = target.slice
-                && sim.c_force_bits(sig_id, slice, None)
-            {
+            // §10.6.2: the release of a select lifts those bits only, under
+            // each name of the net, and the net's drivers run again after its
+            // other names'. One that leaves no bit forced, of a signal nothing
+            // forced or of a net nothing drives, goes on below as a release
+            // of the whole signal.
+            let part = target
+                .slice
+                .and_then(|slice| sim.c_release_bits(sig_id, slice));
+            if part == Some(false) {
+                sim.redrive_released_signal(sig_id);
                 sim.dirty_any = true;
                 return std::ptr::null_mut();
             }
@@ -776,7 +782,9 @@ pub unsafe extern "C" fn vpi_put_value(
                 .contains_key(&sig_id)
                 .then(|| Some((name, Some(sig_id))));
             sim.forced_signals.remove(&sig_id);
-            sim.lift_port_peer_forces(sig_id, true);
+            if part.is_none() {
+                sim.lift_port_peer_forces(sig_id, true);
+            }
             // Re-evaluate the continuous drivers of the released net.
             sim.redrive_released_signal(sig_id);
             // Release invalidates the event-edge assumption that a flop's
@@ -857,17 +865,14 @@ pub unsafe extern "C" fn vpi_put_value(
             deposit_target(sim, target, value, sticky);
             return std::ptr::null_mut();
         }
-        // §10.6.2: a force of a select holds those bits only.
-        if let Some(slice) = target.slice
-            && !is_packed_id(sig_id)
-            && sim.c_force_bits(sig_id, slice, Some(&value))
-        {
-            if sim.vpi_cb_mask != 0 {
-                sim.vpi_notify_override(vpi_cb::CB_FORCE, Some(sig_id));
-            }
-            return std::ptr::null_mut();
-        }
-        let Some(value) = target.splice(sim, value) else {
+        // §10.6.2: a force of a select holds those bits only: the value to
+        // publish is the signal's, with those bits forced.
+        let part = match target.slice {
+            Some(slice) if !is_packed_id(sig_id) => sim.c_force_bits(sig_id, slice, &value),
+            _ => None,
+        };
+        let whole = part.is_none();
+        let Some(value) = part.or_else(|| target.splice(sim, value)) else {
             return std::ptr::null_mut();
         };
         if is_packed_id(sig_id) {
@@ -886,8 +891,10 @@ pub unsafe extern "C" fn vpi_put_value(
         };
         // §10.6.2: the force replaces any force on the signal, whole or in
         // part, and holds it whole (`lift_for_whole_force`).
-        let name = sim.name_for_id(sig_id).to_string();
-        sim.lift_for_whole_force(&name, Some(sig_id));
+        if whole {
+            let name = sim.name_for_id(sig_id).to_string();
+            sim.lift_for_whole_force(&name, Some(sig_id));
+        }
         // Record the force before publishing the write so sticky deposits
         // cannot fill any high-impedance bits of the forced value.
         sim.forced_signals.insert(sig_id, value.clone());
@@ -921,7 +928,9 @@ pub unsafe extern "C" fn vpi_put_value(
         }
         sim.ctl_note_external_write(sig_id);
         // §23.3.3.7: it replaces a force made under another name of the net.
-        sim.lift_port_peer_forces(sig_id, false);
+        if whole {
+            sim.lift_port_peer_forces(sig_id, false);
+        }
         // §38.36.1 cbForce.
         if sim.vpi_cb_mask != 0 {
             sim.vpi_notify_override(vpi_cb::CB_FORCE, Some(sig_id));

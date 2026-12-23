@@ -33,7 +33,9 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   of that force (§23.3.3.7). A release from C of such a net gives its other
   names the driven value at once, or `z` where nothing drives it (§6.6.1):
   they kept the forced value until their driver changed, so `uvm_hdl_read`
-  of the other name after `uvm_hdl_release_and_read` read the force.
+  of the other name after `uvm_hdl_release_and_read` read the force. A bit
+  of a 2-state variable forced so to `x` or `z` holds 0 (§6.11): it held
+  the `x` or `z`.
 * A `release` of a member of an element of a packed array member
   (`release v.m[1].nx`, with `v.m` an array of packed structs) gives the
   member's bits back to the variable's continuous assignment again

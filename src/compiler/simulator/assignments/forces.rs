@@ -628,28 +628,71 @@ impl Simulator {
     }
 
     /// §38.34, §10.6.2: a force from C of bits `lsb..lsb + width` of `id`
-    /// (a handle to a select; `value` is `None` for its release) forces or
-    /// releases those bits only, as a `force` or `release` of a select does.
-    /// It replaces a force of those bits under the net's other names, and
-    /// leaves their other bits forced (§23.3.3.7). `false` when `id` has no
-    /// lvalue that `force_target` takes back to `id`.
+    /// (a handle to a select) holds those bits only, as a `force` of the
+    /// select does, and replaces a force of those bits under the net's other
+    /// names, leaving their other bits forced (§23.3.3.7). It records the
+    /// part force and gives the value to publish: the signal as it is, with
+    /// those bits set. `None` when `id` has no lvalue that leads back to it.
     pub(in crate::compiler::simulator) fn c_force_bits(
         &mut self,
         id: usize,
         (lsb, width): (u32, u32),
-        value: Option<&Value>,
-    ) -> bool {
-        let Some(base) = self.c_force_base(id) else {
-            return false;
-        };
-        match value {
-            Some(v) => {
-                let v = v.resize(width);
-                let lit = Self::bits_literal(&v, base.span);
-                self.force_partial_slice((id, base, lsb, width), &lit, None, Some(v));
+        value: &Value,
+    ) -> Option<Value> {
+        self.in_root_scope(|sim| {
+            let base = sim.c_force_base(id)?;
+            let v = value.resize(width);
+            let lit = Self::bits_literal(&v, base.span);
+            sim.add_part_force_piece((id, base.clone(), lsb, width), &lit, None, Some(v.clone()));
+            sim.arm_partial_force(id, &base);
+            sim.prune_partial_pieces(id);
+            sim.release_peer_bits(id, lsb, width);
+            let bits: Vec<_> = (0..sim.signal_widths[id] as u32)
+                .map(|i| (lsb..lsb + width).contains(&i).then(|| (0, i - lsb)))
+                .collect();
+            let now = sim.signal_table[id].clone();
+            let merged = sim.pin_forced_bits(&base, now, &bits, &[Some(v)]);
+            // §6.11: a 2-state signal holds no x or z.
+            Some(sim.fit_value_to_signal(id, &merged))
+        })
+    }
+
+    /// §38.34, §10.6.2: the release from C of bits `lsb..lsb + width` of
+    /// `id`, and of those bits under the net's other names (§23.3.3.7),
+    /// leaving the other bits forced. `Some(true)` when the caller is to
+    /// release `id` whole instead: no other bit of it stays forced, and
+    /// either nothing forced it, so its drivers run again over a deposit, or
+    /// nothing drives it, so it keeps its value, a deposit included
+    /// (§38.34). `None` when `id` has no lvalue that leads back to it.
+    pub(in crate::compiler::simulator) fn c_release_bits(
+        &mut self,
+        id: usize,
+        (lsb, width): (u32, u32),
+    ) -> Option<bool> {
+        self.in_root_scope(|sim| {
+            let base = sim.c_force_base(id)?;
+            let outside = |i: usize| !(lsb..lsb + width).contains(&(i as u32));
+            let held = match sim.partial_forces.get(&id) {
+                Some(pf) => pf
+                    .bits
+                    .iter()
+                    .enumerate()
+                    .any(|(i, b)| b.is_some() && outside(i)),
+                None => sim.force_active_ids.contains(&id) && width < sim.signal_widths[id] as u32,
+            };
+            let forced = sim.partial_forces.contains_key(&id) || sim.force_active_ids.contains(&id);
+            let whole = !held && (!forced || sim.comb_writers_of(id).is_empty());
+            if !whole {
+                sim.release_partial((id, base, lsb, width));
             }
-            None => self.release_partial((id, base, lsb, width)),
-        }
+            sim.release_peer_bits(id, lsb, width);
+            Some(whole)
+        })
+    }
+
+    /// Release bits `lsb..lsb + width` of a force under each other name a
+    /// port gives the net `id` (§23.3.3.7).
+    fn release_peer_bits(&mut self, id: usize, lsb: u32, width: u32) {
         let peers = crate::compiler::simulator::vpi_api::port_net_peers(self, id);
         for &peer in peers.iter().flat_map(|p| p.iter()) {
             if peer != id
@@ -660,7 +703,21 @@ impl Simulator {
                 self.release_partial((peer, pb, lsb, width));
             }
         }
-        true
+    }
+
+    /// Run `run` in the scope of the design's top, as a call from C names
+    /// its objects (§38.3): without the caller's local and formal frames or
+    /// its scope hint, so a name the caller also declares means the
+    /// design's own.
+    fn in_root_scope<T>(&mut self, run: impl FnOnce(&mut Self) -> T) -> T {
+        let ctx = self.take_process_context();
+        let hint = self.name_resolve_hint.replace(None);
+        let scope = self.activation_scope.replace(None);
+        let out = run(self);
+        self.activation_scope.replace(scope);
+        self.name_resolve_hint.replace(hint);
+        self.restore_process_context(ctx);
+        out
     }
 
     /// The lvalue of the whole of `id`, a signal or an element of a fixed
@@ -793,9 +850,13 @@ impl Simulator {
 
     /// The value of net `id` when no continuous assignment drives it: `z`,
     /// or the 0 or 1 of a tri0 or tri1 (§6.6.1). `None` when something
-    /// drives it, or when `id` is a variable.
+    /// drives it, when `id` is a variable, or inside a settle, which holds
+    /// the comb entries and leaves no drivers to look up.
     fn net_undriven_value(&mut self, id: usize) -> Option<Value> {
-        if is_packed_id(id) || !self.comb_writers_of(id).is_empty() {
+        if is_packed_id(id)
+            || self.settle_entries_view.1 != 0
+            || !self.comb_writers_of(id).is_empty()
+        {
             return None;
         }
         self.signal_default_values.get(id).cloned().flatten()
@@ -2016,6 +2077,25 @@ impl Simulator {
         slice: Option<(u32, u32, u32)>,
         now: Option<Value>,
     ) {
+        let (id, base) = (sel.0, sel.1.clone());
+        self.add_part_force_piece(sel, rvalue, slice, now);
+        self.arm_partial_force(id, &base);
+        self.refresh_partial_force(id, &base, false);
+        // Merging overlapping force ranges can leave prior pieces dead (every
+        // bit they covered is now driven by a later force). Drop them so
+        // `pieces` stays bounded across many force/release cycles on a net.
+        self.prune_partial_pieces(id);
+    }
+
+    /// The records of `force_partial_slice`: the piece `rvalue` on the
+    /// selected bits, over a whole force split onto every bit.
+    fn add_part_force_piece(
+        &mut self,
+        sel: (usize, Expression, u32, u32),
+        rvalue: &Expression,
+        slice: Option<(u32, u32, u32)>,
+        now: Option<Value>,
+    ) {
         let (id, base, lo, width) = sel;
         let w = self.signal_widths[id] as usize;
         let hint = self.name_resolve_hint.borrow().clone();
@@ -2061,12 +2141,6 @@ impl Simulator {
                 pf.values.push(Some(pv));
             }
         }
-        self.arm_partial_force(id, &base);
-        self.refresh_partial_force(id, &base, false);
-        // Merging overlapping force ranges can leave prior pieces dead (every
-        // bit they covered is now driven by a later force). Drop them so
-        // `pieces` stays bounded across many force/release cycles on a net.
-        self.prune_partial_pieces(id);
     }
 
     /// §10.6.2: carry the force that holds `id` whole over as a part force

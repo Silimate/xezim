@@ -13,6 +13,17 @@ enum VifParamKind {
     Value,
 }
 
+/// The property that a `new` is assigned to.
+struct NewTarget {
+    /// The object that has it, 0 for a class.
+    owner: usize,
+    /// The specialization `C` of `C::prop`.
+    scope: Option<(String, String)>,
+    /// The class that declares it.
+    decl: String,
+    prop: String,
+}
+
 impl Simulator {
     /// Register the object-scoped dynamic or queue member `scoped` in the
     /// array tables with the shape a module-scope declaration of the same
@@ -1370,6 +1381,10 @@ impl Simulator {
         // split would break on commas inside a string literal or a nested
         // call), then evaluate the fragment at `name`'s position.
         let frags = Self::split_spec_args(&sig);
+        // The text has no real value of an `extends`: the object has it.
+        if frags.get(idx).is_some_and(|f| f.trim() == "<unknown>") {
+            return None;
+        }
         // A slot spelled as the parameter's own name is one a named list
         // left at its default (see `canonicalize_spec_sig`).
         if let Some(frag) = frags.get(idx).filter(|f| f.trim() != name) {
@@ -3270,9 +3285,6 @@ impl Simulator {
                 return Some(ta.clone());
             }
         }
-        if let Some(ta) = self.member_target_type_args(lvalue) {
-            return Some(ta);
-        }
         if let ExprKind::Ident(lh) = &lvalue.kind {
             if let Some(leaf) = lh.path.last() {
                 if let Some(ta) = self.this_property_type_args(&leaf.name.name) {
@@ -3283,201 +3295,284 @@ impl Simulator {
         None
     }
 
-    /// §8.8, §8.25: `obj.m = new` (or `this.m = new`) where the class of
-    /// `obj` declares `C #(args) m;` constructs that specialization, as a
-    /// bare `m = new` in a method of `obj` would. Only where `args` mean the
-    /// same in the running scope: `obj` is `this`, or the declaring class
-    /// has no parameters (a parameterized owner's member specialization is
-    /// `receiver_member_spec`'s).
-    fn member_target_type_args(&self, lvalue: &Expression) -> Option<Vec<Expression>> {
-        let (owner, cn, prop) = self.member_target_decl(lvalue)?;
-        let cd = self.module.classes.get(&cn)?;
-        let is_this = self.this_stack.last().copied().flatten() == Some(owner);
-        if !is_this && self.class_is_parameterized(&cn) {
-            return None;
-        }
-        cd.property_type_args
-            .get(&prop)
-            .filter(|ta| !ta.is_empty())
-            .cloned()
-    }
-
-    /// For a `new` target naming a member through an object (`obj.m`,
-    /// `this.m`): the object, the class in its chain that declares the
-    /// member, and the member's name. `None` for any other target, a null
-    /// object, or a collection member (an element of one is constructed on
-    /// the element path of `exec_stmt_blocking_assign_body`).
-    fn member_target_decl(&self, lvalue: &Expression) -> Option<(usize, String, String)> {
-        let (owner, prop) = match &lvalue.kind {
-            ExprKind::MemberAccess(bx_member_access4) => {let (expr, member) = (&bx_member_access4.expr, &bx_member_access4.member);
-                (self.eval_handle_expr(expr)?, member.name.as_str())
-            }
-            ExprKind::Ident(h)
-                if h.path.len() == 2 && h.path.iter().all(|s| s.selects.is_empty()) =>
-            {
-                (
-                    self.eval_ident_handle(&h.path[0].name.name)?,
-                    h.path[1].name.name.as_str(),
-                )
-            }
-            _ => return None,
-        };
-        if owner == 0 {
-            return None;
-        }
-        let mut cur = Some(self.heap.get(owner)?.as_ref()?.class_name.to_string());
-        for _ in 0..64 {
-            let cn = cur?;
-            let cd = self.module.classes.get(&cn)?;
-            if cd.properties.contains_key(prop) {
-                let coll = cd.array_properties.contains_key(prop)
-                    || cd.array_nd_properties.contains_key(prop)
-                    || cd.queue_properties.contains_key(prop)
-                    || cd.assoc_properties.contains_key(prop);
-                if coll {
-                    return None;
-                }
-                return Some((owner, cn, prop.to_string()));
-            }
-            cur = cd.extends.clone();
-        }
-        None
-    }
-
-    /// When the lvalue is a class MEMBER whose declared type is a TYPEDEF
-    /// ALIAS to a PARAMETERIZED class — e.g. UVM's
-    /// `typedef uvm_object_string_pool#(uvm_event#(uvm_object))
-    /// uvm_event_pool;  ...  uvm_event_pool event_pool;` — recover the
-    /// target specialization `(base, sig)` so a later
-    /// `event_pool = new(...)` binds the pool's `T` to the concrete
-    /// element (`uvm_event#(uvm_object)`) instead of the class default
-    /// (`uvm_object`). The field's own `#(...)` is empty (the args live on
-    /// the alias target), so `get_expr_type_name` returns just the base
-    /// class and `resolve_ctor_type_args` finds no args.
-    ///
-    /// Returns the specialization only when the member's raw declared type
-    /// is a typedef alias (not a direct class/`#` spelling). Walks the
-    /// `this`-instance inheritance chain so a base-class property (e.g.
-    /// `uvm_component.event_pool`) resolves from a derived component.
-    pub(super) fn this_member_typedef_spec(&self, lvalue: &Expression) -> Option<(String, String)> {
-        // §8.8: `obj.m = new` through another object (or an element of its
-        // member array) declares `m` in `obj`'s class, not in `this`'s.
-        if let Some((owner, cn, prop)) = self.member_target_decl(lvalue)
-            && self.this_stack.last().copied().flatten() != Some(owner)
-            && !self.class_is_parameterized(&cn)
+    /// The property that `target = new` gives an object, whole or one element
+    /// of it. None for any other target, or where finding the object could run
+    /// code twice.
+    fn target_property(&mut self, target: &Expression) -> Option<NewTarget> {
+        let mut member = Self::collection_of(target);
+        let chain;
+        if let ExprKind::Ident(h) = &member.kind
+            && h.path.iter().any(|s| !s.selects.is_empty())
         {
-            let raw = self.module.classes.get(&cn)?.properties.get(&prop)?.type_name.as_ref()?;
-            return self.resolve_typedef_spec(raw);
+            chain = Self::hier_select_chain_from(h, member.span, 0);
+            member = Self::collection_of(&chain);
         }
-        let leaf = match &lvalue.kind {
-            ExprKind::Ident(h) => h.path.last()?.name.name.clone(),
-            ExprKind::MemberAccess(bx_member_access5) => { let member = &bx_member_access5.member; member.name.clone() },
-            _ => return None,
+        let is_element = match &target.kind {
+            ExprKind::Ident(h) => h.path.last().is_some_and(|s| !s.selects.is_empty()),
+            kind => matches!(kind, ExprKind::Index { .. }),
         };
-        let mut cur = Some(self.running_class()?);
-        while let Some(cn) = cur {
-            let cd = self.module.classes.get(cn)?;
-            if let Some(prop) = cd.properties.get(&leaf) {
-                if let Some(raw) = &prop.type_name {
-                    // `raw` is the declared type name. If it is a typedef
-                    // alias to a parameterized class, `resolve_typedef_spec`
-                    // follows it. Base classes / non-aliases yield None.
-                    if let Some(spec) = self.resolve_typedef_spec(raw) {
-                        return Some(spec);
+        let split;
+        let (of, prop) = match &member.kind {
+            // Not a copy: a held call is known by its place.
+            ExprKind::MemberAccess(d) => (Some(&*d.expr), d.member.name.clone()),
+            _ => {
+                split = Self::split_trailing_member(member);
+                let of = split.as_ref().map(|(of, _)| of);
+                (of, Self::leaf_ident_name(member)?)
+            }
+        };
+        let mut owner = self.this_stack.last().copied().flatten().unwrap_or(0);
+        let mut scope = None;
+        let class = match of {
+            Some(of) => {
+                let head = match &of.kind {
+                    ExprKind::Specialization(_) => Self::leaf_ident_name(of),
+                    ExprKind::Ident(h) if h.path.len() == 1 => {
+                        Self::leaf_ident_name(of).filter(|n| self.class_scope_head(n))
                     }
+                    _ => None,
+                };
+                if head.is_some() && head.as_deref() == self.writing_class() {
+                    head?
+                } else if let Some(head) = head {
+                    owner = 0;
+                    let spec = self.resolve_typedef_spec(&head);
+                    let spec = spec.or_else(|| self.extract_spec_from_string(&head));
+                    scope
+                        .insert(spec.unwrap_or((head, String::new())))
+                        .0
+                        .clone()
+                } else {
+                    owner = self.receiver_object(member, of)?;
+                    let own = self.heap[owner].as_ref()?.class_name.to_string();
+                    // §8.14: a member is the one that the declared class has.
+                    let view = self.ref_view_class(of).filter(|c| {
+                        let view = self.module.classes.get(c);
+                        view.is_some_and(|v| self.class_up(&own, |cd| cd.name == v.name).is_some())
+                    });
+                    view.unwrap_or(own)
                 }
+            }
+            None => {
+                let is_local = self
+                    .local_stack
+                    .last()
+                    .is_some_and(|f| f.contains_key(&prop))
+                    || self.dyn_name_lookup(&prop).is_some_and(|key| key != prop);
+                self.writing_class().filter(|_| !is_local)?.to_string()
+            }
+        };
+        let cd = self.class_up(&class, |cd| cd.properties.contains_key(&prop))?;
+        let is_collection = cd.array_properties.contains_key(&prop)
+            || cd.array_nd_properties.contains_key(&prop)
+            || cd.queue_properties.contains_key(&prop)
+            || cd.assoc_properties.contains_key(&prop)
+            || cd.static_collections.iter().any(|(n, ..)| *n == prop)
+            || cd.static_fixed_arrays.iter().any(|(n, ..)| *n == prop);
+        let decl = cd.name.clone();
+        (is_collection == is_element).then_some(NewTarget {
+            owner,
+            scope,
+            decl,
+            prop,
+        })
+    }
+
+    /// `a` of `a[i][j]`, and any other expression itself.
+    pub(super) fn collection_of(mut e: &Expression) -> &Expression {
+        while let ExprKind::Index { expr, .. } = &e.kind {
+            e = expr;
+        }
+        e
+    }
+
+    /// The object that `of` names in the target `member`, `of.prop`.
+    fn receiver_object(&mut self, member: &Expression, of: &Expression) -> Option<usize> {
+        if let Some(h) = self.eval_handle_expr(of).filter(|h| *h != 0) {
+            return Some(h);
+        }
+        // The statement holds the result of a call that the target starts with.
+        let is_readable = match Self::recv_chain_call(member) {
+            Some(_) => {
+                self.recv_call_to_memoize(member).is_none() && !Self::chain_has_impure_index(of)
+            }
+            None => {
+                Self::cond_expr_is_effect_free(of, false) && !self.is_unpacked_aggregate_operand(of)
+            }
+        };
+        let handle = is_readable.then(|| self.eval_expr(of).to_u64())?? as usize;
+        self.heap.get(handle)?.is_some().then_some(handle)
+    }
+
+    /// §8.8, §8.25: the object that `target = new(args)` builds for a property
+    /// whose type is a specialization, with the arguments that its declaration
+    /// writes. They are read in the class that declares it, as the object that
+    /// has it binds them (§8.14, §23.9). None for any other target.
+    pub(super) fn new_property(
+        &mut self,
+        target: &Expression,
+        args: &[Expression],
+    ) -> Option<Value> {
+        let place = self.target_property(target)?;
+        let (decl, prop) = (&place.decl, &place.prop);
+        let cd = self.module.classes.get(decl)?.clone();
+        let name = cd.properties.get(prop)?.type_name.as_deref()?;
+        let written = cd.property_type_args.get(prop).filter(|a| !a.is_empty());
+        let named = self.module.classes.get(name).cloned();
+        if named.is_some() && written.is_none() {
+            return None;
+        }
+        let mut is_open = self.target_is_open(target, name);
+
+        // The arguments of `C #(args) prop;` in the class that declares it.
+        if let (Some(class), Some(written)) = (named, written) {
+            if !self.class_is_parameterized(&class.name) {
                 return None;
             }
-            cur = cd.extends.as_deref();
+            let known = self.open_type_args(&class, written);
+            is_open |= known.is_some();
+            let mut given = known.unwrap_or_else(|| written.clone());
+            let count = given.len();
+            given = self.in_declaring_class(&place, |sim| sim.settled_args(decl, &class, &given));
+            let mut names = Vec::new();
+            given.iter().for_each(|a| Self::arg_names(a, &mut names));
+            // An argument that keeps a parameter's name is not known here.
+            let is_param = |n| self.class_up(decl, |cd| cd.param_order.contains(n));
+            is_open |= names.iter().any(|n| is_param(n).is_some());
+            // An argument that fits no parameter is not understood.
+            is_open |= self.class_param_arg_map(&class, &given).len() < count;
+            if let Some(copy) = self.copy_for_handle_new(&class.name, args) {
+                return Some(copy);
+            }
+            self.new_is_open = is_open;
+            return Some(self.instantiate_class_with_type_args(&class, args, Some(&given)));
         }
-        None
+
+        // A typedef of a specialization, or a parameter bound to one.
+        let (base, sig) = self.in_declaring_class(&place, |sim| {
+            if !cd.type_param_names.iter().any(|t| t == name) {
+                return sim.resolve_typedef_spec(name);
+            }
+            sim.extract_spec_from_string(&sim.resolve_type_param_binding(name)?)
+        })?;
+        let class = self.module.classes.get(&base)?.clone();
+        if let Some(copy) = self.copy_for_handle_new(&base, args) {
+            return Some(copy);
+        }
+        self.ensure_spec_statics(&base, &sig);
+        let saved = self.current_spec.replace((base, sig));
+        self.new_is_open = is_open;
+        let object = self.instantiate_class(&class, args);
+        self.current_spec = saved;
+        Some(object)
     }
 
-    /// §8.25: `obj.m = new` where `obj` is another object of a parameterized
-    /// class and `m` is declared through that class's parameters (`self_t
-    /// m;` with `typedef G#(T) self_t;`, or `G#(T) m;`): the specialization
-    /// `(base, sig)` those parameters name on `obj`, as a method of `obj`
-    /// executing `m = new` would build. `None` when the lvalue has no such
-    /// receiver or the member's type takes no parameters.
-    pub(super) fn receiver_member_spec(&mut self, lvalue: &Expression) -> Option<(String, String)> {
-        let (recv, prop) = Self::split_trailing_member(lvalue)?;
-        // Only a receiver that names an object (no call to run twice).
-        fn names_object(e: &Expression) -> bool {
-            match &e.kind {
-                ExprKind::Ident(_) => true,
-                ExprKind::MemberAccess(bx_member_access6) => { let expr = &bx_member_access6.expr; names_object(expr) },
-                ExprKind::Index { expr, index } => {
-                    names_object(expr)
-                        && matches!(index.kind, ExprKind::Ident(_) | ExprKind::Number(_))
-                }
-                _ => false,
-            }
+    /// Run `f` as a method of the class that declares `place`, on the object
+    /// that has it, without the locals of the running method.
+    fn in_declaring_class<R>(&mut self, place: &NewTarget, f: impl FnOnce(&mut Self) -> R) -> R {
+        let (owner, class) = (place.owner, place.decl.as_str());
+        let frame = self.take_pooled_frame();
+        self.push_local_frame(frame);
+        self.this_stack.push((owner != 0).then_some(owner));
+        let saved = self.current_spec.clone();
+        if let Some(object) = self.heap.get(owner).and_then(|o| o.as_ref()) {
+            let (own, spec) = (object.class_name.to_string(), object.spec().cloned());
+            self.current_spec = spec;
+            self.class_context_stack.push(Some(own));
+        } else if let Some(spec) = &place.scope {
+            self.class_context_stack.push(Some(spec.0.clone()));
+            self.current_spec = Some(spec.clone());
+        } else {
+            self.class_context_stack
+                .push(self.writing_class().map(str::to_string));
         }
-        if !names_object(&recv) {
-            return None;
-        }
-        let h = self.eval_expr(&recv).to_u64()? as usize;
-        if h == 0 || self.this_stack.last().copied().flatten() == Some(h) {
-            return None;
-        }
-        let inst = self.heap.get(h)?.as_ref()?;
-        if inst.spec().is_none() && inst.type_bindings().is_empty() {
-            return None;
-        }
-        let (cls, spec) = (inst.class_name.to_string(), inst.spec().cloned());
-        // The class in `obj`'s chain that declares `m`, and its declared type.
-        let mut cur = Some(cls.as_str());
-        let mut decl = None;
-        for _ in 0..64 {
-            let Some(cd) = cur.and_then(|c| self.module.classes.get(c)) else {
-                break;
-            };
-            if let Some(sig) = cd.properties.get(&prop) {
-                decl = Some((
-                    sig.type_name.clone()?,
-                    cd.property_type_args.get(&prop).cloned(),
-                    cd.name.clone(),
-                ));
-                break;
-            }
-            cur = cd.extends.as_deref();
-        }
-        let (tn, args, decl) = decl?;
-        let saved_spec = std::mem::replace(&mut self.current_spec, spec);
-        self.this_stack.push(Some(h));
-        self.class_context_stack.push(Some(cls.clone()));
-        // §8.14: a base class that declares the member reads its own names.
-        if decl != cls {
-            self.current_spec = Some(self.spec_of_class(&decl));
-            self.class_context_stack.pop();
-            self.class_context_stack.push(Some(decl));
-        }
-        let out = match args.filter(|a| !a.is_empty()) {
-            // `G#(T) m;`: the arguments resolved through `obj`'s bindings.
-            Some(type_args) => {
-                let dt = DataType::TypeReference {
-                    name: Box::new(crate::ast::types::TypeName {
-                        scopes: Vec::new(),
-                        name: crate::ast::Identifier {
-                            name: tn.to_string(),
-                            span: crate::ast::Span::dummy(),
-                        },
-                        span: crate::ast::Span::dummy(),
-                        bound: Default::default(),
-                    }),
-                    dimensions: Vec::new(),
-                    type_args,
-                    span: crate::ast::Span::dummy(),
-                };
-                self.spec_from_typedef_dt(&dt)
-            }
-            // `self_t m;`: a typedef of a specialization.
-            None => self.resolve_typedef_spec(&tn),
-        };
+        // The arguments of a base class are read as those of the object's.
+        let spec = self.object_class_spec(class);
+        self.current_spec = Some(spec.unwrap_or_else(|| self.spec_of_class(class)));
         self.class_context_stack.pop();
+        self.class_context_stack.push(Some(class.to_string()));
+        let r = f(self);
+        self.class_context_stack.pop();
+        self.current_spec = saved;
         self.this_stack.pop();
-        self.current_spec = saved_spec;
-        out
+        self.pop_local_frame();
+        r
+    }
+
+    /// The arguments `args` that `decl`, whose method runs, gives `class`, by
+    /// name, with the values and types of its parameters for their names.
+    fn settled_args(
+        &mut self,
+        decl: &str,
+        class: &super::elaborate::ElaboratedClass,
+        args: &[Expression],
+    ) -> Vec<Expression> {
+        use super::type_width_consts::is_string_param;
+        use crate::ast::types::PackedDimension;
+        let mut values = self.enclosing_value_params().unwrap_or_default();
+        // A `localparam` of `decl` goes by the parameters of `decl`, too.
+        let cd = self.module.classes.get(decl).cloned();
+        for (name, value) in cd.iter().flat_map(|cd| &cd.param_defaults) {
+            if let Some(mut value) = value.clone()
+                && cd.as_ref().is_some_and(|cd| !cd.param_order.contains(name))
+                && Self::put_constants(&mut value, &values)
+            {
+                values.insert(name.clone(), self.eval_expr(&value));
+            }
+        }
+        let mut named = Vec::new();
+        for (param, mut arg) in self.class_param_arg_map(class, args) {
+            let text = match &mut arg.kind {
+                ExprKind::Specialization(_) => self.expr_to_spec_fragment(&arg),
+                ExprKind::MemberAccess(d) if matches!(d.expr.kind, ExprKind::Specialization(_)) => {
+                    if let ExprKind::Specialization(c) = &mut d.expr.kind {
+                        c.type_args_text = self.substitute_spec_params(&c.type_args_text);
+                    }
+                    let is_type = class.type_param_names.contains(&param);
+                    is_type.then(|| self.expr_to_spec_fragment(&arg)).flatten()
+                }
+                ExprKind::TypeLiteral(dt) => {
+                    if let Some(bound) = self.bind_type_params_in(dt, &|n| self.binding_here(n)) {
+                        **dt = bound;
+                    }
+                    if let DataType::IntegerVector { dimensions, .. } = &mut **dt {
+                        for d in dimensions {
+                            if let PackedDimension::Range { left, right, .. } = d {
+                                Self::put_constants(left, &values);
+                                Self::put_constants(right, &values);
+                            }
+                        }
+                    }
+                    None
+                }
+                ExprKind::Ident(h) if h.path.len() == 1 => {
+                    let name = &h.path[0].name.name;
+                    let vector = self
+                        .class_typedef_target_chain(decl, name)
+                        .map(|(_, dt)| dt);
+                    if let Some(dt @ DataType::IntegerVector { .. }) = vector {
+                        arg.kind = ExprKind::TypeLiteral(Box::new(dt.clone()));
+                        None
+                    } else if let Some((base, sig)) = self.resolve_typedef_spec(name) {
+                        Some(format!("{base}#({sig})"))
+                    } else {
+                        self.resolve_type_param_binding(name)
+                    }
+                }
+                _ => None,
+            };
+            match text {
+                Some(text) => {
+                    let text = self.substitute_spec_params(&text);
+                    arg = self.static_spec_arg_expr(&text, arg.span);
+                }
+                None => {
+                    Self::put_values(&mut arg, &values, is_string_param(class, &param));
+                }
+            }
+            named.push(Self::named_arg(param, arg));
+        }
+        self.folded_type_args(&named).unwrap_or(named)
     }
 
     /// Value parameters of the running instance, for a specialization
@@ -5921,7 +6016,12 @@ impl Simulator {
         let saved = self
             .spec_for_null_receiver(var, decl)
             .map(|s| std::mem::replace(&mut self.current_spec, Some(s)));
+        // No object binds a type here, so none cuts a value.
+        self.has_open_objects = true;
+        let called = Some((self.this_stack.len(), true));
+        let caller = std::mem::replace(&mut self.static_open, called);
         let v = self.exec_method_in_class_hierarchy(0, &target, method_name, args);
+        self.static_open = caller;
         if let Some(prev) = saved {
             self.current_spec = prev;
         }

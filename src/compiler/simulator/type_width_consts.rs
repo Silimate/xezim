@@ -1355,7 +1355,7 @@ impl Simulator {
     }
 
     /// The specialization of `cls` that the running object is built from.
-    fn object_class_spec(&self, cls: &str) -> Option<(String, String)> {
+    pub(super) fn object_class_spec(&self, cls: &str) -> Option<(String, String)> {
         let this = self.this_stack.last().copied().flatten()?;
         let inst = self.heap.get(this)?.as_ref()?;
         let leaf = inst.class_name.as_str();
@@ -1677,75 +1677,6 @@ impl Simulator {
                 Self::put_values(e, &hidden, is_string_param(class, param));
             }
         }
-    }
-
-    /// Run `f` as a method of the class that declares `target`, a property of
-    /// the running object, if the running method is of a class derived from
-    /// it: the declaration reads its own names (§8.14, §23.9).
-    pub(super) fn where_declared<R>(
-        &mut self,
-        target: &Expression,
-        f: impl FnOnce(&mut Self) -> R,
-    ) -> R {
-        let Some(class) = self.base_that_declares(target) else {
-            return f(self);
-        };
-        let spec = self.spec_of_class(&class);
-        let saved = self.current_spec.replace(spec);
-        self.class_context_stack.push(Some(class));
-        let r = f(self);
-        self.class_context_stack.pop();
-        self.current_spec = saved;
-        r
-    }
-
-    fn base_that_declares(&self, mut target: &Expression) -> Option<String> {
-        while let ExprKind::Index { expr, .. } = &target.kind {
-            target = expr;
-        }
-        let is_this = |e: &Expression| {
-            matches!(&e.kind, ExprKind::Ident(h)
-            if h.path.len() == 1 && h.path[0].name.name == "this")
-        };
-        let name = match &target.kind {
-            ExprKind::MemberAccess(d) if is_this(&d.expr) => &d.member.name,
-            ExprKind::Ident(h) => match h.path.as_slice() {
-                [part] => &part.name.name,
-                [this, part] if this.name.name == "this" => &part.name.name,
-                _ => return None,
-            },
-            _ => return None,
-        };
-        let is_local = |f: &LocalFrame| f.contains_key(name);
-        if matches!(target.kind, ExprKind::Ident(_))
-            && self.local_stack.last().is_some_and(is_local)
-        {
-            return None;
-        }
-        let class = self.writing_class()?;
-        let decl = self.class_up(class, |cd| cd.properties.contains_key(name))?;
-        (decl.name != class).then(|| decl.name.clone())
-    }
-
-    /// The arguments `args` that the declaration of `target` gives `class`,
-    /// with the values that it reads where a derived class has a parameter of
-    /// the same name.
-    pub(super) fn declared_args(
-        &mut self,
-        target: &Expression,
-        class: &super::elaborate::ElaboratedClass,
-        args: Vec<Expression>,
-    ) -> Vec<Expression> {
-        if self.base_that_declares(target).is_none() {
-            return args;
-        }
-        self.where_declared(target, |sim| {
-            let args = sim.folded_type_args(&args).unwrap_or(args);
-            let mut args = sim.class_param_arg_map(class, &args);
-            sim.put_hidden_values(class, &mut args);
-            let named = args.into_iter().map(|(p, e)| Self::named_arg(p, e));
-            named.collect()
-        })
     }
 
     pub(super) fn named_arg(param: String, value: Expression) -> Expression {

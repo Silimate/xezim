@@ -2252,13 +2252,13 @@ impl Simulator {
             }
         }
         // §27.6: a variable of a generate block of the running instance.
-        let ctor = match &rvalue.kind {
-            ExprKind::Call(d) => &d.func,
-            _ => rvalue,
+        let (ctor, ctor_args) = match &rvalue.kind {
+            ExprKind::Call(d) => (&*d.func, d.args.as_slice()),
+            _ => (rvalue, &[][..]),
         };
-        if matches!(&ctor.kind, ExprKind::Ident(h) if h.path.len() == 1 && h.path[0].name.name == "new")
-            && let Some(lv) = self.indexed_scope_target(lvalue)
-        {
+        let is_new = matches!(&ctor.kind, ExprKind::Ident(h)
+            if h.path.len() == 1 && h.path[0].name.name == "new");
+        if is_new && let Some(lv) = self.indexed_scope_target(lvalue) {
             self.exec_stmt_blocking_assign_body(stmt, &lv, rvalue);
             return;
         }
@@ -2271,6 +2271,13 @@ impl Simulator {
         // on the RHS — point that clone at the same folded index so
         // the increment still happens once.
         if Self::lvalue_has_incdec_index(lvalue) {
+            // A copy of the call that `f().a[i++]` starts with would run it
+            // again: its held result takes its place.
+            if is_new && Self::recv_chain_call(lvalue).is_some() {
+                let lv = self.freeze_conditional_path(lvalue, true);
+                self.exec_stmt_blocking_assign_body(stmt, &lv, rvalue);
+                return;
+            }
             if let Some(new_lhs) = self.rewrite_lvalue_index_side_effects(lvalue) {
                 let new_rhs: Expression = match &rvalue.kind {
                     ExprKind::Binary { op, left, right }
@@ -2295,6 +2302,11 @@ impl Simulator {
                 self.exec_stmt_blocking_assign_body(stmt, &new_lhs, &new_rhs);
                 return;
             }
+        }
+        if is_new && let Some(object) = self.new_property(lvalue, ctor_args) {
+            self.assign_value(lvalue, &object);
+            self.settle_after_proc_write();
+            return;
         }
         // §7.6, §11.3.2: parentheses preserve an unpacked row operand.
         // Capture side-effecting selects before the copy and scalar probes.
@@ -3367,7 +3379,6 @@ impl Simulator {
                             .and_then(|o| o.as_ref())
                             .map(|i| i.class_name.to_string());
                         let mut mtn: Option<String> = None;
-                        let mut decl_cn: Option<String> = None;
                         let mut cur = hcn;
                         while let Some(cn) = cur {
                             if let Some(cd) = self.module.classes.get(&cn) {
@@ -3377,7 +3388,6 @@ impl Simulator {
                                     .and_then(|s| s.type_name.as_deref().cloned())
                                 {
                                     mtn = Some(tn);
-                                    decl_cn = Some(cn);
                                     break;
                                 }
                                 cur = cd.extends.clone();
@@ -3426,32 +3436,9 @@ impl Simulator {
                                 _ => &[],
                             };
                             let (cn, spec) = mcls;
-                            // §8.8, §8.25: an element of `C #(args) arr[N]`
-                            // takes those args, read where they mean the
-                            // same as in the declaring class: through
-                            // `this`, or for a class without parameters.
-                            let type_args = decl_cn
-                                .as_deref()
-                                .filter(|d| {
-                                    spec.is_none()
-                                        && (this_recv
-                                            || self.this_stack.last().copied().flatten()
-                                                == Some(handle)
-                                            || !self.class_is_parameterized(d))
-                                })
-                                .and_then(|d| self.module.classes.get(d))
-                                .and_then(|d| d.property_type_args.get(&member_name))
-                                .filter(|ta| !ta.is_empty())
-                                .cloned();
                             if let Some(cd) = self.module.classes.get(&cn).cloned() {
                                 self.new_is_open = is_open;
-                                let v = if let Some(ta) = type_args {
-                                    self.instantiate_class_with_type_args(
-                                        &cd,
-                                        ctor_args,
-                                        Some(ta.as_slice()),
-                                    )
-                                } else if let Some((b, s)) = spec {
+                                let v = if let Some((b, s)) = spec {
                                     let saved = self.current_spec.take();
                                     self.current_spec = Some((b, s));
                                     let r = self.instantiate_class(&cd, ctor_args);
@@ -3732,7 +3719,7 @@ impl Simulator {
                             .filter(|c| self.module.classes.contains_key(c))
                             .map(|c| (c, None))
                             .or_else(|| {
-                                self.where_declared(lvalue, |s| s.resolve_typedef_spec(&cn))
+                                self.resolve_typedef_spec(&cn)
                                     .filter(|(b, _)| self.module.classes.contains_key(b))
                                     .map(|(b, s)| (b.clone(), Some((b, s))))
                             })
@@ -3769,9 +3756,7 @@ impl Simulator {
                             // (its `type_name`/`get_object_type`),
                             // mirroring the plain `lvalue = new()`
                             // path via `instantiate_class_with_type_args`.
-                            let ta = self
-                                .element_type_args(bh)
-                                .map(|ta| self.declared_args(lvalue, &cd, ta));
+                            let ta = self.element_type_args(bh);
                             self.new_is_open = is_open;
                             let v = if let Some(ta_args) = ta {
                                 self.instantiate_class_with_type_args(
@@ -4840,14 +4825,7 @@ impl Simulator {
                 // (`typedef C#(int) c_t; c_t h; h = new;`): the lookup below
                 // only follows NON-parameterized aliases, so `h` stayed null
                 // and every call through it was silently dropped.
-                let member_spec = match self.receiver_member_spec(lvalue) {
-                    Some(s) => Some(s),
-                    None => self.where_declared(lvalue, |s| {
-                        s.this_member_typedef_spec(lvalue)
-                            .or_else(|| s.resolve_typedef_spec(&tname))
-                    }),
-                };
-                if let Some((base, sig)) = member_spec {
+                if let Some((base, sig)) = self.resolve_typedef_spec(&tname) {
                     if let Some(class_def) = self.module.classes.get(&base).cloned() {
                         self.ensure_spec_statics(&base, &sig);
                         let saved_spec = self.current_spec.clone();
@@ -4873,9 +4851,7 @@ impl Simulator {
                     } else {
                         None
                     };
-                    let ta_cloned = self
-                        .resolve_ctor_type_args(lvalue, lname_opt.as_deref())
-                        .map(|ta| self.declared_args(lvalue, &class_def, ta));
+                    let ta_cloned = self.resolve_ctor_type_args(lvalue, lname_opt.as_deref());
                     self.new_is_open = is_open;
                     let handle = self.instantiate_class_with_type_args(
                         &class_def,
@@ -5177,9 +5153,8 @@ impl Simulator {
                             } else {
                                 None
                             };
-                            let ta_cloned = self
-                                .resolve_ctor_type_args(lvalue, lname_opt.as_deref())
-                                .map(|ta| self.declared_args(lvalue, &class_def, ta));
+                            let ta_cloned =
+                                self.resolve_ctor_type_args(lvalue, lname_opt.as_deref());
                             self.new_is_open = is_open;
                             self.instantiate_class_with_type_args(
                                 &class_def,

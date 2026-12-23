@@ -71,7 +71,12 @@ impl Simulator {
             } => {
                 let val = if let ExprKind::Call(bx_call) = &right.kind {let (func, args) = (&bx_call.func, &bx_call.args);
                     if let ExprKind::Ident(hier) = &func.kind {
-                        if hier.path.last().unwrap().name.name == "new" {
+                        if let Some(object) = (hier.path.last().unwrap().name.name == "new")
+                            .then(|| self.new_property(left, args))
+                            .flatten()
+                        {
+                            object
+                        } else if hier.path.last().unwrap().name.name == "new" {
                             let type_name = self.get_expr_type_name(left);
                             // Resolve a type-parameter-typed destination
                             // through the current instance's bindings to its

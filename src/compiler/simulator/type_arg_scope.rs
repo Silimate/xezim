@@ -420,13 +420,11 @@ impl Simulator {
     /// Whether `target = new`, where the declaration of `target` has the type
     /// `name`, builds an open object: the one that has or runs `target` is
     /// open, and the type names a parameter of the class that declares it.
-    pub(super) fn target_is_open(&self, mut target: &Expression, name: &str) -> bool {
+    pub(super) fn target_is_open(&self, target: &Expression, name: &str) -> bool {
         if !self.has_open_objects {
             return false;
         }
-        while let ExprKind::Index { expr, .. } = &target.kind {
-            target = expr;
-        }
+        let target = Self::collection_of(target);
         let member = Self::split_trailing_member(target);
         let owner = member.and_then(|(of, _)| self.eval_handle_expr(&of));
         let class = match owner.and_then(|h| self.heap.get(h)?.as_ref()) {
@@ -494,7 +492,7 @@ impl Simulator {
     }
 
     /// The names in the class type argument `arg`.
-    fn arg_names(arg: &Expression, out: &mut Vec<String>) {
+    pub(super) fn arg_names(arg: &Expression, out: &mut Vec<String>) {
         let arg = match &arg.kind {
             ExprKind::NamedArg(d) => d.expr.as_deref().unwrap_or(arg),
             _ => arg,

@@ -3262,7 +3262,7 @@ impl Simulator {
 
     /// Does `head` name a class (or a typedef of one) rather than a variable,
     /// as the head of `head::member`?
-    fn class_scope_head(&self, head: &str) -> bool {
+    pub(super) fn class_scope_head(&self, head: &str) -> bool {
         if self
             .local_stack
             .last()

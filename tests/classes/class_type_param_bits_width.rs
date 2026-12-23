@@ -1033,3 +1033,34 @@ fn class_type_param_bits_member_scope() {
         expected
     );
 }
+
+/// §23.9, §8.25: an element of a collection that a method declares (`q[0] = new`)
+/// has the arguments of that declaration, not those of the class property of
+/// that name.
+#[test]
+fn class_type_param_bits_local_elements() {
+    let expected = [
+        "T|ca 8 2",
+        "T|mm 8 2",
+        "T|ff 8 2",
+        "T|fa 8 2",
+        "T|fi 8 2",
+        "T|fs 8 2",
+        "T|st 8 2",
+        "T|bl 8 2",
+        "T|th 32 1 8 2",
+        "T|ob 32 3",
+        "T|ml 16 0",
+        "T|go 10 10 1023 11 10 2047",
+        "T|mf 9 4",
+        "T|ca 8 2",
+        "T|tm 9 4",
+        "T|sub 11 11 11 11",
+        "T|slf 8 2",
+        "T|sb 8 2",
+    ];
+    assert_eq!(
+        t_lines(include_str!("class_type_param_bits_local_elements.sv")),
+        expected
+    );
+}

@@ -101,20 +101,6 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   condition coverage, which counts each atomic condition's true and false
   outcomes; the waveform viewer lists the terms that never decided.
 
-**Performance**
-
-* An array query (`$size`, `$left`, `$right`, `$low`, `$high`,
-  `$increment`, `$dimensions`, `$unpacked_dimensions`) or `$bits` of a fixed
-  variable named through the hierarchy (`u.mem`, `top.u.mem`,
-  `gb[1].u.mem`, or an absolute path in a design of several tops) folds to
-  what its declaration gives, in its own instance's parameters, as one of a
-  local name does (§20.7, §20.6.2, §23.6). A process loop whose condition
-  asks one compiles; it ran in the interpreter, so a testbench loop that
-  clears a large memory through its hierarchical name took microseconds a
-  word. A dynamic array, queue, associative array or string, a dimension
-  given by a variable, and a path from a variable (a virtual interface, a
-  class handle, a struct) are still asked at every pass.
-
 **Usability**
 
 * A name that two wildcard-imported packages both declare, which §26.3
@@ -182,6 +168,19 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Performance**
 
+* An array query (`$size`, `$left`, `$right`, `$low`, `$high`,
+  `$increment`, `$dimensions`, `$unpacked_dimensions`) or `$bits` of a fixed
+  variable named through the hierarchy (`u.mem`, `top.u.mem`,
+  `gb[1].u.mem`, or an absolute path in a design of several tops) folds to
+  what its declaration gives, in its own instance's parameters, as one of a
+  local name does (§20.7, §20.6.2, §23.6); a variable declared in a generate
+  block is sized by the parameters of the scopes around the block too
+  (§27.5). A process loop whose condition asks one compiles; it ran in the
+  interpreter, so a testbench loop that clears a large memory through its
+  hierarchical name took microseconds a word. A dynamic array, queue,
+  associative array or string, a dimension given by a variable, and a path
+  from a variable (a virtual interface, a class handle, a struct) are still
+  asked at every pass.
 * A process waiting on a replication or a select of one (`posedge ck[0]`
   where the port is connected to `{8{clk}}`) is examined only when one of
   its operands is written, like a process waiting on any other expression of

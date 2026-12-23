@@ -192,7 +192,7 @@ impl Simulator {
                     eprintln!(
                         "Warning: the output terminal of primitive '{}' instance '{}' names no \
                          bit of its vector; the instance drives nothing",
-                        inst.udp_name, inst.inst_path
+                        def.name, inst.inst_path
                     );
                     pv_dropped += 1;
                     continue;

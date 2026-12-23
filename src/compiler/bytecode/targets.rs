@@ -2010,7 +2010,9 @@ impl<'a> BytecodeCompiler<'a> {
         let mut parts = Vec::with_capacity(3);
         if lo + fw < yw {
             let hi = self.alloc_reg();
-            self.emit(Insn::RangeSelectConst(hi, yreg, yw - 1, lo + fw));
+            self.emit(Insn::RangeSelectConst(RangeSelectConstData::boxed(
+                hi, yreg, yw - 1, lo + fw,
+            )));
             parts.push(hi);
         }
         let field = self.alloc_reg();
@@ -2018,7 +2020,9 @@ impl<'a> BytecodeCompiler<'a> {
         parts.push(field);
         if lo > 0 {
             let low = self.alloc_reg();
-            self.emit(Insn::RangeSelectConst(low, yreg, lo - 1, 0));
+            self.emit(Insn::RangeSelectConst(RangeSelectConstData::boxed(
+                low, yreg, lo - 1, 0,
+            )));
             parts.push(low);
         }
         if parts.len() == 1 {
@@ -2151,7 +2155,9 @@ impl<'a> BytecodeCompiler<'a> {
         // A field as wide as the rotated vector (a 1-bit local) is all of it.
         let placed = if w > fw {
             let upper = self.alloc_reg();
-            self.emit(Insn::RangeSelectConst(upper, shifted, w - 1, fw));
+            self.emit(Insn::RangeSelectConst(RangeSelectConstData::boxed(
+                upper, shifted, w - 1, fw,
+            )));
             let placed = self.alloc_reg();
             self.emit(Insn::Concat(placed, Box::new(vec![upper, field])));
             placed
@@ -2164,12 +2170,12 @@ impl<'a> BytecodeCompiler<'a> {
         let back = self.alloc_reg();
         self.emit(Insn::Shl(back, twice2, pos));
         let out = self.alloc_reg();
-        self.emit(Insn::RangeSelectConst(
+        self.emit(Insn::RangeSelectConst(RangeSelectConstData::boxed(
             out,
             back,
             w + pad_lo + yw - 1,
             w + pad_lo,
-        ));
+        )));
         out
     }
 

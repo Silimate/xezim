@@ -378,7 +378,10 @@ impl<'a> BytecodeCompiler<'a> {
             use crate::ast::expr::{NumberLiteral, UnaryOp};
             match &x.kind {
                 ExprKind::Paren(i) => own_width(i, w),
-                ExprKind::Number(NumberLiteral::Integer { size, .. }) => size.unwrap_or(32),
+                ExprKind::Number(n) => match **n {
+                    NumberLiteral::Integer { size, .. } => size.unwrap_or(32),
+                    _ => 0,
+                },
                 ExprKind::Ident(h) => w(h),
                 ExprKind::Unary {
                     op: UnaryOp::Minus | UnaryOp::Plus | UnaryOp::BitNot,
@@ -406,7 +409,7 @@ impl<'a> BytecodeCompiler<'a> {
                     else_expr,
                     ..
                 } => own_width(then_expr, w).max(own_width(else_expr, w)),
-                ExprKind::SystemCall { name, .. } if name == "$clog2" => 32,
+                ExprKind::SystemCall(c) if c.name == "$clog2" => 32,
                 _ => 0,
             }
         }
@@ -444,9 +447,7 @@ impl<'a> BytecodeCompiler<'a> {
                             | BinaryOp::ArithShiftRight
                     ) || own_width(x, w) >= 32
                 }
-                ExprKind::SystemCall { name, .. } => {
-                    !matches!(name.as_str(), "$signed" | "$unsigned")
-                }
+                ExprKind::SystemCall(c) => !matches!(c.name.as_str(), "$signed" | "$unsigned"),
                 _ => true,
             }
         }
@@ -585,13 +586,13 @@ impl<'a> BytecodeCompiler<'a> {
         let span = fd.span;
         let lit = |v: i64| {
             Expression::new(
-                ExprKind::Number(crate::ast::expr::NumberLiteral::Integer {
+                ExprKind::Number(Box::new(crate::ast::expr::NumberLiteral::Integer {
                     size: None,
                     signed: true,
                     base: crate::ast::expr::NumberBase::Decimal,
                     value: v.to_string(),
                     cached_val: crate::ast::cache::LiteralCache::new(None),
-                }),
+                })),
                 span,
             )
         };
@@ -644,9 +645,9 @@ impl<'a> BytecodeCompiler<'a> {
             // every one of them.
             for_each_sub_expr(e, &mut |x| match &x.kind {
                 ExprKind::Ident(h) if names_one(h) => named += 1,
-                ExprKind::SystemCall { name, .. }
+                ExprKind::SystemCall(c)
                     if matches!(
-                        name.as_str(),
+                        c.name.as_str(),
                         "$left" | "$right" | "$low" | "$high" | "$increment" | "$dimensions"
                     ) =>
                 {
@@ -675,12 +676,13 @@ impl<'a> BytecodeCompiler<'a> {
                     },
                     None => ok &= !wraps_one(&**expr),
                 },
-                ExprKind::RangeSelect {
-                    expr,
-                    kind,
-                    left,
-                    right,
-                } => {
+                ExprKind::RangeSelect(select) => {
+                    let crate::ast::expr::RangeSelectData {
+                        expr,
+                        kind,
+                        left,
+                        right,
+                    } = &mut **select;
                     let Some(r) = var_of(&**expr) else {
                         ok &= !wraps_one(&**expr);
                         return;
@@ -772,13 +774,13 @@ impl<'a> BytecodeCompiler<'a> {
         {
             let lit = |v: u64, e: &Expression| {
                 Expression::new(
-                    ExprKind::Number(crate::ast::expr::NumberLiteral::Integer {
+                    ExprKind::Number(Box::new(crate::ast::expr::NumberLiteral::Integer {
                         size: None,
                         signed: true,
                         base: crate::ast::expr::NumberBase::Decimal,
                         value: v.to_string(),
                         cached_val: crate::ast::cache::LiteralCache::new(None),
-                    }),
+                    })),
                     e.span,
                 )
             };

@@ -5504,6 +5504,7 @@ impl Simulator {
             collapsed_port_children: HashSet::default(),
             port_net_peers: None,
             port_variable_nets: None,
+            partial_force_refreshing: HashSet::default(),
             port_shadow_none: false,
             port_formal_two_state,
             collapse_settled: None,

@@ -67,6 +67,8 @@ mod bind_upward_refs;
 mod blocking_task_call;
 #[path = "misc/broken_pipe_exit_status.rs"]
 mod broken_pipe_exit_status;
+#[path = "misc/buf_collapse_override_census.rs"]
+mod buf_collapse_override_census;
 #[path = "misc/c910_create_en_cont_assign.rs"]
 mod c910_create_en_cont_assign;
 #[path = "misc/c910_create_en_full_path.rs"]
@@ -287,6 +289,8 @@ mod parameter_value_references;
 mod parser_gaps2;
 #[path = "misc/parser_stmt_gaps.rs"]
 mod parser_stmt_gaps;
+#[path = "misc/part_force_on_variable_storage.rs"]
+mod part_force_on_variable_storage;
 #[path = "misc/part_select_constant_bounds.rs"]
 mod part_select_constant_bounds;
 #[path = "misc/part_select_negative_bound_compiled.rs"]
@@ -803,6 +807,8 @@ mod relax_untyped_output_port;
 mod relax_wildcard_import_conflict;
 #[path = "misc/release_lock.rs"]
 mod release_lock;
+#[path = "misc/release_member_of_packed_element.rs"]
+mod release_member_of_packed_element;
 #[path = "misc/lifetime_virtual_interface.rs"]
 mod lifetime_virtual_interface;
 

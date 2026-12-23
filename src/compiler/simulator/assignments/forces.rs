@@ -1232,6 +1232,22 @@ impl Simulator {
             )
     }
 
+    /// §6.5: whether the net `name` a force names reaches a variable's
+    /// storage: another pass aliased the net onto the variable (the buffer
+    /// pass folds `assign i.u.d = i.s` into `i.s`), so `id` is the
+    /// variable's. A part force of it then holds against the variable's
+    /// stores, and the variable's procedural writers are not the net's
+    /// drivers: a refresh that ran one would store into the forced id.
+    fn net_on_variable_storage(&self, id: usize, name: Option<&str>) -> bool {
+        let Some(name) = name else {
+            return false;
+        };
+        self.force_net_like(name)
+            && self
+                .name_opt(id)
+                .is_some_and(|n| n != name && !n.contains('[') && !self.force_net_like(n))
+    }
+
     /// §23.3.3: whether `id` is the storage a collapsed port connection
     /// shares between a net and a variable (`leaf u(.d(v))` for a variable
     /// `v` and an input port `d`, see `force_net_like`) that no continuous
@@ -1783,6 +1799,10 @@ impl Simulator {
                     self.member_chain_base(expr, base_name)
                 }
             }
+            // §7.4.5: an element of a packed array member (`v.m[1]` of
+            // `v.m[1].nx`) lies inside the storage; the storage is a prefix
+            // of the array member.
+            ExprKind::Index { expr, .. } => self.member_chain_base(expr, base_name),
             ExprKind::Ident(h) => {
                 for k in (1..h.path.len()).rev() {
                     // Fresh caches: a cloned name cache would keep the
@@ -1854,13 +1874,15 @@ impl Simulator {
             && self.port_net_over_variable(id))
         .then(|| self.signal_table[id].clone());
         self.port_shadow_none &= stored.is_none();
+        let net = target.as_ref().map(|(n, _)| n.as_str());
+        let variable = variable || stored.is_some() || self.net_on_variable_storage(id, net);
         let pf = self
             .partial_forces
             .entry(id)
             .or_insert_with(|| PartialForce {
                 bits: vec![None; w],
                 pieces: Vec::new(),
-                variable: variable || stored.is_some(),
+                variable,
                 stored,
                 values: Vec::new(),
             });
@@ -1914,7 +1936,9 @@ impl Simulator {
             PartialForce {
                 bits: (0..w).map(|k| Some((0, first + k))).collect(),
                 pieces: vec![piece],
-                variable: variable || stored.is_some(),
+                variable: variable
+                    || stored.is_some()
+                    || self.net_on_variable_storage(id, target.as_ref().map(|(n, _)| n.as_str())),
                 stored,
                 values: vec![Some(value)],
             },
@@ -2247,6 +2271,19 @@ impl Simulator {
         base: &Expression,
         inputs: bool,
     ) {
+        // A driver the refresh runs settles, and the settle refreshes the
+        // forces whose inputs changed: when the driver writes `id` itself
+        // (a procedural writer of a variable taken for a net's driver), that
+        // would recompute the same force again, without end. The outer
+        // refresh pins the forced bits over what the driver wrote.
+        if !self.partial_force_refreshing.insert(id) {
+            return;
+        }
+        self.refresh_partial_force_once(id, base, inputs);
+        self.partial_force_refreshing.remove(&id);
+    }
+
+    fn refresh_partial_force_once(&mut self, id: usize, base: &Expression, inputs: bool) {
         let Some(pf) = self.partial_forces.get(&id) else {
             return;
         };

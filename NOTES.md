@@ -10,6 +10,27 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* A `release` of a member of an element of a packed array member
+  (`release v.m[1].nx`, with `v.m` an array of packed structs) gives the
+  member's bits back to the variable's continuous assignment again
+  (§10.6.2, §7.4.5). The force and the release looked for the variable
+  among the member chain's prefixes and stopped at the element, so the
+  forced value stayed until the driver changed.
+* A `force` of an input port no longer reaches the variable connected to it
+  when the force stands in an `initial` block of an instance below the top,
+  a program block, or the action block of an assertion or `wait_order`
+  (§10.6.2, §23.3.3.2, aionhw/xezim#2485). The buffer pass, which folds a
+  port's copy of its variable into the variable, missed those override
+  targets and folded the copy, so the force held the variable and every
+  other reader of it.
+* A part force of an input port that another pass folded into its variable
+  no longer overflows the stack when a process stores to the variable
+  (§10.6.2). The force took the variable's procedural writers for the
+  port's drivers, and its refresh ran them, which settled back into the
+  same refresh.
+* Sized and based literals work as the bounds of a part-select of a formal or
+  a block variable (`d[4'd7:4'd4]`). They ended the run with an internal
+  error (§11.5.1, §5.7.1).
 * A bare immediate assertion in a compiled block counts in its instance's
   `assertion_instances` entry again (§16.14.3). Upstream's `AssertImm`
   lowering tallied only the summed `assertions` entry.

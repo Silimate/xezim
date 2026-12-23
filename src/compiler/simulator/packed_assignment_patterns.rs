@@ -1099,19 +1099,27 @@ impl Simulator {
         {
             return None;
         }
-        let name = self
+        let mut name = self
             .frame_bound_bare_name(h)
             .map(str::to_owned)
             .unwrap_or_else(|| self.resolve_hier_name(h).into_owned());
+        // An element named by its flattened name (`pk[1]`, a constant
+        // select elaboration folds into the name) has its array's type.
+        let dt = loop {
+            if let Some(dt) = packed_assignment_pattern_plan::declared_type(
+                &name,
+                &self.module.var_decl_types,
+                Some(&self.module.port_aliases),
+            ) {
+                break dt.clone();
+            }
+            let open = name.strip_suffix(']')?.rfind('[')?;
+            name.truncate(open);
+            index_count += 1;
+        };
         if self.is_associative_array(&name) {
             return None;
         }
-        let dt = packed_assignment_pattern_plan::declared_type(
-            &name,
-            &self.module.var_decl_types,
-            Some(&self.module.port_aliases),
-        )?
-        .clone();
         let unpacked = if let Some((dims, _)) = self.array_nd_opt(&name) {
             dims.len()
         } else if self.has_array_2d(&name) {

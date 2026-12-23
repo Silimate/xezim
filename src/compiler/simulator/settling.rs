@@ -1450,13 +1450,29 @@ impl Simulator {
         true
     }
 
-    /// §7.4, §7.2.1: the storage cell that `e` names: a whole signal, an
-    /// element of an unpacked array (`n[1]`, `m[1][0]`, `i.m[1]`), or a
-    /// member of an unpacked structure; None for anything else, a real, or
-    /// an element kept in the packed arena. The selects of `e` are constant.
+    /// §7.4, §7.2.1, §23.3.2: the storage cell that `e` names: a whole
+    /// signal, an element of an unpacked array (`n[1]`, `m[1][0]`, `i.m[1]`,
+    /// `b[1].m[0]` through an array of instances, `g[1].m[0]` in a generate
+    /// block), or a member of an unpacked structure; None for anything
+    /// else, a real, or an element kept in the packed arena. The selects of
+    /// `e` are constant. A path is resolved as a whole: a signal that only
+    /// shares its last name is not the one it names.
     fn delayed_target_cell(&mut self, e: &Expression) -> Option<usize> {
+        // An array member of an element of an array of instances is stored
+        // under one name (`inst_array_member_canon`).
+        if let Some(folded) = self.inst_array_member_canon(e) {
+            return self.delayed_target_cell(&folded);
+        }
+        // The selects of a path's last name select an element of it.
+        if let Some(elem) = Self::path_selects_as_indices(e) {
+            return self.delayed_target_cell(&elem);
+        }
         let id = match &e.kind {
-            ExprKind::Ident(_) => self.get_lhs_signal_id(e)?,
+            ExprKind::Ident(h) if h.path.len() == 1 => self.get_lhs_signal_id(e)?,
+            ExprKind::Ident(h) => {
+                let name = self.resolve_hier_name(h).into_owned();
+                self.resolve_signal_id(&name)?
+            }
             ExprKind::Index { .. } => {
                 let mut idx = Vec::new();
                 let mut cur = e;
@@ -1471,7 +1487,7 @@ impl Simulator {
                 let ExprKind::Ident(h) = &cur.kind else {
                     return None;
                 };
-                if !h.path.iter().all(|s| s.selects.is_empty()) {
+                if h.path.last().is_some_and(|s| !s.selects.is_empty()) {
                     return None;
                 }
                 idx.reverse();
@@ -1487,6 +1503,74 @@ impl Simulator {
         (!is_packed_id(id) && !self.signal_real.get(id).copied().unwrap_or(true)).then_some(id)
     }
 
+    /// A path whose last name carries selects (`n[1]`, `b.m[0][1]`) as
+    /// those selects, as indices, of the path without them; None for any
+    /// other expression.
+    fn path_selects_as_indices(e: &Expression) -> Option<Expression> {
+        let ExprKind::Ident(h) = &e.kind else {
+            return None;
+        };
+        if h.root.is_some() || h.path.last()?.selects.is_empty() {
+            return None;
+        }
+        let mut path = h.path.clone();
+        let sels = std::mem::take(&mut path.last_mut()?.selects);
+        let mut elem = Self::delayed_path_ident(h, path, e.span);
+        for sel in sels {
+            elem = Expression::new(
+                ExprKind::Index {
+                    expr: Box::new(elem),
+                    index: Box::new(sel),
+                },
+                e.span,
+            );
+        }
+        Some(elem)
+    }
+
+    /// The path `path` of identifier `h`, as an expression of its own.
+    fn delayed_path_ident(
+        h: &crate::ast::expr::HierarchicalIdentifier,
+        path: Vec<crate::ast::expr::HierPathSegment>,
+        span: crate::ast::Span,
+    ) -> Expression {
+        Expression::new(
+            ExprKind::Ident(Box::new(crate::ast::expr::HierarchicalIdentifier {
+                root: None,
+                module_scoped: h.module_scoped,
+                path,
+                span: h.span,
+                cached_signal_id: crate::ast::cache::SignalCache::new(None),
+                cached_resolved_name: crate::ast::cache::NameCache::new(),
+                bound: crate::ast::binding::Bound::UNSET,
+            })),
+            span,
+        )
+    }
+
+    /// The target `e` is part of, one select or member less: the operand
+    /// of a select or member access, or a path without its last select or
+    /// last name (`b[1].s[0].l` is part of `b[1].s[0]`, that of `b[1].s`).
+    fn delayed_target_parent(e: &Expression) -> Option<Expression> {
+        match &e.kind {
+            ExprKind::Index { expr, .. } => Some((**expr).clone()),
+            ExprKind::RangeSelect(sel) => Some((*sel.expr).clone()),
+            ExprKind::MemberAccess(m) => Some((*m.expr).clone()),
+            ExprKind::Ident(h) if h.root.is_none() => {
+                let mut path = h.path.clone();
+                let last = path.last_mut()?;
+                if last.selects.pop().is_none() {
+                    if path.len() < 2 {
+                        return None;
+                    }
+                    path.pop();
+                }
+                Some(Self::delayed_path_ident(h, path, e.span))
+            }
+            _ => None,
+        }
+    }
+
     /// Where the bits of target `lhs` lie in the cell that holds it: the
     /// target's width and its runs of bits as (cell, lowest bit, width,
     /// offset in the value). The cell is the longest prefix of the target
@@ -1499,18 +1583,13 @@ impl Simulator {
     /// A bit read from elsewhere reads the same in every plane, so all zeros
     /// or all ones, and the planes are one more than needed so that neither
     /// numbers a bit; it is left out. No runs: the target selects no bit
-    /// of the cell (an out-of-range select).
+    /// of the cell (an out-of-range select). None: no cell holds it.
     fn delayed_cell_bits(&mut self, lhs: &Expression) -> Option<(u32, Vec<(usize, u32, u32, u32)>)> {
-        let mut cur = lhs;
+        let mut next = Some(lhs.clone());
         let mut found = None;
-        loop {
-            cur = match &cur.kind {
-                ExprKind::Index { expr, .. } => expr,
-                ExprKind::RangeSelect(sel) => &sel.expr,
-                ExprKind::MemberAccess(m) => &m.expr,
-                _ => return found.map(|w| (w, Vec::new())),
-            };
-            let Some(cell) = self.delayed_target_cell(cur) else {
+        while let Some(part) = next.take() {
+            next = Self::delayed_target_parent(&part);
+            let Some(cell) = self.delayed_target_cell(&part) else {
                 continue;
             };
             let cell_w = self.signal_widths[cell] as usize;
@@ -1561,6 +1640,7 @@ impl Simulator {
             }
             found = Some(width as u32);
         }
+        found.map(|w| (w, Vec::new()))
     }
 
     /// Whether a select of delayed target `e`, whose selects are constant,

@@ -831,10 +831,9 @@ impl Simulator {
         }
         let (cd, member) = self.static_array_store_class(key)?;
         let (signed, two_state) = self.static_array_integral_elem(cd, member)?;
-        if self.static_elem_is_open(key) {
-            return Some(val.clone());
-        }
         let w = self.widths.get(elem).copied().filter(|&w| w > 0)?;
+        let is_open = !val.is_fill && self.static_elem_is_open(key);
+        let w = if is_open { val.width } else { w };
         let mut fitted = if val.is_real {
             Self::real_to_int(val.to_f64(), w)
         } else if val.width != w || val.is_fill {

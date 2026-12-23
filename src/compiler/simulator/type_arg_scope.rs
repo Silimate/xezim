@@ -163,13 +163,47 @@ impl Simulator {
         }
     }
 
+    /// §6.18, §8.13: the class and arguments of `extends t`, where a class
+    /// around `sub` declares `typedef inner #(4) t;`.
+    fn extends_alias(
+        &self,
+        sub: &super::elaborate::ElaboratedClass,
+    ) -> Option<(String, Vec<Expression>)> {
+        let classes = &self.module.classes;
+        let mut name = sub.extends.as_ref()?;
+        let mut around = classes.get(sub.enclosing.as_ref()?)?;
+        for _ in 0..64 {
+            let Some(target) = around.typedef_targets.get(name) else {
+                around = classes.get(around.enclosing.as_ref()?)?;
+                continue;
+            };
+            let DataType::TypeReference {
+                name: to,
+                type_args,
+                ..
+            } = target
+            else {
+                return None;
+            };
+            if to.has_scope() {
+                return None;
+            }
+            name = &to.name.name;
+            if classes.contains_key(name) {
+                return Some((name.clone(), type_args.clone()));
+            }
+        }
+        None
+    }
+
     /// §8.13, §8.23: `class sub extends inner #(3)`, both nested in one class
     /// with parameters: `inner` has those before its own, and `sub` passes
     /// the ones it has on.
     fn pass_outer_params_on(&mut self) {
         let classes = &self.module.classes;
         let outer = |sub: &super::elaborate::ElaboratedClass| {
-            let base = classes.get(sub.extends.as_deref()?)?;
+            let alias = self.extends_alias(sub);
+            let base = classes.get(alias.as_ref().map_or(sub.extends.as_deref()?, |(b, _)| b))?;
             let outer = &classes.get(base.enclosing.as_deref()?)?.param_order;
             let mut around = sub.enclosing.as_ref();
             while around.is_some() && around != base.enclosing.as_ref() {
@@ -178,16 +212,25 @@ impl Simulator {
             let passed = !outer.is_empty()
                 && base.param_order.starts_with(outer)
                 && sub.param_order.starts_with(outer);
-            (around.is_some() && passed).then(|| outer.clone())
+            (around.is_some() && passed).then(|| (outer.clone(), alias))
         };
         let found = classes
             .iter()
             .filter_map(|(n, sub)| Some((n.clone(), outer(sub)?)));
-        for (name, outer) in found.collect::<Vec<_>>() {
+        for (name, (outer, alias)) in found.collect::<Vec<_>>() {
+            let texts = alias.iter().flat_map(|(_, args)| args);
+            let texts = texts.map(|a| self.expr_to_spec_fragment(a).unwrap_or_default());
+            let texts: Vec<String> = texts.collect();
             let Some(sub) = self.module.classes.get_mut(&name) else {
                 continue;
             };
             let sub = std::sync::Arc::make_mut(sub);
+            if let Some((base, args)) = alias {
+                sub.extends = Some(base);
+                sub.extends_type_args = texts;
+                sub.extends_param_values = args.iter().cloned().map(ParamValue::Expr).collect();
+                sub.extends_args = args;
+            }
             let named = (sub.extends_type_args.iter()).any(|a| Self::named_spec_arg(a).is_some());
             let arg = |p: &String| {
                 let value = Self::flat_name_ident(p.clone(), crate::ast::Span::dummy());

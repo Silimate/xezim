@@ -1117,7 +1117,11 @@ fn class_type_param_bits_nested_class() {
 
 /// `t_lines` with every method interpreted.
 fn interpreted_t_lines(src: &str) -> Vec<String> {
-    let name = format!("xezim_class_type_param_bits_{}.sv", std::process::id());
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    // Tests run at the same time in one process.
+    let run = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let pid = std::process::id();
+    let name = format!("xezim_class_type_param_bits_{pid}_{run}.sv");
     let path = std::env::temp_dir().join(name);
     std::fs::write(&path, src).unwrap();
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_xezim"))

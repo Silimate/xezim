@@ -1703,3 +1703,27 @@ fn class_type_param_bits_hidden_in_module() {
     assert_eq!(t_lines(src), expected);
     assert_eq!(interpreted_t_lines(src), expected);
 }
+
+/// §8.10, §23.9: a method of a class of a module, a static one too, uses the
+/// variables of its own instance and not the caller's. The values are those of
+/// Verilator 5.046, for which the variable needs a name that no class has.
+#[test]
+fn class_type_param_bits_module_static() {
+    let expected = [
+        "T|static 40 1000 104",
+        "T|written 1 2 3",
+        "T|own 1: 40 1000 104",
+        "T|items 1 2 3",
+        "T|own 2: 40 1000 104",
+        "T|items 2 3 4",
+        "T|own 3: 40 1000 104",
+        "T|items 3 4 5",
+        "T|own 4: 40 1000 104",
+        "T|items 4 5 6",
+        "T|own 5: 40 1000 104",
+        "T|items 5 6 7",
+    ];
+    let src = include_str!("class_type_param_bits_module_static.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+}

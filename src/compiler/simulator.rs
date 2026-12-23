@@ -1431,6 +1431,10 @@ pub struct Simulator {
     /// (`port_net_over_variable`).
     #[serde(skip)]
     port_variable_nets: Option<HashSet<usize>>,
+    /// The ids whose part force `refresh_partial_force` is recomputing: a
+    /// driver it runs can settle back into the refresh of the same id.
+    #[serde(skip)]
+    partial_force_refreshing: HashSet<usize>,
     /// Set once no part force keeps the value of a port net's variable
     /// (`PartialForce::stored`, §23.3.3), so `store_into_port_forced`
     /// returns at once; cleared when one is made.

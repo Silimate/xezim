@@ -10,6 +10,11 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* A part force of an input port that another pass folded into its variable
+  no longer overflows the stack when a process stores to the variable
+  (§10.6.2). The force took the variable's procedural writers for the
+  port's drivers, and its refresh ran them, which settled back into the
+  same refresh.
 * A bare immediate assertion in a compiled block counts in its instance's
   `assertion_instances` entry again (§16.14.3). Upstream's `AssertImm`
   lowering tallied only the summed `assertions` entry.

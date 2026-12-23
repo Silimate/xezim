@@ -48,6 +48,20 @@ void cbon(const char *name) {
 }
 
 int cbn(int reason) { return counts[reason & 7]; }
+
+/* Releases `name` and gives its value read in the same call. */
+int vrr(const char *name) {
+    vpiHandle h = vpi_handle_by_name((PLI_BYTE8 *)name, NULL);
+    if (!h) {
+        vpi_printf("VPI FAIL: missing %s\n", name);
+        return -1;
+    }
+    s_vpi_value v = { .format = vpiIntVal };
+    vpi_put_value(h, &v, NULL, vpiReleaseFlag);
+    vpi_get_value(h, &v);
+    vpi_free_object(h);
+    return v.value.integer;
+}
 "#;
 
 const PART_THEN_C: &str = r#"
@@ -647,6 +661,57 @@ module top;
 endmodule
 "#;
 
+/// Releases, by `uvm_hdl_release_and_read` and from C, of a name of a
+/// port-joined net when only another name of it holds the force: an output
+/// port's net, through one and two levels of ports, and the force on the
+/// outer name with the release of the inner one.
+const REL_PEER: &str = r#"
+module cn(input logic [7:0] d, output wire [7:0] o);
+  assign o = d;
+endmodule
+module cw(input logic [7:0] d, output wire [7:0] o);
+  cn u(d, o);
+endmodule
+module top;
+  import "DPI-C" context function int uvm_hdl_release_and_read(string path, inout logic [1023:0] value);
+  import "DPI-C" context function int uvm_hdl_read(string path, output logic [1023:0] value);
+  import "DPI-C" context function int vrr(input string n);
+  logic [7:0] d = 8'h11;
+  wire [7:0] x, p;
+  logic [1023:0] r, q1, q2;
+  int ok, c, nx = 0, np = 0;
+  cn v(d, x);
+  cw m(d, p);
+  always @(x) nx++;
+  always @(p) np++;
+  initial begin
+    #1 force v.o = 8'hff;
+    #1 nx = 0; r = 0; ok = uvm_hdl_release_and_read("top.x", r); ok = uvm_hdl_read("top.v.o", q1);
+    $display("T| uvm x r=%h v.o=%h x=%h", r[7:0], q1[7:0], x);
+    #1 $display("T| later x=%h nx=%0d", x, nx);
+    force m.u.o = 8'hff;
+    #1 np = 0; r = 0; ok = uvm_hdl_release_and_read("top.p", r);
+    ok = uvm_hdl_read("top.m.o", q1); ok = uvm_hdl_read("top.m.u.o", q2);
+    $display("T| uvm p r=%h m.o=%h m.u.o=%h p=%h", r[7:0], q1[7:0], q2[7:0], p);
+    #1 $display("T| later p=%h np=%0d", p, np);
+    force p = 8'hee;
+    #1 np = 0; r = 0; ok = uvm_hdl_release_and_read("top.m.u.o", r);
+    ok = uvm_hdl_read("top.p", q1); ok = uvm_hdl_read("top.m.o", q2);
+    $display("T| uvm up r=%h p=%h m.o=%h", r[7:0], q1[7:0], q2[7:0]);
+    #1 $display("T| later p=%h np=%0d", p, np);
+    force v.o = 8'hff;
+    #1 nx = 0; c = vrr("top.x");
+    $display("T| vpi x c=%h x=%h v.o=%h", c[7:0], x, v.o);
+    #1 $display("T| later x=%h nx=%0d", x, nx);
+    force m.u.o = 8'hff;
+    #1 np = 0; c = vrr("top.p");
+    $display("T| vpi p c=%h p=%h m.o=%h m.u.o=%h", c[7:0], p, m.o, m.u.o);
+    #1 $display("T| later p=%h np=%0d", p, np);
+    $finish;
+  end
+endmodule
+"#;
+
 fn scratch(tag: &str) -> PathBuf {
     let made = Command::new("mktemp")
         .arg("-d")
@@ -997,6 +1062,29 @@ fn a_release_by_uvm_gives_the_driven_value_at_once() {
         "T| later un=zz o=zz",
     ];
     check("rel-read", REL_READ, &expected);
+}
+
+/// §10.6.2, §23.3.3.7: the release of a port-joined net under one name,
+/// by `uvm_hdl_release_and_read` or from C (§38.34), when another name
+/// holds the force, gives every name the driven value at once: the value
+/// read back, `uvm_hdl_read` and the design's reads of the other names, in
+/// either direction and through two levels of ports. Each release is one
+/// change of each name.
+#[test]
+fn a_release_of_one_name_of_a_port_net_gives_every_name_the_driven_value() {
+    let expected = [
+        "T| uvm x r=11 v.o=11 x=11",
+        "T| later x=11 nx=1",
+        "T| uvm p r=11 m.o=11 m.u.o=11 p=11",
+        "T| later p=11 np=1",
+        "T| uvm up r=11 p=11 m.o=11",
+        "T| later p=11 np=1",
+        "T| vpi x c=11 x=11 v.o=11",
+        "T| later x=11 nx=1",
+        "T| vpi p c=11 p=11 m.o=11 m.u.o=11",
+        "T| later p=11 np=1",
+    ];
+    check("rel-peer", REL_PEER, &expected);
 }
 
 /// Runs `sv` uninterrupted, then saved at 15 ns and restored, and checks

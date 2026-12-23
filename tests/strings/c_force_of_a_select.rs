@@ -490,6 +490,55 @@ module top;
 endmodule
 "#;
 
+/// Forces of a bit and of a range, by `force` and from C, and releases of
+/// part of a net a whole force holds, made while the processes settle by
+/// `always_comb` blocks and by a function a continuous assignment calls,
+/// after a store to the drivers' operand in the same time step; on nets an
+/// assignment, an adder, gates and a packed struct drive. Then forces in
+/// blocks that read the net they force. The blocks count their runs.
+const FOLLOW: &str = r#"
+module top;
+  import "DPI-C" context function void vf(input string n, input int v);
+  import "DPI-C" context function void vr(input string n);
+  typedef struct packed { logic [3:0] a, b; } st;
+  logic [7:0] d = 8'h08, e = 8'h01;
+  logic go = 0, g2 = 0;
+  wire [7:0] w = d, x = d, y = d, ad = d + e, cw = d, cx = d, fw = d, fy = d, fc = d;
+  wire [7:0] gb, r = w, sw = d, sv = d;
+  wire st s = d;
+  buf b[7:0] (gb, d);
+  int nw = 0, nx = 0, ny = 0, nc = 0, ns = 0, nv = 0;
+  always_comb if (go) begin force w[5] = 1; force ad[5] = 1; force gb[5] = 1; force s.b[1] = 1; nw++; end
+  always_comb if (go) begin force x[6:5] = 2'b11; nx++; end
+  always_comb if (go) begin release y[7:4]; ny++; end
+  always_comb if (go) begin vf("top.cw[5]", 1); vr("top.cx[0]"); nc++; end
+  function automatic logic f(input logic g);
+    if (g) begin force fw[5] = 1; release fy[7:4]; vf("top.fc[5]", 1); end
+    return g;
+  endfunction
+  wire q = f(g2);
+  always_comb if (sw[0]) begin force sw[5] = 1; ns++; end
+  always_comb begin force sv[5] = ~sv[4]; nv++; end
+  task show(string t);
+    $display("T| %s w=%h x=%h y=%h ad=%h gb=%h s=%h r=%h cw=%h cx=%h fw=%h fy=%h fc=%h", t, w, x, y, ad, gb,
+             s, r, cw, cx, fw, fy, fc);
+    $display("T| %s sw=%h sv=%h runs %0d %0d %0d %0d %0d %0d", t, sw, sv, nw, nx, ny, nc, ns, nv);
+  endtask
+  initial begin
+    force y = 8'hff; force fy = 8'hff; force cx = 8'hff;
+    #1 d = 8'h09; go = 1; g2 = 1;
+    #1 show("forced");
+    d = 8'hc2;
+    #1 show("d=c2");
+    d = 8'h15;
+    #1 show("d=15");
+    e = 8'h03;
+    #1 show("e=03");
+    $finish;
+  end
+endmodule
+"#;
+
 fn scratch(tag: &str) -> PathBuf {
     let made = Command::new("mktemp")
         .arg("-d")
@@ -552,6 +601,7 @@ fn run(tag: &str, sv: &str, lib_flag: &str, sticky: &str) -> Vec<String> {
     std::fs::remove_dir_all(&dir).unwrap();
     assert!(out.status.success(), "{text}");
     assert!(!text.contains("VPI FAIL:"), "{text}");
+    assert!(!text.contains("settle limit hit"), "{text}");
     text.lines()
         .filter(|l| l.starts_with("T| "))
         .map(str::to_string)
@@ -753,4 +803,24 @@ fn a_release_of_a_bit_in_a_clocked_block_gives_the_bit_back_in_that_step() {
          pa=00001001",
     ];
     check("clocked", CLOCKED, &expected);
+}
+
+/// §10.6.2: a part force or a part release made while the processes settle
+/// leaves the other bits to the drivers: they take each new value of the
+/// drivers' operands, the one stored in the same time step before the force
+/// included, from C too (§38.34). A block that forces runs once for each
+/// change of what it reads, also one that reads the net it forces.
+#[test]
+fn a_part_force_or_release_in_a_settle_leaves_the_other_bits_to_the_drivers() {
+    let expected = [
+        "T| forced w=29 x=69 y=0f ad=2a gb=29 s=0b r=29 cw=29 cx=ff fw=29 fy=0f fc=29",
+        "T| forced sw=29 sv=29 runs 1 1 1 1 2 4",
+        "T| d=c2 w=e2 x=e2 y=cf ad=e3 gb=e2 s=c2 r=e2 cw=e2 cx=fe fw=e2 fy=cf fc=e2",
+        "T| d=c2 sw=e2 sv=e2 runs 1 1 1 1 2 5",
+        "T| d=15 w=35 x=75 y=1f ad=36 gb=35 s=17 r=35 cw=35 cx=ff fw=35 fy=1f fc=35",
+        "T| d=15 sw=35 sv=15 runs 1 1 1 1 3 6",
+        "T| e=03 w=35 x=75 y=1f ad=38 gb=35 s=17 r=35 cw=35 cx=ff fw=35 fy=1f fc=35",
+        "T| e=03 sw=35 sv=15 runs 1 1 1 1 3 6",
+    ];
+    check("follow", FOLLOW, &expected);
 }

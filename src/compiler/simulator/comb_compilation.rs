@@ -2779,7 +2779,7 @@ impl Simulator {
             }
             reads.clear();
             writes.clear();
-            let frame_local_reads = Self::with_frame_local_reads(|| {
+            let mut frame_local_reads = Self::with_frame_local_reads(|| {
                 Self::collect_expr_reads(&ca.rhs, &self.module, &mut reads)
             });
             Self::collect_lhs_writes(&ca.lhs, &self.module, &mut writes);
@@ -2840,6 +2840,20 @@ impl Simulator {
                 self.infer_contassign_scope_hint(&ca.lhs, &ca.rhs)
                     .or_else(|| self.infer_scope_from_rw_sets(&writes, &reads))
             };
+            // §11.5.1: `{p15, ..., p0}[j]` (a port read through its
+            // substituted connection) reads only `pj`. The scope stays the
+            // one the source expression chose; the reads are the result's.
+            // Coverage keeps the source expression.
+            if self.code_cov.is_none()
+                && self.fold_concat_selects(&mut ca.rhs, scope_hint.as_deref())
+            {
+                reads.clear();
+                frame_local_reads = Self::with_frame_local_reads(|| {
+                    Self::collect_expr_reads(&ca.rhs, &self.module, &mut reads)
+                });
+                rooted_reads.clear();
+                Self::collect_rooted_ident_names(&ca.rhs, &mut rooted_reads);
+            }
             // Detect identity assigns: assign dst = src (simple signal-to-signal copy)
             let direct_copy = if let Some((dst_id, src_id)) = ident_copy_ids.filter(|_| !zero_delay) {
                 let width = self.signal_widths[dst_id];

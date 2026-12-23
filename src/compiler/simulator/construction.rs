@@ -3106,6 +3106,127 @@ impl Simulator {
             .or_else(|| self.var_type_args.get(var).cloned())
     }
 
+    /// §23.6, §27.6: the target `lvalue` of a `new` that enters a scope
+    /// through a select (`h[2].c`, `h[2].q[0]`), with the declaration it
+    /// reaches as one stored name. None for any other target.
+    pub(super) fn indexed_scope_target(&mut self, lvalue: &Expression) -> Option<Expression> {
+        if !Self::select_entered_member_shape(lvalue) {
+            return None;
+        }
+        // An element of a variable is no scope.
+        let root = Self::expr_root_first_seg(lvalue)?;
+        if self.inner_type_args(root).is_some()
+            || self.dyn_name_lookup(root).is_some()
+            || self
+                .declared_around(root, |name| self.module.var_decl_types.contains_key(name))
+                .is_some()
+        {
+            return None;
+        }
+        self.stored_scope_target(lvalue)
+    }
+
+    fn stored_scope_target(&mut self, e: &Expression) -> Option<Expression> {
+        let mut path = String::new();
+        let mut out = e.clone();
+        let base = match &mut out.kind {
+            ExprKind::Index { expr, .. } => expr,
+            ExprKind::Ident(h) => {
+                let selects = std::mem::take(&mut h.path.last_mut()?.selects);
+                self.push_scope_path(&out, &mut path)?;
+                let ident = Self::flat_name_ident(self.stored_around(&path)?, e.span);
+                return Some(selects.into_iter().fold(ident, |base, sel| {
+                    let (expr, index) = (Box::new(base), Box::new(sel));
+                    Expression::new(ExprKind::Index { expr, index }, e.span)
+                }));
+            }
+            ExprKind::MemberAccess(d) => {
+                if self.push_scope_path(e, &mut path).is_some()
+                    && let Some(name) = self.stored_around(&path)
+                {
+                    return Some(Self::flat_name_ident(name, e.span));
+                }
+                &mut d.expr
+            }
+            _ => return None,
+        };
+        **base = self.stored_scope_target(base)?;
+        Some(out)
+    }
+
+    /// Append the scope path `e` to `path` with the values of its selects.
+    /// None for an expression that is no path of constants.
+    fn push_scope_path(&mut self, e: &Expression, path: &mut String) -> Option<()> {
+        match &e.kind {
+            ExprKind::Ident(h) if h.root.is_none() => {
+                for seg in &h.path {
+                    if !path.is_empty() {
+                        path.push('.');
+                    }
+                    path.push_str(&seg.name.name);
+                    for sel in &seg.selects {
+                        self.push_scope_index(sel, path)?;
+                    }
+                }
+            }
+            ExprKind::MemberAccess(d) => {
+                self.push_scope_path(&d.expr, path)?;
+                path.push('.');
+                path.push_str(&d.member.name);
+            }
+            ExprKind::Index { expr, index } => {
+                self.push_scope_path(expr, path)?;
+                self.push_scope_index(index, path)?;
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+
+    /// §27.6: `index` of a scope is a constant, read where it is written.
+    fn push_scope_index(&mut self, index: &Expression, path: &mut String) -> Option<()> {
+        fn is_plain(e: &Expression) -> bool {
+            match &e.kind {
+                ExprKind::Number(_) => true,
+                ExprKind::Ident(h) => h.path.iter().all(|s| s.selects.is_empty()),
+                ExprKind::Paren(x) | ExprKind::Unary { operand: x, .. } => is_plain(x),
+                ExprKind::Binary { left, right, .. } => is_plain(left) && is_plain(right),
+                _ => false,
+            }
+        }
+        if !is_plain(index) {
+            return None;
+        }
+        let i = self.eval_expr(index).to_i64()?;
+        use std::fmt::Write;
+        write!(path, "[{i}]").ok()
+    }
+
+    fn stored_around(&self, path: &str) -> Option<String> {
+        self.declared_around(path, |name| {
+            self.module.var_decl_types.contains_key(name)
+                || self.signal_name_to_id.contains_key(name)
+        })
+    }
+
+    /// The name of the variable that `path` names from the running scope: in
+    /// the innermost scope where it is `declared` (§23.8).
+    fn declared_around(&self, path: &str, declared: impl Fn(&str) -> bool) -> Option<String> {
+        let activation = self.activation_scope.borrow();
+        let hint = self.name_resolve_hint.borrow();
+        let mut scope = activation.as_deref().or(hint.as_deref()).unwrap_or("");
+        while !scope.is_empty() {
+            let name = format!("{scope}.{path}");
+            if declared(&name) {
+                return Some(name);
+            }
+            scope = scope.rsplit_once('.').map_or("", |(outer, _)| outer);
+        }
+        let top = path.strip_prefix(self.module.name.as_str());
+        let path = top.and_then(|p| p.strip_prefix('.')).unwrap_or(path);
+        declared(path).then(|| path.to_string())
+    }
+
     /// Resolve the declared `#(...)` specialization args to use when
     /// constructing `lvalue = new(...)`. Checks the locals and properties a
     /// bare name can mean, then module-level decls, then procedural locals,

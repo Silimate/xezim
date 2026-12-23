@@ -2251,6 +2251,17 @@ impl Simulator {
                 return;
             }
         }
+        // §27.6: a variable of a generate block of the running instance.
+        let ctor = match &rvalue.kind {
+            ExprKind::Call(d) => &d.func,
+            _ => rvalue,
+        };
+        if matches!(&ctor.kind, ExprKind::Ident(h) if h.path.len() == 1 && h.path[0].name.name == "new")
+            && let Some(lv) = self.indexed_scope_target(lvalue)
+        {
+            self.exec_stmt_blocking_assign_body(stmt, &lv, rvalue);
+            return;
+        }
         // §11.4.1: an lvalue index with a side effect (`x[i++] = v`)
         // is evaluated exactly ONCE. The assign_value machinery
         // re-evaluates the index in several candidate branches, so
@@ -5926,9 +5937,7 @@ impl Simulator {
             .or_else(|| match self.module.var_decl_types.get(&full) {
                 // A fixed array inlined from an instance records only its
                 // declared type.
-                Some(DataType::TypeReference { name, type_args, .. })
-                    if name.scopes.is_empty() && type_args.is_empty() =>
-                {
+                Some(DataType::TypeReference { name, .. }) if name.scopes.is_empty() => {
                     Some(name.name.name.clone())
                 }
                 _ => None,

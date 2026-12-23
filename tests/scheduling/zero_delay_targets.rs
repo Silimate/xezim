@@ -265,3 +265,40 @@ endmodule
     );
     assert_eq!(out[0], "T0 3c c3 x3 | xc | XX XX", "{out:?}");
 }
+
+/// §7.4, §10.9.2: a pattern assigned to an element of an array whose
+/// unpacked dimension a typedef gives (`typedef p_t arr_t [2];`) takes the
+/// element's packed type, here, in an interface and in a generate block.
+#[test]
+fn delayed_patterns_to_elements_of_typedef_arrays() {
+    let out = same_in_every_form(
+        r#"
+`timescale 1ns/1ns
+package tp;
+  typedef struct packed { logic [2:0] x; logic [4:0] y; } p_t;
+  typedef p_t arr_t [2];
+endpackage
+interface tif; import tp::*; arr_t t; endinterface
+module top;
+  import tp::*;
+  logic [7:0] d = 0;
+  arr_t at; arr_t att [2];
+  tif i ();
+  if (1) begin : g
+    arr_t t;
+    assign DLY t[0] = '{x: d[2:0], y: d[4:0]};
+  end
+  assign DLY at[1] = '{x: d[2:0], y: d[4:0]};
+  assign DLY att[1][0] = '{y: d[7:3], x: d[2:0]};
+  assign DLY i.t[1] = '{default: d[2:0]};
+  initial begin
+    for (int k = 0; k < 4; k++) begin
+      d = 8'h31 + 8'(k * 71);
+      #5 $display("T%0d %h %h %h %h", k, at[1], att[1][0], i.t[1], g.t[0]);
+    end
+  end
+endmodule
+"#,
+    );
+    assert_eq!(out[0], "T0 31 26 21 31", "{out:?}");
+}

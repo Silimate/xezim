@@ -5977,6 +5977,18 @@ impl Simulator {
                 }
             }
         }
+        // §10.6.2: the forced bits of a partly forced net keep their value,
+        // and the others take the update.
+        let partial = if let Some(pf) = self.partial_forces.get(&id) {
+            for (i, b) in pf.bits.iter().enumerate().take(val.width as usize) {
+                if b.is_some() {
+                    val.set_bit_code(i, self.signal_table[id].get_bit_code(i));
+                }
+            }
+            true
+        } else {
+            false
+        };
         // The committed value carries the TARGET's signedness — a
         // delayed NBA of a signed 32-bit literal into a plain
         // `reg [3:0]` must not read back signed (-7 for 4'b1001).
@@ -5984,7 +5996,12 @@ impl Simulator {
         if self.signal_table[id] == val {
             return false;
         }
+        let held = partial.then(|| self.forced_signals.remove(&id)).flatten();
         write_sig!(self, id, val);
+        if held.is_some() {
+            self.forced_signals
+                .insert(id, self.signal_table[id].clone());
+        }
         self.mark_dirty_id(id);
         self.table_modified = true;
         true

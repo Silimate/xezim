@@ -45,6 +45,9 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 * A delayed continuous assignment to a 2-state target, element or member
   drops the x and z bits of its value, as the undelayed one does (§6.11.2,
   §10.3.3). It used to keep them.
+* While bits of a net are forced, the updates of its delayed continuous
+  assignments still reach the other bits (§10.6.2, §10.3.3). They were
+  dropped until the release.
 * A bare immediate assertion in a compiled block counts in its instance's
   `assertion_instances` entry again (§16.14.3). Upstream's `AssertImm`
   lowering tallied only the summed `assertions` entry.

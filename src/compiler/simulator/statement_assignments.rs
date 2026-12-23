@@ -3753,39 +3753,7 @@ impl Simulator {
                             // (its `type_name`/`get_object_type`),
                             // mirroring the plain `lvalue = new()`
                             // path via `instantiate_class_with_type_args`.
-                            let inner = self.inner_type_args(&bname);
-                            let mut ta: Option<Vec<Expression>> = None;
-                            if inner.is_none()
-                                && let Some(dt) =
-                                    self.module.var_decl_types.get(&bname).or_else(|| {
-                                        self.module.var_decl_types.get(
-                                            &self
-                                                .dyn_name_lookup(&bname)
-                                                .map(str::to_string)
-                                                .unwrap_or_default(),
-                                        )
-                                    })
-                            {
-                                if let crate::ast::types::DataType::TypeReference {
-                                    type_args,
-                                    ..
-                                } = dt
-                                {
-                                    if !type_args.is_empty() {
-                                        ta = Some(type_args.clone());
-                                    }
-                                }
-                            }
-                            if ta.is_none() {
-                                ta = inner.unwrap_or_else(|| {
-                                    self.module
-                                        .class_type_args
-                                        .get(&bname)
-                                        .cloned()
-                                        .or_else(|| self.this_property_type_args(&bname))
-                                        .or_else(|| self.var_type_args.get(&bname).cloned())
-                                });
-                            }
+                            let ta = self.element_type_args(bh);
                             let v = if let Some(ta_args) = ta {
                                 self.instantiate_class_with_type_args(
                                     &cd,

@@ -3053,6 +3053,59 @@ impl Simulator {
             .map(|cd| cd.property_type_args.get(var).cloned())
     }
 
+    /// The `#(...)` arguments in the declared type `dt`.
+    pub(super) fn written_type_args(
+        &self,
+        dt: &crate::ast::types::DataType,
+    ) -> Option<Vec<Expression>> {
+        if let Some(args) = self.scoped_class_type_args(dt) {
+            return Some(args);
+        }
+        match dt {
+            crate::ast::types::DataType::TypeReference { type_args, .. }
+                if !type_args.is_empty() =>
+            {
+                Some(type_args.clone())
+            }
+            _ => None,
+        }
+    }
+
+    /// The `#(...)` arguments to build an element of the collection `root`
+    /// with (`q[0] = new`). A local collection hides a property, and that a
+    /// variable of the module (§23.9).
+    pub(super) fn element_type_args(
+        &self,
+        root: &crate::ast::expr::HierarchicalIdentifier,
+    ) -> Option<Vec<Expression>> {
+        let var = root.path.last()?.name.name.as_str();
+        let declared = |key: &str| self.module.var_decl_types.get(key);
+        if root.path.len() == 1 {
+            // A per-call key is a local's alone, a bare one can be shared.
+            let key = self.dyn_name_lookup(var).filter(|k| *k != var);
+            if let Some(dt) = key.and_then(declared) {
+                return self.written_type_args(dt).or_else(|| match dt {
+                    crate::ast::types::DataType::TypeReference { name, .. } => {
+                        self.resolve_typeref_class_with_type_args(name)?.1
+                    }
+                    _ => None,
+                });
+            }
+            if let Some(args) = self.inner_type_args(var) {
+                return args;
+            }
+        }
+        let full = self.resolve_hier_name(root);
+        [full.as_ref(), var]
+            .into_iter()
+            .find_map(|name| {
+                let args = self.module.class_type_args.get(name).cloned();
+                args.or_else(|| declared(name).and_then(|dt| self.written_type_args(dt)))
+            })
+            .or_else(|| self.this_property_type_args(var))
+            .or_else(|| self.var_type_args.get(var).cloned())
+    }
+
     /// Resolve the declared `#(...)` specialization args to use when
     /// constructing `lvalue = new(...)`. Checks the locals and properties a
     /// bare name can mean, then module-level decls, then procedural locals,

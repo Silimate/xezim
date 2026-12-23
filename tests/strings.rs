@@ -242,6 +242,8 @@ mod simulation_stack;
 #[path = "strings/display_null_argument.rs"]
 mod display_null_argument;
 
+#[path = "strings/c_force_of_a_select.rs"]
+mod c_force_of_a_select;
 #[path = "strings/percent_p_string_property.rs"]
 mod percent_p_string_property;
 #[path = "strings/vpi_put_batch.rs"]

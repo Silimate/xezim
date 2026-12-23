@@ -250,3 +250,5 @@ mod vpi_put_batch;
 mod vpi_seed_option;
 #[path = "strings/vpi_sva_start_writes.rs"]
 mod vpi_sva_start_writes;
+#[path = "strings/whole_force_beside_part_force.rs"]
+mod whole_force_beside_part_force;

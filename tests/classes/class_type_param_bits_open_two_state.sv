@@ -8,6 +8,11 @@ class cells #(type T = bit [5:0]);
     grid[1][0] = x;
     return $sformatf("%0d %0d", fixed[1], grid[1][0]);
   endfunction
+  function string of_signed(logic signed [11:0] x);
+    fixed[1] = x;
+    grid[1][0] = x;
+    return $sformatf("%0d %0d", fixed[1], grid[1][0]);
+  endfunction
 endclass
 class outer #(int W = 6);
   class inner;
@@ -22,7 +27,7 @@ module top;
   outer #(12)::inner known;
   initial begin
     open = new; known = new;
-    $display("T|open %s | %s", open.two_state.of(12'b0001_x100_z001), open.is_signed.of(-12'd5));
-    $display("T|known %s | %s", known.two_state.of(12'b0001_x100_z001), known.is_signed.of(-12'd5));
+    $display("T|open %s | %s", open.two_state.of(12'b0001_x100_z001), open.is_signed.of_signed(-12'd5));
+    $display("T|known %s | %s", known.two_state.of(12'b0001_x100_z001), known.is_signed.of_signed(-12'd5));
   end
 endmodule

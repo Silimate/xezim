@@ -1631,3 +1631,20 @@ fn class_type_param_bits_extends_textless() {
     assert_eq!(t_lines(src), expected);
     assert_eq!(interpreted_t_lines(src), expected);
 }
+
+/// §6.24.1, §8.25, §10.7, §13.5: an unsigned value given to a signed type of
+/// unknown width keeps its value, and a cast to a signed vector its sign. The
+/// values are those of Verilator 5.046.
+#[test]
+fn class_type_param_bits_open_signed() {
+    let expected = [
+        "T|elements 496 1 | 15 1",
+        "T|formals 15 496 | 15 496",
+        "T|loop 496 15",
+        "T|known 496 15 496 1",
+        "T|cast -5 -5",
+    ];
+    let src = include_str!("class_type_param_bits_open_signed.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+}

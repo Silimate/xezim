@@ -2432,6 +2432,11 @@ impl Simulator {
         // Settle census (folded back once, like the counters above).
         let mut n_writes = 0u64;
         let mut n_dep_edges = 0u64;
+        // XEZIM_SENS_CHECK (`sens_check.rs`): every dependent a change mask
+        // skips is noted, and run again once the settle converges.
+        let mut sens = self.sens_check.take();
+        let mut sens_verifying = false;
+        let mut sens_verify_next = false;
 
         // Trigger every comb entry that depends on signal `$id`, written by
         // entry `$eidx`. This is exactly what `mark_dirty_id($id)` plus the
@@ -2473,6 +2478,9 @@ impl Simulator {
                         // Bit-granular sensitivity: this dependent reads
                         // none of the bits that changed.
                         if __e.mask & __chg == 0 {
+                            if let Some(sc) = sens.as_mut() {
+                                sc.note_skip(__e, __tid, $eidx, __chg);
+                            }
                             continue;
                         }
                         let __dep = __e.entry as usize;
@@ -2602,11 +2610,12 @@ impl Simulator {
 
         // A converged batch can spend its last propagation pass before its
         // read-only observers run. Let that observer pass complete.
-        while total_iters < limit || obs_pass_next {
+        while total_iters < limit || obs_pass_next || sens_verify_next {
             let _iteration = total_iters;
             total_iters += 1;
             let mut evaluated_any = false;
             let obs_pass = std::mem::take(&mut obs_pass_next);
+            sens_verify_next = false;
             let capture_churn = _iteration + CHURN_TAIL >= limit;
 
             // Take the current worklist and sort by eidx (topo order).
@@ -2907,6 +2916,13 @@ impl Simulator {
 
                 n_evals += 1;
                 net_snap.clear();
+                if sens_verifying && let Some(sc) = sens.as_mut() {
+                    sc.snap_outputs(
+                        eidx,
+                        &entries[eidx].cold.write_signal_ids,
+                        &self.signal_table,
+                    );
+                }
                 if _iteration > 0 {
                     n_repass += 1;
                     if matches!(
@@ -3745,6 +3761,11 @@ impl Simulator {
                     };
                 let n_recs = self.ts_rec_n;
                 if n_recs != 0 {
+                    if let Some(sc) = sens.as_mut()
+                        && entries[eidx].cold.write_signal_ids.is_empty()
+                    {
+                        sc.learn_ts_writes(eidx, self.ts_rec0.0, n_recs, &self.ts_recs);
+                    }
                     let (sig_id, chg) = self.ts_rec0;
                     let eff = net_chg(
                         sig_id,
@@ -3782,6 +3803,11 @@ impl Simulator {
                 }
                 let dirty_after = self.dirty_list.len();
                 if dirty_after > dirty_before {
+                    if let Some(sc) = sens.as_mut()
+                        && entries[eidx].cold.write_signal_ids.is_empty()
+                    {
+                        sc.learn_writes(eidx, &self.dirty_list[dirty_before..dirty_after]);
+                    }
                     for di in dirty_before..dirty_after {
                         let sig_id = self.dirty_list[di];
                         // Consume the dirty flag — we're propagating it now.
@@ -3869,13 +3895,57 @@ impl Simulator {
                     gate_queued[g] = false;
                     let (dst, new_bit) = self.fused_gate_eval(&self.gate_ops[g]);
                     let obs = self.gate_obs[g];
+                    let sens_old = if sens_verifying {
+                        self.signal_table.get(dst.sig_id as usize).cloned()
+                    } else {
+                        None
+                    };
                     if self.gate_lane_commit(dst, new_bit, obs, slow) {
                         n_writes += 1;
+                        if let (Some(old), Some(sc)) = (sens_old, sens.as_mut()) {
+                            self.sens_check_gate_fail(
+                                sc,
+                                &entries,
+                                g as u32,
+                                dst.sig_id as usize,
+                                &old,
+                            );
+                        }
                     }
                 }
                 n_evals += gate_queue.len() as u64;
                 n_dc += gate_queue.len() as u64;
+                if sens_verifying && let Some(sc) = sens.as_mut() {
+                    sc.evals += gate_queue.len() as u64;
+                }
                 gate_queue.clear();
+            }
+            if let Some(sc) = sens.as_mut() {
+                if sens_verifying {
+                    sens_verifying = false;
+                    self.sens_check_compare(sc, &entries);
+                }
+                // Converged: run every dependent a mask skipped once more
+                // (after a stale value the run is ending: stop checking).
+                if sc.fails == 0
+                    && !sc.pending.is_empty()
+                    && next_list.is_empty()
+                    && held_obs.is_empty()
+                {
+                    sc.queue(
+                        lane_on,
+                        &mut triggered,
+                        &mut next_list,
+                        &mut gate_queue,
+                        &mut gate_queued,
+                    );
+                    sens_verifying = true;
+                    sens_verify_next = true;
+                    self.dirty_list.clear();
+                    self.dirty_any = false;
+                    cur_list.clear();
+                    continue;
+                }
             }
             // The rest has converged: the held observers run alone.
             if !held_obs.is_empty() && next_list.is_empty() {
@@ -3907,6 +3977,17 @@ impl Simulator {
         // the next settle, as an entry left in `next_list` does.
         next_list.append(&mut held_obs);
         self.comb_observer = observer;
+        if let Some(sc) = sens.as_mut() {
+            // An unconverged settle leaves its skips to the entries it left
+            // triggered.
+            sc.pending.clear();
+            sc.snap.clear();
+            sc.verify.clear();
+            sc.verify_gates.clear();
+            // Evaluations the check added, left out of the counters.
+            n_evals = n_evals.saturating_sub(std::mem::take(&mut sc.evals));
+        }
+        self.sens_check = sens;
         self.entry_evals += n_evals;
         self.prof_settle_dc_count += n_dc;
         self.prof_settle_ab_count += n_ab;

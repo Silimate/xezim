@@ -955,6 +955,7 @@ mod process_scopes;
 mod processes;
 mod profiling;
 mod self_latch;
+mod sens_check;
 mod sensitivity;
 mod settling;
 mod setup;
@@ -4819,6 +4820,10 @@ pub struct Simulator {
     bit_sens_pending: Vec<u32>,
     /// XEZIM_BIT_SENS=0 turns the masks off (every dependent triggers).
     bit_sens_on: bool,
+    /// XEZIM_SENS_CHECK (debug): run the dependents a change mask skipped
+    /// again after each settle, and fail on a stale value.
+    #[serde(skip)]
+    sens_check: Option<Box<sens_check::SensCheck>>,
     /// Controlling-value skip (`CtlGate`): the gates, indexed by the
     /// `CombItem::CtlGate` slot. Rebuilt with the dependency edges.
     ctl_gates: Vec<CtlGate>,

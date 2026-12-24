@@ -940,6 +940,123 @@ endmodule
     }
 }
 
+/// A loop that never ends stops at the settle limit although it causes
+/// writes each time round that do not reach what it reads: a process it
+/// wakes writing a variable nothing reads, a cell of another large array,
+/// or other bits of the loop's own vector; a force following one of its
+/// nets (§10.6.2); comb logic writing a cell of another large array, or
+/// another cell of the one it reads. Its nets change a few times the
+/// settle limit at most.
+#[test]
+fn a_loop_that_never_ends_stops_despite_the_writes_it_causes() {
+    let ring = |kill: &str| {
+        let mut s = String::from("wire [4:0] o;\n");
+        for i in 0..5 {
+            s += &format!("  wire r{i}; assign o[{i}] = r{i};\n");
+        }
+        s += &format!("  assign #(0, 0) r0 = e & ~r4 & ~{kill};\n");
+        for i in 1..5 {
+            s += &format!("  assign #(0, 0) r{i} = r{};\n", i - 1);
+        }
+        s
+    };
+    let mem = "logic [7:0] mem [0:131071];\n  initial mem[5] = 0;\n  ";
+    let cases: Vec<(&str, String)> = vec![
+        (
+            "causes_count",
+            format!("{mem}{}  always @(r0) cnt = cnt + 1;\n", ring("mem[5][0]")),
+        ),
+        (
+            "causes_count_wire",
+            format!(
+                "{mem}wire q = mem[5][0];\n  {}  always @(r0) cnt = cnt + 1;\n",
+                ring("q")
+            ),
+        ),
+        (
+            "causes_memory_log",
+            format!(
+                "{mem}logic [7:0] other [0:131071];\n  initial other[1] = 0;\n  {}  always @(r0) other[1] = other[1] + 1;\n",
+                ring("mem[5][0]")
+            ),
+        ),
+        (
+            "causes_other_bits",
+            "logic [15:0] v; wire [4:0] o = v[4:0];
+  initial v[15:5] = 0;
+  assign #(0, 0) v[0] = e & ~v[4];
+  for (g = 1; g < 5; g = g + 1) begin : b
+    assign #(0, 0) v[g] = v[g - 1];
+  end
+  always @(v[0]) v[15:8] = v[15:8] + 1;
+"
+            .to_string(),
+        ),
+        (
+            "causes_force_refresh",
+            format!("{}  initial force r2 = r1;\n", ring("1'b0")),
+        ),
+        (
+            "causes_comb_memory",
+            format!(
+                "{mem}logic [7:0] m2 [0:131071];\n  {}  always_comb m2[3] = {{7'b0, r2}};\n",
+                ring("mem[5][0]")
+            ),
+        ),
+        (
+            "causes_comb_memory_cell",
+            format!(
+                "{mem}{}  always @* mem[9] = {{7'b0, r2}};\n",
+                ring("mem[5][0]")
+            ),
+        ),
+    ];
+    let limit = 40;
+    let arg = limit.to_string();
+    for (name, body) in cases {
+        let dir = temp_dir(name);
+        std::fs::write(
+            dir.join("t.sv"),
+            format!(
+                r#"
+`timescale 1ns/1ns
+module top;
+  logic e = 0;
+  int unsigned cnt = 0;
+  genvar g;
+  {body}
+  always @(o[0]) $display("C");
+  initial begin
+    #1 e = 1;
+    #1 e = 0;
+    #1 $display("T %b", o);
+    $finish;
+  end
+endmodule
+"#
+            ),
+        )
+        .expect("write source");
+        let packed: &[(&str, &str)] = &[];
+        let unpacked: &[(&str, &str)] = &[("XEZIM_PACKED_MEM", "0")];
+        let envs = if body.contains("131071") {
+            vec![packed, unpacked]
+        } else {
+            vec![packed]
+        };
+        for env in envs {
+            let (out, _) = run_in_env(&dir, name, &["--settle-limit", &arg], env);
+            let changes = out.lines().filter(|l| *l == "C").count();
+            assert_eq!(t_lines(&out), ["T 00000"], "{name} {env:?}: {out}");
+            assert!(
+                changes < 3 * limit,
+                "{name} {env:?}: r0 changed {changes} times, settle limit {limit}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// The nets a loop does not drive keep changing after the loop stops at
 /// the settle limit: an update queued later in the slot, after the
 /// nonblocking assignments commit, and the update it causes.

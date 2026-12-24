@@ -679,7 +679,8 @@ fn a_change_from_outside_reaches_a_stopped_loop() {
         ),
     ];
     for (name, body, show, want, saturated) in loops {
-        let dir = temp_dir(name);
+        // Apart from the directories of the other tests' cases ("last").
+        let dir = temp_dir(&format!("reach_{name}"));
         for limit in [8u64, 9] {
             let ks: Vec<u64> = if saturated {
                 (100 * limit - 15..100 * limit + 30).collect()
@@ -719,6 +720,82 @@ endmodule
                     [format!("T {want}")],
                     "{name} {limit} K={k}: {out}"
                 );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A ring that a change from outside ends settles every net of it to 0,
+/// whenever that change arrives around the time the ring stops: rings of 5
+/// and 8 separate nets and of the bits of one vector (4, 8 and 12 bits),
+/// each ended by a chain of zero-delay hops and by a process's write, at
+/// odd and even settle limits. A ring takes a round for each bit to go
+/// round.
+#[test]
+fn a_ring_ended_from_outside_settles_every_net() {
+    let mut rings: Vec<(String, String, u64)> = Vec::new();
+    for n in [5u64, 8] {
+        for (end, kill) in [("chain", "x[K - 1].s"), ("write", "u")] {
+            let mut body = format!("wire [{}:0] o;\n", n - 1);
+            for i in 0..n {
+                body += &format!("  wire r{i}; assign o[{i}] = r{i};\n");
+            }
+            body += &format!("  assign #(0, 0) r0 = e & ~r{} & ~{kill};\n", n - 1);
+            for i in 1..n {
+                body += &format!("  assign #(0, 0) r{i} = r{};\n", i - 1);
+            }
+            rings.push((format!("nets{n}_{end}"), body, n));
+        }
+    }
+    for n in [4u64, 8, 12] {
+        for (end, kill) in [("chain", "x[K - 1].s"), ("write", "u")] {
+            let body = format!(
+                "wire [{m}:0] o;
+  assign #(0, 0) o[0] = e & ~o[{m}] & ~{kill};
+  for (g = 1; g < {n}; g = g + 1) begin : v
+    assign #(0, 0) o[g] = o[g - 1];
+  end",
+                m = n - 1
+            );
+            rings.push((format!("vec{n}_{end}"), body, n));
+        }
+    }
+    for (name, body, n) in rings {
+        let dir = temp_dir(&name);
+        let first = if n < 5 { 7 * n - 3 } else { 6 * n };
+        for limit in [8u64, 9] {
+            for k in first..first + 4 * n + 14 {
+                std::fs::write(
+                    dir.join("t.sv"),
+                    format!(
+                        r#"
+`timescale 1ns/1ns
+module top;
+  parameter K = {k};
+  logic e = 0, u = 0;
+  genvar g;
+  for (g = 0; g < K + 3; g = g + 1) begin : x
+    wire s;
+    if (g == 0) assign #(0, 0) s = e;
+    else assign #(0, 0) s = x[g - 1].s;
+  end
+  always @(x[K - 1].s) if (x[K - 1].s) u = 1;
+  {body}
+  initial begin
+    #1 e = 1;
+    #1 $display("T %b", o);
+    $finish;
+  end
+endmodule
+"#
+                    ),
+                )
+                .expect("write source");
+                let arg = limit.to_string();
+                let (out, _) = run_in(&dir, &name, &["--settle-limit", &arg]);
+                let want = format!("T {}", "0".repeat(n as usize));
+                assert_eq!(t_lines(&out), [want], "{name} {limit} K={k}: {out}");
             }
         }
         let _ = std::fs::remove_dir_all(&dir);

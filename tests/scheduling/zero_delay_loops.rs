@@ -15,7 +15,8 @@
 //! again, so a write that ends the loop takes effect, after a restore from
 //! a checkpoint too; past that bound, each net does so once in the slot. A
 //! chain of zero-delay hops, through the bits of one vector too, changes
-//! each bit once or twice and runs to its end.
+//! each bit once or twice and runs to its end, and so does a net on no
+//! loop that changes at every hop.
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -239,6 +240,76 @@ endmodule
 "#,
     );
     assert_eq!(t_lines(&out), ["T chain 1 1", "T chain 0 0"], "{out}");
+    assert!(!err.contains("settle limit"), "{err}");
+}
+
+/// The parity of a chain of zero-delay hops changes at every hop, more
+/// often than the settle limit, but is on no loop: it runs to its end with
+/// no warning, and so does a copy of it. Seven hops with `--settle-limit 4`,
+/// and 1501 with the default limit.
+#[test]
+fn a_net_on_no_loop_is_never_stopped() {
+    let dir = temp_dir("parity");
+    std::fs::write(
+        dir.join("t.sv"),
+        r#"
+`timescale 1ns/1ns
+module top;
+  logic a = 0; wire [7:0] t; wire p, q;
+  assign t[0] = a;
+  for (genvar g = 0; g < 7; g++) begin : x
+    assign #(0, 0) t[g + 1] = t[g];
+  end
+  assign #(0, 0) p = ^t[7:1];
+  assign #(0, 0) q = p;
+  initial begin
+    #1 a = 1;
+    #1 $display("T t=%b p=%b q=%b", t, p, q);
+    a = 0;
+    #1 $display("T t=%b p=%b q=%b", t, p, q);
+    a = 1;
+    #1 $display("T t=%b p=%b q=%b", t, p, q);
+    $finish;
+  end
+endmodule
+"#,
+    )
+    .expect("write source");
+    let (out, err) = run_in(&dir, "parity", &["--settle-limit", "4"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(
+        t_lines(&out),
+        [
+            "T t=11111111 p=1 q=1",
+            "T t=00000000 p=0 q=0",
+            "T t=11111111 p=1 q=1"
+        ],
+        "{out}"
+    );
+    assert!(!err.contains("settle limit"), "{err}");
+    let (out, err) = run(
+        "parity_long",
+        r#"
+`timescale 1ns/1ns
+module top;
+  logic a = 0; wire [1501:0] t; wire p, q;
+  assign t[0] = a;
+  for (genvar g = 0; g < 1501; g++) begin : x
+    assign #(0, 0) t[g + 1] = t[g];
+  end
+  assign #(0, 0) p = ^t[1501:1];
+  assign #(0, 0) q = p;
+  initial begin
+    #1 a = 1;
+    #1 $display("T %b p=%b q=%b", &t, p, q);
+    a = 0;
+    #1 $display("T %b p=%b q=%b", |t, p, q);
+    $finish;
+  end
+endmodule
+"#,
+    );
+    assert_eq!(t_lines(&out), ["T 1 p=1 q=1", "T 0 p=0 q=0"], "{out}");
     assert!(!err.contains("settle limit"), "{err}");
 }
 

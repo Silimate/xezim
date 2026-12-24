@@ -804,3 +804,6 @@ mod lifetime_virtual_interface;
 
 #[path = "misc/non_ascii_source.rs"]
 mod non_ascii_source;
+
+#[path = "misc/delay_stage_listings.rs"]
+mod delay_stage_listings;

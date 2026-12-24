@@ -2213,3 +2213,249 @@ fn class_type_param_bits_child_bound() {
     assert_eq!(interpreted_t_lines(src), expected);
     assert_eq!(compiled_t_lines(src), expected);
 }
+
+/// §8.9, §8.25, §10.9.2: a pattern for a static array of packed structs that
+/// the class's parameters size gives each member its width in that object, also
+/// for an array of the enclosing class's struct (§8.23). The values are
+/// Verilator 5.046's.
+#[test]
+fn class_type_param_bits_static_struct_patterns() {
+    let expected = [
+        "T|12 m abcdef 123456 654321, s abcdef 123456 654321",
+        "T|12 g abcdef 654321 123456 234567",
+        "T|12 g abcdef 654321, m 234567",
+        "T|12 m abcdef 24",
+        "T|12 m abc0def 1230456 7654321, s 0abcdef 0123456 7654321",
+        "T|12 g abc0def 7654321 1230456 1234567",
+        "T|12 g abc0def 7654321, m 1234567",
+        "T|12 m abc0def 28",
+        "T|5 m e6f 1d6 321, s 78f 476 321",
+        "T|5 g e6f 321 1d6 567",
+        "T|5 g e6f 321, m 567",
+        "T|5 m e6f 12",
+        "T|3 m 27 1e 21, s 27 1e 21",
+        "T|3 g 27 21 1e 27",
+        "T|3 g 27 21, m 27",
+        "T|3 m 27 6",
+        "T|12 m abcdef 123456 654321, s abcdef 123456 654321",
+        "T|12 g abcdef 654321 123456 234567",
+        "T|12 g abcdef 654321, m 234567",
+        "T|12 m abcdef 24",
+        "T|12 p fbcde1 24",
+        "T|12 p fbcde1 0055a7",
+        "T|12 p fbcde1 24",
+        "T|12 p fbcde1 0055a7",
+    ];
+    let src = include_str!("class_type_param_bits_static_struct_patterns.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}
+
+/// §7.4.1, §8.25, §10.9.1: arrays of `T [1:0]` and `logic [1:0][W-1:0]` take
+/// patterns, stores and streams at the width of the object's type. The values
+/// are Verilator 5.046's.
+#[test]
+fn class_type_param_bits_packed_row_patterns() {
+    let expected = [
+        "T|12 bcdef1 a5a5a7 bcdef1a5a5a7, bcdef1 a5a5a7 bcdef1a5a5a7",
+        "T|12 bcdef1 bcdef1, 24 24",
+        "T|12 234567 234567, 234567 234567",
+        "T|5 2f1 1a7 bc5a7, 2f1 1a7 bc5a7",
+        "T|5 2f1 2f1, 10 10",
+        "T|5 167 167, 167 167",
+        "T|3 31 27 c67, 31 27 c67",
+        "T|3 31 31, 6 6",
+        "T|3 27 27, 27 27",
+        "T|12 bcdef1 a5a5a7 bcdef1a5a5a7, bcdef1 a5a5a7 bcdef1a5a5a7",
+        "T|12 bcdef1 bcdef1, 24 24",
+        "T|12 234567 234567, 234567 234567",
+    ];
+    let src = include_str!("class_type_param_bits_packed_row_patterns.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}
+
+/// §8.23, §8.25: storage of type `C#(W)::t` where the enclosing class gets `W`
+/// from a function call. A value that fits the type reads back unchanged. The
+/// values are Verilator 5.046's.
+#[test]
+fn class_type_param_bits_open_scoped_type() {
+    let expected = [
+        "T|5 5 5 5",
+        "T|5 6, 7 5",
+        "T|5 5, 5 5",
+        "T|5 6, 6 7",
+        "T|5 5",
+        "T|cd4 cd4 cd4 cd4",
+        "T|cd4 cd5, cd6 cd4",
+        "T|cd4 cd4, cd4 cd4",
+        "T|cd4 cd5, cd5 cd6",
+        "T|cd4 cd4",
+        "T|5 5 5 5",
+        "T|5 6, 7 5",
+        "T|5 5, 5 5",
+        "T|5 6, 6 7",
+        "T|5 5",
+        "T|cd4 cd4 cd4 cd4",
+        "T|cd4 cd5, cd6 cd4",
+        "T|cd4 cd4, cd4 cd4",
+        "T|cd4 cd5, cd5 cd6",
+        "T|cd4 cd4",
+    ];
+    let src = include_str!("class_type_param_bits_open_scoped_type.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}
+
+/// §6.24.1, §8.25: a cast to a class typedef of `C#(W)::t`, a typedef sized by
+/// `$bits(T)` as a type argument, and a shift of a `T [1:0]` element (§11.6.1).
+/// The values are Verilator 5.046's.
+#[test]
+fn class_type_param_bits_scoped_casts() {
+    let expected = [
+        "T|12 cast ef1 1",
+        "T|12 arg ef1 ef1",
+        "T|12 shift e6f788 5e6f78",
+        "T|5 cast 11 1",
+        "T|5 arg 11 11",
+        "T|5 shift 388 178",
+        "T|3 cast 1 1",
+        "T|3 arg 1 1",
+        "T|3 shift 08 18",
+        "T|12 cast 005 1",
+        "T|12 arg 005 005",
+        "T|12 shift 000028 000002",
+        "T|nested 5 1",
+        "T|nested cd4 1",
+        "T|nested 5 1",
+        "T|nested cd4 1",
+    ];
+    let src = include_str!("class_type_param_bits_scoped_casts.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}
+
+/// §6.24.1, §8.25: `T'(v)` for class typedefs of `C#(W)::t`: a typedef of a
+/// typedef, signed, a packed struct, an enum, a type parameter, a constraint
+/// (§18.5) and a covergroup (§19.5). The values are Verilator 5.046's, but the
+/// coverage is §19.11's, which it doesn't report.
+#[test]
+fn class_type_param_bits_cast_types() {
+    let expected = [
+        "T|12 alias ef1 12",
+        "T|12 signed -271 1",
+        "T|12 struct def1, enum ef1",
+        "T|12 param ef1 -271",
+        "T|12 concat 00ef1ef2",
+        "T|12 random 1 0000ef1 f78",
+        "T|5 alias 11 5",
+        "T|5 signed -15 1",
+        "T|5 struct 0f1, enum 11",
+        "T|5 param 71 113",
+        "T|5 concat 00000232",
+        "T|5 random 1 0000011 18",
+        "T|3 alias 1 3",
+        "T|3 signed 1 0",
+        "T|3 struct 71, enum 1",
+        "T|3 param 1 1",
+        "T|3 concat 0000000a",
+        "T|3 random 1 0000001 0",
+        "T|12 alias 005 12",
+        "T|12 signed 5 0",
+        "T|12 struct 0005, enum 005",
+        "T|12 param 005 5",
+        "T|12 concat 00005006",
+        "T|12 random 1 0000005 2",
+        "T|12 cover 50.0 50.0",
+        "T|12 cover 100.0 100.0",
+        "T|5 cover 50.0 50.0",
+        "T|5 cover 100.0 100.0",
+        "T|3 cover 50.0 50.0",
+        "T|3 cover 100.0 100.0",
+    ];
+    let src = include_str!("class_type_param_bits_cast_types.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}
+
+/// §6.19, §8.23, §8.25: `C#(W)::t` as the type of a local that a method
+/// returns, a static property and a queue, `C#($bits(T))::t` also in a nested
+/// class, and the label that `%p` gives an enum of `C#(W)`. The values are
+/// Verilator 5.046's, which prints the number of the enum (§21.2.1.7).
+#[test]
+fn class_type_param_bits_scoped_locals() {
+    let expected = [
+        "T|12 local ef1 ef1 ef1",
+        "T|12 store ef1 ef1, ef1 ef2 ef3",
+        "T|12 enum ONE 001",
+        "T|5 local 11 11 11",
+        "T|5 store 11 11, 11 12 13",
+        "T|5 enum ONE 01",
+        "T|3 local 1 1 1",
+        "T|3 store 1 1, 1 2 3",
+        "T|3 enum ONE 1",
+        "T|12 local 005 005 005",
+        "T|12 store 005 005, 005 006 007",
+        "T|12 enum ONE 001",
+        "T|12 nested ef1 ef2, ef1 ef2",
+    ];
+    let src = include_str!("class_type_param_bits_scoped_locals.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}
+
+/// §8.23, §8.25: in a class whose enclosing class gets its arguments from a
+/// function call, a value that fits its type reads back unchanged from a
+/// variable, a pattern or a method, and equals the same value after a cast
+/// (§6.24.1). The values are Verilator 5.046's.
+#[test]
+fn class_type_param_bits_open_values() {
+    let expected = [
+        "T|5 5 5 5",
+        "T|1 1 1 1",
+        "T|5 ef1 5 2",
+        "T|5 ef1, 5 ef1, 5 ef1",
+        "T|1 1 1",
+        "T|cd4 cd4 cd4 cd4",
+        "T|1 1 1 1",
+        "T|cd4 5a7 cd4 2",
+        "T|cd4 5a7, cd4 5a7, cd4 5a7",
+        "T|1 1 1",
+        "T|5 5 5 5",
+        "T|1 1 1 1",
+        "T|5 ef1 5 2",
+        "T|5 ef1, 5 ef1, 5 ef1",
+        "T|1 1 1",
+        "T|cd4 cd4 cd4 cd4",
+        "T|1 1 1 1",
+        "T|cd4 5a7 cd4 2",
+        "T|cd4 5a7, cd4 5a7, cd4 5a7",
+        "T|1 1 1",
+    ];
+    let src = include_str!("class_type_param_bits_open_values.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}
+
+/// §8.23, §23.9: `cfg::p` names a static property of the class `cfg` where a
+/// variable `cfg` of another class is visible, and `cfg.p` the variable's. The
+/// values are Verilator 5.046's.
+#[test]
+fn class_type_param_bits_scope_operator() {
+    let expected = [
+        "T|module 1 100, 3 100",
+        "T|module 4 4 1",
+        "T|method 7 4, 7 4",
+    ];
+    let src = include_str!("class_type_param_bits_scope_operator.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}

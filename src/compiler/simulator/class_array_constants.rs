@@ -807,15 +807,7 @@ impl Simulator {
         let class = self.runs_open().then(|| self.static_array_store_class(key));
         class.flatten().is_some_and(|(cd, prop)| {
             self.class_prop_decl_type(cd, prop).is_some_and(|dt| {
-                let bound = match dt {
-                    DataType::TypeReference { name, .. } if !name.has_scope() => {
-                        self.resolve_type_param_binding(&name.name.name)
-                    }
-                    _ => None,
-                };
-                bound.is_none_or(|b| vector_fragment_width(&b).is_some())
-                    && self.dt_names_param(&cd.name, dt)
-                    && self.cell_is_open(key, prop)
+                self.elem_is_unsized(&cd.name, dt) && self.cell_is_open(key, prop)
             })
         })
     }

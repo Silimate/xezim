@@ -541,9 +541,21 @@ impl Simulator {
             return val;
         };
         if self.runs_open()
-            && (self.writing_class()).is_some_and(|class| self.dt_names_param(class, dt))
+            && (self.writing_class()).is_some_and(|class| self.elem_is_unsized(class, dt))
         {
             return val;
+        }
+        // §6.20.3: a type parameter stands for the type it is bound to.
+        if let Some(bound) = self.local_type_param_concrete(dt) {
+            let Some(w) = self.concrete_type_width(&bound) else {
+                return val;
+            };
+            let mut fitted = val.resize_for_assign(w);
+            if self.concrete_type_two_state(&bound) {
+                fitted = fitted.to_two_state();
+            }
+            fitted.is_signed = self.concrete_type_signed(&bound).unwrap_or(false);
+            return fitted;
         }
         // Integral element types only: a class handle or an unpacked struct
         // element keeps its own representation. §6.11.1: a packed struct or

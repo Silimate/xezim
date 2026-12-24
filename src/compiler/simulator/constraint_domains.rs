@@ -503,9 +503,6 @@ impl Simulator {
             }
             _ => (ctx.as_str(), dt),
         };
-        if self.runs_open() && self.width_is_open(owner, dt) {
-            return None;
-        }
         if Self::property_type_names_specialization(Some(dt)) {
             let (owner, dt) = (owner.to_string(), dt.clone());
             let sized = self.scoped_decl_type(&owner, &dt);
@@ -534,9 +531,6 @@ impl Simulator {
         // Outside a class (every RTL function call) there is nothing to do.
         if !matches!(self.class_context_stack.last(), Some(Some(_))) {
             return None;
-        }
-        if let Some(width) = self.open_width_here(dt) {
-            return Some(width);
         }
         // A typedef of the class (`typedef bit [W-1:0] vec_t;`) stands for
         // the type it names, and so does a class typedef of such a typedef

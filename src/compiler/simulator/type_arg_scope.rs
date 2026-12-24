@@ -606,6 +606,18 @@ impl Simulator {
             })
     }
 
+    /// Whether an open object does not know the size of elements of type `dt`,
+    /// written in `class`. §6.20.3: a type parameter bound to `byte` has one.
+    pub(super) fn elem_is_unsized(&self, class: &str, dt: &DataType) -> bool {
+        let bound = match dt {
+            DataType::TypeReference { name, .. } if !name.has_scope() => {
+                self.resolve_type_param_binding(&name.name.name)
+            }
+            _ => None,
+        };
+        bound.is_none_or(|b| vector_fragment_width(&b).is_some()) && self.dt_names_param(class, dt)
+    }
+
     /// `args_are_open` of the type `text`.
     pub(super) fn type_is_open(&self, text: &str) -> bool {
         self.runs_open()
@@ -684,51 +696,6 @@ impl Simulator {
         let mut names = Vec::new();
         Self::type_names(dt, &mut names);
         self.names_param(class, &names, 0)
-    }
-
-    /// §8.25: whether `dt`, written in `class`, has no known width in an open
-    /// object: a vector whose bounds name a parameter, or `C#(W)::t`.
-    pub(super) fn width_is_open(&self, class: &str, dt: &DataType) -> bool {
-        let is_sized = match dt {
-            DataType::IntegerVector { .. } | DataType::Implicit { .. } => true,
-            _ => Self::property_type_names_specialization(Some(dt)),
-        };
-        is_sized && self.dt_names_param(class, dt)
-    }
-
-    /// §8.25: the width of a variable, formal or result of type `dt` in the
-    /// running method when it `width_is_open`, or `dt` is a type parameter that
-    /// is: room for a value, which nothing cuts.
-    pub(super) fn open_width_here(&self, dt: &DataType) -> Option<u32> {
-        let class = self.runs_open().then(|| self.class_context_stack.last());
-        let class = class??.as_deref()?;
-        let is_open = match dt {
-            DataType::TypeReference {
-                name, dimensions, ..
-            } if dimensions.is_empty() && !name.has_scope() => {
-                self.type_name_is_open(class, &name.name.name)
-            }
-            _ => self.width_is_open(class, dt),
-        };
-        is_open.then_some(super::OPEN_OBJECT_WIDTH)
-    }
-
-    /// `width_is_open` of the type parameter or typedef `name` of `class`, the
-    /// class of the running open object.
-    pub(super) fn type_name_is_open(&self, class: &str, name: &str) -> bool {
-        let is_open_param = |name: &str| {
-            self.class_member_names().params.contains(name)
-                && self
-                    .resolve_type_param_binding(name)
-                    .is_some_and(|b| vector_fragment_width(&b).is_some())
-        };
-        match self.class_typedef_target_chain(class, name) {
-            Some((_, DataType::TypeReference { name, .. })) if !name.has_scope() => {
-                is_open_param(&name.name.name)
-            }
-            Some((owner, dt)) => self.width_is_open(owner, dt),
-            None => is_open_param(name),
-        }
     }
 
     fn type_names(dt: &DataType, out: &mut Vec<String>) {

@@ -3858,11 +3858,6 @@ impl Simulator {
                 // parameter, for the context of `return e;` and for the
                 // clamp of the result.
                 let class_ret_w: Option<u32> = match (&dyn_ret_type, &method.kind) {
-                    (Some(rt), _)
-                        if self.call_is_open(handle) && self.width_is_open(&cname, rt) =>
-                    {
-                        Some(super::OPEN_OBJECT_WIDTH)
-                    }
                     (Some(rt), _) => {
                         // A STATIC call (no object): the call's specialization
                         // sizes it, there being no instance to read it from.

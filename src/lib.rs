@@ -83,6 +83,7 @@ pub fn relax_flags() -> impl Iterator<Item = &'static sv_parser::RelaxFlag> {
 }
 
 pub mod benchw;
+pub mod class_type_ranges;
 pub mod compiler;
 pub mod dpi_sources;
 pub mod env_vars;
@@ -1711,6 +1712,7 @@ fn simulate_multi_inner(
         // static-init assignments before the AST is dropped (issue #26).
         defer_static_syscall_inits(&definitions, &mut elab);
         static_array_bounds::record_static_array_bounds(&definitions, &mut elab);
+        class_type_ranges::record_class_type_ranges(&definitions, &mut elab);
         phase("constraint bodies, lint, static inits");
 
         // Drop the parsed AST and scope trees before constructing runtime

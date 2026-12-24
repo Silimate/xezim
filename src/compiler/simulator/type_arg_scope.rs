@@ -57,10 +57,10 @@ fn value_text(v: &Value) -> String {
     }
 }
 
-/// Whether `text`, an argument of a class, is a vector type with a bound that
-/// is no number.
-fn is_sized_by_name(text: &str) -> bool {
-    text.contains('[') && !text.contains('#') && vector_fragment_width(text).is_none()
+/// Whether `cd` gives its base a vector type with a bound that is no number.
+pub(super) fn sizes_base(cd: &super::elaborate::ElaboratedClass) -> bool {
+    let mut texts = (cd.extends_type_args.iter()).filter(|t| t.contains('[') && !t.contains('#'));
+    texts.any(|t| vector_fragment_width(t).is_none())
 }
 
 impl Simulator {
@@ -1014,7 +1014,7 @@ impl Simulator {
         cd: &super::elaborate::ElaboratedClass,
         args: &[String],
     ) -> Option<String> {
-        is_sized_by_name(text).then_some(())?;
+        text.contains('[').then_some(())?;
         let mut is_known = true;
         let text = Self::map_names(text, &mut |name| {
             let at = cd.param_order.iter().position(|p| p == name);
@@ -1037,17 +1037,15 @@ impl Simulator {
     }
 
     /// §8.13, §8.25: bind the type parameters that a class of `chain` gives its
-    /// base as vectors sized by its own parameters, `extends b #(logic [M-1:0])`,
-    /// for `carried_type_binding`, which has no values. `sig` is that of the new
-    /// object `instance`.
+    /// base as vectors sized by its own parameters, for `carried_type_binding`,
+    /// which has no values. `sig` is that of the new object `instance`.
     pub(super) fn bind_base_vectors(
         &self,
         instance: &mut ClassInstance,
         chain: &[std::sync::Arc<super::elaborate::ElaboratedClass>],
         mut sig: String,
     ) {
-        let mut texts = chain.iter().flat_map(|cd| &cd.extends_type_args);
-        if instance.is_open() || !texts.any(|t| is_sized_by_name(t)) {
+        if instance.is_open() || !chain.iter().any(|cd| sizes_base(cd)) {
             return;
         }
         for pair in chain.windows(2) {

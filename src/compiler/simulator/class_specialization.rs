@@ -1,5 +1,6 @@
 //! Simulator class specialization.
 
+use super::type_arg_scope::sizes_base;
 use super::*;
 #[allow(unused_imports)]
 use crate::{log_eprintln as eprintln, log_println as println};
@@ -2193,7 +2194,7 @@ impl Simulator {
         // parameter (§8.25).
         let mut cur = self.spec_entry(leaf_class, leaf_sig);
         let mut guard = 0;
-        let mut fit = true;
+        let mut fit = self.class_up(&cur, sizes_base).is_some();
         loop {
             guard += 1;
             if guard > 64 {
@@ -2242,7 +2243,8 @@ impl Simulator {
                 }
                 nm.to_string()
             };
-            let args: Vec<String> = cd.param_order.iter().map(|p| name_arg(p)).collect();
+            let names = cd.param_order.iter().filter(|_| fit);
+            let args: Vec<String> = names.map(|p| name_arg(p)).collect();
             fit = fit && self.args_fit(cd, &args);
             let by_text = cd
                 .extends_type_args
@@ -2276,7 +2278,7 @@ impl Simulator {
                                 let is_own = self.names_own(&cd.name, e);
                                 return format!("{}{n}", if is_own { "" } else { "<unknown>" });
                             }
-                            let vector = self.bound_vector(text, cd, &args).filter(|_| fit);
+                            let vector = fit.then(|| self.bound_vector(text, cd, &args)).flatten();
                             let text = vector.or_else(|| self.expr_to_spec_fragment(e));
                             text.unwrap_or_else(|| "<unknown>".to_string())
                         })

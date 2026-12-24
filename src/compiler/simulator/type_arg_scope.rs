@@ -502,14 +502,27 @@ impl Simulator {
         })
     }
 
+    /// Whether `dt`, written in `class`, names a parameter that can size it.
+    pub(super) fn dt_names_param(&self, class: &str, dt: &DataType) -> bool {
+        let mut names = Vec::new();
+        Self::type_names(dt, &mut names);
+        self.names_param(class, &names, 0)
+    }
+
     fn type_names(dt: &DataType, out: &mut Vec<String>) {
         Self::type_dim_idents(dt, 0, out);
-        if let DataType::TypeReference {
-            name, type_args, ..
-        } = dt
-        {
-            out.push(name.name.name.clone());
-            type_args.iter().for_each(|a| Self::arg_names(a, out));
+        match dt {
+            DataType::TypeReference {
+                name, type_args, ..
+            } => {
+                out.push(name.name.name.clone());
+                let scopes = name.scopes.iter().flat_map(|s| &s.type_args);
+                (type_args.iter().chain(scopes)).for_each(|a| Self::arg_names(a, out));
+            }
+            DataType::Struct(su) => {
+                (su.members.iter()).for_each(|m| Self::type_names(&m.data_type, out));
+            }
+            _ => {}
         }
     }
 

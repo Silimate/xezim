@@ -901,10 +901,11 @@ impl Simulator {
                 return;
             }
         }
+        let cell = self.param_sized_cell_width(target, dt);
         let value = if self_dterm {
-            self.eval_default_leaf_value(dt, e, None)
+            self.eval_default_leaf_value(dt, e, cell)
         } else {
-            self.eval_pattern_leaf_value(dt, e, None)
+            self.eval_pattern_leaf_value(dt, e, cell)
         };
         self.pattern_nba_leaves = capture;
         if self.pattern_nba_leaves.is_none()
@@ -913,6 +914,31 @@ impl Simulator {
             self.set_signal_value_by_name(target, value);
         } else {
             self.write_pattern_leaf(target, value);
+        }
+    }
+
+    /// §8.25: the width of the array element `target` when a class parameter
+    /// sizes its type `dt`. 0 in an open object, which doesn't know the
+    /// parameter: the value then keeps its bits. None when `dt` gives it.
+    fn param_sized_cell_width(&self, target: &str, dt: &DataType) -> Option<u32> {
+        if let Some((_, member)) = target.rsplit_once("::") {
+            let index = member.len() - member.find('[')?;
+            if self.static_elem_is_open(&target[..target.len() - index]) {
+                return Some(0);
+            }
+            let is_struct = matches!(self.resolve_dt_ref(dt), DataType::Struct(_));
+            let width = self.widths.get(target).copied().filter(|&w| w > 0);
+            return width.filter(|_| is_struct);
+        }
+        if target.starts_with('@') {
+            let class = self.runs_open().then(|| self.writing_class()).flatten()?;
+            return self.dt_names_param(class, dt).then_some(0);
+        }
+        match self.resolve_dt_ref(dt) {
+            DataType::TypeReference { dimensions, .. } if !dimensions.is_empty() => {
+                self.object_cell_layout_width(target)
+            }
+            _ => None,
         }
     }
 

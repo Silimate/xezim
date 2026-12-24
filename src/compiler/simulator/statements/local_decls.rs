@@ -875,6 +875,13 @@ impl Simulator {
         } else {
             Vec::new()
         };
+        // §8.25: `C#(W)::t`, resolved for an open object, has the default's
+        // width: a fixed array there keeps the type that names `W`.
+        let elem_type = if self.runs_open() {
+            orig_data_type
+        } else {
+            data_type
+        };
         for d in declarators {
             // Set below for an unpacked collection; never carried over.
             self.pending_local_shape = None;
@@ -1374,7 +1381,7 @@ impl Simulator {
                     self.widths.insert(name.clone(), w);
                     class_metadata!(
                         self.module.var_decl_types,
-                        insert(name.clone(), data_type.clone())
+                        insert(name.clone(), elem_type.clone())
                     );
                     if super::elaborate::is_type_two_state_resolved(
                         &data_type,
@@ -1933,7 +1940,7 @@ impl Simulator {
                 // module-scope declarations recorded one.
                 class_metadata!(
                     self.module.var_decl_types,
-                    insert(name.clone(), data_type.clone())
+                    insert(name.clone(), elem_type.clone())
                 );
                 // A local FIXED array's declaration initializer was
                 // dropped, so `int a[4] = '{10,20,30,40};` inside a block

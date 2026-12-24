@@ -804,17 +804,19 @@ impl Simulator {
     /// method's own, have a type that an open object does not cut values to.
     pub(super) fn static_elem_is_open(&self, key: &str) -> bool {
         let class = self.runs_open().then(|| self.static_array_store_class(key));
-        class
-            .flatten()
-            .is_some_and(|(cd, prop)| match self.class_prop_decl_type(cd, prop) {
-                Some(DataType::TypeReference { name, .. }) => {
-                    let bound = self.resolve_type_param_binding(&name.name.name);
-                    bound.is_none_or(|b| vector_fragment_width(&b).is_some())
-                        && self.type_is_open(&name.name.name)
-                        && self.cell_is_open(key, prop)
-                }
-                _ => false,
+        class.flatten().is_some_and(|(cd, prop)| {
+            self.class_prop_decl_type(cd, prop).is_some_and(|dt| {
+                let bound = match dt {
+                    DataType::TypeReference { name, .. } if !name.has_scope() => {
+                        self.resolve_type_param_binding(&name.name.name)
+                    }
+                    _ => None,
+                };
+                bound.is_none_or(|b| vector_fragment_width(&b).is_some())
+                    && self.dt_names_param(&cd.name, dt)
+                    && self.cell_is_open(key, prop)
             })
+        })
     }
 
     /// §8.9: is `key` the store of a whole static class array, of one or more
@@ -847,17 +849,21 @@ impl Simulator {
         Some(self.array_store_elem_type(key, dt))
     }
 
+    /// The width of an element of the class array or map store `key`.
+    pub(super) fn array_store_width(&self, key: &str) -> Option<u32> {
+        self.array_bounds_opt(key)
+            .map(|(_, _, w)| w)
+            .or_else(|| self.array_2d_opt(key).map(|(_, _, w)| w))
+            .or_else(|| self.array_nd_opt(key).map(|(_, w)| w))
+            .or_else(|| self.module.assoc_elem_widths.get(key).copied())
+            .filter(|&w| w > 0)
+    }
+
     /// §8.25: `dt`, the declared element type of the class array store `key`,
     /// at the element width of the store: `logic [W-1:0]` names a parameter
     /// of the class, whose value is the specialization's.
     pub(super) fn array_store_elem_type(&self, key: &str, mut dt: DataType) -> DataType {
-        let Some(width) = self
-            .array_bounds_opt(key)
-            .map(|(_, _, w)| w)
-            .or_else(|| self.array_2d_opt(key).map(|(_, _, w)| w))
-            .or_else(|| self.array_nd_opt(key).map(|(_, w)| w))
-            .filter(|&w| w > 0)
-        else {
+        let Some(width) = self.array_store_width(key) else {
             return dt;
         };
         let declared = super::elaborate::resolve_type_width(

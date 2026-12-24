@@ -540,6 +540,11 @@ impl Simulator {
             }
             return val;
         };
+        if self.runs_open()
+            && (self.writing_class()).is_some_and(|class| self.dt_names_param(class, dt))
+        {
+            return val;
+        }
         // Integral element types only: a class handle or an unpacked struct
         // element keeps its own representation. §6.11.1: a packed struct or
         // union is integral, so its element is fitted too (§10.7);

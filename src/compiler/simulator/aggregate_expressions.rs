@@ -1772,8 +1772,10 @@ impl Simulator {
             .and_then(|i| i.spec());
         let spec = obj_spec.or(spec);
         // An object built without a recorded specialization is sized by the
-        // method that runs, so its answer is not one to keep.
-        let keep = spec.is_some() || !self.class_is_parameterized(class);
+        // method that runs, so its answer is not one to keep, nor is that of
+        // an open object, which can have the specialization of another.
+        let keep = (spec.is_some() || !self.class_is_parameterized(class))
+            && !handle.is_some_and(|h| self.is_open_at(h));
         let sig: std::borrow::Cow<'_, str> = match spec {
             Some((base, sig)) if base != class => format!("{base}#{sig}").into(),
             Some((_, sig)) => sig.as_str().into(),
@@ -1809,6 +1811,16 @@ impl Simulator {
         layout
     }
 
+    /// The width of the array element `cell` (`<handle>#prop[i]`) of an object.
+    pub(super) fn object_cell_layout_width(&self, cell: &str) -> Option<u32> {
+        let (handle, rest) = cell.split_once('#')?;
+        let handle: usize = handle.parse().ok()?;
+        let prop = rest.split('[').next()?;
+        let class = &self.heap.get(handle)?.as_ref()?.class_name;
+        let layout = self.class_elem_layout(class, Some(handle), None, prop)?;
+        Some(layout.width)
+    }
+
     /// `class_elem_layout` worked out from the declaration, without its memo.
     /// Finds the class in the `extends` chain that declares `prop` (§8.13),
     /// binds the type and value parameters its type names from the object
@@ -1839,6 +1851,9 @@ impl Simulator {
             owner = cd.extends.as_deref()?;
         };
         let dt = self.class_prop_decl_type(cd, prop)?;
+        if handle.is_some_and(|h| self.is_open_at(h)) && self.dt_names_param(owner, dt) {
+            return None;
+        }
         let spec = spec.cloned();
         let bound = if cd.type_param_names.is_empty() {
             None
@@ -2311,6 +2326,12 @@ impl Simulator {
                     self.spec_static_coll_key_in_class_with(&member, &class, spec.as_ref())
                 });
                 let layout = self.class_elem_layout(&class, None, active.as_ref(), &member)?;
+                // §8.23: a packed struct of the class around this one is laid
+                // out without its parameters; the store has the right width.
+                let stored = self.array_store_width(&store);
+                if stored.is_some_and(|w| w != layout.width) || self.static_elem_is_open(&store) {
+                    return None;
+                }
                 let dims = self.class_store_dims(&store, &class, &member)?;
                 return self.class_elem_access(store, dims, &layout, below);
             }

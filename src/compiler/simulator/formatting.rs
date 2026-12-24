@@ -1165,10 +1165,14 @@ impl Simulator {
                     return Some(w);
                 }
                 if let Some(h) = handle {
-                    if let Some(instance) = self.heap.get(h).and_then(Option::as_deref)
-                        && let Some(width) = self.instance_scoped_property_width(cd, prop, instance)
-                    {
-                        return Some(width);
+                    if let Some(instance) = self.heap.get(h).and_then(Option::as_deref) {
+                        if self.has_open_scoped_type(cd, prop, instance) {
+                            return None;
+                        }
+                        if let Some(width) = self.instance_scoped_property_width(cd, prop, instance)
+                        {
+                            return Some(width);
+                        }
                     }
                     // §8.25/§7.2: a packed struct or enum whose members name
                     // a type parameter is sized by this object's bindings.

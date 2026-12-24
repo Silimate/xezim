@@ -338,7 +338,8 @@ thread_local! {}
 // arrays, takes the element's declared width and range.
 // Downstream scheduling, coverage and collection behavior merged with the above.
 // IEEE 1364-2005 §6.2.1: Verilog declaration assignments come from --verilog-2005-initializers.
-const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_3207;
+// §8.10, §12.7.1: a loop counter that is a class property is stepped as one.
+const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_3233;
 
 /// Rows of `Simulator::elem_struct_memo`: object class -> member -> (the
 /// specialization's value parameters, the struct laid out with them).
@@ -861,7 +862,8 @@ macro_rules! write_sig {
 // arrays, takes the element's declared width and range.
 // Downstream scheduling, coverage and collection behavior merged with the above.
 // §11.4.12, §11.5.1: a constant select of a concatenation reads only the operands it names.
-const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMB157";
+// §11.5.1, §12.7.1: loops with constant part-select stores compile with a register loop variable.
+const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMB173";
 
 // Register the actual names written to each table, including dynamically
 // created associative rows and metadata with no corresponding signal value.

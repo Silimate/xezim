@@ -2643,3 +2643,31 @@ fn class_type_param_bits_local_arrays() {
     assert_eq!(interpreted_t_lines(src), expected);
     assert_eq!(compiled_t_lines(src), expected);
 }
+
+/// §6.20.3, §8.25: a packed range sized by `$bits` of a typedef of the class or
+/// of its base, or of a vector that a parameter sizes, has the size of each
+/// specialization, and one of the module's typedef that of the instance. The
+/// values are Verilator 5.046's.
+#[test]
+fn class_type_param_bits_typedef_ranges() {
+    let expected = [
+        "T|bits 13 32 12 32 24 25 24",
+        "T|full 1fff ffffffff fff ffffffff ffffff 1ffffff fff fff ffffff",
+        "T|vector ffffff 1fff 1fff",
+        "T|fits 5 6 7 9 11 12",
+        "T|bits 6 8 5 8 10 11 10",
+        "T|full 3f ff 1f ff 3ff 7ff 1f 1f 3ff",
+        "T|vector 3ff 3f 3f",
+        "T|fits 5 6 7 9 11 12",
+        "T|bits 5 12 4 12 8 9 8",
+        "T|full 1f fff f fff ff 1ff f f ff",
+        "T|vector ff 1f 1f",
+        "T|fits 5 6 7 9 11 12",
+        "T|module 7f 7",
+        "T|module 3ff 10",
+    ];
+    let src = include_str!("class_type_param_bits_typedef_ranges.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}

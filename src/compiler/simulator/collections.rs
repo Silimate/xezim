@@ -3010,6 +3010,10 @@ impl Simulator {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         let a = match written {
+            // `logic[(M-1):0]` of the child's `M`, see `bind_base_vectors`.
+            Some(w) if w.contains('[') && !w.contains('#') => {
+                (bindings.get(&format!("{}::{name}", parent.name)).cloned()).unwrap_or(w)
+            }
             Some(w) => w,
             None => {
                 let def = parent

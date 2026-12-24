@@ -5872,6 +5872,8 @@ impl Simulator {
         if (caller_spec.is_some() || param_vif_entry.is_some()) && instance.spec().is_none() {
             instance.set_spec(computed_spec.clone());
         }
+        let sig = (instance.spec().or(computed_spec.as_ref())).map(|(_, sig)| sig.clone());
+        self.bind_base_vectors(&mut instance, classes_to_init, sig.unwrap_or_default());
         self.heap.place(handle, Some(Box::new(instance)));
         // §8.25 / §6.20.2: the ELEMENT width of a fixed-array or queue member
         // follows this specialization too (`bit [W-1:0] a[2]`, `T q[$]`).

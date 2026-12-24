@@ -2193,6 +2193,7 @@ impl Simulator {
         // parameter (§8.25).
         let mut cur = self.spec_entry(leaf_class, leaf_sig);
         let mut guard = 0;
+        let mut fit = true;
         loop {
             guard += 1;
             if guard > 64 {
@@ -2241,6 +2242,8 @@ impl Simulator {
                 }
                 nm.to_string()
             };
+            let args: Vec<String> = cd.param_order.iter().map(|p| name_arg(p)).collect();
+            fit = fit && self.args_fit(cd, &args);
             let by_text = cd
                 .extends_type_args
                 .iter()
@@ -2249,7 +2252,8 @@ impl Simulator {
                 if !by_text && cd.extends_args.len() == cd.extends_type_args.len() {
                     cd.extends_args
                         .iter()
-                        .map(|e| {
+                        .zip(&cd.extends_type_args)
+                        .map(|(e, text)| {
                             if let crate::ast::expr::ExprKind::Ident(h) = &e.kind {
                                 if h.path.len() == 1 && h.path[0].selects.is_empty() {
                                     return name_arg(&h.path[0].name.name);
@@ -2272,7 +2276,8 @@ impl Simulator {
                                 let is_own = self.names_own(&cd.name, e);
                                 return format!("{}{n}", if is_own { "" } else { "<unknown>" });
                             }
-                            let text = self.expr_to_spec_fragment(e);
+                            let vector = self.bound_vector(text, cd, &args).filter(|_| fit);
+                            let text = vector.or_else(|| self.expr_to_spec_fragment(e));
                             text.unwrap_or_else(|| "<unknown>".to_string())
                         })
                         .collect()

@@ -57,6 +57,12 @@ fn value_text(v: &Value) -> String {
     }
 }
 
+/// Whether `text`, an argument of a class, is a vector type with a bound that
+/// is no number.
+fn is_sized_by_name(text: &str) -> bool {
+    text.contains('[') && !text.contains('#') && vector_fragment_width(text).is_none()
+}
+
 impl Simulator {
     /// Give the bounds of the design's type parameter defaults and class type
     /// arguments their values (see the module's text).
@@ -996,6 +1002,71 @@ impl Simulator {
             out.push(word);
         }
         out.join(" ")
+    }
+
+    /// §8.13, §8.25: the vector type `text` that the class `cd` gives its base,
+    /// such as `logic[(M-1):0]`, with `args`, the values of the parameters of
+    /// `cd`, in its bounds: `settle_type` has replaced the other constants. None
+    /// for any other text, and when a name has no value.
+    pub(super) fn bound_vector(
+        &self,
+        text: &str,
+        cd: &super::elaborate::ElaboratedClass,
+        args: &[String],
+    ) -> Option<String> {
+        is_sized_by_name(text).then_some(())?;
+        let mut is_known = true;
+        let text = Self::map_names(text, &mut |name| {
+            let at = cd.param_order.iter().position(|p| p == name);
+            let value = at.and_then(|i| args.get(i)).filter(|v| *v != name);
+            is_known &= value.is_some();
+            value.map(|v| format!("({v})"))
+        });
+        let folded = self.fold_vector_frag_ranges(&text);
+        Some(folded.filter(|_| is_known)?.replace(" [", "["))
+    }
+
+    /// §6.20.2: whether the parameters of `cd` can hold their values `args`. A
+    /// signature has a value as it is given, also one that the type changes.
+    pub(super) fn args_fit(&self, cd: &super::elaborate::ElaboratedClass, args: &[String]) -> bool {
+        cd.param_order.iter().zip(args).all(|(name, arg)| {
+            let value = arg.trim().parse().ok().map(Self::signed_i64_value);
+            let fitted = value.map(|v| self.fit_class_value_param(cd, name, v, None));
+            fitted.is_none_or(|v| v.to_i64().is_none_or(|n| n.to_string() == arg.trim()))
+        })
+    }
+
+    /// §8.13, §8.25: bind the type parameters that a class of `chain` gives its
+    /// base as vectors sized by its own parameters, `extends b #(logic [M-1:0])`,
+    /// for `carried_type_binding`, which has no values. `sig` is that of the new
+    /// object `instance`.
+    pub(super) fn bind_base_vectors(
+        &self,
+        instance: &mut ClassInstance,
+        chain: &[std::sync::Arc<super::elaborate::ElaboratedClass>],
+        mut sig: String,
+    ) {
+        let mut texts = chain.iter().flat_map(|cd| &cd.extends_type_args);
+        if instance.is_open() || !texts.any(|t| is_sized_by_name(t)) {
+            return;
+        }
+        for pair in chain.windows(2) {
+            let (child, base) = (&pair[0], &pair[1]);
+            let args = Self::split_spec_args(&sig);
+            if !self.args_fit(child, &args) {
+                return;
+            }
+            for (param, text) in base.param_order.iter().zip(&child.extends_type_args) {
+                if let Some(bound) = self.bound_vector(text, child, &args) {
+                    let key = format!("{}::{param}", base.name);
+                    instance.type_bindings_mut().insert(key, bound);
+                }
+            }
+            let fixed = || Some(self.static_receiver_spec(&child.name, &base.name)?.1);
+            let given = (self.ancestor_spec(&child.name, &sig, &base.name)).or_else(fixed);
+            let given = given.map(|s| self.canonicalize_spec_sig(&base.name, &s));
+            sig = given.unwrap_or_default();
+        }
     }
 
     /// `e` with the value of each constant in `seen` for its name. Whether it

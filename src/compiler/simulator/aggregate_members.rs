@@ -795,7 +795,9 @@ impl Simulator {
 
     /// §8.25, §13.4.1: the width of a function result typed by a type
     /// parameter bound to `name`: `concrete_type_width`, and one bit for
-    /// `bit`, `logic` and `reg` (a binding with a range is written with it).
+    /// `bit`, `logic` and `reg`. A binding with a range is written with it,
+    /// as `logic[7:0]` or, where a bound is not a number, `logic[(W-1):0]`,
+    /// which has no width here, so the result is not clipped.
     pub(super) fn type_param_result_width(&self, name: &str) -> Option<u32> {
         if matches!(name, "bit" | "logic" | "reg") {
             return Some(1);

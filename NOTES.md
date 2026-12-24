@@ -10,6 +10,10 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* A nonblocking assignment of an x or z constant to a bit or part select in
+  a clocked block (`u[6] <= 1'bx`, `m[7:4] <= 4'b1x0z`) stores the x and z
+  bits (§10.4.2, §11.5.1). When the block ran on the two-state executor it
+  stored 0.
 * A continuous assignment of a select of a concatenation whose index is x
   or z (`{a, b}[1'bx]`) reads x (§11.5.1). Compiled code read bit 0.
 * Sized and based literals work as the bounds of a part-select of a formal or

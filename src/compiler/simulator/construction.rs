@@ -3179,6 +3179,10 @@ impl Simulator {
         self.stored_scope_target(lvalue)
     }
 
+    /// The target `e` with the scope path that it starts with, `h[2].c` in
+    /// `h[2].c.q[0]`, as the one name that the variable is stored by, and the
+    /// selects and members after it as they are. None when no part of `e` is a
+    /// path of constants to a variable.
     fn stored_scope_target(&mut self, e: &Expression) -> Option<Expression> {
         let mut path = String::new();
         let mut out = e.clone();
@@ -3504,7 +3508,9 @@ impl Simulator {
             // An argument that keeps a parameter's name is not known here.
             let is_param = |n| self.class_up(decl, |cd| cd.param_order.contains(n));
             is_open |= names.iter().any(|n| is_param(n).is_some());
-            // An argument that fits no parameter is not understood.
+            // An argument that fits no parameter is not understood, nor is one
+            // without an expression: that is `open_type_args`' mark for a value
+            // that is not known, as the parser drops a `.W()` of the source.
             is_open |= self.class_param_arg_map(&class, &given).len() < count;
             let sig = self.spec_sig_for_args(&class.name, Some(&given));
             return Some((class, Some(given), sig, is_open));

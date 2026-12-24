@@ -5911,6 +5911,8 @@ impl Simulator {
         v
     }
 
+    /// `exec_static_method_body` with `next_static_open` as the mark of this
+    /// call (see `runs_open`), and the caller's put back after it.
     fn exec_static_method_inner(
         &mut self,
         class_name: &str,
@@ -5925,6 +5927,10 @@ impl Simulator {
         v
     }
 
+    /// Run the static method `class_name::method_name`, found in the class or a
+    /// base. One that is not static runs on the object of the caller if that is
+    /// of the class (§8.23), and is an error otherwise. None for `new`, and when
+    /// there is no such method.
     fn exec_static_method_body(
         &mut self,
         class_name: &str,

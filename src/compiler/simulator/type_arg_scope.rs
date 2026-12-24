@@ -333,6 +333,8 @@ impl Simulator {
 
     /// §8.23, §8.25: the arguments `args` of `class`, one nested in a class
     /// with parameters, without those that are not known. None when all are.
+    /// Those have no expression: `settle_values` took it. A `.W()` of the
+    /// source never gets here, as the parser drops it.
     pub(super) fn open_type_args(
         &self,
         class: &super::elaborate::ElaboratedClass,

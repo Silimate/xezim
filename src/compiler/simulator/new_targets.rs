@@ -66,6 +66,8 @@ struct Scopes<'a> {
 }
 
 impl<'a> Scopes<'a> {
+    /// The target of each `new` in the body `items` with these `ports`, and
+    /// the return variable `result` of a function.
     fn found(
         result: Option<(&'a str, &'a DataType)>,
         ports: &'a [FunctionPort],
@@ -81,6 +83,8 @@ impl<'a> Scopes<'a> {
         scopes.found
     }
 
+    /// Note the target of `target = new` with its declaration: the innermost
+    /// one so far of the name, or none, for a name from outside of the body.
     fn assign(&mut self, target: &'a Expression, value: &Expression) {
         let whole = Simulator::collection_of(target);
         if let ExprKind::Ident(h) = &whole.kind
@@ -101,6 +105,10 @@ impl<'a> Scopes<'a> {
         }
     }
 
+    /// Add the targets of the `new`s in `s` to `found`, and the variables that
+    /// it declares to `names`. Those of a block or a loop are in scope up to its
+    /// end only, so `names` is cut back to its length at the start (`mark`); a
+    /// declaration itself returns before, as it is for the statements after it.
     fn stmt(&mut self, s: &'a Statement) {
         let mark = self.names.len();
         let mut inner = Simulator::sub_stmts(s);

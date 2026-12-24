@@ -680,6 +680,8 @@ impl Simulator {
         Some(self.type_at(handle, name))
     }
 
+    /// `class_prop_type_name` of any object, open or not. In an open one the
+    /// type can be a default in place of an argument that is not known.
     fn bound_prop_type_name(&self, handle: usize, prop: &str) -> Option<String> {
         let inst = self.heap.get(handle)?.as_ref()?;
         let (owner, prop) = prop

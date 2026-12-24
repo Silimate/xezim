@@ -4423,6 +4423,10 @@ impl Simulator {
         }
     }
 
+    /// `instance_spec_id` without the mark of an open object: the id of the
+    /// object's `spec`, else of what its type parameters are bound to, else of
+    /// the specialization that its class extends. For the handle 0 it is that of
+    /// the running specialization. It is 0 when there is none of these.
     fn known_spec_id(&mut self, handle: usize) -> u32 {
         let spec = if handle != 0 {
             let Some(inst) = self.heap.get(handle).and_then(|o| o.as_ref()) else {

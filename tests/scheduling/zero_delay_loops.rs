@@ -958,6 +958,144 @@ endmodule
     }
 }
 
+/// Ring `p` stops at the settle limit, and a store into a cell of a large
+/// array ends it while it is stopped (§7.4). Once it has settled, a chain
+/// of zero-delay hops reaches a process that forces a net of ring `q`,
+/// which never ends by itself (§10.6.2). Both settle in the slot, whether
+/// the force lands in the rounds the catch-up of the stopped rings gives
+/// `q` or after it stopped `q` again (§4.4.2.2).
+#[test]
+fn a_ring_that_the_catch_up_of_another_ends_settles() {
+    let ring = |p: &str, kill: &str| {
+        let mut s = format!("wire {p}0, {p}1, {p}2, {p}3, {p}4;\n");
+        s += &format!("  wire [4:0] {p}o = {{{p}0, {p}1, {p}2, {p}3, {p}4}};\n");
+        s += &format!("  assign #(0, 0) {p}0 = e & ~{p}4{kill};\n");
+        for i in 1..5 {
+            s += &format!("  assign #(0, 0) {p}{i} = {p}{};\n", i - 1);
+        }
+        s
+    };
+    let p = ring("p", " & ~mem[ix][0]");
+    let q = ring("q", "");
+    let dir = temp_dir("catch_up_ends");
+    for limit in [8u64, 9] {
+        for k in 42..48 {
+            for k2 in [6, 8, 10, 14, 20, 40] {
+                std::fs::write(
+                    dir.join("t.sv"),
+                    format!(
+                        r#"
+`timescale 1ns/1ns
+module top;
+  parameter K = {k}, K2 = {k2};
+  logic e = 0, k = 0;
+  logic [16:0] ix = 5;
+  logic [7:0] mem [0:131071];
+  initial mem[5] = 0;
+  genvar g;
+  for (g = 0; g < K + 1; g = g + 1) begin : x
+    wire s;
+    if (g == 0) assign #(0, 0) s = e;
+    else assign #(0, 0) s = x[g - 1].s;
+  end
+  {p}
+  always @(x[K].s) if (x[K].s) begin mem[5] = 1; k = 1; end
+  wire z = k & ~|po;
+  for (g = 0; g < K2 + 1; g = g + 1) begin : y
+    wire s;
+    if (g == 0) assign #(0, 0) s = z;
+    else assign #(0, 0) s = y[g - 1].s;
+  end
+  {q}
+  always @(y[K2].s) if (y[K2].s) force q0 = 0;
+  initial begin
+    #1 e = 1;
+    #1 $display("T %b %b", po, qo);
+    $finish;
+  end
+endmodule
+"#
+                    ),
+                )
+                .expect("write source");
+                let arg = limit.to_string();
+                let (out, _) = run_in(&dir, "catch_up_ends", &["--settle-limit", &arg]);
+                assert_eq!(
+                    t_lines(&out),
+                    ["T 00000 00000"],
+                    "{limit} K={k} K2={k2}: {out}"
+                );
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A ring that a store into a cell of a large array ends while it is
+/// stopped has settled for the regions after the NBA region (§4.4): a
+/// deferred assertion reports nothing (§16.4), the action block of a
+/// concurrent assertion whose clock edge is in the slot (§16.5, §16.14),
+/// `$strobe` and `$monitor` (§21.2.2, §21.2.3) read the settled ring, with
+/// the cells packed and not.
+#[test]
+fn the_regions_after_the_nba_region_see_a_stopped_ring_caught_up() {
+    let dir = temp_dir("caught_up_readers");
+    for envs in [&[][..], &[("XEZIM_PACKED_MEM", "0")][..]] {
+        for limit in [8u64, 9] {
+            for k in 40..51 {
+                std::fs::write(
+                    dir.join("t.sv"),
+                    format!(
+                        r#"
+`timescale 1ns/1ns
+module top;
+  parameter K = {k};
+  logic e = 0, ck = 0;
+  logic [16:0] ix = 5;
+  logic [7:0] mem [0:131071];
+  initial mem[5] = 0;
+  genvar g;
+  for (g = 0; g < K + 1; g = g + 1) begin : x
+    wire s;
+    if (g == 0) assign #(0, 0) s = e;
+    else assign #(0, 0) s = x[g - 1].s;
+  end
+  wire r0, r1, r2, r3, r4; wire [4:0] o = {{r0, r1, r2, r3, r4}};
+  assign #(0, 0) r0 = e & ~r4 & ~mem[ix][0];
+  assign #(0, 0) r1 = r0;
+  assign #(0, 0) r2 = r1;
+  assign #(0, 0) r3 = r2;
+  assign #(0, 0) r4 = r3;
+  always @(x[K].s) if (x[K].s) mem[5] = 1;
+  always_comb assert #0 (o == 0 || !mem[5][0]) else $display("T deferred %b", o);
+  assert property (@(posedge ck) 1'b1) $display("T clocked %b", o);
+  initial begin
+    #1 e = 1; ck = 1;
+    $strobe("T strobe %b", o);
+    $monitor("T monitor %0t %b", $time, o);
+    #1 $finish;
+  end
+endmodule
+"#
+                    ),
+                )
+                .expect("write source");
+                let arg = limit.to_string();
+                let (out, _) =
+                    run_in_env(&dir, "caught_up_readers", &["--settle-limit", &arg], envs);
+                let mut lines = t_lines(&out);
+                lines.sort_unstable();
+                assert_eq!(
+                    lines,
+                    ["T clocked 00000", "T monitor 1 00000", "T strobe 00000"],
+                    "{envs:?} {limit} K={k}: {out}"
+                );
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A loop that never ends stops at the settle limit although it causes
 /// writes each time round that do not reach what it reads: a process it
 /// wakes writing a variable nothing reads, a cell of another large array,

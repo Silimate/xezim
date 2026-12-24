@@ -718,7 +718,7 @@ impl Simulator {
                         continue;
                     }
                     let w = high - low + 1;
-                    let val = vm_regs[*val_reg as usize].resize(w);
+                    let val = vm_regs[*val_reg as usize].resize_for_assign(w);
                     let existing = nba_out.iter().rposition(|n| n.signal_id == *sig_id);
                     if let Some(i) = existing {
                         // In-flight queue entry — merge into it.  Don't try
@@ -894,7 +894,8 @@ impl Simulator {
                         signal_name_to_id,
                     );
                     if let Some(eid) = id {
-                        let val = vm_regs[*val_reg as usize].resize(*width);
+                        // §10.7: a signed value whose sign bit is x or z extends by it.
+                        let val = vm_regs[*val_reg as usize].resize_for_assign(*width);
                         // §10.4.2 last-write-wins: see the NbaAssign arm.
                         if let Some(i) = if nba_dup {
                             nba_out.iter().rposition(|n| n.signal_id == eid)
@@ -969,6 +970,9 @@ impl Simulator {
                 // These should never appear in parallel-eligible blocks
                 Insn::StmtFallback(..)
                 | Insn::EvalExprFallback(..)
+                | Insn::TimeRead(..)
+                | Insn::RealMath(..)
+                | Insn::NbaAssignDelayedReg(..)
                 | Insn::LoadDynElem(..)
                 | Insn::QueuePop(..)
                 | Insn::StoreDynElem(..)
@@ -1455,7 +1459,7 @@ impl Simulator {
                         continue;
                     }
                     let w = high - low + 1;
-                    let val = vm_regs[*val_reg as usize].resize(w);
+                    let val = vm_regs[*val_reg as usize].resize_for_assign(w);
                     let existing = nba_out.iter().rposition(|n| n.signal_id == *sig_id);
                     if let Some(i) = existing {
                         // In-place range patch (#1872 P2 item 5): no whole-wide
@@ -1558,7 +1562,7 @@ impl Simulator {
                             unsupported = true;
                             break;
                         }
-                        let val = vm_regs[*val_reg as usize].resize(*width);
+                        let val = vm_regs[*val_reg as usize].resize_for_assign(*width);
                         // §10.4.2 last-write-wins: see the NbaAssign arm.
                         if let Some(i) = if nba_dup {
                             nba_out.iter().rposition(|n| n.signal_id == eid)
@@ -1602,6 +1606,9 @@ impl Simulator {
                 | Insn::BlockingAssignArrayRange(..)
                 | Insn::StmtFallback(..)
                 | Insn::EvalExprFallback(..)
+                | Insn::TimeRead(..)
+                | Insn::RealMath(..)
+                | Insn::NbaAssignDelayedReg(..)
                 | Insn::LoadDynElem(..)
                 | Insn::QueuePop(..)
                 | Insn::StoreDynElem(..)
@@ -2240,6 +2247,7 @@ impl Simulator {
                                         span: crate::ast::Span::dummy(),
                                     },
                                     selects: Vec::new(),
+                                    scoped: false,
                                 }],
                                 span: crate::ast::Span::dummy(),
                                 cached_signal_id: crate::ast::cache::SignalCache::new(None),
@@ -2603,7 +2611,7 @@ impl Simulator {
                 if let Some(an) = store {
                     let is_assoc = self.is_associative_array(&an);
                     if is_assoc {
-                        let Some(key) = self.assoc_key_from_val(&an, &idx_val) else {
+                        let Some(key) = self.assoc_key_from_packed_val(&an, &idx_val) else {
                             self.warn_invalid_assoc_index(&an);
                             return 1;
                         };
@@ -2622,6 +2630,7 @@ impl Simulator {
                                                 span: crate::ast::Span::dummy(),
                                             },
                                             selects: Vec::new(),
+                                            scoped: false,
                                         }],
                                         span: crate::ast::Span::dummy(),
                                         cached_signal_id: crate::ast::cache::SignalCache::new(None),
@@ -2677,6 +2686,7 @@ impl Simulator {
                                                 span: crate::ast::Span::dummy(),
                                             },
                                             selects: Vec::new(),
+                                            scoped: false,
                                         }],
                                         span: crate::ast::Span::dummy(),
                                         cached_signal_id: crate::ast::cache::SignalCache::new(None),
@@ -2727,6 +2737,7 @@ impl Simulator {
                                             span: crate::ast::Span::dummy(),
                                         },
                                         selects: Vec::new(),
+                                        scoped: false,
                                     }],
                                     span: crate::ast::Span::dummy(),
                                     cached_signal_id: crate::ast::cache::SignalCache::new(None),
@@ -3419,6 +3430,11 @@ impl Simulator {
                             }
                         }
                     }
+                    // §9.4.3: wake a `wait` on this property now, as the
+                    // interpreter's `assign_value` does (#2444).
+                    if !self.condition_waiters.is_empty() {
+                        self.check_condition_waiters_for_member_write(mref.field.as_ref());
+                    }
                 }
                 Insn::CallMethod(..)
                 | Insn::CallScopedMethod(..)
@@ -3969,7 +3985,7 @@ impl Simulator {
                 Insn::NbaAssignConst(b_nba_assign_const2) => {let (sig_id, k, _width) = (&b_nba_assign_const2.signal_id, &b_nba_assign_const2.val, &b_nba_assign_const2.width);
                     let sig_id = &(*sig_id as usize);
                     // Const pre-resized at fuse time: compare, clone only on change.
-                    if let Some(i) = self.nba_fast_index.get(*sig_id) {
+                    if let Some(i) = self.nba_slot(*sig_id) {
                         // §10.4.2 last-write-wins. A value already QUEUED for
                         // this signal in this time step is what it will become,
                         // so the elision below must not compare against
@@ -4128,7 +4144,7 @@ impl Simulator {
                     // signal is what it will become, so the elision must not
                     // compare against the stale signal_table value — overwrite
                     // the queued entry instead.
-                    if let Some(i) = self.nba_fast_index.get(*sig_id) {
+                    if let Some(i) = self.nba_slot(*sig_id) {
                         self.nba_fast[i].value = val;
                         self.nba_fast[i].mask = None;
                     } else {
@@ -4180,7 +4196,7 @@ impl Simulator {
                     let Some(idx) = self.signal_table[*idx_sig as usize].to_index() else {
                         let val = miss_val();
                         let sig_id = *sig_id as usize;
-                        if let Some(i) = self.nba_fast_index.get(sig_id) {
+                        if let Some(i) = self.nba_slot(sig_id) {
                             self.nba_fast[i].value = val;
                             self.nba_fast[i].mask = None;
                         } else if self.signal_table[sig_id] != val || !self.nba_queue.is_empty() {
@@ -4213,7 +4229,7 @@ impl Simulator {
                         None => miss_val(),
                     };
                     let sig_id = *sig_id as usize;
-                    if let Some(i) = self.nba_fast_index.get(sig_id) {
+                    if let Some(i) = self.nba_slot(sig_id) {
                         self.nba_fast[i].value = val;
                         self.nba_fast[i].mask = None;
                     } else {
@@ -4255,14 +4271,14 @@ impl Simulator {
                         continue;
                     }
                     let w = high - low + 1;
-                    let mut val = self.vm_regs[*val_reg as usize].resize(w);
+                    let mut val = self.vm_regs[*val_reg as usize].resize_for_assign(w);
                     let id = *sig_id;
                     if self.signal_two_state.get(id).copied().unwrap_or(false) && val.has_xz() {
                         val = val.to_two_state();
                     }
                     if self.signal_widths[id] <= 64 && !self.signal_real[id] {
                         let (src_v, src_x) = val.raw_bits();
-                        if let Some(i) = self.nba_fast_index.get(id) {
+                        if let Some(i) = self.nba_slot(id) {
                             let target = &mut self.nba_fast[i].value;
                             let (base_v, base_x) = target.raw_bits();
                             let (new_v, new_x) = Self::compose_inline_range_bits(
@@ -4298,7 +4314,7 @@ impl Simulator {
                                 mask: Some(nba_mask),
                             });
                         }
-                    } else if let Some(i) = self.nba_fast_index.get(id) {
+                    } else if let Some(i) = self.nba_slot(id) {
                         let target = &mut self.nba_fast[i].value;
                         target.copy_bits_from(low as usize, &val, 0, w as usize);
                         nba_mask_union_range(
@@ -4351,7 +4367,7 @@ impl Simulator {
                             .shift_right(&Value::from_u64(below as u64, 32))
                             .resize(w)
                     } else {
-                        self.vm_regs[*val_reg as usize].resize(w)
+                        self.vm_regs[*val_reg as usize].resize_for_assign(w)
                     };
                     let id = *sig_id;
                     if self.signal_two_state.get(id).copied().unwrap_or(false) && val.has_xz() {
@@ -4377,7 +4393,7 @@ impl Simulator {
                         });
                     } else if self.signal_widths[id] <= 64 && !self.signal_real[id] {
                         let (src_v, src_x) = val.raw_bits();
-                        if let Some(i) = self.nba_fast_index.get(id) {
+                        if let Some(i) = self.nba_slot(id) {
                             let target = &mut self.nba_fast[i].value;
                             let (base_v, base_x) = target.raw_bits();
                             let (new_v, new_x) = Self::compose_inline_range_bits(
@@ -4407,7 +4423,7 @@ impl Simulator {
                             });
                         }
                     } else {
-                        if let Some(i) = self.nba_fast_index.get(id) {
+                        if let Some(i) = self.nba_slot(id) {
                             let target = &mut self.nba_fast[i].value;
                             target.copy_bits_from(low as usize, &val, 0, copy_count);
                             nba_mask_union_range(
@@ -4438,7 +4454,7 @@ impl Simulator {
                             self.vm_regs[*val_reg as usize].get_bit(0),
                             self.signal_two_state.get(id).copied().unwrap_or(false),
                         );
-                        if let Some(i) = self.nba_fast_index.get(id) {
+                        if let Some(i) = self.nba_slot(id) {
                             self.nba_fast[i].value.set_bit(idx, bit);
                             nba_mask_union_bit(&mut self.nba_fast[i], self.signal_widths[id], idx);
                         } else {
@@ -4475,6 +4491,34 @@ impl Simulator {
                     if self.finished {
                         break;
                     }
+                }
+                // §20.3: the interpreter's `$time` / `$stime` / `$realtime`
+                // reads, in the unit of the executing scope.
+                Insn::TimeRead(dest, kind) => {
+                    use super::bytecode::TimeReadKind;
+                    self.vm_regs[*dest as usize] = match kind {
+                        TimeReadKind::Time => {
+                            Value::from_u64(self.rounded_time_in_current_unit(), 64)
+                        }
+                        TimeReadKind::STime => {
+                            Value::from_u64(self.rounded_time_in_current_unit(), 32)
+                        }
+                        TimeReadKind::RealTime => Value::from_f64(self.time_in_current_unit()),
+                    };
+                }
+                // §20.8.2: the interpreter's real math function arm, on the
+                // operands' self-determined values.
+                Insn::RealMath(dest, a, b, op) => {
+                    let x = self.vm_regs[*a as usize].to_f64();
+                    let y = self.vm_regs[*b as usize].to_f64();
+                    self.vm_regs[*dest as usize] = Value::from_f64(op.apply(x, y));
+                }
+                // §9.4.5, §10.4.2: `lhs <= #(d) rhs` to a whole variable,
+                // scheduled as `exec_nba_value_assign` schedules it.
+                Insn::NbaAssignDelayedReg(d) => {
+                    let delay_val = self.vm_regs[d.delay_reg as usize].clone();
+                    let value = self.vm_regs[d.value_reg as usize].clone();
+                    self.exec_compiled_delayed_nba(d, &delay_val, value);
                 }
                 Insn::EvalExprFallback(b_eval_expr_fallback) => {let (payload, r, ctxw) = (&b_eval_expr_fallback.fallback, &b_eval_expr_fallback.dest, &b_eval_expr_fallback.width);
                     // Expression-level AST escape hatch: interpret one
@@ -4549,14 +4593,17 @@ impl Simulator {
                     // honors this, but the raw-bit fast path below writes
                     // `signal_table` directly — so an edge/procedural block's
                     // blocking assign overrode a force. Treat a forced target as
-                    // already handled (drop the write on BOTH paths).
-                    let mut handled =
+                    // already handled (drop the write on BOTH paths), except a
+                    // variable forced only in part: its other bits take the
+                    // store, through `write_sig!` on the slow path (§10.6.2).
+                    let forced =
                         !self.forced_signals.is_empty() && self.forced_signals.contains_key(&id);
+                    let mut handled = forced && !self.partly_forced_variable(id);
                     // Fast inline path for <=64-bit signals (including 2-state
                     // targets, coercing X/Z -> 0 before change detection).
                     let dst_two_state = self.signal_two_state.get(id).copied().unwrap_or(false);
                     let src_ref = &self.vm_regs[*val_reg as usize];
-                    if !handled
+                    if !forced
                         // Step 9e: width 0 (a class-handle signal — the plan
                         // widths of class formals are 0) must skip the raw-bit
                         // fast path: the mask degenerates to 0 and the write
@@ -4631,6 +4678,11 @@ impl Simulator {
                     }
                     if !handled {
                         let val = self.fit_value_to_signal(id, &self.vm_regs[*val_reg as usize]);
+                        if forced {
+                            // §23.3.3: before the compare (see
+                            // `note_port_store`).
+                            self.note_port_store(id, 0, &val, None);
+                        }
                         if self.signal_table[id] != val {
                             if !self.dirty_signals[id] {
                                 self.dirty_signals[id] = true;
@@ -4753,10 +4805,20 @@ impl Simulator {
                             self.signal_two_state.get(id).copied().unwrap_or(false),
                         );
                         // §10.6.2: a forced signal keeps its forced value
-                        // (this writes the table directly, past `write_sig!`).
+                        // (this writes the table directly, past `write_sig!`),
+                        // and a variable forced only in part takes the bit
+                        // unless it is one of the forced ones.
                         let forced = !self.forced_signals.is_empty()
                             && self.forced_signals.contains_key(&id);
-                        if !forced && idx < self.signal_widths[id] as usize {
+                        if forced {
+                            if idx < self.signal_widths[id] as usize
+                                && self.partly_forced_variable(id)
+                            {
+                                let mut piece = Value::new(1);
+                                piece.set_bit(0, bit);
+                                self.store_partly_forced(id, idx, &piece);
+                            }
+                        } else if idx < self.signal_widths[id] as usize {
                             let cur = self.signal_table[id].get_bit(idx);
                             if cur != bit {
                                 self.signal_table[id].set_bit(idx, bit);
@@ -4792,8 +4854,12 @@ impl Simulator {
                     // whole-signal branch below drops the write in
                     // `write_sig!`; the partial ones write the table
                     // directly, so check here (one branch when nothing is
-                    // forced, as in `write_sig!`).
+                    // forced, as in `write_sig!`). A variable forced only in
+                    // part takes the store on its other bits.
                     if !self.forced_signals.is_empty() && self.forced_signals.contains_key(&id) {
+                        if self.partly_forced_variable(id) {
+                            self.store_partly_forced(id, low as usize, &val);
+                        }
                         pc += 1;
                         continue;
                     }
@@ -4896,6 +4962,9 @@ impl Simulator {
                     // §10.6.2: a forced signal keeps its forced value, as in
                     // `BlockingAssignRange`.
                     if !self.forced_signals.is_empty() && self.forced_signals.contains_key(&id) {
+                        if self.partly_forced_variable(id) {
+                            self.store_partly_forced(id, low as usize, &val);
+                        }
                         pc += 1;
                         continue;
                     }
@@ -5080,7 +5149,7 @@ impl Simulator {
                         &self.array_first_id,
                         &self.signal_name_to_id,
                     ) {
-                        let val = self.vm_regs[*val_reg as usize].resize(*width);
+                        let val = self.vm_regs[*val_reg as usize].resize_for_assign(*width);
                         // §10.4.2 last-write-wins, THEN eval-time elision: an
                         // earlier NBA in this evaluation must be OVERWRITTEN,
                         // and the elision may only compare against the
@@ -5102,7 +5171,7 @@ impl Simulator {
                                 let (bv, bx) = val.raw_bits();
                                 self.queue_packed_nba(eid, bv, bx);
                             }
-                        } else if let Some(i) = self.nba_fast_index.get(eid) {
+                        } else if let Some(i) = self.nba_slot(eid) {
                             self.nba_fast[i].value = val;
                             self.nba_fast[i].mask = None;
                         } else {
@@ -5172,11 +5241,16 @@ impl Simulator {
                         &self.array_first_id,
                         &self.signal_name_to_id,
                     ) {
-                        let hi = self.vm_regs[*hi_reg as usize].to_u64().unwrap_or(0) as u32;
-                        let lo = self.vm_regs[*lo_reg as usize].to_u64().unwrap_or(0) as u32;
+                        let (Some(hi), Some(lo)) = (
+                            self.vm_regs[*hi_reg as usize].to_index().and_then(|i| u32::try_from(i).ok()),
+                            self.vm_regs[*lo_reg as usize].to_index().and_then(|i| u32::try_from(i).ok()),
+                        ) else {
+                            pc += 1;
+                            continue;
+                        };
                         let (low, high) = if hi >= lo { (lo, hi) } else { (hi, lo) };
                         let w = high - low + 1;
-                        let val = self.vm_regs[*val_reg as usize].resize(w);
+                        let val = self.vm_regs[*val_reg as usize].resize_for_assign(w);
                         if is_packed_id(eid) {
                             // Issue #147: no signal_widths/table slot for an
                             // arena id (the indexing below would panic).
@@ -5238,7 +5312,7 @@ impl Simulator {
                             // current value while an earlier NBA sat queued.
                             let mut v = val.resize_for_assign(sig_w);
                             v.is_signed = self.signal_signed[eid];
-                            if let Some(i) = self.nba_fast_index.get(eid) {
+                            if let Some(i) = self.nba_slot(eid) {
                                 self.nba_fast[i].value = v;
                                 self.nba_fast[i].mask = None;
                             } else {
@@ -5255,7 +5329,7 @@ impl Simulator {
                                 });
                             }
                         } else {
-                            if let Some(i) = self.nba_fast_index.get(eid) {
+                            if let Some(i) = self.nba_slot(eid) {
                                 let target = &mut self.nba_fast[i].value;
                                 for bit_pos in low..=high_eff {
                                     target.set_bit(
@@ -5347,8 +5421,13 @@ impl Simulator {
                         &self.array_first_id,
                         &self.signal_name_to_id,
                     ) {
-                        let hi = self.vm_regs[*hi_reg as usize].to_u64().unwrap_or(0) as u32;
-                        let lo = self.vm_regs[*lo_reg as usize].to_u64().unwrap_or(0) as u32;
+                        let (Some(hi), Some(lo)) = (
+                            self.vm_regs[*hi_reg as usize].to_index().and_then(|i| u32::try_from(i).ok()),
+                            self.vm_regs[*lo_reg as usize].to_index().and_then(|i| u32::try_from(i).ok()),
+                        ) else {
+                            pc += 1;
+                            continue;
+                        };
                         let (low, high) = if hi >= lo { (lo, hi) } else { (hi, lo) };
                         let w = high - low + 1;
                         let val = self.vm_regs[*val_reg as usize].resize(w);
@@ -5394,10 +5473,15 @@ impl Simulator {
                         // §10.6.2: a forced element keeps its forced value. The
                         // partial store below writes the table directly, past
                         // `write_sig!`, so check here as `BlockingAssignRange`
-                        // does (one branch when nothing is forced). A packed
-                        // cell's own store keeps its force.
+                        // does (one branch when nothing is forced), and store
+                        // into the other bits of an element forced only in
+                        // part as it does. A packed cell's own store keeps its
+                        // force.
                         if !self.forced_signals.is_empty() && self.forced_signals.contains_key(&eid)
                         {
+                            if self.partly_forced_variable(eid) {
+                                self.store_partly_forced(eid, low as usize, &val);
+                            }
                             pc += 1;
                             continue;
                         }

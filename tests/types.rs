@@ -567,6 +567,8 @@ mod real_inside_equality;
 mod rtoi_out_of_range;
 #[path = "types/ref_formal_element_write.rs"]
 mod ref_formal_element_write;
+#[path = "types/ref_formal_local_select.rs"]
+mod ref_formal_local_select;
 #[path = "types/select_label_mapping.rs"]
 mod select_label_mapping;
 #[path = "types/self_named_typedef_alias.rs"]
@@ -1063,6 +1065,24 @@ mod nested_string_concat_param;
 mod submodule_struct_array_member_writes;
 #[path = "types/loop_variable_from_x.rs"]
 mod loop_variable_from_x;
+#[path = "types/native_signed_stores.rs"]
+mod native_signed_stores;
 
 #[path = "types/sized_select_bounds.rs"]
 mod sized_select_bounds;
+#[path = "types/assign_ext_like_and_patterns.rs"]
+mod assign_ext_like_and_patterns;
+#[path = "types/ch6_perf_memory_arch.rs"]
+mod ch6_perf_memory_arch;
+#[path = "types/ch6_state_real_lifetime.rs"]
+mod ch6_state_real_lifetime;
+#[path = "types/ch6_typedef_params.rs"]
+mod ch6_typedef_params;
+#[path = "types/enum_ch6_semantics.rs"]
+mod enum_ch6_semantics;
+#[path = "types/member_select_width.rs"]
+mod member_select_width;
+#[path = "types/cast_operand_width.rs"]
+mod cast_operand_width;
+#[path = "types/inlined_name_widths.rs"]
+mod inlined_name_widths;

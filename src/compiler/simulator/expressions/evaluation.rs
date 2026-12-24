@@ -80,6 +80,23 @@ impl Simulator {
         ctx_width: u32,
         unsigned_context: bool,
     ) -> Value {
+        // §8.25.1: an element (or element field) of a package-qualified
+        // class's static collection (`p::lib::seqs[i]`,
+        // `p::lib::grid[i][j]`, `p::lib::seqs[i].field`). Rebuild the
+        // chain the parameterized spelling carries and re-enter, so
+        // bounds, an x/z index (§7.4.6: the element default, never
+        // element 0) and associative keys resolve as they do there.
+        // A bare member access above the base is a method name, not a
+        // field, and keeps its dispatch shape.
+        if matches!(
+            expr.kind,
+            ExprKind::Ident(_) | ExprKind::Index { .. } | ExprKind::RangeSelect { .. }
+        ) || matches!(&expr.kind, ExprKind::MemberAccess(link) if matches!(link.expr.kind, ExprKind::Index { .. } | ExprKind::RangeSelect { .. }))
+        {
+            if let Some(canon) = self.pkg_class_static_canon(expr, false) {
+                return self.eval_expr_ctx_inner(&canon, ctx_width, unsigned_context);
+            }
+        }
         // §18.7 receiver-prefixed reads inside `obj.randomize() with {…}`
         // (see `strip_rand_receiver_expr`), and §7.4.1 packed-array-of-named-
         // signed-type element reads. Hoisted behind `match &expr.kind` so
@@ -501,6 +518,9 @@ impl Simulator {
                 if let Some(rewritten) = self.ref_formal_redirect_inner(expr, false) {
                     return self.eval_expr_ctx(&rewritten, ctx_width);
                 }
+                if let Some((name, _)) = self.ref_frame_select_target(expr) {
+                    self.ref_alias_refresh_slot(&name);
+                }
             }
             // §7.2/§13.4.2: a leaf of an unpacked struct the innermost call frame
             // OWNS — `s.a`, `s.inner.x`, `s.arr[2]`. Read it from the frame, as the
@@ -747,6 +767,9 @@ impl Simulator {
                         let rewritten = Expression::new(ExprKind::Ident(Box::new(nh)), expr.span);
                         return self.eval_expr_ctx(&rewritten, ctx_width);
                     }
+                    if let Some((name, _)) = self.ref_frame_select_target(expr) {
+                        self.ref_alias_refresh_slot(&name);
+                    }
                 }
                 if hier.path.len() == 3 && hier.path[1].name.name == "type_option" {
                     if let Some((cg, field)) = self.cg_type_option_path(hier) {
@@ -777,6 +800,15 @@ impl Simulator {
                 if hier.path.len() >= 2
                     && hier.path[0].selects.is_empty()
                     && self.module.packages.contains(&hier.path[0].name.name)
+                    // §8.25.1: `pkg::Class::static_coll` (see
+                    // strip_package_lvalue) keeps its qualifier.
+                    && !(hier.path.len() >= 3
+                        && hier.path[1].selects.is_empty()
+                        && self.pkg_class_static_member(
+                            &hier.path[0].name.name,
+                            &hier.path[1].name.name,
+                            &hier.path[2].name.name,
+                        ))
                     && !self
                         .signal_name_to_id
                         .contains_key(hier.path[0].name.name.as_str())
@@ -1607,16 +1639,20 @@ impl Simulator {
                         if hier.path[0].selects.is_empty()
                             && hier.path[1].selects.is_empty()
                             && self.module.classes.contains_key(cls)
-                            && !self.signal_name_to_id.contains_key(&format!("{}.{}", cls, prop))
-                            && !self.signal_name_to_id.contains_key(cls)
+                            && (hier.path[1].scoped
+                                || (!self
+                                    .signal_name_to_id
+                                    .contains_key(&format!("{}.{}", cls, prop))
+                                    && !self.signal_name_to_id.contains_key(cls)))
                             && let Some(v) = self.class_scoped_enum_literal(cls, prop)
                         {
                             return v;
                         }
                         if self.module.classes.contains_key(cls)
-                            && !self
-                                .signal_name_to_id
-                                .contains_key(self.resolve_hier_name(hier).as_ref())
+                            && (hier.path[1].scoped
+                                || !self
+                                    .signal_name_to_id
+                                    .contains_key(self.resolve_hier_name(hier).as_ref()))
                         {
                             // `Class::method` with NO parens invokes a
                             // parameterless STATIC function (LRM §13.4.1: a
@@ -3100,7 +3136,11 @@ impl Simulator {
                     // each arm extends by its own signedness, so a signed 4
                     // bit -1 -> 8'hff and merges cleanly with the 8-bit arm —
                     // issue #2028 #12.
-                    let mw = t.width.max(e.width);
+                    let mw = t.width.max(e.width).max(arm_ctx);
+                    if arms_unsigned {
+                        t.is_signed = false;
+                        e.is_signed = false;
+                    }
                     if t.width < mw {
                         t = t.resize(mw);
                     }
@@ -3109,10 +3149,10 @@ impl Simulator {
                     }
                     t.merge_unknown(&e)
                 } else {
-                    let (taken, other): (&Expression, &Expression) = if c.is_true() {
-                        (then_expr, else_expr)
+                    let taken = if c.is_true() {
+                        then_expr
                     } else {
-                        (else_expr, then_expr)
+                        else_expr
                     };
                     let mut v = self.eval_expr_typed(taken, arm_ctx, arms_unsigned);
                     let str_result = self.operand_has_string_type(then_expr)
@@ -3120,32 +3160,15 @@ impl Simulator {
                     if str_result && !v.is_real && !self.operand_has_string_type(taken) {
                         v = v.sv_string_strip_nul();
                     }
-                    // §11.4.11 + §11.8.1: BOTH branches determine the result
-                    // type. If either is unsigned the result is unsigned, and
-                    // the narrower branch is then extended by the RESULT's
-                    // signedness — `x ? s : x` with `shortint s = -1` and
-                    // `int unsigned x` is 65535, not -1. Only the taken branch
-                    // is evaluated for its VALUE; the other is consulted for
-                    // its type — and only when it is a bare identifier, a
-                    // literal or a package's constant. That keeps the probe
-                    // side-effect-free AND cheap:
-                    // probing an arbitrary expression re-evaluated it, which
-                    // doubles the work in hot loops and goes EXPONENTIAL on
-                    // nested ternaries (each level probes a branch that itself
-                    // probes both of its branches — two ivtest cases went from
-                    // pass to TIMEOUT before this was narrowed).
-                    let other_is_cheap =
-                        matches!(&other.kind, ExprKind::Ident(_) | ExprKind::Number(_))
-                            || self.package_constant(other, None).is_some();
-                    if !str_result && !v.is_real && other_is_cheap {
-                        let o = self.eval_expr_ctx(other, ctx_width);
-                        if !o.is_real {
-                            if !o.is_signed {
-                                v.is_signed = false;
-                            }
-                            if o.width > v.width {
-                                v = v.resize(o.width);
-                            }
+                    // §11.6.1, §11.8.1: a plain read can still return its
+                    // declared width. Fit it to the type of the conditional
+                    // without evaluating the unselected expression.
+                    if !str_result && !v.is_real {
+                        if arms_unsigned {
+                            v.is_signed = false;
+                        }
+                        if v.width < arm_ctx || (v.is_fill && arm_ctx != 0) {
+                            v = v.resize_for_assign(arm_ctx);
                         }
                     }
                     v
@@ -3847,7 +3870,8 @@ impl Simulator {
                         filter.as_ref(),
                         iter_name.as_deref(),
                     );
-                    let k = self.eval_expr(index).to_i64().unwrap_or(0);
+                    // §11.5.1: an x/z index selects no element.
+                    let k = self.eval_expr(index).to_i64().unwrap_or(-1);
                     let res = if k < 0 || k as usize >= idxs.len() {
                         Value::new(32) // out-of-range read -> x
                     } else if mname.ends_with("_index") {
@@ -3886,7 +3910,9 @@ impl Simulator {
                 if let Some(qn) = self.indexed_queue_base(expr) {
                     // `$` is the last valid index of THIS queue.
                     self.dollar_bound.push(self.get_queue_size(&qn) as i64 - 1);
-                    let k = self.eval_expr(index).to_i64().unwrap_or(0);
+                    // §7.4.6: an x/z index reads the element default
+                    // (the out-of-range arm below), not element 0.
+                    let k = self.eval_expr(index).to_i64().unwrap_or(-1);
                     self.dollar_bound.pop();
                     // §7.10.1, §7.8.6: past the queue's size the element does
                     // not exist (a shrink leaves the old cells in the store)
@@ -3943,7 +3969,8 @@ impl Simulator {
                 let first_coll_row = self.coll_elem_expr_key(expr);
                 if let Some(row) = first_coll_row.as_deref() {
                     if self.has_dynamic_array(row) {
-                        let j = self.eval_expr(index).to_i64().unwrap_or(0);
+                        // §7.4.6: an x/z index reads the element default.
+                        let j = self.eval_expr(index).to_i64().unwrap_or(-1);
                         // §7.10.1: past the row's size the element does not
                         // exist; a shrink leaves the old cells in the store.
                         if self
@@ -4082,8 +4109,8 @@ impl Simulator {
                         rev_idxs.push(inner_i.as_ref());
                         cur = inner_e.as_ref();
                     }
-                    if let ExprKind::Ident(hier) = &cur.kind {
-                        let base_name = self.multidim_array_store(hier, cur, |s, n| s.has_array_nd(n));
+                    if let Some(base_name) = self.multidim_root_store(cur, |s, n| s.has_array_nd(n))
+                    {
                         let oob_default_val = |sim: &Self, arr_name: &str, w: u32| -> Value {
                             if let Some(v) = sim.coll_missing_elem_value(arr_name) {
                                 return v;
@@ -4141,7 +4168,7 @@ impl Simulator {
                             }
                         } else if rev_idxs.len() >= 3 {
                             // Mixed fixed-outer + dynamic/fixed-inner (e.g., `int m23[2][][3]`).
-                            let root = self.resolve_hier_name(hier);
+                            let root = &base_name;
                             for split in 1..rev_idxs.len() {
                                 let mut pref = root.to_string();
                                 let mut oob = false;
@@ -4248,8 +4275,9 @@ impl Simulator {
                     index: inner_idx,
                 } = &expr.kind
                 {
-                    if let ExprKind::Ident(hier) = &inner_expr.kind {
-                        let name = self.multidim_array_store(hier, inner_expr, |s, n| s.has_array_2d(n));
+                    if let Some(name) =
+                        self.multidim_root_store(inner_expr, |s, n| s.has_array_2d(n))
+                    {
                         if let Some((rows, cols, w)) = self.array_2d_opt(&*name) {
                             // §7.10.1: in the row select of a queue of
                             // fixed-size rows (`q[$][1]`), `$` is the queue's
@@ -4368,7 +4396,19 @@ impl Simulator {
                                 .map(|(b, _)| b)
                                 .filter(|b| self.module.classes.contains_key(b))
                         };
+                        // §8.23: a dotted `Cls.coll[i]` under a shadowing
+                        // property is the property's element; only the
+                        // explicit `Cls::coll[i]` (or an unshadowed name)
+                        // claims the static store.
+                        let idx_scoped = match &expr.kind {
+                            ExprKind::Ident(h) => {
+                                h.path.get(1).is_some_and(|s| s.scoped)
+                            }
+                            ExprKind::MemberAccess(access) => access.scoped,
+                            _ => false,
+                        };
                         if let Some(real_cls) = real_cls
+                            && (idx_scoped || !self.enclosing_class_property_shadows(cls))
                             && self.member_is_static_coll(&real_cls, coll)
                         {
                             // Sibling-collision storage is per-DECLARING class
@@ -4724,6 +4764,20 @@ impl Simulator {
                         let hi = lo + (elem_w as usize) - 1;
                         return base_v.range_select(hi, lo);
                     }
+                }
+                if let Some(((left, right), width, two_state)) =
+                    self.struct_member_packed_element(expr)
+                {
+                    let base = self.eval_expr(expr);
+                    let index = self.eval_expr(index).to_index();
+                    if let Some(index) = index.filter(|i| (left.min(right)..=left.max(right)).contains(i))
+                        && let Some(lo) = usize::try_from(index.abs_diff(right)).ok()
+                            .and_then(|i| i.checked_mul(width as usize))
+                        && let Some(hi) = lo.checked_add(width as usize - 1)
+                    {
+                        return base.range_select(hi, lo);
+                    }
+                    return if two_state { Value::zero(width) } else { Value::new(width) };
                 }
                 // §6.16.3 `str[i]` is a CHARACTER select, not a bit select.
                 // That works for a plain `string` variable, whose name is in
@@ -5439,7 +5493,7 @@ impl Simulator {
                         return self.eval_call(expr, &[]);
                     }
                 }
-                self.eval_expr_member_access(recv, member, ctx_width)
+                self.eval_expr_member_access(recv, member, bx_member_access9.scoped, ctx_width)
             }
             ExprKind::Call(bx_call4) => { let (func, args) = (&bx_call4.func, &bx_call4.args); self.eval_call(func, args) },
             ExprKind::Dollar => {

@@ -76,6 +76,8 @@ mod review_instance_strengths_and_selects;
 mod specify_flags;
 #[path = "gates/specify_path_delays.rs"]
 mod specify_path_delays;
+#[path = "gates/specify_pulse_control.rs"]
+mod specify_pulse_control;
 #[path = "gates/streaming_op_compiles.rs"]
 mod streaming_op_compiles;
 #[path = "gates/submodule_gate_net_delays.rs"]
@@ -163,3 +165,16 @@ mod resistive_tran_strength;
 mod trireg_charge_decay;
 #[path = "gates/trireg_charge_strength.rs"]
 mod trireg_charge_strength;
+#[path = "gates/terminal_const_index.rs"]
+mod terminal_const_index;
+
+#[path = "gates/alias_implicit_net.rs"]
+mod alias_implicit_net;
+#[path = "gates/alias_select_terms.rs"]
+mod alias_select_terms;
+#[path = "gates/alias_validations.rs"]
+mod alias_validations;
+#[path = "gates/ch6_udn_interconnect_nets.rs"]
+mod ch6_udn_interconnect_nets;
+#[path = "gates/strength_display.rs"]
+mod strength_display;

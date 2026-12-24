@@ -442,6 +442,7 @@ fn print_usage() {
   +delay_mode_zero Force all structural (specify/SDF) delays to 0 (fast functional GLS)
   +delay_mode_unit Collapse every nonzero structural delay to 1 time unit
   +mindelays/+typdelays/+maxdelays  min:typ:max selection (specify + SDF; default typ)
+  +pathpulse       Apply the PATHPULSE$ pulse limits of specify blocks (default: ignored)
   +notimingcheck   Disable specify timing checks ($setup, $hold, $width, ...)
   +no_notifier     Report timing violations without toggling notifiers
   +no_tchk_msg     Toggle notifiers without printing timing violations"
@@ -894,6 +895,7 @@ fn set_keywords(version: &str) {
 /// - Flags whose effect xezim cannot model (`+delay_mode_distributed`, pulse
 ///   control, transport/multisource interconnect delays) warn ONCE so the user
 ///   knows the timing is approximated — never silent.
+/// - `+pathpulse` applies the `PATHPULSE$` limits of specify blocks (§30.7.1).
 /// - `+no_notifier` / `+no_tchk_msg` split a timing violation's two effects
 ///   (notifier toggle, message). The other timing-check controls (`+neg_tchk`,
 ///   …) are recognized no-ops.
@@ -914,6 +916,7 @@ fn handle_gls_flag(flag: &str) -> bool {
         }
         "+no_notifier" => xezim::compiler::simulator::set_no_notifier(true),
         "+no_tchk_msg" => xezim::compiler::simulator::set_no_tchk_msg(true),
+        "+pathpulse" => xezim::compiler::simulator::set_path_pulse(true),
         // Negative limits are always honored; the rest have no xezim analogue.
         "+neg_tchk"
         | "+nonegdelay"
@@ -2465,6 +2468,7 @@ fn main() {
                     "Warning: cannot spawn the simulation thread with a {stack_mb} MiB stack ({e}); running with a {size_mb} MiB stack (set XEZIM_STACK_MB to a size that fits)"
                 )
             });
+            let (asks, asked) = std::sync::mpsc::channel();
             match std::thread::Builder::new()
                 .name(xezim::CLI_WORKER_THREAD.to_string())
                 .stack_size(stack_bytes)
@@ -2473,9 +2477,21 @@ fn main() {
                         eprintln!("{warning}");
                     }
                     spawn_memory_watchdog();
+                    let _waiter = xezim::compiler::set_signal_waiter(asks);
                     run_main()
                 }) {
-                Ok(worker) => std::process::exit(worker.join().unwrap_or(101)),
+                Ok(worker) => {
+                    // The kernel offers this thread the signals sent to the
+                    // process, so they don't cut short a blocking call in the
+                    // C code that the worker runs. An answer from here shows
+                    // that no signal is still on its way to the handler
+                    // (#2380).
+                    while let Ok(answer) = asked.recv() {
+                        let _ = answer.send(());
+                    }
+                    let code = worker.join().unwrap_or(101);
+                    std::process::exit(xezim::compiler::interrupted_exit_status().unwrap_or(code));
+                }
                 Err(e) => {
                     first_error.get_or_insert(e);
                 }
@@ -4697,6 +4713,7 @@ suppressed but the explicit SDF annotation still applies."
                     }
                     std::process::exit(1);
                 }
+                xezim::static_array_bounds::record_static_array_bounds(&_defs, &mut elab);
                 println!("Elaboration successful");
                 if std::env::var("XEZIM_INST_PROF").is_ok() {
                     // Per-instantiation elaboration section timings (also

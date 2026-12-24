@@ -662,6 +662,7 @@ impl Simulator {
                         path: vec![crate::ast::expr::HierPathSegment {
                             name: d.name.clone(),
                             selects: Vec::new(),
+                            scoped: false,
                         }],
                         span: d.name.span,
                         cached_signal_id: crate::ast::cache::SignalCache::new(None),
@@ -1191,6 +1192,16 @@ impl Simulator {
                         class_metadata!(
                             self.module.packed_full_dims,
                             insert(d.name.name.clone(), fdims)
+                        );
+                        class_metadata!(self.array_local_packed_dims, insert(d.name.name.clone()));
+                    }
+                    // §7.4.1: a single range other than `[n-1:0]` labels the
+                    // element's bits (`q[0][0]` is the top bit of an element
+                    // of `logic [0:7] q [2]`).
+                    _ if let Some(range) = self.lone_offset_range(data_type) => {
+                        class_metadata!(
+                            self.module.packed_full_dims,
+                            insert(d.name.name.clone(), vec![range])
                         );
                         class_metadata!(self.array_local_packed_dims, insert(d.name.name.clone()));
                     }
@@ -2765,6 +2776,7 @@ impl Simulator {
                                 path: vec![crate::ast::expr::HierPathSegment {
                                     name: name.name.clone(),
                                     selects: Vec::new(),
+                                    scoped: false,
                                 }],
                                 span: name.span,
                                 cached_signal_id: crate::ast::cache::SignalCache::new(None),
@@ -2817,6 +2829,7 @@ impl Simulator {
                         span: d.name.span,
                     },
                     selects: Vec::new(),
+                    scoped: false,
                 }],
                 span: d.name.span,
                 cached_signal_id: crate::ast::cache::SignalCache::new(None),

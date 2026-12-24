@@ -314,9 +314,31 @@ thread_local! {}
 // §12.6, §19: condition coverage retains pattern bindings in guarded statements.
 // §7.4.1: inline member reads with the formal array's declared bounds.
 // §6.19: compile with enum constants from their declaring scope.
+// §12.7.3: an unpacked collection formal never supplies packed foreach bounds.
+// §7.8.5, §8.7, §12.7.3: compile typed associative keys and preserve constructor execution.
+// §20.7, §20.6.2: array queries and $bits of a hierarchical name fold to its declared dimensions.
+// §7.4.2, §8.9, §20.7: a static class array keeps its declared bounds, so its array queries fold.
+// §7.4.1, §11.5.1: selects of ascending-range array elements compile to bytecode.
+// §11.5.1: run-time packed element indices are sign-extended and bounds-checked.
+// §20.7, §27.5: a generate block's variable is sized by its enclosing scopes' parameters.
+// §12.8: jumps before an unrolled nested loop keep their own targets.
+// §11.6.1, §23.9: a formal or local sizes an expression before a signal of its name does.
+// §11.5.1, §6.3.1: a select store into a local keeps the z bits beside it.
+// §26.3: an inlined package body calls the subroutines its package names.
+// §6.21, §13.4: an inlined body's own names have their declared widths.
+// §20.3: `$time`, `$stime` and `$realtime` with no arguments compile to `Insn::TimeRead`.
+// §20.8.2, §9.4.5: real math functions compile to `Insn::RealMath`, and `lhs <= #(d) rhs`
+// to a whole variable to `Insn::NbaAssignDelayedReg`.
+// §7.4.1, §13.4: functions that select ascending or offset-range formals, locals and results inline.
+// §7.4.1, §11.5.1: stores through two or more selects into packed locals compile to bytecode.
+// §11.5.1, §6.3.1, §11.6.1: element stores into packed locals keep z and fill only their element.
+// §6.11.1, §7.2.1, §13.4.1: 2-state packed locals, results and local array elements drop x and z.
+// §7.4, §7.4.6, §6.19: local array elements keep their sign; a 2-state one reads 0 out of range.
+// §7.4.1, §7.4.5, §11.6.1: a select into an element of a local array, or of an array of packed
+// arrays, takes the element's declared width and range.
 // Downstream scheduling, coverage and collection behavior merged with the above.
 // IEEE 1364-2005 §6.2.1: Verilog declaration assignments come from --verilog-2005-initializers.
-const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_31f0;
+const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_3207;
 
 /// Rows of `Simulator::elem_struct_memo`: object class -> member -> (the
 /// specialization's value parameters, the struct laid out with them).
@@ -475,6 +497,36 @@ macro_rules! arm_edge_readers {
     }};
 }
 
+/// §4.9.4/§10.4.2: re-arm the gateable edge blocks that write a signal
+/// whose value just changed. A gateable block skips an edge while none of
+/// its inputs was written, which holds only while nothing else writes its
+/// outputs: a store from another process, a force or a deposit leaves the
+/// output where the block, run again, would put its own value back. The
+/// block's own stores (`arm_own_block`) leave it asleep. One length and bit
+/// test for a signal no gateable block writes. The block's input snapshot
+/// is dropped too: with `XEZIM_ARMED_EDGE=0` (no armed bits) and in the
+/// shadow mode, an unchanged snapshot would skip the edge.
+macro_rules! arm_edge_writers {
+    ($self:ident, $id:expr_2021) => {{
+        let __aw_id = $id;
+        if (__aw_id >> 6) < $self.armed_output_bitmap.len()
+            && ($self.armed_output_bitmap[__aw_id >> 6] >> (__aw_id & 63)) & 1 != 0
+        {
+            let (lo, hi) = $self.armed_output_ranges[__aw_id];
+            let own = $self.arm_own_block as usize;
+            for k in lo as usize..hi as usize {
+                let bi = $self.armed_output_blocks[k] as usize;
+                if bi != own {
+                    $self.edge_block_snap_valid[bi] = false;
+                    if let Some(armed) = $self.edge_block_armed.get_mut(bi) {
+                        *armed |= EDGE_ARMED;
+                    }
+                }
+            }
+        }
+    }};
+}
+
 /// The bookkeeping of a completed store into `signal_table[id]` (`changed`:
 /// whether the stored value differs from the one it replaced). Clocked
 /// readers are armed separately so a whole-value write can use the old value.
@@ -482,6 +534,9 @@ macro_rules! write_sig_done {
     ($self:ident, $id:expr_2021, $changed:expr_2021) => {{
         let __wsig_id = $id;
         let __wsig_changed = $changed;
+        if __wsig_changed {
+            arm_edge_writers!($self, __wsig_id);
+        }
         // Expression-backed procedural assignments use per-signal
         // generations as their sensitivity set. Keep the usual no-active-
         // assignment path to one branch; only real value changes advance
@@ -587,8 +642,22 @@ macro_rules! write_sig {
         // LRM §9.3.1: skip writes to forced signals. The `is_empty` guard
         // keeps the common no-force case to one branch — `contains_key`
         // hashes the id even when the map is empty, and this macro runs on
-        // EVERY signal write (measured ~2% of c906 memcpy cycles).
-        if $self.forced_signals.is_empty() || !$self.forced_signals.contains_key(&__wsig_id) {
+        // EVERY signal write (measured ~2% of c906 memcpy cycles). §10.6.2:
+        // a variable a force holds only in part (`force v.x = 1`) takes the
+        // store on its other bits (`PartialForce::pin_store`).
+        if $self.forced_signals.is_empty()
+            || match $self.forced_signals.get_mut(&__wsig_id) {
+                None => true,
+                Some(__wsig_fv) => {
+                    !$self.force_active_ids.contains(&__wsig_id)
+                        && !$self.proc_assign_signals.contains_key(&__wsig_id)
+                        && $self
+                            .partial_forces
+                            .get_mut(&__wsig_id)
+                            .is_some_and(|__pf| __pf.pin_store(&mut __wsig_val, __wsig_fv))
+                }
+            }
+        {
             let __wsig_changed = $self.signal_table[__wsig_id] != __wsig_val;
             if __wsig_id < $self.signal_has_xz.len() {
                 $self.signal_has_xz[__wsig_id] = if __wsig_val.raw_bits().1 != 0 {
@@ -772,9 +841,27 @@ macro_rules! write_sig {
 // and parenthesized case selectors compile.
 // §26.3, §12.7.1: for loops calling package functions compile with a register loop variable.
 // §7.4.1, §11.5.1: stores through selects of ascending-range vectors compile to bytecode.
+// §20.7, §20.6.2: array queries and $bits of a hierarchical name fold to its declared dimensions.
+// §7.4.2, §8.9, §20.7: a static class array keeps its declared bounds, so its array queries fold.
+// §7.4.1, §11.5.1: selects of ascending-range array elements compile to bytecode.
+// §11.5.1: run-time packed element indices are sign-extended and bounds-checked.
+// §10.4.1, §12.4, §12.5: a block that reads an x or z preset after a join stays off the two-state path.
+// §20.7, §27.5: a generate block's variable is sized by its enclosing scopes' parameters.
+// §12.8: jumps before an unrolled nested loop keep their own targets.
+// §11.6.1, §23.9: a formal or local sizes an expression before a signal of its name does.
+// §11.5.1, §6.3.1: a select store into a local keeps the z bits beside it.
+// §26.3: an inlined package body calls the subroutines its package names.
+// §6.21, §13.4: an inlined body's own names have their declared widths.
+// §7.4.1, §13.4: functions that select ascending or offset-range formals, locals and results inline.
+// §7.4.1, §11.5.1: stores through two or more selects into packed locals compile to bytecode.
+// §11.5.1, §6.3.1, §11.6.1: element stores into packed locals keep z and fill only their element.
+// §6.11.1, §7.2.1, §13.4.1: 2-state packed locals, results and local array elements drop x and z.
+// §7.4, §7.4.6, §6.19: local array elements keep their sign; a 2-state one reads 0 out of range.
+// §7.4.1, §7.4.5, §11.6.1: a select into an element of a local array, or of an array of packed
+// arrays, takes the element's declared width and range.
 // Downstream scheduling, coverage and collection behavior merged with the above.
 // §11.4.12, §11.5.1: a constant select of a concatenation reads only the operands it names.
-const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMB14D";
+const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMB157";
 
 // Register the actual names written to each table, including dynamically
 // created associative rows and metadata with no corresponding signal value.
@@ -828,6 +915,7 @@ mod conditional_aggregates;
 mod comb_compilation;
 mod comb_dependencies;
 mod concat_selects;
+mod udn_fieldwise;
 mod compilation;
 mod compiled_methods;
 mod constraint_domains;
@@ -936,6 +1024,7 @@ pub use code_cov::{
 };
 use event_stamps::{EventId, EventStampStore, NamedEventPlan, NamedEventTarget};
 pub(crate) use names::{IdNames, NameMap};
+pub use module_paths::set_path_pulse;
 pub use timing_checks::{set_no_notifier, set_no_tchk_msg, set_no_timing_checks};
 
 /// `XEZIM_MEM_CENSUS` helper: serialized size of any serde value behind a
@@ -1381,6 +1470,19 @@ pub struct Simulator {
     /// (`vpi_api::port_net_peers`); built on the first VPI deposit.
     #[serde(skip)]
     port_net_peers: Option<HashMap<usize, Rc<[usize]>>>,
+    /// The ids that a collapsed port connection shares between a net and a
+    /// variable (`port_aliases`, §23.3.3); built on first use
+    /// (`port_net_over_variable`).
+    #[serde(skip)]
+    port_variable_nets: Option<HashSet<usize>>,
+    /// The ids whose part force `refresh_partial_force` is recomputing: a
+    /// driver it runs can settle back into the refresh of the same id.
+    #[serde(skip)]
+    partial_force_refreshing: HashSet<usize>,
+    /// Set once no part force keeps the value of a port net's variable
+    /// (`PartialForce::stored`, §23.3.3), so `store_into_port_forced`
+    /// returns at once; cleared when one is made.
+    port_shadow_none: bool,
     /// §23.3.3, §6.8: whether each renamed input port's formal is 2-state,
     /// by the formal's path without the top module's prefix (from
     /// `ElaboratedModule::input_port_actuals`); see `alias_t0_kind`.
@@ -1683,9 +1785,10 @@ pub struct Simulator {
     /// slot's edge detection, and the next iteration's snapshot would
     /// otherwise absorb the change and swallow the `@(cb.sig)` event.
     clocking_mirror_dirty: bool,
-    /// Set when `tick_clocking_blocks` drove an edge-skew output, so the
-    /// caller settles and runs one more edge pass: the drive lands after this
-    /// slot's edge detection, and its fan-out must still wake in this slot.
+    /// Set when `tick_clocking_blocks` drove an edge-skew output, or a
+    /// concurrent assertion's action block ran, so the caller settles and
+    /// runs one more edge pass: the write lands after this slot's edge
+    /// detection, and its fan-out must still wake in this slot.
     clocking_edge_drive_dirty: bool,
     /// §14.16 `cb.out <= ##N v` drives awaiting N further clocking events:
     /// cb → [(remaining_cycles, clockvar, net, value, target)]. Decremented at each edge of that
@@ -1820,6 +1923,9 @@ pub struct Simulator {
     /// Names of the static unpacked-struct properties any class declares
     /// (gates the `static_struct_holders` lookups).
     static_struct_names: HashSet<String>,
+    /// §8.9: a class declares a static fixed-size array, which is storage
+    /// that needs no object (see `no_class_objects`).
+    has_static_class_arrays: bool,
     /// Interned per-variable packed-struct layouts (O(1) field lookup +
     /// precomputed 2-state bitmask for mixed structs), shared across
     /// identical struct shapes without cloning `packed_struct_fields`.
@@ -2825,7 +2931,7 @@ pub struct Simulator {
     /// without such a collision, which short-circuits the qualified lookup.
     pkg_ambiguous_names: HashSet<String>,
     /// §26.3: the [`pkg_ambiguous_names`] members as an OR of two FNV bits each
-    /// (see [`write_tracking::name_bit`]). A leaf whose two bits are not both
+    /// (see [`write_tracking::name_bits`]). A leaf whose two bits are not both
     /// set in this word names no ambiguous package name, so `resolve_hier_name`
     /// may take its memo without hashing the set. Only ever a false-positive
     /// filter: a saturated word falls back to the exact `contains` lookup.
@@ -2968,6 +3074,21 @@ pub struct Simulator {
     /// `"<Class>::<name>"`; the set is the cheap gate that keeps every
     /// unshadowed access on the bare-name fast path.
     shadowed_prop_names: HashSet<String>,
+    /// §7.2: per signal id, whether a procedural `s.m = v` may store into
+    /// that member's signal directly (see `struct_member_store_id`):
+    /// 0 not judged yet, 1 yes, 2 no. A cache of a fixed property of the
+    /// elaborated design, so it is not checkpointed; a restored run rebuilds
+    /// it on first use.
+    struct_member_direct: Vec<u8>,
+    /// §10.9.2: per module-scope unpacked struct, its member signal ids in
+    /// declaration order when `s = '{...}` may store them directly (see
+    /// `struct_pattern_store_ids`), else None. A cache like
+    /// `struct_member_direct`, not checkpointed.
+    struct_pattern_ids: HashMap<String, Option<Arc<[usize]>>>,
+    /// §6.6.7: member leaves of struct nettype nets whose resolver splits
+    /// into independent per-member slices (`udn_fieldwise`). Their member
+    /// assigns are compiled one per member and pruned to their own slice.
+    udn_fieldwise_leaves: HashSet<usize>,
     /// `meta_key_bits` of every name in `shadowed_prop_names`: a prefilter that
     /// spares the hot member-access paths a hash per access.
     shadowed_prop_mask: u64,
@@ -3033,6 +3154,10 @@ pub struct Simulator {
     randomize_subset: Option<HashSet<String>>,
     settling: bool,
     in_edge_block: bool,
+    /// Above 0 while the right-hand side of a force or a procedural
+    /// continuous assign is evaluated (`eval_override`): a settle then
+    /// refreshes no override.
+    override_rhs_depth: u32,
     /// True while waiter CONTINUATIONS resumed inline in the active region
     /// (blocks-first mode) execute. Their writes happen AFTER this pass's
     /// edge detection, so — exactly like writes made inside an edge block —
@@ -3810,6 +3935,15 @@ pub struct Simulator {
     >,
     #[serde(skip)]
     class_prop_signed_memo: std::cell::RefCell<HashMap<(usize, String), bool>>,
+    /// See `class_elem_layout`: the `type_tables_gen` the rows were built at,
+    /// and the rows.
+    #[serde(skip)]
+    class_elem_layouts: std::cell::RefCell<(u64, call_frames::ClassElemLayouts)>,
+    /// See `inherited_static_key`: the `type_tables_gen` the keys were built
+    /// at, and class -> member -> store key.
+    #[serde(skip)]
+    inherited_static_keys:
+        std::cell::RefCell<(u64, HashMap<String, HashMap<String, Option<String>>>)>,
     /// Per-randomize cache of resolved `dist` geometries in foreach fast
     /// paths, keyed by the object, the constraint item (address and source
     /// span) and its item count. Cleared by each `randomize()`; only a `dist`
@@ -3957,6 +4091,11 @@ pub struct Simulator {
     /// active `foreach` key-type binding (§6.19.6/§12.7.3) and restored by
     /// `restore_loop_vars`. Consulted before every other type source.
     fe_trusted_types: HashSet<String>,
+    /// Per active interpreted `foreach`, innermost last: each member of a
+    /// loop variable bound to a struct key, with where it lived and its
+    /// value before the loop (`(name, in a frame, value)`), restored when
+    /// the loop ends (§12.7.3).
+    fe_member_saves: Vec<Vec<(String, bool, Option<Value>)>>,
     /// `wait(expr)` whose condition references no signals — it depends on class
     /// members / locals another same-time process mutates.
     /// Such a process parks here
@@ -3971,14 +4110,14 @@ pub struct Simulator {
     cond_waiter_reads: HashMap<usize, HashSet<String>>,
     /// Wait condition expression for each parked waiter.
     cond_waiter_conditions: HashMap<usize, Expression>,
-    /// Per parked condition waiter: `Some(bits)` when everything its
+    /// Per parked condition waiter: `Some(keys)` when everything its
     /// condition reads lives in the string-keyed stores (see
-    /// `cond_gate_for`), with the `name_bit`s of each name it reads. Such a
-    /// waiter is skipped by the bulk re-schedule until a write notes all the
-    /// bits of one of those names — nothing it can observe has changed; a
+    /// `cond_gate_for`), with the `name_key` of each name it reads. Such a
+    /// waiter is skipped by the bulk re-schedule until a write notes one
+    /// of those names — nothing it can observe has changed; a
     /// constant condition (`wait(0)`) reads no name and is never re-checked.
     /// `None` keeps the unconditional re-schedule (RTL signals, calls).
-    cond_waiter_gate: HashMap<usize, Option<Box<[u64]>>>,
+    cond_waiter_gate: HashMap<usize, Option<Box<[NameKey]>>>,
     /// Per signal-gated parked condition waiter: watched `signal_id`s in
     /// `signal_table` (sorted & deduped). Kept indexed in `event_waiters`
     /// (`WATCH_COND`) so the waiter is only woken when one of those signals
@@ -4033,6 +4172,23 @@ pub struct Simulator {
     local_meta_reapplies: u64,
     local_meta_swaps: u64,
     local_meta_scans: u64,
+    /// `release`/`deassign` statements that found no override active
+    /// anywhere and returned at once (`[PROF] release_noop_skips`), and those
+    /// that resolved their target (`release_target_walks`), §10.6. Of
+    /// those, the ones that evaluated an index of their target
+    /// (`release_index_evals`), §10.6.2.
+    release_noop_skips: u64,
+    release_target_walks: u64,
+    release_index_evals: u64,
+    /// A `force` or procedural `assign` whose target no override table
+    /// records (`force a[i] = 1`, a variable's bit at a run-time index)
+    /// landed as a plain write since the edge blocks were last all re-armed.
+    /// Its `release` still re-arms them all, so a `release` takes the full
+    /// path while this is set (§10.6.1, §10.6.2). That re-arm changes no
+    /// value: a store into a skipped flop's output already wakes the flop
+    /// (§4.9.4), so in either edge gate mode only the counts of edge blocks
+    /// run and skipped depend on this flag.
+    untracked_override_write: bool,
     /// SV-2023: blocked mailbox `get`/`peek` proxies keyed by mailbox handle.
     /// Each waiter records the suspended process pid, the destination lvalue
     /// expression to receive the value, and the post-get continuation
@@ -4593,6 +4749,11 @@ pub struct Simulator {
     /// `TsInsn::SaveSig` records (signal, value bits, x bits) for the
     /// evaluation in progress; restored on a bail, truncated on success.
     ts_save_list: Vec<(u32, u64, u64)>,
+    /// `TsInsn::DelayNba` schedules of the evaluation in progress, with the
+    /// value and delay `Value`s read when the instruction ran: made when the
+    /// run completes, dropped when it bails (the four-state re-run makes
+    /// them instead).
+    ts_dnba: Vec<(super::bytecode::NbaAssignDelayedRegData, Value, Value)>,
     /// Comb entry whose two-state stream is executing (u32::MAX for an
     /// edge block, whose runner sets the scope itself): a `TsInsn::Fallback`
     /// sets the `%m` buffer and the resolve hint from its scope, as the
@@ -4995,6 +5156,26 @@ pub struct Simulator {
     /// of a flop output variable (the block that WRITES the forced output must
     /// be re-armed so it re-drives `q` on the next clock edge).
     edge_block_write_pairs: Vec<(u32, u32)>,
+    /// One bit per signal id (u64 words): is it written by a gateable edge
+    /// block? A changed store re-arms those blocks (`arm_edge_writers!`).
+    armed_output_bitmap: Vec<u64>,
+    /// Start/end in `armed_output_blocks`, per signal id.
+    armed_output_ranges: Vec<(u32, u32)>,
+    armed_output_blocks: Vec<u32>,
+    /// The gateable edge block whose own stores are landing (it runs, or
+    /// its queued NBAs commit), or `u32::MAX`: `arm_edge_writers!` leaves
+    /// it asleep.
+    arm_own_block: u32,
+    /// `nba_fast` length when the running gateable block started, or
+    /// `u32::MAX` outside one: an NBA it merges into an older entry marks
+    /// that entry as no longer only its owner's (`nba_own_taint`).
+    nba_own_cur_start: u32,
+    /// `(start, end, block)`: the `nba_fast` entries a gateable block
+    /// queued in this NBA window.
+    nba_own_ranges: Vec<(u32, u32, u32)>,
+    /// `nba_fast` entries of `nba_own_ranges` that another process then
+    /// merged an NBA into: they commit as nobody's own.
+    nba_own_taint: Vec<u32>,
     /// Edge blocks whose work was folded into a merged block: their
     /// sensitivities are cleared, so they never fire again. The skip census
     /// must ignore them wholesale — counting their ORIGINAL statement's

@@ -418,6 +418,9 @@ struct ClassInfo {
     others: HashSet<String>,
     /// Class-body `parameter` / `localparam` names (never assignable through a handle).
     const_params: HashSet<String>,
+    /// §8.23: members of the enums written in class-body parameters, which
+    /// `C::MEMBER` names. `None` when one is ranged, so not all are known.
+    param_enums: Option<HashSet<String>>,
     /// Holds a member this pass cannot name (a ranged enum literal).
     open: bool,
 }
@@ -1575,6 +1578,8 @@ impl<'a> Ck<'a> {
         let mut methods = HashMap::default();
         let mut others = HashSet::default();
         let mut const_params = HashSet::default();
+        let mut param_enums = HashSet::default();
+        let mut param_enums_open = false;
         let mut open = false;
         for it in &c.items {
             match it {
@@ -1591,6 +1596,9 @@ impl<'a> Ck<'a> {
                     let pnames = param_names(pd);
                     const_params.extend(pnames.iter().cloned());
                     others.extend(pnames);
+                    if let ParameterKind::Data { data_type, .. } = &pd.kind {
+                        param_enums_open |= enum_literals(data_type, &mut param_enums);
+                    }
                 }
                 ClassItem::Typedef(td) => open |= enum_literals(&td.data_type, &mut others),
                 _ => {}
@@ -1632,6 +1640,7 @@ impl<'a> Ck<'a> {
             methods,
             others,
             const_params,
+            param_enums: (!param_enums_open).then_some(param_enums),
             open,
             params: c
                 .params
@@ -2212,6 +2221,16 @@ impl<'a> Ck<'a> {
         None
     }
 
+    /// Whether `member` is one of an enum written in a parameter of `class`
+    /// or of its bases.
+    fn class_param_enum_member(&self, class: &str, member: &str) -> bool {
+        self.chain(class).is_some_and(|chain| {
+            chain
+                .iter()
+                .any(|ci| ci.param_enums.as_ref().is_none_or(|m| m.contains(member)))
+        })
+    }
+
     /// §8.4, §8.6: a member reached through a handle of class `class` must be
     /// declared in the class or a base class, or be a built-in method
     /// (§18.6–§18.8, §18.13). False when any of the chain is not visible,
@@ -2332,6 +2351,18 @@ impl<'a> Ck<'a> {
                 _ => Ty::Unknown,
             } },
             ExprKind::MemberAccess(bx_member_access) => {let (expr, member) = (&bx_member_access.expr, &bx_member_access.member);
+                // §8.23: `C::member` types in class C's scope, not through
+                // a shadowing property named C.
+                if bx_member_access.scoped
+                    && let ExprKind::Ident(h) = &expr.kind
+                    && h.path.len() == 1
+                    && self.env.classes.contains_key(&h.path[0].name.name)
+                {
+                    return self.member_ty(
+                        Ty::Class(h.path[0].name.name.as_str().into()),
+                        &member.name,
+                    );
+                }
                 let t = self.ty_of(expr);
                 self.member_ty(t, &member.name)
             }
@@ -2650,11 +2681,24 @@ impl<'a> Ck<'a> {
             if self.check_parenthesized_field(x) {
                 return;
             }
+            let scoped = match &x.kind {
+                ExprKind::MemberAccess(access) => access.scoped,
+                ExprKind::Ident(h) => h.path.get(1).is_some_and(|s| s.scoped),
+                _ => false,
+            };
             let (base, members): (Ty, Vec<&xezim_core::ast::Identifier>) = match &x.kind {
                 ExprKind::MemberAccess(bx_member_access3)
                     if self.scoped_body && matches!(bx_member_access3.expr.kind, ExprKind::This) =>
                 {let _expr = &bx_member_access3.expr;
                     return;
+                }
+                // §8.23: explicit scope resolution bypasses a namesake property.
+                ExprKind::MemberAccess(access) if access.scoped
+                    && matches!(&access.expr.kind, ExprKind::Ident(h)
+                        if h.path.len() == 1 && self.env.classes.contains_key(&h.path[0].name.name)) =>
+                {
+                    let ExprKind::Ident(h) = &access.expr.kind else { unreachable!() };
+                    (Ty::Class(h.path[0].name.name.as_str().into()), vec![&access.member])
                 }
                 ExprKind::MemberAccess(bx_member_access4) => { let (expr, member) = (&bx_member_access4.expr, &bx_member_access4.member); (self.ty_of(expr), vec![member]) },
                 ExprKind::Ident(h) if h.root.is_none() && h.path.len() > 1 => {
@@ -2663,6 +2707,10 @@ impl<'a> Ck<'a> {
                             Some(c) if !self.scoped_body => Ty::Class(c.as_str().into()),
                             _ => return,
                         }
+                    } else if h.path[1].scoped
+                        && self.env.classes.contains_key(&h.path[0].name.name)
+                    {
+                        Ty::Class(h.path[0].name.name.as_str().into())
                     } else {
                         match self.lookup_var(&h.path[0].name.name) {
                             Some(t) => t,
@@ -2682,7 +2730,7 @@ impl<'a> Ck<'a> {
                 _ => return,
             };
             let mut t = base;
-            for m in members {
+            for (i, m) in members.into_iter().enumerate() {
                 // §18.8: `s.rand_mode()` is the built-in method of a random
                 // struct variable, not a member of the struct.
                 if let Ty::Struct(st) = &t
@@ -2694,6 +2742,7 @@ impl<'a> Ck<'a> {
                 }
                 if let Ty::Class(c) = &t
                     && self.class_lacks_member(c, &m.name)
+                    && !(scoped && i == 0 && self.class_param_enum_member(c, &m.name))
                 {
                     missing.push((m.name.clone(), Some(c.clone()), m.span));
                     return;

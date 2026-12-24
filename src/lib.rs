@@ -89,6 +89,7 @@ pub mod env_vars;
 pub mod hier_ref_lint;
 pub mod intra_delay;
 pub mod should_fail_lint;
+pub mod static_array_bounds;
 pub mod type_lint;
 
 use xezim_core::elaborate;
@@ -239,6 +240,7 @@ fn design_cache_key_for(
     let mut hash = CacheHash::new();
     hash.bytes(XEZIM_BYTECODE_MAGIC);
     // §23.9, §27.4: generated continuous assignments retain the bound delay operands.
+    hash.text("class-scope-member-marker-v1");
     hash.text("generate-continuous-delay-binding-v1");
     // §7.4.1, §23.3.3: an input port whose actual presents a different
     // packed shape keeps its own net; re-elaborate designs cached before
@@ -281,6 +283,13 @@ fn design_cache_key_for(
     hash.text("static-method-loop-shadow-lint-v1");
     // §21.2.1.3: prepared bytecode's `$sformatf` segments carry a zero-pad flag.
     hash.text("format-template-zero-pad-v1");
+    // Refresh nested definitions, named generate ports, array defaults and
+    // the driver strengths of static resistive switch networks.
+    hash.text("nested-definitions-array-ports-resistive-drivers-v1");
+    hash.text("nested-interface-clocks-constant-members-array-conditionals-v1");
+    hash.text("constant-arithmetic-and-associative-keys-v1");
+    // §7.4.2, §8.9: a static class array records the direction of every dimension.
+    hash.text("declared-queries-and-conditional-types-v1");
     hash.text(env!("CARGO_PKG_VERSION"));
     hash.text(&config.semantic_salt);
     hash.bytes(&xezim_core::elaborate::max_packed_width().to_le_bytes());
@@ -788,6 +797,7 @@ fn make_bare_ident(name: &str, span: ast::Span) -> ast::expr::Expression {
                     span,
                 },
                 selects: Vec::new(),
+                scoped: false,
             }],
             span,
             cached_signal_id: crate::ast::cache::SignalCache::new(None),
@@ -1062,6 +1072,7 @@ pub fn defer_static_syscall_inits(
                 ast::expr::ExprKind::MemberAccess(Box::new(ast::expr::MemberAccessData {
                     expr: Box::new(make_bare_ident(&p.name.name, name.span)),
                     member: name.clone(),
+                    scoped: false,
                 })),
                 name.span,
             )
@@ -1699,6 +1710,7 @@ fn simulate_multi_inner(
         // were const-folded to garbage by elaboration — re-issue them as time-0
         // static-init assignments before the AST is dropped (issue #26).
         defer_static_syscall_inits(&definitions, &mut elab);
+        static_array_bounds::record_static_array_bounds(&definitions, &mut elab);
         phase("constraint bodies, lint, static inits");
 
         // Drop the parsed AST and scope trees before constructing runtime

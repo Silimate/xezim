@@ -19,10 +19,11 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   change, `#0`, a parameter that is 0, `wire #0` and `buf #0`. A process
   the source's edge wakes reads the old value of a `#0` copy of a clock,
   so a flop clocked by the copy samples what the source's flops just
-  wrote, as on Icarus and Verilator. Each hop of a `#0` chain is a round
-  of its own, and a pulse that ends before the round cancels its update.
-  A constant zero delay used to update the target at once, and a run-time
-  one with the other Active-region updates.
+  wrote. The LRM allows this order (§4.7), and Verilator 5.046 uses it;
+  Icarus 13.0's depends on which block it wakes first. Each hop of a `#0`
+  chain is a round of its own, and a pulse that ends before the round
+  cancels its update. A constant zero delay used to update the target at
+  once, and a run-time one with the other Active-region updates.
 * A delayed continuous assignment to a select or member inside an
   unpacked array element, an unpacked structure or an interface, also
   through an array of instances or a generate block (`assign #1

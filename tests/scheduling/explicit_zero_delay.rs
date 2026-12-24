@@ -3,8 +3,11 @@
 //! — updates its target late in the Active region: after the Active work
 //! already queued at that time (the processes the source's edge woke), and
 //! before `#0` continuations and nonblocking assignments. Each zero-delay hop
-//! is a round of its own. Expected values checked on Icarus; the reference
-//! simulator gives the same values except where noted.
+//! is a round of its own. The LRM allows this order (§4.7: the events of
+//! the Active region run in any order). Verilator 5.046 gives the same
+//! values except where noted. Icarus 13.0 gives other values except where
+//! noted: which of these updates it makes first depends on the order in
+//! which it wakes the blocks.
 use xezim::simulate;
 
 fn lines(src: &str) -> Vec<String> {
@@ -48,8 +51,8 @@ endmodule
 }
 
 /// Each hop of a zero-delay chain is a round of its own, so a process woken
-/// by one hop reads the next hop's old value. (The reference simulator shows
-/// the last hops a time step later.)
+/// by one hop reads the next hop's old value. (Verilator 5.046 lands the
+/// last hop a time step later: `end 110`.)
 #[test]
 fn each_zero_delay_hop_is_a_round_of_its_own() {
     let out = lines(
@@ -106,8 +109,8 @@ endmodule
 }
 
 /// `#(0, 5)`: a rise has a zero delay and commits late; a fall, from x at
-/// time 0 too, takes 5. (The reference simulator applies the rise delay to
-/// every transition.)
+/// time 0 too, takes 5. (Verilator 5.046 prints `0 y=0` first and applies
+/// one delay to every transition.)
 #[test]
 fn a_zero_rise_delay_commits_late() {
     let out = lines(
@@ -199,8 +202,8 @@ endmodule
 
 /// §4.5: the NBA region comes after the Active region, so flops clocked
 /// one or two zero-delay hops after the clock sample the blocking writes of
-/// the clock's edge but none of its nonblocking ones. (The reference
-/// simulator lets the second hop land after them.)
+/// the clock's edge but none of its nonblocking ones. (Verilator 5.046 lets
+/// the second hop land after them: `p=4`.)
 #[test]
 fn zero_delay_hops_precede_the_nba_region() {
     let out = lines(
@@ -227,7 +230,8 @@ endmodule
 
 /// A process the source wakes runs before the hops, and the hops finish
 /// before a `#0` continuation resumes. A source that a `#0` continuation
-/// changes goes through the same steps before the next one.
+/// changes goes through the same steps before the next one. (Verilator 5.046
+/// resumes the continuation before the hops: `after a: 00`.)
 #[test]
 fn zero_delay_hops_finish_before_a_zero_delay_continuation() {
     let out = lines(
@@ -255,6 +259,8 @@ endmodule
 
 /// §6.6.1, §10.3.3: of two drivers on one net, only one has a zero delay.
 /// The net resolves its late value with the other driver's current one.
+/// (Verilator 5.046 does not compile it: a tristate construct it does not
+/// support.)
 #[test]
 fn two_drivers_on_a_net_one_of_them_with_a_zero_delay() {
     let out = lines(
@@ -290,6 +296,7 @@ endmodule
 
 /// §10.6.2: a forced middle hop holds the rest of the chain while the hop
 /// before it still commits late; released, it follows its driver again.
+/// (Verilator 5.046 gives other values from the `#0` line on.)
 #[test]
 fn a_forced_middle_hop_of_a_zero_delay_chain() {
     let out = lines(

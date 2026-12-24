@@ -289,3 +289,93 @@ endmodule
         assert_eq!(run("structs", src, env), want, "{env:?}");
     }
 }
+
+/// A binding with a range is not taken for its bare keyword: a value that
+/// fits the type comes back whole however the range is spelled and wherever
+/// the type is given, and only `logic`, `bit` and `reg` alone are one bit.
+#[test]
+fn a_binding_with_a_range_is_not_cut_to_one_bit() {
+    let src = r#"
+package pk;
+  parameter Q = 40;
+  typedef logic [Q-1:0] qt;
+  function automatic int f(int a); return a * 2; endfunction
+endpackage
+class box #(type T = int);
+  function T ret(logic [63:0] x); return x; endfunction
+  static function T stat(logic [63:0] x); return x; endfunction
+endclass
+class dflt #(int W = 40, type T = logic [W-1:0]) extends box #(T); endclass
+class arg #(int W = 40); box #(logic [W-1:0]) b = new; endclass
+class pass #(type U = logic [39:0]); box #(U) b = new; endclass
+class base #(int W = 40) extends box #(logic [W-1:0]); endclass
+module unit #(parameter type T = logic, parameter string N = "") (input logic [63:0] x);
+  box #(T) b = new;
+  initial begin
+    #1 for (int n = 0; n < 49; n++) void'(b.ret(x));
+    $display("T|%s %h", N, 64'(b.ret(x)));
+  end
+endmodule
+module top;
+  parameter P = 40;
+  logic [63:0] x = 64'h9a_bcde_f013;
+  unit #(logic [39:0], "module literal") u2 (x);
+  unit #(.T(logic [P-1:0]), .N("module named")) u3 (x);
+  box #(logic) l = new; box #(bit) b = new; box #(reg) r = new; dflt #(8, logic) dl = new;
+  box #(logic [39:0]) literal = new;
+  box #(logic [P-1:0]) param = new;
+  box #(.T(reg [0:P-1])) named = new;
+  box #(bit signed [P:0]) sgn = new;
+  box #(logic [pk::f(20)-1:0]) call = new;
+  box #(logic [$bits(pk::qt)-1:0]) bits = new;
+  box #(logic [1:0][P/2-1:0]) dims = new;
+  box #(pk::qt) alias_t = new;
+  dflt d = new; dflt #(48) d48 = new; dflt #(8, logic [P-1:0]) dx = new;
+  arg a = new; pass p = new; pass #(logic [P-1:0]) px = new; base e = new;
+  `define SHOW(name, o) \
+    begin \
+      for (int n = 0; n < 49; n++) void'(o.ret(x)); \
+      $display("T|%s %h", name, 64'(o.ret(x))); \
+    end
+  initial begin
+    `SHOW("logic", l) `SHOW("bit", b) `SHOW("reg", r) `SHOW("default logic", dl)
+    `SHOW("literal", literal) `SHOW("param", param) `SHOW("named", named) `SHOW("signed", sgn)
+    `SHOW("call", call) `SHOW("bits", bits) `SHOW("dims", dims) `SHOW("typedef", alias_t)
+    `SHOW("default", d) `SHOW("default 48", d48) `SHOW("default given", dx)
+    `SHOW("in class", a.b) `SHOW("passed default", p.b) `SHOW("passed", px.b) `SHOW("base", e)
+    for (int n = 0; n < 49; n++) void'(box#(logic [P-1:0])::stat(x));
+    $display("T|static %h %h", 64'(box#(logic [P-1:0])::stat(x)), 64'(box#(logic)::stat(x)));
+  end
+endmodule
+"#;
+    let whole = "0000009abcdef013";
+    let one = "0000000000000001";
+    let mut want = String::new();
+    for name in ["logic", "bit", "reg", "default logic"] {
+        want += &format!("T|{name} {one}\n");
+    }
+    for name in [
+        "literal",
+        "param",
+        "named",
+        "signed",
+        "call",
+        "bits",
+        "dims",
+        "typedef",
+        "default",
+        "default 48",
+        "default given",
+        "in class",
+        "passed default",
+        "passed",
+        "base",
+    ] {
+        want += &format!("T|{name} {whole}\n");
+    }
+    want += &format!("T|static {whole} {one}\n");
+    want += &format!("T|module literal {whole}\nT|module named {whole}\n");
+    for env in MODES {
+        assert_eq!(run("ranges", src, env), want, "{env:?}");
+    }
+}

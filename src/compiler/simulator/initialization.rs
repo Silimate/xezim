@@ -6443,6 +6443,7 @@ impl Simulator {
             bit_sens_pending: Vec::new(),
             bit_sens_on: !matches!(std::env::var("XEZIM_BIT_SENS").as_deref(), Ok("0")),
             sens_check: sens_check::SensCheck::from_env(),
+            sig_part_read: Vec::new(),
             ctl_gates: Vec::new(),
             ctl_sig: Vec::new(),
             ctl_dsts: Vec::new(),

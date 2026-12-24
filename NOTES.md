@@ -173,6 +173,13 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Performance**
 
+* A write of a signal wider than 64 bits wakes only the combinational
+  readers of the parts that changed (§4.5, §9.2.2.2). Whole-signal stores,
+  copies, windows, fills and the four-state VM's stores reported every
+  part they covered, so a reader of one field of a wide record or struct
+  ran again whenever any other field moved. On a CPU that passes wide
+  records between pipeline stages this removes a third of the settle's
+  evaluations and about a ninth of the run time.
 * A continuous assignment that reads a constant bit or part of an input
   port connected to a concatenation (`i_clk` of a port wired to
   `i_clkph[j]`, with `i_clkph` connected to `{p15, ..., p0}`) reads only the

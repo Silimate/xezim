@@ -3461,7 +3461,13 @@ impl Simulator {
                 let head = match &of.kind {
                     ExprKind::Specialization(_) => Self::leaf_ident_name(of),
                     ExprKind::Ident(h) if h.path.len() == 1 => {
-                        Self::leaf_ident_name(of).filter(|n| self.class_scope_head(n, &prop))
+                        let scoped = match &member.kind {
+                            ExprKind::Ident(h) => h.path.last().is_some_and(|s| s.scoped),
+                            ExprKind::MemberAccess(d) => d.scoped,
+                            _ => false,
+                        };
+                        Self::leaf_ident_name(of)
+                            .filter(|n| self.class_scope_head(n, &prop, scoped))
                     }
                     _ => None,
                 };

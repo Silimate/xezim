@@ -389,6 +389,15 @@ impl Simulator {
             indexed = true;
         }
         let (owner, prop) = match &lvalue.kind {
+            // `C::h` has no object.
+            ExprKind::MemberAccess(d)
+                if d.scoped
+                    && Self::plain_ident_name(&d.expr)
+                        .is_some_and(|c| self.module.classes.contains_key(&c)) =>
+            {
+                return None;
+            }
+            ExprKind::Ident(h) if self.starts_with_class(h) => return None,
             ExprKind::MemberAccess(bx_member_access) => {let (expr, member) = (&bx_member_access.expr, &bx_member_access.member);
                 (self.eval_handle_expr(expr)?, member.name.as_str())
             }

@@ -126,6 +126,7 @@ impl Simulator {
                     }
                 }
                 if hier.path.len() == 2
+                    && !self.starts_with_class(hier)
                     && hier.path.iter().all(|s| s.selects.is_empty())
                     && self
                         .signal_name_to_id
@@ -296,7 +297,9 @@ impl Simulator {
                 // Multi-segment path resolution (e.g. `stor.handle`, `ClassName::static_prop`, `obj.field.subfield`)
                 if hier.path.len() >= 2 && hier.path.iter().all(|s| s.selects.is_empty()) {
                     let root = &hier.path[0].name.name;
-                    let curr_type = if let Some(t) = self.var_class_types.get(root) {
+                    let curr_type = if self.starts_with_class(hier) {
+                        Some(root.clone())
+                    } else if let Some(t) = self.var_class_types.get(root) {
                         Some(t.clone())
                     } else if let Some(t) = self.var_typedef_types.get(root) {
                         Some(t.clone())

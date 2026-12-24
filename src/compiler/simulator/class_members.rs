@@ -4064,7 +4064,8 @@ impl Simulator {
                 self.module.classes.get(&ctx)?.extends.clone()?
             }
             _ if path[0].selects.is_empty()
-                && (rest.first()).is_some_and(|m| self.class_scope_head(head, &m.name.name)) =>
+                && (rest.first())
+                    .is_some_and(|m| self.class_scope_head(head, &m.name.name, m.scoped)) =>
             {
                 // `Class::static_prop...`: the class itself, through a
                 // typedef of a specialization as well.
@@ -4096,7 +4097,7 @@ impl Simulator {
             return None;
         }
         let head = h.path[0].name.name.as_str();
-        if !self.class_scope_head(head, &h.path[1].name.name) {
+        if !self.class_scope_head(head, &h.path[1].name.name, h.path[1].scoped) {
             return None;
         }
         let cls = self
@@ -4114,11 +4115,20 @@ impl Simulator {
         Some(cur)
     }
 
+    /// §8.23: whether the path `h` is `C::...` for a class `C`, whatever
+    /// variable has the name `C`.
+    pub(super) fn starts_with_class(&self, h: &HierarchicalIdentifier) -> bool {
+        h.path.get(1).is_some_and(|s| s.scoped)
+            && self.module.classes.contains_key(&h.path[0].name.name)
+    }
+
     /// Does `head` name a class (or a typedef of one) rather than a variable,
-    /// as the head of `head::member`? The tree has the same form for
-    /// `head.member`, so a variable that is visible hides a class of its name
-    /// (`cfg #(7) cfg;`, §23.9).
-    pub(super) fn class_scope_head(&self, head: &str, member: &str) -> bool {
+    /// as the head of `head::member` (`scoped`)? In `head.member`, a variable
+    /// that is visible hides a class of its name (`cfg #(7) cfg;`, §23.9).
+    pub(super) fn class_scope_head(&self, head: &str, member: &str, scoped: bool) -> bool {
+        if scoped && self.module.classes.contains_key(head) {
+            return true;
+        }
         if self
             .local_stack
             .last()

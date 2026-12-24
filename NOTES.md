@@ -232,6 +232,10 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   dimensions takes its declared width, sign and state count when written, as
   one of a one-dimensional array does. `q[1][0] = 8'hff` on a local or formal
   `logic [3:0] q [2][2]` held eight bits (§7.4.5, §10.7).
+- Give a queue, array or associative array its own storage when a derived
+  class declares a property of the same name: the base class's methods,
+  constraints and handles use the base's collection, the derived class's use
+  the derived one (§8.14).
 - Keep the declared widths of a function's or task's formals, locals and
   result where the calling module has wider signals of those names, in
   compiled and in interpreted calls: with an 8-bit formal `w`, `~w == 4'h3`
@@ -458,6 +462,26 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   whole unpacked struct, replaces a part force, and a later part force replaces
   it on its own bits only. A procedural `assign` below a force from C drives
   the signal again at the release (§10.6.1, §10.6.2, §38.34).
+- A force from `vpi_put_value` of a bit, a range or a packed struct member
+  holds those bits only, and its release gives back those bits only, under each
+  name of a port-connected net (§10.6.2, §23.3.3.7, §38.34, #2547). It held
+  the whole signal, and its release ended every force of it. A bit of a 2-state
+  variable forced so to `x` or `z` holds 0 (§6.11).
+- A force or `release` of part of a net made in a clocked block, or while the
+  design settles (in `always_comb`, or in a function a continuous assignment
+  calls), leaves the other bits to the drivers (§10.6.2). They kept the value
+  they had.
+- A force of part of a net that is updated while a task with a local variable of
+  the net's name runs writes the net. It wrote the local (§10.6.2).
+- A release of a port-connected net by `uvm_hdl_release` or `vpi_put_value`
+  gives every name of the net its driven value at once. Reads in the same time
+  step saw the forced value (§10.6.2, §23.3.3.7, §38.34).
+- A release from `vpi_put_value` of a net that nothing drives gives it `z`, or
+  the pull of a `tri0` or `tri1`. It kept the forced value (§6.6.1, §10.6.2,
+  §38.34, #2582).
+- A release made from C while the design settles, or by a `release` statement
+  in the same settle as a call to C, gives a net its drivers' value. It left the
+  net at the forced value or `z` until a driver's input changed (§10.6.2).
 - A force or procedural `assign` whose expression calls a function that stores
   a variable runs to its end. It overflowed the stack or hung (§10.6.1,
   §10.6.2).

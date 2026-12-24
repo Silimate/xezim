@@ -621,6 +621,110 @@ endmodule
     }
 }
 
+/// A change from outside a loop that reaches it after it stopped runs
+/// through it, and each net it settles ends with its driver's value:
+/// through a net of the loop that did not stop, through an assignment with
+/// no delay, through a loop of three nets that was still going round, from
+/// a loop that stopped too, and from a process's write once the slot's
+/// rounds have saturated. The odd settle limit stops each loop at its
+/// other value.
+#[test]
+fn a_change_from_outside_reaches_a_stopped_loop() {
+    let near: Vec<u64> = (5..=30).collect();
+    let loops = [
+        (
+            "member",
+            "assign #(0, 0) a = e & ~a & ~b;
+  assign #(0, 0) b = x[K - 1].s | (a & 1'b0);",
+            "{a, b}",
+            "01",
+            false,
+        ),
+        (
+            "plain",
+            "assign w = ~x[K - 1].s;
+  assign #(0, 0) a = e & ~a & w;",
+            "{a, w}",
+            "00",
+            false,
+        ),
+        (
+            "last",
+            "assign #(0, 0) a = e & ~a & ~(c & 1'b0) & ~x[K - 1].s;
+  assign #(0, 0) b = a;
+  assign #(0, 0) c = b;",
+            "{a, b, c}",
+            "000",
+            false,
+        ),
+        (
+            "two",
+            "assign #(0, 0) p = e & ~r & ~x[K - 1].s;
+  assign #(0, 0) q = p;
+  assign #(0, 0) r = q;
+  assign #(0, 0) b = p & ~b;",
+            "{p, q, r, b}",
+            "0000",
+            false,
+        ),
+        (
+            "saturated",
+            "assign #(0, 0) y = e & ~v;
+  always @(y) begin v = y; n = n + 1; if (n == K) u = 1; end
+  assign #(0, 0) a = e & ~a & ~b;
+  assign #(0, 0) b = u | (a & 1'b0);",
+            "{a, b}",
+            "01",
+            true,
+        ),
+    ];
+    for (name, body, show, want, saturated) in loops {
+        let dir = temp_dir(name);
+        for limit in [8u64, 9] {
+            let ks: Vec<u64> = if saturated {
+                (100 * limit - 15..100 * limit + 30).collect()
+            } else {
+                near.clone()
+            };
+            for k in ks {
+                std::fs::write(
+                    dir.join("t.sv"),
+                    format!(
+                        r#"
+`timescale 1ns/1ns
+module top;
+  parameter K = {k};
+  logic e = 0, u = 0, v = 0; wire a, b, c, p, q, r, w, y; integer n = 0;
+  genvar g;
+  for (g = 0; g < K % 200 + 6; g = g + 1) begin : x
+    wire s;
+    if (g == 0) assign #(0, 0) s = e;
+    else assign #(0, 0) s = x[g - 1].s;
+  end
+  {body}
+  initial begin
+    #1 e = 1;
+    #1 $display("T %b", {show});
+    $finish;
+  end
+endmodule
+"#
+                    ),
+                )
+                .expect("write source");
+                let arg = limit.to_string();
+                let (out, _) = run_in(&dir, name, &["--settle-limit", &arg]);
+                assert_eq!(
+                    t_lines(&out),
+                    [format!("T {want}")],
+                    "{name} {limit} K={k}: {out}"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// The nets a loop does not drive keep changing after the loop stops at
 /// the settle limit: an update queued later in the slot, after the
 /// nonblocking assignments commit, and the update it causes.

@@ -758,7 +758,7 @@ impl Simulator {
         }
         let mut keys: Vec<String> = Vec::new();
         let mut defaults: Vec<Value> = Vec::new();
-        let mut write_bits: Vec<u64> = Vec::new();
+        let mut write_keys: Vec<NameKey> = Vec::new();
         let mut fits: Vec<SlotFit> = Vec::new();
         for cdef in chain.iter().rev() {
             // Deterministic iteration order: declaration order first, then any
@@ -833,7 +833,7 @@ impl Simulator {
                         // property name so a slot write wakes the same waiters
                         // `wait(prop)` compiled against the bare name does
                         // (shadowed `Base::v` must wake `wait(v)`).
-                        write_bits.push(name_bit(
+                        write_keys.push(name_key(
                             prop_name.rsplit("::").next().unwrap_or(prop_name),
                         ));
                         fits.push(fit);
@@ -963,23 +963,23 @@ impl Simulator {
         }
         let id = self.next_class_id.get();
         self.next_class_id.set(id.wrapping_add(1));
-        // Each slot's gate bit is its unqualified member name's, as in
-        // `write_bits`: a `wait(q.size())` is gated on the bare name. The
+        // Each slot's gate key is its unqualified member name's, as in
+        // `write_keys`: a `wait(q.size())` is gated on the bare name. The
         // filters above keep qualified names out of `coll_slots`; the split
         // holds the rule if one is ever let in.
-        let coll_write_bits = coll_slots
+        let coll_write_keys = coll_slots
             .iter()
-            .map(|d| name_bit(d.name.rsplit("::").next().unwrap_or(&d.name)))
+            .map(|d| name_key(d.name.rsplit("::").next().unwrap_or(&d.name)))
             .collect();
         ClassLayout {
             class_id: ClassId(id),
             class_name: ClassName::new(&chain[0].name),
             keys,
             defaults,
-            write_bits,
+            write_keys,
             fits,
             coll_slots,
-            coll_write_bits,
+            coll_write_keys,
             meta_id: std::cell::Cell::new(0),
         }
     }
@@ -1082,7 +1082,8 @@ impl Simulator {
                 | DataType::Implicit { dimensions, .. }
                     if !dimensions.is_empty() =>
                 {
-                    let param_dep = dimensions.iter().any(|d| {
+                    let param_dep = self.packed_dims_name_class_param(&cdef.name, dimensions)
+                        || dimensions.iter().any(|d| {
                         matches!(d, crate::ast::types::PackedDimension::Range { left, right, .. }
                             if super::elaborate::const_eval_i64_with_params(left, None).is_none()
                                 || super::elaborate::const_eval_i64_with_params(right, None).is_none())
@@ -1314,9 +1315,39 @@ impl Simulator {
     /// from the object's class chain. `None` for any other name.
     pub(super) fn class_member_coll_type(&self, name: &str) -> Option<&DataType> {
         // A static member's store `Cls::member` (`Cls#<spec>::member`).
-        // A member of an element (`q[0].m`) is no collection of this
-        // property's element type.
-        if let Some((cls, member)) = name.split_once("::") {
+        // The member follows the LAST `::`: a colliding package class's
+        // key itself contains one (`p1::lib#8::pts`), as may a
+        // specialization argument. An element index rides after the
+        // member (`Cls::map[pkg::foo]`, a row of one), and its key may
+        // itself contain `::` — strip the trailing `[...]` suffix(es)
+        // first, or the last `::` splits inside the key. A `[...]` in
+        // the `#<spec>` (`Cls#int[3]::map`) precedes the member's `::`
+        // and is preserved: only a bracket group with a `::` before it
+        // is an element index. A member of an element (`q[0].m`) is no
+        // collection of this property's element type.
+        let mut base = name;
+        while base.ends_with(']') {
+            let mut depth = 0usize;
+            let mut open = None;
+            for (i, b) in base.bytes().enumerate().rev() {
+                match b {
+                    b']' => depth += 1,
+                    b'[' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            open = Some(i);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let Some(open) = open.filter(|&i| base[..i].contains("::")) else {
+                break;
+            };
+            base = &base[..open];
+        }
+        if let Some((cls, member)) = base.rsplit_once("::") {
             if member.contains('.') {
                 return None;
             }

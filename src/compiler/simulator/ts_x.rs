@@ -120,7 +120,7 @@ impl Simulator {
     }
 
     fn ts_range_store_nba_xz(&mut self, id: usize, lo: u32, hi: u32, v: u64, x: u64) {
-        if let Some(i) = self.nba_fast_index.get(id) {
+        if let Some(i) = self.nba_slot(id) {
             let target = &mut self.nba_fast[i].value;
             let (base_v, base_x) = target.raw_bits();
             let (new_v, new_x) = Self::compose_inline_range_bits(base_v, base_x, v, x, lo, hi);
@@ -151,7 +151,7 @@ impl Simulator {
 
     fn ts_wide_range_store_nba_xz(&mut self, id: usize, lo: u32, hi: u32, v: u64, x: u64) {
         let n = (hi - lo + 1) as usize;
-        if let Some(i) = self.nba_fast_index.get(id) {
+        if let Some(i) = self.nba_slot(id) {
             self.nba_fast[i].value.splice_bits64(lo as usize, v, x, n);
             super::bytecode_runtime::nba_mask_union_range(
                 &mut self.nba_fast[i], self.signal_widths[id], lo as i64, hi as i64,
@@ -257,12 +257,12 @@ impl Simulator {
                     TsInsn::And { d, a, b } => set!(*d, and_p(v!(*a), x!(*a), v!(*b), x!(*b))),
                     TsInsn::Or { d, a, b } => set!(*d, or_p(v!(*a), x!(*a), v!(*b), x!(*b))),
                     TsInsn::Sel { d, c, a, b, m } => {
-                        let p = if x!(*c) != 0 {
-                            merge_p(v!(*a), x!(*a), v!(*b), x!(*b), *m)
-                        } else if v!(*c) != 0 {
-                            (v!(*a), x!(*a))
-                        } else {
-                            (v!(*b), x!(*b))
+                        // §11.4.11: a known 1 makes the condition true, whatever
+                        // its other bits hold.
+                        let p = match t3(v!(*c), x!(*c)) {
+                            Some(true) => (v!(*a), x!(*a)),
+                            Some(false) => (v!(*b), x!(*b)),
+                            None => merge_p(v!(*a), x!(*a), v!(*b), x!(*b), *m),
                         };
                         set!(*d, p);
                     }
@@ -1105,7 +1105,10 @@ impl Simulator {
                     | TsInsn::WRepl { .. }
                     | TsInsn::WElemLoad(..)
                     | TsInsn::WElemStore(..)
-                    | TsInsn::WElemStoreNba(..) => return false,
+                    | TsInsn::WElemStoreNba(..)
+                    // Not undoable; the lowering keeps such streams off
+                    // this executor (`tsx_insn_ok`).
+                    | TsInsn::DelayNba(..) => return false,
                 }
             }
         }

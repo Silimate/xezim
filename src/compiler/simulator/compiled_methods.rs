@@ -219,7 +219,11 @@ impl Simulator {
         if !dimensions.is_empty() {
             return None;
         }
-        let tp = &name.name.name;
+        self.type_param_class(handle, cname, &name.name.name)
+    }
+
+    /// The class bound to the type parameter `tp` of `cname` or an ancestor.
+    fn type_param_class(&self, handle: usize, cname: &str, tp: &str) -> Option<String> {
         let mut cur = Some(cname.to_string());
         let mut seen = HashSet::default();
         while let Some(cn) = cur {
@@ -3436,6 +3440,73 @@ impl Simulator {
                         }
                     }
                 }
+                // §8.25: the class that this specialization binds to each type
+                // parameter `T`, under the key `#T`, for `T obj; obj = new(name);`
+                // (uvm_object_registry::create_object). The block cache key has
+                // the specialization, so the binding is fixed for this body.
+                // Same restriction: ConstructObject names a class, not a
+                // specialization.
+                if let Some(cd) = self.module.classes.get(cname) {
+                    for tp in &cd.type_param_names {
+                        if let Some(t) = self.type_param_class(handle, cname, tp)
+                            && !self.class_is_parameterized(&t)
+                        {
+                            new_type_map.insert(format!("#{tp}"), t);
+                        }
+                    }
+                }
+                // Element class of an instance ASSOCIATIVE member of the
+                // chain, under the key `name[]`, for `m[key] = new(..)`
+                // (§7.8, §8.8: the element's declared class). The element
+                // type may be a type parameter of the declaring class
+                // (`protected T pool[KEY]` in uvm_pool, which
+                // uvm_object_string_pool::get fills with `pool[key] =
+                // new(key)`); this specialization binds it. Same
+                // non-parameterized restriction as above.
+                {
+                    // A formal or local of the same name shadows the member,
+                    // and so does a property of a more-derived class.
+                    let mut shadow: HashSet<String> = HashSet::default();
+                    Self::collect_decl_names(body, &mut shadow);
+                    shadow.extend(ports.iter().map(|p| p.name.name.clone()));
+                    let mut cur = Some(cname.to_string());
+                    let mut guard = 0;
+                    while let Some(cn) = cur {
+                        guard += 1;
+                        if guard > 64 {
+                            break;
+                        }
+                        let Some(cd) = self.module.classes.get(&cn) else {
+                            break;
+                        };
+                        for m in cd.assoc_properties.keys() {
+                            if cd.static_properties.contains(m) || shadow.contains(m) {
+                                continue;
+                            }
+                            // The element must be a handle, not a row
+                            // (`item_t aa[string][]`). A `new(..)` RHS is only
+                            // legal on a handle, and `new[n]` is excluded at
+                            // the store; a recorded shape double-checks it.
+                            // (A key typed by a type parameter records none.)
+                            if cd.prop_coll_shapes.get(m).is_some_and(|sh| sh.dims.len() != 1) {
+                                continue;
+                            }
+                            let Some(dt) = cd.property_types.get(m) else {
+                                continue;
+                            };
+                            let elem = self
+                                .typeref_class_name(dt)
+                                .or_else(|| self.resolve_type_param_class_for(handle, &cn, dt));
+                            if let Some(t) = elem
+                                && !self.class_is_parameterized(&t)
+                            {
+                                new_type_map.entry(format!("{m}[]")).or_insert(t);
+                            }
+                        }
+                        shadow.extend(cd.property_types.keys().cloned());
+                        cur = cd.extends.clone();
+                    }
+                }
                 // Step 9h: receiver names admitted for CLASS-SCOPE static
                 // calls `X.m(args)` — every elaborated class name, the
                 // declaring chain's typedef aliases and type parameters, and
@@ -5764,6 +5835,10 @@ impl Simulator {
                                 {
                                     o.write_prop(field.as_ref(), fitted);
                                 }
+                                // §9.4.3: as `StoreClassMember` (#2444).
+                                if !self.condition_waiters.is_empty() {
+                                    self.check_condition_waiters_for_member_write(field.as_ref());
+                                }
                                 return Some(Value::zero(32));
                             }
                             FastAccessor::None => {}
@@ -6340,6 +6415,7 @@ impl Simulator {
                                 span,
                             },
                             selects: Vec::new(),
+                            scoped: false,
                         }],
                         span,
                         cached_signal_id: crate::ast::cache::SignalCache::new(None),

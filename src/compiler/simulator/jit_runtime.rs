@@ -88,11 +88,12 @@ impl Simulator {
         let sig_w = self.signal_widths[id];
         let w = if width == 0 { sig_w } else { width };
         let mask = if w >= 64 { u64::MAX } else { (1u64 << w) - 1 };
+        let forced = !self.forced_signals.is_empty() && self.forced_signals.contains_key(&id);
         // No-change fast exit on raw planes — the overwhelmingly common case
         // in a settled design — before any Value is built. Only exact-width
         // Inline storage takes it; everything else falls through to the
         // full compare (resize semantics, Wide, real).
-        if w == sig_w {
+        if w == sig_w && !forced {
             if let Some([ov, ox]) = self.signal_inline_bits.get(id) {
                 if *ov == val_bits & mask && *ox == xz_bits & mask {
                     return;
@@ -108,6 +109,10 @@ impl Simulator {
             new_val = new_val.resize(sig_w);
         }
         new_val.is_signed = self.signal_signed[id];
+        if forced {
+            // §23.3.3: before the compare (see `note_port_store`).
+            self.note_port_store(id, 0, &new_val, None);
+        }
         if self.signal_table[id] != new_val {
             self.mark_dirty_id(id);
             write_sig!(self, id, new_val);
@@ -133,6 +138,10 @@ impl Simulator {
             new_val = new_val.resize(sig_w);
         }
         new_val.is_signed = self.signal_signed[id];
+        if !self.forced_signals.is_empty() && self.forced_signals.contains_key(&id) {
+            // §23.3.3: before the compare (see `note_port_store`).
+            self.note_port_store(id, 0, &new_val, None);
+        }
         if self.signal_table[id] != new_val {
             self.mark_dirty_id(id);
             write_sig!(self, id, new_val);
@@ -172,8 +181,10 @@ impl Simulator {
         // Unchanged-elision, mirroring the interpreter's NbaAssign arm: a
         // value already equal to the signal is not queued — UNLESS an entry
         // for this id is already pending, where §10.4.2 last-write-wins
-        // requires superseding it.
-        if w == sig_w {
+        // requires superseding it, or a force holds the signal, whose table
+        // value is the forced one (§23.3.3, see `note_port_store`).
+        if w == sig_w && (self.forced_signals.is_empty() || !self.forced_signals.contains_key(&id))
+        {
             if let Some([ov, ox]) = self.signal_inline_bits.get(id) {
                 if *ov == val_bits & mask
                     && *ox == xz_bits & mask
@@ -307,7 +318,7 @@ impl Simulator {
         if oob_write_discard(high as i64, low as i64, sig_w) {
             return;
         }
-        if let Some(i) = self.nba_fast_index.get(id) {
+        if let Some(i) = self.nba_slot(id) {
             let target = &mut self.nba_fast[i].value;
             for bit_pos in low..=high_eff {
                 target.set_bit(bit_pos as usize, val.get_bit((bit_pos - low) as usize));
@@ -355,7 +366,7 @@ impl Simulator {
             (0, _) => LogicBit::X,
             _ => LogicBit::Z,
         };
-        if let Some(i) = self.nba_fast_index.get(id) {
+        if let Some(i) = self.nba_slot(id) {
             self.nba_fast[i].value.set_bit(idx, bit);
             if let Some(existing_mask) = &mut self.nba_fast[i].mask {
                 if existing_mask.width != self.signal_widths[id] {
@@ -404,12 +415,6 @@ impl Simulator {
         if id >= self.signal_table.len() {
             return;
         }
-        // §10.6.2: a forced signal keeps its forced value. The paths below
-        // write the table directly, past `write_sig!`, so check here as the
-        // VM's `BlockingAssignRange` does.
-        if !self.forced_signals.is_empty() && self.forced_signals.contains_key(&id) {
-            return;
-        }
         // §6.11.1/§6.11.2: 2-state signals drop X/Z -> 0 on partial writes too.
         if xz_bits != 0 && self.signal_two_state.get(id).copied().unwrap_or(false) {
             val_bits &= !xz_bits;
@@ -417,6 +422,19 @@ impl Simulator {
         }
         let (low, high) = if hi >= lo { (lo, hi) } else { (hi, lo) };
         let w = high - low + 1;
+        // §10.6.2: a forced signal keeps its forced value. The paths below
+        // write the table directly, past `write_sig!`, so check here as the
+        // VM's `BlockingAssignRange` does, and store into the other bits of
+        // a variable forced only in part as it does.
+        if !self.forced_signals.is_empty() && self.forced_signals.contains_key(&id) {
+            if self.partly_forced_variable(id) {
+                let pw = w.min(64);
+                let m = if pw >= 64 { u64::MAX } else { (1u64 << pw) - 1 };
+                let piece = Value::from_inline(val_bits & m, xz_bits & m, pw);
+                self.store_partly_forced(id, low as usize, &piece);
+            }
+            return;
+        }
         let sig_w = self.signal_widths[id];
         // Word path: masked insert on the raw planes when everything fits
         // one u64 — replaces the per-bit get_bit/set_bit loop (which was a
@@ -554,7 +572,8 @@ impl Simulator {
     pub(super) fn no_class_objects(&self) -> bool {
         // §8.9: a static unpacked struct of a parameterized class gets its
         // per-specialization holder object on first use, so it counts too.
-        self.heap.len() <= 1 && self.static_struct_names.is_empty()
+        // A static array has its cells with no object at all.
+        self.heap.len() <= 1 && self.static_struct_names.is_empty() && !self.has_static_class_arrays
     }
 
     /// Id-keyed write with the same bookkeeping as `fast_signal_write`'s
@@ -595,6 +614,10 @@ impl Simulator {
             resized.is_signed = self.signal_signed[id];
             resized
         };
+        // §23.3.3: before the compare (see `note_port_store`).
+        if !self.forced_signals.is_empty() && self.forced_signals.contains_key(&id) {
+            self.note_port_store(id, 0, &resized, None);
+        }
         let changed = self.signal_table[id] != resized;
         if changed {
             write_sig!(self, id, resized);
@@ -727,26 +750,23 @@ impl Simulator {
                         return w;
                     }
                 }
+                // §11.6.1 (#565): a subroutine formal or local is not a
+                // module-scope signal, and hides one of its name (§6.21); its
+                // frame value carries the declared width (`logic [8:0] s` as a
+                // formal sizes `s === x + y`).
+                if let Some(name) = self.frame_bound_bare_name(h)
+                    && let Some(v) = self.local_stack.last().and_then(|f| f.get(name))
+                    && !v.is_real
+                    && v.width > 0
+                {
+                    return Some(v.width);
+                }
                 let n = self.resolve_hier_name(h);
                 if let Some(w) = self
                     .lookup_signal_width(&n)
                     .or_else(|| self.packed_field_width(&n))
                 {
                     return Some(w);
-                }
-                // §11.6.1 (#565): a subroutine formal or local is not a
-                // module-scope signal; its frame value carries the declared
-                // width (`logic [8:0] s` as a formal sizes `s === x + y`).
-                if h.path.len() == 1
-                    && h.path[0].selects.is_empty()
-                    && let Some(v) = self
-                        .local_stack
-                        .last()
-                        .and_then(|f| f.get(&h.path[0].name.name))
-                    && !v.is_real
-                    && v.width > 0
-                {
-                    return Some(v.width);
                 }
                 // §11.6.1 (#564): a dotted path rooted at a class VARIABLE
                 // (`e.st.sa`, `e.arr[0]`) is sized by walking the declared
@@ -847,11 +867,19 @@ impl Simulator {
             // value: evaluating it for that runs once a tick, and is safe
             // when nothing in it has an effect (a call would run again).
             ExprKind::Index { .. } => {
+                if let Some((width, _)) = self.frame_select_width(expr) {
+                    return Some(width);
+                }
                 // §11.4.2: a read through a side-effect select is sized by a
                 // copy that runs none (`member_read_width_probe`).
                 if Self::is_effect_select_read(expr) {
                     let probe = self.member_read_width_probe(expr);
                     return self.lrm_self_width(&probe);
+                }
+                if let ExprKind::Index { expr: base, .. } = &expr.kind
+                    && let Some((_, width, _)) = self.struct_member_packed_element(base)
+                {
+                    return Some(width);
                 }
                 if let Some(w) = self.select_width(expr) {
                     return Some(w);
@@ -901,6 +929,11 @@ impl Simulator {
                     .then(|| self.eval_expr(expr).width)
              },
             ExprKind::RangeSelect(_bx_range_select) => {
+                // §11.6.1: a select of a formal or local has a declared
+                // width even though its base has no entry in the signal table.
+                if let Some((width, _)) = self.frame_select_width(expr) {
+                    return Some(width);
+                }
                 // §11.4.2: a read through a side-effect select is sized by a
                 // copy that runs none (`member_read_width_probe`).
                 if Self::is_effect_select_read(expr) {
@@ -1014,11 +1047,18 @@ impl Simulator {
             // `f8a() + f8b()` sized as None and the comparison against a
             // 9-bit RHS stayed 8-bit, so 200+100 wrapped to 44.
             ExprKind::Call(bx_call) => { let func = &bx_call.func; self.call_return_width(func) },
-            // §6.24.1: a size cast `N'(x)` is N bits wide.
+            // §6.24.1: a cast is as wide as its size or its type.
             ExprKind::SystemCall(bx_system_call3)
-                if bx_system_call3.name == "$__xz_size_cast" || bx_system_call3.name == "$__xz_named_cast" =>
+                if matches!(
+                    bx_system_call3.name.as_str(),
+                    "$__xz_size_cast" | "$__xz_named_cast" | "$__xz_type_cast"
+                ) =>
             {let (name, args) = (&bx_system_call3.name, &bx_system_call3.args);
+                if name == "$__xz_type_cast" {
+                    return self.type_cast_width(args.first()?);
+                }
                 self.size_cast_width(name, args)
+                    .or_else(|| self.type_cast_width(args.first()?))
             }
             // §11.4.12: the operands of a concatenation side by side, `count`
             // times over for a replication.
@@ -1168,6 +1208,16 @@ impl Simulator {
     /// Borrow the declared `(DataType, unpacked_dims_count)` of a root name
     /// (local, `this` class property, or module variable) without cloning.
     fn root_dt_and_unpacked_dims<'a>(&'a self, name: &str) -> Option<(&'a DataType, usize)> {
+        // Collection formals live under their per-call storage keys.
+        if let Some(storage) = self.dyn_name_lookup(name)
+            && let Some(dt) = self.p_elem_type_ref(&storage)
+        {
+            let dims = self.array_nd_opt(&storage).map_or_else(
+                || if self.has_array_2d(&storage) { 2 } else { 1 },
+                |(dims, _)| dims.len(),
+            );
+            return Some((dt, dims));
+        }
         let storage_dims = || -> usize {
             if let Some((dims, _)) = self.array_nd_opt(name) {
                 dims.len()
@@ -1250,13 +1300,11 @@ impl Simulator {
         }
         let (dt, dims) = match &cur.kind {
             ExprKind::Ident(h) => {
-                if h.root.is_some()
-                    || h.path.is_empty()
-                    || h.path.iter().any(|s| !s.selects.is_empty())
-                {
+                if h.root.is_some() || h.path.is_empty() {
                     return None;
                 }
                 let (mut dt, mut dims) = self.root_dt_and_unpacked_dims(&h.path[0].name.name)?;
+                dims = dims.checked_sub(h.path[0].selects.len())?;
                 for seg in &h.path[1..] {
                     if dims != 0 {
                         return None;
@@ -1271,7 +1319,7 @@ impl Simulator {
                             .map(|md| (&m.data_type, md.dimensions.len()))
                     })?;
                     dt = mdt;
-                    dims = md_dims;
+                    dims = md_dims.checked_sub(seg.selects.len())?;
                 }
                 (dt, dims)
             }
@@ -1299,6 +1347,40 @@ impl Simulator {
             return Some((dt, 0));
         }
         Some((dt, dims))
+    }
+
+    /// Packed element geometry of a field reached through an unpacked
+    /// struct. It comes from the field declaration, even when the
+    /// collection's runtime element has no signal-table metadata (§7.4.1).
+    pub(super) fn struct_member_packed_element(
+        &self,
+        base: &Expression,
+    ) -> Option<((i64, i64), u32, bool)> {
+        let base = Self::peel_parens(base);
+        if !matches!(&base.kind, ExprKind::MemberAccess(_))
+            && !matches!(&base.kind, ExprKind::Ident(h) if h.path.len() > 1)
+        {
+            return None;
+        }
+        let (dt, dimensions) = self.expr_declared_dt_ref(base)?;
+        if dimensions != 0 {
+            return None;
+        }
+        let dims = super::elaborate::packed_full_dims_chained(
+            dt, &self.module.parameters, &self.module.typedef_types,
+        )?;
+        let [range, inner @ ..] = dims.as_slice() else { return None };
+        if inner.is_empty() {
+            return None;
+        }
+        let width = inner.iter().try_fold(1_u32, |w, &(left, right)| {
+            let size = u32::try_from(left.abs_diff(right).checked_add(1)?).ok()?;
+            w.checked_mul(size)
+        })?;
+        let two_state = super::elaborate::is_type_two_state_resolved(
+            dt, &self.module.typedef_types,
+        );
+        Some((*range, width, two_state))
     }
 
     /// Declared bit width of a scalar struct-member expression (e.g.
@@ -1433,6 +1515,16 @@ impl Simulator {
         // (a) `base.member`: the field width comes from the packed layout of
         //     the property that `base` names.
         if let ExprKind::MemberAccess(bx_member_access2) = &expr.kind {let (base, member) = (&bx_member_access2.expr, &bx_member_access2.member);
+            // A packed array select consumes its outer dimension before
+            // naming the struct field. Use the frame's declared layout so
+            // a comparison obtains the field width without reading its value.
+            if !self.local_stack.is_empty()
+                && matches!(Self::peel_parens(base).kind, ExprKind::Index { .. })
+                && let Some((_, _, _, hops, _)) = self.frame_packed_target(expr)
+                && let Some(PackedHop::Field { w, .. }) = hops.last()
+            {
+                return Some(*w);
+            }
             if let Some((_cls, _prop, _h, dt)) = self.declared_prop_chain_type(base) {
                 if let Some(fields) = xezim_core::elaborate::packed_struct_field_layout(
                     &dt,
@@ -1820,17 +1912,20 @@ impl Simulator {
     /// are unsized decimal literals. The flag says whether the answer may be
     /// kept on the node (`frame_var_width_static`).
     pub(super) fn frame_select_width(&self, expr: &Expression) -> Option<(u32, bool)> {
-        let lit = |e: &Expression| match &e.kind {
-            ExprKind::Number(n) => match &**n {
-                NumberLiteral::Integer {
-                    size: None,
-                    base: NumberBase::Decimal,
-                    value,
-                    ..
-                } => value.replace('_', "").parse::<i64>().ok(),
-                _ => None,
-            },
-            _ => None,
+        let lit = |e: &Expression| {
+            let ExprKind::Number(number) = &e.kind else {
+                return None;
+            };
+            // Sized and based literals need the general width evaluator.
+            let NumberLiteral::Integer {
+                size: None,
+                base: NumberBase::Decimal,
+                value,
+                ..
+            } = &**number else {
+                return None;
+            };
+            value.replace('_', "").parse::<i64>().ok()
         };
         let (base, w) = match &expr.kind {
             ExprKind::Index { expr: base, .. } => (base, 1),
@@ -1901,6 +1996,41 @@ impl Simulator {
             return None;
         }
         u32::try_from(v.to_u64()?).ok().filter(|&w| w > 0)
+    }
+
+    /// The width of a cast to the integral type `target` (§6.24.1), as the
+    /// cast's evaluation sizes it. None for any other type, or no type.
+    fn type_cast_width(&mut self, target: &Expression) -> Option<u32> {
+        let named;
+        let dt = if let ExprKind::TypeLiteral(dt) = &target.kind {
+            &**dt
+        } else if let Some(dt) = self
+            .class_typedef_cast_type(target)
+            .or_else(|| self.resolve_specialized_class_typedef_expr(target))
+        {
+            named = dt;
+            &named
+        } else {
+            let key = self.named_cast_key(target)?;
+            if let Some(w) = self.scoped_typedef_width(&key) {
+                return Some(w);
+            }
+            if self.type_is_unpacked_collection_name(&key) {
+                return None;
+            }
+            let Some(dt) = self.module.typedef_types.get(&key) else {
+                // A typedef known by its width alone, or a type parameter.
+                let known = self.module.typedefs.get(&key).map(|&w| w.max(1));
+                return known.or_else(|| self.bound_type_name_width(&key));
+            };
+            named = dt.clone();
+            &named
+        };
+        if self.type_is_unpacked_collection(dt) {
+            return None;
+        }
+        self.bound_type_param_width(dt)
+            .or_else(|| Some(self.cast_context_width(dt)).filter(|&w| w > 0))
     }
 
     /// The width of a packed struct or union member (`s.f`), which has no
@@ -2422,5 +2552,53 @@ impl Simulator {
             }
             _ => false,
         }
+    }
+}
+
+impl Simulator {
+    /// JIT bridge (`xezim_jit_store_real`): a blocking write of a real
+    /// source, exactly the VM `BlockingAssign` arm's general path, which is
+    /// the one it takes for a real source or a real target: a forced target
+    /// keeps its value (§10.6.2), the source converts to the target's type
+    /// (`fit_value_to_signal`, §6.12, §10.7), and only a changed value marks
+    /// the signal dirty.
+    pub(crate) fn jit_store_real(&mut self, id: usize, bits: u64) {
+        if id >= self.signal_table.len() {
+            return;
+        }
+        if !self.forced_signals.is_empty() && self.forced_signals.contains_key(&id) {
+            return;
+        }
+        let val = self.fit_value_to_signal(id, &Value::from_f64(f64::from_bits(bits)));
+        if self.signal_table[id] != val {
+            if !self.dirty_signals[id] {
+                self.dirty_signals[id] = true;
+                self.dirty_list.push(id);
+            }
+            self.dirty_any = true;
+            write_sig!(self, id, val);
+            self.table_modified = true;
+        }
+    }
+
+    /// JIT bridge (`xezim_jit_time_read`): the VM's `Insn::TimeRead` arm
+    /// (§20.3), returning the value plane of the `Value` it would build.
+    pub(crate) fn jit_time_read(&self, kind: u32) -> u64 {
+        match kind {
+            0 => self.rounded_time_in_current_unit(),
+            1 => self.rounded_time_in_current_unit() & 0xffff_ffff,
+            _ => self.time_in_current_unit().to_bits(),
+        }
+    }
+
+    /// JIT bridge (`xezim_jit_nba_delayed`): the VM's
+    /// `Insn::NbaAssignDelayedReg` arm (§9.4.5) on rebuilt register values.
+    pub(crate) fn jit_nba_delayed(
+        &mut self,
+        d: &super::bytecode::NbaAssignDelayedRegData,
+        delay: &Value,
+        value: Value,
+    ) {
+        self.exec_compiled_delayed_nba(d, delay, value);
     }
 }

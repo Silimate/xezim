@@ -1140,6 +1140,12 @@ impl Simulator {
                     // A package first hoisted after the local declaration
                     // never needed to displace its signal during elaboration.
                     || module.foreign_package_names.contains(*base)
+                    // §26.3: a package variable named like a class another
+                    // package declares (`p1::lib.seqs` beside `p2`'s
+                    // `class lib` with a static `seqs`): stripped to the
+                    // bare name, its member accesses resolve as that
+                    // class's static collection and split across stores.
+                    || module.classes.contains_key(*base)
             })
             .map(|(b, _)| b.to_string())
             .collect();
@@ -1223,6 +1229,7 @@ impl Simulator {
                                     span: lvalue.span,
                                 },
                                 selects: Vec::new(),
+                                scoped: false,
                             }],
                             span: lvalue.span,
                             cached_signal_id: crate::ast::cache::SignalCache::new(None),
@@ -1739,9 +1746,7 @@ impl Simulator {
             scope: &str,
         ) -> Option<i64> {
             match &e.kind {
-                ExprKind::Number(bx_number) if matches!(&**bx_number, NumberLiteral::Integer { .. }) => {let NumberLiteral::Integer {  value, ..  } = &**bx_number else { unreachable!() };
-                    value.replace('_', "").parse::<i64>().ok()
-                }
+                ExprKind::Number(_) => Simulator::try_const_i64(e),
                 ExprKind::Paren(inner) => const_index(inner, params, scope),
                 ExprKind::Ident(h) if h.path.iter().all(|s| s.selects.is_empty()) => {
                     let raw = h
@@ -1880,6 +1885,7 @@ impl Simulator {
                             span,
                         },
                         selects: Vec::new(),
+                        scoped: false,
                     }],
                     span,
                     cached_signal_id: crate::ast::cache::SignalCache::new(None),
@@ -2179,16 +2185,7 @@ impl Simulator {
                     rhs = Expression::new(
                         ExprKind::Index {
                             expr: Box::new(rhs),
-                            index: Box::new(Expression::new(
-                                ExprKind::Number(Box::new(NumberLiteral::Integer {
-                                    size: None,
-                                    signed: false,
-                                    base: NumberBase::Decimal,
-                                    value: ix.to_string(),
-                                    cached_val: crate::ast::cache::LiteralCache::new(None),
-                                })),
-                                span,
-                            )),
+                            index: Box::new(Self::int_lit_expr(ix, span)),
                         },
                         span,
                     );
@@ -3219,6 +3216,7 @@ impl Simulator {
                                 span,
                             },
                             selects: Vec::new(),
+                            scoped: false,
                         }],
                         span,
                         cached_signal_id: crate::ast::cache::SignalCache::new(None),
@@ -3630,7 +3628,7 @@ impl Simulator {
         // a hash of `pkg_ambiguous_names` for every bare name it resolves.
         let pkg_ambiguous_filter = pkg_ambiguous_names
             .iter()
-            .map(|n| crate::compiler::simulator::write_tracking::name_bit(n))
+            .map(|n| crate::compiler::simulator::write_tracking::name_bits(n))
             .fold(0u64, |acc, bits| acc | bits);
 
         // §9.7: register built-in `process::state` / `std::process::state`
@@ -5503,6 +5501,9 @@ impl Simulator {
             cont_driven: HashSet::default(),
             collapsed_port_children: HashSet::default(),
             port_net_peers: None,
+            port_variable_nets: None,
+            partial_force_refreshing: HashSet::default(),
+            port_shadow_none: false,
             port_formal_two_state,
             collapse_settled: None,
             deferred_always,
@@ -5604,6 +5605,7 @@ impl Simulator {
             mixed_packed_vars: HashSet::default(),
             static_struct_holders: HashMap::default(),
             static_struct_names: HashSet::default(),
+            has_static_class_arrays: false,
             packed_struct_layouts: HashMap::default(),
             mixed_local_two_state: HashMap::default(),
             active_union_tag: HashMap::default(),
@@ -5740,6 +5742,8 @@ impl Simulator {
             class_prop_dims_memo: std::cell::RefCell::new(HashMap::default()),
             class_param_dims_memo: std::cell::RefCell::new(HashMap::default()),
             class_prop_signed_memo: std::cell::RefCell::new(HashMap::default()),
+            class_elem_layouts: std::cell::RefCell::new((0, HashMap::default())),
+            inherited_static_keys: std::cell::RefCell::new((0, HashMap::default())),
             rand_ranges: HashMap::default(),
             rand_elem_ranges: HashMap::default(),
             class_statics: StaticMap::default(),
@@ -5954,6 +5958,9 @@ impl Simulator {
             rand_receiver_base: 0,
             randomize_subset: None,
             shadowed_prop_names: HashSet::default(),
+            struct_member_direct: Vec::new(),
+            struct_pattern_ids: HashMap::default(),
+            udn_fieldwise_leaves: HashSet::default(),
             shadowed_prop_mask: 0,
             constraint_scopes: HashMap::default(),
             inline_constraint_scope: None,
@@ -5971,6 +5978,7 @@ impl Simulator {
             inst_key_scratch: String::new(),
             settling: false,
             in_edge_block: false,
+            override_rhs_depth: 0,
             in_edge_cont: false,
             edge_pass_depth: 0,
             bitsel_edge_sens: HashMap::default(),
@@ -6239,6 +6247,10 @@ impl Simulator {
             local_meta_reapplies: 0,
             local_meta_swaps: 0,
             local_meta_scans: 0,
+            release_noop_skips: 0,
+            release_target_walks: 0,
+            release_index_evals: 0,
+            untracked_override_write: false,
             mailbox_get_waiters: WaiterQueueMap::default(),
             fork_baselines: HashMap::default(),
             fork_collection_captures: HashMap::default(),
@@ -6271,6 +6283,7 @@ impl Simulator {
             instance_event_waiters: InstanceEventWaiters::default(),
             late_resume_epoch: 0,
             fe_trusted_types: HashSet::default(),
+            fe_member_saves: Vec::new(),
             pid_src_file: HashMap::default(),
             cg_event_waiters: Vec::new(),
             cg_named_event_waiters: HashMap::default(),
@@ -6414,6 +6427,7 @@ impl Simulator {
             ts_exec_aborted: false,
             ts_xread_bail: false,
             ts_save_list: Vec::new(),
+            ts_dnba: Vec::new(),
             ts_cur_eidx: u32::MAX,
             settle_entries_view: (std::ptr::null(), 0),
             #[cfg(feature = "opcode-census")]
@@ -6570,6 +6584,13 @@ impl Simulator {
             armed_input_masks: Vec::new(),
             edge_block_armed: Vec::new(),
             edge_block_write_pairs: Vec::new(),
+            armed_output_bitmap: Vec::new(),
+            armed_output_ranges: Vec::new(),
+            armed_output_blocks: Vec::new(),
+            arm_own_block: u32::MAX,
+            nba_own_cur_start: u32::MAX,
+            nba_own_ranges: Vec::new(),
+            nba_own_taint: Vec::new(),
             edge_block_retired: Vec::new(),
             armed_fast_skips: 0,
             armed_shadow_checks: 0,

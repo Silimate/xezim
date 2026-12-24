@@ -119,6 +119,8 @@ impl Simulator {
         self.has_method_cache.borrow_mut().clear();
         self.init_two_state_struct_members();
         self.init_static_struct_holders();
+        self.has_static_class_arrays =
+            (self.module.classes.values()).any(|cd| !cd.static_fixed_arrays.is_empty());
         self.static_vif_array_names = self.static_vif_array_name_set();
         self.may_bind_static_vif =
             !self.vif_capable_static_set().is_empty() || !self.static_vif_array_names.is_empty();
@@ -622,6 +624,9 @@ impl Simulator {
                     cd.queue_property_names.contains(name),
                     cd.prop_coll_shapes.get(name).cloned(),
                     cd.array_prop_decl_dims.get(name).cloned(),
+                    is_assoc
+                        .then(|| self.class_prop_elem_type(cd, name).cloned())
+                        .flatten(),
                     cd.queue_property_bounds.get(name).and_then(|bound| {
                         super::elaborate::const_eval_i64_with_params(
                             bound,
@@ -632,8 +637,63 @@ impl Simulator {
                 ));
             }
         }
+        // §7.8.5, §8.9: a static collection keyed by an unpacked struct is
+        // keyed by it wherever it is named, `C::m[k]` at module scope as
+        // `m[k]` in its class's methods (where the class context gave it its
+        // key type, so the two spelled the key differently). Its rows, when
+        // it is an associative array of associative arrays, are keyed as
+        // its declaration names each level (§7.4.5), as a module array's.
+        type StaticStructKey = (String, DataType, Option<String>, Option<CollShape>);
+        let static_struct_keys: Vec<StaticStructKey> = self
+            .module
+            .classes
+            .values()
+            .flat_map(|cd| {
+                let colliding = &colliding_names;
+                cd.static_assoc_key_struct_props
+                    .iter()
+                    .map(move |(name, dt)| {
+                        let store = if colliding.contains(name.as_str()) {
+                            format!("{}::{}", cd.name, name)
+                        } else {
+                            name.clone()
+                        };
+                        let rows = cd.prop_coll_shapes.get(name).filter(|shape| {
+                            shape.dims.len() >= 2
+                                && shape.dims.iter().all(|d| matches!(d, Dim::Assoc(_)))
+                        });
+                        (
+                            store,
+                            dt.clone(),
+                            cd.static_assoc_key_types.get(name).cloned(),
+                            rows.cloned(),
+                        )
+                    })
+            })
+            .collect();
+        for (store, dt, key_type, rows) in static_struct_keys {
+            // A module variable of the same name is no static: it keeps its
+            // own key type and shape.
+            if self.module.var_decl_types.get(&store).is_some()
+                || self.module.associative_arrays.contains_key(&store)
+                || self.module.queue_vars.contains(&store)
+                || self.module.dynamic_arrays.contains(&store)
+                || self.module.coll_shapes.contains_key(&store)
+            {
+                continue;
+            }
+            if let Some(kt) = key_type {
+                class_metadata!(self.module.assoc_key_type_names, entry(store.clone()))
+                    .or_insert(kt);
+            }
+            if let Some(shape) = rows {
+                class_metadata!(self.module.coll_shapes, entry(store.clone())).or_insert(shape);
+            }
+            class_metadata!(self.module.assoc_key_struct_types, entry(store)).or_insert(dt);
+        }
         self.register_struct_member_collections();
-        for (name, is_assoc, width, is_str, is_queue, shape, declared_dims, capacity) in static_cols
+        for (name, is_assoc, width, is_str, is_queue, shape, declared_dims, elem_type, capacity) in
+            static_cols
         {
             if is_queue {
                 class_metadata!(self.module.queue_vars, insert(name.clone()));
@@ -644,6 +704,16 @@ impl Simulator {
             if is_assoc {
                 class_metadata!(self.module.associative_arrays, entry(name.clone()))
                     .or_insert(is_str);
+                // §7.8, §8.9: the shared store has the declaration's
+                // element type, regardless of the value last written.
+                class_metadata!(self.module.assoc_elem_widths, entry(name.clone()))
+                    .or_insert(width);
+                if let Some(dt) = elem_type {
+                    self.module.var_decl_types.entry(name.clone()).or_insert(dt);
+                }
+                if let Some(shape) = shape {
+                    class_metadata!(self.module.coll_shapes, entry(name.clone())).or_insert(shape);
+                }
             } else {
                 class_metadata!(self.module.dynamic_arrays, insert(name.clone()));
                 class_metadata!(self.module.arrays, entry(name.clone())).or_insert((0, 63, width));
@@ -715,6 +785,7 @@ impl Simulator {
             // declared type is on the owning class's property table.
             let default = self.static_class_array_default(&cls, &name, width);
             class_metadata!(self.module.arrays, entry(key.clone())).or_insert((lo, hi, width));
+            self.register_static_decl_dims(&cls, &name, &key, &[(lo, hi)]);
             for i in lo..=hi {
                 let elem = format!("{}[{}]", key, i);
                 self.widths.insert(elem.clone(), width);
@@ -1068,6 +1139,35 @@ impl Simulator {
             .iter()
             .filter_map(|dt| self.spec_from_typedef_dt(dt))
             .collect();
+        // §8.25: so does a typedef that gives no parameters (`typedef P #() PD;`)
+        // of a class whose static arrays the default specialization holds.
+        referenced_specs.extend(referenced.iter().filter_map(|dt| {
+            let DataType::TypeReference {
+                name, type_args, ..
+            } = dt
+            else {
+                return None;
+            };
+            let class = self.module.classes.get(&name.name.name)?;
+            if !type_args.is_empty() || class.static_fixed_arrays.is_empty() {
+                return None;
+            }
+            Some((
+                class.name.clone(),
+                self.spec_sig_for_args(&class.name, None)?,
+            ))
+        }));
+        // §8.9, §8.13: so does `class E extends P #(12)`, whose objects never
+        // construct a `P #(12)` that would size its static arrays. An argument
+        // that may name a parameter of a module with several instances waits
+        // for `new`, which knows the instance (§23.9).
+        let per_instance = self.any_multi_modclass();
+        referenced_specs.extend(self.module.classes.iter().filter_map(|(name, cd)| {
+            self.inherited_array_spec(name).filter(|(_, sig)| {
+                !(per_instance && cd.declaring_module.is_some())
+                    || !sig.contains(|c: char| c.is_ascii_alphabetic() || c == '_')
+            })
+        }));
         for (name, args) in &self.module.class_type_args {
             if let Some(base) = self
                 .module

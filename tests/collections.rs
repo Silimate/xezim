@@ -20,6 +20,8 @@ mod struct_copy_selector;
 
 #[path = "collections/array_element_collection.rs"]
 mod array_element_collection;
+#[path = "collections/array_element_selects.rs"]
+mod array_element_selects;
 #[path = "collections/array_locator_and_reduction.rs"]
 mod array_locator_and_reduction;
 #[path = "collections/array_locator_index.rs"]
@@ -327,6 +329,8 @@ mod reduction_with_struct_field;
 
 #[path = "collections/compiled_queue_last_index.rs"]
 mod compiled_queue_last_index;
+#[path = "collections/local_multidim_element_width.rs"]
+mod local_multidim_element_width;
 #[path = "collections/unpacked_2d_element_width.rs"]
 mod unpacked_2d_element_width;
 #[path = "collections/assoc_pattern_ident_key.rs"]
@@ -492,3 +496,8 @@ mod foreach_index_of_handle_array;
 
 #[path = "collections/queue_delete_rows.rs"]
 mod queue_delete_rows;
+#[path = "collections/formal_shape_queries.rs"]
+mod formal_shape_queries;
+
+#[path = "collections/assoc_struct_whole_write_entry.rs"]
+mod assoc_struct_whole_write_entry;

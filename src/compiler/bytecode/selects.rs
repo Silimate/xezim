@@ -1,6 +1,6 @@
 //! Index chains, element selects and part-selects.
 
-use super::instructions::RangeSelectData;
+use super::instructions::{RangeSelectData, SelectData};
 use super::*;
 
 /// A packed dimension a select takes (`BytecodeCompiler::local_select_dim`):
@@ -181,10 +181,10 @@ impl<'a> BytecodeCompiler<'a> {
         // one of them cannot be compiled.
         let mut idx_regs = Vec::with_capacity(idx_exprs.len());
         for e in &idx_exprs {
-            idx_regs.push(self.compile_expr(e, 0)?);
+            idx_regs.push((*e, self.compile_expr(e, 0)?));
         }
         let root_sig = self.lookup_signal_id(hier);
-        let lo_reg = self.emit_packed_chain_offset(&dims, idx_regs)?;
+        let lo_reg = self.emit_packed_chain_offset(&dims, idx_regs, false)?;
         // A signal root is sliced IN PLACE. `compile_expr_root_of` copied
         // the whole vector into a register first, so a loop reading one
         // byte of a 512-bit table cloned all 512 bits on every iteration —
@@ -212,45 +212,94 @@ impl<'a> BytecodeCompiler<'a> {
         dest
     }
 
-    /// Run-time bit offset of the packed element that `idx_regs` (outermost
-    /// first) select out of a vector with packed dimensions `dims`:
+    /// Run-time bit offset of the packed element that the indices `idx`
+    /// (outermost first, each compiled into its register) select out of a
+    /// vector with packed dimensions `dims`:
     /// `off = Σ slot_k * (product of the counts below level k)`.
+    ///
+    /// §11.5.1: an index outside its own dimension selects no element, so a
+    /// read through the offset is x and a write is dropped. Summed into one
+    /// offset unchecked, `pv[1][i]` with `i` -3 read a bit of `pv[0]`. A
+    /// signed index is sign-extended to the slot arithmetic's width
+    /// (`emit_label_slot`): taken unsigned, a 3-bit -1 named slot 7. An
+    /// index whose every value lies inside its dimension (an unsigned
+    /// `[2:0]` one on `[7:0]`, a constant-count loop's on its range) emits
+    /// no check. The offset of no element is 2^30, past any vector
+    /// (`oob_range_select`, `oob_write_discard`), rather than x: an x
+    /// constant kept the block off the two-state lowering, which instead
+    /// bails at run time when such an index occurs.
+    /// `guarded` is set by a caller that has already branched around an
+    /// index outside its dimension.
+    /// `None` for an index wider than 64 bits or of unknown width, and for
+    /// an unsigned 64-bit one on a dimension with a negative label.
     pub(super) fn emit_packed_chain_offset(
         &mut self,
         dims: &[(i64, i64)],
-        idx_regs: Vec<RegId>,
+        idx: Vec<(&Expression, RegId)>,
+        guarded: bool,
     ) -> Option<RegId> {
         let counts: Vec<i64> = dims.iter().map(|(l, r)| (l - r).abs() + 1).collect();
         let mut off_reg: Option<RegId> = None;
-        for (k, idx_reg) in idx_regs.into_iter().enumerate() {
+        let mut inside: Option<RegId> = None;
+        let mut wide = false;
+        for (k, (e, idx_reg)) in idx.into_iter().enumerate() {
             let (l, r) = dims[k];
             let (lo_b, hi_b) = (l.min(r), l.max(r));
             let elem_w: i64 = counts[k + 1..].iter().product();
+            let iw = self.lrm_self_width(e);
+            let signed = self.expr_signedness(e);
+            if iw == 0 || iw > 64 || (iw == 64 && signed != Some(true) && lo_b < 0) {
+                return None;
+            }
+            // The values the index can take: those of a constant-count loop
+            // (`for (int j = 0; j < 4; j++)`), else those of its type.
+            let (vmin, vmax) = match self.packed_index_bounds(e) {
+                Some((a, b)) => (i128::from(a), i128::from(b)),
+                None if signed == Some(false) => (0, (1i128 << iw) - 1),
+                None => (-(1i128 << (iw - 1)), (1i128 << (iw - 1)) - 1),
+            };
+            let fits = i128::from(lo_b) <= vmin && vmax <= i128::from(hi_b);
             // §7.4.1: descending labels the LEFT bound most-significant, so the
-            // slot counts up from the low bound; ascending reverses it.
-            let slot = if l >= r {
-                if lo_b == 0 {
+            // slot counts up from the low bound; ascending reverses it. An
+            // index that is never negative needs no sign extension.
+            let plain = fits && (signed == Some(false) || vmin >= 0);
+            wide |= iw > 32 || (!plain && lo_b < 0);
+            let slot = if plain {
+                if l >= r && lo_b == 0 {
                     idx_reg
                 } else {
                     let c = self.alloc_reg();
-                    self.emit(Insn::LoadConst(
-                        c,
-                        Box::new(Value::from_u64(lo_b as u64, 32)),
-                    ));
+                    let b = if l >= r { lo_b } else { hi_b };
+                    self.emit(Insn::LoadConst(c, Box::new(Value::from_u64(b as u64, 32))));
                     let d = self.alloc_reg();
-                    self.emit(Insn::Sub(d, idx_reg, c));
+                    self.emit(if l >= r {
+                        Insn::Sub(d, idx_reg, c)
+                    } else {
+                        Insn::Sub(d, c, idx_reg)
+                    });
                     d
                 }
             } else {
+                self.emit_label_slot((l, r), e, idx_reg)
+            };
+            if !fits && !guarded {
+                // Unsigned, a slot below 0 is past the count too.
                 let c = self.alloc_reg();
                 self.emit(Insn::LoadConst(
                     c,
-                    Box::new(Value::from_u64(hi_b as u64, 32)),
+                    Box::new(Value::from_u64(counts[k] as u64, 32)),
                 ));
-                let d = self.alloc_reg();
-                self.emit(Insn::Sub(d, c, idx_reg));
-                d
-            };
+                let ok = self.alloc_reg();
+                self.emit(Insn::Lt(ok, slot, c));
+                inside = Some(match inside {
+                    None => ok,
+                    Some(acc) => {
+                        let a = self.alloc_reg();
+                        self.emit(Insn::BitAnd(a, acc, ok));
+                        a
+                    }
+                });
+            }
             let term = if elem_w == 1 {
                 slot
             } else {
@@ -272,7 +321,27 @@ impl<'a> BytecodeCompiler<'a> {
                 }
             });
         }
-        off_reg
+        let off = off_reg?;
+        let Some(ok) = inside else {
+            return Some(off);
+        };
+        // A checked slot is at least 32 bits wide; an element's offset fits
+        // in 32 (`emit_label_slot` takes some at 64).
+        let off = if wide {
+            let narrow = self.alloc_reg();
+            self.emit(Insn::MoveResize(narrow, off, 32));
+            narrow
+        } else {
+            off
+        };
+        let none = self.alloc_reg();
+        self.emit(Insn::LoadConst(
+            none,
+            Box::new(Value::from_u64(1 << 30, 32)),
+        ));
+        let out = self.alloc_reg();
+        self.emit(Insn::Select(SelectData::boxed(out, ok, off, none)));
+        Some(out)
     }
 
     /// `(lsb, width)` of a chained packed element select, from the root's
@@ -350,10 +419,14 @@ impl<'a> BytecodeCompiler<'a> {
         index: &Expression,
     ) -> Option<(usize, ElemPackedDims)> {
         let (hier, idxs) = self.flatten_index_chain_exprs(base, index)?;
+        let n = idxs.len();
+        if self.local_array_elem(hier).is_some() {
+            let (dims, labelled) = self.local_array_elem_dims(hier)?;
+            return (n > 1 && n - 1 <= dims.len()).then_some((1, (dims, labelled)));
+        }
         if self.is_assoc_target(hier) {
             return None;
         }
-        let n = idxs.len();
         let (depth, elem_w) = if let Some((_, shape)) = self.arrays_2d_entry(hier) {
             (2, Some(shape.2))
         } else if self.is_multi_dim_array(hier) {
@@ -373,6 +446,83 @@ impl<'a> BytecodeCompiler<'a> {
         let (dims, labelled) = self.elem_packed_dims(hier, elem_w)?;
         (dims.len() >= 2 && n > depth && n - depth <= dims.len())
             .then_some((depth, (dims, labelled)))
+    }
+
+    /// The first register and the element width of the local unpacked array
+    /// `h`: one the compiled body declares, or an array formal. It hides a
+    /// design array of its name.
+    fn local_array_elem(&self, h: &HierarchicalIdentifier) -> Option<(RegId, u32)> {
+        if h.root.is_some() || h.module_scoped {
+            return None;
+        }
+        let [seg] = h.path.as_slice() else {
+            return None;
+        };
+        if !seg.selects.is_empty() {
+            return None;
+        }
+        let name = seg.name.name.as_str();
+        if let Some(a) = self.local_var_array.get(name) {
+            return Some((*a.regs.first()?, a.elem_w));
+        }
+        self.local_array_regs.get(name).map(|b| (b.base, b.width))
+    }
+
+    /// §7.4.1: the packed dimensions of an element of the local unpacked
+    /// array `h` that a select into it must place, as `elem_packed_dims`
+    /// gives them for a design array. None for an element whose selects are
+    /// plain bit positions: a `[n-1:0]` vector, a packed struct, an enum.
+    /// The labels of a single range (`logic [0:7] q [2]`) are not known here.
+    fn local_array_elem_dims(&self, h: &HierarchicalIdentifier) -> Option<ElemPackedDims> {
+        let (first, width) = self.local_array_elem(h)?;
+        let dt = self.local_array_types.get(&first)?;
+        if let Some(dims) = crate::compiler::elaborate::packed_full_dims_chained(
+            dt,
+            self.params?,
+            self.typedef_types?,
+        ) && dims
+            .iter()
+            .try_fold(1u64, |n, (l, r)| n.checked_mul(l.abs_diff(*r) + 1))
+            == Some(u64::from(width))
+        {
+            // §7.4.1: the interpreter reads the sign of a named signed type.
+            let signed = signed_named_packed_elem_depth(dt, self.typedef_types?);
+            return Some((dims, signed.is_none()));
+        }
+        if self.decl_elem_width(dt).is_none_or(|ew| ew <= 1) && self.decl_has_offset_range(dt) {
+            return Some((vec![(i64::from(width) - 1, 0)], false));
+        }
+        // An array of packed structs or enums: the widths, not the labels.
+        let ew = self.decl_elem_width(dt).filter(|&ew| ew > 1 && ew < width)?;
+        width
+            .is_multiple_of(ew)
+            .then(|| (vec![(i64::from(width / ew) - 1, 0), (i64::from(ew) - 1, 0)], false))
+    }
+
+    /// §7.4.5, §11.6.1: the width of an element of a local unpacked array of
+    /// an integral type.
+    pub(super) fn local_array_elem_width(&self, h: &HierarchicalIdentifier) -> Option<u32> {
+        let (first, width) = self.local_array_elem(h)?;
+        let dt = self.local_array_types.get(&first)?;
+        (width > 0 && !self.decl_is_real(dt, None) && !self.decl_is_string(dt, None))
+            .then_some(width)
+    }
+
+    /// §7.4.1, §11.6.1: the width of the packed element that `base[index]`
+    /// selects inside an element of an unpacked array (`d[0][1]` on
+    /// `logic [1:0][8:0] d [2]` is 9 bits).
+    pub(super) fn unpacked_elem_select_width(
+        &self,
+        base: &Expression,
+        index: &Expression,
+    ) -> Option<u32> {
+        let (depth, (dims, _)) = self.unpacked_elem_select_depth(base, index)?;
+        let (_, idxs) = self.flatten_index_chain_exprs(base, index)?;
+        let bits: i64 = dims[idxs.len() - depth..]
+            .iter()
+            .map(|(l, r)| (l - r).abs() + 1)
+            .product();
+        u32::try_from(bits).ok()
     }
 
     /// §7.4.1: the packed dimensions of an element of the unpacked array
@@ -492,9 +642,9 @@ impl<'a> BytecodeCompiler<'a> {
         }
         let mut idx_regs = Vec::with_capacity(packed_idxs.len());
         for e in packed_idxs {
-            idx_regs.push(self.compile_expr(e, 0)?);
+            idx_regs.push((*e, self.compile_expr(e, 0)?));
         }
-        let lo_reg = self.emit_packed_chain_offset(dims, idx_regs)?;
+        let lo_reg = self.emit_packed_chain_offset(dims, idx_regs, false)?;
         Some(self.emit_dyn_slice(elem, lo_reg, width))
     }
 
@@ -945,6 +1095,14 @@ impl<'a> BytecodeCompiler<'a> {
         if self.names_inlined_local(h) {
             return false;
         }
+        let needs = |d: &(i64, i64)| d.0 < d.1 || d.0.min(d.1) != 0;
+        if self.local_array_elem(h).is_some() {
+            return self
+                .local_array_elem_dims(h)
+                .is_some_and(|(dims, labelled)| {
+                    !labelled || dims.get(layers - 1).is_some_and(needs)
+                });
+        }
         let raw = Self::hier_raw_name(h);
         let leaf = h.path.last().map(|s| s.name.name.as_str()).unwrap_or("");
         let Some(dims) = self
@@ -960,7 +1118,6 @@ impl<'a> BytecodeCompiler<'a> {
                 || self.queue_vars.is_some_and(|s| s.contains(n))
                 || self.assoc_arrays.is_some_and(|m| m.contains_key(n))
         };
-        let needs = |d: &(i64, i64)| d.0 < d.1 || d.0.min(d.1) != 0;
         if is_coll(raw.as_str()) || is_coll(leaf) {
             // The exact unpacked depth is not knowable here — be
             // conservative: any mapping dim forces the AST path.
@@ -995,19 +1152,82 @@ impl<'a> BytecodeCompiler<'a> {
         let ExprKind::Ident(h) = &cur.kind else {
             return None;
         };
+        if self.local_array_elem(h).is_some() {
+            let (dims, labelled) = self.local_array_elem_dims(h)?;
+            return dims.get(layers.checked_sub(1)?).filter(|_| labelled).copied();
+        }
         let dims = self.packed_full_dims_of(h)?;
         if layers == 0 {
             return dims.first().copied();
         }
-        // An element of an UNPACKED array keeps the interpreter path: writes
-        // to `arr[i][label]` do not map the label there (they land at
-        // `label * width`, while every read maps it), so compiling the read
-        // alone would pair a mapped read with an unmapped write. The plain
-        // packed bases below have no such gap.
-        if self.lookup_array_name(h).is_some() || self.is_multi_dim_array(h) {
+        if self.is_multi_dim_array(h) {
             return None;
         }
+        // §7.4.1, §7.4.2: one index into a 1-D unpacked array of plain
+        // vectors lands on an element, and the select applies to that
+        // element's one packed range (`logic [0:7] arr [4]; arr[i][2]`).
+        // Only a range whose labels need mapping is returned: a `[N-1:0]`
+        // element keeps the zero-based reading it always had. Stores into
+        // such elements stay on the interpreter (`sel_base_needs_ast`),
+        // which maps the label the same way.
+        if let Some(name) = self.lookup_array_name(h) {
+            let &[dim] = dims else {
+                return None;
+            };
+            let count = dim.0.abs_diff(dim.1) + 1;
+            let elem_w = self.arrays.get(&name)?.2;
+            let maps = dim.0 < dim.1 || dim.0.min(dim.1) != 0;
+            return (layers == 1
+                && maps
+                && count == u64::from(elem_w)
+                && self.packed_elem_width_of(h).is_none())
+            .then_some(dim);
+        }
         dims.get(layers).copied()
+    }
+
+    /// §7.4.1, §7.4.2: the packed range of the element `base` names when it
+    /// is one index into a 1-D unpacked array whose elements' labels need
+    /// mapping (`logic [0:7] q [4]; q[i]`), as `sel_base_dim` hands it out.
+    /// Selects of such an element compile only with that range.
+    pub(super) fn mapped_array_elem(&self, base: &Expression) -> Option<(i64, i64)> {
+        let ExprKind::Index { expr, .. } = &base.kind else {
+            return None;
+        };
+        let ExprKind::Ident(h) = &expr.kind else {
+            return None;
+        };
+        if self.formal_struct_member(expr).is_some() || self.lookup_array_name(h).is_none() {
+            return None;
+        }
+        self.sel_base_dim(base)
+    }
+
+    /// A constant label of a select of such an element, at its own width and
+    /// sign (§11.6.1). `None` when it does not fold, or lies 2^62 or more
+    /// from 0.
+    pub(super) fn elem_label(&self, e: &Expression) -> Option<i64> {
+        let c = i64::try_from(self.fold_self_index(e)?).ok()?;
+        (c.unsigned_abs() < 1 << 62).then_some(c)
+    }
+
+    /// §11.5.1: whether the run-time label `index` of a select of such an
+    /// element maps exactly into the select's slot. `BitSelect` reads a slot
+    /// past 2^32 as a lower bit and `RangeSelectW` reads its base as 32-bit
+    /// signed, so the slot has to be exact at 32 bits: the element has no
+    /// negative label and the index is 32 bits or narrower, and for a
+    /// part-select an unsigned 32-bit index is out too, since its base can
+    /// wrap to just past the element (`logic [0:7] m [2]; logic [31:0] k =
+    /// '1; m[0][k +: 2]` read label 0 as label 2^32).
+    pub(super) fn elem_slot_exact(
+        &mut self,
+        d: (i64, i64),
+        index: &Expression,
+        part: bool,
+    ) -> bool {
+        let w = self.lrm_self_width(index);
+        d.0.min(d.1) >= 0
+            && (w < 32 || w == 32 && (!part || self.expr_signedness(index) == Some(true)))
     }
 
     /// §7.4.3, §11.5.1: a part-select picks whole ELEMENTS of the declared
@@ -1029,15 +1249,19 @@ impl<'a> BytecodeCompiler<'a> {
         let ExprKind::Ident(h) = &cur.kind else {
             return None;
         };
-        if self.formal_struct_member(cur).is_some()
-            || self.frame_bound_target(base)
-            || self.is_assoc_target(h)
-            || self.collection_store_denied(h)
+        let local = self.local_array_elem(h).map(|(_, w)| w);
+        if local.is_none()
+            && (self.formal_struct_member(cur).is_some()
+                || self.frame_bound_target(base)
+                || self.is_assoc_target(h)
+                || self.collection_store_denied(h))
         {
             return None;
         }
         // Unpacked indices come first and select a whole stored element.
-        let (depth, total) = if let Some((_, shape)) = self.arrays_2d_entry(h) {
+        let (depth, total) = if let Some(w) = local {
+            (1, w)
+        } else if let Some((_, shape)) = self.arrays_2d_entry(h) {
             (2, shape.2)
         } else if self.is_multi_dim_array(h) {
             return None;
@@ -1060,7 +1284,11 @@ impl<'a> BytecodeCompiler<'a> {
         {
             return None;
         }
-        let (dims, labelled) = self.elem_packed_dims(h, Some(total))?;
+        let (dims, labelled) = if local.is_some() {
+            self.local_array_elem_dims(h)?
+        } else {
+            self.elem_packed_dims(h, Some(total))?
+        };
         // Without the declared labels only the widths are known, which is
         // enough for the outermost dimension of a variable — its select
         // arms assume `[N-1:0]` already — but not to place a deeper slice.

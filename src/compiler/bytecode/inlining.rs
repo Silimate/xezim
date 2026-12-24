@@ -171,8 +171,16 @@ impl<'a> BytecodeCompiler<'a> {
             return false;
         }
         let mut sc = super::fb_scan::FbScan::new(None);
+        sc.reads_returns = true;
         for s in body {
             sc.stmt(s);
+        }
+        // §13.4.1: the value of a `return` is scanned too; skipping it
+        // inlined `return v[0]` of `logic [0:7] v` as bit 0. A statement the
+        // scan stops at leaves the rest of the body unscanned, so such a
+        // body is not inlined either.
+        if sc.bad.is_some() {
+            return true;
         }
         // The body of an instantiated module's function names its own
         // variables instance-qualified too (`u0.n`).
@@ -182,6 +190,602 @@ impl<'a> BytecodeCompiler<'a> {
                     .iter()
                     .any(|m| n == m || n.strip_suffix(m).is_some_and(|p| p.ends_with('.')))
         })
+    }
+
+    /// §7.4.1: the bounds of the one packed range of the plain vector type
+    /// `dt` (`logic [0:7]`, `input [1:4]`), when both fold to values that are
+    /// not negative. None for any other type.
+    fn plain_vector_bounds(&self, dt: &crate::ast::types::DataType) -> Option<(i64, i64)> {
+        use crate::ast::types::{DataType, PackedDimension};
+        let (DataType::IntegerVector { dimensions, .. } | DataType::Implicit { dimensions, .. }) =
+            dt
+        else {
+            return None;
+        };
+        let [PackedDimension::Range { left, right, .. }] = dimensions.as_slice() else {
+            return None;
+        };
+        let c = |e| crate::compiler::elaborate::const_eval_i64_with_params(e, self.params);
+        let (l, r) = (c(left)?, c(right)?);
+        (l >= 0 && r >= 0).then_some((l, r))
+    }
+
+    /// §7.4.1, §11.5.1: the formals, the result type and the body (`items`)
+    /// of `fd` with each vector among its formals, locals and result that
+    /// is declared with a range other than `[N-1:0]` declared `[N-1:0]`
+    /// instead, and every select of one rewritten from the labels of its
+    /// range to bit positions. On `logic [0:7] v`, `v[i]` becomes `v[7 - i]`,
+    /// `v[2:5]` becomes `v[7 - 2:7 - 5]` and `v[i +: 2]` becomes
+    /// `v[7 - i -: 2]`; on `logic [8:1] v`, `v[i]` becomes `v[i - 1]`. The
+    /// inlined body then selects their bits as it does those of any
+    /// `[N-1:0]` vector. `qpfx` is the instance path that an instantiated
+    /// module's function body names its variables under (`u0.v`).
+    ///
+    /// None when such a vector is used in a way not rewritten here: a range
+    /// query (`$left(v)`), an assignment pattern (its keys are labels), an
+    /// unpacked dimension, a statement kind not walked here, a name that
+    /// could reach it under another spelling, or a name declared twice.
+    fn zero_based_offset_ranges(
+        &self,
+        fd: &FunctionDeclaration,
+        qpfx: Option<&str>,
+        args: &[Expression],
+        items: &[Statement],
+    ) -> Option<(
+        Vec<crate::ast::decl::FunctionPort>,
+        crate::ast::types::DataType,
+        Vec<Statement>,
+    )> {
+        use crate::ast::stmt::ForInit;
+        use crate::ast::types::DataType;
+        use crate::compiler::elaborate::{for_each_sub_expr, for_each_sub_expr_mut};
+        fn locals<'s>(s: &'s Statement, out: &mut Vec<(&'s str, &'s DataType, bool)>) {
+            match &s.kind {
+                StatementKind::VarDecl {
+                    data_type,
+                    declarators,
+                    ..
+                } => out.extend(
+                    declarators
+                        .iter()
+                        .map(|d| (d.name.name.as_str(), data_type, !d.dimensions.is_empty())),
+                ),
+                StatementKind::SeqBlock { stmts, .. } => stmts.iter().for_each(|s| locals(s, out)),
+                StatementKind::If {
+                    then_stmt,
+                    else_stmt,
+                    ..
+                } => {
+                    locals(then_stmt, out);
+                    if let Some(e) = else_stmt {
+                        locals(e, out);
+                    }
+                }
+                StatementKind::Case { items, .. } => {
+                    items.iter().for_each(|it| locals(&it.stmt, out))
+                }
+                StatementKind::For { init, body, .. } => {
+                    for i in init {
+                        if let ForInit::VarDecl {
+                            data_type, name, ..
+                        } = i
+                        {
+                            out.push((name.name.as_str(), data_type, false));
+                        }
+                    }
+                    locals(body, out);
+                }
+                StatementKind::While { body, .. }
+                | StatementKind::DoWhile { body, .. }
+                | StatementKind::Repeat { body, .. } => locals(body, out),
+                _ => {}
+            }
+        }
+        /// Each expression and each declared type of `s`; false when `s`
+        /// holds a statement kind not walked here.
+        fn walk(
+            s: &mut Statement,
+            e: &mut dyn FnMut(&mut Expression),
+            t: &mut dyn FnMut(&mut DataType),
+        ) -> bool {
+            match &mut s.kind {
+                StatementKind::Null
+                | StatementKind::Break
+                | StatementKind::Continue
+                | StatementKind::Return(None) => true,
+                StatementKind::Expr(x) | StatementKind::Return(Some(x)) => {
+                    e(x);
+                    true
+                }
+                StatementKind::BlockingAssign { lvalue, rvalue } => {
+                    e(lvalue);
+                    e(rvalue);
+                    true
+                }
+                StatementKind::If {
+                    condition,
+                    then_stmt,
+                    else_stmt,
+                    ..
+                } => {
+                    e(condition);
+                    walk(then_stmt, e, t) && else_stmt.as_mut().is_none_or(|s| walk(s, e, t))
+                }
+                StatementKind::Case { expr, items, .. } => {
+                    e(expr);
+                    items.iter_mut().all(|it| {
+                        it.pattern.is_none() && {
+                            it.patterns.iter_mut().for_each(|p| e(p));
+                            walk(&mut it.stmt, e, t)
+                        }
+                    })
+                }
+                StatementKind::For {
+                    init,
+                    condition,
+                    step,
+                    body,
+                } => {
+                    for i in init.iter_mut() {
+                        match i {
+                            ForInit::VarDecl {
+                                data_type, init, ..
+                            } => {
+                                t(data_type);
+                                e(init);
+                            }
+                            ForInit::Assign { lvalue, rvalue } => {
+                                e(lvalue);
+                                e(rvalue);
+                            }
+                        }
+                    }
+                    if let Some(c) = condition {
+                        e(c);
+                    }
+                    step.iter_mut().for_each(|x| e(x));
+                    walk(body, e, t)
+                }
+                StatementKind::While { condition, body }
+                | StatementKind::DoWhile { body, condition } => {
+                    e(condition);
+                    walk(body, e, t)
+                }
+                StatementKind::Repeat { count, body } => {
+                    e(count);
+                    walk(body, e, t)
+                }
+                StatementKind::SeqBlock { stmts, .. } => stmts.iter_mut().all(|s| walk(s, e, t)),
+                StatementKind::VarDecl {
+                    data_type,
+                    declarators,
+                    ..
+                } => {
+                    t(data_type);
+                    for d in declarators.iter_mut() {
+                        if let Some(x) = &mut d.init {
+                            e(x);
+                        }
+                    }
+                    true
+                }
+                _ => false,
+            }
+        }
+        // §11.6.1: the width of `x` as its own operands make it, counting
+        // a name or operand of unknown width as 0.
+        fn own_width(x: &Expression, w: &dyn Fn(&HierarchicalIdentifier) -> u32) -> u32 {
+            use crate::ast::expr::{NumberLiteral, UnaryOp};
+            match &x.kind {
+                ExprKind::Paren(i) => own_width(i, w),
+                ExprKind::Number(n) => match &**n {
+                    NumberLiteral::Integer { size, .. } => size.unwrap_or(32),
+                    _ => 0,
+                },
+                ExprKind::Ident(h) => w(h),
+                ExprKind::Unary {
+                    op: UnaryOp::Minus | UnaryOp::Plus | UnaryOp::BitNot,
+                    operand,
+                } => own_width(operand, w),
+                ExprKind::Binary { op, left, right } => match op {
+                    BinaryOp::Add
+                    | BinaryOp::Sub
+                    | BinaryOp::Mul
+                    | BinaryOp::Div
+                    | BinaryOp::Mod
+                    | BinaryOp::BitAnd
+                    | BinaryOp::BitOr
+                    | BinaryOp::BitXor
+                    | BinaryOp::BitXnor => own_width(left, w).max(own_width(right, w)),
+                    BinaryOp::Power
+                    | BinaryOp::ShiftLeft
+                    | BinaryOp::ShiftRight
+                    | BinaryOp::ArithShiftLeft
+                    | BinaryOp::ArithShiftRight => own_width(left, w),
+                    _ => 1,
+                },
+                ExprKind::Conditional {
+                    then_expr,
+                    else_expr,
+                    ..
+                } => own_width(then_expr, w).max(own_width(else_expr, w)),
+                ExprKind::SystemCall(c) if c.name == "$clog2" => 32,
+                _ => 0,
+            }
+        }
+        // §11.6.1: whether the index `x` keeps its value as the operand of
+        // the `r - x` it is rewritten to, whose unsized `r` widens its
+        // context to 32 bits: a name, a literal, a select, a call or an
+        // operator with a 1-bit result does, and any other operator when it
+        // is 32 bits wide or more on its own (`t % 8` on an `integer t`).
+        // `P + 3'd1` on a 3-bit `P` of 7 is 0 as an index, and 8 at 32 bits.
+        fn keeps_value(x: &Expression, w: &dyn Fn(&HierarchicalIdentifier) -> u32) -> bool {
+            use crate::ast::expr::UnaryOp;
+            match &x.kind {
+                ExprKind::Paren(i) => keeps_value(i, w),
+                ExprKind::Unary {
+                    op: UnaryOp::Minus | UnaryOp::Plus | UnaryOp::BitNot,
+                    ..
+                }
+                | ExprKind::Conditional { .. } => own_width(x, w) >= 32,
+                ExprKind::Binary { op, .. } => {
+                    !matches!(
+                        op,
+                        BinaryOp::Add
+                            | BinaryOp::Sub
+                            | BinaryOp::Mul
+                            | BinaryOp::Div
+                            | BinaryOp::Mod
+                            | BinaryOp::BitAnd
+                            | BinaryOp::BitOr
+                            | BinaryOp::BitXor
+                            | BinaryOp::BitXnor
+                            | BinaryOp::Power
+                            | BinaryOp::ShiftLeft
+                            | BinaryOp::ShiftRight
+                            | BinaryOp::ArithShiftLeft
+                            | BinaryOp::ArithShiftRight
+                    ) || own_width(x, w) >= 32
+                }
+                ExprKind::SystemCall(c) => {
+                    !matches!(c.name.as_str(), "$signed" | "$unsigned")
+                }
+                _ => true,
+            }
+        }
+        // The declared width of a formal, local or result: 0 when unknown.
+        let type_width = |dt: &DataType| -> u32 {
+            use crate::ast::types::{IntegerAtomType, PackedDimension};
+            match dt {
+                DataType::IntegerAtom { kind, .. } => match kind {
+                    IntegerAtomType::Byte => 8,
+                    IntegerAtomType::ShortInt => 16,
+                    IntegerAtomType::Int | IntegerAtomType::Integer => 32,
+                    IntegerAtomType::LongInt | IntegerAtomType::Time => 64,
+                },
+                DataType::IntegerVector { dimensions, .. }
+                | DataType::Implicit { dimensions, .. } => {
+                    let c =
+                        |e| crate::compiler::elaborate::const_eval_i64_with_params(e, self.params);
+                    let mut w = 1u64;
+                    for d in dimensions {
+                        let PackedDimension::Range { left, right, .. } = d else {
+                            return 0;
+                        };
+                        let (Some(l), Some(r)) = (c(left), c(right)) else {
+                            return 0;
+                        };
+                        w = w.saturating_mul(l.abs_diff(r) + 1);
+                    }
+                    u32::try_from(w).unwrap_or(u32::MAX)
+                }
+                _ => 0,
+            }
+        };
+        let mut widths: HashMap<String, u32> = HashMap::default();
+        // Every name the body declares, with the range of each to rebase.
+        let mut declared: Vec<(&str, Option<(i64, i64)>)> = Vec::new();
+        let range_of = |dt: &DataType| -> Option<Option<(i64, i64)>> {
+            if !self.decl_has_offset_range(dt) {
+                return Some(None);
+            }
+            self.plain_vector_bounds(dt).map(Some)
+        };
+        for (i, p) in fd.ports.iter().enumerate() {
+            let range = range_of(&p.data_type)?;
+            // An assignment pattern actual is built by the formal's labels.
+            if range.is_some()
+                && (!p.dimensions.is_empty()
+                    || args.get(i).is_some_and(|a| {
+                        let mut a = a;
+                        while let ExprKind::Paren(x) = &a.kind {
+                            a = &**x;
+                        }
+                        matches!(a.kind, ExprKind::AssignmentPattern(_))
+                    }))
+            {
+                return None;
+            }
+            declared.push((p.name.name.as_str(), range));
+            let w = type_width(&p.data_type);
+            widths.insert(p.name.name.clone(), w);
+        }
+        declared.push((fd.name.name.name.as_str(), range_of(&fd.return_type)?));
+        widths.insert(fd.name.name.name.clone(), type_width(&fd.return_type));
+        let mut decls = Vec::new();
+        items.iter().for_each(|s| locals(s, &mut decls));
+        for (n, dt, unpacked) in decls {
+            let range = range_of(dt)?;
+            if range.is_some() && unpacked {
+                return None;
+            }
+            declared.push((n, range));
+            widths.insert(n.to_string(), if unpacked { 0 } else { type_width(dt) });
+        }
+        if let Some(q) = qpfx {
+            let spelled: Vec<_> = widths
+                .iter()
+                .map(|(n, &w)| (format!("{q}.{n}"), w))
+                .collect();
+            widths.extend(spelled);
+        }
+        // The width of a name an index uses: a variable of the body, else a
+        // parameter; 0 when neither is known.
+        let name_width = |h: &HierarchicalIdentifier| -> u32 {
+            if h.root.is_none() && h.path.len() == 1 && h.path[0].selects.is_empty() {
+                if let Some(&w) = widths.get(h.path[0].name.name.as_str()) {
+                    return w;
+                }
+            }
+            self.lookup_param_value(h).map_or(0, |v| v.width)
+        };
+        let mut seen = HashSet::default();
+        if !declared.iter().all(|(n, _)| seen.insert(*n)) {
+            return None;
+        }
+        let leaves: HashSet<&str> = declared
+            .iter()
+            .filter(|(_, r)| r.is_some())
+            .map(|(n, _)| *n)
+            .collect();
+        let mut vars: HashMap<String, (i64, i64)> = HashMap::default();
+        for (n, r) in declared.iter().filter_map(|(n, r)| r.map(|r| (n, r))) {
+            if let Some(q) = qpfx {
+                vars.insert(format!("{q}.{n}"), r);
+            }
+            vars.insert(n.to_string(), r);
+        }
+        // Does `h` end in the name of a vector being rebased, however spelled?
+        let names_one = |h: &HierarchicalIdentifier| -> bool {
+            h.path.last().is_some_and(|seg| {
+                let n = seg.name.name.as_str();
+                leaves.contains(n.rsplit('.').next().unwrap_or(n))
+            })
+        };
+        // The range of the vector `h` names exactly, without selects.
+        let var_named = |h: &HierarchicalIdentifier| -> Option<(i64, i64)> {
+            if h.root.is_some() || h.path.len() != 1 || !h.path[0].selects.is_empty() {
+                return None;
+            }
+            vars.get(h.path[0].name.name.as_str()).copied()
+        };
+        let var_of = |x: &Expression| -> Option<(i64, i64)> {
+            match &x.kind {
+                ExprKind::Ident(h) => var_named(h),
+                _ => None,
+            }
+        };
+        // A select of such a vector in parentheses, `(v)[i]`.
+        let wraps_one = |x: &Expression| {
+            let mut x = x;
+            let mut parens = false;
+            while let ExprKind::Paren(i) = &x.kind {
+                x = &**i;
+                parens = true;
+            }
+            parens && matches!(&x.kind, ExprKind::Ident(h) if names_one(h))
+        };
+        let span = fd.span;
+        let lit = |v: i64| {
+            Expression::new(
+                ExprKind::Number(Box::new(crate::ast::expr::NumberLiteral::Integer {
+                    size: None,
+                    signed: true,
+                    base: crate::ast::expr::NumberBase::Decimal,
+                    value: v.to_string(),
+                    cached_val: crate::ast::cache::LiteralCache::new(None),
+                })),
+                span,
+            )
+        };
+        // Label `x` of range `(l, r)` as a bit position: `r - x` on an
+        // ascending range, `x - r` on a descending one.
+        let to_bit = |(l, r): (i64, i64), x: &mut Box<Expression>| -> Expression {
+            let x = std::mem::replace(&mut **x, Expression::new(ExprKind::Empty, span));
+            let (left, right) = if l < r { (lit(r), x) } else { (x, lit(r)) };
+            Expression::new(
+                ExprKind::Binary {
+                    op: BinaryOp::Sub,
+                    left: Box::new(left),
+                    right: Box::new(right),
+                },
+                span,
+            )
+        };
+        // §11.5.1, §11.6.1: a label or bound that names only parameters is
+        // folded at its own width and sign (`fold_self_index`, as the
+        // compiled select folds one) and replaced by its bit position:
+        // `a[3'sb111]` on `[0:7]` is label -1, outside the range, and
+        // `a[2'd3 + 2'd2]` label 1. One that does not fold that way (with an
+        // x bit, say) keeps the interpreter. A formal or local shadows a
+        // parameter of its name.
+        let constant = |e: &Expression| {
+            let mut c = true;
+            for_each_sub_expr(e, &mut |y| {
+                if let ExprKind::Ident(h) = &y.kind {
+                    c &= !(h.root.is_none()
+                        && h.path.len() == 1
+                        && widths.contains_key(h.path[0].name.name.as_str()))
+                        && self.lookup_param_value(h).is_some();
+                }
+            });
+            c
+        };
+        let fold = |e: &Expression| {
+            constant(e)
+                .then(|| self.fold_self_index(e))
+                .flatten()
+                .and_then(|v| i64::try_from(v).ok())
+        };
+        // The bit position of label `x` inside range `(l, r)`.
+        let bit = |(l, r): (i64, i64), x: i64| if l < r { r - x } else { x - r };
+        let mut ok = true;
+        let (mut named, mut visited) = (0usize, 0usize);
+        let mut on_expr = |e: &mut Expression| {
+            // Count the names first by the walk that also enters the
+            // selects of a hierarchical name; the rewrite below must meet
+            // every one of them.
+            for_each_sub_expr(e, &mut |x| match &x.kind {
+                ExprKind::Ident(h) if names_one(h) => named += 1,
+                ExprKind::SystemCall(c)
+                    if matches!(
+                        c.name.as_str(),
+                        "$left" | "$right" | "$low" | "$high" | "$increment" | "$dimensions"
+                    ) =>
+                {
+                    ok = false
+                }
+                ExprKind::AssignmentPattern(_) => ok = false,
+                _ => {}
+            });
+            for_each_sub_expr_mut(e, &mut |x| match &mut x.kind {
+                ExprKind::Ident(h) if names_one(h) => {
+                    visited += 1;
+                    ok &= var_named(h).is_some();
+                }
+                ExprKind::Index { expr, index } => match var_of(&**expr) {
+                    Some(r) => match fold(&**index) {
+                        // A constant label outside the range keeps the
+                        // interpreter too.
+                        Some(i) if r.0.min(r.1) <= i && i <= r.0.max(r.1) => {
+                            **index = lit(bit(r, i));
+                        }
+                        Some(_) => ok = false,
+                        None => {
+                            ok &= keeps_value(index, &name_width) && !constant(&**index);
+                            **index = to_bit(r, index);
+                        }
+                    },
+                    None => ok &= !wraps_one(&**expr),
+                },
+                ExprKind::RangeSelect(sel) => {
+                    let (expr, kind) = (&sel.expr, &mut sel.kind);
+                    let (left, right) = (&mut sel.left, &mut sel.right);
+                    let Some(r) = var_of(&**expr) else {
+                        ok &= !wraps_one(&**expr);
+                        return;
+                    };
+                    let ascending = r.0 < r.1;
+                    let inside =
+                        |a: i64, b: i64| r.0.min(r.1) <= a.min(b) && a.max(b) <= r.0.max(r.1);
+                    // §11.5.1: a constant part-select runs the way its range
+                    // is declared. A part-select is rebased only with
+                    // constant bounds, or a constant base and width, that put
+                    // it inside the range. A store through one with a
+                    // run-time base wrote nothing when part of it lay outside
+                    // (`g[k +: 2]` with `k` 0 on `[8:1]` left label 1).
+                    let lsb = match (*kind, fold(&**left), fold(&**right)) {
+                        (RangeKind::Constant, Some(a), Some(b))
+                            if (if ascending { a <= b } else { a >= b }) && inside(a, b) =>
+                        {
+                            **right = lit(bit(r, b));
+                            Some(a)
+                        }
+                        (RangeKind::IndexedUp, Some(b), Some(w))
+                            if w > 0 && inside(b, b.saturating_add(w - 1)) =>
+                        {
+                            Some(b)
+                        }
+                        (RangeKind::IndexedDown, Some(b), Some(w))
+                            if w > 0 && inside(b.saturating_sub(w - 1), b) =>
+                        {
+                            Some(b)
+                        }
+                        _ => None,
+                    };
+                    let Some(a) = lsb else {
+                        ok = false;
+                        return;
+                    };
+                    if *kind != RangeKind::Constant && ascending {
+                        // Labels rising from the base are falling bits.
+                        *kind = match *kind {
+                            RangeKind::IndexedUp => RangeKind::IndexedDown,
+                            _ => RangeKind::IndexedUp,
+                        };
+                    }
+                    **left = lit(bit(r, a));
+                }
+                _ => {}
+            });
+        };
+        let mut typed = true;
+        let mut on_type = |dt: &mut DataType| {
+            if !self.decl_has_offset_range(dt) {
+                return;
+            }
+            match self.plain_vector_bounds(dt) {
+                Some(r) => *dt = Self::zero_based_vector(dt, r),
+                None => typed = false,
+            }
+        };
+        let mut body = items.to_vec();
+        let walked = body.iter_mut().all(|s| walk(s, &mut on_expr, &mut on_type));
+        if !walked || !typed || !ok || named != visited {
+            return None;
+        }
+        let mut ports = fd.ports.clone();
+        for p in &mut ports {
+            if self.decl_has_offset_range(&p.data_type) {
+                let r = self.plain_vector_bounds(&p.data_type)?;
+                p.data_type = Self::zero_based_vector(&p.data_type, r);
+            }
+        }
+        let ret = match range_of(&fd.return_type)? {
+            Some(r) => Self::zero_based_vector(&fd.return_type, r),
+            None => fd.return_type.clone(),
+        };
+        Some((ports, ret, body))
+    }
+
+    /// `dt`, a plain vector type with the one range `(l, r)`, declared
+    /// `[N-1:0]` instead.
+    fn zero_based_vector(
+        dt: &crate::ast::types::DataType,
+        (l, r): (i64, i64),
+    ) -> crate::ast::types::DataType {
+        use crate::ast::types::{DataType, PackedDimension};
+        let mut out = dt.clone();
+        if let DataType::IntegerVector { dimensions, .. } | DataType::Implicit { dimensions, .. } =
+            &mut out
+            && let [PackedDimension::Range { left, right, .. }] = dimensions.as_mut_slice()
+        {
+            let lit = |v: u64, e: &Expression| {
+                Expression::new(
+                    ExprKind::Number(Box::new(crate::ast::expr::NumberLiteral::Integer {
+                        size: None,
+                        signed: true,
+                        base: crate::ast::expr::NumberBase::Decimal,
+                        value: v.to_string(),
+                        cached_val: crate::ast::cache::LiteralCache::new(None),
+                    })),
+                    e.span,
+                )
+            };
+            **left = lit(l.abs_diff(r), left);
+            **right = lit(0, right);
+        }
+        out
     }
 
     pub(super) fn stmt_is_blocking(stmt: &Statement) -> bool {
@@ -264,30 +868,28 @@ impl<'a> BytecodeCompiler<'a> {
     }
 
     /// §26.3: the function-table key a BARE call names from the body being
-    /// compiled. Inside a package function (free-function mode under
-    /// `__free_fn__<pkg>`, or the inlined body of a `pkg::f` call) a name
-    /// declared in several scopes resolves in that package first, which the
-    /// table keeps as `pkg::name` (the bare key holds whichever declaration
-    /// registered last). A contested name the package does not declare
-    /// itself, or one met inside an inlined callee of unknown package,
-    /// returns `None` so the body stays on the interpreter, which resolves it
-    /// at run time. Uncontested names and every other compile mode keep the
-    /// bare key.
+    /// compiled. The inlined body of a package subroutine resolves it as
+    /// `inlined_body_callee` does. In free-function mode under
+    /// `__free_fn__<pkg>` a name declared in several scopes resolves in that
+    /// package first, which the table keeps as `pkg::name` (the bare key holds
+    /// whichever declaration registered last). A contested name the package
+    /// does not declare itself, or one met there inside an inlined callee of
+    /// unknown package, returns `None` so the body stays on the interpreter,
+    /// which resolves it at run time. Uncontested names and every other
+    /// compile mode keep the bare key.
     pub(super) fn scoped_callee_name(&self, bare: String) -> Option<String> {
         if bare.contains("::") {
             return Some(bare);
         }
-        let inlined_pkg = self
-            .inlining_stack
-            .last()
-            .and_then(|n| n.rsplit_once("::"))
-            .map(|(p, _)| p);
+        if matches!(self.inline_pkg_stack.last(), Some(Some(_))) {
+            return self.inlined_body_callee(bare);
+        }
         let free_fn_pkg = self
             .method_class
             .as_deref()
             .and_then(|c| c.strip_prefix("__free_fn__"))
             .filter(|p| self.free_function_mode && !p.is_empty());
-        let Some(pkg) = inlined_pkg.or(free_fn_pkg) else {
+        let Some(pkg) = free_fn_pkg else {
             return Some(bare);
         };
         let Some(f) = self.functions else {
@@ -297,11 +899,42 @@ impl<'a> BytecodeCompiler<'a> {
         if !f.keys().any(|k| k.ends_with(suffix.as_str())) {
             return Some(bare);
         }
-        if inlined_pkg.is_none() && !self.inlining_stack.is_empty() {
+        if !self.inlining_stack.is_empty() {
             return None;
         }
         let qualified = format!("{pkg}{suffix}");
         f.contains_key(&qualified).then_some(qualified)
+    }
+
+    /// §26.3: the table key of a function or task that the inlined body of a
+    /// package subroutine calls by its bare name: the package's own
+    /// declaration, else one it imports, ahead of the calling module's.
+    /// `None` when another package declares the name and this one does not
+    /// import it: the call stays on the interpreter. Outside such a body, the
+    /// bare key.
+    fn inlined_body_callee(&self, bare: String) -> Option<String> {
+        match self.inline_pkg_stack.last() {
+            Some(Some(pkg)) => self.pkg_body_callee(pkg, bare),
+            _ => Some(bare),
+        }
+    }
+
+    /// `inlined_body_callee` in the body of a subroutine that `pkg` declares.
+    pub(super) fn pkg_body_callee(&self, pkg: &str, bare: String) -> Option<String> {
+        let declared = |key: &str| {
+            self.functions.is_some_and(|f| f.contains_key(key))
+                || self.tasks.is_some_and(|t| t.contains_key(key))
+        };
+        if let Some(key) = self
+            .pkg_imports
+            .and_then(|all| super::package_subroutine_key(all, declared, pkg, &bare))
+        {
+            return Some(key);
+        }
+        let elsewhere = self
+            .pkg_callee_owners
+            .is_some_and(|owners| owners.contains_key(&bare));
+        (!elsewhere).then_some(bare)
     }
 
     /// §26.3: the function-table key of `P::name(...)`, which arrives as
@@ -309,7 +942,7 @@ impl<'a> BytecodeCompiler<'a> {
     /// when `P` names no local, signal or `P.name` instance subroutine. Not in
     /// a class method, whose class members would capture the inlined body's
     /// bare names.
-    fn package_callee_name(&self, pkg: &str, name: &str) -> Option<String> {
+    pub(super) fn package_callee_name(&self, pkg: &str, name: &str) -> Option<String> {
         let functions = self.functions?;
         if (self.method_mode && !self.free_function_mode)
             || self.local_var_regs.contains_key(pkg)
@@ -323,6 +956,32 @@ impl<'a> BytecodeCompiler<'a> {
         }
         let key = format!("{pkg}::{name}");
         functions.contains_key(&key).then_some(key)
+    }
+
+    /// §26.3: `package_callee_name` for a task or void function that `h`
+    /// enables as a statement. Not in a class method, like there.
+    pub(super) fn package_task_name(&self, h: &HierarchicalIdentifier) -> Option<String> {
+        let [pkg, name] = h.path.as_slice() else {
+            return None;
+        };
+        if self.method_mode
+            || h.root.is_some()
+            || !pkg.selects.is_empty()
+            || !name.selects.is_empty()
+        {
+            return None;
+        }
+        let (pkg, name) = (pkg.name.name.as_str(), name.name.name.as_str());
+        let has = |key: &str| {
+            self.tasks.is_some_and(|t| t.contains_key(key))
+                || self.functions.is_some_and(|f| f.contains_key(key))
+        };
+        let key = format!("{pkg}::{name}");
+        (has(&key)
+            && !has(&format!("{pkg}.{name}"))
+            && !self.local_var_regs.contains_key(pkg)
+            && self.lookup_signal_id_by_name(pkg).is_none())
+        .then_some(key)
     }
 
     /// §26.3: a package subroutine's body names nothing of the instance that
@@ -571,7 +1230,7 @@ impl<'a> BytecodeCompiler<'a> {
         }
         let qpfx = name.rsplit_once('.').map(|(p, _)| p.to_string());
         let ext = self.callee_ext_reads_ok(&name);
-        if !self.fn_is_pure_in_ext(&sfd, qpfx.as_deref(), ext) {
+        if !self.fn_is_pure_in_ext(&sfd, &name, ext) {
             return None;
         }
         let items: Vec<Statement> = match sfd.items.as_slice() {
@@ -618,6 +1277,14 @@ impl<'a> BytecodeCompiler<'a> {
                     return None;
                 }
                 let elem_kind = self.local_kind_of(&p.data_type, scope);
+                // §7.4, §6.19: an enum or packed-struct element, which has
+                // no kind, still has its type's sign.
+                let elem_sign = match elem_kind {
+                    Some(LocalKind::Int { signed, .. }) => Some(signed),
+                    Some(_) => None,
+                    None if !is_real => self.elem_type_signedness(&p.data_type, scope),
+                    None => None,
+                };
                 let mut regs = Vec::with_capacity(pat_items.len());
                 for it in pat_items {
                     let crate::ast::expr::AssignmentPatternItem::Ordered(e) = it else {
@@ -641,9 +1308,14 @@ impl<'a> BytecodeCompiler<'a> {
                         if let Some(k) = elem_kind {
                             self.local_kinds.insert(slot, k);
                             self.emit_local_fit(slot);
+                        } else {
+                            self.emit_elem_sign(slot, elem_sign);
                         }
                     }
                     regs.push(slot);
+                }
+                if let Some(&first) = regs.first() {
+                    self.local_array_types.insert(first, p.data_type.clone());
                 }
                 array_binds.push((
                     p.name.name.clone(),
@@ -652,10 +1324,7 @@ impl<'a> BytecodeCompiler<'a> {
                         lo: 0,
                         elem_w,
                         is_real,
-                        elem_signed: match elem_kind {
-                            Some(LocalKind::Int { signed, .. }) if !is_real => Some(signed),
-                            _ => None,
-                        },
+                        elem_signed: if is_real { None } else { elem_sign },
                     },
                 ));
                 continue;
@@ -694,7 +1363,7 @@ impl<'a> BytecodeCompiler<'a> {
                 real_formal_names.push(p.name.name.clone());
             }
             let eff_dt = &p.data_type;
-            if let Some(k) = self.local_kind_of(eff_dt, scope) {
+            if let Some(k) = self.inlined_local_kind_of(eff_dt, scope) {
                 self.local_kinds.insert(slot, k);
                 self.emit_local_fit(slot);
             }
@@ -1072,7 +1741,7 @@ impl<'a> BytecodeCompiler<'a> {
                     return false;
                 }
                 let ext = me.callee_ext_reads_ok(&name);
-                me.fn_is_pure_in_ext(&fd, name.rsplit_once('.').map(|(p, _)| p), ext)
+                me.fn_is_pure_in_ext(&fd, &name, ext)
             })
         };
         // class-perf delegation: a callee that cannot be INLINED (impure, or
@@ -1309,8 +1978,7 @@ impl<'a> BytecodeCompiler<'a> {
         // (`allow_ext_reads = false`) and no other writable actual can alias
         // the same variable or mutate a `ref` actual's index.
         if fd.ports.iter().any(|p| p.direction == PortDirection::Ref) {
-            let prefix = name.rsplit_once('.').map(|(p, _)| p);
-            if !self.fn_is_pure_in_ext(&fd, prefix, false)
+            if !self.fn_is_pure_in_ext(&fd, &name, false)
                 || Self::ref_actuals_may_overlap(&fd.ports, args)
             {
                 self.bail("Expr_Call_ref_alias");
@@ -1330,14 +1998,39 @@ impl<'a> BytecodeCompiler<'a> {
             self.bail("Expr_Call_blocking");
             return None;
         }
-        if self.selects_offset_range_var(
+        // §7.4.1: a formal, local or result declared with a range other
+        // than `[N-1:0]` is selected by its labels, which the inlined body
+        // takes once its selects are rewritten to bit positions.
+        let items = if self.selects_offset_range_var(
             &fd.ports,
             Some((fd.name.name.name.as_str(), &fd.return_type)),
             &items,
         ) {
-            self.bail("Expr_Call_offset_range_select");
-            return None;
-        }
+            let qpfx = name.rsplit_once('.').map(|(p, _)| p);
+            // §26.3, §13.4: the body's names are the callee's, not a
+            // parameter, a local or a loop index of the caller.
+            let callee_pkg = self.inlined_callee_pkg(&name, fd.span, false);
+            self.inline_pkg_stack.push(callee_pkg);
+            self.inlining_stack.push(name.clone());
+            let saved_locals = std::mem::take(&mut self.local_var_regs);
+            let saved_consts = std::mem::take(&mut self.local_const_vars);
+            let saved_const_binds = std::mem::take(&mut self.const_var_binds);
+            let rebased = self.zero_based_offset_ranges(&fd, qpfx, args, &items);
+            self.const_var_binds = saved_const_binds;
+            self.local_const_vars = saved_consts;
+            self.local_var_regs = saved_locals;
+            self.inlining_stack.pop();
+            self.inline_pkg_stack.pop();
+            let Some((ports, ret, items)) = rebased else {
+                self.bail("Expr_Call_offset_range_select");
+                return None;
+            };
+            fd.ports = ports;
+            fd.return_type = ret;
+            items
+        } else {
+            items
+        };
         let ret_is_string = self.decl_is_string(&fd.return_type, Some(&name));
         let ret_w = if ret_is_string {
             0
@@ -1383,6 +2076,9 @@ impl<'a> BytecodeCompiler<'a> {
                 let LocalKind::Int { signed, .. } = element else {
                     unreachable!()
                 };
+                if let Some(&first) = regs.first() {
+                    self.local_array_types.insert(first, p.data_type.clone());
+                }
                 array_binds.push((
                     p.name.name.clone(),
                     LocalArrayBind {
@@ -1418,6 +2114,14 @@ impl<'a> BytecodeCompiler<'a> {
                 // bare resize left `input int d[]` elements unsigned, so
                 // `d[0] / 2` of -6 read 2147483645.
                 let elem_kind = self.local_kind_of(&p.data_type, Some(&name));
+                // §7.4, §6.19: an enum or packed-struct element, which has
+                // no kind, still has its type's sign.
+                let elem_sign = match elem_kind {
+                    Some(LocalKind::Int { signed, .. }) => Some(signed),
+                    Some(_) => None,
+                    None if !is_real => self.elem_type_signedness(&p.data_type, Some(&name)),
+                    None => None,
+                };
                 let mut regs = Vec::with_capacity(items.len());
                 for it in items {
                     let crate::ast::expr::AssignmentPatternItem::Ordered(e) = it else {
@@ -1436,9 +2140,14 @@ impl<'a> BytecodeCompiler<'a> {
                         if let Some(k) = elem_kind {
                             self.local_kinds.insert(slot, k);
                             self.emit_local_fit(slot);
+                        } else {
+                            self.emit_elem_sign(slot, elem_sign);
                         }
                     }
                     regs.push(slot);
+                }
+                if let Some(&first) = regs.first() {
+                    self.local_array_types.insert(first, p.data_type.clone());
                 }
                 array_binds.push((
                     p.name.name.clone(),
@@ -1447,10 +2156,7 @@ impl<'a> BytecodeCompiler<'a> {
                         lo: 0,
                         elem_w,
                         is_real,
-                        elem_signed: match elem_kind {
-                            Some(LocalKind::Int { signed, .. }) if !is_real => Some(signed),
-                            _ => None,
-                        },
+                        elem_signed: if is_real { None } else { elem_sign },
                     },
                 ));
                 continue;
@@ -1501,10 +2207,13 @@ impl<'a> BytecodeCompiler<'a> {
             if formal_is_real {
                 real_formal_names.push(p.name.name.clone());
             }
-            if let Some(k) = self.local_kind_of(&p.data_type, Some(&name)) {
+            if let Some(k) = self.inlined_local_kind_of(&p.data_type, Some(&name)) {
                 self.local_kinds.insert(slot, k);
                 // §13.5: binding an input fits its declared type, including
                 // signing before any wider use of the formal.
+                self.emit_local_fit(slot);
+            } else {
+                // A 2-state packed array or struct formal drops x and z.
                 self.emit_local_fit(slot);
             }
             binds.push((p.name.name.clone(), (slot, w)));
@@ -1621,8 +2330,19 @@ impl<'a> BytecodeCompiler<'a> {
         let ret_slot = self.alloc_reg();
         let ret_init = self.type_default_value_in(&fd.return_type, ret_w, Some(&name));
         self.emit(Insn::LoadConst(ret_slot, Box::new(ret_init)));
-        if let Some(kind) = self.local_kind_of(&fd.return_type, Some(&name)) {
+        if let Some(kind) = self.inlined_local_kind_of(&fd.return_type, Some(&name)) {
             self.local_kinds.insert(ret_slot, kind);
+        } else if !ret_is_real
+            && !ret_is_string
+            && self.typedef_types.is_some_and(|types| {
+                crate::compiler::elaborate::is_type_two_state_resolved(&fd.return_type, types)
+            })
+        {
+            // §6.11.1, §7.2.1: a 2-state packed array or struct result
+            // drops x and z on every store (`emit_local_fit`).
+            self.two_state_packed_locals.insert(ret_slot);
+        } else {
+            self.two_state_packed_locals.remove(&ret_slot);
         }
         if let Some(pfx) = &qpfx {
             self.local_var_regs
@@ -2048,17 +2768,33 @@ impl<'a> BytecodeCompiler<'a> {
                 return false;
             }
             let ew = self.decl_width(data_type);
+            let element = self.local_kind_of(data_type, None);
+            // §7.4: the element sign, also for an enum or packed struct.
+            let signed = match element {
+                Some(LocalKind::Int { signed, .. }) => Some(signed),
+                Some(_) => None,
+                None => self.elem_type_signedness(data_type, None),
+            };
+            // §6.11.1: such an element of a 2-state type holds no x or z,
+            // as a function's array element does (`bind_local_array`).
+            let two_state = element.is_none()
+                && self.typedef_types.is_some_and(|types| {
+                    crate::compiler::elaborate::is_type_two_state_resolved(data_type, types)
+                });
             let base = self.next_reg;
             for _ in 0..len {
                 let slot = self.alloc_reg();
-                let init = self.type_default_value(data_type, ew);
+                let mut init = self.type_default_value(data_type, ew);
+                if let Some(signed) = signed {
+                    init.is_signed = signed;
+                }
                 self.emit(Insn::LoadConst(slot, Box::new(init)));
             }
             let Ok(base) = RegId::try_from(base) else {
                 self.bail("VarDecl_array");
                 return false;
             };
-            let element = self.local_kind_of(data_type, None);
+            self.local_array_types.insert(base, data_type.clone());
             self.local_array_regs.insert(
                 decl.name.name.clone(),
                 LocalArrayBank {
@@ -2068,6 +2804,8 @@ impl<'a> BytecodeCompiler<'a> {
                     lo,
                     descending,
                     element,
+                    signed,
+                    two_state,
                 },
             );
             return true;
@@ -2122,7 +2860,7 @@ impl<'a> BytecodeCompiler<'a> {
                 };
                 (w, self.type_default_value(data_type, w))
             };
-            if !is_class_handle && let Some(k) = self.local_kind_of(data_type, None) {
+            if !is_class_handle && let Some(k) = self.decl_item_kind_of(data_type) {
                 self.local_kinds.insert(slot, k);
             }
             if let Some(plan) = plan
@@ -2201,7 +2939,7 @@ impl<'a> BytecodeCompiler<'a> {
         let kind = if is_string {
             Some(LocalKind::Str)
         } else {
-            self.local_kind_of(data_type, None)
+            self.decl_item_kind_of(data_type)
         };
         let slot = self.alloc_reg();
         match kind {
@@ -2275,6 +3013,11 @@ impl<'a> BytecodeCompiler<'a> {
         }
         self.local_var_regs.insert(name.clone(), (slot, width));
         self.record_local_packed_type(slot, data_type);
+        if !is_real && width > 0 && !self.local_kinds.contains_key(&slot) {
+            // §6.11.1: a 2-state packed array or struct drops the x and z
+            // of its initial value.
+            self.emit_local_fit(slot);
+        }
         if let Some(fields) = self.packed_formal_layout(data_type, width) {
             self.local_var_struct.insert(name.clone(), (slot, fields));
         } else {
@@ -2282,6 +3025,17 @@ impl<'a> BytecodeCompiler<'a> {
         }
         self.decl_local_regs.insert(name.clone());
         true
+    }
+
+    /// The kind of a scalar local a declaration statement binds: an
+    /// inlined body's takes any one packed range (`inlined_local_kind_of`);
+    /// elsewhere a block local with another range does not compile.
+    fn decl_item_kind_of(&mut self, data_type: &crate::ast::types::DataType) -> Option<LocalKind> {
+        if self.inlining_stack.is_empty() {
+            self.local_kind_of(data_type, None)
+        } else {
+            self.inlined_local_kind_of(data_type, None)
+        }
     }
 
     fn compile_pure_decl(
@@ -2340,7 +3094,7 @@ impl<'a> BytecodeCompiler<'a> {
             self.decl_width(data_type)
         };
         let slot = self.alloc_reg();
-        let kind = self.local_kind_of(data_type, None);
+        let kind = self.inlined_local_kind_of(data_type, None);
         match &d.init {
             Some(e) => {
                 let Some(v) = self.compile_expr(e, w) else {
@@ -2384,6 +3138,11 @@ impl<'a> BytecodeCompiler<'a> {
         }
         self.local_var_regs.insert(d.name.name.clone(), (slot, w));
         self.record_local_packed_type(slot, data_type);
+        if kind.is_none() && !is_real && w > 0 {
+            // §6.11.1: a 2-state packed array or struct drops the x and z
+            // of its initial value.
+            self.emit_local_fit(slot);
+        }
         if let Some(fields) = self.packed_formal_layout(data_type, w) {
             self.local_var_struct
                 .insert(d.name.name.clone(), (slot, fields));
@@ -2487,6 +3246,17 @@ impl<'a> BytecodeCompiler<'a> {
         if self.inlining_stack.len() >= MAX_INLINE_DEPTH {
             return false;
         }
+        let called = task_name;
+        let scoped;
+        let task_name = if called.contains(['.', ':']) {
+            task_name
+        } else {
+            let Some(key) = self.inlined_body_callee(task_name.to_string()) else {
+                return false;
+            };
+            scoped = key;
+            &scoped
+        };
         if self.inlining_stack.iter().any(|n| n == task_name) {
             return false;
         }
@@ -2583,7 +3353,7 @@ impl<'a> BytecodeCompiler<'a> {
             let kind = if is_string {
                 Some(LocalKind::Str)
             } else {
-                self.local_kind_of(eff_dt, Some(task_name))
+                self.inlined_local_kind_of(eff_dt, Some(task_name))
             };
             let slot = self.alloc_reg();
             match kind {
@@ -2656,7 +3426,7 @@ impl<'a> BytecodeCompiler<'a> {
             let saved_loop_depth = std::mem::replace(&mut self.reg_var_loop_depth, 0);
             // `%m` inside the body names the task: a scope-printing fallback
             // is wrapped in a block carrying the task's own name.
-            let leaf = task_name.rsplit('.').next().unwrap_or(task_name);
+            let leaf = called.rsplit(['.', ':']).next().unwrap_or(called);
             let saved_labels = std::mem::replace(
                 &mut self.m_labels,
                 vec![crate::ast::Identifier {
@@ -2664,9 +3434,18 @@ impl<'a> BytecodeCompiler<'a> {
                     span: crate::ast::Span::dummy(),
                 }],
             );
-            // A body declared in another scope prints that scope's `%m` and
-            // runs on its timescale; no fallback may be emitted inside it.
-            let foreign = qpfx.as_deref() != self.scope_hint.as_deref();
+            let callee_pkg = match self.tasks.and_then(|t| t.get(task_name)) {
+                Some(td) => self.inlined_callee_pkg(task_name, td.span, true),
+                None => self
+                    .functions
+                    .and_then(|f| f.get(task_name))
+                    .and_then(|fd| self.inlined_callee_pkg(task_name, fd.span, false)),
+            };
+            // A body declared in another scope prints that scope's `%m`, runs
+            // on its timescale and (a package's, §26.3) names what it declares;
+            // no fallback may be emitted inside it.
+            let foreign =
+                callee_pkg.is_some() || qpfx.as_deref() != self.scope_hint.as_deref();
             self.inline_foreign += foreign as u32;
             // Formals shadow for the body only. The qualified spellings cover
             // elaboration's instance-rewritten bodies, same as pure calls.
@@ -2706,10 +3485,7 @@ impl<'a> BytecodeCompiler<'a> {
             // interpreter carrying the formals and locals it names (see
             // `fb_carry`); one that cannot be carried fails the inline, and
             // the call keeps the ordinary interpreted path.
-            let callee_pkg = self
-                .tasks
-                .and_then(|t| t.get(task_name))
-                .and_then(|td| self.inlined_callee_pkg(task_name, td.span, true));
+            let saved_hint = self.enter_pkg_callee_scope(callee_pkg.is_some());
             self.inline_pkg_stack.push(callee_pkg);
             // #1991 : the spelling this call was reached through.
             // A dotted raw names the target itself (its prefix is the
@@ -2719,14 +3495,14 @@ impl<'a> BytecodeCompiler<'a> {
             // inherits the enclosing inline's spelling prefix; with none,
             // the caller's own scope renders it (caller-relative).
             let attr = match raw {
-                Some(r) if r != task_name => r.to_string(),
+                Some(r) if r != called => r.to_string(),
                 Some(r) if r.contains('.') => r.to_string(),
                 _ => self
                     .inline_attr_stack
                     .last()
                     .and_then(|a| a.rsplit_once('.').or_else(|| a.rsplit_once("::")))
-                    .map(|(p, _)| format!("{p}.{task_name}"))
-                    .unwrap_or_else(|| task_name.to_string()),
+                    .map(|(p, _)| format!("{p}.{called}"))
+                    .unwrap_or_else(|| called.to_string()),
             };
             self.inline_attr_stack.push(attr);
             self.inlining_stack.push(task_name.to_string());
@@ -2757,6 +3533,7 @@ impl<'a> BytecodeCompiler<'a> {
             self.inlining_stack.pop();
             self.inline_attr_stack.pop();
             self.inline_pkg_stack.pop();
+            self.leave_pkg_callee_scope(saved_hint);
             self.inline_foreign -= foreign as u32;
             self.m_labels = saved_labels;
             self.local_var_regs = saved_locals;
@@ -2905,8 +3682,7 @@ impl<'a> BytecodeCompiler<'a> {
         {
             return false;
         }
-        let pfx = name.rsplit_once('.').map(|(p, _)| p);
-        if !self.fn_is_pure_in_ext(fd, pfx, self.callee_ext_reads_ok(&name)) {
+        if !self.fn_is_pure_in_ext(fd, &name, self.callee_ext_reads_ok(&name)) {
             return false;
         }
         let items: Vec<Statement> = match fd.items.as_slice() {

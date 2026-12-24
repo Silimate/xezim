@@ -26,10 +26,31 @@ impl Simulator {
             seg.selects.is_empty() && seg.name.name == name.as_ref()
         });
         if hier.path.len() >= 2 {
-            if (!has_shape(self, &name) || (bare_leaf && !self.no_class_objects()))
-                && let Some(scoped) = self.expr_assoc_name(base)
-            {
-                return scoped.into();
+            if !has_shape(self, &name) || (bare_leaf && !self.no_class_objects()) {
+                let scoped = self.expr_assoc_name(base);
+                if let Some(key) = scoped.as_ref().filter(|key| has_shape(self, key)) {
+                    return key.clone().into();
+                }
+                // §23.6: a task's procedural name resolution can stop at
+                // the bare leaf because an unpacked array root has no signal
+                // cell. Look up the complete hierarchy in the array shapes.
+                if hier.path.iter().all(|seg| seg.selects.is_empty()) {
+                    let raw = hier.path.iter()
+                        .map(|seg| seg.name.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(".");
+                    let root = self.module.name.as_str();
+                    let absolute = raw.strip_prefix(root).and_then(|s| s.strip_prefix('.'));
+                    if let Some(key) = absolute.filter(|key| has_shape(self, key)) {
+                        return key.to_owned().into();
+                    }
+                    if has_shape(self, &raw) {
+                        return raw.into();
+                    }
+                }
+                if let Some(key) = scoped {
+                    return key.into();
+                }
             }
         } else if (bare_leaf || !has_shape(self, &name))
             && let Some(scoped) = self.instance_assoc_member(&name)
@@ -37,6 +58,44 @@ impl Simulator {
             return scoped.into();
         }
         name
+    }
+
+    /// The declared store for the root of a multidimensional select chain.
+    /// Member access can name class storage (§8.4) or a design instance (§23.6).
+    pub(super) fn multidim_root_store<'a>(
+        &mut self,
+        base: &'a Expression,
+        has_shape: impl Fn(&Self, &str) -> bool,
+    ) -> Option<std::borrow::Cow<'a, str>> {
+        match &base.kind {
+            ExprKind::Ident(hier) => Some(self.multidim_array_store(hier, base, has_shape)),
+            ExprKind::MemberAccess(ma) => {
+                if !self.no_class_objects()
+                    && self.coll_member_possible(&ma.member.name)
+                    && let Some(name) = self.expr_assoc_name(base).filter(|n| has_shape(self, n))
+                {
+                    return Some(name.into());
+                }
+                let ident = Self::member_chain_as_hier_ident(base)?;
+                let ExprKind::Ident(hier) = &ident.kind else {
+                    return None;
+                };
+                let name = self.multidim_array_store(hier, base, &has_shape);
+                // §7.4.2: a receiver's element (`aa[k].m`, `q[0].m`) has its
+                // own store. The path without its selects names another array,
+                // such as a module's own `m`.
+                let selects: usize = hier.path.iter().map(|seg| seg.selects.len()).sum();
+                let unselected = name.matches('[').count() < selects && {
+                    let path = hier.path.iter().map(|seg| seg.name.name.as_str());
+                    let path = path.collect::<Vec<_>>().join(".");
+                    path == *name
+                        || path.strip_suffix(&*name).is_some_and(|s| s.ends_with('.'))
+                        || name.strip_suffix(&path).is_some_and(|s| s.ends_with('.'))
+                };
+                (!unselected && has_shape(self, &name)).then(|| name.into_owned().into())
+            }
+            _ => None,
+        }
     }
 
     /// §8.9, §7.4.5: the shared store key of a multi-dimensional static
@@ -75,9 +134,10 @@ impl Simulator {
     /// that specialization and the chain spelled `p::SQ[..]`, its selects
     /// already evaluated in the caller's scope, to be resolved with the
     /// specialization active. A typedef of a specialization (`typedef p#(3)
-    /// p3_t;`, `p3_t::SQ`) names it too (§6.18), a one-dimensional array
-    /// included: that chain comes back spelled `p#(3)::SQ[..]`, with no
-    /// specialization to activate. None for any other shape.
+    /// p3_t;`, `p3_t::SQ`) or of a class names it too (§6.18), a
+    /// one-dimensional array included: that chain comes back spelled
+    /// `p#(3)::SQ[..]` or `c::SQ[..]`, with no specialization to activate.
+    /// None for any other shape.
     pub(super) fn spec_static_nd_chain(
         &mut self,
         e: &Expression,
@@ -106,6 +166,100 @@ impl Simulator {
                     self.resolve_call_spec_params(Self::extract_call_spec(scope), &lexical)?;
                 (spec, member.name.as_str(), false)
             }
+            // §8.25.1: the bare package-qualified spelling
+            // (`p::lib::grid[i][j]`, or its canonical MemberAccess form)
+            // names the same store: the specialization active for the
+            // reference, else the default. Without this the bare form
+            // read and wrote a different (empty) store than
+            // `p::lib#(8)::grid[i][j]`.
+            ExprKind::MemberAccess(access) if matches!(
+                &access.expr.kind,
+                ExprKind::MemberAccess(link) if matches!(&link.expr.kind, ExprKind::Ident(h)
+                        if h.path.len() == 1 && h.path[0].selects.is_empty())
+            ) => {
+                let (scope, member) = (&access.expr, &access.member);
+                let ExprKind::MemberAccess(link) = &scope.kind
+                else {
+                    unreachable!()
+                };
+                let (inner, cls_id) = (&link.expr, &link.member);
+                let ExprKind::Ident(h) = &inner.kind else {
+                    unreachable!()
+                };
+                let owner = self.pkg_class_static_owner(
+                    &h.path[0].name.name,
+                    &cls_id.name,
+                    &member.name,
+                )?;
+                let sig = match &self.current_spec {
+                    Some((base, sig)) if base == &owner => sig.clone(),
+                    _ => self.canonicalize_spec_sig(&owner, ""),
+                };
+                ((owner, sig), member.name.as_str(), false)
+            }
+            ExprKind::Ident(h)
+                if h.root.is_none()
+                    && h.path.len() == 3
+                    && h.path.iter().all(|s| s.selects.is_empty())
+                    && self.pkg_class_static_member(
+                        &h.path[0].name.name,
+                        &h.path[1].name.name,
+                        &h.path[2].name.name,
+                    ) =>
+            {
+                let cls = h.path[1].name.name.clone();
+                let owner = self.pkg_class_static_owner(
+                    &h.path[0].name.name,
+                    &cls,
+                    &h.path[2].name.name,
+                )?;
+                let sig = match &self.current_spec {
+                    Some((base, sig)) if base == &owner => sig.clone(),
+                    _ => self.canonicalize_spec_sig(&owner, ""),
+                };
+                ((owner, sig), h.path[2].name.name.as_str(), false)
+            }
+            // The same reference when `pkg_scope` renamed a colliding
+            // package class: `p1::lib::grid[i][j]` arrives already
+            // flattened to the 2-segment `Ident(["p1::lib", "grid"])`
+            // (or its MemberAccess form), naming the default
+            // specialization outside the class (§8.25.1), the current
+            // one inside it.
+            ExprKind::Ident(h)
+                if h.root.is_none()
+                    && h.path.len() == 2
+                    && h.path.iter().all(|s| s.selects.is_empty())
+                    && self.is_mangled_pkg_class(&h.path[0].name.name)
+                    // The respelled chain keeps this shape; with the
+                    // specialization active it resolves generically.
+                    && self
+                        .current_spec
+                        .as_ref()
+                        .is_none_or(|(base, _)| base != &h.path[0].name.name) =>
+            {
+                let owner = h.path[0].name.name.clone();
+                let sig = self.canonicalize_spec_sig(&owner, "");
+                ((owner, sig), h.path[1].name.name.as_str(), false)
+            }
+            ExprKind::MemberAccess(access) if matches!(
+                &access.expr.kind,
+                    ExprKind::Ident(h)
+                        if h.path.len() == 1
+                            && h.path[0].selects.is_empty()
+                            && self.is_mangled_pkg_class(&h.path[0].name.name)
+                            && self
+                                .current_spec
+                                .as_ref()
+                                .is_none_or(|(base, _)| base != &h.path[0].name.name)
+                ) => {
+                let (scope, member) = (&access.expr, &access.member);
+                let ExprKind::Ident(h) = &scope.kind else {
+                    unreachable!()
+                };
+                let owner = h.path[0].name.name.clone();
+                let sig = self.canonicalize_spec_sig(&owner, "");
+                ((owner, sig), member.name.as_str(), false)
+            }
             ExprKind::Ident(h)
                 if h.root.is_none()
                     && h.path.len() == 2
@@ -117,8 +271,24 @@ impl Simulator {
                     && !self.module.classes.contains_key(&h.path[0].name.name)
                     && !self.module.packages.contains(&h.path[0].name.name) =>
             {
-                let spec = self.resolve_typedef_spec(&h.path[0].name.name)?;
-                (spec, h.path[1].name.name.as_str(), true)
+                let (alias, member) = (&h.path[0].name.name, &h.path[1].name.name);
+                let spec = match self.resolve_typedef_spec(alias) {
+                    Some(spec) => spec,
+                    None => match self.class_alias_spec(alias)? {
+                        (_, Some(spec)) => spec,
+                        (class, None) => {
+                            self.static_fixed_key_in(&class, member)?;
+                            let mut path = h.clone();
+                            path.path[0].name.name = class;
+                            path.cached_signal_id = crate::ast::cache::SignalCache::new(None);
+                            path.cached_resolved_name = crate::ast::cache::NameCache::new();
+                            path.bound = crate::ast::binding::Bound::UNSET;
+                            let named = Expression::new(ExprKind::Ident(path), root.span);
+                            return Some((None, self.respell_spec_chain(e, root, named, false)));
+                        }
+                    },
+                };
+                (spec, member.as_str(), true)
             }
             _ => return None,
         };
@@ -144,6 +314,7 @@ impl Simulator {
                             span: root.span,
                         },
                         selects: Vec::new(),
+                        scoped: false,
                     }],
                     span: root.span,
                     cached_signal_id: crate::ast::cache::SignalCache::new(None),
@@ -165,6 +336,7 @@ impl Simulator {
                         name: member.to_string(),
                         span: root.span,
                     },
+                    scoped: false,
                 })),
                 root.span,
             );
@@ -176,6 +348,7 @@ impl Simulator {
                 span: root.span,
             },
             selects: Vec::new(),
+            scoped: false,
         };
         let flat_root = Expression::new(
             ExprKind::Ident(Box::new(HierarchicalIdentifier {
@@ -239,6 +412,7 @@ impl Simulator {
                 }))
             }
             ExprKind::MemberAccess(bx_member_access2) => { let (expr, member) = (&bx_member_access2.expr, &bx_member_access2.member); ExprKind::MemberAccess(Box::new(MemberAccessData {
+                scoped: bx_member_access2.scoped,
                 expr: Box::new(self.respell_spec_chain(expr, root, new_root, capture)),
                 member: member.clone(),
             })) },
@@ -430,6 +604,66 @@ impl Simulator {
         self.static_fixed_key_in_spec(class_name, member, None)
     }
 
+    /// §8.13, §8.25: the specialization of the parameterized class
+    /// `declaring` that class `class_name` inherits from; `None` when
+    /// `class_name` is parameterized, so its own specialization decides.
+    fn extended_spec(&self, class_name: &str, declaring: &str) -> Option<(String, String)> {
+        // The nearest parameterized ancestor binds the ones above it.
+        let (base, sig) = self.inherited_param_spec(class_name)?;
+        let sig = self.ancestor_spec(&base, &sig, declaring)?;
+        Some((declaring.to_string(), sig))
+    }
+
+    /// §8.9, §8.13: the specialization that class `class_name`, not
+    /// parameterized itself, extends, when it brings in static fixed arrays.
+    pub(super) fn inherited_array_spec(&self, class_name: &str) -> Option<(String, String)> {
+        let mut cur = self.get_class_def(class_name)?.extends.as_deref();
+        for _ in 0..64 {
+            let cd = self.get_class_def(cur?)?;
+            if !cd.static_fixed_arrays.is_empty() && self.class_is_parameterized(&cd.name) {
+                return self.inherited_param_spec(class_name);
+            }
+            cur = cd.extends.as_deref();
+        }
+        None
+    }
+
+    /// §8.9, §8.13, §8.25: the store key of the static `member` that class
+    /// `class_name`, not parameterized itself, inherits from the one
+    /// specialization of `declaring` it extends, whatever runs now.
+    fn inherited_static_key(
+        &self,
+        class_name: &str,
+        declaring: &str,
+        member: &str,
+    ) -> Option<String> {
+        let resolve = || {
+            let spec = self.extended_spec(class_name, declaring)?;
+            self.static_prop_key_spec(declaring, member, Some(&spec))
+        };
+        // §23.9: the key then also names the module instance that runs.
+        if self.any_multi_modclass() {
+            return resolve();
+        }
+        {
+            let mut memo = self.inherited_static_keys.borrow_mut();
+            if memo.0 != self.type_tables_gen {
+                *memo = (self.type_tables_gen, HashMap::default());
+            }
+            if let Some(key) = memo.1.get(class_name).and_then(|m| m.get(member)) {
+                return key.clone();
+            }
+        }
+        let key = resolve();
+        self.inherited_static_keys
+            .borrow_mut()
+            .1
+            .entry(class_name.to_string())
+            .or_default()
+            .insert(member.to_string(), key.clone());
+        key
+    }
+
     pub(super) fn static_fixed_key_in_spec(
         &self,
         class_name: &str,
@@ -441,9 +675,82 @@ impl Simulator {
             let cd = self.module.classes.get(cn)?;
             if cd.static_fixed_arrays.iter().any(|(n, ..)| n == member) {
                 if self.class_is_parameterized(cn) {
+                    if spec.is_none()
+                        && cn != class_name
+                        && let Some(key) = self.inherited_static_key(class_name, cn, member)
+                    {
+                        return Some(key);
+                    }
                     return self.static_prop_key_spec(cn, member, spec);
                 }
                 return Some(format!("{}::{}", cn, member));
+            }
+            cur = cd.extends.as_deref();
+        }
+        None
+    }
+
+    /// §8.9, §8.25.1: the store key of the static array `member` named through
+    /// a typedef of the specialization `spec` (`alias_t::s`).
+    fn typedef_static_fixed_key(&mut self, spec: (String, String), member: &str) -> Option<String> {
+        let key = self.static_fixed_key_in_spec(&spec.0, member, Some(&spec))?;
+        self.ensure_spec_statics(&spec.0, &spec.1);
+        Some(key)
+    }
+
+    /// `typedef_static_fixed_key` for a typedef that gives no parameters (see
+    /// `class_alias_spec`).
+    fn class_alias_static_key(&mut self, alias: &str, member: &str) -> Option<String> {
+        if !self.has_static_class_arrays {
+            return None;
+        }
+        match self.class_alias_spec(alias)? {
+            (_, Some(spec)) => self.typedef_static_fixed_key(spec, member),
+            (class, None) => self.static_fixed_key_in(&class, member),
+        }
+    }
+
+    /// §6.18, §8.25: the class `alias` names when it is a typedef that gives
+    /// no parameters: a plain class, or the default specialization of a
+    /// parameterized one (`typedef P #() PD;`), which comes with it.
+    fn class_alias_spec(&self, alias: &str) -> Option<(String, Option<(String, String)>)> {
+        let class = self.resolve_simple_typedef_class(alias)?;
+        if !self.class_is_parameterized(&class) {
+            return Some((class, None));
+        }
+        let sig = self.spec_sig_for_args(&class, None)?;
+        Some((class.clone(), Some((class, sig))))
+    }
+
+    /// §8.9, §8.15: the store key of the static array `super.member` names in
+    /// a method running for object `handle`: the declaration the base class of
+    /// the method's class sees, which that class may hide with its own.
+    fn super_static_fixed_key(&self, handle: usize, member: &str) -> Option<String> {
+        let inst = self.heap.get(handle)?.as_ref()?;
+        let lexical = self.class_context_stack.last()?.as_deref()?;
+        if !self.class_is_a(&inst.class_name, lexical) {
+            return None;
+        }
+        let mut cur = self.module.classes.get(lexical)?.extends.as_deref();
+        for _ in 0..64 {
+            let cn = cur?;
+            let cd = self.module.classes.get(cn)?;
+            if cd.static_fixed_arrays.iter().any(|(n, ..)| n == member) {
+                let extended = match inst.spec() {
+                    None if self.class_is_parameterized(cn) => {
+                        self.extended_spec(&inst.class_name, cn)
+                    }
+                    _ => None,
+                };
+                return self.static_fixed_key_in_spec(
+                    cn,
+                    member,
+                    extended.as_ref().or(inst.spec()),
+                );
+            }
+            // §8.14: a nearer property of the name hides the static array.
+            if cd.properties.contains_key(member) {
+                return None;
             }
             cur = cd.extends.as_deref();
         }
@@ -534,6 +841,26 @@ impl Simulator {
 
     /// Is `member` a STATIC queue/assoc/dynamic-array collection property of
     /// `start_class` or an ancestor (i.e. it is in `static_collections`)?
+    /// §8.9: `member` is a STATIC scalar/handle property of
+    /// `start_class` or an ancestor (not a collection or fixed array,
+    /// which have their own stores).
+    pub(super) fn class_declares_static_scalar(&self, start_class: &str, member: &str) -> bool {
+        let mut cur: Option<&str> = Some(start_class);
+        while let Some(cn) = cur {
+            if let Some(cd) = self.module.classes.get(cn) {
+                if cd.static_properties.contains(member)
+                    && !cd.static_collections.iter().any(|(n, _, _)| n == member)
+                {
+                    return true;
+                }
+                cur = cd.extends.as_deref();
+            } else {
+                break;
+            }
+        }
+        false
+    }
+
     pub(super) fn member_is_static_coll(&self, start_class: &str, member: &str) -> bool {
         let mut cur: Option<&str> = Some(start_class);
         while let Some(cn) = cur {
@@ -1169,7 +1496,7 @@ impl Simulator {
                         MemberCollKind::Coll(Some(owner)) => {
                             if self.class_is_parameterized(owner) {
                                 return Some(
-                                    self.static_fixed_key_in_spec(owner, name, inst_spec)
+                                    self.static_fixed_key_in_spec(ctx, name, inst_spec)
                                         .unwrap_or_else(|| format!("{}::{}", owner, name)),
                                 );
                             }
@@ -1210,7 +1537,7 @@ impl Simulator {
             return Some(match kind {
                 None => Self::handle_member_key(handle, name),
                 Some(owner) if self.class_is_parameterized(&owner) => self
-                    .static_fixed_key_in_spec(&owner, name, inst_spec)
+                    .static_fixed_key_in_spec(ctx, name, inst_spec)
                     .unwrap_or_else(|| format!("{}::{}", owner, name)),
                 Some(owner) => format!("{}::{}", owner, name),
             });
@@ -1563,16 +1890,403 @@ impl Simulator {
             Some(self.spec_static_coll_key_in_class_with(member, cn, inst.spec()))
         } else {
             // §8.9: a fixed-size static array member of the receiver's class
-            // chain names the class-qualified shared store.
-            self.static_fixed_key_in(cn, member)
+            // chain names the class-qualified shared store, of the
+            // specialization the object was built with (§8.25).
+            self.static_fixed_key_in_spec(cn, member, inst.spec())
         }
     }
 
     /// Storage key of `ClassName::q` for a static queue or dynamic array
     /// (§8.9): the store the class's own methods use.
-    pub(super) fn class_scoped_static_coll(&self, class: &str, member: &str) -> Option<String> {
-        self.member_is_static_coll(class, member)
-            .then(|| self.spec_static_coll_key_in_class(member, class))
+    pub(super) fn class_scoped_static_coll(
+        &mut self,
+        class: &str,
+        member: &str,
+    ) -> Option<String> {
+        if !self.member_is_static_coll(class, member) {
+            return None;
+        }
+        self.ensure_bare_class_scope_statics(class);
+        Some(self.spec_static_coll_key_in_class(member, class))
+    }
+
+    /// Initialize the statics a bare class-scope reference (`Cls::member`,
+    /// `pkg::cls::member` under its mangled key) names, before the access:
+    /// the current specialization inside the class itself, else the
+    /// default (§8.25.1) — as the parameterized spelling does. Without
+    /// this a first access through the bare spelling leaves the store
+    /// unregistered/uninitialized and a later `Cls#(W)::member` access
+    /// initializes it then, resetting what the bare access already wrote.
+    /// A non-parameterized class has no per-spec statics to initialize.
+    pub(super) fn ensure_bare_class_scope_statics(&mut self, class: &str) {
+        if self.is_mangled_pkg_class(class) || self.class_is_parameterized(class) {
+            let sig = match &self.current_spec {
+                Some((base, sig)) if base == class => sig.clone(),
+                _ => self.canonicalize_spec_sig(class, ""),
+            };
+            self.ensure_spec_statics(class, &sig);
+        }
+    }
+
+    /// Is `class` the qualified key `pkg_scope` renamed a colliding
+    /// package class to (`p1::lib` for `class lib` in package `p1`,
+    /// declared in `p1` per `class_decl_pkg`)? Such a key is how a bare
+    /// `p1::lib::member` reference usually arrives — already flattened
+    /// to a 2-segment class scope — so its store resolution must supply
+    /// the default specialization the 3-segment spelling gets from
+    /// [`Self::pkg_class_static_coll_key`] (§8.25.1). A module class
+    /// (`top::lib`) and a nested class (`Outer::Inner`) have no
+    /// `class_decl_pkg` entry and do not match.
+    /// §8.3/§23.8: does a property of the enclosing class (or an ancestor)
+    /// shadow the bare name `name`? A class property named like a class
+    /// (`other C;` inside `class D`) wins over the class name in a method
+    /// body, so `C.seqs` is the property's member, never `C::seqs` — the
+    /// class-scope static resolvers must not claim it. Locals/signals are
+    /// guarded at the call sites; this covers the property rung.
+    pub(super) fn enclosing_class_property_shadows(&self, name: &str) -> bool {
+        if name.contains("::") {
+            return false;
+        }
+        let Some(Some(ctx)) = self.class_context_stack.last() else {
+            return false;
+        };
+        let mut cur = Some(ctx.as_str());
+        while let Some(cn) = cur {
+            let Some(cd) = self.module.classes.get(cn) else {
+                return false;
+            };
+            if cd.property_types.contains_key(name)
+                || cd.static_properties.contains(name)
+                || cd.queue_properties.contains_key(name)
+                || cd.assoc_properties.contains_key(name)
+                || cd.array_properties.contains_key(name)
+                || cd.array_nd_properties.contains_key(name)
+                || cd.static_collections.iter().any(|(n, ..)| n == name)
+                || cd.static_fixed_arrays.iter().any(|(n, ..)| n == name)
+            {
+                return true;
+            }
+            cur = cd.extends.as_deref();
+        }
+        false
+    }
+
+    pub(super) fn is_mangled_pkg_class(&self, class: &str) -> bool {
+        class.split_once("::").is_some_and(|(pkg, _)| {
+            self.module
+                .class_decl_pkg
+                .get(class)
+                .is_some_and(|decl_pkg| decl_pkg == pkg)
+        })
+    }
+
+    /// The class key `pkg::cls::member` resolves to when it names a static
+    /// collection (queue, dynamic or associative array, or fixed-size
+    /// array) of class `cls` declared in package `pkg` — the one resolver
+    /// every package-strip guard asks, so they cannot drift from
+    /// [`Self::pkg_class_static_coll_key`]. Ownership must match
+    /// POSITIVELY: `class_decl_pkg` records only package-declared classes,
+    /// so a `$unit`/module `class lib` has no entry and must never claim
+    /// `p1::lib.seqs` from a package variable `lib` in `p1` (§26.3); a
+    /// same-named class in ANOTHER package, a package variable of that
+    /// name, or a local/signal shadowing the package name likewise leaves
+    /// the reference a package variable. When same-named classes collide
+    /// (two packages, or a package and `$unit`/a module), `pkg_scope`
+    /// renames the package class to its qualified spelling `pkg::cls` in
+    /// the class table and `class_decl_pkg` alike, while the 3-segment
+    /// reference keeps the bare segments — so the mangled key is tried
+    /// first, then the bare key of an unmangled package class.
+    pub(in crate::compiler::simulator) fn pkg_class_static_owner(
+        &self,
+        pkg: &str,
+        cls: &str,
+        member: &str,
+    ) -> Option<String> {
+        if !self.module.packages.contains(pkg)
+            || self.signal_name_to_id.contains_key(pkg)
+            || self.local_stack.last().is_some_and(|m| m.contains_key(pkg))
+        {
+            return None;
+        }
+        let qualified = format!("{pkg}::{cls}");
+        if self.module.pkg_var_decls.contains_key(&qualified) {
+            return None;
+        }
+        let owner = if self
+            .module
+            .class_decl_pkg
+            .get(&qualified)
+            .is_some_and(|decl_pkg| decl_pkg == pkg)
+            && self.module.classes.contains_key(&qualified)
+        {
+            qualified
+        } else if self
+            .module
+            .class_decl_pkg
+            .get(cls)
+            .is_some_and(|decl_pkg| decl_pkg == pkg)
+            && self.module.classes.contains_key(cls)
+        {
+            cls.to_string()
+        } else {
+            return None;
+        };
+        (self.member_is_static_coll(&owner, member)
+            || self.static_fixed_key_in(&owner, member).is_some())
+        .then_some(owner)
+    }
+
+    /// Does `pkg::cls::member` name a static collection of the class
+    /// `cls` declared in package `pkg` (see
+    /// [`Self::pkg_class_static_owner`])?
+    pub(in crate::compiler::simulator) fn pkg_class_static_member(
+        &self,
+        pkg: &str,
+        cls: &str,
+        member: &str,
+    ) -> bool {
+        self.pkg_class_static_owner(pkg, cls, member).is_some()
+    }
+
+    /// Storage key of `pkg::Class::member` for a static collection
+    /// (§8.25, §8.25.1): the specialization the call path made active
+    /// (`p::lib#(8)::seqs` arrives with that wrapper stripped and
+    /// `current_spec` carrying `(lib, 8)`; inside the class the bare
+    /// `p::lib::seqs` likewise names the current specialization,
+    /// §8.25.1), or the default specialization for the bare spelling
+    /// outside the class and for `p::lib#()::seqs`. Without this the
+    /// receiver resolved to no store: `push_back`/`size` through the
+    /// qualified scope were silently dropped and read back empty, and
+    /// a `foreach` over the bare spelling iterated a phantom element
+    /// of the empty queue.
+    pub(in crate::compiler::simulator) fn pkg_class_static_coll_key(
+        &mut self,
+        pkg: &str,
+        cls: &str,
+        member: &str,
+    ) -> Option<String> {
+        let owner = self.pkg_class_static_owner(pkg, cls, member)?;
+        let sig = match &self.current_spec {
+            Some((base, sig)) if base == &owner => sig.clone(),
+            _ => self.canonicalize_spec_sig(&owner, ""),
+        };
+        if self.member_is_static_coll(&owner, member) {
+            self.ensure_spec_statics(&owner, &sig);
+            let saved = self.current_spec.take();
+            self.current_spec = Some((owner.clone(), sig));
+            let key = self.static_prop_key(&owner, member);
+            self.current_spec = saved;
+            return key;
+        }
+        let spec_pair = (owner.clone(), sig);
+        if let Some(k) = self.static_fixed_key_in_spec(&owner, member, Some(&spec_pair)) {
+            self.ensure_spec_statics(&owner, &spec_pair.1);
+            return Some(k);
+        }
+        None
+    }
+
+    /// `pkg::Class::static_coll` with selects or a member path below it
+    /// (`p::lib::seqs[i]`, `p::lib::grid[i][j]`, `p::lib::seqs[i].field`)
+    /// arrives with the qualified base flattened into one Ident (for a
+    /// colliding package class, the 2-segment `["p1::lib", "seqs"]`) — under
+    /// an `Index`/`MemberAccess` chain, or with the selects and fields
+    /// folded into the Ident itself — shapes the generic element
+    /// read/write arms do not resolve: the write was dropped and the
+    /// read needed a bespoke arm that coerced an x/z index to element 0
+    /// and split fixed-array stores from their writes. Rebuild it over
+    /// the `MemberAccess` base the parameterized spelling
+    /// (`p::lib#(8)::seqs[i]`) strips to, so one machinery — bounds,
+    /// x/z index, associative key, field — serves both. `whole` also
+    /// rewrites the bare collection itself (assignment targets); reads
+    /// of the whole collection keep the flat shape their arms resolve.
+    pub(in crate::compiler::simulator) fn pkg_class_static_canon(
+        &self,
+        e: &Expression,
+        whole: bool,
+    ) -> Option<Expression> {
+        // Peel the select/member wrappers above the qualified base.
+        enum Wrap<'a> {
+            Index(&'a Expression),
+            Member(&'a crate::ast::Identifier),
+            Range(&'a Expression),
+        }
+        let mut wraps: Vec<Wrap> = Vec::new();
+        let mut root = e;
+        loop {
+            match &root.kind {
+                ExprKind::Index { expr, index } => {
+                    wraps.push(Wrap::Index(index));
+                    root = expr;
+                }
+                ExprKind::MemberAccess(access) => {
+                    let (expr, member) = (&access.expr, &access.member);
+                    wraps.push(Wrap::Member(member));
+                    root = expr;
+                }
+                ExprKind::RangeSelect(range) => {
+                    wraps.push(Wrap::Range(root));
+                    root = &range.expr;
+                }
+                _ => break,
+            }
+        }
+        let ExprKind::Ident(h) = &root.kind else {
+            return None;
+        };
+        // A colliding package class arrives already flattened to the
+        // 2-segment `Ident(["p1::lib", "seqs"])` (`pkg_scope` renamed
+        // the class to its qualified key); split the key back into its
+        // package and class segments so the same rebuild applies. In a
+        // module function/task or a class method the reference is not
+        // flattened at all and arrives as
+        // `MemberAccess(Ident(["p1::lib"]), seqs)`: the innermost peeled
+        // member wrap is the static member itself.
+        // With this class's specialization already active (inside the
+        // class, or a respelled ND chain) the flat shape resolves
+        // generically under it; rebuilding would loop through
+        // `spec_static_nd_chain`'s respelling.
+        let spec_inactive = self
+            .current_spec
+            .as_ref()
+            .is_none_or(|(base, _)| base != &h.path[0].name.name);
+        let (pkg_name, cls_name, member_name, member_selects, extra_segs) =
+            if h.path.len() >= 3 {
+                (
+                    h.path[0].name.name.clone(),
+                    h.path[1].name.clone(),
+                    h.path[2].name.clone(),
+                    h.path[2].selects.as_slice(),
+                    &h.path[3..],
+                )
+            } else if h.path.len() == 2
+                && self.is_mangled_pkg_class(&h.path[0].name.name)
+                && spec_inactive
+            {
+                let (pkg, cls) = h.path[0].name.name.split_once("::")?;
+                (
+                    pkg.to_string(),
+                    crate::ast::Identifier {
+                        name: cls.to_string(),
+                        span: h.path[0].name.span,
+                    },
+                    h.path[1].name.clone(),
+                    h.path[1].selects.as_slice(),
+                    &h.path[2..],
+                )
+            } else if h.path.len() == 1
+                && self.is_mangled_pkg_class(&h.path[0].name.name)
+                && spec_inactive
+                && matches!(wraps.last(), Some(Wrap::Member(_)))
+            {
+                let Some(Wrap::Member(member)) = wraps.pop() else {
+                    unreachable!()
+                };
+                let (pkg, cls) = h.path[0].name.name.split_once("::")?;
+                (
+                    pkg.to_string(),
+                    crate::ast::Identifier {
+                        name: cls.to_string(),
+                        span: h.path[0].name.span,
+                    },
+                    member.clone(),
+                    [].as_slice(),
+                    &h.path[1..],
+                )
+            } else {
+                return None;
+            };
+        if !h.path[0].selects.is_empty()
+            || (h.path.len() >= 3 && !h.path[1].selects.is_empty())
+            || (!whole && wraps.is_empty() && extra_segs.is_empty() && member_selects.is_empty())
+            || !self.pkg_class_static_member(&pkg_name, &cls_name.name, &member_name.name)
+        {
+            return None;
+        }
+        // The qualified base in the MemberAccess shape the parameterized
+        // spelling strips to: `((p).lib).seqs`.
+        let mut pkg_hier = h.clone();
+        pkg_hier.path.truncate(1);
+        pkg_hier.path[0].name.name = pkg_name;
+        pkg_hier.cached_signal_id = crate::ast::cache::SignalCache::new(None);
+        pkg_hier.cached_resolved_name = crate::ast::cache::NameCache::new();
+        let cls_access = Expression::new(
+            ExprKind::MemberAccess(Box::new(crate::ast::expr::MemberAccessData {
+                expr: Box::new(Expression::new(ExprKind::Ident(pkg_hier), e.span)),
+                member: cls_name,
+                scoped: false,
+            })),
+            e.span,
+        );
+        let mut out = Expression::new(
+            ExprKind::MemberAccess(Box::new(crate::ast::expr::MemberAccessData {
+                expr: Box::new(cls_access),
+                member: member_name,
+                scoped: false,
+            })),
+            e.span,
+        );
+        // Selects/fields folded into the flattened Ident, innermost first.
+        for sel in member_selects {
+            out = Expression::new(
+                ExprKind::Index {
+                    expr: Box::new(out),
+                    index: Box::new(sel.clone()),
+                },
+                e.span,
+            );
+        }
+        for seg in extra_segs {
+            out = Expression::new(
+                ExprKind::MemberAccess(Box::new(crate::ast::expr::MemberAccessData {
+                    expr: Box::new(out),
+                    member: seg.name.clone(),
+                    scoped: false,
+                })),
+                e.span,
+            );
+            for sel in &seg.selects {
+                out = Expression::new(
+                    ExprKind::Index {
+                        expr: Box::new(out),
+                        index: Box::new(sel.clone()),
+                    },
+                    e.span,
+                );
+            }
+        }
+        for wrap in wraps.iter().rev() {
+            out = match wrap {
+                Wrap::Index(index) => Expression::new(
+                    ExprKind::Index {
+                        expr: Box::new(out),
+                        index: Box::new((*index).clone()),
+                    },
+                    e.span,
+                ),
+                Wrap::Member(member) => Expression::new(
+                    ExprKind::MemberAccess(Box::new(crate::ast::expr::MemberAccessData {
+                        expr: Box::new(out),
+                        member: (*member).clone(),
+                        scoped: false,
+                    })),
+                    e.span,
+                ),
+                Wrap::Range(orig) => {
+                    let ExprKind::RangeSelect(range) = &orig.kind else {
+                        unreachable!()
+                    };
+                    Expression::new(
+                        ExprKind::RangeSelect(Box::new(RangeSelectData {
+                            expr: Box::new(out),
+                            ..(**range).clone()
+                        })),
+                        e.span,
+                    )
+                }
+            };
+        }
+        Some(out)
     }
 
     /// Instance-scoped storage name for an associative-array access whose
@@ -1635,7 +2349,18 @@ impl Simulator {
                 sim.eval_ident_handle(obj).unwrap_or(0)
             };
             if handle == 0 {
-                return None;
+                // §8.9: a static property needs no object, so a null handle
+                // names the store of the class it is declared with.
+                if !sim.has_static_class_arrays || obj == "this" || obj == "super" {
+                    return None;
+                }
+                let (class, spec) = sim.declared_class_own_spec(obj, None)?;
+                return sim.static_fixed_key_in_spec(&class, member, spec.as_ref());
+            }
+            if obj == "super"
+                && let Some(key) = sim.super_static_fixed_key(handle, member)
+            {
+                return Some(key);
             }
             sim.handle_collection_name(handle, member)
         };
@@ -1651,6 +2376,8 @@ impl Simulator {
                     // name and not an object: resolve the alias's per-spec
                     // static-collection key like the Specialization arm.
                     if !self.module.classes.contains_key(&bh.path[0].name.name)
+                        && (bx_member_access7.scoped
+                            || !self.enclosing_class_property_shadows(&bh.path[0].name.name))
                         && !self
                             .signal_name_to_id
                             .contains_key(bh.path[0].name.name.as_str())
@@ -1668,6 +2395,15 @@ impl Simulator {
                                 self.current_spec = saved;
                                 return key;
                             }
+                            if let Some(k) =
+                                self.typedef_static_fixed_key((base, sig), &member.name)
+                            {
+                                return Some(k);
+                            }
+                        } else if let Some(k) =
+                            self.class_alias_static_key(&bh.path[0].name.name, &member.name)
+                        {
+                            return Some(k);
                         }
                     }
                     // `ClassName::static_collection.first(ref k)` — when the
@@ -1677,7 +2413,10 @@ impl Simulator {
                     // globally by bare name). Without this, obj_member treats
                     // the class name as an object handle (0 → None), and the
                     // assoc-array first()/next() iteration silently fails.
-                    if self.module.classes.contains_key(&bh.path[0].name.name) {
+                    if self.module.classes.contains_key(&bh.path[0].name.name)
+                        && (bx_member_access7.scoped
+                            || !self.enclosing_class_property_shadows(&bh.path[0].name.name))
+                    {
                         // §8.25: an EXPLICITLY parameterized access
                         // `config_db#(int)::m_rsc.exists(c)`/`.num()` arrives
                         // here as a bare `Ident(config_db)` receiver (the outer
@@ -1715,16 +2454,30 @@ impl Simulator {
                         // §8.9: `ClassName::S[i]` — the class-qualified
                         // shared store of a fixed-size static array,
                         // resolved through the chain (a subclass scope may
-                        // name an inherited static).
+                        // name an inherited static). Initialize the named
+                        // specialization first, as the parameterized
+                        // spelling does, or a later `Cls#(W)::S` access
+                        // resets what this bare access wrote (§8.25.1).
+                        // These class-scoped resolutions precede the bare
+                        // associative fallback below: a member declared
+                        // only in this class is also registered under its
+                        // bare name, and `p1::lib::m` in a function/task/
+                        // method (the unflattened
+                        // `MemberAccess(Ident(["p1::lib"]), m)`) must name
+                        // the class store, not bare `m` (§26.3).
                         if let Some(k) =
                             self.static_fixed_key_in(&bh.path[0].name.name, &member.name)
                         {
+                            self.ensure_bare_class_scope_statics(&bh.path[0].name.name.clone());
                             return Some(k);
                         }
                         if let Some(k) =
                             self.class_scoped_static_coll(&bh.path[0].name.name, &member.name)
                         {
                             return Some(k);
+                        }
+                        if self.is_associative_array(&member.name) {
+                            return Some(member.name.clone());
                         }
                     }
                     obj_member(self, &bh.path[0].name.name, &member.name)
@@ -1742,6 +2495,33 @@ impl Simulator {
                 ExprKind::Index { .. } => {
                     let h = self.eval_expr(base).to_u64().unwrap_or(0) as usize;
                     self.handle_collection_name(h, &member.name)
+                }
+                // `pkg::Class::static_coll` — the package-qualified class
+                // scope (see pkg_class_static_coll_key). The generic
+                // nested arm below evaluates `pkg::Class` as an object
+                // handle, gets 0, and resolves no store.
+                ExprKind::MemberAccess(access) if matches!(
+                    &access.expr.kind,
+                    ExprKind::Ident(h)
+                        if h.path.len() == 1 && h.path[0].selects.is_empty()
+                ) => {
+                    let (inner, cls_id) = (&access.expr, &access.member);
+                    let ExprKind::Ident(h) = &inner.kind else {
+                        unreachable!()
+                    };
+                    if let Some(k) = self.pkg_class_static_coll_key(
+                        &h.path[0].name.name.clone(),
+                        &cls_id.name.clone(),
+                        &member.name.clone(),
+                    ) {
+                        return Some(k);
+                    }
+                    let hnd = self.eval_expr(base).to_u64().unwrap_or(0) as usize;
+                    if hnd != 0 {
+                        self.handle_collection_name(hnd, &member.name)
+                    } else {
+                        None
+                    }
                 }
                 // Nested member access: `a.b.c` where `a.b` is itself a
                 // MemberAccess (e.g. `ctxt.obj_ref.queue_member`). Evaluate
@@ -1764,7 +2544,9 @@ impl Simulator {
                 // (`f().member[k] = v`) and the READ (`f().member.exists(k)`)
                 // resolved `member` to nothing, so writes were silently
                 // dropped and reads came back empty.
-                ExprKind::Call(_bx_call) => {
+                // (`indexed_coll_name` holds the handle such a call returned as
+                // a number.)
+                ExprKind::Call(_) | ExprKind::Number(_) => {
                     let h = self.eval_expr(base).to_u64().unwrap_or(0) as usize;
                     if h != 0 {
                         self.handle_collection_name(h, &member.name)
@@ -1830,6 +2612,8 @@ impl Simulator {
                 // like the `Specialization` and class-name arms above.
                 if h.path[0].selects.is_empty()
                     && !self.module.classes.contains_key(&h.path[0].name.name)
+                    && (h.path[1].scoped
+                        || !self.enclosing_class_property_shadows(&h.path[0].name.name))
                     && !self
                         .signal_name_to_id
                         .contains_key(h.path[0].name.name.as_str())
@@ -1846,6 +2630,15 @@ impl Simulator {
                             self.current_spec = saved;
                             return key;
                         }
+                        if let Some(k) =
+                            self.typedef_static_fixed_key((base, sig), &h.path[1].name.name)
+                        {
+                            return Some(k);
+                        }
+                    } else if let Some(k) =
+                        self.class_alias_static_key(&h.path[0].name.name, &h.path[1].name.name)
+                    {
+                        return Some(k);
                     }
                 }
                 // `arr[i].member` flattened to `Ident([arr[selects], member])` —
@@ -1866,6 +2659,7 @@ impl Simulator {
                             path: vec![HierPathSegment {
                                 name: h.path[0].name.clone(),
                                 selects: Vec::new(),
+                                scoped: false,
                             }],
                             span: h.span,
                             cached_signal_id: crate::ast::cache::SignalCache::new(None),
@@ -1892,6 +2686,9 @@ impl Simulator {
                     if let Some(k) =
                         self.static_fixed_key_in(&h.path[0].name.name, &h.path[1].name.name)
                     {
+                        // As above: a first bare access initializes the
+                        // named specialization (§8.25.1).
+                        self.ensure_bare_class_scope_statics(&h.path[0].name.name.clone());
                         return Some(k);
                     }
                     if let Some(k) =
@@ -1901,6 +2698,34 @@ impl Simulator {
                     }
                 }
                 obj_member(self, &h.path[0].name.name, &h.path[1].name.name)
+            }
+            // Flattened `pkg::Class::static_coll` (see
+            // pkg_class_static_coll_key): the foreach spelling
+            // `foreach (p::lib::seqs[i])` and whole-collection reads
+            // arrive as this 3-segment Ident, which the object-chain arm
+            // below took for a nested handle and resolved nowhere.
+            // Gated on the package-class-static predicate itself, with no
+            // selects on any segment: an ungated arm shadows the
+            // `ClassName::static_handle.member` arm below (every
+            // 3-segment singleton access resolved nowhere), and a select
+            // on the last segment names an element/row
+            // (`p::lib::q_of_q[1]`, `a.b.arr[0]`), whose key the
+            // canonicalization and selected-row paths own — returning
+            // the outer collection's key here would drop the select.
+            ExprKind::Ident(h)
+                if h.path.len() == 3
+                    && h.path.iter().all(|seg| seg.selects.is_empty())
+                    && self.pkg_class_static_member(
+                        &h.path[0].name.name,
+                        &h.path[1].name.name,
+                        &h.path[2].name.name,
+                    ) =>
+            {
+                self.pkg_class_static_coll_key(
+                    &h.path[0].name.name.clone(),
+                    &h.path[1].name.name.clone(),
+                    &h.path[2].name.name.clone(),
+                )
             }
             // Flattened `ClassName::static_handle.member` (3+ segments, e.g.
             // a singleton property reached through a static handle `m_inst`,
@@ -2239,8 +3064,7 @@ impl Simulator {
         }
         let mut name = root_name.clone();
         for index in selectors.into_iter().rev() {
-            let value = self.eval_expr(index);
-            let key = self.nested_level_key(&name, &root_name, &value);
+            let key = self.nested_level_key_of(&name, &root_name, index)?;
             name = Self::name_with_key(&name, &key);
         }
         Some(name)
@@ -2332,6 +3156,7 @@ impl Simulator {
                 ExprKind::MemberAccess(Box::new(MemberAccessData {
                     expr: Box::new(self.value_method_arg_expr(&value)),
                     member: member.clone(),
+                    scoped: false,
                 })),
                 root.span,
             );
@@ -2722,7 +3547,35 @@ impl Simulator {
         if let Some(ta) = self.module.class_type_args.get(var) {
             return Some(ta.clone());
         }
+        // The arguments of a module variable declared through a typedef are
+        // the typedef's; the ones below are another scope's local's.
+        if self
+            .module_var_type_name(var, resolved.unwrap_or(var))
+            .is_some_and(|t| !self.module.classes.contains_key(t))
+        {
+            return None;
+        }
         self.var_type_args.get(var).cloned()
+    }
+
+    /// The type name the module-level variable `var`, resolved to `resolved`,
+    /// is declared with. None when `var` names a local or formal of the
+    /// running subroutine or a property of its class, which hide a module
+    /// variable of that name (§8.10, §23.9).
+    fn module_var_type_name(&self, var: &str, resolved: &str) -> Option<&String> {
+        let hidden = self.frame_scalar_shadows(var)
+            || !self.method_local_base.is_empty() && self.method_local_shadows(var)
+            || self.local_class_type_of(var).is_some()
+            || self.local_typedef_type_of(var).is_some()
+            || matches!(self.class_context_stack.last(), Some(Some(cls))
+                if self.prop_owners(cls).contains_key(var));
+        if hidden {
+            return None;
+        }
+        self.signal_name_to_id
+            .get(resolved)
+            .or_else(|| self.signal_name_to_id.get(var))
+            .and_then(|id| self.signal_type_names.get(id))
     }
 
     /// The class variable `var` is declared with, and the specialization
@@ -2745,10 +3598,7 @@ impl Simulator {
             None => {
                 // A variable declared through a typedef of a specialization.
                 let t = self.var_class_types.get(var).cloned().or_else(|| {
-                    self.signal_name_to_id
-                        .get(resolved.unwrap_or(var))
-                        .or_else(|| self.signal_name_to_id.get(var))
-                        .and_then(|id| self.signal_type_names.get(id))
+                    self.module_var_type_name(var, resolved.unwrap_or(var))
                         .cloned()
                 })?;
                 let (b, sig) = self.resolve_typedef_spec(&t)?;
@@ -2776,14 +3626,11 @@ impl Simulator {
                 } else {
                     let typedef_sig = self
                         .local_typedef_type_of(var)
-                        .or_else(|| self.var_typedef_types.get(var).cloned())
                         .or_else(|| {
-                            self.signal_name_to_id
-                                .get(resolved.unwrap_or(var))
-                                .or_else(|| self.signal_name_to_id.get(var))
-                                .and_then(|id| self.signal_type_names.get(id))
+                            self.module_var_type_name(var, resolved.unwrap_or(var))
                                 .cloned()
                         })
+                        .or_else(|| self.var_typedef_types.get(var).cloned())
                         .and_then(|t| self.resolve_typedef_spec(&t))
                         .filter(|(b, _)| b == &base)
                         .and_then(|(b, sig)| {
@@ -2937,10 +3784,15 @@ impl Simulator {
                     return Some(spelled(self, b, spec, explicit));
                 }
                 let resolved = self.resolve_hier_name(hh);
+                // A typedef of a specialization names its arguments too.
+                let through_typedef = self
+                    .module_var_type_name(n, n)
+                    .is_some_and(|t| dt.as_ref() != Some(t));
                 let explicit = self
                     .declared_type_args(n, Some(resolved.as_ref()))
                     .is_some()
-                    || dt.is_none();
+                    || dt.is_none()
+                    || through_typedef;
                 match self.declared_class_own_spec(n, Some(resolved.as_ref())) {
                     Some((base, spec)) => Some(spelled(self, base, spec, explicit)),
                     None => dt,
@@ -6166,6 +7018,7 @@ impl Simulator {
                 ExprKind::MemberAccess(Box::new(MemberAccessData {
                     expr: Box::new(Self::strip_spec_shape(expr)),
                     member: member.clone(),
+                    scoped: false,
                 })),
                 e.span,
             ) },
@@ -6185,6 +7038,7 @@ impl Simulator {
     pub(super) fn flatten_scoped_member_chain(
         mut e: &Expression,
         last: &crate::ast::Identifier,
+        last_scoped: bool,
     ) -> Option<Expression> {
         // Fast reject without allocating: 99.9% of MemberAccess callees are
         // `this.m()`, `obj.m()` (1-segment Ident), or `call().m()`, which have
@@ -6196,12 +7050,12 @@ impl Simulator {
             ExprKind::Ident(_) => { }
             _ => return None,
         }
-        let mut members: Vec<&crate::ast::Identifier> = vec![last];
+        let mut members: Vec<(&crate::ast::Identifier, bool)> = vec![(last, last_scoped)];
         let span = e.span;
         loop {
             match &e.kind {
                 ExprKind::MemberAccess(bx_member_access35) => {let (expr, member) = (&bx_member_access35.expr, &bx_member_access35.member);
-                    members.push(member);
+                    members.push((member, bx_member_access35.scoped));
                     e = expr;
                 }
                 ExprKind::Specialization(bx_specialization8) => {let base = &bx_specialization8.base;
@@ -6218,9 +7072,12 @@ impl Simulator {
                     let mut path: Vec<HierPathSegment> =
                         Vec::with_capacity(h.path.len() + members.len());
                     path.extend(h.path.iter().cloned());
-                    path.extend(members.into_iter().rev().map(|m| HierPathSegment {
-                        name: m.clone(),
-                        selects: Vec::new(),
+                    path.extend(members.into_iter().rev().map(|(m, scoped)| {
+                        HierPathSegment {
+                            name: m.clone(),
+                            selects: Vec::new(),
+                            scoped,
+                        }
                     }));
                     return Some(Expression::new(
                         ExprKind::Ident(Box::new(HierarchicalIdentifier {

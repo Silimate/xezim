@@ -262,6 +262,12 @@ impl Simulator {
             // `arr.size()` inside the body read 0.
             if let Some(actual) = actual {
                 if let Some((param, caller, prior)) = self.bind_assoc_param(port, actual) {
+                    self.register_formal_type_metadata(
+                        None,
+                        &port.name.name,
+                        &port.data_type,
+                        false,
+                    );
                     assoc_params.push((param, caller, is_out, prior));
                     continue;
                 }
@@ -330,6 +336,12 @@ impl Simulator {
                     port.direction,
                     None,
                 ) {
+                    self.register_formal_type_metadata(
+                        None,
+                        &port.name.name,
+                        &port.data_type,
+                        false,
+                    );
                     if is_out && !caller.is_empty() {
                         queue_writebacks.push((store, caller));
                     }
@@ -1591,6 +1603,35 @@ impl Simulator {
         dt: &DataType,
     ) -> Option<Vec<crate::ast::types::UnpackedDimension>> {
         use crate::ast::types::UnpackedDimension as UD;
+        let dims = self.named_type_unpacked_dims(dt)?;
+        (matches!(
+            dims.first(),
+            Some(UD::Queue { .. } | UD::Unsized(_) | UD::Associative { .. })
+        ) || (dims.len() == 1
+            && matches!(dims.first(), Some(UD::Range { .. } | UD::Expression { .. }))))
+        .then_some(dims)
+    }
+
+    /// §7.4.5, §6.18: the dimensions of a type that names a fixed unpacked
+    /// array of two or more dimensions (`typedef int arr_t [2][3];`).
+    pub(super) fn typedef_fixed_nd_dims(
+        &self,
+        dt: &DataType,
+    ) -> Option<Vec<crate::ast::types::UnpackedDimension>> {
+        use crate::ast::types::UnpackedDimension as UD;
+        self.named_type_unpacked_dims(dt).filter(|dims| {
+            dims.len() >= 2
+                && dims
+                    .iter()
+                    .all(|d| matches!(d, UD::Range { .. } | UD::Expression { .. }))
+        })
+    }
+
+    /// §6.18: the unpacked dimensions of the typedef `dt` names.
+    fn named_type_unpacked_dims(
+        &self,
+        dt: &DataType,
+    ) -> Option<Vec<crate::ast::types::UnpackedDimension>> {
         let DataType::TypeReference {
             name, dimensions, ..
         } = dt
@@ -1608,18 +1649,12 @@ impl Simulator {
             .last()
             .and_then(|c| c.as_deref())
             .unwrap_or("");
-        let dims = if name.scopes.is_empty() {
+        if name.scopes.is_empty() {
             Self::typedef_dims_via_tables(&self.module, start, &name.name.name)
         } else {
             Self::typedef_dims_via_tables(&self.module, start, &name.qualified())
                 .or_else(|| Self::typedef_dims_via_tables(&self.module, start, &name.name.name))
-        }?;
-        (matches!(
-            dims.first(),
-            Some(UD::Queue { .. } | UD::Unsized(_) | UD::Associative { .. })
-        ) || (dims.len() == 1
-            && matches!(dims.first(), Some(UD::Range { .. } | UD::Expression { .. }))))
-        .then_some(dims)
+        }
     }
 
     /// Is `func` a call of a module/package function whose return type is

@@ -1035,6 +1035,7 @@ impl Simulator {
                             ExprKind::MemberAccess(Box::new(MemberAccessData {
                                 expr: Box::new(Expression::new(ExprKind::This, span)),
                                 member: crate::ast::Identifier { name: qkey, span },
+                                scoped: false,
                             })),
                             span,
                         ));
@@ -1091,6 +1092,7 @@ impl Simulator {
                 ExprKind::MemberAccess(Box::new(MemberAccessData {
                     expr: Box::new(self.super_chain_root(expr)?),
                     member: member.clone(),
+                    scoped: false,
                 }))
             }
             _ => return None,
@@ -1169,6 +1171,7 @@ impl Simulator {
                                 ExprKind::MemberAccess(Box::new(MemberAccessData {
                                     expr: Box::new(out),
                                     member: seg.name.clone(),
+                                    scoped: false,
                                 })),
                                 e.span,
                             );
@@ -1201,6 +1204,7 @@ impl Simulator {
                         ExprKind::MemberAccess(Box::new(MemberAccessData {
                             expr: Box::new(rb),
                             member: member.clone(),
+                            scoped: false,
                         })),
                         e.span,
                     ));
@@ -1303,6 +1307,7 @@ impl Simulator {
                     span,
                 },
                 selects: Vec::new(),
+                scoped: false,
             };
             let sh = HierarchicalIdentifier {
                 root: None,
@@ -1323,6 +1328,7 @@ impl Simulator {
             ExprKind::MemberAccess(Box::new(MemberAccessData {
                 expr: Box::new(prefix),
                 member: crate::ast::Identifier { name: qkey, span },
+                scoped: false,
             })),
             span,
         ))
@@ -1395,6 +1401,7 @@ impl Simulator {
                     ExprKind::MemberAccess(Box::new(MemberAccessData {
                         expr: Box::new(Expression::new(ExprKind::This, base.span)),
                         member: member.clone(),
+                        scoped: false,
                     })),
                     e.span,
                 ))

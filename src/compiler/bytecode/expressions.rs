@@ -1262,6 +1262,8 @@ impl<'a> BytecodeCompiler<'a> {
                     SelectKind::String
                 } else if self.method_handle_chain_class(then_expr).is_some()
                     || self.method_handle_chain_class(else_expr).is_some()
+                    || self.is_class_signal(then_expr)
+                    || self.is_class_signal(else_expr)
                 {
                     SelectKind::ClassHandle
                 } else {
@@ -1269,7 +1271,7 @@ impl<'a> BytecodeCompiler<'a> {
                 };
                 // §11.6.1: a self-determined integral conditional
                 // still extends both arms to the wider arm's width.
-                let result_width = if str_cond { ctx_width } else { arm_ctx };
+                let result_width = if str_cond { 0 } else { arm_ctx };
                 let mut then_reg = self.compile_expr_typed(then_expr, arm_ctx, arms_unsigned)?;
                 let mut else_reg = self.compile_expr_typed(else_expr, arm_ctx, arms_unsigned)?;
                 if str_cond {
@@ -1388,6 +1390,18 @@ impl<'a> BytecodeCompiler<'a> {
                 // element. The AST path takes the member's dimensions.
                 if matches!(&expr.kind, ExprKind::Index { .. }) && chain_has_call_base(expr) {
                     self.bail("call_member_index_chain");
+                    return None;
+                }
+                // A fixed matrix of associative arrays stores each row
+                // separately. The next select is a key, not a packed bit.
+                if let ExprKind::Index { expr: first, .. } = &expr.kind
+                    && let ExprKind::Index { expr: root, .. } = &first.kind
+                    && let ExprKind::Ident(hier) = &root.kind
+                    && let Some(assoc) = self.assoc_arrays.filter(|m| !m.is_empty())
+                    && let Some((name, ((i, _), (j, _), _))) = self.arrays_2d_entry(hier)
+                    && assoc.contains_key(&format!("{name}[{i}][{j}]"))
+                {
+                    self.bail("assoc_elem_read");
                     return None;
                 }
                 // §6.16.3: the runtime resolves a call's result type and
@@ -1815,15 +1829,12 @@ impl<'a> BytecodeCompiler<'a> {
                         // injecting X into whatever it fed (a lane-expander's
                         // per-lane status flops all went X on the first
                         // multi-lane advance).
-                        let idx_reg =
-                            self.emit_packed_slot_index(self.packed_outer_dim(hier), idx_reg);
-                        let elem_w_reg = self.alloc_reg();
-                        self.emit(Insn::LoadConst(
-                            elem_w_reg,
-                            Box::new(Value::from_u64(elem_w as u64, 32)),
-                        ));
-                        let lo_reg = self.alloc_reg();
-                        self.emit(Insn::Mul(lo_reg, idx_reg, elem_w_reg));
+                        let lo_reg = self.emit_packed_elem_offset(
+                            self.packed_outer_dim(hier),
+                            index,
+                            idx_reg,
+                            elem_w,
+                        );
                         if let Some(id) = sig {
                             let dest = self.alloc_reg();
                             self.emit(Insn::LoadSignalRangeDyn(LoadSignalRangeDynData::boxed(
@@ -1965,6 +1976,21 @@ impl<'a> BytecodeCompiler<'a> {
                     self.bail("bit_sel_base_maps");
                     return None;
                 }
+                // §7.4.1, §11.5.1: a select of an element of an unpacked
+                // array of `[0:N]` vectors (`q[i][2]`) takes a constant index
+                // at its own width and sign (§11.6.1), and any other one, x
+                // included, at run time when its slot is exact
+                // (`elem_slot_exact`), where a label outside the element
+                // reads x.
+                let elem_dim = self.mapped_array_elem(expr);
+                let elem_label = elem_dim.and_then(|_| self.fold_self_index(index));
+                if let Some(d) = elem_dim
+                    && elem_label.is_none()
+                    && !self.elem_slot_exact(d, index, false)
+                {
+                    self.bail("bit_sel_base_maps");
+                    return None;
+                }
                 let base_start = self.insns.len();
                 let base_reg = self.next_reg;
                 let base = self.compile_expr(expr, 0)?;
@@ -1990,6 +2016,27 @@ impl<'a> BytecodeCompiler<'a> {
                     ExprKind::Ident(h) => self.declared_low_bound(h),
                     _ => 0,
                 };
+                if let Some(d) = elem_dim {
+                    let dest = self.alloc_reg();
+                    match elem_label {
+                        Some(c) => {
+                            let bit = i64::try_from(c)
+                                .ok()
+                                .filter(|c| c.unsigned_abs() < 1 << 62)
+                                .and_then(|c| u32::try_from(Self::label_to_phys(d, c)).ok());
+                            match bit {
+                                Some(b) => self.emit(Insn::BitSelectConst(dest, base, b)),
+                                None => self.emit(Insn::LoadConst(dest, Box::new(Value::new(1)))),
+                            }
+                        }
+                        None => {
+                            let idx = self.compile_expr(index, 0)?;
+                            let slot = self.emit_label_slot(d, index, idx);
+                            self.emit(Insn::BitSelect(dest, base, slot));
+                        }
+                    }
+                    return Some(dest);
+                }
                 if let Some(idx) = self.eval_const_bound(index) {
                     let dest = self.alloc_reg();
                     // An index of more than 32 bits names no bit; neither does
@@ -2012,6 +2059,12 @@ impl<'a> BytecodeCompiler<'a> {
                         let idx = self.widen_part_select_base(index, idx);
                         self.emit_packed_slot_index(Some(d), idx)
                     },
+                    // §11.5.1: a narrow signed index keeps its sign, so a
+                    // negative one names no bit: `v[s]` with a 6-bit `s` of
+                    // -29 read bit 35, not x.
+                    None if self.expr_signedness(index) == Some(true) => {
+                        self.widen_part_select_base(index, idx)
+                    }
                     None => idx,
                 };
                 let dest = self.alloc_reg();
@@ -2039,6 +2092,19 @@ impl<'a> BytecodeCompiler<'a> {
                         self.bail("range_sel_base_maps");
                         return None;
                     }
+                    // §7.4.1, §11.6.1: on an element of an unpacked array of
+                    // `[0:N]` vectors the bounds are taken at their own width
+                    // and sign; bounds that do not fold keep the interpreter.
+                    let elem_bounds = match self.mapped_array_elem(expr) {
+                        Some(_) => match (self.elem_label(left), self.elem_label(right)) {
+                            (Some(l), Some(r)) => Some((l, r)),
+                            _ => {
+                                self.bail("range_sel_base_maps");
+                                return None;
+                            }
+                        },
+                        None => None,
+                    };
                     let base_start = self.insns.len();
                     let base_reg = self.next_reg;
                     let base = self.compile_expr(expr, 0)?;
@@ -2057,9 +2123,11 @@ impl<'a> BytecodeCompiler<'a> {
                         self.bail("sel_base_interpreted");
                         return None;
                     }
-                    if let (Some(l), Some(r)) =
-                        (self.eval_const_bound(left), self.eval_const_bound(right))
-                    {
+                    let bounds = match elem_bounds {
+                        Some((l, r)) => (Some(l), Some(r)),
+                        None => (self.eval_const_bound(left), self.eval_const_bound(right)),
+                    };
+                    if let (Some(l), Some(r)) = bounds {
                         // §7.4.1: on a packed MULTI-D base (`logic [1:0][63:0]`
                         // or a packed array of a struct typedef), a constant
                         // range selects ELEMENTS — `pv[1:0]` is BOTH 64-bit
@@ -2184,10 +2252,33 @@ impl<'a> BytecodeCompiler<'a> {
                         self.bail("range_sel_base_maps");
                         return None;
                     }
+                    // §7.4.1, §11.6.1: on an element of an unpacked array of
+                    // `[0:N]` vectors the width and a constant base are taken
+                    // at their own width and sign, and a run-time base maps
+                    // through `emit_label_slot` when its slot is exact
+                    // (`elem_slot_exact`); the rest keeps the interpreter.
+                    let elem_dim = self.mapped_array_elem(expr);
+                    let elem_width = match elem_dim {
+                        Some(d) => {
+                            let base_ok = match self.fold_self_index(left) {
+                                Some(_) => self.elem_label(left).is_some(),
+                                None => self.elem_slot_exact(d, left, true),
+                            };
+                            let w = self.elem_label(right).and_then(|w| u32::try_from(w).ok());
+                            match w.filter(|&w| w > 0 && base_ok) {
+                                Some(w) => Some(w),
+                                None => {
+                                    self.bail("range_sel_base_maps");
+                                    return None;
+                                }
+                            }
+                        }
+                        None => None,
+                    };
                     // `sig[idx +: W]` / `sig[idx -: W]` — W must be constant.
                     // Emit idx register, then compute hi/lo via Add/Sub with a
                     // const (W-1), and reuse existing RangeSelect insn.
-                    let width = match self.eval_const_self(right) {
+                    let width = match elem_width.or_else(|| self.eval_const_self(right)) {
                         Some(w) if w > 0 => w,
                         _ => {
                             self.bail("RangeSelect_width_nonconst");
@@ -2218,7 +2309,11 @@ impl<'a> BytecodeCompiler<'a> {
                     // A constant base index (genvar-unrolled `x[n*W +: W]`)
                     // gives static bounds: select the range directly instead
                     // of computing `idx*W + W-1` in registers on every eval.
-                    if let Some(c) = self.fold_select_i64(left) {
+                    let const_base = match elem_dim {
+                        Some(_) => self.elem_label(left),
+                        None => self.fold_select_i64(left),
+                    };
+                    if let Some(c) = const_base {
                         let (l, r) = if *kind == RangeKind::IndexedUp {
                             (c + width as i64 - 1, c)
                         } else {
@@ -2264,7 +2359,10 @@ impl<'a> BytecodeCompiler<'a> {
                         }
                     }
                     let idx = self.compile_expr(left, 0)?;
-                    let idx = self.widen_part_select_base(left, idx);
+                    let idx = match elem_dim {
+                        Some(d) => self.emit_label_slot(d, left, idx),
+                        None => self.widen_part_select_base(left, idx),
+                    };
                     // §7.4.6/§11.5.1: the base index is a DECLARED index, but
                     // `RangeSelect` takes physical bit offsets — rebase it for a
                     // non-zero-based vector exactly as the plain bit select
@@ -2273,6 +2371,7 @@ impl<'a> BytecodeCompiler<'a> {
                     // `w[3 -: 2]` ran off the top of the signal and returned x.
                     let sel_dim = elem.map(|(d, _)| d).or_else(|| self.sel_base_dim(expr));
                     let idx = match sel_dim {
+                        Some(_) if elem_dim.is_some() => idx,
                         Some(d) => self.emit_packed_slot_index(Some(d), idx),
                         None => idx,
                     };
@@ -2730,45 +2829,52 @@ impl<'a> BytecodeCompiler<'a> {
                     None
                 }
                 "$bits" => {
-                    let w: Option<u32> = args.first().and_then(|a| match &a.kind {
-                        ExprKind::Ident(h)
-                            if h.root.is_none()
-                                && h.path.len() == 1
-                                && h.path[0].selects.is_empty() =>
-                        {
-                            let nm = &h.path[0].name.name;
-                            // §8.5, §20.6.2: in a method a bare name of the
-                            // class's own members is that property, not a
-                            // design variable of the same name; its size is
-                            // read at run time.
-                            if self.method_mode
-                                && (self.bare_member_names.contains(nm.as_str())
-                                    || self.class_shadow_names.contains(nm.as_str()))
-                            {
-                                return None;
-                            }
-                            // §20.6.2: an associative array or a collection
-                            // of collections (or a property a method names
-                            // like one) is sized by its current contents at
-                            // run time.
-                            if self.assoc_arrays.is_some_and(|a| a.contains_key(nm))
-                                || self.coll_shapes.is_some_and(|c| c.contains_key(nm))
-                            {
-                                return None;
-                            }
-                            self.cast_widths
-                                .and_then(|m| m.get(nm).map(|&(w, _)| w))
-                                .or_else(|| {
-                                    // §20.6.2, §11.4.14.1: a class handle is
-                                    // sized by its object at run time, not
-                                    // by the handle's storage.
-                                    if self.decl_names_class(nm) {
-                                        return None;
-                                    }
-                                    self.lookup_signal_id(h).map(|id| self.signal_widths[id])
-                                })
+                    let w: Option<u32> = args.first().and_then(|a| {
+                        // §20.6.2, §23.6: a hierarchical name is sized by the
+                        // declaration it names, as a local name is.
+                        if let Some(nm) = self.hier_query_name(a) {
+                            return self.declared_bits(&nm);
                         }
-                        _ => None,
+                        match &a.kind {
+                            ExprKind::Ident(h)
+                                if h.root.is_none()
+                                    && h.path.len() == 1
+                                    && h.path[0].selects.is_empty() =>
+                            {
+                                let nm = &h.path[0].name.name;
+                                // §8.5, §20.6.2: in a method a bare name of the
+                                // class's own members is that property, not a
+                                // design variable of the same name; its size is
+                                // read at run time.
+                                if self.method_mode
+                                    && (self.bare_member_names.contains(nm.as_str())
+                                        || self.class_shadow_names.contains(nm.as_str()))
+                                {
+                                    return None;
+                                }
+                                // §20.6.2: an associative array or a collection
+                                // of collections (or a property a method names
+                                // like one) is sized by its current contents at
+                                // run time.
+                                if self.assoc_arrays.is_some_and(|a| a.contains_key(nm))
+                                    || self.coll_shapes.is_some_and(|c| c.contains_key(nm))
+                                {
+                                    return None;
+                                }
+                                self.cast_widths
+                                    .and_then(|m| m.get(nm).map(|&(w, _)| w))
+                                    .or_else(|| {
+                                        // §20.6.2, §11.4.14.1: a class handle is
+                                        // sized by its object at run time, not
+                                        // by the handle's storage.
+                                        if self.decl_names_class(nm) {
+                                            return None;
+                                        }
+                                        self.lookup_signal_id(h).map(|id| self.signal_widths[id])
+                                    })
+                            }
+                            _ => None,
+                        }
                     });
                     if let Some(w) = w.filter(|&w| w > 0) {
                         // §20.6.2: `$bits` returns an `integer` — signed,
@@ -3045,6 +3151,30 @@ impl<'a> BytecodeCompiler<'a> {
                         }
                     }
                 }
+                // §20.3: `$time`, `$stime` and `$realtime` read the clock in
+                // the time unit of the executing scope, which the runtime
+                // knows (the interpreter's own read); a read with arguments
+                // stays on the interpreter.
+                "$time" | "$stime" | "$realtime" if args.is_empty() => {
+                    let kind = match name.as_str() {
+                        "$time" => TimeReadKind::Time,
+                        "$stime" => TimeReadKind::STime,
+                        _ => TimeReadKind::RealTime,
+                    };
+                    let r = self.alloc_reg();
+                    self.emit(Insn::TimeRead(r, kind));
+                    Some(r)
+                }
+                // §20.8.2: a real math function with its full operand
+                // list; each operand compiles self-determined, as the
+                // interpreter evaluates it, and is read as a real at run
+                // time (`Value::to_f64`). Any other arity stays on the
+                // interpreter.
+                n if RealMathOp::from_name(n).is_some_and(|(_, k)| k == args.len())
+                    && let Some(r) = self.compile_real_math(n, args) =>
+                {
+                    Some(r)
+                }
                 other => {
                     let _ = other;
                     if std::env::var_os("XEZIM_PROBE_SYSCALL").is_some() {
@@ -3058,6 +3188,15 @@ impl<'a> BytecodeCompiler<'a> {
                 }
             } },
             ExprKind::MemberAccess(bx_member_access2) => {let (base, member) = (&bx_member_access2.expr, &bx_member_access2.member);
+                if bx_member_access2.scoped {
+                    if let Some(v) = self.class_scoped_enum(base, &member.name) {
+                        let dest = self.alloc_reg();
+                        self.emit(Insn::LoadConst(dest, Box::new(v)));
+                        return Some(dest);
+                    }
+                    self.bail("scoped_member_read");
+                    return None;
+                }
                 // §6.6.7/§7.2: a member of a pure function's unpacked-struct
                 // result (`res('{...}).V`, every struct nettype's resolved
                 // value) inlines over scalars.
@@ -3491,6 +3630,21 @@ impl<'a> BytecodeCompiler<'a> {
                 None
             }
             ExprKind::Call(bx_call1) => {let (func, args) = (&bx_call1.func, &bx_call1.args);
+                // §26.3: a package function keeps its declared return type
+                // and can inline. Only unresolved scoped calls need the
+                // interpreter's class lookup (§8.23).
+                let needs_scope_lookup = match &func.kind {
+                    ExprKind::MemberAccess(access) => access.scoped,
+                    ExprKind::Ident(h) if h.path.last().is_some_and(|s| s.scoped) => {
+                        !matches!(h.path.as_slice(), [pkg, callee]
+                            if self.package_callee_name(&pkg.name.name, &callee.name.name).is_some())
+                    }
+                    _ => false,
+                };
+                if needs_scope_lookup {
+                    self.bail("scoped_call");
+                    return None;
+                }
                 if let Some(reg) = self.compile_module_queue_pop(func, args) {
                     return Some(reg);
                 }
@@ -4355,6 +4509,12 @@ impl<'a> BytecodeCompiler<'a> {
             });
         }
 
+        // §20.7, §23.6: a hierarchical name queries the variable it names.
+        // Its dimensions are its declaration's, so the query folds as a
+        // local name's does.
+        if let Some(resolved) = self.hier_query_name(arg) {
+            return self.fold_declared_array_query(name, &resolved, is_dim_count, dim);
+        }
         let ExprKind::Ident(h) = &arg.kind else {
             return None;
         };
@@ -4413,18 +4573,7 @@ impl<'a> BytecodeCompiler<'a> {
         }
         let resolved_nm: std::borrow::Cow<'_, str> = if let Some(sc) = &self.scope_hint {
             let scoped = cat_dot(sc, nm);
-            if self.arrays.contains_key(&scoped)
-                || self.arrays_2d.is_some_and(|m| m.contains_key(&scoped))
-                || self.arrays_nd.is_some_and(|m| m.contains_key(&scoped))
-                || self.var_decl_types.is_some_and(|m| m.get(&scoped).is_some())
-                || self.signal_name_to_id.contains_key(&scoped)
-                || self.params.is_some_and(|p| p.contains_key(&scoped))
-                || self.dynamic_arrays.is_some_and(|d| d.contains(&scoped))
-                || self.queue_vars.is_some_and(|q| q.contains(&scoped))
-                || self.assoc_arrays.is_some_and(|a| a.contains_key(&scoped))
-                || self.string_signals.is_some_and(|s| s.contains(&scoped))
-                || self.coll_shapes.is_some_and(|c| c.contains_key(&scoped))
-            {
+            if self.names_declared(&scoped) {
                 std::borrow::Cow::Owned(scoped)
             } else {
                 std::borrow::Cow::Borrowed(nm)
@@ -4432,7 +4581,191 @@ impl<'a> BytecodeCompiler<'a> {
         } else {
             std::borrow::Cow::Borrowed(nm)
         };
-        let nm: &str = &resolved_nm;
+        self.fold_declared_array_query(name, &resolved_nm, is_dim_count, dim)
+    }
+
+    /// §20.7, §20.6.2, §23.6: the declared variable a hierarchical operand
+    /// of an array query or `$bits` names (`u.mem`, `top.u.mem`,
+    /// `gb[1].u.mem`). None for a single name, in a method, for a path that
+    /// starts at a variable (its target can be chosen at run time) and for
+    /// one that names no declared variable here; those are asked at run
+    /// time.
+    pub(super) fn hier_query_name(&self, e: &Expression) -> Option<String> {
+        if self.method_mode {
+            return None;
+        }
+        let (raw, first, rooted) = match &e.kind {
+            ExprKind::Ident(h) if h.path.len() > 1 => (
+                self.const_scope_path(h, false)?,
+                h.path[0].name.name.as_str(),
+                h.root.is_some(),
+            ),
+            ExprKind::MemberAccess(_) => self.member_scope_path(e)?,
+            _ => return None,
+        };
+        // A rooted path (`$root.`, or one the elaborator made absolute, as
+        // it does a path from a top in a design of several) starts at a top
+        // instance, which no variable shadows.
+        if !rooted && self.names_variable_prefix(first) {
+            return None;
+        }
+        self.declared_name_of(raw, rooted)
+    }
+
+    /// §20.6.2: `$bits` of the declared variable `nm` when its declaration
+    /// fixes it. A collection, string or class handle is sized at run time;
+    /// so is an unpacked array without a recorded width (its own signal row
+    /// is one element).
+    fn declared_bits(&self, nm: &str) -> Option<u32> {
+        if self.assoc_arrays.is_some_and(|a| a.contains_key(nm))
+            || self.coll_shapes.is_some_and(|c| c.contains_key(nm))
+            || self.dynamic_arrays.is_some_and(|d| d.contains(nm))
+            || self.queue_vars.is_some_and(|q| q.contains(nm))
+            || self.string_signals.is_some_and(|s| s.contains(nm))
+            || self.decl_names_class(nm)
+        {
+            return None;
+        }
+        if let Some(&(w, _)) = self.cast_widths.and_then(|m| m.get(nm)) {
+            return Some(w);
+        }
+        let is_array = self.arrays.contains_key(nm)
+            || self.arrays_2d.is_some_and(|m| m.contains_key(nm))
+            || self.arrays_nd.is_some_and(|m| m.contains_key(nm))
+            || self.multi_dim_arrays.is_some_and(|m| m.contains(nm));
+        let id = *self.signal_name_to_id.get(nm).filter(|_| !is_array)?;
+        let w = self.signal_widths[id];
+        // §6.16: a continuous assignment is compiled without the string
+        // registry, where a row of a string's storage width may be one.
+        (w != 1024 || self.string_signals.is_some()).then_some(w)
+    }
+
+    /// `e`, a scope path written as members of a selected scope
+    /// (`gb[1].u.mem`), spelled as its storage is named, with its first
+    /// segment and whether it is rooted. None unless every select is a
+    /// constant.
+    fn member_scope_path<'e>(&self, e: &'e Expression) -> Option<(String, &'e str, bool)> {
+        use std::fmt::Write;
+        match &e.kind {
+            ExprKind::Ident(h) => Some((
+                self.const_scope_path(h, true)?,
+                h.path[0].name.name.as_str(),
+                h.root.is_some(),
+            )),
+            ExprKind::Index { expr, index } => {
+                let (mut path, first, rooted) = self.member_scope_path(expr)?;
+                let v = self.fold_const(index).filter(|v| !v.is_real)?.to_i64()?;
+                write!(path, "[{v}]").ok()?;
+                Some((path, first, rooted))
+            }
+            ExprKind::MemberAccess(ma) => {
+                let (mut path, first, rooted) = self.member_scope_path(&ma.expr)?;
+                path.push('.');
+                path.push_str(&ma.member.name);
+                Some((path, first, rooted))
+            }
+            _ => None,
+        }
+    }
+
+    /// Does a path whose first segment is `first` start at a variable (a
+    /// local, a struct, a class handle or a virtual interface) rather than
+    /// at an instance or scope? Only a declared type marks one: an
+    /// instance's name has a signal row of its own.
+    fn names_variable_prefix(&self, first: &str) -> bool {
+        let declared = |k: &str| self.var_decl_types.is_some_and(|m| m.get(k).is_some());
+        self.names_local(first)
+            || self.local_const_vars.contains_key(first)
+            || declared(first)
+            || self
+                .scope_hint
+                .as_ref()
+                .is_some_and(|sc| declared(&cat_dot(sc, first)))
+    }
+
+    /// §23.6, §27.5: `h` spelled as its storage is named, a scope segment's
+    /// constant selects included (`gb[1].u.mem`). None when a select is not
+    /// a constant, or when the last segment is selected and `last_is_scope`
+    /// is false (the select names an element, not the array).
+    fn const_scope_path(&self, h: &HierarchicalIdentifier, last_is_scope: bool) -> Option<String> {
+        use std::fmt::Write;
+        if !last_is_scope && !h.path.last()?.selects.is_empty() {
+            return None;
+        }
+        let mut out = String::new();
+        for (i, seg) in h.path.iter().enumerate() {
+            if i > 0 {
+                out.push('.');
+            }
+            out.push_str(&seg.name.name);
+            for sel in &seg.selects {
+                let v = self.fold_const(sel).filter(|v| !v.is_real)?.to_i64()?;
+                write!(out, "[{v}]").ok()?;
+            }
+        }
+        Some(out)
+    }
+
+    /// Is `k` a variable, parameter or collection declared under that name?
+    fn names_declared(&self, k: &str) -> bool {
+        self.arrays.contains_key(k)
+            || self.arrays_2d.is_some_and(|m| m.contains_key(k))
+            || self.arrays_nd.is_some_and(|m| m.contains_key(k))
+            || self.var_decl_types.is_some_and(|m| m.get(k).is_some())
+            || self.signal_name_to_id.contains_key(k)
+            || self.params.is_some_and(|p| p.contains_key(k))
+            || self.dynamic_arrays.is_some_and(|d| d.contains(k))
+            || self.queue_vars.is_some_and(|q| q.contains(k))
+            || self.assoc_arrays.is_some_and(|a| a.contains_key(k))
+            || self.string_signals.is_some_and(|s| s.contains(k))
+            || self.coll_shapes.is_some_and(|c| c.contains_key(k))
+    }
+
+    /// §23.6: the declared name a hierarchical path `raw` stands for, tried
+    /// as an element access through it (`lookup_array_name`) or a signal
+    /// read (`lookup_signal_id`) tries: an interface's canonical name, the
+    /// name as written, under the scope (not for a `rooted` path, which is
+    /// absolute), then without the top module's name.
+    fn declared_name_of(&self, raw: String, rooted: bool) -> Option<String> {
+        let canonical = self.signal_name_to_id.canonical_interface_name(&raw);
+        if canonical != raw && self.names_declared(&canonical) {
+            return Some(canonical.into_owned());
+        }
+        if self.names_declared(&raw) {
+            return Some(raw);
+        }
+        if let Some(scope) = self.scope_hint.as_ref().filter(|_| !rooted) {
+            let qualified = cat_dot(scope, &raw);
+            if self.names_declared(&qualified) {
+                return Some(qualified);
+            }
+        }
+        let top = self.top_module_name.as_deref()?;
+        let stripped = raw.strip_prefix(top)?.strip_prefix('.')?;
+        self.names_declared(stripped).then(|| stripped.to_string())
+    }
+
+    /// `name` (an array query) of the declared variable `nm`, at dimension
+    /// `dim`, when its declaration fixes the answer; None when only run time
+    /// knows it (a dynamic array, queue, associative array, string or
+    /// parameter).
+    fn fold_declared_array_query(
+        &self,
+        name: &str,
+        nm: &str,
+        is_dim_count: bool,
+        dim: usize,
+    ) -> Option<Value> {
+        let signed_i64_32 = |v: i64| {
+            let mut out = Value::from_u64((v as u64) & 0xFFFF_FFFF, 32);
+            out.is_signed = true;
+            out
+        };
+        let signed_x32 = || {
+            let mut out = Value::new(32);
+            out.is_signed = true;
+            out
+        };
         if self.params.is_some_and(|p| p.contains_key(nm))
             || self.dynamic_arrays.is_some_and(|d| d.contains(nm))
             || self.queue_vars.is_some_and(|q| q.contains(nm))
@@ -4597,29 +4930,40 @@ impl<'a> BytecodeCompiler<'a> {
     }
 }
 
-/// §23.10: parameters as seen from inside the instance at `scope`: its own
-/// (`scope.W`) first, then the design's bare names.
+/// §23.10, §27.5: parameters as a declaration in `scope` sees them. A name
+/// is the innermost enclosing scope's (`u.g.W`, then `u.W` for a declaration
+/// in the generate block `u.g`), then the design's bare one.
 struct InstanceParams<'a> {
     scope: &'a str,
     base: &'a HashMap<String, Value>,
 }
 
 impl InstanceParams<'_> {
-    /// The instance's own rows, under their names inside the instance.
+    /// `scope` and the scopes around it, innermost first.
+    fn scopes(&self) -> impl Iterator<Item = &str> {
+        std::iter::successors(Some(self.scope), |s| {
+            s.rsplit_once('.').map(|(outer, _)| outer)
+        })
+    }
+
+    /// The enclosing scopes' own rows, innermost first, under their names
+    /// inside their scope.
     fn own_rows(&self) -> impl Iterator<Item = (&str, &Value)> {
-        self.base.iter().filter_map(|(k, v)| {
-            k.strip_prefix(self.scope)
-                .and_then(|r| r.strip_prefix('.'))
-                .filter(|r| !r.contains('.'))
-                .map(|r| (r, v))
+        self.scopes().flat_map(|scope| {
+            self.base.iter().filter_map(move |(k, v)| {
+                k.strip_prefix(scope)
+                    .and_then(|r| r.strip_prefix('.'))
+                    .filter(|r| !r.contains('.'))
+                    .map(|r| (r, v))
+            })
         })
     }
 }
 
 impl crate::compiler::elaborate::ParamLookup for InstanceParams<'_> {
     fn get(&self, key: &str) -> Option<&Value> {
-        self.base
-            .get(&format!("{}.{}", self.scope, key))
+        self.scopes()
+            .find_map(|scope| self.base.get(&cat_dot(scope, key)))
             .or_else(|| self.base.get(key))
     }
     fn keys(&self) -> HashSet<&str> {

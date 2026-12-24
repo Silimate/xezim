@@ -2110,6 +2110,7 @@ impl Simulator {
                                 span: body.span,
                             },
                             selects: Vec::new(),
+                            scoped: false,
                         }],
                         span: body.span,
                         cached_signal_id: crate::ast::cache::SignalCache::new(None),

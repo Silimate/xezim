@@ -1560,6 +1560,100 @@ impl Simulator {
         None
     }
 
+    /// §7.2.2, §7.8.6, §7.10.1, §10.9.2: a class collection element
+    /// takes its declared unpacked struct type and is stored member by member.
+    fn try_assign_class_collection_struct_value(&mut self, lhs: &Expression, rhs: &Expression) -> bool {
+        if self.no_class_objects()
+            || !matches!(lhs.kind, ExprKind::Index { .. })
+            || !Self::cond_expr_is_effect_free(lhs, false)
+            || !Self::cond_expr_is_effect_free(rhs, false)
+        {
+            return false;
+        }
+        let rhs = self.unpacked_pattern(Self::unparen(rhs));
+        if !matches!(
+            rhs.kind,
+            ExprKind::AssignmentPattern(_) | ExprKind::Ident(_) | ExprKind::MemberAccess(_)
+                | ExprKind::Index { .. }
+        ) {
+            return false;
+        }
+        let Some(target) = self.class_struct_element_path(lhs) else {
+            return false;
+        };
+        let Some((base, _)) = target.split_once('[') else {
+            return false;
+        };
+        let assoc_row = if self.is_associative_array(base) {
+            None
+        } else if let ExprKind::Index { expr: parent, .. } = &lhs.kind {
+            self.class_struct_element_path(parent)
+                .filter(|row| matches!(self.declared_dim(row), Some(Dim::Assoc(_))))
+        } else {
+            None
+        };
+        let queue_index = if self.is_queue_store(base) {
+            let Some(index) = target[base.len()..].strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']')).and_then(|s| s.parse::<i64>().ok())
+            else {
+                return false;
+            };
+            Some(index)
+        } else if self.is_associative_array(base) || assoc_row.is_some() {
+            None
+        } else {
+            return false;
+        };
+        let su = if let Some((dt, dims, nidx)) = self.struct_member_path_decl(&target) {
+            if dims.len() != nidx {
+                return false;
+            }
+            self.unpacked_struct_of(&dt)
+        } else {
+            let fully_indexed = self.coll_shape_at(&target).map_or_else(
+                || Self::select_count(&target[base.len()..]) == Some(1),
+                |(shape, depth)| shape.dims.len() == depth,
+            );
+            if !fully_indexed {
+                return false;
+            }
+            self.queue_elem_struct(base)
+        };
+        let Some(su) = su else {
+            return false;
+        };
+        let prepare_store = |sim: &mut Self| {
+            if let Some(index) = queue_index {
+                let index = Value::from_val_xz_words(&[index as u64], &[0], 64, true);
+                sim.prepare_sequence_write(base, &index).is_some()
+            } else {
+                assoc_row.as_deref().is_none_or(|row| sim.ensure_row(row))
+            }
+        };
+        if let ExprKind::AssignmentPattern(items) = &rhs.kind {
+            if !prepare_store(self) {
+                return true;
+            }
+            self.assign_pattern_into_struct(&target, &su, items);
+            return true;
+        }
+        let src = self
+            .class_prop_receiver(rhs)
+            .filter(|(h, prop)| self.class_prop_struct(*h, prop).is_some())
+            .map(|(h, prop)| Self::handle_member_key(h, &prop))
+            .or_else(|| self.flat_member_name(rhs));
+        if let Some(src) = src
+            && self.struct_storage_exists(&src, &su)
+        {
+            if !prepare_store(self) {
+                return true;
+            }
+            self.copy_unpacked_struct(&target, &src, &su);
+            return true;
+        }
+        false
+    }
+
     /// Borrowed view of [`Self::struct_copy_target`] for predicate callers
     /// that only need to inspect whether `dst` spreads member by member
     /// without cloning the struct type (§7.2, §11.4.11, #1765).
@@ -2238,6 +2332,14 @@ impl Simulator {
         lvalue: &Expression,
         rvalue: &Expression,
     ) {
+        // §8.25.1: `pkg::Class::static_coll` as a target — the whole
+        // collection, an element, or a field below it — is assigned
+        // through the same base shape the parameterized spelling
+        // strips to, so both name one store.
+        if let Some(canon) = self.pkg_class_static_canon(lvalue, true) {
+            self.exec_stmt_blocking_assign_body(stmt, &canon, rvalue);
+            return;
+        }
         // §23.6, §25.9: a virtual-interface variable named hierarchically
         // (`top.vif = a;`) is assigned as its bare name is.
         let hier_lvalue = match &lvalue.kind {
@@ -2311,6 +2413,55 @@ impl Simulator {
         // §7.6, §11.3.2: parentheses preserve an unpacked row operand.
         // Capture side-effecting selects before the copy and scalar probes.
         let rvalue = Self::unparen(rvalue);
+        // §10.9.2: `s = '{...}` to a module-scope unpacked struct of `real`
+        // members. Every item is evaluated first, in order, and then each
+        // member stored by id, so an item that reads `s` sees its old value.
+        if let ExprKind::AssignmentPattern(items) = &rvalue.kind
+            && let ExprKind::Ident(h) = &lvalue.kind
+            && let Some(targets) = self.struct_pattern_store_ids(h, items)
+        {
+            let vals: Vec<Value> = targets.iter().map(|&(_, e)| self.eval_expr(e)).collect();
+            let mut changed = false;
+            for (&(id, _), v) in targets.iter().zip(&vals) {
+                let resized = self.fit_value_to_signal(id, v);
+                if self.signal_table[id] != resized {
+                    self.mark_dirty_id(id);
+                    write_sig!(self, id, resized);
+                    self.table_modified = true;
+                    changed = true;
+                }
+            }
+            if changed && !self.condition_waiters.is_empty() {
+                self.check_condition_waiters_for_write(lvalue);
+            }
+            self.settle_after_proc_write();
+            return;
+        }
+        // §7.2: `s.m = expr` to a `real` member of a module-scope unpacked
+        // struct, with an ordinary right-hand side: evaluate it as the
+        // general path below does (`eval_assign_rhs` at the target's width,
+        // then a fill into a real target) and store by id. Calls, `new`,
+        // patterns and concatenations keep the general path, which treats
+        // them specially.
+        if let ExprKind::Ident(h) = &lvalue.kind
+            && h.path.len() == 2
+            && !matches!(
+                rvalue.kind,
+                ExprKind::Call { .. } | ExprKind::AssignmentPattern(_) | ExprKind::Concatenation(_)
+            )
+            && !matches!(&rvalue.kind, ExprKind::Ident(r) if r.path.len() == 1 && r.path[0].name.name == "new")
+            && let Some(id) = self.struct_member_store_id(h)
+            && self.signal_real[id]
+        {
+            let iw = self.infer_lhs_width(lvalue);
+            let val = self.eval_assign_rhs(lvalue, rvalue, if iw == 0 { 32 } else { iw });
+            let val = self.fill_into_real_target(lvalue, val);
+            if !self.finished {
+                self.store_member_by_id(id, lvalue, &val);
+            }
+            self.settle_after_proc_write();
+            return;
+        }
         let row_source = self.has_any_arrays_2d_or_nd()
             && self.is_fixed_row_select(rvalue);
         let frozen_rhs = if row_source && Self::is_effect_select_read(rvalue) {
@@ -2336,6 +2487,31 @@ impl Simulator {
             && Self::operand_chain_effect_free(rvalue)
             && self.copy_multi_dim_array(lvalue, rvalue)
         {
+            self.settle_after_proc_write();
+            return;
+        }
+        if !self.no_class_objects()
+            && has_pattern(rvalue)
+            && Self::cond_expr_is_effect_free(lvalue, false)
+            && let ExprKind::Index { expr: parent, index } = &lvalue.kind
+            && let Some(row) = self.class_struct_element_path(parent)
+            && let Some((shape, depth)) = self.coll_shape_at(&row)
+            && depth + 1 == shape.dims.len()
+            && matches!(shape.dims[depth], Dim::Assoc(_))
+            && let Some((root, _)) = row.split_once('[')
+            && let Some(ty) = self.class_member_coll_type(root).cloned()
+            && let Some(value) = self.eval_in_packed_type(rvalue, &ty)
+        {
+            if self.ensure_row(&row) {
+                if let Some(key) = self.eval_assoc_key(&row, index) {
+                    let fitted = self.fit_assoc_elem_val(&row, value);
+                    if self.assoc_set_scalar(&row, key, fitted) {
+                        self.touch_queue(&row);
+                    }
+                } else {
+                    self.warn_invalid_assoc_index(&row);
+                }
+            }
             self.settle_after_proc_write();
             return;
         }
@@ -2805,6 +2981,10 @@ impl Simulator {
         if matches!(rvalue.kind, ExprKind::Concatenation(_))
             && self.assign_unpacked_concat_elems(lvalue, rvalue)
         {
+            self.settle_after_proc_write();
+            return;
+        }
+        if self.try_assign_class_collection_struct_value(lvalue, rvalue) {
             self.settle_after_proc_write();
             return;
         }
@@ -4019,6 +4199,11 @@ impl Simulator {
         // scoped store.
         if let ExprKind::Index { expr: base, .. } = &lvalue.kind {
             if let Some(an) = self.expr_assoc_name(base) {
+                // §7.6: a row of a multi-dimensional property is an array.
+                if self.has_array_nd(&an) && self.copy_multi_dim_array(lvalue, rvalue) {
+                    self.settle_after_proc_write();
+                    return;
+                }
                 // §11.6.1: the element's declared width is the context of
                 // the right-hand side (`aa[k] = (1 << 70) - 1`).
                 let v = match self.assoc_store_ctx_width(&an) {
@@ -4102,6 +4287,16 @@ impl Simulator {
                 if dst_is_assoc && self.is_associative_array(&src) {
                     self.copy_assoc_entries(&dst, &src);
                     self.touch_queue(&dst);
+                    self.settle_after_proc_write();
+                    return;
+                }
+                // §7.6: fixed arrays pair their elements from the left
+                // bounds, whatever their index ranges.
+                if !dst_is_assoc
+                    && !self.has_dynamic_array(&dst)
+                    && !self.has_dynamic_array(&src)
+                    && self.copy_multi_dim_array(lvalue, rvalue)
+                {
                     self.settle_after_proc_write();
                     return;
                 }
@@ -4202,7 +4397,14 @@ impl Simulator {
             }
             let (lbase, lrev) = unwrap_nd(lvalue);
             let (rbase, rrev) = unwrap_nd(rvalue);
-            if let (ExprKind::Ident(lh), ExprKind::Ident(rh)) = (&lbase.kind, &rbase.kind) {
+            // §23.9: a class property (`h.n`, a bare `n` in a method) is not
+            // the module array of the same name; the copy below takes it.
+            if let (ExprKind::Ident(lh), ExprKind::Ident(rh)) = (&lbase.kind, &rbase.kind)
+                && (self.no_class_objects()
+                    || !self.module.arrays_nd.is_empty()
+                        && self.expr_assoc_name(lbase).is_none()
+                        && self.expr_assoc_name(rbase).is_none())
+            {
                 let lname = self.resolve_hier_name(lh);
                 let rname = self.resolve_hier_name(rh);
                 let lshape = self.array_nd_opt(&*lname).map(|(s, w)| (s.to_vec(), w));

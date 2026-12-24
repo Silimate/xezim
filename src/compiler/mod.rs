@@ -13,6 +13,8 @@ mod fb_scan;
 pub mod fst_sink;
 mod interrupt;
 pub mod jit;
+#[cfg(feature = "jit")]
+pub(crate) mod jit_real;
 pub(crate) mod packed_assignment_pattern_plan;
 pub mod prof_sampler;
 pub(crate) mod scoped_arrays;
@@ -24,7 +26,7 @@ pub mod ts_jit;
 
 pub use arena::{Arena, ArenaGuard, ArenaVec};
 pub use dispatch::{DispatchTable, NUM_OPCODES, Opcode, get_dispatch_table};
-pub use interrupt::interrupted_exit_status;
+pub use interrupt::{interrupted_exit_status, set_signal_waiter};
 pub use simulator::Simulator;
 pub use xezim_core::Value;
 pub use xezim_core::elaborate;

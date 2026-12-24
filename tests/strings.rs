@@ -216,6 +216,9 @@ mod vpi_deferred_rw_writes;
 #[path = "strings/class_collection_row_format.rs"]
 mod class_collection_row_format;
 
+#[path = "strings/vpi_force_readers.rs"]
+mod vpi_force_readers;
+
 #[path = "strings/vpi_shortreal_force.rs"]
 mod vpi_shortreal_force;
 
@@ -246,6 +249,9 @@ mod display_null_argument;
 mod percent_p_string_property;
 #[path = "strings/vpi_put_batch.rs"]
 mod vpi_put_batch;
+
+#[path = "strings/ch6_strings.rs"]
+mod ch6_strings;
 #[path = "strings/vpi_seed_option.rs"]
 mod vpi_seed_option;
 #[path = "strings/vpi_sva_start_writes.rs"]

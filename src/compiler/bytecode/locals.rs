@@ -11,6 +11,31 @@ impl<'a> BytecodeCompiler<'a> {
         dt: &crate::ast::types::DataType,
         scope: Option<&str>,
     ) -> Option<LocalKind> {
+        self.int_kind_of(dt, scope, false)
+    }
+
+    /// §6.8, §13.4: the kind of an inlined subroutine's scalar formal, local
+    /// or result: `local_kind_of`, and also for one packed range other than
+    /// `[N-1:0]` (`logic signed [-2:5] z`), which gives the width and sign.
+    /// The inliner admits no select of such a variable
+    /// (`selects_offset_range_var`); without its kind a signed one was read
+    /// unsigned, so `return z` into `logic [15:0]` gave `16'h00fe` for
+    /// `8'hfe`.
+    pub(super) fn inlined_local_kind_of(
+        &mut self,
+        dt: &crate::ast::types::DataType,
+        scope: Option<&str>,
+    ) -> Option<LocalKind> {
+        self.int_kind_of(dt, scope, true)
+    }
+
+    /// `local_kind_of`; `any_range` takes one packed range with any bounds.
+    fn int_kind_of(
+        &mut self,
+        dt: &crate::ast::types::DataType,
+        scope: Option<&str>,
+        any_range: bool,
+    ) -> Option<LocalKind> {
         use crate::ast::types::{
             DataType as D, IntegerAtomType as A, PackedDimension as P, Signing as Sg,
             SimpleType as St,
@@ -79,6 +104,7 @@ impl<'a> BytecodeCompiler<'a> {
                 // of a frame value from bit 0, with no declared range.
                 match dimensions.as_slice() {
                     [] => {}
+                    [P::Range { .. }] if any_range => {}
                     [P::Range { right, .. }] => {
                         let right = right.clone();
                         if self.fold_const(&right)?.to_u64()? != 0 {
@@ -107,9 +133,17 @@ impl<'a> BytecodeCompiler<'a> {
     /// otherwise inherit from its source (`int s; s = u;` with an unsigned
     /// `u` left `s < 0` false).
     pub(super) fn emit_local_fit(&mut self, reg: RegId) {
+        let kind = self.local_kinds.get(&reg).copied();
+        // §6.11.1, §7.2.1: a 2-state packed array or struct, which
+        // `local_kinds` leaves untyped, drops x and z on every store, as a
+        // typed 2-state local does: `bt_t b; b = t;` with an x in `t`.
+        if kind.is_none() && self.two_state_packed_locals.contains(&reg) {
+            self.emit(Insn::DropXz(reg));
+            return;
+        }
         if let Some(LocalKind::Int {
             signed, two_state, ..
-        }) = self.local_kinds.get(&reg).copied()
+        }) = kind
         {
             // §6.11.1: a 2-state local drops X/Z — unless the value just
             // stored provably has none (see `stored_value_two_state`).

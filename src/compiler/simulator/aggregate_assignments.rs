@@ -30,10 +30,15 @@ impl Simulator {
         let Some(scoped) = self.expr_assoc_name(&base_expr) else {
             return false;
         };
-        let row: Vec<i64> = row_selects
+        let indices: Vec<Option<i64>> = row_selects
             .iter()
-            .map(|e| self.eval_expr(e).to_i64().unwrap_or(0))
+            .map(|e| self.eval_expr(e).to_index())
             .collect();
+        // §8.9: a static array has one store in its class.
+        if self.is_static_class_array(&scoped) {
+            return self.assign_static_class_array_pattern(&scoped, &indices, items);
+        }
+        let row: Vec<i64> = indices.iter().map(|i| i.unwrap_or(0)).collect();
         let Some((handle_text, member)) = scoped.split_once('#') else {
             return false;
         };
@@ -92,9 +97,14 @@ impl Simulator {
         if descending.len() != dimensions.len() {
             descending.clear();
         }
+        let data_type = self.array_store_elem_type(&scoped, data_type);
         if !row.is_empty() {
             if row.len() >= dimensions.len() {
                 return false;
+            }
+            // §7.4.6: a write through an x or z index is ignored.
+            if indices.contains(&None) {
+                return true;
             }
             let mut target = scoped.clone();
             for i in &row {
@@ -110,6 +120,49 @@ impl Simulator {
             return true;
         }
         self.assign_pattern_array(&scoped, &dimensions, &data_type, items, &descending);
+        true
+    }
+
+    /// §8.9, §10.9.1: spread a pattern over the static class array stored at
+    /// `key`, or over the row of it that the indices `row` select (§7.4.5).
+    fn assign_static_class_array_pattern(
+        &mut self,
+        key: &str,
+        row: &[Option<i64>],
+        items: &[AssignmentPatternItem],
+    ) -> bool {
+        let Some(declared) = self.static_class_array_dims(key) else {
+            return false;
+        };
+        let Some(dt) = self.static_class_array_elem_type(key) else {
+            return false;
+        };
+        if row.len() > declared.len() {
+            return false;
+        }
+        let member_wise = self.unpacked_struct_of(&dt);
+        if row.len() == declared.len() && member_wise.is_none() {
+            return false;
+        }
+        let mut base = key.to_string();
+        for (index, &(l, r)) in row.iter().zip(&declared) {
+            // §7.4.6: a write through an invalid index is ignored.
+            let Some(i) = index.filter(|i| (l.min(r)..=l.max(r)).contains(i)) else {
+                return true;
+            };
+            base = Self::name_with_index(&base, i);
+        }
+        let declared = &declared[row.len()..];
+        if let (true, Some(su)) = (declared.is_empty(), &member_wise) {
+            self.assign_pattern_into_struct(&base, su, items);
+            return true;
+        }
+        let bounds: Vec<_> = declared
+            .iter()
+            .map(|&(l, r)| (l.min(r), l.max(r)))
+            .collect();
+        let descending: Vec<bool> = declared.iter().map(|&(l, r)| l > r).collect();
+        self.assign_pattern_array(&base, &bounds, &dt, items, &descending);
         true
     }
 
@@ -132,13 +185,19 @@ impl Simulator {
         let Some(name) = self.expr_assoc_name(&base) else {
             return false;
         };
-        if Self::class_storage_owner(&name).is_none() {
+        let is_static = self.is_static_class_array(&name);
+        if Self::class_storage_owner(&name).is_none() && !is_static {
             return false;
         }
         let Some((outer, inner, width)) = self.array_2d_opt(&name) else {
             return false;
         };
-        let Some(dt) = self.class_member_coll_type(&name).cloned() else {
+        let dt = if is_static {
+            self.static_class_array_elem_type(&name)
+        } else {
+            self.class_member_coll_type(&name).cloned()
+        };
+        let Some(dt) = dt else {
             return false;
         };
         if self.unpacked_struct_of(&dt).is_some() {
@@ -308,13 +367,85 @@ impl Simulator {
             && hi.path.len() == 2
             && hi.path.iter().all(|s| s.selects.is_empty())
             && self.module.classes.contains_key(&hi.path[0].name.name)
+            && (hi.path[1].scoped
+                || !self.enclosing_class_property_shadows(&hi.path[0].name.name))
         {
             let (cls, member) = (&hi.path[0].name.name, &hi.path[1].name.name);
-            return match self.class_scoped_static_coll(cls, member) {
-                Some(key) => self.assign_static_collection_pattern(cls, member, &key, items),
+            let key = self
+                .class_scoped_static_coll(cls, member)
+                .or_else(|| self.static_fixed_key_in(cls, member));
+            return match key {
+                Some(key) => {
+                    self.ensure_bare_class_scope_statics(&cls.to_string());
+                    self.assign_static_collection_pattern(cls, member, &key, items)
+                }
                 None => false,
             };
         }
+        // The same reference unflattened, as a module function/task or a
+        // class method carries it: `MemberAccess(Ident(["p1::lib"]), q)`
+        // for a colliding package class (§26.3, §8.25.1 — inside the
+        // class's own method it names the current specialization), or
+        // `MemberAccess(Ident(["Cls"]), q)` generally. Without this the
+        // pattern fell through to an object-handle lookup of the class
+        // name and was silently dropped. A local/signal shadowing a
+        // plain class name keeps the object path below.
+        if let ExprKind::MemberAccess(access) = &lvalue.kind
+            && let crate::ast::expr::MemberAccessData { expr: base, member, scoped } = &**access
+            && let ExprKind::Ident(b) = &base.kind
+            && b.path.len() == 1
+            && b.path[0].selects.is_empty()
+            && self.module.classes.contains_key(&b.path[0].name.name)
+            && (self.is_mangled_pkg_class(&b.path[0].name.name)
+                || *scoped
+                || (!self.enclosing_class_property_shadows(&b.path[0].name.name)
+                    && !self.signal_name_to_id.contains_key(&b.path[0].name.name)
+                    && !self
+                        .local_stack
+                        .last()
+                        .is_some_and(|m| m.contains_key(&b.path[0].name.name))))
+            && let Some(key) = self
+                .class_scoped_static_coll(&b.path[0].name.name.clone(), &member.name.clone())
+                .or_else(|| self.static_fixed_key_in(&b.path[0].name.name, &member.name))
+        {
+            let (cls, member) = (b.path[0].name.name.clone(), member.name.clone());
+            self.ensure_bare_class_scope_statics(&cls);
+            return self.assign_static_collection_pattern(&cls, &member, &key, items);
+        }
+        // §8.25.1: `pkg::Cls::q = '{...}` — the package-qualified class
+        // scope, in flattened Ident or canonical MemberAccess form.
+        let pkg_scope = match &lvalue.kind {
+            ExprKind::Ident(hi)
+                if hi.path.len() == 3 && hi.path.iter().all(|s| s.selects.is_empty()) =>
+            {
+                Some((
+                    hi.path[0].name.name.clone(),
+                    hi.path[1].name.name.clone(),
+                    hi.path[2].name.name.clone(),
+                ))
+            }
+            ExprKind::MemberAccess(outer) => match &outer.expr.kind {
+                ExprKind::MemberAccess(inner) => match &inner.expr.kind {
+                    ExprKind::Ident(h) if h.path.len() == 1 && h.path[0].selects.is_empty() => {
+                        Some((
+                            h.path[0].name.name.clone(),
+                            inner.member.name.clone(),
+                            outer.member.name.clone(),
+                        ))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some((pkg, cls, member)) = pkg_scope
+            && let Some(owner) = self.pkg_class_static_owner(&pkg, &cls, &member)
+            && let Some(key) = self.pkg_class_static_coll_key(&pkg, &cls, &member)
+        {
+            return self.assign_static_collection_pattern(&owner, &member, &key, items);
+        }
+        // The lvalue is either `obj.q`/`this.q` (MemberAccess) or a two-
         // The lvalue is either `obj.q`/`this.q` (MemberAccess) or a two-
         // segment `c.q` (flattened Ident). Resolve the object handle + member
         // from both forms.
@@ -477,7 +608,87 @@ impl Simulator {
             cur = cd.extends.as_deref();
         }
         let Some((is_assoc, w)) = decl else {
-            return false;
+            // §8.9/§10.9: a fixed-size static array is not in
+            // `static_collections`; its pattern writes the elements of
+            // the shared store at `key` in declaration index order
+            // (left bound first, §7.4.2) instead of falling through to
+            // the object-handle path and being silently dropped.
+            let mut cur = Some(class);
+            let mut fixed = None;
+            while let Some(cn) = cur {
+                let Some(cd) = self.module.classes.get(cn) else {
+                    break;
+                };
+                if let Some(&(_, lo, hi, w)) =
+                    cd.static_fixed_arrays.iter().find(|(n, ..)| n == member)
+                {
+                    let first = cd
+                        .array_prop_decl_dims
+                        .get(member)
+                        .and_then(|d| d.first().copied())
+                        .map(|(l, _)| l)
+                        .unwrap_or(lo);
+                    fixed = Some((first, lo, hi, w));
+                    break;
+                }
+                cur = cd.extends.as_deref();
+            }
+            let Some((first, lo, hi, w)) = fixed else {
+                return false;
+            };
+            let exprs = self.pattern_ordered(items);
+            let elem_dt = self.class_member_coll_type(key).cloned();
+            let struct_elem = elem_dt.as_ref().filter(|dt| {
+                matches!(
+                    self.resolve_dt_ref(dt),
+                    DataType::Struct(su) if Self::spreads_member_wise(su)
+                )
+            });
+            let step: i64 = if first == hi && hi != lo { -1 } else { 1 };
+            // §10.9: keyed items name their index; `default:` fills every
+            // element no other item names. (Positional+keyed mixes are
+            // parse-rejected, so the three forms never compete.)
+            let mut writes: Vec<(i64, &Expression)> = Vec::new();
+            let mut default_expr: Option<&Expression> = None;
+            for item in items {
+                match item {
+                    AssignmentPatternItem::Keyed(k, e) => {
+                        if let Some(idx) = self.eval_expr(k).to_i64() {
+                            writes.push((idx, e));
+                        }
+                    }
+                    AssignmentPatternItem::Default(e) => default_expr = Some(e),
+                    _ => {}
+                }
+            }
+            if let Some(e) = default_expr {
+                let named: Vec<i64> = writes.iter().map(|(i, _)| *i).collect();
+                let mut idx = lo;
+                while idx <= hi {
+                    if !named.contains(&idx) {
+                        writes.push((idx, e));
+                    }
+                    idx += 1;
+                }
+            }
+            for (i, e) in exprs.iter().enumerate() {
+                writes.push((first + step * i as i64, e));
+            }
+            for (idx, e) in writes {
+                if idx < lo || idx > hi {
+                    continue;
+                }
+                let elem = format!("{}[{}]", key, idx);
+                if self.assoc_row_item(&elem, None, e) {
+                    continue;
+                }
+                if let Some(dt) = struct_elem {
+                    self.assign_pattern_or_leaf(&elem, dt, e);
+                } else {
+                    self.pattern_leaf_at_elem_width(&elem, e, w);
+                }
+            }
+            return true;
         };
         if is_assoc {
             self.assign_class_assoc_pattern(key, w, items);
@@ -2134,6 +2345,9 @@ impl Simulator {
         items: &[AssignmentPatternItem],
     ) {
         self.assign_pattern_into_struct_with_types(base, su, items, &[]);
+        if Self::spreads_member_wise(su) {
+            self.mark_assoc_struct_entry(base);
+        }
     }
 
     fn assign_pattern_into_struct_with_types<'a>(
@@ -3872,6 +4086,23 @@ impl Simulator {
         src: &str,
         su: &crate::ast::types::StructUnionType,
     ) {
+        self.copy_unpacked_struct_leaves(dst, src, su);
+        if Self::spreads_member_wise(su) {
+            self.mark_assoc_struct_entry(dst);
+        }
+    }
+
+    /// Copies each member of the unpacked struct `src`, of type `su`, to the
+    /// same member of `dst`: a nested struct member by member, a fixed array
+    /// element by element, a queue, dynamic or associative array with its
+    /// size and entries (§7.2.1, §7.9.9). It records no array entry for
+    /// `dst`; `copy_unpacked_struct` does that once, for the whole struct.
+    fn copy_unpacked_struct_leaves(
+        &mut self,
+        dst: &str,
+        src: &str,
+        su: &crate::ast::types::StructUnionType,
+    ) {
         for m in &su.members {
             for md in &m.declarators {
                 let dims = self.member_dims(&m.data_type, &md.dimensions);
@@ -3880,7 +4111,7 @@ impl Simulator {
                 if dims.is_empty() {
                     if let DataType::Struct(inner) = self.resolve_dt(&m.data_type) {
                         if Self::spreads_member_wise(&inner) {
-                            self.copy_unpacked_struct(&d, &sname, &inner);
+                            self.copy_unpacked_struct_leaves(&d, &sname, &inner);
                             continue;
                         }
                     }
@@ -3948,7 +4179,7 @@ impl Simulator {
                         let sfx = Self::index_suffix(&t);
                         let (di, si) = (format!("{}{}", d, sfx), format!("{}{}", sname, sfx));
                         if let Some(inner) = &elem_su {
-                            self.copy_unpacked_struct(&di, &si, inner);
+                            self.copy_unpacked_struct_leaves(&di, &si, inner);
                         } else if let Some(v) = self.struct_leaf_value(&si) {
                             let is_str = matches!(
                                 self.resolve_dt_ref(&m.data_type),
@@ -7204,7 +7435,7 @@ impl Simulator {
                         dimensions,
                         &flat_params,
                     );
-                    return Self::fold_packed_dims_with_params(&expanded, &flat_params);
+                    return Self::fold_packed_dims_with_params(&expanded, &env);
                 }
                 if depth < 16
                     && let Some(sib_dt) = self.resolve_spec_class_member_dt(
@@ -7220,10 +7451,10 @@ impl Simulator {
                         dimensions,
                         &flat_params,
                     );
-                    return Self::fold_packed_dims_with_params(&expanded, &flat_params);
+                    return Self::fold_packed_dims_with_params(&expanded, &env);
                 }
                 let _ = (root_cls, orig_cls, root_canon_sig);
-                Self::fold_packed_dims_with_params(target, &flat_params)
+                Self::fold_packed_dims_with_params(target, &env)
             }
             DataType::Struct(su) => {
                 let mut out = su.clone();
@@ -7242,7 +7473,7 @@ impl Simulator {
                     );
                 }
                 let wrapped = DataType::Struct(out);
-                Self::fold_packed_dims_with_params(&wrapped, &flat_params)
+                Self::fold_packed_dims_with_params(&wrapped, &env)
             }
             DataType::Enum(et) => {
                 let mut out = et.clone();
@@ -7261,10 +7492,47 @@ impl Simulator {
                     )));
                 }
                 let wrapped = DataType::Enum(out);
-                Self::fold_packed_dims_with_params(&wrapped, &flat_params)
+                Self::fold_packed_dims_with_params(&wrapped, &env)
             }
-            _ => Self::fold_packed_dims_with_params(target, &flat_params),
+            _ => Self::fold_packed_dims_with_params(target, &env),
         }
+    }
+
+    /// §6.18, §8.25: the packed type that the bare name in `o_t'(v)` has in a
+    /// class that declares or inherits it, with its ranges folded for the
+    /// active specialization. The design-wide table holds that typedef by its
+    /// leaf name, with the class's parameters unbound. `None` for any other
+    /// name.
+    pub(super) fn class_typedef_cast_type(&mut self, target: &Expression) -> Option<DataType> {
+        let class = self.class_context_stack.last()?.as_deref()?;
+        let ExprKind::Ident(h) = &Self::unparen(target).kind else {
+            return None;
+        };
+        if h.root.is_some() || h.path.len() != 1 || !h.path[0].selects.is_empty() {
+            return None;
+        }
+        let name = h.path[0].name.name.as_str();
+        // A typedef of the method itself hides the class's.
+        if self.local_typedef_type_of_ref(name) == Some(name) {
+            return None;
+        }
+        let (owner, dt) = self.class_typedef_target_chain(class, name)?;
+        let packed = match dt {
+            DataType::IntegerVector { dimensions, .. } => !dimensions.is_empty(),
+            DataType::Struct(su) => su.packed,
+            DataType::Enum(_) => true,
+            _ => false,
+        };
+        if !packed || Self::typedef_dims_via_tables(&self.module, class, name).is_some() {
+            return None;
+        }
+        let (owner, dt) = (owner.to_string(), dt.clone());
+        let top = self.class_param_overlay(&owner);
+        let env = super::elaborate::ParamEnv::Overlay {
+            base: &self.module.parameters,
+            top: &top,
+        };
+        Some(Self::fold_packed_dims_with_params(&dt, &env))
     }
 
     pub(super) fn try_eval_specialized_named_cast(
@@ -7274,22 +7542,24 @@ impl Simulator {
         val_expr: &Expression,
         ctx_width: u32,
     ) -> Option<Value> {
-        let dt = self.resolve_specialized_class_typedef_expr(type_expr)?;
+        let dt = self
+            .class_typedef_cast_type(type_expr)
+            .or_else(|| self.resolve_specialized_class_typedef_expr(type_expr))?;
         let type_lit = Expression::new(ExprKind::TypeLiteral(Box::new(dt)), type_expr.span);
         let args = vec![type_lit, val_expr.clone()];
         let name = String::from("$__xz_type_cast");
         Some(self.eval_expr_system_call(call_expr, ctx_width, &name, &args))
     }
 
-    fn fold_packed_dims_with_params(
+    pub(super) fn fold_packed_dims_with_params(
         dt: &DataType,
-        params: &HashMap<String, Value>,
+        params: &super::elaborate::ParamEnv,
     ) -> DataType {
         let fold_dims = |dims: &[crate::ast::types::PackedDimension]| {
             dims.iter()
                 .map(|d| match d {
                     crate::ast::types::PackedDimension::Range { left, right, span } => {
-                        let l = super::elaborate::const_eval_i64_with_params(left, Some(params))
+                        let l = super::elaborate::const_eval_i64_with_params_env(left, Some(params))
                             .map(|v| {
                                 Box::new(Expression::new(
                                     ExprKind::Number(Box::new(crate::ast::expr::NumberLiteral::Integer {
@@ -7303,7 +7573,7 @@ impl Simulator {
                                 ))
                             })
                             .unwrap_or_else(|| left.clone());
-                        let r = super::elaborate::const_eval_i64_with_params(right, Some(params))
+                        let r = super::elaborate::const_eval_i64_with_params_env(right, Some(params))
                             .map(|v| {
                                 Box::new(Expression::new(
                                     ExprKind::Number(Box::new(crate::ast::expr::NumberLiteral::Integer {
@@ -7885,12 +8155,26 @@ impl Simulator {
         if cells <= 0 || cells > (1 << 20) {
             return false;
         }
-        let Some(dt) = self.module.var_decl_types.get(&name).cloned() else {
-            return false;
+        // §13.5.2: a `ref` formal bound to a class array names its store,
+        // whose element type the class declares.
+        let dt = match self.module.var_decl_types.get(&name) {
+            Some(dt) => dt.clone(),
+            None => {
+                let class_dt = if self.is_static_class_array(&name) {
+                    self.static_class_array_elem_type(&name)
+                } else {
+                    (self.class_member_coll_type(&name).cloned())
+                        .map(|dt| self.array_store_elem_type(&name, dt))
+                };
+                let Some(dt) = class_dt else {
+                    return false;
+                };
+                dt
+            }
         };
         // Each remaining dimension's direction from its declared bounds.
         let descending: Vec<bool> = match self
-            .unpacked_decl_dims_opt(&name)
+            .unpacked_decl_dims_of(&name)
             .filter(|d| d.len() == dims.len())
         {
             Some(decl) => decl[k..].iter().map(|&(l, r)| l > r).collect(),
@@ -8417,12 +8701,31 @@ impl Simulator {
             return false;
         }
         let capture = self.pattern_nba_leaves.take();
-        let iv = self.eval_expr(index);
-        self.pattern_nba_leaves = capture;
-        let key = if self.has_assoc_entry(&*bname) {
-            self.assoc_key_str(&bname, &iv)
+        // §7.8.5: a struct key is spelled canonically, as a member write
+        // spells it. §7.8.6: an integral key with an X or Z bit names no
+        // element; the general path evaluates the pattern and drops the write.
+        let struct_key =
+            self.may_key_by_struct(&bname) && self.assoc_struct_key_type(&bname).is_some();
+        let key = if struct_key {
+            self.eval_assoc_key(&bname, index)
+                .map(|k| k.to_canon_string())
         } else {
-            iv.to_i64().unwrap_or(0).to_string()
+            let iv = self.eval_expr(index);
+            if iv.has_xz()
+                && self.is_associative_array(&bname)
+                && self.assoc_key_from_val(&bname, &iv).is_none()
+                && self.xz_key_is_invalid(index)
+            {
+                None
+            } else if self.has_assoc_entry(&*bname) {
+                Some(self.assoc_key_str(&bname, &iv))
+            } else {
+                Some(iv.to_i64().unwrap_or(0).to_string())
+            }
+        };
+        self.pattern_nba_leaves = capture;
+        let Some(key) = key else {
+            return false;
         };
         self.assign_pattern_into_struct(&format!("{}[{}]", bname, key), &su, items);
         true

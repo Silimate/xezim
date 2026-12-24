@@ -852,6 +852,46 @@ impl<'a> BytecodeCompiler<'a> {
         }
     }
 
+    pub(super) fn is_class_signal(&self, expr: &Expression) -> bool {
+        use crate::ast::types::DataType;
+
+        let (Some(types), Some(classes)) = (self.var_decl_types, self.classes) else {
+            return false;
+        };
+        if classes.is_empty() {
+            return false;
+        }
+        if let ExprKind::Paren(inner) = &expr.kind {
+            return self.is_class_signal(inner);
+        }
+        let ExprKind::Ident(h) = &expr.kind else {
+            return false;
+        };
+        if h.path.iter().any(|seg| !seg.selects.is_empty()) {
+            return false;
+        }
+        let name = Self::hier_raw_name(h);
+        let is_class = |key: &str| {
+            let dt = types.get(key)?;
+            let scope = key.rsplit_once('.').map(|(scope, _)| scope);
+            let DataType::TypeReference { name, .. } = self.resolved_decl_type(dt, scope) else {
+                return Some(false);
+            };
+            Some(classes.contains_key(&name.qualified()))
+        };
+        if h.root.is_none()
+            && let Some(scope) = self.scope_hint.as_deref()
+            && let Some(found) = super::with_dotted(scope, &name, is_class)
+        {
+            return found;
+        }
+        is_class(&name).or_else(|| {
+            let top = self.top_module_name.as_deref()?;
+            let bare = name.strip_prefix(top)?.strip_prefix('.')?;
+            is_class(bare)
+        }).unwrap_or(false)
+    }
+
     pub(super) fn method_handle_chain_class(
         &self,
         expr: &crate::ast::expr::Expression,
@@ -1101,7 +1141,7 @@ impl<'a> BytecodeCompiler<'a> {
             {
                 match h.path.as_slice() {
                     [seg] => (seg.name.name.as_str(), None),
-                    [.., seg] if h.path.len() >= 2 => (
+                    [.., seg] if h.path.len() >= 2 && !seg.scoped => (
                         seg.name.name.as_str(),
                         Some(Cow::Owned(Self::dotted_head_expr(h))),
                     ),
@@ -1109,6 +1149,7 @@ impl<'a> BytecodeCompiler<'a> {
                 }
             }
             ExprKind::MemberAccess(bx_member_access6) => {let (expr, member) = (&bx_member_access6.expr, &bx_member_access6.member);
+                if bx_member_access6.scoped { return None; }
                 (member.name.as_str(), Some(Cow::Borrowed(expr.as_ref())))
             }
             _ => return None,
@@ -1437,6 +1478,7 @@ impl<'a> BytecodeCompiler<'a> {
                 Some((name.to_string(), true, None))
             }
             crate::ast::expr::ExprKind::MemberAccess(bx_member_access7) => {let (base, member) = (&bx_member_access7.expr, &bx_member_access7.member);
+                if bx_member_access7.scoped { return None; }
                 let m = member.name.as_str();
                 // A receiver of another declared class (`p.contents` with
                 // `pattern p`) is admitted by THAT class's collections. A
@@ -1451,7 +1493,8 @@ impl<'a> BytecodeCompiler<'a> {
             crate::ast::expr::ExprKind::Ident(h)
                 if h.root.is_none()
                     && h.path.len() >= 2
-                    && h.path.iter().all(|seg| seg.selects.is_empty()) =>
+                    && h.path.iter().all(|seg| seg.selects.is_empty())
+                    && !h.path.last().is_some_and(|seg| seg.scoped) =>
             {
                 let base = Self::dotted_head_expr(h);
                 let m = h.path.last()?.name.name.as_str();
@@ -1501,6 +1544,7 @@ impl<'a> BytecodeCompiler<'a> {
                 ExprKind::MemberAccess(Box::new(MemberAccessData {
                     expr: Box::new(expr),
                     member: seg.name.clone(),
+                    scoped: false,
                 })),
                 h.span,
             );

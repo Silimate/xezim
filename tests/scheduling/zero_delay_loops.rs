@@ -812,9 +812,11 @@ endmodule
 /// whenever the write lands around the time the ring stops: a process's
 /// write to a bit of the ring's own vector, a force of a net of the ring,
 /// a force, a release and a second force of the same value on a net that
-/// feeds it, and a process's write to a cell of an array too large for its
+/// feeds it, a process's write to what a force of a net of the ring reads
+/// (§10.6.2), and a process's write to a cell of an array too large for its
 /// cells to have readers of their own, read by a constant and by a variable
-/// index, with the array's cells packed and not.
+/// index, or a store into that cell from an `always @*` block a chain of
+/// zero delays reaches (§9.4.2.2), with the array's cells packed and not.
 #[test]
 fn a_ring_ended_by_a_write_from_outside_settles_every_net() {
     let ring = |n: usize, kill: &str| {
@@ -851,6 +853,14 @@ fn a_ring_ended_by_a_write_from_outside_settles_every_net() {
             58..72,
         ),
         (
+            "write_force_operand",
+            ring(5, "1'b0")
+                + "  logic k = 1;\n  initial force r2 = r1 & k;\n"
+                + &at("K - 1", "k = 0;"),
+            "00011",
+            36..52,
+        ),
+        (
             "write_force_again",
             "wire f; assign #(0, 0) f = 1'b0;\n  ".to_string()
                 + &ring(12, "f")
@@ -883,10 +893,18 @@ fn a_ring_ended_by_a_write_from_outside_settles_every_net() {
             "00000",
             40..52,
         ),
+        (
+            "store_memory",
+            "logic [7:0] mem [0:131071];\n  ".to_string()
+                + &ring(5, "mem[5][0]")
+                + "  always @* mem[5] = {7'b0, x[K - 1].s};\n",
+            "00000",
+            38..56,
+        ),
     ];
     let mut runs: Vec<(String, String, &str, std::ops::Range<u64>, &[(&str, &str)])> = Vec::new();
     for (name, body, want, ks) in cases {
-        if name.starts_with("write_memory") {
+        if body.contains("131071") {
             let unpacked = format!("{name}_unpacked");
             runs.push((
                 unpacked,
@@ -943,10 +961,11 @@ endmodule
 /// A loop that never ends stops at the settle limit although it causes
 /// writes each time round that do not reach what it reads: a process it
 /// wakes writing a variable nothing reads, a cell of another large array,
-/// or other bits of the loop's own vector; a force following one of its
-/// nets (§10.6.2); comb logic writing a cell of another large array, or
+/// another cell of the one it reads, or other bits of the loop's own
+/// vector; a force following one of its nets, or of a cell of the array it
+/// reads (§10.6.2); comb logic writing a cell of another large array, or
 /// another cell of the one it reads. Its nets change a few times the
-/// settle limit at most.
+/// settle limit at most, and follow the enable when it falls.
 #[test]
 fn a_loop_that_never_ends_stops_despite_the_writes_it_causes() {
     let ring = |kill: &str| {
@@ -981,6 +1000,13 @@ fn a_loop_that_never_ends_stops_despite_the_writes_it_causes() {
             ),
         ),
         (
+            "causes_memory_other_cell",
+            format!(
+                "{mem}initial mem[9] = 0;\n  {}  always @(r0) mem[9] = mem[9] + 1;\n",
+                ring("mem[5][0]")
+            ),
+        ),
+        (
             "causes_other_bits",
             "logic [15:0] v; wire [4:0] o = v[4:0];
   initial v[15:5] = 0;
@@ -995,6 +1021,13 @@ fn a_loop_that_never_ends_stops_despite_the_writes_it_causes() {
         (
             "causes_force_refresh",
             format!("{}  initial force r2 = r1;\n", ring("1'b0")),
+        ),
+        (
+            "causes_forced_cell",
+            format!(
+                "{mem}{}  initial #0 force mem[5] = {{7'b0, r1}};\n",
+                ring("mem[5][1]")
+            ),
         ),
         (
             "causes_comb_memory",

@@ -2152,3 +2152,30 @@ fn class_type_param_bits_extends_argument_values() {
     assert_eq!(interpreted_t_lines(src), expected);
     assert_eq!(compiled_t_lines(src), expected);
 }
+
+/// §8.25, §23.10.2.2: the object of a target whose type has an empty argument,
+/// `word #(.W(), .T(logic [7:0])) p;`, knows its other arguments. The values are
+/// Verilator 5.046's, except for `k` of `holder #(9)`: Verilator gives it the
+/// default type, of 4 bits, but `logic [N:0]` has 10.
+#[test]
+fn class_type_param_bits_empty_argument() {
+    let expected = [
+        "T|8 8 00 ff ff, 8 5 00 1f 1f, 5 4 0 f f, 8 4 0 f f",
+        "T|8 7 00 7f 7f, 8 8 00 ff ff, 8 6 00 3f 3f",
+        "T|8 6 3f, 5 4 f, 8 7 00 7f 7f, 8 8 00 ff ff",
+        "T|8 8 00 ff ff, 8 9 000 1ff 1ff, 9 4 0 f f, 8 4 0 f f",
+        "T|8 7 00 7f 7f, 8 8 00 ff ff, 8 6 00 3f 3f",
+        "T|8 10 3ff, 9 4 f, 8 11 200 7ff 7ff, 8 8 00 ff ff",
+        "T|8 8 00 ff ff, 8 5 00 1f 1f, 5 4 0 f f, 8 4 0 f f",
+        "T|8 7 00 7f 7f, 8 8 00 ff ff, 8 6 00 3f 3f",
+        "T|8 6 3f, 5 4 f, 8 7 00 7f 7f, 8 8 00 ff ff",
+        "T|8 8 00 ff ff, 8 9 000 1ff 1ff, 9 4 0 f f, 8 4 0 f f",
+        "T|8 7 00 7f 7f, 8 8 00 ff ff, 8 6 00 3f 3f",
+        "T|8 10 3ff, 9 4 f, 8 11 200 7ff 7ff, 8 8 00 ff ff",
+        "T|8 9 000 1ff 1ff",
+    ];
+    let src = include_str!("class_type_param_bits_empty_argument.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}

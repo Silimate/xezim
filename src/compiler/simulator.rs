@@ -2047,11 +2047,17 @@ pub struct Simulator {
     late_noted: Vec<usize>,
     /// The nets the late rounds stopped that have not caught up, the slot of
     /// the last catch-up and how many it had, and the rounds left to the
-    /// running one with the nets of the loops it runs
-    /// (`catch_up_stopped_late_nets`).
+    /// running one, `late_off` when it began and the nets of the loops it
+    /// runs (`catch_up_stopped_late_nets`).
     late_stale: Vec<usize>,
     late_caught_up: (u64, u64),
-    late_catch: Option<(u64, Vec<usize>)>,
+    late_catch: Option<(u64, u64, Vec<usize>)>,
+    /// The late rounds that committed a net off the loops of the running
+    /// catch-up (any net, when none runs), and their count when the last
+    /// catch-up that stopped loops still changing began, until the next one
+    /// (`stop_late_catch_up`).
+    late_off: u64,
+    late_quiet: Option<u64>,
     /// The nets of the loops the slot's settle-limit warnings named.
     late_warned: HashSet<usize>,
     /// §5.5/§10.3 (#35): when set, the running settle DEFERS cont-assign

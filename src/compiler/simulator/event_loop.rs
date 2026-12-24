@@ -560,6 +560,11 @@ impl Simulator {
                 && self.inactive_queue.is_empty()
                 && !self.delayed_updates.has_late()
             {
+                // §4.4.2.2: the loops the late rounds stopped catch up before
+                // the Observed region (`catch_up_stopped_late_nets`).
+                if self.active_pre_nba_allowed() && self.catch_up_stopped_late_nets() {
+                    continue;
+                }
                 break;
             }
             let t0 = self.profile_timing.then(std::time::Instant::now);
@@ -599,6 +604,9 @@ impl Simulator {
                 && self.pending_nba_instance_triggers.is_empty()
                 && !self.delayed_updates.has_late()
             {
+                if self.active_pre_nba_allowed() && self.catch_up_stopped_late_nets() {
+                    continue;
+                }
                 break;
             }
             cascade_iter += 1;

@@ -5767,6 +5767,8 @@ impl Simulator {
             late_stale: Vec::new(),
             late_caught_up: (u64::MAX, 0),
             late_catch: None,
+            late_off: 0,
+            late_quiet: None,
             late_warned: HashSet::default(),
             proc_settle_defer: false,
             deferred_proc_entries: Vec::new(),

@@ -18,7 +18,7 @@ const LATE_LOOP_ROUNDS: u64 = 100;
 /// their bits (`catch_up_stopped_late_nets`).
 const LATE_CATCH_UP_MARGIN: u64 = 1;
 /// The catch-ups of the loops stopped in one time slot.
-const LATE_CATCH_UPS: u64 = 2;
+const LATE_CATCH_UPS: u64 = 3;
 
 impl Simulator {
     /// §9.6.2: identity of a statement frame (its address).
@@ -6137,7 +6137,11 @@ impl Simulator {
         if self.late_rounds >= limit {
             self.give_up_late_updates(limit);
         }
-        if self.late_catch.as_ref().is_some_and(|(left, _)| *left == 0) {
+        if self
+            .late_catch
+            .as_ref()
+            .is_some_and(|(left, ..)| *left == 0)
+        {
             self.stop_late_catch_up();
         }
         self.late_round_no += 1;
@@ -6150,6 +6154,7 @@ impl Simulator {
         let mut applied = false;
         let tail = self.late_rounds + LATE_CHURN_TAIL >= limit || !self.late_loop.is_empty();
         let mut fed = false;
+        let mut off = false;
         while let Some((_, id, val, mask)) = self.delayed_updates.take_late() {
             let queued = !self.late_from_fanout.is_empty() && self.late_from_fanout.contains(&id);
             let from_fanout = saturated || queued;
@@ -6169,6 +6174,10 @@ impl Simulator {
             if let Some(when) = self.late_when.get_mut(id) {
                 *when = self.late_round_no;
             }
+            off |= self
+                .late_catch
+                .as_ref()
+                .is_none_or(|(.., m)| !m.contains(&id));
             // A change from outside the stopped loops that reaches one, or a
             // process's write to one, starts them over, with a new count.
             if !self.late_loop.is_empty()
@@ -6212,6 +6221,7 @@ impl Simulator {
         }
         self.late_from_fanout.clear();
         self.late_slot.1 += u64::from(applied);
+        self.late_off += u64::from(off);
         if self.delayed_updates.is_empty() {
             self.delayed_slice_chains = false;
         }
@@ -6222,7 +6232,7 @@ impl Simulator {
             self.settle_combinatorial();
             self.apply_due_delayed_now();
             self.late_fanout = false;
-            if let Some((left, _)) = self.late_catch.as_mut() {
+            if let Some((left, ..)) = self.late_catch.as_mut() {
                 *left = left.saturating_sub(1);
             }
             self.drain_edge_exec_rescan();
@@ -6598,30 +6608,34 @@ impl Simulator {
         self.late_feeders.extend(feeders);
     }
 
-    /// §4.4.2.2: before time moves on or the run ends, the nets the late
-    /// rounds stopped (`late_stale`) run their drivers again, in a new count,
-    /// and their loops go round: a loop that something ended, however it did
-    /// (a force, a store into an array cell, a write to other bits of its
-    /// vector), settles. A change runs through a loop in one round for each
-    /// of its bits, so past those and `LATE_CATCH_UP_MARGIN` more, the nets of
-    /// one that has not ended stop again, with no new warning
-    /// (`stop_late_catch_up`). A process the catch-up wakes can end a loop,
-    /// or start it again: a write from outside a stopped loop that reaches
-    /// its drivers runs them again, as for any stopped loop
-    /// (`redrive_reached_late_nets`), and a loop that then stops at the
-    /// settle limit, or that such a write reached as the catch-up ran out,
-    /// catches up again, up to `LATE_CATCH_UPS` times a slot. Until then, a reader later in the slot (a `#0` continuation, a
-    /// nonblocking assignment) may see a stopped loop's values, as it sees a
-    /// loop's values at the settle limit. The nets a saturated slot stopped
-    /// that are on no cycle of comb drivers, a loop through a process,
-    /// catch up once a slot, under the settle limit, and go on in the next.
-    /// Returns whether nets ran.
+    /// §4.4.2.2: once the slot's Active, Inactive and NBA work is done
+    /// (`drain_edge_cascade`), and before time moves on or the run ends, the
+    /// nets the late rounds stopped (`late_stale`) run their drivers again,
+    /// in a new count, and their loops go round: a loop that something
+    /// ended, however it did (a force, a store into an array cell, a write
+    /// to other bits of its vector), settles before the Observed region. A
+    /// change runs through a loop in one round for each of its bits, so past
+    /// those and `LATE_CATCH_UP_MARGIN` more, the nets of one that has not
+    /// ended stop again, with no new warning (`stop_late_catch_up`). A
+    /// process the catch-up wakes can end a loop, or start it again: a write
+    /// from outside a stopped loop that reaches its drivers runs them again,
+    /// as for any stopped loop (`redrive_reached_late_nets`), and a loop that
+    /// then stops at the settle limit, that such a write reached as the
+    /// catch-up ran out, or that the catch-up stopped though a late round
+    /// committed a net off it (which may have ended it through a force or an
+    /// array cell), catches up again, up to `LATE_CATCH_UPS` times a slot.
+    /// Until then, a `#0` continuation or a nonblocking assignment may see a
+    /// stopped loop's values, as it sees a loop's values at the settle limit.
+    /// The nets a saturated slot stopped that are on no cycle of comb
+    /// drivers, a loop through a process, catch up once a slot, under the
+    /// settle limit, and go on in the next. Returns whether nets ran.
     pub(super) fn catch_up_stopped_late_nets(&mut self) -> bool {
         if self.late_stale.is_empty() {
             return false;
         }
         if self.late_caught_up.0 != self.time {
             self.late_caught_up = (self.time, 0);
+            self.late_quiet = None;
         }
         let done = self.late_caught_up.1;
         let mut nets = std::mem::take(&mut self.late_stale);
@@ -6629,11 +6643,12 @@ impl Simulator {
         nets.dedup();
         nets.retain(|n| self.late_dirty.contains(n));
         let (cycle_of, cycles) = self.comb_cycles_through(&nets);
-        // Once the slot has caught up as often as it may, the nets on a cycle
-        // wait in `late_dirty` for a change that reaches them.
+        // Once the slot has caught up as often as it may, or nothing off the
+        // loops the last catch-up stopped has committed since it began, the
+        // nets on a cycle wait in `late_dirty` for a change that reaches them.
         let (mut run, other): (Vec<usize>, Vec<usize>) =
             nets.into_iter().partition(|n| cycle_of.contains_key(n));
-        if done >= LATE_CATCH_UPS {
+        if done >= LATE_CATCH_UPS || self.late_quiet == Some(self.late_off) {
             run.clear();
         }
         if done == 0 {
@@ -6645,6 +6660,7 @@ impl Simulator {
             return false;
         }
         self.late_caught_up.1 += 1;
+        self.late_quiet = None;
         let mut loops: Vec<usize> = run
             .iter()
             .filter_map(|n| cycle_of.get(n).copied())
@@ -6659,7 +6675,8 @@ impl Simulator {
             .iter()
             .map(|&n| u64::from(self.signal_widths[n]))
             .sum();
-        self.late_catch = (!members.is_empty()).then(|| (bits + LATE_CATCH_UP_MARGIN, members));
+        self.late_catch =
+            (!members.is_empty()).then(|| (bits + LATE_CATCH_UP_MARGIN, self.late_off, members));
         self.late_rounds = 0;
         self.late_seen.clear();
         self.late_churn.clear();
@@ -6680,10 +6697,13 @@ impl Simulator {
     /// change (the first net of a ring that a falling enable leaves at 0).
     /// A change from outside them in those rounds, a process's write among
     /// them, may still be running through them: they go round again, as a
-    /// catch-up of its own (`LATE_CATCH_UPS`).
+    /// catch-up of its own (`LATE_CATCH_UPS`). A late round that commits a
+    /// net off them, in those rounds or after they stop, may end them through
+    /// a force or an array cell that no feeder shows: they catch up again
+    /// then (`late_quiet`).
     #[cold]
     fn stop_late_catch_up(&mut self) {
-        let Some((_, members)) = self.late_catch.take() else {
+        let Some((_, from, members)) = self.late_catch.take() else {
             return;
         };
         if !members
@@ -6704,7 +6724,7 @@ impl Simulator {
                 .any(|&f| self.late_when.get(f).is_some_and(|&w| w > since))
         {
             self.late_caught_up.1 += 1;
-            self.late_catch = Some((bits + LATE_CATCH_UP_MARGIN, members));
+            self.late_catch = Some((bits + LATE_CATCH_UP_MARGIN, from, members));
             return;
         }
         self.keep_late_feeders(feeders);
@@ -6714,6 +6734,8 @@ impl Simulator {
             }
             self.late_dirty.insert(id);
         }
+        self.late_stale.extend(members.iter().copied());
+        self.late_quiet = Some(from);
         self.late_loop.extend(members);
     }
 

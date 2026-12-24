@@ -2114,3 +2114,41 @@ fn class_type_param_bits_equal_places() {
     ];
     assert_eq!(lines, expected);
 }
+
+/// §8.13, §8.23, §8.25: an `extends` argument that calls a static method of a
+/// specialized class. The values follow from these clauses; no other simulator
+/// gave them.
+#[test]
+fn class_type_param_bits_extends_specialized_call() {
+    let expected = [
+        "T|8 255, 13 8191, 4 15, 12 4095",
+        "T|16 65535, 7 127, 9 511, 10 1023",
+        "T|6 63, 14 16383, 16 65535",
+        "T|8 255, 13 8191, 4 15, 12 4095",
+        "T|16 65535, 7 127, 9 511, 10 1023",
+        "T|6 63, 14 16383, 16 65535",
+        "T|child 6 63",
+        "T|child 12 4095",
+    ];
+    let src = include_str!("class_type_param_bits_extends_specialized_call.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}
+
+/// §8.25, §6.20.2: the values of the child's parameters in such a call. They
+/// follow from the clauses, as above.
+#[test]
+fn class_type_param_bits_extends_argument_values() {
+    let expected = [
+        "T|-6 none, 22 none",
+        "T|1311768467463790320 none, -5000000000 none",
+        "T|50 none, 150 none",
+        "T|67 <Q, (Q)>, 1 <a\"b>, 1 <a, b>, 1 <a)b(>",
+        "T|-6 none, 52 none, 34 none",
+    ];
+    let src = include_str!("class_type_param_bits_extends_argument_values.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}

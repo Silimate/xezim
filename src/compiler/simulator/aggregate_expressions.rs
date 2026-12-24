@@ -2325,10 +2325,19 @@ impl Simulator {
                 let store = shared.or(fixed).unwrap_or_else(|| {
                     self.spec_static_coll_key_in_class_with(&member, &class, spec.as_ref())
                 });
+                // §8.15: `super.s` is the base class's, with the type declared
+                // there, and the object's class can have an `s` of its own.
+                let base = Self::chain_root_is_super(expr)
+                    .then(|| self.static_array_store_class(&store))
+                    .flatten()
+                    .map(|(cd, _)| (cd.name.clone(), self.static_array_store_spec(&store)));
+                let (class, active) = base.unwrap_or((class, active));
                 let layout = self.class_elem_layout(&class, None, active.as_ref(), &member)?;
                 // §8.23: a packed struct of the class around this one is laid
-                // out without its parameters; the store has the right width.
-                let stored = self.array_store_width(&store);
+                // out without its parameters; the store has the right width,
+                // unless it is that of the default specialization.
+                let own = active.is_none() || self.static_array_store_spec(&store).is_some();
+                let stored = own.then(|| self.array_store_width(&store)).flatten();
                 if stored.is_some_and(|w| w != layout.width) || self.static_elem_is_open(&store) {
                     return None;
                 }

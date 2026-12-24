@@ -1059,7 +1059,7 @@ impl Simulator {
     /// Whether the member and select chain `e` starts at `super` — a walk
     /// without allocation, so the reads that reach [`Self::super_rewrite`]
     /// pay nothing for the chain rewrite.
-    fn chain_root_is_super(e: &Expression) -> bool {
+    pub(super) fn chain_root_is_super(e: &Expression) -> bool {
         let mut cur = e;
         loop {
             match &cur.kind {

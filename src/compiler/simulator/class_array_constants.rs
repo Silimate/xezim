@@ -788,7 +788,7 @@ impl Simulator {
 
     /// The class that declares the static class array store `key` (`Cls::S`,
     /// or a specialization's `Cls#sig::S`), and the member's name.
-    fn static_array_store_class<'k>(
+    pub(super) fn static_array_store_class<'k>(
         &self,
         key: &'k str,
     ) -> Option<(&super::elaborate::ElaboratedClass, &'k str)> {

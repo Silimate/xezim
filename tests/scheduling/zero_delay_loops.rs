@@ -16,7 +16,10 @@
 //! a checkpoint too; past that bound, each net does so once in the slot. A
 //! chain of zero-delay hops, through the bits of one vector too, changes
 //! each bit once or twice and runs to its end, and so does a net on no
-//! loop that changes at every hop.
+//! loop that changes at every hop. Each net goes by its own count, so a
+//! loop stops though a net it feeds changes faster. A chain through the
+//! bits of one vector counts as a loop: one that carries a net changing as
+//! often as the settle limit stops too.
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -311,6 +314,136 @@ endmodule
     );
     assert_eq!(t_lines(&out), ["T 1 p=1 q=1", "T 0 p=0 q=0"], "{out}");
     assert!(!err.contains("settle limit"), "{err}");
+}
+
+/// Each net goes by its own count: a pulse that ripples down a chain of
+/// `#0` hops, changing each bit twice, runs to its end with no warning
+/// while the parity of another chain changes at every hop, and its edge at
+/// the end of the chain is seen. Twelve hops with `--settle-limit 4`, and
+/// 1300 with the default limit.
+#[test]
+fn a_pulse_beside_a_busy_net_runs_to_its_end() {
+    let dir = temp_dir("pulse");
+    std::fs::write(
+        dir.join("t.sv"),
+        r#"
+`timescale 1ns/1ns
+module top;
+  logic a = 0; wire [12:0] t, u; wire d, p; integer n = 0;
+  assign #(0, 0) d = a;
+  assign t[0] = a & ~d;
+  assign u[0] = a;
+  for (genvar g = 0; g < 12; g++) begin : x
+    assign #(0, 0) t[g + 1] = t[g];
+    assign #(0, 0) u[g + 1] = u[g];
+  end
+  assign #(0, 0) p = ^u[12:1];
+  always @(posedge t[12]) n = n + 1;
+  initial begin
+    repeat (2) begin
+      #1 a = 1;
+      #1 $display("T %b %b %b %0d", t, u, p, n);
+      a = 0;
+      #1 $display("T %b %b %b %0d", t, u, p, n);
+    end
+    $finish;
+  end
+endmodule
+"#,
+    )
+    .expect("write source");
+    let (out, err) = run_in(&dir, "pulse", &["--settle-limit", "4"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(
+        t_lines(&out),
+        [
+            "T 0000000000000 1111111111111 0 1",
+            "T 0000000000000 0000000000000 0 1",
+            "T 0000000000000 1111111111111 0 2",
+            "T 0000000000000 0000000000000 0 2"
+        ],
+        "{out}"
+    );
+    assert!(!err.contains("settle limit"), "{err}");
+    let (out, err) = run(
+        "pulse_long",
+        r#"
+`timescale 1ns/1ns
+module top;
+  localparam K = 1300;
+  logic a = 0; wire [K:0] t, u; wire d, p; integer n = 0;
+  assign #(0, 0) d = a;
+  assign t[0] = a & ~d;
+  assign u[0] = a;
+  for (genvar g = 0; g < K; g++) begin : x
+    assign #(0, 0) t[g + 1] = t[g];
+    assign #(0, 0) u[g + 1] = u[g];
+  end
+  assign #(0, 0) p = ^u[K:1];
+  always @(posedge t[K]) n = n + 1;
+  initial begin
+    repeat (2) begin
+      #1 a = 1;
+      #1 $display("T %0d %b %b %0d", $countones(t), &u, p, n);
+      a = 0;
+      #1 $display("T %0d %b %b %0d", $countones(t), |u, p, n);
+    end
+    $finish;
+  end
+endmodule
+"#,
+    );
+    assert_eq!(
+        t_lines(&out),
+        ["T 0 1 0 1", "T 0 0 0 1", "T 0 1 0 2", "T 0 0 0 2"],
+        "{out}"
+    );
+    assert!(!err.contains("settle limit"), "{err}");
+}
+
+/// A loop stops at the settle limit by its own count though a net it feeds
+/// changes twice as often and reaches the limit first; a pulse rippling
+/// down a chain beside it runs to its end. The change that ends the loop
+/// reaches its stopped nets.
+#[test]
+fn a_loop_stops_though_a_net_it_feeds_changes_faster() {
+    let dir = temp_dir("follower");
+    std::fs::write(
+        dir.join("t.sv"),
+        r#"
+`timescale 1ns/1ns
+module top;
+  logic e = 0; wire a, b, p, d; wire [3:0] f; wire [8:0] t; integer n = 0;
+  assign #(0, 0) a = e & ~b;
+  assign #(0, 0) b = a;
+  assign #(0, 0) p = a ^ b;
+  assign #(0, 0) f = {4{p}};
+  assign #(0, 0) d = e;
+  assign t[0] = e & ~d;
+  for (genvar g = 0; g < 8; g++) begin : x
+    assign #(0, 0) t[g + 1] = t[g];
+  end
+  always @(posedge t[8]) n = n + 1;
+  initial begin
+    #1 e = 1;
+    #1 $display("T t=%b n=%0d", t, n);
+    e = 0;
+    #1 $display("T %b %b %b %b t=%b n=%0d", a, b, p, f, t, n);
+    $finish;
+  end
+endmodule
+"#,
+    )
+    .expect("write source");
+    let (out, err) = run_in(&dir, "follower", &["--settle-limit", "4"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(
+        t_lines(&out),
+        ["T t=000000000 n=1", "T 0 0 0 0000 t=000000000 n=1"],
+        "{out}"
+    );
+    assert_loop_warned("follower", &err, &["a"]);
+    assert!(err.contains("exhausted 1 time(s)"), "{err}");
 }
 
 /// The nets a loop does not drive keep changing after the loop stops at

@@ -2961,14 +2961,21 @@ impl<'a> BytecodeCompiler<'a> {
             && h.path.len() == 1
             && h.path[0].selects.is_empty()
         {
-            let name = h.path[0].name.name.as_str();
-            // Outside the block that declares the local, another variable.
-            if self.class_local_names.contains(name) && !self.local_var_regs.contains_key(name) {
-                return None;
-            }
-            return self.new_type_map.get(name).cloned();
+            return self.new_class_of(&h.path[0].name);
         }
         None
+    }
+
+    /// The class that `name = new` builds, when it has no parameters.
+    pub(super) fn new_class_of(&self, name: &crate::ast::Identifier) -> Option<String> {
+        match self.new_targets.get(name, None)? {
+            TargetDecl::Local { plain, .. } => plain.clone(),
+            // An inlined body can be another class's.
+            TargetDecl::Outside(_) if self.inlining_stack.is_empty() => {
+                self.new_type_map.get(&name.name).cloned()
+            }
+            _ => None,
+        }
     }
 
     /// Step 9g: lower `new` / `new(args)` for a KNOWN target class into

@@ -3575,6 +3575,7 @@ impl Simulator {
                                 || !name.scopes.is_empty()
                                 || self.var_type_args.contains_key(rn))
                         {
+                            self.meta_note(rn);
                             self.note_formal_type_args(Some(cname), rn, &f.return_type);
                         }
                         frame_types.0.insert(rn.to_string(), cn.to_string());

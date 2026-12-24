@@ -898,6 +898,7 @@ mod event_stamps;
 mod fsm_cov;
 mod module_paths;
 mod names;
+pub(crate) mod new_targets;
 mod rand_csp;
 mod assoc_store;
 mod ref_aliases;
@@ -1397,6 +1398,9 @@ pub struct Simulator {
     /// `DeferredAlways`); empty once `classify_always_blocks` has run.
     #[serde(skip)]
     deferred_always: Vec<DeferredAlways>,
+    /// The declarations that the targets of the design's `new`s name.
+    #[serde(skip)]
+    new_targets: Arc<new_targets::NewTargets>,
     /// `static`-variable declaration hoists collected from always blocks during
     /// `classify_always_blocks`. Kept separate from `module.static_init_blocks`
     /// so the always-block statics run AFTER module/package non-constant
@@ -5658,6 +5662,7 @@ pub use comb_network::*;
 use coverage_state::*;
 use dpi_types::*;
 pub use method_tiering::*;
+use new_targets::TargetDecl;
 pub(crate) use packed_mem::*;
 pub(crate) use process_state::*;
 pub use rand_state::*;

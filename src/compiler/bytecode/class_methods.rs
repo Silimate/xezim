@@ -52,6 +52,7 @@ impl<'a> BytecodeCompiler<'a> {
         static_member_names: &HashSet<String>,
         class_const_names: &HashSet<String>,
         new_type_map: &HashMap<String, String>,
+        new_targets: &Arc<NewTargets>,
         scope_static_receivers: &HashSet<String>,
         handle_local_types: &HashMap<String, String>,
         string_method_names: &HashSet<String>,
@@ -298,6 +299,7 @@ impl<'a> BytecodeCompiler<'a> {
         self.static_member_names = static_member_names.clone();
         self.class_const_names = class_const_names.clone();
         self.new_type_map = new_type_map.clone();
+        self.new_targets = Arc::clone(new_targets);
         self.scope_static_receivers = scope_static_receivers.clone();
         self.method_class = Some(method_class.to_string());
         self.handle_member_types = Some(handle_member_types);

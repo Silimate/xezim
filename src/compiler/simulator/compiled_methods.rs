@@ -3403,9 +3403,8 @@ impl Simulator {
                 // class-perf P2: unanimous string-returning method names
                 // (string concat operand typing).
                 let string_method_names = self.class_unanimous_string_methods();
-                // Step 9g: DECLARED class types of bare lvalues — locals
-                // (from the method body's own VarDecls), static members,
-                // and instance members of the enclosing chain — filtered
+                // Step 9g: DECLARED class types of static and instance
+                // members of the enclosing chain, filtered
                 // to NON-parameterized classes (the ctor's specialization
                 // is runtime state). Drives `lhs = new(...)` lowering.
                 let mut new_type_map: HashMap<String, String> = HashMap::default();
@@ -3437,21 +3436,6 @@ impl Simulator {
                         }
                     }
                 }
-                // Step 9g locals: VarDecls at ANY nesting depth (a
-                // `ctxt = new;` inside `else begin…end` — uvm_objection::
-                // m_drop — has the same declared class as a top-level one).
-                // Not one that also is a variable of another class in another scope.
-                let mut locals = self.class_typed_local_types(body);
-                for (n, t) in &locals {
-                    new_type_map.entry(n.clone()).or_insert_with(|| t.clone());
-                }
-                locals.extend(ports.iter().filter_map(|p| {
-                    Some((p.name.name.clone(), self.typeref_class_name(&p.data_type)?))
-                }));
-                new_type_map.retain(|n, c| {
-                    let mut same_name = locals.iter().filter(|(l, _)| l == n);
-                    same_name.all(|(_, t)| t == c && !self.class_is_parameterized(t))
-                });
                 // Step 9h: receiver names admitted for CLASS-SCOPE static
                 // calls `X.m(args)` — every elaborated class name, the
                 // declaring chain's typedef aliases and type parameters, and
@@ -4071,6 +4055,7 @@ impl Simulator {
                         &static_members,
                         &const_names,
                         &new_type_map,
+                        &self.new_targets,
                         &scope_static_receivers,
                         &handle_local_types,
                         &string_method_names,
@@ -4340,8 +4325,6 @@ impl Simulator {
                         .or_else(|| self.resolve_type_param_class_for(handle, cname, data_type));
                     for d in declarators {
                         if d.dimensions.is_empty() {
-                            self.displace_local_meta(&d.name.name);
-                            self.note_decl_shadow(&d.name.name, data_type);
                             self.record_var_decl_type_metadata(
                                 data_type,
                                 &d.name.name,

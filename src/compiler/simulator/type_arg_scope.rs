@@ -442,9 +442,17 @@ impl Simulator {
         };
         let mut names = vec![name.to_string()];
         let mut decl = class;
-        if owner.is_none() && self.is_local_name(&prop) {
+        let (is_local, has_args) = match self.new_target(target) {
+            Some(TargetDecl::Local { dt, .. }) => (true, self.local_type_args(dt).is_some()),
+            Some(TargetDecl::Outside(_)) => (false, false),
+            _ => (
+                self.is_local_name(&prop),
+                self.var_type_args.contains_key(&prop),
+            ),
+        };
+        if owner.is_none() && is_local {
             // `T x;` has the class that `T` is bound to, and no arguments.
-            if name.contains('#') && !self.var_type_args.contains_key(&prop) {
+            if name.contains('#') && !has_args {
                 return self.runs_open();
             }
         } else if let Some(cd) = self.class_up(class, |cd| cd.properties.contains_key(&prop)) {

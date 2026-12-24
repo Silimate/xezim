@@ -73,6 +73,11 @@ impl Simulator {
     }
 
     pub(super) fn get_expr_type_name(&self, expr: &Expression) -> Option<String> {
+        self.expr_type_name(expr, false)
+    }
+
+    /// `get_expr_type_name`, of a name that is no local when it `is_outside`.
+    pub(super) fn expr_type_name(&self, expr: &Expression, is_outside: bool) -> Option<String> {
         match &expr.kind {
             ExprKind::Ident(hier) => {
                 let name = self.resolve_hier_name(hier);
@@ -182,7 +187,8 @@ impl Simulator {
                         || self
                             .ref_alias_stack
                             .last()
-                            .is_some_and(|m| m.contains_key(&*name)));
+                            .is_some_and(|m| m.contains_key(&*name)))
+                    && !is_outside;
                 if in_any_frame {
                     // The frame overlay first: `var_class_types` is one flat
                     // map, so while another process is suspended in a

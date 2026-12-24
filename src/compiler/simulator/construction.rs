@@ -3082,6 +3082,11 @@ impl Simulator {
         if self.local_stack.last().is_some_and(|f| f.contains_key(var)) {
             return Some(self.var_type_args.get(var).cloned());
         }
+        self.property_type_args(var)
+    }
+
+    /// `inner_type_args` of a property.
+    fn property_type_args(&self, var: &str) -> Option<Option<Vec<Expression>>> {
         self.class_up(self.running_class()?, |cd| cd.properties.contains_key(var))
             .map(|cd| cd.property_type_args.get(var).cloned())
     }
@@ -3123,22 +3128,27 @@ impl Simulator {
     ) -> Option<Vec<Expression>> {
         let var = root.path.last()?.name.name.as_str();
         let declared = |key: &str| self.module.var_decl_types.get(key);
+        let full = self.resolve_hier_name(root);
+        match self.new_target_at(root) {
+            Some(TargetDecl::Local { dt, .. }) => return self.local_type_args(dt),
+            Some(TargetDecl::Outside(Some(dt))) => {
+                return self.property_type_args(var).unwrap_or_else(|| {
+                    let args = self.module.class_type_args.get(full.as_ref()).cloned();
+                    args.or_else(|| self.local_type_args(dt))
+                });
+            }
+            _ => {}
+        }
         if root.path.len() == 1 {
             // A per-call key is a local's alone, a bare one can be shared.
             let key = self.dyn_name_lookup(var).filter(|k| *k != var);
             if let Some(dt) = key.and_then(declared) {
-                return self.written_type_args(dt).or_else(|| match dt {
-                    crate::ast::types::DataType::TypeReference { name, .. } => {
-                        self.resolve_typeref_class_with_type_args(name)?.1
-                    }
-                    _ => None,
-                });
+                return self.local_type_args(dt);
             }
             if let Some(args) = self.inner_type_args(var) {
                 return args;
             }
         }
-        let full = self.resolve_hier_name(root);
         [full.as_ref(), var]
             .into_iter()
             .find_map(|name| {
@@ -3282,10 +3292,19 @@ impl Simulator {
         lvalue: &Expression,
         resolved_name: Option<&str>,
     ) -> Option<Vec<Expression>> {
+        let target = self.new_target(lvalue);
+        if let Some(TargetDecl::Local { dt, .. }) = target {
+            return self.local_type_args(dt);
+        }
+        let outside = matches!(target, Some(TargetDecl::Outside(_)));
+        let inner = |name: &str| match outside {
+            true => self.property_type_args(name),
+            false => self.inner_type_args(name),
+        };
         if let ExprKind::Ident(h) = &lvalue.kind
             && let [seg] = h.path.as_slice()
             && seg.selects.is_empty()
-            && let Some(args) = self.inner_type_args(&seg.name.name)
+            && let Some(args) = inner(&seg.name.name)
         {
             return args;
         }
@@ -3293,7 +3312,7 @@ impl Simulator {
             if let Some(ta) = self.module.class_type_args.get(n) {
                 return Some(ta.clone());
             }
-            if let Some(ta) = self.var_type_args.get(n) {
+            if let Some(ta) = self.var_type_args.get(n).filter(|_| !outside) {
                 return Some(ta.clone());
             }
         }

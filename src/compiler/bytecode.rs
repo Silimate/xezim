@@ -36,6 +36,7 @@ use two_state::fuse_ts_pairs;
 mod tests;
 
 use super::simulator::NameMap;
+use super::simulator::new_targets::{NewTargets, TargetDecl};
 use super::value::Value;
 use super::{elaborate, fb_scan, struct_sra};
 use crate::ast::decl::{FunctionDeclaration, TaskDeclaration};
@@ -959,10 +960,12 @@ pub struct BytecodeCompiler<'a> {
     /// `param_defaults`). Reads lower to LoadClassStatic; stores decline.
     class_const_names: HashSet<String>,
     /// Step 9g: bare name -> the DECLARED class type of that lvalue
-    /// (locals, statics, and instance members of the enclosing chain) —
+    /// (statics and instance members of the enclosing chain) —
     /// the target of a `lhs = new(...)` lowering. Only non-parameterized
     /// targets are admitted (compile-site filtered).
     new_type_map: HashMap<String, String>,
+    /// The declarations that the targets of `new` name.
+    new_targets: Arc<NewTargets>,
     scope_static_receivers: HashSet<String>,
     /// class-perf Step 9e: the static CLASS of the method being compiled —
     /// the `this` root's type for TYPED handle-chain admission.
@@ -1491,6 +1494,7 @@ impl<'a> BytecodeCompiler<'a> {
             static_member_names: HashSet::default(),
             class_const_names: HashSet::default(),
             new_type_map: HashMap::default(),
+            new_targets: Arc::default(),
             scope_static_receivers: HashSet::default(),
             method_class: None,
             handle_member_types: None,

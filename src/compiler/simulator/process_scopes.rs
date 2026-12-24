@@ -2656,7 +2656,6 @@ impl Simulator {
             scope_gen: self.next_frame_gen(),
             frame_gen: self.local_gen_stack.last().copied().unwrap_or(0),
             pid_mark: self.next_pid,
-            claims: Some(self.local_meta_claims.len()),
             ..Default::default()
         };
         // §6.21: a block variable that is not `static` hides the
@@ -2757,8 +2756,8 @@ impl Simulator {
                     sv.vif_aliases.push((nm.to_string(), alias_hit));
                 }
                 let type_changes = match self.module.var_decl_types.get(nm) {
-                    Some(old) => !self.redeclares_type(nm, old, data_type),
-                    None => self.width_contains_key(nm) || self.var_class_types.contains_key(nm),
+                    Some(old) => !Self::dt_trivially_equal(old, data_type),
+                    None => self.width_contains_key(nm),
                 };
                 if type_changes {
                     sv.declarations.push(DeclShadow {
@@ -2926,15 +2925,6 @@ impl Simulator {
                 }
             }
             self.refresh_ref_redirect_hot();
-        }
-        if let Some(n) = sv.claims {
-            self.local_meta_claims.truncate(n);
-        }
-        if let Some((classes, _)) = self.local_type_stack.last_mut() {
-            // The inner variable's; the outer one's goes back below.
-            for d in &sv.declarations {
-                classes.remove(&d.meta.name);
-            }
         }
         self.restore_decl_shadows(sv.declarations);
         for (name, kind) in sv.string_kinds {

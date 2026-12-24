@@ -134,29 +134,10 @@ impl Simulator {
         // the args are hidden in the typedef chain — resolve
         // them so the new() populates type_bindings (§8.25).
         // Clear a stale same-named entry when this decl has none.
-        let resolved_ta =
-            if let crate::ast::types::DataType::TypeReference { name: tref, .. } = data_type {
-                self.resolve_typeref_class_with_type_args(tref)
-                    .and_then(|(_, ta)| ta)
-            } else {
-                None
-            };
-        if let Some(ta) = self.scoped_class_type_args(data_type) {
-            class_metadata!(self.var_type_args, insert(name.to_string(), ta));
-        } else if let crate::ast::types::DataType::TypeReference { type_args, .. } = data_type {
-            if !type_args.is_empty() {
-                class_metadata!(
-                    self.var_type_args,
-                    insert(name.to_string(), type_args.clone())
-                );
-            } else if let Some(ta) = resolved_ta {
-                class_metadata!(self.var_type_args, insert(name.to_string(), ta));
-            } else {
-                class_metadata!(self.var_type_args, remove(name));
-            }
-        } else {
-            class_metadata!(self.var_type_args, remove(name));
-        }
+        match self.local_type_args(data_type) {
+            Some(ta) => class_metadata!(self.var_type_args, insert(name.to_string(), ta)),
+            None => class_metadata!(self.var_type_args, remove(name)),
+        };
         // §15.3/§15.4: record a mailbox/semaphore-typed local so
         // a later separate `name = new(bound)` allocates the right
         // container. Clear any stale same-named entry from another
@@ -491,17 +472,17 @@ impl Simulator {
         meta
     }
 
-    /// A frame-local `name` declared at `span` is being declared in the
+    /// A frame-local `name` declared by `stmt` is being declared in the
     /// current frame: record the claim in the running process's context, and
     /// when another declaration's metadata is installed under the name, save
     /// it before this one registers its own. Frames running the same
     /// declaration share the installed entries.
-    pub(super) fn claim_local_meta(&mut self, name: &str, span: crate::ast::Span) {
+    pub(super) fn claim_local_meta(&mut self, name: &str, stmt: &Statement) {
         let Some(&g) = self.local_gen_stack.last() else {
             return;
         };
         let origin = MetaOrigin {
-            span: (span.start as usize, span.end as usize),
+            span: (stmt.span.start as usize, stmt.span.end as usize),
             class: self.class_context_stack.last().cloned().flatten(),
             spec: self.current_spec.clone(),
         };
@@ -626,10 +607,8 @@ impl Simulator {
     /// a frame) winning over an earlier one. Only contested names (those with
     /// a `local_meta_cache` entry) are looked at, and a swap moves just the
     /// name's own entries, so the work is bounded by the process's claims of
-    /// contested names, whatever the size of the tables (#943). When a call
-    /// returned (`popped`), entries put back from a snapshot are right as they
-    /// are: they can be those of the running frame's formal.
-    pub(super) fn reapply_local_meta(&mut self, popped: bool) {
+    /// contested names, whatever the size of the tables (#943).
+    pub(super) fn reapply_local_meta(&mut self) {
         if self.local_meta_cache.is_empty() || self.local_meta_claims.is_empty() {
             return;
         }
@@ -638,7 +617,6 @@ impl Simulator {
         for (i, c) in claims.iter().enumerate().rev() {
             if !self.local_meta_cache.contains_key(&c.name)
                 || claims[i + 1..].iter().any(|d| d.name == c.name)
-                || popped && self.local_meta_owner.get(&c.name) == Some(&FORMAL_META_OWNER)
             {
                 continue;
             }
@@ -1163,7 +1141,7 @@ impl Simulator {
         self.recycle_local_types(pair);
         if let Some(g) = self.local_gen_stack.pop() {
             if !self.local_meta_claims.is_empty() && self.release_local_meta(g) {
-                self.reapply_local_meta(true);
+                self.reapply_local_meta();
             }
             if self.task_string_formals.last().is_some_and(|e| e.fgen == g) {
                 self.task_string_formals.pop();
@@ -1184,7 +1162,7 @@ impl Simulator {
         self.recycle_local_types(pair);
         if let Some(g) = self.local_gen_stack.pop() {
             if !self.local_meta_claims.is_empty() && self.release_local_meta(g) {
-                self.reapply_local_meta(true);
+                self.reapply_local_meta();
             }
             if self.task_string_formals.last().is_some_and(|e| e.fgen == g) {
                 self.task_string_formals.pop();

@@ -1993,7 +1993,6 @@ impl Simulator {
             packed_dimensions: self.module.packed_full_dims.get(name).map(|d| d.to_vec()),
             class_type: self.var_class_types.get(name).cloned(),
             typedef_type: self.var_typedef_types.get(name).cloned(),
-            type_args: self.var_type_args.get(name).cloned(),
             mixed_packed: self.mixed_packed_vars.contains(name),
         }
     }
@@ -2007,7 +2006,6 @@ impl Simulator {
         class_metadata!(self.module.packed_full_dims, remove(name));
         class_metadata!(self.var_class_types, remove(name));
         class_metadata!(self.var_typedef_types, remove(name));
-        class_metadata!(self.var_type_args, remove(name));
         class_metadata!(self.mixed_packed_vars, remove(name));
         class_metadata!(self.mixed_local_two_state, remove(name));
     }
@@ -2067,9 +2065,8 @@ impl Simulator {
             return;
         }
         match self.module.var_decl_types.get(name) {
-            Some(old) if self.redeclares_type(name, old, dt) => return,
-            // A compiled caller records only the class of its local.
-            None if !self.width_contains_key(name) && !self.var_class_types.contains_key(name) => {
+            Some(old) if Self::dt_trivially_equal(old, dt) => return,
+            None if !self.width_contains_key(name) => {
                 // §6.21: a fresh `string` local still adds its name to the
                 // global `string_signals` set, where a later task's same-named
                 // enum formal read as text (`256 >= 16` compared false). Take
@@ -2173,14 +2170,6 @@ impl Simulator {
         }
     }
 
-    /// Whether declaring `name` as `dt` registers what `old`, its recorded
-    /// type, did. Not when a typedef or a type parameter names a class: it can
-    /// name another one in another scope.
-    pub(super) fn redeclares_type(&self, name: &str, old: &DataType, dt: &DataType) -> bool {
-        let by_name = || self.var_class_types.contains_key(name) || self.names_type_param(dt);
-        Self::dt_trivially_equal(old, dt) && (self.plain_class_ref(dt).is_some() || !by_name())
-    }
-
     /// `snapshot_formal_metadata` that MOVES the entries out instead of
     /// cloning them: the declaration about to run re-registers its own.
     pub(super) fn take_formal_metadata(&mut self, name: &str) -> FormalMetadataSnapshot {
@@ -2209,7 +2198,6 @@ impl Simulator {
                     .map(|d| d.to_vec()),
                 class_type: class_metadata!(self.var_class_types, remove(name)),
                 typedef_type: class_metadata!(self.var_typedef_types, remove(name)),
-                type_args: class_metadata!(self.var_type_args, remove(name)),
                 mixed_packed: class_metadata!(self.mixed_packed_vars, remove(name)),
             },
         }
@@ -2403,7 +2391,6 @@ impl Simulator {
         put_shared!(packed_full_dims, saved.packed_dimensions);
         put!(var_class_types, saved.class_type);
         put!(var_typedef_types, saved.typedef_type);
-        put!(var_type_args, saved.type_args);
         if saved.mixed_packed {
             class_metadata!(self.mixed_packed_vars, insert(name.to_string()));
             self.refresh_mixed_local_two_state(name);
@@ -4239,13 +4226,6 @@ impl Simulator {
         }
         self.commit_formal_dyn(formal_dyn);
         self.push_local_frame_typed(locals, frame_types);
-        // A handle formal keeps its class while other processes run, as a
-        // local does.
-        for port in &td.ports {
-            if self.var_class_types.contains_key(&port.name.name) {
-                self.claim_local_meta(&port.name.name, port.name.span);
-            }
-        }
         // §6.21: open a static-local sync frame keyed by this task name.
         let sync_name = self.sync_frame_name(&td.name.name.name);
         self.static_local_syncs.push((sync_name, static_outputs));

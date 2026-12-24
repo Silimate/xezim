@@ -236,7 +236,7 @@ impl Simulator {
                 });
                 let declared = cdef.properties.get(&pname);
                 let declared = declared.and_then(|s| s.type_name.as_deref().cloned());
-                let target = Self::flat_name_ident(pname.clone(), init.span);
+                let target = Self::flat_name_ident(pname.clone(), crate::ast::Span::dummy());
                 let is_open = declared.is_some_and(|tn| self.target_is_open(&target, &tn));
                 if let Some(tn) = prop_tn {
                     // §8.25: a bound type can itself name a specialization.

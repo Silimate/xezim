@@ -5506,6 +5506,7 @@ impl Simulator {
             port_formal_two_state,
             collapse_settled: None,
             deferred_always,
+            new_targets: Default::default(),
             deferred_always_static_hoists: Vec::new(),
             shortreal_signals,
             signal_type_names,

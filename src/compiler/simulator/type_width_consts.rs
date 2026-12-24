@@ -1598,9 +1598,10 @@ impl Simulator {
     /// with the bounds of a vector type among them (`box #(logic [W-1:0])`)
     /// and a `$bits(T)` as the running specialization makes them. None when
     /// none changes. An argument that is a parameter alone stays: it names a
-    /// specialization as it is, see `put_hidden_values`.
+    /// specialization as it is, see `put_hidden_values`. Outside a class, only
+    /// bounds without a name are made: a name can be another module's.
     pub(super) fn folded_type_args(&mut self, args: &[Expression]) -> Option<Vec<Expression>> {
-        self.class_context_stack.last()?.as_ref()?;
+        let in_class = self.class_context_stack.last().is_some_and(Option::is_some);
         let hidden = self.hidden_value_params().unwrap_or_default();
         let mut out: Option<Vec<Expression>> = None;
         for (i, a) in args.iter().enumerate() {
@@ -1610,6 +1611,13 @@ impl Simulator {
             };
             let open_vector = matches!(&written.kind, ExprKind::TypeLiteral(dt)
                 if matches!(**dt, DataType::IntegerVector { .. }) && !width_is_literal(dt));
+            if !in_class {
+                let mut names = Vec::new();
+                Self::arg_names(written, &mut names);
+                if !names.is_empty() {
+                    continue;
+                }
+            }
             if !open_vector && !queries_type(written) {
                 if hidden.is_empty() || matches!(written.kind, ExprKind::Ident(_)) {
                     continue;

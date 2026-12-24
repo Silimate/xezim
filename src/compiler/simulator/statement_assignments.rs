@@ -3551,20 +3551,27 @@ impl Simulator {
                     // A method-LOCAL collection stores under a
                     // per-process RENAMED key; its declared element
                     // type shadows a same-named class member (§8.10).
-                    let local_elem_cls = self.local_class_type_of(&bname).or_else(|| {
-                        self.dyn_name_lookup(&bname)
-                            .map(str::to_string)
-                            .and_then(|rn| {
-                                self.module
-                                    .array_elem_class
-                                    .get(&rn)
-                                    .cloned()
-                                    .or_else(|| self.declared_collection_elem_class(&rn))
-                            })
-                    });
+                    let named_local = || {
+                        self.local_class_type_of(&bname).or_else(|| {
+                            self.dyn_name_lookup(&bname)
+                                .map(str::to_string)
+                                .and_then(|rn| {
+                                    self.module
+                                        .array_elem_class
+                                        .get(&rn)
+                                        .cloned()
+                                        .or_else(|| self.declared_collection_elem_class(&rn))
+                                })
+                        })
+                    };
+                    let (local_elem_cls, outside) = match self.new_target(lvalue) {
+                        Some(TargetDecl::Outside(dt)) => (None, dt.as_ref()),
+                        _ => (self.new_local_class(lvalue).or_else(named_local), None),
+                    };
                     let elem_cls = recv_elem_cls
                         .or_else(|| local_elem_cls)
                         .or_else(|| member_elem_cls)
+                        .or_else(|| self.derive_var_decl_class_name(outside?))
                         .or_else(|| self.module.array_elem_class.get(&bname).cloned())
                         .or_else(|| self.var_class_types.get(&bname).cloned())
                         .or_else(|| self.declared_collection_elem_class(&bname))
@@ -4725,7 +4732,7 @@ impl Simulator {
                     // class-handle (shallow copy).
                     let is_class = struct_member_cls
                         .clone()
-                        .or_else(|| self.get_expr_type_name(lvalue))
+                        .or_else(|| self.new_class(lvalue))
                         .and_then(|tn| self.resolve_type_param_binding(&tn).or(Some(tn)))
                         .map(|tn| {
                             self.resolve_simple_typedef_class(&tn)
@@ -4773,7 +4780,7 @@ impl Simulator {
                 self.settle_after_proc_write();
                 return;
             }
-            let type_name = struct_member_cls.or_else(|| self.get_expr_type_name(lvalue));
+            let type_name = struct_member_cls.or_else(|| self.new_class(lvalue));
             let is_open = (type_name.as_ref()).is_some_and(|tn| self.target_is_open(lvalue, tn));
             // §6.20.3 type-parameter construction: if the declared
             // type is a class type parameter (e.g. `T obj = new;`),
@@ -5108,7 +5115,7 @@ impl Simulator {
                         self.settle_after_proc_write();
                         return;
                     }
-                    let type_name = self.get_expr_type_name(lvalue);
+                    let type_name = self.new_class(lvalue);
                     let is_open =
                         (type_name.as_ref()).is_some_and(|tn| self.target_is_open(lvalue, tn));
                     // §6.20.3 type-parameter construction: resolve a

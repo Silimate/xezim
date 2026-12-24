@@ -247,6 +247,10 @@ impl Simulator {
         );
     }
 
+    /// Report a stale value and end the run: running `reader` once more
+    /// changed its output `out` from `old` to `cur`. The report also names
+    /// the write that `skip` says the reader did not see, and both masks.
+    /// The first five reports go to stderr, and every one to the log.
     #[allow(clippy::too_many_arguments)]
     fn sens_check_fail(
         &mut self,

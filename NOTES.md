@@ -126,6 +126,11 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   warning, as Verilator does; OpenHW CORE-ET relies on it. A port declared as a
   net (`output wire q`) stays an error. It is not part of `--compat`: the
   reference simulator rejects the construct.
+* A string assigned to an integral variable without a cast is an error (IEEE
+  1800-2023 §6.16), from upstream. `--relax-string-to-integral` (or
+  `XEZIM_RELAX_STRING_TO_INTEGRAL=1`) takes the string's characters as the
+  value, as earlier versions did, with a warning; some UVM testbench libraries
+  rely on it. A string assigned to a `real` stays an error.
 * FSM coverage: `--code-coverage=fsm` (part of `all` and of bare
   `--code-coverage`), `+cover=f` and `-coverage F` find the design's state
   machines (one- and two-process, enum, parameter and `` `define `` encodings,

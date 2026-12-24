@@ -315,7 +315,7 @@ pub fn lint_design(defs: &[&SourceDefinition], elab: &ElaboratedModule) -> LintR
     check_process_restrictions(defs, &global, &mut errs);
     check_jump_statements(defs, elab, &mut errs);
     if xezim_core::sv_parser::strict_checks() {
-        errs.extend(crate::type_lint::check_with_selection(defs, elab, &gen_sel));
+        errs.extend(crate::type_lint::check_with_selection(defs, elab, &gen_sel, &mut warns));
         // §23.8: a hierarchical name that does not resolve is an error.
         errs.extend(crate::hier_ref_lint::check(defs, elab));
     }
@@ -667,7 +667,10 @@ pub static RELAX_UNTYPED_OUTPUT_PORT: xezim_core::sv_parser::RelaxFlag =
 
 /// The relaxations this lint owns. `crate::relax_flags` adds them to the
 /// parser's for the command line, `--help` and the design-cache key.
-pub static LINT_RELAX_FLAGS: [&xezim_core::sv_parser::RelaxFlag; 1] = [&RELAX_UNTYPED_OUTPUT_PORT];
+pub static LINT_RELAX_FLAGS: [&xezim_core::sv_parser::RelaxFlag; 2] = [
+    &RELAX_UNTYPED_OUTPUT_PORT,
+    &crate::type_lint::RELAX_STRING_TO_INTEGRAL,
+];
 
 /// §6.5/§10.4: procedural writes require variable lvalues. An output port
 /// that is a net only because its declaration has no data type gets a

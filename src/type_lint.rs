@@ -64,6 +64,16 @@ use xezim_core::elaborate::ElaboratedModule;
 
 use crate::should_fail_lint::{GenReach, GenerateSelection};
 
+/// silimate: `--relax-string-to-integral` (`XEZIM_RELAX_STRING_TO_INTEGRAL`): a string assigned to an
+/// integral variable, formal or return value without a cast (§6.16) gives its characters.
+pub static RELAX_STRING_TO_INTEGRAL: xezim_core::sv_parser::RelaxFlag =
+    xezim_core::sv_parser::RelaxFlag::new(
+        "string-to-integral",
+        "XEZIM_RELAX_STRING_TO_INTEGRAL",
+        "take the characters of a string assigned to an integral variable without a cast as the \
+         value (§6.16)",
+    );
+
 #[derive(Clone, Debug, PartialEq)]
 enum Ty {
     Unknown,
@@ -550,6 +560,8 @@ struct Ck<'a> {
     /// is the bound pattern's, not the outer symbol's.
     cond_binds: HashSet<String>,
     errs: Vec<String>,
+    /// silimate: what an opt-in relaxation accepted.
+    warns: Vec<String>,
 }
 
 impl<'a> Ck<'a> {
@@ -581,6 +593,7 @@ impl<'a> Ck<'a> {
             read_packages: std::cell::Cell::new(false),
             cond_binds: HashSet::default(),
             errs: Vec::new(),
+            warns: Vec::new(),
         }
     }
 
@@ -3051,6 +3064,23 @@ impl<'a> Ck<'a> {
             }
             None => self.ty_of(rhs),
         };
+        // silimate: `--relax-string-to-integral`: a warning instead of the error below.
+        if RELAX_STRING_TO_INTEGRAL.get()
+            && matches!(lt, Ty::Int { .. })
+            && matches!(rt, Ty::Str)
+        {
+            let loc = xezim_core::elaborate::span_location_of(self.elab, rhs.span, &self.owner)
+                .map(|l| format!("{l}: "))
+                .unwrap_or_default();
+            self.warns.push(format!(
+                "[xezim][warning] {loc}string assigned to {} of type {} without a cast \
+                 (IEEE 1800-2023 §6.16); taking its characters as the value \
+                 (--relax-string-to-integral)",
+                what(),
+                lt.describe()
+            ));
+            return;
+        }
         if let Some(why) = self.incompatible(lt, &rt) {
             let what = what();
             self.report(
@@ -3406,11 +3436,19 @@ impl<'a> Ck<'a> {
             // IEEE 1800-2017 §6.16: a string is not an integral or real value
             // and cannot be assigned to one without a cast (e.g. a `return
             // string_var;` from a function returning int).
-            Ty::Int { .. } | Ty::Real { .. } if matches!(rt, Ty::Str) => Some(
-                "a string cannot be assigned to an integral or real variable without a cast \
-                 (IEEE 1800-2017 §6.16)"
-                    .into(),
-            ),
+            // silimate: the message names the relaxation.
+            Ty::Int { .. } | Ty::Real { .. } if matches!(rt, Ty::Str) => {
+                let mut why = "a string cannot be assigned to an integral or real variable \
+                               without a cast (IEEE 1800-2017 §6.16)"
+                    .to_string();
+                if matches!(lt, Ty::Int { .. }) {
+                    why.push_str(
+                        "; to accept it with a warning, pass --relax-string-to-integral \
+                         (env XEZIM_RELAX_STRING_TO_INTEGRAL=1)",
+                    );
+                }
+                Some(why)
+            }
             _ => None,
         }
     }
@@ -6667,13 +6705,14 @@ fn dpi_name(d: &xezim_core::ast::decl::DPIImport) -> Option<String> {
 
 /// Run the checks over every definition; returns the error messages.
 pub fn check(defs: &[&SourceDefinition], elab: &ElaboratedModule) -> Vec<String> {
-    check_with_selection(defs, elab, &GenerateSelection::new(elab))
+    check_with_selection(defs, elab, &GenerateSelection::new(elab), &mut Vec::new())
 }
 
 pub(crate) fn check_with_selection(
     defs: &[&SourceDefinition],
     elab: &ElaboratedModule,
     gen_sel: &GenerateSelection<'_>,
+    warns: &mut Vec<String>,
 ) -> Vec<String> {
     // Phase 0: class names (a name declared twice is ambiguous and ignored).
     let mut class_names: HashMap<String, usize> = HashMap::default();
@@ -7075,6 +7114,7 @@ pub(crate) fn check_with_selection(
             _ => continue,
         }
         errs.append(&mut ck.errs);
+        warns.append(&mut ck.warns);
     }
     errs
 }

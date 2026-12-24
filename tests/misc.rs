@@ -822,6 +822,8 @@ mod assertion_instances;
 mod coverage_rules;
 #[path = "misc/fsm_coverage.rs"]
 mod fsm_coverage;
+#[path = "misc/relax_string_to_integral.rs"]
+mod relax_string_to_integral;
 #[path = "misc/relax_untyped_output_port.rs"]
 mod relax_untyped_output_port;
 #[path = "misc/relax_wildcard_import_conflict.rs"]

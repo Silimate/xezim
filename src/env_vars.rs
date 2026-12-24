@@ -933,6 +933,10 @@ pub static ENV_VARS: &[(&str, &str)] = &[
         "Parse: read `static const` as `const static` (1 enables)",
     ),
     (
+        "XEZIM_RELAX_STRING_TO_INTEGRAL",
+        "Lint: accept a string assigned to an integral variable without a cast, with a warning (§6.16; 1 enables)",
+    ),
+    (
         "XEZIM_RELAX_UNCONNECTED_INTERFACE_PORT",
         "Elab: elaborate an instance that leaves an interface port unconnected (§25.3), with a warning (1 enables)",
     ),

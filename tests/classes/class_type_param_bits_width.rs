@@ -11,6 +11,17 @@ fn t_lines(src: &str) -> Vec<String> {
         .collect()
 }
 
+/// `src` with its functions `f` returning x: an object with the outer argument
+/// `f()` then has no known value for that parameter.
+fn with_unknown_f(src: &str) -> String {
+    let results = ["9", "12", "W"].map(|v| format!("int f(); return {v};"));
+    let unknown = (results.iter()).fold(src.to_string(), |src, f| {
+        src.replace(f.as_str(), "integer f(); return 'x;")
+    });
+    assert_ne!(unknown, src);
+    unknown
+}
+
 /// §20.6.2, §8.25: a method local, formal or return type sized by `$bits` of a
 /// type parameter has the width of the type each specialization binds, in
 /// static, plain and displaying methods; `$bits(T)` also bounds bit- and
@@ -1279,22 +1290,28 @@ fn class_type_param_bits_module_values() {
 }
 
 /// §8.23, §8.25: an argument of the class around a nested one that is the
-/// result of a function (`outer #(f())::inner o;`) leaves the widths of that
-/// object's types open, also those that its known arguments give, and those of
-/// no other declaration. Verilator 5.046
+/// result of a function (`outer #(f())::inner o;`) sizes that object's types.
+/// One without a known value leaves their widths open, also those that its known
+/// arguments give, and those of no other declaration. Verilator 5.046
 /// fails on the classes `user` and `passing`; their values are worked out by
 /// hand.
 #[test]
 fn class_type_param_bits_open_outer() {
-    let expected = [
+    let mut expected = [
         "T|open 300 300 300",
-        "T|known 65535 63 7 63 63",
-        "T|passed 300 300 44 | 300 300 44 | 300 300 44 | 300",
+        "T|known 7 63 7 63 63",
+        "T|passed 300 300 44 | 4 12 44 | 300 300 44 | 300",
         "T|passed 8 44 300 44 | 4 12 44 | 44 300 44 | 44",
-        "T|own 300 300 300 300 300 300",
+        "T|own 300 300 44 300 300 4",
         "T|item 63",
     ];
     let src = include_str!("class_type_param_bits_open_outer.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    expected[1] = "T|known 65535 63 7 63 63";
+    expected[2] = "T|passed 300 300 44 | 300 300 44 | 300 300 44 | 300";
+    expected[4] = "T|own 300 300 300 300 300 300";
+    let src = &with_unknown_f(src);
     assert_eq!(t_lines(src), expected);
     assert_eq!(interpreted_t_lines(src), expected);
 }
@@ -1316,22 +1333,28 @@ fn class_type_param_bits_default_text() {
 /// §8.23, §8.25: an object whose outer argument is the result of a function
 /// cuts nothing to the default's width, however the type that names the
 /// parameter is declared: a property, typedef, collection element, local,
-/// static method or argument of another class. Verilator 5.046 fails on the
+/// static method or argument of another class. With a known argument, the class
+/// has statics of its own, too. Verilator 5.046 fails on the
 /// class `pass` and gives `c` of `known` another width; those values are worked
 /// out by hand.
 #[test]
 fn class_type_param_bits_open_object() {
-    let expected = [
+    let mut expected = [
         "T|known 244 244 244 244 244 244 244 | 244 244 244 | -56 244 244 244 244 literal 52",
         "T|open 500 500 500 500 500 500 500 | 500 500 500 | 200 500 500 500 500 literal 52",
         "T|passed 244 244 244 | 500 500 500",
         "T|known 244 244 244 244 244 244 244",
         "T|default 52 52 52 52",
         "T|count 1",
+        "T|count 1",
         "T|count 2",
-        "T|count 3",
     ];
     let src = include_str!("class_type_param_bits_open_object.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    expected[6] = "T|count 2";
+    expected[7] = "T|count 3";
+    let src = &with_unknown_f(src);
     assert_eq!(t_lines(src), expected);
     assert_eq!(interpreted_t_lines(src), expected);
 }
@@ -1356,6 +1379,9 @@ fn class_type_param_bits_open_statics() {
     let src = include_str!("class_type_param_bits_open_statics.sv");
     assert_eq!(t_lines(src), expected);
     assert_eq!(interpreted_t_lines(src), expected);
+    let src = &with_unknown_f(src);
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
 }
 
 /// §7.2.1, §8.9, §8.25: a static and a packed struct member of type `T`, used
@@ -1370,6 +1396,9 @@ fn class_type_param_bits_open_order() {
         "T|default first 52 52 | 500 500",
     ];
     let src = include_str!("class_type_param_bits_open_order.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    let src = &with_unknown_f(src);
     assert_eq!(t_lines(src), expected);
     assert_eq!(interpreted_t_lines(src), expected);
 }
@@ -1448,6 +1477,9 @@ fn class_type_param_bits_open_caller() {
     let src = include_str!("class_type_param_bits_open_caller.sv");
     assert_eq!(t_lines(src), expected);
     assert_eq!(interpreted_t_lines(src), expected);
+    let src = &with_unknown_f(src);
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
 }
 
 /// §8.25, §13.5: the `output T` and `inout T` of a task, with a delay or
@@ -1461,6 +1493,9 @@ fn class_type_param_bits_open_task_output() {
         "T|known from outside 45 44",
     ];
     let src = include_str!("class_type_param_bits_open_task_output.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    let src = &with_unknown_f(src);
     assert_eq!(t_lines(src), expected);
     assert_eq!(interpreted_t_lines(src), expected);
 }
@@ -1610,6 +1645,9 @@ fn class_type_param_bits_open_two_state() {
     let src = include_str!("class_type_param_bits_open_two_state.sv");
     assert_eq!(t_lines(src), expected);
     assert_eq!(interpreted_t_lines(src), expected);
+    let src = &with_unknown_f(src);
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
 }
 
 /// §6.18, §20.6.2: a typedef's argument that asks for the width of a parameter
@@ -1657,6 +1695,9 @@ fn class_type_param_bits_open_signed() {
     let src = include_str!("class_type_param_bits_open_signed.sv");
     assert_eq!(t_lines(src), expected);
     assert_eq!(interpreted_t_lines(src), expected);
+    let src = &with_unknown_f(src);
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
 }
 
 /// §23.9, §26.3: a variable hides a class of its name only from code that can
@@ -1694,6 +1735,9 @@ fn class_type_param_bits_null_inherited() {
 fn class_type_param_bits_null_local() {
     let expected = ["T|local 12 formal 12 property 44", "T|queue 12"];
     let src = include_str!("class_type_param_bits_null_local.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    let src = &with_unknown_f(src);
     assert_eq!(t_lines(src), expected);
     assert_eq!(interpreted_t_lines(src), expected);
 }
@@ -2476,6 +2520,125 @@ fn class_type_param_bits_super_elements() {
         "T|param 111111 800 800 800 001 800000 800",
     ];
     let src = include_str!("class_type_param_bits_super_elements.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}
+
+/// §8.23, §8.25, §13.4.3: a call of a function as an argument of the enclosing
+/// class sizes the object's variables, results, collection elements and what an
+/// expression makes of them, also when its value is the default's, and leaves the
+/// types that other parameters size alone. The values are Verilator 5.046's.
+#[test]
+fn class_type_param_bits_function_outer() {
+    let expected = [
+        "T|known 0 ff, bc bc",
+        "T|wide 0123456789abcdeffedcba9876543210 0123456789abcdeffedcba9876543210 0123456789abcdeffedcba9876543210",
+        "T|bound 44 2, 2 100",
+        "T|bound 2 100",
+        "T|bits 4 900 800 800",
+        "T|same 0 1 ff f",
+        "T|same 0 0001 8",
+        "T|other 0 1 3ffff 1ff",
+        "T|other 0 000000000 18",
+    ];
+    let src = include_str!("class_type_param_bits_function_outer.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}
+
+/// §8.23, §8.25, §11.2.1, §27.4: an argument of the enclosing class is any constant
+/// expression, evaluated in the instance, generate block or class of the
+/// declaration. The values are Verilator 5.046's.
+#[test]
+fn class_type_param_bits_outer_arguments() {
+    let expected = [
+        "T|class 7 7",
+        "T|class 15 15",
+        "T|own function 14 14 14 14",
+        "T|package function 23 23 23 23",
+        "T|class function 11 11 11 11",
+        "T|bits of a type 13 13 13 13",
+        "T|bits of a signal 11 11 11 11",
+        "T|array query 12 12 12 12",
+        "T|member 12 12 12 12",
+        "T|element 11 11 11 11",
+        "T|enum name 11 11 11 11",
+        "T|bits in an interface 7 7 7 7",
+        "T|bits of a port 10 10 10 10",
+        "T|clog2 10 10 10 10",
+        "T|own function 15 15 15 15",
+        "T|package function 24 24 24 24",
+        "T|class function 12 12 12 12",
+        "T|bits of a type 14 14 14 14",
+        "T|bits of a signal 12 12 12 12",
+        "T|array query 13 13 13 13",
+        "T|member 13 13 13 13",
+        "T|element 12 12 12 12",
+        "T|enum name 11 11 11 11",
+        "T|bits in an interface 9 9 9 9",
+        "T|bits of a port 11 11 11 11",
+        "T|clog2 11 11 11 11",
+        "T|genvar 10 10 10 10",
+        "T|localparam 13 13 13 13",
+        "T|call with a genvar 23 23 23 23",
+        "T|genvar 11 11 11 11",
+        "T|localparam 14 14 14 14",
+        "T|call with a genvar 24 24 24 24",
+        "T|genvar 11 11 11 11",
+        "T|localparam 14 14 14 14",
+        "T|call with a genvar 25 25 25 25",
+        "T|genvar 12 12 12 12",
+        "T|localparam 15 15 15 15",
+        "T|call with a genvar 26 26 26 26",
+    ];
+    let src = include_str!("class_type_param_bits_outer_arguments.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}
+
+/// §8.23, §20.6.2, §20.7: the size of an input port as an argument of the
+/// enclosing class, in two instances. A value that fits its type reads back
+/// unchanged. The values are Verilator 5.046's.
+#[test]
+fn class_type_param_bits_outer_port_width() {
+    let expected = [
+        "T|d 1e 1e 1e",
+        "T|e 25 25 25",
+        "T|d 3fe 3fe 3fe",
+        "T|e 405 405 405",
+    ];
+    let src = include_str!("class_type_param_bits_outer_port_width.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}
+
+/// §6.20.3, §10.7: an element of a local array of a type parameter has the width,
+/// sign and value set of the type bound to it; a string, a real or an unpacked
+/// struct stays whole. The values are Verilator 5.046's.
+#[test]
+fn class_type_param_bits_local_arrays() {
+    let expected = [
+        "T|byte 44 -1 44 44 16",
+        "T|byte 45 46",
+        "T|five_t 12 -1 12 12 10",
+        "T|five_t 13 14",
+        "T|logic [6:0] 44 127 44 44 14",
+        "T|logic [6:0] 45 46",
+        "T|pair_t 44 255 44 44 16",
+        "T|pair_t 45 46",
+        "T|int unsigned 300 4294967295 300 300 64",
+        "T|int unsigned 301 302",
+        "T|longint 300 -1 300 300 128",
+        "T|longint 301 302",
+        "T|logic [99:0] 300 1267650600228229401496703205375 300 300 200",
+        "T|logic [99:0] 301 302",
+        "T|keep text 2.50 7 seven",
+    ];
+    let src = include_str!("class_type_param_bits_local_arrays.sv");
     assert_eq!(t_lines(src), expected);
     assert_eq!(interpreted_t_lines(src), expected);
     assert_eq!(compiled_t_lines(src), expected);

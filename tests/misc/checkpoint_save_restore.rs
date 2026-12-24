@@ -548,7 +548,7 @@ class outer #(int W = 6);
   endclass
 endclass
 module tb;
-  function int f(); return 9; endfunction
+  function integer f(); return 'x; endfunction
   outer #(f())::inner open;
   outer #(8)::inner known;
   initial begin

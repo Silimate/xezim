@@ -92,7 +92,8 @@ use serde::ser::{SerializeSeq, Serializer};
 // Simulator::untracked_override_write and the release_* counters.
 // §30.7: PathRt::pulse_limits, PathRt::pulse_style and ModulePaths::pulsed.
 // Downstream assertion counts and coverage state accompany upstream's scheduler state.
-const MAGIC: &[u8; 8] = b"XZCKPT\x00\x68";
+// §8.25: PreboundCompiledMethod::is_type_param_result.
+const MAGIC: &[u8; 8] = b"XZCKPT\x00\x7c";
 
 #[derive(Default)]
 struct Session {

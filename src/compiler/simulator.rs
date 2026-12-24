@@ -338,7 +338,8 @@ thread_local! {}
 // arrays, takes the element's declared width and range.
 // Downstream scheduling, coverage and collection behavior merged with the above.
 // IEEE 1364-2005 §6.2.1: Verilog declaration assignments come from --verilog-2005-initializers.
-const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_3207;
+// §8.25, §13.4.1: a method result typed by a type parameter has the bound type's width.
+const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_3234;
 
 /// Rows of `Simulator::elem_struct_memo`: object class -> member -> (the
 /// specialization's value parameters, the struct laid out with them).

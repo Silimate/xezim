@@ -40,13 +40,14 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   its nets once a bit has changed `--settle-limit` times, with the
   settle-limit warning naming them, and the run goes on: a chain of
   zero-delay hops through the bits of a vector, an adder's carry too,
-  runs to its end, the other nets still change, a loop through a process
-  (an event or `wait` control, a `#0` wait, a nonblocking assignment or
-  trigger) runs as it does with no delay, up to 100 times the settle
-  limit of rounds in a time slot, after which the nets it stops catch up
-  before time moves on or the run ends, and a change that reaches a
-  stopped loop's nets runs their own zero-delay drivers again, after a
-  restore from a checkpoint too (§4.4.2.2).
+  runs to its end, and so does a net on no loop however often it changes
+  (the parity of a long chain), the other nets still change, a loop
+  through a process (an event or `wait` control, a `#0` wait, a
+  nonblocking assignment or trigger) runs as it does with no delay, up to
+  100 times the settle limit of rounds in a time slot, after which the
+  nets it stops catch up before time moves on or the run ends, and a
+  change that reaches a stopped loop's nets runs their own zero-delay
+  drivers again, after a restore from a checkpoint too (§4.4.2.2).
 * A delayed continuous assignment to a 2-state target, element or member
   drops the x and z bits of its value, as the undelayed one does, also
   beside a select of the target with an update pending at another time

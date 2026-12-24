@@ -6030,9 +6030,10 @@ impl Simulator {
         }
         // Each bit counts how often the updates the fan-out of a round
         // queued (`late_fanout`) change it, against the settle limit: a loop
-        // of zero-delay drivers stops once one bit has changed that often,
-        // and a chain of `#0` hops, which changes a bit once or twice (a
-        // ripple through a vector, an adder's carry), runs to its end. An
+        // of zero-delay drivers stops once one of its bits has changed that
+        // often, and a net on no loop runs to its end, a chain of `#0` hops
+        // that changes a bit once or twice (a ripple through a vector, an
+        // adder's carry) or a net it feeds that changes at every hop. An
         // update a process's write queued starts the net's count again, as
         // a new settle does with no delay, so a loop through a process runs
         // as the process does. The count restarts once no late update is
@@ -6280,11 +6281,16 @@ impl Simulator {
     /// `late_dirty` for a change that reaches them
     /// (`redrive_reached_late_nets`). The other nets' updates still commit,
     /// those queued later in the slot and the ones they cause included, in
-    /// a new count. A net that a process's write in the last rounds reaches
-    /// through comb drivers changes again because of that write, as it does
-    /// with no delay: it is no loop of its own and goes on. Each time the
-    /// limit is reached otherwise it stops at least one more net. The nets a
-    /// saturated slot stops also wait in `late_stale` for the slot's end.
+    /// a new count. A net on no cycle of comb drivers changes only as its
+    /// inputs do, however often (the parity of a long chain of `#0` hops):
+    /// it goes on, and with no net on a cycle still changing the count
+    /// restarts with no warning. A net that a process's write in the last
+    /// rounds reaches through comb drivers changes again because of that
+    /// write, as it does with no delay: it is no loop of its own and goes
+    /// on. Past the slot's bound of rounds (`late_slot_saturated`), the
+    /// sign of a loop through a process, the nets still changing stop
+    /// though none is on a cycle, and wait in `late_stale` for the slot's
+    /// end.
     #[cold]
     fn give_up_late_updates(&mut self, limit: u64) {
         let mut churn = std::mem::take(&mut self.late_churn);
@@ -6298,14 +6304,8 @@ impl Simulator {
                 return;
             }
         }
-        let named: Vec<(usize, usize)> = churn
-            .iter()
-            .filter_map(|&(id, writer)| Some((id, writer?)))
-            .collect();
-        self.note_settle_limit(limit, &named, LATE_CHURN_TAIL);
-        // A net that only follows the loop, on no cycle of comb drivers
-        // itself, keeps following it, unless no net still changing is on
-        // one (a loop through a process).
+        // A net that only follows a loop, on no cycle of comb drivers
+        // itself, keeps following it.
         let mut nets: Vec<usize> = churn.iter().map(|&(id, _)| id).collect();
         nets.sort_unstable();
         nets.dedup();
@@ -6314,10 +6314,18 @@ impl Simulator {
             .copied()
             .filter(|&id| self.on_comb_cycle(id))
             .collect();
+        let saturated = self.late_slot_saturated();
         if !cyclic.is_empty() {
             nets = cyclic;
+        } else if !saturated {
+            return;
         }
-        if self.late_slot_saturated() {
+        let named: Vec<(usize, usize)> = churn
+            .iter()
+            .filter_map(|&(id, writer)| Some((id, writer?)))
+            .collect();
+        self.note_settle_limit(limit, &named, LATE_CHURN_TAIL);
+        if saturated {
             for &id in &nets {
                 if !self.late_stale.contains(&id) {
                     self.late_stale.push(id);

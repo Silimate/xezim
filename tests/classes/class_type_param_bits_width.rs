@@ -1920,3 +1920,197 @@ fn class_type_param_bits_inlined_handle() {
     assert_eq!(interpreted_t_lines(src), expected);
     assert_eq!(compiled_t_lines(src), expected);
 }
+
+/// §8.7, §23.9: `d = new` builds the class of the `d` in scope, after a block
+/// that only declares another one. The values are Verilator 5.046's.
+#[test]
+fn class_type_param_bits_inner_declaration() {
+    let expected = [
+        "T|wide formal plain 2147483647",
+        "T|formal plain 131071",
+        "T|local plain 255",
+        "T|wide formal wide 2147483647",
+        "T|formal wide 131071",
+        "T|local wide 255",
+        "T|wide own 2147483647",
+        "T|wide formal outer 2147483647",
+        "T|formal outer 131071",
+        "T|local outer 255",
+        "T|outer own 131071",
+        "T|wide formal nested 2147483647",
+        "T|formal nested 131071",
+        "T|local nested 255",
+        "T|own 15",
+        "T|wide formal wide 2147483647",
+        "T|formal wide 131071",
+        "T|local wide 255",
+        "T|wide own 2147483647",
+        "T|wide formal outer 2147483647",
+        "T|formal outer 131071",
+        "T|local outer 255",
+        "T|outer own 131071",
+        "T|wide formal nested 2147483647",
+        "T|formal nested 131071",
+        "T|local nested 255",
+        "T|own 15",
+    ];
+    let src = include_str!("class_type_param_bits_inner_declaration.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}
+
+/// §8.7, §23.9: a subroutine builds the class of a variable of its module,
+/// whatever its caller declares. The values are Verilator 5.046's.
+#[test]
+fn class_type_param_bits_module_target() {
+    let expected = [
+        "T|module plain 255",
+        "T|element plain 131071",
+        "T|module nested 255",
+        "T|element nested 131071",
+        "T|own 4095",
+        "T|module block 255",
+        "T|element block 131071",
+        "T|child 9 hidden 511",
+        "T|child 9 hidden own 15",
+        "T|child 20 hidden 1048575",
+        "T|child 20 hidden own 15",
+        "T|child 9 top 511",
+        "T|module nested 255",
+        "T|element nested 131071",
+        "T|own 4095",
+        "T|module block 255",
+        "T|element block 131071",
+        "T|child 9 hidden 511",
+        "T|child 9 hidden own 15",
+        "T|child 20 hidden 1048575",
+        "T|child 20 hidden own 15",
+        "T|child 9 top 511",
+    ];
+    let src = include_str!("class_type_param_bits_module_target.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}
+
+/// §8.25: the arguments of a local's class with constant expressions in their
+/// bounds. The values are Verilator 5.046's.
+#[test]
+fn class_type_param_bits_constant_bounds() {
+    let expected = [
+        "T|local 127 127",
+        "T|formal 127 127",
+        "T|block 127 127",
+        "T|wide formal 131071 15",
+        "T|product 255",
+        "T|property 15",
+        "T|own 15",
+        "T|local 127 127",
+        "T|formal 127 127",
+        "T|block 127 127",
+        "T|wide formal 131071 15",
+        "T|product 255",
+        "T|property 15",
+        "T|own 15",
+    ];
+    let src = include_str!("class_type_param_bits_constant_bounds.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}
+
+/// §7.10, §8.7: `d[i] = new` builds the element class of the `d` in scope. The
+/// values are Verilator 5.046's.
+#[test]
+fn class_type_param_bits_element_target() {
+    let expected = [
+        "T|queue alone 20 1048575",
+        "T|queue in arrays 20 1048575",
+        "T|array in arrays 20 1048575",
+        "T|queue in handle 20 1048575",
+        "T|array in handle 20 1048575",
+        "T|inner 0 255",
+        "T|outer 0 63",
+        "T|hides 0 255",
+        "T|property 0 4095",
+        "T|both 0 511 63",
+        "T|caller 0 8191",
+        "T|inner 1 255",
+        "T|outer 1 63",
+        "T|hides 1 255",
+        "T|property 1 4095",
+        "T|both 1 511 63",
+        "T|caller 1 8191",
+    ];
+    let src = include_str!("class_type_param_bits_element_target.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}
+
+/// §8.7, §23.9: each file has its `d = new` at the same place, for a local, for
+/// the variable of a module, or in one of two packages. The values are
+/// Verilator 5.046's.
+#[test]
+fn class_type_param_bits_equal_places() {
+    let file = |kind: &str, name: &str, outside: &str, local: &str| {
+        format!(
+            "{kind} {name}; {outside}\n  function automatic void set();\n    {local:22}\n    \
+             d = new;\n    $display(\"T|{name} %0d\", d.keep(2147483647));\n  endfunction\nend{kind}\n"
+        )
+    };
+    let in_module = "word #(logic [7:0]) d;";
+    let files = [
+        include_str!("class_type_param_bits_equal_places.sv").to_string(),
+        file("module", "one", in_module, "word #(logic [3:0]) d;"),
+        file("module", "two", in_module, "word #(logic [8:0]) d;"),
+        file("module", "six", in_module, ""),
+        file("package", "p1", "", "word #(logic [4:0]) d;"),
+        file("package", "p2", "", "word #(logic [5:0]) d;"),
+    ];
+    let places: Vec<_> = files[1..].iter().map(|f| f.find("d = new")).collect();
+    assert!(places[..3].iter().all(|p| *p == places[0]));
+    assert_eq!(places[3], places[4]);
+    let sim = xezim::simulate_multi(
+        &files,
+        100,
+        Some("top"),
+        &[],
+        &[],
+        None,
+        false,
+        None,
+        None,
+        &[],
+        &[],
+        None,
+        &[],
+        0,
+        u64::MAX,
+        None,
+        &[],
+        None,
+        None,
+        None,
+        None,
+        false,
+    )
+    .expect("simulate");
+    let lines: Vec<_> = sim.output.iter().map(|o| o.message.as_str()).collect();
+    let expected = [
+        "T|one 15",
+        "T|two 511",
+        "T|six 255",
+        "T|p1 31",
+        "T|p2 63",
+        "T|own 131071",
+        "T|one 15",
+        "T|two 511",
+        "T|six 255",
+        "T|p1 31",
+        "T|p2 63",
+        "T|own 131071",
+    ];
+    assert_eq!(lines, expected);
+}

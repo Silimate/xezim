@@ -2179,3 +2179,37 @@ fn class_type_param_bits_empty_argument() {
     assert_eq!(interpreted_t_lines(src), expected);
     assert_eq!(compiled_t_lines(src), expected);
 }
+
+/// §8.13, §8.25: a class that gives its base a type sized by its own parameter,
+/// `class named #(int M = 7) extends store #(.T(logic [M-1:0]));`, by name or by
+/// position. The properties, locals and arguments of the base have that width,
+/// and bases with the same type share their statics. The values are Verilator
+/// 5.046's.
+#[test]
+fn class_type_param_bits_child_bound() {
+    let expected = [
+        "T|n 8 7 00 7f 7f 7f 00, 8 9 000 1ff 1ff 1ff 000",
+        "T|p 8 7 00 7f 7f 7f 00, 8 9 000 1ff 1ff 1ff 000",
+        "T|b 7 7 00 7f 7f 7f 00, 9 9 000 1ff 1ff 1ff 000",
+        "T|a 8 8 00 ff ff ff 00, 8 10 200 3ff 3ff 3ff 200",
+        "T|e 8 10 200 3ff 3ff 3ff 200, 8 12 200 7ff fff 3ff 200",
+        "T|f 8 6 00 3f 3f 3f 00",
+        "T|o 8 9 000 1ff 1ff 1ff 000",
+        "T|n 8 7 00 7f 7f 7f 00, 8 9 000 1ff 1ff 1ff 000",
+        "T|p 8 7 00 7f 7f 7f 00, 8 9 000 1ff 1ff 1ff 000",
+        "T|b 7 7 00 7f 7f 7f 00, 9 9 000 1ff 1ff 1ff 000",
+        "T|a 8 8 00 ff ff ff 00, 8 10 200 3ff 3ff 3ff 200",
+        "T|e 8 10 200 3ff 3ff 3ff 200, 8 12 200 7ff fff 3ff 200",
+        "T|f 8 6 00 3f 3f 3f 00",
+        "T|o 8 9 000 1ff 1ff 1ff 000",
+        "T|made 2 2, 3 3, 1 1",
+        "T|made 2 2, 3",
+        "T|made 1 2 1 1",
+        "T|last 7f 1ff",
+        "T|w 00ffff 00ffff 00ffff",
+    ];
+    let src = include_str!("class_type_param_bits_child_bound.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}

@@ -2225,7 +2225,7 @@ impl Simulator {
         }
         // In the settle, the chunks the store moves, from the words it
         // replaces (value and x/z; `set_words` clears x/z and masks the top
-        // word).
+        // word). A bit that was x or z moves whatever its value bit.
         let mut chg = 0u64;
         if self.ts_direct_writes {
             let dw = self.signal_widths[id];
@@ -2247,6 +2247,8 @@ impl Simulator {
             }
         }
         if self.signal_table[id].set_words(v) {
+            // Not measured, or changed without a bit that differs (the
+            // signedness, say): every chunk.
             if chg == 0 {
                 chg = u64::MAX;
             }
@@ -2265,6 +2267,9 @@ impl Simulator {
     /// `sig[lo+w-1:lo] = v` for a 65..=128-bit source window: two splices,
     /// one round of change bookkeeping.
     pub(super) fn ts_wide_range_store2(&mut self, id: usize, lo: u32, v: &[u64], w: u32) {
+        // `chg`: the chunks of the signal the store moves (`sig_diff_mask`),
+        // 64 bits of the window at a time. A bit moves when its value bit
+        // differs, or when it was x or z: the splice stores a known bit.
         let mut chg = 0u64;
         if self.ts_direct_writes && self.ts_diffable(id) {
             let dw = self.signal_widths[id];
@@ -2283,6 +2288,7 @@ impl Simulator {
         if !Self::splice_words(&mut self.signal_table[id], lo, v, w) {
             return;
         }
+        // Not measured, or moved without a bit that differs: every chunk.
         if chg == 0 {
             chg = u64::MAX;
         }
@@ -4433,6 +4439,7 @@ impl Simulator {
     pub(super) fn ts_wide_range_store(&mut self, id: usize, lo: u32, hi: u32, v: u64, x: u64) {
         let (v, x) = self.ts_scrub_two_state(id, v, x);
         let n = (hi - lo + 1) as usize;
+        // The bits of the window that move, in value or in x/z.
         let diff = if self.ts_direct_writes && self.ts_diffable(id) {
             let m = u64::MAX >> (64 - n.min(64));
             let (ov, ox) = self.signal_table[id].slice_bits_swar(lo as usize, n);
@@ -4553,6 +4560,8 @@ impl Simulator {
             return self.ts_wide_range_fill(id, lo, hi, 0);
         }
         let fill_v = if vbit != 0 { u64::MAX } else { 0 };
+        // `chg`: the chunks the fill moves (`sig_diff_mask`). Every bit ends
+        // as x (value 0) or z (value 1), so one that was known moves too.
         let dw = self.signal_widths[id];
         let diffable = self.ts_direct_writes && self.ts_diffable(id);
         let mut pos = lo as usize;
@@ -4574,6 +4583,7 @@ impl Simulator {
         if !changed {
             return;
         }
+        // Not measured, or moved without a bit that differs: every chunk.
         if chg == 0 {
             chg = u64::MAX;
         }
@@ -4978,6 +4988,8 @@ impl Simulator {
     /// change bookkeeping when any bit moved.
     pub(super) fn ts_wide_range_fill(&mut self, id: usize, lo: u32, hi: u32, bit: u8) {
         let fill = if bit != 0 { u64::MAX } else { 0 };
+        // `chg`: the chunks the fill moves (`sig_diff_mask`). Every bit ends
+        // known, so one that was x or z moves too.
         let dw = self.signal_widths[id];
         let diffable = self.ts_direct_writes && self.ts_diffable(id);
         let mut pos = lo as usize;
@@ -4999,6 +5011,7 @@ impl Simulator {
         if !changed {
             return;
         }
+        // Not measured, or moved without a bit that differs: every chunk.
         if chg == 0 {
             chg = u64::MAX;
         }

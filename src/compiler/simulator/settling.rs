@@ -3886,6 +3886,10 @@ impl Simulator {
                             &self.signal_widths,
                             &self.signal_real,
                         );
+                        // An output kept in `vm_snap` reports the chunks that
+                        // differ from before the evaluation, however many
+                        // stores moved it. If no bit differs (a store changed
+                        // only, say, the signedness), it keeps the mask above.
                         if eff != 0
                             && !ts_fast
                             && let Some(&(_, off)) = vm_snap.iter().find(|(id, _)| *id == sig_id)
@@ -3969,6 +3973,8 @@ impl Simulator {
                     gate_queued[g] = false;
                     let (dst, new_bit) = self.fused_gate_eval(&self.gate_ops[g]);
                     let obs = self.gate_obs[g];
+                    // XEZIM_SENS_CHECK's extra run: a gate that a mask
+                    // skipped must not change its output.
                     let sens_old = if sens_verifying {
                         self.signal_table.get(dst.sig_id as usize).cloned()
                     } else {

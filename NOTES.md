@@ -47,8 +47,15 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   Classes without parameters that extend different specializations of one
   base don't share the compiled bodies of its methods, and an element of a
   queue or array member is computed there at the width of the object's
-  specialization (§6.20.3, §20.6.2, §23.9, §8.7, §8.9, §8.13, §8.25, §11.6.1,
-  §11.8.2, §13.4.1, §13.5, §18.5, §35.5.6). (Silimate/xezim#619)
+  specialization. A type named through another specialization (`C #(W)::t`,
+  `C #($bits(T))::t`) has the width of that one in casts, constraints, `%p`
+  labels, locals, results, and static and collection members. In a class
+  nested in a specialization whose arguments aren't constants (`outer
+  #(f())::inner k;`), stores and casts both keep every bit of a value; they
+  don't cut it to the default type's width. `C::p` names the static of the
+  class `C` also where a variable `C` is visible (§6.19, §6.20.3, §6.24.1,
+  §20.6.2, §23.9, §8.7, §8.9, §8.13, §8.23, §8.25, §11.6.1, §11.8.2, §13.4.1,
+  §13.5, §18.5, §35.5.6). (Silimate/xezim#619)
 * A continuous assignment of a select of a concatenation whose index is x
   or z (`{a, b}[1'bx]`) reads x (§11.5.1). Compiled code read bit 0.
 * Sized and based literals work as the bounds of a part-select of a formal or

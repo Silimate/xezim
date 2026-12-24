@@ -446,6 +446,85 @@ endmodule
     assert!(err.contains("exhausted 1 time(s)"), "{err}");
 }
 
+/// A loop stops as a whole: once its fastest net reaches the settle limit,
+/// the slower nets of its cycle stop with it, so their next change does not
+/// start it again. Each run warns once for each time the loop starts, and
+/// the fastest net changes about as often as the limit. The nets of each
+/// loop change every round and every second round, and in the last also
+/// every 128 rounds (`q[6]`).
+#[test]
+fn a_loop_stops_as_a_whole_though_its_nets_change_at_different_rates() {
+    let loops = [
+        (
+            "rates",
+            "assign #(0, 0) a = e & ~a & ~(b & ~e);
+  assign #(0, 0) b = e & (a ^ b);",
+        ),
+        (
+            "rates3",
+            "assign #(0, 0) a = e & (~a | (b & 1'b0));
+  assign #(0, 0) c = e & (a ? ~c : c);
+  assign #(0, 0) b = c;
+  assign d = a ^ b;",
+        ),
+        (
+            "slow",
+            "wire [6:0] q;
+  assign #(0, 0) a = e & ~a & ~(b & ~e);
+  assign #(0, 0) q = e ? q + {6'd0, a} : 7'd0;
+  assign #(0, 0) b = q[6];",
+        ),
+    ];
+    for (name, body) in loops {
+        let dir = temp_dir(name);
+        std::fs::write(
+            dir.join("t.sv"),
+            format!(
+                r#"
+`timescale 1ns/1ns
+module top;
+  logic e = 0, x = 0; wire a, b, c, d, w; integer n = 0;
+  always @(a) n = n + 1;
+  assign #(0, 0) w = x;
+  {body}
+  initial begin
+    #1 e = 1; x = 1;
+    #1 $display("T1 n=%0d w=%b", n, w);
+    #1 $display("T2 n=%0d", n);
+    e = 0;
+    #1 $display("T3 a=%b b=%b n=%0d", a, b, n);
+    n = 0;
+    #1 e = 1;
+    #1 $display("T4 n=%0d", n);
+    $finish;
+  end
+endmodule
+"#
+            ),
+        )
+        .expect("write source");
+        for limit in [8u64, 1000] {
+            let arg = limit.to_string();
+            let (out, err) = run_in(&dir, name, &["--settle-limit", &arg]);
+            let lines = t_lines(&out);
+            assert_eq!(lines.len(), 4, "{name} {limit}: {out}");
+            assert!(lines[2].starts_with("T3 a=0 b=0 "), "{name} {limit}: {out}");
+            assert!(err.contains("exhausted 2 time(s)"), "{name} {limit}: {err}");
+            let n: Vec<u64> = lines
+                .iter()
+                .filter_map(|l| l.split("n=").nth(1)?.split(' ').next()?.parse().ok())
+                .collect();
+            for &k in [n[0], n[3]].iter() {
+                assert!(
+                    (limit..2 * limit + 8).contains(&k),
+                    "{name} {limit}: {k} changes\n{out}"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// The nets a loop does not drive keep changing after the loop stops at
 /// the settle limit: an update queued later in the slot, after the
 /// nonblocking assignments commit, and the update it causes.

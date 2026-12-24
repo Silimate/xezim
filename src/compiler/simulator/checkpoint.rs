@@ -88,13 +88,14 @@ use serde::ser::{SerializeSeq, Serializer};
 // §9.4.3: ClassLayout::write_keys and ::coll_write_keys and Simulator::cond_waiter_gate hold
 // name hashes, not filter bits.
 // §4.9.4: Simulator::armed_output_*.
+// §5.7.1: TsInsn::Abort in saved two-state streams; Simulator::ts_abort_hit.
 // §10.6.2, §23.3.3: PartialForce::variable and ::stored. §10.6.1, §10.6.2:
 // Simulator::untracked_override_write and the release_* counters.
 // §30.7: PathRt::pulse_limits, PathRt::pulse_style and ModulePaths::pulsed.
 // §8.14: ClassMemberNames::hidden_colls.
 // §10.6.2: Simulator::pending_repin_ids.
 // Downstream assertion counts and coverage state accompany upstream's scheduler state.
-const MAGIC: &[u8; 8] = b"XZCKPT\x00\x78";
+const MAGIC: &[u8; 8] = b"XZCKPT\x00\x7d";
 
 #[derive(Default)]
 struct Session {
@@ -2033,6 +2034,7 @@ checkpoint_state!(
     ts_hdr_tsx,
     ts_has_overflow,
     ts_last_xbail,
+    ts_abort_hit,
     ts_rec0,
     ts_regs,
     ts_sleep,

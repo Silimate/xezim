@@ -187,6 +187,13 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   its operands is written, like a process waiting on any other expression of
   names and operators (§9.4.2, §11.4.12.1). It was examined at every
   scheduling pass.
+* A block whose x or z constant is read only on a path a branch can skip,
+  such as the `'x` default arm of a `casez` multiplexer, runs on the
+  two-state executor (§5.7.1, §12.5.1). An evaluation that reaches the
+  constant before storing anything goes back to the four-state VM, which
+  computes the x. Such a block always ran on the VM. Three hundred 32-bit
+  multiplexers took 4.2 s for 40,000 cycles and now take 2.0 s; when every
+  evaluation takes the default arm the time stays within 3% of what it was.
 
 **Maintenance**
 

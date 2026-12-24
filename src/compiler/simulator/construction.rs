@@ -87,6 +87,70 @@ impl Simulator {
         }
     }
 
+    pub(super) fn property_type_names_specialization(dt: Option<&DataType>) -> bool {
+        matches!(dt, Some(DataType::TypeReference { name, type_args, .. })
+            if type_args.is_empty() && name.scopes.iter().any(|scope| !scope.type_args.is_empty()))
+    }
+
+    /// §8.25: bind the declaring object's parameters before resolving a
+    /// property named through another class's specialization.
+    pub(super) fn instance_scoped_property_type(
+        &self,
+        cdef: &super::elaborate::ElaboratedClass,
+        prop: &str,
+        instance: &ClassInstance,
+    ) -> Option<DataType> {
+        let dt = self.class_prop_decl_type(cdef, prop)?;
+        if !Self::property_type_names_specialization(Some(dt)) {
+            return None;
+        }
+        let instance_params = instance.unslotted_props_map();
+        let mut declaring_params = None;
+        if cdef.name != instance.class_name.as_str()
+            && let Some(values) = instance_params
+        {
+            let mut visible = HashSet::default();
+            for scope in self.class_parameter_scopes(&cdef.name) {
+                let Some(class) = self.module.classes.get(scope) else {
+                    continue;
+                };
+                for (name, _) in &class.param_defaults {
+                    if visible.insert(name.as_str())
+                        && let Some(value) = values.get(&format!("{scope}::{name}"))
+                    {
+                        declaring_params
+                            .get_or_insert_with(|| values.clone())
+                            .insert(name.clone(), value.clone());
+                    }
+                }
+            }
+        }
+        let params = match declaring_params.as_ref().or(instance_params) {
+            Some(top) => super::elaborate::ParamEnv::Overlay {
+                base: &self.module.parameters,
+                top,
+            },
+            None => super::elaborate::ParamEnv::Single(&self.module.parameters),
+        };
+        super::elaborate::specialized_decl_type_in(dt, &self.module, &params)
+            .filter(super::elaborate::packed_specialized_type)
+    }
+
+    pub(super) fn instance_scoped_property_width(
+        &self,
+        cdef: &super::elaborate::ElaboratedClass,
+        prop: &str,
+        instance: &ClassInstance,
+    ) -> Option<u32> {
+        let dt = self.instance_scoped_property_type(cdef, prop, instance)?;
+        let width = resolve_type_width(
+            &dt,
+            Some(&self.module.parameters),
+            Some(&self.module.typedefs),
+        );
+        (width > 0).then_some(width)
+    }
+
     /// Resolve a property's packed width from its declaration (following
     /// class-local typedefs and class/instance value parameters) when
     /// elaboration's static width may differ (inherited packed typedefs or
@@ -98,6 +162,9 @@ impl Simulator {
         instance: &ClassInstance,
         params_cache: &mut Option<Option<HashMap<String, Value>>>,
     ) -> Option<u32> {
+        if let Some(width) = self.instance_scoped_property_width(cdef, prop, instance) {
+            return Some(width);
+        }
         let raw_dt = cdef.property_types.get(prop)?;
         let decl_dt = self.class_prop_decl_type(cdef, prop)?;
         let via_typedef = !std::ptr::eq(decl_dt, raw_dt);
@@ -207,6 +274,8 @@ impl Simulator {
             }
         }
         let mut seen_props: HashSet<String> = HashSet::default();
+        // §8.14: the names the more derived classes declare.
+        let mut hidden: HashSet<&str> = HashSet::default();
         for cd in &classes {
             // §8.12 item 2: "The object handle of an embedded covergroup shall
             // be set to null in the new object."
@@ -232,6 +301,9 @@ impl Simulator {
                 }
             }
             for (prop, &(w, max)) in &cd.queue_properties {
+                if !Self::coll_decl_live(&cd.name, prop, &hidden) {
+                    continue;
+                }
                 if self
                     .heap
                     .get(new_handle)
@@ -359,6 +431,9 @@ impl Simulator {
                 }
             }
             for (prop, &is_str) in &cd.assoc_properties {
+                if !Self::coll_decl_live(&cd.name, prop, &hidden) {
+                    continue;
+                }
                 let root = prop.split('[').next().unwrap_or(prop);
                 let extra_kind = self
                     .heap
@@ -465,6 +540,9 @@ impl Simulator {
                 .keys()
                 .chain(cd.array_nd_properties.keys())
             {
+                if !Self::coll_decl_live(&cd.name, prop, &hidden) {
+                    continue;
+                }
                 if self
                     .heap
                     .get(new_handle)
@@ -510,6 +588,7 @@ impl Simulator {
                     self.sig_insert(nk, v);
                 }
             }
+            hidden.extend(cd.properties.keys().map(String::as_str));
         }
         // §8.12: an object's contents include its `rand_mode` and
         // `constraint_mode` state (§18.6). `rand_mode(0)`/`constraint_mode(0)`
@@ -1130,7 +1209,7 @@ impl Simulator {
         {
             return v;
         }
-        let Some(raw_dt) = cd.property_types.get(pname) else {
+        let Some(raw_dt) = cd.param_types.get(pname).or_else(|| cd.property_types.get(pname)) else {
             return v;
         };
         let mut resolved = raw_dt.clone();
@@ -1195,27 +1274,14 @@ impl Simulator {
             }
             _ => {}
         }
-        let width = extra_params
-            .filter(|m| !m.is_empty())
-            .map(|m| resolve_type_width(&resolved, Some(m), Some(&self.module.typedefs)))
-            .filter(|&w| w > 0)
-            .or_else(|| {
-                let w = resolve_type_width(
-                    &resolved,
-                    Some(&self.module.parameters),
-                    Some(&self.module.typedefs),
-                );
-                (w > 0).then_some(w)
-            })
-            .or_else(|| {
-                let extra = extra_params.filter(|m| !m.is_empty())?;
-                let mut combined = self.copy_param_table();
-                for (k, val) in extra {
-                    combined.insert(k.clone(), val.clone());
-                }
-                let w = resolve_type_width(&resolved, Some(&combined), Some(&self.module.typedefs));
-                (w > 0).then_some(w)
-            });
+        let env = match extra_params {
+            Some(top) => super::elaborate::ParamEnv::Overlay { base: &self.module.parameters, top },
+            None => super::elaborate::ParamEnv::Single(&self.module.parameters),
+        };
+        let width = super::elaborate::resolve_type_width_env(
+            &resolved, Some(&env), Some(&self.module.typedefs),
+        );
+        let width = (width > 0).then_some(width);
         let Some(width) = width else {
             return v;
         };
@@ -1239,16 +1305,29 @@ impl Simulator {
 
     /// Convert a class value parameter `pname` declared on `class_name` to its
     /// declared type (§6.20.2, §8.25, #1788).
-    pub(super) fn fit_named_class_value_param(
-        &self,
+    fn fit_named_class_value_param(
+        &mut self,
         class_name: &str,
         pname: &str,
-        v: Value,
+        value: Value,
     ) -> Value {
-        match self.module.classes.get(class_name) {
-            Some(cd) => self.fit_class_value_param(cd, pname, v, None),
-            None => v,
+        let Some(cd) = self.module.classes.get(class_name).cloned() else {
+            return value;
+        };
+        let mut deps = Vec::new();
+        if let Some(dt) = cd.param_types.get(pname).or_else(|| cd.property_types.get(pname)) {
+            Self::type_dim_idents(self.resolve_dt_ref(dt), 0, &mut deps);
         }
+        if deps.is_empty() {
+            return self.fit_class_value_param(&cd, pname, value, None);
+        }
+        let mut params = HashMap::default();
+        for dep in deps {
+            if let Some(v) = self.resolve_value_param_in_current(&dep) {
+                params.insert(dep, v);
+            }
+        }
+        self.fit_class_value_param(&cd, pname, value, Some(&params))
     }
 
     pub(super) fn resolve_value_param_in_current(&mut self, name: &str) -> Option<Value> {
@@ -1304,7 +1383,8 @@ impl Simulator {
             // specialization bound; the cycle guard above covers a
             // self-referential initializer.
             if let Some(init) = local_init {
-                return Some(self.eval_expr(&init));
+                let value = self.eval_expr(&init);
+                return Some(self.fit_named_class_value_param(&base, name, value));
             }
             // Declared by an ANCESTOR: `return W;` in a method inherited
             // from `Base#(N*3)` runs with the LEAF spec active, and W is
@@ -1340,9 +1420,10 @@ impl Simulator {
                             let saved = self.current_spec.clone();
                             self.current_spec = Some((anc.clone(), asig.clone()));
                             let v = self.eval_spec_arg_fragment(&frag, Some((anc.as_str(), name)));
+                            let v = v.map(|value| self.fit_named_class_value_param(&anc, name, value));
                             self.current_spec = saved;
-                            if let Some(val) = v {
-                                return Some(self.fit_named_class_value_param(&anc, name, val));
+                            if v.is_some() {
+                                return v;
                             }
                         }
                     }
@@ -1350,8 +1431,9 @@ impl Simulator {
                         let saved = self.current_spec.clone();
                         self.current_spec = Some((anc.clone(), asig));
                         let v = self.eval_expr(&init);
+                        let v = self.fit_named_class_value_param(&anc, name, v);
                         self.current_spec = saved;
-                        return Some(self.fit_named_class_value_param(&anc, name, v));
+                        return Some(v);
                     }
                     break;
                 }
@@ -1595,6 +1677,7 @@ impl Simulator {
                         span: crate::ast::Span::dummy(),
                     },
                     selects: Vec::new(),
+                    scoped: false,
                 }],
                 span: crate::ast::Span::dummy(),
                 cached_signal_id: crate::ast::cache::SignalCache::new(None),
@@ -3401,6 +3484,7 @@ impl Simulator {
                                     span,
                                 },
                                 selects: Vec::new(),
+                                scoped: false,
                             }],
                             span,
                             cached_signal_id: crate::ast::cache::SignalCache::new(None),
@@ -3457,7 +3541,7 @@ impl Simulator {
         use crate::ast::types::{DataType, UnpackedDimension as UD};
         // Only a bare (path-free) simple property name; `[`, `.` and `::` names
         // are nested / M3 / multi-dim and stay global.
-        if prop.bytes().any(|b| matches!(b, b'[' | b'.' | b':')) {
+        if prop.bytes().any(|b| matches!(b, b'[' | b'.')) {
             return None;
         }
         // Leave associative, dynamic-of-assoc and multi-dim-shape collections
@@ -3584,7 +3668,7 @@ impl Simulator {
     ) -> Option<Vec<(bool, Option<(u32, bool)>, bool)>> {
         // Only a bare (path-free) simple property name; `[`, `.` and `::` names
         // are nested / M3-discarded struct paths.
-        if prop.bytes().any(|b| matches!(b, b'[' | b'.' | b':')) {
+        if prop.bytes().any(|b| matches!(b, b'[' | b'.')) {
             return None;
         }
         let tail = cdef.dynamic_assoc_properties.get(prop)?;
@@ -3811,7 +3895,7 @@ impl Simulator {
         prop: &str,
     ) -> bool {
         use crate::ast::types::{DataType, SimpleType};
-        if prop.bytes().any(|b| matches!(b, b'[' | b'.' | b':')) {
+        if prop.bytes().any(|b| matches!(b, b'[' | b'.')) {
             return false;
         }
         if cdef.array_of_coll_properties.contains_key(prop)
@@ -3877,7 +3961,7 @@ impl Simulator {
         ci: usize,
     ) -> Option<(Vec<(i64, i64)>, Vec<super::class_state::ExtraTailLevel>)> {
         use super::elaborate::Dim;
-        if prop.bytes().any(|b| matches!(b, b'[' | b'.' | b':')) {
+        if prop.bytes().any(|b| matches!(b, b'[' | b'.')) {
             return None;
         }
         let (outer_shape, _, coll_kind) = cdef.array_of_coll_properties.get(prop)?;
@@ -3928,7 +4012,7 @@ impl Simulator {
     )> {
         use crate::ast::types::DataType;
         use super::elaborate::{Dim, KeyKind};
-        if prop.bytes().any(|b| matches!(b, b'[' | b'.' | b':'))
+        if prop.bytes().any(|b| matches!(b, b'[' | b'.'))
             || cdef.dynamic_assoc_properties.contains_key(prop)
         {
             return None;
@@ -4127,6 +4211,11 @@ impl Simulator {
                     self.current_spec = saved;
                 }
             }
+        } else if class_def.declaring_module.is_some()
+            && self.any_multi_modclass()
+            && let Some((base, sig)) = self.inherited_array_spec(&class_name_owned)
+        {
+            self.ensure_spec_statics(&base, &sig);
         }
         // §8.25: a class whose base is a type parameter (`class wrap_c
         // #(type BASE = base_c) extends BASE`) has its own class entry for
@@ -4386,7 +4475,7 @@ impl Simulator {
         } else {
             let mut names: HashMap<&str, &str> = HashMap::default();
             for cdef in classes_to_init {
-                for name in cdef.properties.keys() {
+                for name in cdef.properties.keys().filter(|n| !n.contains("::")) {
                     names.entry(name.as_str()).or_insert(cdef.name.as_str());
                 }
             }
@@ -4430,12 +4519,14 @@ impl Simulator {
                 }
             } else {
                 for (prop_name, prop_sig) in cdef.properties.iter() {
+                    if prop_name.contains("::") {
+                        continue;
+                    }
                     if cdef.static_properties.contains(prop_name)
                         || cdef.assoc_properties.contains_key(prop_name)
                     {
                         // §8.14: see `inst_template`.
-                        if cdef.static_properties.contains(prop_name)
-                            && leaf_declarer
+                        if leaf_declarer
                                 .get(prop_name.as_str())
                                 .is_some_and(|l| *l != cdef.name.as_str())
                             && !self.shadowed_prop_names.contains(prop_name.as_str())
@@ -4486,6 +4577,17 @@ impl Simulator {
             // default. `param_defaults` also carries class-body localparams,
             // which are not overridable and always take their default.
             let is_leaf = cdef.name == class_def.name;
+            let store_param = |instance: &mut ClassInstance, name: &String, value: Value| {
+                // A property declared on a base class still uses that
+                // class's parameter if a derived declaration hides it.
+                if classes_to_init[..ci].iter().any(|child| {
+                    child.properties.contains_key(name)
+                        || child.param_defaults.iter().any(|(param, _)| param == name)
+                }) {
+                    instance.insert_unslotted_prop(format!("{}::{name}", cdef.name), value.clone());
+                }
+                instance.insert_unslotted_prop(name.clone(), value);
+            };
             for (pname, pdefault) in cdef.param_defaults.iter() {
                 // Value param not supplied via explicit `#(...)` type_args?
                 // If an active specialization (current_spec) targets THIS
@@ -4506,7 +4608,7 @@ impl Simulator {
                         v,
                         instance.unslotted_props_map(),
                     );
-                    instance.insert_unslotted_prop(pname.clone(), v);
+                    store_param(&mut instance, pname, v);
                     continue;
                 }
                 // An ancestor's parameter supplied by the `extends B#(..)`
@@ -4522,7 +4624,7 @@ impl Simulator {
                             v.clone(),
                             instance.unslotted_props_map(),
                         );
-                        instance.insert_unslotted_prop(pname.clone(), v);
+                        store_param(&mut instance, pname, v);
                         continue;
                     }
                 }
@@ -4550,7 +4652,7 @@ impl Simulator {
                         v,
                         instance.unslotted_props_map(),
                     );
-                    instance.insert_unslotted_prop(pname.clone(), v);
+                    store_param(&mut instance, pname, v);
                 } else if let Some(e) = pdefault {
                     let v = if matches!(e.kind, ExprKind::Number(_) | ExprKind::StringLiteral(_)) {
                         self.eval_expr(e)
@@ -4568,7 +4670,7 @@ impl Simulator {
                         v,
                         instance.unslotted_props_map(),
                     );
-                    instance.insert_unslotted_prop(pname.clone(), v);
+                    store_param(&mut instance, pname, v);
                 }
             }
         }
@@ -4623,7 +4725,7 @@ impl Simulator {
             // element rows materialize lazily in `extra` on first write so zero
             // owned `{h}#...` keys land in `ClassMetadataKeys`.
             for (prop, &(_, arr_w, _)) in &cdef.array_of_coll_properties {
-                if hidden_collections.contains(prop.as_str()) {
+                if !Self::coll_decl_live(&cdef.name, prop, &hidden_collections) {
                     continue;
                 }
                 let Some((mut fixed_dims, tail_levels)) = self.class_prop_fixed_of_coll_parent(
@@ -4672,8 +4774,7 @@ impl Simulator {
             }
             for (prop, &is_str) in &cdef.assoc_properties {
                 let root = prop.split('[').next().unwrap_or(prop);
-                if hidden_collections.contains(prop.as_str())
-                    || hidden_collections.contains(root)
+                if !Self::coll_decl_live(&cdef.name, prop, &hidden_collections)
                     || instance.extra_coll(root).is_some_and(|ec| {
                         matches!(ec.kind, Some(super::class_state::StructCollKind::Fixed))
                     })
@@ -4745,8 +4846,7 @@ impl Simulator {
             // specialization, not the default `assoc_index_props` holds.
             for (prop, kdt) in &cdef.assoc_key_decl_types {
                 let root = prop.split('[').next().unwrap_or(prop);
-                if hidden_collections.contains(prop.as_str())
-                    || hidden_collections.contains(root)
+                if !Self::coll_decl_live(&cdef.name, prop, &hidden_collections)
                     || instance.extra_coll(root).is_some_and(|ec| {
                         matches!(ec.kind, Some(super::class_state::StructCollKind::Fixed))
                     })
@@ -4775,8 +4875,7 @@ impl Simulator {
             // to independent storage with size starting at 0.
             for (prop, &(width, max)) in &cdef.queue_properties {
                 let root = prop.split('[').next().unwrap_or(prop);
-                if hidden_collections.contains(prop.as_str())
-                    || hidden_collections.contains(root)
+                if !Self::coll_decl_live(&cdef.name, prop, &hidden_collections)
                     || instance.extra_coll(root).is_some_and(|ec| {
                         matches!(ec.kind, Some(super::class_state::StructCollKind::Fixed))
                     })
@@ -4962,7 +5061,7 @@ impl Simulator {
             // the instance-scoped name as a real fixed array and default every
             // element to 0 so index reads / foreach see a populated range.
             for (prop, &(lo, hi, width)) in &cdef.array_properties {
-                if hidden_collections.contains(prop.as_str())
+                if !Self::coll_decl_live(&cdef.name, prop, &hidden_collections)
                     || instance.extra_coll(prop).is_some_and(|ec| {
                         matches!(ec.kind, Some(super::class_state::StructCollKind::Fixed))
                     })
@@ -5049,7 +5148,7 @@ impl Simulator {
             // foreach resolve, and default every element to 0 (a class-handle
             // element's default is null). Oversized shapes stay lazy.
             for (prop, (shape, width)) in &cdef.array_nd_properties {
-                if hidden_collections.contains(prop.as_str())
+                if !Self::coll_decl_live(&cdef.name, prop, &hidden_collections)
                     || instance.extra_coll(prop).is_some_and(|ec| {
                         matches!(ec.kind, Some(super::class_state::StructCollKind::Fixed))
                     })

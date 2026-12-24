@@ -266,11 +266,11 @@ impl Simulator {
             return false;
         };
         let bound = match name.split_once("::") {
-            Some((class, _)) => class.split_once('#').and_then(|(base, sig)| {
+            Some((class, _)) if !name.starts_with(|c: char| c.is_ascii_digit()) => class.split_once('#').and_then(|(base, sig)| {
                 let spec = Some((base.to_string(), sig.to_string()));
                 self.resolve_type_param_with(&tn.name.name, &spec)
             }),
-            None => name.split_once('#').and_then(|(h, member)| {
+            _ => name.split_once('#').and_then(|(h, member)| {
                 self.class_prop_type_name(h.parse().ok()?, member.split('[').next()?)
             }),
         };
@@ -568,16 +568,10 @@ impl Simulator {
         fitted
     }
 
-    /// §6.12.2: a REAL stored into an element of the nested collection whose
-    /// chain of selects `expr` roots at a plain name (`m[k1][k2]`, `a[i][k]`,
-    /// `q[i][k]`), rounded to the element type's width and stamped with its
-    /// signedness. `None` for an integral value, a real element type, or a
-    /// root whose element type is unknown (the caller stores `val` as is).
-    /// Only a real value pays the lookups.
-    pub(super) fn fit_real_nested_elem(&self, expr: &Expression, val: &Value) -> Option<Value> {
-        if !val.is_real {
-            return None;
-        }
+    /// §6.12.2, §7.4.5. The root declares the element type of a
+    /// nested collection. Its dynamically created rows need not have
+    /// separate type metadata.
+    pub(super) fn fit_nested_elem(&self, expr: &Expression, val: &Value) -> Option<Value> {
         let mut cur = expr;
         while let ExprKind::Index { expr: inner, .. } = &cur.kind {
             cur = inner;
@@ -604,9 +598,9 @@ impl Simulator {
                     Some(&self.module.typedefs),
                 )
             });
-        let mut v = Self::real_to_int(val.to_f64(), w.max(1));
-        v.is_signed = super::elaborate::is_type_signed_resolved(dt, &self.module.typedef_types);
-        Some(v)
+        let signed = super::elaborate::is_type_signed_resolved(dt, &self.module.typedef_types);
+        let two_state = super::elaborate::is_type_two_state_resolved(dt, &self.module.typedef_types);
+        Some(Self::fit_queue_elem_to(Some((w.max(1), signed, two_state)), val.clone()))
     }
 
     /// The context width of a value stored into an element of associative
@@ -1011,15 +1005,17 @@ impl Simulator {
             && let Ok(handle) = h.parse::<usize>()
         {
             // A class member collection.
-            let mut cls = self.heap.get(handle)?.as_ref()?.class_name.to_string();
+            let instance = self.heap.get(handle)?.as_ref()?;
+            let mut cls = instance.class_name.as_str();
             let mut found = None;
             for _ in 0..64 {
-                let cd = self.module.classes.get(&cls)?;
+                let cd = self.module.classes.get(cls)?;
                 if let Some(dt) = self.class_prop_decl_type(cd, prop) {
-                    found = layout(dt);
+                    let specialized = self.instance_scoped_property_type(cd, prop, instance);
+                    found = layout(specialized.as_ref().unwrap_or(dt));
                     break;
                 }
-                cls = cd.extends.clone()?;
+                cls = cd.extends.as_deref()?;
             }
             found
         } else if arr.contains('.') && self.struct_colls_possible() {
@@ -1076,23 +1072,21 @@ impl Simulator {
         } else if let Some((h, prop)) = arr.split_once('#')
             && let Ok(handle) = h.parse::<usize>()
         {
-            let mut cls = self
-                .heap
-                .get(handle)
-                .and_then(|o| o.as_ref())
-                .map(|i| i.class_name.to_string());
-            let mut found = None;
+            let instance = self.heap.get(handle)?.as_ref()?;
+            let mut cls = Some(instance.class_name.as_str());
             for _ in 0..64 {
-                let Some(cd) = cls.as_deref().and_then(|c| self.module.classes.get(c)) else {
+                let Some(cd) = cls.and_then(|c| self.module.classes.get(c)) else {
                     break;
                 };
                 if let Some(dt) = self.class_prop_decl_type(cd, prop) {
-                    found = Some(dt.clone());
-                    break;
+                    return Some(
+                        self.instance_scoped_property_type(cd, prop, instance)
+                            .unwrap_or_else(|| dt.clone()),
+                    );
                 }
-                cls = cd.extends.clone();
+                cls = cd.extends.as_deref();
             }
-            found
+            None
         } else if arr.contains('.') && self.struct_colls_possible() {
             self.struct_member_coll_of(arr).map(|(_, dt, _)| dt)
         } else {
@@ -1136,6 +1130,9 @@ impl Simulator {
                         if let Some(cd) = self.module.classes.get(cn) {
                             if cd.assoc_properties.contains_key(member) {
                                 return true;
+                            }
+                            if Self::class_declares_member(cd, member) {
+                                break;
                             }
                             cur = cd.extends.as_deref();
                         } else {
@@ -1271,6 +1268,7 @@ impl Simulator {
         // A class static (`C::m`, `C#spec::m`) or a package item (`p::m`,
         // recorded under its bare name).
         if bytes.contains(&b':')
+            && !bytes[0].is_ascii_digit()
             && let Some((owner, member)) = root.rsplit_once("::")
         {
             let class = owner.split('#').next().unwrap_or(owner);
@@ -1362,24 +1360,35 @@ impl Simulator {
                 }
                 Dim::Fixed(Some(bounds)) if !Self::within(idx, *bounds) => return false,
                 Dim::Assoc(kk) => {
-                    let ak = match kk {
-                        KeyKind::String => super::assoc_store::AssocKey::Str(
-                            decode_name_key(idx).into_owned(),
-                        ),
-                        KeyKind::Integral { signed: true, .. } => {
-                            if let Ok(v) = idx.parse::<i64>() {
-                                super::assoc_store::AssocKey::Int64(v)
-                            } else {
-                                super::assoc_store::AssocKey::Str(idx.to_string())
+                    // §7.8.5: a row under an unpacked-struct key is spelled
+                    // canonically, and only the declared key type reads the
+                    // spelling back (a string key `{1,2}` was entered too).
+                    let struct_key = matches!(kk, KeyKind::Typed(_))
+                        .then(|| self.assoc_key_from_canon(parent, idx))
+                        .flatten()
+                        .filter(|k| matches!(k, super::assoc_store::AssocKey::Struct(_)));
+                    let ak = if let Some(k) = struct_key {
+                        k
+                    } else {
+                        match kk {
+                            KeyKind::String => super::assoc_store::AssocKey::Str(
+                                decode_name_key(idx).into_owned(),
+                            ),
+                            KeyKind::Integral { signed: true, .. } => {
+                                if let Ok(v) = idx.parse::<i64>() {
+                                    super::assoc_store::AssocKey::Int64(v)
+                                } else {
+                                    super::assoc_store::AssocKey::Str(idx.to_string())
+                                }
                             }
-                        }
-                        _ => {
-                            if let Ok(v) = idx.parse::<u64>() {
-                                super::assoc_store::AssocKey::UInt64(v)
-                            } else if let Ok(v) = idx.parse::<i64>() {
-                                super::assoc_store::AssocKey::Int64(v)
-                            } else {
-                                super::assoc_store::AssocKey::Str(idx.to_string())
+                            _ => {
+                                if let Ok(v) = idx.parse::<u64>() {
+                                    super::assoc_store::AssocKey::UInt64(v)
+                                } else if let Ok(v) = idx.parse::<i64>() {
+                                    super::assoc_store::AssocKey::Int64(v)
+                                } else {
+                                    super::assoc_store::AssocKey::Str(idx.to_string())
+                                }
                             }
                         }
                     };
@@ -1494,6 +1503,9 @@ impl Simulator {
         for _ in 0..64 {
             if let Some(shape) = cd.prop_coll_shapes.get(member) {
                 return Some(shape);
+            }
+            if Self::class_declares_member(cd, member) {
+                return None;
             }
             cd = self.module.classes.get(cd.extends.as_deref()?)?;
         }
@@ -2790,6 +2802,9 @@ impl Simulator {
                 }
                 return false;
             }
+            if Self::class_declares_member(cd, member) {
+                return false;
+            }
             cur = cd.extends.as_deref();
         }
         false
@@ -2994,6 +3009,9 @@ impl Simulator {
                         )
                     }));
                 }
+                if Self::class_declares_member(cd, member) {
+                    return Some(false);
+                }
                 cur = cd.extends.as_deref();
             }
             Some(false)
@@ -3122,6 +3140,9 @@ impl Simulator {
                             return None;
                         }
                         return Some(iw);
+                    }
+                    if Self::class_declares_member(cd, member) {
+                        return None;
                     }
                     cur = cd.extends.clone();
                 } else {
@@ -3382,6 +3403,7 @@ impl Simulator {
                     ExprKind::MemberAccess(Box::new(MemberAccessData {
                         expr: Box::new(base),
                         member: member.clone(),
+                        scoped: false,
                     })),
                     lhs.span,
                 ))
@@ -3416,7 +3438,14 @@ impl Simulator {
         expr: &Expression,
         base: &Expression,
     ) -> Expression {
-        if let Some(dt) = self.assoc_struct_key_type_for_expr(base) {
+        // §7.8.5: a row is keyed as its declared dimension is (`m[k1]` of
+        // `int m [uk_t][uk_t]`), before any write made the row.
+        let struct_key = self.assoc_struct_key_type_for_expr(base).or_else(|| {
+            matches!(base.kind, ExprKind::Index { .. })
+                .then(|| self.declared_struct_key_below(base))
+                .flatten()
+        });
+        if let Some(dt) = struct_key {
             return self
                 .freeze_struct_key_expr(expr, &dt)
                 .unwrap_or_else(|| Expression::new(ExprKind::AssignmentPattern(Vec::new()), expr.span));
@@ -4082,6 +4111,16 @@ impl Simulator {
                 return;
             }
         }
+        // §8.9, §10.7: a cell of a static class array takes the declared
+        // element type, whichever copy stores it. The key of a specialization
+        // can hold a `[` itself (`P#logic [7:0]::S[1]`).
+        if let Some(at) = name.rfind("::")
+            && let Some(open) = name[at..].find('[')
+            && let Some(fitted) = self.fit_static_class_array_elem(&name[..at + open], name, &val)
+        {
+            self.sig_insert(name.to_string(), fitted);
+            return;
+        }
         self.sig_insert(name.to_string(), val);
     }
 
@@ -4386,11 +4425,11 @@ impl Simulator {
             self.mark_struct_coll_owner_present(obj_name);
         }
         let leaf = obj_name.rsplit("::").next().unwrap_or(obj_name);
-        note_store_write(name_bit(leaf));
+        note_store_write(name_key(leaf));
         if let Some((_, member)) = leaf.split_once('#') {
-            note_store_write(name_bit(member));
+            note_store_write(name_key(member));
         }
-        note_store_write(name_bit(obj_name));
+        note_store_write(name_key(obj_name));
         if let Some((h, slot, elem_width, ..)) = self.parse_class_seq_slot(obj_name) {
             if let Some(inst) = self.heap[h].as_deref_mut() {
                 if size == 0 {
@@ -4513,6 +4552,9 @@ impl Simulator {
                     let (lo, hi) = self.inst_fixed_bounds(cd, h, member, (lo, hi));
                     return Some((hi - lo + 1) as u64);
                 }
+                if Self::class_declares_member(cd, member) {
+                    return None;
+                }
                 cur = cd.extends.clone();
             } else {
                 break;
@@ -4548,6 +4590,9 @@ impl Simulator {
                                     let (lo, hi) = self.inst_fixed_bounds(cd, h, member, (lo, hi));
                                     return Some((scoped.clone(), lo, hi));
                                 }
+                                if Self::class_declares_member(cd, member) {
+                                    break;
+                                }
                                 cur = cd.extends.clone();
                             } else {
                                 break;
@@ -4556,6 +4601,13 @@ impl Simulator {
                     }
                 }
             }
+        }
+        // §8.9, §8.25: a static array of the class, however it is reached.
+        if let Some(key) = scoped.as_ref()
+            && self.is_static_class_array(key)
+            && let Some((lo, hi, _)) = self.array_bounds_opt(key)
+        {
+            return (hi >= lo).then(|| (key.clone(), lo, hi));
         }
         // Module-level fixed array (bare Ident). A DYNAMIC array / queue is
         // registered in `module.arrays` with the (0,-1) queue SENTINEL range
@@ -5018,10 +5070,19 @@ impl Simulator {
         body: &Statement,
         iterations: &mut u64,
     ) -> bool {
-        let keys = self.assoc_top_level_keys(prefix);
-        // An inner level's declared key type: a string key stored by value
-        // is turned back into its text (§7.8.1).
-        let declared_str = match self.declared_dim(prefix).filter(|_| level > 0) {
+        let mut keys = self.assoc_top_level_keys(prefix);
+        self.sort_struct_loop_keys(prefix, &mut keys);
+        // An inner level's declared key type (a static collection's row's by
+        // its class's declaration): a string key stored by value is turned
+        // back into its text (§7.8.1).
+        let declared = if level > 0 {
+            self.declared_dim(prefix)
+                .cloned()
+                .or_else(|| self.static_row_dim(prefix))
+        } else {
+            None
+        };
+        let declared_str = match declared {
             Some(Dim::Assoc(KeyKind::String)) => Some(true),
             Some(Dim::Assoc(KeyKind::Integral { .. } | KeyKind::Wildcard)) => Some(false),
             _ => None,
@@ -5083,7 +5144,9 @@ impl Simulator {
             if self.finished {
                 return false;
             }
-            if let Some(v) = vars[level].as_ref() {
+            if let Some(v) = vars[level].as_ref()
+                && !self.bind_struct_loop_key(prefix, v, &key)
+            {
                 // An inner level's keys are stored the way its parent
                 // element is keyed: as text under a string-keyed parent
                 // (an int key 2 is the character 0x02), else by value (a
@@ -5424,9 +5487,10 @@ impl Simulator {
 
     /// Materialize the iteration keys for a SINGLE-loop-variable `foreach`
     /// (1-D fixed, dynamic, and associative arrays, e.g. `foreach (array[elem])`).
-    /// Returns `(keys, is_str, var_scope)` on
-    /// success — `var_scope` is the array's instance prefix for aliased loop
-    /// vars (submodule foreach). Returns `None` for multi-variable or
+    /// Returns `(keys, is_str, var_scope, live_size_name, key_type,
+    /// assoc_store)` on success — `var_scope` is the array's instance prefix
+    /// for aliased loop vars (submodule foreach), `assoc_store` the store of
+    /// an associative array. Returns `None` for multi-variable or
     /// unhandled shapes (caller falls back to the synchronous path).
     pub(super) fn foreach_materialize_keys_1d(
         &mut self,
@@ -5438,6 +5502,7 @@ impl Simulator {
         Option<String>,
         Option<String>,
         (u32, bool),
+        Option<String>,
     )> {
         if vars.len() != 1 {
             return None;
@@ -5447,7 +5512,7 @@ impl Simulator {
         // iterates its character indices `0 .. len-1` even when the body waits.
         if let Some(len) = self.foreach_string_len(array) {
             let keys: Vec<String> = (0..len).map(|i| i.to_string()).collect();
-            return Some((keys, false, None, None, (32, true)));
+            return Some((keys, false, None, None, (32, true), None));
         }
         // §12.7.3, §7.2 (#1816): a vector or fixed-array member of an unpacked
         // struct iterates its declared dimension in declared order.
@@ -5461,7 +5526,7 @@ impl Simulator {
                 keys.push(v.to_string());
                 idx += 1;
             }
-            return Some((keys, false, None, None, (32, true)));
+            return Some((keys, false, None, None, (32, true), None));
         }
         // §12.7.3: a selected collection row has its own iteration keys.
         if let Some(an) = self
@@ -5480,7 +5545,7 @@ impl Simulator {
                     keys.push(v.to_string());
                     idx += 1;
                 }
-                return Some((keys, false, None, None, (32, true)));
+                return Some((keys, false, None, None, (32, true), None));
             }
             let (keys, is_str) = self.array_iter_keys(&an);
             // A `.size`-shadowed collection (queue/dynamic) may shrink mid-
@@ -5491,7 +5556,8 @@ impl Simulator {
                 None
             };
             let kw = self.assoc_index_width_for(&an).unwrap_or((32, false));
-            return Some((keys, is_str, None, live, kw));
+            let store = self.is_associative_array(&an).then(|| an.clone());
+            return Some((keys, is_str, None, live, kw, store));
         }
         // Direct named array (fixed / dynamic / assoc array or queue).
         if let ExprKind::Ident(hier) = &array.kind {
@@ -5526,17 +5592,24 @@ impl Simulator {
             if self.string_signals.contains(&*name) && !self.is_collection_store(&name) {
                 let len = self.eval_expr(array).sv_string_bytes().len();
                 let keys: Vec<String> = (0..len).map(|i| i.to_string()).collect();
-                return Some((keys, false, var_scope, None, (32, true)));
+                return Some((keys, false, var_scope, None, (32, true), None));
             }
             if self.is_associative_array(&name) {
                 let (keys, is_str) = self.array_iter_keys(&name);
                 let kw = self.assoc_index_width_for(&name).unwrap_or((32, false));
-                return Some((keys, is_str, var_scope, None, kw));
+                return Some((keys, is_str, var_scope, None, kw, Some(name.to_string())));
             }
             if self.has_dynamic_array(&*name) {
                 let size = self.get_queue_size(&name);
                 let keys: Vec<String> = (0..size).map(|i| i.to_string()).collect();
-                return Some((keys, false, var_scope, Some(name.to_string()), (32, true)));
+                return Some((
+                    keys,
+                    false,
+                    var_scope,
+                    Some(name.to_string()),
+                    (32, true),
+                    None,
+                ));
             }
             if let Some((lo, hi, _)) = self.array_bounds_opt(&*name) {
                 let descending = self.is_descending_array(&*name);
@@ -5547,14 +5620,21 @@ impl Simulator {
                     keys.push(v.to_string());
                     idx += 1;
                 }
-                return Some((keys, false, var_scope, None, (32, true)));
+                return Some((keys, false, var_scope, None, (32, true), None));
             }
             // Queue / dynamic array surfaced via `.size` shadow only.
             let (keys, is_str) = self.array_iter_keys(&name);
             if keys.is_empty() {
                 return None;
             }
-            return Some((keys, is_str, var_scope, Some(name.to_string()), (32, true)));
+            return Some((
+                keys,
+                is_str,
+                var_scope,
+                Some(name.to_string()),
+                (32, true),
+                None,
+            ));
         }
         None
     }
@@ -5837,7 +5917,7 @@ impl Simulator {
             .module
             .packed_full_dims
             .get(bare)
-            .filter(|d| d.len() > 1)
+            .filter(|d| d.len() > 1 || self.array_local_packed_dims.contains(bare))
             .cloned()
         {
             class_metadata!(
@@ -6158,6 +6238,7 @@ impl Simulator {
                         span,
                     },
                     selects: Vec::new(),
+                    scoped: false,
                 }],
                 span,
                 cached_signal_id: crate::ast::cache::SignalCache::new(None),
@@ -6502,6 +6583,7 @@ impl Simulator {
                             ExprKind::MemberAccess(Box::new(MemberAccessData {
                                 expr: Box::new(std_expr),
                                 member,
+                                scoped: false,
                             })),
                             func.span,
                         )),
@@ -6966,6 +7048,7 @@ impl Simulator {
                         let mut con = ClassConstraint::clone(con);
                         // §18.5.3: `default :/ w` items as explicit ranges.
                         self.expand_dist_defaults(handle, &mut con.items);
+                        self.scope_constraint_items(handle, &cn, &mut con.items);
                         out.push(con);
                     }
                 }

@@ -103,6 +103,8 @@ mod computed_edge_expressions;
 mod condition_waiter_name_gate;
 #[path = "scheduling/continuous_assign_time_unit.rs"]
 mod continuous_assign_time_unit;
+#[path = "scheduling/compiled_time_reads.rs"]
+mod compiled_time_reads;
 #[path = "scheduling/dead_clock_watchdog.rs"]
 mod dead_clock_watchdog;
 #[path = "scheduling/decl_init_time_literal_scaling.rs"]
@@ -347,6 +349,8 @@ mod delay_always_compound_body;
 #[path = "scheduling/delayed_struct_array_member.rs"] mod delayed_struct_array_member;
 #[path = "scheduling/delayed_write_pending_semantics.rs"]
 mod delayed_write_pending_semantics;
+#[path = "scheduling/select_driver_pulses.rs"]
+mod select_driver_pulses;
 #[path = "scheduling/edge_skip_shared_output.rs"]
 mod edge_skip_shared_output;
 #[path = "scheduling/finish_with_live_fork_child.rs"]
@@ -792,3 +796,58 @@ mod always_star_const_port_time0;
 
 #[path = "scheduling/self_latching_star.rs"]
 mod self_latching_star;
+#[path = "scheduling/compiled_prop_store_wakes_waiter.rs"]
+mod compiled_prop_store_wakes_waiter;
+
+#[path = "scheduling/assignment_runner.rs"]
+mod assignment_runner;
+#[path = "scheduling/ch6_events.rs"]
+mod ch6_events;
+#[path = "scheduling/ch9_blocks.rs"]
+mod ch9_blocks;
+#[path = "scheduling/cont_assign_delayed_1875.rs"]
+mod cont_assign_delayed_1875;
+#[path = "scheduling/cont_assign_untyped_patterns_1875.rs"]
+mod cont_assign_untyped_patterns_1875;
+#[path = "scheduling/net_array_delay.rs"]
+mod net_array_delay;
+#[path = "scheduling/proc_assign_concat_lhs.rs"]
+mod proc_assign_concat_lhs;
+#[path = "scheduling/proc_assign_concat_lhs_tracking.rs"]
+mod proc_assign_concat_lhs_tracking;
+#[path = "scheduling/proc_assign_force_constant_fastpath.rs"]
+mod proc_assign_force_constant_fastpath;
+#[path = "scheduling/proc_assign_force_relaxed_fast_paths.rs"]
+mod proc_assign_force_relaxed_fast_paths;
+#[path = "scheduling/proc_assign_force_release_edge_invalidate.rs"]
+mod proc_assign_force_release_edge_invalidate;
+#[path = "scheduling/proc_assign_force_release_undriven.rs"]
+mod proc_assign_force_release_undriven;
+#[path = "scheduling/proc_assign_force_two_layer.rs"]
+mod proc_assign_force_two_layer;
+#[path = "scheduling/proc_assign_force_width_settle.rs"]
+mod proc_assign_force_width_settle;
+#[path = "scheduling/proc_assign_intra_event_nba.rs"]
+mod proc_assign_intra_event_nba;
+#[path = "scheduling/proc_assign_legality_checks.rs"]
+mod proc_assign_legality_checks;
+#[path = "scheduling/proc_assign_lvalue_freeze.rs"]
+mod proc_assign_lvalue_freeze;
+#[path = "scheduling/proc_assign_nba_fifo.rs"]
+mod proc_assign_nba_fifo;
+#[path = "scheduling/proc_assign_nba_fit.rs"]
+mod proc_assign_nba_fit;
+#[path = "scheduling/proc_assign_nba_freeze.rs"]
+mod proc_assign_nba_freeze;
+#[path = "scheduling/proc_assign_nba_illegal_target.rs"]
+mod proc_assign_nba_illegal_target;
+#[path = "scheduling/proc_assign_nba_mask.rs"]
+mod proc_assign_nba_mask;
+#[path = "scheduling/proc_assign_nba_packed_wide.rs"]
+mod proc_assign_nba_packed_wide;
+#[path = "scheduling/proc_assign_nba_wide_partial.rs"]
+mod proc_assign_nba_wide_partial;
+#[path = "scheduling/event_double_trigger_wakeup.rs"]
+mod event_double_trigger_wakeup;
+#[path = "scheduling/assertion_action_writes.rs"]
+mod assertion_action_writes;

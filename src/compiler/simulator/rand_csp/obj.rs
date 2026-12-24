@@ -66,6 +66,7 @@ fn seg(name: &str, span: crate::ast::Span) -> crate::ast::expr::HierPathSegment 
             span,
         },
         selects: Vec::new(),
+        scoped: false,
     }
 }
 
@@ -585,7 +586,7 @@ impl Simulator {
                 break;
             }
             let cd = self.module.classes.get(&cn)?;
-            for m in self.randomize_members(cd, &rand_disabled) {
+            for m in self.randomize_members(sub, cd, &rand_disabled) {
                 let Some(sig) = cd.properties.get(&m) else {
                     continue;
                 };
@@ -1061,6 +1062,7 @@ impl Simulator {
                 ExprKind::MemberAccess(Box::new(MemberAccessData {
                     expr: Box::new(out),
                     member: name,
+                    scoped: false,
                 })),
                 span,
             );

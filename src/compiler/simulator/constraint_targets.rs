@@ -535,6 +535,56 @@ impl Simulator {
     /// (the argument list overrides rand_mode for the call).
     pub(super) fn randomize_members(
         &self,
+        handle: usize,
+        cd: &crate::compiler::elaborate::ElaboratedClass,
+        rand_disabled: &HashSet<String>,
+    ) -> Vec<String> {
+        let mut out = self.randomize_declared_members(cd, rand_disabled);
+        // §8.14: a collection a derived class hides has its own entry.
+        if self.shadowed_prop_mask != 0 && !out.is_empty() {
+            let hidden = self.props_declared_below(handle, &cd.name);
+            out.retain(|p| Self::rand_decl_live(cd, p, &hidden));
+        }
+        out
+    }
+
+    /// §8.14: the property names the classes of `handle` derived from
+    /// `class` declare.
+    pub(super) fn props_declared_below(&self, handle: usize, class: &str) -> HashSet<&str> {
+        let mut hidden = HashSet::default();
+        let mut cur = self
+            .heap
+            .get(handle)
+            .and_then(|o| o.as_deref())
+            .map(|i| i.class_name.as_str());
+        while let Some(cn) = cur
+            && cn != class
+        {
+            let Some(cd) = self.module.classes.get(cn) else {
+                break;
+            };
+            hidden.extend(cd.properties.keys().map(String::as_str));
+            cur = cd.extends.as_deref();
+        }
+        hidden
+    }
+
+    /// Does an object keep the random member `p` of `cd` under that name
+    /// ([`Self::coll_decl_live`])? Only a collection has a second entry.
+    pub(super) fn rand_decl_live(
+        cd: &crate::compiler::elaborate::ElaboratedClass,
+        p: &str,
+        hidden: &HashSet<&str>,
+    ) -> bool {
+        if hidden.is_empty() {
+            return !p.contains("::");
+        }
+        (!p.contains("::") && !cd.properties.contains_key(&format!("{}::{}", cd.name, p)))
+            || Self::coll_decl_live(&cd.name, p, hidden)
+    }
+
+    fn randomize_declared_members(
+        &self,
         cd: &crate::compiler::elaborate::ElaboratedClass,
         rand_disabled: &HashSet<String>,
     ) -> Vec<String> {
@@ -585,7 +635,7 @@ impl Simulator {
             let Some(cd) = self.module.classes.get(&cn).cloned() else {
                 break;
             };
-            for prop in &self.randomize_members(&cd, rand_disabled) {
+            for prop in &self.randomize_members(handle, &cd, rand_disabled) {
                 if !seen.insert(prop.clone()) {
                     continue;
                 }
@@ -1129,6 +1179,9 @@ impl Simulator {
             {
                 return Some((handle, member, 1, None));
             }
+            if Self::class_declares_member(cd, &member) {
+                return None;
+            }
             cur_cls = cd.extends.clone();
         }
         None
@@ -1159,6 +1212,10 @@ impl Simulator {
             if cd.random_properties.contains(prop) {
                 return true;
             }
+            // §8.14: the nearest declaration of a collection decides.
+            if self.prop_maybe_shadowed(prop) && Self::class_declares_member(cd, prop) {
+                return false;
+            }
             cur = cd.extends.clone();
         }
         false
@@ -1184,8 +1241,12 @@ impl Simulator {
                 return Some(format!("{}[{}]", row, i));
             }
             // §7.8: a row of a multidimensional associative array
-            // (`o.p["k"][3]` of `int p[string][int][$]`) is keyed by value.
+            // (`o.p["k"][3]` of `int p[string][int][$]`) is keyed by value,
+            // and one keyed by an unpacked struct by the key's spelling.
             if self.is_associative_array(&row) {
+                if let Some(key) = self.struct_assoc_key_name(&row, index) {
+                    return key;
+                }
                 let kv = self.eval_expr(index);
                 return Some(format!("{}[{}]", row, self.assoc_key_str(&row, &kv)));
             }
@@ -1195,6 +1256,11 @@ impl Simulator {
             Some(b) => self.expr_assoc_name(&b)?,
             None => self.expr_assoc_name(base)?,
         };
+        if self.is_associative_array(&bn)
+            && let Some(key) = self.struct_assoc_key_name(&bn, index)
+        {
+            return key;
+        }
         let idx_val = self.eval_expr(index);
         let key = if self.is_associative_array(&bn) {
             self.assoc_key_str(&bn, &idx_val)
@@ -1202,6 +1268,18 @@ impl Simulator {
             idx_val.to_i64().unwrap_or(0).to_string()
         };
         Some(format!("{}[{}]", bn, key))
+    }
+
+    /// §7.8.5: the element of `arr`, an associative array keyed by an
+    /// unpacked struct, that `index` names, spelled canonically as a write
+    /// spells it (`None` within when the key names no element); `None` when
+    /// `arr` has another key type.
+    fn struct_assoc_key_name(&mut self, arr: &str, index: &Expression) -> Option<Option<String>> {
+        if !self.may_key_by_struct(arr) || self.assoc_struct_key_type(arr).is_none() {
+            return None;
+        }
+        let key = self.eval_assoc_key(arr, index);
+        Some(key.map(|k| Self::name_with_key(arr, &k.to_canon_string())))
     }
 
     /// The bits (offset, width) of the packed-struct field `e` names in

@@ -1140,6 +1140,12 @@ impl Simulator {
                     // A package first hoisted after the local declaration
                     // never needed to displace its signal during elaboration.
                     || module.foreign_package_names.contains(*base)
+                    // §26.3: a package variable named like a class another
+                    // package declares (`p1::lib.seqs` beside `p2`'s
+                    // `class lib` with a static `seqs`): stripped to the
+                    // bare name, its member accesses resolve as that
+                    // class's static collection and split across stores.
+                    || module.classes.contains_key(*base)
             })
             .map(|(b, _)| b.to_string())
             .collect();
@@ -1223,6 +1229,7 @@ impl Simulator {
                                     span: lvalue.span,
                                 },
                                 selects: Vec::new(),
+                                scoped: false,
                             }],
                             span: lvalue.span,
                             cached_signal_id: crate::ast::cache::SignalCache::new(None),
@@ -1235,6 +1242,120 @@ impl Simulator {
             }
         }
         contested
+    }
+
+    /// §8.14: a collection property that a derived class redeclares keeps its
+    /// own storage in the derived object, under the key `<Class>::<name>` a
+    /// hidden scalar uses too. Its declaration facts are entered in the
+    /// declaring class's tables under that key as well, so every lookup by
+    /// stored member name (`<handle>#<Class>::<name>`) finds them. Whether an
+    /// object uses the plain entry or this one is decided per object by
+    /// [`Self::coll_decl_live`].
+    pub(super) fn alias_hidden_collections(module: &mut ElaboratedModule) {
+        let mut hidden: Vec<(String, String)> = Vec::new();
+        for cd in module.classes.values() {
+            let mut cur = cd.extends.as_deref();
+            let mut guard = 0;
+            while let Some(base) = cur.and_then(|c| module.classes.get(c)) {
+                guard += 1;
+                if guard > 64 {
+                    break;
+                }
+                for p in cd.properties.keys() {
+                    if !p.contains("::")
+                        && !base.static_properties.contains(p)
+                        && (base.assoc_properties.contains_key(p)
+                            || base.queue_properties.contains_key(p)
+                            || base.array_properties.contains_key(p)
+                            || base.array_nd_properties.contains_key(p)
+                            || base.array_of_coll_properties.contains_key(p))
+                    {
+                        hidden.push((base.name.clone(), p.clone()));
+                    }
+                }
+                cur = base.extends.as_deref();
+            }
+        }
+        hidden.sort_unstable();
+        hidden.dedup();
+        for (class, prop) in hidden {
+            // The key is taken apart at `#`, `.` and `[`.
+            if class.contains(['#', '.', '[']) {
+                continue;
+            }
+            let Some(cd) = module.classes.get_mut(&class).map(std::sync::Arc::make_mut) else {
+                continue;
+            };
+            let key = format!("{class}::{prop}");
+            // A row or member entry (`p[0]`, `p.q`) follows its root.
+            let renamed = |k: &str| -> Option<String> {
+                let rest = k.strip_prefix(prop.as_str())?;
+                (rest.is_empty() || rest.starts_with(['[', '.'])).then(|| format!("{key}{rest}"))
+            };
+            macro_rules! alias_map {
+                ($($f:ident),* $(,)?) => {$(
+                    let add: Vec<_> = cd
+                        .$f
+                        .iter()
+                        .filter_map(|(k, v)| renamed(k).map(|n| (n, v.clone())))
+                        .collect();
+                    cd.$f.extend(add);
+                )*};
+            }
+            macro_rules! alias_set {
+                ($($f:ident),* $(,)?) => {$(
+                    let add: Vec<String> = cd.$f.iter().filter_map(|k| renamed(k)).collect();
+                    cd.$f.extend(add);
+                )*};
+            }
+            alias_map!(
+                properties,
+                virtual_iface_properties,
+                property_types,
+                property_type_args,
+                assoc_properties,
+                assoc_key_types,
+                assoc_index_props,
+                assoc_key_struct_props,
+                assoc_key_decl_types,
+                queue_properties,
+                queue_property_bounds,
+                array_properties,
+                param_sized_props,
+                array_nd_properties,
+                array_prop_decl_dims,
+                array_of_coll_properties,
+                dynamic_assoc_properties,
+                dynamic_tail_properties,
+                prop_coll_shapes,
+            );
+            alias_set!(
+                random_properties,
+                randc_properties,
+                string_properties,
+                queue_property_names,
+                wildcard_assoc_props,
+            );
+        }
+    }
+
+    /// §8.14: does an object keep the collection `prop` of class `class`
+    /// under that name? `hidden` holds the property names the more derived
+    /// classes of the object declare. The plain name is the most derived
+    /// declaration's; a hidden one uses its `<Class>::<name>` entry.
+    #[inline]
+    pub(super) fn coll_decl_live(class: &str, prop: &str, hidden: &HashSet<&str>) -> bool {
+        let root = match prop.find(['[', '.']) {
+            Some(i) => &prop[..i],
+            None => prop,
+        };
+        match root
+            .strip_prefix(class)
+            .and_then(|r| r.strip_prefix("::"))
+        {
+            Some(plain) => hidden.contains(plain),
+            None => !hidden.contains(root),
+        }
     }
 
     pub(super) fn classify_typedef_collection_properties(module: &mut ElaboratedModule) {
@@ -1739,9 +1860,7 @@ impl Simulator {
             scope: &str,
         ) -> Option<i64> {
             match &e.kind {
-                ExprKind::Number(bx_number) if matches!(&**bx_number, NumberLiteral::Integer { .. }) => {let NumberLiteral::Integer {  value, ..  } = &**bx_number else { unreachable!() };
-                    value.replace('_', "").parse::<i64>().ok()
-                }
+                ExprKind::Number(_) => Simulator::try_const_i64(e),
                 ExprKind::Paren(inner) => const_index(inner, params, scope),
                 ExprKind::Ident(h) if h.path.iter().all(|s| s.selects.is_empty()) => {
                     let raw = h
@@ -1880,6 +1999,7 @@ impl Simulator {
                             span,
                         },
                         selects: Vec::new(),
+                        scoped: false,
                     }],
                     span,
                     cached_signal_id: crate::ast::cache::SignalCache::new(None),
@@ -2179,16 +2299,7 @@ impl Simulator {
                     rhs = Expression::new(
                         ExprKind::Index {
                             expr: Box::new(rhs),
-                            index: Box::new(Expression::new(
-                                ExprKind::Number(Box::new(NumberLiteral::Integer {
-                                    size: None,
-                                    signed: false,
-                                    base: NumberBase::Decimal,
-                                    value: ix.to_string(),
-                                    cached_val: crate::ast::cache::LiteralCache::new(None),
-                                })),
-                                span,
-                            )),
+                            index: Box::new(Self::int_lit_expr(ix, span)),
                         },
                         span,
                     );
@@ -2760,6 +2871,7 @@ impl Simulator {
         // collection typedef must be classified as a queue/assoc/array member
         // — elaborate_class only saw the class's OWN local typedefs.
         Self::classify_typedef_collection_properties(&mut module);
+        Self::alias_hidden_collections(&mut module);
         let contested_pkg_vars = Self::split_contested_package_vars(&mut module);
         Self::register_struct_member_packed_dims(&mut module);
         Self::fold_named_sva_members(&mut module);
@@ -3219,6 +3331,7 @@ impl Simulator {
                                 span,
                             },
                             selects: Vec::new(),
+                            scoped: false,
                         }],
                         span,
                         cached_signal_id: crate::ast::cache::SignalCache::new(None),
@@ -3630,7 +3743,7 @@ impl Simulator {
         // a hash of `pkg_ambiguous_names` for every bare name it resolves.
         let pkg_ambiguous_filter = pkg_ambiguous_names
             .iter()
-            .map(|n| crate::compiler::simulator::write_tracking::name_bit(n))
+            .map(|n| crate::compiler::simulator::write_tracking::name_bits(n))
             .fold(0u64, |acc, bits| acc | bits);
 
         // §9.7: register built-in `process::state` / `std::process::state`
@@ -5419,6 +5532,7 @@ impl Simulator {
             partial_forces: HashMap::default(),
             force_active_ids: HashSet::default(),
             pending_release_ids: Vec::new(),
+            pending_repin_ids: Vec::new(),
             refresh_scratch_a: Vec::new(),
             refresh_scratch_b: Vec::new(),
             comb_writer_index: None,
@@ -5503,6 +5617,9 @@ impl Simulator {
             cont_driven: HashSet::default(),
             collapsed_port_children: HashSet::default(),
             port_net_peers: None,
+            port_variable_nets: None,
+            partial_force_refreshing: HashSet::default(),
+            port_shadow_none: false,
             port_formal_two_state,
             collapse_settled: None,
             deferred_always,
@@ -5603,6 +5720,7 @@ impl Simulator {
             mixed_packed_vars: HashSet::default(),
             static_struct_holders: HashMap::default(),
             static_struct_names: HashSet::default(),
+            has_static_class_arrays: false,
             packed_struct_layouts: HashMap::default(),
             mixed_local_two_state: HashMap::default(),
             active_union_tag: HashMap::default(),
@@ -5757,6 +5875,8 @@ impl Simulator {
             class_prop_dims_memo: std::cell::RefCell::new(HashMap::default()),
             class_param_dims_memo: std::cell::RefCell::new(HashMap::default()),
             class_prop_signed_memo: std::cell::RefCell::new(HashMap::default()),
+            class_elem_layouts: std::cell::RefCell::new((0, HashMap::default())),
+            inherited_static_keys: std::cell::RefCell::new((0, HashMap::default())),
             rand_ranges: HashMap::default(),
             rand_elem_ranges: HashMap::default(),
             class_statics: StaticMap::default(),
@@ -5971,6 +6091,9 @@ impl Simulator {
             rand_receiver_base: 0,
             randomize_subset: None,
             shadowed_prop_names: HashSet::default(),
+            struct_member_direct: Vec::new(),
+            struct_pattern_ids: HashMap::default(),
+            udn_fieldwise_leaves: HashSet::default(),
             shadowed_prop_mask: 0,
             constraint_scopes: HashMap::default(),
             inline_constraint_scope: None,
@@ -5988,6 +6111,7 @@ impl Simulator {
             inst_key_scratch: String::new(),
             settling: false,
             in_edge_block: false,
+            override_rhs_depth: 0,
             in_edge_cont: false,
             edge_pass_depth: 0,
             bitsel_edge_sens: HashMap::default(),
@@ -6255,6 +6379,10 @@ impl Simulator {
             local_meta_reapplies: 0,
             local_meta_swaps: 0,
             local_meta_scans: 0,
+            release_noop_skips: 0,
+            release_target_walks: 0,
+            release_index_evals: 0,
+            untracked_override_write: false,
             mailbox_get_waiters: WaiterQueueMap::default(),
             fork_baselines: HashMap::default(),
             fork_collection_captures: HashMap::default(),
@@ -6287,6 +6415,7 @@ impl Simulator {
             instance_event_waiters: InstanceEventWaiters::default(),
             late_resume_epoch: 0,
             fe_trusted_types: HashSet::default(),
+            fe_member_saves: Vec::new(),
             pid_src_file: HashMap::default(),
             cg_event_waiters: Vec::new(),
             cg_named_event_waiters: HashMap::default(),
@@ -6430,6 +6559,7 @@ impl Simulator {
             ts_exec_aborted: false,
             ts_xread_bail: false,
             ts_save_list: Vec::new(),
+            ts_dnba: Vec::new(),
             ts_cur_eidx: u32::MAX,
             settle_entries_view: (std::ptr::null(), 0),
             #[cfg(feature = "opcode-census")]
@@ -6586,6 +6716,13 @@ impl Simulator {
             armed_input_masks: Vec::new(),
             edge_block_armed: Vec::new(),
             edge_block_write_pairs: Vec::new(),
+            armed_output_bitmap: Vec::new(),
+            armed_output_ranges: Vec::new(),
+            armed_output_blocks: Vec::new(),
+            arm_own_block: u32::MAX,
+            nba_own_cur_start: u32::MAX,
+            nba_own_ranges: Vec::new(),
+            nba_own_taint: Vec::new(),
             edge_block_retired: Vec::new(),
             armed_fast_skips: 0,
             armed_shadow_checks: 0,

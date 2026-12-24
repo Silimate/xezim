@@ -82,6 +82,36 @@ impl Simulator {
         self.promote_condition_waiters_for_names(&target_names);
     }
 
+    /// §9.4.3: `check_condition_waiters_for_write` for a store to the class
+    /// property `name` from compiled method code (`StoreClassMember`, the
+    /// compiled fast setter). The interpreter's `obj.p = v` / `p = v` goes
+    /// through `assign_value`, which promotes a parked `wait (p == ...)` now
+    /// true straight to `ready_condition_waiters`. The compiled store only
+    /// noted the name in the store-write mask, so a waiter released by an
+    /// edge-woken writer stayed parked until the next full drain, after the
+    /// NBA region: once `uvm_sequencer::item_done` was compiled, the
+    /// sequence in `finish_item` resumed after the other drivers'
+    /// `uvm_wait_for_nba_region` settle (aionhw/xezim#2444).
+    pub(super) fn check_condition_waiters_for_member_write(&mut self, name: &str) {
+        if self.condition_waiters.is_empty() {
+            return;
+        }
+        // A shadowed member's resolved key is `Class::name`; a waiter reads
+        // the bare name.
+        let name = name.rsplit("::").next().unwrap_or(name);
+        if self.cond_read_union_dirty {
+            self.cond_read_union.clear();
+            for reads in self.cond_waiter_reads.values() {
+                self.cond_read_union.extend(reads.iter().cloned());
+            }
+            self.cond_read_union_dirty = false;
+        }
+        if !self.cond_read_union.contains(name) {
+            return;
+        }
+        self.promote_condition_waiters_for_names(&[name.to_string()]);
+    }
+
     /// Whether `lhs` (`x`, `x[i]`, `x[a:b]`) writes an automatic that lives
     /// in the running process's current call frame and is not bound by
     /// `ref` to another variable.
@@ -272,7 +302,10 @@ impl Simulator {
         // The deferred updates are PENDING WORK: without this, a caller that
         // gates its settle on dirty_any (the tick top) skips the drain and a
         // process in the NEXT slot reads stale nets.
-        if !self.deferred_proc_entries.is_empty() || !self.dirty_packed_segs.is_empty() {
+        if !self.deferred_proc_entries.is_empty()
+            || !self.dirty_packed_segs.is_empty()
+            || !self.pending_release_ids.is_empty()
+        {
             self.dirty_any = true;
         }
         if env_set_cached!("XEZIM_PSETTLE_STATS") {
@@ -1942,11 +1975,11 @@ impl Simulator {
                             !dirty_sigs.is_empty() && Self::cond_sigs_hit_dirty(sigs, &dirty_sigs);
                         let name_hit = matches!(
                             self.cond_waiter_gate.get(cpid),
-                            Some(Some(bits)) if bits.iter().any(|&b| written & b == b)
+                            Some(Some(keys)) if keys.iter().any(|&k| written.may_have(k))
                         );
                         sig_hit || name_hit
-                    } else if let Some(Some(bits)) = self.cond_waiter_gate.get(cpid) {
-                        bits.iter().any(|&b| written & b == b)
+                    } else if let Some(Some(keys)) = self.cond_waiter_gate.get(cpid) {
+                        keys.iter().any(|&k| written.may_have(k))
                     } else {
                         !(from_repass && self.cond_repass_recheck.get(cpid) == Some(&self.time))
                     }
@@ -2712,8 +2745,12 @@ impl Simulator {
         // simulation start makes the planes exact before anything reads them.
         if !self.signal_inline_bits.is_empty() {
             for (i, v) in self.signal_table.iter().enumerate() {
-                let (vb, xb) = v.raw_bits();
-                self.signal_inline_bits[i] = [vb, xb];
+                // §8.9. Static array proxies can be registered after the
+                // native mirror is allocated. Keep its address stable.
+                if let Some(slot) = self.signal_inline_bits.get_mut(i) {
+                    let (vb, xb) = v.raw_bits();
+                    *slot = [vb, xb];
+                }
                 if i < self.signal_has_xz.len() {
                     self.signal_has_xz[i] = if v.has_xz() { 1 } else { 0 };
                 }
@@ -3588,6 +3625,12 @@ impl Simulator {
             "[PROF] local_meta_swaps={} local_meta_scans={}",
             self.local_meta_swaps,
             self.local_meta_scans
+        );
+        chatter!(
+            "[PROF] release_noop_skips={} release_target_walks={} release_index_evals={}",
+            self.release_noop_skips,
+            self.release_target_walks,
+            self.release_index_evals
         );
         chatter!(
             "[PROF] edge_waiters={:.1}ms edge_cg={:.1}ms waiter_iters={}",

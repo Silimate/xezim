@@ -93,6 +93,15 @@ mod clocked_loop_case_nest_compiled;
 mod code_coverage;
 #[path = "misc/comb_regvar_loop_fallback.rs"]
 mod comb_regvar_loop_fallback;
+#[path = "misc/compiled_delayed_nba.rs"]
+mod compiled_delayed_nba;
+#[cfg(feature = "jit")]
+#[path = "misc/jit_real_blocks.rs"]
+mod jit_real_blocks;
+#[path = "misc/compiled_realtime_expr.rs"]
+mod compiled_realtime_expr;
+#[path = "misc/compiled_timed_loop.rs"]
+mod compiled_timed_loop;
 #[path = "misc/compiled_write_path_gates.rs"]
 mod compiled_write_path_gates;
 #[path = "misc/compliance_tests.rs"]
@@ -131,14 +140,20 @@ mod elaboration_runaway_guards;
 mod escaped_identifier_matches_nonescaped;
 #[path = "misc/event_argument.rs"]
 mod event_argument;
-#[path = "misc/loop_runs_past_ten_million.rs"]
-mod loop_runs_past_ten_million;
+#[path = "misc/flop_rearm.rs"]
+mod flop_rearm;
+#[path = "misc/interpreter_loop_limits.rs"]
+mod interpreter_loop_limits;
 #[path = "misc/for_loop_var_declaration.rs"]
 mod for_loop_var_declaration;
 #[path = "misc/force_assign_override_restore.rs"]
 mod force_assign_override_restore;
 #[path = "misc/force_release_semantics.rs"]
 mod force_release_semantics;
+#[path = "misc/force_select_of_element_member.rs"]
+mod force_select_of_element_member;
+#[path = "misc/force_variable_part.rs"]
+mod force_variable_part;
 #[path = "misc/foreach_loop_variable_count.rs"]
 mod foreach_loop_variable_count;
 #[path = "misc/forever_break_continue.rs"]
@@ -283,6 +298,8 @@ mod parameter_value_references;
 mod parser_gaps2;
 #[path = "misc/parser_stmt_gaps.rs"]
 mod parser_stmt_gaps;
+#[path = "misc/part_force_on_variable_storage.rs"]
+mod part_force_on_variable_storage;
 #[path = "misc/part_select_constant_bounds.rs"]
 mod part_select_constant_bounds;
 #[path = "misc/part_select_negative_bound_compiled.rs"]
@@ -565,6 +582,8 @@ mod struct_local_declinit_copy;
 mod symbol_clash_checks;
 #[path = "misc/trireg_charge_and_g_audit.rs"]
 mod trireg_charge_and_g_audit;
+#[path = "misc/two_state_delayed_nba.rs"]
+mod two_state_delayed_nba;
 #[path = "misc/two_state_island_coverage.rs"]
 mod two_state_island_coverage;
 #[path = "misc/two_state_lowering_shapes.rs"]
@@ -573,6 +592,8 @@ mod two_state_lowering_shapes;
 mod two_state_wide_reduction;
 #[path = "misc/udn_resolver_compiled.rs"]
 mod udn_resolver_compiled;
+#[path = "misc/udn_struct_fast.rs"]
+mod udn_struct_fast;
 #[path = "misc/undeclared_in_subroutines.rs"]
 mod undeclared_in_subroutines;
 #[path = "misc/uninstantiated_module_params.rs"]
@@ -787,6 +808,8 @@ mod percent_t_default_units;
 mod sdf_receiver_bits_hdl_delay;
 #[path = "misc/continuous_assign_time_scope.rs"]
 mod continuous_assign_time_scope;
+#[path = "misc/release_member_of_packed_element.rs"]
+mod release_member_of_packed_element;
 #[path = "misc/assertion_instances.rs"]
 mod assertion_instances;
 #[path = "misc/coverage_rules.rs"]
@@ -807,3 +830,9 @@ mod non_ascii_source;
 
 #[path = "misc/delay_stage_listings.rs"]
 mod delay_stage_listings;
+
+#[path = "misc/unrolled_loop_after_jump.rs"]
+mod unrolled_loop_after_jump;
+
+#[path = "misc/scope_and_array_regressions.rs"]
+mod scope_and_array_regressions;

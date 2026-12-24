@@ -218,6 +218,35 @@ impl Simulator {
             let mut static_or_param: HashSet<String> = HashSet::default();
             let mut constant_arrays: HashSet<String> = HashSet::default();
             let mut string_methods: HashSet<String> = HashSet::default();
+            // §8.14: names a class redeclares below a base that declares
+            // them too, where either declaration is a collection.
+            let mut hidden_colls: HashSet<String> = HashSet::default();
+            let is_coll = |cd: &super::elaborate::ElaboratedClass, p: &str| {
+                cd.assoc_properties.contains_key(p)
+                    || cd.queue_properties.contains_key(p)
+                    || cd.array_properties.contains_key(p)
+                    || cd.array_nd_properties.contains_key(p)
+                    || cd.static_collections.iter().any(|(n, ..)| n == p)
+                    || cd.static_fixed_arrays.iter().any(|(n, ..)| n == p)
+            };
+            for cd in self.module.classes.values() {
+                let mut cur = cd.extends.as_deref();
+                let mut guard = 0;
+                while let Some(base) = cur.and_then(|c| self.module.classes.get(c)) {
+                    guard += 1;
+                    if guard > 64 {
+                        break;
+                    }
+                    for p in cd.properties.keys() {
+                        if base.properties.contains_key(p)
+                            && (is_coll(cd, p) || is_coll(base, p))
+                        {
+                            hidden_colls.insert(p.clone());
+                        }
+                    }
+                    cur = base.extends.as_deref();
+                }
+            }
             for cd in self.module.classes.values() {
                 for (name, cm) in cd.methods.iter() {
                     if let crate::ast::decl::ClassMethodKind::Function(fd)
@@ -526,6 +555,7 @@ impl Simulator {
                 struct_members,
                 static_or_param,
                 constant_arrays,
+                hidden_colls,
             }
         })
     }
@@ -546,7 +576,7 @@ impl Simulator {
         let mut leaf_declarer: HashMap<&str, &str> = HashMap::default();
         for cdef in chain {
             // leaf-first: the first declarer seen is the leaf-most.
-            for p in cdef.properties.keys() {
+            for p in cdef.properties.keys().filter(|p| !p.contains("::")) {
                 leaf_declarer
                     .entry(p.as_str())
                     .or_insert(cdef.name.as_str());
@@ -574,18 +604,20 @@ impl Simulator {
         let mut property_seed_keys = interleaved_seeds.then(|| vec![Vec::new(); chain.len()]);
         for (ci, cdef) in chain.iter().enumerate().rev() {
             for (prop_name, prop_sig) in cdef.properties.iter() {
+                // The entry of a hidden collection (`alias_hidden_collections`).
+                if prop_name.contains("::") {
+                    continue;
+                }
                 let redeclared = leaf_declarer
                     .get(prop_name.as_str())
                     .is_some_and(|l| *l != cdef.name.as_str());
                 if cdef.static_properties.contains(prop_name)
                     || cdef.assoc_properties.contains_key(prop_name)
                 {
-                    // §8.14: a static a derived class redeclares is still
-                    // what the base class's code and base handles name.
-                    if redeclared
-                        && cdef.static_properties.contains(prop_name)
-                        && !shadowed_props.contains(prop_name)
-                    {
+                    // §8.14: a static or an associative array a derived class
+                    // redeclares is still what the base class's code and base
+                    // handles name.
+                    if redeclared && !shadowed_props.contains(prop_name) {
                         shadowed_props.push(prop_name.clone());
                     }
                     continue;
@@ -744,14 +776,14 @@ impl Simulator {
         }
         let mut keys: Vec<String> = Vec::new();
         let mut defaults: Vec<Value> = Vec::new();
-        let mut write_bits: Vec<u64> = Vec::new();
+        let mut write_keys: Vec<NameKey> = Vec::new();
         let mut fits: Vec<SlotFit> = Vec::new();
         for cdef in chain.iter().rev() {
             // Deterministic iteration order: declaration order first, then any
             // remaining declared property names sorted by name.
             let mut ordered: Vec<&str> = cdef.property_order.iter().map(String::as_str).collect();
             for name in cdef.properties.keys() {
-                if !cdef.property_order.iter().any(|p| p == name) {
+                if !name.contains("::") && !cdef.property_order.iter().any(|p| p == name) {
                     ordered.push(name.as_str());
                 }
             }
@@ -819,7 +851,7 @@ impl Simulator {
                         // property name so a slot write wakes the same waiters
                         // `wait(prop)` compiled against the bare name does
                         // (shadowed `Base::v` must wake `wait(v)`).
-                        write_bits.push(name_bit(
+                        write_keys.push(name_key(
                             prop_name.rsplit("::").next().unwrap_or(prop_name),
                         ));
                         fits.push(fit);
@@ -836,11 +868,11 @@ impl Simulator {
                 .assoc_properties
                 .iter()
                 .filter(|(p, _)| {
-                    !hidden_collections.contains(p.as_str())
+                    Self::coll_decl_live(&cdef.name, p, &hidden_collections)
                         && !p
                             .as_bytes()
                             .iter()
-                            .any(|&b| b == b'[' || b == b'.' || b == b':')
+                            .any(|&b| b == b'[' || b == b'.')
                         && !Self::is_assoc_of_assoc_prop(cdef, p)
                 })
                 .map(|(p, &is_str)| (p, is_str))
@@ -857,12 +889,12 @@ impl Simulator {
                 .queue_properties
                 .iter()
                 .filter(|(p, _)| {
-                    !hidden_collections.contains(p.as_str())
+                    Self::coll_decl_live(&cdef.name, p, &hidden_collections)
                         && !cdef.assoc_properties.contains_key(*p)
                         && !p
                             .as_bytes()
                             .iter()
-                            .any(|&b| b == b'[' || b == b'.' || b == b':')
+                            .any(|&b| b == b'[' || b == b'.')
                         && !cdef.dynamic_tail_properties.contains_key(*p)
                         && !cdef.dynamic_assoc_properties.contains_key(*p)
                         && !cdef.queue_property_bounds.contains_key(*p)
@@ -903,13 +935,13 @@ impl Simulator {
                 .iter()
                 .filter(|(p, (lo, hi, _))| {
                     let (lo, hi) = (*lo, *hi);
-                    !hidden_collections.contains(p.as_str())
+                    Self::coll_decl_live(&cdef.name, p, &hidden_collections)
                         && !cdef.assoc_properties.contains_key(*p)
                         && !cdef.queue_properties.contains_key(*p)
                         && !p
                             .as_bytes()
                             .iter()
-                            .any(|&b| b == b'[' || b == b'.' || b == b':')
+                            .any(|&b| b == b'[' || b == b'.')
                         && !cdef.param_sized_props.contains_key(*p)
                         && !cdef.array_prop_decl_dims.contains_key(*p)
                         && !cdef
@@ -949,23 +981,22 @@ impl Simulator {
         }
         let id = self.next_class_id.get();
         self.next_class_id.set(id.wrapping_add(1));
-        // Each slot's gate bit is its unqualified member name's, as in
-        // `write_bits`: a `wait(q.size())` is gated on the bare name. The
-        // filters above keep qualified names out of `coll_slots`; the split
-        // holds the rule if one is ever let in.
-        let coll_write_bits = coll_slots
+        // Each slot's gate key is its unqualified member name's, as in
+        // `write_keys`: a `wait(q.size())` is gated on the bare name, also
+        // when the slot is a hidden collection's (`Base::q`).
+        let coll_write_keys = coll_slots
             .iter()
-            .map(|d| name_bit(d.name.rsplit("::").next().unwrap_or(&d.name)))
+            .map(|d| name_key(d.name.rsplit("::").next().unwrap_or(&d.name)))
             .collect();
         ClassLayout {
             class_id: ClassId(id),
             class_name: ClassName::new(&chain[0].name),
             keys,
             defaults,
-            write_bits,
+            write_keys,
             fits,
             coll_slots,
-            coll_write_bits,
+            coll_write_keys,
             meta_id: std::cell::Cell::new(0),
         }
     }
@@ -977,7 +1008,7 @@ impl Simulator {
         cdef: &crate::compiler::elaborate::ElaboratedClass,
         prop: &str,
     ) -> bool {
-        !prop.bytes().any(|b| matches!(b, b'[' | b'.' | b':'))
+        !prop.bytes().any(|b| matches!(b, b'[' | b'.'))
             && cdef.assoc_properties.contains_key(prop)
             && cdef.prop_coll_shapes.get(prop).is_some_and(|sh| {
                 sh.dims.len() >= 2
@@ -1068,7 +1099,8 @@ impl Simulator {
                 | DataType::Implicit { dimensions, .. }
                     if !dimensions.is_empty() =>
                 {
-                    let param_dep = dimensions.iter().any(|d| {
+                    let param_dep = self.packed_dims_name_class_param(&cdef.name, dimensions)
+                        || dimensions.iter().any(|d| {
                         matches!(d, crate::ast::types::PackedDimension::Range { left, right, .. }
                             if super::elaborate::const_eval_i64_with_params(left, None).is_none()
                                 || super::elaborate::const_eval_i64_with_params(right, None).is_none())
@@ -1300,9 +1332,42 @@ impl Simulator {
     /// from the object's class chain. `None` for any other name.
     pub(super) fn class_member_coll_type(&self, name: &str) -> Option<&DataType> {
         // A static member's store `Cls::member` (`Cls#<spec>::member`).
-        // A member of an element (`q[0].m`) is no collection of this
-        // property's element type.
-        if let Some((cls, member)) = name.split_once("::") {
+        // The member follows the LAST `::`: a colliding package class's
+        // key itself contains one (`p1::lib#8::pts`), as may a
+        // specialization argument. An element index rides after the
+        // member (`Cls::map[pkg::foo]`, a row of one), and its key may
+        // itself contain `::` — strip the trailing `[...]` suffix(es)
+        // first, or the last `::` splits inside the key. A `[...]` in
+        // the `#<spec>` (`Cls#int[3]::map`) precedes the member's `::`
+        // and is preserved: only a bracket group with a `::` before it
+        // is an element index. A member of an element (`q[0].m`) is no
+        // collection of this property's element type.
+        let mut base = name;
+        while base.ends_with(']') {
+            let mut depth = 0usize;
+            let mut open = None;
+            for (i, b) in base.bytes().enumerate().rev() {
+                match b {
+                    b']' => depth += 1,
+                    b'[' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            open = Some(i);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let Some(open) = open.filter(|&i| base[..i].contains("::")) else {
+                break;
+            };
+            base = &base[..open];
+        }
+        // `<handle>#<Class>::<member>` is an object's hidden member (§8.14).
+        if !name.starts_with(|c: char| c.is_ascii_digit())
+            && let Some((cls, member)) = base.rsplit_once("::")
+        {
             if member.contains('.') {
                 return None;
             }
@@ -2259,6 +2324,22 @@ impl Simulator {
         false
     }
 
+    /// §8.14: does `cd` itself declare the property that the member path
+    /// `member` (`p`, `p[0]`, `p.f`) starts at? A walk up the class chain
+    /// for a member's declaration ends there: a base property of the same
+    /// name is hidden, whatever its kind.
+    #[inline]
+    pub(super) fn class_declares_member(
+        cd: &super::elaborate::ElaboratedClass,
+        member: &str,
+    ) -> bool {
+        let root = match member.find(['[', '.']) {
+            Some(i) => &member[..i],
+            None => member,
+        };
+        cd.properties.contains_key(root)
+    }
+
     pub(super) fn class_declares_nonstatic_collection(&self, class_name: &str, prop: &str) -> bool {
         let mut cur: Option<&str> = Some(class_name);
         while let Some(cn) = cur {
@@ -2272,6 +2353,9 @@ impl Simulator {
                     || cd.array_nd_properties.contains_key(prop))
             {
                 return true;
+            }
+            if Self::class_declares_member(cd, prop) {
+                return false;
             }
             cur = cd.extends.as_deref();
         }

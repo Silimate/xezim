@@ -3559,6 +3559,9 @@ impl Simulator {
                 {
                     return true;
                 }
+                if Self::class_declares_member(cd, prop) {
+                    break;
+                }
                 cur = cd.extends.clone();
             } else {
                 break;
@@ -3664,6 +3667,9 @@ impl Simulator {
             if let Some(kt) = cd.assoc_key_types.get(member) {
                 return Some(kt.clone());
             }
+            if Self::class_declares_member(cd, member) {
+                return None;
+            }
             cur = cd.extends.as_deref()?;
         }
         None
@@ -3768,6 +3774,9 @@ impl Simulator {
             let statics = statics.then_some(&cd.static_assoc_key_types);
             if let Some(kt) = cd.assoc_key_types.get(arr).or_else(|| statics?.get(arr)) {
                 return Some(kt.clone());
+            }
+            if Self::class_declares_member(cd, arr) {
+                return None;
             }
             cur = cd.extends.clone();
         }
@@ -4838,6 +4847,8 @@ impl Simulator {
                     insert(key.clone(), width)
                 );
             }
+        } else if let Some(range) = self.lone_offset_range(dt) {
+            class_metadata!(self.module.packed_full_dims, insert(key.clone(), vec![range]));
         }
         if let crate::ast::types::DataType::TypeReference { name: tn, .. } = dt {
             if self.module.classes.contains_key(&tn.name.name) {
@@ -4990,6 +5001,10 @@ impl Simulator {
             {
                 return Some(n);
             }
+            // §13.5, §8.23: a static array or queue of a class (`Cls::q`).
+            if let Some(n) = self.class_scoped_array_store(arg) {
+                return (self.has_array_entry(&n) || self.has_dynamic_array(&n)).then_some(n);
+            }
             // A dotted name with no selects (`s.q` of a block or module
             // variable), which `class_struct_coll_name` leaves to the
             // flattened-name paths.
@@ -5016,6 +5031,10 @@ impl Simulator {
         if let Some(n) = indexed.filter(|n| self.has_dynamic_array(n)) {
             return Some(n);
         }
+        // §8.14: a hidden member of the reference's declared class
+        // (`base_h.p`).
+        let seen = self.shadowed_coll_rewrite(arg);
+        let arg = seen.as_ref().unwrap_or(arg);
         let cname = match &arg.kind {
             ExprKind::Ident(h) if h.path.len() == 1 => {
                 let mut n = self.resolve_hier_name(h);
@@ -5032,16 +5051,6 @@ impl Simulator {
                     n = std::borrow::Cow::Owned(s);
                 }
                 n.into_owned()
-            }
-            // §8.9, §8.23: `Cls::q` names the class's static queue or
-            // dynamic array.
-            ExprKind::Ident(h)
-                if h.path.len() == 2
-                    && h.path.iter().all(|s| s.selects.is_empty())
-                    && self.module.classes.contains_key(&h.path[0].name.name)
-                    && self.member_is_static_coll(&h.path[0].name.name, &h.path[1].name.name) =>
-            {
-                self.class_scoped_static_coll(&h.path[0].name.name, &h.path[1].name.name)?
             }
             // §13.5.2: a queue/dynamic-array member of ANOTHER object passed
             // as the actual — `cb.doit(comp.q)` / `cb.doit(this.q)`, or a
@@ -5064,6 +5073,14 @@ impl Simulator {
                 self.handle_collection_name(handle, &leaf)?
             }
             ExprKind::MemberAccess(bx_member_access16) => {let (expr, member) = (&bx_member_access16.expr, &bx_member_access16.member);
+                if bx_member_access16.scoped
+                    && let ExprKind::Ident(h) = &expr.kind
+                    && h.path.len() == 1
+                    && self.module.classes.contains_key(&h.path[0].name.name)
+                    && self.member_is_static_coll(&h.path[0].name.name, &member.name)
+                {
+                    self.class_scoped_static_coll(&h.path[0].name.name, &member.name)?
+                } else {
                 // Only a name some class declares as a collection can name
                 // one here; anything else is answered before the receiver is
                 // evaluated, which for a struct receiver (`s.m0`, a
@@ -5076,6 +5093,7 @@ impl Simulator {
                 // handles in local/formal collections (`q[i].data`).
                 let handle = self.eval_live_object_receiver(expr)?;
                 self.handle_collection_name(handle, &member.name)?
+                }
             }
             _ => return None,
         };
@@ -5566,10 +5584,7 @@ impl Simulator {
                     .cloned()
                     .unwrap_or_else(|| Value::zero(32));
                 if self.is_associative_array(obj_name) {
-                    if self.assoc_struct_key_type(obj_name).is_some() {
-                        return None;
-                    }
-                    let Some(key) = self.assoc_key_from_val(obj_name, &kv) else {
+                    let Some(key) = self.assoc_key_from_packed_val(obj_name, &kv) else {
                         return Some(Value::from_u64(0, 1));
                     };
                     if self
@@ -5623,15 +5638,12 @@ impl Simulator {
                 }
                 if self.is_associative_array(obj_name) {
                     if n_args == 1 {
-                        if self.assoc_struct_key_type(obj_name).is_some() {
-                            return None;
-                        }
                         let kv = self
                             .vm_regs
                             .get(base)
                             .cloned()
                             .unwrap_or_else(|| Value::zero(32));
-                        if let Some(key) = self.assoc_key_from_val(obj_name, &kv) {
+                        if let Some(key) = self.assoc_key_from_packed_val(obj_name, &kv) {
                             self.assoc_delete_key(obj_name, &key);
                         }
                     } else {

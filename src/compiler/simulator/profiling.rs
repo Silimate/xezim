@@ -2966,6 +2966,9 @@ impl Simulator {
                             | Insn::StmtFallback(..)
                             | Insn::StoreDynElem(..)
                             | Insn::EvalExprFallback(..)
+                            | Insn::TimeRead(..)
+                            | Insn::RealMath(..)
+                            | Insn::NbaAssignDelayedReg(..)
                             | Insn::CallMethod(..)
                             | Insn::CallScopedMethod(..)
                             | Insn::CallFreeFunction(..)
@@ -5275,6 +5278,9 @@ impl Simulator {
             Insn::EvalExprFallback(..) => "EvalExprFallback",
             Insn::LoadDynElem(..) => "LoadDynElem",
             Insn::QueuePop(..) => "QueuePop",
+            Insn::TimeRead(..) => "TimeRead",
+            Insn::RealMath(..) => "RealMath",
+            Insn::NbaAssignDelayedReg(..) => "NbaAssignDelayedReg",
             Insn::StoreDynElem(..) => "StoreDynElem",
             Insn::ClearSigned(..) => "ClearSigned",
             Insn::Pow(..) => "Pow",

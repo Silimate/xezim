@@ -23,7 +23,7 @@
 //!   built for, and the VPI entry points in `simulator.rs` consult it through
 //!   the hooks at the bottom of this file.
 //!
-//! A design loaded from a compiled artifact has no sources, hence no model:
+//! A compiled artifact without retained source maps has no source model:
 //! the entry points then keep their flat signal-table behavior.
 //!
 //! Handles. Instances (modules, interfaces, programs) are `VpiKind::Module`
@@ -3127,6 +3127,7 @@ impl<'a> Builder<'a> {
                         span: Span::dummy(),
                     },
                     selects: Vec::new(),
+                    scoped: false,
                 }],
                 span: Span::dummy(),
                 cached_signal_id: crate::ast::cache::SignalCache::new(None),
@@ -4573,6 +4574,7 @@ pub(super) fn ident_expr(name: &str) -> Expression {
                     span: Span::dummy(),
                 },
                 selects: Vec::new(),
+                scoped: false,
             }],
             span: Span::dummy(),
             cached_signal_id: crate::ast::cache::SignalCache::new(None),
@@ -4888,6 +4890,7 @@ fn flatten_in_place(m: &VpiModel, scope: u32, e: &mut Expression) {
                             span: last.name.span,
                         },
                         selects: last.selects,
+                        scoped: false,
                     }];
                 }
             } else if let Some(flat) = flat_of(m.resolve_name(scope, &h.path[0].name.name)) {
@@ -5087,6 +5090,30 @@ pub(super) fn handle_by_name(
     name: &str,
     scope: Option<&VpiHandle>,
 ) -> Option<*mut libc::c_void> {
+    // Only canonical absolute paths through module instances. Relative
+    // scope resolution, escaped names and selects still need the model.
+    if scope.is_none()
+        && !sim.root_is_multi_top()
+        && let Some(rel) = name
+            .strip_prefix(&sim.module.name[..])
+            .and_then(|s| s.strip_prefix('.'))
+        && !rel.contains([':', '[', ']', '\\'])
+        && rel
+            .rsplit_once('.')
+            .is_none_or(|(parent, _)| sim.instance_by_path(parent).is_some())
+        && sim.instance_by_path(rel).is_none()
+    {
+        if let Some(h) = fixed_array_handle(sim, rel) {
+            return Some(h.into_raw());
+        }
+        if let Some(&id) = sim.signal_name_to_id.get(rel)
+            && let Some(code) = packed_decl_code(sim, rel)
+        {
+            let mut h = VpiHandle::signal(id, code, rel.rsplit('.').next()?, name);
+            h.direction = vpi_direction_of(sim, rel);
+            return Some(h.into_raw());
+        }
+    }
     let found = with_model(sim, |m, sim| {
         let mut cands: Vec<String> = Vec::new();
         if let Some(sh) = scope {
@@ -5338,6 +5365,9 @@ pub(super) fn handle_by_index(
     h: &VpiHandle,
     index: i64,
 ) -> Option<*mut libc::c_void> {
+    if let Some(word) = vpi_api::memory_word(sim, h, index) {
+        return Some(word.into_raw());
+    }
     let r = with_model(sim, |m, _sim| match ident(m, h)? {
         MRef::Obj(o) => {
             if let OData::GenArray { elems } = &m.objs[o as usize].d {
@@ -5763,6 +5793,12 @@ pub(super) fn iterate(
     rel: c_int,
     refh: Option<&VpiHandle>,
 ) -> Option<*mut libc::c_void> {
+    if rel == c::MEMORY_WORD
+        && let Some(h) = refh
+        && let Some(words) = vpi_api::memory_words(sim, h)
+    {
+        return Some(vpi_make_iterator(words));
+    }
     with_model(sim, |m, sim| {
         let items: Vec<VpiHandle> = match refh {
             None => {
@@ -6351,36 +6387,157 @@ pub(super) fn get_static(prop: c_int, h: &VpiHandle) -> Option<c_int> {
     None
 }
 
-/// Use elaborated metadata for a handle to a directly declared integral
-/// signal. Array, enum, struct, and typedef handles still use the model.
-pub(super) fn flat_integral<'a>(sim: &Simulator, h: &'a VpiHandle) -> Option<&'a str> {
-    if h.kind != VpiKind::Signal {
-        return None;
-    }
-    let name = vpi_strip_top(sim, &h.full_name);
-    let module = &sim.module;
-    if sim.signal_name_to_id.get(name).copied() != Some(h.signal_id)
-        || module.parameters.contains_key(name)
-        || module.unpacked_decl_dims.contains_key(name)
-        || module.arrays.contains_key(name)
-        || module.arrays_nd.contains_key(name)
-        || module.dynamic_arrays.contains(name)
-        || module.associative_arrays.contains_key(name)
+/// Only fixed, fully elaborated declarations have static element counts.
+fn fixed_array_code(sim: &Simulator, name: &str) -> Option<c_int> {
+    let m = &sim.module;
+    if !(m.arrays.contains_key(name)
+        || m.arrays_2d.contains_key(name)
+        || m.arrays_nd.contains_key(name))
+        || m.parameters.contains_key(name)
+        || m.dynamic_arrays.contains(name)
+        || m.queue_vars.contains(name)
+        || m.associative_arrays.contains_key(name)
     {
         return None;
     }
-    match module.var_decl_types.get(name)? {
-        DataType::Implicit { .. } | DataType::IntegerVector { .. } => Some(name),
-        DataType::IntegerAtom { .. } if !module.nets.contains(name) => Some(name),
+    Some(if m.nets.contains(name) {
+        c::NET_ARRAY
+    } else {
+        c::REG_ARRAY
+    })
+}
+
+pub(super) fn fixed_array_handle(sim: &Simulator, name: &str) -> Option<VpiHandle> {
+    let code = fixed_array_code(sim, name)?;
+    let mut h = vpi_api::array_object_of(sim, name)?;
+    h.type_code = code;
+    Some(h)
+}
+
+fn packed_decl_code(sim: &Simulator, name: &str) -> Option<c_int> {
+    let m = &sim.module;
+    if m.parameters.contains_key(name)
+        || m.unpacked_decl_dims.contains_key(name)
+        || m.arrays.contains_key(name)
+        || m.arrays_2d.contains_key(name)
+        || m.arrays_nd.contains_key(name)
+        || m.dynamic_arrays.contains(name)
+        || m.queue_vars.contains(name)
+        || m.associative_arrays.contains_key(name)
+    {
+        return None;
+    }
+    packed_element_code(sim, name)
+}
+
+/// Resolve scoped aliases from elaboration, including in source-free artifacts.
+/// The caller accounts for unpacked dimensions before asking for a packed value.
+pub(super) fn packed_element_code(sim: &Simulator, name: &str) -> Option<c_int> {
+    let m = &sim.module;
+    let mut dt = m.var_decl_types.get(name)?;
+    let net = m.nets.contains(name);
+    let mut array = false;
+    for _ in 0..64 {
+        let code = match dt {
+            DataType::TypeReference {
+                name,
+                dimensions,
+                type_args,
+                ..
+            } if type_args.is_empty() && name.scopes.iter().all(|s| s.type_args.is_empty()) => {
+                if elaborate::lookup_scoped_type(name, &m.typedef_unpacked_dims)
+                    .is_some_and(|dims| !dims.is_empty())
+                {
+                    return None;
+                }
+                array |= !dimensions.is_empty();
+                dt = elaborate::lookup_scoped_type(name, &m.typedef_types)?;
+                continue;
+            }
+            DataType::Enum(e) => {
+                array |= !e.dimensions.is_empty();
+                if net { c::ENUM_NET } else { c::ENUM_VAR }
+            }
+            DataType::Struct(s) if s.packed => {
+                array |= !s.dimensions.is_empty();
+                if net {
+                    c::STRUCT_NET
+                } else if s.kind == StructUnionKind::Union {
+                    c::UNION_VAR
+                } else {
+                    c::STRUCT_VAR
+                }
+            }
+            DataType::IntegerAtom { kind, .. } => {
+                return Some(match kind {
+                    IntegerAtomType::Integer if net => c::INTEGER_NET,
+                    IntegerAtomType::Time if net => c::TIME_NET,
+                    _ if net => c::NET,
+                    IntegerAtomType::Byte => c::BYTE_VAR,
+                    IntegerAtomType::ShortInt => c::SHORT_INT_VAR,
+                    IntegerAtomType::Int => c::INT_VAR,
+                    IntegerAtomType::LongInt => c::LONG_INT_VAR,
+                    IntegerAtomType::Integer => c::INTEGER_VAR,
+                    IntegerAtomType::Time => c::TIME_VAR,
+                });
+            }
+            DataType::IntegerVector {
+                kind: IntegerVectorType::Bit,
+                ..
+            } if !net => return Some(c::BIT_VAR),
+            DataType::IntegerVector { .. } | DataType::Implicit { .. } => {
+                return Some(if net { c::NET } else { c::REG });
+            }
+            _ => return None,
+        };
+        return Some(if !array {
+            code
+        } else if net {
+            c::PACKED_ARRAY_NET
+        } else {
+            c::PACKED_ARRAY_VAR
+        });
+    }
+    None
+}
+
+fn flat_code(sim: &Simulator, h: &VpiHandle) -> Option<c_int> {
+    let name = vpi_strip_top(sim, &h.full_name);
+    match h.kind {
+        VpiKind::Signal if sim.signal_name_to_id.get(name) == Some(&h.signal_id) => {
+            packed_decl_code(sim, name)
+        }
+        // Runtime-sized arrays have zero placeholder width and need live storage.
+        VpiKind::Memory if !h.is_param && h.width != 0 => fixed_array_code(sim, name),
         _ => None,
     }
 }
 
+/// Scope queries on a direct signal need only the elaborated module path.
+/// Leave generate scopes, interfaces and noncanonical names to the model.
+pub(super) fn flat_module_index(sim: &Simulator, h: &VpiHandle) -> Option<isize> {
+    flat_code(sim, h)?;
+    let name = vpi_strip_top(sim, &h.full_name);
+    if name.contains([':', '[', ']', '\\']) {
+        return None;
+    }
+    let Some((parent, _)) = name.rsplit_once('.') else {
+        return Some(-1);
+    };
+    let i = sim.instance_index_by_path(parent)?;
+    let def = sim.module.instances[i].def_name.as_str();
+    (!sim.module.interfaces.contains(def)).then_some(i as isize)
+}
+
 pub(super) fn get(sim: &mut Simulator, prop: c_int, h: &VpiHandle) -> Option<c_int> {
-    if matches!(prop, c::TYPE | c::SIZE | c::SIGNED) && flat_integral(sim, h).is_some() {
+    if matches!(prop, c::SIZE | c::SIGNED | c::TYPE)
+        && let Some(code) = flat_code(sim, h)
+    {
         match prop {
-            c::TYPE => return Some(h.type_code),
-            c::SIZE => return sim.signal_widths.get(h.signal_id).map(|&width| width as c_int),
+            c::TYPE => return Some(code),
+            c::SIZE if h.kind == VpiKind::Memory => return Some(h.width as c_int),
+            c::SIZE => return sim.signal_widths.get(h.signal_id).map(|&w| w as c_int),
+            // A fixed memory carries the signal ID of a representative element.
             c::SIGNED => return sim.signal_signed.get(h.signal_id).copied().map(i32::from),
             _ => unreachable!(),
         }
@@ -6841,18 +6998,21 @@ pub(super) fn get_str(sim: &mut Simulator, prop: c_int, h: &VpiHandle) -> Option
     if h.kind == VpiKind::Obj && h.signal_id == usize::MAX {
         return Some(None);
     }
-    if h.kind == VpiKind::Module
-        && h.inst_idx == -1
-        && !sim.root_is_multi_top()
-        && prop == c::DEF_NAME
-    {
-        return Some(Some(h.def_name.clone()));
+    if h.kind == VpiKind::Module && !sim.root_is_multi_top() {
+        match prop {
+            c::DEF_NAME => return Some(Some(h.def_name.clone())),
+            c::NAME => return Some(Some(h.name.clone())),
+            c::FULL_NAME => return Some(Some(h.full_name.clone())),
+            _ => {}
+        }
     }
-    if matches!(prop, c::NAME | c::FULL_NAME | c::TYPE) && flat_integral(sim, h).is_some() {
+    if matches!(prop, c::NAME | c::FULL_NAME | c::TYPE)
+        && let Some(code) = flat_code(sim, h)
+    {
         return Some(match prop {
             c::NAME => Some(h.name.clone()),
             c::FULL_NAME => Some(h.full_name.clone()),
-            c::TYPE => type_name(h.type_code).map(str::to_string),
+            c::TYPE => type_name(code).map(str::to_string),
             _ => unreachable!(),
         });
     }
@@ -7108,5 +7268,92 @@ mod flat_metadata_tests {
         // when the direct-property path has already answered a query.
         assert!(get(&mut sim, c::LINE_NO, &data).is_some_and(|line| line > 0));
         MODEL.with(|cell| assert!(cell.borrow().is_some()));
+    }
+
+    #[test]
+    fn vpi_model_direct_queries_respect_instance_aliases_and_arrays() {
+        let mut sim = crate::simulate(
+            r#"
+module child;
+  typedef struct packed { logic [7:0] data; } item_t;
+  item_t payload;
+  reg signed [7:0] mem[0:3];
+endmodule
+module top;
+  typedef enum logic [1:0] {A, B} item_t;
+  typedef item_t alias_t;
+  alias_t payload;
+  typedef union packed { logic [7:0] raw; byte octet; } view_t;
+  view_t bits;
+  typedef logic signed [5:0] signed_t;
+  signed_t delta;
+  child u();
+endmodule
+"#,
+            0,
+        )
+        .expect("elaborate");
+        let cases = [
+            ("top.payload", c::ENUM_VAR, 2),
+            ("top.bits", c::UNION_VAR, 8),
+            ("top.delta", c::REG, 6),
+            ("top.u.payload", c::STRUCT_VAR, 8),
+            ("top.u.mem", c::REG_ARRAY, 4),
+        ];
+        for built in [false, true] {
+            for (name, code, size) in cases {
+                let raw = handle_by_name(&mut sim, name, None).expect(name);
+                let h = vpi_lookup(raw).expect(name);
+                assert_eq!(get(&mut sim, c::TYPE, &h), Some(code), "{name}");
+                assert_eq!(get(&mut sim, c::SIZE, &h), Some(size), "{name}");
+                assert_eq!(get_str(&mut sim, c::FULL_NAME, &h), Some(Some(name.into())));
+                assert_eq!(
+                    get_str(&mut sim, c::TYPE, &h),
+                    Some(type_name(code).map(String::from))
+                );
+                if matches!(name, "top.delta" | "top.u.mem") {
+                    assert_eq!(get(&mut sim, c::SIGNED, &h), Some(1), "{name}");
+                }
+                let expected = if name.starts_with("top.u.") { Some(0) } else { Some(-1) };
+                assert_eq!(flat_module_index(&sim, &h), expected);
+                MODEL.with(|cell| assert_eq!(cell.borrow().is_some(), built, "{name}"));
+            }
+            let raw = handle_by_name(&mut sim, "top.u.payload", None).unwrap();
+            let h = vpi_lookup(raw).unwrap();
+            assert_eq!(get(&mut sim, c::LINE_NO, &h), Some(4));
+        }
+    }
+
+    /// IEEE 1800 §37.17. Whole packed values report bits. An unpacked
+    /// typedef reports its element count from the elaborated dimensions.
+    #[test]
+    fn packed_and_fixed_unpacked_sizes_skip_the_model() {
+        let mut sim = crate::simulate(
+            r#"
+package types;
+  typedef struct packed { logic [7:0] data; logic [1:0] tag; } word_t;
+  typedef word_t words_t[3];
+endpackage
+module top;
+  types::word_t data;
+  types::words_t words;
+  enum logic [2:0] {READY} state;
+endmodule
+"#,
+            0,
+        )
+        .expect("elaborate packed and unpacked values");
+        for (name, width) in [("data", 10), ("state", 3)] {
+            let id = *sim.signal_name_to_id.get(name).expect("packed signal");
+            let handle = VpiHandle::signal(id, c::REG, name, &format!("top.{name}"));
+            assert_eq!(get(&mut sim, c::SIZE, &handle), Some(width));
+        }
+        MODEL.with(|cell| assert!(cell.borrow().is_none()));
+
+        let words = handle_by_name(&mut sim, "top.words", None).expect("unpacked object");
+        let words = vpi_lookup(words).expect("unpacked handle");
+        assert_eq!(get(&mut sim, c::SIZE, &words), Some(3));
+        assert_eq!(get(&mut sim, c::TYPE, &words), Some(c::REG_ARRAY));
+        MODEL.with(|cell| assert!(cell.borrow().is_none()));
     }
 }

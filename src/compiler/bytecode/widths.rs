@@ -18,6 +18,11 @@ impl<'a> BytecodeCompiler<'a> {
         if let Some((.., m, _)) = self.formal_elem_member(lhs) {
             return m.width;
         }
+        // §7.4.1: two or more selects into a register-backed packed local
+        // (`b[x][y] = v`) pick an element or slice of the local, not a signal.
+        if let Some(w) = self.local_packed_chain_width(lhs) {
+            return w;
+        }
         match &lhs.kind {
             ExprKind::Ident(hier) => {
                 // Register-backed locals FIRST — they shadow any same-named
@@ -524,13 +529,37 @@ impl<'a> BytecodeCompiler<'a> {
             // regardless of their operands (§11.8.1).
             ExprKind::Index { .. } if self.packed_named_select_signed(e) => Some(true),
             ExprKind::Index { expr, .. } => {
+                // §11.8.1: a select inside an element of a one-dimensional
+                // unpacked array (`q[i][3]`) is unsigned, whatever the
+                // element's sign: `q[i] + q[i][3]` of `logic signed [15:0]
+                // q [4]` sign-extended `q[i]`.
+                if let ExprKind::Index { expr: arr, .. } = &expr.kind
+                    && let ExprKind::Ident(h) = &arr.kind
+                    && self.lookup_array_name(h).is_some()
+                    && !self.is_multi_dim_array(h)
+                {
+                    return Some(false);
+                }
                 // §7.4: an unpacked element retains its declared type; only
-                // a packed bit-select is necessarily unsigned (§11.8.1).
+                // a packed bit-select is necessarily unsigned (§11.8.1). A
+                // block-local bank's element too: without its sign an
+                // `int unsigned` element left `a[1] + c[0]` signed.
                 if let ExprKind::Ident(h) = &expr.kind
                     && let Some(signed) = self
                         .local_var_array
                         .get(&Self::hier_raw_name(h))
                         .and_then(|ab| ab.elem_signed)
+                {
+                    return Some(signed);
+                }
+                if let ExprKind::Ident(h) = &expr.kind
+                    && h.root.is_none()
+                    && h.path.len() == 1
+                    && h.path[0].selects.is_empty()
+                    && let Some(signed) = self
+                        .local_array_regs
+                        .get(h.path[0].name.name.as_str())
+                        .and_then(|bank| bank.signed)
                 {
                     return Some(signed);
                 }
@@ -600,6 +629,29 @@ impl<'a> BytecodeCompiler<'a> {
         self.lookup_param_value(h)
             .filter(|v| !v.is_real)
             .map(|v| v.is_signed)
+    }
+
+    /// §7.4, §6.19: the sign of an unpacked array's element type: an
+    /// integral type's (`decl_signedness`), with an enum's taken from its
+    /// base type through any typedef (`typedef byte sb_t; typedef enum sb_t
+    /// {..}`).
+    pub(super) fn elem_type_signedness(
+        &self,
+        dt: &crate::ast::types::DataType,
+        scope: Option<&str>,
+    ) -> Option<bool> {
+        if let crate::ast::types::DataType::Enum(e) = self.resolved_decl_type(dt, scope) {
+            // §7.4.1: a packed array of enums is unsigned as a whole.
+            if !e.dimensions.is_empty() {
+                return Some(false);
+            }
+            // §6.19: the default base type is `int`.
+            return match e.base_type.as_deref() {
+                Some(base) => self.decl_signedness(base, scope),
+                None => Some(true),
+            };
+        }
+        self.decl_signedness(dt, scope)
     }
 
     /// §6.11.3: the signedness a declared integral type gives its values;
@@ -873,6 +925,21 @@ impl<'a> BytecodeCompiler<'a> {
         }
     }
 
+    /// The width of a name the code being compiled declares itself, which
+    /// hides a design signal of that name (§6.21, §13.4): an unrolled loop
+    /// variable, or a register-backed local, formal or result of an inlined
+    /// body. Without it, `arr[(i << 6) + off]` sized `i` at one bit.
+    fn bound_name_width(&self, hier: &HierarchicalIdentifier) -> Option<u32> {
+        if !hier.module_scoped && hier.root.is_none()
+            && let [seg] = hier.path.as_slice()
+            && seg.selects.is_empty()
+            && let Some(v) = self.local_const_vars.get(&seg.name.name)
+        {
+            return (!v.is_real).then_some(v.width);
+        }
+        self.local_var_reg_of(hier).map(|(_, w)| w)
+    }
+
     pub(super) fn expr_max_width(&self, expr: &Expression) -> u32 {
         if let Some(q) = self.own_pkg_qualified(expr) {
             return self.expr_max_width(&q);
@@ -889,25 +956,27 @@ impl<'a> BytecodeCompiler<'a> {
             return Self::formal_member_chain_width_of(dims, idx.len());
         }
         match &expr.kind {
+            // A BLOCK-LOCAL declaration — a `for (int i = ...)` header
+            // variable, a `begin`-block temp, an inlined function's formal or
+            // result — is a REGISTER, not a signal. The old fallback of 0
+            // made every self-determined use of it 1 bit wide. In an array
+            // INDEX (compiled at ctx_width 0) that collapsed a shift's
+            // operand width to `max(0, 0).max(1)` = 1, so
+            // `arr[(i << 6) + off]` truncated `i` to one bit and the shift
+            // masked the result away: every iteration read `arr[off]`.
+            // `local_var_regs` already carries the declared width. §23.9: it
+            // shadows a signal of its name, as `compile_expr` reads it, so it
+            // is looked up first: a `longint k` formal beside a 4-bit module
+            // `k` sized `(k - 1) >> 32` at 32 bits.
             ExprKind::Ident(hier) => self
-                .lookup_signal_id(hier)
-                .map(|id| self.signal_widths[id])
+                .bound_name_width(hier)
+                .or_else(|| self.lookup_signal_id(hier).map(|id| self.signal_widths[id]))
                 // A packed-struct MEMBER read (`req.addr`) is not a signal of
                 // its own, so the lookup above misses and the old fallback of
                 // 0 made every SELF-DETERMINED use of it 1 bit wide: inside a
                 // concatenation, `{(req.addr >> 5), lsbs}` resized the shift's
                 // operand to 1 bit and the whole term evaluated to 0.
                 .or_else(|| self.packed_struct_member_target(hier).map(|(_, _, mw)| mw))
-                // A BLOCK-LOCAL declaration — a `for (int i = ...)` header
-                // variable or a `begin`-block temp — is a REGISTER, not a
-                // signal, so both lookups above miss. The old fallback of 0
-                // then made every self-determined use of it 1 bit wide. In an
-                // array INDEX (compiled at ctx_width 0) that collapsed a
-                // shift's operand width to `max(0, 0).max(1)` = 1, so
-                // `arr[(i << 6) + off]` truncated `i` to one bit and the shift
-                // masked the result away: every iteration read `arr[off]`.
-                // `local_var_regs` already carries the declared width.
-                .or_else(|| self.local_var_reg_of(hier).map(|(_, w)| w))
                 // A bare instance member in a method body has its declared
                 // width too; 0 here sized `(burst << 3) != line` (members on
                 // both sides) at one bit and truncated the shift.
@@ -1090,7 +1159,7 @@ impl<'a> BytecodeCompiler<'a> {
             ExprKind::Index { expr: base, .. } if self.local_select_elem_width(base).is_some() => {
                 self.local_select_elem_width(base).unwrap_or(1)
             }
-            ExprKind::Index { expr: base, .. } => match &base.kind {
+            ExprKind::Index { expr: base, index } => match &base.kind {
                 // An index select is ONE BIT only when the base is a plain
                 // vector. A packed-array element has its element width — and
                 // so does an UNPACKED-array element, which this arm used to
@@ -1100,14 +1169,19 @@ impl<'a> BytecodeCompiler<'a> {
                 // once its enclosing block compiled. The sibling of the
                 // `expr_max_width returned 1 for every index select` bug fixed
                 // in the simulator earlier — same disease, other table.
+                // A local array held in registers is in none of the design's
+                // tables: `(q[0] + q[1]) >> 7` was added at one bit.
                 ExprKind::Ident(hier) => self
-                    .local_coll_elem_of(hier)
-                    .map(|(w, _)| w)
-                    .or_else(|| self.packed_elem_width_of(hier))
+                    .local_array_elem_width(hier)
+                    .or_else(|| self.local_coll_elem_of(hier).map(|(w, _)| w))
+                    // Before the packed element width, which is that of one
+                    // packed element inside it (`d[0]` on
+                    // `logic [1:0][8:0] d [2]` is 18 bits, not 9).
                     .or_else(|| {
                         self.lookup_array_name(hier)
                             .and_then(|n| self.arrays.get(&n).map(|&(_, _, w)| w))
                     })
+                    .or_else(|| self.packed_elem_width_of(hier))
                     .or_else(|| {
                         self.lookup_array_name(hier)
                             .and_then(|n| self.assoc_elem_widths.and_then(|m| m.get(&n).copied()))
@@ -1138,9 +1212,12 @@ impl<'a> BytecodeCompiler<'a> {
                 // the element type's width. Sized as 1 bit, a compare
                 // with a narrower operand (`mv[0][0] == -1`) extended that
                 // operand only to 32 bits (§11.6.1, §11.8.2) and was false.
+                // Past the unpacked dimensions an index takes a packed
+                // element (`d[0][1]` on `logic [1:0][8:0] d [2]`).
                 ExprKind::Index { expr: root, .. } => self
                     .member_coll_elem_index_width(root)
                     .or_else(|| self.multi_dim_unpacked_elem_width(expr).filter(|&w| w > 0))
+                    .or_else(|| self.unpacked_elem_select_width(base, index))
                     .unwrap_or(1),
                 // `this.base[i]`: the same width sources as the bare
                 // spelling, in the same order — multi-dim packed dims
@@ -1174,6 +1251,7 @@ impl<'a> BytecodeCompiler<'a> {
                 h.path.push(crate::ast::expr::HierPathSegment {
                     name: member.clone(),
                     selects: Vec::new(),
+                    scoped: false,
                 });
                 self.packed_struct_member_target(&h)
                     .map(|(_, _, mw)| mw)

@@ -523,28 +523,43 @@ impl Simulator {
         if self.class_member_names().static_or_param.is_empty() {
             return None;
         }
-        let (head, member) = match &e.kind {
+        // §8.23: an explicit `Cls::member` names the class scope even
+        // when a property/local/signal shadows the class name; only the
+        // dotted form resolves through the shadowing declaration (§8.3).
+        let (head, member, scoped) = match &e.kind {
             ExprKind::Ident(h)
                 if h.path.len() == 2
                     && h.root.is_none()
                     && h.path.iter().all(|s| s.selects.is_empty()) =>
             {
-                (h.path[0].name.name.as_str(), h.path[1].name.name.as_str())
+                (
+                    h.path[0].name.name.as_str(),
+                    h.path[1].name.name.as_str(),
+                    h.path[1].scoped,
+                )
             }
             ExprKind::MemberAccess(bx_member_access) => { let (expr, member) = (&bx_member_access.expr, &bx_member_access.member); match &expr.kind {
                 ExprKind::Ident(h) if h.path.len() == 1 && h.path[0].selects.is_empty() => {
-                    (h.path[0].name.name.as_str(), member.name.as_str())
+                    (h.path[0].name.name.as_str(), member.name.as_str(), bx_member_access.scoped)
                 }
                 _ => return None,
             } },
             _ => return None,
         };
-        if !self.class_member_names().static_or_param.contains(member)
-            || self
-                .local_stack
-                .last()
-                .is_some_and(|l| l.contains_key(head))
+        if !self.class_member_names().static_or_param.contains(member) {
+            return None;
+        }
+        if !scoped && self.class_of_var(head).is_some()
+            && let Some(handle) = self.eval_ident_handle(head)
+            && let Some(instance) = self.heap.get(handle).and_then(Option::as_deref)
+            && (self.collection_is_static_in(&instance.class_name, member)
+                || self.static_fixed_key_in_spec(&instance.class_name, member, instance.spec()).is_some())
+        {
+            return self.handle_collection_name(handle, member);
+        }
+        if !scoped && (self.local_stack.last().is_some_and(|l| l.contains_key(head))
             || self.signal_name_to_id.contains_key(head)
+            || self.enclosing_class_property_shadows(head))
         {
             return None;
         }
@@ -554,9 +569,12 @@ impl Simulator {
                 .or_else(|| self.class_scoped_static_coll(head, member));
         }
         let (base, sig) = self.scope_prefix_spec(head)?;
-        if let Some(k) = self.static_fixed_key_in(&base, member) {
+        let spec = (base, sig);
+        if let Some(k) = self.static_fixed_key_in_spec(&spec.0, member, Some(&spec)) {
+            self.ensure_spec_statics(&spec.0, &spec.1);
             return Some(k);
         }
+        let (base, sig) = spec;
         if !self.member_is_static_coll(&base, member) {
             return None;
         }
@@ -1401,6 +1419,7 @@ impl Simulator {
                         name: name.to_string(),
                         span: b.span,
                     },
+                    scoped: false,
                 })),
                 b.span,
             )
@@ -1591,6 +1610,7 @@ impl Simulator {
                         span,
                     },
                     selects: Vec::new(),
+                    scoped: false,
                 }],
                 span,
                 cached_signal_id: crate::ast::cache::SignalCache::new(None),
@@ -1759,6 +1779,9 @@ impl Simulator {
             } else {
                 self.write_leaf_by_name(&leaf, mv);
             }
+        }
+        if Self::spreads_member_wise(su) {
+            self.mark_assoc_struct_entry(dst);
         }
         true
     }
@@ -2436,6 +2459,7 @@ impl Simulator {
                                 name: fname.clone(),
                                 span: arg.span,
                             },
+                            scoped: false,
                         })),
                         arg.span,
                     );
@@ -2495,6 +2519,7 @@ impl Simulator {
                     span: base.span,
                 },
                 selects: Vec::new(),
+                scoped: false,
             });
             return Expression::new(
                 ExprKind::Ident(Box::new(crate::ast::expr::HierarchicalIdentifier {
@@ -2516,6 +2541,7 @@ impl Simulator {
                     name: member.to_string(),
                     span: base.span,
                 },
+                scoped: false,
             })),
             base.span,
         )
@@ -2537,8 +2563,15 @@ impl Simulator {
     pub(super) fn array_actual_storage(&mut self, arg: &Expression) -> Option<String> {
         use crate::ast::expr::ExprKind;
         let arg = Self::unparen(arg);
+        // §8.14: a hidden member of the reference's declared class
+        // (`base_h.p`).
+        let seen = self.shadowed_coll_rewrite(arg);
+        let arg = seen.as_ref().unwrap_or(arg);
         if matches!(arg.kind, ExprKind::Call(_)) {
             return self.collection_call_actual(arg);
+        }
+        if let Some(key) = self.class_scoped_array_store(arg) {
+            return Some(key);
         }
         let ExprKind::Ident(h) = &arg.kind else {
             // An explicit member access `c.member` / `this.member` naming an
@@ -2566,14 +2599,6 @@ impl Simulator {
                     .or_else(|| Some(n.into_owned()))
             }
         } else if h.path.iter().all(|s| s.selects.is_empty()) {
-            // §8.9, §8.23: `Cls::member` names the class's static collection.
-            if h.path.len() == 2
-                && self.module.classes.contains_key(&h.path[0].name.name)
-                && let Some(key) =
-                    self.class_scoped_static_coll(&h.path[0].name.name, &h.path[1].name.name)
-            {
-                return Some(key);
-            }
             // A flattened member chain `a.b.member` naming an unpacked-array
             // property. HEAD is the base object; middle segments are
             // handle-valued properties; the LAST names the collection, stored
@@ -2587,6 +2612,21 @@ impl Simulator {
             return Some(c);
         }
         Some(self.resolve_hier_name(h).into_owned())
+    }
+
+    /// §8.9, §8.23, §8.25: the store of the array that `Cls::s`, `Cls#(..)::s`
+    /// or a typedef scope names without an object; `None` for any other
+    /// expression.
+    pub(super) fn class_scoped_array_store(&mut self, arg: &Expression) -> Option<String> {
+        let key = match &arg.kind {
+            ExprKind::MemberAccess(ma)
+                if matches!(ma.expr.kind, ExprKind::Specialization(_)) =>
+            {
+                self.expr_assoc_name(arg)
+            }
+            _ => self.class_scoped_elem_store(arg),
+        };
+        key.filter(|k| self.is_unpacked_array_storage(k))
     }
 
     /// `<handle>#member` storage of a select-free member chain `a.b.member`
@@ -2860,7 +2900,9 @@ impl Simulator {
         use crate::ast::types::UnpackedDimension as UD;
         let typedef_dims;
         let declared_dims = if port.dimensions.is_empty() {
-            typedef_dims = self.fn_ret_coll_dims(&port.data_type)?;
+            typedef_dims = self
+                .fn_ret_coll_dims(&port.data_type)
+                .or_else(|| self.typedef_fixed_nd_dims(&port.data_type))?;
             &typedef_dims
         } else {
             &port.dimensions
@@ -3440,6 +3482,44 @@ impl Simulator {
                 let sfx = self.nd_formal_suffixes(&store)?;
                 Some((store, sfx, true))
             }
+            // §7.4.5: a row two or more selects deep (`S::c[1][0]` of a
+            // three-dimensional array), next to a class array.
+            ExprKind::Index { expr, .. } if matches!(expr.kind, ExprKind::Index { .. }) => {
+                if self.no_class_objects() {
+                    return None;
+                }
+                let (base, selects) = Self::split_row_selects(e);
+                // Naming the store runs a call in the receiver or an index,
+                // and the caller may try another path, which runs it too.
+                if Self::recv_chain_call(&base).is_some() || Self::lvalue_has_incdec_index(e) {
+                    return None;
+                }
+                let named = match &base.kind {
+                    ExprKind::Ident(h) if !self.ident_shadowed_by_non_collection(h) => {
+                        self.resolve_hier_name(h).into_owned()
+                    }
+                    _ => String::new(),
+                };
+                let store = match self.class_nd_store(&base, &named) {
+                    Some(store) => store,
+                    None if !self.has_dynamic_array(&named) => named,
+                    None => return None,
+                };
+                let shape = self.array_nd_opt(&store)?.0.to_vec();
+                if selects.len() >= shape.len() {
+                    return None;
+                }
+                let mut row = store.clone();
+                for (select, &(lo, hi)) in selects.iter().zip(&shape) {
+                    let i = self.eval_expr(select).to_index()?;
+                    if !(lo.min(hi)..=lo.max(hi)).contains(&i) {
+                        return None;
+                    }
+                    row = Self::name_with_index(&row, i);
+                }
+                let suffixes = self.nd_ordered_suffixes(&store, &shape, selects.len());
+                Some((row, suffixes, true))
+            }
             ExprKind::Index { expr, index } => {
                 let name: String = match &expr.kind {
                     ExprKind::Ident(h) if h.path.iter().all(|s| s.selects.is_empty()) => {
@@ -3567,7 +3647,9 @@ impl Simulator {
         };
         let class_array = !self.no_class_objects()
             && (Self::class_storage_owner(&lbase).is_some()
-                || Self::class_storage_owner(&rbase).is_some());
+                || Self::class_storage_owner(&rbase).is_some()
+                || self.is_static_class_array(&lbase)
+                || self.is_static_class_array(&rbase));
         if !(l_nd || r_nd || class_array) {
             return false;
         }
@@ -4003,16 +4085,31 @@ impl Simulator {
     /// `select_indices_plain`) evaluated once, in order, and replaced by its
     /// value (§11.4.1). An index that is x/z or does not fit in 64 bits
     /// selects nothing in a vector (§11.5.1): it sets `bad`, for the caller
-    /// to discard the write, and the indices after it still run.
+    /// to discard the write, and is replaced by an x, so the result does not
+    /// run it again. The indices after it still run.
     pub(super) fn freeze_select_indices(&mut self, e: &Expression, bad: &mut bool) -> Expression {
+        self.freeze_select_indices_but(e, bad, Self::init_is_plain)
+    }
+
+    /// `freeze_select_indices`, keeping the indices `keep` accepts as they
+    /// are.
+    pub(super) fn freeze_select_indices_but(
+        &mut self,
+        e: &Expression,
+        bad: &mut bool,
+        keep: fn(&Expression) -> bool,
+    ) -> Expression {
         let index = |sim: &mut Self, x: &Expression, bad: &mut bool| -> Box<Expression> {
-            if Self::init_is_plain(x) {
+            if keep(x) {
                 return Box::new(x.clone());
             }
             let v = sim.eval_expr(x);
             let Some(n) = v.to_i64().filter(|_| !v.has_xz()) else {
                 *bad = true;
-                return Box::new(x.clone());
+                return Box::new(Expression::new(
+                    ExprKind::Number(Box::new(NumberLiteral::UnbasedUnsized('x'))),
+                    x.span,
+                ));
             };
             Box::new(Expression::new(
                 ExprKind::Number(Box::new(NumberLiteral::Integer {
@@ -4027,20 +4124,21 @@ impl Simulator {
         };
         let kind = match &e.kind {
             ExprKind::Index { expr, index: i } => ExprKind::Index {
-                expr: Box::new(self.freeze_select_indices(expr, bad)),
+                expr: Box::new(self.freeze_select_indices_but(expr, bad, keep)),
                 index: index(self, i, bad),
             },
-            ExprKind::RangeSelect(bx_range_select3) => { let (expr, kind, left, right) = (&bx_range_select3.expr, &bx_range_select3.kind, &bx_range_select3.left, &bx_range_select3.right); ExprKind::RangeSelect(Box::new(RangeSelectData {
-                expr: Box::new(self.freeze_select_indices(expr, bad)),
-                kind: *kind,
-                left: index(self, left, bad),
-                right: index(self, right, bad),
-            })) },
-            ExprKind::MemberAccess(bx_member_access14) => { let (expr, member) = (&bx_member_access14.expr, &bx_member_access14.member); ExprKind::MemberAccess(Box::new(MemberAccessData {
-                expr: Box::new(self.freeze_select_indices(expr, bad)),
-                member: member.clone(),
-            })) },
-            ExprKind::Paren(x) => return self.freeze_select_indices(x, bad),
+            ExprKind::RangeSelect(bx) => ExprKind::RangeSelect(Box::new(RangeSelectData {
+                expr: Box::new(self.freeze_select_indices_but(&bx.expr, bad, keep)),
+                kind: bx.kind,
+                left: index(self, &bx.left, bad),
+                right: index(self, &bx.right, bad),
+            })),
+            ExprKind::MemberAccess(bx) => ExprKind::MemberAccess(Box::new(MemberAccessData {
+                expr: Box::new(self.freeze_select_indices_but(&bx.expr, bad, keep)),
+                member: bx.member.clone(),
+                scoped: bx.scoped,
+            })),
+            ExprKind::Paren(x) => return self.freeze_select_indices_but(x, bad, keep),
             _ => return e.clone(),
         };
         Expression::new(kind, e.span)

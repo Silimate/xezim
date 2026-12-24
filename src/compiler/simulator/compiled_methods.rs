@@ -1511,6 +1511,18 @@ impl Simulator {
         out
     }
 
+    /// §8.14: `names` without the ones a derived class redeclares when either
+    /// declaration is a collection. The store such a name means depends on
+    /// the object and on the class that names it, which the interpreter
+    /// settles; compiled code does not admit it.
+    fn without_hidden_colls(&self, mut names: HashSet<String>) -> HashSet<String> {
+        let hidden = &self.class_member_names().hidden_colls;
+        if !hidden.is_empty() {
+            names.retain(|n| !hidden.contains(n));
+        }
+        names
+    }
+
     /// class-perf Step 9b: the `static_collections` names of `cname`'s
     /// chain — bare-receiver admission only (see
     /// `PreboundCompiledMethod::static_coll_members`).
@@ -2088,6 +2100,7 @@ impl Simulator {
     /// index mapping as the declared type.
     fn declares_unsupported_packed_range(
         &self,
+        result: Option<&crate::ast::types::DataType>,
         ports: &[crate::ast::decl::FunctionPort],
         body: &[crate::ast::stmt::Statement],
     ) -> bool {
@@ -2147,7 +2160,8 @@ impl Simulator {
                     .any(|child| walk(child, f)),
             }
         }
-        ports.iter().any(|p| unsupported(&p.data_type))
+        result.is_some_and(unsupported)
+            || ports.iter().any(|p| unsupported(&p.data_type))
             || body.iter().any(|s| walk(s, &unsupported))
     }
 
@@ -2326,7 +2340,13 @@ impl Simulator {
             // that is not `[N-1:0]` (`input logic [12:1] a`) is selected by
             // its labels, which the compiled selects do not rebase: `a[i]`
             // read bit i, so a hot function read the wrong bit or x (#650).
-            if self.declares_unsupported_packed_range(ports, body) {
+            // §13.4.1. The implicit result variable uses its declared
+            // labels too. Use the existing range-aware interpreter path.
+            let result = match &kind {
+                CompiledBodyKind::Function(f) => Some(&f.return_type),
+                _ => None,
+            };
+            if self.declares_unsupported_packed_range(result, ports, body) {
                 trace_decline("packed-index-layout");
                 self.compiled_method_skip.insert((cid, mid, spec_id));
                 return None;
@@ -2668,10 +2688,14 @@ impl Simulator {
                 is_void_result,
                 is_collection_result,
                 string_formals: std::rc::Rc::new(string_formals),
-                coll_members: std::rc::Rc::new(self.class_coll_member_names(cname)),
-                static_coll_members: std::rc::Rc::new(self.class_static_coll_member_names(cname)),
+                coll_members: std::rc::Rc::new(
+                    self.without_hidden_colls(self.class_coll_member_names(cname)),
+                ),
+                static_coll_members: std::rc::Rc::new(
+                    self.without_hidden_colls(self.class_static_coll_member_names(cname)),
+                ),
                 coll_elem_members: std::rc::Rc::new(
-                    self.class_coll_elem_member_names(handle, cname),
+                    self.without_hidden_colls(self.class_coll_elem_member_names(handle, cname)),
                 ),
                 coll_elem_packed_dims: std::rc::Rc::new(self.class_coll_elem_packed_dims(cname)),
                 coll_elem_widths: std::rc::Rc::new(self.class_coll_elem_widths(cname)),
@@ -3146,6 +3170,9 @@ impl Simulator {
                             {
                                 return true;
                             }
+                            if Simulator::class_declares_member(cd, member) {
+                                return false;
+                            }
                             cur = cd.extends.clone();
                         }
                         false
@@ -3320,6 +3347,93 @@ impl Simulator {
                         new_type_map.entry(n).or_insert(t);
                     }
                 }
+                // Locals declared with a TYPE PARAMETER of the defining
+                // class (`T obj; obj = new(name);` — uvm_object_registry::
+                // create_object): §8.25 makes T the class this
+                // specialization binds, and the block cache key carries the
+                // specialization, so the binding is fixed for this body.
+                // Admitted only when the bound class is itself not
+                // parameterized (ConstructObject names a class, not a
+                // specialization).
+                if let Some(cd) = self.module.classes.get(cname) {
+                    let mut tp_locals = HashMap::default();
+                    for st in body {
+                        Self::walk_type_param_locals(st, cd, &mut tp_locals);
+                    }
+                    for (n, tp) in tp_locals {
+                        let dt = crate::ast::types::DataType::TypeReference {
+                            name: Box::new(crate::ast::types::TypeName {
+                                scopes: Vec::new(),
+                                name: crate::ast::Identifier {
+                                    name: tp,
+                                    span: crate::ast::Span::dummy(),
+                                },
+                                span: crate::ast::Span::dummy(),
+                                bound: Default::default(),
+                            }),
+                            dimensions: Vec::new(),
+                            type_args: Vec::new(),
+                            span: crate::ast::Span::dummy(),
+                        };
+                        if let Some(t) = self.resolve_type_param_class_for(handle, cname, &dt)
+                            && !self.class_is_parameterized(&t)
+                        {
+                            new_type_map.entry(n).or_insert(t);
+                        }
+                    }
+                }
+                // Element class of an instance ASSOCIATIVE member of the
+                // chain, under the key `name[]`, for `m[key] = new(..)`
+                // (§7.8, §8.8: the element's declared class). The element
+                // type may be a type parameter of the declaring class
+                // (`protected T pool[KEY]` in uvm_pool, which
+                // uvm_object_string_pool::get fills with `pool[key] =
+                // new(key)`); this specialization binds it. Same
+                // non-parameterized restriction as above.
+                {
+                    // A formal or local of the same name shadows the member,
+                    // and so does a property of a more-derived class.
+                    let mut shadow: HashSet<String> = HashSet::default();
+                    Self::collect_decl_names(body, &mut shadow);
+                    shadow.extend(ports.iter().map(|p| p.name.name.clone()));
+                    let mut cur = Some(cname.to_string());
+                    let mut guard = 0;
+                    while let Some(cn) = cur {
+                        guard += 1;
+                        if guard > 64 {
+                            break;
+                        }
+                        let Some(cd) = self.module.classes.get(&cn) else {
+                            break;
+                        };
+                        for m in cd.assoc_properties.keys() {
+                            if cd.static_properties.contains(m) || shadow.contains(m) {
+                                continue;
+                            }
+                            // The element must be a handle, not a row
+                            // (`item_t aa[string][]`). A `new(..)` RHS is only
+                            // legal on a handle, and `new[n]` is excluded at
+                            // the store; a recorded shape double-checks it.
+                            // (A key typed by a type parameter records none.)
+                            if cd.prop_coll_shapes.get(m).is_some_and(|sh| sh.dims.len() != 1) {
+                                continue;
+                            }
+                            let Some(dt) = cd.property_types.get(m) else {
+                                continue;
+                            };
+                            let elem = self
+                                .typeref_class_name(dt)
+                                .or_else(|| self.resolve_type_param_class_for(handle, &cn, dt));
+                            if let Some(t) = elem
+                                && !self.class_is_parameterized(&t)
+                            {
+                                new_type_map.entry(format!("{m}[]")).or_insert(t);
+                            }
+                        }
+                        shadow.extend(cd.property_types.keys().cloned());
+                        cur = cd.extends.clone();
+                    }
+                }
                 // Step 9h: receiver names admitted for CLASS-SCOPE static
                 // calls `X.m(args)` — every elaborated class name, the
                 // declaring chain's typedef aliases and type parameters, and
@@ -3371,7 +3485,12 @@ impl Simulator {
                         facts.instance_string_fields.insert(class.clone(), string_fields);
                         facts
                             .instance_string_colls
-                            .insert(class.clone(), self.class_string_coll_member_names(class));
+                            .insert(
+                                class.clone(),
+                                self.without_hidden_colls(
+                                    self.class_string_coll_member_names(class),
+                                ),
+                            );
                         let widths: HashMap<String, u32> = fields
                             .iter()
                             .filter_map(|f| match self.class_prop_width_fixed(class, f) {
@@ -3440,7 +3559,7 @@ impl Simulator {
                             .collect();
                         let structs = self.class_unpacked_struct_member_names(0, class);
                         colls.members = self
-                            .class_coll_member_names(class)
+                            .without_hidden_colls(self.class_coll_member_names(class))
                             .into_iter()
                             .filter(|m| {
                                 !strings.contains(m)
@@ -5615,6 +5734,10 @@ impl Simulator {
                                 {
                                     o.write_prop(field.as_ref(), fitted);
                                 }
+                                // §9.4.3: as `StoreClassMember` (#2444).
+                                if !self.condition_waiters.is_empty() {
+                                    self.check_condition_waiters_for_member_write(field.as_ref());
+                                }
                                 return Some(Value::zero(32));
                             }
                             FastAccessor::None => {}
@@ -6173,6 +6296,7 @@ impl Simulator {
                                 span,
                             },
                             selects: Vec::new(),
+                            scoped: false,
                         }],
                         span,
                         cached_signal_id: crate::ast::cache::SignalCache::new(None),

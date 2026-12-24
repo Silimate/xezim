@@ -30,11 +30,13 @@ impl Simulator {
         if tw == 0 {
             return true;
         }
-        let mut rv = if Self::rhs_takes_context(rvalue) {
-            self.eval_target_rhs(lvalue, rvalue)
-        } else {
-            self.eval_expr(rvalue)
-        };
+        let mut rv = self.eval_override(|sim| {
+            if Self::rhs_takes_context(rvalue) {
+                sim.eval_target_rhs(lvalue, rvalue)
+            } else {
+                sim.eval_expr(rvalue)
+            }
+        });
         if rv.width != tw {
             rv = if rv.is_real {
                 Value::from_real_wrapped(rv.to_f64(), tw.max(1))
@@ -66,6 +68,7 @@ impl Simulator {
             self.apply_single_pc_override(
                 lvalue,
                 &pv,
+                rv,
                 rvalue,
                 Some((hi as u32, lo as u32, tw)),
                 is_force,
@@ -87,6 +90,7 @@ impl Simulator {
                 self.apply_single_pc_override(
                     part,
                     &pv,
+                    rv,
                     rvalue,
                     Some((p_hi as u32, p_lo as u32, tw)),
                     is_force,
@@ -98,15 +102,44 @@ impl Simulator {
 
     /// Apply one member override of a concat (or a whole-target override
     /// with `slice = None`) through the two-layer proc-assign/force model.
+    /// `whole` is the value of `rvalue` in the concatenation's width, which
+    /// `v`, the member's bits, is part of.
     #[inline(never)]
     fn apply_single_pc_override(
         &mut self,
         lvalue: &Expression,
         v: &Value,
+        whole: &Value,
         rvalue: &Expression,
         slice: Option<(u32, u32, u32)>,
         is_force: bool,
     ) {
+        // §11.5.1: a member with an x or z index selects nothing.
+        if slice.is_some() && self.force_index_xz(lvalue) {
+            return;
+        }
+        // §10.6.2: a member that is part of a signal (`force {v[7:4], w} =
+        // e`) is a part force of that signal, on its bits of the
+        // concatenation's value.
+        if is_force
+            && slice.is_some()
+            && matches!(
+                lvalue.kind,
+                ExprKind::Index { .. }
+                    | ExprKind::RangeSelect { .. }
+                    | ExprKind::MemberAccess { .. }
+                    | ExprKind::Ident(_)
+            )
+            && let Some((sel, clip)) = self.force_select_part(lvalue)
+        {
+            let slice = Self::clip_force_slice(slice, clip, sel.3);
+            let whole_id = self.whole_part_target(lvalue, &sel);
+            self.force_partial_slice(sel, rvalue, slice, Some(whole.clone()));
+            if whole_id.is_some() && self.vpi_cb_mask != 0 {
+                self.vpi_notify_override(vpi_cb::CB_FORCE, whole_id);
+            }
+            return;
+        }
         let target = self.force_target(lvalue);
         let vpi_target = target.as_ref().map(|(_, id)| *id);
 
@@ -114,7 +147,6 @@ impl Simulator {
             if let Some((_, Some(id))) = &target {
                 let id = *id;
                 self.unforce_cell(id);
-                self.partial_forces.remove(&id);
                 self.force_active_ids.insert(id);
             }
             if let Some((name, _)) = &target {
@@ -131,17 +163,20 @@ impl Simulator {
                     self.forced_names.insert(name.clone());
                     self.arm_force_expr_slice(name.clone(), lvalue, rvalue, slice);
                 }
-                None => {}
+                None => self.untracked_override_write = true,
             }
         } else {
             if let Some((_, Some(id))) = &target {
                 let id = *id;
                 self.proc_assign_signals.insert(id, v.clone());
-                if !self.force_active_ids.contains(&id)
+                if self.partial_forces.contains_key(&id) && !self.force_active_ids.contains(&id) {
+                    // §10.6.1: the assign drives the bits a part force
+                    // leaves free.
+                    self.refresh_partial_force(id, lvalue, false);
+                } else if !self.force_active_ids.contains(&id)
                     && !self.partial_forces.contains_key(&id)
                 {
                     self.unforce_cell(id);
-                    self.partial_forces.remove(&id);
                     self.assign_value(lvalue, v);
                     self.ctl_note_deposit(lvalue);
                     if is_packed_id(id) {
@@ -162,6 +197,7 @@ impl Simulator {
                 }
             } else {
                 self.assign_value(lvalue, v);
+                self.untracked_override_write = true;
             }
             self.arm_proc_assign_expr_slice(
                 target.as_ref().map(|(n, _)| n.clone()).unwrap_or_default(),
@@ -189,6 +225,28 @@ impl Simulator {
         for part in parts {
             if let ExprKind::Concatenation(_) = &part.kind {
                 self.release_concat_override(part, is_release);
+                continue;
+            }
+            // §11.5.1: a member with an x or z index selects nothing.
+            if self.force_index_xz(part) {
+                continue;
+            }
+            // §10.6.2: a member that is part of a signal releases those bits.
+            if is_release
+                && matches!(
+                    part.kind,
+                    ExprKind::Index { .. }
+                        | ExprKind::RangeSelect { .. }
+                        | ExprKind::MemberAccess { .. }
+                        | ExprKind::Ident(_)
+                )
+                && let Some((sel, _)) = self.force_select_part(part)
+            {
+                let whole_id = self.whole_part_target(part, &sel);
+                self.release_partial(sel);
+                if whole_id.is_some() && self.vpi_cb_mask != 0 {
+                    self.vpi_queue_release(vpi_cb::CB_RELEASE, whole_id);
+                }
                 continue;
             }
             let target = self.force_target(part);
@@ -226,6 +284,18 @@ impl Simulator {
                 if !force_still_active {
                     self.release_override(target.as_ref().map(|(n, id)| (n.as_str(), *id)));
                 }
+            }
+            // §38.36.1 cbRelease / cbDeassign of each member, as for a
+            // whole target.
+            if let Some((_, Some(id))) = target
+                && self.vpi_cb_mask != 0
+            {
+                let reason = if is_release {
+                    vpi_cb::CB_RELEASE
+                } else {
+                    vpi_cb::CB_DEASSIGN
+                };
+                self.vpi_queue_release(reason, Some(id));
             }
         }
         true
@@ -2091,11 +2161,37 @@ impl Simulator {
             StatementKind::ProceduralContinuous(pc) => match pc {
                 ProceduralContinuous::Assign { lvalue, rvalue }
                 | ProceduralContinuous::Force { lvalue, rvalue } => {
+                    // §10.6.2: the target's indices are evaluated once, when
+                    // the statement runs. An x or z index selects nothing
+                    // (§11.5.1), so the statement does nothing.
+                    let fixed = self.force_fixed_selects(lvalue);
+                    // The hold form, `force b[k] = b[k];`, which UPF
+                    // retention writes in a loop over an array: the
+                    // right-hand side reads the element the force picked,
+                    // with the same index values, so the force holds that
+                    // element after `k` changes. §10.6.2 rules out a
+                    // non-constant select in a force target, so this is
+                    // xezim's reading of the form, not the LRM's. Any other
+                    // right-hand side (`b[k] + 1`, `b[j]`, `{b[k]}`) follows
+                    // its operands, `k` too.
+                    let hold = fixed.as_ref().filter(|_| {
+                        matches!(pc, ProceduralContinuous::Force { .. })
+                            && Self::same_target_expr(lvalue, rvalue)
+                    });
+                    let rvalue = hold.unwrap_or(rvalue);
+                    let lvalue = fixed.as_ref().unwrap_or(lvalue);
+                    if !matches!(lvalue.kind, ExprKind::Concatenation(_))
+                        && self.force_index_xz(lvalue)
+                    {
+                        return;
+                    }
                     if self.try_force_unpacked_struct(
                         lvalue,
                         rvalue,
                         matches!(pc, ProceduralContinuous::Force { .. }),
                     ) {
+                        // §10.6: as after any other force (below).
+                        self.settle_after_proc_write();
                         return;
                     }
                     // §10.6.1/§10.6.2 concatenation LHS (#1873 item 2):
@@ -2125,11 +2221,13 @@ impl Simulator {
                     // target's context (binary/select ops); for literals and
                     // aggregate patterns this equals self-determined eval and a
                     // struct target must keep its own pattern path.
-                    let v = if Self::rhs_takes_context(rvalue) {
-                        self.eval_target_rhs(lvalue, rvalue)
-                    } else {
-                        self.eval_expr(rvalue)
-                    };
+                    let v = self.eval_override(|sim| {
+                        if Self::rhs_takes_context(rvalue) {
+                            sim.eval_target_rhs(lvalue, rvalue)
+                        } else {
+                            sim.eval_expr(rvalue)
+                        }
+                    });
                     let partial_sel = if is_force
                         && matches!(
                             lvalue.kind,
@@ -2138,12 +2236,23 @@ impl Simulator {
                                 | ExprKind::MemberAccess(_)
                                 | ExprKind::Ident(_)
                         ) {
-                        self.force_select_range(lvalue)
+                        self.force_select_part(lvalue)
                     } else {
                         None
                     };
-                    if let Some(sel) = partial_sel {
-                        self.force_partial(sel, rvalue);
+                    if let Some((sel, clip)) = partial_sel {
+                        // A whole port that a collapsed connection shares with
+                        // a variable is forced as a part force of all its
+                        // bits (`force_port_whole`): it reports cbForce and
+                        // settles as a whole force does (below).
+                        let whole_id = self.whole_part_target(lvalue, &sel);
+                        self.force_partial(sel, rvalue, clip, Some(v));
+                        if whole_id.is_some() {
+                            if self.vpi_cb_mask != 0 {
+                                self.vpi_notify_override(vpi_cb::CB_FORCE, whole_id);
+                            }
+                            self.settle_after_proc_write();
+                        }
                         return;
                     }
                     let target = self.force_target(lvalue);
@@ -2163,7 +2272,6 @@ impl Simulator {
                         if let Some((_, Some(id))) = &target {
                             let id = *id;
                             self.unforce_cell(id);
-                            self.partial_forces.remove(&id);
                             self.force_active_ids.insert(id);
                         }
                         if let Some((name, _)) = &target {
@@ -2180,7 +2288,7 @@ impl Simulator {
                                 self.forced_names.insert(name.clone());
                                 self.arm_force_expr(name.clone(), lvalue, rvalue);
                             }
-                            None => {}
+                            None => self.untracked_override_write = true,
                         }
                     } else {
                         // Procedural continuous `assign`: record in the assign
@@ -2190,11 +2298,16 @@ impl Simulator {
                         if let Some((_, Some(id))) = &target {
                             let id = *id;
                             self.proc_assign_signals.insert(id, v.clone());
-                            if !self.force_active_ids.contains(&id)
+                            if self.partial_forces.contains_key(&id)
+                                && !self.force_active_ids.contains(&id)
+                            {
+                                // §10.6.1: the assign drives the bits a part
+                                // force leaves free.
+                                self.refresh_partial_force(id, lvalue, false);
+                            } else if !self.force_active_ids.contains(&id)
                                 && !self.partial_forces.contains_key(&id)
                             {
                                 self.unforce_cell(id);
-                                self.partial_forces.remove(&id);
                                 self.assign_value(lvalue, &v);
                                 // A net's gate must see the override.
                                 self.ctl_note_deposit(lvalue);
@@ -2219,6 +2332,7 @@ impl Simulator {
                             // Unsupported lvalue shape (part-select, concat,
                             // …): degrade to a plain write, as before.
                             self.assign_value(lvalue, &v);
+                            self.untracked_override_write = true;
                         }
                         self.arm_proc_assign_expr(
                             target
@@ -2248,6 +2362,38 @@ impl Simulator {
                     self.settle_after_proc_write();
                 }
                 ProceduralContinuous::Release(lvalue) | ProceduralContinuous::Deassign(lvalue) => {
+                    // §10.6.1, §10.6.2: with no override active anywhere there
+                    // is nothing to lift, so the target is not even resolved:
+                    // a testbench that releases its idle forces at every clock
+                    // spent most of its run resolving those paths. Indices
+                    // that only read pick no bits then, and are not evaluated
+                    // (`[PROF] release_index_evals`).
+                    let idle = self.overrides_idle();
+                    if idle && Self::release_indices_pure(lvalue) {
+                        self.release_noop_skips += 1;
+                        return;
+                    }
+                    // §10.6.2, §11.4.1: the release takes the bits its indices
+                    // select when it runs, each index evaluated once and in
+                    // order, as the force took them; with nothing to release
+                    // too when one calls a function, or increments or assigns
+                    // something.
+                    let fixed = self.force_fixed_selects(lvalue);
+                    self.release_index_evals += u64::from(fixed.is_some());
+                    let lvalue = fixed.as_ref().unwrap_or(lvalue);
+                    // An index may have forced or assigned something. A select
+                    // with a side effect in a hierarchical name is left to the
+                    // full path, which evaluates it.
+                    if idle && self.overrides_idle() && Self::release_indices_pure(lvalue) {
+                        self.release_noop_skips += 1;
+                        return;
+                    }
+                    self.release_target_walks += 1;
+                    if !matches!(lvalue.kind, ExprKind::Concatenation(_))
+                        && self.force_index_xz(lvalue)
+                    {
+                        return;
+                    }
                     if self.try_release_unpacked_struct(
                         lvalue,
                         matches!(pc, ProceduralContinuous::Release(_)),
@@ -2275,8 +2421,13 @@ impl Simulator {
                                 | ExprKind::Ident(_)
                         )
                     {
-                        if let Some(sel) = self.force_select_range(lvalue) {
+                        if let Some((sel, _)) = self.force_select_part(lvalue) {
+                            // cbRelease of a whole port, as below.
+                            let whole_id = self.whole_part_target(lvalue, &sel);
                             self.release_partial(sel);
+                            if whole_id.is_some() && self.vpi_cb_mask != 0 {
+                                self.vpi_queue_release(vpi_cb::CB_RELEASE, whole_id);
+                            }
                             return;
                         }
                     }
@@ -2366,14 +2517,24 @@ impl Simulator {
                 // member layout. Enum members become named constants.
                 // §8.5: in a class method, by the class's own constants too.
                 let spec = self.class_type_env(&td.data_type);
-                let w = {
+                let (w, data_type) = {
                     let params = self.spec_param_env(&spec);
-                    super::elaborate::resolve_type_width_env(
+                    let w = super::elaborate::resolve_type_width_env(
                         &td.data_type,
                         Some(&params),
                         Some(&self.module.typedefs),
-                    )
+                    );
+                    // The table holds no class parameters: fold them in.
+                    let data_type = match spec {
+                        Some(_) => Self::fold_packed_dims_with_params(&td.data_type, &params),
+                        None => td.data_type.clone(),
+                    };
+                    (w, data_type)
                 };
+                // §6.18: it hides a typedef of the class in this method.
+                if matches!(self.class_context_stack.last(), Some(Some(_))) {
+                    self.record_local_typedef_type(&td.name.name, &td.name.name);
+                }
                 self.type_tables_gen += 1;
                 self.declaration_typedefs.get_or_insert_with(|| {
                     (
@@ -2384,7 +2545,7 @@ impl Simulator {
                 self.module.typedefs.insert(td.name.name.clone(), w);
                 self.module
                     .typedef_types
-                    .insert(td.name.name.clone(), td.data_type.clone());
+                    .insert(td.name.name.clone(), data_type);
                 self.typedef_layouts_by_width = None;
                 if let Some(set) = self.plain_class_types.borrow_mut().as_mut() {
                     set.remove(&td.name.name);
@@ -3004,6 +3165,7 @@ impl Simulator {
                                         span: lvalue.span,
                                     },
                                     selects,
+                                    scoped: false,
                                 }],
                                 span: lvalue.span,
                                 cached_signal_id: crate::ast::cache::SignalCache::new(None),
@@ -3021,6 +3183,7 @@ impl Simulator {
                                     ExprKind::MemberAccess(Box::new(MemberAccessData {
                                         expr: Box::new(target),
                                         member: seg.name.clone(),
+                                        scoped: false,
                                     })),
                                     lvalue.span,
                                 );

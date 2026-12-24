@@ -506,6 +506,7 @@ impl<'a> BytecodeCompiler<'a> {
                             span,
                         },
                         selects: Vec::new(),
+                        scoped: false,
                     }],
                     span,
                     cached_signal_id: crate::ast::cache::SignalCache::new(None),
@@ -978,8 +979,18 @@ impl<'a> BytecodeCompiler<'a> {
                 // unknown system call that yields its RHS with the delay
                 // silently dropped (issue #160).
                 if Self::is_intra_timing_marker(rvalue) {
+                    // §9.4.5: a whole module variable with a run-time
+                    // `#(d)` compiles; every other form stays here.
+                    if self.compile_nba_intra_delay(lvalue, rvalue) {
+                        return true;
+                    }
                     self.bail("nba_intra_timing");
                     return self.emit_fallback(stmt);
+                }
+                // §7.6: a whole copy between two same-shaped fixed-size
+                // unpacked arrays is one element NBA per position (#2461).
+                if self.try_compile_whole_array_copy(lvalue, rvalue, true) {
+                    return true;
                 }
                 // Unpacked copies snapshot the RHS and schedule one update
                 // per element. The scalar NBA instructions cannot do that.
@@ -1041,6 +1052,17 @@ impl<'a> BytecodeCompiler<'a> {
                 // to the interpreter's §10.7 fit. Admission is the same
                 // receiver matrix as the read; a rejection falls through to
                 // the ordinary AST path (all-or-nothing statement).
+                // `aa[k] = new(..)` on an associative member whose element
+                // class is known (and not parameterized): construct, then a
+                // plain element store of the handle (aionhw/xezim#2460).
+                let new_elem_cls = match &lvalue.kind {
+                    ExprKind::Index { expr, .. }
+                        if Self::is_new_shape(rvalue) && !Self::is_dyn_new_shape(rvalue) =>
+                    {
+                        self.new_elem_target_for(expr)
+                    }
+                    _ => None,
+                };
                 if self.method_mode
                     && let ExprKind::Index { expr, index } = &lvalue.kind
                     && self.member_coll_elem_target(expr).is_some()
@@ -1048,8 +1070,9 @@ impl<'a> BytecodeCompiler<'a> {
                     // its member-element arm) for an aggregate-pattern RHS
                     // (`aa[k] = '{...}` spreads) and for a `new` RHS
                     // (`mb[i] = new(...)` allocates / constructs) — neither
-                    // is a plain element store. Keep both shapes AST.
-                    && !match &rvalue.kind {
+                    // is a plain element store. Keep both shapes AST, except
+                    // a `new` whose class is known (above).
+                    && (new_elem_cls.is_some() || !match &rvalue.kind {
                         ExprKind::AssignmentPattern(..) | ExprKind::TypedPattern { .. } => true,
                         ExprKind::Call(bx_call1) => { let func = &bx_call1.func; matches!(
                             &func.kind,
@@ -1060,14 +1083,18 @@ impl<'a> BytecodeCompiler<'a> {
                             h.path.len() == 1 && h.path[0].name.name == "new"
                         }
                         _ => false,
-                    }
+                    })
                 {
                     let start = self.insns.len();
                     let start_reg = self.next_reg;
                     // §11.6.1: the element's declared width is the context
                     // (`d[i] = d[i] & ((1 << w) - 1)` on `bit [1023:0] d[]`).
                     let ctx = self.member_coll_elem_width(expr).unwrap_or(0);
-                    if let Some(val_reg) = self.compile_expr(rvalue, ctx)
+                    let val = match &new_elem_cls {
+                        Some(cls) => self.compile_new_construct(rvalue, cls),
+                        None => self.compile_expr(rvalue, ctx),
+                    };
+                    if let Some(val_reg) = val
                         && self.compile_member_coll_elem_store(expr, index, val_reg)
                     {
                         return true;
@@ -1082,6 +1109,11 @@ impl<'a> BytecodeCompiler<'a> {
                     self.bail("event_assign");
                     return self.emit_fallback(stmt);
                 }
+                // §7.6: a whole copy between two same-shaped fixed-size
+                // unpacked arrays, element by element (#2461).
+                if self.try_compile_whole_array_copy(lvalue, rvalue, false) {
+                    return true;
+                }
                 let width = self.infer_lhs_width(lvalue);
                 let start = self.insns.len();
                 let start_reg = self.next_reg;
@@ -1089,7 +1121,13 @@ impl<'a> BytecodeCompiler<'a> {
                 // constructed class is the LHS's DECLARED type (§8.8); a
                 // handle needs no Resize regardless of the inferred width.
                 let new_cls = if Self::is_new_shape(rvalue) {
-                    self.new_target_for(lvalue)
+                    let Some(class) = self.new_target_for(lvalue) else {
+                        // §8.7: interpret the assignment as a whole when the
+                        // bytecode compiler cannot resolve the target class.
+                        self.bail("new_target_class");
+                        return self.emit_fallback(stmt);
+                    };
+                    Some(class)
                 } else {
                     None
                 };
@@ -1802,13 +1840,18 @@ impl<'a> BytecodeCompiler<'a> {
                                 && h.path.len() == 1
                                 && h.path[0].selects.is_empty()
                                 && self.class_method_names.contains(raw.as_str());
+                            // §26.3: `P::t(...)` arrives as `Ident([P, t])`. It
+                            // never names the calling module's own `t`.
+                            let packaged = self.package_task_name(h);
+                            let key = packaged.as_deref().unwrap_or(&raw);
                             if !this_bounded
-                                && self.try_inline_task_args(&raw, args, Some(&raw))
+                                && self.try_inline_task_args(key, args, Some(&raw))
                             {
                                 return true;
                             }
                             if let Some(leaf) = raw.rsplit('.').next() {
                                 if !this_bounded
+                                    && packaged.is_none()
                                     && leaf != raw
                                     && self.try_inline_task_args(leaf, args, Some(&raw))
                                 {
@@ -2112,6 +2155,11 @@ impl<'a> BytecodeCompiler<'a> {
                             init,
                             data_type,
                         } if self.try_unroll_for(name, data_type, init, condition, step, body) => {
+                            // §12.8: an unrolled loop holds no jump of its own,
+                            // so its patch lists are empty; left pushed, the
+                            // enclosing loop pops them in place of its own.
+                            self.loop_break_patches.pop();
+                            self.loop_continue_patches.pop();
                             self.for_loop_var_ids = saved_for_vars;
                             self.local_var_regs = saved_locals;
                             return true;
@@ -2966,6 +3014,36 @@ impl<'a> BytecodeCompiler<'a> {
         None
     }
 
+    /// `new[n]` / `new[n](src)` (§7.5.1): a dynamic-array constructor, which
+    /// parses as the `new` identifier with a select.
+    fn is_dyn_new_shape(e: &Expression) -> bool {
+        let id = match &e.kind {
+            ExprKind::Ident(h) => Some(h),
+            ExprKind::Call(c) => match &c.func.kind {
+                ExprKind::Ident(h) => Some(h),
+                _ => None,
+            },
+            _ => None,
+        };
+        id.is_some_and(|h| h.path.iter().any(|s| !s.selects.is_empty()))
+    }
+
+    /// The element class of an associative class member `m` for
+    /// `m[key] = new(..)` (§7.8, §8.8), recorded as `m[]` when admitted.
+    fn new_elem_target_for(&self, coll: &Expression) -> Option<String> {
+        if !self.method_mode {
+            return None;
+        }
+        if let ExprKind::Ident(h) = &coll.kind
+            && h.root.is_none()
+            && h.path.len() == 1
+            && h.path[0].selects.is_empty()
+        {
+            return self.new_type_map.get(&format!("{}[]", h.path[0].name.name)).cloned();
+        }
+        None
+    }
+
     /// Step 9g: lower `new` / `new(args)` for a KNOWN target class into
     /// ConstructObject (allocation + ctor chain stay in instantiate_class).
     pub(super) fn compile_new_construct(
@@ -3041,7 +3119,7 @@ impl<'a> BytecodeCompiler<'a> {
 
     /// Resolve declared `(left, right)` bounds for each dimension of a fixed-size
     /// local array, module 1-D/2-D/N-D unpacked array, or packed vector.
-    fn fixed_foreach_dims(&self, array: &Expression) -> Option<Vec<(i64, i64)>> {
+    pub(super) fn fixed_foreach_dims(&self, array: &Expression) -> Option<Vec<(i64, i64)>> {
         let ExprKind::Ident(h) = &array.kind else {
             return None;
         };
@@ -3060,6 +3138,20 @@ impl<'a> BytecodeCompiler<'a> {
                 let hi = bank.lo + bank.len as i64 - 1;
                 let pair = if bank.descending { (hi, lo) } else { (lo, hi) };
                 return Some(vec![pair]);
+            }
+            // §12.7.3: a formal's argument register is a placeholder for
+            // an unpacked collection, including dimensions on a typedef.
+            if let Some(ports) = self.method_formal_types
+                && let Some(index) = ports.iter().position(|p| p.name.name == bare)
+                && (!ports[index].dimensions.is_empty()
+                    || matches!(
+                        Self::port_effective_type(ports, index),
+                        crate::ast::types::DataType::TypeReference { name, .. }
+                            if self.typedef_entry(&self.typedef_coll_dims, name, None)
+                                .is_some_and(|(_, dims)| !dims.is_empty())
+                    ))
+            {
+                return None;
             }
             if let Some((_, w)) = self.local_var_regs.get(bare)
                 && *w > 0

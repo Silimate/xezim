@@ -2256,7 +2256,7 @@ impl Simulator {
 
     /// Non-blocking twin of `ts_wide_range_store2`.
     pub(super) fn ts_wide_range_store2_nba(&mut self, id: usize, lo: u32, v: &[u64], w: u32) {
-        if let Some(i) = self.nba_fast_index.get(id) {
+        if let Some(i) = self.nba_slot(id) {
             let t = &mut self.nba_fast[i].value;
             Self::splice_words(t, lo, v, w);
             super::bytecode_runtime::nba_mask_union_range(&mut self.nba_fast[i], self.signal_widths[id], lo as i64, (lo as u64 + w as u64 - 1) as i64);
@@ -2282,7 +2282,7 @@ impl Simulator {
             self.queue_packed_wide_nba(id, Value::from_words(v, w));
             return;
         }
-        if let Some(i) = self.nba_fast_index.get(id) {
+        if let Some(i) = self.nba_slot(id) {
             self.nba_fast[i].value = Value::from_words(v, w);
             self.nba_fast[i].mask = None;
         } else {
@@ -2315,12 +2315,40 @@ impl Simulator {
         );
         let ok = self.exec_two_state_wide_inner(insns, &mut regs, bank.as_chunks_mut::<N>().0);
         self.ts_regs = regs;
+        if !self.ts_dnba.is_empty() {
+            self.ts_finish_dnba(ok);
+        }
         if N == 2 {
             self.ts_wregs = bank;
         } else {
             self.ts_wregs8 = bank;
         }
         ok
+    }
+
+    /// §9.4.5: make the delayed NBAs a completed two-state run recorded
+    /// (`TsInsn::DelayNba`), in order, through the VM's own scheduling call;
+    /// a run that bailed drops them, since the four-state re-run makes them.
+    /// Deferring them to here is exact: the lowering admits no other NBA
+    /// queue operation after a delayed NBA, and the schedule reads nothing
+    /// else a later instruction can change.
+    #[inline(never)]
+    pub(super) fn ts_finish_dnba(&mut self, ok: bool) {
+        let pending = std::mem::take(&mut self.ts_dnba);
+        if ok {
+            // A comb entry's scope (the delay's precision) is installed only
+            // around its out-of-line calls, as for a `TsInsn::Fallback`.
+            let saved = self.ts_fallback_enter();
+            for (data, val, delay) in &pending {
+                self.exec_compiled_delayed_nba(data, delay, val.clone());
+            }
+            self.ts_fallback_exit(saved);
+        }
+        let mut pending = pending;
+        pending.clear();
+        if self.ts_dnba.is_empty() {
+            self.ts_dnba = pending;
+        }
     }
 
     /// Detach scratch registers so a fallback can safely use its own bank.
@@ -2934,6 +2962,7 @@ impl Simulator {
                 | TsInsn::RangeFillXW { .. }
                 | TsInsn::RangeFillNbaXW { .. }
                 | TsInsn::ConstStoreNbaX(..)
+                | TsInsn::DelayNba(..)
                 | TsInsn::LoopPoll) => match unsafe { self.ts_exec_dyn(insn, regs.as_mut_ptr()) } {
                     0 => {}
                     1 => return false,
@@ -3285,7 +3314,7 @@ impl Simulator {
                     // X base composes instead of aborting.
                     let id = *sig as usize;
                     let (src_v, src_x) = (regs[*s as usize] & mask, 0u64);
-                    if let Some(i) = self.nba_fast_index.get(id) {
+                    if let Some(i) = self.nba_slot(id) {
                         let target = &mut self.nba_fast[i].value;
                         let (base_v, base_x) = target.raw_bits();
                         let (new_v, new_x) =
@@ -3485,6 +3514,9 @@ impl Simulator {
             self.exec_two_state_line_inner::<true>(insns, &mut regs)
         };
         self.ts_regs = regs;
+        if !self.ts_dnba.is_empty() {
+            self.ts_finish_dnba(ok);
+        }
         ok
     }
 
@@ -4023,6 +4055,7 @@ impl Simulator {
                     | TsInsn::RangeFillXW { .. }
                     | TsInsn::RangeFillNbaXW { .. }
                     | TsInsn::ConstStoreNbaX(..)
+                    | TsInsn::DelayNba(..)
                     | TsInsn::LoopPoll => match self.ts_exec_dyn(insn, rp) {
                         0 => {}
                         1 => return false,
@@ -4241,7 +4274,7 @@ impl Simulator {
                         // X base composes instead of aborting.
                         let id = *sig as usize;
                         let (src_v, src_x) = (r!(*s) & mask, 0u64);
-                        if let Some(i) = self.nba_fast_index.get(id) {
+                        if let Some(i) = self.nba_slot(id) {
                             let target = &mut self.nba_fast[i].value;
                             let (base_v, base_x) = target.raw_bits();
                             let (new_v, new_x) = Self::compose_inline_range_bits(
@@ -4496,7 +4529,7 @@ impl Simulator {
         }
         let fill_v = if vbit != 0 { u64::MAX } else { 0 };
         let end = hi as usize + 1;
-        if let Some(i) = self.nba_fast_index.get(id) {
+        if let Some(i) = self.nba_slot(id) {
             let mut pos = lo as usize;
             while pos < end {
                 let n = (end - pos).min(64);
@@ -4697,7 +4730,7 @@ impl Simulator {
             }
             return;
         }
-        if let Some(i) = self.nba_fast_index.get(id) {
+        if let Some(i) = self.nba_slot(id) {
             self.nba_fast[i].value = val;
             self.nba_fast[i].mask = None;
         } else {
@@ -4717,7 +4750,7 @@ impl Simulator {
     /// pending NBA entry when one exists, else seed from the signal with
     /// eval-time elision (mirrors `RangeStoreNba` for a one-bit window).
     pub(super) fn ts_bit_store_nba(&mut self, id: usize, idx: u32, bit: u64) {
-        if let Some(i) = self.nba_fast_index.get(id) {
+        if let Some(i) = self.nba_slot(id) {
             let target = &mut self.nba_fast[i].value;
             let (base_v, base_x) = target.raw_bits();
             let (new_v, new_x) = Self::compose_inline_range_bits(base_v, base_x, bit, 0, idx, idx);
@@ -4747,7 +4780,7 @@ impl Simulator {
     /// eval-time elision (the wide twin of `RangeStoreNba`).
     pub(super) fn ts_wide_range_store_nba(&mut self, id: usize, lo: u32, hi: u32, v: u64) {
         let n = (hi - lo + 1) as usize;
-        if let Some(i) = self.nba_fast_index.get(id) {
+        if let Some(i) = self.nba_slot(id) {
             self.nba_fast[i].value.splice_bits64(lo as usize, v, 0, n);
             super::bytecode_runtime::nba_mask_union_range(&mut self.nba_fast[i], self.signal_widths[id], lo as i64, hi as i64);
         } else {
@@ -4806,7 +4839,7 @@ impl Simulator {
     pub(super) fn ts_wide_range_fill_nba(&mut self, id: usize, lo: u32, hi: u32, bit: u8) {
         let fill = if bit != 0 { u64::MAX } else { 0 };
         let end = hi as usize + 1;
-        if let Some(i) = self.nba_fast_index.get(id) {
+        if let Some(i) = self.nba_slot(id) {
             let mut pos = lo as usize;
             while pos < end {
                 let n = (end - pos).min(64);
@@ -4956,6 +4989,23 @@ impl Simulator {
                     self.ts_wide_range_fill_nba_xz(*sig as usize, *lo, *hi, *v);
                     0
                 }
+                // §9.4.5: the VM's own scheduling call, on the `Value`s its
+                // registers would hold.
+                TsInsn::DelayNba(p) => {
+                    let mk = |(r, w, sg, real): (u16, u32, bool, bool)| {
+                        let bits = *regs.add(r as usize);
+                        if real {
+                            Value::from_f64(f64::from_bits(bits))
+                        } else {
+                            let mut v = Value::from_u64(bits, w);
+                            v.is_signed = sg;
+                            v
+                        }
+                    };
+                    let (val, delay) = (mk(p.val), mk(p.delay));
+                    self.ts_dnba.push((p.data.clone(), val, delay));
+                    0
+                }
                 TsInsn::ConstStoreNbaX(p) => {
                     let w = p.hi.saturating_sub(p.lo) + 1;
                     let (v, x) = self.ts_scrub_two_state(p.sig as usize, p.v, p.x);
@@ -5014,7 +5064,7 @@ impl Simulator {
 
     #[inline]
     pub(crate) fn ts_range_store_nba(&mut self, id: usize, lo: u32, hi: u32, v: u64) {
-        if let Some(i) = self.nba_fast_index.get(id) {
+        if let Some(i) = self.nba_slot(id) {
             let target = &mut self.nba_fast[i].value;
             let (base_v, base_x) = target.raw_bits();
             let (new_v, new_x) = Self::compose_inline_range_bits(base_v, base_x, v, 0, lo, hi);
@@ -5065,7 +5115,7 @@ impl Simulator {
             self.queue_packed_nba(id, v & mask, 0);
             return;
         }
-        if let Some(i) = self.nba_fast_index.get(id) {
+        if let Some(i) = self.nba_slot(id) {
             let mut val = Value::from_u64(v, w);
             val.is_signed = self.signal_signed[id];
             // §10.4.2 last-write-wins: a whole-value NBA (which determines
@@ -5116,6 +5166,9 @@ impl Simulator {
             self.exec_two_state_ctrl_inner::<true>(insns, &mut regs, start)
         };
         self.ts_regs = regs;
+        if !self.ts_dnba.is_empty() {
+            self.ts_finish_dnba(ok);
+        }
         ok
     }
 
@@ -5723,6 +5776,7 @@ impl Simulator {
                     | TsInsn::RangeFillXW { .. }
                     | TsInsn::RangeFillNbaXW { .. }
                     | TsInsn::ConstStoreNbaX(..)
+                    | TsInsn::DelayNba(..)
                     | TsInsn::LoopPoll) => match self.ts_exec_dyn(insn, rp) {
                         0 => {}
                         1 => return false,
@@ -6013,7 +6067,7 @@ impl Simulator {
                         // X base composes instead of aborting.
                         let id = *sig as usize;
                         let (src_v, src_x) = ((*rp.add(*s as usize)) & mask, 0u64);
-                        if let Some(i) = self.nba_fast_index.get(id) {
+                        if let Some(i) = self.nba_slot(id) {
                             let target = &mut self.nba_fast[i].value;
                             let (base_v, base_x) = target.raw_bits();
                             let (new_v, new_x) = Self::compose_inline_range_bits(
@@ -6359,6 +6413,17 @@ impl Simulator {
             fn leaf_of(n: &str) -> &str {
                 n.rsplit('.').next().unwrap_or(n)
             }
+            // §10.6.2, §23.3.3.7. A merged input port can be forced
+            // under another name. Do not propagate that force backwards
+            // across an ordinary continuous assignment.
+            let mut override_ids = HashSet::default();
+            if !override_leaves.is_empty() {
+                for (name, &id) in self.signal_name_to_id.iter() {
+                    if override_leaves.contains(leaf_of(name)) {
+                        override_ids.insert(id);
+                    }
+                }
+            }
             let mut buf_collapsed = 0usize;
             // §10.11: an alias member is ONE physical net with the other
             // members of its group. Merging it into an unrelated net (or
@@ -6447,6 +6512,8 @@ impl Simulator {
                         continue;
                     };
                     if lid == rid
+                        || override_ids.contains(&lid)
+                        || override_ids.contains(&rid)
                         || self.signal_widths[lid] != self.signal_widths[rid]
                         || self.signal_signed[lid] != self.signal_signed[rid]
                         || self.signal_real[lid] != self.signal_real[rid]
@@ -7654,6 +7721,27 @@ impl Simulator {
         if enable_jit && std::env::var("XEZIM_AOT").as_deref() == Ok("1") {
             self.filter_aot_candidates(&self.compiled_edge_blocks, &mut block_jit_safe, "edge");
         }
+        // §6.12: blocks refused above only for their real values may still
+        // compile on cranelift, which types every register (`jit_real`) and
+        // keeps any block it cannot type on the VM. The AOT emitter has no
+        // real typing and keeps the strict gate. `XEZIM_JIT_REAL=0` turns
+        // this off for A/B validation.
+        let real_jit = enable_jit
+            && std::env::var("XEZIM_JIT_REAL").map(|v| v != "0").unwrap_or(true);
+        let block_jit_real_safe: Vec<bool> = if real_jit {
+            self.compiled_edge_blocks
+                .iter()
+                .enumerate()
+                .map(|(idx, cb_opt)| {
+                    block_jit_safe[idx]
+                        || cb_opt
+                            .as_ref()
+                            .is_some_and(|cb| self.block_signals_fit_u64_with(cb, true))
+                })
+                .collect()
+        } else {
+            block_jit_safe.clone()
+        };
         if enable_jit {
             // Single backend: cranelift. (An LLVM backend once existed
             // behind XEZIM_JIT_BACKEND=llvm; it was removed — warn if
@@ -7698,6 +7786,8 @@ impl Simulator {
                         // bridges at compile time.
                         jm.set_signal_widths(self.signal_widths.clone());
                         jm.set_signal_signed(self.signal_signed.clone());
+                        jm.set_signal_real(self.signal_real.clone());
+                        jm.set_real_typing(real_jit);
                         // JIT Stage 4 Tier C Path C1: hand the JIT
                         // module the side-queue base pointer + length
                         // pointer so NbaAssign codegen can emit a
@@ -7880,7 +7970,7 @@ impl Simulator {
                         }
                         for (idx, cb_opt) in self.compiled_edge_blocks.iter().enumerate() {
                             if let Some(cb) = cb_opt {
-                                if !block_jit_safe[idx] {
+                                if !block_jit_real_safe[idx] {
                                     continue;
                                 }
                                 // Slot already filled by the AOT branch above.
@@ -7928,6 +8018,9 @@ impl Simulator {
                                 }
                             }
                         }
+                        // Comb entries run outside the edge activation
+                        // context the real-typed bridges rely on.
+                        jm.set_real_typing(false);
                         // Diagnostic only. It used to print unconditionally,
                         // which leaked into tests that compare whole-run
                         // output (`dump_merged_sv_top_pruning`) the moment the
@@ -7979,6 +8072,7 @@ impl Simulator {
                 for insn in &cb.instructions {
                     let id = match insn {
                         super::bytecode::Insn::NbaAssign(id, _, _) => *id, super::bytecode::Insn::NbaAssignConst(b_nba_assign_const1) => { let (id, _, _) = (&b_nba_assign_const1.signal_id, &b_nba_assign_const1.val, &b_nba_assign_const1.width); *id }, super::bytecode::Insn::NbaAssignRange(b_nba_assign_range1) => { let (id, _, _, _) = (&b_nba_assign_range1.signal_id, &b_nba_assign_range1.hi, &b_nba_assign_range1.lo, &b_nba_assign_range1.value_reg); *id }, super::bytecode::Insn::NbaAssignBitDyn(id, _, _) => *id, super::bytecode::Insn::NbaAssignArrayRead(b_nba_assign_array_read1) => { let (id, _, _, _) = (&b_nba_assign_array_read1.dst_sig, &b_nba_assign_array_read1.array, &b_nba_assign_array_read1.idx_sig, &b_nba_assign_array_read1.width); *id }, super::bytecode::Insn::NbaAssignRangeDyn(b_nba_assign_range_dyn1) => { let (id, _, _, _) = (&b_nba_assign_range_dyn1.signal_id, &b_nba_assign_range_dyn1.hi_reg, &b_nba_assign_range_dyn1.lo_reg, &b_nba_assign_range_dyn1.value_reg); *id },
+                        super::bytecode::Insn::NbaAssignDelayedReg(d) => d.signal_id,
                         _ => continue,
                     };
                     let id = id as usize;
@@ -7998,6 +8092,9 @@ impl Simulator {
                         super::bytecode::Insn::StmtFallback(..)
                             | super::bytecode::Insn::CovHit(..)
                             | super::bytecode::Insn::EvalExprFallback(..)
+                            | super::bytecode::Insn::TimeRead(..)
+                            | super::bytecode::Insn::RealMath(..)
+                            | super::bytecode::Insn::NbaAssignDelayedReg(..)
                             | super::bytecode::Insn::LoadDynElem(..)
                             | super::bytecode::Insn::QueuePop(..)
                             | super::bytecode::Insn::StoreDynElem(..)
@@ -8032,6 +8129,9 @@ impl Simulator {
                         BcInsn::StmtFallback(..)
                         | BcInsn::CovHit(..)
                         | BcInsn::EvalExprFallback(..)
+                        | BcInsn::TimeRead(..)
+                        | BcInsn::RealMath(..)
+                        | BcInsn::NbaAssignDelayedReg(..)
                         | BcInsn::LoadStaticLocal(..)
                         | BcInsn::StoreStaticLocal(..)
                         | BcInsn::MethodStaticUnset(..)
@@ -8172,6 +8272,9 @@ impl Simulator {
                     let c = match insn {
                         Insn::StmtFallback(..) => 0,
                         Insn::EvalExprFallback(..)
+                        | Insn::TimeRead(..)
+                        | Insn::RealMath(..)
+                        | Insn::NbaAssignDelayedReg(..)
                         | Insn::LoadDynElem(..)
                         | Insn::QueuePop(..)
                         | Insn::StoreDynElem(..) => 0,
@@ -8226,6 +8329,7 @@ impl Simulator {
                 for insn in &cb.instructions {
                     let id = match insn {
                         Insn::NbaAssign(id, _, _) => *id, Insn::NbaAssignConst(b_nba_assign_const4) => { let (id, _, _) = (&b_nba_assign_const4.signal_id, &b_nba_assign_const4.val, &b_nba_assign_const4.width); *id }, Insn::NbaAssignRange(b_nba_assign_range3) => { let (id, _, _, _) = (&b_nba_assign_range3.signal_id, &b_nba_assign_range3.hi, &b_nba_assign_range3.lo, &b_nba_assign_range3.value_reg); *id }, Insn::NbaAssignBitDyn(id, _, _) => *id, Insn::NbaAssignArrayRead(b_nba_assign_array_read4) => { let (id, _, _, _) = (&b_nba_assign_array_read4.dst_sig, &b_nba_assign_array_read4.array, &b_nba_assign_array_read4.idx_sig, &b_nba_assign_array_read4.width); *id }, Insn::NbaAssignRangeDyn(b_nba_assign_range_dyn2) => { let (id, _, _, _) = (&b_nba_assign_range_dyn2.signal_id, &b_nba_assign_range_dyn2.hi_reg, &b_nba_assign_range_dyn2.lo_reg, &b_nba_assign_range_dyn2.value_reg); *id },
+                        Insn::NbaAssignDelayedReg(d) => d.signal_id,
                         _ => continue,
                     };
                     let id = id as usize;
@@ -8258,6 +8362,9 @@ impl Simulator {
                         Insn::StmtFallback(..)
                             | Insn::CovHit(..)
                             | Insn::EvalExprFallback(..)
+                            | Insn::TimeRead(..)
+                            | Insn::RealMath(..)
+                            | Insn::NbaAssignDelayedReg(..)
                             | Insn::LoadDynElem(..)
                             | Insn::QueuePop(..)
                             | Insn::StoreDynElem(..)

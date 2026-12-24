@@ -16,7 +16,9 @@ mod fallbacks;
 mod inlining;
 mod locals;
 mod lookup;
+pub(in crate::compiler) use lookup::package_subroutine_key;
 mod loops;
+mod packed_chain_stores;
 mod packed_members;
 mod patterns;
 mod peephole;
@@ -538,6 +540,14 @@ struct LocalArrayBank {
     lo: i64,
     descending: bool,
     element: Option<LocalKind>,
+    /// §7.4: the sign of the element type, also for one with no `element`
+    /// kind (an enum, a packed struct); None for a real, string or unknown
+    /// element type.
+    signed: Option<bool>,
+    /// §6.11.1, §7.4.6: an element type with no `element` kind is 2-state
+    /// (an enum, packed struct or packed array of `bit` or `int`): a store
+    /// drops x and z, and a read at an invalid index gives 0.
+    two_state: bool,
 }
 
 /// A formal declared as a packed array of a packed struct
@@ -1210,6 +1220,13 @@ pub struct BytecodeCompiler<'a> {
     local_var_struct_elems: HashMap<String, (RegId, FormalStructElems)>,
     /// Packed geometry follows a local's register through inlined frames.
     local_packed_types: HashMap<RegId, crate::ast::types::DataType>,
+    /// §6.11.1, §7.2.1: register-backed locals of a 2-state packed type
+    /// that `local_kinds` does not type (`bit [3:0][7:0]`, a packed struct
+    /// of `bit` members); `emit_local_fit` drops their x and z.
+    two_state_packed_locals: HashSet<RegId>,
+    /// The declared element type of each local unpacked array held in
+    /// registers, by its first register.
+    local_array_types: HashMap<RegId, crate::ast::types::DataType>,
     /// Loop variables bound to COMPILE-TIME constants by the unroller. Read
     /// before every other name source, so `state[col*4]` folds to a constant
     /// index while `col` is unrolled.
@@ -1300,6 +1317,10 @@ pub struct BytecodeCompiler<'a> {
     /// Declared variable types, for the type a pattern assigned to a
     /// variable takes (§10.8).
     var_decl_types: Option<&'a xezim_core::decl_types::DeclTypeMap>,
+    classes: Option<&'a HashMap<String, Arc<elaborate::ElaboratedClass>>>,
+    pkg_callee_owners: Option<&'a HashMap<String, String>>,
+    /// Each package's imports, `(source, name)`; no name for a wildcard.
+    pkg_imports: Option<&'a HashMap<String, Vec<(String, Option<String>)>>>,
     /// Unpacked dimensions of typedefs (`typedef int arr_t[3]`), by the
     /// `typedef_types` key: such a type is not packed.
     typedef_unpacked_dims: Option<&'a HashMap<String, Vec<crate::ast::types::UnpackedDimension>>>,
@@ -1334,6 +1355,9 @@ pub struct BytecodeCompiler<'a> {
     /// Set when a purity check hit `MAX_PURITY_DEPTH` (its `false` is then
     /// depth-dependent and not memoized).
     purity_cut: std::cell::Cell<bool>,
+    /// §26.3: the package that declares the function body a purity check is
+    /// walking, if one does.
+    purity_pkg: std::cell::RefCell<Option<String>>,
     /// Local/formal names (in the current inline scope) bound to STRING
     /// values — drives `%s` semantics and resize suppression. Name-based on
     /// purpose: register ids are recycled across arms, names are not.
@@ -1541,6 +1565,8 @@ impl<'a> BytecodeCompiler<'a> {
             local_var_struct: HashMap::default(),
             local_var_struct_elems: HashMap::default(),
             local_packed_types: HashMap::default(),
+            two_state_packed_locals: HashSet::default(),
+            local_array_types: HashMap::default(),
             cast_widths: None,
             dotted_ident_sign: HashMap::default(),
             named_elem_depth: HashMap::default(),
@@ -1562,6 +1588,9 @@ impl<'a> BytecodeCompiler<'a> {
             descending_arrays: None,
             packed_full_dims: None,
             var_decl_types: None,
+            classes: None,
+            pkg_callee_owners: None,
+            pkg_imports: None,
             typedef_unpacked_dims: None,
             param_decl_types: None,
             port_aliases: None,
@@ -1576,6 +1605,7 @@ impl<'a> BytecodeCompiler<'a> {
             const_var_binds: HashMap::default(),
             purity_depth: std::cell::Cell::new(0),
             purity_cut: std::cell::Cell::new(false),
+            purity_pkg: std::cell::RefCell::new(None),
             inline_ret: None,
             inline_ret_real: false,
             inline_ret_jumps: Vec::new(),
@@ -1830,6 +1860,24 @@ impl<'a> BytecodeCompiler<'a> {
         self.var_decl_types = Some(t);
     }
 
+    pub fn set_class_declarations(
+        &mut self,
+        classes: &'a HashMap<String, Arc<elaborate::ElaboratedClass>>,
+    ) {
+        self.classes = Some(classes);
+    }
+
+    pub fn set_pkg_callee_owners(&mut self, owners: &'a HashMap<String, String>) {
+        self.pkg_callee_owners = Some(owners);
+    }
+
+    pub fn set_pkg_imports(
+        &mut self,
+        imports: &'a HashMap<String, Vec<(String, Option<String>)>>,
+    ) {
+        self.pkg_imports = Some(imports);
+    }
+
     pub fn set_port_aliases(
         &mut self,
         a: &'a xezim_core::shared_names::SharedNameMap<xezim_core::shared_names::SharedName>,
@@ -1969,10 +2017,25 @@ impl<'a> BytecodeCompiler<'a> {
             return 0;
         };
         self.next_reg += 1;
-        // A rolled-back compile rewinds `next_reg`, so this id may have held
-        // a typed local before: whoever binds a local here re-types it.
+        // A rolled-back compile, or a `case` or `if` arm, rewinds `next_reg`,
+        // so this id may have held a typed local before: whoever binds a
+        // local here re-types it. The 2-state mark and the packed type go
+        // too, or a 4-state formal bound here later (an inlined task's)
+        // drops its x and z (§6.11.1).
         if !self.local_kinds.is_empty() {
             self.local_kinds.remove(&r);
+        }
+        if !self.two_state_packed_locals.is_empty() {
+            self.two_state_packed_locals.remove(&r);
+        }
+        if !self.local_packed_types.is_empty() {
+            self.local_packed_types.remove(&r);
+        }
+        if !self.local_array_types.is_empty() {
+            self.local_array_types.remove(&r);
+        }
+        if !self.method_shadowing_regs.is_empty() {
+            self.method_shadowing_regs.remove(&r);
         }
         r
     }
@@ -2114,11 +2177,18 @@ impl<'a> BytecodeCompiler<'a> {
         // the signal-level analyses as a statement fallback. #1920: so is a
         // lowered immediate assertion — its tally and report read the
         // executing block's scope (see `vm_assert_imm`), so every
-        // has_fallback-gated context install must cover it too.
+        // has_fallback-gated context install must cover it too. §20.3: so
+        // is a time read, which scales to the executing block's time unit,
+        // and a delayed nonblocking assignment (§9.4.5), whose delay rounds
+        // to the executing block's precision.
         let has_fallback = self.insns.iter().any(|i| {
             matches!(
                 i,
-                Insn::StmtFallback(..) | Insn::StoreDynElem(..) | Insn::AssertImm(..)
+                Insn::StmtFallback(..)
+                    | Insn::StoreDynElem(..)
+                    | Insn::AssertImm(..)
+                    | Insn::TimeRead(..)
+                    | Insn::NbaAssignDelayedReg(..)
             )
         });
         // Any signal written nonblockingly twice — counting the partial forms,

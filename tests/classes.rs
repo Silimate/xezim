@@ -83,6 +83,8 @@ mod compiled_method_static_locals;
 mod static_local_init_once;
 #[path = "classes/class_param_default_scope.rs"]
 mod class_param_default_scope;
+#[path = "classes/foreach_parameterized_class_scope.rs"]
+mod foreach_parameterized_class_scope;
 #[path = "classes/class_param_string_ref_formal_key_walk.rs"]
 mod class_param_string_ref_formal_key_walk;
 #[path = "classes/class_queue_struct_prop_copy.rs"]
@@ -580,6 +582,8 @@ mod enum_string_valued_scope;
 mod scope_randomize_dist_and_foreach;
 #[path = "classes/shadowed_property_storage.rs"]
 mod shadowed_property_storage;
+#[path = "classes/shadowed_collection_storage.rs"]
+mod shadowed_collection_storage;
 #[path = "classes/spec_key_class_spelling_542.rs"]
 mod spec_key_class_spelling;
 #[path = "classes/same_named_class_typedef_spec.rs"]
@@ -1752,3 +1756,10 @@ mod bare_param_class_scope_default_spec;
 
 #[path = "classes/abstract_factory_registration.rs"]
 mod abstract_factory_registration;
+#[path = "classes/property_specialization_width.rs"]
+mod property_specialization_width;
+
+#[path = "classes/class_element_stores.rs"]
+mod class_element_stores;
+#[path = "classes/class_typedef_cast.rs"]
+mod class_typedef_cast;

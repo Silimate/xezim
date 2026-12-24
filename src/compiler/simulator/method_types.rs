@@ -95,14 +95,28 @@ impl Simulator {
         if let Some(w) = self.class_method_return_width(func) {
             return Some(w);
         }
-        let ExprKind::Ident(h) = &func.kind else {
-            return None;
+        let function = match &func.kind {
+            ExprKind::Ident(h) if h.path.len() == 1 => {
+                self.module.functions.get(&h.path[0].name.name)
+            }
+            // §26.3: pkg::f has a declared result width in a comparison
+            // just as an unqualified function does. Sizing never calls it.
+            ExprKind::Ident(h) if h.path.len() == 2 && h.root.is_none()
+                && h.path.iter().all(|s| s.selects.is_empty())
+                && self.module.packages.contains(&h.path[0].name.name) =>
+            {
+                self.module.functions.get(&format!("{}::{}", h.path[0].name.name, h.path[1].name.name))
+            }
+            ExprKind::MemberAccess(ma) if matches!(&ma.expr.kind, ExprKind::Ident(h)
+                if h.root.is_none() && h.path.len() == 1 && h.path[0].selects.is_empty()
+                    && self.module.packages.contains(&h.path[0].name.name)) =>
+            {
+                let ExprKind::Ident(h) = &ma.expr.kind else { unreachable!() };
+                self.module.functions.get(&format!("{}::{}", h.path[0].name.name, ma.member.name))
+            }
+            _ => None,
         };
-        if h.path.len() != 1 {
-            return None;
-        }
-        let name = &h.path[0].name.name;
-        let fd = self.module.functions.get(name)?;
+        let fd = function?;
         if matches!(fd.return_type, DataType::Void { .. }) {
             return None;
         }
@@ -564,11 +578,29 @@ impl Simulator {
                         }
                     }
                 }
+                // §7.4.1: a part-select of a member below an index
+                // (`v[1].nx[0+:1]`, `v.m[1].tw[0][1:0]`) counts elements of
+                // the member's declared type.
+                let mut member: &Expression = rs_base;
+                while let ExprKind::Index { expr: inner, .. } = &member.kind {
+                    member = inner;
+                }
+                if matches!(member.kind, ExprKind::MemberAccess(_))
+                    && self.needs_declared_packed_access(rs_base)
+                    && let Some(access) = self.declared_packed_access(rs_base)
+                    && access.unpacked == 0
+                    && let Some(&(l, r)) = access.dimensions.first()
+                {
+                    let elems = (l.abs_diff(r) + 1) as u32;
+                    return count.saturating_mul(access.width / elems);
+                }
                 // §7.4.3: after an index the labels count ELEMENTS of the
                 // next dimension — `a[1][4:2]` on `logic [3:0][5:0][7:0] a`
                 // is 24 bits, the context its RHS is evaluated in (§11.6.1).
                 if matches!(rs_base.kind, ExprKind::Index { .. })
-                    && let Some(ew) = self.select_base_elem_stride(rs_base)
+                    && let Some(ew) = self
+                        .class_elem_select_width(rs_base, 1)
+                        .or_else(|| self.select_base_elem_stride(rs_base))
                 {
                     return count.saturating_mul(ew);
                 }
@@ -595,6 +627,13 @@ impl Simulator {
                 // resolves to the ELEMENT width. Falling through to 1 here
                 // truncated a mailbox/class handle assigned via
                 // `arr[i][j] = new()` to a single bit.
+                // §7.4, §8.11: an element of a class collection property, or
+                // a packed element of one, by its declaration: the tables
+                // below hold design variables, and a property hides a
+                // same-named one.
+                if let Some(w) = self.class_elem_select_width(expr, 0) {
+                    return w;
+                }
                 let mut depth = 1usize;
                 let mut cur: &Expression = e.as_ref();
                 while let ExprKind::Index { expr: inner, .. } = &cur.kind {

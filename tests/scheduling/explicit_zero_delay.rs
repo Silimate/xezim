@@ -336,3 +336,78 @@ endmodule
         ]
     );
 }
+
+/// §9.4.3: a `wait` that a round makes true resumes before the next round,
+/// though the next round makes it false again: at the module level, in a
+/// task, a fork, an `always` block and a class method (on a virtual
+/// interface), through a function call and on an event's triggered state,
+/// as `@(y iff !z)` resumes. A `wait` that the last round makes true
+/// resumes before a `#0` continuation. (Verilator 5.046 gives the same
+/// lines, with `after #0` first. Icarus 13.0 resumes `wait (z)` first too.)
+#[test]
+fn a_wait_a_round_makes_true_resumes_before_the_next_round() {
+    let out = lines(
+        r#"
+`timescale 1ns/1ns
+interface ifc(input logic a);
+  wire y, z;
+  assign #(0, 0) y = a;
+  assign #(0, 0) z = y;
+endinterface
+class watcher;
+  virtual ifc v;
+  function new(virtual ifc v); this.v = v; endfunction
+  task run(); wait (v.y && !v.z); $display("class %0t %b%b", $time, v.y, v.z); endtask
+endclass
+module top;
+  logic a = 0; wire y, z; event e;
+  assign #(0, 0) y = a;
+  assign #(0, 0) z = y;
+  ifc i(a);
+  function automatic bit apart(logic p, logic q); return p && !q; endfunction
+  task automatic in_task(); wait (y && !z); $display("task %0t %b%b", $time, y, z); endtask
+  always @(posedge y) -> e;
+  always begin wait (y && !z); $display("always %0t %b%b", $time, y, z); wait (!y); end
+  initial begin wait (y && !z); $display("module %0t %b%b", $time, y, z); end
+  initial in_task();
+  initial fork begin wait (y && !z); $display("fork %0t %b%b", $time, y, z); end join_none
+  initial begin wait (apart(y, z)); $display("call %0t %b%b", $time, y, z); end
+  initial begin wait (e.triggered && !z); $display("triggered %0t %b%b", $time, y, z); end
+  initial begin @(y iff !z); $display("iff %0t %b%b", $time, y, z); end
+  initial begin watcher w; w = new(i); w.run(); end
+  initial begin #1 a = 1; #0 $display("after #0 %b%b", y, z); #1 $finish; end
+endmodule
+"#,
+    );
+    let (last, waits) = out.split_last().expect("no output");
+    let mut waits = waits.to_vec();
+    waits.sort();
+    assert_eq!(
+        waits,
+        [
+            "always 1 10",
+            "call 1 10",
+            "class 1 10",
+            "fork 1 10",
+            "iff 1 10",
+            "module 1 10",
+            "task 1 10",
+            "triggered 1 10"
+        ],
+        "{out:?}"
+    );
+    assert_eq!(last, "after #0 11", "{out:?}");
+    let out = lines(
+        r#"
+`timescale 1ns/1ns
+module top;
+  logic a = 0; wire y, z;
+  assign #(0, 0) y = a;
+  assign #(0, 0) z = y;
+  initial begin wait (z); $display("wait %0t %b", $time, z); end
+  initial begin #1 a = 1; #0 $display("after #0 %b", z); #1 $finish; end
+endmodule
+"#,
+    );
+    assert_eq!(out, ["wait 1 1", "after #0 1"]);
+}

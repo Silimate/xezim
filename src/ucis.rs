@@ -134,7 +134,11 @@ fn either<'a>(value: &'a Value, key: &str, other: &str) -> &'a str {
 
 /// silimate: a row that constant conditions rule out is an excluded bin.
 fn bin_attrs(rows: &[&Value]) -> Vec<(&'static str, String)> {
-    match rows.iter().map(|row| string(row, "excluded")).find(|r| !r.is_empty()) {
+    match rows
+        .iter()
+        .map(|row| string(row, "excluded"))
+        .find(|r| !r.is_empty())
+    {
         Some(reason) => vec![
             ("excluded", "true".to_string()),
             ("excludedReason", reason.to_string()),
@@ -775,21 +779,31 @@ mod tests {
         let block = part("blockCoverage");
         assert_eq!(block.matches("<statement>").count(), 3);
         for count in [2, 5] {
-            assert!(block.contains(&format!("coverageCount=\"{count}\"")), "{block}");
+            assert!(
+                block.contains(&format!("coverageCount=\"{count}\"")),
+                "{block}"
+            );
         }
         let excluded = "excluded=\"true\" excludedReason=\"constant\"";
         assert_eq!(block.matches(&format!("<bin {excluded}>")).count(), 1);
         let branches = part("branchCoverage");
         assert_eq!(branches.matches("<statement ").count(), 2);
         assert_eq!(branches.matches("<branchBin").count(), 3);
-        assert_eq!(branches.matches(&format!("<branchBin {excluded}>")).count(), 1);
+        assert_eq!(
+            branches.matches(&format!("<branchBin {excluded}>")).count(),
+            1
+        );
         let conditions = part("conditionCoverage");
         assert!(conditions.contains("exprString=\"a &amp;&amp; b\""));
         assert_eq!(conditions.matches("<subExpr>").count(), 2);
-        for (name, count) in [("term0.0", 1), ("term0.1", 2), ("term1.0", 0), ("term1.1", 3)] {
-            let bin = format!(
-                "nameComponent=\"{name}\" typeComponent=\":8:\" coverageCount=\"{count}\""
-            );
+        for (name, count) in [
+            ("term0.0", 1),
+            ("term0.1", 2),
+            ("term1.0", 0),
+            ("term1.1", 3),
+        ] {
+            let bin =
+                format!("nameComponent=\"{name}\" typeComponent=\":8:\" coverageCount=\"{count}\"");
             assert!(conditions.contains(&bin), "{conditions}");
         }
         assert!(xml.contains("<fsm name=\"state\" type=\"REG\">"));

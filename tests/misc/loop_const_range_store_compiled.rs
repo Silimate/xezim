@@ -183,6 +183,53 @@ endmodule
     );
 }
 
+/// §8.10: a loop counter that is a class property is stepped as one, though
+/// the module has a variable of that name: its `i++` added to the module's
+/// variable, and the loop never ended.
+#[test]
+fn a_class_property_loop_counter_leaves_a_module_variable_alone() {
+    let src = r#"module top;
+  int i;
+  logic [15:0] v, w;
+  class C;
+    int i, c;
+    task part(int b);
+      for (i = 0; i < 100; i++) begin
+        v[7:0] = 8'(i + b);
+        c = c + 1;
+      end
+    endtask
+    task whole(int b);
+      for (i = 0; i < 90; i++) begin
+        w = 16'(i + b);
+        c = c + 1;
+      end
+    endtask
+  endclass
+  C o;
+  initial begin
+    o = new;
+    i = 5;
+    v = 0;
+    for (int k = 0; k < 40; k++) begin
+      #1 o.part(k);
+      if (o.i != 100) $display("T part %0d", o.i);
+      o.whole(k);
+    end
+    $display("T i=%0d o.i=%0d v=%h w=%h c=%0d", i, o.i, v, w, o.c);
+    $finish;
+  end
+endmodule
+"#;
+    let text = run_profiled("property", src);
+    // v = 99 + 39, w = 89 + 39, c = 40 * (100 + 90).
+    assert_eq!(
+        t_lines(&text),
+        ["T i=5 o.i=90 v=008a w=0080 c=7600"],
+        "{text}"
+    );
+}
+
 fn t_lines(text: &str) -> Vec<&str> {
     text.lines().filter(|l| l.starts_with("T ")).collect()
 }

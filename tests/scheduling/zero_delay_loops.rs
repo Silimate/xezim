@@ -16,10 +16,10 @@
 //! a checkpoint too; past that bound, each net does so once in the slot. A
 //! chain of zero-delay hops, through the bits of one vector too, changes
 //! each bit once or twice and runs to its end, and so does a net on no
-//! loop that changes at every hop. Each net goes by its own count, so a
-//! loop stops though a net it feeds changes faster. A chain through the
-//! bits of one vector counts as a loop: one that carries a net changing as
-//! often as the settle limit stops too.
+//! loop that changes at every hop. A loop stops as a whole, though a net
+//! it feeds changes faster, and an update in flight when it stops still
+//! commits. A chain through the bits of one vector counts as a loop: one
+//! that carries a net changing as often as the settle limit can stop too.
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -520,6 +520,102 @@ endmodule
                     "{name} {limit}: {k} changes\n{out}"
                 );
             }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// An update in flight when a loop stops commits, and the nets it reaches
+/// follow it: the first change of a slower net of the loop, a change from
+/// outside the loop that reaches it then, the last changes of a loop about
+/// to end, and a process's write that ends the loop. Each takes `K` rounds
+/// to arrive, from just before the settle limit to past it, and each run
+/// warns at most once for each time the loop starts.
+#[test]
+fn a_change_in_flight_when_a_loop_stops_commits() {
+    let short: Vec<u64> = (3..=16).collect();
+    let loops = [
+        (
+            "first",
+            "assign #(0, 0) a = e & ~(a ^ (b & 1'b0));
+  assign #(0, 0) b = x[K - 1].s | (a & 1'b0);",
+            "b",
+            "1",
+            short.clone(),
+            vec![998, 1001, 1003, 1005],
+        ),
+        (
+            "outside",
+            "assign #(0, 0) a = e & ~(a ^ (b & 1'b0));
+  assign #(0, 0) b = (x[K - 1].s ^ x[K + 1].s ^ x[K + 3].s ^ x[K + 5].s) | (a & 1'b0);",
+            "b",
+            "0",
+            short.clone(),
+            vec![998, 1001, 1003, 1005],
+        ),
+        (
+            "last",
+            "assign #(0, 0) a = e & ~a & ~(c & 1'b0) & ~x[K - 1].s;
+  assign #(0, 0) b = a;
+  assign #(0, 0) c = b;",
+            "{a, b, c}",
+            "000",
+            short.clone(),
+            vec![998, 1001, 1003, 1005],
+        ),
+        (
+            "write",
+            "assign #(0, 0) a = e & ~a & ~b;
+  assign #(0, 0) b = stop | (b & a);
+  always @(a) begin n = n + 1; if (n == K) stop = 1; end",
+            "{a, b}",
+            "01",
+            (3..=13).collect(),
+            vec![1001, 1003, 1005],
+        ),
+    ];
+    for (name, body, show, want, at_8, at_1000) in loops {
+        let dir = temp_dir(name);
+        let runs = at_8.iter().map(|&k| (8, k));
+        for (limit, k) in runs.chain(at_1000.iter().map(|&k| (1000, k))) {
+            std::fs::write(
+                dir.join("t.sv"),
+                format!(
+                    r#"
+`timescale 1ns/1ns
+module top;
+  parameter K = {k};
+  logic e = 0, stop = 0; wire a, b, c; integer n = 0;
+  genvar g;
+  for (g = 0; g < K + 6; g = g + 1) begin : x
+    wire s;
+    if (g == 0) assign #(0, 0) s = e;
+    else assign #(0, 0) s = x[g - 1].s;
+  end
+  {body}
+  initial begin
+    #1 e = 1;
+    #1 $display("T %b", {show});
+    $finish;
+  end
+endmodule
+"#
+                ),
+            )
+            .expect("write source");
+            let arg = limit.to_string();
+            let (out, err) = run_in(&dir, name, &["--settle-limit", &arg]);
+            assert_eq!(
+                t_lines(&out),
+                [format!("T {want}")],
+                "{name} {limit} K={k}: {out}"
+            );
+            let warned: u64 = err
+                .split("exhausted ")
+                .nth(1)
+                .and_then(|t| t.split(' ').next()?.parse().ok())
+                .unwrap_or(0);
+            assert!(warned <= 2, "{name} {limit} K={k}: {err}");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -84,3 +84,60 @@ fn delayed_assignments_convert_as_undelayed_ones_do() {
         "`#1` differs from the undelayed form"
     );
 }
+
+/// Selects of one 2-state target with an update pending at another time
+/// than theirs (a zero-delay bit beside a `#5` one, a run-time delay that
+/// is 0, a concatenation, a packed or unpacked structure member, an array
+/// element, a `#2` bit) take 0 for an x or z bit too. (Icarus 13.0 gives
+/// the same values without the unpacked structure, which it does not
+/// support.)
+#[test]
+fn selects_with_updates_pending_at_other_times_take_two_state_values() {
+    let src = r#"
+`timescale 1ns/1ns
+module top;
+  typedef struct packed { bit h; bit l; } s_t;
+  typedef struct { bit [1:0] v; } u_t;
+  logic a = 0, b = 0; int dz = 0;
+  bit [1:0] y, r, k, c; bit j; s_t s; u_t u; bit [1:0] m [2];
+  assign #(0, 0) y[0] = a;
+  assign #5 y[1] = b;
+  assign #(dz) r[0] = a;
+  assign #5 r[1] = b;
+  assign #(0, 0) {j, k[0]} = {b, a};
+  assign #5 k[1] = b;
+  assign #(0, 0) s.l = a;
+  assign #5 s.h = b;
+  assign #(0, 0) u.v[0] = a;
+  assign #5 u.v[1] = b;
+  assign #(0, 0) m[1][0] = a;
+  assign #5 m[1][1] = b;
+  assign #2 c[0] = a;
+  assign #5 c[1] = b;
+  initial begin
+    #20 $display("T0 %b %b %b%b %b %b %b %b", y, r, k, j, s, u.v, m[1], c);
+    b = 1;
+    #1 a = 1'bx;
+    #3 $display("T1 %b %b %b%b %b %b %b %b", y, r, k, j, s, u.v, m[1], c);
+    #10 $display("T2 %b %b %b%b %b %b %b %b", y, r, k, j, s, u.v, m[1], c);
+    a = 1;
+    #3 $display("T3 %b %b %b%b %b %b %b %b", y, r, k, j, s, u.v, m[1], c);
+    a = 1'bz; b = 1'bx;
+    #3 $display("T4 %b %b %b%b %b %b %b %b", y, r, k, j, s, u.v, m[1], c);
+    #9 $display("T5 %b %b %b%b %b %b %b %b", y, r, k, j, s, u.v, m[1], c);
+    $finish;
+  end
+endmodule
+"#;
+    assert_eq!(
+        run(src, ""),
+        [
+            "T0 00 00 000 00 00 00 00",
+            "T1 00 00 001 00 00 00 00",
+            "T2 10 10 101 10 10 10 10",
+            "T3 11 11 111 11 11 11 11",
+            "T4 10 10 100 10 10 10 10",
+            "T5 00 00 000 00 00 00 00"
+        ]
+    );
+}

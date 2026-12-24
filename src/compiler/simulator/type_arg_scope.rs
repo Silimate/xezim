@@ -47,6 +47,16 @@ fn words(text: &str) -> impl Iterator<Item = String> + '_ {
     text.split(around).map(str::to_string)
 }
 
+/// The literal for `v` in the text of an argument.
+fn value_text(v: &Value) -> String {
+    let sign = if v.is_signed { "s" } else { "" };
+    match v.to_i64() {
+        _ if v.is_real => format!("{:?}", v.to_f64()),
+        Some(n) if v.is_signed && i32::try_from(n).is_ok() => n.to_string(),
+        _ => format!("{}'{sign}h{}", v.width, v.to_hex()),
+    }
+}
+
 impl Simulator {
     /// Give the bounds of the design's type parameter defaults and class type
     /// arguments their values (see the module's text).
@@ -965,6 +975,27 @@ impl Simulator {
         })
     }
 
+    /// The arguments `text` of a class with what `put` gives for a name, which is
+    /// no `.name` of a parameter and no member of a scope.
+    pub(super) fn map_names(text: &str, put: &mut dyn FnMut(&str) -> Option<String>) -> String {
+        use crate::lexer::TokenKind;
+        let mut last = TokenKind::Eof;
+        let mut out = Vec::new();
+        for token in crate::lexer::Lexer::new(text).tokenize().to_owned_tokens() {
+            let is_name = token.kind == TokenKind::Identifier
+                && !matches!(last, TokenKind::Dot | TokenKind::DoubleColon);
+            let value = is_name.then(|| put(&token.text)).flatten();
+            let mut word = value.unwrap_or(token.text);
+            // `1.0 - -0.5` is not read right.
+            if is_name && last == TokenKind::Minus && word.starts_with('-') {
+                word = format!("({word})");
+            }
+            last = token.kind;
+            out.push(word);
+        }
+        out.join(" ")
+    }
+
     /// `e` with the value of each constant in `seen` for its name. Whether it
     /// names one.
     pub(super) fn put_constants(e: &mut Expression, seen: &HashMap<String, Value>) -> bool {
@@ -1005,7 +1036,17 @@ impl Simulator {
                 (d.exprs.iter_mut()).fold(hit, |hit, x| Self::put_values(x, seen, text) | hit)
             }
             ExprKind::Call(d) => {
-                (d.args.iter_mut()).fold(false, |hit, x| Self::put_constants(x, seen) | hit)
+                let hit = matches!(d.func.kind, ExprKind::MemberAccess(_))
+                    && Self::put_constants(&mut d.func, seen);
+                (d.args.iter_mut()).fold(hit, |hit, x| Self::put_constants(x, seen) | hit)
+            }
+            ExprKind::MemberAccess(d) if matches!(d.expr.kind, ExprKind::Specialization(_)) => {
+                Self::put_constants(&mut d.expr, seen)
+            }
+            ExprKind::Specialization(d) => {
+                let text = &mut d.type_args_text;
+                let put = Self::map_names(text, &mut |name| seen.get(name).map(value_text));
+                std::mem::replace(text, put) != *text
             }
             ExprKind::Index { expr, index } => {
                 Self::put_constants(expr, seen) | Self::put_constants(index, seen)

@@ -3630,23 +3630,34 @@ impl Simulator {
         arg: &Expression,
         mut values: HashMap<String, Value>,
     ) -> Option<Value> {
+        let mut is_sure = |name: &str, alone: bool| {
+            let value = self.class_site_const(child, name);
+            values.extend(value.map(|v| (name.to_string(), v)));
+            let is_ty = self.module.classes.contains_key(name) || self.class_site_type(child, name);
+            values.contains_key(name) && alone
+                || self.module.packages.contains(name)
+                || is_ty && !self.names_param(child, &[name.to_string()], 0)
+                || self.class_site_function(child, name)
+        };
         let mut is_known = true;
         Self::walk_operands(arg, &mut |e| {
             is_known &= match &e.kind {
-                ExprKind::Ident(h) => {
-                    let name = h.path[0].name.name.as_str();
-                    let value = self.class_site_const(child, name);
-                    values.extend(value.map(|v| (name.to_string(), v)));
-                    values.contains_key(name) && h.path.len() == 1
-                        || self.module.packages.contains(name)
-                        || self.module.classes.contains_key(name)
-                            && !self.names_param(child, &[name.to_string()], 0)
-                        || self.class_site_function(child, name)
-                }
+                ExprKind::Ident(h) => is_sure(&h.path[0].name.name, h.path.len() == 1),
                 ExprKind::TypeLiteral(dt) => {
                     matches!(**dt, DataType::IntegerAtom { .. } | DataType::Real { .. })
                 }
-                kind => !matches!(kind, ExprKind::Specialization(_)),
+                ExprKind::Specialization(d) => {
+                    let class = Self::flatten_member_path(&d.base).unwrap_or_default();
+                    // A call in the arguments of another is not evaluated right.
+                    let nested = d.type_args_text.replace(' ', "").contains(")::");
+                    let mut all = !nested && class.first().is_some_and(|c| is_sure(c, false));
+                    Self::map_names(&d.type_args_text, &mut |name| {
+                        all &= is_sure(name, true);
+                        None
+                    });
+                    all
+                }
+                _ => true,
             };
         });
         let mut arg = is_known.then(|| arg.clone())?;

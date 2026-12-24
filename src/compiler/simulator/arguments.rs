@@ -1410,7 +1410,7 @@ impl Simulator {
 
     /// Whether the type `name` in the body of `class` has the width that the
     /// design's table has: no other type of the name has a different one.
-    fn class_site_type(&self, class: &str, name: &str) -> bool {
+    pub(super) fn class_site_type(&self, class: &str, name: &str) -> bool {
         let widths = &self.module.typedefs;
         widths.get(name).is_some_and(|w| {
             self.class_local_typedef(class, name).is_none()

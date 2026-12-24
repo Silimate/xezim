@@ -308,6 +308,9 @@ impl Simulator {
             if self.active_force_exprs[idx].partial {
                 if let Some((_, Some(id))) = self.force_target(&lvalue) {
                     self.refresh_partial_force(id, &lvalue);
+                    if !self.late_seen.is_empty() {
+                        self.note_late_refresh(id, idx, false);
+                    }
                 }
                 let ids = self.active_force_exprs[idx].read_signal_ids.clone();
                 self.active_force_exprs[idx].read_epochs = ids
@@ -340,6 +343,10 @@ impl Simulator {
                         self.assign_value(&lvalue, &v);
                         let stored = self.signal_table.get(id).cloned().unwrap_or(v);
                         self.forced_signals.insert(id, stored);
+                        // §10.6.2: the force follows what it reads.
+                        if !self.late_seen.is_empty() {
+                            self.note_late_refresh(id, idx, false);
+                        }
                     }
                 }
                 Some((name, None)) => {
@@ -475,6 +482,9 @@ impl Simulator {
                         self.assign_value(&lvalue, &v);
                         let stored = self.signal_table.get(id).cloned().unwrap_or(v);
                         self.forced_signals.insert(id, stored);
+                        if !self.late_seen.is_empty() {
+                            self.note_late_refresh(id, idx, true);
+                        }
                     }
                 }
                 Some((name, None)) => {

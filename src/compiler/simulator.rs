@@ -1906,8 +1906,10 @@ pub struct Simulator {
     /// nets off each that reach it (`redrive_reached_late_nets`).
     late_loop: HashSet<usize>,
     late_feeders: HashSet<usize>,
-    /// The value of each of `late_feeders` when its loop stopped.
-    late_feeder_vals: Vec<(usize, Value)>,
+    /// The value of each of `late_feeders` when its loop stopped, and the
+    /// bits of it that the comb entries reading it look at
+    /// (`late_read_bits_of`).
+    late_feeder_vals: Vec<(usize, Value, Option<Vec<u64>>)>,
     /// For each net, the number of the late round that last committed it
     /// or, written another way, in which a settle saw it change
     /// (`note_late_inputs`); the late rounds so far, and their number when
@@ -1920,12 +1922,22 @@ pub struct Simulator {
     late_inputs: HashMap<usize, Value>,
     late_ext: Vec<u64>,
     late_inputs_round: u64,
-    /// Writes to array cells that no comb entry tracks, which wake only the
-    /// entries that re-evaluate on every settle (`note_unnamed_cell_write`,
-    /// `note_packed_seg_dirty`), and their count when the late rounds last
-    /// looked (`note_late_inputs`).
-    untracked_writes: u64,
-    late_untracked_seen: u64,
+    /// The bits of each signal that the comb entries reading it look at
+    /// (`late_read_bits_of`), and the cells that each comb entry that
+    /// re-evaluates on every settle reads (`late_cells_read_by`), kept for
+    /// the slot.
+    late_read_bits: HashMap<usize, Option<Vec<u64>>>,
+    late_cell_reads: HashMap<usize, Option<Vec<(usize, usize)>>>,
+    /// The array cells no comb entry names that changed from outside the
+    /// late rounds since the last settle (`note_late_cell`), `None` past
+    /// `LATE_CELLS_MAX`, and whether a process stored one; the nets a
+    /// force's refresh wrote, with what the force reads
+    /// (`note_late_refresh`); and whether the settle under way began with
+    /// a change from outside (`note_late_inputs`).
+    late_cells: Option<Vec<usize>>,
+    late_cells_outside: bool,
+    late_refreshed: Vec<(usize, Vec<usize>)>,
+    late_outside_pass: bool,
     late_round_no: u64,
     late_count_round: u64,
     /// The time slot of the late rounds, and how many of them committed an

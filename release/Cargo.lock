@@ -800,7 +800,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 [[package]]
 name = "sv-parser"
 version = "0.11.8"
-source = "git+https://github.com/aionhw/xezim-core.git?rev=d2044135a9a3763959dc5a3bd454b117eebc4ec4#d2044135a9a3763959dc5a3bd454b117eebc4ec4"
+source = "git+https://github.com/aionhw/xezim-core.git?rev=2fa657814a809e30ec84cada0f2886c37da11c0a#2fa657814a809e30ec84cada0f2886c37da11c0a"
 dependencies = [
  "serde",
  "serde_json",
@@ -1077,7 +1077,7 @@ dependencies = [
 [[package]]
 name = "xezim-core"
 version = "0.11.8"
-source = "git+https://github.com/aionhw/xezim-core.git?rev=d2044135a9a3763959dc5a3bd454b117eebc4ec4#d2044135a9a3763959dc5a3bd454b117eebc4ec4"
+source = "git+https://github.com/aionhw/xezim-core.git?rev=2fa657814a809e30ec84cada0f2886c37da11c0a#2fa657814a809e30ec84cada0f2886c37da11c0a"
 dependencies = [
  "ahash",
  "backtrace",

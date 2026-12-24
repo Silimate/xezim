@@ -6068,6 +6068,7 @@ impl Simulator {
         self.late_round_no += 1;
         if self.late_when.len() < self.signal_table.len() {
             self.late_when.resize(self.signal_table.len(), 0);
+            self.late_ext.resize(self.signal_table.len(), 0);
         }
         let saturated = self.late_slot_saturated();
         let was_in_edge_cont = std::mem::replace(&mut self.in_edge_cont, true);
@@ -6192,26 +6193,89 @@ impl Simulator {
         self.late_slot.0 == self.time && self.late_slot.1 >= limit.saturating_mul(LATE_LOOP_ROUNDS)
     }
 
-    /// The signals written since the last settle, a process's write among
-    /// them, that changed since a settle last saw them (`late_inputs`; the
-    /// first time in the slot, any) take the late round's number in
-    /// `late_when`, as a late commit does: a loop they reach does not stop
-    /// while their change may still be running through it
-    /// (`give_up_late_updates`). The round's own commits already have it.
+    /// The signals written since the last settle from outside the late
+    /// rounds' own commits (a process's write, a force, a release, a write
+    /// through an export) that changed since a settle last saw them
+    /// (`late_inputs`; the first time in the slot, any) take the late
+    /// round's number in `late_when` and `late_ext`: a loop they reach, or
+    /// that they are part of, does not stop while their change may still be
+    /// running through it (`give_up_late_updates`), and one already stopped
+    /// that they are part of starts over. The first settle of a round
+    /// follows its commits, which change a net from inside; a net written
+    /// again later in the round was written from outside. The outputs of
+    /// the comb entries that read array cells no entry tracks count as
+    /// written once such a cell is.
     #[cold]
     #[inline(never)]
     pub(super) fn note_late_inputs(&mut self) {
         let round = self.late_round_no;
-        for &id in &self.dirty_list {
-            if !self.dirty_signals[id] || self.late_when.get(id).is_none_or(|&w| w == round) {
+        let first = std::mem::replace(&mut self.late_inputs_round, round) != round;
+        let mut reached = false;
+        let mut untracked = false;
+        let mut entries: Vec<usize> = Vec::new();
+        let list = std::mem::take(&mut self.dirty_list);
+        for &id in &list {
+            if !self.dirty_signals[id] || id >= self.late_when.len() {
+                continue;
+            }
+            if first && self.late_when[id] == round {
+                if self.late_ext.get(id).is_some_and(|&w| w != 0)
+                    && let Some(v) = self.late_inputs.get_mut(&id)
+                {
+                    *v = self.signal_table[id].clone();
+                }
                 continue;
             }
             let now = &self.signal_table[id];
             if self.late_inputs.get(&id) != Some(now) {
                 self.late_inputs.insert(id, now.clone());
-                self.late_when[id] = round;
+                reached |= self.mark_late_input(id, round);
+                // An array cell read through an index the entries reading it
+                // do not name it by; one that no entry reads by its id is read
+                // by those that re-evaluate on every settle.
+                if let Some(deps) = Self::sig_range_deps_in(&self.sig_range_deps, id) {
+                    entries.extend(deps.iter().map(|&e| e as usize));
+                } else {
+                    untracked |= id + 1 < self.comb_dep_offsets.len()
+                        && self.comb_dep_offsets[id] == self.comb_dep_offsets[id + 1];
+                }
             }
         }
+        self.dirty_list = list;
+        if untracked || self.untracked_writes != self.late_untracked_seen {
+            self.late_untracked_seen = self.untracked_writes;
+            entries.extend(self.comb_unresolved_idx.iter().copied());
+            for &seg in &self.dirty_packed_segs {
+                if let Some(deps) = self.packed_seg_deps.get(seg) {
+                    entries.extend(deps.iter().map(|&e| e as usize));
+                }
+            }
+        }
+        for e in entries {
+            let Some(entry) = self.comb_entries.get(e) else {
+                continue;
+            };
+            let writes = entry.cold.write_signal_ids.clone();
+            for w in writes {
+                reached |= self.mark_late_input(w as usize, round);
+            }
+        }
+        if reached {
+            self.restart_late_loops();
+        }
+    }
+
+    /// Note a change of `id` from outside in late round `round`; returns
+    /// whether `id` belongs to a stopped loop.
+    fn mark_late_input(&mut self, id: usize, round: u64) -> bool {
+        let Some(when) = self.late_when.get_mut(id) else {
+            return false;
+        };
+        *when = round;
+        if let Some(ext) = self.late_ext.get_mut(id) {
+            *ext = round;
+        }
+        !self.late_loop.is_empty() && self.late_loop.contains(&id)
     }
 
     /// §4.4.2.2: a settle runs the zero-delay driver of `id`; a stopped net
@@ -6453,18 +6517,19 @@ impl Simulator {
                 let new = !cycles[c].iter().all(|n| self.late_loop.contains(n));
                 if new {
                     let feeders = self.comb_feeders_of(&cycles[c]);
-                    // A change from outside it, a process's write among them,
-                    // in the rounds it takes to go round the cycle, one for
-                    // each bit, may still be running through it.
+                    // A change from outside it, or a write to it from outside
+                    // the late rounds (`note_late_inputs`), in the rounds it
+                    // takes to go round the cycle, one for each bit, may still
+                    // be running through it.
                     let bits: u64 = cycles[c]
                         .iter()
                         .map(|&n| u64::from(self.signal_widths[n]))
                         .sum();
                     let since =
                         (self.late_round_no.saturating_sub(bits + 1)).max(self.late_count_round);
-                    if feeders
-                        .iter()
-                        .any(|&f| self.late_when.get(f).is_some_and(|&w| w > since))
+                    let after = |w: Option<&u64>| w.is_some_and(|&w| w > since);
+                    if feeders.iter().any(|&f| after(self.late_when.get(f)))
+                        || cycles[c].iter().any(|&n| after(self.late_ext.get(n)))
                     {
                         continue;
                     }

@@ -2386,6 +2386,7 @@ impl Simulator {
     /// memory read through a dynamic index is tracked.
     #[inline]
     pub(super) fn note_packed_seg_dirty(&mut self, id: usize) {
+        self.untracked_writes = self.untracked_writes.wrapping_add(1);
         let seg = packed_seg_idx(id);
         if seg < self.packed_seg_deps.len() && !self.packed_seg_deps[seg].is_empty() {
             if seg < self.packed_seg_dirty.len() && !self.packed_seg_dirty[seg] {
@@ -3169,6 +3170,7 @@ impl Simulator {
     pub(super) fn note_unnamed_cell_write(&mut self, id: usize) {
         if !self.ts_direct_writes && self.id_to_name.is_unnamed(id) {
             self.dirty_any = true;
+            self.untracked_writes = self.untracked_writes.wrapping_add(1);
         }
     }
 

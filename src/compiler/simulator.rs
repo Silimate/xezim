@@ -1914,8 +1914,18 @@ pub struct Simulator {
     /// the count restarted (`give_up_late_updates`).
     late_when: Vec<u64>,
     /// The value each signal written in the slot's late rounds had when a
-    /// settle last saw it (`note_late_inputs`).
+    /// settle last saw it, for each net the last late round in which it was
+    /// written from outside them, and the round of the last settle that
+    /// looked (`note_late_inputs`).
     late_inputs: HashMap<usize, Value>,
+    late_ext: Vec<u64>,
+    late_inputs_round: u64,
+    /// Writes to array cells that no comb entry tracks, which wake only the
+    /// entries that re-evaluate on every settle (`note_unnamed_cell_write`,
+    /// `note_packed_seg_dirty`), and their count when the late rounds last
+    /// looked (`note_late_inputs`).
+    untracked_writes: u64,
+    late_untracked_seen: u64,
     late_round_no: u64,
     late_count_round: u64,
     /// The time slot of the late rounds, and how many of them committed an

@@ -44,15 +44,20 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   (the parity of a long chain), the other nets still change, a loop
   through a process (an event or `wait` control, a `#0` wait, a
   nonblocking assignment or trigger) runs as it does with no delay, up to
-  100 times the settle limit of rounds in a time slot, after which the
-  nets it stops catch up before time moves on or the run ends, and a
-  change that reaches a stopped loop's nets runs their own zero-delay
-  drivers again, after a restore from a checkpoint too (§4.4.2.2). An
-  update in flight when a loop stops still commits, and so does a change
-  from outside the loop that reaches it then; a change from inside a
-  stopped loop does not start it again. A chain through the bits of one
-  vector counts as a loop, so one that carries a net changing
-  `--settle-limit` times can stop with the warning.
+  100 times the settle limit of rounds in a time slot, and a change that
+  reaches a stopped loop's nets runs their own zero-delay drivers again,
+  after a restore from a checkpoint too (§4.4.2.2). An update in flight
+  when a loop stops still commits, and so does a change from outside the
+  loop that reaches it then; a change from inside a stopped loop does not
+  start it again. The nets a time slot stopped catch up before time moves
+  on or the run ends: their drivers run again and the loop goes round, so
+  one that a force, a store into an array cell or a write to other bits of
+  its vector ended settles, and one that has not ended stops again once a
+  change has had the rounds to go round it, with no second warning. A
+  reader later in the slot, a `#0` continuation or a nonblocking
+  assignment, may still see a stopped loop's values before that. A chain
+  through the bits of one vector counts as a loop, so one that carries a
+  net changing `--settle-limit` times can stop with the warning.
 * A delayed continuous assignment to a 2-state target, element or member
   drops the x and z bits of its value, as the undelayed one does, also
   beside a select of the target with an update pending at another time

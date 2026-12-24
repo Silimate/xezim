@@ -257,9 +257,9 @@ impl Simulator {
                 .into_iter()
                 .flatten()
                 .min();
-            // §4.4.2.2: the nets a saturated slot stopped catch up before
+            // §4.4.2.2: the nets the late rounds stopped catch up before
             // time moves on (see the main loop).
-            if nt_opt.is_none_or(|t| t > self.time) && self.catch_up_saturated_late_nets() {
+            if nt_opt.is_none_or(|t| t > self.time) && self.catch_up_stopped_late_nets() {
                 continue;
             }
             let nt = match nt_opt {

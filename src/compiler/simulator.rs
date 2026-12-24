@@ -1906,38 +1906,16 @@ pub struct Simulator {
     /// nets off each that reach it (`redrive_reached_late_nets`).
     late_loop: HashSet<usize>,
     late_feeders: HashSet<usize>,
-    /// The value of each of `late_feeders` when its loop stopped, and the
-    /// bits of it that the comb entries reading it look at
-    /// (`late_read_bits_of`).
-    late_feeder_vals: Vec<(usize, Value, Option<Vec<u64>>)>,
+    /// The value of each of `late_feeders` when its loop stopped.
+    late_feeder_vals: Vec<(usize, Value)>,
     /// For each net, the number of the late round that last committed it
     /// or, written another way, in which a settle saw it change
     /// (`note_late_inputs`); the late rounds so far, and their number when
     /// the count restarted (`give_up_late_updates`).
     late_when: Vec<u64>,
     /// The value each signal written in the slot's late rounds had when a
-    /// settle last saw it, for each net the last late round in which it was
-    /// written from outside them, and the round of the last settle that
-    /// looked (`note_late_inputs`).
+    /// settle last saw it (`note_late_inputs`).
     late_inputs: HashMap<usize, Value>,
-    late_ext: Vec<u64>,
-    late_inputs_round: u64,
-    /// The bits of each signal that the comb entries reading it look at
-    /// (`late_read_bits_of`), and the cells that each comb entry that
-    /// re-evaluates on every settle reads (`late_cells_read_by`), kept for
-    /// the slot.
-    late_read_bits: HashMap<usize, Option<Vec<u64>>>,
-    late_cell_reads: HashMap<usize, Option<Vec<(usize, usize)>>>,
-    /// The array cells no comb entry names that changed from outside the
-    /// late rounds since the last settle (`note_late_cell`), `None` past
-    /// `LATE_CELLS_MAX`, and whether a process stored one; the nets a
-    /// force's refresh wrote, with what the force reads
-    /// (`note_late_refresh`); and whether the settle under way began with
-    /// a change from outside (`note_late_inputs`).
-    late_cells: Option<Vec<usize>>,
-    late_cells_outside: bool,
-    late_refreshed: Vec<(usize, Vec<usize>)>,
-    late_outside_pass: bool,
     late_round_no: u64,
     late_count_round: u64,
     /// The time slot of the late rounds, and how many of them committed an
@@ -1955,10 +1933,15 @@ pub struct Simulator {
     late_dirty: HashSet<usize>,
     /// The nets of `late_dirty` whose drivers the running settle ran.
     late_noted: Vec<usize>,
-    /// The nets a saturated slot stopped, and when they last caught up
-    /// (`catch_up_saturated_late_nets`).
+    /// The nets the late rounds stopped that have not caught up, the slot of
+    /// the last catch-up and how many it had, and the rounds left to the
+    /// running one with the nets of the loops it runs
+    /// (`catch_up_stopped_late_nets`).
     late_stale: Vec<usize>,
-    late_caught_up: u64,
+    late_caught_up: (u64, u64),
+    late_catch: Option<(u64, Vec<usize>)>,
+    /// The nets of the loops the slot's settle-limit warnings named.
+    late_warned: HashSet<usize>,
     /// §5.5/§10.3 (#35): when set, the running settle DEFERS cont-assign
     /// family entries (the writing PROCESS must not observe its own write's
     /// propagation until it yields); UDP/gate/always entries stay eager.

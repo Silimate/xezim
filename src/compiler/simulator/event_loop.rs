@@ -3125,9 +3125,9 @@ impl Simulator {
                 && self.deferred_asserts.is_empty()
                 && !start
             {
-                // §4.4.2.2: the nets a saturated slot stopped catch up
+                // §4.4.2.2: the nets the late rounds stopped catch up
                 // before the run ends too.
-                if self.catch_up_saturated_late_nets() {
+                if self.catch_up_stopped_late_nets() {
                     start = true;
                     continue;
                 }
@@ -3150,7 +3150,7 @@ impl Simulator {
                 && self.deferred_asserts.is_empty()
                 && !start
             {
-                if self.catch_up_saturated_late_nets() {
+                if self.catch_up_stopped_late_nets() {
                     start = true;
                     continue;
                 }
@@ -3216,8 +3216,8 @@ impl Simulator {
                 continue;
             }
             // §4.4.2.2: every region through NBA is empty; the slot goes on
-            // with what the nets a saturated slot stopped wake.
-            if next_time > self.time && self.catch_up_saturated_late_nets() {
+            // with what the nets the late rounds stopped wake.
+            if next_time > self.time && self.catch_up_stopped_late_nets() {
                 start = true;
                 continue;
             }

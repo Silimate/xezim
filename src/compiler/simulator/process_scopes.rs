@@ -14,54 +14,11 @@ const LATE_CHURN_TAIL: u64 = 3;
 /// every late update counts against the settle limit, so a loop through a
 /// process stops as well.
 const LATE_LOOP_ROUNDS: u64 = 100;
-/// The array cells changed from outside that a settle lists for the late
-/// rounds (`note_late_cell`); past this many, any cell counts.
-const LATE_CELLS_MAX: usize = 256;
-
-/// The bits of one signal that the expressions `late_expr_bits` walks read.
-struct LateBits<'a> {
-    /// The last part of the signal's name, which its identifiers end in.
-    leaf: &'a str,
-    /// Its declared `[left:right]` range.
-    range: (i64, i64),
-    width: usize,
-    bits: Vec<u64>,
-    /// An identifier naming it was seen.
-    found: bool,
-}
-
-impl LateBits<'_> {
-    fn all(&mut self) {
-        for i in 0..self.width {
-            self.bits[i / 64] |= 1 << (i % 64);
-        }
-    }
-
-    /// The bit of index `i`; an index out of the range counts every bit.
-    fn set(&mut self, i: i64) {
-        let (left, right) = self.range;
-        match usize::try_from(if left >= right { i - right } else { right - i }) {
-            Ok(at) => self.set_at(at),
-            Err(_) => self.all(),
-        }
-    }
-
-    /// The bit `at` places up from the least significant one.
-    fn set_at(&mut self, at: usize) {
-        if at < self.width {
-            self.bits[at / 64] |= 1 << (at % 64);
-        } else {
-            self.all();
-        }
-    }
-
-    /// Whether identifier `h` may name the signal (its last part does).
-    fn is(&self, h: &HierarchicalIdentifier) -> bool {
-        h.path
-            .last()
-            .is_some_and(|seg| seg.name.name.rsplit('.').next() == Some(self.leaf))
-    }
-}
+/// The rounds a catch-up lets the loops it runs go on past one for each of
+/// their bits (`catch_up_stopped_late_nets`).
+const LATE_CATCH_UP_MARGIN: u64 = 1;
+/// The catch-ups of the loops stopped in one time slot.
+const LATE_CATCH_UPS: u64 = 2;
 
 impl Simulator {
     /// §9.6.2: identity of a statement frame (its address).
@@ -6070,6 +6027,7 @@ impl Simulator {
     pub(super) fn apply_late_updates(&mut self) -> bool {
         if !self.delayed_updates.has_late() || self.finished {
             self.late_round_time = None;
+            self.late_catch = None;
             return false;
         }
         self.finish_active_writes();
@@ -6096,6 +6054,7 @@ impl Simulator {
                 self.late_slot = (self.time, 0);
                 self.late_slot_inputs.clear();
                 self.late_slot_redriven.clear();
+                self.late_warned.clear();
             }
             if !self.late_slot_saturated() {
                 self.late_rounds = 0;
@@ -6107,21 +6066,18 @@ impl Simulator {
                 self.late_feeders.clear();
                 self.late_feeder_vals.clear();
                 self.late_inputs.clear();
-                self.late_read_bits.clear();
-                self.late_cell_reads.clear();
-                self.late_refreshed.clear();
-                self.late_cells = Some(Vec::new());
-                self.late_cells_outside = false;
                 self.late_count_round = self.late_round_no;
             }
         }
         if self.late_rounds >= limit {
             self.give_up_late_updates(limit);
         }
+        if self.late_catch.as_ref().is_some_and(|(left, _)| *left == 0) {
+            self.stop_late_catch_up();
+        }
         self.late_round_no += 1;
         if self.late_when.len() < self.signal_table.len() {
             self.late_when.resize(self.signal_table.len(), 0);
-            self.late_ext.resize(self.signal_table.len(), 0);
         }
         let saturated = self.late_slot_saturated();
         let was_in_edge_cont = std::mem::replace(&mut self.in_edge_cont, true);
@@ -6201,6 +6157,9 @@ impl Simulator {
             self.settle_combinatorial();
             self.apply_due_delayed_now();
             self.late_fanout = false;
+            if let Some((left, _)) = self.late_catch.as_mut() {
+                *left = left.saturating_sub(1);
+            }
             self.drain_edge_exec_rescan();
         }
         self.in_edge_cont = was_in_edge_cont;
@@ -6213,6 +6172,7 @@ impl Simulator {
         }
         if !self.delayed_updates.has_late() {
             self.late_round_time = None;
+            self.late_catch = None;
         }
         applied
     }
@@ -6246,600 +6206,26 @@ impl Simulator {
         self.late_slot.0 == self.time && self.late_slot.1 >= limit.saturating_mul(LATE_LOOP_ROUNDS)
     }
 
-    /// §4.4.2.2: a settle notes the signals changed from outside the late
-    /// rounds since the last one. Those that changed a bit a comb entry
-    /// reading them looks at (`late_input_changed`), and the outputs of the
-    /// comb entries that read an array cell no entry names that changed
-    /// (`note_late_cell`), take the round's number in `late_when` and
-    /// `late_ext`: a loop they reach, or that they are part of, does not
-    /// stop while their change may still be running through it
-    /// (`give_up_late_updates`), and one already stopped that they are part
-    /// of starts over. The first settle of a round follows its commits,
-    /// which change a net from inside; a net written again later in the
-    /// round was written from outside, unless a force's refresh wrote it
-    /// (`note_late_refresh`) and nothing the force reads changed from
-    /// outside.
+    /// The signals written since the last settle, a process's write among
+    /// them, that changed since a settle last saw them (`late_inputs`; the
+    /// first time in the slot, any) take the late round's number in
+    /// `late_when`, as a late commit does: a loop they reach does not stop
+    /// while their change may still be running through it
+    /// (`give_up_late_updates`). The round's own commits already have it.
     #[cold]
     #[inline(never)]
     pub(super) fn note_late_inputs(&mut self) {
         let round = self.late_round_no;
-        let first = std::mem::replace(&mut self.late_inputs_round, round) != round;
-        let mut reached = false;
-        let mut outside = false;
-        let mut entries: Vec<usize> = Vec::new();
-        let mut cells = std::mem::replace(&mut self.late_cells, Some(Vec::new()));
-        let refreshed = std::mem::take(&mut self.late_refreshed);
-        let mut held: Vec<usize> = Vec::new();
-        let list = std::mem::take(&mut self.dirty_list);
-        for &id in &list {
-            if !self.dirty_signals[id] || id >= self.late_when.len() {
+        for &id in &self.dirty_list {
+            if !self.dirty_signals[id] || self.late_when.get(id).is_none_or(|&w| w == round) {
                 continue;
             }
-            if first && self.late_when[id] == round {
-                if let Some(v) = self.late_inputs.get_mut(&id) {
-                    *v = self.signal_table[id].clone();
-                }
-                continue;
-            }
-            if refreshed.iter().any(|&(n, _)| n == id) {
-                held.push(id);
-                continue;
-            }
-            if !self.late_input_changed(id) {
-                continue;
-            }
-            outside = true;
-            reached |= self.mark_late_input(id, round);
-            // An array cell read through an index the entries reading it
-            // do not name it by.
-            if let Some(deps) = Self::sig_range_deps_in(&self.sig_range_deps, id) {
-                entries.extend(deps.iter().map(|&e| e as usize));
-            }
-            if let Some(cells) = &mut cells
-                && self.id_to_name.is_unnamed(id)
-            {
-                cells.push(id);
+            let now = &self.signal_table[id];
+            if self.late_inputs.get(&id) != Some(now) {
+                self.late_inputs.insert(id, now.clone());
+                self.late_when[id] = round;
             }
         }
-        self.dirty_list = list;
-        for id in held {
-            let from_outside = refreshed
-                .iter()
-                .filter(|(n, _)| *n == id)
-                .flat_map(|(_, reads)| reads)
-                .any(|&r| self.late_ext.get(r) == Some(&round));
-            if from_outside && self.late_input_changed(id) {
-                outside = true;
-                reached |= self.mark_late_input(id, round);
-            } else if let Some(v) = self.late_inputs.get_mut(&id) {
-                *v = self.signal_table[id].clone();
-            }
-        }
-        // A cell no entry names is read by the entries that re-evaluate on
-        // every settle and by those that read its array through a variable
-        // index.
-        outside |= std::mem::take(&mut self.late_cells_outside);
-        match cells {
-            Some(cells) => {
-                for c in cells {
-                    if is_packed_id(c)
-                        && let Some(deps) = self.packed_seg_deps.get(packed_seg_idx(c))
-                    {
-                        entries.extend(deps.iter().map(|&e| e as usize));
-                    }
-                    for k in 0..self.comb_unresolved_idx.len() {
-                        let e = self.comb_unresolved_idx[k];
-                        if self.late_reads_cell(e, c) {
-                            entries.push(e);
-                        }
-                    }
-                }
-            }
-            None => {
-                entries.extend(self.comb_unresolved_idx.iter().copied());
-                for &seg in &self.dirty_packed_segs {
-                    if let Some(deps) = self.packed_seg_deps.get(seg) {
-                        entries.extend(deps.iter().map(|&e| e as usize));
-                    }
-                }
-            }
-        }
-        entries.sort_unstable();
-        entries.dedup();
-        for e in entries {
-            let Some(entry) = self.comb_entries.get(e) else {
-                continue;
-            };
-            let writes = entry.cold.write_signal_ids.clone();
-            for w in writes {
-                reached |= self.mark_late_input(w as usize, round);
-            }
-        }
-        self.late_outside_pass = outside;
-        if reached {
-            self.restart_late_loops();
-        }
-    }
-
-    /// Whether signal `id` changed, since the late rounds last kept its
-    /// value, in a bit that a comb entry reading it looks at
-    /// (`late_read_bits_of`; an array cell, or any bit the first time, in
-    /// any bit); keeps the new value.
-    fn late_input_changed(&mut self, id: usize) -> bool {
-        let now = &self.signal_table[id];
-        let old = match self.late_inputs.get(&id) {
-            Some(old) if old == now => return false,
-            old => old.cloned(),
-        };
-        self.late_inputs.insert(id, now.clone());
-        if self.id_to_name.is_unnamed(id) || self.has_sig_range_dep(id) {
-            return true;
-        }
-        let bits = self.late_read_bits_of(id);
-        match old {
-            Some(old) => Self::late_bits_differ(&old, &self.signal_table[id], bits.as_deref()),
-            None => bits.is_none_or(|b| b.iter().any(|&w| w != 0)),
-        }
-    }
-
-    /// Whether `now` differs from `old` in one of `bits` (any bit for
-    /// `None`).
-    fn late_bits_differ(old: &Value, now: &Value, bits: Option<&[u64]>) -> bool {
-        if old == now {
-            return false;
-        }
-        let Some(bits) = bits else {
-            return true;
-        };
-        if old.width != now.width {
-            return true;
-        }
-        (0..now.width as usize).any(|i| {
-            bits.get(i / 64).is_some_and(|w| (w >> (i % 64)) & 1 == 1)
-                && old.get_bit_code(i) != now.get_bit_code(i)
-        })
-    }
-
-    /// The bits of signal `id` that the comb entries reading it look at,
-    /// one per bit of the signal, kept for the slot; `None` when one of
-    /// them reads it in a way `late_expr_bits` does not follow, which
-    /// counts every bit.
-    fn late_read_bits_of(&mut self, id: usize) -> Option<Vec<u64>> {
-        if let Some(bits) = self.late_read_bits.get(&id) {
-            return bits.clone();
-        }
-        let bits = self.late_read_bits_uncached(id);
-        self.late_read_bits.insert(id, bits.clone());
-        bits
-    }
-
-    fn late_read_bits_uncached(&self, id: usize) -> Option<Vec<u64>> {
-        let width = self.signal_widths.get(id).copied().unwrap_or(1).max(1) as usize;
-        let mut walk = LateBits {
-            leaf: "",
-            range: (width as i64 - 1, 0),
-            width,
-            bits: vec![0; width.div_ceil(64)],
-            found: false,
-        };
-        let (Some(&lo), Some(&hi)) = (
-            self.comb_dep_offsets.get(id),
-            self.comb_dep_offsets.get(id + 1),
-        ) else {
-            return Some(walk.bits);
-        };
-        if lo == hi {
-            return Some(walk.bits);
-        }
-        if width == 1 {
-            walk.all();
-            return Some(walk.bits);
-        }
-        let name = self.name_opt(id)?;
-        walk.leaf = name.rsplit('.').next().unwrap_or(name);
-        walk.range = self.late_decl_range(name, width)?;
-        for k in lo as usize..hi as usize {
-            let e = self.comb_dep_entries[k] as usize;
-            walk.found = false;
-            match &self.comb_entries.get(e)?.item {
-                CombItem::ContAssign { lhs, rhs, .. } => {
-                    if !self.late_lhs_bits(lhs, &mut walk)
-                        || !self.late_expr_bits(rhs, &mut walk)
-                        || !walk.found
-                    {
-                        return None;
-                    }
-                    continue;
-                }
-                CombItem::CompiledContAssign { compiled }
-                | CombItem::CompiledAlwaysBlock { compiled, .. } => {
-                    if !self.late_insn_bits(compiled, id, &mut walk) || !walk.found {
-                        return None;
-                    }
-                    continue;
-                }
-                _ => {}
-            }
-            let masks = self.comb_entry_read_masks(e)?;
-            let &(_, m) = masks.iter().find(|(s, _)| *s as usize == id)?;
-            let shift = super::bytecode::sig_chunk_shift(width as u32);
-            for i in 0..width {
-                if (m >> (i >> shift).min(63)) & 1 == 1 {
-                    walk.bits[i / 64] |= 1 << (i % 64);
-                }
-            }
-        }
-        Some(walk.bits)
-    }
-
-    /// The declared `[left:right]` range of vector `name`, `width` bits wide,
-    /// when it has one packed dimension.
-    fn late_decl_range(&self, name: &str, width: usize) -> Option<(i64, i64)> {
-        let dims = match self.module.var_decl_types.get(name)? {
-            DataType::IntegerVector { dimensions, .. }
-            | DataType::Implicit { dimensions, .. }
-            | DataType::TypeReference { dimensions, .. } => dimensions,
-            _ => return None,
-        };
-        let [crate::ast::types::PackedDimension::Range { left, right, .. }] = dims.as_slice()
-        else {
-            return None;
-        };
-        let (l, r) = (self.late_const(left)?, self.late_const(right)?);
-        ((l - r).unsigned_abs() + 1 == width as u64).then_some((l, r))
-    }
-
-    fn late_const(&self, e: &Expression) -> Option<i64> {
-        super::elaborate::const_eval_i64_with_params(e, Some(&self.module.parameters))
-    }
-
-    /// Add the bits of `walk`'s signal that expression `e` reads; false for
-    /// an expression it does not follow.
-    fn late_expr_bits(&self, e: &Expression, walk: &mut LateBits) -> bool {
-        match &e.kind {
-            ExprKind::Number(_) | ExprKind::StringLiteral(_) => true,
-            ExprKind::Ident(h) => {
-                if walk.is(h) {
-                    walk.found = true;
-                    match h.path.as_slice() {
-                        [seg] if seg.selects.is_empty() => walk.all(),
-                        [seg] if seg.selects.len() == 1 => match self.late_const(&seg.selects[0]) {
-                            Some(i) => walk.set(i),
-                            None => walk.all(),
-                        },
-                        _ => walk.all(),
-                    }
-                }
-                h.path
-                    .iter()
-                    .all(|seg| seg.selects.iter().all(|x| self.late_expr_bits(x, walk)))
-            }
-            ExprKind::Index { expr, index } => {
-                if let ExprKind::Ident(h) = &expr.kind
-                    && walk.is(h)
-                    && h.path.iter().all(|seg| seg.selects.is_empty())
-                {
-                    walk.found = true;
-                    match self.late_const(index) {
-                        Some(i) => walk.set(i),
-                        None => walk.all(),
-                    }
-                    return self.late_expr_bits(index, walk);
-                }
-                self.late_expr_bits(expr, walk) && self.late_expr_bits(index, walk)
-            }
-            ExprKind::RangeSelect(sel) => {
-                if let ExprKind::Ident(h) = &sel.expr.kind
-                    && walk.is(h)
-                    && h.path.iter().all(|seg| seg.selects.is_empty())
-                {
-                    walk.found = true;
-                    match (self.late_const(&sel.left), self.late_const(&sel.right)) {
-                        (Some(a), Some(b)) => {
-                            let (x, y) = match sel.kind {
-                                RangeKind::Constant => (a, b),
-                                RangeKind::IndexedUp => (a, a + b - 1),
-                                RangeKind::IndexedDown => (a - b + 1, a),
-                            };
-                            if (x - y).unsigned_abs() >= walk.width as u64 {
-                                walk.all();
-                            } else {
-                                for i in x.min(y)..=x.max(y) {
-                                    walk.set(i);
-                                }
-                            }
-                        }
-                        _ => walk.all(),
-                    }
-                    return self.late_expr_bits(&sel.left, walk)
-                        && self.late_expr_bits(&sel.right, walk);
-                }
-                self.late_expr_bits(&sel.expr, walk)
-                    && self.late_expr_bits(&sel.left, walk)
-                    && self.late_expr_bits(&sel.right, walk)
-            }
-            ExprKind::Unary { operand, .. } => self.late_expr_bits(operand, walk),
-            ExprKind::Binary { left, right, .. } => {
-                self.late_expr_bits(left, walk) && self.late_expr_bits(right, walk)
-            }
-            ExprKind::Conditional {
-                condition,
-                then_expr,
-                else_expr,
-            } => {
-                self.late_expr_bits(condition, walk)
-                    && self.late_expr_bits(then_expr, walk)
-                    && self.late_expr_bits(else_expr, walk)
-            }
-            ExprKind::Concatenation(items) => items.iter().all(|x| self.late_expr_bits(x, walk)),
-            ExprKind::Replication(r) => {
-                self.late_expr_bits(&r.count, walk)
-                    && r.exprs.iter().all(|x| self.late_expr_bits(x, walk))
-            }
-            ExprKind::Paren(x) => self.late_expr_bits(x, walk),
-            _ => false,
-        }
-    }
-
-    /// `late_expr_bits` for the reads in a continuous assignment's target
-    /// (the expressions that select its bits).
-    fn late_lhs_bits(&self, lhs: &Expression, walk: &mut LateBits) -> bool {
-        match &lhs.kind {
-            ExprKind::Ident(h) => h
-                .path
-                .iter()
-                .all(|seg| seg.selects.iter().all(|x| self.late_expr_bits(x, walk))),
-            ExprKind::Index { expr, index } => {
-                self.late_lhs_bits(expr, walk) && self.late_expr_bits(index, walk)
-            }
-            ExprKind::RangeSelect(sel) => {
-                self.late_lhs_bits(&sel.expr, walk)
-                    && self.late_expr_bits(&sel.left, walk)
-                    && self.late_expr_bits(&sel.right, walk)
-            }
-            ExprKind::Concatenation(items) => items.iter().all(|x| self.late_lhs_bits(x, walk)),
-            ExprKind::Paren(x) => self.late_lhs_bits(x, walk),
-            _ => false,
-        }
-    }
-
-    /// `late_expr_bits` for the stream of a compiled comb entry, whose loads
-    /// name signal `id` by its id (`Insn::carries_sig_id` lists them) and
-    /// select bits by their place.
-    fn late_insn_bits(
-        &self,
-        compiled: &super::bytecode::CompiledBlock,
-        id: usize,
-        walk: &mut LateBits,
-    ) -> bool {
-        use super::bytecode::Insn;
-        let is = |s: &u32| *s as usize == id;
-        for insn in &compiled.instructions {
-            match insn {
-                Insn::LoadSignal(_, s) | Insn::LoadSignalSigned(_, s) if is(s) => walk.all(),
-                Insn::LoadSignalRangeDyn(d) if is(&d.signal_id) => walk.all(),
-                Insn::NbaAssignArrayRead(d) if is(&d.idx_sig) => walk.all(),
-                Insn::LoadSignalBit(_, s, at) if is(s) => walk.set_at(*at as usize),
-                Insn::BranchIfSignalFalse(s, _, at) if is(s) => match *at {
-                    u32::MAX => walk.all(),
-                    at => walk.set_at(at as usize),
-                },
-                Insn::LoadSignalRange(d) if is(&d.signal_id) => {
-                    for at in d.left.min(d.right)..=d.left.max(d.right) {
-                        walk.set_at(at as usize);
-                    }
-                }
-                Insn::EvalExprFallback(d) => {
-                    if !self.late_expr_bits(&d.fallback.0, walk) {
-                        return false;
-                    }
-                    continue;
-                }
-                Insn::StmtFallback(_) | Insn::InitLocalColl(_) => return false,
-                _ => continue,
-            }
-            walk.found = true;
-        }
-        true
-    }
-
-    /// An array cell `id` that no comb entry reads by its id changed while
-    /// the late rounds run, for `note_late_inputs`. A store inside a settle
-    /// comes from comb logic, which a loop drives itself, unless the settle
-    /// began with a change from outside; one outside a settle is such a
-    /// change for the next.
-    #[cold]
-    #[inline(never)]
-    pub(super) fn note_late_cell(&mut self, id: usize) {
-        if !self.settling {
-            self.late_cells_outside = true;
-        } else if !self.late_outside_pass {
-            return;
-        }
-        match &mut self.late_cells {
-            Some(cells) if cells.len() < LATE_CELLS_MAX => {
-                if cells.last() != Some(&id) {
-                    cells.push(id);
-                }
-            }
-            cells => *cells = None,
-        }
-    }
-
-    /// The refresh of force `idx` (of procedural continuous assignment
-    /// `idx`, for `assign`) wrote net `id` (`refresh_active_forces`,
-    /// `refresh_proc_assigns`), following what it reads: `note_late_inputs`
-    /// takes the write as from outside only when one of those changed from
-    /// outside.
-    #[cold]
-    #[inline(never)]
-    pub(super) fn note_late_refresh(&mut self, id: usize, idx: usize, assign: bool) {
-        let list = if assign {
-            &self.proc_assign_exprs
-        } else {
-            &self.active_force_exprs
-        };
-        if let Some(f) = list.get(idx)
-            && !f.has_unresolved_reads
-        {
-            let reads = f.read_signal_ids.clone();
-            self.late_refreshed.push((id, reads));
-        }
-    }
-
-    /// Whether comb entry `e`, which re-evaluates on every settle, may read
-    /// array cell `c`.
-    fn late_reads_cell(&mut self, e: usize, c: usize) -> bool {
-        if !self.late_cell_reads.contains_key(&e) {
-            let reads = self.late_cells_read_by(e);
-            self.late_cell_reads.insert(e, reads);
-        }
-        match &self.late_cell_reads[&e] {
-            Some(ranges) => ranges.iter().any(|&(lo, hi)| (lo..hi).contains(&c)),
-            None => true,
-        }
-    }
-
-    /// The ids of the cells, of arrays whose cells no entry names, that comb
-    /// entry `e` reads: one cell for a constant index, the array's for any
-    /// other. `None` when they cannot be told, which counts every cell.
-    fn late_cells_read_by(&self, e: usize) -> Option<Vec<(usize, usize)>> {
-        use super::bytecode::{ArrayOperand, Insn};
-        let entry = self.comb_entries.get(e)?;
-        let scopes: Vec<String> = entry
-            .cold
-            .scope_hint
-            .iter()
-            .cloned()
-            .chain(
-                entry
-                    .cold
-                    .write_signal_ids
-                    .first()
-                    .and_then(|&w| self.name_opt(w as usize))
-                    .and_then(|n| n.rsplit_once('.'))
-                    .map(|(scope, _)| scope.to_string()),
-            )
-            .collect();
-        let mut reads: HashSet<String> = HashSet::default();
-        let mut writes: HashSet<String> = HashSet::default();
-        let mut out = Vec::new();
-        match &entry.item {
-            CombItem::ContAssign { rhs, .. } => {
-                Self::collect_expr_reads(rhs, &self.module, &mut reads)
-            }
-            CombItem::AlwaysBlock { stmt, .. } => {
-                Self::collect_stmt_reads(stmt, &self.module, &mut reads, &mut writes)
-            }
-            CombItem::CompiledContAssign { compiled }
-            | CombItem::CompiledAlwaysBlock { compiled, .. } => {
-                for insn in &compiled.instructions {
-                    let (array, cell) = match insn {
-                        Insn::LoadArrayElem(d) => (Some(&d.array), None),
-                        Insn::NbaAssignArrayRead(d) => (Some(&d.array), Some(d.idx_sig)),
-                        Insn::LoadSignal(_, s)
-                        | Insn::LoadSignalSigned(_, s)
-                        | Insn::LoadSignalBit(_, s, _)
-                        | Insn::BranchIfSignalFalse(s, _, _) => (None, Some(*s)),
-                        Insn::LoadSignalRange(d) => (None, Some(d.signal_id)),
-                        Insn::LoadSignalRangeDyn(d) => (None, Some(d.signal_id)),
-                        Insn::EvalExprFallback(d) => {
-                            Self::collect_expr_reads(&d.fallback.0, &self.module, &mut reads);
-                            continue;
-                        }
-                        Insn::StmtFallback(d) => {
-                            let stmt = &d.0;
-                            Self::collect_stmt_reads(stmt, &self.module, &mut reads, &mut writes);
-                            continue;
-                        }
-                        _ => continue,
-                    };
-                    if let Some(c) = cell.map(|c| c as usize)
-                        && self.id_to_name.is_unnamed(c)
-                    {
-                        out.push((c, c + 1));
-                    }
-                    match array.map(|a| a.as_ref()) {
-                        Some(ArrayOperand::Dense {
-                            first_id, lo, hi, ..
-                        }) => {
-                            out.push((*first_id, first_id + (hi - lo).unsigned_abs() as usize + 1))
-                        }
-                        Some(ArrayOperand::Named(name)) => {
-                            reads.insert(name.clone());
-                        }
-                        None => {}
-                    }
-                }
-            }
-            _ => return None,
-        }
-        for r in &reads {
-            let mut cands = vec![r.clone()];
-            cands.extend(scopes.iter().map(|s| format!("{s}.{r}")));
-            if cands
-                .iter()
-                .any(|c| self.signal_name_to_id.contains_key(c.as_str()))
-            {
-                continue;
-            }
-            match cands.iter().find_map(|c| self.late_cell_range(c)) {
-                Some(range) => out.push(range),
-                // A select of something that is not a signal may be a cell.
-                None if r.contains('[') => return None,
-                None => {}
-            }
-        }
-        Some(out)
-    }
-
-    /// The ids of the cells that read `name` (`mem`, `mem[5]`, `mem[a]`) of an
-    /// array whose cells no entry names.
-    fn late_cell_range(&self, name: &str) -> Option<(usize, usize)> {
-        let mut base = name;
-        loop {
-            if let Some(&(first, lo, hi)) = self.array_first_id.get(base) {
-                if !self.array_has_unnamed_cells(base) {
-                    return None;
-                }
-                let index = name[base.len()..]
-                    .strip_prefix('[')
-                    .and_then(|rest| rest.split(']').next())
-                    .and_then(|i| i.trim().parse::<i64>().ok())
-                    .filter(|i| (lo..=hi).contains(i));
-                return Some(match index {
-                    Some(i) => {
-                        let id = first + (i - lo) as usize;
-                        (id, id + 1)
-                    }
-                    None => (first, first + (hi - lo + 1).max(0) as usize),
-                });
-            }
-            if let Some((first, shape)) = self.array_nd_first_id.get(base) {
-                if !self.array_has_unnamed_cells(base) {
-                    return None;
-                }
-                let count: usize = shape
-                    .iter()
-                    .map(|&(lo, hi)| (hi - lo + 1).max(0) as usize)
-                    .product();
-                return Some((*first, *first + count));
-            }
-            let p = base.rfind('[')?;
-            base = &base[..p];
-        }
-    }
-    /// Note a change of `id` from outside in late round `round`; returns
-    /// whether `id` belongs to a stopped loop.
-    fn mark_late_input(&mut self, id: usize, round: u64) -> bool {
-        let Some(when) = self.late_when.get_mut(id) else {
-            return false;
-        };
-        *when = round;
-        if let Some(ext) = self.late_ext.get_mut(id) {
-            *ext = round;
-        }
-        !self.late_loop.is_empty() && self.late_loop.contains(&id)
     }
 
     /// §4.4.2.2: a settle runs the zero-delay driver of `id`; a stopped net
@@ -6899,14 +6285,11 @@ impl Simulator {
 
     /// Whether a net off the stopped loops that reaches one has changed
     /// since it stopped, however it changed (a process's write, a force, a
-    /// release, a write through an export), in a bit a comb entry reading
-    /// it looks at.
+    /// release, a write through an export).
     fn late_feeder_moved(&self) -> bool {
-        self.late_feeder_vals.iter().any(|(f, v, bits)| {
-            self.signal_table
-                .get(*f)
-                .is_some_and(|now| Self::late_bits_differ(v, now, bits.as_deref()))
-        })
+        self.late_feeder_vals
+            .iter()
+            .any(|(f, v)| self.signal_table.get(*f).is_some_and(|now| now != v))
     }
 
     /// The signals off cycle `members` that reach it through comb drivers.
@@ -7032,7 +6415,9 @@ impl Simulator {
     /// stop too once they carry a net that changes as often as the limit.
     /// Past the slot's bound of rounds (`late_slot_saturated`), the sign of a
     /// loop through a process, the nets still changing stop though none is on
-    /// a cycle, and wait in `late_stale` for the slot's end.
+    /// a cycle. The stopped nets catch up at the slot's end
+    /// (`catch_up_stopped_late_nets`), and a loop the slot's warnings already
+    /// named stops with no new one.
     #[cold]
     fn give_up_late_updates(&mut self, limit: u64) {
         // A net off the stopped loops that changed since they stopped
@@ -7060,7 +6445,8 @@ impl Simulator {
             if nets.iter().any(|id| cycle_of.contains_key(id)) {
                 nets.retain(|id| cycle_of.contains_key(id));
             }
-            warn = !nets.is_empty();
+            warn = nets.iter().any(|n| !self.late_warned.contains(n));
+            self.late_warned.extend(nets.iter().copied());
         } else {
             let full: HashSet<usize> = self
                 .late_seen
@@ -7084,35 +6470,29 @@ impl Simulator {
                 let new = !cycles[c].iter().all(|n| self.late_loop.contains(n));
                 if new {
                     let feeders = self.comb_feeders_of(&cycles[c]);
-                    // A change from outside it, or a write to it from outside
-                    // the late rounds (`note_late_inputs`), in the rounds it
-                    // takes to go round the cycle, one for each bit, may still
-                    // be running through it.
+                    // A change from outside it, a process's write among them,
+                    // in the rounds it takes to go round the cycle, one for
+                    // each bit, may still be running through it.
                     let bits: u64 = cycles[c]
                         .iter()
                         .map(|&n| u64::from(self.signal_widths[n]))
                         .sum();
                     let since =
                         (self.late_round_no.saturating_sub(bits + 1)).max(self.late_count_round);
-                    let after = |w: Option<&u64>| w.is_some_and(|&w| w > since);
-                    if feeders.iter().any(|&f| after(self.late_when.get(f)))
-                        || cycles[c].iter().any(|&n| after(self.late_ext.get(n)))
+                    if feeders
+                        .iter()
+                        .any(|&f| self.late_when.get(f).is_some_and(|&w| w > since))
                     {
                         continue;
                     }
-                    for &f in &feeders {
-                        if let Some(v) = self.signal_table.get(f).cloned() {
-                            let bits = self.late_read_bits_of(f);
-                            self.late_feeder_vals.push((f, v, bits));
-                        }
-                    }
-                    self.late_feeders.extend(feeders);
+                    self.keep_late_feeders(feeders);
                 }
                 let held = |n: &usize| {
                     changing.contains(n) && !(new && self.delayed_updates.count_of(*n) > 0)
                 };
                 stop.extend(cycles[c].iter().copied().filter(held));
-                first |= new;
+                first |= new && cycles[c].iter().any(|n| !self.late_warned.contains(n));
+                self.late_warned.extend(cycles[c].iter().copied());
                 self.late_loop.extend(cycles[c].iter().copied());
             }
             self.late_seen
@@ -7135,47 +6515,141 @@ impl Simulator {
                 .collect();
             self.note_settle_limit(limit, &named, LATE_CHURN_TAIL);
         }
-        if saturated {
-            for &id in &nets {
-                if !self.late_stale.contains(&id) {
-                    self.late_stale.push(id);
-                }
-            }
-        }
-        for id in nets {
+        for &id in &nets {
             self.late_frozen.insert(id);
             self.late_dirty.insert(id);
         }
+        self.late_stale.extend(nets);
     }
 
-    /// §4.4.2.2: the nets a saturated slot stopped (`late_stale`), which
-    /// changes that reach them no longer start, run their drivers again once
-    /// a slot, in a new count, before time moves on or the run ends. A loop
-    /// that has not ended stops again: one through a process goes on in the
-    /// next slot, and the nets of one on a cycle of comb drivers wait for a
-    /// change that reaches them. Returns whether they ran.
-    pub(super) fn catch_up_saturated_late_nets(&mut self) -> bool {
-        if self.late_stale.is_empty() || self.late_caught_up == self.time {
+    /// Keep the nets off a stopped loop that reach it (`comb_feeders_of`),
+    /// with their values now (`late_feeder_moved`).
+    fn keep_late_feeders(&mut self, feeders: HashSet<usize>) {
+        for &f in &feeders {
+            if let Some(v) = self.signal_table.get(f) {
+                self.late_feeder_vals.push((f, v.clone()));
+            }
+        }
+        self.late_feeders.extend(feeders);
+    }
+
+    /// §4.4.2.2: before time moves on or the run ends, the nets the late
+    /// rounds stopped (`late_stale`) run their drivers again, in a new count,
+    /// and their loops go round: a loop that something ended, however it did
+    /// (a force, a store into an array cell, a write to other bits of its
+    /// vector), settles. A change runs through a loop in one round for each
+    /// of its bits, so past those and `LATE_CATCH_UP_MARGIN` more, the nets of
+    /// one that has not ended stop again, with no new warning
+    /// (`stop_late_catch_up`). A process the catch-up wakes can end a loop,
+    /// or start it again: a write from outside a stopped loop that reaches
+    /// its drivers runs them again, as for any stopped loop
+    /// (`redrive_reached_late_nets`), and a loop that then stops at the
+    /// settle limit, or that such a write reached as the catch-up ran out,
+    /// catches up again, up to `LATE_CATCH_UPS` times a slot. Until then, a reader later in the slot (a `#0` continuation, a
+    /// nonblocking assignment) may see a stopped loop's values, as it sees a
+    /// loop's values at the settle limit. The nets a saturated slot stopped
+    /// that are on no cycle of comb drivers, a loop through a process,
+    /// catch up once a slot, under the settle limit, and go on in the next.
+    /// Returns whether nets ran.
+    pub(super) fn catch_up_stopped_late_nets(&mut self) -> bool {
+        if self.late_stale.is_empty() {
             return false;
         }
-        self.late_caught_up = self.time;
+        if self.late_caught_up.0 != self.time {
+            self.late_caught_up = (self.time, 0);
+        }
+        let done = self.late_caught_up.1;
         let mut nets = std::mem::take(&mut self.late_stale);
+        nets.sort_unstable();
+        nets.dedup();
         nets.retain(|n| self.late_dirty.contains(n));
-        if nets.is_empty() {
+        let (cycle_of, cycles) = self.comb_cycles_through(&nets);
+        // Once the slot has caught up as often as it may, the nets on a cycle
+        // wait in `late_dirty` for a change that reaches them.
+        let (mut run, other): (Vec<usize>, Vec<usize>) =
+            nets.into_iter().partition(|n| cycle_of.contains_key(n));
+        if done >= LATE_CATCH_UPS {
+            run.clear();
+        }
+        if done == 0 {
+            run.extend(other);
+        } else {
+            self.late_stale = other;
+        }
+        if run.is_empty() {
             return false;
         }
+        self.late_caught_up.1 += 1;
+        let mut loops: Vec<usize> = run
+            .iter()
+            .filter_map(|n| cycle_of.get(n).copied())
+            .collect();
+        loops.sort_unstable();
+        loops.dedup();
+        let members: Vec<usize> = loops
+            .into_iter()
+            .flat_map(|c| cycles[c].iter().copied())
+            .collect();
+        let bits: u64 = members
+            .iter()
+            .map(|&n| u64::from(self.signal_widths[n]))
+            .sum();
+        self.late_catch = (!members.is_empty()).then(|| (bits + LATE_CATCH_UP_MARGIN, members));
         self.late_rounds = 0;
         self.late_seen.clear();
         self.late_churn.clear();
         self.late_written.clear();
-        self.run_late_drivers(&nets);
+        self.run_late_drivers(&run);
         self.settle_combinatorial();
         self.drain_late_updates();
-        let mut stale = std::mem::take(&mut self.late_stale);
-        let (cycle_of, _) = self.comb_cycles_through(&stale);
-        stale.retain(|id| !cycle_of.contains_key(id));
-        self.late_stale = stale;
         true
+    }
+
+    /// A catch-up (`catch_up_stopped_late_nets`) has had the rounds for a
+    /// change to run through the loops it runs, and the processes the last
+    /// of them woke have run. Those loops still changing stop again, as a
+    /// loop stops at the settle limit, with no new warning: their nets with
+    /// an update queued drop it, and every net of them waits for a change
+    /// from outside them that runs the driver of one of them
+    /// (`redrive_reached_late_nets`), though that net's own value may not
+    /// change (the first net of a ring that a falling enable leaves at 0).
+    /// A change from outside them in those rounds, a process's write among
+    /// them, may still be running through them: they go round again, as a
+    /// catch-up of its own (`LATE_CATCH_UPS`).
+    #[cold]
+    fn stop_late_catch_up(&mut self) {
+        let Some((_, members)) = self.late_catch.take() else {
+            return;
+        };
+        if !members
+            .iter()
+            .any(|&n| self.delayed_updates.count_of(n) > 0)
+        {
+            return;
+        }
+        let feeders = self.comb_feeders_of(&members);
+        let bits: u64 = members
+            .iter()
+            .map(|&n| u64::from(self.signal_widths[n]))
+            .sum();
+        let since = self.late_round_no.saturating_sub(bits + 1);
+        if self.late_caught_up.1 < LATE_CATCH_UPS
+            && feeders
+                .iter()
+                .any(|&f| self.late_when.get(f).is_some_and(|&w| w > since))
+        {
+            self.late_caught_up.1 += 1;
+            self.late_catch = Some((bits + LATE_CATCH_UP_MARGIN, members));
+            return;
+        }
+        self.keep_late_feeders(feeders);
+        for &id in &members {
+            if self.delayed_updates.count_of(id) > 0 {
+                self.late_frozen.insert(id);
+            }
+            self.late_dirty.insert(id);
+        }
+        self.late_loop.extend(members);
     }
 
     /// The signals that the comb drivers reading signal `id` write.

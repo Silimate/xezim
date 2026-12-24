@@ -302,7 +302,10 @@ impl Simulator {
         // The deferred updates are PENDING WORK: without this, a caller that
         // gates its settle on dirty_any (the tick top) skips the drain and a
         // process in the NEXT slot reads stale nets.
-        if !self.deferred_proc_entries.is_empty() || !self.dirty_packed_segs.is_empty() {
+        if !self.deferred_proc_entries.is_empty()
+            || !self.dirty_packed_segs.is_empty()
+            || !self.pending_release_ids.is_empty()
+        {
             self.dirty_any = true;
         }
         if env_set_cached!("XEZIM_PSETTLE_STATS") {
@@ -2705,8 +2708,12 @@ impl Simulator {
         // simulation start makes the planes exact before anything reads them.
         if !self.signal_inline_bits.is_empty() {
             for (i, v) in self.signal_table.iter().enumerate() {
-                let (vb, xb) = v.raw_bits();
-                self.signal_inline_bits[i] = [vb, xb];
+                // §8.9. Static array proxies can be registered after the
+                // native mirror is allocated. Keep its address stable.
+                if let Some(slot) = self.signal_inline_bits.get_mut(i) {
+                    let (vb, xb) = v.raw_bits();
+                    *slot = [vb, xb];
+                }
                 if i < self.signal_has_xz.len() {
                     self.signal_has_xz[i] = if v.has_xz() { 1 } else { 0 };
                 }

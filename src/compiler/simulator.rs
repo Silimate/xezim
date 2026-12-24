@@ -336,6 +336,8 @@ thread_local! {}
 // §7.4, §7.4.6, §6.19: local array elements keep their sign; a 2-state one reads 0 out of range.
 // §7.4.1, §7.4.5, §11.6.1: a select into an element of a local array, or of an array of packed
 // arrays, takes the element's declared width and range.
+// §8.14: a collection a derived class redeclares, or redeclares as another kind, stays interpreted.
+// Preserve 64-bit unpacked labels (§7.6) and check method result ranges (§13.4.1).
 // Downstream scheduling, coverage and collection behavior merged with the above.
 // IEEE 1364-2005 §6.2.1: Verilog declaration assignments come from --verilog-2005-initializers.
 // §8.10, §12.7.1: a loop counter that is a class property is stepped as one.
@@ -977,12 +979,12 @@ mod virtual_interfaces;
 mod waveforms;
 mod assert_ctl;
 mod code_cov;
+mod fsm_cov;
 mod dpi_export;
 mod dpi_task;
 pub(crate) use dpi_task::run_on_simulation_stack;
 mod event_bits;
 mod event_stamps;
-mod fsm_cov;
 mod module_paths;
 mod names;
 mod rand_csp;
@@ -1105,6 +1107,10 @@ pub struct Simulator {
     /// Nets released while a settle pass was running (the entry table is
     /// taken out then); re-driven when the pass ends.
     pending_release_ids: Vec<usize>,
+    /// Signals a release of part of them left with a part force, in a
+    /// settle or a clocked block; refreshed when the pass ends, if the part
+    /// force is still there.
+    pending_repin_ids: Vec<usize>,
     /// Scratch boolean arrays reused across `refresh_active_forces` /
     /// `refresh_proc_assigns` so a pass that runs on every settle (any entry
     /// with an unresolved read defeats the epoch fast-exit) does not allocate

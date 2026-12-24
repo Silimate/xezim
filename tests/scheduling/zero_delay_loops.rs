@@ -35,11 +35,17 @@ fn temp_dir(name: &str) -> PathBuf {
 /// Run `t.sv` in `dir` with `args`; fails if it does not finish within a
 /// minute.
 fn run_in(dir: &Path, name: &str, args: &[&str]) -> (String, String) {
+    run_in_env(dir, name, args, &[])
+}
+
+/// `run_in` with the environment variables `envs` set.
+fn run_in_env(dir: &Path, name: &str, args: &[&str], envs: &[(&str, &str)]) -> (String, String) {
     let out_path = dir.join(format!("{name}.out"));
     let err_path = dir.join(format!("{name}.err"));
     let mut child = Command::new(env!("CARGO_BIN_EXE_xezim"))
         .args(["--simulate", "--no-cache", "-s", "top", "t.sv"])
         .args(args)
+        .envs(envs.iter().copied())
         .current_dir(dir)
         .stdout(Stdio::from(std::fs::File::create(&out_path).unwrap()))
         .stderr(Stdio::from(std::fs::File::create(&err_path).unwrap()))
@@ -796,6 +802,138 @@ endmodule
                 let (out, _) = run_in(&dir, &name, &["--settle-limit", &arg]);
                 let want = format!("T {}", "0".repeat(n as usize));
                 assert_eq!(t_lines(&out), [want], "{name} {limit} K={k}: {out}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A ring ended by a write from outside the late rounds settles every net,
+/// whenever the write lands around the time the ring stops: a process's
+/// write to a bit of the ring's own vector, a force of a net of the ring,
+/// a force, a release and a second force of the same value on a net that
+/// feeds it, and a process's write to a cell of an array too large for its
+/// cells to have readers of their own, read by a constant and by a variable
+/// index, with the array's cells packed and not.
+#[test]
+fn a_ring_ended_by_a_write_from_outside_settles_every_net() {
+    let ring = |n: usize, kill: &str| {
+        let mut s = format!("wire [{}:0] o;\n", n - 1);
+        for i in 0..n {
+            s += &format!("  wire r{i}; assign o[{i}] = r{i};\n");
+        }
+        s += &format!("  assign #(0, 0) r0 = e & ~r{} & ~{kill};\n", n - 1);
+        for i in 1..n {
+            s += &format!("  assign #(0, 0) r{i} = r{};\n", i - 1);
+        }
+        s
+    };
+    let at = |k: &str, what: &str| format!("  always @(x[{k}].s) if (x[{k}].s) {what}\n");
+    let cases: Vec<(&str, String, &str, std::ops::Range<u64>)> = vec![
+        (
+            "write_own_bit",
+            "logic [8:0] v; wire [7:0] o = v[7:0];
+  initial v[8] = 0;
+  assign #(0, 0) v[0] = e & ~v[7] & ~v[8];
+  for (g = 1; g < 8; g = g + 1) begin : b
+    assign #(0, 0) v[g] = v[g - 1];
+  end
+"
+            .to_string()
+                + &at("K - 1", "v[8] = 1;"),
+            "00000000",
+            60..80,
+        ),
+        (
+            "write_force_net",
+            ring(8, "1'b0") + &at("K - 1", "force r7 = 1'b1;"),
+            "10000000",
+            58..72,
+        ),
+        (
+            "write_force_again",
+            "wire f; assign #(0, 0) f = 1'b0;\n  ".to_string()
+                + &ring(12, "f")
+                + &at("K - 1", "force f = 1'b1;")
+                + &at("K + 1", "release f;")
+                + &at("K + 7", "force f = 1'b1;"),
+            "000000000000",
+            70..100,
+        ),
+        (
+            "write_memory",
+            "logic [7:0] mem [0:131071];
+  initial mem[5] = 0;
+  "
+            .to_string()
+                + &ring(5, "mem[5][0]")
+                + &at("K - 1", "mem[5] = 1;"),
+            "00000",
+            40..52,
+        ),
+        (
+            "write_memory_index",
+            "logic [7:0] mem [0:131071]; integer a = 5;
+  initial mem[5] = 0;
+  wire k = mem[a][0];
+  "
+            .to_string()
+                + &ring(5, "k")
+                + &at("K - 1", "mem[5] = 1;"),
+            "00000",
+            40..52,
+        ),
+    ];
+    let mut runs: Vec<(String, String, &str, std::ops::Range<u64>, &[(&str, &str)])> = Vec::new();
+    for (name, body, want, ks) in cases {
+        if name.starts_with("write_memory") {
+            let unpacked = format!("{name}_unpacked");
+            runs.push((
+                unpacked,
+                body.clone(),
+                want,
+                ks.clone(),
+                &[("XEZIM_PACKED_MEM", "0")],
+            ));
+        }
+        runs.push((name.to_string(), body, want, ks, &[]));
+    }
+    for (name, body, want, ks, envs) in runs {
+        let dir = temp_dir(&name);
+        for limit in [8u64, 9] {
+            for k in ks.clone() {
+                std::fs::write(
+                    dir.join("t.sv"),
+                    format!(
+                        r#"
+`timescale 1ns/1ns
+module top;
+  parameter K = {k};
+  logic e = 0;
+  genvar g;
+  for (g = 0; g < K + 9; g = g + 1) begin : x
+    wire s;
+    if (g == 0) assign #(0, 0) s = e;
+    else assign #(0, 0) s = x[g - 1].s;
+  end
+  {body}
+  initial begin
+    #1 e = 1;
+    #1 $display("T %b", o);
+    $finish;
+  end
+endmodule
+"#
+                    ),
+                )
+                .expect("write source");
+                let arg = limit.to_string();
+                let (out, _) = run_in_env(&dir, &name, &["--settle-limit", &arg], envs);
+                assert_eq!(
+                    t_lines(&out),
+                    [format!("T {want}")],
+                    "{name} {limit} K={k}: {out}"
+                );
             }
         }
         let _ = std::fs::remove_dir_all(&dir);

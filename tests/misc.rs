@@ -370,6 +370,8 @@ mod uvm_dir_env;
 mod uvm_dpi_builtins;
 #[path = "misc/value_trace.rs"]
 mod value_trace;
+#[path = "misc/wide_change_masks.rs"]
+mod wide_change_masks;
 // The AOT backend only exists in --features jit builds; without it the
 // binary ignores XEZIM_AOT and the coverage assertion can never hold.
 #[path = "misc/aligned_lane_coalescing.rs"]

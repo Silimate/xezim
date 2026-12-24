@@ -2355,7 +2355,9 @@ impl<'a> BytecodeCompiler<'a> {
                                 // module/block scope): load, ±1, store.
                                 // Previously bailed the whole loop to the AST
                                 // path ("For_step_other") — ~30µs per edge.
-                                if let Some(id) = self.lookup_signal_id(h).filter(|_| {
+                                // §8.10: a class property of a signal's name
+                                // is not that signal.
+                                if let Some(id) = self.expr_to_signal_id(operand).filter(|_| {
                                     self.for_body_is_simple_with(body, false, !self.method_mode)
                                 }) {
                                     let w =

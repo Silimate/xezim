@@ -10,6 +10,10 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* A `for` loop in a class method whose counter is a class property
+  (`for (i = 0; i < n; i++)`) steps the property when the module has a
+  variable of the same name (§8.10, §12.7.1). Once compiled, the loop
+  stepped the module's variable and never ended.
 * A continuous assignment of a select of a concatenation whose index is x
   or z (`{a, b}[1'bx]`) reads x (§11.5.1). Compiled code read bit 0.
 * Sized and based literals work as the bounds of a part-select of a formal or

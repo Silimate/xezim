@@ -548,6 +548,33 @@ $ jq -r '.assertion_instances | group_by(.instance)[]
 tb 3/3
 ```
 
+### UCIS 1.0 XML export
+
+Set the results path's extension to `.xml` or `.ucis` (case-insensitive) to
+write the Accellera UCIS 1.0 XML Interchange Format instead of native JSON:
+
+```bash
+XEZIM_COV_DB=cov.xml xezim --code-coverage=all design.sv
+# The library path setter accepts the same extensions.
+```
+
+The document uses the standard `UCIS` namespace and contains `sourceFiles`,
+one `historyNodes` test record, and one `instanceCoverages` record per code
+coverage scope or assertion. Statement, branch, condition, expression, FSM
+state/transition and assertion counts map to their corresponding UCIS nodes.
+XML text and attributes are escaped, and source references use the same file
+and line locations as the native results. Each term of a condition or expression
+is a `subExpr` with a bin for each of its rows, and a statement or arm that the
+JSON marks `excluded` is an excluded bin. A scope is located at its first counted
+line.
+
+This is an export of the current run, not a UCISDB implementation. Toggle and
+covergroup XML export are not yet available: their native records currently
+lack source or bin-definition metadata needed for faithful UCIS objects. Those
+counts remain available in JSON, as do `assertion_instances` and the `outputs` of
+bimodal items. The UCIS C API, reading/merging UCIS
+databases, and text/HTML reports are also unsupported.
+
 ### The summary lines
 
 `--verbose` (or `XEZIM_VERBOSE=1`) adds `[COV]` lines at the end of the run, on
@@ -1364,8 +1391,8 @@ The results file gains a `code_coverage` member:
 | `scopes[].fsms[]` | Every FSM (see [FSMs](#fsms)): `variable` (the state variable's name within the scope, `gen[0].state` in a generate block), `next` (the next-state variable, or `null` for a one-process FSM), `file` and `line` of the state process, `reset` (the states it is reset to), `states[]` (`name`, `value`, `line`, `count`) in value order, `transitions[]` (`from`, `to`, `line`, `count`) by source state and then target, `unreachable` (state names) and `illegal` |
 | `code_coverage.design_units[]` | One entry per module, interface or package: `design_unit`, `instances`, the totals, and `statements`, `branches`, `toggles`, `conditions`, `expressions` and `fsms` with the counts of all its instances added up (FSMs of different parameterizations stay apart). A statement, arm, bin, row, state or transition is covered when any instance covered it. A statement or arm is excluded only when every instance excludes it; otherwise its count adds up only the instances that count it (the arm a constant decision takes runs, but it is no arm in an instance where the decision is made at run time) |
 
-Only the kinds collected appear. Several statements on one line are separate
-entries with the same `line`.
+Only the kinds collected appear. Several statements or branches on one line are
+separate entries with the same `line`, in source order.
 
 With `--verbose`, the end of the run prints the `[COV]` lines of the
 [example](#an-example) as well.
@@ -1490,9 +1517,12 @@ every run of a design. Toggles add up per bit in the same way, from
 
 - Code coverage is statement, branch, condition, expression, toggle and FSM;
   see [Code coverage limits](#code-coverage-limits).
-- Coverage databases in other formats (such as UCIS), text or HTML coverage
-  reports, and merging results across runs (the files can be added up with
-  `jq`: see [Several runs](#several-runs) and
+- UCIS toggle and covergroup export, the UCIS C API, and reading or merging
+  UCIS databases. The XML exporter supports statement, branch, condition,
+  expression, FSM and assertion records; see
+  [UCIS 1.0 XML export](#ucis-10-xml-export).
+- Text or HTML coverage reports, and merging results across runs (the native
+  JSON files can be added up with `jq`: see [Several runs](#several-runs) and
   [Adding runs together](#adding-code-coverage-runs-together)).
 - The coverage system functions `$coverage_control`, `$coverage_get`,
   `$coverage_get_max`, `$coverage_merge`, `$coverage_save`, `$set_coverage_db_name`
@@ -1532,7 +1562,7 @@ it.
 | Flag / variable | Effect |
 |---|---|
 | (none) | Covergroups and assertions are always collected. A run with any of them writes `./xezim_cov.json` |
-| `XEZIM_COV_DB=<path>` | Write the results file to `<path>`; `/dev/null` to skip it |
+| `XEZIM_COV_DB=<path>` | Write native JSON to `<path>`, or UCIS 1.0 XML when the extension is `.xml` / `.ucis`; `/dev/null` to skip it |
 | `--verbose`, `XEZIM_VERBOSE=1` | Print the `[COV]` summary lines on stderr, along with the other engine lines |
 | `+seed=<n>` | Seed the random generator, for reproducible random stimulus and coverage |
 | `--error-exit` | Exit nonzero after any `$error`, including one from an assertion's action block, and after an `illegal_bins` hit |

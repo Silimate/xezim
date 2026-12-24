@@ -797,6 +797,18 @@ impl Simulator {
         None
     }
 
+    /// §8.25, §13.4.1: the width of a function result typed by a type
+    /// parameter bound to `name`: `concrete_type_width`, and one bit for
+    /// `bit`, `logic` and `reg`. A binding with a range is written with it,
+    /// as `logic[7:0]` or, where a bound is not a number, `logic[(W-1):0]`,
+    /// which has no width here, so the result is not clipped.
+    pub(super) fn type_param_result_width(&self, name: &str) -> Option<u32> {
+        if matches!(name, "bit" | "logic" | "reg") {
+            return Some(1);
+        }
+        self.concrete_type_width(name)
+    }
+
     /// §8.25: the width of the type that the active object or specialization
     /// binds to the class type parameter `name`.
     pub(super) fn bound_type_name_width(&self, name: &str) -> Option<u32> {
@@ -4632,14 +4644,27 @@ impl Simulator {
         if let Some(dims) = self.foreach_dims(&name)
             && dims.len() == 1
         {
-            let (lo, hi) = dims[0];
-            if !self.has_dynamic_array(&Self::name_with_index(&name, lo))
+            // §12.7.3 / §7.4.5: `foreach (dd[i, j])` over a DYNAMIC outer
+            // (`int dd[][];`) iterates its LIVE root size, not a range
+            // derived from the fixed 64-slot backing buffer (which can be
+            // empty or wrong); a FIXED outer (`int a[3][$]`) iterates its
+            // declared `[lo..hi]`, descending when declared so. Either way
+            // every row is itself a collection (§7.8.6), so the loop body
+            // must run once per `dd[i]` with that row's own length.
+            let rows: Vec<i64> = if self.has_dynamic_array(&name) {
+                (0..self.get_queue_size(&name) as i64).collect()
+            } else {
+                let (lo, hi) = dims[0];
+                let mut rows: Vec<i64> = (lo..=hi).collect();
+                if self.module.descending_arrays.contains(&name) {
+                    rows.reverse();
+                }
+                rows
+            };
+            if rows.is_empty()
+                || !self.has_dynamic_array(&Self::name_with_index(&name, rows[0]))
             {
                 return None;
-            }
-            let mut rows: Vec<i64> = (lo..=hi).collect();
-            if self.module.descending_arrays.contains(&name) {
-                rows.reverse();
             }
             return Some((name, rows));
         }

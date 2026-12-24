@@ -91,6 +91,8 @@ mod command_file_runtime_argv;
 mod clocked_loop_case_nest_compiled;
 #[path = "misc/code_coverage.rs"]
 mod code_coverage;
+#[path = "misc/ucis_export.rs"]
+mod ucis_export;
 #[path = "misc/comb_regvar_loop_fallback.rs"]
 mod comb_regvar_loop_fallback;
 #[path = "misc/compiled_delayed_nba.rs"]
@@ -330,6 +332,8 @@ mod runtime_error_exit_status;
 mod select_depth;
 #[path = "misc/select_semantics_11_5_1.rs"]
 mod select_semantics_11_5_1;
+#[path = "misc/sens_check_reruns.rs"]
+mod sens_check_reruns;
 #[path = "misc/shadow_name_matrix.rs"]
 mod shadow_name_matrix;
 #[path = "misc/simulation_version_banner.rs"]
@@ -368,6 +372,8 @@ mod uvm_dir_env;
 mod uvm_dpi_builtins;
 #[path = "misc/value_trace.rs"]
 mod value_trace;
+#[path = "misc/wide_change_masks.rs"]
+mod wide_change_masks;
 // The AOT backend only exists in --features jit builds; without it the
 // binary ignores XEZIM_AOT and the coverage assertion can never hold.
 #[path = "misc/aligned_lane_coalescing.rs"]
@@ -824,6 +830,8 @@ mod relax_wildcard_import_conflict;
 mod release_lock;
 #[path = "misc/lifetime_virtual_interface.rs"]
 mod lifetime_virtual_interface;
+#[path = "misc/loop_const_range_store_compiled.rs"]
+mod loop_const_range_store_compiled;
 
 #[path = "misc/non_ascii_source.rs"]
 mod non_ascii_source;

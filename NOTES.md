@@ -203,6 +203,22 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+- An SDF `IOPATH` to an `output reg` written by a procedure sets the delay of
+  the output. It was counted as annotated and the output kept its specify
+  delay (§32.4.1).
+- A `for` loop in a class method whose counter is a class property
+  (`for (i = 0; i < n; i++)`) steps the property when the module has a
+  variable of the same name. Once compiled, the loop stepped the module's
+  variable and never ended (§8.10, §12.7.1).
+- A class function whose return type is a type parameter (`function T get();`)
+  returns the type bound to `T` (§8.25, §13.4.1). A value wider than 32 bits
+  was cut once the method was compiled, after 32 calls, and in every mode when
+  the body assigned to the function's name or returned a sum that needed the
+  wider type. `uvm_config_db#(T)::get`, `uvm_pool` and `uvm_queue` return such
+  values. The function's name also has the bound type inside the body:
+  `get = v;` with a real `T` rounded, `make = new(i);` left the handle null,
+  and with a struct `T` the members went to module variables of the same names
+  (§6.12.1, §7.2, §8.7).
 - `C::MEMBER` names a member of an enum written in a `parameter` or
   `localparam` of class `C`. It was rejected as not a member of the class
   (§6.19, §8.23).
@@ -243,6 +259,36 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 - A known 1 in the condition of `?:` selects the first arm when other bits
   of the condition are x or z. Compiled continuous assignments and clocked
   blocks merged the two arms (§11.4.11).
+- Parse and evaluate IEEE 1800-2023 §12.6.2/.3 `cond_predicate` chains —
+  pattern `matches` clauses and `&&&`-joined sequential-conjunction predicates —
+  in both `if` conditions and conditional `?:` predicates. Each successful clause
+  makes its `.name` pattern bindings visible to the remaining clauses and to the
+  then-branch / `?:` consequent (never into else), with short-circuiting on a
+  definite false clause and an ambiguous-X Boolean filter still exposing its
+  bindings. `a && &b` (whitespace-separated) is still parsed as logical-AND plus
+  an unary reduction, not as a `&&&` predicate.
+- Reject illegal IEEE 1800-2023 §12.8 jump statements: `break`/`continue`
+  outside a loop and inside a fork-join controlling an enclosing loop, and
+  `return` outside a task/function or inside a fork-join (matching
+  reference-simulator diagnostics); `randsequence`'s lowered `break` is exempt
+  and loops nested in a fork still accept their own break/continue.
+- Report IEEE 1800-2023 §12.4.2/.2.1 unique/unique0/priority-`if` violations
+  (overlapping conditions, and no-true-with-no-trailing-else) and fix the
+  §12.5.3 `priority case` false positive (overlapping case items are allowed;
+  only unique/unique0 flag multiple matches). The diagnostic pre-pass runs on
+  the interpreted path; a compiled method still compiles a qualified `if`/`case`
+  as an ordinary one (never AST-fallback the whole method), so the hot RISC-V
+  `unique casez` decoder keeps `fallbacks == 0`. Per §12.4.2.1/§12.5.3.1 the
+  reports are now deferred to the Observed region: they are queued per-process at
+  execution time and mature only once the Active region set settles, unless a
+  flush point (a process resume after an `@event`/`wait`, or an
+  `always_comb`/`always_latch` dependent-signal re-execution) clears the queue
+  first — making the checks immune to zero-delay glitches such as the transient
+  `a`/`not_a` overlap in the LRM example.
+- Admit the members of an anonymous enum used as a class parameter or
+  `localparam` type (`parameter enum {PA, PB} P = PA`) as class-scope constants so `Cls::PA`
+  and a bare `PA` in a method resolve instead of being rejected as "not a member
+  of the class" (§6.19, §8.25).
 - Preserve signed expression widths and merge unknown conditional outcomes
   using the declared operand type, including strings and class handles
   (§11.4.11, §11.6, §11.8).
@@ -338,6 +384,14 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 - Forget a collected object's packed property shapes when a sweep frees its
   handle. An object that took the handle could read its packed properties
   with the old object's dimensions or signedness (§7.4.1, §8.4).
+- Run an interpreted `forever` to its natural end instead of stopping it
+  after a hard-coded 100,000 passes: a `forever` that counts past 100,000
+  to a real control `break` used to cut short (or, with a leaked `break`
+  flag, run nothing after the loop). It now shares the opt-in
+  `XEZIM_LOOP_LIMIT=<n>` guard with `for`/`while`/`do-while`: a loop still
+  running after `n` passes ends the simulation with an error naming it,
+  and an explicit `XEZIM_LOOP_LIMIT=0` (like an unset value) disables the
+  guard (§12.7).
 - Preserve equal strings and handles in unknown conditionals while evaluating
   both arms. Accept wide positive streaming slice sizes and reject tagged
   union parameter initializers in child instances (§6.20, §11.4.11, §11.4.14).
@@ -354,6 +408,10 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   `cbReadWriteSynch` (cocotb's default writes). Such a write was taken for
   the block's own write, so `always_ff @(posedge clk or negedge rst_n)`
   driven over VPI stayed X (§9.4.2, §38.34, #2265; regression in 0.11.8).
+- Wake an `always @(*)` block when a VPI write reaches it through a
+  continuous assignment. The assignment's write was taken for the block's
+  own if that block had run last, so logic behind an `assign` ignored a
+  cocotb write (§9.4.2, §10.3; regression in 0.11.8).
 - Honor `showcancelled`, `noshowcancelled`, `pulsestyle_onevent` and
   `pulsestyle_ondetect`: a pulse whose trailing edge would reach a path
   output before its leading edge shows as x. They were ignored (§30.7.4).
@@ -488,6 +546,20 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Performance**
 
+- Find the checks an SDF `TIMINGCHECK` entry names by instance and by cell
+  type. Every entry scanned every timing check of the design, so annotation
+  time grew with the square of a gate-level design's size (§32.4.2).
+- Compile a `for` loop of more than 64 iterations whose body stores to a
+  constant part-select of a signal (`out[W-1:0] = arr[j];`, §11.5.1,
+  §12.7.1). Every iteration ran on the interpreter. A read mux over a
+  256-entry packed array took about 1.1 ms per evaluation and now takes under
+  20 µs.
+- A write of a signal wider than 64 bits wakes only the combinational readers
+  of the parts that changed (§4.5, §9.2.2.2). Whole-signal stores, copies,
+  two-word windows, fills and the four-state VM's stores reported every part
+  they covered, so a reader of one field of a wide record or struct ran again
+  whenever any other field moved. `XEZIM_SENS_CHECK=1` runs every skipped
+  reader again after each settle and stops the run at a stale value.
 - Compile calls of functions that select a formal, local or result declared
   with an ascending range or one that does not end at 0 (`input [0:7] a;`).
   Each select is mapped to its bit position when the call is inlined

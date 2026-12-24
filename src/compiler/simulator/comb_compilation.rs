@@ -4440,6 +4440,12 @@ impl Simulator {
                     // whole block. Simple parts still benefit from bytecode
                     // signal-ID pre-resolution.
                     compiler.set_ast_fallback(true);
+                    // A qualified case/if in an always_comb-family body must
+                    // fire its §12.4.2/.5.3 violation report, which only the
+                    // AST interpreter emits — so it bails to a per-statement
+                    // StmtFallback here (safe: comb fallbacks do not count
+                    // against the edge path's `fallbacks=` shape guard).
+                    compiler.set_comb_block(true);
                     if compiler.compile_stmt(&ab.stmt) {
                         CombItem::CompiledAlwaysBlock {
                             compiled: compiler.finish(),
@@ -4946,6 +4952,8 @@ impl Simulator {
                                 | I::QueuePop(..)
                                 | I::StoreDynElem(..)
                                 | I::AssertImm(..)
+                                | I::QualViolation(..)
+                                | I::QualCheck(..)
                         )
                 }) {
                     continue;
@@ -6718,6 +6726,8 @@ impl Simulator {
                         RIns::StmtFallback(..)
                             | RIns::CovHit(..)
                             | RIns::AssertImm(..)
+                            | RIns::QualViolation(..)
+                            | RIns::QualCheck(..)
                             | RIns::EvalExprFallback(..)
                             | RIns::TimeRead(..)
                             | RIns::RealMath(..)

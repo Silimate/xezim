@@ -173,6 +173,12 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Performance**
 
+* A `for` loop with more trips than the unroller takes (over 64) compiles
+  when its body stores to a constant part-select of a signal
+  (`out[W-1:0] = arr[j];`, §11.5.1, §12.7.1). Such a store kept the loop
+  off the compiled path, so every iteration ran on the interpreter: a read
+  mux over a 256-entry packed array took about 1.1 ms per evaluation and now
+  takes under 20 µs.
 * A continuous assignment that reads a constant bit or part of an input
   port connected to a concatenation (`i_clk` of a port wired to
   `i_clkph[j]`, with `i_clkph` connected to `{p15, ..., p0}`) reads only the

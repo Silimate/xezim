@@ -188,6 +188,13 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   names and operators (§9.4.2, §11.4.12.1). It was examined at every
   scheduling pass.
 
+**Coverage**
+
+* The UCIS XML export (`XEZIM_COV_DB=cov.xml`) reads the fork's results layout:
+  each term of a condition or expression has a bin for each of its rows, a
+  statement or arm that constant conditions rule out is an excluded bin, and
+  statements and branches that share a line stay apart.
+
 **Maintenance**
 
 * Binary releases for x86_64 Linux: a `vVERSION` tag builds xezim in a pinned

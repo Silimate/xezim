@@ -142,8 +142,8 @@ mod escaped_identifier_matches_nonescaped;
 mod event_argument;
 #[path = "misc/flop_rearm.rs"]
 mod flop_rearm;
-#[path = "misc/loop_runs_past_ten_million.rs"]
-mod loop_runs_past_ten_million;
+#[path = "misc/interpreter_loop_limits.rs"]
+mod interpreter_loop_limits;
 #[path = "misc/for_loop_var_declaration.rs"]
 mod for_loop_var_declaration;
 #[path = "misc/force_assign_override_restore.rs"]
@@ -830,3 +830,6 @@ mod non_ascii_source;
 
 #[path = "misc/unrolled_loop_after_jump.rs"]
 mod unrolled_loop_after_jump;
+
+#[path = "misc/scope_and_array_regressions.rs"]
+mod scope_and_array_regressions;

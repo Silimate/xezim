@@ -2038,6 +2038,9 @@ impl<'a> BytecodeCompiler<'a> {
         if !self.local_packed_types.is_empty() {
             self.local_packed_types.remove(&r);
         }
+        if !self.local_array_types.is_empty() {
+            self.local_array_types.remove(&r);
+        }
         if !self.method_shadowing_regs.is_empty() {
             self.method_shadowing_regs.remove(&r);
         }

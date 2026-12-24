@@ -1571,8 +1571,15 @@ impl Simulator {
             .map(|i| i.class_name.to_string());
         while let Some(cn) = cur {
             if let Some(cd) = self.module.classes.get(&cn) {
+                let hidden = if self.shadowed_prop_mask != 0 {
+                    self.props_declared_below(handle, &cn)
+                } else {
+                    HashSet::default()
+                };
                 for p in &cd.random_properties {
-                    out.insert(p.clone());
+                    if Self::rand_decl_live(cd, p, &hidden) {
+                        out.insert(p.clone());
+                    }
                 }
                 cur = cd.extends.clone();
             } else {
@@ -4552,6 +4559,9 @@ impl Simulator {
     pub(super) fn vpi_arg_handle(&mut self, e: &Expression) -> VpiHandle {
         if let ExprKind::Ident(h) = &e.kind {
             let name = self.resolve_hier_name(h);
+            if let Some(array) = vpi_model::fixed_array_handle(self, &name) {
+                return array;
+            }
             if let Some(&id) = self.signal_name_to_id.get(name.as_ref()) {
                 let ty = vpi_type_of(self, &name, id);
                 let leaf = name.rsplit('.').next().unwrap_or(&name).to_string();

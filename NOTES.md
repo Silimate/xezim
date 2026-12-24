@@ -48,8 +48,9 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   stopped loop's nets runs their own zero-delay drivers again, after a
   restore from a checkpoint too (§4.4.2.2).
 * A delayed continuous assignment to a 2-state target, element or member
-  drops the x and z bits of its value, as the undelayed one does (§6.11.2,
-  §10.3.3). It used to keep them.
+  drops the x and z bits of its value, as the undelayed one does, also
+  beside a select of the target with an update pending at another time
+  (§6.11.2, §10.3.3). It used to keep them.
 * While bits of a net are forced, the updates of its delayed continuous
   assignments still reach the other bits (§10.6.2, §10.3.3). They were
   dropped until the release.

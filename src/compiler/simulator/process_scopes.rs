@@ -6651,6 +6651,10 @@ impl Simulator {
     /// delays (a bit falling beside a bit rising). An update due at another
     /// time than the net's pending one joins it as a second update instead
     /// of moving it (`schedule_delayed_slice_chain`).
+    ///
+    /// §6.11.2: the bits of a 2-state target take 0 for x and z here, as
+    /// `schedule_delayed_transition` does for a whole value, so every update
+    /// pending for it holds what it commits, whichever way the slice came.
     pub(super) fn schedule_delayed_slice(
         &mut self,
         id: usize,
@@ -6660,6 +6664,14 @@ impl Simulator {
         delay: u64,
         hdl: bool,
     ) {
+        let two_state;
+        let sel_val = if self.signal_two_state.get(id).copied().unwrap_or(false) && sel_val.has_xz()
+        {
+            two_state = sel_val.to_two_state();
+            &two_state
+        } else {
+            sel_val
+        };
         let target = self.time + delay;
         let first = self.delayed_updates.first_of(id);
         let more = self.delayed_slice_chains && self.delayed_updates.count_of(id) > 1;

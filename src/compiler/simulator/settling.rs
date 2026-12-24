@@ -103,6 +103,10 @@ impl Simulator {
                 }
             }
         }
+        // The late rounds note what changed from outside a loop.
+        if !self.late_seen.is_empty() && !self.settling {
+            self.note_late_inputs();
+        }
         // §29: sequential UDPs mutate per-instance state during evaluation,
         // which the parallel/BSP isolated eval (`&self`, view-based) cannot do.
         // Force the serial fixpoint path whenever the design contains any UDP.

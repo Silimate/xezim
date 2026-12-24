@@ -6057,6 +6057,8 @@ impl Simulator {
                 self.late_frozen.clear();
                 self.late_loop.clear();
                 self.late_feeders.clear();
+                self.late_feeder_vals.clear();
+                self.late_inputs.clear();
                 self.late_count_round = self.late_round_no;
             }
         }
@@ -6190,6 +6192,28 @@ impl Simulator {
         self.late_slot.0 == self.time && self.late_slot.1 >= limit.saturating_mul(LATE_LOOP_ROUNDS)
     }
 
+    /// The signals written since the last settle, a process's write among
+    /// them, that changed since a settle last saw them (`late_inputs`; the
+    /// first time in the slot, any) take the late round's number in
+    /// `late_when`, as a late commit does: a loop they reach does not stop
+    /// while their change may still be running through it
+    /// (`give_up_late_updates`). The round's own commits already have it.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn note_late_inputs(&mut self) {
+        let round = self.late_round_no;
+        for &id in &self.dirty_list {
+            if !self.dirty_signals[id] || self.late_when.get(id).is_none_or(|&w| w == round) {
+                continue;
+            }
+            let now = &self.signal_table[id];
+            if self.late_inputs.get(&id) != Some(now) {
+                self.late_inputs.insert(id, now.clone());
+                self.late_when[id] = round;
+            }
+        }
+    }
+
     /// §4.4.2.2: a settle runs the zero-delay driver of `id`; a stopped net
     /// (`late_dirty`) runs again once it ends (`redrive_reached_late_nets`).
     #[inline]
@@ -6216,9 +6240,11 @@ impl Simulator {
         }
         let cone = self.comb_cone_of(&noted);
         // In a late round, the stopped loops (`late_loop`) still there have
-        // changed only from inside, which does not start them again; any
-        // other change that reaches one starts them over, with a new count.
-        let late = self.late_fanout;
+        // changed only from inside, which does not start them again, unless
+        // a net off them that reaches one has changed since they stopped;
+        // any other change that reaches one starts them over, with a new
+        // count.
+        let late = self.late_fanout && !self.late_feeder_moved();
         let nets: Vec<usize> = self
             .late_dirty
             .iter()
@@ -6240,6 +6266,16 @@ impl Simulator {
             self.late_seen.remove(&n);
         }
         self.late_feeders.clear();
+        self.late_feeder_vals.clear();
+    }
+
+    /// Whether a net off the stopped loops that reaches one has changed
+    /// since it stopped, however it changed (a process's write, a force, a
+    /// release, a write through an export).
+    fn late_feeder_moved(&self) -> bool {
+        self.late_feeder_vals
+            .iter()
+            .any(|(f, v)| self.signal_table.get(*f).is_some_and(|now| now != v))
     }
 
     /// The signals off cycle `members` that reach it through comb drivers.
@@ -6368,6 +6404,11 @@ impl Simulator {
     /// a cycle, and wait in `late_stale` for the slot's end.
     #[cold]
     fn give_up_late_updates(&mut self, limit: u64) {
+        // A net off the stopped loops that changed since they stopped
+        // without a late commit (`fed` takes those) starts them over too.
+        if !self.late_loop.is_empty() && self.late_feeder_moved() {
+            self.restart_late_loops();
+        }
         let mut churn = std::mem::take(&mut self.late_churn);
         let written = std::mem::take(&mut self.late_written);
         let reached = if written.is_empty() {
@@ -6412,17 +6453,25 @@ impl Simulator {
                 let new = !cycles[c].iter().all(|n| self.late_loop.contains(n));
                 if new {
                     let feeders = self.comb_feeders_of(&cycles[c]);
-                    // A change from outside it in the rounds it takes to go
-                    // round the cycle may still be running through it.
-                    let window = self
-                        .late_round_no
-                        .saturating_sub(cycles[c].len() as u64 + 1);
-                    let since = window.max(self.late_count_round);
+                    // A change from outside it, a process's write among them,
+                    // in the rounds it takes to go round the cycle, one for
+                    // each bit, may still be running through it.
+                    let bits: u64 = cycles[c]
+                        .iter()
+                        .map(|&n| u64::from(self.signal_widths[n]))
+                        .sum();
+                    let since =
+                        (self.late_round_no.saturating_sub(bits + 1)).max(self.late_count_round);
                     if feeders
                         .iter()
                         .any(|&f| self.late_when.get(f).is_some_and(|&w| w > since))
                     {
                         continue;
+                    }
+                    for &f in &feeders {
+                        if let Some(v) = self.signal_table.get(f) {
+                            self.late_feeder_vals.push((f, v.clone()));
+                        }
                     }
                     self.late_feeders.extend(feeders);
                 }

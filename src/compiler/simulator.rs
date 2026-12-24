@@ -1906,10 +1906,16 @@ pub struct Simulator {
     /// nets off each that reach it (`redrive_reached_late_nets`).
     late_loop: HashSet<usize>,
     late_feeders: HashSet<usize>,
-    /// For each net, the number of the late round that last committed it;
-    /// the late rounds so far, and their number when the count restarted
-    /// (`give_up_late_updates`).
+    /// The value of each of `late_feeders` when its loop stopped.
+    late_feeder_vals: Vec<(usize, Value)>,
+    /// For each net, the number of the late round that last committed it
+    /// or, written another way, in which a settle saw it change
+    /// (`note_late_inputs`); the late rounds so far, and their number when
+    /// the count restarted (`give_up_late_updates`).
     late_when: Vec<u64>,
+    /// The value each signal written in the slot's late rounds had when a
+    /// settle last saw it (`note_late_inputs`).
+    late_inputs: HashMap<usize, Value>,
     late_round_no: u64,
     late_count_round: u64,
     /// The time slot of the late rounds, and how many of them committed an

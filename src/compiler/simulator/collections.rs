@@ -266,11 +266,11 @@ impl Simulator {
             return false;
         };
         let bound = match name.split_once("::") {
-            Some((class, _)) => class.split_once('#').and_then(|(base, sig)| {
+            Some((class, _)) if !name.starts_with(|c: char| c.is_ascii_digit()) => class.split_once('#').and_then(|(base, sig)| {
                 let spec = Some((base.to_string(), sig.to_string()));
                 self.resolve_type_param_with(&tn.name.name, &spec)
             }),
-            None => name.split_once('#').and_then(|(h, member)| {
+            _ => name.split_once('#').and_then(|(h, member)| {
                 self.class_prop_type_name(h.parse().ok()?, member.split('[').next()?)
             }),
         };
@@ -585,16 +585,10 @@ impl Simulator {
         fitted
     }
 
-    /// §6.12.2: a REAL stored into an element of the nested collection whose
-    /// chain of selects `expr` roots at a plain name (`m[k1][k2]`, `a[i][k]`,
-    /// `q[i][k]`), rounded to the element type's width and stamped with its
-    /// signedness. `None` for an integral value, a real element type, or a
-    /// root whose element type is unknown (the caller stores `val` as is).
-    /// Only a real value pays the lookups.
-    pub(super) fn fit_real_nested_elem(&self, expr: &Expression, val: &Value) -> Option<Value> {
-        if !val.is_real {
-            return None;
-        }
+    /// §6.12.2, §7.4.5. The root declares the element type of a
+    /// nested collection. Its dynamically created rows need not have
+    /// separate type metadata.
+    pub(super) fn fit_nested_elem(&self, expr: &Expression, val: &Value) -> Option<Value> {
         let mut cur = expr;
         while let ExprKind::Index { expr: inner, .. } = &cur.kind {
             cur = inner;
@@ -621,9 +615,9 @@ impl Simulator {
                     Some(&self.module.typedefs),
                 )
             });
-        let mut v = Self::real_to_int(val.to_f64(), w.max(1));
-        v.is_signed = super::elaborate::is_type_signed_resolved(dt, &self.module.typedef_types);
-        Some(v)
+        let signed = super::elaborate::is_type_signed_resolved(dt, &self.module.typedef_types);
+        let two_state = super::elaborate::is_type_two_state_resolved(dt, &self.module.typedef_types);
+        Some(Self::fit_queue_elem_to(Some((w.max(1), signed, two_state)), val.clone()))
     }
 
     /// The context width of a value stored into an element of associative
@@ -1154,6 +1148,9 @@ impl Simulator {
                             if cd.assoc_properties.contains_key(member) {
                                 return true;
                             }
+                            if Self::class_declares_member(cd, member) {
+                                break;
+                            }
                             cur = cd.extends.as_deref();
                         } else {
                             break;
@@ -1288,6 +1285,7 @@ impl Simulator {
         // A class static (`C::m`, `C#spec::m`) or a package item (`p::m`,
         // recorded under its bare name).
         if bytes.contains(&b':')
+            && !bytes[0].is_ascii_digit()
             && let Some((owner, member)) = root.rsplit_once("::")
         {
             let class = owner.split('#').next().unwrap_or(owner);
@@ -1522,6 +1520,9 @@ impl Simulator {
         for _ in 0..64 {
             if let Some(shape) = cd.prop_coll_shapes.get(member) {
                 return Some(shape);
+            }
+            if Self::class_declares_member(cd, member) {
+                return None;
             }
             cd = self.module.classes.get(cd.extends.as_deref()?)?;
         }
@@ -2906,6 +2907,9 @@ impl Simulator {
                 }
                 return false;
             }
+            if Self::class_declares_member(cd, member) {
+                return false;
+            }
             cur = cd.extends.as_deref();
         }
         false
@@ -3114,6 +3118,9 @@ impl Simulator {
                         )
                     }));
                 }
+                if Self::class_declares_member(cd, member) {
+                    return Some(false);
+                }
                 cur = cd.extends.as_deref();
             }
             Some(false)
@@ -3242,6 +3249,9 @@ impl Simulator {
                             return None;
                         }
                         return Some(iw);
+                    }
+                    if Self::class_declares_member(cd, member) {
+                        return None;
                     }
                     cur = cd.extends.clone();
                 } else {
@@ -4651,6 +4661,9 @@ impl Simulator {
                     let (lo, hi) = self.inst_fixed_bounds(cd, h, member, (lo, hi));
                     return Some((hi - lo + 1) as u64);
                 }
+                if Self::class_declares_member(cd, member) {
+                    return None;
+                }
                 cur = cd.extends.clone();
             } else {
                 break;
@@ -4685,6 +4698,9 @@ impl Simulator {
                                 if let Some(&(lo, hi, _)) = cd.array_properties.get(member) {
                                     let (lo, hi) = self.inst_fixed_bounds(cd, h, member, (lo, hi));
                                     return Some((scoped.clone(), lo, hi));
+                                }
+                                if Self::class_declares_member(cd, member) {
+                                    break;
                                 }
                                 cur = cd.extends.clone();
                             } else {
@@ -7141,6 +7157,7 @@ impl Simulator {
                         let mut con = ClassConstraint::clone(con);
                         // §18.5.3: `default :/ w` items as explicit ranges.
                         self.expand_dist_defaults(handle, &mut con.items);
+                        self.scope_constraint_items(handle, &cn, &mut con.items);
                         out.push(con);
                     }
                 }

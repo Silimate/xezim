@@ -327,6 +327,8 @@ impl Simulator {
             }
         }
         let mut seen_props: HashSet<String> = HashSet::default();
+        // §8.14: the names the more derived classes declare.
+        let mut hidden: HashSet<&str> = HashSet::default();
         for cd in &classes {
             // §8.12 item 2: "The object handle of an embedded covergroup shall
             // be set to null in the new object."
@@ -352,6 +354,9 @@ impl Simulator {
                 }
             }
             for (prop, &(w, max)) in &cd.queue_properties {
+                if !Self::coll_decl_live(&cd.name, prop, &hidden) {
+                    continue;
+                }
                 if self
                     .heap
                     .get(new_handle)
@@ -479,6 +484,9 @@ impl Simulator {
                 }
             }
             for (prop, &is_str) in &cd.assoc_properties {
+                if !Self::coll_decl_live(&cd.name, prop, &hidden) {
+                    continue;
+                }
                 let root = prop.split('[').next().unwrap_or(prop);
                 let extra_kind = self
                     .heap
@@ -585,6 +593,9 @@ impl Simulator {
                 .keys()
                 .chain(cd.array_nd_properties.keys())
             {
+                if !Self::coll_decl_live(&cd.name, prop, &hidden) {
+                    continue;
+                }
                 if self
                     .heap
                     .get(new_handle)
@@ -630,6 +641,7 @@ impl Simulator {
                     self.sig_insert(nk, v);
                 }
             }
+            hidden.extend(cd.properties.keys().map(String::as_str));
         }
         // §8.12: an object's contents include its `rand_mode` and
         // `constraint_mode` state (§18.6). `rand_mode(0)`/`constraint_mode(0)`
@@ -4030,7 +4042,7 @@ impl Simulator {
         use crate::ast::types::{DataType, UnpackedDimension as UD};
         // Only a bare (path-free) simple property name; `[`, `.` and `::` names
         // are nested / M3 / multi-dim and stay global.
-        if prop.bytes().any(|b| matches!(b, b'[' | b'.' | b':')) {
+        if prop.bytes().any(|b| matches!(b, b'[' | b'.')) {
             return None;
         }
         // Leave associative, dynamic-of-assoc and multi-dim-shape collections
@@ -4157,7 +4169,7 @@ impl Simulator {
     ) -> Option<Vec<(bool, Option<(u32, bool)>, bool)>> {
         // Only a bare (path-free) simple property name; `[`, `.` and `::` names
         // are nested / M3-discarded struct paths.
-        if prop.bytes().any(|b| matches!(b, b'[' | b'.' | b':')) {
+        if prop.bytes().any(|b| matches!(b, b'[' | b'.')) {
             return None;
         }
         let tail = cdef.dynamic_assoc_properties.get(prop)?;
@@ -4384,7 +4396,7 @@ impl Simulator {
         prop: &str,
     ) -> bool {
         use crate::ast::types::{DataType, SimpleType};
-        if prop.bytes().any(|b| matches!(b, b'[' | b'.' | b':')) {
+        if prop.bytes().any(|b| matches!(b, b'[' | b'.')) {
             return false;
         }
         if cdef.array_of_coll_properties.contains_key(prop)
@@ -4450,7 +4462,7 @@ impl Simulator {
         ci: usize,
     ) -> Option<(Vec<(i64, i64)>, Vec<super::class_state::ExtraTailLevel>)> {
         use super::elaborate::Dim;
-        if prop.bytes().any(|b| matches!(b, b'[' | b'.' | b':')) {
+        if prop.bytes().any(|b| matches!(b, b'[' | b'.')) {
             return None;
         }
         let (outer_shape, _, coll_kind) = cdef.array_of_coll_properties.get(prop)?;
@@ -4501,7 +4513,7 @@ impl Simulator {
     )> {
         use crate::ast::types::DataType;
         use super::elaborate::{Dim, KeyKind};
-        if prop.bytes().any(|b| matches!(b, b'[' | b'.' | b':'))
+        if prop.bytes().any(|b| matches!(b, b'[' | b'.'))
             || cdef.dynamic_assoc_properties.contains_key(prop)
         {
             return None;
@@ -5022,7 +5034,7 @@ impl Simulator {
         } else {
             let mut names: HashMap<&str, &str> = HashMap::default();
             for cdef in classes_to_init {
-                for name in cdef.properties.keys() {
+                for name in cdef.properties.keys().filter(|n| !n.contains("::")) {
                     names.entry(name.as_str()).or_insert(cdef.name.as_str());
                 }
             }
@@ -5066,12 +5078,14 @@ impl Simulator {
                 }
             } else {
                 for (prop_name, prop_sig) in cdef.properties.iter() {
+                    if prop_name.contains("::") {
+                        continue;
+                    }
                     if cdef.static_properties.contains(prop_name)
                         || cdef.assoc_properties.contains_key(prop_name)
                     {
                         // §8.14: see `inst_template`.
-                        if cdef.static_properties.contains(prop_name)
-                            && leaf_declarer
+                        if leaf_declarer
                                 .get(prop_name.as_str())
                                 .is_some_and(|l| *l != cdef.name.as_str())
                             && !self.shadowed_prop_names.contains(prop_name.as_str())
@@ -5269,7 +5283,7 @@ impl Simulator {
             // element rows materialize lazily in `extra` on first write so zero
             // owned `{h}#...` keys land in `ClassMetadataKeys`.
             for (prop, &(_, arr_w, _)) in &cdef.array_of_coll_properties {
-                if hidden_collections.contains(prop.as_str()) {
+                if !Self::coll_decl_live(&cdef.name, prop, &hidden_collections) {
                     continue;
                 }
                 let Some((mut fixed_dims, tail_levels)) = self.class_prop_fixed_of_coll_parent(
@@ -5318,8 +5332,7 @@ impl Simulator {
             }
             for (prop, &is_str) in &cdef.assoc_properties {
                 let root = prop.split('[').next().unwrap_or(prop);
-                if hidden_collections.contains(prop.as_str())
-                    || hidden_collections.contains(root)
+                if !Self::coll_decl_live(&cdef.name, prop, &hidden_collections)
                     || instance.extra_coll(root).is_some_and(|ec| {
                         matches!(ec.kind, Some(super::class_state::StructCollKind::Fixed))
                     })
@@ -5391,8 +5404,7 @@ impl Simulator {
             // specialization, not the default `assoc_index_props` holds.
             for (prop, kdt) in &cdef.assoc_key_decl_types {
                 let root = prop.split('[').next().unwrap_or(prop);
-                if hidden_collections.contains(prop.as_str())
-                    || hidden_collections.contains(root)
+                if !Self::coll_decl_live(&cdef.name, prop, &hidden_collections)
                     || instance.extra_coll(root).is_some_and(|ec| {
                         matches!(ec.kind, Some(super::class_state::StructCollKind::Fixed))
                     })
@@ -5421,8 +5433,7 @@ impl Simulator {
             // to independent storage with size starting at 0.
             for (prop, &(width, max)) in &cdef.queue_properties {
                 let root = prop.split('[').next().unwrap_or(prop);
-                if hidden_collections.contains(prop.as_str())
-                    || hidden_collections.contains(root)
+                if !Self::coll_decl_live(&cdef.name, prop, &hidden_collections)
                     || instance.extra_coll(root).is_some_and(|ec| {
                         matches!(ec.kind, Some(super::class_state::StructCollKind::Fixed))
                     })
@@ -5608,7 +5619,7 @@ impl Simulator {
             // the instance-scoped name as a real fixed array and default every
             // element to 0 so index reads / foreach see a populated range.
             for (prop, &(lo, hi, width)) in &cdef.array_properties {
-                if hidden_collections.contains(prop.as_str())
+                if !Self::coll_decl_live(&cdef.name, prop, &hidden_collections)
                     || instance.extra_coll(prop).is_some_and(|ec| {
                         matches!(ec.kind, Some(super::class_state::StructCollKind::Fixed))
                     })
@@ -5695,7 +5706,7 @@ impl Simulator {
             // foreach resolve, and default every element to 0 (a class-handle
             // element's default is null). Oversized shapes stay lazy.
             for (prop, (shape, width)) in &cdef.array_nd_properties {
-                if hidden_collections.contains(prop.as_str())
+                if !Self::coll_decl_live(&cdef.name, prop, &hidden_collections)
                     || instance.extra_coll(prop).is_some_and(|ec| {
                         matches!(ec.kind, Some(super::class_state::StructCollKind::Fixed))
                     })

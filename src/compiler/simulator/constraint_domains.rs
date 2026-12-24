@@ -2770,6 +2770,9 @@ impl Simulator {
             if cd.queue_properties.contains_key(name) {
                 return true;
             }
+            if Self::class_declares_member(cd, name) {
+                return false;
+            }
             cur = cd.extends.clone();
         }
         false
@@ -3743,6 +3746,9 @@ impl Simulator {
                         if let Some(&(lo, hi, w)) = cd.array_properties.get(&prop) {
                             let (lo, hi) = self.inst_fixed_bounds(cd, handle, &prop, (lo, hi));
                             range = Some((lo, hi, w));
+                            break;
+                        }
+                        if Self::class_declares_member(cd, &prop) {
                             break;
                         }
                         if let Some(parent) = cd.extends.clone() {
@@ -5180,6 +5186,9 @@ impl Simulator {
                     let len = self.get_queue_size(&format!("{h}#{last}")) as i64;
                     return Some(vec![(0, len - 1)]);
                 }
+                if Self::class_declares_member(cd, last) {
+                    break;
+                }
                 let Some(parent) = &cd.extends else { break };
                 cn = parent.clone();
             }
@@ -5359,6 +5368,9 @@ impl Simulator {
             }
             if let Some((shape, w)) = cd.array_nd_properties.get(arr_name) {
                 return Some((shape.clone(), *w));
+            }
+            if Self::class_declares_member(cd, arr_name) {
+                return None;
             }
             cn = cd.extends.clone()?;
         }

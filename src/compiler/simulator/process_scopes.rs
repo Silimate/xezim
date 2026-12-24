@@ -6129,11 +6129,34 @@ impl Simulator {
             // is Active work too, and an update it schedules is the next
             // round's.
             self.finish_active_writes();
+            self.resume_waiters_after_late_round();
         }
         if !self.delayed_updates.has_late() {
             self.late_round_time = None;
         }
         applied
+    }
+
+    /// §9.4.3: a `wait` the round made true resumes before the next round
+    /// and before `#0` continuations, as after any other Active work: what
+    /// one round shows can be gone after the next (`wait (y && !z)` with
+    /// `assign #0 z = y;`). Its writes' fan-out is Active work too. A nested
+    /// scheduler leaves waiters to its own pass at the end of the slot.
+    fn resume_waiters_after_late_round(&mut self) {
+        if (self.condition_waiters.is_empty() && self.ready_condition_waiters.is_empty())
+            || (self.stmts_depth != 0 && self.dpi_export_depth == 0)
+            || self.finished
+            || !self.promote_true_ungated_waiters()
+        {
+            return;
+        }
+        let prev = std::mem::replace(&mut self.in_edge_cont, true);
+        self.drain_condition_waiters(true, false);
+        self.in_edge_cont = prev;
+        self.drain_edge_exec_rescan();
+        if !self.finished {
+            self.finish_active_writes();
+        }
     }
 
     /// Whether the late rounds of the current slot have passed

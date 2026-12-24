@@ -22,10 +22,12 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   wrote. The LRM allows this order (§4.7), and Verilator 5.046 uses it;
   Icarus 13.0's depends on which block it wakes first. Each hop of a `#0`
   chain is a round of its own, and a pulse that ends before the round
-  cancels its update. A constant zero delay used to update the target at
-  once, and a run-time one with the other Active-region updates. Toggle
-  coverage and `$showvars` leave out the nets elaboration adds to carry
-  delays, as waveform dumps and VPI scope listings do.
+  cancels its update. A `wait` that a round makes true resumes before the
+  next round and before `#0` continuations, though the next round makes
+  it false again (§9.4.3). A constant zero delay used to update the
+  target at once, and a run-time one with the other Active-region
+  updates. Toggle coverage and `$showvars` leave out the nets elaboration
+  adds to carry delays, as waveform dumps and VPI scope listings do.
 * A delayed continuous assignment to a select or member inside an
   unpacked array element, an unpacked structure or an interface, also
   through an array of instances or a generate block (`assign #1

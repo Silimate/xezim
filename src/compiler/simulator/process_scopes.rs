@@ -6275,24 +6275,28 @@ impl Simulator {
         applied
     }
 
-    /// A bit's count of late changes reached the settle limit. Each net goes
-    /// by its own count. A net on a cycle of comb drivers with a bit within
-    /// one change of the limit stops: warn as a settle does, naming the nets
-    /// still changing, and drop its late updates until the count restarts.
-    /// It waits in `late_dirty` for a change that reaches it
-    /// (`redrive_reached_late_nets`). The nets of one loop change in turn,
-    /// so they stop together. The other nets' updates still commit, those
-    /// queued later in the slot and the ones they cause included. A net on
-    /// no cycle changes only as its inputs do, however often (the parity of
-    /// a long chain of `#0` hops), and goes on with no warning. So does a
-    /// net that a process's write in the last rounds reaches through comb
-    /// drivers: it changes again because of that write, as it does with no
-    /// delay, and is no loop of its own. The nets at the limit start a new
-    /// count and the others keep theirs, so a loop still reaches the limit
-    /// though a net it feeds changes faster. A net is on a cycle when any
-    /// of its bits reaches it: the bits of one vector that drive each other
-    /// (`v[i+1] = v[i]`) stop too once they carry a net that changes as
-    /// often as the limit. Past the slot's bound of rounds
+    /// A bit's count of late changes reached the settle limit. A net on a
+    /// cycle of comb drivers with a bit within one change of the limit
+    /// stops, and with it every other net of its cycle (each one it reaches
+    /// that reaches it) still changing, counted since the count started or
+    /// with an update pending, whatever its own count: a loop stops as a
+    /// whole, so the next change of a slower net of it does not start it
+    /// again. Warn as a settle does, naming the nets still changing, and
+    /// drop the stopped nets' late updates until the count restarts. They
+    /// wait in `late_dirty` for a change that reaches them
+    /// (`redrive_reached_late_nets`). The other nets' updates still commit,
+    /// those queued later in the slot and the ones they cause included. A
+    /// net on no cycle changes only as its inputs do, however often (the
+    /// parity of a long chain of `#0` hops), and goes on with no warning. So
+    /// does a net that a process's write in the last rounds reaches through
+    /// comb drivers: it changes again because of that write, as it does
+    /// with no delay, and is no loop of its own; that write reaches all the
+    /// nets of a cycle or none. The nets at the limit and those stopped
+    /// start a new count and the others keep theirs, so a loop still
+    /// reaches the limit though a net it feeds changes faster. A net is on
+    /// a cycle when any of its bits reaches it: the bits of one vector that
+    /// drive each other (`v[i+1] = v[i]`) stop too once they carry a net
+    /// that changes as often as the limit. Past the slot's bound of rounds
     /// (`late_slot_saturated`), the sign of a loop through a process, the
     /// nets still changing stop though none is on a cycle, and wait in
     /// `late_stale` for the slot's end.
@@ -6300,10 +6304,12 @@ impl Simulator {
     fn give_up_late_updates(&mut self, limit: u64) {
         let mut churn = std::mem::take(&mut self.late_churn);
         let written = std::mem::take(&mut self.late_written);
-        if !written.is_empty() {
-            let reached = self.comb_cone_of(&written);
-            churn.retain(|&(id, _)| !reached.contains(&id));
-        }
+        let reached = if written.is_empty() {
+            HashSet::default()
+        } else {
+            self.comb_cone_of(&written)
+        };
+        churn.retain(|&(id, _)| !reached.contains(&id));
         let mut nets: Vec<usize> = churn.iter().map(|&(id, _)| id).collect();
         nets.sort_unstable();
         nets.dedup();
@@ -6311,13 +6317,9 @@ impl Simulator {
         if saturated {
             self.late_rounds = 0;
             self.late_seen.clear();
-            let cyclic: Vec<usize> = nets
-                .iter()
-                .copied()
-                .filter(|&id| self.on_comb_cycle(id))
-                .collect();
-            if !cyclic.is_empty() {
-                nets = cyclic;
+            let (cycle_of, _) = self.comb_cycles_through(&nets);
+            if nets.iter().any(|id| cycle_of.contains_key(id)) {
+                nets.retain(|id| cycle_of.contains_key(id));
             }
         } else {
             let full: HashSet<usize> = self
@@ -6326,7 +6328,25 @@ impl Simulator {
                 .filter(|(_, counts)| counts.iter().any(|&n| u64::from(n) >= limit))
                 .map(|(&id, _)| id)
                 .collect();
-            self.late_seen.retain(|id, _| !full.contains(id));
+            nets.retain(|id| full.contains(id));
+            let (cycle_of, cycles) = self.comb_cycles_through(&nets);
+            let mut taken = vec![false; cycles.len()];
+            let mut stop: Vec<usize> = Vec::new();
+            for id in &nets {
+                let Some(&c) = cycle_of.get(id) else {
+                    continue;
+                };
+                if std::mem::replace(&mut taken[c], true) {
+                    continue;
+                }
+                stop.extend(cycles[c].iter().copied().filter(|&n| {
+                    !reached.contains(&n)
+                        && (self.late_seen.contains_key(&n) || self.delayed_updates.count_of(n) > 0)
+                }));
+            }
+            let stopped: HashSet<usize> = stop.iter().copied().collect();
+            self.late_seen
+                .retain(|id, _| !full.contains(id) && !stopped.contains(id));
             self.late_rounds = self
                 .late_seen
                 .values()
@@ -6334,7 +6354,7 @@ impl Simulator {
                 .map(|&n| u64::from(n.saturating_sub(1)))
                 .max()
                 .unwrap_or(0);
-            nets.retain(|&id| full.contains(&id) && self.on_comb_cycle(id));
+            nets = stop;
         }
         if nets.is_empty() {
             return;
@@ -6381,23 +6401,96 @@ impl Simulator {
         self.settle_combinatorial();
         self.drain_late_updates();
         let mut stale = std::mem::take(&mut self.late_stale);
-        stale.retain(|&id| !self.on_comb_cycle(id));
+        let (cycle_of, _) = self.comb_cycles_through(&stale);
+        stale.retain(|id| !cycle_of.contains_key(id));
         self.late_stale = stale;
         true
     }
 
-    /// Whether signal `id` reaches itself through comb drivers.
-    fn on_comb_cycle(&self, id: usize) -> bool {
+    /// The signals that the comb drivers reading signal `id` write.
+    fn comb_successors(&self, id: usize) -> Vec<usize> {
         let Some(&hi) = self.comb_dep_offsets.get(id + 1) else {
-            return false;
+            return Vec::new();
         };
         let lo = self.comb_dep_offsets[id] as usize;
-        let next: Vec<usize> = self.comb_dep_entries[lo..hi as usize]
+        self.comb_dep_entries[lo..hi as usize]
             .iter()
             .filter_map(|&e| self.comb_entries.get(e as usize))
             .flat_map(|entry| entry.cold.write_signal_ids.iter().map(|&w| w as usize))
-            .collect();
-        self.comb_cone_of(&next).contains(&id)
+            .collect()
+    }
+
+    /// The cycles of comb drivers among the signals `from` reaches, found in
+    /// one pass, linear in what it reaches (Tarjan's strongly connected
+    /// components): each signal on a cycle maps to the index of its cycle in
+    /// the list of the cycles' signals. A signal on none is absent.
+    fn comb_cycles_through(&self, from: &[usize]) -> (HashMap<usize, usize>, Vec<Vec<usize>>) {
+        // Each signal reached: its visit number and the lowest one it reaches
+        // back to on the stack.
+        let mut order: HashMap<usize, (usize, usize)> = HashMap::default();
+        let mut stack: Vec<usize> = Vec::new();
+        let mut on_stack: HashSet<usize> = HashSet::default();
+        let mut looped: HashSet<usize> = HashSet::default();
+        let mut cycle_of: HashMap<usize, usize> = HashMap::default();
+        let mut cycles: Vec<Vec<usize>> = Vec::new();
+        for &root in from {
+            if order.contains_key(&root) {
+                continue;
+            }
+            order.insert(root, (order.len(), order.len()));
+            stack.push(root);
+            on_stack.insert(root);
+            let mut calls = vec![(root, self.comb_successors(root), 0usize)];
+            while let Some(top) = calls.len().checked_sub(1) {
+                let (v, i) = (calls[top].0, calls[top].2);
+                if let Some(&w) = calls[top].1.get(i) {
+                    calls[top].2 += 1;
+                    if w == v {
+                        looped.insert(v);
+                    }
+                    match order.get(&w).copied() {
+                        None => {
+                            order.insert(w, (order.len(), order.len()));
+                            stack.push(w);
+                            on_stack.insert(w);
+                            calls.push((w, self.comb_successors(w), 0));
+                        }
+                        Some((seen, _)) if on_stack.contains(&w) => {
+                            if let Some(o) = order.get_mut(&v) {
+                                o.1 = o.1.min(seen);
+                            }
+                        }
+                        Some(_) => {}
+                    }
+                    continue;
+                }
+                calls.pop();
+                let (seen, low) = order[&v];
+                if let Some(&(u, _, _)) = calls.last()
+                    && let Some(o) = order.get_mut(&u)
+                {
+                    o.1 = o.1.min(low);
+                }
+                if low != seen {
+                    continue;
+                }
+                let mut members = Vec::new();
+                while let Some(w) = stack.pop() {
+                    on_stack.remove(&w);
+                    members.push(w);
+                    if w == v {
+                        break;
+                    }
+                }
+                if members.len() > 1 || looped.contains(&v) {
+                    for &w in &members {
+                        cycle_of.insert(w, cycles.len());
+                    }
+                    cycles.push(members);
+                }
+            }
+        }
+        (cycle_of, cycles)
     }
 
     /// The signals that `from` reaches through comb drivers, `from`

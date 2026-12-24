@@ -93,7 +93,7 @@ use serde::ser::{SerializeSeq, Serializer};
 // §30.7: PathRt::pulse_limits, PathRt::pulse_style and ModulePaths::pulsed.
 // Downstream assertion counts and coverage state accompany upstream's scheduler state.
 // §8.25: ClassInstanceExtra::is_open, ProcessContext::static_open, Simulator::has_open_objects.
-const MAGIC: &[u8; 8] = b"XZCKPT\x00\x69";
+const MAGIC: &[u8; 8] = b"XZCKPT\x00\x79";
 
 #[derive(Default)]
 struct Session {

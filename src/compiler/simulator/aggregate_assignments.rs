@@ -529,7 +529,7 @@ impl Simulator {
         // §8.3: inherited properties use their declaring class's collection
         // metadata. Stop at the first declaration so a shadow remains local.
         let owners = self.prop_owners(&cn);
-        let Some((_, cd)) = owners.get(member) else {
+        let Some((owner, cd)) = owners.get(member) else {
             return false;
         };
         // Associative array: `'{k:v,...}` — keyed items.
@@ -549,7 +549,14 @@ impl Simulator {
                 matches!(shape.dims.get(depth + 1), Some(Dim::Dyn | Dim::Queue))
             });
             // §8.25: this object's width of an element, as `push_back` has it.
+            // 0 in an open object, which doesn't know it.
+            let is_open = self.is_open_at(handle)
+                && (self.class_prop_decl_type(cd, member)).is_some_and(|dt| {
+                    self.dt_names_param(owner, dt)
+                        && !matches!(self.resolve_dt_ref(dt), DataType::Struct(_))
+                });
             let ew = match self.integral_queue_elem(&scoped) {
+                _ if is_open => 0,
                 Some((width, ..)) => width,
                 None => ew,
             };
@@ -7595,6 +7602,21 @@ impl Simulator {
         matches!(dt, DataType::Enum(_)) || super::elaborate::packed_specialized_type(dt)
     }
 
+    /// §8.25: whether `target` in `target'(v)` is a class typedef such as
+    /// `typedef C#(W)::t o_t;` in an open object, which has no width for it.
+    pub(super) fn cast_type_is_open(&self, target: &Expression) -> bool {
+        let ExprKind::Ident(h) = &Self::unparen(target).kind else {
+            return false;
+        };
+        self.runs_open()
+            && h.path.len() == 1
+            && self
+                .local_typedef_type_of_ref(&h.path[0].name.name)
+                .is_none()
+            && (self.writing_class())
+                .is_some_and(|class| self.type_name_is_open(class, &h.path[0].name.name))
+    }
+
     pub(super) fn try_eval_specialized_named_cast(
         &mut self,
         call_expr: &Expression,
@@ -7602,6 +7624,9 @@ impl Simulator {
         val_expr: &Expression,
         ctx_width: u32,
     ) -> Option<Value> {
+        if self.cast_type_is_open(type_expr) {
+            return Some(self.eval_expr(val_expr));
+        }
         let dt = self
             .class_typedef_cast_type(type_expr)
             .or_else(|| self.resolve_specialized_class_typedef_expr(type_expr))?;

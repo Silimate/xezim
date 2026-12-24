@@ -4725,6 +4725,9 @@ impl Simulator {
             return Some((w, self.concrete_type_signed(&concrete).unwrap_or(false)));
         }
         let pdt = self.class_prop_decl_type(cd, prop);
+        if self.runs_open() && pdt.is_some_and(|dt| self.width_is_open(decl, dt)) {
+            return None;
+        }
         let dims = match pdt {
             Some(DataType::IntegerVector { dimensions, .. }) if !dimensions.is_empty() => {
                 dimensions

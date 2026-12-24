@@ -350,6 +350,10 @@ type ElemStructRows = Vec<(
     std::rc::Rc<crate::ast::types::StructUnionType>,
 )>;
 
+/// §8.25: the width of a variable whose type names a parameter that its object
+/// has no value for, wide enough for the values such a type usually holds.
+const OPEN_OBJECT_WIDTH: u32 = 64;
+
 /// Depth at which `run_process_stmts` loop handlers switch from recursing to
 /// trampolining via the event queue. ~2.9KB/frame overflows an 8MB stack near
 /// ~2800; 300 leaves a wide margin while keeping normal (shallow) loops on the

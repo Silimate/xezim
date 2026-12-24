@@ -87,6 +87,7 @@ impl Simulator {
         &mut self,
         data_type: &'a DataType,
     ) -> (std::borrow::Cow<'a, DataType>, VarDeclShape) {
+        let open_width = self.open_width_here(data_type);
         // §6.20.2 / §8.25: a local typed by a TYPE PARAMETER of the method's
         // class (`T tmp;`) has the type bound in this specialization.
         let tp_param = self.local_type_param_concrete(data_type);
@@ -212,7 +213,8 @@ impl Simulator {
         // (`bit [N-1:0] x;` in a method of `C #(N)`) takes the executing
         // specialization's value; the module's parameter table has no `N`
         // (#681).
-        let w0 = match tp_width
+        let w0 = match open_width
+            .or(tp_width)
             .or(scoped_class_w)
             .or_else(|| self.bound_agg_width(data_type))
             .or_else(|| self.bound_type_param_width(data_type))

@@ -2001,6 +2001,9 @@ impl Simulator {
     /// The width of a cast to the integral type `target` (§6.24.1), as the
     /// cast's evaluation sizes it. None for any other type, or no type.
     fn type_cast_width(&mut self, target: &Expression) -> Option<u32> {
+        if self.cast_type_is_open(target) {
+            return None;
+        }
         let named;
         let dt = if let ExprKind::TypeLiteral(dt) = &target.kind {
             &**dt

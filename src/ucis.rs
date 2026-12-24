@@ -398,6 +398,8 @@ fn render_statements(xml: &mut Xml, files: &BTreeMap<String, u32>, rows: &[Value
     xml.close("blockCoverage");
 }
 
+/// silimate: one UCIS `statement` per branch construct, with a `:6:` (branch) bin per arm. A bin is
+/// named `#true|default#<file id>#<line>#<arm>#`, or `all_false_bin` if the arm isn't in the source.
 fn render_branches(xml: &mut Xml, files: &BTreeMap<String, u32>, rows: &[Value]) {
     let mut groups: BTreeMap<(String, u64, u64, String), Vec<&Value>> = BTreeMap::new();
     for (index, row) in rows.iter().enumerate() {

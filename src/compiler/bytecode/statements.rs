@@ -1554,6 +1554,8 @@ impl<'a> BytecodeCompiler<'a> {
                 {
                     let mut end_jumps: Vec<usize> = Vec::new();
                     let mut default_item: Option<&Statement> = None;
+                    // silimate: §12.5.3: every item is compared before a body runs, so that `QualCheck`
+                    // can report an overlap. One body runs at most, so the bodies share registers.
                     if matches!(qual, Some(QualKind::Unique | QualKind::Unique0)) {
                         let mut item_regs: Vec<(usize, RegId)> = Vec::with_capacity(items.len());
                         for (ii, item) in items.iter().enumerate() {

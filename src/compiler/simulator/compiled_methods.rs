@@ -2073,7 +2073,7 @@ impl Simulator {
         }
         // A task already known never to compile (it can suspend, or its body
         // does not lower) returns before any frame bookkeeping.
-        let spec_id = self.instance_spec_id(handle);
+        let spec_id = self.method_spec_id(handle, mclass);
         let ids = &self.compiled_class_method_ids;
         if let (Some(&cid), Some(&mid)) = (ids.get(mclass), ids.get(mname))
             && self.compiled_method_skip.contains(&(cid, mid, spec_id))
@@ -2338,7 +2338,7 @@ impl Simulator {
         // per-spec plan/skip/fast key so `Cache#(string)::getv` is never
         // confused with `Cache#(int)::getv`. Non-parameterized methods always
         // yield 0 (untouched behavior).
-        let spec_id = self.instance_spec_id(handle);
+        let spec_id = self.method_spec_id(handle, cname);
         // Fast decision cache: a (class, method) already decided it can never
         // run as bytecode is looked up BEFORE re-running the whole gate +
         // type-resolution (and, with adaptive tiering, before the tier
@@ -5777,8 +5777,9 @@ impl Simulator {
                     (md.class, md.method, cid, mid)
                 };
 
+                let body_spec = self.method_spec_id(handle, def_cls.as_str());
                 // Fast-path accessor check: executes before the tier threshold.
-                if let Some(entry) = self.vm_fast_entry_for(&def_cls, method, &mdef, spec_id) {
+                if let Some(entry) = self.vm_fast_entry_for(&def_cls, method, &mdef, body_spec) {
                     if matches!(
                         (&entry.accessor, n),
                         (FastAccessor::Getter(_), 0) | (FastAccessor::Setter(_), 1)
@@ -5851,14 +5852,14 @@ impl Simulator {
                     let loop_hot = method_boost_enabled()
                         && self
                             .compiled_method_loop_heat
-                            .get(&(cid, mid, spec_id))
+                            .get(&(cid, mid, body_spec))
                             .copied()
                             .unwrap_or(0)
                             >= tier as u64;
                     if !loop_hot {
                         let calls = self
                             .compiled_method_call_counts
-                            .entry((cid, mid, spec_id))
+                            .entry((cid, mid, body_spec))
                             .or_insert(0);
                         if *calls < tier {
                             *calls += 1;
@@ -5866,14 +5867,14 @@ impl Simulator {
                         }
                     }
                 }
-                let entry_opt = self.vm_fast_entry_for(&def_cls, method, &mdef, spec_id);
+                let entry_opt = self.vm_fast_entry_for(&def_cls, method, &mdef, body_spec);
                 if let Some((cid_key, slot)) = vslot_idx
                     && let Some(vs) = self.class_vtables.get_mut(&(cid_key, spec_id, slot))
                 {
                     if let Some(ref e) = entry_opt {
                         vs.fast_entry = Some(e.clone());
                     } else if matches!(
-                        self.compiled_fast_calls.get(&(cid, mid, spec_id)),
+                        self.compiled_fast_calls.get(&(cid, mid, body_spec)),
                         Some(FastCallState::Never)
                     ) {
                         vs.set_fast_never();

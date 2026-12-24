@@ -6118,6 +6118,7 @@ impl Simulator {
             named_formals: HashMap::default(),
             named_formals_gen: 0,
             fixed_base_spec_ids: Vec::new(),
+            classes_that_see_params: Default::default(),
             elem_struct_memo: std::cell::RefCell::new((0, HashMap::default())),
             type_clone_rows_count: std::cell::Cell::new(0),
             param_table_rows_copied: std::cell::Cell::new(0),

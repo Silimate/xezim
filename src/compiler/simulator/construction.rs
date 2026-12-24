@@ -6693,7 +6693,7 @@ impl Simulator {
             && compiled_methods_enabled()
         {
             if let Some(md) = self.method_defining_class(&class_name, method_name) {
-                let spec_id = self.instance_spec_id(handle);
+                let spec_id = self.method_spec_id(handle, &md.class);
                 if let Some(entry) =
                     self.vm_fast_entry_for(&md.class, method_name, &md.method, spec_id)
                 {

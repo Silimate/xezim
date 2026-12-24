@@ -3644,6 +3644,9 @@ pub struct Simulator {
     /// `fixed_base_spec_id` by class layout id, None until asked for.
     #[serde(skip)]
     fixed_base_spec_ids: Vec<Option<u32>>,
+    /// `class_sees_params` of each class asked for.
+    #[serde(skip)]
+    classes_that_see_params: HashMap<String, bool>,
     /// §7.2.1, §8.25 (#1840): the element struct of a collection property,
     /// laid out with an object's value parameters (`packed_struct_elem_type`),
     /// by object class, then member, then the specialization's parameter

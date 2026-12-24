@@ -4456,6 +4456,39 @@ impl Simulator {
         }
     }
 
+    /// `instance_spec_id` for what is kept of a method that `class` declares:
+    /// 0 when no parameter is in reach of the class, whose method then has the
+    /// same types, and one compiled body, for every object.
+    pub(super) fn method_spec_id(&mut self, handle: usize, class: &str) -> u32 {
+        let id = self.instance_spec_id(handle);
+        if id == 0 {
+            return 0;
+        }
+        let sees_params = match self.classes_that_see_params.get(class) {
+            Some(&sees) => sees,
+            None => {
+                let sees = self.class_sees_params(class, 0);
+                self.classes_that_see_params.insert(class.to_string(), sees);
+                sees
+            }
+        };
+        if sees_params { id } else { 0 }
+    }
+
+    /// Whether `class`, a class it extends or one around it has parameters.
+    fn class_sees_params(&self, class: &str, depth: usize) -> bool {
+        let Some(cd) = self.get_class_def(class) else {
+            return true;
+        };
+        depth > 64
+            || !cd.param_order.is_empty()
+            || !cd.type_param_names.is_empty()
+            || [&cd.extends, &cd.enclosing]
+                .into_iter()
+                .flatten()
+                .any(|next| self.class_sees_params(next, depth + 1))
+    }
+
     /// `instance_spec_id` without the mark of an open object: the id of the
     /// object's `spec`, else of what its type parameters are bound to, else of
     /// the specialization that its class extends. For the handle 0 it is that of

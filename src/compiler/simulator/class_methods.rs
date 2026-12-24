@@ -1893,7 +1893,7 @@ impl Simulator {
         cname: &str,
         dt: &DataType,
     ) -> NamedFormal {
-        let spec = self.instance_spec_id(handle);
+        let spec = self.method_spec_id(handle, cname);
         if self.named_formals_gen != self.type_tables_gen {
             self.named_formals.clear();
             self.named_formals_gen = self.type_tables_gen;
@@ -4121,7 +4121,7 @@ impl Simulator {
                             self.compiled_class_method_ids.get(method_name).copied(),
                         ) {
                             (Some(c), Some(m)) => {
-                                let key = (c, m, self.instance_spec_id(handle));
+                                let key = (c, m, self.method_spec_id(handle, &cname));
                                 if self.is_loop_candidate(key, cname, &kind_of, body) {
                                     Some(key)
                                 } else {

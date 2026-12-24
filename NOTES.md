@@ -47,9 +47,12 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   100 times the settle limit of rounds in a time slot, after which the
   nets it stops catch up before time moves on or the run ends, and a
   change that reaches a stopped loop's nets runs their own zero-delay
-  drivers again, after a restore from a checkpoint too (§4.4.2.2). A
-  chain through the bits of one vector counts as a loop, so one that
-  carries a net changing `--settle-limit` times stops with the warning.
+  drivers again, after a restore from a checkpoint too (§4.4.2.2). An
+  update in flight when a loop stops still commits, and so does a change
+  from outside the loop that reaches it then; a change from inside a
+  stopped loop does not start it again. A chain through the bits of one
+  vector counts as a loop, so one that carries a net changing
+  `--settle-limit` times can stop with the warning.
 * A delayed continuous assignment to a 2-state target, element or member
   drops the x and z bits of its value, as the undelayed one does, also
   beside a select of the target with an update pending at another time

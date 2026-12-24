@@ -2459,3 +2459,24 @@ fn class_type_param_bits_scope_operator() {
     assert_eq!(interpreted_t_lines(src), expected);
     assert_eq!(compiled_t_lines(src), expected);
 }
+
+/// §8.15, §8.25: a bit of an element of `super.s`, where the class has a
+/// static array `s` of its own, is laid out by the base class's declaration
+/// in the specialization extended (§7.4.1). The values are Verilator 5.046's.
+#[test]
+fn class_type_param_bits_super_elements() {
+    let expected = [
+        "T|fixed 111111 004 004 004 200 004000 004",
+        "T|param 111111 004 004 004 200 004000 004",
+        "T|fixed 111111 020 020 020 040 020000 020",
+        "T|param 111111 020 020 020 040 020000 020",
+        "T|fixed 111111 100 100 100 008 100000 100",
+        "T|param 111111 100 100 100 008 100000 100",
+        "T|fixed 111111 800 800 800 001 800000 800",
+        "T|param 111111 800 800 800 001 800000 800",
+    ];
+    let src = include_str!("class_type_param_bits_super_elements.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}

@@ -18,6 +18,35 @@ impl Simulator {
         Self::enum_label(members, v)
     }
 
+    /// §6.19, §8.25: whether `dt` is a type such as `C#(W)::e_t`, named in the
+    /// running class or through typedefs. The design's tables hold it with the
+    /// default's width, so a value of another width can still be one of its own.
+    pub(super) fn is_specialization_type(&self, dt: &DataType) -> bool {
+        let mut dt = dt;
+        for _ in 0..8 {
+            if Self::property_type_names_specialization(Some(dt)) {
+                return true;
+            }
+            let DataType::TypeReference {
+                name, dimensions, ..
+            } = dt
+            else {
+                return false;
+            };
+            if name.has_scope() || !dimensions.is_empty() {
+                return false;
+            }
+            let class = self.class_context_stack.last().and_then(|c| c.as_deref());
+            let of_class = class.and_then(|c| self.class_typedef_target_chain(c, &name.name.name));
+            let next = of_class.map(|(_, dt)| dt);
+            match next.or_else(|| self.module.typedef_types.get(&name.name.name)) {
+                Some(next) => dt = next,
+                None => return false,
+            }
+        }
+        false
+    }
+
     /// The members of the enum type named `name`, following typedef aliases.
     pub(super) fn enum_members_named(&self, name: &str) -> Option<&Vec<(String, u64)>> {
         let mut name = name;

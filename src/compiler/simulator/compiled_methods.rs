@@ -1892,6 +1892,14 @@ impl Simulator {
                 if !has_params {
                     return w;
                 }
+                // §7.4.1: an element of `T [1:0] a [3]` is two `T` wide.
+                if let Some(DataType::TypeReference { dimensions, .. }) =
+                    self.class_prop_decl_type(cd, p)
+                    && !dimensions.is_empty()
+                    && let Some(layout) = self.class_elem_layout(&cur, Some(handle), None, p)
+                {
+                    return layout.width;
+                }
                 if let Some(s) = self.spec_member_elem_width(cd, handle, p) {
                     return if s > 0 { s } else { w };
                 }

@@ -503,6 +503,12 @@ impl Simulator {
             }
             _ => (ctx.as_str(), dt),
         };
+        if Self::property_type_names_specialization(Some(dt)) {
+            let (owner, dt) = (owner.to_string(), dt.clone());
+            let sized = self.scoped_decl_type(&owner, &dt);
+            // An enum keeps its declared name, which finds its members.
+            return sized.filter(|dt| !matches!(dt, DataType::Enum(_)));
+        }
         if !open(dt) || !self.class_chain_has_value_params(ctx) {
             return bound;
         }
@@ -568,6 +574,12 @@ impl Simulator {
             }
             _ => dt,
         };
+        if Self::property_type_names_specialization(Some(dt)) {
+            let dt = self.scoped_decl_type(&declaring_class, dt)?;
+            let params = Some(&self.module.parameters);
+            let width = resolve_type_width(&dt, params, Some(&self.module.typedefs));
+            return Some(width).filter(|&w| w > 0);
+        }
         let (dims, packed_struct) = match dt {
             DataType::IntegerVector { dimensions, .. } | DataType::Implicit { dimensions, .. }
                 if !dimensions.is_empty() =>

@@ -128,9 +128,21 @@ impl Simulator {
             })
     }
 
+    /// The type of a property named through another class's specialization,
+    /// when its ranges or members lay it out. An enum is known by its name.
+    pub(super) fn instance_scoped_property_type(
+        &self,
+        cdef: &super::elaborate::ElaboratedClass,
+        prop: &str,
+        instance: &ClassInstance,
+    ) -> Option<DataType> {
+        self.instance_scoped_type(cdef, prop, instance)
+            .filter(super::elaborate::packed_specialized_type)
+    }
+
     /// §8.25: bind the declaring object's parameters before resolving a
     /// property named through another class's specialization.
-    pub(super) fn instance_scoped_property_type(
+    fn instance_scoped_type(
         &self,
         cdef: &super::elaborate::ElaboratedClass,
         prop: &str,
@@ -171,7 +183,7 @@ impl Simulator {
             None => super::elaborate::ParamEnv::Single(&self.module.parameters),
         };
         super::elaborate::specialized_decl_type_in(dt, &self.module, &params)
-            .filter(super::elaborate::packed_specialized_type)
+            .filter(Self::is_packed_scoped_type)
     }
 
     pub(super) fn instance_scoped_property_width(
@@ -180,7 +192,7 @@ impl Simulator {
         prop: &str,
         instance: &ClassInstance,
     ) -> Option<u32> {
-        let dt = self.instance_scoped_property_type(cdef, prop, instance)?;
+        let dt = self.instance_scoped_type(cdef, prop, instance)?;
         let width = resolve_type_width(
             &dt,
             Some(&self.module.parameters),

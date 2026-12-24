@@ -68,7 +68,8 @@ pub(super) fn bare_type_name(dt: &DataType) -> Option<&str> {
 }
 
 /// Visit the bounds, sizes and associative keys `dt` declares, nested
-/// members and `$bits(logic [...])` operands included.
+/// members, `$bits(logic [...])` operands and the arguments of `C#(..)::t`
+/// included.
 fn for_each_range_expr(dt: &DataType, f: &mut dyn FnMut(&Expression)) {
     let packed = |dims: &[PackedDimension], f: &mut dyn FnMut(&Expression)| {
         for d in dims {
@@ -79,9 +80,15 @@ fn for_each_range_expr(dt: &DataType, f: &mut dyn FnMut(&Expression)) {
         }
     };
     match dt {
-        DataType::IntegerVector { dimensions, .. }
-        | DataType::Implicit { dimensions, .. }
-        | DataType::TypeReference { dimensions, .. } => packed(dimensions, f),
+        DataType::IntegerVector { dimensions, .. } | DataType::Implicit { dimensions, .. } => {
+            packed(dimensions, f);
+        }
+        DataType::TypeReference {
+            name, dimensions, ..
+        } => {
+            (name.scopes.iter().flat_map(|s| &s.type_args)).for_each(&mut *f);
+            packed(dimensions, f);
+        }
         DataType::Struct(su) => {
             packed(&su.dimensions, f);
             for m in &su.members {
@@ -544,9 +551,17 @@ impl Rewrite<'_> {
     /// included.
     fn data_type(&mut self, dt: &mut DataType) {
         match dt {
-            DataType::IntegerVector { dimensions, .. }
-            | DataType::Implicit { dimensions, .. }
-            | DataType::TypeReference { dimensions, .. } => self.packed(dimensions),
+            DataType::IntegerVector { dimensions, .. } | DataType::Implicit { dimensions, .. } => {
+                self.packed(dimensions);
+            }
+            DataType::TypeReference {
+                name, dimensions, ..
+            } => {
+                // `C#($bits(T))::t`.
+                let args = name.scopes.iter_mut().flat_map(|s| &mut s.type_args);
+                args.for_each(|arg| self.expr(arg));
+                self.packed(dimensions);
+            }
             DataType::Struct(su) => {
                 self.packed(&mut su.dimensions);
                 for m in &mut su.members {
@@ -958,6 +973,10 @@ impl Simulator {
             } if !name.has_scope() && type_args.is_empty() => {
                 self.class_type_name_is_param_sized(cname, &name.name.name, depth)
             }
+            // `C#(W)::t`.
+            DataType::TypeReference { name, .. } => (name.scopes.iter())
+                .flat_map(|scope| &scope.type_args)
+                .any(|arg| self.expr_reads_param(cname, arg, depth + 1)),
             DataType::Struct(su) => su
                 .members
                 .iter()
@@ -1529,6 +1548,9 @@ impl Simulator {
     /// `text` with each `$bits(T)` of a type parameter of the running code, or
     /// of a type written out, replaced by its width; None when it has none.
     pub(super) fn subst_type_param_bits(&self, text: &str) -> Option<String> {
+        if text.contains(TYPE_WIDTH_PREFIX) {
+            return self.subst_hidden_bits(text);
+        }
         if !text.contains("$bits(") {
             return None;
         }
@@ -1539,6 +1561,41 @@ impl Simulator {
             let bound = self.resolve_type_param_binding(name.trim());
             let b = bound.as_deref().unwrap_or(name).trim();
             let w = atom_type_keyword_width(b).or_else(|| self.concrete_type_width(b))?;
+            out.push_str(&w.to_string());
+            out.push_str(rest);
+        }
+        Some(out)
+    }
+
+    /// `text`, from a typedef of the running class, with each hidden constant
+    /// that stands for the width of a type parameter (`$bits_3`) as a number.
+    fn subst_hidden_bits(&self, text: &str) -> Option<String> {
+        let class = self.class_context_stack.last()?.as_deref()?;
+        let mut parts = text.split(TYPE_WIDTH_PREFIX);
+        let mut out = parts.next()?.to_string();
+        for part in parts {
+            let end = part.find(|c: char| !c.is_ascii_digit());
+            let (number, rest) = part.split_at(end.unwrap_or(part.len()));
+            let name = format!("{TYPE_WIDTH_PREFIX}{number}");
+            let init = |cd: &super::elaborate::ElaboratedClass| {
+                let row = cd.param_defaults.iter().find(|(n, _)| *n == name);
+                row.and_then(|(_, init)| init.clone())
+            };
+            let init = init(self.class_up(class, |cd| init(cd).is_some())?)?;
+            let ExprKind::SystemCall(call) = &init.kind else {
+                return None;
+            };
+            let [ty, decl] = call.args.as_slice() else {
+                return None;
+            };
+            let (ty, decl) = (Self::plain_ident_name(ty)?, Self::plain_ident_name(decl)?);
+            let owner = self.class_type_owner(class, &ty)?;
+            if self.class_entity(&owner.name) != decl || !owner.type_param_names.contains(&ty) {
+                return None;
+            }
+            let bound = self.resolve_type_param_binding(&ty)?;
+            let b = bound.trim();
+            let w = atom_type_keyword_width(b).or_else(|| self.width_here(b))?;
             out.push_str(&w.to_string());
             out.push_str(rest);
         }

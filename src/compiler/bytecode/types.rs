@@ -115,7 +115,13 @@ impl<'a> BytecodeCompiler<'a> {
                 D::TypeReference {
                     name, type_args, ..
                 } => {
-                    if !type_args.is_empty() || name.has_specialized_scope() {
+                    if name.has_specialized_scope() {
+                        // `C#(W)::t`, with an argument the compiler cannot fold.
+                        let mut args = name.scopes.iter().flat_map(|scope| &scope.type_args);
+                        return self.method_mode
+                            && args.any(|arg| self.eval_const_expr(arg).is_none());
+                    }
+                    if !type_args.is_empty() {
                         return false;
                     }
                     let Some((key, next)) = self.typedef_type_entry(name, owner) else {

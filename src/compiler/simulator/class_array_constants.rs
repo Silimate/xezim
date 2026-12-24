@@ -452,7 +452,8 @@ impl Simulator {
         let dt = self
             .bind_type_params_in(&dt, &|n| self.binding_here(n))
             .unwrap_or(dt);
-        let resolved = self.resolve_dt(&dt);
+        let scoped = self.scoped_decl_type(class, &dt);
+        let resolved = scoped.unwrap_or_else(|| self.resolve_dt(&dt));
         let env = super::elaborate::ParamEnv::Overlay {
             base: &self.module.parameters,
             top: &param_overrides,
@@ -847,6 +848,23 @@ impl Simulator {
             .unwrap_or(dt);
         let dt = self.resolve_dt(&dt);
         Some(self.array_store_elem_type(key, dt))
+    }
+
+    /// §8.23, §8.25: the width that `C#(W)::t`, the declared element type of
+    /// the static class array store `key`, has in the specialization of the
+    /// store, 0 when it has none. None for any other type.
+    pub(super) fn scoped_static_elem_width(&mut self, key: &str) -> Option<u32> {
+        let (cd, prop) = self.static_array_store_class(key)?;
+        let dt = self.class_prop_decl_type(cd, prop)?;
+        if !Self::property_type_names_specialization(Some(dt)) || !self.dt_names_param(&cd.name, dt)
+        {
+            return None;
+        }
+        let (class, dt) = (cd.name.clone(), dt.clone());
+        let sized = self.in_cell_spec(key, |sim| sim.scoped_decl_type(&class, &dt));
+        let params = Some(&self.module.parameters);
+        let width = |dt| resolve_type_width(&dt, params, Some(&self.module.typedefs));
+        Some(sized.map_or(0, width))
     }
 
     /// The width of an element of the class array or map store `key`.

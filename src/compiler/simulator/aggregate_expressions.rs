@@ -1760,7 +1760,7 @@ impl Simulator {
     /// the object `handle` binds them, or as `spec` does for a static named
     /// without an object. `None` for an element with no packed layout
     /// (string, real, handle, unpacked struct) or one that cannot be sized.
-    fn class_elem_layout(
+    pub(super) fn class_elem_layout(
         &self,
         class: &str,
         handle: Option<usize>,

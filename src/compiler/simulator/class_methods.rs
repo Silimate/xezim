@@ -1819,6 +1819,7 @@ impl Simulator {
         // Only a typedef of the class itself can be sized by its parameters;
         // look before seeding the receiver's specialization.
         if let DataType::TypeReference { name, .. } = dt
+            && !Self::property_type_names_specialization(Some(dt))
             && (name.has_scope() || self.class_local_typedef(cname, &name.name.name).is_none())
         {
             return None;

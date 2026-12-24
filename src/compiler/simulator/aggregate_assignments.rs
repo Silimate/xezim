@@ -548,6 +548,11 @@ impl Simulator {
             let ragged = self.coll_shape_at(&scoped).is_some_and(|(shape, depth)| {
                 matches!(shape.dims.get(depth + 1), Some(Dim::Dyn | Dim::Queue))
             });
+            // §8.25: this object's width of an element, as `push_back` has it.
+            let ew = match self.integral_queue_elem(&scoped) {
+                Some((width, ..)) => width,
+                None => ew,
+            };
             let elem_dt = self.class_member_coll_type(&scoped).cloned();
             let struct_elem = elem_dt.as_ref().filter(|dt| {
                 matches!(
@@ -920,11 +925,15 @@ impl Simulator {
     /// §8.25: the width of the array element `target` when a class parameter
     /// sizes its type `dt`. 0 in an open object, which doesn't know the
     /// parameter: the value then keeps its bits. None when `dt` gives it.
-    fn param_sized_cell_width(&self, target: &str, dt: &DataType) -> Option<u32> {
+    fn param_sized_cell_width(&mut self, target: &str, dt: &DataType) -> Option<u32> {
         if let Some((_, member)) = target.rsplit_once("::") {
             let index = member.len() - member.find('[')?;
-            if self.static_elem_is_open(&target[..target.len() - index]) {
+            let key = &target[..target.len() - index];
+            if self.static_elem_is_open(key) {
                 return Some(0);
+            }
+            if let Some(width) = self.scoped_static_elem_width(key) {
+                return Some(width);
             }
             let is_struct = matches!(self.resolve_dt_ref(dt), DataType::Struct(_));
             let width = self.widths.get(target).copied().filter(|&w| w > 0);
@@ -7543,22 +7552,47 @@ impl Simulator {
             return None;
         }
         let (owner, dt) = self.class_typedef_target_chain(class, name)?;
+        let scoped = Self::property_type_names_specialization(Some(dt));
         let packed = match dt {
             DataType::IntegerVector { dimensions, .. } => !dimensions.is_empty(),
             DataType::Struct(su) => su.packed,
             DataType::Enum(_) => true,
-            _ => false,
+            _ => scoped,
         };
         if !packed || Self::typedef_dims_via_tables(&self.module, class, name).is_some() {
             return None;
         }
         let (owner, dt) = (owner.to_string(), dt.clone());
+        if scoped {
+            return self.scoped_decl_type(&owner, &dt);
+        }
         let top = self.class_param_overlay(&owner);
         let env = super::elaborate::ParamEnv::Overlay {
             base: &self.module.parameters,
             top: &top,
         };
         Some(Self::fold_packed_dims_with_params(&dt, &env))
+    }
+
+    /// §8.23, §8.25: `C#(W)::t`, a type declared in `class`, written out for the
+    /// specialization in force; `W` may be a parameter of an enclosing class.
+    /// None when it isn't a packed type.
+    pub(super) fn scoped_decl_type(&mut self, class: &str, dt: &DataType) -> Option<DataType> {
+        if !Self::property_type_names_specialization(Some(dt)) {
+            return None;
+        }
+        let top = self.class_param_overlay(class);
+        let env = super::elaborate::ParamEnv::Overlay {
+            base: &self.module.parameters,
+            top: &top,
+        };
+        super::elaborate::specialized_decl_type_in(dt, &self.module, &env)
+            .filter(Self::is_packed_scoped_type)
+    }
+
+    /// §6.19, §7.2.1: whether `C#(W)::t`, written out as `dt`, is a packed type.
+    pub(super) fn is_packed_scoped_type(dt: &DataType) -> bool {
+        matches!(dt, DataType::Enum(_)) || super::elaborate::packed_specialized_type(dt)
     }
 
     pub(super) fn try_eval_specialized_named_cast(

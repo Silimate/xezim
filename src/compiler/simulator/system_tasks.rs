@@ -3533,13 +3533,18 @@ impl Simulator {
                                                     result.push_str(&core);
                                                     continue;
                                                 }
+                                                let is_enum = self
+                                                    .p_enum_label(&Value::zero(1), &dt)
+                                                    .is_some();
                                                 if (matches!(self.resolve_dt(&dt), DataType::Struct(su) if su.packed)
-                                                    || self.p_enum_label(&Value::zero(1), &dt).is_some())
-                                                    && super::elaborate::resolve_type_width(
+                                                    || is_enum)
+                                                    && (super::elaborate::resolve_type_width(
                                                         &dt,
                                                         Some(&self.module.parameters),
                                                         Some(&self.module.typedefs),
                                                     ) == v.width
+                                                        || is_enum
+                                                            && self.is_specialization_type(&dt))
                                                 {
                                                     let core = self.render_p_value_typed(&v, &dt);
                                                     result.push_str(&core);
@@ -3891,7 +3896,11 @@ impl Simulator {
                                         result.push_str(&s);
                                         continue;
                                     }
-                                    if v.width == w || w == 0 {
+                                    if v.width == w
+                                        || w == 0
+                                        || self.p_enum_label(&v, &dt).is_some()
+                                            && self.is_specialization_type(&dt)
+                                    {
                                         let s = self.render_p_value_typed(&v, &dt);
                                         result.push_str(&s);
                                         continue;

@@ -3727,7 +3727,19 @@ impl Simulator {
                 let text = self.substitute_spec_params(&text);
                 arg = self.static_spec_arg_expr(&text, arg.span);
             } else {
-                Self::put_values(&mut arg, &values, is_string_param(class, &param));
+                let is_text = is_string_param(class, &param);
+                Self::put_values(&mut arg, &values, is_text);
+                // §8.25: the value names the specialization, not the call.
+                let mut has_call = false;
+                Self::walk_operands(&arg, &mut |e| {
+                    has_call |= matches!(e.kind, ExprKind::Call(_));
+                });
+                if has_call
+                    && !class.type_param_names.contains(&param)
+                    && let Some(value) = self.constant_expr_value(&arg)
+                {
+                    arg = super::type_width_consts::value_expr(&value, is_text);
+                }
             }
             named.push(Self::named_arg(param, arg));
         }

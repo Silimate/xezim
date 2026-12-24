@@ -340,6 +340,8 @@ thread_local! {}
 // IEEE 1364-2005 §6.2.1: Verilog declaration assignments come from --verilog-2005-initializers.
 // §20.6.2, §8.25: `$bits(T)` in a class's ranges is sized per specialization, and objects
 // with bound type parameters but no specialization of their own compile their own bodies.
+// §8.25, §13.4.3: the arguments of the classes around a nested class are evaluated before
+// its methods compile.
 const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_3231;
 
 /// Rows of `Simulator::elem_struct_memo`: object class -> member -> (the

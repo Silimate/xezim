@@ -2377,6 +2377,17 @@ impl Simulator {
                 sub(expr);
                 sub(filter);
             }
+            // §6.23: `$bits(logic [N-1:0])`.
+            ExprKind::TypeLiteral(dt) => {
+                if let DataType::IntegerVector { dimensions, .. } = &mut **dt {
+                    for d in dimensions {
+                        if let crate::ast::types::PackedDimension::Range { left, right, .. } = d {
+                            sub(left);
+                            sub(right);
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }

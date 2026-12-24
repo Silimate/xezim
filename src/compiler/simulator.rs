@@ -1902,13 +1902,16 @@ pub struct Simulator {
     /// settle limit. Their late updates are dropped until the count
     /// restarts, or a change reaches them; the other nets' updates go on.
     late_frozen: HashSet<usize>,
-    /// The nets of the loops stopped since the count restarted, and whether
-    /// the last late round committed a process's write to one of them
-    /// (`redrive_reached_late_nets`).
+    /// The nets of the loops stopped since the count restarted, and the
+    /// nets off each that reach it (`redrive_reached_late_nets`).
     late_loop: HashSet<usize>,
-    late_loop_fed: bool,
-    /// The nets the last late round committed (`give_up_late_updates`).
-    late_last: Vec<usize>,
+    late_feeders: HashSet<usize>,
+    /// For each net, the number of the late round that last committed it;
+    /// the late rounds so far, and their number when the count restarted
+    /// (`give_up_late_updates`).
+    late_when: Vec<u64>,
+    late_round_no: u64,
+    late_count_round: u64,
     /// The time slot of the late rounds, and how many of them committed an
     /// update (`late_slot_saturated`).
     late_slot: (u64, u64),

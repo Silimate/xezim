@@ -2911,6 +2911,36 @@ fn class_type_param_bits_range_values() {
     assert_eq!(compiled_t_lines(src), expected);
 }
 
+/// §11.4.10, §11.8.1, §11.8.2, §8.25: in such a range the number of bits to shift
+/// by is unsigned (`1 << 1'sd1` is 2), and a signed constant is extended with zeros
+/// beside an operand that is unsigned, with a name of the class or without. A
+/// vector class argument reads them so too. The values are Verilator 5.046's.
+#[test]
+fn class_type_param_bits_range_signs() {
+    let expected = [
+        "T|shift 2 1 2 4 4 2 12",
+        "T|one bit 14 14 13 8 14",
+        "T|bits 13 13 19 13 13",
+        "T|names 18 16 15 25 25 17 17",
+        "T|signed 17 21 29 29 13 13 23",
+        "T|nested 26 13 13 3 7 7 2",
+        "T|argument 15 27 27 39 1",
+        "T|shift 2 1 2 4 4 2 5",
+        "T|one bit 14 14 13 8 14",
+        "T|bits 14 14 12 14 13",
+        "T|names 19 16 16 18 18 18 18",
+        "T|signed 18 20 22 22 22 14 23",
+        "T|nested 26 14 14 3 7 7 2",
+        "T|argument 8 20 20 40 1",
+        "T|module 3 31 32",
+        "T|top 20 52 13",
+    ];
+    let src = include_str!("class_type_param_bits_range_signs.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}
+
 /// §6.20.3, §8.25, §11.6.1, §11.8.2: so has a constant in the bounds of a vector
 /// that is a class argument or the default of a type parameter: the values of
 /// the type were cut to fewer bits. They are Verilator 5.046's.

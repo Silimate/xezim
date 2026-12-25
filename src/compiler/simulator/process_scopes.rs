@@ -6921,10 +6921,14 @@ impl Simulator {
         self.catch_up_stopped_late_nets_now()
     }
 
+    /// The work of `catch_up_stopped_late_nets`, once a net may need it:
+    /// picks the stopped nets that may run again now, counts the catch-up
+    /// against each loop, and runs their drivers with a round budget.
     #[inline(never)]
     fn catch_up_stopped_late_nets_now(&mut self) -> bool {
         // No late update is left: the last catch-up is over.
         self.late_catch = None;
+        // The counts of catch-ups are per time slot.
         if self.late_caught_up.0 != self.time {
             self.late_caught_up = (self.time, 0);
             self.late_caught_nets.clear();
@@ -6933,6 +6937,8 @@ impl Simulator {
         if self.override_stmts != self.late_overrides_seen {
             self.note_late_overrides();
         }
+        // The loops the last catch-up stopped wait until something that may
+        // end them has run (`late_mark`).
         if let Some((mark, quiet)) = self.late_quiet.take() {
             if mark == self.late_mark() {
                 self.late_quiet = Some((mark, quiet));
@@ -6948,13 +6954,21 @@ impl Simulator {
         let mut nets = std::mem::take(&mut self.late_stale);
         nets.sort_unstable();
         nets.dedup();
+        // A net whose driver has run since it stopped is up to date.
         nets.retain(|n| self.late_dirty.contains(n));
+        // `run` gets the nets on a cycle of comb drivers, which catch up as a
+        // loop, and `other` those on none: they stopped with a loop through a
+        // process, which no cycle shows, and go by the count of the slot.
         let (cycle_of, cycles) = self.comb_cycles_through(&nets);
         // Once a loop has caught up as often as it may in the slot, its nets
         // wait in `late_dirty` for a change that reaches them.
         let (mut run, other): (Vec<usize>, Vec<usize>) =
             nets.into_iter().partition(|n| cycle_of.contains_key(n));
         run.retain(|n| self.late_may_catch_up(n));
+        // The slot's first catch-up runs `other` too. Later ones run only
+        // those that a force or release has reached since, and leave the rest
+        // for the next slot: the loop through the process would otherwise
+        // start over at each catch-up.
         if done == 0 {
             run.extend(other);
         } else {
@@ -6971,6 +6985,9 @@ impl Simulator {
             return false;
         }
         self.late_caught_up.1 += 1;
+        // Every net of a loop that runs counts this catch-up, not only those
+        // that were behind, so whichever of them stops next, the loop has
+        // used the same number of its `LATE_CATCH_UPS`.
         let mut loops: Vec<usize> = run
             .iter()
             .filter_map(|n| cycle_of.get(n).copied())
@@ -6985,6 +7002,10 @@ impl Simulator {
         for &n in &members {
             *self.late_caught_nets.entry(n).or_default() += 1;
         }
+        // A change goes round a loop in one round per bit at most (a loop
+        // through the bits of one vector takes that many). A loop still
+        // changing after that many rounds and the margin has not ended, and
+        // `stop_late_catch_up` stops it again.
         let bits: u64 = members
             .iter()
             .map(|&n| u64::from(self.signal_widths[n]))

@@ -1603,6 +1603,113 @@ endmodule
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Ring `a`, `w` runs through an enable on a plain net and never ends while
+/// `g` is 1: it stops at the settle limit (§4.4.2.2). In a later slot, or
+/// after a clocking event there (§14.13), `g` falls through a write, a
+/// force or the release of a force (§10.6.2). `w` stays 0, but the driver
+/// of `a` reads it, so `a` follows `f & ~w` and the ring settles.
+#[test]
+fn a_ring_whose_enable_falls_while_it_is_stopped_settles() {
+    let kinds = [
+        ("logic g = 1;", "g = 0;"),
+        ("logic g = 1;", "force g = 0;"),
+        (
+            "wire g;\n  assign g = 0;\n  initial force g = 1;",
+            "release g;",
+        ),
+    ];
+    let dir = temp_dir("enable_falls");
+    for (decl, act) in kinds {
+        for when in ["#1", "#3 @(cb)"] {
+            std::fs::write(
+                dir.join("t.sv"),
+                format!(
+                    r#"
+`timescale 1ns/1ns
+module top;
+  logic f = 0, ck = 0;
+  {decl}
+  wire a, w;
+  assign #(0, 0) a = f & ~w;
+  assign w = g ? a : 0;
+  always #5 ck = ~ck;
+  clocking cb @(posedge ck); endclocking
+  initial begin
+    #1 @(posedge ck) f = 1;
+    {when} {act}
+    #1 $display("T %b", a === 1 && w === 0);
+    $finish;
+  end
+endmodule
+"#
+                ),
+            )
+            .expect("write source");
+            for limit in 4..13 {
+                let arg = limit.to_string();
+                let (out, _) = run_in(&dir, "enable_falls", &["--settle-limit", &arg]);
+                assert_eq!(t_lines(&out), ["T 1"], "{limit} {act} {when}: {out}");
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Ring `a`, `b`, `c` runs through the expression forced on `b` and never
+/// ends: it stops at the settle limit (§4.4.2.2). After a clocking event in
+/// that slot or a later one (§14.13), a force that replaces that force with
+/// `b`'s present value, or with an expression of another variable, or a
+/// release that gives `b` back to its driver (§10.6.2), ends it, and `c`
+/// follows `b`.
+#[test]
+fn an_override_replaced_or_lifted_on_a_stopped_ring_ends_it() {
+    let kinds = [
+        ("v = b;\n    force b = v;", "a === (f & ~c) && c === b"),
+        (
+            "if (b) force b = k; else force b = ~k;",
+            "a === (f & ~c) && c === b",
+        ),
+        ("release b;", "a === (f & ~c) && b === 0 && c === b"),
+    ];
+    let dir = temp_dir("override_replaced");
+    for (act, settled) in kinds {
+        for when in ["", "#3 "] {
+            std::fs::write(
+                dir.join("t.sv"),
+                format!(
+                    r#"
+`timescale 1ns/1ns
+module top;
+  logic f = 0, ck = 0, k = 1, v;
+  wire a, b, c;
+  assign #(0, 0) a = f & ~c;
+  assign #(0, 0) b = 0;
+  assign #(0, 0) c = b;
+  always #5 ck = ~ck;
+  clocking cb @(posedge ck); endclocking
+  initial begin
+    force b = a;
+    #1 @(posedge ck) f = 1;
+    {when}@(cb);
+    {act}
+    #1 $display("T %b", {settled});
+    $finish;
+  end
+endmodule
+"#
+                ),
+            )
+            .expect("write source");
+            for limit in 4..13 {
+                let arg = limit.to_string();
+                let (out, _) = run_in(&dir, "override_replaced", &["--settle-limit", &arg]);
+                assert_eq!(t_lines(&out), ["T 1"], "{limit} {act} {when}: {out}");
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A loop that never ends stops at the settle limit although it causes
 /// writes each time round that do not reach what it reads: a process it
 /// wakes writing a variable nothing reads, a cell of another large array,

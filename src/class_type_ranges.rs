@@ -8,8 +8,11 @@ mod bounds;
 
 use crate::static_array_bounds::for_each_class;
 use bounds::Named;
-pub(crate) use bounds::{actual, integer, is_query, put_text_order, selects_number, value_of};
+pub(crate) use bounds::{
+    Text, actual, integer, is_query, put_text_order, selects_number, value_of,
+};
 use bounds::{literal, own_value, settle_bound};
+use std::cell::Cell;
 use std::sync::Arc;
 use xezim_core::ast::Span;
 use xezim_core::ast::decl::{ClassItem, ClassMethod, ClassMethodKind, ImportItem, PackageItem};
@@ -259,15 +262,19 @@ fn in_scope(
     }
     let itself = |_: &str, v: &Value| Some(v.clone());
     let mut result = bound.clone();
-    let is_text = |name: &str| {
+    let text_of = |name: &str| {
         if let Some(cd) = classes.iter().find(|cd| is_member(cd, name)) {
-            return Some(cd.property_types.get(name).is_some_and(is_string));
+            return param_text(cd, name);
         }
-        let read = |key: &str, _: &Value| Some(integer(is_string_constant(elab, key).into()));
-        let read = constant_around(elab, source, around, in_block, name, &read)?;
-        Some(read.is_some_and(|v| v.to_i64() == Some(1)))
+        let mut text = Cell::new(Text::Open(None));
+        constant_around(elab, source, around, in_block, name, &|key, v| {
+            text.set(constant_text(elab, key));
+            Some(v.clone())
+        });
+        // Without a value, the bound isn't known below.
+        *text.get_mut()
     };
-    if !put_text_order(&mut result, &is_text) {
+    if !put_text_order(&mut result, &text_of) {
         return None;
     }
     let (mut is_known, mut has_sizes) = (true, true);
@@ -414,22 +421,31 @@ fn is_string(dt: &DataType) -> bool {
     matches!(dt, DataType::Simple { kind: of, .. } if *of == kind)
 }
 
-fn is_string_constant(elab: &ElaboratedModule, key: &str) -> bool {
-    elab.param_decl_types
-        .get(key)
-        .is_some_and(|dt| is_string(dt))
+fn param_text(cd: &ElaboratedClass, name: &str) -> Text {
+    match cd.property_types.get(name).is_some_and(is_string) {
+        true => Text::Is,
+        false => Text::Not,
+    }
 }
 
-/// Whether `name`, read in the first of `classes`, is a string. None when a
+/// Whether the constant with the key `key` is a string.
+fn constant_text(elab: &ElaboratedModule, key: &str) -> Text {
+    let base = key.rsplit_once('.').map(|(base, _)| base);
+    let is_part = key.ends_with(']')
+        || base.is_some_and(|b| b.ends_with(']') || elab.param_decl_types.contains_key(b));
+    match elab.param_decl_types.get(key) {
+        Some(dt) if is_string(dt) => Text::Is,
+        None if is_part => Text::Open(elab.parameters.get(key).map(|v| v.width)),
+        _ => Text::Not,
+    }
+}
+
+/// Whether `name`, read in the first of `classes`, is a string. Open when a
 /// constant that may not be the one it names tells otherwise.
-pub(crate) fn is_text(
-    elab: &ElaboratedModule,
-    classes: &[&ElaboratedClass],
-    name: &str,
-) -> Option<bool> {
+pub(crate) fn text_of(elab: &ElaboratedModule, classes: &[&ElaboratedClass], name: &str) -> Text {
     let has = |cd: &&&ElaboratedClass| cd.param_order.iter().any(|p| p == name);
     if let Some(cd) = classes.iter().find(has) {
-        return Some(cd.property_types.get(name).is_some_and(is_string));
+        return param_text(cd, name);
     }
     let first = classes.first();
     let package = first.and_then(|cd| elab.class_decl_pkg.get(declared_name(cd)));
@@ -440,12 +456,15 @@ pub(crate) fn is_text(
         (None, None) => name.to_string(),
     };
     if elab.parameters.contains_key(&own) {
-        return Some(is_string_constant(elab, &own));
+        return constant_text(elab, &own);
     }
     let keys = elab.parameters.keys().filter(|key| leaf(key) == leaf(name));
-    let mut found = keys.map(|key| is_string_constant(elab, key));
-    let first = found.next().unwrap_or(false);
-    found.all(|is_text| is_text == first).then_some(first)
+    let mut found = keys.map(|key| constant_text(elab, key));
+    let first = found.next().unwrap_or(Text::Not);
+    match found.all(|text| text == first) {
+        true => first,
+        false => Text::Open(None),
+    }
 }
 
 /// The vector with the width and sign of the integral typedef `name`, which the

@@ -16,8 +16,8 @@ use crate::ast::decl::{ClassMethodKind, ConstraintItem, ParamValue};
 use crate::ast::expr::SystemCallData;
 use crate::ast::types::{DataType, IntegerVectorType, PackedDimension, Signing, UnpackedDimension};
 use crate::class_type_ranges::{
-    OffsetConstants, instance_array_bits, integer, is_query, is_text, is_wide, put_text_order,
-    selects_number, value_of,
+    OffsetConstants, instance_array_bits, integer, is_query, is_wide, put_text_order,
+    selects_number, text_of, value_of,
 };
 
 /// How the name of a hidden constant starts. No identifier of a source does.
@@ -1911,7 +1911,7 @@ impl Simulator {
                 classes.push(cd);
                 cur = (cd.extends.as_ref()).and_then(|base| self.module.classes.get(base));
             }
-            is_text(&self.module, &classes, name)
+            text_of(&self.module, &classes, name)
         })
     }
 

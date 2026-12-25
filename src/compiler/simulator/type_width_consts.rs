@@ -1826,6 +1826,8 @@ impl Simulator {
         let is_param = cd.type_param_names.iter().any(|t| t == ty);
         let owner = self.class_entity(&cd.name).to_string();
         let target = cd.typedef_targets.get(ty).filter(|_| !is_param).cloned();
+        let dims = cd.typedef_unpacked_dims.get(ty).filter(|_| !is_param);
+        let dims = dims.cloned().unwrap_or_default();
         // An inherited type is sized in the class that declares it.
         let inherited = (owner != cls).then(|| self.spec_of_class(&owner));
         let entered = inherited.is_some();
@@ -1835,10 +1837,25 @@ impl Simulator {
         } else {
             None
         };
-        let w = match target {
+        let mut w = match target {
             Some(t) => self.class_decl_bits(&owner, &t, depth + 1),
             None => self.type_param_bits(&owner, ty, depth),
         };
+        for d in &dims {
+            // §7.4.2: `[4]` has as many elements as `[0:3]`.
+            let size = match d {
+                UnpackedDimension::Range { left, right, .. } => {
+                    let bounds = [left, right].map(|e| self.eval_expr(e).to_i64());
+                    match bounds {
+                        [Some(l), Some(r)] => l.abs_diff(r).checked_add(1),
+                        _ => None,
+                    }
+                }
+                UnpackedDimension::Expression { expr, .. } => self.eval_expr(expr).to_u64(),
+                _ => None,
+            };
+            w = w.zip(size).and_then(|(w, size)| w.checked_mul(size));
+        }
         if entered {
             self.current_spec = saved;
             self.class_context_stack.pop();

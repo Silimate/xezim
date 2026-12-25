@@ -327,6 +327,16 @@ fn query_constant(
     if query == "$bits" {
         return Some(width);
     }
+    if let Some(dims) = array_dims(elab, key) {
+        // The table doesn't have the packed dimensions of the elements.
+        let dims = TypeQueryDims {
+            unpacked: dims.len(),
+            dims,
+            ..Default::default()
+        };
+        let query = Some(query).filter(|query| *query != "$dimensions")?;
+        return type_query_bound(query, &dims, usize::try_from(dimension).ok()?);
+    }
     let dims = match elab.param_decl_types.get(key) {
         Some(dt) => type_query_dims_of(
             dt,
@@ -357,6 +367,16 @@ fn query_constant(
         return None;
     }
     type_query_bound(query, &dims, usize::try_from(dimension).ok()?)
+}
+
+/// §7.4.2: the declared bounds of the constant array `key`.
+fn array_dims(elab: &ElaboratedModule, key: &str) -> Option<Vec<(i64, i64)>> {
+    if let Some(dims) = elab.unpacked_decl_dims.get(key) {
+        return Some(dims.to_vec());
+    }
+    let (low, high, _) = *elab.arrays.get(key)?;
+    let is_descending = elab.descending_arrays.contains(key);
+    Some(vec![if is_descending { (high, low) } else { (low, high) }])
 }
 
 /// What to read of the constant with a key and a value.

@@ -15,7 +15,7 @@ use xezim_core::ast::decl::{
     PackageItem, ParamAssignment, ParamConnection, ParamValue, ParameterDeclaration, ParameterKind,
     TypedefDeclaration,
 };
-use xezim_core::ast::expr::{ExprKind, Expression};
+use xezim_core::ast::expr::{ExprKind, Expression, HierarchicalIdentifier};
 use xezim_core::ast::module::PortList;
 use xezim_core::ast::stmt::{Statement, StatementKind};
 use xezim_core::ast::types::{DataType, TypeName, UnpackedDimension};
@@ -168,6 +168,16 @@ impl<'a> Name<'a> {
         }
     }
 
+    /// The part `at` of `h`: elaboration makes `pk::N` of the imported name `N`.
+    pub(super) fn of_part(h: &'a HierarchicalIdentifier, at: usize) -> Self {
+        let name = &h.path[at].name.name;
+        match at.checked_sub(1) {
+            None => Name::of_text(name),
+            Some(before) if h.path[at].scoped => Name::Scoped(&h.path[before].name.name, name),
+            Some(_) => Name::Part(name),
+        }
+    }
+
     fn itself(&self) -> &'a str {
         let (Name::Plain(name) | Name::Scoped(_, name) | Name::Member(_, name) | Name::Part(name)) =
             self;
@@ -230,12 +240,7 @@ pub(super) fn each_name(e: &Expression, f: &mut dyn FnMut(Name<'_>)) {
     for_each_sub_expr(e, &mut |e| match &e.kind {
         ExprKind::TypeLiteral(dt) => each_type_name(dt, f),
         ExprKind::Ident(h) => {
-            for (at, part) in h.path.iter().enumerate() {
-                match at {
-                    0 => f(Name::of_text(&part.name.name)),
-                    _ => f(Name::Part(&part.name.name)),
-                }
-            }
+            (0..h.path.len()).for_each(|at| f(Name::of_part(h, at)));
         }
         ExprKind::MemberAccess(_) => f(super::reader::name_of(e).unwrap_or(Name::Plain(""))),
         ExprKind::Specialization(d) => {
@@ -946,6 +951,7 @@ impl<'a> Declarations<'a> {
                 }
             }
         }
+        self.add_imported(&mut graph, reader.elab);
         for (node, scope, uses) in used {
             let scopes = OnceCell::new();
             for used in uses {
@@ -993,6 +999,44 @@ impl<'a> Declarations<'a> {
             unread.names.insert(format!("{name}{end}"), scopes);
         }
         unread
+    }
+
+    /// §26.3: give the modules and packages the nodes of the names that they import, and
+    /// that they don't declare.
+    fn add_imported(&self, graph: &mut Graph<'a>, elab: &ElaboratedModule) {
+        let mut importers: HashMap<&str, Vec<(&'a str, Option<&String>)>> = HashMap::default();
+        for (around, imports) in &elab.def_pkg_imports {
+            let Some((around, _)) = self.definitions.get_key_value(around) else {
+                continue;
+            };
+            for (package, item) in imports {
+                let importers = importers.entry(package).or_default();
+                importers.push((around, item.as_ref()));
+            }
+        }
+        for ((name, _), of_name) in &mut graph.names {
+            let packages = of_name.of.iter();
+            let packages = packages.filter_map(|(of, node)| Some((importers.get(of)?, *node)));
+            // An import of the name itself comes before the others.
+            let mut found: HashMap<&str, (bool, usize)> = HashMap::default();
+            for (importers, node) in packages {
+                for (around, item) in importers {
+                    if item.is_some_and(|item| item != name) {
+                        continue;
+                    }
+                    let new = (item.is_some(), node);
+                    let old = found.entry(around).or_insert(new);
+                    if new.0 > old.0 {
+                        *old = new;
+                    } else if new.0 == old.0 && new.1 != old.1 {
+                        old.1 = of_name.any;
+                    }
+                }
+            }
+            for (around, (_, node)) in found {
+                of_name.of.entry(around).or_insert(node);
+            }
+        }
     }
 
     /// Whether a name in the scope of `d` is the one that it declares there.

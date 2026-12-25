@@ -652,11 +652,7 @@ fn last_name(e: &Expression) -> Option<&str> {
 /// `e` when it is a name.
 pub(super) fn name_of(e: &Expression) -> Option<Name<'_>> {
     match &e.kind {
-        ExprKind::Ident(h) => match &h.path[..] {
-            [part] => Some(Name::of_text(&part.name.name)),
-            [.., part] => Some(Name::Part(&part.name.name)),
-            [] => None,
-        },
+        ExprKind::Ident(h) => Some(Name::of_part(h, h.path.len().checked_sub(1)?)),
         ExprKind::MemberAccess(m) => {
             let name = m.member.name.as_str();
             Some(match scope_of(&m.expr).filter(|_| m.scoped) {

@@ -6420,15 +6420,18 @@ impl Simulator {
     /// of a stopped loop reads through a variable index (`keep_late_gates`),
     /// whoever wrote it, a process or another comb driver: as for a signal
     /// that one reads, the stopped nets that the loop's net reaches run
-    /// their drivers again at the settle's end, whatever the cell.
+    /// their drivers again at the settle's end, whatever the cell. Each
+    /// array's nets are noted once until the redrive takes them
+    /// (`late_noted_gen`), however many of its cells change.
     #[cold]
     #[inline(never)]
     pub(super) fn note_late_gate_seg(&mut self, seg: usize) {
-        for k in 0..self.late_gate_segs.len() {
-            let (s, net) = self.late_gate_segs[k];
-            if s == seg && !self.late_noted.contains(&net) {
-                self.late_noted.push(net);
-            }
+        let now = self.late_noted_gen;
+        if let Some((nets, at)) = self.late_gate_segs.get_mut(&seg)
+            && *at != now
+        {
+            *at = now;
+            self.late_noted.extend_from_slice(nets);
         }
     }
 
@@ -6437,22 +6440,23 @@ impl Simulator {
     #[cold]
     #[inline(never)]
     pub(super) fn note_late_gate_cell(&mut self, id: usize) {
-        for k in 0..self.late_gate_ranges.len() {
-            let (lo, hi, net) = self.late_gate_ranges[k];
-            if (lo..hi).contains(&id) && !self.late_noted.contains(&net) {
-                self.late_noted.push(net);
+        let now = self.late_noted_gen;
+        for (range, nets, at) in &mut self.late_gate_ranges {
+            if *at != now && range.contains(&id) {
+                *at = now;
+                self.late_noted.extend_from_slice(nets);
             }
         }
     }
 
-    /// An element of a queue, a dynamic or an associative array changed,
-    /// which marks its size signal `id` without changing it, to wake the
-    /// comb drivers that read the array: as a change of `id`, if one of a
-    /// stopped loop reads it (`keep_late_gates`).
+    /// Signal `id` was marked dirty though its value did not change, as it
+    /// stands for data held elsewhere that changed (`mark_proxy_dirty`): as
+    /// a change of `id`, if a comb driver of a stopped loop reads it
+    /// (`keep_late_gates`).
     #[cold]
     #[inline(never)]
     pub(super) fn note_late_gate_touch(&mut self, id: usize) {
-        if self.late_gates.contains_key(&id) && !self.late_noted.contains(&id) {
+        if self.late_gates.contains_key(&id) && self.late_noted.last() != Some(&id) {
             self.late_noted.push(id);
         }
     }
@@ -6480,13 +6484,25 @@ impl Simulator {
                     }
                 }
                 for &(lo, hi) in &cold.read_sig_ranges {
-                    if !self.late_gate_ranges.contains(&(lo, hi, m)) {
-                        self.late_gate_ranges.push((lo, hi, m));
+                    let k = match self.late_gate_ranges.iter().position(|r| r.0 == (lo..hi)) {
+                        Some(k) => k,
+                        None => {
+                            self.late_gate_ranges.push((lo..hi, Vec::new(), u64::MAX));
+                            self.late_gate_ranges.len() - 1
+                        }
+                    };
+                    let nets = &mut self.late_gate_ranges[k].1;
+                    if !nets.contains(&m) {
+                        nets.push(m);
                     }
                 }
                 for seg in segs {
-                    if !self.late_gate_segs.contains(&(seg, m)) {
-                        self.late_gate_segs.push((seg, m));
+                    let (nets, _) = self
+                        .late_gate_segs
+                        .entry(seg)
+                        .or_insert((Vec::new(), u64::MAX));
+                    if !nets.contains(&m) {
+                        nets.push(m);
                     }
                 }
             }
@@ -6544,6 +6560,7 @@ impl Simulator {
     /// effect.
     pub(super) fn redrive_reached_late_nets(&mut self) {
         let mut noted = std::mem::take(&mut self.late_noted);
+        self.late_noted_gen += 1;
         if self.late_slot_saturated() {
             let fresh = self.late_fresh;
             noted.retain(|&n| self.late_slot_redriven.insert(n, fresh) != Some(fresh));

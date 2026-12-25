@@ -3359,6 +3359,20 @@ impl Simulator {
         Self::sig_range_deps_in(&self.sig_range_deps, id).is_some()
     }
 
+    /// Mark signal `id` dirty though its value did not change: it stands
+    /// for data held elsewhere that changed (the size signal of a queue, a
+    /// dynamic or an associative array whose element changed, the signal of
+    /// a static class array whose cell changed), to wake the comb entries
+    /// that read that data. A stopped zero-delay loop that reads it takes
+    /// it as a change too (`note_late_gate_touch`, §4.4.2.2).
+    #[inline]
+    pub(super) fn mark_proxy_dirty(&mut self, id: usize) {
+        self.mark_dirty_id(id);
+        if !self.late_gates.is_empty() {
+            self.note_late_gate_touch(id);
+        }
+    }
+
     /// Mark a signal as dirty by ID.
     #[inline]
     pub(super) fn mark_dirty_id(&mut self, id: usize) {

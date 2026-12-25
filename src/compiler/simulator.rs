@@ -2081,8 +2081,11 @@ pub struct Simulator {
     /// a net of the loop that reads it (`note_late_gate_seg`,
     /// `note_late_gate_cell`).
     late_gates: HashMap<usize, Value>,
-    late_gate_segs: Vec<(usize, usize)>,
-    late_gate_ranges: Vec<(usize, usize, usize)>,
+    late_gate_segs: HashMap<usize, (Vec<usize>, u64)>,
+    late_gate_ranges: Vec<(std::ops::Range<usize>, Vec<usize>, u64)>,
+    /// How many times the redrive has taken `late_noted`: an array whose
+    /// nets were noted since is not noted again (`note_late_gate_seg`).
+    late_noted_gen: u64,
     /// How often a loop at the settle limit went on in the slot because a
     /// net reaching it had just changed (`LATE_FEEDER_PASSES`), by net.
     late_passed: HashMap<usize, u64>,

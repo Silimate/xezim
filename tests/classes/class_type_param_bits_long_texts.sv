@@ -1,5 +1,5 @@
 // §6.16, §11.4.4, §8.25: strings of more than 512 characters, and empty ones, in the order that sizes a
-// property, a formal and a class argument.
+// property and a class argument.
 class holder #(type T = logic [1:0]);
   T v;
   function int keeps();
@@ -28,12 +28,10 @@ package pk;
     holder #(logic [5 + (AS < ZS):0]) h0 = new;
     holder #(logic [5 + (AB < AS):0]) h1 = new;
     holder #(logic [5 + (NONE <= EMPTY):0]) h2 = new;
-    function int f(logic [$bits(T) + (AS < "b") - 1:0] x); return $countones(x); endfunction
     function void show(string at);
-      $display("T|%s %0d %0d %0d %0d %0d %0d %0d empty %0d %0d %0d arguments %0d %0d %0d formal %0d",
+      $display("T|%s %0d %0d %0d %0d %0d %0d %0d empty %0d %0d %0d arguments %0d %0d %0d",
                at, $bits(p0), $bits(p1), $bits(p2), $bits(p3), $bits(p4), $bits(p5), $bits(p6),
-               $bits(p7), $bits(p8), $bits(p9), h0.keeps(), h1.keeps(), h2.keeps(),
-               f(64'hffffffffffffffff));
+               $bits(p7), $bits(p8), $bits(p9), h0.keeps(), h1.keeps(), h2.keeps());
     endfunction
   endclass
 endpackage

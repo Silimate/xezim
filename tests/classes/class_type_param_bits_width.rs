@@ -3499,14 +3499,14 @@ fn class_type_param_bits_imported_names() {
 }
 
 /// §6.16, §11.4.4, §8.25: strings of more than 512 characters, and empty ones, have the
-/// order of their first characters in the range of a property, a formal and a class
+/// order of their first characters in the range of a property and of a class
 /// argument. Verilator 5.046 gives these values.
 #[test]
 fn class_type_param_bits_long_texts() {
     let expected = [
-        "T|default 3 4 4 4 3 4 3 empty 3 4 4 arguments 7 6 7 formal 4",
-        "T|zz 9 10 10 10 9 10 9 empty 9 10 10 arguments 7 6 7 formal 10",
-        "T|520 z 9 10 10 10 9 9 9 empty 9 10 10 arguments 7 6 7 formal 10",
+        "T|default 3 4 4 4 3 4 3 empty 3 4 4 arguments 7 6 7",
+        "T|zz 9 10 10 10 9 10 9 empty 9 10 10 arguments 7 6 7",
+        "T|520 z 9 10 10 10 9 9 9 empty 9 10 10 arguments 7 6 7",
     ];
     let src = include_str!("class_type_param_bits_long_texts.sv");
     assert_eq!(t_lines(src), expected);

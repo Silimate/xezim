@@ -21,6 +21,11 @@ how to use them together, see the [user guide](user-guide.md).
 | `--no-strict-top` | When an `-s` names no module, warn and find the tops automatically instead of exiting 1 |
 | `--sv2017` | Parse with the IEEE 1800-2017 grammar instead of the default 1800-2023 |
 | `--no-strict` (`--lenient`) | Accept some LRM-illegal constructs that are errors by default, among them a hierarchical name that does not resolve (§23.8), which is then left unchecked |
+| `--ena-vhd` | Enable VHDL inputs, mixed designs, VHDL options and compiled VHDL artifacts. Off by default. |
+| `--std=08`, `--std=19` | VHDL revision of the `.vhd`/`.vhdl` sources: VHDL-2008 (the default) or VHDL-2019 (also `2008`, `2019`). See the [VHDL guide](vhdl-guide.md#vhdl-2019) |
+| `--work=<lib>` | VHDL design library the `.vhd`/`.vhdl` files that follow are analysed into (default `work`). Repeatable |
+| `--ieee-asserts=<enable\|disable\|disable-at-0>` | VHDL assertions of the IEEE packages, as GHDL's option (default `enable`) |
+| `--assert-level=<note\|warning\|error\|failure\|none>` | VHDL severity that stops the simulation, as GHDL's option (default `failure`) |
 | `--dpi-lib <path>` | Load a DPI-C shared library (`.so`/`.dylib`/`.dll`). Repeatable. See the [DPI and VPI guide](dpi-guide.md) |
 | `<file>.c`, `.cc`, `.cpp`, `.cxx`, `.c++`, `.C` | A DPI-C source, on the command line or in a `-f`/`-F` file. The C/C++ sources of a run are compiled with `$CC`/`$CXX` (else `clang`/`clang++`, else `cc`/`c++`), with xezim's `svdpi.h`, `vpi_user.h`, `sv_vpi_user.h` and `veriuser.h` on the include path, linked with any `.o`/`.a` files named the same way into one shared library, and loaded like `--dpi-lib`. The build is cached under `xezim/dpi` in `$XEZIM_CACHE_DIR`, `$XDG_CACHE_HOME` or `~/.cache` (else in a private `xezim-<uid>` in the temporary directory), keyed by the preprocessed sources and the commands, so an unchanged build is not recompiled; with `-LDFLAGS` the library is linked again every run. A `.so`/`.dylib`/`.dll` named among the files is loaded as `--dpi-lib`. See the [DPI and VPI guide](dpi-guide.md#c-and-c-sources-in-the-file-list) |
 | `--vpi-lib <path>` (`-m`) | Load a VPI module and run its `vlog_startup_routines`. Repeatable. See the [DPI and VPI guide](dpi-guide.md) |
@@ -38,7 +43,7 @@ how to use them together, see the [user guide](user-guide.md).
 | `--sdf <file>` `--sdf-{min,typ,max}` | Annotate SDF delays (IOPATH/INTERCONNECT) and TIMINGCHECK limits |
 | `--upf <file>`, `--upf-top <instance>` | Apply IEEE 1801 power intent. See the [UPF guide](upf-guide.md) |
 | `--sim-debug` | Print `[DEBUG]` / `[OPT]` diagnostics (`--sim_debug` still accepted); implies `--verbose`'s engine lines |
-| `--verbose` | Internal engine lines, off by default: the version banner, `[PHASE]` timings, the end-of-run engine counters (`[PROF]`/`[FUSE]`/`[EVENT-EDGE]`/`[COV]`), compile-time notes such as `[EDGE-MERGE]` and `[CACHE]` hits, and `--compile`'s design summary; plus per-file compile progress (each file as it is parsed, and the modules/blocks it contributed). Same as `XEZIM_VERBOSE=1` |
+| `--verbose` | Show per-file compile progress, the design summary for `--compile`, phase timings, engine counters and cache diagnostics. Parse and compile modes also show the version and Git revision. Simulation prints those two lines by default. Equivalent to `XEZIM_VERBOSE=1`. |
 | `--dump-files-list` | Print the fully resolved file list after `-f` expansion, then exit — confirms *which* sources a build actually reads |
 | `--dump-merged-sv <file>` | Write the sources as one preprocessed, self-contained `.sv`. With `-s <top>`, keeps only the files that top needs. See the [user guide](user-guide.md#reducing-a-multi-file-build) |
 | `-o <file>` | With `--compile`, write the elaborated design to a compiled artifact; `xezim <file>` runs it. DPI C/C++ sources named among the files are not part of it: name them again when running it (`xezim design.xzc add.c`); `--compile` warns when it leaves them out |
@@ -55,8 +60,8 @@ how to use them together, see the [user guide](user-guide.md).
 | `+nospecify` | Suppress specify-block path delays and timing checks — zero-delay gate simulation (`-nospecify` also accepted) |
 | `+notimingcheck` | Disable the specify-block timing checks (`$setup`, `$hold`, `$width`, …; also `+notimingchecks`/`-notimingchecks`). A violation otherwise prints one `** Error:` line (counted by `--error-exit`) and toggles the check's notifier |
 | `+no_notifier` / `+no_tchk_msg` | Report timing violations without toggling notifiers / toggle notifiers without reporting |
-| `+delay_mode_zero` / `+delay_mode_unit`, `+mindelays` / `+typdelays` / `+maxdelays` | Gate-level delay modes and min/typ/max selection |
-| `+pathpulse` | Apply the `PATHPULSE$` reject and error limits of specify blocks (§30.7.1). Without it a path output rejects every pulse narrower than the path delay, as in the reference simulator |
+| `+delay_mode_zero` / `+delay_mode_unit`, `+mindelays` / `+typdelays` / `+maxdelays` | Gate-level delay modes and min/typ/max selection. A delay mode option overrides the `` `delay_mode_zero `` and `` `delay_mode_unit `` directives of the source |
+| `+pathpulse` | Apply the `PATHPULSE$` reject and error limits of specify blocks (§30.7.1). Without it a path output rejects every pulse narrower than the path delay, as in the reference simulator. SDF `PATHPULSE` and `PATHPULSEPERCENT` limits apply without it. |
 | `-vcd [dumpon]` | Enable source-driven VCD dumping, like `--wave`; the optional compatibility token `dumpon` is consumed |
 | `--wave` | Compile the model with waveform support, enabling `$dumpfile`/`$dumpvars` (off by default; `--fst`/`--xtrace` imply it) |
 | `--control <socket>` | Listen on a Unix socket and wait for one client before time 0. The simulation then stops at the end of a time slot to take line commands: `run <ticks>` (stop again at the end of the last slot at or before now + ticks), `run -all`, `time`, `examine <hierarchical name>` (answers `value <name> <bits>`), `quit` (detach). It answers `paused <ticks>` at each stop and `finished <ticks>` at the end. Times are simulation ticks, the units of the FST dump; the dump is flushed at each stop. Unix only. Use a new path in a directory you control. Used by `xezim-wave --interactive` |

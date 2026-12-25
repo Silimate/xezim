@@ -1013,8 +1013,7 @@ impl Simulator {
                     && last.selects.is_empty()
                     && matches!(last.name.name.as_str(), "triggered" | "matched")
                     && self
-                        .seq_endpoint_leaves
-                        .contains(hier.path[hier.path.len() - 2].name.name.as_str())
+                        .seq_endpoint_leaf_listed(&hier.path[hier.path.len() - 2].name.name)
                 {
                     let head = Expression::new(ExprKind::Ident(Box::new(hier_prefix(hier))), expr.span);
                     if let Some(v) = self.seq_method_value(&head, &last.name.name) {
@@ -3258,6 +3257,12 @@ impl Simulator {
                 } else {
                     let mut pieces = Vec::with_capacity(exprs.len());
                     for p in exprs.iter().rev() {
+                        // §11.4.14.1: an unpacked struct streams its members
+                        // in declaration order.
+                        if let Some((name, su)) = self.stream_struct_operand(p) {
+                            pieces.push(self.stream_struct_bits(&name, &su));
+                            continue;
+                        }
                         // §11.4.14.1: an associative array streams its entries
                         // in index order, a collection of collections its
                         // elements row by row.

@@ -23,8 +23,25 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   (`mem[addr[5:0]] = data`, `h.a[k[0 +: 4]] = v`) while a class object or a
   static class variable exists. The run ended with a stack overflow (§7.4.5,
   §11.5.1, #2659).
+- An element of a signed array that combinational logic drives
+  (`assign m[1] = a`) is sign-extended in a wider signed expression, such as
+  `m[1] * b` (§6.11.3, §11.8.1). On the two-state executor it was read as
+  unsigned.
+- Bind a fixed-size unpacked-array formal whose actual is reached through
+  an element select (`q[0]`, `ops[i].taken`) to a copy of that array; the
+  callee read all zeros, and an `inout` formal wrote the zeros back
+  (§7.5, §7.8, §7.10, §13.5.1).
+- A store to an associative array through a class handle (`h.a[k] = v`) in a
+  subroutine keeps its entry when the key does not fit in 64 bits, such as a
+  string of more than 8 characters (§7.8, §7.8.2). It was lost, so
+  `uvm_create_random_seed()` returned 0 on every call (#2657).
 - Two `case` items with the same label: the first one is taken (§12.5). Where
   every arm assigns a constant to one variable, the last one was.
+- A `'1` label of a `case` has the width of the widest of the labels and the
+  selector (§5.7.1, §12.5), so it does not match a narrower selector. It took
+  the selector's width, or was read as 1 in a `case` of constant labels.
+- A `case` whose labels and assigned values are constants compares every bit
+  of a selector wider than 64 bits (§12.5). It compared the low 64.
 - A block whose x or z constant is read only on a path that a branch can skip,
   such as the `'x` default arm of a `casez` multiplexer, runs on the two-state
   executor (§5.7.1, §12.5.1). An evaluation that reaches the constant before
@@ -84,6 +101,18 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   class declares a property of the same name: the base class's methods,
   constraints and handles use the base's collection, the derived class's use
   the derived one (§8.14).
+- Write extended VCD files with `$dumpports`, `$dumpportsoff`, `$dumpportson`,
+  `$dumpportsall`, `$dumpportsflush` and `$dumpportslimit` (§21.7.3, §21.7.4).
+- Honour `` `delay_mode_zero `` and `` `delay_mode_unit `` for the modules that
+  follow them; a `+delay_mode_*` option overrides them (Annex E.6, E.7).
+- Annotate SDF `PATHPULSE` and `PATHPULSEPERCENT` entries as the pulse limits
+  of the matching module paths; they take precedence over `PATHPULSE$` and turn
+  pulse filtering on for those paths. `SCOND` and `CCOND` of a two-port timing
+  check must match the conditions of its data and reference events (§30.7.3,
+  §32.4.1, §32.4.2).
+- Run every interleaving of a `rand join`, weighted by its expression, and let
+  a production recurse 256 levels deep, with an error past that (§18.17.5,
+  §18.17).
 - Keep the declared widths of a function's or task's formals, locals and
   result where the calling module has wider signals of those names, in
   compiled and in interpreted calls: with an 8-bit formal `w`, `~w == 4'h3`
@@ -509,6 +538,38 @@ Recompile `.xez` and `.xzc` designs saved with earlier releases. A
 
 **Correctness**
 
+- Build `pool[key] = new` with the class its type-parameter element type
+  binds (`T pool[KEY]` in `pool_c #(string, queue_c #(item_c))`), not with the
+  type arguments of another scope's variable of the same name; the element got
+  the wrong type binding and the class-object collector freed objects it still
+  held (§8.25, §8.7).
+- Stream an unpacked struct member by member in a streaming concatenation,
+  as an operand (`d = {>> {st}}`), as an operand of a streaming target
+  (`{>> {st}} = v`) and as the target of a stream (`st = {>> {v}}`); each gave
+  zeros (§11.4.14.1, §11.4.14.3).
+- Write a property through an element of a local class-handle array in a
+  static task or function (`C a[2]; a[0].addr = 5;`); the write was dropped
+  because the array's scoped name hid its element class (§8.4, §13.3.1).
+- Solve `randc` variables that constraints tie to each other (`c == b; b < d;`)
+  jointly with the rest of the set, each held to its cycle's unused values, so
+  `randomize()` no longer fails on a satisfiable set (§18.4.2, §18.5).
+- An empty match of an implication or followed-by antecedent
+  (`a[*0:2] |-> b`, `a[*0] #-# b`) starts no consequent; only its nonempty
+  matches do, so the property no longer fails at every clock while `a` is
+  low (§16.12.7, Annex F).
+- `s.triggered` and `s.matched` of a named sequence declared in an
+  instantiated module, read inside that module, see its matches; they were
+  always false there and worked only in the top module (§16.13.6, #1989).
+- A subroutine called from a sequence match item runs in the scope of the
+  assertion evaluating it, as its action block does: `%m` there names the
+  instance and the assertion's label (`t.u1.ap`) instead of the hierarchy
+  root or whatever process ran last (§21.2.1.7, §16.11).
+- Give the action blocks of a procedural concurrent assertion the
+  automatic variables it captured when its instance was queued, such as
+  the variable of an enclosing `for` loop, instead of x (§16.14.6.1).
+- Return the Preponed-region value from `$sampled` in procedural code
+  (`initial` and `always` blocks, functions and tasks), not the value after
+  an update earlier in the time slot, as in assertions (§16.9.3, §16.5.1).
 - Order supported zero-delay fixed-bit continuous-assignment chains by actual
   packed-bit dependencies, including chains wider than the default settle budget
   (§10.3, §11.5.1). Preserve runtime subscriptions and legacy handling of

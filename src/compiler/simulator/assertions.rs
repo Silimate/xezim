@@ -695,13 +695,19 @@ impl Simulator {
         let ExprKind::Ident(h) = &e.kind else {
             return None;
         };
-        if !self
-            .seq_endpoint_leaves
-            .contains(h.path.last()?.name.name.as_str())
-        {
+        if !self.seq_endpoint_leaf_listed(&h.path.last()?.name.name) {
             return None;
         }
         self.seq_method_value(e, method)
+    }
+
+    /// Whether the name before `.triggered` / `.matched` ends in a tracked
+    /// sequence's name. A reference inside an inlined instance names the
+    /// sequence by its instance-prefixed key (`dut.qa2b`) in one segment,
+    /// so compare its last dotted part.
+    pub(super) fn seq_endpoint_leaf_listed(&self, name: &str) -> bool {
+        let leaf = name.rsplit('.').next().unwrap_or(name);
+        self.seq_endpoint_leaves.contains(leaf)
     }
 
     /// §16.13.6: record a tick of site `r` on each end-point site whose
@@ -1938,9 +1944,32 @@ impl Simulator {
                 }
                 None => {
                     let stmt = Statement::new(StatementKind::Expr(it.expr.clone()), it.expr.span);
+                    // §21.2.1.7: the call runs in the assertion's scope, as
+                    // its action block does, so `%m` names the instance
+                    // (and the assertion's label), not the root.
+                    let site = self
+                        .active_sva_site
+                        .and_then(|i| self.sva_sites.get(i))
+                        .map(|s| (s.action_pid, s.scope.clone(), s.m_chain.clone()));
+                    let saved = site.map(|(pid, scope, m_chain)| {
+                        (
+                            std::mem::replace(&mut self.current_pid, pid),
+                            std::mem::replace(&mut self.current_scope, scope),
+                            std::mem::take(&mut self.m_block_scope),
+                            std::mem::replace(&mut self.m_block_active, false),
+                            std::mem::replace(&mut self.m_scope_stack, m_chain),
+                        )
+                    });
                     std::mem::swap(&mut self.sva_lv, &mut env);
                     self.exec_statement(&stmt);
                     std::mem::swap(&mut self.sva_lv, &mut env);
+                    if let Some((pid, scope, block_scope, block_active, m_scope)) = saved {
+                        self.current_pid = pid;
+                        self.current_scope = scope;
+                        self.m_block_scope = block_scope;
+                        self.m_block_active = block_active;
+                        self.m_scope_stack = m_scope;
+                    }
                 }
             }
         }
@@ -1972,12 +2001,42 @@ impl Simulator {
         run: &mut SvaRun,
         first_match: bool,
     ) -> (Vec<SvaEnv>, bool) {
-        let mut work: Vec<(usize, SvaEnv)> = Vec::new();
+        self.sva_run_advance_ex(nfa, run, first_match, false)
+    }
+
+    /// `sva_run_advance` for an implication or followed-by antecedent:
+    /// with `nonempty` an empty match (one reached at the start tick
+    /// without checking a boolean) is not reported. Annex F (§F.5.3, the
+    /// `|->` and `#-#` clauses range over nonempty prefixes) and §16.12.7:
+    /// an empty match of the antecedent starts no consequent.
+    pub(super) fn sva_run_advance_ex(
+        &mut self,
+        nfa: &SvaNfa,
+        run: &mut SvaRun,
+        first_match: bool,
+        nonempty: bool,
+    ) -> (Vec<SvaEnv>, bool) {
+        self.sva_run_paths(nfa, run, first_match, nonempty, &mut Vec::new())
+    }
+
+    // Preserve zero-length paths across a compound edge. Only the outer
+    // antecedent discards them, since a following term can consume a tick.
+    fn sva_run_paths(
+        &mut self,
+        nfa: &SvaNfa,
+        run: &mut SvaRun,
+        first_match: bool,
+        nonempty: bool,
+        empty_hits: &mut Vec<SvaEnv>,
+    ) -> (Vec<SvaEnv>, bool) {
+        // Each work item carries whether its path is still empty: only
+        // tracked for a `nonempty` run at its start tick.
+        let mut work: Vec<(usize, SvaEnv, bool)> = Vec::new();
         let mut subs: Vec<SvaSubRun> = Vec::new();
         let mut carried: Vec<(usize, SvaEnv)> = Vec::new();
         if !run.started {
             run.started = true;
-            work.push((nfa.start, std::mem::take(&mut run.init_env)));
+            work.push((nfa.start, std::mem::take(&mut run.init_env), nonempty));
         } else {
             // §16.13: a thread waiting for a clock that did not tick goes on
             // waiting.
@@ -1989,7 +2048,7 @@ impl Simulator {
                 }
                 for e in &nfa.states[pc] {
                     if let SvaEdge::Tick(t) | SvaEdge::Sync(t) = e {
-                        work.push((*t, env.clone()));
+                        work.push((*t, env.clone(), false));
                     }
                 }
             }
@@ -1998,9 +2057,9 @@ impl Simulator {
                     subs.push(sub);
                     continue;
                 }
-                let (m, alive) = self.sva_sub_advance(nfa, &mut sub);
+                let (m, alive) = self.sva_sub_advance(nfa, &mut sub, false, &mut Vec::new());
                 for env in m {
-                    work.push((sub.target, env));
+                    work.push((sub.target, env, false));
                 }
                 if alive {
                     subs.push(sub);
@@ -2009,23 +2068,28 @@ impl Simulator {
         }
         // A state is visited once per distinct set of local values; a run
         // with no locals (every env empty) needs only the state.
-        let mut visited = vec![false; nfa.states.len()];
-        let mut seen: Vec<(usize, SvaEnv)> = Vec::new();
+        // An empty path and a nonempty one through the same state are
+        // visited separately.
+        let mut visited = vec![[false; 2]; nfa.states.len()];
+        let mut seen: Vec<(usize, SvaEnv, bool)> = Vec::new();
         let mut tick_pcs: Vec<(usize, SvaEnv)> = Vec::new();
         let mut matched: Vec<SvaEnv> = Vec::new();
-        while let Some((pc, mut env)) = work.pop() {
+        while let Some((pc, mut env, empty)) = work.pop() {
             if env.is_empty() {
-                if visited[pc] {
+                if visited[pc][empty as usize] {
                     continue;
                 }
-                visited[pc] = true;
+                visited[pc][empty as usize] = true;
             } else {
-                if seen.iter().any(|(p, e)| *p == pc && *e == env) {
+                if seen.iter().any(|(p, e, m)| *p == pc && *e == env && *m == empty) {
                     continue;
                 }
-                seen.push((pc, env.clone()));
+                seen.push((pc, env.clone(), empty));
             }
-            if pc == nfa.accept {
+            if pc == nfa.accept && empty {
+                empty_hits.push(env.clone());
+            }
+            if pc == nfa.accept && !empty {
                 if !matched.contains(&env) {
                     matched.push(env.clone());
                 }
@@ -2035,10 +2099,10 @@ impl Simulator {
             }
             for ei in 0..nfa.states[pc].len() {
                 match &nfa.states[pc][ei] {
-                    SvaEdge::Eps(t) => work.push((*t, env.clone())),
+                    SvaEdge::Eps(t) => work.push((*t, env.clone(), empty)),
                     SvaEdge::Check(c, t) => {
                         if self.sva_eval_env(c, &mut env).is_true() {
-                            work.push((*t, env.clone()));
+                            work.push((*t, env.clone(), false));
                         }
                     }
                     SvaEdge::Tick(_) => {
@@ -2050,7 +2114,7 @@ impl Simulator {
                     // time step, else at its next tick.
                     SvaEdge::Sync(t) => {
                         if self.sva_clk_mask & (1u64 << nfa.clock_of(pc)) != 0 {
-                            work.push((*t, env.clone()));
+                            work.push((*t, env.clone(), empty));
                         } else if !tick_pcs.iter().any(|(p, e)| *p == pc && *e == env) {
                             tick_pcs.push((pc, env.clone()));
                         }
@@ -2058,7 +2122,7 @@ impl Simulator {
                     SvaEdge::Assign(items, t) => {
                         let items = items.clone();
                         let next = self.sva_run_match_items(&items, &env);
-                        work.push((*t, next));
+                        work.push((*t, next, empty));
                     }
                     SvaEdge::Sub(comp, t) => {
                         let n = match &**comp {
@@ -2076,9 +2140,13 @@ impl Simulator {
                             ticks: 0,
                             repeated: Vec::new(),
                         };
-                        let (m, alive) = self.sva_sub_advance(nfa, &mut sub);
+                        let mut zero = Vec::new();
+                        let (m, alive) = self.sva_sub_advance(nfa, &mut sub, empty, &mut zero);
+                        for menv in zero {
+                            work.push((*t, menv, true));
+                        }
                         for menv in m {
-                            work.push((*t, menv));
+                            work.push((*t, menv, false));
                         }
                         if alive {
                             subs.push(sub);
@@ -2109,16 +2177,18 @@ impl Simulator {
         &mut self,
         nfa: &SvaNfa,
         sub: &mut SvaSubRun,
+        track: bool,
+        zero: &mut Vec<SvaEnv>,
     ) -> (Vec<SvaEnv>, bool) {
         // §16.13: a compound is stepped only at ticks of its own clock, and
         // everything inside it is on that clock.
         let mask = std::mem::replace(&mut self.sva_clk_mask, u64::MAX);
-        let out = self.sva_sub_step(nfa, sub);
+        let out = self.sva_sub_step(nfa, sub, track, zero);
         self.sva_clk_mask = mask;
         out
     }
 
-    fn sva_sub_step(&mut self, nfa: &SvaNfa, sub: &mut SvaSubRun) -> (Vec<SvaEnv>, bool) {
+    fn sva_sub_step(&mut self, nfa: &SvaNfa, sub: &mut SvaSubRun, track: bool, zero: &mut Vec<SvaEnv>) -> (Vec<SvaEnv>, bool) {
         let SvaEdge::Sub(comp, _) = &nfa.states[sub.at.0][sub.at.1] else {
             return (Vec::new(), false);
         };
@@ -2137,7 +2207,9 @@ impl Simulator {
                 let mut out = Vec::new();
                 if sub.ticks == 0 {
                     sub.ticks = 1;
-                    if *min == 0 {
+                    if *min == 0 && track {
+                        zero.push(sub.env.clone());
+                    } else if *min == 0 {
                         out.push(sub.env.clone());
                     }
                     if *max > 0 {
@@ -2146,7 +2218,7 @@ impl Simulator {
                 }
                 let mut keep = Vec::new();
                 for (count, mut run) in std::mem::take(&mut sub.repeated) {
-                    let (matches, alive) = self.sva_run_advance(unit, &mut run, false);
+                    let (matches, alive) = self.sva_run_paths(unit, &mut run, false, track, zero);
                     if alive {
                         keep.push((count, run));
                     }
@@ -2169,8 +2241,8 @@ impl Simulator {
                 (out, !sub.repeated.is_empty())
             }
             SvaCompound::FirstMatch(inner) => {
-                let (m, alive) = self.sva_run_advance(inner, &mut sub.runs[0], true);
-                if !m.is_empty() {
+                let (m, alive) = self.sva_run_paths(inner, &mut sub.runs[0], true, track, zero);
+                if !m.is_empty() || !zero.is_empty() {
                     (m, false)
                 } else {
                     (m, alive)
@@ -2183,11 +2255,21 @@ impl Simulator {
                 if !holds {
                     return (Vec::new(), false);
                 }
-                self.sva_run_advance(inner, &mut sub.runs[0], false)
+                self.sva_run_paths(inner, &mut sub.runs[0], false, track, zero)
             }
             SvaCompound::And(n1, n2) => {
-                let (m1, a1) = self.sva_run_advance(n1, &mut sub.runs[0], false);
-                let (m2, a2) = self.sva_run_advance(n2, &mut sub.runs[1], false);
+                let (mut z1, mut z2) = (Vec::new(), Vec::new());
+                let (m1, a1) = self.sva_run_paths(n1, &mut sub.runs[0], false, track, &mut z1);
+                let (m2, a2) = self.sva_run_paths(n2, &mut sub.runs[1], false, track, &mut z2);
+                if let (Some(l), Some(r)) = (z1.first(), z2.first()) {
+                    zero.push(Self::sva_merge_env(l, r, &sub.env));
+                }
+                for (i, hits) in [z1, z2].into_iter().enumerate() {
+                    if let Some(e) = hits.into_iter().next() {
+                        sub.ever[i] = true;
+                        sub.ever_env[i] = e;
+                    }
+                }
                 let mut out: Vec<SvaEnv> = Vec::new();
                 if !m1.is_empty() && !m2.is_empty() {
                     out.push(Self::sva_merge_env(&m1[0], &m2[0], &sub.env));
@@ -2208,8 +2290,12 @@ impl Simulator {
                 (out, !dead)
             }
             SvaCompound::Intersect(n1, n2) => {
-                let (m1, a1) = self.sva_run_advance(n1, &mut sub.runs[0], false);
-                let (m2, a2) = self.sva_run_advance(n2, &mut sub.runs[1], false);
+                let (mut z1, mut z2) = (Vec::new(), Vec::new());
+                let (m1, a1) = self.sva_run_paths(n1, &mut sub.runs[0], false, track, &mut z1);
+                let (m2, a2) = self.sva_run_paths(n2, &mut sub.runs[1], false, track, &mut z2);
+                if let (Some(l), Some(r)) = (z1.first(), z2.first()) {
+                    zero.push(Self::sva_merge_env(l, r, &sub.env));
+                }
                 let out = if !m1.is_empty() && !m2.is_empty() {
                     vec![Self::sva_merge_env(&m1[0], &m2[0], &sub.env)]
                 } else {
@@ -2309,7 +2395,7 @@ impl Simulator {
                 // consequent, with the local variables of that match.
                 let mut fresh: Vec<SvaState> = Vec::new();
                 if *ante_alive && !abort_step {
-                    let (m, alive) = self.sva_run_advance(ante, arun, false);
+                    let (m, alive) = self.sva_run_advance_ex(ante, arun, false, true);
                     *ante_alive = alive;
                     if !m.is_empty() {
                         for env in &m {
@@ -2398,7 +2484,7 @@ impl Simulator {
                 // one consequent must not discard other possible match points.
                 let mut fresh = Vec::new();
                 if *ante_alive && !abort_step {
-                    let (matches, alive) = self.sva_run_advance(ante, arun, false);
+                    let (matches, alive) = self.sva_run_advance_ex(ante, arun, false, true);
                     *ante_alive = alive;
                     for env in matches {
                         fresh.push(Self::sva_new_state(cons_node, &env));
@@ -2705,7 +2791,7 @@ impl Simulator {
         let mut live_meta = Vec::with_capacity(metas.len());
         let mut k = 0;
         attempts.retain_mut(|st| {
-            let meta = metas[k];
+            let meta = metas[k].clone();
             k += 1;
             match self.sva_advance(&node, st) {
                 Some(r) => {
@@ -2732,6 +2818,7 @@ impl Simulator {
             SvaAttemptMeta {
                 start_time: now,
                 clock_steps: 0,
+                locals: None,
             },
         );
         self.sva_sites[i].settled.extend(settled);
@@ -3031,6 +3118,12 @@ impl Simulator {
         if procedural {
             self.sva_capture_proc_locals(
                 &mut body_expanded,
+                &mut captured,
+                &mut lv_init,
+                &mut lv_types,
+            );
+            self.sva_capture_action_locals(
+                [a.action.as_deref(), a.else_action.as_deref()],
                 &mut captured,
                 &mut lv_init,
                 &mut lv_types,
@@ -3575,7 +3668,13 @@ impl Simulator {
         let saved_m_scope = std::mem::replace(&mut self.m_scope_stack, m_chain);
         // §16.14.1/§6.21: action-block declarations are local to the
         // action, including names that shadow the declaring module's signals.
-        self.push_local_frame(HashMap::default());
+        // §16.14.6.1: a procedural instance's actions see the automatic
+        // variables of its procedure with the values it captured.
+        let mut frame = HashMap::default();
+        if let Some(locals) = self.sva_action_locals.take() {
+            frame.extend(locals.iter().cloned());
+        }
+        self.push_local_frame(frame);
         self.push_queue_frame();
         self.open_decl_shadow_frame();
         self.exec_statement(&stmt);
@@ -4416,7 +4515,9 @@ impl Simulator {
 
     pub(super) fn refresh_sva_preponed(&mut self) {
         // Once per slot (§4.4.2.1): a later delta of the slot keeps them.
-        if self.sva_sites.is_empty() || self.sva_preponed_slot == Some(self.time) {
+        if (self.sva_sites.is_empty() && !self.proc_sampled)
+            || self.sva_preponed_slot == Some(self.time)
+        {
             return;
         }
         self.sva_preponed_slot = Some(self.time);
@@ -4465,6 +4566,23 @@ impl Simulator {
                     self.sva_preponed_names.insert(name, v);
                 }
             }
+        }
+        // §16.9.3: the elements a procedural `$sampled` of a dynamic array,
+        // queue or associative array reads are the ones it has now.
+        if !self.proc_sampled_dyn.is_empty() {
+            let saved_scope = self.activation_scope.borrow().clone();
+            for i in 0..self.proc_sampled_dyn.len() {
+                let (e, scope) = self.proc_sampled_dyn[i].clone();
+                *self.activation_scope.borrow_mut() = Some(scope);
+                let (mut ids, mut names) = (Vec::new(), Vec::new());
+                self.sva_all_cells_with_names(&e, &mut ids, &mut names);
+                for name in names {
+                    if let Some(v) = self.get_signal_value_by_name(&name) {
+                        self.sva_preponed_names.insert(name, v);
+                    }
+                }
+            }
+            *self.activation_scope.borrow_mut() = saved_scope;
         }
     }
 
@@ -4812,6 +4930,7 @@ impl Simulator {
             let new_meta = SvaAttemptMeta {
                 start_time: self.time,
                 clock_steps: 0,
+                locals: None,
             };
             // Attempts restored from a checkpoint have no meta; pad into
             // lockstep before pushing the tick's new attempts.
@@ -4832,15 +4951,27 @@ impl Simulator {
                 for env in std::mem::take(&mut self.sva_sites[i].matured) {
                     if starts {
                         let st = Self::sva_new_state(&node, &env);
+                        let mut meta = new_meta.clone();
+                        // §16.14.6.1: the action blocks read the automatic
+                        // variables as the instance captured them.
+                        let captured = &self.sva_sites[i].captured;
+                        if !captured.is_empty() {
+                            meta.locals = Some(std::rc::Rc::new(
+                                captured
+                                    .iter()
+                                    .filter_map(|(k, n)| env.get(*k).map(|v| (n.clone(), v.clone())))
+                                    .collect(),
+                            ));
+                        }
                         self.sva_sites[i].attempts.push(st);
-                        self.sva_sites[i].attempt_meta.push(new_meta);
+                        self.sva_sites[i].attempt_meta.push(meta);
                         started += 1;
                     }
                 }
             } else if starts && lead {
                 let st = Self::sva_new_state(&node, &self.sva_sites[i].lv_init);
                 self.sva_sites[i].attempts.push(st);
-                self.sva_sites[i].attempt_meta.push(new_meta);
+                self.sva_sites[i].attempt_meta.push(new_meta.clone());
                 started = 1;
             }
             // IEEE 1800-2017 Clause 39: report Start where a new attempt is
@@ -4946,7 +5077,7 @@ impl Simulator {
                 if let Some((matched, alive)) = step {
                     if !matched.is_empty() {
                         results.push(SvaOutcome::Pass);
-                        result_meta.push(meta);
+                        result_meta.push(meta.clone());
                     }
                     if alive {
                         live.push(st);
@@ -4983,6 +5114,7 @@ impl Simulator {
             SvaAttemptMeta {
                 start_time: self.time,
                 clock_steps: 0,
+                locals: None,
             },
         );
         metas
@@ -5003,6 +5135,8 @@ impl Simulator {
         for (k, r) in results.into_iter().enumerate() {
             // The callback comes before the action block, which may end the
             // simulation.
+            // §16.14.6.1: the automatic variables this attempt's actions read.
+            self.sva_action_locals = metas.get(k).and_then(|m| m.locals.clone());
             if self.vpi_assert_on {
                 let start = metas.get(k).map_or(self.time, |m| m.start_time);
                 let reason = match r {
@@ -5045,6 +5179,7 @@ impl Simulator {
                 }
             }
         }
+        self.sva_action_locals = None;
     }
 
     /// Collect bare-signal `$past` argument names into the site's
@@ -5437,6 +5572,44 @@ impl Simulator {
             }
             ExprKind::SvaClocked(bx_sva_clocked15) => { let body = &mut bx_sva_clocked15.body; self.sva_bind_locals_in(body, names, init, types) },
             _ => {}
+        }
+    }
+
+    /// §16.14.6.1: the automatic variables of the running procedure that the
+    /// action blocks of a procedural concurrent assertion read are captured
+    /// with the instance too, into slots of their own the property never
+    /// reads; `fire_sva_action` gives them to the action as locals.
+    fn sva_capture_action_locals(
+        &self,
+        actions: [Option<&Statement>; 2],
+        captured: &mut Vec<(usize, String)>,
+        init: &mut Vec<Value>,
+        types: &mut Vec<(u32, bool, bool)>,
+    ) {
+        let Some(frame) = self.local_stack.last() else {
+            return;
+        };
+        for st in actions.into_iter().flatten() {
+            super::elaborate::for_each_stmt_expr(st, &mut |e| {
+                super::elaborate::for_each_sub_expr(e, &mut |x| {
+                    let ExprKind::Ident(h) = &x.kind else {
+                        return;
+                    };
+                    if h.root.is_some() || h.path.len() != 1 {
+                        return;
+                    }
+                    let name = &h.path[0].name.name;
+                    if captured.iter().any(|(_, n)| n == name) {
+                        return;
+                    }
+                    if let Some(v) = frame.get(name.as_str()) {
+                        let k = init.len();
+                        init.push(v.clone());
+                        types.push((v.width, v.is_signed, false));
+                        captured.push((k, name.clone()));
+                    }
+                })
+            });
         }
     }
 

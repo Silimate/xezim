@@ -4962,6 +4962,13 @@ impl Simulator {
                 }
             }
         }
+        // §6.11.3: the cell of a signed element holds a signed value. Stores in
+        // place change its bits only.
+        for (v, &signed) in signal_table.iter_mut().zip(&signal_signed_vec) {
+            if signed && !v.is_real {
+                v.is_signed = true;
+            }
+        }
         let arrays_other_ms = phase_arrays_other.elapsed().as_secs_f64() * 1000.0;
         crate::rss_trace("sim::new arrays 2d/nd");
         // num_signals = total signal_id count. id_to_name may be SHORTER
@@ -5662,6 +5669,7 @@ impl Simulator {
             sva_consts: Vec::new(),
             sva_lv_types: Vec::new(),
             sva_proc_pending: Vec::new(),
+            sva_action_locals: None,
             sva_default_disable: HashMap::default(),
             active_sva_site: None,
             sva_preponed: HashMap::default(),
@@ -5967,6 +5975,10 @@ impl Simulator {
             code_cov: None,
             code_cov_hits: Vec::new(),
             coverage_control: Default::default(),
+            port_dumps: Vec::new(),
+            port_dump_scopes: Vec::new(),
+            port_dump_time: None,
+            instance_delay_modes: Default::default(),
             code_cov_toggle_names,
             this_stack: vec![],
             local_stack: vec![],
@@ -6276,6 +6288,7 @@ impl Simulator {
             local_coll_rows_live: false,
             local_coll_shapes: HashMap::default(),
             dynamic_assoc_dims: HashMap::default(),
+            pending_struct_coll_in: Vec::new(),
             pending_struct_coll_wb: Vec::new(),
             pending_ret_struct: None,
             class_member_names_cell: std::cell::OnceCell::new(),
@@ -6866,6 +6879,9 @@ impl Simulator {
             sampled_watch_site: HashMap::default(),
             sampled_site_clock: HashMap::default(),
             proc_sampled_blocks: Vec::new(),
+            proc_sampled_args: Vec::new(),
+            proc_sampled: false,
+            proc_sampled_dyn: Vec::new(),
             always_sva_names: HashSet::default(),
             always_sva_clocks: HashSet::default(),
             sva_clock_watch: Vec::new(),

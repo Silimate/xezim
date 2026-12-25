@@ -794,6 +794,7 @@ impl Simulator {
     ) -> bool {
         if self.warn_x
             || self.vcd_writer.is_some()
+            || !self.port_dumps.is_empty()
             || self.xtrace_file.is_some()
             || self.xtrace_writer.is_some()
             || self.fst_file.is_some()
@@ -2381,9 +2382,17 @@ impl Simulator {
             // Rebuilt aggregate paths must retain the held receiver too;
             // cloning a call would give it a new memo key (§11.4.11).
             if self.is_unpacked_aggregate_operand(lvalue) || self.is_unpacked_aggregate_operand(rvalue) {
-                let rvalue = self.freeze_conditional_path(rvalue, true);
-                let lvalue = self.freeze_conditional_path(lvalue, true);
-                self.exec_stmt_blocking_assign_body(stmt, &lvalue, &rvalue);
+                // A member of an unpacked-struct call result (`f().v`,
+                // `q.pop_front().v`) is read from the held call by layout;
+                // a frozen copy would hold it as an untyped value.
+                if xezim_core::vhdl::enabled() && self.unpacked_call_member(rvalue) {
+                    let lvalue = self.freeze_conditional_path(lvalue, true);
+                    self.exec_stmt_blocking_assign_body(stmt, &lvalue, rvalue);
+                } else {
+                    let rvalue = self.freeze_conditional_path(rvalue, true);
+                    let lvalue = self.freeze_conditional_path(lvalue, true);
+                    self.exec_stmt_blocking_assign_body(stmt, &lvalue, &rvalue);
+                }
             } else {
                 self.exec_stmt_blocking_assign_body(stmt, lvalue, rvalue);
             }
@@ -3062,8 +3071,18 @@ impl Simulator {
         if self.any_events_possible() && self.try_event_handle_assign(lvalue, rvalue) {
             return;
         }
-        // §13.4.1, §7.2: `f = t;` in the function `f`, with `t` a whole
-        // unpacked struct, spreads `t` over the return variable's leaves.
+        // §11.4.11/§7.2/§7.6: `s = c ? a : b` of unpacked structs or arrays
+        // assigns the selected operand (dynamic members included; an array
+        // whole, not evaluated as one value).
+        if xezim_core::vhdl::enabled() && Self::is_conditional(rvalue)
+            && (self.root_may_hold_struct(lvalue) || self.expr_is_unpacked_coll(lvalue))
+            && let Some(sel) = self.struct_cond_operand(rvalue)
+        {
+            self.exec_stmt_blocking_assign_body(stmt, lvalue, sel);
+            return;
+        }
+        // §13.4.1: assign an unpacked struct to the function result
+        // by spreading it over the return variable's leaves.
         // The plain copy below stored it as one value nobody reads.
         if let ExprKind::Ident(h) = &lvalue.kind
             && let ExprKind::Ident(_) = &rvalue.kind
@@ -3688,8 +3707,14 @@ impl Simulator {
                                 self.settle_after_proc_write();
                                 return;
                             }
+                            // §13.4.1: a call's result carries its dynamic
+                            // members through the return staging.
+                            if xezim_core::vhdl::enabled() { self.pending_ret_struct = None; }
                             let v = self.eval_expr(rvalue);
                             if self.spread_into_unpacked_struct(&dst_s, &su, &v) {
+                                if xezim_core::vhdl::enabled() && self.pending_ret_struct.is_some() {
+                                    self.copy_ret_struct_colls(&dst_s, &su);
+                                }
                                 self.settle_after_proc_write();
                                 return;
                             }
@@ -4186,6 +4211,7 @@ impl Simulator {
                     // Resolve the typedef to the underlying class, and
                     // carry a `(base, sig)` spec for parameterized
                     // typedefs so the element's type-param members bind.
+                    let mut elem_from_type_param = false;
                     let elem_cls: Option<(String, Option<(String, String)>)> = match elem_cls {
                         Some(cn) if self.module.classes.contains_key(&cn) => Some((cn, None)),
                         // §6.20.3: the declared element type is a
@@ -4224,6 +4250,7 @@ impl Simulator {
                             } else {
                                 Some((base.clone(), sig))
                             };
+                            elem_from_type_param = true;
                             Some((base, spec))
                         }
                         Some(cn) => self
@@ -4268,8 +4295,21 @@ impl Simulator {
                             // (its `type_name`/`get_object_type`),
                             // mirroring the plain `lvalue = new()`
                             // path via `instantiate_class_with_type_args`.
+                            // §8.25: an element type that is a type
+                            // parameter takes the class and arguments of
+                            // its binding (resolved above). The tables
+                            // below are keyed by the collection's bare
+                            // name, which another scope's variable can
+                            // share: UVM's `uvm_config_db #(string)::set`
+                            // declares a local `uvm_pool #(string,
+                            // uvm_resource #(T)) pool`, whose arguments
+                            // then built a user `pool_c`'s `pool[key] =
+                            // new` element (a `queue_c #(concat_c)`) with
+                            // `T` bound to `string`, and the collector
+                            // freed what its queue held.
                             let mut ta: Option<Vec<Expression>> = None;
-                            if let Some(dt) = self.module.var_decl_types.get(&bname).or_else(|| {
+                            if elem_from_type_param {
+                            } else if let Some(dt) = self.module.var_decl_types.get(&bname).or_else(|| {
                                 self.module.var_decl_types.get(
                                     &self
                                         .dyn_name_lookup(&bname)
@@ -4287,7 +4327,7 @@ impl Simulator {
                                     }
                                 }
                             }
-                            if ta.is_none() {
+                            if ta.is_none() && !elem_from_type_param {
                                 ta = self
                                     .module
                                     .class_type_args
@@ -4808,6 +4848,21 @@ impl Simulator {
         //   queue_of_packed = {<<slice {a, b, c, ...}};
         // Distribute the streamed bits element-by-element (MSB first).
         if let ExprKind::StreamOp(_bx_stream_op) = &rvalue.kind {
+            // §11.4.14.3: an unpacked struct target takes the stream member by
+            // member, first member from the leftmost bits.
+            if let Some((sname, su)) = self.stream_struct_operand(lvalue) {
+                let w: u32 =
+                    self.struct_leaf_layout(&sname, &su).iter().map(|(_, _, w, _)| *w).sum();
+                if w > 0 {
+                    let mut sv = self.eval_expr_ctx(rvalue, w);
+                    if sv.width > w {
+                        sv = sv.range_select(sv.width as usize - 1, (sv.width - w) as usize);
+                    }
+                    self.spread_into_unpacked_struct(&sname, &su, &sv.resize(w));
+                    self.settle_after_proc_write();
+                    return;
+                }
+            }
             if let ExprKind::Ident(lh) = &lvalue.kind {
                 let lname = self.resolve_hier_name(lh).to_string();
                 // §11.4.14.3: a FIXED-size target fills its elements in
@@ -5158,6 +5213,25 @@ impl Simulator {
                         self.set_signal_value_by_name(&nb, piece.resize(ew));
                     }
                     msb = msb.saturating_sub(taken);
+                } else if let Some((sname, su)) = self.stream_struct_operand(e) {
+                    // §11.4.14.3: an unpacked struct target takes its share
+                    // member by member.
+                    let w: usize = self
+                        .struct_leaf_layout(&sname, &su)
+                        .iter()
+                        .map(|(_, _, w, _)| *w as usize)
+                        .sum();
+                    if w == 0 {
+                        continue;
+                    }
+                    let lo = msb.saturating_sub(w);
+                    let mut slice_v = Value::zero(w as u32);
+                    if msb > lo {
+                        let got = ordered.range_select(msb - 1, lo);
+                        slice_v.copy_bits_from(w - (msb - lo), &got, 0, msb - lo);
+                    }
+                    self.spread_into_unpacked_struct(&sname, &su, &slice_v);
+                    msb = lo;
                 } else {
                     let w = self.infer_lhs_width(e) as usize;
                     if w == 0 {

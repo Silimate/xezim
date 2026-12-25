@@ -3633,7 +3633,15 @@ impl Simulator {
     pub(super) fn elem_class_of_arr(&self, arr: &str) -> Option<String> {
         let leaf = arr.rsplit('.').next().unwrap_or(arr);
         let leaf = leaf.split('[').next().unwrap_or(leaf);
-        self.collection_element_class_named(leaf)
+        self.collection_element_class_named(leaf).or_else(|| {
+            // §13.3.1: a local of a static task or function is declared
+            // under its scoped name (`t.a`), which the leaf misses, so a
+            // write `a[0].m = v` through a local handle array was dropped.
+            let scoped = arr.split('[').next().unwrap_or(arr);
+            (scoped.len() > leaf.len())
+                .then(|| self.collection_element_class_named(scoped))
+                .flatten()
+        })
     }
 
     /// The named key type of associative array `arr` in scope: a local's
@@ -5040,6 +5048,23 @@ impl Simulator {
         // (`base_h.p`).
         let seen = self.shadowed_coll_rewrite(arg);
         let arg = seen.as_ref().unwrap_or(arg);
+        // §7.2.1/§7.5: a dynamic / queue member of an unpacked STRUCT (`s.d`,
+        // `s.in.q`, `a[k].q`) is a collection of its own, named by its path
+        // wherever the struct lives (a variable, a formal, a subroutine
+        // local) — it has no owning object handle to resolve.
+        let member_path = match &arg.kind {
+            ExprKind::Ident(h) => h.path.len() >= 2,
+            ExprKind::MemberAccess { .. } => true,
+            _ => false,
+        };
+        if xezim_core::vhdl::enabled() && member_path
+            && self.struct_colls_possible()
+            && let Some(n) = self.flat_member_name(arg)
+            && self.ensure_struct_member_coll(&n)
+            && self.module.dynamic_arrays.contains(&n)
+        {
+            return Some(n);
+        }
         let cname = match &arg.kind {
             ExprKind::Ident(h) if h.path.len() == 1 => {
                 let mut n = self.resolve_hier_name(h);

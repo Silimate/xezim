@@ -339,7 +339,9 @@ thread_local! {}
 // 31e6: preserve 64-bit unpacked labels (§7.6) and check method result ranges (§13.4.1).
 // 31e7: a loop counter that is a class property is stepped as one (§8.10, §12.7.1).
 // 31e9: a method result typed by a type parameter has the bound type's width (§8.25, §13.4.1).
-const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_31e9;
+// §11.4.14.1: a stream operand naming an unpacked struct declines.
+// 31eb: static declaration initializers and deferred continuous assignments.
+const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_31eb;
 
 /// Rows of `Simulator::elem_struct_memo`: object class -> member -> (the
 /// specialization's value parameters, the struct laid out with them).
@@ -992,6 +994,8 @@ const MEMBER_DIST_MARK: &str = "\u{1}member:";
 mod rand_scope;
 mod sv_file;
 mod task_suspend;
+mod evcd;
+mod delay_mode_directives;
 mod timing_checks;
 mod ts_x;
 mod typename;
@@ -1076,9 +1080,11 @@ pub struct Simulator {
     #[serde(skip)]
     pub(super) comb_writer_counts: HashMap<usize, u32>,
     /// Per-net flattened driver expressions `(expr, bit_sel_opt)` captured in
-    /// `comb_compilation` only when the design calls `$countdrivers` (§20.14, #1839).
+    /// `comb_compilation` only when the design calls `$countdrivers` (§20.14, #1839)
+    /// or `$dumpports`, with the instance scope of the `assign` that holds it.
     #[serde(skip)]
-    pub(super) net_driver_exprs: HashMap<usize, Vec<(Expression, Option<i64>)>>,
+    pub(super) net_driver_exprs:
+        HashMap<usize, Vec<(Expression, Option<i64>, Option<std::sync::Arc<str>>)>>,
     /// Current scope selected by `$scope` for `$showscopes`/`$showvars`/`$list`
     /// (§21.2, #1839).
     #[serde(skip)]
@@ -1688,6 +1694,11 @@ pub struct Simulator {
     /// step, not yet matured: `(site, process, captured slot values)`. A
     /// flush point of the process drops its own.
     sva_proc_pending: Vec<(usize, usize, Vec<Value>)>,
+    /// §16.14.6.1: the captured automatic variables of the procedural
+    /// assertion attempt whose outcome is being reported, which its action
+    /// block reads (set by `sva_report_outcomes`, taken by `fire_sva_action`).
+    #[serde(skip)]
+    sva_action_locals: Option<std::rc::Rc<Vec<(String, Value)>>>,
     /// §16.15 `default disable iff`, by the scope that declares it.
     sva_default_disable: HashMap<String, Expression>,
     /// LRM §16.9.3: index of the SVA site whose body is currently
@@ -2599,6 +2610,18 @@ pub struct Simulator {
     /// `Insn::CovHit` carries. Empty when the run collects none.
     code_cov_hits: Vec<u64>,
     coverage_control: code_cov::Control,
+    /// §21.7.3: the extended VCD files of `$dumpports`, the instances they
+    /// dump and the time of the calls.
+    #[serde(skip)]
+    port_dumps: Vec<evcd::PortDump>,
+    #[serde(skip)]
+    port_dump_scopes: Vec<String>,
+    #[serde(skip)]
+    port_dump_time: Option<u64>,
+    /// Annex E: the `delay_mode_*` directive's mode of each instance, by its
+    /// path below the top; empty when no directive changes a delay.
+    #[serde(skip)]
+    instance_delay_modes: std::collections::HashMap<String, u8>,
     /// Toggle coverage candidates, named while `new` still has the
     /// elaboration signal table; resolved to ids in `compile`.
     code_cov_toggle_names: Vec<String>,
@@ -3623,11 +3646,13 @@ pub struct Simulator {
     /// path clones `self.module.parameters`.
     #[serde(skip)]
     param_table_rows_copied: std::cell::Cell<u64>,
-    /// §13.5: the slice actuals of the `output`, `inout` and `ref` array
-    /// formals of the calls running now, by caller key (`bind_slice_array_arg`):
-    /// each formal index and the slice element it copies back to.
+    /// §13.5: the slice and selected-element actuals of the `output`,
+    /// `inout` and `ref` array formals of the calls running now, by caller
+    /// key (`bind_slice_array_arg`, `bind_selected_array_arg`): each formal
+    /// element suffix (`[i]`, `[i][j]`) and the actual element storage it
+    /// copies back to.
     #[serde(skip)]
-    slice_arg_targets: HashMap<String, Vec<(i64, Option<String>)>>,
+    slice_arg_targets: HashMap<String, Vec<(String, Option<String>)>>,
     /// Numbers the caller keys of `slice_arg_targets`.
     #[serde(skip)]
     slice_arg_seq: u64,
@@ -3821,6 +3846,7 @@ pub struct Simulator {
     /// `(callee member, caller member)` collection copy-backs of the dynamic
     /// members of an output/inout/ref struct formal, drained into the call's
     /// queue writebacks (see `bind_unpacked_struct_formal`).
+    pending_struct_coll_in: Vec<(String, StructCollKind, DataType, bool, Option<String>)>,
     pending_struct_coll_wb: Vec<(String, String)>,
     /// The staged dynamic members of a struct a `return` handed back (see
     /// `stage_ret_struct_colls`), for the caller's assignment to copy.
@@ -5695,6 +5721,19 @@ pub struct Simulator {
     /// and call a sampled-value function: (body, scope, edge code, clock id),
     /// consumed by `register_sampled_watches` like the edge blocks.
     proc_sampled_blocks: Vec<(Statement, String, u8, usize)>,
+    /// §16.9.3: the operand of each `$sampled` call in an always block,
+    /// with the scope it resolves in, taken as the blocks are classified and
+    /// consumed by `register_procedural_sampled`.
+    #[serde(skip)]
+    proc_sampled_args: Vec<(Expression, String)>,
+    /// §16.9.3, §16.5.1: true when procedural code calls `$sampled`, whose
+    /// operands' cells then hold a slot-entry sample in `sva_preponed` that
+    /// `refresh_sva_preponed` takes at the start of each time slot.
+    proc_sampled: bool,
+    /// The operands of procedural `$sampled` calls over a dynamic array,
+    /// queue or associative array (with their scope): their elements are
+    /// sampled by name, and found again at each slot.
+    proc_sampled_dyn: Vec<(Expression, String)>,
     /// The name segments the concurrent assertions in every always block
     /// spell, taken as the blocks are classified: one that runs as a
     /// process is in no list `capture_sampled_defaults` reads.

@@ -1433,6 +1433,11 @@ impl Simulator {
             let is_real = self.dt_is_real(&m.data_type);
             let nested = self.unpacked_struct_of(&m.data_type);
             for md in &m.declarators {
+                // §7.5/§7.10: a dynamic / queue / associative member is a
+                // collection of its own (`struct_coll_members`), not a leaf.
+                if xezim_core::vhdl::enabled() && Self::has_coll_dim(&md.dimensions) {
+                    continue;
+                }
                 let mkey = format!("{}.{}", key_prefix, md.name.name);
                 let dims = self.member_dims(&m.data_type, &md.dimensions);
                 let mexpr = mk_member(base, &md.name.name);
@@ -1529,6 +1534,11 @@ impl Simulator {
             }
             let nested = self.unpacked_struct_of(&m.data_type);
             for md in &m.declarators {
+                // Same keys as `unpacked_struct_leaves`: a collection member
+                // has no leaf.
+                if xezim_core::vhdl::enabled() && Self::has_coll_dim(&md.dimensions) {
+                    continue;
+                }
                 let mkey = format!("{}.{}", key_prefix, md.name.name);
                 let dims = self.member_dims(&m.data_type, &md.dimensions);
                 // Same keys as `unpacked_struct_leaves`.
@@ -1832,6 +1842,8 @@ impl Simulator {
         if !matches!(e.kind, ExprKind::Call(_)) {
             return None;
         }
+        // Only this call's `return` may leave dynamic members staged.
+        if xezim_core::vhdl::enabled() { self.pending_ret_struct = None; }
         let v = self.eval_expr(e);
         Some(self.split_packed_struct(base, su, &v).into_iter().collect())
     }
@@ -1931,14 +1943,31 @@ impl Simulator {
                 )
             })
             .count();
+        // §10.9.2: a pattern actual of a struct with dynamic members is
+        // assigned to a staging struct, which then binds like a struct
+        // variable actual: leaf values cannot carry a dynamic member.
+        let stage_members = xezim_core::vhdl::enabled();
+        let dyn_members = stage_members && !self.struct_coll_members(&su).is_empty();
+        let mut pattern_tmp = if dyn_members && matches!(dir, PortDirection::Input) {
+            self.stage_struct_pattern_arg(port_name, &su, arg)
+        } else {
+            None
+        };
         let widths: Vec<_> = leaves.iter().map(|l| l.2).collect();
-        let pattern_vals = self
-            .eval_flat_struct_pattern(&su, arg, leaf_count, &widths)
-            .or_else(|| {
-                let keys: Vec<_> = leaves.iter().map(|l| (l.0.clone(), l.2, l.3)).collect();
-                self.struct_pattern_leaf_values(port_name, &su, arg, &keys)
-            });
-        let call_vals = if copies_in && pattern_vals.is_none() {
+        let pattern_vals = if pattern_tmp.is_some() {
+            None
+        } else {
+            self.eval_flat_struct_pattern(&su, arg, leaf_count, &widths)
+                .or_else(|| {
+                    let keys: Vec<_> = leaves.iter().map(|l| (l.0.clone(), l.2, l.3)).collect();
+                    self.struct_pattern_leaf_values(port_name, &su, arg, &keys)
+                })
+        };
+        // Any other pattern actual the leaf values do not take.
+        if stage_members && pattern_tmp.is_none() && pattern_vals.is_none() && matches!(dir, PortDirection::Input) {
+            pattern_tmp = self.stage_struct_pattern_arg(port_name, &su, arg);
+        }
+        let call_vals = if copies_in && pattern_vals.is_none() && pattern_tmp.is_none() {
             self.call_struct_leaf_values(port_name, &su, arg)
         } else {
             None
@@ -1951,8 +1980,25 @@ impl Simulator {
         // An actual that IS the same-named variable (a formal handed on to a
         // callee whose formal has its name) shares the storage for
         // output/inout/ref and keeps its contents for an input.
+        // §13.4.1: an actual that is a CALL returning the struct hands its
+        // dynamic members over through the return staging
+        // (`stage_ret_struct_colls`), as `dst = f()` receives them.
+        // The formal's member is named like a caller variable's (`x.q`), so
+        // the actual's contents are staged and installed only once every
+        // actual is evaluated (`install_struct_formal_colls`): installing
+        // here would clobber a caller variable a later actual still reads.
         if self.struct_colls_possible() {
-            let caller_base = self.flat_member_name(arg);
+            let caller_base = pattern_tmp.clone().or_else(|| self.flat_member_name(arg));
+            let ret_staged = if stage_members && caller_base.is_none() && call_vals.is_some() {
+                self.pending_ret_struct.take()
+            } else {
+                None
+            };
+            let stage_root = format!(
+                "__xz_arg_struct__{}.{}",
+                self.queue_frame_saves.len(),
+                port_name
+            );
             for (sfx, kind, dt, sk) in self.struct_coll_members(&su) {
                 let local = format!("{}.{}", port_name, sfx);
                 let caller = caller_base
@@ -1960,24 +2006,48 @@ impl Simulator {
                     .map(|b| format!("{}.{}", b, sfx))
                     .filter(|c| self.ensure_struct_member_coll(c));
                 let same = caller.as_deref() == Some(local.as_str());
-                if !(same && copies_out) {
-                    self.snapshot_queue_local(&local);
-                }
-                self.register_struct_member_coll_as(&local, kind, &dt, sk);
-                if same {
-                    if !copies_in {
+                if same || !stage_members {
+                    if !(same && copies_out) {
+                        self.snapshot_queue_local(&local);
+                    }
+                    self.register_struct_member_coll_as(&local, kind, &dt, sk);
+                    if !same || !copies_in {
                         self.clear_coll(&local, kind);
+                    }
+                    if same { continue; }
+                    if let Some(caller) = caller {
+                        if copies_in { self.copy_coll(&local, &caller, kind); }
+                        if copies_out && kind != StructCollKind::Assoc {
+                            self.pending_struct_coll_wb.push((local, caller));
+                        }
                     }
                     continue;
                 }
-                self.clear_coll(&local, kind);
-                let Some(caller) = caller else {
-                    continue;
+                let source = caller.clone().or_else(|| {
+                    ret_staged
+                        .as_ref()
+                        .map(|r| format!("{}.{}", r, sfx))
+                        .filter(|r| {
+                            self.module.dynamic_arrays.contains(r)
+                                || self.module.associative_arrays.contains_key(r)
+                        })
+                });
+                let staged = match source {
+                    Some(src) if copies_in => {
+                        let tmp = format!("{}.{}", stage_root, sfx);
+                        self.register_struct_member_coll_as(&tmp, kind, &dt, sk);
+                        self.clear_coll(&tmp, kind);
+                        self.copy_coll_typed(&tmp, &src, kind, &dt);
+                        Some(tmp)
+                    }
+                    _ => None,
                 };
-                if copies_in {
-                    self.copy_coll(&local, &caller, kind);
-                }
-                if copies_out && kind != StructCollKind::Assoc {
+                self.pending_struct_coll_in
+                    .push((local.clone(), kind, dt, sk, staged));
+                if let Some(caller) = caller
+                    && copies_out
+                    && kind != StructCollKind::Assoc
+                {
                     self.pending_struct_coll_wb.push((local, caller));
                 }
             }
@@ -1998,6 +2068,9 @@ impl Simulator {
             if copies_in {
                 let v = if let Some(pv) = &pattern_vals {
                     pv[leaf_pos].clone()
+                } else if let Some(t) = &pattern_tmp {
+                    self.get_signal_value_by_name(&format!("{}{}", t, &key[port_name.len()..]))
+                        .unwrap_or_else(|| Value::new(w))
                 } else if let Some(cv) = &call_vals {
                     cv.get(&key).cloned().unwrap_or_else(|| Value::new(w))
                 } else {
@@ -2018,6 +2091,70 @@ impl Simulator {
             }
         }
         Some(backs)
+    }
+
+    /// §10.9.2/§13.5.1: assign the assignment-pattern actual `arg` of the
+    /// unpacked-struct input formal `port_name` to a fresh staging struct —
+    /// leaves at their declared defaults, dynamic members empty — so its
+    /// struct-valued items (variables, calls) bring their dynamic members
+    /// along. Returns the staging struct's name; `None` for a non-pattern.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn stage_struct_pattern_arg(
+        &mut self,
+        port_name: &str,
+        su: &crate::ast::types::StructUnionType,
+        arg: &Expression,
+    ) -> Option<String> {
+        let ExprKind::AssignmentPattern(items) = &arg.kind else {
+            return None;
+        };
+        if items.is_empty() {
+            return None;
+        }
+        let tmp = format!(
+            "__xz_arg_pat_{}_{}",
+            self.queue_frame_saves.len(),
+            port_name
+        );
+        let mut leaves = Vec::new();
+        self.unpacked_struct_leaf_defaults(&tmp, su, 0, &mut leaves);
+        for (k, dv, _) in leaves {
+            if dv.is_signed {
+                self.signed_signals.insert(k.clone());
+            } else {
+                self.signed_signals.remove(&k);
+            }
+            self.signals.insert(k, dv);
+        }
+        for (sfx, kind, dt, sk) in self.struct_coll_members(su) {
+            let d = format!("{}.{}", tmp, sfx);
+            self.register_struct_member_coll_as(&d, kind, &dt, sk);
+            self.clear_coll(&d, kind);
+        }
+        self.assign_pattern_into_struct(&tmp, su, items);
+        Some(tmp)
+    }
+
+    /// §13.5: install the dynamic members of the struct formals bound since
+    /// `base` (see `bind_unpacked_struct_formal`) — each fresh for the call,
+    /// holding the staged copy of its actual's member when it copies in. Run
+    /// once all of the call's actuals are evaluated; the caller's same-named
+    /// storage is snapshotted for restore when the callee returns.
+    pub(super) fn install_struct_formal_colls(&mut self, base: usize) {
+        if self.pending_struct_coll_in.len() <= base {
+            return;
+        }
+        let pending: Vec<_> = self.pending_struct_coll_in.drain(base..).collect();
+        for (local, kind, dt, sk, staged) in pending {
+            self.snapshot_queue_local(&local);
+            self.register_struct_member_coll_as(&local, kind, &dt, sk);
+            self.clear_coll(&local, kind);
+            if let Some(tmp) = staged {
+                self.copy_coll_typed(&local, &tmp, kind, &dt);
+                self.clear_coll(&tmp, kind);
+            }
+        }
     }
 
     /// The frame key for a struct-member reference of ANY depth — `s.a`,
@@ -3046,7 +3183,21 @@ impl Simulator {
                 return Some(bound);
             }
         }
-        let caller = self.array_actual_storage(arg)?;
+        // §7.5, §7.8, §7.10, §13.5.1: a fixed-size array reached through an
+        // element select — a queue, dynamic-array or associative-array
+        // element (`q[0]`), or a fixed-array member of such an element
+        // (`ops[i].taken`) — has no whole-array storage name for
+        // `array_actual_storage` to return, so the formal was bound to
+        // nothing and read as all zeros (and an `inout` wrote the zeros
+        // back). Copy its elements in by storage name instead.
+        // Only when no whole-array storage resolves: a member actual the
+        // whole-array paths own (`p.s`, `S::n`) keeps their pairing by
+        // declared position and, for a `ref` formal, their true alias
+        // (§13.5.2) — claiming it here copied by index label instead.
+        let caller = match self.array_actual_storage(arg) {
+            Some(caller) => caller,
+            None => return self.bind_selected_array_arg(port, arg, &dims, lo, hi),
+        };
         // §13.5.2: a `ref` formal is an ALIAS of the actual's storage: the
         // formal's name maps to the actual's key, so every read and write
         // goes to the caller's array while the call runs and nothing is
@@ -3209,6 +3360,248 @@ impl Simulator {
         // at its left bound, as for any other descending array.
         self.note_formal_direction(&param, descending);
         Some((param, caller.to_string(), lo, hi))
+    }
+
+    /// §13.5.1, §7.6: bind a fixed-size unpacked-array formal whose actual
+    /// is reached through an element select — `q[0]` of a queue, dynamic or
+    /// associative array of fixed-size arrays, `ops[i].taken` (a fixed-array
+    /// member of a struct element), `c.q[0]` — by copying the actual's
+    /// elements, paired left to right in declared order, into the formal's
+    /// element storage. An `output`, `inout` or `ref` formal copies back
+    /// through the slice-actual target table, as a slice actual does.
+    /// `None` when the actual carries no select (the whole-array paths own
+    /// it) or no candidate storage name holds its elements.
+    fn bind_selected_array_arg(
+        &mut self,
+        port: &crate::ast::decl::FunctionPort,
+        arg: &Expression,
+        dims: &[crate::ast::types::UnpackedDimension],
+        lo: i64,
+        hi: i64,
+    ) -> Option<(String, String, i64, i64)> {
+        fn carries_select(e: &Expression) -> bool {
+            match &e.kind {
+                ExprKind::Ident(h) => h.path.iter().any(|s| !s.selects.is_empty()),
+                ExprKind::Index { .. } => true,
+                ExprKind::MemberAccess(bx) => carries_select(&bx.expr),
+                ExprKind::Paren(inner) => carries_select(inner),
+                _ => false,
+            }
+        }
+        let arg = Self::unparen(arg);
+        // A struct-member actual (`cur.taken`) can reach here too: in a
+        // class method its whole-array storage name does not resolve, and
+        // the formal read zeros exactly as for a selected element. The
+        // candidate check below (every element present) keeps this from
+        // claiming an actual the whole-array paths already bind.
+        let member_actual = match &arg.kind {
+            ExprKind::Ident(h) => h.path.len() >= 2,
+            ExprKind::MemberAccess(_) => true,
+            _ => false,
+        };
+        if !carries_select(arg) && !member_actual {
+            return None;
+        }
+        let declared = self.declared_fixed_dims(dims)?;
+        let cells = declared.iter().try_fold(1usize, |acc, &(l, r)| {
+            acc.checked_mul(usize::try_from(l.abs_diff(r).checked_add(1)?).ok()?)
+        })?;
+        if cells > 1 << 20 {
+            return None;
+        }
+        let formal_suffixes = Self::nd_elem_suffixes(&declared);
+        // Evaluate each selector once, in the caller (§13.5.1); every name
+        // resolution below then works on literals.
+        let chain = match &arg.kind {
+            ExprKind::Ident(h) => Self::hier_select_chain(h, arg.span),
+            _ => arg.clone(),
+        };
+        let frozen = self.freeze_conditional_path(&chain, true);
+        let elem_su = self.unpacked_struct_of(&port.data_type);
+        for base in self.selected_actual_bases(&frozen) {
+            let actual_suffixes = match self.selected_actual_suffixes(&base, &declared) {
+                Some(s) if s.is_empty() => {
+                    self.emit_severity_text("Error", &format!("incompatible unpacked dimensions for {base}"));
+                    self.abort_run();
+                    return None;
+                }
+                Some(s) => s,
+                None => formal_suffixes.clone(),
+            };
+            // The candidate is the actual's storage only if every element
+            // is there; a same-spelled name in another scope, or a partial
+            // overlap, is not.
+            let present = actual_suffixes.iter().all(|sfx| {
+                let name = format!("{base}{sfx}");
+                self.get_signal_value_by_name(&name).is_some()
+                    || elem_su.as_ref().is_some_and(|su| {
+                        let mut leaves = Vec::new();
+                        self.unpacked_struct_leaf_defaults(&name, su, 0, &mut leaves);
+                        !leaves.is_empty()
+                            && leaves
+                                .iter()
+                                .all(|(k, _, _)| self.get_signal_value_by_name(k).is_some())
+                    })
+            });
+            if !present {
+                continue;
+            }
+            // §7.6: actual and formal element types are equivalent, so the
+            // formal's element width is the width to bind at.
+            let w = super::elaborate::resolve_type_width(
+                &port.data_type,
+                Some(&self.module.parameters),
+                Some(&self.module.typedefs),
+            )
+            .max(1);
+            let param = self.array_formal_key(port);
+            let out_default = self.output_formal_elem_default(port, w);
+            for (f_sfx, a_sfx) in formal_suffixes.iter().zip(&actual_suffixes) {
+                let dst = format!("{param}{f_sfx}");
+                if let Some(su) = &elem_su {
+                    if out_default.is_some() {
+                        let mut leaves = Vec::new();
+                        self.unpacked_struct_leaf_defaults(&dst, su, 0, &mut leaves);
+                        for (k, dv, _) in leaves {
+                            self.sig_insert(k, dv);
+                        }
+                    } else {
+                        let src = format!("{base}{a_sfx}");
+                        self.copy_unpacked_struct(&dst, &src, &su.clone());
+                    }
+                    continue;
+                }
+                let v = match &out_default {
+                    Some(d) => d.clone(),
+                    None => self
+                        .get_signal_value_by_name(&format!("{base}{a_sfx}"))
+                        .unwrap_or_else(|| Value::new(w)),
+                };
+                self.sig_insert(dst, v.resize(w));
+            }
+            if declared.len() == 1 {
+                class_metadata!(self.module.arrays, insert(param.clone(), (lo, hi, w)));
+                self.note_formal_direction(&param, declared[0].0 > declared[0].1);
+            } else {
+                let numeric: Vec<_> = declared
+                    .iter()
+                    .map(|&(l, r)| (l.min(r), l.max(r)))
+                    .collect();
+                if numeric.len() == 2 {
+                    class_metadata!(
+                        self.module.arrays_2d,
+                        insert(param.clone(), (numeric[0], numeric[1], w))
+                    );
+                } else {
+                    class_metadata!(self.module.arrays_nd, insert(param.clone(), (numeric, w)));
+                }
+                class_metadata!(
+                    self.module.unpacked_decl_dims,
+                    insert(param.clone(), declared)
+                );
+                class_metadata!(self.multi_dim_array_names, insert(param.clone()));
+            }
+            let copies_back = !matches!(port.direction, PortDirection::Input);
+            let caller = if copies_back {
+                self.slice_arg_seq += 1;
+                let key = format!(
+                    "{}{}",
+                    super::unpacked_slices::SLICE_ARG_MARKER,
+                    self.slice_arg_seq
+                );
+                let pairs = formal_suffixes
+                    .into_iter()
+                    .zip(actual_suffixes)
+                    .map(|(f, a)| (f, Some(format!("{base}{a}"))))
+                    .collect();
+                self.slice_arg_targets.insert(key.clone(), pairs);
+                key
+            } else {
+                String::new()
+            };
+            return Some((param, caller, lo, hi));
+        }
+        None
+    }
+
+    /// Candidate storage names of a selected fixed-array actual (`q[0]`,
+    /// `ops[i].taken`, `c.q[0]`), most specific first. The caller checks
+    /// that a candidate actually holds the elements before using it.
+    fn selected_actual_bases(&mut self, e: &Expression) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let push = |out: &mut Vec<String>, name: Option<String>| {
+            if let Some(name) = name
+                && !out.contains(&name)
+            {
+                out.push(name);
+            }
+        };
+        if let ExprKind::MemberAccess(bx) = &e.kind {
+            // A member of a selected element: `ops[i].taken`, `c.ops[i].taken`.
+            for base in self.selected_actual_bases(&bx.expr) {
+                push(&mut out, Some(format!("{base}.{}", bx.member.name)));
+            }
+        }
+        push(&mut out, self.coll_elem_expr_key(e));
+        push(&mut out, self.indexed_coll_name(e));
+        push(&mut out, self.flat_member_name(e));
+        push(&mut out, self.expr_assoc_name(e));
+        out
+    }
+
+    /// The actual's element suffixes in declared order (§7.6), when its
+    /// remaining dimensions are known from its storage name: a collection
+    /// row's fixed dimensions, or a struct member's declared dimensions.
+    /// `None` when they are not, and the formal's own order is used (the
+    /// actual and formal then share bounds, as in the common case).
+    /// An empty list denotes a known mismatch (fixed dimensions are nonempty).
+    fn selected_actual_suffixes(&mut self, base: &str, formal: &[(i64, i64)]) -> Option<Vec<String>> {
+        let rank = formal.len();
+        let compatible = |bounds: &[(i64, i64)]| {
+            bounds.len() == rank && bounds.iter().zip(formal).all(|(&(a,b), &(l,r))| a.abs_diff(b) == l.abs_diff(r))
+        };
+        if let Some((shape, depth)) = self.coll_shape_at(base) {
+            let row = shape.dims.get(depth..)?;
+            if row.iter().all(|d| matches!(d, Dim::Fixed(Some(_))))
+            {
+                let bounds: Vec<(i64, i64)> = row
+                    .iter()
+                    .map(|d| match d {
+                        Dim::Fixed(Some(b)) => *b,
+                        _ => unreachable!(),
+                    })
+                    .collect();
+                if !compatible(&bounds) {
+                    return Some(Vec::new());
+                }
+                // Direction lives on the root's declared dimensions.
+                let root = base.split('[').next().unwrap_or(base);
+                let descending = match self.unpacked_decl_dims_of(root) {
+                    Some(decl) if decl.len() == shape.dims.len() => {
+                        decl[depth..].iter().map(|&(l, r)| l > r).collect()
+                    }
+                    _ => vec![false; rank],
+                };
+                return Some(Self::fixed_row_suffixes(&bounds, &descending));
+            }
+        }
+        if let Some((_, member_dims, applied)) = self.struct_member_path_decl(base) {
+            let rest = member_dims.get(applied..)?;
+            {
+                let declared = self.declared_fixed_dims(rest)?;
+                if !compatible(&declared) {
+                    return Some(Vec::new());
+                }
+                let bounds: Vec<(i64, i64)> = declared
+                    .iter()
+                    .map(|&(l, r)| (l.min(r), l.max(r)))
+                    .collect();
+                let descending: Vec<bool> =
+                    declared.iter().map(|&(l, r)| l > r).collect();
+                return Some(Self::fixed_row_suffixes(&bounds, &descending));
+            }
+        }
+        None
     }
 
     /// Record whether the one-dimensional array formal `param` is declared

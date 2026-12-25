@@ -6,15 +6,16 @@
 
 use crate::static_array_bounds::for_each_class;
 use std::sync::Arc;
-use xezim_core::SourceDefinition;
 use xezim_core::ast::Span;
 use xezim_core::ast::decl::{ClassItem, ImportItem, PackageItem};
 use xezim_core::ast::expr::{ExprKind, Expression, NumberBase, NumberLiteral};
 use xezim_core::ast::types::{DataType, PackedDimension};
 use xezim_core::elaborate::{
-    ElaboratedClass, ElaboratedModule, for_each_sub_expr, for_each_sub_expr_mut,
+    ElaboratedClass, ElaboratedModule, TypeQueryDims, const_eval_i64_with_params,
+    for_each_sub_expr, for_each_sub_expr_mut, type_query_bound, type_query_dims_of,
 };
 use xezim_core::hasher::{HashMap, HashSet};
+use xezim_core::{SourceDefinition, Value};
 
 /// The bounds as written, by the class that declares them and their places in
 /// its source, which the values in the class table keep, and whether a
@@ -27,6 +28,8 @@ type Place = (u32, u32, u32, u32);
 #[derive(Default)]
 struct Source<'a> {
     ranges: Ranges<'a>,
+    /// The properties with unpacked dimensions, by the name of their class.
+    arrays: HashSet<(&'a str, &'a str)>,
     /// §26.6: the exports of each package.
     exports: HashMap<&'a str, Vec<&'a ImportItem>>,
 }
@@ -42,7 +45,12 @@ pub fn record_class_type_ranges(
     for_each_class(definitions, &mut |_, c, in_block| {
         for item in &c.items {
             let dt = match item {
-                ClassItem::Property(p) => &p.data_type,
+                ClassItem::Property(p) => {
+                    let arrays = p.declarators.iter().filter(|d| !d.dimensions.is_empty());
+                    let arrays = arrays.map(|d| (c.name.name.as_str(), d.name.name.as_str()));
+                    source.arrays.extend(arrays);
+                    &p.data_type
+                }
                 ClassItem::Typedef(td) => &td.data_type,
                 _ => continue,
             };
@@ -86,38 +94,38 @@ fn declared_name(cd: &ElaboratedClass) -> &str {
     cd.name.rsplit('.').next().unwrap_or(&cd.name)
 }
 
-/// `record_class_type_ranges` for the class `key`. Whether there was one.
+/// `record_class_type_ranges` for the class `key`. Whether a value was replaced.
 fn restore_ranges(elab: &mut ElaboratedModule, key: &str, source: &Source<'_>) -> bool {
     let cd = &elab.classes[key];
     let chain = classes_seen(elab, cd);
     let names = sized_names(&chain);
     let mut properties = cd.property_types.clone();
     let mut typedefs = cd.typedef_targets.clone();
-    let mut changed = false;
+    let (mut found, mut changed) = (false, false);
     for dt in properties.values_mut().chain(typedefs.values_mut()) {
         each_range_mut(dt, &mut |left, right| {
             let at = (declared_name(cd), place(left.span, right.span));
             let is_value = |e: &Expression| matches!(e.kind, ExprKind::Number(_));
-            if is_value(left)
-                && is_value(right)
-                && let Some(Some((bounds, in_block))) = source.ranges.get(&at)
+            if let Some(Some((bounds, in_block))) = source.ranges.get(&at)
                 && reads_type(*bounds, &|name| names.contains(name))
                 && let [Some(l), Some(r)] =
                     bounds.map(|bound| in_scope(elab, source, &chain, *in_block, bound))
             {
+                // Elaboration leaves a range that it can't evaluate as written.
+                changed |= is_value(left) && is_value(right);
+                found = true;
                 (*left, *right) = (l, r);
-                changed = true;
             }
         });
     }
-    if changed && let Some(cd) = elab.classes.get_mut(key) {
+    if found && let Some(cd) = elab.classes.get_mut(key) {
         let cd = Arc::make_mut(cd);
         (cd.property_types, cd.typedef_targets) = (properties, typedefs);
     }
     changed
 }
 
-/// The class `cd`, its bases and the classes around them.
+/// The class `cd`, its bases and the classes around them, inner scopes first.
 fn classes_seen<'a>(
     elab: &'a ElaboratedModule,
     cd: &'a ElaboratedClass,
@@ -127,7 +135,7 @@ fn classes_seen<'a>(
     while let Some(cd) = todo.pop() {
         if !seen.iter().any(|c| std::ptr::eq(*c, cd)) {
             seen.push(cd);
-            let next = [&cd.extends, &cd.enclosing].into_iter().flatten();
+            let next = [&cd.enclosing, &cd.extends].into_iter().flatten();
             todo.extend(next.filter_map(|c| elab.classes.get(c)).map(|c| &**c));
         }
     }
@@ -161,8 +169,8 @@ fn sized_names(classes: &[&ElaboratedClass]) -> HashSet<String> {
 }
 
 /// §23.9: `bound`, written in the first of `classes`, with the values of the
-/// constants around the class. A name that is no constant stays. None when
-/// the name could read a wrong value.
+/// constants around the class, and in a type query with their types. A name
+/// that is no constant stays. None when the name could read a wrong value.
 fn in_scope(
     elab: &ElaboratedModule,
     source: &Source<'_>,
@@ -176,17 +184,36 @@ fn in_scope(
             called.extend(plain_name(&call.func).map(str::to_string));
         }
     });
+    let is_member = |cd: &ElaboratedClass, name: &str| {
+        cd.typedef_targets.contains_key(name)
+            || cd.type_param_names.iter().any(|n| n == name)
+            || cd.param_defaults.iter().any(|(n, _)| n == name)
+    };
     let stays = |name: &str| {
-        let is_member = |cd: &&ElaboratedClass| {
-            cd.typedef_targets.contains_key(name)
-                || cd.type_param_names.iter().any(|n| n == name)
-                || cd.param_defaults.iter().any(|(n, _)| n == name)
-        };
-        classes.iter().any(is_member)
+        classes.iter().any(|cd| is_member(cd, name))
             || called.contains(name)
             || elab.typedef_types.contains_key(name)
             || elab.classes.contains_key(name)
             || elab.packages.contains(name)
+    };
+    // The place in `classes` and the type of the property that `name` is.
+    let property = |name: &str| {
+        let is_in =
+            |cd: &&ElaboratedClass| is_member(cd, name) || cd.property_types.contains_key(name);
+        let at = classes.iter().position(is_in)?;
+        let dt = classes[at].property_types.get(name)?;
+        (!is_member(classes[at], name)).then_some((at, dt))
+    };
+    // Its type, when `bound` can have that: it is no array, and no inner class
+    // hides a name in it.
+    let property_type = |name: &str| {
+        let (at, dt) = property(name)?;
+        let hidden = |n: &str| classes[..at].iter().any(|cd| is_member(cd, n));
+        let class = declared_name(classes[at]);
+        (!source.arrays.contains(&(class, name))
+            && !is_array_type(elab, classes, dt)
+            && !type_names(dt, &hidden))
+        .then_some(dt)
     };
     let mut around = classes[0];
     while let Some(outer) = around.enclosing.as_ref() {
@@ -194,21 +221,177 @@ fn in_scope(
     }
     let mut result = bound.clone();
     let mut is_known = true;
-    put_names(&mut result, &mut |name| {
+    let mut constant_of = |name: &str, in_query: bool, read: Read<'_>| {
         // `CF.a` and `LIST[1]` are constants of their own.
         let first = name.split(['.', '[', ':']).next().unwrap_or(name);
         if stays(first) && !name.contains("::") {
             return None;
         }
-        let value = constant_around(elab, source, around, in_block, name);
+        let value = constant_around(elab, source, around, in_block, name, read);
+        if in_query && !name.contains("::") && property(first).is_some() {
+            is_known &= value == Some(None);
+            return None;
+        }
         is_known &= value.is_some();
         value.flatten()
+    };
+    for_each_sub_expr_mut(&mut result, &mut |e| {
+        let ExprKind::SystemCall(call) = &mut e.kind else {
+            return;
+        };
+        let query = call.name.as_str();
+        let Some((operand, rest)) = call.args.split_first_mut() else {
+            return;
+        };
+        if query != TYPE_OPERATOR && !TYPE_QUERIES.contains(&query) {
+            return;
+        }
+        let whole = type_operand(operand);
+        if let Some(dt) = plain_name(whole).and_then(property_type) {
+            operand.kind = ExprKind::TypeLiteral(Box::new(dt.clone()));
+            return;
+        }
+        if query != TYPE_OPERATOR
+            && let Some(name) = written_name(whole)
+        {
+            let dimension = match rest.first() {
+                Some(dimension) => const_eval_i64_with_params(dimension, None),
+                None => Some(1),
+            };
+            let answer = |key: &str, v: &Value| {
+                let n = query_constant(elab, query, dimension?, key, v)?;
+                Some(Number::from(n))
+            };
+            if let Some(n) = constant_of(&name, true, &answer) {
+                e.kind = number(n);
+                return;
+            }
+        }
+        put_names(operand, &mut |name| constant_of(name, true, &sized));
+    });
+    put_names(&mut result, &mut |name| {
+        constant_of(name, false, &|_, v| v.to_i64().map(Number::from))
     });
     is_known.then_some(result)
 }
 
-/// The value of the constant `name` for the class `cd`, which a generate block
-/// has when `in_block`: that of the module instance, package or compilation
+/// `type(e)`, as the parser writes it.
+const TYPE_OPERATOR: &str = "$__xz_type_op";
+
+/// §20.6.2, §20.7: the functions that read the type of their operand, not its
+/// value.
+const TYPE_QUERIES: [&str; 9] = [
+    "$bits",
+    "$left",
+    "$right",
+    "$low",
+    "$high",
+    "$increment",
+    "$size",
+    "$dimensions",
+    "$unpacked_dimensions",
+];
+
+/// The operand `e` of a type query without parentheses and `type(...)`.
+fn type_operand(e: &Expression) -> &Expression {
+    match &e.kind {
+        ExprKind::Paren(inner) => type_operand(inner),
+        ExprKind::SystemCall(call) if call.name == TYPE_OPERATOR && call.args.len() == 1 => {
+            type_operand(&call.args[0])
+        }
+        _ => e,
+    }
+}
+
+/// Whether `dt` names a typedef with unpacked dimensions that `classes` or the
+/// design has.
+fn is_array_type(elab: &ElaboratedModule, classes: &[&ElaboratedClass], dt: &DataType) -> bool {
+    let DataType::TypeReference { name, .. } = dt else {
+        return false;
+    };
+    let tables = classes.iter().map(|cd| &cd.typedef_unpacked_dims);
+    let mut tables = tables.chain([&elab.typedef_unpacked_dims]);
+    tables.any(|t| t.get(&name.name.name).is_some_and(|d| !d.is_empty()))
+}
+
+/// What the type query `query` gives for the constant `key` with the value `v`
+/// (§6.20.2, §20.7).
+fn query_constant(
+    elab: &ElaboratedModule,
+    query: &str,
+    dimension: i64,
+    key: &str,
+    v: &Value,
+) -> Option<i64> {
+    let width = i64::from(v.width);
+    if query == "$bits" {
+        return Some(width);
+    }
+    let dims = match elab.param_decl_types.get(key) {
+        Some(dt) => type_query_dims_of(
+            dt,
+            Some(&elab.parameters),
+            Some(&elab.typedefs),
+            Some(&elab.typedef_types),
+        ),
+        None => {
+            // An array, a member or an imported name has no type here.
+            let name = leaf(key);
+            let element = format!("{key}[");
+            if key.ends_with(']')
+                || elab.parameters.keys().any(|k| k.starts_with(&element))
+                || elab.param_decl_types.keys().any(|k| leaf(k) == name)
+                || (key.rsplit_once('.')).is_some_and(|k| elab.parameters.contains_key(k.0))
+            {
+                return None;
+            }
+            TypeQueryDims {
+                dims: vec![(width - 1, 0)],
+                ..Default::default()
+            }
+        }
+    };
+    let ranges = dims.dims.iter().chain(&dims.whole);
+    let bits: i64 = ranges.map(|(l, r)| (l - r).abs() + 1).product();
+    if bits != width {
+        return None;
+    }
+    type_query_bound(query, &dims, usize::try_from(dimension).ok()?)
+}
+
+/// What to read of the constant with a key and a value.
+type Read<'r> = &'r dyn Fn(&str, &Value) -> Option<Number>;
+
+/// A number to write in the place of a name, with the width and sign of a
+/// constant (`7'd5`) where its type counts.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct Number {
+    value: i64,
+    size: Option<u32>,
+    signed: bool,
+}
+
+impl From<i64> for Number {
+    fn from(value: i64) -> Self {
+        Number {
+            value,
+            size: None,
+            signed: true,
+        }
+    }
+}
+
+/// The constant `v` with its width and sign.
+fn sized(_: &str, v: &Value) -> Option<Number> {
+    Some(Number {
+        value: v.to_i64()?,
+        size: Some(v.width),
+        signed: v.is_signed,
+    })
+}
+
+/// What `read` gives for the constant `name` of the class `cd`, which a generate
+/// block has when `in_block`: that of the module instance, package or compilation
 /// unit around it, or an imported one. Some(None) when it is no constant, and
 /// None when the value isn't known.
 fn constant_around(
@@ -217,30 +400,33 @@ fn constant_around(
     cd: &ElaboratedClass,
     in_block: bool,
     name: &str,
-) -> Option<Option<i64>> {
+    read: Read<'_>,
+) -> Option<Option<Number>> {
+    let constant = |key: &str| constant(elab, key, read);
     let imported = |scope: &str| {
         let seen = HashSet::default();
         Imports {
             elab,
             source,
             name,
+            read,
             seen,
         }
         .imported(scope)
     };
-    let of_unit = || constant(elab, &format!("$unit::{name}")).or_else(|| constant(elab, name));
+    let of_unit = || constant(&format!("$unit::{name}")).or_else(|| constant(name));
     let mut found = Vec::new();
     if name.contains("::") {
-        found.extend(constant(elab, name));
+        found.extend(constant(name));
     } else if let Some(package) = elab.class_decl_pkg.get(declared_name(cd)) {
-        let own = constant(elab, &format!("{package}::{name}"));
+        let own = constant(&format!("{package}::{name}"));
         found.extend(own.or_else(|| imported(package)).or_else(of_unit));
     } else if let Some(module) = &cd.declaring_module {
         let scope = match cd.name.rsplit_once('.') {
             Some((instance, _)) => format!("{instance}."),
             None => String::new(),
         };
-        let own = constant(elab, &format!("{scope}{name}"));
+        let own = constant(&format!("{scope}{name}"));
         found.extend(own.or_else(|| imported(module)));
         if in_block {
             // Which block has the class isn't known.
@@ -248,7 +434,7 @@ fn constant_around(
                 let rest = key.strip_prefix(&scope).and_then(|k| k.strip_suffix(name));
                 rest.is_some_and(|rest| rest.ends_with('.')) && !in_instance(elab, &scope, key)
             });
-            found.extend(blocks.filter_map(|(key, _)| constant(elab, key)));
+            found.extend(blocks.filter_map(|(key, _)| constant(key)));
         }
     } else {
         found.extend(of_unit());
@@ -278,9 +464,9 @@ fn leaf(key: &str) -> &str {
     key.rsplit(['.', ':']).next().unwrap_or(key)
 }
 
-/// The value of the constant with the key `key`, if there is one: Some(None)
-/// when elaboration leaves it for the start, or it is no number.
-fn constant(elab: &ElaboratedModule, key: &str) -> Option<Option<i64>> {
+/// What `read` gives for the constant with the key `key`, if there is one:
+/// Some(None) when elaboration leaves its value for the start.
+fn constant(elab: &ElaboratedModule, key: &str, read: Read<'_>) -> Option<Option<Number>> {
     if elab
         .deferred_param_exprs
         .iter()
@@ -288,7 +474,7 @@ fn constant(elab: &ElaboratedModule, key: &str) -> Option<Option<i64>> {
     {
         return Some(None);
     }
-    elab.parameters.get(key).map(|v| v.to_i64())
+    elab.parameters.get(key).map(|v| read(key, v))
 }
 
 /// §26.3, §26.6: the search for a constant in imported packages.
@@ -296,6 +482,7 @@ struct Imports<'a, 'r> {
     elab: &'a ElaboratedModule,
     source: &'r Source<'a>,
     name: &'r str,
+    read: Read<'r>,
     /// The packages whose exports were read: packages can import each other.
     seen: HashSet<&'a str>,
 }
@@ -303,7 +490,7 @@ struct Imports<'a, 'r> {
 impl<'a> Imports<'a, '_> {
     /// `constant` for a name that the module or package `scope` imports: an
     /// explicit import comes before the wildcard ones.
-    fn imported(&mut self, scope: &str) -> Option<Option<i64>> {
+    fn imported(&mut self, scope: &str) -> Option<Option<Number>> {
         let imports = self.elab.def_pkg_imports.get(scope)?.iter();
         let imports = imports.map(|(package, item)| (package.as_str(), item.as_deref()));
         let (all, explicit) = imports.partition(|(_, item)| item.is_none());
@@ -311,9 +498,9 @@ impl<'a> Imports<'a, '_> {
     }
 
     /// `constant` for a name that `package` has or exports.
-    fn member(&mut self, package: &'a str) -> Option<Option<i64>> {
+    fn member(&mut self, package: &'a str) -> Option<Option<Number>> {
         let key = format!("{package}::{}", self.name);
-        if let Some(own) = constant(self.elab, &key) {
+        if let Some(own) = constant(self.elab, &key, self.read) {
             return Some(own);
         }
         let exports = self.source.exports.get(package)?;
@@ -331,7 +518,7 @@ impl<'a> Imports<'a, '_> {
 
     /// What the `packages` have that give the name, or all their names. None
     /// is known when they differ.
-    fn first_of(&mut self, packages: Vec<(&'a str, Option<&'a str>)>) -> Option<Option<i64>> {
+    fn first_of(&mut self, packages: Vec<(&'a str, Option<&'a str>)>) -> Option<Option<Number>> {
         let first = self.name.split(['.', '[']).next();
         let mut found = Vec::new();
         for (package, item) in packages {
@@ -356,7 +543,7 @@ fn in_instance(elab: &ElaboratedModule, scope: &str, key: &str) -> bool {
 
 /// Put the number that `value` has for a name in `e` in its place, see
 /// `written_name`.
-pub(crate) fn put_names(e: &mut Expression, value: &mut dyn FnMut(&str) -> Option<i64>) {
+pub(crate) fn put_names(e: &mut Expression, value: &mut dyn FnMut(&str) -> Option<Number>) {
     for_each_sub_expr_mut(e, &mut |e| {
         if let ExprKind::TypeLiteral(dt) = &mut e.kind {
             each_range_mut(dt, &mut |left, right| {
@@ -366,16 +553,23 @@ pub(crate) fn put_names(e: &mut Expression, value: &mut dyn FnMut(&str) -> Optio
             put_names_in_args(dt, value);
         } else if let ExprKind::Specialization(d) = &mut e.kind {
             d.type_args_text = map_names(&d.type_args_text, &mut |name| {
-                value(name).map(|n| n.to_string())
+                value(name).map(|n| n.value.to_string())
             });
         } else if let Some(n) = written_name(e).and_then(|name| value(&name)) {
             e.kind = number(n);
+        } else if let ExprKind::SystemCall(call) = &mut e.kind
+            && call.name == "$__xz_named_cast"
+            && let Some(n) = plain_name(&call.args[0]).and_then(&mut *value)
+        {
+            // §6.24.1: `N'(x)` casts to a size, not to a type.
+            call.name = "$__xz_size_cast".to_string();
+            call.args[0].kind = number(n);
         }
     });
 }
 
 /// `put_names` in the class arguments of the type `dt`.
-pub(crate) fn put_names_in_args(dt: &mut DataType, value: &mut dyn FnMut(&str) -> Option<i64>) {
+pub(crate) fn put_names_in_args(dt: &mut DataType, value: &mut dyn FnMut(&str) -> Option<Number>) {
     if let DataType::TypeReference {
         name, type_args, ..
     } = dt
@@ -456,12 +650,18 @@ fn reads_name(e: &Expression, known: &dyn Fn(&str) -> bool) -> bool {
 }
 
 /// The decimal literal `n`.
-fn number(n: i64) -> ExprKind {
+fn number(n: Number) -> ExprKind {
+    let value = match n.size {
+        // A sized literal has no sign: -3 in 6 bits is `6'sd61`.
+        Some(size) if size < 64 => (n.value & ((1 << size) - 1)).to_string(),
+        Some(_) => (n.value as u64).to_string(),
+        None => n.value.to_string(),
+    };
     ExprKind::Number(Box::new(NumberLiteral::Integer {
-        size: None,
-        signed: true,
+        size: n.size,
+        signed: n.signed,
         base: NumberBase::Decimal,
-        value: n.to_string(),
+        value,
         cached_val: Default::default(),
     }))
 }

@@ -58,7 +58,7 @@ pub fn record_genvar_args(
         };
         put_names_in_args(&mut dt, &mut |name| {
             let loop_of = names.iter().position(|n| *n == name)?;
-            (!is_hidden(name)).then(|| indices[loop_of])
+            (!is_hidden(name)).then(|| indices[loop_of].into())
         });
         Some((key.to_string(), dt))
     };

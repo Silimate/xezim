@@ -1100,10 +1100,10 @@ endmodule
 /// up before the Observed region (§4.4.2.2). A force from the action of a
 /// deferred assertion (§16.4), from the action of a concurrent assertion
 /// (§16.14) or from a thread after a clocking event (§14.13), in the same
-/// slot, ends it (§10.6.2): on a net of the ring, or through the operand of
-/// a forced expression. The ring settles before time moves on, at the
-/// settle limits that leave it stopped in a state the force alone does not
-/// change.
+/// slot, ends it (§10.6.2): on a net of the ring, through the operand of a
+/// forced expression, or through `uvm_hdl_force` (§35). The ring settles
+/// before time moves on, at the settle limits that leave it stopped in a
+/// state the force alone does not change.
 #[test]
 fn a_force_from_a_later_region_ends_a_stopped_ring() {
     let enders = [
@@ -1111,9 +1111,15 @@ fn a_force_from_a_later_region_ends_a_stopped_ring() {
         "initial #1 ck = 1;\n  assert property (@(posedge ck) e) else begin ACT end",
         "clocking cb @(posedge ck); input e; endclocking\n  initial #1 ck = 1;\n  initial begin @(cb); ACT end",
     ];
+    let hdl = concat!(
+        "import \"DPI-C\" context function int\n",
+        "    uvm_hdl_force(string path, logic [1023:0] value);\n  ",
+    );
     let kinds = [
         ("force r0 = 0;", "", "T 00000"),
         ("kk = 0;", "initial force r2 = r1 & kk;\n  ", "T 11000"),
+        ("void'(uvm_hdl_force(\"top.r0\", 0));", hdl, "T 00000"),
+        ("void'(uvm_hdl_force(\"top.r2\", 0));", hdl, "T 11000"),
     ];
     let dir = temp_dir("later_force");
     for ender in enders {
@@ -1148,6 +1154,282 @@ endmodule
                 let arg = limit.to_string();
                 let (out, _) = run_in(&dir, "later_force", &["--settle-limit", &arg]);
                 assert_eq!(t_lines(&out), [want], "{limit} {act} {ender}: {out}");
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Ring `p` never ends, and the net it drives commits in each of its
+/// catch-ups, so it catches up as often as a loop may in a slot
+/// (§4.4.2.2). Ring `a`, `b`, `c`, that a thread after a clocking event
+/// starts in the same slot (§14.13), stops at the settle limit, and a force
+/// of `b` to its present value then ends it (§10.6.2). It catches up on
+/// its own count: `a` follows `c`.
+#[test]
+fn a_ring_ended_after_another_used_up_its_catch_ups_settles() {
+    let dir = temp_dir("own_catch_ups");
+    std::fs::write(
+        dir.join("t.sv"),
+        r#"
+`timescale 1ns/1ns
+module top;
+  logic e = 0, f = 0, ck = 0, v;
+  wire p, y;
+  assign #(0, 0) p = e & ~p;
+  assign #(0, 0) y = p;
+  wire a, b, c;
+  assign #(0, 0) a = f & ~c;
+  assign #(0, 0) b = a;
+  assign #(0, 0) c = b;
+  clocking cb @(posedge ck); endclocking
+  initial begin #1 e = 1; ck = 1; end
+  initial begin
+    @(cb);
+    f = 1;
+    repeat (40) #0;
+    v = b;
+    force b = v;
+  end
+  initial begin
+    #2 $display("T %b", a === !c && b === c);
+    $finish;
+  end
+endmodule
+"#,
+    )
+    .expect("write source");
+    for limit in 4..13 {
+        let arg = limit.to_string();
+        let (out, _) = run_in(&dir, "own_catch_ups", &["--settle-limit", &arg]);
+        assert_eq!(t_lines(&out), ["T 1"], "{limit}: {out}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A ring that never ends by itself stops at the settle limit at time 0,
+/// with a net out of step with the one before it. A force of its first net
+/// to its present value at time 5 ends it (§10.6.2): the ring settles in
+/// that slot (§4.4.2.2).
+#[test]
+fn a_force_in_a_later_slot_ends_a_stopped_ring() {
+    let dir = temp_dir("later_slot_force");
+    std::fs::write(
+        dir.join("t.sv"),
+        r#"
+`timescale 1ns/1ns
+module top;
+  logic f = 0, v;
+  wire a, b, c;
+  assign #(0, 0) a = f & ~c;
+  assign #(0, 0) b = a;
+  assign #(0, 0) c = b;
+  initial begin
+    #0 f = 1;
+    #5 v = a;
+    force a = v;
+    #1 $display("T %b", b === a && c === b);
+    $finish;
+  end
+endmodule
+"#,
+    )
+    .expect("write source");
+    for limit in 4..13 {
+        let arg = limit.to_string();
+        let (out, _) = run_in(&dir, "later_slot_force", &["--settle-limit", &arg]);
+        assert_eq!(t_lines(&out), ["T 1"], "{limit}: {out}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `a = ctrl[0] & ~a` never ends, and the process its rising edge wakes
+/// writes the other bits of `ctrl`, so a net that reaches the loop changes
+/// every second round. The loop goes on past the settle limit a bounded
+/// number of times for that, and then stops with the warning (§4.4.2.2),
+/// long before 100 times the settle limit of rounds.
+#[test]
+fn a_loop_whose_input_vector_it_keeps_writing_stops() {
+    let dir = temp_dir("own_feeder");
+    std::fs::write(
+        dir.join("t.sv"),
+        r#"
+`timescale 1ns/1ns
+module top;
+  logic [7:0] ctrl = 8'h00;
+  integer n = 0;
+  wire a;
+  assign #(0, 0) a = ctrl[0] & ~a;
+  always @(posedge a) begin
+    ctrl[7:1] = ctrl[7:1] + 1;
+    n = n + 1;
+  end
+  initial begin
+    #1 ctrl[0] = 1;
+    #1 $display("T %0d", n);
+    $finish;
+  end
+endmodule
+"#,
+    )
+    .expect("write source");
+    for limit in 4..13 {
+        let arg = limit.to_string();
+        let (out, err) = run_in(&dir, "own_feeder", &["--settle-limit", &arg]);
+        let n: u32 = t_lines(&out)
+            .first()
+            .and_then(|l| l[2..].parse().ok())
+            .unwrap_or_else(|| panic!("{limit}: {out}"));
+        assert!(n < 4 * limit, "{limit}: {n} rising edges");
+        assert_loop_warned("own_feeder", &err, &["a"]);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `a = e & ~a` stops at the settle limit, and in its catch-up a forked
+/// child ends it (§9.3.2, §4.4.2.2). In a later slot `e` rises again: the
+/// loop runs to the settle limit again and warns again, with no count left
+/// over from the catch-up.
+#[test]
+fn a_loop_started_again_in_a_later_slot_runs_to_the_settle_limit() {
+    let dir = temp_dir("later_slot_loop");
+    std::fs::write(
+        dir.join("t.sv"),
+        r#"
+`timescale 1ns/1ns
+module top;
+  logic e = 0, k = 0;
+  integer n = 0;
+  wire a;
+  assign #(0, 0) a = e & ~a;
+  always @(a) if (k && !a) fork begin e = 0; end join_none
+  always @(a) n = n + 1;
+  initial begin
+    #1 e = 1;
+    #0 k = 1;
+    #4 k = 0;
+    n = 0;
+    #1 e = 1;
+    #1 $display("T %0d", n);
+    $finish;
+  end
+endmodule
+"#,
+    )
+    .expect("write source");
+    for limit in 4..13 {
+        let arg = limit.to_string();
+        let (out, err) = run_in(&dir, "later_slot_loop", &["--settle-limit", &arg]);
+        let n: u32 = t_lines(&out)
+            .first()
+            .and_then(|l| l[2..].parse().ok())
+            .unwrap_or_else(|| panic!("{limit}: {out}"));
+        assert!(n >= limit, "{limit}: {n} changes at time 6");
+        assert!(err.contains("exhausted 2 time(s)"), "{limit}: {err}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A ring that never ends by itself stops at the settle limit and catches
+/// up before the Observed region (§4.4.2.2). A VPI force from a
+/// cbReadWriteSynch or a cbNBASynch callback in the same slot ends it, on
+/// its first net or on a later one (§38.34, §38.36.2, §10.6.2). The ring
+/// settles before time moves on.
+#[test]
+fn a_vpi_force_ends_a_stopped_ring() {
+    let dir = temp_dir("vpi_force");
+    std::fs::write(
+        dir.join("drv.c"),
+        r#"
+#include <stdlib.h>
+#include <string.h>
+#include "vpi_user.h"
+
+static void at(PLI_INT32 (*rtn)(p_cb_data), int reason, PLI_UINT32 when) {
+    s_cb_data cb;
+    s_vpi_time t = {vpiSimTime, 0, when, 0.0};
+    memset(&cb, 0, sizeof cb);
+    cb.reason = reason;
+    cb.cb_rtn = rtn;
+    cb.time = &t;
+    vpi_register_cb(&cb);
+}
+
+static PLI_INT32 force(p_cb_data cb) {
+    s_vpi_value val;
+    s_vpi_time t = {vpiSimTime, 0, 0, 0.0};
+    (void)cb;
+    val.format = vpiIntVal;
+    val.value.integer = 0;
+    vpi_put_value(vpi_handle_by_name((PLI_BYTE8 *)getenv("RING_NET"), NULL), &val, &t,
+                  vpiForceFlag);
+    return 0;
+}
+
+static PLI_INT32 slot(p_cb_data cb) {
+    (void)cb;
+    at(force, strcmp(getenv("RING_CB"), "nba") ? cbReadWriteSynch : cbNBASynch, 0);
+    return 0;
+}
+
+static PLI_INT32 start(p_cb_data cb) {
+    (void)cb;
+    at(slot, cbAfterDelay, 1);
+    return 0;
+}
+
+static void boot(void) { at(start, cbStartOfSimulation, 0); }
+
+void (*vlog_startup_routines[])(void) = {boot, 0};
+"#,
+    )
+    .expect("write driver");
+    std::fs::write(
+        dir.join("t.sv"),
+        r#"
+`timescale 1ns/1ns
+module top;
+  logic e = 0;
+  wire r0, r1, r2, r3, r4;
+  wire [4:0] ro = {r0, r1, r2, r3, r4};
+  assign #(0, 0) r0 = e & ~r4;
+  assign #(0, 0) r1 = r0;
+  assign #(0, 0) r2 = r1;
+  assign #(0, 0) r3 = r2;
+  assign #(0, 0) r4 = r3;
+  initial begin
+    #1 e = 1;
+    #1 $display("T %b", ro);
+    $finish;
+  end
+endmodule
+"#,
+    )
+    .expect("write source");
+    let include = Path::new(env!("CARGO_MANIFEST_DIR")).join("include");
+    let so = dir.join("drv.so");
+    let ok = Command::new("cc")
+        .args(["-shared", "-fPIC", "-Wall", "-I"])
+        .arg(&include)
+        .arg(dir.join("drv.c"))
+        .arg("-o")
+        .arg(&so)
+        .status()
+        .expect("run cc")
+        .success();
+    assert!(ok, "cc failed");
+    let so = so.to_str().expect("library path");
+    for cb in ["rw", "nba"] {
+        for (net, want) in [("top.r0", "T 00000"), ("top.r2", "T 11000")] {
+            for limit in (5u64..20).step_by(2) {
+                let arg = limit.to_string();
+                let (out, _) = run_in_env(
+                    &dir,
+                    "vpi_force",
+                    &["--vpi-lib", so, "--settle-limit", &arg],
+                    &[("RING_CB", cb), ("RING_NET", net)],
+                );
+                assert_eq!(t_lines(&out), [want], "{cb} {net} {limit}: {out}");
             }
         }
     }

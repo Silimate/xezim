@@ -915,6 +915,7 @@ impl<'a> Declarations<'a> {
         let mut seen: HashSet<(String, As)> = HashSet::default();
         let mut graph = Graph::default();
         let mut used = Vec::new();
+        let mut unsure = Vec::new();
         while let Some((name, what)) = todo.pop() {
             if !seen.insert((name.clone(), what)) {
                 continue;
@@ -926,8 +927,23 @@ impl<'a> Declarations<'a> {
                 };
                 let is_sure = self.is_sure(d);
                 let node = graph.add((name.clone(), what), is_sure.then_some(d.of), is_read);
+                if !is_sure {
+                    unsure.push(((name.clone(), what), d.of, node));
+                }
                 todo.extend(uses.iter().map(|used| (used.name.clone(), used.what)));
                 used.push((node, d.scope, uses));
+            }
+        }
+        // §27.6: a name in such a scope can be the one of a generate block there.
+        for (key, scope, node) in unsure {
+            let Some(of_name) = graph.names.get_mut(&key) else {
+                continue;
+            };
+            match of_name.of.get(scope) {
+                Some(of) => graph.nodes[node].users.push(*of),
+                None => {
+                    of_name.of.insert(scope, of_name.any);
+                }
             }
         }
         for (node, scope, uses) in used {

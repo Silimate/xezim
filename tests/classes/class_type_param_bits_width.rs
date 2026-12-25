@@ -3192,3 +3192,33 @@ fn class_type_param_bits_whole_bounds() {
     assert_eq!(interpreted_t_lines(src), expected);
     assert_eq!(compiled_t_lines(src), expected);
 }
+
+/// §6.16, §6.20.2, §7.2, §8.13, §8.25, §13.4.3, §20.6.2, §23.9: a bound of a class
+/// argument reads the constants, typedefs and functions that the class sees, with
+/// their types, also when another scope has one of the same name. What isn't known
+/// cuts nothing.
+#[test]
+fn class_type_param_bits_known_operands() {
+    let expected = [
+        "T|9 body constant 13",
+        "T|9 order 17 17 17",
+        "T|9 struct constant 16 12",
+        "T|12 body constant 16",
+        "T|12 order 20 20 20",
+        "T|12 struct constant 19 15",
+        "T|4 element in a property 6 9",
+        "T|6 element in a property 8 11",
+        "T|3 typedefs 8 11 11 10 8 7",
+        "T|5 typedefs 8 13 13 12 10 11",
+        "T|3 calls 7 8 7 10",
+        "T|6 calls 10 11 10 19",
+        "T|5 inherited 14 9",
+        "T|7 inherited 16 11",
+        "T|9 order in a typedef 17",
+        "T|12 order in a typedef 20",
+    ];
+    let src = include_str!("class_type_param_bits_known_operands.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}

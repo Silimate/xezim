@@ -10,6 +10,14 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* An array element can be written with an index that is itself a part-select
+  (`mem[addr[5:0]] = data`, `h.a[k[0 +: 4]] = v`) while a class object or a
+  static class variable exists. The run ended with a stack overflow (§7.4.5,
+  §11.5.1, aionhw/xezim#2659).
+* A store to an associative array through a class handle (`h.a[k] = v`) in a
+  subroutine keeps its entry when the key does not fit in 64 bits, such as a
+  string of more than 8 characters (§7.8, §7.8.2). It was lost, so
+  `uvm_create_random_seed()` returned 0 on every call (aionhw/xezim#2657).
 * A continuous assignment of a select of a concatenation whose index is x
   or z (`{a, b}[1'bx]`) reads x (§11.5.1). Compiled code read bit 0.
 * Sized and based literals work as the bounds of a part-select of a formal or

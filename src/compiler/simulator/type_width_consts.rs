@@ -1340,8 +1340,11 @@ impl Simulator {
                         cd.param_defaults.iter().any(|(p, _)| *p == n)
                     };
                     // 64 bits don't have the value of a string.
-                    (self.class_up(cname, has))
-                        .is_some_and(|cd| !cd.property_types.get(&n).is_some_and(is_wide))
+                    (self.class_up(cname, has)).is_some_and(|cd| {
+                        !cd.property_types
+                            .get(&n)
+                            .is_some_and(|dt| is_wide(&self.module, dt))
+                    })
                 });
                 is_own || self.class_site_reads_design(cname, e)
             }

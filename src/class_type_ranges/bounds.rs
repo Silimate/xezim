@@ -53,14 +53,7 @@ fn number(n: i64) -> ExprKind {
 /// or a wider constant in it: it has them all in the operand of a cast and as the
 /// argument of a function.
 pub(crate) fn settle_bound(e: &mut Expression, sign_of: SignOf<'_>) -> bool {
-    // A run can't select from a number: see `selects_number`.
-    for_each_sub_expr_mut(e, &mut |e| {
-        if is_part(e)
-            && let Some(v) = own_value(e)
-        {
-            e.kind = literal(&v);
-        }
-    });
+    fold_parts(e);
     settle(e, sign_of);
     let mut rest = e.clone();
     for_each_sub_expr_mut(&mut rest, &mut |e| match &mut e.kind {
@@ -69,6 +62,25 @@ pub(crate) fn settle_bound(e: &mut Expression, sign_of: SignOf<'_>) -> bool {
         _ => {}
     });
     !is_wide(&rest, sign_of)
+}
+
+/// Write each select and each order of numbers in `e` as its value: a run can't tell
+/// what a number stood for, see `selects_number` and `Text::Number`.
+pub(crate) fn fold_parts(e: &mut Expression) {
+    for_each_sub_expr_mut(e, &mut |e| {
+        if (is_part(e) || is_order(e))
+            && let Some(v) = own_value(e)
+        {
+            e.kind = literal(&v);
+        }
+    });
+}
+
+/// Whether `e` is a `<`, `<=`, `>` or `>=`, which orders strings by their first
+/// characters.
+pub(super) fn is_order(e: &Expression) -> bool {
+    use BinaryOp::{Geq, Gt, Leq, Lt};
+    matches!(&e.kind, ExprKind::Binary { op, .. } if matches!(op, Lt | Leq | Gt | Geq))
 }
 
 /// Write `64'(e)` for an `e` with a string or a constant of more than 64 bits and
@@ -234,6 +246,8 @@ pub(crate) type SignOf<'a> = &'a dyn Fn(Named<'_>) -> Option<bool>;
 pub(crate) enum Named<'a> {
     /// A parameter or the result of a function.
     Value(&'a str),
+    /// The result of a function.
+    Result(&'a str),
     Type(&'a str),
     /// A parameter: whether it can need more than 64 bits, not its sign.
     Wide(&'a str),
@@ -266,14 +280,25 @@ pub(crate) enum Text {
     Not,
     /// A string literal of this width, which can also be a vector.
     Literal(u32),
-    /// A number of this width, which can stand for the name of a string constant.
+    /// A number of this width which elaboration may have put for the name of a string
+    /// constant.
     Number(u32),
-    /// An element or member of a constant, whose type the design doesn't have, with
-    /// the width of its value if that is known.
+    /// A constant or a part of one, whose type the design doesn't have, with the
+    /// width of its value if that is known.
     Open(Option<u32>),
 }
 
-pub(crate) type TextOf<'a> = &'a dyn Fn(&str) -> Text;
+impl Text {
+    fn width(self) -> Option<u32> {
+        match self {
+            Text::Is | Text::Not => None,
+            Text::Literal(width) | Text::Number(width) => Some(width),
+            Text::Open(width) => width,
+        }
+    }
+}
+
+pub(crate) type TextOf<'a> = &'a dyn Fn(Named<'_>) -> Text;
 
 /// §6.16, §11.4.4: write `<`, `<=`, `>` and `>=` of strings in `e` as those of
 /// two vectors that start with the characters: the value of a string ends with
@@ -293,19 +318,14 @@ pub(crate) fn put_text_order(e: &mut Expression, text_of: TextOf<'_>) -> bool {
                 for operand in [left, right] {
                     is_known &= own_value(operand).is_some()
                         || written_name(unwrapped(operand))
-                            .is_some_and(|name| text_of(&name) == Text::Is);
+                            .is_some_and(|name| text_of(Named::Value(&name)) == Text::Is);
                     put_first(operand);
                 }
             }
+            // No string compares with one of these.
+            [Text::Not, _] | [_, Text::Not] | [Text::Literal(_), Text::Literal(_)] => {}
             // Strings and vectors of one width have the same order.
-            [Text::Open(a), Text::Open(b)] => is_known &= a.is_some() && a == b,
-            [Text::Open(a), Text::Literal(b)] | [Text::Literal(b), Text::Open(a)] => {
-                is_known &= a == Some(b);
-            }
-            [Text::Number(a), Text::Literal(b)] | [Text::Literal(b), Text::Number(a)] => {
-                is_known &= a == b;
-            }
-            _ => {}
+            [left, right] => is_known &= left.width().is_some() && left.width() == right.width(),
         }
     });
     is_known
@@ -314,14 +334,18 @@ pub(crate) fn put_text_order(e: &mut Expression, text_of: TextOf<'_>) -> bool {
 /// Whether the operand `e` is a string.
 fn operand_text(e: &Expression, text_of: TextOf<'_>) -> Text {
     let of_parts = |parts: &mut dyn Iterator<Item = &Expression>| {
-        parts.fold(Text::Not, |all, e| match (all, operand_text(e, text_of)) {
+        let is_same =
+            |a: Text, b: Text| a == b || matches!((a, b), (Text::Literal(_), Text::Literal(_)));
+        let parts = parts.map(|e| operand_text(e, text_of));
+        let all = parts.reduce(|all, part| match (all, part) {
             (Text::Is, _) | (_, Text::Is) => Text::Is,
-            (Text::Not, Text::Not | Text::Number(_)) => Text::Not,
+            _ if is_same(all, part) => all,
             _ => Text::Open(None),
-        })
+        });
+        all.unwrap_or(Text::Not)
     };
     let text = match &e.kind {
-        ExprKind::StringLiteral(_) => Text::Open(None),
+        ExprKind::StringLiteral(_) => Text::Literal(0),
         ExprKind::Paren(inner) => operand_text(inner, text_of),
         ExprKind::Conditional {
             then_expr,
@@ -330,12 +354,34 @@ fn operand_text(e: &Expression, text_of: TextOf<'_>) -> Text {
         } => of_parts(&mut [&**then_expr, &**else_expr].into_iter()),
         ExprKind::Concatenation(parts) => of_parts(&mut parts.iter()),
         ExprKind::Replication(d) => of_parts(&mut d.exprs.iter()),
-        ExprKind::Number(_) => return own_value(e).map_or(Text::Not, |v| Text::Number(v.width)),
-        _ => written_name(e).map_or(Text::Not, |name| text_of(&name)),
+        ExprKind::Number(_) => own_value(e).map_or(Text::Not, |v| match value_text(&v) {
+            Text::Open(Some(width)) => Text::Number(width),
+            text => text,
+        }),
+        ExprKind::Call(call) => match written_name(&call.func) {
+            Some(name) => text_of(Named::Result(&name)),
+            None => Text::Open(None),
+        },
+        _ => written_name(e).map_or(Text::Not, |name| text_of(Named::Value(&name))),
     };
-    match own_value(e) {
-        Some(v) if text == Text::Open(None) => Text::Literal(v.width),
+    match (text, own_value(e)) {
+        (Text::Literal(_), Some(v)) => Text::Literal(v.width),
+        (Text::Open(None), Some(v)) => value_text(&v),
+        (Text::Literal(_), None) => Text::Open(None),
         _ => text,
+    }
+}
+
+/// Whether the constant value `v`, whose type isn't known, is a string. Open with
+/// the width when it starts with a character, as a string does that isn't in a
+/// wider value.
+pub(super) fn value_text(v: &Value) -> Text {
+    let first = (v.width as usize).saturating_sub(8)..v.width as usize;
+    match v.is_signed || v.width % 8 != 0 {
+        true => Text::Not,
+        false => {
+            Text::Open(Some(v.width).filter(|_| first.into_iter().any(|i| v.get_bit_code(i) != 0)))
+        }
     }
 }
 

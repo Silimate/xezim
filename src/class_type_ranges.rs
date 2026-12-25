@@ -7,11 +7,10 @@
 mod bounds;
 
 use crate::static_array_bounds::for_each_class;
-use bounds::Named;
 pub(crate) use bounds::{
-    Text, actual, integer, is_query, put_text_order, selects_number, value_of,
+    Named, Text, actual, fold_parts, integer, is_query, put_text_order, selects_number, value_of,
 };
-use bounds::{literal, own_value, settle_bound};
+use bounds::{is_order, literal, own_value, settle_bound, value_text};
 use std::cell::Cell;
 use std::sync::Arc;
 use xezim_core::ast::Span;
@@ -22,8 +21,8 @@ use xezim_core::ast::types::{
 };
 use xezim_core::elaborate::{
     ElaboratedClass, ElaboratedModule, TypeQueryDims, const_eval_i64_with_params,
-    for_each_sub_expr, for_each_sub_expr_mut, is_type_signed_resolved, resolve_type_width,
-    type_query_bound, type_query_dims_of,
+    data_type_to_spec_fragment, for_each_sub_expr, for_each_sub_expr_mut, is_type_signed_resolved,
+    resolve_type_width, type_query_bound, type_query_dims_of,
 };
 use xezim_core::hasher::{HashMap, HashSet};
 use xezim_core::{SourceDefinition, Value};
@@ -83,7 +82,10 @@ pub fn record_class_type_ranges<'a>(
             if let DataType::TypeReference { type_args, .. } = dt {
                 for dt in type_args.iter().filter_map(vector_arg) {
                     each_range(dt, &mut |left, right| {
-                        if reads_part(left) || reads_part(right) {
+                        if [left, right]
+                            .into_iter()
+                            .any(|e| reads_part(e) || has_order(e))
+                        {
                             record(left, right);
                         }
                     });
@@ -129,13 +131,15 @@ fn restore_ranges(elab: &mut ElaboratedModule, key: &str, source: &Source<'_>) -
     let mut properties = cd.property_types.clone();
     let mut typedefs = cd.typedef_targets.clone();
     let mut property_args = cd.property_type_args.clone();
-    let (mut found, mut changed) = (false, false);
-    let mut restore = |left: &mut Expression, right: &mut Expression, is_arg: bool| {
+    let (found, changed) = (Cell::new(false), Cell::new(false));
+    let restore = |left: &mut Expression, right: &mut Expression, is_arg: bool| {
         let at = (declared_name(cd), place(left.span, right.span));
         let is_value = |e: &Expression| matches!(e.kind, ExprKind::Number(_));
         if let Some(Some((bounds, in_block))) = source.ranges.get(&at)
             && match is_arg {
-                true => selects_number(left) || selects_number(right),
+                true => [&*left, &*right]
+                    .iter()
+                    .any(|e| selects_number(e) || has_order(e)),
                 false => reads_type(*bounds, &|name| names.contains(name)),
             }
             && bounds.iter().all(|bound| match is_arg {
@@ -146,22 +150,41 @@ fn restore_ranges(elab: &mut ElaboratedModule, key: &str, source: &Source<'_>) -
                 bounds.map(|bound| in_scope(elab, source, &chain, *in_block, bound))
         {
             // Elaboration leaves a range that it can't evaluate as written.
-            changed |= is_value(left) && is_value(right);
-            found = true;
+            changed.set(changed.get() || is_value(left) && is_value(right));
+            found.set(true);
             (*left, *right) = (l, r);
         }
     };
     let mut args: Vec<&mut Expression> = property_args.values_mut().flatten().collect();
-    for dt in properties.values_mut().chain(typedefs.values_mut()) {
-        each_range_mut(dt, &mut |left, right| restore(left, right, false));
-        if let DataType::TypeReference { type_args, .. } = dt {
-            args.extend(type_args);
+    let mut typedef_args = Vec::new();
+    for (types, args) in [
+        (&mut properties, &mut args),
+        (&mut typedefs, &mut typedef_args),
+    ] {
+        for dt in types.values_mut() {
+            each_range_mut(dt, &mut |left, right| restore(left, right, false));
+            if let DataType::TypeReference { type_args, .. } = dt {
+                args.extend(type_args);
+            }
         }
     }
     for dt in args.into_iter().filter_map(vector_arg_mut) {
         each_range_mut(dt, &mut |left, right| restore(left, right, true));
     }
-    if found && let Some(cd) = elab.classes.get_mut(key) {
+    for dt in typedef_args.into_iter().filter_map(vector_arg_mut) {
+        let (as_was, flags) = (dt.clone(), (found.get(), changed.get()));
+        each_range_mut(dt, &mut |left, right| restore(left, right, true));
+        // §8.25: the text of the arguments names the class, or else its defaults.
+        if data_type_to_spec_fragment(dt).is_none() {
+            *dt = as_was;
+            found.set(flags.0);
+            changed.set(flags.1);
+        }
+    }
+    let changed = changed.get();
+    if found.get()
+        && let Some(cd) = elab.classes.get_mut(key)
+    {
         let cd = Arc::make_mut(cd);
         (cd.property_types, cd.typedef_targets) = (properties, typedefs);
         cd.property_type_args = property_args;
@@ -265,9 +288,13 @@ fn in_scope(
     }
     let itself = |_: &str, v: &Value| Some(v.clone());
     let mut result = bound.clone();
-    let text_of = |name: &str| {
+    let text_of = |name: Named<'_>| {
+        let name = match name {
+            Named::Result(name) => return result_text(elab, name),
+            Named::Value(name) | Named::Type(name) | Named::Wide(name) => name,
+        };
         if let Some(cd) = classes.iter().find(|cd| is_member(cd, name)) {
-            return param_text(cd, name);
+            return param_text(elab, cd, name);
         }
         let mut text = Cell::new(Text::Open(None));
         constant_around(elab, source, around, in_block, name, &|key, v| {
@@ -375,7 +402,7 @@ fn is_signed(
     let dt = match name {
         Named::Wide(name) => {
             let dt = (classes.iter()).find_map(|cd| cd.property_types.get(name));
-            return dt.map(is_wide);
+            return dt.map(|dt| is_wide(elab, dt));
         }
         Named::Type(name) => (classes.iter())
             .find_map(|cd| {
@@ -385,7 +412,7 @@ fn is_signed(
             })
             .or_else(|| elab.typedef_types.get(name))
             .cloned(),
-        Named::Value(name) => (classes.iter())
+        Named::Value(name) | Named::Result(name) => (classes.iter())
             .find_map(|cd| {
                 let own = cd
                     .param_types
@@ -405,9 +432,9 @@ fn is_signed(
     }
 }
 
-/// Whether a value of type `dt` can need more than 64 bits: a string, or a vector
-/// with such a range.
-pub(crate) fn is_wide(dt: &DataType) -> bool {
+/// Whether a value of type `dt` can need more than 64 bits: a string, a vector
+/// with such a range, or a typedef that isn't known to be shorter.
+pub(crate) fn is_wide(elab: &ElaboratedModule, dt: &DataType) -> bool {
     let bound = |e: &Expression| const_eval_i64_with_params(e, None);
     match dt {
         DataType::IntegerVector { dimensions, .. } => dimensions.iter().any(|d| match d {
@@ -415,40 +442,109 @@ pub(crate) fn is_wide(dt: &DataType) -> bool {
                 .is_some_and(|(left, right)| left.abs_diff(right) >= 64),
             _ => false,
         }),
-        _ => is_string(dt),
+        DataType::TypeReference {
+            name, dimensions, ..
+        } => {
+            let types = elab.typedefs.iter();
+            let mut types = types.filter(|(key, _)| leaf(key) == name.name.name);
+            let first = types.next();
+            !dimensions.is_empty()
+                || type_text(elab, dt, Text::Open(None)) != Text::Not
+                || first.is_none_or(|(_, width)| *width > 64)
+                || types.any(|(_, width)| *width > 64)
+        }
+        _ => type_text(elab, dt, Text::Open(None)) == Text::Is,
     }
 }
 
-fn is_string(dt: &DataType) -> bool {
-    let kind = SimpleType::String;
-    matches!(dt, DataType::Simple { kind: of, .. } if *of == kind)
+/// Whether a value of type `dt` is a string, or `of_value` when `dt` doesn't tell.
+fn type_text(elab: &ElaboratedModule, dt: &DataType, of_value: Text) -> Text {
+    match dt {
+        DataType::Simple { kind, .. } if *kind == SimpleType::String => Text::Is,
+        // It has the type of its value.
+        DataType::Implicit { dimensions, .. } if dimensions.is_empty() => of_value,
+        DataType::TypeReference { name, .. } => {
+            let types = elab.typedef_types.iter();
+            let types = types.filter(|(key, _)| leaf(key) == name.name.name);
+            let mut texts = types.map(|(_, dt)| match dt {
+                DataType::TypeReference { .. } => of_value,
+                _ => type_text(elab, dt, of_value),
+            });
+            let first = texts.next().unwrap_or(of_value);
+            match texts.all(|text| text == first) {
+                true => first,
+                false => of_value,
+            }
+        }
+        _ => Text::Not,
+    }
 }
 
-fn param_text(cd: &ElaboratedClass, name: &str) -> Text {
-    match cd.property_types.get(name).is_some_and(is_string) {
-        true => Text::Is,
-        false => Text::Not,
+fn param_text(elab: &ElaboratedModule, cd: &ElaboratedClass, name: &str) -> Text {
+    let dt = cd.property_types.get(name);
+    let dt = dt.or_else(|| cd.param_types.get(name));
+    dt.map_or(Text::Open(None), |dt| type_text(elab, dt, Text::Open(None)))
+}
+
+/// Whether the functions of the name `name` give a string.
+fn result_text(elab: &ElaboratedModule, name: &str) -> Text {
+    let functions = elab.functions.iter();
+    let functions = functions.filter(|(key, _)| leaf(key) == leaf(name));
+    let methods = elab.classes.values();
+    let methods = methods.filter_map(|cd| match &cd.methods.get(leaf(name))?.kind {
+        ClassMethodKind::Function(f)
+        | ClassMethodKind::PureVirtual(f)
+        | ClassMethodKind::Extern(f) => Some(&f.return_type),
+        ClassMethodKind::Task(_) => None,
+    });
+    let types = functions.map(|(_, f)| &f.return_type).chain(methods);
+    let mut texts = types.map(|dt| type_text(elab, dt, Text::Open(None)));
+    let first = texts.next().unwrap_or(Text::Open(None));
+    match texts.all(|text| text == first) {
+        true => first,
+        false => Text::Open(None),
     }
 }
 
 /// Whether the constant with the key `key` is a string.
 fn constant_text(elab: &ElaboratedModule, key: &str) -> Text {
-    let base = key.rsplit_once('.').map(|(base, _)| base);
-    let is_part = key.ends_with(']')
-        || base.is_some_and(|b| b.ends_with(']') || elab.param_decl_types.contains_key(b));
-    match elab.param_decl_types.get(key) {
-        Some(dt) if is_string(dt) => Text::Is,
-        None if is_part => Text::Open(elab.parameters.get(key).map(|v| v.width)),
-        _ => Text::Not,
+    let value = elab.parameters.get(key);
+    let of_value = value.map_or(Text::Open(None), value_text);
+    // An imported constant is there again without its package and its type.
+    let is_copied = |from: &str| {
+        from.strip_suffix(key)
+            .is_some_and(|scope| scope.ends_with("::"))
+            && elab.parameters.get(from) == value
+    };
+    let imported = || {
+        let mut types = elab.param_decl_types.iter();
+        types.find(|(from, _)| is_copied(from)).map(|(_, dt)| dt)
+    };
+    let own = elab.param_decl_types.get(key);
+    match own.or_else(|| imported().filter(|_| leaf(key) == key)) {
+        // The table has it with as many bits as a string can have there.
+        Some(dt @ DataType::TypeReference { .. }) if type_text(elab, dt, of_value) == Text::Is => {
+            Text::Open(None)
+        }
+        Some(dt) => type_text(elab, dt, of_value),
+        None => of_value,
     }
 }
 
 /// Whether `name`, read in the first of `classes`, is a string. Open when a
 /// constant that may not be the one it names tells otherwise.
-pub(crate) fn text_of(elab: &ElaboratedModule, classes: &[&ElaboratedClass], name: &str) -> Text {
-    let has = |cd: &&&ElaboratedClass| cd.param_order.iter().any(|p| p == name);
+pub(crate) fn text_of(
+    elab: &ElaboratedModule,
+    classes: &[&ElaboratedClass],
+    name: Named<'_>,
+) -> Text {
+    let name = match name {
+        Named::Result(name) => return result_text(elab, name),
+        Named::Value(name) | Named::Type(name) | Named::Wide(name) => name,
+    };
+    let has = |cd: &&&ElaboratedClass| cd.param_types.contains_key(name);
     if let Some(cd) = classes.iter().find(has) {
-        return param_text(cd, name);
+        return param_text(elab, cd, name);
     }
     let first = classes.first();
     let package = first.and_then(|cd| elab.class_decl_pkg.get(declared_name(cd)));
@@ -532,6 +628,9 @@ fn is_array_type(elab: &ElaboratedModule, classes: &[&ElaboratedClass], dt: &Dat
     tables.any(|t| t.get(&name.name.name).is_some_and(|d| !d.is_empty()))
 }
 
+/// The bits of a string in an array constant and of one with a typedef.
+const TEXT_WIDTH: u32 = 1024;
+
 /// What the type query `query` gives for the constant `key` with the value `v`
 /// (§6.20.2, §20.7).
 fn query_constant(
@@ -543,7 +642,9 @@ fn query_constant(
 ) -> Option<i64> {
     let width = i64::from(v.width);
     if query == "$bits" {
-        return Some(width);
+        // §6.16: a string has the bits of its characters, but some have more here.
+        let is_padded = constant_text(elab, key) == Text::Open(None) && v.width >= TEXT_WIDTH;
+        return (!is_padded).then_some(width);
     }
     if let Some(dims) = array_dims(elab, key) {
         // The table doesn't have the packed dimensions of the elements.
@@ -975,6 +1076,13 @@ fn reads_part(e: &Expression) -> bool {
             _ => is_query(e),
         };
     });
+    found
+}
+
+/// Whether the bound `e` has an `is_order`.
+fn has_order(e: &Expression) -> bool {
+    let mut found = false;
+    for_each_sub_expr(e, &mut |e| found |= is_order(e));
     found
 }
 

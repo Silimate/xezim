@@ -17,7 +17,9 @@ use super::type_width_consts::{
 use super::*;
 use crate::ast::decl::{FunctionPort, ParamValue};
 use crate::ast::types::{DataType, PackedDimension};
-use crate::class_type_ranges::{actual, integer, is_query, map_names, selects_number, value_of};
+use crate::class_type_ranges::{
+    actual, fold_parts, integer, is_query, map_names, selects_number, value_of,
+};
 use crate::elaborate::{const_eval_i64_with_params_env, eval_const_expr_val_env};
 
 /// The scope that writes a type.
@@ -910,14 +912,27 @@ impl Simulator {
             let class = sig.and_then(|s| Some(s.type_name.as_ref()?.as_str()));
             changed |= self.settle_args(args, class, site);
         }
-        let types = new.property_types.values_mut();
-        for dt in types.chain(new.typedef_targets.values_mut()) {
+        let types = new.property_types.values_mut().map(|dt| (dt, false));
+        let typedefs = new.typedef_targets.values_mut().map(|dt| (dt, true));
+        for (dt, is_typedef) in types.chain(typedefs) {
             if Self::has_named_arg(dt)
                 && let DataType::TypeReference {
                     name, type_args, ..
                 } = dt
             {
-                changed |= self.settle_args(type_args, Some(&name.name.name), site);
+                let as_was = type_args.clone();
+                let is_new = self.settle_args(type_args, Some(&name.name.name), site);
+                // §8.25: the text of the arguments names the class, or else its
+                // defaults.
+                let mut args = type_args.iter().filter_map(Self::type_arg);
+                if is_new
+                    && is_typedef
+                    && args.any(|dt| crate::elaborate::data_type_to_spec_fragment(dt).is_none())
+                {
+                    *type_args = as_was;
+                    continue;
+                }
+                changed |= is_new;
             }
         }
         let base = cd.extends.as_deref();
@@ -1132,6 +1147,9 @@ impl Simulator {
                     return Settled::Unplaced;
                 }
                 let is_put = Self::put_constants(e, &seen);
+                if is_put && member {
+                    fold_parts(e);
+                }
                 if member {
                     // An object evaluates it with the widths of its operands.
                     changed |= is_put;

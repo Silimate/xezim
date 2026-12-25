@@ -27,6 +27,9 @@ use xezim_core::hasher::{HashMap, HashSet};
 /// The entry of `func_decl_scope` with the names. No function has this one.
 const UNREAD: &str = "$unread";
 
+/// What stands after the name of a function that elaboration doesn't evaluate.
+const CALL: &str = "()";
+
 /// The scope of the compilation unit.
 const UNIT: &str = "$unit";
 
@@ -75,6 +78,15 @@ impl Unread {
     /// Whether `e`, written in the `scopes`, has a name with another value or type.
     pub(crate) fn is_in<'n>(&self, scopes: &dyn Fn() -> Vec<&'n str>, e: &Expression) -> bool {
         self.finds(scopes, e, &|name| self.names.get(name))
+    }
+
+    /// Whether `e` calls a function that elaboration doesn't evaluate.
+    pub(crate) fn is_called_in<'n>(
+        &self,
+        scopes: &dyn Fn() -> Vec<&'n str>,
+        e: &Expression,
+    ) -> bool {
+        self.finds(scopes, e, &|name| self.names.get(&format!("{name}{CALL}")))
     }
 
     fn finds<'s, 'n>(
@@ -899,6 +911,7 @@ impl<'a> Declarations<'a> {
         for ((name, what), of_name) in &graph.names {
             let end = match what {
                 As::Itself => "",
+                As::Call => CALL,
                 _ => continue,
             };
             if graph.nodes[of_name.any].is_read {

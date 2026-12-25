@@ -1959,6 +1959,12 @@ impl Simulator {
         })
     }
 
+    /// §13.4.3: whether elaboration evaluates the functions that `e` calls, written in
+    /// `at`, a class or a declaration.
+    pub(super) fn calls_are_known(&self, at: &str, e: &Expression) -> bool {
+        !self.unread().is_called_in(&|| self.scopes_at(at), e)
+    }
+
     fn unread(&self) -> &Unread {
         (self.unread_names).get_or_init(|| Unread::new(&self.module))
     }

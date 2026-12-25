@@ -1163,7 +1163,11 @@ impl Simulator {
                     match (array, is_query(e)) {
                         (Some(bits), _) => bits.map(integer),
                         (None, true) => const_eval_i64_with_params_env(e, Some(&env)).map(integer),
-                        (None, false) => Some(eval_const_expr_val_env(e, &env)),
+                        (None, false) if self.calls_are_known(class, e) => {
+                            Some(eval_const_expr_val_env(e, &env))
+                        }
+                        (None, false) if is_argument => None,
+                        (None, false) => const_eval_i64_with_params_env(e, Some(&env)).map(integer),
                     }
                 };
                 let Some(n) = value_of((**e).clone(), read) else {

@@ -1436,6 +1436,173 @@ endmodule
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Ring `a`, `b`, `c` never ends by itself and drives `y` through a
+/// zero-delay assignment, whose change in each of its catch-ups makes it
+/// catch up again, so it uses up its catch-ups in the slot (§4.4.2.2). A
+/// force of `b` to its present value from a thread after a clocking event
+/// (§14.13), or a change of an operand of the expression forced on `b`
+/// (§10.6.2), then ends it, right after the clocking event or after a run
+/// of `#0`s, and it settles.
+#[test]
+fn a_force_on_a_ring_that_used_up_its_catch_ups_ends_it() {
+    let kinds = [
+        (
+            "",
+            "v = b;\n    force b = v;",
+            "a === !c && b === c && y === c",
+        ),
+        (
+            "initial force b = a & kk;\n  ",
+            "kk = 0;",
+            "a === 1 && b === 0 && c === 0 && y === 0",
+        ),
+    ];
+    let dir = temp_dir("used_up_force");
+    for (pre, act, settled) in kinds {
+        for wait in ["", "repeat (40) #0;\n    "] {
+            std::fs::write(
+                dir.join("t.sv"),
+                format!(
+                    r#"
+`timescale 1ns/1ns
+module top;
+  logic f = 0, ck = 0, kk = 1, v;
+  wire a, b, c, y;
+  assign #(0, 0) a = f & ~c;
+  assign #(0, 0) b = a;
+  assign #(0, 0) c = b;
+  assign #(0, 0) y = c;
+  {pre}clocking cb @(posedge ck); endclocking
+  initial begin #1 f = 1; ck = 1; end
+  initial begin
+    @(cb);
+    {wait}{act}
+  end
+  initial begin
+    #2 $display("T %b", {settled});
+    $finish;
+  end
+endmodule
+"#
+                ),
+            )
+            .expect("write source");
+            for limit in 4..13 {
+                let arg = limit.to_string();
+                let (out, _) = run_in(&dir, "used_up_force", &["--settle-limit", &arg]);
+                assert_eq!(t_lines(&out), ["T 1"], "{limit} {act} {wait}: {out}");
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `a = ctrl[0] & ~a` wakes a process that writes the other bits of `ctrl`,
+/// and ring `p`, `q`, `r` never ends by itself: both stop in the slot and
+/// catch up together, and the writes to `ctrl` make them go round again
+/// (§4.4.2.2). A force of `q` to its present value from a thread after a
+/// clocking event (§14.13), or a change of an operand of the expression
+/// forced on `q` (§10.6.2), then ends the ring, and it settles.
+#[test]
+fn a_force_on_a_ring_that_caught_up_with_another_ends_it() {
+    let kinds = [
+        ("", "v = q;\n    force q = v;", "p === !r && q === r"),
+        (
+            "initial force q = p & kk;\n  ",
+            "kk = 0;",
+            "p === 1 && q === 0 && r === 0",
+        ),
+    ];
+    let dir = temp_dir("shared_force");
+    for (pre, act, settled) in kinds {
+        std::fs::write(
+            dir.join("t.sv"),
+            format!(
+                r#"
+`timescale 1ns/1ns
+module top;
+  logic [7:0] ctrl = 8'h00;
+  logic e = 0, ck = 0, kk = 1, v;
+  wire a;
+  assign #(0, 0) a = ctrl[0] & ~a;
+  always @(posedge a) ctrl[7:1] = ctrl[7:1] + 1;
+  wire p, q, r;
+  assign #(0, 0) p = e & ~r;
+  assign #(0, 0) q = p;
+  assign #(0, 0) r = q;
+  {pre}clocking cb @(posedge ck); endclocking
+  initial begin #1 ctrl[0] = 1; e = 1; ck = 1; end
+  initial begin
+    @(cb);
+    {act}
+  end
+  initial begin
+    #2 $display("T %b", {settled});
+    $finish;
+  end
+endmodule
+"#
+            ),
+        )
+        .expect("write source");
+        for limit in 4..13 {
+            let arg = limit.to_string();
+            let (out, _) = run_in(&dir, "shared_force", &["--settle-limit", &arg]);
+            assert_eq!(t_lines(&out), ["T 1"], "{limit} {act}: {out}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `p = e & ~p` stops at the settle limit at time 1 (§4.4.2.2). At each
+/// clock after that, a `release` of it with nothing forced, a force of
+/// another variable, or a force and release of another variable
+/// (§10.6.2) leaves it stopped: the process on its rising edge does not
+/// run again, and the run warns once.
+#[test]
+fn a_force_or_release_elsewhere_leaves_a_stopped_loop_stopped() {
+    let dir = temp_dir("elsewhere");
+    for act in [
+        "release p;",
+        "force x = ~x;",
+        "begin force x = 1; release x; end",
+    ] {
+        std::fs::write(
+            dir.join("t.sv"),
+            format!(
+                r#"
+`timescale 1ns/1ns
+module top;
+  logic e = 0, ck = 0, x = 0;
+  integer n = 0;
+  wire p;
+  assign #(0, 0) p = e & ~p;
+  always @(posedge p) n = n + 1;
+  initial #1 e = 1;
+  initial begin #5; forever #5 ck = ~ck; end
+  always @(posedge ck) {act}
+  initial begin
+    #4 $display("T %0d", n);
+    #100 $display("T %0d", n);
+    $finish;
+  end
+endmodule
+"#
+            ),
+        )
+        .expect("write source");
+        for limit in 4..13 {
+            let arg = limit.to_string();
+            let (out, err) = run_in(&dir, "elsewhere", &["--settle-limit", &arg]);
+            let s = t_lines(&out);
+            assert_eq!(s.len(), 2, "{limit} {act}: {out}");
+            assert_eq!(s[0], s[1], "{limit} {act}: {out}");
+            assert!(err.contains("exhausted 1 time(s)"), "{limit} {act}: {err}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A loop that never ends stops at the settle limit although it causes
 /// writes each time round that do not reach what it reads: a process it
 /// wakes writing a variable nothing reads, a cell of another large array,

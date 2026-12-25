@@ -22,6 +22,7 @@ pub fn coverage_json_to_xml(json: &str, test_name: &str) -> Result<String, serde
     Ok(render(&root, test_name))
 }
 
+/// silimate: `text` as XML character data or an attribute value; what XML 1.0 forbids becomes U+FFFD.
 fn escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
@@ -147,6 +148,7 @@ fn bin_attrs(rows: &[&Value]) -> Vec<(&'static str, String)> {
     }
 }
 
+/// silimate: the array at `key`, or an empty one.
 fn array<'a>(value: &'a Value, key: &str) -> &'a [Value] {
     value
         .get(key)
@@ -155,6 +157,7 @@ fn array<'a>(value: &'a Value, key: &str) -> &'a [Value] {
         .unwrap_or(&[])
 }
 
+/// silimate: every `file` named anywhere under `value`.
 fn collect_files(value: &Value, files: &mut BTreeSet<String>) {
     match value {
         Value::Object(map) => {
@@ -174,6 +177,7 @@ fn collect_files(value: &Value, files: &mut BTreeSet<String>) {
     }
 }
 
+/// silimate: the `id` element that places an item in a source file.
 fn source_id(xml: &mut Xml, files: &BTreeMap<String, u32>, file: &str, line: u64, inline: u64) {
     xml.empty(
         "id",
@@ -185,6 +189,7 @@ fn source_id(xml: &mut Xml, files: &BTreeMap<String, u32>, file: &str, line: u64
     );
 }
 
+/// silimate: where a scope is declared, or its first item when the JSON has no declaration.
 fn scope_anchor(scope: &Value) -> Option<(String, u64)> {
     if let (Some(file), Some(line)) = (
         scope.get("file").and_then(Value::as_str),
@@ -222,6 +227,7 @@ fn scope_anchor(scope: &Value) -> Option<(String, u64)> {
     best
 }
 
+/// silimate: the current UTC time as (date and time, date, time) in ISO 8601.
 fn utc_now() -> (String, String, String) {
     let seconds = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -250,6 +256,11 @@ fn utc_now() -> (String, String, String) {
     (format!("{date}T{time}Z"), date, time)
 }
 
+/// silimate: the UCIS 1.0 document for the native coverage JSON `root`. The source files come first,
+/// with ids that the items refer to. One history node describes the run, and its status is true when no
+/// assertion failed. One `instanceCoverages` per scope follows, keyed by the scope's index, then one per
+/// instance with assertions, keyed after them. An empty database gets a placeholder instance, since the
+/// schema requires one.
 fn render(root: &Value, test_name: &str) -> String {
     let mut xml = Xml::new();
     let (written, _, _) = utc_now();

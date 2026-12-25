@@ -984,6 +984,9 @@ impl Walk<'_> {
         Some(out)
     }
 
+    /// Walk `s`, which runs in the states of `ctx`: note each state that an
+    /// `if` or `case` on the variable tests, and hand each whole assignment
+    /// of the target to `assign`. A wait or a fork makes the block `bad`.
     fn stmt(&mut self, s: &Statement, ctx: &Ctx) {
         match &s.kind {
             StatementKind::SeqBlock { stmts, .. } => {
@@ -1271,6 +1274,7 @@ impl FsmRow {
         same
     }
 
+    /// Append this machine to `out` as one JSON object: its states and transitions with their counts.
     pub(super) fn json(&self, out: &mut String) {
         let names = |v: &[String]| {
             v.iter()
@@ -1359,6 +1363,7 @@ fn marked(marks: Vec<Statement>, s: Statement) -> Statement {
     )
 }
 
+/// The marker statement that records FSM probe `id` when it runs.
 fn mark(id: u32, span: Span) -> Statement {
     Statement::new(
         StatementKind::Expr(Expression::new(

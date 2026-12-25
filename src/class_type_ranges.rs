@@ -6,6 +6,7 @@
 
 mod bounds;
 mod calls;
+mod unread;
 
 use crate::static_array_bounds::for_each_class;
 pub(crate) use bounds::{
@@ -15,6 +16,7 @@ use bounds::{is_order, literal, own_value, settle_bound, value_text};
 pub(crate) use calls::KnownCalls;
 use std::cell::{Cell, OnceCell};
 use std::sync::Arc;
+pub(crate) use unread::{reads_unread, unread_names};
 use xezim_core::ast::Span;
 use xezim_core::ast::decl::{ClassItem, ClassMethod, ClassMethodKind, ImportItem, PackageItem};
 use xezim_core::ast::expr::{ExprKind, Expression};
@@ -45,6 +47,7 @@ struct Source<'a> {
     /// §26.6: the exports of each package.
     exports: HashMap<&'a str, Vec<&'a ImportItem>>,
     selects: SelectRanges,
+    unread: HashSet<String>,
     typedefs: OnceCell<TypedefKeys>,
 }
 
@@ -63,7 +66,16 @@ pub fn record_class_type_ranges<'a>(
     definitions: &'a HashMap<String, SourceDefinition>,
     elab: &mut ElaboratedModule,
 ) {
-    let mut source = Source::default();
+    if elab.classes.is_empty() {
+        return;
+    }
+    let selects = SelectRanges::new(elab);
+    let unread = unread::record(definitions, elab, &selects);
+    let mut source = Source {
+        selects,
+        unread,
+        ..Default::default()
+    };
     for_each_class(definitions, &mut |_, c, in_block| {
         for item in &c.items {
             let dt = match item {
@@ -116,7 +128,6 @@ pub fn record_class_type_ranges<'a>(
                 .insert(&p.name.name, exports.flatten().collect());
         }
     }
-    source.selects = SelectRanges::new(elab);
     let sized: HashSet<&str> = source.ranges.keys().map(|(class, _)| *class).collect();
     let classes = elab.classes.iter();
     let classes = classes.filter(|(_, cd)| sized.contains(declared_name(cd)));
@@ -146,6 +157,21 @@ fn restore_ranges(elab: &mut ElaboratedModule, key: &str, source: &Source<'_>) -
     let restore = |left: &mut Expression, right: &mut Expression, is_arg: bool| {
         let at = (declared_name(cd), place(left.span, right.span));
         let is_value = |e: &Expression| matches!(e.kind, ExprKind::Number(_));
+        let is_param = |name: &str| {
+            chain
+                .iter()
+                .any(|cd| cd.param_order.iter().any(|p| p == name))
+        };
+        let is_unread = |name: &str| source.unread.contains(name) && !is_param(name);
+        if is_arg
+            && let Some(Some((bounds, _))) = source.ranges.get(&at)
+            && bounds.iter().any(|bound| reads_unread(bound, &is_unread))
+        {
+            // A run finds the name, and leaves the argument as it is.
+            found.set(true);
+            (*left, *right) = (bounds[0].clone(), bounds[1].clone());
+            return;
+        }
         if let Some(Some((bounds, in_block))) = source.ranges.get(&at)
             && match is_arg {
                 // §8.13, §8.23: elaboration knows only the constants of the class itself.
@@ -1255,6 +1281,17 @@ fn reads_name(e: &Expression, known: &dyn Fn(&str) -> bool) -> bool {
         }
     });
     found
+}
+
+/// Whether `known` accepts a name in the arguments that `e` gives a class, which are
+/// there as a text (`cc #(W)::t`).
+fn names_in_arguments(e: &Expression, known: &dyn Fn(&str) -> bool) -> bool {
+    let is_name = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
+    match &e.kind {
+        ExprKind::MemberAccess(m) if m.scoped => names_in_arguments(&m.expr, known),
+        ExprKind::Specialization(d) => (d.type_args_text.split(|c| !is_name(c))).any(known),
+        _ => false,
+    }
 }
 
 /// `e` as the constants are spelled: `N`, `package::N`, `CF.a` or `LIST[1]`. An

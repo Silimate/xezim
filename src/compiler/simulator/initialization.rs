@@ -5844,6 +5844,7 @@ impl Simulator {
             whole_takers: Default::default(),
             select_ranges: Default::default(),
             known_calls: Default::default(),
+            unread_names: Default::default(),
             typedef_keys_of: Default::default(),
             typedef_bits_of: Default::default(),
             bare_typedefs: Default::default(),

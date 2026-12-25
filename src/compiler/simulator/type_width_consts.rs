@@ -17,7 +17,8 @@ use crate::ast::expr::SystemCallData;
 use crate::ast::types::{DataType, IntegerVectorType, PackedDimension, Signing, UnpackedDimension};
 use crate::class_type_ranges::{
     SelectRanges, TypedefKeys, integer, is_query, is_wide, names_type, put_text_order,
-    queried_in_scope, selects_number, text_of, typedef_bits, typedef_is_bare, value_of,
+    queried_in_scope, reads_unread, selects_number, text_of, typedef_bits, typedef_is_bare,
+    unread_names, value_of,
 };
 
 /// How the name of a hidden constant starts. No identifier of a source does.
@@ -1963,7 +1964,15 @@ impl Simulator {
         let ranges = || SelectRanges::new(&self.module);
         let ranges = self.select_ranges.get_or_init(ranges);
         let keys = self.typedef_keys();
+        let unread = (self.unread_names).get_or_init(|| unread_names(&self.module));
+        let class = self
+            .writing_class()
+            .and_then(|class| self.module.classes.get(class));
+        let is_param =
+            |name: &str| class.is_some_and(|cd| cd.param_order.iter().any(|p| p == name));
         ranges.are_known(e)
+            && !(!unread.is_empty()
+                && reads_unread(e, &|name| unread.contains(name) && !is_param(name)))
             && !ranges.reads_struct(e)
             && self.known_calls.are_known(&self.module, ranges, keys, e)
     }

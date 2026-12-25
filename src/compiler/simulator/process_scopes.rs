@@ -6466,7 +6466,8 @@ impl Simulator {
     /// net of the loop that reads each (`note_late_gates`,
     /// `note_late_gate_seg`, `note_late_gate_cell`): a change of a cell of
     /// one counts, whatever the cell, so that a large array costs no more
-    /// than a signal.
+    /// than a signal. An array that gains a net is noted again on its next
+    /// write, though it was noted since the redrive last ran.
     fn keep_late_gates(&mut self, members: &[usize]) {
         let on: HashSet<usize> = members.iter().copied().collect();
         for &m in members {
@@ -6491,18 +6492,20 @@ impl Simulator {
                             self.late_gate_ranges.len() - 1
                         }
                     };
-                    let nets = &mut self.late_gate_ranges[k].1;
+                    let (_, nets, at) = &mut self.late_gate_ranges[k];
                     if !nets.contains(&m) {
                         nets.push(m);
+                        *at = u64::MAX;
                     }
                 }
                 for seg in segs {
-                    let (nets, _) = self
+                    let (nets, at) = self
                         .late_gate_segs
                         .entry(seg)
                         .or_insert((Vec::new(), u64::MAX));
                     if !nets.contains(&m) {
                         nets.push(m);
+                        *at = u64::MAX;
                     }
                 }
             }

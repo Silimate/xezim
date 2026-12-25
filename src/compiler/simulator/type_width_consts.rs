@@ -1075,7 +1075,7 @@ impl Simulator {
 
     /// The class, `cname` or one it extends, that declares the type `name`:
     /// a type parameter or a typedef.
-    fn class_type_owner(
+    pub(super) fn class_type_owner(
         &self,
         cname: &str,
         name: &str,

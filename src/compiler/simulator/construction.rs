@@ -3657,6 +3657,60 @@ impl Simulator {
         r
     }
 
+    /// §6.18, §8.25: the vector that the typedef `name` stands for in `class`,
+    /// which runs: its own, one that it inherits, or one of a class around it
+    /// (§8.23). The parameters in the range of the last two are those of the
+    /// class that declares it, where `class` can have others of that name.
+    fn typedef_vector(&mut self, class: &str, name: &str) -> Option<DataType> {
+        let declares = |c| Some((c, self.class_type_owner(c, name)?));
+        let (at, cd) = self.classes_around(class).find_map(declares)?;
+        if cd.type_param_names.iter().any(|t| t == name) {
+            return None;
+        }
+        let (owner, dt) = self.class_typedef_target_chain(&cd.name, name)?;
+        if !matches!(dt, DataType::IntegerVector { .. }) {
+            return None;
+        }
+        let dt = dt.clone();
+        if owner == class {
+            return Some(dt);
+        }
+        // A nested class has the parameters of the one around it before its own.
+        let count = self.module.classes.get(at)?.param_order.len();
+        let scope = self.current_spec.as_ref().map(|(_, sig)| {
+            let args = Self::split_spec_args(sig);
+            let is_outer = at != class && count < args.len();
+            let args = if is_outer { &args[..count] } else { &args };
+            (at.to_string(), args.join(","))
+        });
+        let place = NewTarget {
+            scope,
+            decl: owner.to_string(),
+            ..Default::default()
+        };
+        let arg = ExprKind::TypeLiteral(Box::new(dt.clone()));
+        let arg = Expression::new(arg, crate::ast::Span::dummy());
+        let folded = self.in_declaring_class(&place, |sim| sim.folded_type_args(&[arg]));
+        match folded.and_then(|mut args| args.pop()).map(|arg| arg.kind) {
+            Some(ExprKind::TypeLiteral(dt)) => Some(*dt),
+            _ => Some(dt),
+        }
+    }
+
+    /// Put the vectors for the typedefs that `class`, which runs, names in the
+    /// arguments `args` of a property's type.
+    pub(super) fn put_typedef_vectors(&mut self, class: &str, args: &mut [Expression]) {
+        for arg in args {
+            let arg = super::type_width_consts::arg_expr_mut(arg);
+            if let ExprKind::Ident(h) = &arg.kind
+                && let [name] = h.path.as_slice()
+                && let Some(vector) = self.typedef_vector(class, &name.name.name)
+            {
+                arg.kind = ExprKind::TypeLiteral(Box::new(vector));
+            }
+        }
+    }
+
     /// The arguments `args` that `decl`, whose method runs, gives `class`, by
     /// name, with the values and types of its parameters for their names.
     fn settled_args(
@@ -3705,9 +3759,8 @@ impl Simulator {
                 }
                 ExprKind::Ident(h) if h.path.len() == 1 => {
                     let name = &h.path[0].name.name;
-                    let target = self.class_typedef_target_chain(decl, name);
-                    if let Some((_, dt @ DataType::IntegerVector { .. })) = target {
-                        arg.kind = ExprKind::TypeLiteral(Box::new(dt.clone()));
+                    if let Some(vector) = self.typedef_vector(decl, name) {
+                        arg.kind = ExprKind::TypeLiteral(Box::new(vector));
                         None
                     } else if let Some((base, sig)) = self.resolve_typedef_spec(name) {
                         Some(format!("{base}#({sig})"))

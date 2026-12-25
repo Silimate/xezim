@@ -2088,7 +2088,9 @@ impl Simulator {
             .get_class_def(cname)
             .and_then(|cd| cd.property_type_args.get(prop))
         {
-            type_args = Some(ta.clone());
+            let mut ta = ta.clone();
+            self.put_typedef_vectors(cname, &mut ta);
+            type_args = Some(ta);
         }
         let target = self.module.classes.get(&base)?.clone();
         let type_args = type_args.map(|ta| {

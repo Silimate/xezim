@@ -296,7 +296,10 @@ impl Simulator {
                         if let Some(cd2) = self.module.classes.get(&concrete_tn).cloned() {
                             // Resolve any type-parameter bindings the
                             // ctor args may need from the active spec.
-                            let ta = self.this_property_type_args(&pname);
+                            let mut ta = self.this_property_type_args(&pname);
+                            if let Some(ta) = &mut ta {
+                                self.put_typedef_vectors(&cdef.name, ta);
+                            }
                             self.new_is_open = is_open;
                             let v = self.instantiate_class_with_type_args(
                                 &cd2,

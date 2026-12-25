@@ -121,3 +121,115 @@ end endmodule
     Fixture::new(&[("p.sv", package), ("local.sv", &top)])
         .check_all_paths(&["p.sv", "local.sv"], &["T|nominal|1|0"]);
 }
+
+/// §6.20.3, §8.25, §23.9: the packed ranges sized by `$bits` of a type of the
+/// class have the size of each specialization in a compiled image too.
+#[test]
+fn class_type_ranges_survive_artifact_loading() {
+    let src = include_str!("class_type_param_bits_range_scopes.sv");
+    Fixture::new(&[("input.sv", src)]).check_all_paths(
+        &["input.sv"],
+        &[
+            "T|pa, 12 fff 7fff",
+            "T|pb, 12 1fff 3ffff",
+            "T|pa, default f 7f",
+            "T|pb, default 1f 3ff",
+            "T|instance, 12 15 36 16 7fff fffffffff ffff",
+            "T|instance, default 7 12 16 7f fff ffff",
+            "T|instance, 12 17 60 16 1ffff fffffffffffffff ffff",
+            "T|instance, default 9 20 16 1ff fffff ffff",
+        ],
+    );
+}
+
+/// §8.23, §27.4: and so have the genvars in the arguments of a class.
+#[test]
+fn genvar_class_arguments_survive_artifact_loading() {
+    let src = include_str!("class_type_param_bits_outer_genvars.sv");
+    Fixture::new(&[("input.sv", src)]).check_all_paths(
+        &["input.sv"],
+        &[
+            "T|plain 8 ff",
+            "T|sum 28 fffffff",
+            "T|queue 8 ff",
+            "T|row 8 ff",
+            "T|plain 9 1ff",
+            "T|sum 29 1fffffff",
+            "T|queue 9 1ff",
+            "T|row 9 1ff",
+            "T|localparam 23 7fffff",
+            "T|hidden 9 1ff",
+            "T|hidden 9 1ff",
+            "T|plain 8 ff",
+            "T|sum 48 00ffffffffff",
+            "T|queue 8 ff",
+            "T|row 8 ff",
+            "T|plain 9 1ff",
+            "T|sum 49 000ffffffffff",
+            "T|queue 9 1ff",
+            "T|row 9 1ff",
+            "T|localparam 23 7fffff",
+            "T|hidden 9 1ff",
+            "T|hidden 9 1ff",
+            "T|both 5 1f",
+            "T|call 5 1f",
+            "T|first 1 1",
+            "T|both 6 3f",
+            "T|call 6 3f",
+            "T|first 1 1",
+            "T|both 9 1ff",
+            "T|call 9 1ff",
+            "T|first 2 3",
+            "T|both 10 3ff",
+            "T|call 10 3ff",
+            "T|first 2 3",
+            "T|down 6 3f",
+            "T|down 5 1f",
+            "T|down 4 f",
+        ],
+    );
+}
+
+/// §8.25, §26.3: two files with a class `cfg` at the same place, whose ranges
+/// read another typedef at the same place.
+#[test]
+fn class_type_ranges_of_equal_places_in_two_files() {
+    let file = |package: &str, used: &str| {
+        format!(
+            "package {package};
+  class cfg #(int W = 4);
+    typedef logic [W-1:0] a_t;
+    typedef logic [W+0:0] b_t;
+    logic [$bits({used})-1:0] p;
+    function void go();
+      p = '1;
+      $display(\"T|{package} %0d %h\", W, p);
+    endfunction
+  endclass
+endpackage
+"
+        )
+    };
+    let top = "module top;
+  pa::cfg #(12) a;
+  pb::cfg #(12) b;
+  pa::cfg #() c;
+  pb::cfg #() d;
+  initial begin
+    a = new;
+    b = new;
+    c = new;
+    d = new;
+    a.go();
+    b.go();
+    c.go();
+    d.go();
+  end
+endmodule
+";
+    let (a, b) = (file("pa", "a_t"), file("pb", "b_t"));
+    Fixture::new(&[("a.sv", &a), ("b.sv", &b), ("top.sv", top)]).check_all_paths(
+        &["a.sv", "b.sv", "top.sv"],
+        &["T|pa 12 fff", "T|pb 12 1fff", "T|pa 4 f", "T|pb 4 1f"],
+    );
+}

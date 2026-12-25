@@ -2671,3 +2671,124 @@ fn class_type_param_bits_typedef_ranges() {
     assert_eq!(interpreted_t_lines(src), expected);
     assert_eq!(compiled_t_lines(src), expected);
 }
+
+/// §8.23, §8.25, §13.4.3, §23.9: a name in an argument of the enclosing class is
+/// that of the declaration's own scope, also a constant whose value is first
+/// known when the simulation starts, and a string stays a string. The values
+/// are Verilator 5.046's, with the argument written without `C #(..)::`.
+#[test]
+fn class_type_param_bits_outer_names() {
+    let expected = [
+        "T|late 6 3f",
+        "T|later 12 fff",
+        "T|reads_late 7 7f",
+        "T|call 12 fff",
+        "T|imported 7 7f",
+        "T|function abc 3 1",
+        "T|literal abc 3 2",
+        "T|concatenation abcd 4 1",
+        "T|late in a block 6 3f",
+        "T|late in a loop 6 3f",
+        "T|both 1 8 ff",
+        "T|both 2 9 1ff",
+        "T|late in a class 6 3f",
+        "T|reads_late in a class 7 7f",
+        "T|bits 10 3ff",
+        "T|of 12 fff",
+        "T|nested 22 3fffff",
+        "T|bits 11 7ff",
+        "T|of 13 1fff",
+        "T|nested 24 ffffff",
+    ];
+    let src = include_str!("class_type_param_bits_outer_names.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}
+
+/// §23.9, §27.4: a genvar in an argument of the enclosing class has the value of
+/// its own iteration, in nested loops, in typedefs and for collections, unless
+/// a constant of an inner block hides it. The values are Verilator 5.046's.
+#[test]
+fn class_type_param_bits_outer_genvars() {
+    let expected = [
+        "T|plain 8 ff",
+        "T|sum 28 fffffff",
+        "T|queue 8 ff",
+        "T|row 8 ff",
+        "T|plain 9 1ff",
+        "T|sum 29 1fffffff",
+        "T|queue 9 1ff",
+        "T|row 9 1ff",
+        "T|localparam 23 7fffff",
+        "T|hidden 9 1ff",
+        "T|hidden 9 1ff",
+        "T|plain 8 ff",
+        "T|sum 48 00ffffffffff",
+        "T|queue 8 ff",
+        "T|row 8 ff",
+        "T|plain 9 1ff",
+        "T|sum 49 000ffffffffff",
+        "T|queue 9 1ff",
+        "T|row 9 1ff",
+        "T|localparam 23 7fffff",
+        "T|hidden 9 1ff",
+        "T|hidden 9 1ff",
+        "T|both 5 1f",
+        "T|call 5 1f",
+        "T|first 1 1",
+        "T|both 6 3f",
+        "T|call 6 3f",
+        "T|first 1 1",
+        "T|both 9 1ff",
+        "T|call 9 1ff",
+        "T|first 2 3",
+        "T|both 10 3ff",
+        "T|call 10 3ff",
+        "T|first 2 3",
+        "T|down 6 3f",
+        "T|down 5 1f",
+        "T|down 4 f",
+    ];
+    let src = include_str!("class_type_param_bits_outer_genvars.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}
+
+/// §8.25, §23.9: a packed range sized by `$bits` of a type of the class and by a
+/// constant has that of the class's package or instance, also where another
+/// scope has a class of the same name.
+#[test]
+fn class_type_param_bits_range_scopes() {
+    let expected = [
+        "T|pa, 12 fff 7fff",
+        "T|pb, 12 1fff 3ffff",
+        "T|pa, default f 7f",
+        "T|pb, default 1f 3ff",
+        "T|instance, 12 15 36 16 7fff fffffffff ffff",
+        "T|instance, default 7 12 16 7f fff ffff",
+        "T|instance, 12 17 60 16 1ffff fffffffffffffff ffff",
+        "T|instance, default 9 20 16 1ff fffff ffff",
+    ];
+    let src = include_str!("class_type_param_bits_range_scopes.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}
+
+/// §6.20.3, §8.25, §10.7: where an argument of the enclosing class has no value,
+/// an element has the default's width as a scalar has, and so has a type named
+/// through another class. The values are Verilator 5.046's for the default.
+#[test]
+fn class_type_param_bits_open_elements() {
+    let expected = [
+        "T|local c c c c c c 1c 1c",
+        "T|member c c c c c c c",
+        "T|bits 4 4 4 4",
+    ];
+    let src = include_str!("class_type_param_bits_open_elements.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}

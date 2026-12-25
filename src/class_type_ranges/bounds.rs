@@ -302,7 +302,8 @@ pub(crate) type TextOf<'a> = &'a dyn Fn(Named<'_>) -> Text;
 
 /// §6.16, §11.4.4: write `<`, `<=`, `>` and `>=` of strings in `e` as those of
 /// two vectors that start with the characters: the value of a string ends with
-/// them. False when an operand can't be read so, or can be a string.
+/// them. False when an operand can't be read so, or can be a string: that order
+/// stays.
 pub(crate) fn put_text_order(e: &mut Expression, text_of: TextOf<'_>) -> bool {
     use BinaryOp::{Geq, Gt, Leq, Lt};
     let mut is_known = true;
@@ -315,11 +316,14 @@ pub(crate) fn put_text_order(e: &mut Expression, text_of: TextOf<'_>) -> bool {
         }
         match [&**left, &**right].map(|e| operand_text(e, text_of)) {
             [Text::Is, _] | [_, Text::Is] => {
-                for operand in [left, right] {
-                    is_known &= own_value(operand).is_some()
-                        || written_name(unwrapped(operand))
-                            .is_some_and(|name| text_of(Named::Value(&name)) == Text::Is);
-                    put_first(operand);
+                let is_text = |e: &Expression| {
+                    own_value(e).is_some()
+                        || written_name(unwrapped(e))
+                            .is_some_and(|name| text_of(Named::Value(&name)) == Text::Is)
+                };
+                match is_text(left) && is_text(right) {
+                    true => [left, right].into_iter().for_each(|e| put_first(e)),
+                    false => is_known = false,
                 }
             }
             // No string compares with one of these.

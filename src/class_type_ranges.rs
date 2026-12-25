@@ -161,7 +161,7 @@ fn restore_ranges(elab: &mut ElaboratedModule, key: &str, source: &Source<'_>) -
                 false => !source.selects.have_offset(bound),
             })
             && let [Some(l), Some(r)] =
-                bounds.map(|bound| in_scope(elab, source, &chain, *in_block, bound))
+                bounds.map(|bound| in_scope(elab, source, &chain, (*in_block, is_arg), bound))
         {
             // Elaboration leaves a range that it can't evaluate as written.
             changed.set(changed.get() || is_value(left) && is_value(right));
@@ -251,12 +251,14 @@ fn sized_names(classes: &[&ElaboratedClass]) -> HashSet<String> {
 
 /// §23.9: `bound`, written in the first of `classes`, with the values of the
 /// constants around the class, and in a type query with their types. A name
-/// that is no constant stays. None when the name could read a wrong value.
+/// that is no constant stays. None when the name could read a wrong value. What else
+/// isn't known gives None in an argument, which has 64 bits then, but not in the
+/// range of a property, which would be one of another type.
 fn in_scope(
     elab: &ElaboratedModule,
     source: &Source<'_>,
     classes: &[&ElaboratedClass],
-    in_block: bool,
+    (in_block, is_arg): (bool, bool),
     bound: &Expression,
 ) -> Option<Expression> {
     let mut called: HashSet<String> = HashSet::default();
@@ -318,7 +320,7 @@ fn in_scope(
         // Without a value, the bound isn't known below.
         *text.get_mut()
     };
-    if !put_text_order(&mut result, &text_of) {
+    if !put_text_order(&mut result, &text_of) && is_arg {
         return None;
     }
     let (mut is_known, mut has_sizes) = (true, true);
@@ -356,6 +358,7 @@ fn in_scope(
             && let Some(name) = plain_name(whole)
             && !classes.iter().any(|cd| is_member(cd, name))
             && let Some(bits) = typedef_bits(elab, source.keys(elab), &around.name, name)
+            && (is_arg || bits.is_some())
         {
             has_sizes &= bits.is_some();
             e.kind = literal(&integer(bits.unwrap_or(0)));
@@ -368,8 +371,9 @@ fn in_scope(
                 Some(dimension) => const_eval_i64_with_params(dimension, None),
                 None => Some(1),
             };
-            let answer =
-                |key: &str, v: &Value| query_constant(elab, query, dimension?, key, v).map(integer);
+            let answer = |key: &str, v: &Value| {
+                query_constant(elab, (query, is_arg), dimension?, key, v).map(integer)
+            };
             if let Some(v) = constant_of(&name, true, &answer) {
                 e.kind = literal(&v);
                 return;
@@ -389,13 +393,14 @@ fn in_scope(
             && call.name == "$__xz_named_cast"
             && let Some(dt) = written_name(&call.args[0])
                 .filter(|name| name.contains("::") || !classes.iter().any(|cd| is_member(cd, name)))
-                .and_then(|name| integral_typedef(elab, source, around, &name))
+                .and_then(|name| integral_typedef(elab, source, (around, is_arg), &name))
         {
             call.name = "$__xz_type_cast".to_string();
             call.args[0].kind = ExprKind::TypeLiteral(Box::new(dt));
         }
     });
-    is_known &= settle_bound(&mut result, &|name| is_signed(elab, classes, name));
+    let is_whole = settle_bound(&mut result, &|name| is_signed(elab, classes, name));
+    is_known &= is_whole || !is_arg;
     (is_known && has_sizes).then_some(result)
 }
 
@@ -585,10 +590,19 @@ pub(crate) fn text_of(
 fn integral_typedef(
     elab: &ElaboratedModule,
     source: &Source<'_>,
-    cd: &ElaboratedClass,
+    (cd, is_arg): (&ElaboratedClass, bool),
     name: &str,
 ) -> Option<DataType> {
-    let key = typedef_key(elab, source.keys(elab), &cd.name, name)??;
+    let key = match typedef_key(elab, source.keys(elab), &cd.name, name) {
+        Some(Some(key)) => key,
+        _ if is_arg => return None,
+        _ => {
+            let instance = cd.name.rsplit_once('.');
+            let own = instance.map(|(path, _)| format!("{path}.{name}"));
+            own.filter(|key| elab.typedef_types.contains_key(key))
+                .unwrap_or_else(|| name.to_string())
+        }
+    };
     if !typedef_sizes(elab, &key)?.is_empty() {
         return None;
     }
@@ -656,7 +670,7 @@ const TEXT_WIDTH: u32 = 1024;
 /// (§6.20.2, §20.7).
 fn query_constant(
     elab: &ElaboratedModule,
-    query: &str,
+    (query, is_arg): (&str, bool),
     dimension: i64,
     key: &str,
     v: &Value,
@@ -664,7 +678,8 @@ fn query_constant(
     let width = i64::from(v.width);
     if query == "$bits" {
         // §6.16: a string has the bits of its characters, but some have more here.
-        let is_padded = constant_text(elab, key) == Text::Open(None) && v.width >= TEXT_WIDTH;
+        let is_padded =
+            is_arg && constant_text(elab, key) == Text::Open(None) && v.width >= TEXT_WIDTH;
         return (!is_padded).then_some(width);
     }
     if let Some(dims) = array_dims(elab, key) {

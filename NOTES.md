@@ -71,44 +71,52 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   array property. A function called there doesn't read the constants of its
   module instance. A concatenation of a parameter of the class in a range
   (`logic [{1'b0, W[3:0]}:0] p;`) and a value there that wraps at 32 bits are
-  still read wrong. A vector class argument has 64 bits where a member of an
-  element of a constant (`holder #(logic [CA[1].a:0])`), or an array given to a
-  function, sizes it in a class of a module instance, an interface or a
-  package. It has them in every class where one of these does: a select from a
-  constant whose range doesn't end at 0 (`K[2:1]` of a `logic [4:1] K`) or that
-  has no type, the order of an element of a string array (`SA[0] < "x"`) or of
-  what isn't known to be a string or an integer, a struct constant of the class
-  or its member (`P.a`), a part or the size of a constant of a package where
-  another package, a module or the compilation unit has one of that name, a
-  typedef name that can stand for several types, a call of a function that
-  calls itself, makes an object or reads one of these, and any constant,
-  typedef, enum label, type parameter or function whose own ranges or value
-  need one of these, the type of another class with arguments (`$bits(C
-  #(W)::t)`) or a function with statements that elaboration doesn't evaluate. A
-  parameter of a class or a module that gets such a value or type in one place
-  counts as one in all of them. So does a type parameter of a class that gets a
-  typedef which a parameter or a constant of the class around it sizes, or one
-  of a module where another scope has a type of that name with another width,
-  and, in a class, `$bits` of the latter. In the compilation unit and in the
-  typedefs of a module that no other instantiates, elements, members, real
-  numbers and calls in the range of a type count as well. Those have the values
-  that elaboration gives them elsewhere, which are wrong (`localparam int L =
+  still read wrong. A vector class argument, or the default of a type
+  parameter, has 64 bits where a member of an element of a constant (`holder
+  #(logic [CA[1].a:0])`), or an array given to a function, sizes it in a class
+  of a module instance, an interface or a package. It has them in every class
+  where one of these does: a select from a constant whose range doesn't end at
+  0 (`K[2:1]` of a `logic [4:1] K`) or that has no type, the order of an
+  element of a string array (`SA[0] < "x"`) or of what isn't known to be a
+  string or an integer, a struct constant of the class or its member (`P.a`), a
+  part or the size of a constant of a package where another package, a module
+  or the compilation unit has one of that name, a typedef name that can stand
+  for several types, a call of a function that calls itself, makes an object or
+  reads one of these, and any constant, typedef, enum label, type parameter or
+  function whose own ranges or value need one of these, the type of another
+  class with arguments (`$bits(C #(W)::t)`) or a function with statements that
+  elaboration doesn't evaluate. A parameter of a class or a module that gets
+  such a value or type in one place counts as one in all of them. So does a
+  name of a generate block where any other scope has such a one of that name,
+  and, in a `$bits`, a type parameter of a class that gets a typedef which a
+  parameter or a constant of the class around it sizes, or one of a module
+  where another scope has a type of that name with another width, and, in a
+  class, `$bits` of the latter. In the compilation unit and in the typedefs of
+  a module that no other instantiates, elements, members, real numbers and
+  calls in the range of a type count as well. Those have the values that
+  elaboration gives them elsewhere, which are wrong (`localparam int L =
   K[2:1];`). A typedef of a class with such an argument (`typedef holder
-  #(logic [K[2:1]:0]) t;`) has the default type of the class. An object that a
-  class gives such a type of its own (`holder #(T) h;`) has no width from it,
-  nor have its properties. It still cuts to the wrong width where the type is a
-  struct or an enum, or where the class around it comes from a typedef with its
-  arguments (`typedef C #(t) c_t;`). A method formal sized by `$bits` of a
-  class type and one of these, or of such a type, has the width of its actual
-  there, also one sized by a string or by a parameter of more than 64 bits. The
-  range of a property can't call a function with a string argument yet. In the
-  range of a property, a local or a result there, an element or a member of a
-  constant is still read wrong (`logic [LIST[2]:0] m;`). A local variable of a
-  procedure doesn't get the value of a genvar in a class argument yet. `C::p`
-  names the static of the class `C` also where a variable `C` is visible
-  (§6.19, §6.20.3, §6.24.1, §20.6.2, §20.7, §23.9, §8.7, §8.9, §8.10, §8.13,
-  §8.23, §8.25, §11.2.1, §11.6.1, §11.8.2, §13.4.1, §13.4.3, §13.5, §18.5,
-  §26.3, §27.4, §35.5.6).
+  #(logic [K[2:1]:0]) t;`) has the default type of the class. An object whose
+  type is a typedef has the width that elaboration gives the typedef, and cuts
+  values to it: `typedef logic [K[2:1]:0] t;` has 2 bits in `holder #(t) h;`,
+  and in each class that a class with the parameter `T` hands it on to (`holder
+  #(T) h;`). The same goes there for a typedef that a parameter of the class
+  around it sizes, for one of a module that another instantiates where a third
+  has a type of that name, and for the default of a type parameter. A default
+  that a parameter of its own class sizes (`class C #(int W = 4, type T = logic
+  [W:0]);`) has the width that elaboration's value of the parameter gives it. A
+  class that class code gives a type of a package (`C #(p::t) c;`) reads
+  `$bits(T)` from a type `t` of a module, if there is one. A method formal
+  sized by `$bits` of a class type and one of these, or of such a type, has the
+  width of its actual there, also one sized by a string or by a parameter of
+  more than 64 bits. The range of a property can't call a function with a
+  string argument yet. In the range of a property, a local or a result there,
+  an element or a member of a constant is still read wrong (`logic [LIST[2]:0]
+  m;`). A local variable of a procedure doesn't get the value of a genvar in a
+  class argument yet. `C::p` names the static of the class `C` also where a
+  variable `C` is visible (§6.19, §6.20.3, §6.24.1, §20.6.2, §20.7, §23.9,
+  §8.7, §8.9, §8.10, §8.13, §8.23, §8.25, §11.2.1, §11.6.1, §11.8.2, §13.4.1,
+  §13.4.3, §13.5, §18.5, §26.3, §27.4, §35.5.6).
   (Silimate/xezim#619)
 * An array element can be written with an index that is itself a part-select
   (`mem[addr[5:0]] = data`, `h.a[k[0 +: 4]] = v`) while a class object or a

@@ -1464,6 +1464,24 @@ impl Simulator {
                 && self.class_member_names().params.contains(&name.name.name))
     }
 
+    /// Whether an unsigned actual of `width` bits needs one more to stay
+    /// positive in a signed formal of the running method of `cname`: its type
+    /// parameter `dt` is bound to a wider vector, or one of unknown bounds.
+    pub(super) fn needs_sign_bit(&self, cname: &str, dt: &DataType, width: u32) -> bool {
+        let Some(name) = bare_type_name(dt) else {
+            return false;
+        };
+        self.type_param_concrete_in(dt, cname).is_some_and(|b| {
+            let b = b.trim();
+            let kind = b.split([' ', '[']).next();
+            // A nested class can write the bounds as `['d8:'d0]`.
+            matches!(kind, Some("bit" | "logic" | "reg"))
+                && b.contains('[')
+                && (self.type_arg_is_unplaced(cname, name, b)
+                    || vector_fragment_width(&b.replace("'d", "")).is_none_or(|w| width < w))
+        })
+    }
+
     /// §8.25: the width, sign and value set of the integral type that the type
     /// parameter `dt` names, directly or through a typedef of the class, is
     /// bound to in the running code.

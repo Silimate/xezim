@@ -3361,12 +3361,17 @@ impl Simulator {
                             self.this_stack.push(Some(handle));
                             self.class_context_stack.push(Some(cname.clone()));
                             let is_signed = self.type_is_signed_concrete(&port.data_type);
+                            // The width is the actual's: the sign needs a bit.
+                            let is_widened = is_signed
+                                && !val.is_signed
+                                && (self.call_is_open(handle)
+                                    || named.shape.is_none()
+                                        && self.needs_sign_bit(cname, &port.data_type, val.width));
                             self.class_context_stack.pop();
                             self.this_stack.pop();
                             self.restore_spec_pooled(saved);
                             if is_signed {
-                                if !val.is_signed && self.call_is_open(handle) {
-                                    // The width is the actual's: the sign needs a bit.
+                                if is_widened {
                                     val = val.resize(val.width + 1);
                                 }
                                 val.is_signed = true;

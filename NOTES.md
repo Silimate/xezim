@@ -78,8 +78,13 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   constant whose range doesn't end at 0 (`K[2:1]` of a `logic [4:1] K`) or that
   has no type, the order of an element of a string array (`SA[0] < "x"`) or of
   what isn't known to be a string or an integer, a struct constant of the class
-  or its member (`P.a`), a typedef name that can stand for several types, and a
-  call of a function that calls itself, makes an object or reads one of these.
+  or its member (`P.a`), a typedef name that can stand for several types, a
+  call of a function that calls itself, makes an object or reads one of these,
+  and any constant, typedef or function whose own ranges or value need one of
+  these or the type of another class with arguments (`$bits(C #(W)::t)`). Those
+  have the values that elaboration gives them elsewhere, which are wrong
+  (`localparam int L = K[2:1];`). A typedef of a class with such an argument
+  (`typedef holder #(logic [K[2:1]:0]) t;`) has the default type of the class.
   A method formal sized by `$bits` of a class type and one of these has the
   width of its actual there, also one sized by a string or by a parameter of
   more than 64 bits. The range of a property can't call a function with a

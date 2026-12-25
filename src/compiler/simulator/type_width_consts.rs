@@ -75,7 +75,7 @@ pub(super) fn bare_type_name(dt: &DataType) -> Option<&str> {
 /// Visit the bounds, sizes and associative keys `dt` declares, nested
 /// members, `$bits(logic [...])` operands and the arguments of `C#(..)::t`
 /// included.
-fn for_each_range_expr(dt: &DataType, f: &mut dyn FnMut(&Expression)) {
+pub(super) fn for_each_range_expr(dt: &DataType, f: &mut dyn FnMut(&Expression)) {
     let packed = |dims: &[PackedDimension], f: &mut dyn FnMut(&Expression)| {
         for d in dims {
             if let PackedDimension::Range { left, right, .. } = d {
@@ -135,7 +135,7 @@ fn for_each_dim_expr(dims: &[UnpackedDimension], f: &mut dyn FnMut(&Expression))
 
 /// Whether `e` queries the width of a type name or of a written-out type
 /// that `width_expr` expands.
-fn queries_type(e: &Expression) -> bool {
+pub(super) fn queries_type(e: &Expression) -> bool {
     let mut hit = false;
     crate::elaborate::for_each_sub_expr(e, &mut |x| {
         hit = hit

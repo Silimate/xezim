@@ -2750,6 +2750,9 @@ impl Simulator {
                     Some(f) => f,
                     // `$bits(T)` has text only once `T` is known.
                     None => self.fold_enclosing_param_expr(e).or_else(|| {
+                        if self.is_misread_query(&tn.name.name, e) {
+                            return None;
+                        }
                         let arg = crate::ast::decl::ParamValue::Expr(e.clone());
                         let text = super::type_width_consts::query_arg_text(&arg)?;
                         self.subst_type_param_bits(&text)

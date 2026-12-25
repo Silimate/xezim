@@ -11,8 +11,8 @@
 
 use super::arguments::{same_number, scope_leaf};
 use super::type_width_consts::{
-    arg_expr_mut, bare_type_name, int_expr, is_string_param, queried_type, query_arg_text,
-    value_expr, width_is_literal,
+    arg_expr_mut, bare_type_name, for_each_range_expr, int_expr, is_string_param, queried_type,
+    queries_type, query_arg_text, value_expr, width_is_literal,
 };
 use super::*;
 use crate::ast::decl::{FunctionPort, ParamValue};
@@ -1046,12 +1046,44 @@ impl Simulator {
         class: Option<&str>,
         site: Site<'_>,
     ) -> bool {
-        let mut open = Vec::new();
+        let mut open = self.misread_queries(args, site);
         let changed = self.settle_args_in(args, site, &mut open);
         if let Some(class) = class {
             self.note_unplaced(class, open);
         }
         changed
+    }
+
+    /// The texts of the vectors among `args`, written in `site`, that have a `$bits` and a
+    /// name with another value or type in elaboration.
+    fn misread_queries(&self, args: &[Expression], site: Site<'_>) -> Vec<String> {
+        let (Site::Class(at) | Site::Around(at)) = site;
+        let mut texts = Vec::new();
+        for a in args {
+            let mut is_misread = false;
+            if let Some(dt) = Self::type_arg(a) {
+                for_each_range_expr(dt, &mut |e| {
+                    is_misread |= queries_type(e) && self.has_misread_name(Some(at), e);
+                });
+            }
+            if is_misread {
+                texts.extend(Self::query_text(a));
+            }
+        }
+        texts
+    }
+
+    /// The text of the vector `a` with a `$bits`.
+    fn query_text(a: &Expression) -> Option<String> {
+        query_arg_text(&ParamValue::Type(Self::type_arg(a)?.clone()))
+    }
+
+    /// Whether the argument `a` that a typedef gives `class` is one of `misread_queries`.
+    pub(super) fn is_misread_query(&self, class: &str, a: &Expression) -> bool {
+        let open = || self.unplaced_type_args.get(self.class_entity(class));
+        !self.unplaced_type_args.is_empty()
+            && open()
+                .is_some_and(|open| Self::query_text(a).is_some_and(|text| open.contains(&text)))
     }
 
     /// `settle_args`, adding to `open` the text of each type left as it is.

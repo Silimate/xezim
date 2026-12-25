@@ -3222,3 +3222,40 @@ fn class_type_param_bits_known_operands() {
     assert_eq!(interpreted_t_lines(src), expected);
     assert_eq!(compiled_t_lines(src), expected);
 }
+
+/// §6.16, §6.18, §7.4.1, §8.25, §11.4.12, §13.4.3, §26.3: a class argument cuts nothing
+/// where elaboration gives a constant, a typedef or a type in a function another value
+/// than the source. The range of a property reads constants without a type, and a
+/// typedef name that packages share.
+#[test]
+fn class_type_param_bits_unread_names() {
+    let expected = [
+        "T|3 calls 8 36 14 8 7",
+        "T|6 calls 11 39 17 11 10",
+        "T|3 names 7 11 12 8 8 9",
+        "T|8 names 12 16 17 13 13 14",
+        "T|9 concatenations 17 17",
+        "T|4 concatenations 12 12",
+        "T|5 properties 9 9",
+        "T|7 properties 11 11",
+        "T|3 package typedef 8",
+        "T|7 package typedef 12",
+        "T|9 shared typedef name 17",
+        "T|4 shared typedef name 12",
+    ];
+    let src = include_str!("class_type_param_bits_unread_names.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}
+
+/// §6.23, §8.23, §8.25: a class argument cuts nothing where a class typedef has the
+/// size of a type of another class with arguments.
+#[test]
+fn class_type_param_bits_class_queries() {
+    let expected = ["T|3 11 8 12", "T|6 14 11 15"];
+    let src = include_str!("class_type_param_bits_class_queries.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}

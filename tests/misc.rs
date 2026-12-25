@@ -73,6 +73,8 @@ mod c910_create_en_cont_assign;
 mod c910_create_en_full_path;
 #[path = "misc/case_default_arm.rs"]
 mod case_default_arm;
+#[path = "misc/case_constant_labels.rs"]
+mod case_constant_labels;
 #[path = "misc/chained_member_access.rs"]
 mod chained_member_access;
 #[path = "misc/child_decl_init_and_wide_rand.rs"]
@@ -91,6 +93,8 @@ mod command_file_runtime_argv;
 mod clocked_loop_case_nest_compiled;
 #[path = "misc/code_coverage.rs"]
 mod code_coverage;
+#[path = "misc/ucis_export.rs"]
+mod ucis_export;
 #[path = "misc/comb_regvar_loop_fallback.rs"]
 mod comb_regvar_loop_fallback;
 #[path = "misc/compiled_delayed_nba.rs"]
@@ -330,6 +334,8 @@ mod runtime_error_exit_status;
 mod select_depth;
 #[path = "misc/select_semantics_11_5_1.rs"]
 mod select_semantics_11_5_1;
+#[path = "misc/sens_check_reruns.rs"]
+mod sens_check_reruns;
 #[path = "misc/shadow_name_matrix.rs"]
 mod shadow_name_matrix;
 #[path = "misc/simulation_version_banner.rs"]
@@ -368,6 +374,8 @@ mod uvm_dir_env;
 mod uvm_dpi_builtins;
 #[path = "misc/value_trace.rs"]
 mod value_trace;
+#[path = "misc/wide_change_masks.rs"]
+mod wide_change_masks;
 // The AOT backend only exists in --features jit builds; without it the
 // binary ignores XEZIM_AOT and the coverage assertion can never hold.
 #[path = "misc/aligned_lane_coalescing.rs"]
@@ -588,8 +596,12 @@ mod two_state_delayed_nba;
 mod two_state_island_coverage;
 #[path = "misc/two_state_lowering_shapes.rs"]
 mod two_state_lowering_shapes;
+#[path = "misc/two_state_nba_x_select.rs"]
+mod two_state_nba_x_select;
 #[path = "misc/two_state_wide_reduction.rs"]
 mod two_state_wide_reduction;
+#[path = "misc/two_state_x_const_abort.rs"]
+mod two_state_x_const_abort;
 #[path = "misc/udn_resolver_compiled.rs"]
 mod udn_resolver_compiled;
 #[path = "misc/udn_struct_fast.rs"]
@@ -736,6 +748,8 @@ mod oom_trace;
 mod scope_randomize_without_std;
 #[path = "misc/interconnect_array_drivers_1098.rs"]
 mod interconnect_array_drivers_1098;
+#[path = "misc/signed_array_cells.rs"]
+mod signed_array_cells;
 #[path = "misc/replication_signedness_1095.rs"]
 mod replication_signedness_1095;
 #[path = "misc/localparam_self_determined_1143.rs"]
@@ -816,6 +830,8 @@ mod assertion_instances;
 mod coverage_rules;
 #[path = "misc/fsm_coverage.rs"]
 mod fsm_coverage;
+#[path = "misc/relax_string_to_integral.rs"]
+mod relax_string_to_integral;
 #[path = "misc/relax_untyped_output_port.rs"]
 mod relax_untyped_output_port;
 #[path = "misc/relax_wildcard_import_conflict.rs"]
@@ -824,6 +840,8 @@ mod relax_wildcard_import_conflict;
 mod release_lock;
 #[path = "misc/lifetime_virtual_interface.rs"]
 mod lifetime_virtual_interface;
+#[path = "misc/loop_const_range_store_compiled.rs"]
+mod loop_const_range_store_compiled;
 
 #[path = "misc/non_ascii_source.rs"]
 mod non_ascii_source;
@@ -836,3 +854,6 @@ mod unrolled_loop_after_jump;
 
 #[path = "misc/scope_and_array_regressions.rs"]
 mod scope_and_array_regressions;
+
+#[path = "misc/comb_qualified_branches.rs"]
+mod comb_qualified_branches;

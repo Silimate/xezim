@@ -294,8 +294,12 @@ impl Simulator {
         }
         // Loops in the `final` blocks below run to completion again.
         super::interrupt::end_loop_stop();
-        // §16.4: reports of the last time slot (or, after $finish, notes),
-        // before the clock moves to a `run <time>` stop point.
+        // §16.4 & §12.4.2.1 / §12.5.3.1: reports of the last time slot (or,
+        // after $finish, notes), before the clock moves to a `run <time>`
+        // stop point.
+        if !self.pending_unique_violations.is_empty() {
+            self.drain_pending_unique_violations();
+        }
         if !self.deferred_asserts.is_empty() {
             self.mature_deferred_observed();
             self.mature_deferred_final();
@@ -373,11 +377,11 @@ impl Simulator {
             self.cov_fsm_sample();
         }
         // Assertion + coverage summary (always when any data was recorded;
-        // the JSON database goes to XEZIM_COV_DB, else to xezim_cov.json when
-        // at least one stat exists). It follows the `final` blocks and the
-        // last slot's deferred reports, which mature above (§16.4): a run
-        // without code coverage wrote it at the end of the event loop,
-        // before those were counted.
+        // the JSON or UCIS XML database goes to XEZIM_COV_DB, else to
+        // xezim_cov.json when at least one stat exists). It follows the `final`
+        // blocks and the last slot's deferred reports, which mature above
+        // (§16.4): a run without code coverage wrote it at the end of the event
+        // loop, before those were counted.
         self.emit_coverage_summary();
         // Flush any `--warn-x` reports captured during the final region.
         self.drain_warn_x();

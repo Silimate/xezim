@@ -4962,6 +4962,13 @@ impl Simulator {
                 }
             }
         }
+        // §6.11.3: the cell of a signed element holds a signed value. Stores in
+        // place change its bits only.
+        for (v, &signed) in signal_table.iter_mut().zip(&signal_signed_vec) {
+            if signed && !v.is_real {
+                v.is_signed = true;
+            }
+        }
         let arrays_other_ms = phase_arrays_other.elapsed().as_secs_f64() * 1000.0;
         crate::rss_trace("sim::new arrays 2d/nd");
         // num_signals = total signal_id count. id_to_name may be SHORTER
@@ -5648,6 +5655,7 @@ impl Simulator {
             pending_strobes: Vec::new(),
             pending_observed: Vec::new(),
             deferred_asserts: Vec::new(),
+            pending_unique_violations: Vec::new(),
             assert_ctl_on: false,
             assert_ctl: None,
             typedef_layouts_by_width: None,
@@ -5724,6 +5732,7 @@ impl Simulator {
             packed_struct_layouts: HashMap::default(),
             mixed_local_two_state: HashMap::default(),
             active_union_tag: HashMap::default(),
+            pattern_binding_types: HashMap::default(),
             tagged_union_strings: HashMap::default(),
             max_time,
             tick_s,
@@ -6586,6 +6595,7 @@ impl Simulator {
             ts_asleep_comb: Vec::new(),
             ts_asleep_edge: Vec::new(),
             ts_last_xbail: false,
+            ts_abort_hit: false,
             ts_comb_abortn: Vec::new(),
             comb_plan_abortn: Vec::new(),
             profile_report: crate::profile_report_enabled(),
@@ -6598,6 +6608,8 @@ impl Simulator {
             comb_dep_edges: Vec::new(),
             bit_sens_pending: Vec::new(),
             bit_sens_on: !matches!(std::env::var("XEZIM_BIT_SENS").as_deref(), Ok("0")),
+            sens_check: sens_check::SensCheck::from_env(),
+            sig_part_read: Vec::new(),
             ctl_gates: Vec::new(),
             ctl_sig: Vec::new(),
             ctl_dsts: Vec::new(),

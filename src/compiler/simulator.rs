@@ -337,11 +337,13 @@ thread_local! {}
 // §7.4.1, §7.4.5, §11.6.1: a select into an element of a local array, or of an array of packed
 // arrays, takes the element's declared width and range.
 // §8.14: a collection a derived class redeclares, or redeclares as another kind, stays interpreted.
-// Preserve 64-bit unpacked labels (§7.6) and check method result ranges (§13.4.1).
+// 31e6: preserve 64-bit unpacked labels (§7.6) and check method result ranges (§13.4.1).
+// 31e7: a loop counter that is a class property is stepped as one (§8.10, §12.7.1).
+// 31e9: a method result typed by a type parameter has the bound type's width (§8.25, §13.4.1).
 // Downstream scheduling, coverage and collection behavior merged with the above.
 // IEEE 1364-2005 §6.2.1: Verilog declaration assignments come from --verilog-2005-initializers.
 // §4.9.1, §10.3.3: an explicit zero delay compiles to a zero-delay store.
-const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_3232;
+const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_3242;
 
 /// Rows of `Simulator::elem_struct_memo`: object class -> member -> (the
 /// specialization's value parameters, the struct laid out with them).
@@ -862,10 +864,11 @@ macro_rules! write_sig {
 // §7.4, §7.4.6, §6.19: local array elements keep their sign; a 2-state one reads 0 out of range.
 // §7.4.1, §7.4.5, §11.6.1: a select into an element of a local array, or of an array of packed
 // arrays, takes the element's declared width and range.
+// §11.5.1, §12.7.1: loops with constant part-select stores compile with a register loop variable.
 // Downstream scheduling, coverage and collection behavior merged with the above.
-// §4.9.1, §10.3.3: ContAssign items record whether the source gives a delay.
 // §11.4.12, §11.5.1: a constant select of a concatenation reads only the operands it names.
-const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMB172";
+// §4.9.1, §10.3.3: ContAssign items record whether the source gives a delay.
+const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMB182";
 
 // Register the actual names written to each table, including dynamically
 // created associative rows and metadata with no corresponding signal value.
@@ -959,6 +962,7 @@ mod process_scopes;
 mod processes;
 mod profiling;
 mod self_latch;
+mod sens_check;
 mod sensitivity;
 mod settling;
 mod setup;
@@ -1638,6 +1642,11 @@ pub struct Simulator {
     pending_observed: Vec<ObservedProbe>,
     /// §16.4 deferred immediate assertion reports awaiting maturity.
     deferred_asserts: Vec<DeferredReport>,
+    /// §12.4.2.1 / §12.5.3.1: pending unique/unique0/priority `if`/`case`
+    /// violation reports awaiting maturity in the Observed region. Each entry
+    /// is `(pid, message)` so a flush point on `pid` discards only that
+    /// process's pending reports.
+    pending_unique_violations: Vec<(usize, crate::ast::Span, String, u8)>,
     /// §20.12: an assertion control is in force (the control log is not
     /// empty); every assertion path tests only this until then.
     assert_ctl_on: bool,
@@ -1968,6 +1977,10 @@ pub struct Simulator {
     monitor_m_active: bool,
     /// Active tag for a tagged union variable: signal name → tag name.
     pub active_union_tag: HashMap<String, String>,
+    /// Static `DataType` of active §12.6 pattern-match bindings (`.name`) so
+    /// chained `&&&` clauses can decode a nested tagged union or struct bound
+    /// by an earlier clause.
+    pub pattern_binding_types: HashMap<String, DataType>,
     /// String payload for a tagged union whose active member is a `string`.
     pub tagged_union_strings: HashMap<String, String>,
     pub max_time: u64,
@@ -4923,6 +4936,8 @@ pub struct Simulator {
     ts_asleep_edge: Vec<u32>,
     /// Set by `ts_guard_and_exec` when the failure was an x read.
     ts_last_xbail: bool,
+    /// Set by an executor that reached `TsInsn::Abort`.
+    ts_abort_hit: bool,
     ts_comb_abortn: Vec<u16>,
     comb_plan_abortn: Vec<u16>,
     /// XEZIM_PROFILE_REPORT=1: reference-style ranked profile (by design
@@ -4945,6 +4960,15 @@ pub struct Simulator {
     bit_sens_pending: Vec<u32>,
     /// XEZIM_BIT_SENS=0 turns the masks off (every dependent triggers).
     bit_sens_on: bool,
+    /// XEZIM_SENS_CHECK (debug): run the dependents a change mask skipped
+    /// again after each settle, and fail on a stale value.
+    #[serde(skip)]
+    sens_check: Option<Box<sens_check::SensCheck>>,
+    /// Per signal: some settle dependent reads only part of it (an edge mask
+    /// other than the whole signal), so a write of it is worth diffing for
+    /// the chunks that moved. Rebuilt with the edge masks.
+    #[serde(skip)]
+    sig_part_read: Vec<bool>,
     /// Controlling-value skip (`CtlGate`): the gates, indexed by the
     /// `CombItem::CtlGate` slot. Rebuilt with the dependency edges.
     ctl_gates: Vec<CtlGate>,

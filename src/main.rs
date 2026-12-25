@@ -4368,6 +4368,7 @@ suppressed but the explicit SDF annotation still applies."
                         );
                         chatter_out!("------------------------------");
                         {
+                            sim.sens_check_report();
                             let (hits, last_t) = sim.settle_limit_report();
                             if hits > 0 {
                                 eprintln!(
@@ -4875,6 +4876,7 @@ suppressed but the explicit SDF annotation still applies."
                 );
             }
             {
+                sim.sens_check_report();
                 let (hits, last_t) = sim.settle_limit_report();
                 if hits > 0 {
                     eprintln!(

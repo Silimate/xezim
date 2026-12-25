@@ -549,6 +549,7 @@ relaxed run's design. Every switch also has an environment variable,
 | `--relax-duplicate-decls` | a name declared twice in a task, function, method or block (§3.13) | the first declaration; the second is ignored |
 | `--relax-enum-no-base` | `enum [1:0] {...}` (§6.19) | `enum bit [1:0] {...}` |
 | `--relax-static-const` | `static const int k = 3;` in a subroutine or block (§6.20.6) | `const static int k = 3;` |
+| `--relax-string-to-integral` | a string assigned to an integral variable, formal or return value without a cast, `b = s;` (§6.16) | the string's characters, right-justified: `b = 64'(s);` |
 | `--relax-event-this` | `@this.ev;` (§9.4.2) | `@(this.ev);` |
 | `--relax-casex-inside` | `casex (e) inside`, `casez (e) inside` (§12.5.4) | `case (e) inside` |
 | `--relax-macro-space` | `` ` NAME `` (§22.5.1) | `` `NAME `` |

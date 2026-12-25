@@ -88,15 +88,19 @@ use serde::ser::{SerializeSeq, Serializer};
 // §9.4.3: ClassLayout::write_keys and ::coll_write_keys and Simulator::cond_waiter_gate hold
 // name hashes, not filter bits.
 // §4.9.4: Simulator::armed_output_*.
+// §5.7.1: TsInsn::Abort in saved two-state streams; Simulator::ts_abort_hit.
 // §10.6.2, §23.3.3: PartialForce::variable and ::stored. §10.6.1, §10.6.2:
 // Simulator::untracked_override_write and the release_* counters.
 // §30.7: PathRt::pulse_limits, PathRt::pulse_style and ModulePaths::pulsed.
 // §8.14: ClassMemberNames::hidden_colls.
 // §10.6.2: Simulator::pending_repin_ids.
+// §32.4.1: ModulePaths::moved.
+// §8.25: PreboundCompiledMethod::is_type_param_result and ::returns_type_param.
+// §12.4–12.6: compiled case checks, delayed violations and pattern types.
 // Downstream assertion counts and coverage state accompany upstream's scheduler state.
 // §4.9.1, §10.3.3: CombItem::ContAssign records whether the source gives a delay.
 // §4.4.2.2: Simulator::late_dirty, the nets a zero-delay loop left stopped.
-const MAGIC: &[u8; 8] = b"XZCKPT\x00\x7a";
+const MAGIC: &[u8; 8] = b"XZCKPT\x00\x83";
 
 #[derive(Default)]
 struct Session {
@@ -1616,6 +1620,8 @@ checkpoint_state!(
     current_scope,
     current_spec,
     deferred_asserts,
+    pending_unique_violations,
+    pattern_binding_types,
     deferred_comb_pool,
     deferred_proc_entries,
     delay_pids,
@@ -2039,6 +2045,7 @@ checkpoint_state!(
     ts_hdr_tsx,
     ts_has_overflow,
     ts_last_xbail,
+    ts_abort_hit,
     ts_rec0,
     ts_regs,
     ts_sleep,

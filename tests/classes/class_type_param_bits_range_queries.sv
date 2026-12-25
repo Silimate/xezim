@@ -16,6 +16,8 @@ endpackage
 module sub #(parameter logic [6:0] M = 5, parameter N = 3);
   import common::*;
   localparam int LIST [2] = '{4, 5};
+  localparam logic [7:0] DOWN [3:1] = '{4, 5, 6};
+  localparam int GRID [2][3:0] = '{'{1, 2, 3, 4}, '{5, 6, 7, 8}};
   localparam logic [99:0] BIG = 7;
   class box #(int W = 4);
     typedef logic [W-1:0] w_t;
@@ -42,6 +44,9 @@ module sub #(parameter logic [6:0] M = 5, parameter N = 3);
     logic [$bits(w_t)+$increment(UP)-1:0] increment;
     logic [$bits(w_t)+$size(ROWS, 2)-1:0] rows;
     logic [$bits(w_t)+$dimensions(ROWS)-1:0] dimensions;
+    logic [$bits(w_t)+$size(LIST)-1:0] array_size;
+    logic [$bits(w_t)+$left(DOWN)-1:0] array_left;
+    logic [$bits(w_t)+$size(GRID, 2)-1:0] array_row;
   endclass
   box #(12) a;
   initial begin
@@ -56,6 +61,8 @@ module sub #(parameter logic [6:0] M = 5, parameter N = 3);
     $display("T|queries %0d %0d %0d %0d %0d %0d %0d", $bits(a.size), $bits(a.left),
              $bits(a.high), $bits(a.right), $bits(a.increment), $bits(a.rows),
              $bits(a.dimensions));
+    $display("T|arrays %0d %0d %0d", $bits(a.array_size), $bits(a.array_left),
+             $bits(a.array_row));
     a.own = '1;
     a.structure = '1;
     a.size = '1;

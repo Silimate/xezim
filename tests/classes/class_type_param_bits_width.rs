@@ -2844,6 +2844,7 @@ fn class_type_param_bits_range_queries() {
         "T|expressions 27 20 33",
         "T|casts 17 15",
         "T|queries 19 19 43 16 11 16 14",
+        "T|arrays 14 15 16",
         "T|ones 19 23 19",
         "T|bits 19 44 20 20",
         "T|parts 23 15 76 44",
@@ -2851,6 +2852,7 @@ fn class_type_param_bits_range_queries() {
         "T|expressions 27 20 33",
         "T|casts 21 47",
         "T|queries 19 19 43 16 11 16 14",
+        "T|arrays 14 15 16",
         "T|ones 19 23 19",
     ];
     let src = include_str!("class_type_param_bits_range_queries.sv");

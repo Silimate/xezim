@@ -416,6 +416,7 @@ impl Simulator {
         }
     }
 
+    /// Is `e` built from integer literals and parameters alone?
     fn const_operand(&self, e: &Expression) -> bool {
         match &e.kind {
             ExprKind::Number(n) => matches!(&**n, NumberLiteral::Integer { .. }),

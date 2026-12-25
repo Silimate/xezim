@@ -651,7 +651,7 @@ pub static ENV_VARS: &[(&str, &str)] = &[
     ),
     (
         "XEZIM_LOOP_LIMIT",
-        "Runtime guard, off by default: a `for`/`while`/`do-while` loop still running after this many passes ends the simulation with an error",
+        "Runtime guard, off by default: a `for`/`while`/`do-while`/`forever` loop still running after this many passes ends the simulation with an error. Unset, 0, or non-numeric leaves the guard off (no limit)",
     ),
     ("XEZIM_MAX_INST_DEPTH", "Elab: max instance recursion depth"),
     (
@@ -933,6 +933,10 @@ pub static ENV_VARS: &[(&str, &str)] = &[
         "Parse: read `static const` as `const static` (1 enables)",
     ),
     (
+        "XEZIM_RELAX_STRING_TO_INTEGRAL",
+        "Lint: accept a string assigned to an integral variable without a cast, with a warning (§6.16; 1 enables)",
+    ),
+    (
         "XEZIM_RELAX_UNCONNECTED_INTERFACE_PORT",
         "Elab: elaborate an instance that leaves an interface port unconnected (§25.3), with a warning (1 enables)",
     ),
@@ -965,6 +969,10 @@ pub static ENV_VARS: &[(&str, &str)] = &[
         "Memory: print resident/peak RSS at each pipeline and compile phase",
     ),
     ("XEZIM_RS_STATS", "Print resize/copy statistics for Values"),
+    (
+        "XEZIM_SENS_CHECK",
+        "Debug: run every comb reader a change mask skipped again after each settle and stop on a stale value (1, or a log file path)",
+    ),
     (
         "XEZIM_SETTLE_LEVELS",
         "Settle: print levelization depth of the comb graph",

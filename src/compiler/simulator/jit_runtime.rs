@@ -1904,20 +1904,28 @@ impl Simulator {
     /// are unsized decimal literals. The flag says whether the answer may be
     /// kept on the node (`frame_var_width_static`).
     pub(super) fn frame_select_width(&self, expr: &Expression) -> Option<(u32, bool)> {
-        let lit = |e: &Expression| {
-            let ExprKind::Number(number) = &e.kind else {
-                return None;
-            };
-            // Sized and based literals need the general width evaluator.
-            let NumberLiteral::Integer {
-                size: None,
-                base: NumberBase::Decimal,
-                value,
-                ..
-            } = &**number else {
-                return None;
-            };
-            value.replace('_', "").parse::<i64>().ok()
+        // §5.7.1: an integer bound may be sized (`3'd15`) or unsized (`15`);
+        // a sized bound is truncated to its width before indexing (§6.24.1,
+        // `sized_bound`), and any other literal form falls back to dynamic
+        // sizing rather than panicking.
+        let lit = |e: &Expression| match &e.kind {
+            ExprKind::Number(bx_number2) => {
+                let NumberLiteral::Integer {
+                    size,
+                    base: NumberBase::Decimal,
+                    value,
+                    ..
+                } = &**bx_number2
+                else {
+                    return None;
+                };
+                let parsed = value.replace('_', "").parse::<i128>().ok()?;
+                match size {
+                    Some(bits) if *bits < 128 => Some((parsed & ((1i128 << bits) - 1)) as i64),
+                    _ => i64::try_from(parsed).ok(),
+                }
+            }
+            _ => None,
         };
         let (base, w) = match &expr.kind {
             ExprKind::Index { expr: base, .. } => (base, 1),
@@ -2162,11 +2170,14 @@ impl Simulator {
                 || patterns
                     .clone()
                     .any(|p| self.expression_signed_hint(p) == Some(false)));
-        let op = |e: &Expression| {
-            matches!(
-                Self::unparen(e).kind,
-                ExprKind::Binary { .. } | ExprKind::Unary { .. } | ExprKind::Conditional { .. }
-            )
+        // A fill has the width of the comparison too (§5.7.1); `'0` is the same
+        // at every width.
+        let op = |e: &Expression| match &Self::unparen(e).kind {
+            ExprKind::Number(n) => {
+                matches!(&**n, crate::ast::expr::NumberLiteral::UnbasedUnsized(c) if *c != '0')
+            }
+            ExprKind::Binary { .. } | ExprKind::Unary { .. } | ExprKind::Conditional { .. } => true,
+            _ => false,
         };
         let fill_item = inside && patterns.clone().any(|p| {
             matches!(
@@ -2184,7 +2195,7 @@ impl Simulator {
             0
         };
         let mut selector = self.eval_expr_typed(expr, width, unsigned);
-        if fill_item && width > 0 {
+        if (fill_item || selector.is_fill) && width > 0 {
             selector = selector.resize_for_assign(width);
         }
         CaseComparison {
@@ -2204,7 +2215,11 @@ impl Simulator {
         if matches!(kind, CaseKind::CaseInside) {
             return self.case_inside_match(selector, pat);
         }
-        let item = self.eval_expr_typed(pat, comparison.width, comparison.unsigned);
+        let mut item = self.eval_expr_typed(pat, comparison.width, comparison.unsigned);
+        // A comparison fits a fill to its other operand, not to the widest item.
+        if item.is_fill && comparison.width > 0 {
+            item = item.resize(comparison.width);
+        }
         match kind {
             CaseKind::Casez => selector.casez_eq(&item).is_true(),
             CaseKind::Casex => selector.casex_eq(&item).is_true(),

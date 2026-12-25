@@ -22,6 +22,66 @@ impl<'a> BytecodeCompiler<'a> {
         self.lookup_param_value(h)
     }
 
+    /// The fill bit of `'1`, `'x` or `'z`. `'0` is the same at every width.
+    pub(super) fn case_fill(e: &Expression) -> Option<char> {
+        match &e.kind {
+            ExprKind::Paren(e) => Self::case_fill(e),
+            ExprKind::Number(n) => match &**n {
+                NumberLiteral::UnbasedUnsized(c) if *c != '0' => Some(*c),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The match register of a fill label `'1`, `'x` or `'z` among labels of up
+    /// to `width` bits. `hit` compares the fill at the width of the selector
+    /// `sel`; the label has the width of the widest item (§5.7.1, §12.5), so a
+    /// narrower selector, extended with zeros, matches only its wildcards.
+    pub(super) fn compile_case_fill(
+        &mut self,
+        pat: &Expression,
+        kind: &crate::ast::stmt::CaseKind,
+        sel: RegId,
+        width: u32,
+        hit: RegId,
+    ) -> RegId {
+        use crate::ast::stmt::CaseKind;
+        let wild = match kind {
+            CaseKind::Casez => "z",
+            CaseKind::Casex => "xz",
+            _ => "",
+        };
+        if width == 0 || Self::case_fill(pat).is_none_or(|c| wild.contains(c)) {
+            return hit;
+        }
+        // The selector's low `width` bits hold a 0 above its own width; its
+        // x and z bits are left to `hit`.
+        let ones = self.alloc_reg();
+        self.emit(Insn::LoadConst(ones, Box::new(Value::fill_of('1').resize(width))));
+        let low = self.alloc_reg();
+        self.emit(Insn::BitAnd(low, sel, ones));
+        let wide = self.alloc_reg();
+        self.emit(Insn::CasexEq(wide, low, ones));
+        let both = self.alloc_reg();
+        self.emit(Insn::LogAnd(both, hit, wide));
+        both
+    }
+
+    /// The table index of a constant `case` label below 4096. A fill other than
+    /// `'0` has the width of the widest item (§5.7.1, §12.5), so it has none.
+    fn case_label_index(&self, pat: &Expression) -> Option<u64> {
+        let v = match &pat.kind {
+            ExprKind::Number(n) => self.eval_number_static(n)?,
+            ExprKind::Ident(h) => self.case_const_value(h)?,
+            _ => return None,
+        };
+        if v.has_xz() || v.is_real || v.width > 64 {
+            return None;
+        }
+        v.to_u64().filter(|&i| i < 4096 && (i == 0 || !v.is_fill))
+    }
+
     /// Detect the ROM `case` shape: every arm `L = <const>` with constant
     /// patterns, optional `default: L = <const>`. Returns the shared lvalue,
     /// the dense table (default-filled holes), the default value, and the
@@ -81,12 +141,7 @@ impl<'a> BytecodeCompiler<'a> {
                 continue;
             }
             for pat in &it.patterns {
-                let pv = const_of(self, pat)?;
-                let idx = pv.to_u64()?;
-                if idx >= 4096 {
-                    return None;
-                }
-                entries.push((idx, rv.clone()));
+                entries.push((self.case_label_index(pat)?, rv.clone()));
             }
         }
         let lhs = lhs?;
@@ -99,7 +154,8 @@ impl<'a> BytecodeCompiler<'a> {
             .unwrap_or(1);
         let size = entries.iter().map(|(i, _)| *i + 1).max().unwrap_or(0) as usize;
         let mut table = vec![default.clone(); size];
-        for (i, v) in entries {
+        // §12.5: the first of the items with one label is taken.
+        for (i, v) in entries.into_iter().rev() {
             table[i as usize] = v;
         }
         Some((lhs, table, default, res_w))
@@ -124,6 +180,8 @@ impl<'a> BytecodeCompiler<'a> {
         &mut self,
         expr: &Expression,
         items: &[crate::ast::stmt::CaseItem],
+        qual: Option<QualKind>,
+        stmt_span: crate::ast::Span,
     ) -> bool {
         if self.expr_signedness(expr) != Some(false) || self.expr_max_width(expr) > 64 {
             return false;
@@ -153,18 +211,8 @@ impl<'a> BytecodeCompiler<'a> {
             }
             let mut vals = Vec::with_capacity(it.patterns.len());
             for pat in &it.patterns {
-                let pv = match &pat.kind {
-                    ExprKind::Number(n) => self.eval_number_static(n),
-                    ExprKind::Ident(h) => self.case_const_value(h),
-                    _ => None,
-                };
-                let Some(pv) = pv else { return false };
-                if pv.has_xz() || pv.is_real || pv.width > 64 {
+                let Some(idx) = self.case_label_index(pat) else {
                     return false;
-                }
-                let idx = match pv.to_u64() {
-                    Some(i) if i < 4096 => i,
-                    _ => return false,
                 };
                 max_idx = max_idx.max(idx);
                 vals.push(idx);
@@ -177,6 +225,22 @@ impl<'a> BytecodeCompiler<'a> {
         // thousands of table slots to replace only a few comparisons (§12.5).
         if n_entries < 4 || (n_entries < 8 && max_idx > 2 * n_entries as u64 + 16) {
             return false;
+        }
+        // Under unique/unique0, if any pattern value appears in more than one
+        // non-default item, overlap is possible; let the generic chain handle
+        // the overlap check.
+        if matches!(qual, Some(QualKind::Unique | QualKind::Unique0)) {
+            let mut seen = std::collections::HashSet::with_capacity(n_entries);
+            for vals in &arm_vals {
+                let mut item_vals = vals.clone();
+                item_vals.sort_unstable();
+                item_vals.dedup();
+                for v in item_vals {
+                    if !seen.insert(v) {
+                        return false;
+                    }
+                }
+            }
         }
         // Emit with all-or-nothing rollback so a body that fails to compile
         // leaves the generic chain (and its own fallback path) untouched.
@@ -230,11 +294,25 @@ impl<'a> BytecodeCompiler<'a> {
             return false;
         }
         self.next_reg = peak_reg;
+        let no_match_entry = if default_entry.is_none()
+            && matches!(qual, Some(QualKind::Unique | QualKind::Priority))
+        {
+            let entry = self.insns.len() as u32;
+            self.emit(Insn::QualViolation(Box::new(QualViolationData {
+                qual: qual.unwrap(),
+                is_case: true,
+                overlap: false,
+                span: stmt_span,
+            })));
+            Some(entry)
+        } else {
+            None
+        };
         let end = self.insns.len() as u32;
         for idx in end_jumps {
             self.insns[idx] = Insn::Jump(end);
         }
-        let default = default_entry.unwrap_or(end);
+        let default = default_entry.or(no_match_entry).unwrap_or(end);
         let table: Vec<u32> = table.into_iter().map(|t| t.unwrap_or(default)).collect();
         static CJ_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = CJ_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -278,6 +356,8 @@ impl<'a> BytecodeCompiler<'a> {
         kind: &crate::ast::stmt::CaseKind,
         expr: &Expression,
         items: &[crate::ast::stmt::CaseItem],
+        qual: Option<QualKind>,
+        stmt_span: crate::ast::Span,
     ) -> bool {
         use crate::ast::stmt::CaseKind;
         let casex = matches!(kind, CaseKind::Casex);
@@ -340,6 +420,19 @@ impl<'a> BytecodeCompiler<'a> {
         if pats.len() < 8 {
             return false;
         }
+        // Under unique/unique0, if any two patterns from different items can
+        // both match a defined selector, let the generic chain handle overlap.
+        let check_all_xz = matches!(qual, Some(QualKind::Unique | QualKind::Unique0));
+        if check_all_xz {
+            for a in 0..pats.len() {
+                let (i1, v1, d1) = pats[a];
+                for &(i2, v2, d2) in &pats[(a + 1)..] {
+                    if i1 != i2 && ((v1 ^ v2) & (d1 & d2)) == 0 {
+                        return false;
+                    }
+                }
+            }
+        }
         // ---- window choice: contiguous, all-defined, best discrimination ----
         let all_defined = pats.iter().fold(u64::MAX, |acc, (_, _, d)| acc & d)
             & if w_cmp >= 64 {
@@ -395,13 +488,14 @@ impl<'a> BytecodeCompiler<'a> {
                 width: wk,
                 table: Vec::new(),
                 xz_path: 0,
+                check_all_xz,
             }),
         ));
         // Arm bodies, compiled once each, ending in Jump(end).
         let mut body_entry: Vec<u32> = vec![0; items.len()];
         let mut default_entry: Option<u32> = None;
         let mut end_jumps: Vec<usize> = Vec::new();
-        let arm_reg_start = self.next_reg;
+        let mut arm_reg_start = self.next_reg;
         let mut peak_reg = arm_reg_start;
         let mut ok = true;
         // Layout: the per-bucket wildcard chains and the x/z chain come FIRST
@@ -461,31 +555,87 @@ impl<'a> BytecodeCompiler<'a> {
         if ok {
             // Full chain for wildcard selectors.
             xz_entry = self.insns.len() as u32;
-            for pi in 0..pats.len() {
-                let (ii, _, _) = pats[pi];
-                let pat_expr = Self::nth_pattern(items, pi);
-                let Some(pat_reg) = self.compile_expr(pat_expr, 0) else {
-                    ok = false;
-                    break;
-                };
-                let cmp = self.alloc_reg();
-                self.emit(if casex {
-                    Insn::CasexEq(cmp, sel, pat_reg)
-                } else {
-                    Insn::CasezEq(cmp, sel, pat_reg)
-                });
-                let bidx = self.insns.len();
-                self.emit(Insn::BranchIfFalse(cmp, 0));
-                arm_fixups.push((self.insns.len(), ii));
+            if check_all_xz {
+                // Under unique/unique0, an x/z selector (especially `z` in
+                // casez) can match multiple items; evaluate all non-default
+                // items and run QualCheck before selecting the first match.
+                let mut item_regs: Vec<(usize, RegId)> = Vec::new();
+                for (ii, it) in items.iter().enumerate() {
+                    if it.is_default {
+                        continue;
+                    }
+                    let ireg = self.alloc_reg();
+                    self.emit(Insn::LoadConst(ireg, Box::new(Value::zero(1))));
+                    for pat_expr in &it.patterns {
+                        let Some(pat_reg) = self.compile_expr(pat_expr, 0) else {
+                            ok = false;
+                            break;
+                        };
+                        let cmp = self.alloc_reg();
+                        self.emit(if casex {
+                            Insn::CasexEq(cmp, sel, pat_reg)
+                        } else {
+                            Insn::CasezEq(cmp, sel, pat_reg)
+                        });
+                        let next_ireg = self.alloc_reg();
+                        self.emit(Insn::LogOr(next_ireg, ireg, cmp));
+                        self.emit(Insn::Move(ireg, next_ireg));
+                    }
+                    if !ok {
+                        break;
+                    }
+                    item_regs.push((ii, ireg));
+                }
+                if ok {
+                    self.emit(Insn::QualCheck(Box::new(QualCheckData {
+                        regs: item_regs.iter().map(|&(_, r)| r).collect(),
+                        // A miss jumps to `no_match_entry`, which reports it.
+                        has_default: true,
+                        is_case: true,
+                        qual: qual.unwrap(),
+                        span: stmt_span,
+                    })));
+                    for (ii, ireg) in item_regs {
+                        let bidx = self.insns.len();
+                        self.emit(Insn::BranchIfFalse(ireg, 0));
+                        arm_fixups.push((self.insns.len(), ii));
+                        self.emit(Insn::Jump(0));
+                        let next = self.insns.len() as u32;
+                        self.insns[bidx] = Insn::BranchIfFalse(ireg, next);
+                    }
+                    let dj = self.insns.len();
+                    self.emit(Insn::Jump(0));
+                    end_jumps.push(usize::MAX - dj);
+                    arm_reg_start = self.next_reg;
+                    peak_reg = peak_reg.max(arm_reg_start);
+                }
+            } else {
+                for pi in 0..pats.len() {
+                    let (ii, _, _) = pats[pi];
+                    let pat_expr = Self::nth_pattern(items, pi);
+                    let Some(pat_reg) = self.compile_expr(pat_expr, 0) else {
+                        ok = false;
+                        break;
+                    };
+                    let cmp = self.alloc_reg();
+                    self.emit(if casex {
+                        Insn::CasexEq(cmp, sel, pat_reg)
+                    } else {
+                        Insn::CasezEq(cmp, sel, pat_reg)
+                    });
+                    let bidx = self.insns.len();
+                    self.emit(Insn::BranchIfFalse(cmp, 0));
+                    arm_fixups.push((self.insns.len(), ii));
+                    self.emit(Insn::Jump(0));
+                    let next = self.insns.len() as u32;
+                    self.insns[bidx] = Insn::BranchIfFalse(cmp, next);
+                    peak_reg = peak_reg.max(self.next_reg);
+                    self.next_reg = arm_reg_start;
+                }
+                let dj = self.insns.len();
                 self.emit(Insn::Jump(0));
-                let next = self.insns.len() as u32;
-                self.insns[bidx] = Insn::BranchIfFalse(cmp, next);
-                peak_reg = peak_reg.max(self.next_reg);
-                self.next_reg = arm_reg_start;
+                end_jumps.push(usize::MAX - dj);
             }
-            let dj = self.insns.len();
-            self.emit(Insn::Jump(0));
-            end_jumps.push(usize::MAX - dj);
         }
         if ok {
             for (ii, it) in items.iter().enumerate() {
@@ -513,8 +663,22 @@ impl<'a> BytecodeCompiler<'a> {
             self.insns[idx] = Insn::Jump(body_entry[ii]);
         }
         self.next_reg = peak_reg;
+        let no_match_entry = if default_entry.is_none()
+            && matches!(qual, Some(QualKind::Unique | QualKind::Priority))
+        {
+            let entry = self.insns.len() as u32;
+            self.emit(Insn::QualViolation(Box::new(QualViolationData {
+                qual: qual.unwrap(),
+                is_case: true,
+                overlap: false,
+                span: stmt_span,
+            })));
+            Some(entry)
+        } else {
+            None
+        };
         let end = self.insns.len() as u32;
-        let default = default_entry.unwrap_or(end);
+        let default = default_entry.or(no_match_entry).unwrap_or(end);
         for ej in end_jumps {
             if ej > usize::MAX / 2 {
                 self.insns[usize::MAX - ej] = Insn::Jump(default);
@@ -533,6 +697,7 @@ impl<'a> BytecodeCompiler<'a> {
                 width: wk,
                 table,
                 xz_path: xz_entry,
+                check_all_xz,
             }),
         );
         static CMJ_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);

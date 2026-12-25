@@ -405,6 +405,7 @@ fn parts_width(module: &ElaboratedModule, parts: &[Expression], scope: &str) -> 
     parts.iter().map(|p| value_width(module, p, scope)).sum()
 }
 
+/// `v` as an unsized decimal literal, negated when `v` is below zero.
 pub(super) fn int_literal(v: i64, span: crate::ast::Span) -> Expression {
     let (neg, mag) = (v < 0, v.unsigned_abs());
     let lit = Expression::new(

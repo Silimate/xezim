@@ -12558,6 +12558,7 @@ fn check_jump_statements(
         errs.push(format!("{msg}{at}"));
     }
 
+    /// silimate: checks `stmt` and the statements in it. `ctx` says what encloses it.
     fn walk_stmt(
         stmt: &Statement,
         ctx: JumpCtx,
@@ -12687,6 +12688,7 @@ fn check_jump_statements(
         }
     }
 
+    /// silimate: checks the bodies of a class's methods.
     fn walk_class(
         c: &ClassDeclaration,
         owner: &str,
@@ -12718,6 +12720,7 @@ fn check_jump_statements(
         }
     }
 
+    /// silimate: checks every procedural body in `items`, generate blocks and checkers included.
     fn walk_items(
         items: &[ModuleItem],
         owner: &str,

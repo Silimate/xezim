@@ -449,6 +449,8 @@ impl Simulator {
         (pushed, saved, saved_types)
     }
 
+    /// silimate: undoes `push_pattern_bindings_typed`: puts back the values and types that the pattern's
+    /// identifiers hid, last one first, and drops the frame if that call made one.
     pub(super) fn pop_pattern_bindings_typed(
         &mut self,
         st: (

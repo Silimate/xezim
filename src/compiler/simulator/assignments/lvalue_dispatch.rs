@@ -244,6 +244,9 @@ impl Simulator {
         self.assign_value_after_ref(lhs, val)
     }
 
+    /// silimate: the assignment to `lhs` once `ref` formals are resolved. It is separate from
+    /// `assign_value_inner` so that a selected write to a `ref` formal can store to the formal's
+    /// copy in this frame without resolving the formal again (§13.5.2).
     fn assign_value_after_ref(&mut self, lhs: &Expression, val: &Value) -> bool {
         if let ExprKind::Ident(h) = &lhs.kind {
             if h.path.len() == 3 && h.path[1].name.name == "type_option" {

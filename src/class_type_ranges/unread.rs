@@ -355,6 +355,7 @@ pub(super) fn record(
     for def in definitions.values() {
         found.definition(def);
     }
+    found.binds(elab);
     let classes = found.classes.values().flatten();
     let classes: Vec<_> = classes.map(|c| (c.declared, c.scope)).collect();
     for (c, scope) in classes {
@@ -820,6 +821,33 @@ impl<'a> Declarations<'a> {
             }
         }
         self.values(module, args.into_iter(), scope);
+    }
+
+    /// §23.11: the parameters that each `bind` gives, written in the scope of its target.
+    fn binds(&mut self, elab: &'a ElaboratedModule) {
+        if elab.resolved_binds.is_empty() {
+            return;
+        }
+        let instances = elab.instances.iter();
+        let mut modules: HashMap<&str, &str> = instances
+            .map(|i| (i.path.as_ref(), i.def_name.as_ref()))
+            .collect();
+        modules.insert("", &elab.name);
+        let mut seen = HashSet::default();
+        for (path, binds) in &elab.resolved_binds {
+            let around = modules.get(path.as_str()).copied().unwrap_or_default();
+            for bound in binds.iter().map(|b| &b.instantiation) {
+                let module = bound.module_name.name.as_str();
+                if seen.insert((around, module, bound.span.start)) {
+                    let scope = Scope {
+                        class: None,
+                        around,
+                        in_block: false,
+                    };
+                    self.overrides(module, bound.params.as_deref().unwrap_or_default(), scope);
+                }
+            }
+        }
     }
 
     /// Add `what` for the parameter of the class or module `of` with the place or the

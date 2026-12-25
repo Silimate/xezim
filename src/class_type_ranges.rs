@@ -14,7 +14,9 @@ use std::sync::Arc;
 use xezim_core::ast::Span;
 use xezim_core::ast::decl::{ClassItem, ClassMethod, ClassMethodKind, ImportItem, PackageItem};
 use xezim_core::ast::expr::{ExprKind, Expression};
-use xezim_core::ast::types::{DataType, IntegerVectorType, PackedDimension, Signing, SimpleType};
+use xezim_core::ast::types::{
+    DataType, IntegerVectorType, PackedDimension, Signing, SimpleType, UnpackedDimension,
+};
 use xezim_core::elaborate::{
     ElaboratedClass, ElaboratedModule, TypeQueryDims, const_eval_i64_with_params,
     for_each_sub_expr, for_each_sub_expr_mut, is_type_signed_resolved, resolve_type_width,
@@ -268,7 +270,7 @@ fn in_scope(
     if !put_text_order(&mut result, &is_text) {
         return None;
     }
-    let mut is_known = true;
+    let (mut is_known, mut has_sizes) = (true, true);
     let mut constant_of = |name: &str, in_query: bool, read: Read<'_>| {
         // `CF.a` and `LIST[1]` are constants of their own.
         let first = name.split(['.', '[', ':']).next().unwrap_or(name);
@@ -297,6 +299,15 @@ fn in_scope(
         let whole = type_operand(operand);
         if let Some(dt) = plain_name(whole).and_then(property_type) {
             operand.kind = ExprKind::TypeLiteral(Box::new(dt.clone()));
+            return;
+        }
+        if query == "$bits"
+            && let Some(name) = plain_name(whole)
+            && !classes.iter().any(|cd| is_member(cd, name))
+            && let Some(bits) = instance_array_bits(elab, &around.name, name)
+        {
+            has_sizes &= bits.is_some();
+            e.kind = literal(&integer(bits.unwrap_or(0)));
             return;
         }
         if query != TYPE_OPERATOR
@@ -334,7 +345,7 @@ fn in_scope(
         }
     });
     is_known &= settle_bound(&mut result, &|name| is_signed(elab, classes, name));
-    is_known.then_some(result)
+    (is_known && has_sizes).then_some(result)
 }
 
 /// §11.8.1: whether what `name` is in one of `classes`, or else in the design, is
@@ -566,6 +577,36 @@ fn array_dims(elab: &ElaboratedModule, key: &str) -> Option<Vec<(i64, i64)>> {
     } else {
         (low, high)
     }])
+}
+
+/// §7.4.2, §20.6.2: the bits of the array typedef `name` of the module instance
+/// around the class `class`. Elaboration keeps its dimensions only under the path
+/// of the instance. None when it is no such type, and Some(None) when a size isn't
+/// known.
+pub(crate) fn instance_array_bits(
+    elab: &ElaboratedModule,
+    class: &str,
+    name: &str,
+) -> Option<Option<i64>> {
+    let mut scope = class;
+    while let Some((outer, _)) = scope.rsplit_once('.') {
+        let key = format!("{outer}.{name}");
+        if let Some(element) = elab.typedefs.get(&key) {
+            let bound = |e: &Expression| const_eval_i64_with_params(e, None);
+            let dims = elab.typedef_unpacked_dims.get(&key)?;
+            let mut sizes = dims.iter().map(|d| match d {
+                UnpackedDimension::Range { left, right, .. } => {
+                    let size = bound(left)?.abs_diff(bound(right)?).checked_add(1);
+                    i64::try_from(size?).ok()
+                }
+                UnpackedDimension::Expression { expr, .. } => bound(expr),
+                _ => None,
+            });
+            return Some(sizes.try_fold(i64::from(*element), |n, size| n.checked_mul(size?)));
+        }
+        scope = outer;
+    }
+    None
 }
 
 /// What to read of the constant with a key and a value.

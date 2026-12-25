@@ -16,7 +16,8 @@ use crate::ast::decl::{ClassMethodKind, ConstraintItem, ParamValue};
 use crate::ast::expr::SystemCallData;
 use crate::ast::types::{DataType, IntegerVectorType, PackedDimension, Signing, UnpackedDimension};
 use crate::class_type_ranges::{
-    OffsetConstants, integer, is_query, is_text, is_wide, put_text_order, selects_number, value_of,
+    OffsetConstants, instance_array_bits, integer, is_query, is_text, is_wide, put_text_order,
+    selects_number, value_of,
 };
 
 /// How the name of a hidden constant starts. No identifier of a source does.
@@ -1647,6 +1648,7 @@ impl Simulator {
             let array = bound.as_deref().unwrap_or(name).trim().to_string();
             let class = self.writing_class().filter(|_| bound.is_none());
             let elements = self.typedef_elements(class, &array)?;
+            let instance = class.and_then(|class| self.instance_array_bits(class, &array));
             let bound = match self.writing_class() {
                 // The design has one width of a typedef that a parameter sizes.
                 Some(class)
@@ -1662,8 +1664,14 @@ impl Simulator {
                 _ => bound,
             };
             let b = bound.as_deref().unwrap_or(name).trim();
-            let w = atom_type_keyword_width(b).or_else(|| self.concrete_type_width(b))?;
-            out.push_str(&elements.checked_mul(w.into())?.to_string());
+            let bits = match instance {
+                Some(bits) => u64::try_from(bits?).ok(),
+                None => {
+                    let w = atom_type_keyword_width(b).or_else(|| self.concrete_type_width(b))?;
+                    elements.checked_mul(w.into())
+                }
+            };
+            out.push_str(&bits?.to_string());
             out.push_str(rest);
         }
         Some(out)
@@ -1871,16 +1879,27 @@ impl Simulator {
             if self.loses_argument(e, true) || self.selects_offset(e) {
                 return None;
             }
-            if let (Some(class), Some(name)) = (&class, queried_type(e))
-                && self.class_type_name_is_param_sized(class, name, 0)
-            {
-                let bits = self.param_sized_type_bits(class, name)?;
-                return bits.to_i64().map(integer);
+            if let (Some(class), Some(name)) = (&class, queried_type(e)) {
+                if self.class_type_name_is_param_sized(class, name, 0) {
+                    let bits = self.param_sized_type_bits(class, name)?;
+                    return bits.to_i64().map(integer);
+                }
+                if let Some(bits) = self.instance_array_bits(class, name) {
+                    return bits.map(integer);
+                }
             }
             Some(self.eval_expr(e))
         });
         self.bound_depth = outer;
         value
+    }
+
+    /// The function of the same name, for a `name` that `class` doesn't declare.
+    pub(super) fn instance_array_bits(&self, class: &str, name: &str) -> Option<Option<i64>> {
+        match self.class_type_owner(class, name) {
+            Some(_) => None,
+            None => instance_array_bits(&self.module, class, name),
+        }
     }
 
     /// The function of the same name, for the bound `e` written in `class`.

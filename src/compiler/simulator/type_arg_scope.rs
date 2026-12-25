@@ -1137,9 +1137,14 @@ impl Simulator {
                     changed |= is_put;
                     continue;
                 }
-                let read = &mut |e: &Expression| match is_query(e) {
-                    true => const_eval_i64_with_params_env(e, Some(&env)).map(integer),
-                    false => Some(eval_const_expr_val_env(e, &env)),
+                let read = &mut |e: &Expression| {
+                    let array = queried_type(e);
+                    let array = array.and_then(|name| self.instance_array_bits(class, name));
+                    match (array, is_query(e)) {
+                        (Some(bits), _) => bits.map(integer),
+                        (None, true) => const_eval_i64_with_params_env(e, Some(&env)).map(integer),
+                        (None, false) => Some(eval_const_expr_val_env(e, &env)),
+                    }
                 };
                 let Some(n) = value_of((**e).clone(), read) else {
                     return Settled::Unplaced;

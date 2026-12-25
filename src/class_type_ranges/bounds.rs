@@ -49,19 +49,44 @@ fn number(n: i64) -> ExprKind {
     }))
 }
 
-/// `settle` for the bound `e`. False when a run would read only 64 bits of a string
-/// or a wider constant in it: it has them all in the operand of a cast and as the
-/// argument of a function.
-pub(crate) fn settle_bound(e: &mut Expression, sign_of: SignOf<'_>) -> bool {
+/// `settle` for the bound `e`. That of a class argument (`is_arg`) is evaluated at the
+/// widths and signs that its operands have, so they stay. False when a run would read
+/// only 64 bits of a parameter in it.
+pub(crate) fn settle_bound(e: &mut Expression, is_arg: bool, sign_of: SignOf<'_>) -> bool {
     fold_parts(e);
-    settle(e, sign_of);
-    let mut rest = e.clone();
-    for_each_sub_expr_mut(&mut rest, &mut |e| match &mut e.kind {
-        ExprKind::Call(call) => call.args.clear(),
-        ExprKind::SystemCall(call) if call.name == "$__xz_size_cast" => call.args.clear(),
-        _ => {}
+    if !is_arg {
+        settle(e, sign_of);
+        return true;
+    }
+    fold_sized(e);
+    let mut is_whole = true;
+    for_each_sub_expr(e, &mut |e| {
+        let name = written_name(e);
+        is_whole &= !name.is_some_and(|name| sign_of(Named::Wide(&name)) == Some(true));
     });
-    !is_wide(&rest, sign_of)
+    is_whole
+}
+
+/// Write each constant part of `e` that nothing around it sizes (table 11-21) as its
+/// value, with its own width and sign: a cast, a comparison, a concatenation, the amount
+/// of a shift. A string stays one for the function that it is an argument of.
+fn fold_sized(e: &mut Expression) {
+    use ExprKind::{Number, Range, StringLiteral, TypeLiteral};
+    for_each_sub_expr_mut(e, &mut |e| {
+        let whole = std::ptr::from_ref(e);
+        each_operand(e, &mut |e, place| {
+            let mut has_text = false;
+            for_each_sub_expr(e, &mut |e| has_text |= matches!(e.kind, StringLiteral(_)));
+            let is_sized = !matches!(place, Place::InContext) || std::ptr::eq(whole, e);
+            if is_sized
+                && !matches!(e.kind, Number(_) | Range(..) | TypeLiteral(_))
+                && (!has_text || is_comparison(e))
+                && let Some(v) = own_value(e)
+            {
+                e.kind = literal(&v);
+            }
+        });
+    });
 }
 
 /// Write each select and each order of numbers in `e` as its value: a run can't tell

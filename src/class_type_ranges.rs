@@ -426,7 +426,7 @@ fn in_scope(
             call.args[0].kind = ExprKind::TypeLiteral(Box::new(dt));
         }
     });
-    let is_whole = settle_bound(&mut result, &|name| is_signed(elab, classes, name));
+    let is_whole = settle_bound(&mut result, is_arg, &|name| is_signed(elab, classes, name));
     is_known &= is_whole || !is_arg;
     (is_known && has_sizes).then_some(result)
 }

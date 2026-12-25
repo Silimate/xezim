@@ -504,3 +504,6 @@ mod assoc_struct_whole_write_entry;
 
 #[path = "collections/assoc_handle_long_keys.rs"]
 mod assoc_handle_long_keys;
+
+#[path = "collections/part_select_element_index.rs"]
+mod part_select_element_index;

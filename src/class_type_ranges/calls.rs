@@ -4,14 +4,14 @@
 
 use super::bounds::{Named, Text, is_order, operand_text};
 use super::{
-    SelectRanges, TYPE_OPERATOR, TypedefKeys, constant_text, is_named_cast, is_query, leaf,
-    type_operand, type_text, typedef_sizes, written_name,
+    SelectRanges, TYPE_OPERATOR, TypedefKeys, constant_text, each_range, is_named_cast, is_query,
+    leaf, selects_number, type_operand, type_text, typedef_sizes, written_name,
 };
 use std::cell::RefCell;
 use xezim_core::ast::decl::{ClassMethodKind, FunctionDeclaration};
 use xezim_core::ast::expr::{ExprKind, Expression};
 use xezim_core::ast::stmt::{ForInit, Statement, StatementKind};
-use xezim_core::ast::types::{DataType, SimpleType};
+use xezim_core::ast::types::{DataType, SimpleType, UnpackedDimension};
 use xezim_core::elaborate::{
     ElaboratedModule, data_type_to_spec_fragment, for_each_stmt_expr, for_each_sub_expr,
 };
@@ -111,7 +111,8 @@ impl<'a> Body<'a> {
         self.locals
             .insert(&f.name.name.name, Some((&f.return_type, 0)));
         for port in &f.ports {
-            is_known &= self.declare(&port.name.name, &port.data_type, port.dimensions.len());
+            is_known &= self.declare(&port.name.name, &port.data_type, &port.dimensions)
+                && (port.default.iter()).all(|e| self.is_expression(e));
         }
         is_known && f.items.iter().all(|s| self.reads_locals(s)) && {
             let mut is_all = true;
@@ -122,11 +123,23 @@ impl<'a> Body<'a> {
         }
     }
 
-    fn declare(&mut self, name: &'a str, dt: &'a DataType, dimensions: usize) -> bool {
+    fn declare(
+        &mut self,
+        name: &'a str,
+        dt: &'a DataType,
+        dimensions: &[UnpackedDimension],
+    ) -> bool {
         let is_new = !self.locals.contains_key(name);
         self.locals
-            .insert(name, Some((dt, dimensions)).filter(|_| is_new));
-        self.is_type(dt)
+            .insert(name, Some((dt, dimensions.len())).filter(|_| is_new));
+        let is_bound = |d: &UnpackedDimension| match d {
+            UnpackedDimension::Range { left, right, .. } => {
+                self.is_expression(left) && self.is_expression(right)
+            }
+            UnpackedDimension::Expression { expr, .. } => self.is_expression(expr),
+            _ => true,
+        };
+        self.is_type(dt) && dimensions.iter().all(is_bound)
     }
 
     /// Add the variables that `s` declares. False when it is of a kind that isn't
@@ -173,7 +186,7 @@ impl<'a> Body<'a> {
                 ..
             } => declarators.iter().all(|d| {
                 let init = d.init.as_ref();
-                self.declare(&d.name.name, data_type, d.dimensions.len())
+                self.declare(&d.name.name, data_type, &d.dimensions)
                     && init.is_none_or(|e| self.is_expression(e))
             }),
             _ => false,
@@ -182,21 +195,36 @@ impl<'a> Body<'a> {
 
     /// Whether a run gives something of the type `dt` the width and sign it has.
     fn is_type(&self, dt: &DataType) -> bool {
-        match dt {
-            DataType::IntegerVector { .. }
-            | DataType::IntegerAtom { .. }
-            | DataType::Implicit { .. } => true,
-            DataType::Simple { kind, .. } => *kind == SimpleType::String,
-            DataType::TypeReference {
-                name, dimensions, ..
-            } => {
-                let name = name.name.name.as_str();
-                let is_own = name.contains('.') && self.elab.typedefs.contains_key(name);
-                dimensions.is_empty()
-                    && (is_own || self.elab.classes.contains_key(name) || self.is_one_type(name))
+        self.is_type_at(dt, 0)
+    }
+
+    fn is_type_at(&self, dt: &DataType, depth: usize) -> bool {
+        let mut has_ranges = true;
+        each_range(dt, &mut |left, right| {
+            has_ranges &= self.is_expression(left) && self.is_expression(right);
+        });
+        has_ranges
+            && match dt {
+                DataType::IntegerVector { .. }
+                | DataType::IntegerAtom { .. }
+                | DataType::Implicit { .. } => true,
+                DataType::Simple { kind, .. } => *kind == SimpleType::String,
+                DataType::TypeReference {
+                    name, dimensions, ..
+                } => {
+                    let name = name.name.name.as_str();
+                    let is_own = name.contains('.') && self.elab.typedefs.contains_key(name);
+                    let classes = self.elab.classes.values();
+                    let mut in_classes = classes.filter_map(|cd| cd.typedef_targets.get(name));
+                    dimensions.is_empty()
+                        && depth < 64
+                        && in_classes.all(|dt| self.is_type_at(dt, depth + 1))
+                        && (is_own
+                            || self.elab.classes.contains_key(name)
+                            || self.is_one_type(name))
+                }
+                _ => false,
             }
-            _ => false,
-        }
     }
 
     /// Whether all scopes have the same type under `name`, and no array.
@@ -283,7 +311,8 @@ impl<'a> Body<'a> {
                 _ => is_index && depth < dimensions,
             },
             Some(_) => false,
-            None => self.selects.is_known(e),
+            // Elaboration puts numbers for the constants in a type.
+            None => !selects_number(e) && self.selects.is_known(e),
         }
     }
 

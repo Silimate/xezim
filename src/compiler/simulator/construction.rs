@@ -3387,13 +3387,20 @@ impl Simulator {
     /// property fallback keys off the lvalue's leaf identifier so
     /// `this.prop` and bare `prop` both work.
     pub(super) fn resolve_ctor_type_args(
-        &self,
+        &mut self,
         lvalue: &Expression,
         resolved_name: Option<&str>,
     ) -> Option<Vec<Expression>> {
         let target = self.new_target(lvalue);
         if let Some(TargetDecl::Local { dt, .. }) = target {
-            return self.local_type_args(dt);
+            // The arguments in a typedef are those of its scope.
+            let is_written = matches!(dt, DataType::TypeReference { type_args, .. }
+                if !type_args.is_empty());
+            let mut args = self.local_type_args(dt)?;
+            if is_written {
+                self.put_typedef_vectors(&mut args);
+            }
+            return Some(args);
         }
         let outside = matches!(target, Some(TargetDecl::Outside(_)));
         let inner = |name: &str| match outside {
@@ -3677,14 +3684,13 @@ impl Simulator {
         }
         // A nested class has the parameters of the one around it before its own.
         let count = self.module.classes.get(at)?.param_order.len();
-        let scope = self.current_spec.as_ref().map(|(_, sig)| {
-            let args = Self::split_spec_args(sig);
-            let is_outer = at != class && count < args.len();
-            let args = if is_outer { &args[..count] } else { &args };
-            (at.to_string(), args.join(","))
-        });
+        let spec = self.object_class_spec(class);
+        let (_, sig) = spec.unwrap_or_else(|| self.spec_of_class(class));
+        let args = Self::split_spec_args(&sig);
+        let is_outer = at != class && count < args.len();
+        let args = if is_outer { &args[..count] } else { &args };
         let place = NewTarget {
-            scope,
+            scope: Some((at.to_string(), args.join(","))),
             decl: owner.to_string(),
             ..Default::default()
         };
@@ -3697,14 +3703,17 @@ impl Simulator {
         }
     }
 
-    /// Put the vectors for the typedefs that `class`, which runs, names in the
-    /// arguments `args` of a property's type.
-    pub(super) fn put_typedef_vectors(&mut self, class: &str, args: &mut [Expression]) {
+    /// Put the vectors for the typedefs that the running class names in the
+    /// arguments `args` of the type of a property or a local.
+    pub(super) fn put_typedef_vectors(&mut self, args: &mut [Expression]) {
+        let Some(class) = self.writing_class().map(str::to_string) else {
+            return;
+        };
         for arg in args {
             let arg = super::type_width_consts::arg_expr_mut(arg);
             if let ExprKind::Ident(h) = &arg.kind
                 && let [name] = h.path.as_slice()
-                && let Some(vector) = self.typedef_vector(class, &name.name.name)
+                && let Some(vector) = self.typedef_vector(&class, &name.name.name)
             {
                 arg.kind = ExprKind::TypeLiteral(Box::new(vector));
             }

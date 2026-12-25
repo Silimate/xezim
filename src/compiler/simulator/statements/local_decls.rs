@@ -476,12 +476,15 @@ impl Simulator {
                             _ => None,
                         };
                         let scoped_args = self.scoped_class_type_args(data_type);
+                        let mut own_args;
                         let ta: Option<&[Expression]> = match data_type {
                             _ if scoped_args.is_some() => scoped_args.as_deref(),
                             crate::ast::types::DataType::TypeReference { type_args, .. }
                                 if !type_args.is_empty() =>
                             {
-                                Some(type_args.as_slice())
+                                own_args = type_args.clone();
+                                self.put_typedef_vectors(&mut own_args);
+                                Some(own_args.as_slice())
                             }
                             _ => td_args.as_deref(),
                         };

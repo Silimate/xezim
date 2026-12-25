@@ -351,6 +351,8 @@ fn render(root: &Value, test_name: &str) -> String {
     xml.out
 }
 
+/// silimate: rows with the same file, line, start and kind are one `statement`, their counts added.
+/// Its `:5:` (statement) bin is `#stmt#<file id>#<line>#<item>#`; items number a line's statements.
 fn render_statements(xml: &mut Xml, files: &BTreeMap<String, u32>, rows: &[Value]) {
     let mut groups: BTreeMap<(String, u64, u64, String), (u64, Vec<(&str, String)>)> =
         BTreeMap::new();
@@ -469,6 +471,10 @@ fn render_branches(xml: &mut Xml, files: &BTreeMap<String, u32>, rows: &[Value])
     xml.close("branchCoverage");
 }
 
+/// silimate: one `expr` per file, line, start and kind, named `#<scope_kind>#<file id>#<line>#<item>#`,
+/// where items number a line's expressions. `scope_kind` and `type_component` are `cond` and `:8:` for
+/// conditions, `expr` and `:7:` for expressions. The bin `term<index>.<value>` counts how often that
+/// term had that value.
 fn render_conditions(
     xml: &mut Xml,
     files: &BTreeMap<String, u32>,
@@ -561,6 +567,8 @@ fn render_conditions(
     xml.close("conditionCoverage");
 }
 
+/// silimate: one `fsm` per state variable. Its `:11:` (FSM) bins are named by the state, or
+/// `<from>-><to>` for a transition.
 fn render_fsms(xml: &mut Xml, rows: &[Value]) {
     if rows.is_empty() {
         return;
@@ -625,6 +633,8 @@ fn render_fsms(xml: &mut Xml, rows: &[Value]) {
     xml.close("fsmCoverage");
 }
 
+/// silimate: one `instanceCoverages` per assertion, numbered from `key_offset`, with a bin each for
+/// passes (`:10:`), failures (`:2:`) and attempts (`:17:`, their sum).
 fn render_assertion_instances(
     xml: &mut Xml,
     files: &BTreeMap<String, u32>,

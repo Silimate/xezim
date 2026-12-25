@@ -2792,3 +2792,39 @@ fn class_type_param_bits_open_elements() {
     assert_eq!(interpreted_t_lines(src), expected);
     assert_eq!(compiled_t_lines(src), expected);
 }
+
+/// §8.25, §23.9, §26.3, §27.6: a packed range sized by `$bits` of a type of the
+/// class and by an imported constant, one of the compilation unit, of a
+/// generate block or of a structure or an array, or by a function, has the size
+/// of the specialization. A constant of that name in a child instance or in a
+/// block beside the class doesn't count.
+#[test]
+fn class_type_param_bits_range_constants() {
+    let expected = [
+        "T|function 13 12",
+        "T|top 17",
+        "T|unit 15 14",
+        "T|package 19",
+        "T|instance 15 7",
+        "T|import 15 7",
+        "T|enum 14 6",
+        "T|field 18 10",
+        "T|element 17 9",
+        "T|bit 13 5",
+        "T|ones 15",
+        "T|block 16",
+        "T|instance 18 10",
+        "T|import 15 7",
+        "T|enum 14 6",
+        "T|field 18 10",
+        "T|element 17 9",
+        "T|bit 13 5",
+        "T|ones 18",
+        "T|block 19",
+        "T|wildcard 20 14",
+    ];
+    let src = include_str!("class_type_param_bits_range_constants.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}

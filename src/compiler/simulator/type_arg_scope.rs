@@ -17,6 +17,7 @@ use super::type_width_consts::{
 use super::*;
 use crate::ast::decl::ParamValue;
 use crate::ast::types::{DataType, PackedDimension};
+use crate::class_type_ranges::map_names;
 
 /// The scope that writes a type.
 #[derive(Clone, Copy)]
@@ -1185,27 +1186,6 @@ impl Simulator {
         })
     }
 
-    /// The arguments `text` of a class with what `put` gives for a name, which is
-    /// no `.name` of a parameter and no member of a scope.
-    pub(super) fn map_names(text: &str, put: &mut dyn FnMut(&str) -> Option<String>) -> String {
-        use crate::lexer::TokenKind;
-        let mut last = TokenKind::Eof;
-        let mut out = Vec::new();
-        for token in crate::lexer::Lexer::new(text).tokenize().to_owned_tokens() {
-            let is_name = token.kind == TokenKind::Identifier
-                && !matches!(last, TokenKind::Dot | TokenKind::DoubleColon);
-            let value = is_name.then(|| put(&token.text)).flatten();
-            let mut word = value.unwrap_or(token.text);
-            // `1.0 - -0.5` is not read right.
-            if is_name && last == TokenKind::Minus && word.starts_with('-') {
-                word = format!("({word})");
-            }
-            last = token.kind;
-            out.push(word);
-        }
-        out.join(" ")
-    }
-
     /// §8.13, §8.25: the vector type `text` that the class `cd` gives its base,
     /// such as `logic[(M-1):0]`, with `args`, the values of the parameters of
     /// `cd`, in its bounds: `settle_type` has replaced the other constants. None
@@ -1218,7 +1198,7 @@ impl Simulator {
     ) -> Option<String> {
         text.contains('[').then_some(())?;
         let mut is_known = true;
-        let text = Self::map_names(text, &mut |name| {
+        let text = map_names(text, &mut |name| {
             let at = cd.param_order.iter().position(|p| p == name);
             let value = at.and_then(|i| args.get(i)).filter(|v| *v != name);
             is_known &= value.is_some();
@@ -1318,7 +1298,7 @@ impl Simulator {
             }
             ExprKind::Specialization(d) => {
                 let text = &mut d.type_args_text;
-                let put = Self::map_names(text, &mut |name| seen.get(name).map(value_text));
+                let put = map_names(text, &mut |name| seen.get(name).map(value_text));
                 std::mem::replace(text, put) != *text
             }
             ExprKind::Index { expr, index } => {

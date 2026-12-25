@@ -59,7 +59,7 @@ pub fn record_static_array_bounds(
 
 /// The name a class is declared with, from its key in the class table: a
 /// class of a package, class or module instance is scoped (`p::C`, `u1.C`).
-pub(crate) fn class_leaf(key: &str) -> &str {
+fn class_leaf(key: &str) -> &str {
     let leaf = key.rsplit([':', '.']).next().unwrap_or(key);
     leaf.split(['@', '#']).next().unwrap_or(leaf)
 }

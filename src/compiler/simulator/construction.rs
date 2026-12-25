@@ -3790,7 +3790,7 @@ impl Simulator {
                     // A call in the arguments of another is not evaluated right.
                     let nested = d.type_args_text.replace(' ', "").contains(")::");
                     let mut all = !nested && class.first().is_some_and(|c| is_sure(c, false));
-                    Self::map_names(&d.type_args_text, &mut |name| {
+                    crate::class_type_ranges::map_names(&d.type_args_text, &mut |name| {
                         all &= is_sure(name, true);
                         None
                     });

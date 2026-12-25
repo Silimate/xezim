@@ -10,6 +10,75 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* A continuous assignment, net declaration assignment or primitive whose
+  delay is zero updates its target late in the Active region, after the
+  Active work already queued at that time and before `#0` continuations
+  and nonblocking assignments (§4.4.2.2, §4.9.1, §10.3.3): `#(0, 0)`, a
+  run-time delay that is 0 when the right-hand side changes
+  (`assign #(d) y = x;` with `d` 0.0), and, with the matching xezim-core
+  change, `#0`, a parameter that is 0, `wire #0` and `buf #0`. A process
+  the source's edge wakes reads the old value of a `#0` copy of a clock,
+  so a flop clocked by the copy samples what the source's flops just
+  wrote. The LRM allows this order (§4.7), and Verilator 5.046 uses it;
+  Icarus 13.0's depends on which block it wakes first. Each hop of a `#0`
+  chain is a round of its own, and a pulse that ends before the round
+  cancels its update. A `wait` that a round makes true resumes before the
+  next round and before `#0` continuations, though the next round makes
+  it false again (§9.4.3). A constant zero delay used to update the
+  target at once, and a run-time one with the other Active-region
+  updates. Toggle coverage and `$showvars` leave out the nets elaboration
+  adds to carry delays, as waveform dumps and VPI scope listings do.
+* A delayed continuous assignment to a select or member inside an
+  unpacked array element, an unpacked structure or an interface, also
+  through an array of instances or a generate block (`assign #1
+  n[1][3:0] = d;`, `p[0].h`, `u.m = '{a, b}`, `b[N-1].m[0][3:0]`),
+  updates the bits it names when its delay has passed (§10.3.3, §7.4,
+  §23.3.2). A pattern assigned to an element of an unpacked array of
+  packed structures, declared directly or through a typedef, takes the
+  element's type (§10.9.2). It used to drive nothing, or collapse a
+  pattern to one value. A loop of zero-delay assignments stops changing
+  its nets once one of its own bits has changed `--settle-limit` times,
+  with the settle-limit warning naming them, and the run goes on: a chain
+  of zero-delay hops through the bits of a vector, an adder's carry too,
+  runs to its end, and so does a net on no loop that changes at every hop
+  (the parity of a long chain), the other nets still change, a loop
+  through a process (an event or `wait` control, a `#0` wait, a
+  nonblocking assignment or trigger) runs as it does with no delay, up to
+  100 times the settle limit of rounds in a time slot, and a change that
+  reaches a stopped loop's nets, or a signal that one of its drivers reads
+  (the enable of a ring through a plain net), runs their own zero-delay
+  drivers again, after a restore from a checkpoint too (§4.4.2.2); so does
+  a change to any cell of a large array, or to any element of a queue, a
+  dynamic or an associative array, that one of its drivers reads through
+  a variable index, by a process or another comb driver, though that cell
+  may not be the one it reads.
+  An update in flight when a loop stops still commits, and so does a
+  change from outside the loop that reaches it then; a change from inside
+  a stopped loop does not start it again, and one that a process the loop
+  wakes makes to a vector it reads keeps it going twice in a time slot at
+  most. The nets a time slot stopped catch up once its Active, Inactive
+  and NBA work is done, before the Observed region: their drivers run
+  again and the loop goes round, so one that a force, a store into an
+  array cell or a write to other bits of its vector ended settles, and
+  one that has not ended stops again once a change has had the rounds to
+  go round it, with no second warning. A `#0` continuation or a
+  nonblocking assignment may still see a stopped loop's values before
+  that, and a loop that the Observed or Reactive region starts again
+  catches up again. A force or release that
+  sets, replaces or lifts the override on a net that reaches a stopped
+  loop (through VPI or `uvm_hdl_force` too) catches it up again in any
+  slot, with a new count, though no value changed, and a new operand of
+  the expression forced on one of its nets runs it again; one on another
+  net, or a release while nothing is forced, leaves it stopped. A chain through the bits of one vector counts
+  as a loop, so one that carries a net changing `--settle-limit` times can
+  stop with the warning.
+* A delayed continuous assignment to a 2-state target, element or member
+  drops the x and z bits of its value, as the undelayed one does, also
+  beside a select of the target with an update pending at another time
+  (§6.11.2, §10.3.3). It used to keep them.
+* While bits of a net are forced, the updates of its delayed continuous
+  assignments still reach the other bits (§10.6.2, §10.3.3). They were
+  dropped until the release.
 * An array element can be written with an index that is itself a part-select
   (`mem[addr[5:0]] = data`, `h.a[k[0 +: 4]] = v`) while a class object or a
   static class variable exists. The run ended with a stack overflow (§7.4.5,

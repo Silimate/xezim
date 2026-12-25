@@ -634,6 +634,14 @@ mod indexed_member_event;
 
 #[path = "scheduling/variable_assign_delay.rs"]
 mod variable_assign_delay;
+#[path = "scheduling/explicit_zero_delay.rs"]
+mod explicit_zero_delay;
+#[path = "scheduling/zero_delay_targets.rs"]
+mod zero_delay_targets;
+#[path = "scheduling/zero_delay_loops.rs"]
+mod zero_delay_loops;
+#[path = "scheduling/delayed_two_state.rs"]
+mod delayed_two_state;
 #[path = "scheduling/packed_struct_elem_member_event.rs"]
 mod packed_struct_elem_member_event;
 #[path = "scheduling/clocking_overlapping_drives.rs"]

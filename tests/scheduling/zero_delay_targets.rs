@@ -191,6 +191,48 @@ endmodule
     assert_eq!(out[0], "T0 x9 xx xx xx xx Xx xX", "{out:?}");
 }
 
+/// §11.6.1, §11.8.1: every operand of a constant index takes the width and
+/// sign of the whole expression, so `(2'd3 + 2'd1) + 3'd0` selects bit 4 and
+/// `(2'd0 - 2'd1) + 4'd1` bit 0, in a bit-select, both kinds of part-select,
+/// a range, a vector declared ascending or with an offset, and a primitive's
+/// output, with a zero delay as with none. The bits are Verilator 5.046's.
+#[test]
+fn delayed_targets_with_constant_selects_of_mixed_widths() {
+    let src = r#"
+module top;
+  logic a = 0;
+  wire [7:0] b, c, d, e, f, g, h, i; wire [0:7] j; wire [9:2] k;
+  assign DLY b[(2'd3 + 2'd1) + 3'd0] = a;
+  assign DLY c[(2'd0 - 2'd1) + 4'd1] = a;
+  assign DLY d[(2'd3 + 2'd1) + 3'd0 +: 2] = {a, a};
+  assign DLY e[(2'd3 + 2'd1) + 3'd1 -: 2] = {a, a};
+  assign DLY f[(2'd3 + 2'd1) + 3'd1 : 2'd3 + 2'd1] = {6{a}};
+  assign DLY g[2'd3 + 2'd1] = a;
+  assign DLY h[2'sb11 + 4'sd6] = a;
+  assign DLY i[2'sb11 + 4'd3] = a;
+  assign DLY j[(2'd3 + 2'd1) + 3'd1] = a;
+  assign DLY k[(2'd3 + 2'd1) + 3'd1] = a;
+  wire [7:0] y;
+  buf DLY u (y[(2'd3 + 2'd1) + 3'd0], a);
+  initial begin
+    #5 a = 1;
+    #5 $display("%b %b %b %b %b %b", b, c, d, e, f, g);
+    $display("%b %b %b %b %b", h, i, j, k, y);
+    $finish;
+  end
+endmodule
+"#;
+    let out = same_in_every_form(src);
+    assert_eq!(
+        out,
+        [
+            "zzz1zzzz zzzzzzz1 zz11zzzz zz11zzzz zz111111 zzzzzzz1",
+            "zz1zzzzz z1zzzzzz zzzzz1zz zzzz1zzz zzz1zzzz",
+        ]
+    );
+    assert_eq!(run(src, "#(0, 0)"), out);
+}
+
 /// §10.3: a target's selects are constant expressions; xezim also takes a
 /// call of an ordinary function there. A delayed target calls it once or
 /// more per update, and no more often than the undelayed form does; a

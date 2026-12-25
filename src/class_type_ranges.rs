@@ -912,8 +912,8 @@ impl OffsetConstants {
 
     /// `selected_in` for a select of an element or bit, or of a range, from `base`.
     fn is_base(&self, base: &Expression, is_index: bool) -> bool {
-        // See `selects_number`.
-        if matches!(base.kind, ExprKind::Number(_)) {
+        // See `selects_number` and `put_vector`.
+        if let ExprKind::Number(_) = &type_operand(base).kind {
             return false;
         }
         written_name(base).is_none_or(|name| {

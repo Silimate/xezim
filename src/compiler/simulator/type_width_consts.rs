@@ -996,7 +996,15 @@ impl Simulator {
         match self.class_type_owner(cname, name) {
             Some(cd) if cd.type_param_names.iter().any(|t| t == name) => true,
             Some(cd) => {
+                let reads = |e: &Expression| self.expr_reads_param(&cd.name, e, depth + 1);
+                let dims = cd.typedef_unpacked_dims.get(name).into_iter().flatten();
                 self.class_type_is_param_sized(&cd.name, &cd.typedef_targets[name], depth + 1)
+                    || dims.into_iter().any(|d| match d {
+                        UnpackedDimension::Range { left, right, .. } => reads(left) || reads(right),
+                        UnpackedDimension::Expression { expr, .. } => reads(expr),
+                        // `[N]`, which the parser takes for an index type.
+                        _ => true,
+                    })
             }
             None => false,
         }
@@ -1632,6 +1640,9 @@ impl Simulator {
         for part in parts {
             let (name, rest) = part.split_once(')')?;
             let bound = self.resolve_type_param_binding(name.trim());
+            let array = bound.as_deref().unwrap_or(name).trim().to_string();
+            let class = self.writing_class().filter(|_| bound.is_none());
+            let elements = self.typedef_elements(class, &array)?;
             let bound = match self.writing_class() {
                 // The design has one width of a typedef that a parameter sizes.
                 Some(class)
@@ -1640,16 +1651,52 @@ impl Simulator {
                 {
                     let (_, dt) = self.class_typedef_target_chain(class, name.trim())?;
                     let text = crate::elaborate::data_type_to_spec_fragment(dt)?;
-                    Some(self.fold_vector_frag_ranges(&text)?)
+                    let bits = self.fold_vector_frag_ranges(&text);
+                    let bits = bits.or_else(|| self.resolve_type_param_binding(&text));
+                    Some(bits.or_else(|| atom_type_keyword_width(&text).map(|_| text))?)
                 }
                 _ => bound,
             };
             let b = bound.as_deref().unwrap_or(name).trim();
             let w = atom_type_keyword_width(b).or_else(|| self.concrete_type_width(b))?;
-            out.push_str(&w.to_string());
+            out.push_str(&elements.checked_mul(w.into())?.to_string());
             out.push_str(rest);
         }
         Some(out)
+    }
+
+    /// §7.4.2: how many elements the unpacked dimensions of the typedef `name`
+    /// give it, 1 without any. `class`: whose typedefs come before the design's.
+    /// None when a size isn't known.
+    fn typedef_elements(&self, class: Option<&str>, name: &str) -> Option<u64> {
+        let owner = class.and_then(|class| self.class_type_owner(class, name));
+        let tables = owner.map_or(&self.module.typedef_unpacked_dims, |cd| {
+            &cd.typedef_unpacked_dims
+        });
+        let folded = |text: String| -> Option<i64> {
+            let text = self.fold_const_spec_text(&text).unwrap_or(text);
+            text.trim().parse().ok()
+        };
+        let number = |e: &Expression| {
+            let text = self.fold_enclosing_param_expr(e);
+            folded(text.or_else(|| self.scoped_type_arg_fragment(e))?)
+        };
+        let mut sizes = tables.get(name).into_iter().flatten().map(|d| match d {
+            UnpackedDimension::Range { left, right, .. } => {
+                number(left)?.abs_diff(number(right)?).checked_add(1)
+            }
+            UnpackedDimension::Expression { expr, .. } => u64::try_from(number(expr)?).ok(),
+            // `[N]`, which the parser takes for an index type.
+            UnpackedDimension::Associative {
+                data_type: Some(dt),
+                ..
+            } => {
+                let value = folded(self.substitute_spec_params(bare_type_name(dt)?));
+                u64::try_from(value?).ok()
+            }
+            _ => None,
+        });
+        sizes.try_fold(1u64, |n, size| n.checked_mul(size?))
     }
 
     /// `text`, from a typedef of the running class, with each hidden constant

@@ -79,17 +79,17 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   has no type, the order of an element of a string array (`SA[0] < "x"`) or of
   what isn't known to be a string or an integer, a struct constant of the class
   or its member (`P.a`), a typedef name that can stand for several types, and a
-  call of a function that calls itself or reads one of these. A method formal
-  sized by `$bits` of a class type and one of these has the width of its actual
-  there, also one sized by a string or by a parameter of more than 64 bits. The
-  range of a property can't call a function with a string argument yet. In the
-  range of a property, a local or a result there, an element or a member of a
-  constant is still read wrong (`logic [LIST[2]:0] m;`). A local variable of a
-  procedure doesn't get the value of a genvar in a class argument yet. `C::p`
-  names the static of the class `C` also where a variable `C` is visible
-  (§6.19, §6.20.3, §6.24.1, §20.6.2, §20.7, §23.9, §8.7, §8.9, §8.10, §8.13,
-  §8.23, §8.25, §11.2.1, §11.6.1, §11.8.2, §13.4.1, §13.4.3, §13.5, §18.5,
-  §26.3, §27.4, §35.5.6).
+  call of a function that calls itself, makes an object or reads one of these.
+  A method formal sized by `$bits` of a class type and one of these has the
+  width of its actual there, also one sized by a string or by a parameter of
+  more than 64 bits. The range of a property can't call a function with a
+  string argument yet. In the range of a property, a local or a result there,
+  an element or a member of a constant is still read wrong (`logic [LIST[2]:0]
+  m;`). A local variable of a procedure doesn't get the value of a genvar in a
+  class argument yet. `C::p` names the static of the class `C` also where a
+  variable `C` is visible (§6.19, §6.20.3, §6.24.1, §20.6.2, §20.7, §23.9,
+  §8.7, §8.9, §8.10, §8.13, §8.23, §8.25, §11.2.1, §11.6.1, §11.8.2, §13.4.1,
+  §13.4.3, §13.5, §18.5, §26.3, §27.4, §35.5.6).
   (Silimate/xezim#619)
 * An array element can be written with an index that is itself a part-select
   (`mem[addr[5:0]] = data`, `h.a[k[0 +: 4]] = v`) while a class object or a

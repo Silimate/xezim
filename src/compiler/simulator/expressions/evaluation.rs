@@ -3182,6 +3182,8 @@ impl Simulator {
                     let taken = if is_true {
                         then_expr
                     } else {
+                        // silimate: §12.6.3: a pattern's identifiers are in scope in the then arm
+                        // only, so drop them before the else arm. The then arm does so after it.
                         self.pop_pattern_binding_frames(pat_frames);
                         let mut v = self.eval_expr_typed(else_expr, arm_ctx, arms_unsigned);
                         let str_result = self.operand_has_string_type(then_expr)

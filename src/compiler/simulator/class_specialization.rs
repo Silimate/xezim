@@ -3001,9 +3001,8 @@ impl Simulator {
                     return None;
                 }
                 let read = &mut |e: &Expression| Some(eval_const_expr_val_env(e, &params));
-                let n = value_of(sized, read).or_else(|| {
-                    super::elaborate::const_eval_class_param_i64(&e, Some(&params))
-                })?;
+                let n = value_of(sized, read)
+                    .or_else(|| super::elaborate::const_eval_class_param_i64(&e, Some(&params)))?;
                 Some(n.to_string())
             };
             let (l, r) = (bound(l)?, bound(r)?);

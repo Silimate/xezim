@@ -767,6 +767,10 @@ impl Simulator {
                     self.prof_ts_evals += 1;
                     return true;
                 }
+                // The x-plane run stops at a `TsInsn::Abort`. Nothing is stored before
+                // one (the lowering admits it only ahead of every side effect, and
+                // never in a loop), so only its coverage counts need taking back.
+                self.ts_restore_saved(save_base);
                 self.prof_ts_bail_xread += 1;
                 self.ts_last_xbail = true;
                 return false;
@@ -2133,6 +2137,7 @@ impl Simulator {
                     self.prof_ts_evals += 1;
                     return true;
                 }
+                self.ts_restore_saved(save_base);
                 self.prof_ts_bail_xread += 1;
                 #[cfg(feature = "opcode-census")]
                 {
@@ -2193,6 +2198,7 @@ impl Simulator {
                     self.prof_ts_evals += 1;
                     return true;
                 }
+                self.ts_restore_saved(save_base);
                 self.prof_ts_bail_xread += 1;
                 self.ts_last_xbail = true;
                 self.ts_xbail_note(2, block_idx);

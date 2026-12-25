@@ -2277,8 +2277,11 @@ pub fn lower_two_state(
     let mut side_effects = false;
     // §5.7.1: an x or z constant consumed by an operation the two-state
     // registers cannot carry lowers to `TsInsn::Abort` while nothing has
-    // been stored yet (`side_effects`), so the VM re-run is exact. Only
-    // where a forward branch can skip it: an abort on every path would hand
+    // been stored yet (`side_effects`), so the VM re-run is exact. Never in
+    // a block with a back edge: a later trip of a loop runs after statements
+    // that come later in the stream, so stream order no longer says what has
+    // run (a loop's `$display` printed again on the re-run). Only where a
+    // forward branch can skip it: an abort on every path would hand
     // every run to the VM after paying for the two-state try. The code after
     // an abort is unreachable up to the next branch target (`xc_dead`); it is
     // still lowered, so the walk's state at that target stays sound.
@@ -2877,7 +2880,7 @@ pub fn lower_two_state(
                 .iter()
                 .any(|&r| xc[r as usize].is_some() && BytecodeCompiler::insn_reads_reg(insn, r))
         {
-            if xc_dead || (!side_effects && skippable[ins_i]) {
+            if xc_dead || (!back_branch && !side_effects && skippable[ins_i]) {
                 if !xc_dead {
                     xc_abort_now = true;
                     xc_dead = true;
@@ -2900,7 +2903,7 @@ pub fn lower_two_state(
                 | Insn::BlockingAssign(..)
                 | Insn::BlockingAssignRange(..)
                 | Insn::NbaAssign(..)
-        ) && (xc_dead || (!side_effects && skippable[ins_i]))
+        ) && (xc_dead || (!back_branch && !side_effects && skippable[ins_i]))
         {
             let mut hit = false;
             let _ = BytecodeCompiler::insn_read_regs(insn, &mut |r| {
@@ -2931,7 +2934,7 @@ pub fn lower_two_state(
                 gate!("wide x-const join");
             }
             if hit {
-                if xc_dead || (!side_effects && skippable[ins_i]) {
+                if xc_dead || (!back_branch && !side_effects && skippable[ins_i]) {
                     if !xc_dead {
                         xc_abort_now = true;
                         xc_dead = true;

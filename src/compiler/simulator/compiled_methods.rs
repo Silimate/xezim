@@ -2908,7 +2908,7 @@ impl Simulator {
             // typedef of 32 bits, which cut every wider value.
             type_param_width.unwrap_or(0)
         } else if pre.param_able_result
-            && let Some(w) = self.method_formal_param_width(handle, cname, &pre.return_type)
+            && let Some(w) = self.method_type_param_width(handle, cname, &pre.return_type)
         {
             // §8.25: packed bounds and class typedefs use this specialization,
             // including a static call whose receiver handle is zero.

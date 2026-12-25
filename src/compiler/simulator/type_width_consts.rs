@@ -15,7 +15,7 @@ use super::*;
 use crate::ast::decl::{ClassMethodKind, ConstraintItem, ParamValue};
 use crate::ast::expr::SystemCallData;
 use crate::ast::types::{DataType, IntegerVectorType, PackedDimension, Signing, UnpackedDimension};
-use crate::class_type_ranges::{integer, value_of};
+use crate::class_type_ranges::{integer, is_query, selects_number, value_of};
 
 /// How the name of a hidden constant starts. No identifier of a source does.
 const TYPE_WIDTH_PREFIX: &str = "$bits_";
@@ -1285,6 +1285,51 @@ impl Simulator {
                 .or_else(|| sim.bound_type_param_width(&dt).filter(|_| array))
         })
         .map(|w| (w, signed))
+    }
+
+    /// §23.9: whether a range of `dt`, the type of a formal of class `cname`, has
+    /// the width of a type of the class and also a name that the design's tables
+    /// don't answer for there. The constant evaluator reads 0 for one that it
+    /// doesn't find, and another module's constant of the same name.
+    pub(super) fn misreads_sized_range(&self, cname: &str, dt: &DataType) -> bool {
+        let of_class = bare_type_name(dt).and_then(|n| self.class_typedef_target_chain(cname, n));
+        let (cname, dt) = of_class.unwrap_or((cname, dt));
+        let mut found = false;
+        for_each_range_expr(dt, &mut |e| {
+            let mut is_sized = false;
+            crate::elaborate::for_each_sub_expr(e, &mut |x| {
+                is_sized |= Self::plain_ident_name(x).is_some_and(|n| is_type_width_const(&n));
+            });
+            found |= is_sized && (selects_number(e) || !self.class_bound_is_known(cname, e));
+        });
+        found
+    }
+
+    /// Whether the names in the bound `e`, written in class `cname`, mean the
+    /// parameters of the class or what the design's tables have under them.
+    fn class_bound_is_known(&self, cname: &str, e: &Expression) -> bool {
+        let known = |e: &Expression| self.class_bound_is_known(cname, e);
+        match &e.kind {
+            ExprKind::Paren(x) | ExprKind::Unary { operand: x, .. } => known(x),
+            ExprKind::Binary { left, right, .. } => known(left) && known(right),
+            ExprKind::Conditional {
+                condition,
+                then_expr,
+                else_expr,
+            } => known(condition) && known(then_expr) && known(else_expr),
+            ExprKind::Index { expr, index } => known(expr) && known(index),
+            ExprKind::RangeSelect(d) => known(&d.expr) && known(&d.left) && known(&d.right),
+            ExprKind::SystemCall(d) if !is_query(e) => d.args.iter().all(known),
+            _ => {
+                let is_own = Self::plain_ident_name(e).is_some_and(|n| {
+                    let has = |cd: &super::elaborate::ElaboratedClass| {
+                        cd.param_defaults.iter().any(|(p, _)| *p == n)
+                    };
+                    self.class_up(cname, has).is_some()
+                });
+                is_own || self.class_site_reads_design(cname, e)
+            }
+        }
     }
 
     /// Run `f` in the class and specialization that the static cell `key`

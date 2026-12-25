@@ -3637,6 +3637,10 @@ impl Simulator {
                                 {
                                     return None;
                                 }
+                                let class = &default_receiver.as_ref()?.1;
+                                if sim.misreads_sized_range(class, &p.data_type) {
+                                    return None;
+                                }
                                 let Some(w) = sim.class_param_sized_width(&p.data_type) else {
                                     return sim.type_param_shape_here(&p.data_type);
                                 };

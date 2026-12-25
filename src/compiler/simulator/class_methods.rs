@@ -1847,6 +1847,19 @@ impl Simulator {
         cname: &str,
         dt: &DataType,
     ) -> Option<u32> {
+        if self.misreads_sized_range(cname, dt) {
+            return None;
+        }
+        self.method_type_param_width(handle, cname, dt)
+    }
+
+    /// `method_formal_param_width` for the type `dt` of a result.
+    pub(super) fn method_type_param_width(
+        &mut self,
+        handle: usize,
+        cname: &str,
+        dt: &DataType,
+    ) -> Option<u32> {
         if Self::packed_dims_are_literal(dt) {
             return None;
         }
@@ -3644,7 +3657,7 @@ impl Simulator {
                                 } else if bound_real {
                                     (64, true, false)
                                 } else if let Some(w) =
-                                    self.method_formal_param_width(handle, cname, &f.return_type)
+                                    self.method_type_param_width(handle, cname, &f.return_type)
                                 {
                                     (w, rp.signed, rp.two_state)
                                 } else {
@@ -4018,7 +4031,7 @@ impl Simulator {
                         if !ret_is_string
                             && matches!(&f.return_type, DataType::TypeReference { .. }) =>
                     {
-                        self.method_formal_param_width(handle, &cname, &f.return_type)
+                        self.method_type_param_width(handle, &cname, &f.return_type)
                     }
                     _ => None,
                 };

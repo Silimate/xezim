@@ -2064,11 +2064,20 @@ pub struct Simulator {
     /// `deassign` statements that had something to lift, VPI and
     /// `uvm_hdl_force` forces and releases among them, and their count when
     /// a settle last looked for the stopped nets they set or lift an
-    /// override on, with those nets that had one then
+    /// override on, with those nets that had one then, and the nets that a
+    /// force or `assign` since set one on, one there or not
     /// (`note_late_overrides`).
     override_stmts: u64,
     late_overrides_seen: u64,
     late_forced: HashSet<usize>,
+    late_override_hits: Vec<usize>,
+    /// The stopped nets such an override reached since the last catch-up,
+    /// which catch up though no cycle runs through them any more
+    /// (`catch_up_stopped_late_nets`).
+    late_overridden: HashSet<usize>,
+    /// The signals off the stopped loops that their comb drivers read, with
+    /// the value each had when a settle last looked (`note_late_gates`).
+    late_gates: HashMap<usize, Value>,
     /// How often a loop at the settle limit went on in the slot because a
     /// net reaching it had just changed (`LATE_FEEDER_PASSES`), by net.
     late_passed: HashMap<usize, u64>,

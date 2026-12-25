@@ -6321,80 +6321,126 @@ impl Simulator {
     }
 
     /// §10.6.1, §10.6.2: a force, a procedural `assign` or a release that
-    /// sets or lifts the override on a stopped net (`late_dirty`) changes
-    /// what drives it, though its value stays: the stopped nets it reaches
-    /// catch up again (`catch_up_stopped_late_nets`), in any slot, with a new
-    /// count of catch-ups until the slot saturates. On a net of the loops of
-    /// a running catch-up, that catch-up gets the rounds to go round them
-    /// again, until the slot saturates. An override set or
-    /// lifted on any other net starts no stopped loop, nor does a release
-    /// while nothing is forced (it is skipped). Through VPI and
-    /// `uvm_hdl_force` too: each counts in `override_stmts`, which this
-    /// follows. A release of a net that nothing forces while something else
-    /// is forced still re-drives that net (`release_override`), and the
-    /// settle that follows runs the drivers of the stopped nets, as any
-    /// settle that runs them does.
+    /// sets, replaces or lifts the override on a net that reaches a stopped
+    /// net (`late_dirty`) through comb drivers changes what drives that net,
+    /// though no value may change: the stopped nets it reaches catch up again
+    /// (`catch_up_stopped_late_nets`), in any slot, with a new count of
+    /// catch-ups until the slot saturates. One that reaches a net of the
+    /// loops of a running catch-up gives that catch-up the rounds to go round
+    /// them again, until the slot saturates. An override set or lifted on any
+    /// other net starts no stopped loop, nor does a release while nothing is
+    /// forced (it is skipped). Through VPI and `uvm_hdl_force` too: each
+    /// counts in `override_stmts`, which this follows. A release of a net
+    /// that nothing forces while something else is forced still re-drives
+    /// that net (`release_override`), and the settle that follows runs the
+    /// drivers of the stopped nets, as any settle that runs them does.
     #[cold]
     #[inline(never)]
     pub(super) fn note_late_overrides(&mut self) {
         self.late_overrides_seen = self.override_stmts;
+        let hits = std::mem::take(&mut self.late_override_hits);
         if self.late_dirty.is_empty() && self.late_catch.is_none() {
             self.late_forced.clear();
             return;
         }
-        let members: &[usize] = self.late_catch.as_ref().map_or(&[], |(.., m)| m.as_slice());
-        let watched = |n: &usize| self.late_dirty.contains(n) || members.binary_search(n).is_ok();
-        let now: HashSet<usize> = self
-            .forced_signals
-            .keys()
+        let now: HashSet<usize> = self.forced_signals.keys().copied().collect();
+        // A force that replaces another sets a new override too.
+        let mut changed: Vec<usize> = now
+            .symmetric_difference(&self.late_forced)
             .copied()
-            .filter(|n| watched(n))
             .collect();
-        let was: HashSet<usize> = self
-            .late_forced
+        changed.extend(hits.into_iter().filter(|n| now.contains(n)));
+        self.late_forced = now;
+        if changed.is_empty() {
+            return;
+        }
+        let cone = self.comb_cone_of(&changed);
+        let fresh = !self.late_slot_saturated();
+        let nets: Vec<usize> = self
+            .late_dirty
             .iter()
             .copied()
-            .filter(|n| watched(n))
+            .filter(|n| cone.contains(n))
             .collect();
-        let changed: Vec<usize> = now.symmetric_difference(&was).copied().collect();
-        self.late_forced = now;
-        let (stopped, running): (Vec<usize>, Vec<usize>) = changed
-            .into_iter()
-            .partition(|n| self.late_dirty.contains(n));
-        let fresh = !self.late_slot_saturated();
-        if !stopped.is_empty() {
-            let cone = self.comb_cone_of(&stopped);
-            let nets: Vec<usize> = self
-                .late_dirty
-                .iter()
-                .copied()
-                .filter(|n| cone.contains(n))
-                .collect();
-            if fresh {
-                for n in &nets {
-                    self.late_caught_nets.remove(n);
-                }
+        if fresh {
+            for n in &nets {
+                self.late_caught_nets.remove(n);
             }
-            self.late_stale.extend(nets);
         }
-        if !running.is_empty() && fresh {
+        // The override may have broken the cycle through them.
+        self.late_overridden.extend(nets.iter().copied());
+        self.late_stale.extend(nets);
+        let Some((left, _, members)) = &mut self.late_catch else {
+            return;
+        };
+        if fresh && members.iter().any(|n| cone.contains(n)) {
             let bits: u64 = members
                 .iter()
                 .map(|&n| u64::from(self.signal_widths[n]))
                 .sum();
-            if let Some((left, ..)) = &mut self.late_catch {
-                *left = (*left).max(bits + LATE_CATCH_UP_MARGIN);
+            *left = (*left).max(bits + LATE_CATCH_UP_MARGIN);
+        }
+    }
+
+    /// A force or procedural `assign` sets an override on `id`, which may
+    /// have had one (`note_late_overrides`).
+    #[inline]
+    pub(super) fn note_late_override_hit(&mut self, id: usize) {
+        if !self.late_dirty.is_empty() || self.late_catch.is_some() {
+            self.late_override_hits.push(id);
+        }
+    }
+
+    /// §4.4.2.2: a signal off a stopped loop that a comb driver of the loop
+    /// reads has changed since a settle last looked (`keep_late_gates`):
+    /// the stopped nets it reaches run their drivers again
+    /// (`redrive_reached_late_nets`), though the net of the loop that the
+    /// driver writes keeps its value (`a` of `a = f & ~w; w = g ? a : 0;`
+    /// once `g` falls while `w` is 0).
+    #[cold]
+    #[inline(never)]
+    pub(super) fn note_late_gates(&mut self) {
+        if self.late_dirty.is_empty() {
+            self.late_gates.clear();
+            return;
+        }
+        for (&g, v) in &mut self.late_gates {
+            if let Some(now) = self.signal_table.get(g)
+                && now != v
+            {
+                *v = now.clone();
+                self.late_noted.push(g);
             }
         }
     }
 
-    /// Notes whether stopped net `id` has an override now
-    /// (`note_late_overrides`).
-    fn note_late_override_of(&mut self, id: usize) {
-        if self.forced_signals.contains_key(&id) {
-            self.late_forced.insert(id);
-        } else {
-            self.late_forced.remove(&id);
+    /// Keep the signals off stopped loop `members` that its comb drivers
+    /// read, with their values now (`note_late_gates`).
+    fn keep_late_gates(&mut self, members: &[usize]) {
+        let on: HashSet<usize> = members.iter().copied().collect();
+        for &m in members {
+            for e in self.comb_writers_of(m) {
+                for &r in &self.comb_entries[e].cold.read_signal_ids {
+                    let r = r as usize;
+                    if !on.contains(&r)
+                        && let Some(v) = self.signal_table.get(r)
+                    {
+                        self.late_gates.insert(r, v.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    /// The loops that stop see the overrides there are now
+    /// (`note_late_overrides`), once those set or lifted since a settle last
+    /// looked have been noted.
+    fn keep_late_forced(&mut self) {
+        if self.override_stmts != self.late_overrides_seen {
+            self.note_late_overrides();
+        }
+        if self.late_dirty.is_empty() {
+            self.late_forced = self.forced_signals.keys().copied().collect();
         }
     }
 
@@ -6605,9 +6651,18 @@ impl Simulator {
         if saturated {
             self.late_rounds = 0;
             self.late_seen.clear();
-            let (cycle_of, _) = self.comb_cycles_through(&nets);
+            let (cycle_of, cycles) = self.comb_cycles_through(&nets);
             if nets.iter().any(|id| cycle_of.contains_key(id)) {
                 nets.retain(|id| cycle_of.contains_key(id));
+            }
+            let mut stopped: Vec<usize> = nets
+                .iter()
+                .filter_map(|n| cycle_of.get(n).copied())
+                .collect();
+            stopped.sort_unstable();
+            stopped.dedup();
+            for c in stopped {
+                self.keep_late_gates(&cycles[c]);
             }
             warn = nets.iter().any(|n| !self.late_warned.contains(n));
             self.late_warned.extend(nets.iter().copied());
@@ -6671,6 +6726,7 @@ impl Simulator {
                     changing.contains(n) && !(flight && self.delayed_updates.count_of(*n) > 0)
                 };
                 stop.extend(cycles[c].iter().copied().filter(held));
+                self.keep_late_gates(&cycles[c]);
                 first |= new && cycles[c].iter().any(|n| !self.late_warned.contains(n));
                 self.late_warned.extend(cycles[c].iter().copied());
                 self.late_loop.extend(cycles[c].iter().copied());
@@ -6695,10 +6751,12 @@ impl Simulator {
                 .collect();
             self.note_settle_limit(limit, &named, LATE_CHURN_TAIL);
         }
+        if !nets.is_empty() {
+            self.keep_late_forced();
+        }
         for &id in &nets {
             self.late_frozen.insert(id);
             self.late_dirty.insert(id);
-            self.note_late_override_of(id);
         }
         self.late_stale.extend(nets);
     }
@@ -6730,13 +6788,15 @@ impl Simulator {
     /// catch-up ran out, or that the catch-up stopped though something that
     /// may have ended it ran since it began (`late_mark`), catches up again,
     /// up to `LATE_CATCH_UPS` times a slot for each loop, the loops of one
-    /// catch-up together. A force or release of a net of a stopped loop runs
-    /// it again in any slot (`note_late_overrides`).
+    /// catch-up together. A force or release on a net that reaches a stopped
+    /// loop runs it again in any slot (`note_late_overrides`).
     /// Until then, a `#0` continuation or a nonblocking assignment may see a
     /// stopped loop's values, as it sees a loop's values at the settle limit.
     /// The nets a saturated slot stopped that are on no cycle of comb
     /// drivers, a loop through a process, catch up once a slot, under the
-    /// settle limit, and go on in the next. Returns whether nets ran.
+    /// settle limit, and go on in the next, unless such an override reached
+    /// them: then they catch up again, `LATE_CATCH_UPS` times at most once
+    /// the slot has saturated. Returns whether nets ran.
     pub(super) fn catch_up_stopped_late_nets(&mut self) -> bool {
         // No late update is left: the last catch-up is over.
         self.late_catch = None;
@@ -6755,6 +6815,7 @@ impl Simulator {
                 self.late_stale.extend(quiet);
             }
         }
+        let overridden = std::mem::take(&mut self.late_overridden);
         if self.late_stale.is_empty() {
             return false;
         }
@@ -6772,7 +6833,14 @@ impl Simulator {
         if done == 0 {
             run.extend(other);
         } else {
-            self.late_stale = other;
+            let (now, wait): (Vec<usize>, Vec<usize>) = other
+                .into_iter()
+                .partition(|n| overridden.contains(n) && self.late_may_catch_up(n));
+            for &n in &now {
+                *self.late_caught_nets.entry(n).or_default() += 1;
+            }
+            run.extend(now);
+            self.late_stale = wait;
         }
         if run.is_empty() {
             return false;
@@ -6853,12 +6921,13 @@ impl Simulator {
             return;
         }
         self.keep_late_feeders(feeders);
+        self.keep_late_gates(&members);
+        self.keep_late_forced();
         for &id in &members {
             if self.delayed_updates.count_of(id) > 0 {
                 self.late_frozen.insert(id);
             }
             self.late_dirty.insert(id);
-            self.note_late_override_of(id);
         }
         let mut quiet = self.late_quiet.take().map_or_else(Vec::new, |(_, q)| q);
         quiet.extend(members.iter().copied());

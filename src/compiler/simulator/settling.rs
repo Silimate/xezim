@@ -165,6 +165,9 @@ impl Simulator {
         if self.override_stmts != self.late_overrides_seen && !self.settling {
             self.note_late_overrides();
         }
+        if !self.late_gates.is_empty() && !self.settling {
+            self.note_late_gates();
+        }
         if !self.late_noted.is_empty() && !self.settling {
             self.redrive_reached_late_nets();
         }

@@ -142,6 +142,9 @@ impl Simulator {
         }
         let target = self.force_target(lvalue);
         let vpi_target = target.as_ref().map(|(_, id)| *id);
+        if let Some((_, Some(id))) = &target {
+            self.note_late_override_hit(*id);
+        }
 
         if is_force {
             if let Some((_, Some(id))) = &target {
@@ -2260,6 +2263,9 @@ impl Simulator {
                     }
                     let target = self.force_target(lvalue);
                     let vpi_target = target.as_ref().map(|(_, id)| *id);
+                    if let Some((_, Some(id))) = &target {
+                        self.note_late_override_hit(*id);
+                    }
 
                     if is_force {
                         // Force wins over any existing procedural assign:

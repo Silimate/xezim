@@ -1270,6 +1270,7 @@ impl Simulator {
             if let HdlObj::Slot(id) = t.obj {
                 vpi_value::lift_net_force(self, id);
                 self.force_active_ids.insert(id);
+                self.note_late_override_hit(id);
             }
             self.forced_names.remove(&t.key);
             self.remove_active_force_expr(&t.key);

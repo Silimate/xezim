@@ -45,8 +45,9 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   through a process (an event or `wait` control, a `#0` wait, a
   nonblocking assignment or trigger) runs as it does with no delay, up to
   100 times the settle limit of rounds in a time slot, and a change that
-  reaches a stopped loop's nets runs their own zero-delay drivers again,
-  after a restore from a checkpoint too (§4.4.2.2). An update in flight
+  reaches a stopped loop's nets, or a signal that one of its drivers reads
+  (the enable of a ring through a plain net), runs their own zero-delay
+  drivers again, after a restore from a checkpoint too (§4.4.2.2). An update in flight
   when a loop stops still commits, and so does a change from outside the
   loop that reaches it then; a change from inside a stopped loop does not
   start it again, and one that a process the loop wakes makes to a vector
@@ -59,11 +60,11 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   warning. A `#0` continuation or a nonblocking assignment may still see a
   stopped loop's values before that, and a loop that the Observed or
   Reactive region starts again catches up again. A force or release that
-  sets or lifts the override on a net of a stopped loop (through VPI or
-  `uvm_hdl_force` too) catches it up again in any slot, with a new count,
-  though no value changed, and a new operand of the expression forced on
-  one runs it again; one on another net, or a release while nothing is
-  forced, leaves it stopped. A chain through the bits of one vector counts
+  sets, replaces or lifts the override on a net that reaches a stopped
+  loop (through VPI or `uvm_hdl_force` too) catches it up again in any
+  slot, with a new count, though no value changed, and a new operand of
+  the expression forced on one of its nets runs it again; one on another
+  net, or a release while nothing is forced, leaves it stopped. A chain through the bits of one vector counts
   as a loop, so one that carries a net changing `--settle-limit` times can
   stop with the warning.
 * A delayed continuous assignment to a 2-state target, element or member

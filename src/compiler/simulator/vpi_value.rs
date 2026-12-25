@@ -867,6 +867,7 @@ pub unsafe extern "C" fn vpi_put_value(
             return std::ptr::null_mut();
         }
         sim.override_stmts += 1;
+        sim.note_late_override_hit(sig_id);
         // §10.6.2: a force of a select holds those bits only: the value to
         // publish is the signal's, with those bits forced.
         let part = match target.slice {

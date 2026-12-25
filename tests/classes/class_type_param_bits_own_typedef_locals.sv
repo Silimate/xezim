@@ -109,7 +109,7 @@ module sub #(parameter int P = 4);
   local_c six = new;
   local_c #(9) nine = new;
   initial begin
-    #100 six.in_function();
+    #50 six.in_function();
     six.in_task();
     local_c#(6)::in_static_function();
     nine.in_function();

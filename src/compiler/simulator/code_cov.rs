@@ -3649,6 +3649,7 @@ fn merge_items(items: &mut Vec<ItemRow>) {
     *items = merged;
 }
 
+/// Append `items` to `out` as JSON objects separated by commas.
 fn items_json(items: &[ItemRow], out: &mut String) {
     for (i, it) in items.iter().enumerate() {
         out.push_str(&format!(

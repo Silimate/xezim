@@ -153,8 +153,13 @@ mod sdf_annotate_scaling;
 #[path = "gates/sdf_nothing_annotated.rs"]
 mod sdf_nothing_annotated;
 
+#[path = "gates/sdf_output_reg.rs"]
+mod sdf_output_reg;
+
 #[path = "gates/sdf_port_device_netdelay.rs"]
 mod sdf_port_device_netdelay;
+#[path = "gates/sdf_timing_check_instances.rs"]
+mod sdf_timing_check_instances;
 #[path = "gates/path_delay_output_reg.rs"]
 mod path_delay_output_reg;
 #[path = "gates/resistive_mos_strength.rs"]

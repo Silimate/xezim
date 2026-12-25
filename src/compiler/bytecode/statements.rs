@@ -1215,16 +1215,160 @@ impl<'a> BytecodeCompiler<'a> {
                 self.emit_fallback(stmt)
             }
             StatementKind::If {
+                unique_priority,
                 condition,
                 then_stmt,
                 else_stmt,
                 ..
             } => {
-                // §12.6 `if (e matches p)` binds the pattern's `.name`s for the
-                // then-branch. That needs the AST interpreter — compiling it to
-                // a conditional jump would evaluate the match but drop the
-                // bindings, so the branch ran with `n` unset.
-                if matches!(condition.kind, ExprKind::Matches { .. }) {
+                // §12.4.2: a qualified chain compiles its violation checks
+                // (overlap, or no true condition and no `else`) with it.
+                let qual = unique_priority.as_ref().map(|up| match up {
+                    crate::ast::stmt::UniquePriority::Unique => QualKind::Unique,
+                    crate::ast::stmt::UniquePriority::Unique0 => QualKind::Unique0,
+                    crate::ast::stmt::UniquePriority::Priority => QualKind::Priority,
+                });
+                if let Some(q) = qual {
+                    // Flatten the if-else-if chain so the qualifier applies to
+                    // the whole chain (§12.4.2).
+                    let mut arms: Vec<(&Expression, &Statement)> = Vec::new();
+                    let mut cur_cond: &Expression = condition;
+                    let mut cur_then: &Statement = then_stmt;
+                    let mut cur_else = else_stmt.as_deref();
+                    let final_else: Option<&Statement>;
+                    loop {
+                        if super::super::simulator::Simulator::cond_uses_pattern_match(cur_cond) {
+                            return false;
+                        }
+                        arms.push((cur_cond, cur_then));
+                        match cur_else {
+                            Some(Statement {
+                                kind:
+                                    StatementKind::If {
+                                        condition: ic,
+                                        then_stmt: it,
+                                        else_stmt: ie,
+                                        ..
+                                    },
+                                ..
+                            }) => {
+                                cur_cond = ic;
+                                cur_then = it;
+                                cur_else = ie.as_deref();
+                            }
+                            other => {
+                                final_else = other;
+                                break;
+                            }
+                        }
+                    }
+                    let start = self.insns.len();
+                    let start_reg = self.next_reg;
+                    if matches!(q, QualKind::Unique | QualKind::Unique0) && arms.len() > 1 {
+                        let mut cond_regs = Vec::with_capacity(arms.len());
+                        for (c, _) in &arms {
+                            let Some(r) = self.compile_expr(c, 0) else {
+                                self.truncate_insns(start);
+                                self.next_reg = start_reg;
+                                return false;
+                            };
+                            cond_regs.push(r);
+                        }
+                        self.emit(Insn::QualCheck(Box::new(QualCheckData {
+                            regs: cond_regs.clone(),
+                            has_default: final_else.is_some(),
+                            is_case: false,
+                            qual: q,
+                            span: stmt.span,
+                        })));
+                        let mut end_jumps = Vec::with_capacity(arms.len());
+                        let arm_reg_start = self.next_reg;
+                        let mut peak_reg = arm_reg_start;
+                        for (r, (_, ts)) in cond_regs.into_iter().zip(&arms) {
+                            let bidx = self.insns.len();
+                            self.emit(Insn::BranchIfFalse(r, 0));
+                            if !self.compile_stmt(ts) {
+                                self.truncate_insns(start);
+                                self.next_reg = start_reg;
+                                return false;
+                            }
+                            end_jumps.push(self.insns.len());
+                            self.emit(Insn::Jump(0));
+                            let next = self.insns.len() as u32;
+                            self.insns[bidx] = Insn::BranchIfFalse(r, next);
+                            peak_reg = peak_reg.max(self.next_reg);
+                            self.next_reg = arm_reg_start;
+                        }
+                        if let Some(el) = final_else {
+                            if !self.compile_stmt(el) {
+                                self.truncate_insns(start);
+                                self.next_reg = start_reg;
+                                return false;
+                            }
+                            peak_reg = peak_reg.max(self.next_reg);
+                        }
+                        self.next_reg = peak_reg;
+                        let end = self.insns.len() as u32;
+                        for idx in end_jumps {
+                            self.insns[idx] = Insn::Jump(end);
+                        }
+                        return true;
+                    } else {
+                        // Priority-if (or 1-arm unique/unique0): overlap is
+                        // allowed or impossible; only no-match without a final
+                        // else can violate (for unique/priority).
+                        let mut end_jumps = Vec::with_capacity(arms.len());
+                        let arm_reg_start = self.next_reg;
+                        let mut peak_reg = arm_reg_start;
+                        for (c, ts) in &arms {
+                            let Some(r) = self.compile_expr(c, 0) else {
+                                self.truncate_insns(start);
+                                self.next_reg = start_reg;
+                                return false;
+                            };
+                            let bidx = self.insns.len();
+                            self.emit(Insn::BranchIfFalse(r, 0));
+                            if !self.compile_stmt(ts) {
+                                self.truncate_insns(start);
+                                self.next_reg = start_reg;
+                                return false;
+                            }
+                            end_jumps.push(self.insns.len());
+                            self.emit(Insn::Jump(0));
+                            let next = self.insns.len() as u32;
+                            self.insns[bidx] = Insn::BranchIfFalse(r, next);
+                            peak_reg = peak_reg.max(self.next_reg);
+                            self.next_reg = arm_reg_start;
+                        }
+                        if let Some(el) = final_else {
+                            if !self.compile_stmt(el) {
+                                self.truncate_insns(start);
+                                self.next_reg = start_reg;
+                                return false;
+                            }
+                            peak_reg = peak_reg.max(self.next_reg);
+                        } else if matches!(q, QualKind::Unique | QualKind::Priority) {
+                            self.emit(Insn::QualViolation(Box::new(QualViolationData {
+                                qual: q,
+                                is_case: false,
+                                overlap: false,
+                                span: stmt.span,
+                            })));
+                        }
+                        self.next_reg = peak_reg;
+                        let end = self.insns.len() as u32;
+                        for idx in end_jumps {
+                            self.insns[idx] = Insn::Jump(end);
+                        }
+                        return true;
+                    }
+                }
+                // §12.6 `if (e matches p)` / `if (... &&& ...)` binds the
+                // pattern's `.name`s for the then-branch. That needs the AST
+                // interpreter — compiling it to a conditional jump would
+                // evaluate the match but drop the bindings, so the branch ran
+                // with `n` unset.
+                if super::super::simulator::Simulator::cond_uses_pattern_match(condition) {
                     return false;
                 }
                 if let Some(cond_reg) = self.compile_expr(condition, 0) {
@@ -1253,8 +1397,22 @@ impl<'a> BytecodeCompiler<'a> {
                 }
             }
             StatementKind::Case {
-                kind, expr, items, ..
+                unique_priority,
+                kind,
+                expr,
+                items,
+                ..
             } => {
+                // §12.5.3: a qualified `case` compiles its violation checks
+                // with it; one with patterns runs interpreted.
+                if unique_priority.is_some() && items.iter().any(|i| i.pattern.is_some()) {
+                    return false;
+                }
+                let qual = unique_priority.as_ref().map(|up| match up {
+                    crate::ast::stmt::UniquePriority::Unique => QualKind::Unique,
+                    crate::ast::stmt::UniquePriority::Unique0 => QualKind::Unique0,
+                    crate::ast::stmt::UniquePriority::Priority => QualKind::Priority,
+                });
                 // §12.5.4: `case inside` matches each item with the `inside`
                 // operator: a range by `>=`/`<=`, a value by `==?` (the
                 // item's x/z bits are wildcards) and a real by `==`
@@ -1295,6 +1453,19 @@ impl<'a> BytecodeCompiler<'a> {
                     self.bail("Stmt_CaseInside");
                     return self.emit_fallback(stmt);
                 }
+                // §5.7.1, §12.5: a fill selector has the width of the widest item,
+                // which the chain cannot give it when their widths differ.
+                if !inside_kind && Self::case_fill(expr).is_some() {
+                    let mut widths = items
+                        .iter()
+                        .flat_map(|it| &it.patterns)
+                        .map(|p| self.lrm_self_width(p));
+                    let first = widths.next();
+                    if first == Some(0) || widths.any(|w| Some(w) != first) {
+                        self.bail("Stmt_Case_fill");
+                        return self.emit_fallback(stmt);
+                    }
+                }
                 // §12.5: the selector and the items are sized to the widest
                 // of them. An operation selector (`a8 + 8'd1`) narrower than
                 // an item is computed at that width, in the compare chain.
@@ -1327,6 +1498,16 @@ impl<'a> BytecodeCompiler<'a> {
                 };
                 let sel_w =
                     (op_selector && common_w > self.lrm_self_width(expr)).then_some(common_w);
+                // The widest item, where a fill label may be wider than the selector.
+                let fill_w = if !inside_kind
+                    && patterns.clone().any(|p| Self::case_fill(p).is_some())
+                {
+                    let own = self.lrm_self_width(expr);
+                    let widest = patterns.clone().map(|p| self.lrm_self_width(p)).max();
+                    widest.filter(|&w| w > own).unwrap_or(0)
+                } else {
+                    0
+                };
                 let case_unsigned = !inside_kind
                     && (self.expr_signedness(expr) == Some(false)
                         || patterns
@@ -1337,8 +1518,11 @@ impl<'a> BytecodeCompiler<'a> {
                 // table lookup replaces the whole compare chain. `===`
                 // semantics hold exactly: the patterns are fully defined, so
                 // a selector with any x/z bit matches none of them → default.
+                // The lookup reads 64 bits of the selector.
                 if sel_w.is_none() && matches!(kind, crate::ast::stmt::CaseKind::Case) {
                     if case_unsigned
+                        && self.expr_max_width(expr) <= 64
+                        && !matches!(qual, Some(QualKind::Unique | QualKind::Unique0))
                         && let Some((lhs, table, default, res_w)) = self.case_lut_shape(items)
                     {
                         if let Some(sel) = self.compile_expr(expr, 0) {
@@ -1355,7 +1539,7 @@ impl<'a> BytecodeCompiler<'a> {
                         }
                         // fall through to the generic chain on any failure
                     }
-                    if self.compile_case_jump(expr, items) {
+                    if self.compile_case_jump(expr, items, qual, stmt.span) {
                         return true;
                     }
                 }
@@ -1364,7 +1548,7 @@ impl<'a> BytecodeCompiler<'a> {
                         kind,
                         crate::ast::stmt::CaseKind::Casez | crate::ast::stmt::CaseKind::Casex
                     )
-                    && self.compile_case_mask_jump(kind, expr, items)
+                    && self.compile_case_mask_jump(kind, expr, items, qual, stmt.span)
                 {
                     return true;
                 }
@@ -1373,6 +1557,97 @@ impl<'a> BytecodeCompiler<'a> {
                 {
                     let mut end_jumps: Vec<usize> = Vec::new();
                     let mut default_item: Option<&Statement> = None;
+                    // silimate: §12.5.3: every item is compared before a body runs, so that `QualCheck`
+                    // can report an overlap. One body runs at most, so the bodies share registers.
+                    if matches!(qual, Some(QualKind::Unique | QualKind::Unique0)) {
+                        let mut item_regs: Vec<(usize, RegId)> = Vec::with_capacity(items.len());
+                        for (ii, item) in items.iter().enumerate() {
+                            if item.is_default {
+                                default_item = Some(&item.stmt);
+                                continue;
+                            }
+                            let mut item_reg: Option<RegId> = None;
+                            for pat in &item.patterns {
+                                let wild =
+                                    wild_sel_w.and_then(|w| self.case_inside_wildcard_item(pat, w));
+                                let cmp_reg = if let Some((mask, known)) = wild {
+                                    let mask_reg = self.alloc_reg();
+                                    self.emit(Insn::LoadConst(mask_reg, Box::new(mask)));
+                                    let masked = self.alloc_reg();
+                                    self.emit(Insn::BitAnd(masked, val_reg, mask_reg));
+                                    let known_reg = self.alloc_reg();
+                                    self.emit(Insn::LoadConst(known_reg, Box::new(known)));
+                                    let cmp_reg = self.alloc_reg();
+                                    self.emit(Insn::CaseEq(cmp_reg, masked, known_reg));
+                                    Some(cmp_reg)
+                                } else if let Some(pat_reg) =
+                                    self.compile_expr_typed(pat, common_w, case_unsigned)
+                                {
+                                    let cmp_reg = self.alloc_reg();
+                                    self.emit(match kind {
+                                        crate::ast::stmt::CaseKind::Casez => {
+                                            Insn::CasezEq(cmp_reg, val_reg, pat_reg)
+                                        }
+                                        crate::ast::stmt::CaseKind::Casex => {
+                                            Insn::CasexEq(cmp_reg, val_reg, pat_reg)
+                                        }
+                                        _ => Insn::CaseEq(cmp_reg, val_reg, pat_reg),
+                                    });
+                                    Some(self.compile_case_fill(pat, kind, val_reg, fill_w, cmp_reg))
+                                } else {
+                                    None
+                                };
+                                let Some(cmp_reg) = cmp_reg else {
+                                    return false;
+                                };
+                                item_reg = Some(match item_reg {
+                                    None => cmp_reg,
+                                    Some(prev) => {
+                                        let or_reg = self.alloc_reg();
+                                        self.emit(Insn::LogOr(or_reg, prev, cmp_reg));
+                                        or_reg
+                                    }
+                                });
+                            }
+                            if let Some(ireg) = item_reg {
+                                item_regs.push((ii, ireg));
+                            }
+                        }
+                        self.emit(Insn::QualCheck(Box::new(QualCheckData {
+                            regs: item_regs.iter().map(|&(_, r)| r).collect(),
+                            has_default: default_item.is_some(),
+                            is_case: true,
+                            qual: qual.unwrap(),
+                            span: stmt.span,
+                        })));
+                        let arm_reg_start = self.next_reg;
+                        let mut peak_reg = arm_reg_start;
+                        for (ii, ireg) in item_regs {
+                            let branch_idx = self.insns.len();
+                            self.emit(Insn::BranchIfFalse(ireg, 0));
+                            if !self.compile_stmt(&items[ii].stmt) {
+                                return false;
+                            }
+                            end_jumps.push(self.insns.len());
+                            self.emit(Insn::Jump(0));
+                            let next = self.insns.len() as u32;
+                            self.insns[branch_idx] = Insn::BranchIfFalse(ireg, next);
+                            peak_reg = peak_reg.max(self.next_reg);
+                            self.next_reg = arm_reg_start;
+                        }
+                        if let Some(def_stmt) = default_item {
+                            if !self.compile_stmt(def_stmt) {
+                                return false;
+                            }
+                            peak_reg = peak_reg.max(self.next_reg);
+                        }
+                        self.next_reg = peak_reg;
+                        let end = self.insns.len() as u32;
+                        for idx in end_jumps {
+                            self.insns[idx] = Insn::Jump(end);
+                        }
+                        return true;
+                    }
                     // Every pattern arm is mutually exclusive and jumps to the
                     // case end after its body. Reuse its temporary registers so
                     // a large constant map does not exhaust the register id
@@ -1414,7 +1689,7 @@ impl<'a> BytecodeCompiler<'a> {
                                     }
                                     _ => Insn::CaseEq(cmp_reg, val_reg, pat_reg),
                                 });
-                                Some(cmp_reg)
+                                Some(self.compile_case_fill(pat, kind, val_reg, fill_w, cmp_reg))
                             } else {
                                 None
                             };
@@ -1441,6 +1716,13 @@ impl<'a> BytecodeCompiler<'a> {
                             return false;
                         }
                         peak_reg = peak_reg.max(self.next_reg);
+                    } else if qual == Some(QualKind::Priority) {
+                        self.emit(Insn::QualViolation(Box::new(QualViolationData {
+                            qual: QualKind::Priority,
+                            is_case: true,
+                            overlap: false,
+                            span: stmt.span,
+                        })));
                     }
                     self.next_reg = peak_reg;
                     let end = self.insns.len() as u32;
@@ -2083,17 +2365,49 @@ impl<'a> BytecodeCompiler<'a> {
                         // vectorized collapses fire there, and an `@` on an
                         // array element in a compiled loop diverges
                         // (§9.4.2).
+                        //
+                        // A body that is simple but for constant part-select
+                        // stores into signals (§11.5.1) unrolls when it can:
+                        // the unroller keeps the selects constant and lets
+                        // one statement fall back. The register-backed loop
+                        // is for more trips than it takes.
+                        ForInit::VarDecl {
+                            name,
+                            init,
+                            data_type,
+                        } if !self.for_body_is_simple(body)
+                            && self.for_body_is_simple_with(body, false, true)
+                            && self
+                                .try_unroll_for(name, data_type, init, condition, step, body) =>
+                        {
+                            self.loop_break_patches.pop();
+                            self.loop_continue_patches.pop();
+                            self.for_loop_var_ids = saved_for_vars;
+                            self.local_var_regs = saved_locals;
+                            return true;
+                        }
                         ForInit::VarDecl {
                             data_type,
                             name,
                             init,
                         } if (self.for_body_is_simple(body)
+                            || (!self.method_mode
+                                && self.for_body_is_simple_with(body, false, true))
                             || (self.fold_const_i64(init).is_none()
-                                && self.for_body_is_simple_with(body, true))
+                                && self.for_body_is_simple_with(
+                                    body,
+                                    true,
+                                    !self.method_mode,
+                                ))
                             || (self.allow_waits
                                 && Self::stmt_is_blocking(body)
                                 && !Self::stmt_suspends_beyond_delay(body)))
-                            && !self.stmt_touches_reg_bank(body) =>
+                            && !self.stmt_touches_reg_bank(body)
+                            // §6.21: an enclosing unrolled loop's constant
+                            // of this name is read before the register, so
+                            // the condition would never change. That loop
+                            // then takes the register-backed path itself.
+                            && !self.local_const_vars.contains_key(&name.name) =>
                         {
                             // §12.7.1: `for (int i = ...)` — the loop var
                             // lives in a VM REGISTER (it has no signal).
@@ -2169,7 +2483,9 @@ impl<'a> BytecodeCompiler<'a> {
                             data_type,
                             name,
                             init,
-                        } if self.method_mode => {
+                        } if self.method_mode
+                            && !self.local_const_vars.contains_key(&name.name) =>
+                        {
                             // General loop-scoped declaration (METHOD bodies
                             // only): bind the induction variable to a plain
                             // register (no reg-bank fast path, no unrolling)
@@ -2321,10 +2637,11 @@ impl<'a> BytecodeCompiler<'a> {
                                 // module/block scope): load, ±1, store.
                                 // Previously bailed the whole loop to the AST
                                 // path ("For_step_other") — ~30µs per edge.
-                                if let Some(id) = self
-                                    .lookup_signal_id(h)
-                                    .filter(|_| self.for_body_is_simple(body))
-                                {
+                                // §8.10: a class property of a signal's name
+                                // is not that signal.
+                                if let Some(id) = self.expr_to_signal_id(operand).filter(|_| {
+                                    self.for_body_is_simple_with(body, false, !self.method_mode)
+                                }) {
                                     let w =
                                         self.signal_widths.get(id).copied().unwrap_or(32).max(1);
                                     let cur = self.alloc_reg();
@@ -3151,6 +3468,17 @@ impl<'a> BytecodeCompiler<'a> {
         }
         if h.root.is_none() && h.path.len() == 1 {
             let bare = h.path[0].name.name.as_str();
+            // #2250 / §12.7.3, §7.4, §7.5: a `foreach` over a formal declared
+            // through a typedef of an unpacked array, queue or dynamic array
+            // visits its elements at run time, like the control `int q[$]`.
+            // The formal's placeholder register is sized by the ELEMENT type,
+            // so walking its bits below would visit `elem_width` zeros (for a
+            // `typedef int qi_t[$]`, 32 zeros) instead of the actual elements.
+            if self.local_var_regs.contains_key(bare)
+                && self.is_typedef_inferred_collection_formal(bare)
+            {
+                return None;
+            }
             if let Some(ab) = self.local_var_array.get(bare) {
                 let lo = ab.lo;
                 let hi = ab.lo + ab.regs.len() as i64 - 1;
@@ -3285,6 +3613,29 @@ impl<'a> BytecodeCompiler<'a> {
         }
 
         (!dims.is_empty()).then_some(dims)
+    }
+
+    /// Is `name` a formal declared through a typedef that carries unpacked
+    /// collection dimensions (`typedef int qi_t[$]`, `typedef byte bq_t[]`)?
+    /// The compiled binding sizes such a formal's placeholder register by the
+    /// element type, so `fixed_foreach_dims` must NOT walk its bits as fixed
+    /// packed dims; a `foreach` over it falls back to the interpreter, the
+    /// same as over a formal declared with the unpacked dimension itself
+    /// (`int q[$]`). Mirrors the `unpacked_alias` test in the class-method
+    /// formal binder (class_methods.rs).
+    pub(super) fn is_typedef_inferred_collection_formal(&self, name: &str) -> bool {
+        let Some(ports) = self.method_formal_types else {
+            return false;
+        };
+        let Some(i) = ports.iter().position(|p| p.name.name == name) else {
+            return false;
+        };
+        let dt = &ports[i].data_type;
+        matches!(dt,
+            crate::ast::types::DataType::TypeReference { name: tn, .. }
+            if self
+                .typedef_entry(&self.typedef_coll_dims, tn, None)
+                .is_some_and(|(_, dims)| !dims.is_empty()))
     }
 
     /// Compile a `foreach (arr[i, j, ...])` over fixed-bounds dimensions into

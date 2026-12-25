@@ -49,7 +49,10 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   queue or array member is computed there at the width of the object's
   specialization. A local of a static method declared with a type parameter
   (`T r;`) keeps the bound type's width, sign and value set once the method
-  is compiled. A type named through another specialization (`C #(W)::t`,
+  is compiled, but not yet with the `T` of a base class in a class without
+  parameters (`class d extends b #(byte);`) or with that of an enclosing
+  class, and a 4-state one can still start at 0 instead of x (§6.8) in an
+  interpreted call. A type named through another specialization (`C #(W)::t`,
   `C #($bits(T))::t`) has the width of that one in casts, constraints, `%p`
   labels, locals, results, and static and collection members. The arguments of
   the classes around a nested class can be any constant expression, such as a

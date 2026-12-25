@@ -1096,6 +1096,64 @@ endmodule
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A ring that never ends by itself stops at the settle limit and catches
+/// up before the Observed region (§4.4.2.2). A force from the action of a
+/// deferred assertion (§16.4), from the action of a concurrent assertion
+/// (§16.14) or from a thread after a clocking event (§14.13), in the same
+/// slot, ends it (§10.6.2): on a net of the ring, or through the operand of
+/// a forced expression. The ring settles before time moves on, at the
+/// settle limits that leave it stopped in a state the force alone does not
+/// change.
+#[test]
+fn a_force_from_a_later_region_ends_a_stopped_ring() {
+    let enders = [
+        "task kl(); ACT endtask\n  always_comb begin\n    a: assert #0 (!e) else kl();\n  end",
+        "initial #1 ck = 1;\n  assert property (@(posedge ck) e) else begin ACT end",
+        "clocking cb @(posedge ck); input e; endclocking\n  initial #1 ck = 1;\n  initial begin @(cb); ACT end",
+    ];
+    let kinds = [
+        ("force r0 = 0;", "", "T 00000"),
+        ("kk = 0;", "initial force r2 = r1 & kk;\n  ", "T 11000"),
+    ];
+    let dir = temp_dir("later_force");
+    for ender in enders {
+        for (act, pre, want) in kinds {
+            std::fs::write(
+                dir.join("t.sv"),
+                format!(
+                    r#"
+`timescale 1ns/1ns
+module top;
+  logic e = 0, kk = 1, ck = 0;
+  wire r0, r1, r2, r3, r4;
+  wire [4:0] ro = {{r0, r1, r2, r3, r4}};
+  assign #(0, 0) r0 = e & ~r4;
+  assign #(0, 0) r1 = r0;
+  assign #(0, 0) r2 = r1;
+  assign #(0, 0) r3 = r2;
+  assign #(0, 0) r4 = r3;
+  {pre}{}
+  initial begin
+    #1 e = 1;
+    #1 $display("T %b", ro);
+    $finish;
+  end
+endmodule
+"#,
+                    ender.replace("ACT", act)
+                ),
+            )
+            .expect("write source");
+            for limit in (5u64..20).step_by(2) {
+                let arg = limit.to_string();
+                let (out, _) = run_in(&dir, "later_force", &["--settle-limit", &arg]);
+                assert_eq!(t_lines(&out), [want], "{limit} {act} {ender}: {out}");
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A loop that never ends stops at the settle limit although it causes
 /// writes each time round that do not reach what it reads: a process it
 /// wakes writing a variable nothing reads, a cell of another large array,

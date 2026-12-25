@@ -30,9 +30,6 @@ const UNREAD: &str = "$unread";
 /// What stands after the name of a function that elaboration doesn't evaluate.
 const CALL: &str = "()";
 
-/// The same for a type that elaboration has otherwise when a class is given it.
-const GIVEN: &str = "=";
-
 /// The scope of the compilation unit.
 const UNIT: &str = "$unit";
 
@@ -90,30 +87,6 @@ impl Unread {
         e: &Expression,
     ) -> bool {
         self.finds(scopes, e, &|name| self.names.get(&format!("{name}{CALL}")))
-    }
-
-    /// Whether elaboration has every name as its source says.
-    pub(crate) fn is_empty(&self) -> bool {
-        self.names.is_empty()
-    }
-
-    /// Whether elaboration has another type for a type `name`.
-    pub(crate) fn is_type(&self, name: &str) -> bool {
-        let is_unread = |key: &str, scope: Option<&str>| {
-            let scopes = self.names.get(key);
-            scopes.is_some_and(|scopes| scope.and_then(|scope| scopes.get(scope)) != Some(&true))
-        };
-        let (scope, name) = match Name::of_text(name) {
-            Name::Scoped(scope, name) => (Some(scope), name),
-            _ => (None, name),
-        };
-        !self.names.is_empty()
-            && (is_unread(name, scope) || is_unread(&format!("{name}{GIVEN}"), scope))
-    }
-
-    /// The same for the one that `scope` declares.
-    pub(crate) fn is_type_of(&self, scope: &str, name: &str) -> bool {
-        self.names.get(name).and_then(|scopes| scopes.get(scope)) == Some(&false)
     }
 
     fn finds<'s, 'n>(
@@ -939,7 +912,6 @@ impl<'a> Declarations<'a> {
             let end = match what {
                 As::Itself => "",
                 As::Call => CALL,
-                As::Argument => GIVEN,
                 _ => continue,
             };
             if graph.nodes[of_name.any].is_read {

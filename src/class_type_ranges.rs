@@ -144,7 +144,7 @@ pub fn record_class_type_ranges<'a>(
 
 /// The name that the parsed class of `cd` has: a class of a module instance
 /// has the path of the instance before it.
-pub(crate) fn declared_name(cd: &ElaboratedClass) -> &str {
+fn declared_name(cd: &ElaboratedClass) -> &str {
     cd.name.rsplit('.').next().unwrap_or(&cd.name)
 }
 

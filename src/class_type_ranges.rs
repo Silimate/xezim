@@ -43,7 +43,7 @@ struct Source<'a> {
     arrays: HashSet<(&'a str, &'a str)>,
     /// §26.6: the exports of each package.
     exports: HashMap<&'a str, Vec<&'a ImportItem>>,
-    offset: OffsetConstants,
+    selects: SelectRanges,
 }
 
 /// Put the packed ranges that `$bits` of a type of the class sizes back into
@@ -105,7 +105,7 @@ pub fn record_class_type_ranges<'a>(
                 .insert(&p.name.name, exports.flatten().collect());
         }
     }
-    source.offset = OffsetConstants::new(elab);
+    source.selects = SelectRanges::new(elab);
     let sized: HashSet<&str> = source.ranges.keys().map(|(class, _)| *class).collect();
     let classes = elab.classes.iter();
     let classes = classes.filter(|(_, cd)| sized.contains(declared_name(cd)));
@@ -138,7 +138,10 @@ fn restore_ranges(elab: &mut ElaboratedModule, key: &str, source: &Source<'_>) -
                 true => selects_number(left) || selects_number(right),
                 false => reads_type(*bounds, &|name| names.contains(name)),
             }
-            && !(bounds.iter()).any(|bound| source.offset.selected_in(bound, is_arg))
+            && bounds.iter().all(|bound| match is_arg {
+                true => source.selects.are_known(bound),
+                false => !source.selects.have_offset(bound),
+            })
             && let [Some(l), Some(r)] =
                 bounds.map(|bound| in_scope(elab, source, &chain, *in_block, bound))
         {
@@ -975,111 +978,183 @@ fn reads_part(e: &Expression) -> bool {
     found
 }
 
-/// §7.4.1, §11.5.1: the constants whose bits a bound can't select from their
-/// values, which it would count from 0.
+/// §7.4.1, §11.5.1: the ranges that a bound selects from the value of a constant
+/// or class parameter, whose bits it counts from 0.
 #[derive(Default)]
-pub(crate) struct OffsetConstants {
-    /// The names of those, and of the class parameters, that have other packed
-    /// ranges than one that ends at 0, or a member that does.
-    names: HashSet<String>,
+pub(crate) struct SelectRanges {
+    /// Whether the bits of each, by its name without the scope, or of a member of
+    /// it, start at another number: None when that isn't known, or not the same in
+    /// all scopes.
+    offsets: HashMap<String, Option<bool>>,
     /// The dimensions of each constant array. The design doesn't have the type of
     /// an element.
     arrays: HashMap<String, usize>,
 }
 
-impl OffsetConstants {
+impl SelectRanges {
     pub(crate) fn new(elab: &ElaboratedModule) -> Self {
-        // Typedefs of one name in several scopes can differ.
-        let mut types: HashSet<&str> = HashSet::default();
-        loop {
-            let found = types.len();
-            for (name, dt) in &elab.typedef_types {
-                if !types.contains(leaf(name)) && has_offset(elab, &types, dt) {
-                    types.insert(leaf(name));
-                }
+        let mut types: HashMap<&str, Option<bool>> = HashMap::default();
+        // A typedef can name others.
+        for _ in 0..64 {
+            let mut next = HashMap::default();
+            let design = elab.typedef_types.iter();
+            for (name, dt) in design.map(|(key, dt)| (leaf(key), dt)) {
+                merge(&mut next, name, has_offset(&types, dt));
             }
-            if types.len() == found {
+            for cd in elab.classes.values() {
+                for (name, dt) in &cd.typedef_targets {
+                    merge(&mut next, name, has_offset(&types, dt));
+                }
+                let params = cd.type_param_names.iter();
+                params.for_each(|name| merge(&mut next, name, None));
+            }
+            let is_last = next == types;
+            types = next;
+            if is_last {
                 break;
             }
         }
-        let design = elab.param_decl_types.iter();
-        let design = design.map(|(key, dt)| (leaf(key), dt));
-        let of_classes = elab.classes.values().flat_map(|cd| {
+        let mut offsets = HashMap::default();
+        for (key, dt) in &elab.param_decl_types {
+            merge(&mut offsets, leaf(key), has_offset(&types, dt));
+        }
+        for cd in elab.classes.values() {
             let params = cd.param_order.iter();
-            params.filter_map(|p| Some((p.as_str(), cd.property_types.get(p)?)))
-        });
-        let offset = design.chain(of_classes);
-        let offset = offset.filter(|(_, dt)| has_offset(elab, &types, dt));
+            let params = params.filter_map(|p| Some((p, cd.property_types.get(p)?)));
+            for (name, dt) in params.chain(&cd.param_types) {
+                merge(&mut offsets, name, has_offset(&types, dt));
+            }
+        }
+        let keys = || elab.parameters.keys();
+        let scoped: HashSet<&str> = keys()
+            .filter(|k| k.contains("::"))
+            .map(|k| leaf(k))
+            .collect();
+        for key in keys() {
+            let of = key.rsplit_once('.').map(|(of, _)| of);
+            let is_part = key.ends_with(']')
+                || of.is_some_and(|of| of.ends_with(']') || elab.parameters.contains_key(of));
+            // An imported constant is here again without its package.
+            let is_copy = leaf(key) == key && scoped.contains(key.as_str());
+            if !is_part
+                && !is_copy
+                && !elab.param_decl_types.contains_key(key)
+                && !elab.unpacked_decl_dims.contains_key(key)
+            {
+                merge(&mut offsets, leaf(key), None);
+            }
+        }
         let mut arrays = HashMap::default();
         for (key, dims) in &elab.unpacked_decl_dims {
             let count: &mut usize = arrays.entry(leaf(key).to_string()).or_insert(dims.len());
             *count = dims.len().min(*count);
         }
+        let offsets = offsets.into_iter();
         Self {
-            names: offset.map(|(name, _)| name.to_string()).collect(),
+            offsets: offsets.map(|(name, is)| (name.to_string(), is)).collect(),
             arrays,
         }
     }
 
-    /// Whether `e` has a select from the bits of one of these. `or_open`: also from
-    /// something whose range isn't known.
-    pub(crate) fn selected_in(&self, e: &Expression, or_open: bool) -> bool {
-        let mut found = false;
+    /// Whether `e` selects only bits that count from 0, and elements.
+    pub(crate) fn are_known(&self, e: &Expression) -> bool {
+        self.all_selects(e, &|is_offset| is_offset == Some(false))
+    }
+
+    /// Whether `e` selects bits that don't count from 0.
+    pub(crate) fn have_offset(&self, e: &Expression) -> bool {
+        !self.all_selects(e, &|is_offset| is_offset != Some(true))
+    }
+
+    fn all_selects(&self, e: &Expression, is_good: &dyn Fn(Option<bool>) -> bool) -> bool {
+        let mut is_all = true;
         for_each_sub_expr(e, &mut |e| {
-            found |= match &e.kind {
-                ExprKind::Ident(h) => h.path.iter().any(|s| match s.selects.len() {
-                    0 => false,
-                    count => self.is_offset(&s.name.name, count - 1, or_open),
+            is_all &= match &e.kind {
+                ExprKind::Ident(h) => h.path.iter().enumerate().all(|(at, part)| {
+                    let count = part.selects.len();
+                    let name = h.path[0].name.name.as_str();
+                    count == 0 || is_good(self.is_offset(name, at > 0, count - 1, true))
                 }),
-                ExprKind::Index { expr, .. } => self.is_base(expr, true, or_open),
-                ExprKind::RangeSelect(d) => self.is_base(&d.expr, false, or_open),
-                _ => false,
+                ExprKind::Index { expr, .. } => is_good(self.is_base_offset(expr, true)),
+                ExprKind::RangeSelect(d) => is_good(self.is_base_offset(&d.expr, false)),
+                _ => true,
             };
         });
-        found
+        is_all
     }
 
-    /// `selected_in` for a select of an element or bit, or of a range, from `base`.
-    fn is_base(&self, base: &Expression, is_index: bool, or_open: bool) -> bool {
+    /// `is_offset` for what a select of an index, or of a range, is from.
+    fn is_base_offset(&self, base: &Expression, is_index: bool) -> Option<bool> {
+        let base = type_operand(base);
         // See `selects_number` and `put_vector`.
-        if let ExprKind::Number(_) = &type_operand(base).kind {
-            return false;
+        if let ExprKind::Number(_) = &base.kind {
+            return Some(false);
         }
-        written_name(base).map_or(or_open, |name| {
-            let mut names = name.split(['.', ':']);
-            let of_element = names.next_back().is_some_and(|last| {
-                let (last, indices) = last.split_once('[').unwrap_or((last, ""));
-                let depth = indices.matches(']').count();
-                self.is_offset(last, depth, or_open) || or_open && depth > 0 && !is_index
-            });
-            of_element || names.any(|n| or_open && n.contains('[') || self.names.contains(n))
-        })
+        let name = written_name(base)?;
+        let name = name.rsplit("::").next()?;
+        let (constant, member) = name.split_once('.').unwrap_or((name, ""));
+        let (constant, indices) = constant.split_once('[').unwrap_or((constant, ""));
+        let depth = indices.matches(']').count();
+        self.is_offset(constant, !member.is_empty(), depth, is_index)
     }
 
-    /// Whether another index after `depth` ones of `name` doesn't count from 0.
-    fn is_offset(&self, name: &str, depth: usize, or_open: bool) -> bool {
-        let is_open = || self.arrays.get(name).is_none_or(|n| depth >= *n);
-        self.names.contains(name) || or_open && depth > 0 && is_open()
+    /// Whether what a select reads after `depth` indices of the constant `name`,
+    /// or in a member of it, counts from another number than 0.
+    fn is_offset(&self, name: &str, in_member: bool, depth: usize, is_index: bool) -> Option<bool> {
+        let of_name = self.offsets.get(name).copied();
+        match self.arrays.get(name) {
+            Some(count) => {
+                let is_element = !in_member && is_index && depth < *count;
+                (is_element && matches!(of_name, None | Some(Some(false)))).then_some(false)
+            }
+            None if depth > 0 => of_name.flatten().filter(|is_offset| *is_offset),
+            None => of_name.flatten(),
+        }
     }
 }
 
-/// Whether the bits of `dt` or of a member of it don't count from 0, as those of
-/// the typedefs `types` don't.
-fn has_offset(elab: &ElaboratedModule, types: &HashSet<&str>, dt: &DataType) -> bool {
+/// Add what one declaration of `name` tells to `found`.
+fn merge<'a>(found: &mut HashMap<&'a str, Option<bool>>, name: &'a str, is_offset: Option<bool>) {
+    let of_name = found.entry(name).or_insert(is_offset);
+    if *of_name != is_offset {
+        *of_name = None;
+    }
+}
+
+/// Whether the bits of `dt` or of a member of it count from another number than 0,
+/// with what `types` has for the typedefs. None when that isn't known.
+fn has_offset(types: &HashMap<&str, Option<bool>>, dt: &DataType) -> Option<bool> {
     match dt {
-        DataType::IntegerVector { .. } | DataType::Implicit { .. } => {
-            let query = type_query_dims_of(dt, Some(&elab.parameters), None, None);
-            !matches!(query.dims[..], [] | [(_, 0)])
+        // It has the type of its value.
+        DataType::Implicit { dimensions, .. } if dimensions.is_empty() => None,
+        DataType::IntegerVector { dimensions, .. } | DataType::Implicit { dimensions, .. } => {
+            match &dimensions[..] {
+                [] => Some(false),
+                [PackedDimension::Range { right, .. }] => {
+                    const_eval_i64_with_params(right, None).map(|right| right != 0)
+                }
+                [_] => None,
+                _ => Some(true),
+            }
         }
+        DataType::Enum(et) if !et.dimensions.is_empty() => Some(true),
+        DataType::Enum(et) => match &et.base_type {
+            Some(base) => has_offset(types, base),
+            None => Some(false),
+        },
+        DataType::Struct(su) if !su.dimensions.is_empty() => Some(true),
         DataType::Struct(su) => {
-            let mut members = su.members.iter();
-            !su.dimensions.is_empty() || members.any(|m| has_offset(elab, types, &m.data_type))
+            let mut members = su.members.iter().map(|m| has_offset(types, &m.data_type));
+            members.try_fold(false, |any, is_offset| Some(any | is_offset?))
         }
         DataType::TypeReference {
             name, dimensions, ..
-        } => !dimensions.is_empty() || types.contains(leaf(&name.name.name)),
-        DataType::IntegerAtom { .. } | DataType::Enum(_) => false,
-        _ => true,
+        } => match dimensions.is_empty() {
+            true => types.get(leaf(&name.name.name)).copied().flatten(),
+            false => Some(true),
+        },
+        DataType::IntegerAtom { .. } => Some(false),
+        _ => None,
     }
 }
 

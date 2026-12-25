@@ -16,8 +16,8 @@ use crate::ast::decl::{ClassMethodKind, ConstraintItem, ParamValue};
 use crate::ast::expr::SystemCallData;
 use crate::ast::types::{DataType, IntegerVectorType, PackedDimension, Signing, UnpackedDimension};
 use crate::class_type_ranges::{
-    OffsetConstants, instance_array_bits, integer, is_query, is_wide, put_text_order,
-    selects_number, text_of, value_of,
+    SelectRanges, instance_array_bits, integer, is_query, is_wide, put_text_order, selects_number,
+    text_of, value_of,
 };
 
 /// How the name of a hidden constant starts. No identifier of a source does.
@@ -1313,7 +1313,7 @@ impl Simulator {
             });
             found |= is_sized
                 && (selects_number(e)
-                    || self.selects_offset(e)
+                    || !self.selects_are_known(e)
                     || !self.class_bound_is_known(cname, e));
         });
         found
@@ -1876,7 +1876,7 @@ impl Simulator {
         }
         let outer = self.bound_depth.replace(self.in_function_depth);
         let value = value_of(e, &mut |e| {
-            if self.loses_argument(e, true) || self.selects_offset(e) {
+            if self.loses_argument(e, true) || !self.selects_are_known(e) {
                 return None;
             }
             if let (Some(class), Some(name)) = (&class, queried_type(e)) {
@@ -1915,11 +1915,10 @@ impl Simulator {
         })
     }
 
-    /// Whether the bound `e` selects bits that don't count from 0.
-    pub(super) fn selects_offset(&self, e: &Expression) -> bool {
-        let constants = || OffsetConstants::new(&self.module);
-        let constants = self.offset_constants.get_or_init(constants);
-        constants.selected_in(e, true)
+    /// Whether the bound `e` selects only bits that count from 0, and elements.
+    pub(super) fn selects_are_known(&self, e: &Expression) -> bool {
+        let ranges = || SelectRanges::new(&self.module);
+        self.select_ranges.get_or_init(ranges).are_known(e)
     }
 
     /// §8.13, §23.9: in the arguments `args` that class code gives the

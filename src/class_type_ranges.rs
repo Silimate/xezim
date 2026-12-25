@@ -93,7 +93,7 @@ pub fn record_class_type_ranges<'a>(
                     each_range(dt, &mut |left, right| {
                         if [left, right]
                             .into_iter()
-                            .any(|e| reads_part(e) || needs_source(e))
+                            .any(|e| needs_source(e) || reads_part(e) || reads_name(e, &|_| true))
                         {
                             record(left, right);
                         }
@@ -137,6 +137,8 @@ fn restore_ranges(elab: &mut ElaboratedModule, key: &str, source: &Source<'_>) -
     let cd = &elab.classes[key];
     let chain = classes_seen(elab, cd);
     let names = sized_names(&chain);
+    let has = |cd: &ElaboratedClass, name: &str| cd.param_types.contains_key(name);
+    let is_outside = |name: &str| !has(cd, name) && chain.iter().any(|cd| has(cd, name));
     let mut properties = cd.property_types.clone();
     let mut typedefs = cd.typedef_targets.clone();
     let mut property_args = cd.property_type_args.clone();
@@ -146,7 +148,12 @@ fn restore_ranges(elab: &mut ElaboratedModule, key: &str, source: &Source<'_>) -
         let is_value = |e: &Expression| matches!(e.kind, ExprKind::Number(_));
         if let Some(Some((bounds, in_block))) = source.ranges.get(&at)
             && match is_arg {
-                true => needs_source(left) || needs_source(right),
+                // §8.13, §8.23: elaboration knows only the constants of the class itself.
+                true => {
+                    needs_source(left)
+                        || needs_source(right)
+                        || (bounds.iter()).any(|bound| reads_name(bound, &is_outside))
+                }
                 false => reads_type(*bounds, &|name| names.contains(name)),
             }
             && bounds.iter().all(|bound| match is_arg {

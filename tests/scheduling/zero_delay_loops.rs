@@ -2543,6 +2543,65 @@ endmodule
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Ring `a`, `w` runs through an enable that is a bit of a cell of a static
+/// array of a class (§8.9), read through a variable or a constant index:
+/// once a write to the cell, from a statement or a static task, makes the
+/// enable fall in a later slot, the ring settles.
+#[test]
+fn a_ring_whose_enable_in_a_static_class_array_falls_settles() {
+    let kinds = [
+        (
+            "class C;\n    static logic [7:0] S [20];\n  endclass\n  int i = 7;",
+            "C::S[i][0]",
+            "C::S[7] = 0;",
+        ),
+        (
+            "class C;\n    static logic [7:0] S [20];\n  endclass",
+            "C::S[7][0]",
+            "C::S[7] = 0;",
+        ),
+        (
+            "class C;\n    static logic [7:0] S [20];\n    \
+             static task z();\n      S[7] = 0;\n    endtask\n  endclass\n  int i = 7;",
+            "C::S[i][0]",
+            "C::z();",
+        ),
+    ];
+    let dir = temp_dir("static_array_enable");
+    for (decl, enable, act) in kinds {
+        std::fs::write(
+            dir.join("t.sv"),
+            format!(
+                r#"
+`timescale 1ns/1ns
+module top;
+  logic f = 0, ck = 0;
+  {decl}
+  initial foreach (C::S[x]) C::S[x] = 1;
+  wire a, w;
+  assign #(0, 0) a = f & ~w;
+  assign w = {enable} ? a : 0;
+  always #5 ck = ~ck;
+  initial begin
+    #1 @(posedge ck) f = 1;
+    #8 {act}
+    #1 $display("T %b", a === 1 && w === 0);
+    $finish;
+  end
+endmodule
+"#
+            ),
+        )
+        .expect("write source");
+        for limit in 4..13 {
+            let arg = limit.to_string();
+            let (out, _) = run_in(&dir, "static_array_enable", &["--settle-limit", &arg]);
+            assert_eq!(t_lines(&out), ["T 1"], "{limit} {enable} {act}: {out}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A write that ends the oscillation after the slot's late rounds have
 /// passed 100 times the settle limit takes effect at once, though the
 /// loop's own writes no longer start it again. With no such write the loop

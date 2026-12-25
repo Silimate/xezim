@@ -2412,6 +2412,137 @@ endmodule
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Ring `a`, `w` runs through an enable that is a bit of a cell of a large
+/// array, which a comb driver writes: a continuous assignment to the cell,
+/// an `always_comb` that writes every cell of a 64 by 64 array, or the
+/// assignment of a whole array. It stops at the settle limit (§4.4.2.2),
+/// and once the driver makes the enable fall in a later slot, `a` follows
+/// `f & ~w` and the ring settles.
+#[test]
+fn a_ring_whose_enable_a_comb_driver_writes_in_a_large_array_settles() {
+    let kinds = [
+        (
+            "logic [7:0] g [200000];\n  logic h = 1;\n  int i = 77;\n  \
+             assign g[77] = {7'b0, h};",
+            "g[i][0]",
+            "h = 0;",
+        ),
+        (
+            "logic [7:0] g [64][64];\n  logic h = 1;\n  int i = 3, j = 9;\n  \
+             always_comb\n    for (int k = 0; k < 64; k++)\n      \
+             for (int m = 0; m < 64; m++) g[k][m] = {7'b0, h};",
+            "g[i][j][0]",
+            "h = 0;",
+        ),
+        (
+            "logic [7:0] g [200000];\n  logic [7:0] s [200000];\n  int i = 77;\n  \
+             initial foreach (s[x]) s[x] = 1;\n  assign g = s;",
+            "g[i][0]",
+            "s[77] = 0;",
+        ),
+    ];
+    let dir = temp_dir("comb_array_enable");
+    for (decl, enable, act) in kinds {
+        std::fs::write(
+            dir.join("t.sv"),
+            format!(
+                r#"
+`timescale 1ns/1ns
+module top;
+  logic f = 0, ck = 0;
+  {decl}
+  wire a, w;
+  assign #(0, 0) a = f & ~w;
+  assign w = {enable} ? a : 0;
+  always #5 ck = ~ck;
+  initial begin
+    #1 @(posedge ck) f = 1;
+    #8 {act}
+    #1 $display("T %b", a === 1 && w === 0);
+    $finish;
+  end
+endmodule
+"#
+            ),
+        )
+        .expect("write source");
+        for limit in 4..13 {
+            let arg = limit.to_string();
+            let (out, _) = run_in(&dir, "comb_array_enable", &["--settle-limit", &arg]);
+            assert_eq!(t_lines(&out), ["T 1"], "{limit} {decl}: {out}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Ring `a`, `w` runs through an enable that is a bit of an element of a
+/// queue, a dynamic array or an associative array (§7.5, §7.8, §7.10),
+/// read through a variable index: once a write to the element makes the
+/// enable fall in a later slot, the ring settles, in a run restored from a
+/// checkpoint saved while it was stopped too.
+#[test]
+fn a_ring_whose_enable_in_a_queue_or_dynamic_array_falls_settles() {
+    let kinds = [
+        (
+            "logic [7:0] g [$];\n  int i = 7;\n  \
+             initial for (int x = 0; x < 20; x++) g.push_back(1);",
+            "g[7] = 0;",
+        ),
+        (
+            "logic [7:0] g [];\n  int i = 7;\n  \
+             initial begin\n    g = new[2000];\n    foreach (g[x]) g[x] = 1;\n  end",
+            "g[7] = 0;",
+        ),
+        (
+            "logic [7:0] g [int];\n  int i = 7;\n  \
+             initial for (int x = 0; x < 20; x++) g[x] = 1;",
+            "g[7] = 0;",
+        ),
+    ];
+    let dir = temp_dir("queue_enable");
+    for (decl, act) in kinds {
+        std::fs::write(
+            dir.join("t.sv"),
+            format!(
+                r#"
+`timescale 1ns/1ns
+module top;
+  logic f = 0, ck = 0;
+  {decl}
+  wire a, w;
+  assign #(0, 0) a = f & ~w;
+  assign w = g[i][0] ? a : 0;
+  always #5 ck = ~ck;
+  initial begin
+    #1 @(posedge ck) f = 1;
+    #8 {act}
+    #1 $display("T %b", a === 1 && w === 0);
+    $finish;
+  end
+endmodule
+"#
+            ),
+        )
+        .expect("write source");
+        for limit in 4..13 {
+            let arg = limit.to_string();
+            let (out, _) = run_in(
+                &dir,
+                "save",
+                &["--settle-limit", &arg, "--save-at", "8ns,ck"],
+            );
+            assert_eq!(t_lines(&out), ["T 1"], "{limit} {decl}: {out}");
+            let (out, _) = run_in(
+                &dir,
+                "restore",
+                &["--settle-limit", &arg, "--restore", "ck"],
+            );
+            assert_eq!(t_lines(&out), ["T 1"], "restored {limit} {decl}: {out}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A write that ends the oscillation after the slot's late rounds have
 /// passed 100 times the settle limit takes effect at once, though the
 /// loop's own writes no longer start it again. With no such write the loop

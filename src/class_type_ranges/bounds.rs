@@ -52,7 +52,7 @@ fn number(n: i64) -> ExprKind {
 /// where `Q + 3'd2` isn't cut and `4'sd13` isn't negative. `sign_of` has the
 /// signs of the names that stay.
 pub(crate) fn settle(e: &mut Expression, sign_of: SignOf<'_>) {
-    match own_value(e).and_then(|v| v.to_i64()) {
+    match const_value(e).and_then(|v| v.to_i64()) {
         Some(n) => e.kind = number(n),
         None => settle_in_context(&mut [e], sign_of),
     }
@@ -66,7 +66,9 @@ pub(crate) type ReadOperand<'a> = &'a mut dyn FnMut(&Expression) -> Option<Value
 /// `read` gives, with their widths and signs. None when one is not known.
 pub(crate) fn value_of(e: &Expression, read: ReadOperand<'_>) -> Option<i64> {
     let mut e = e.clone();
-    put_operands(&mut e, read).then(|| own_value(&e))??.to_i64()
+    put_operands(&mut e, read)
+        .then(|| const_value(&e))??
+        .to_i64()
 }
 
 /// Put what `read` gives for the operands of `e` in their places. False when it
@@ -368,8 +370,14 @@ fn settle_bits(e: &mut Expression, sign_of: SignOf<'_>) {
     }
 }
 
-/// The value of `e` with its own width. None when it isn't known or has x or z.
+/// The value of `e` with its own width. None when it isn't known, has x or z, or
+/// takes the width of what it is in (`'0`).
 pub(super) fn own_value(e: &Expression) -> Option<Value> {
+    const_value(e).filter(|v| !v.is_fill)
+}
+
+/// §5.7.1: `own_value` for an `e` that nothing else sizes, where `'1` is 1.
+fn const_value(e: &Expression) -> Option<Value> {
     let mut is_known = true;
     for_each_sub_expr(e, &mut |e| {
         is_known &= match &e.kind {
@@ -397,7 +405,7 @@ pub(super) fn own_value(e: &Expression) -> Option<Value> {
     });
     let no_names = HashMap::<String, Value>::default();
     let v = is_known.then(|| eval_const_expr_val_env(e, &no_names))?;
-    (!v.has_xz() && !v.is_real && !v.is_fill && v.width > 0).then_some(v)
+    (!v.has_xz() && !v.is_real && v.width > 0).then_some(v)
 }
 
 /// Whether the system function `name` has a value without the names of the design.

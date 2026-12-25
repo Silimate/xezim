@@ -17,7 +17,7 @@ use super::type_width_consts::{
 use super::*;
 use crate::ast::decl::ParamValue;
 use crate::ast::types::{DataType, PackedDimension};
-use crate::class_type_ranges::map_names;
+use crate::class_type_ranges::{map_names, settle};
 
 /// The scope that writes a type.
 #[derive(Clone, Copy)]
@@ -1107,6 +1107,15 @@ impl Simulator {
             base: &self.module.parameters,
             top: &seen,
         };
+        let is_unsigned = |name: &str| {
+            let Site::Class(class) = site else {
+                return false;
+            };
+            let cd = self.class_up(class, |cd| cd.param_order.iter().any(|p| p == name));
+            let dt = cd.and_then(|cd| cd.property_types.get(name));
+            let types = &self.module.typedef_types;
+            dt.is_some_and(|dt| !crate::elaborate::is_type_signed_resolved(dt, types))
+        };
         let mut changed = false;
         for d in dimensions {
             let PackedDimension::Range { left, right, .. } = d else {
@@ -1116,8 +1125,10 @@ impl Simulator {
                 if matches!(e.kind, ExprKind::Number(_)) {
                     continue;
                 }
+                let is_put = Self::put_constants(e, &seen);
+                settle(e, &is_unsigned);
                 if member {
-                    changed |= Self::put_constants(e, &seen);
+                    changed |= is_put;
                 } else if let Some(n) =
                     crate::elaborate::const_eval_i64_with_params_env(e, Some(&env))
                 {

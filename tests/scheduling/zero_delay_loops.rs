@@ -2296,6 +2296,122 @@ endmodule
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A run restored from a checkpoint saved while a ring is stopped at the
+/// settle limit settles as the run straight through does (§4.4.2.2): a
+/// ring through an enable on a plain net whose enable falls after the
+/// restore, and a ring through the expression forced on one of its nets
+/// that a release after the restore gives back to its driver (§10.6.2).
+#[test]
+fn a_restored_run_ends_a_ring_through_an_enable_or_a_force() {
+    let kinds = [
+        (
+            "logic g = 1;\n  wire a, w;\n  assign #(0, 0) a = f & ~w;\n  assign w = g ? a : 0;",
+            "",
+            "g = 0;",
+            "a === 1 && w === 0",
+        ),
+        (
+            "wire a, b, c;\n  assign #(0, 0) a = f & ~c;\n  assign #(0, 0) b = 0;\n  \
+             assign #(0, 0) c = b;",
+            "force b = a;\n    ",
+            "release b;",
+            "a === (f & ~c) && b === 0 && c === b",
+        ),
+    ];
+    let dir = temp_dir("restore_ends");
+    for (decl, pre, act, settled) in kinds {
+        std::fs::write(
+            dir.join("t.sv"),
+            format!(
+                r#"
+`timescale 1ns/1ns
+module top;
+  logic f = 0, ck = 0;
+  {decl}
+  always #5 ck = ~ck;
+  initial begin
+    {pre}#1 @(posedge ck) f = 1;
+    #8 {act}
+    #1 $display("T %b", {settled});
+    $finish;
+  end
+endmodule
+"#
+            ),
+        )
+        .expect("write source");
+        for limit in 4..13 {
+            let arg = limit.to_string();
+            let (out, _) = run_in(
+                &dir,
+                "save",
+                &["--settle-limit", &arg, "--save-at", "8ns,ck"],
+            );
+            assert_eq!(t_lines(&out), ["T 1"], "{limit} {act}: {out}");
+            let (out, _) = run_in(
+                &dir,
+                "restore",
+                &["--settle-limit", &arg, "--restore", "ck"],
+            );
+            assert_eq!(t_lines(&out), ["T 1"], "restored {limit} {act}: {out}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Ring `a`, `w` runs through an enable that is a bit of a cell of a large
+/// array, one-dimensional or two, read through variable indices: it stops
+/// at the settle limit (§4.4.2.2), and once a write to the cell makes the
+/// enable fall in a later slot, `a` follows `f & ~w` and the ring settles.
+#[test]
+fn a_ring_whose_enable_in_a_large_array_falls_settles() {
+    let kinds = [
+        (
+            "logic [7:0] g [200000];\n  int i = 77;\n  initial foreach (g[x]) g[x] = 1;",
+            "g[i][0]",
+            "g[77] = 0;",
+        ),
+        (
+            "logic [7:0] g [64][64];\n  int i = 3, j = 9;\n  \
+             initial foreach (g[x, y]) g[x][y] = 1;",
+            "g[i][j][0]",
+            "g[3][9] = 0;",
+        ),
+    ];
+    let dir = temp_dir("array_enable");
+    for (decl, enable, act) in kinds {
+        std::fs::write(
+            dir.join("t.sv"),
+            format!(
+                r#"
+`timescale 1ns/1ns
+module top;
+  logic f = 0, ck = 0;
+  {decl}
+  wire a, w;
+  assign #(0, 0) a = f & ~w;
+  assign w = {enable} ? a : 0;
+  always #5 ck = ~ck;
+  initial begin
+    #1 @(posedge ck) f = 1;
+    #8 {act}
+    #1 $display("T %b", a === 1 && w === 0);
+    $finish;
+  end
+endmodule
+"#
+            ),
+        )
+        .expect("write source");
+        for limit in 4..13 {
+            let arg = limit.to_string();
+            let (out, _) = run_in(&dir, "array_enable", &["--settle-limit", &arg]);
+            assert_eq!(t_lines(&out), ["T 1"], "{limit} {enable}: {out}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A write that ends the oscillation after the slot's late rounds have
 /// passed 100 times the settle limit takes effect at once, though the
 /// loop's own writes no longer start it again. With no such write the loop

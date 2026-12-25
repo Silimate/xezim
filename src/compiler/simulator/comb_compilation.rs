@@ -582,6 +582,9 @@ impl Simulator {
     /// `drive_select_bits` evaluates it: self-determined, so `2'sb11` is -1
     /// and `2'd6` is 2. None for anything else, and for a value with x or z
     /// bits or that does not fit an `i64`, which stay on the interpreter.
+    /// Operands of different widths or signs stay there too: every operand
+    /// of the sum takes the widest one's width before it is added (§11.6.1),
+    /// so `(2'd3 + 2'd1) + 3'd0` is 4, not the inner sum's 0.
     fn const_select_index(&self, e: &Expression) -> Option<i64> {
         let v = self.const_select_value(e)?;
         if v.has_xz() || v.width > 64 {
@@ -600,6 +603,9 @@ impl Simulator {
             ExprKind::Binary { op, left, right } => {
                 let l = self.const_select_value(left)?;
                 let r = self.const_select_value(right)?;
+                if l.width != r.width || l.is_signed != r.is_signed {
+                    return None;
+                }
                 match op {
                     BinaryOp::Add => Some(l.add(&r)),
                     BinaryOp::Sub => Some(l.sub(&r)),

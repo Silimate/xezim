@@ -2223,6 +2223,9 @@ pub struct Simulator {
     /// The types given to the type parameters of each class whose bounds name
     /// constants that the tables do not place (`type_arg_scope`), as text.
     unplaced_type_args: HashMap<String, HashSet<String>>,
+    /// The function depth at which a bound of a vector type is read, while one
+    /// is: see `bound_value`.
+    bound_depth: Option<u32>,
     /// LRM §25.8 virtual-interface bindings.
     /// Key: `(class_instance_handle, property_name)`.
     /// Value: `(bound_iface_inst_name, modport_opt)`. The modport is

@@ -5840,6 +5840,7 @@ impl Simulator {
             static_open: None,
             sizing_class_type: false,
             unplaced_type_args: HashMap::default(),
+            bound_depth: None,
             virtual_iface_bindings: Default::default(),
             static_vif_bindings: HashMap::default(),
             static_vif_names: HashSet::default(),

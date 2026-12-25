@@ -1,7 +1,7 @@
 //! §11.6, §11.8: the constants in a bound of a packed range, with the width and
 //! sign that each has where it stands.
 
-use super::{each_range, each_range_mut, type_names, written_name};
+use super::{TYPE_QUERIES, each_range, each_range_mut, type_names, written_name};
 use xezim_core::Value;
 use xezim_core::ast::expr::{BinaryOp, ExprKind, Expression, NumberBase, NumberLiteral, UnaryOp};
 use xezim_core::ast::types::{DataType, IntegerAtomType, Signing};
@@ -56,6 +56,112 @@ pub(crate) fn settle(e: &mut Expression, sign_of: SignOf<'_>) {
         Some(n) => e.kind = number(n),
         None => settle_in_context(&mut [e], sign_of),
     }
+}
+
+/// What reads the value of an operand of a bound: a name, an element or member
+/// of one, a call or a type query.
+pub(crate) type ReadOperand<'a> = &'a mut dyn FnMut(&Expression) -> Option<Value>;
+
+/// §11.6.1, §11.8: the value of the bound `e`, whose operands have the values that
+/// `read` gives, with their widths and signs. None when one is not known.
+pub(crate) fn value_of(e: &Expression, read: ReadOperand<'_>) -> Option<i64> {
+    let mut e = e.clone();
+    put_operands(&mut e, read).then(|| own_value(&e))??.to_i64()
+}
+
+/// Put what `read` gives for the operands of `e` in their places. False when it
+/// does not know one.
+fn put_operands(e: &mut Expression, read: ReadOperand<'_>) -> bool {
+    match &mut e.kind {
+        ExprKind::Number(_) | ExprKind::StringLiteral(_) | ExprKind::TypeLiteral(_) => true,
+        ExprKind::Paren(x) | ExprKind::Unary { operand: x, .. } => put_operands(x, read),
+        ExprKind::Binary { left, right, .. } | ExprKind::Range(left, right) => {
+            put_operands(left, read) && put_operands(right, read)
+        }
+        ExprKind::Conditional {
+            condition,
+            then_expr,
+            else_expr,
+        } => [condition, then_expr, else_expr]
+            .into_iter()
+            .all(|x| put_operands(x, read)),
+        ExprKind::Concatenation(parts) => parts.iter_mut().all(|x| put_operands(x, read)),
+        ExprKind::Replication(d) => {
+            put_operands(&mut d.count, read) && d.exprs.iter_mut().all(|x| put_operands(x, read))
+        }
+        ExprKind::Inside(d) => {
+            put_operands(&mut d.expr, read) && d.ranges.iter_mut().all(|x| put_operands(x, read))
+        }
+        ExprKind::SystemCall(call) if has_own_value(&call.name) => {
+            call.args.iter_mut().all(|x| put_operands(x, read))
+        }
+        _ => {
+            let mut is_known = !selects_number(e);
+            for_each_sub_expr_mut(e, &mut |x| match &mut x.kind {
+                // §6.23: `$bits(type(x))` is `$bits(x)`.
+                ExprKind::SystemCall(call) if call.name == "$__xz_type_op" => {
+                    if let Some(of) = call.args.pop() {
+                        *x = of;
+                    }
+                }
+                ExprKind::Unary { .. } | ExprKind::Binary { .. } | ExprKind::Conditional { .. } => {
+                    is_known &= put_operands(x, read);
+                }
+                // A formal of a two-state type has 0 for an argument that is x.
+                ExprKind::Call(call) => {
+                    for arg in call.args.iter().map(actual).filter(|arg| is_part(arg)) {
+                        is_known &= put_operands(&mut arg.clone(), read);
+                    }
+                }
+                _ => {}
+            });
+            let value = is_known.then(|| read(e)).flatten();
+            let Some(v) = value.filter(|v| !v.has_xz()) else {
+                return false;
+            };
+            e.kind = literal(&v);
+            true
+        }
+    }
+}
+
+/// Whether `e` has a select, a member or the dimensions of a number. Elaboration
+/// puts a number for the name of a constant, also for that of an array or struct:
+/// its bits are no elements.
+pub(crate) fn selects_number(e: &Expression) -> bool {
+    let is_number = |e: &Expression| matches!(e.kind, ExprKind::Number(_));
+    let mut found = false;
+    for_each_sub_expr(e, &mut |e| {
+        found |= match &e.kind {
+            ExprKind::Index { expr, .. } => is_number(expr),
+            ExprKind::RangeSelect(d) => is_number(&d.expr),
+            ExprKind::MemberAccess(d) => is_number(&d.expr),
+            ExprKind::SystemCall(call) => {
+                call.name != "$bits" && is_query(e) && call.args.first().is_some_and(is_number)
+            }
+            _ => false,
+        };
+    });
+    found
+}
+
+/// Whether `e` is an element or a member of something, or bits of it.
+fn is_part(e: &Expression) -> bool {
+    use ExprKind::{Index, MemberAccess, RangeSelect};
+    matches!(e.kind, Index { .. } | MemberAccess(_) | RangeSelect(_))
+}
+
+/// §13.5.4: what the argument `arg` gives, by position or by name.
+pub(crate) fn actual(arg: &Expression) -> &Expression {
+    match &arg.kind {
+        ExprKind::NamedArg(d) => d.expr.as_deref().unwrap_or(arg),
+        _ => arg,
+    }
+}
+
+/// Whether `e` reads the type of its operand, not its value.
+pub(crate) fn is_query(e: &Expression) -> bool {
+    matches!(&e.kind, ExprKind::SystemCall(call) if TYPE_QUERIES.contains(&call.name.as_str()))
 }
 
 /// Whether a name of the class, or of the design where the class is, is signed.
@@ -168,7 +274,14 @@ fn each_operand(e: &mut Expression, f: &mut dyn FnMut(&mut Expression, Place)) {
         } => {
             each_operand(left, f);
             let is_power = matches!(op, Power);
-            f(right, if is_power { Place::Alone } else { Place::ShiftAmount });
+            f(
+                right,
+                if is_power {
+                    Place::Alone
+                } else {
+                    Place::ShiftAmount
+                },
+            );
         }
         ExprKind::Conditional {
             condition,
@@ -278,16 +391,18 @@ pub(super) fn own_value(e: &Expression) -> Option<Value> {
                 each_range(dt, &mut |l, r| is_plain &= is_number(l) && is_number(r));
                 is_plain
             }
-            ExprKind::SystemCall(call) => {
-                let name = call.name.as_str();
-                VALUE_FUNCTIONS.contains(&name) || BIT_FUNCTIONS.contains(&name)
-            }
+            ExprKind::SystemCall(call) => has_own_value(&call.name),
             _ => false,
         }
     });
     let no_names = HashMap::<String, Value>::default();
     let v = is_known.then(|| eval_const_expr_val_env(e, &no_names))?;
     (!v.has_xz() && !v.is_real && !v.is_fill && v.width > 0).then_some(v)
+}
+
+/// Whether the system function `name` has a value without the names of the design.
+fn has_own_value(name: &str) -> bool {
+    VALUE_FUNCTIONS.contains(&name) || BIT_FUNCTIONS.contains(&name)
 }
 
 /// The other functions and casts that have a value without the names of the

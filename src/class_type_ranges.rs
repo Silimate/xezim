@@ -7,9 +7,9 @@
 mod bounds;
 
 use crate::static_array_bounds::for_each_class;
-use bounds::{literal, own_value};
 use bounds::Named;
-pub(crate) use bounds::{integer, settle};
+pub(crate) use bounds::{actual, integer, is_query, selects_number, value_of};
+use bounds::{literal, own_value, settle};
 use std::sync::Arc;
 use xezim_core::ast::Span;
 use xezim_core::ast::decl::{ClassItem, ClassMethod, ClassMethodKind, ImportItem, PackageItem};
@@ -42,9 +42,11 @@ struct Source<'a> {
 
 /// Put the packed ranges that `$bits` of a type of the class sizes back into
 /// the property types and typedefs of the class table, as written, where a
-/// parameter of the class can change them.
-pub fn record_class_type_ranges(
-    definitions: &HashMap<String, SourceDefinition>,
+/// parameter of the class can change them. Also those of a vector class argument
+/// with an element or a member of a constant, which elaboration left a number
+/// for.
+pub fn record_class_type_ranges<'a>(
+    definitions: &'a HashMap<String, SourceDefinition>,
     elab: &mut ElaboratedModule,
 ) {
     let mut source = Source::default();
@@ -60,15 +62,27 @@ pub fn record_class_type_ranges(
                 ClassItem::Typedef(td) => &td.data_type,
                 _ => continue,
             };
+            let mut record = |left: &'a Expression, right: &'a Expression| {
+                let at = (c.name.name.as_str(), place(left.span, right.span));
+                let range = source.ranges.entry(at);
+                range
+                    .and_modify(|r| *r = None)
+                    .or_insert(Some(([left, right], in_block)));
+            };
             each_range(dt, &mut |left, right| {
                 if reads_type([left, right], &|_| true) {
-                    let at = (c.name.name.as_str(), place(left.span, right.span));
-                    let range = source.ranges.entry(at);
-                    range
-                        .and_modify(|r| *r = None)
-                        .or_insert(Some(([left, right], in_block)));
+                    record(left, right);
                 }
             });
+            if let DataType::TypeReference { type_args, .. } = dt {
+                for dt in type_args.iter().filter_map(vector_arg) {
+                    each_range(dt, &mut |left, right| {
+                        if reads_part(left) || reads_part(right) {
+                            record(left, right);
+                        }
+                    });
+                }
+            }
         }
     });
     if source.ranges.is_empty() {
@@ -107,26 +121,42 @@ fn restore_ranges(elab: &mut ElaboratedModule, key: &str, source: &Source<'_>) -
     let names = sized_names(&chain);
     let mut properties = cd.property_types.clone();
     let mut typedefs = cd.typedef_targets.clone();
+    let mut property_args = cd.property_type_args.clone();
     let (mut found, mut changed) = (false, false);
-    for dt in properties.values_mut().chain(typedefs.values_mut()) {
-        each_range_mut(dt, &mut |left, right| {
-            let at = (declared_name(cd), place(left.span, right.span));
-            let is_value = |e: &Expression| matches!(e.kind, ExprKind::Number(_));
-            if let Some(Some((bounds, in_block))) = source.ranges.get(&at)
-                && reads_type(*bounds, &|name| names.contains(name))
-                && let [Some(l), Some(r)] =
-                    bounds.map(|bound| in_scope(elab, source, &chain, *in_block, bound))
-            {
-                // Elaboration leaves a range that it can't evaluate as written.
-                changed |= is_value(left) && is_value(right);
-                found = true;
-                (*left, *right) = (l, r);
+    let mut restore = |left: &mut Expression, right: &mut Expression, is_arg: bool| {
+        let at = (declared_name(cd), place(left.span, right.span));
+        let is_value = |e: &Expression| matches!(e.kind, ExprKind::Number(_));
+        if let Some(Some((bounds, in_block))) = source.ranges.get(&at)
+            && match is_arg {
+                true => {
+                    (selects_number(left) || selects_number(right))
+                        && !bounds.iter().any(|bound| selects_range(elab, bound))
+                }
+                false => reads_type(*bounds, &|name| names.contains(name)),
             }
-        });
+            && let [Some(l), Some(r)] =
+                bounds.map(|bound| in_scope(elab, source, &chain, *in_block, bound))
+        {
+            // Elaboration leaves a range that it can't evaluate as written.
+            changed |= is_value(left) && is_value(right);
+            found = true;
+            (*left, *right) = (l, r);
+        }
+    };
+    let mut args: Vec<&mut Expression> = property_args.values_mut().flatten().collect();
+    for dt in properties.values_mut().chain(typedefs.values_mut()) {
+        each_range_mut(dt, &mut |left, right| restore(left, right, false));
+        if let DataType::TypeReference { type_args, .. } = dt {
+            args.extend(type_args);
+        }
+    }
+    for dt in args.into_iter().filter_map(vector_arg_mut) {
+        each_range_mut(dt, &mut |left, right| restore(left, right, true));
     }
     if found && let Some(cd) = elab.classes.get_mut(key) {
         let cd = Arc::make_mut(cd);
         (cd.property_types, cd.typedef_targets) = (properties, typedefs);
+        cd.property_type_args = property_args;
     }
     changed
 }
@@ -265,9 +295,8 @@ fn in_scope(
                 Some(dimension) => const_eval_i64_with_params(dimension, None),
                 None => Some(1),
             };
-            let answer = |key: &str, v: &Value| {
-                query_constant(elab, query, dimension?, key, v).map(integer)
-            };
+            let answer =
+                |key: &str, v: &Value| query_constant(elab, query, dimension?, key, v).map(integer);
             if let Some(v) = constant_of(&name, true, &answer) {
                 e.kind = literal(&v);
                 return;
@@ -322,13 +351,20 @@ fn is_signed(
             .cloned(),
         Named::Value(name) => (classes.iter())
             .find_map(|cd| {
-                let own = cd.param_types.get(name).or_else(|| cd.property_types.get(name));
+                let own = cd
+                    .param_types
+                    .get(name)
+                    .or_else(|| cd.property_types.get(name));
                 own.cloned().or_else(|| result_of(cd.methods.get(name)?))
             })
             .or_else(|| elab.functions.get(name).map(|f| f.return_type.clone())),
     }?;
     match &dt {
-        DataType::Implicit { signing: None, dimensions, .. } if dimensions.is_empty() => None,
+        DataType::Implicit {
+            signing: None,
+            dimensions,
+            ..
+        } if dimensions.is_empty() => None,
         _ => Some(is_type_signed_resolved(&dt, &elab.typedef_types)),
     }
 }
@@ -778,6 +814,63 @@ fn plain_name(e: &Expression) -> Option<&str> {
         }
         _ => None,
     }
+}
+
+/// The vector type that the class argument `arg` is.
+fn vector_arg(arg: &Expression) -> Option<&DataType> {
+    match &arg.kind {
+        ExprKind::NamedArg(d) => vector_arg(d.expr.as_deref()?),
+        ExprKind::TypeLiteral(dt) if matches!(**dt, DataType::IntegerVector { .. }) => Some(dt),
+        _ => None,
+    }
+}
+
+/// `vector_arg`, for changing it.
+fn vector_arg_mut(arg: &mut Expression) -> Option<&mut DataType> {
+    match &mut arg.kind {
+        ExprKind::NamedArg(d) => vector_arg_mut(d.expr.as_deref_mut()?),
+        ExprKind::TypeLiteral(dt) if matches!(**dt, DataType::IntegerVector { .. }) => Some(dt),
+        _ => None,
+    }
+}
+
+/// Whether the bound `e` has an element, a member or the dimensions of a constant.
+fn reads_part(e: &Expression) -> bool {
+    let mut found = false;
+    for_each_sub_expr(e, &mut |e| {
+        found |= match &e.kind {
+            ExprKind::Ident(h) => h.path.len() > 1,
+            ExprKind::Index { .. } | ExprKind::RangeSelect(_) | ExprKind::MemberAccess(_) => true,
+            _ => is_query(e),
+        };
+    });
+    found
+}
+
+/// §7.4.1, §11.5.1: whether `e` can select from a constant with other packed
+/// ranges than one that ends at 0: `in_scope` counts the bits of its value.
+fn selects_range(elab: &ElaboratedModule, e: &Expression) -> bool {
+    let is_plain = |dt: &DataType| {
+        let query = type_query_dims_of(
+            dt,
+            Some(&elab.parameters),
+            Some(&elab.typedefs),
+            Some(&elab.typedef_types),
+        );
+        matches!(query.dims[..], [] | [(_, 0)])
+    };
+    let mut found = false;
+    for_each_sub_expr(e, &mut |e| {
+        let base = match &e.kind {
+            ExprKind::Index { expr, .. } => expr,
+            ExprKind::RangeSelect(d) => &d.expr,
+            _ => return,
+        };
+        let types = elab.param_decl_types.iter();
+        let mut types = types.filter(|(k, _)| Some(leaf(k)) == plain_name(base));
+        found |= types.any(|(_, dt)| !is_plain(dt));
+    });
+    found
 }
 
 /// Call `f` with the bounds of every packed range of `dt`.

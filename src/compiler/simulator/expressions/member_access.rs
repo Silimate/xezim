@@ -1578,6 +1578,12 @@ impl Simulator {
                 return v.range_select((lsb + w - 1) as usize, lsb as usize);
             }
         }
+        // §6.9.1: a bound names constants. One that was not found above has no
+        // value: what its base reads is not the handle of an object.
+        let is_bound = self.bound_depth == Some(self.in_function_depth);
+        if is_bound && !scoped && !self.is_object_name(expr) {
+            return Value::new(32);
+        }
         let base = self.eval_expr(expr);
         let handle = base.to_u64().unwrap_or(0) as usize;
         // §8.9: a STATIC property is shared and instance-independent —
@@ -1679,7 +1685,11 @@ impl Simulator {
                     return Value::new(32);
                 }
             }
-            Value::zero(32)
+            if is_bound {
+                Value::new(32)
+            } else {
+                Value::zero(32)
+            }
         } else {
             let prop = self.heap[handle]
                 .as_ref()
@@ -1708,5 +1718,11 @@ impl Simulator {
             }
             Value::zero(32)
         }
+    }
+
+    /// Whether `e` is `this` or the name of a class handle.
+    fn is_object_name(&self, e: &Expression) -> bool {
+        matches!(e.kind, ExprKind::This)
+            || Self::plain_ident_name(e).is_some_and(|n| self.bare_receiver_is_class_handle(&n))
     }
 }

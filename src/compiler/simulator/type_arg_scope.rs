@@ -17,7 +17,8 @@ use super::type_width_consts::{
 use super::*;
 use crate::ast::decl::ParamValue;
 use crate::ast::types::{DataType, PackedDimension};
-use crate::class_type_ranges::{map_names, settle};
+use crate::class_type_ranges::{actual, integer, is_query, map_names, selects_number, value_of};
+use crate::elaborate::{const_eval_i64_with_params_env, eval_const_expr_val_env};
 
 /// The scope that writes a type.
 #[derive(Clone, Copy)]
@@ -1101,7 +1102,7 @@ impl Simulator {
                 return Settled::Same;
             };
             for e in [left, right] {
-                if !self.place_names(e, site, &mut seen, &mut member) {
+                if selects_number(e) || !self.place_names(e, site, &mut seen, &mut member) {
                     return Settled::Unplaced;
                 }
             }
@@ -1129,15 +1130,15 @@ impl Simulator {
                     changed |= is_put;
                     continue;
                 }
-                settle(e, &|_| None);
-                if let Some(n) =
-                    crate::elaborate::const_eval_i64_with_params_env(e, Some(&env))
-                {
-                    **e = int_expr(n);
-                    changed = true;
-                } else {
+                let read = &mut |e: &Expression| match is_query(e) {
+                    true => const_eval_i64_with_params_env(e, Some(&env)).map(integer),
+                    false => Some(eval_const_expr_val_env(e, &env)),
+                };
+                let Some(n) = value_of(e, read) else {
                     return Settled::Unplaced;
-                }
+                };
+                **e = int_expr(n);
+                changed = true;
             }
         }
         if changed {
@@ -1212,13 +1213,55 @@ impl Simulator {
                 let Site::Class(class) = site else {
                     return false;
                 };
-                if self.class_queries_member(class, e) {
+                if self.class_queries_member(class, e) || self.loses_argument(e, false) {
                     *member = true;
                     return true;
                 }
                 self.class_site_reads_design(class, e)
             }
         }
+    }
+
+    /// Whether `e` has a call with an argument that has no value there: a number
+    /// that elaboration put for the name of an array or an unpacked struct, or an
+    /// array, which only a run reads, by its plain name.
+    pub(super) fn loses_argument(&self, e: &Expression, is_run: bool) -> bool {
+        use crate::ast::decl::{ClassMethodKind, FunctionPort};
+        let is_lost = |ports: &[FunctionPort], at: usize, arg: &Expression| {
+            let port = match &arg.kind {
+                ExprKind::NamedArg(d) => ports.iter().find(|p| p.name.name == d.name.name),
+                _ => ports.get(at),
+            };
+            port.is_some_and(|port| match &actual(arg).kind {
+                ExprKind::Ident(_) if is_run => false,
+                ExprKind::Number(_) if port.dimensions.is_empty() => {
+                    self.unpacked_struct_of(&port.data_type).is_some()
+                }
+                _ => !port.dimensions.is_empty(),
+            })
+        };
+        let mut found = false;
+        Self::walk_operands(e, &mut |e| {
+            let ExprKind::Call(call) = &e.kind else {
+                return;
+            };
+            let path = Self::flatten_member_path(&call.func).unwrap_or_default();
+            let Some(name) = path.last() else {
+                return;
+            };
+            let functions = self.module.functions.iter();
+            let functions = functions.filter(|(k, _)| scope_leaf(k) == name);
+            let methods = self.module.classes.values();
+            let methods = methods.filter_map(|cd| match &cd.methods.get(name)?.kind {
+                ClassMethodKind::Function(f) | ClassMethodKind::Extern(f) => Some(&f.ports),
+                _ => None,
+            });
+            for ports in functions.map(|(_, f)| &f.ports).chain(methods) {
+                let mut args = call.args.iter().enumerate();
+                found |= args.any(|(at, arg)| is_lost(ports, at, arg));
+            }
+        });
+        found
     }
 
     /// Whether `e` is a `$bits` of a type that `class` declares.
@@ -1347,10 +1390,10 @@ impl Simulator {
                 std::mem::replace(text, put) != *text
             }
             ExprKind::Index { expr, index } => {
-                Self::put_constants(expr, seen) | Self::put_constants(index, seen)
+                Self::put_vector(expr, seen) | Self::put_constants(index, seen)
             }
             ExprKind::RangeSelect(d) => {
-                Self::put_constants(&mut d.expr, seen)
+                Self::put_vector(&mut d.expr, seen)
                     | Self::put_constants(&mut d.left, seen)
                     | Self::put_constants(&mut d.right, seen)
             }
@@ -1364,6 +1407,18 @@ impl Simulator {
             }
             _ => false,
         }
+    }
+
+    /// `put_constants` in `e`, whose bits are selected. The parentheses tell the
+    /// value of a vector from a number that elaboration put for an array: see
+    /// `selects_number`.
+    fn put_vector(e: &mut Expression, seen: &HashMap<String, Value>) -> bool {
+        let is_put = Self::put_constants(e, seen);
+        if is_put && matches!(e.kind, ExprKind::Number(_)) {
+            let inner = std::mem::replace(&mut e.kind, ExprKind::Empty);
+            e.kind = ExprKind::Paren(Box::new(Expression::new(inner, e.span)));
+        }
+        is_put
     }
 
     /// What `name` is in the scope `site`, or in the whole design where the

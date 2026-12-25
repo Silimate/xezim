@@ -15,6 +15,7 @@ use super::*;
 use crate::ast::decl::{ClassMethodKind, ConstraintItem, ParamValue};
 use crate::ast::expr::SystemCallData;
 use crate::ast::types::{DataType, IntegerVectorType, PackedDimension, Signing, UnpackedDimension};
+use crate::class_type_ranges::{integer, value_of};
 
 /// How the name of a hidden constant starts. No identifier of a source does.
 const TYPE_WIDTH_PREFIX: &str = "$bits_";
@@ -1309,7 +1310,13 @@ impl Simulator {
         if !self.class_type_name_is_param_sized(&ctx, name, 0) {
             return None;
         }
-        self.sized_in_running_class(&ctx, |sim, cls| sim.named_class_type_bits(cls, name, 0))
+        self.param_sized_type_bits(&ctx, name)
+    }
+
+    /// `class_type_name_bits_here` for a type of class `ctx` that a parameter
+    /// sizes. None when it has no fixed width.
+    fn param_sized_type_bits(&mut self, ctx: &str, name: &str) -> Option<Value> {
+        self.sized_in_running_class(ctx, |sim, cls| sim.named_class_type_bits(cls, name, 0))
     }
 
     /// The same for a type written out whose ranges query a class type
@@ -1577,6 +1584,18 @@ impl Simulator {
         for part in parts {
             let (name, rest) = part.split_once(')')?;
             let bound = self.resolve_type_param_binding(name.trim());
+            let bound = match self.writing_class() {
+                // The design has one width of a typedef that a parameter sizes.
+                Some(class)
+                    if bound.is_none()
+                        && self.class_type_name_is_param_sized(class, name.trim(), 0) =>
+                {
+                    let (_, dt) = self.class_typedef_target_chain(class, name.trim())?;
+                    let text = crate::elaborate::data_type_to_spec_fragment(dt)?;
+                    Some(self.fold_vector_frag_ranges(&text)?)
+                }
+                _ => bound,
+            };
             let b = bound.as_deref().unwrap_or(name).trim();
             let w = atom_type_keyword_width(b).or_else(|| self.concrete_type_width(b))?;
             out.push_str(&w.to_string());
@@ -1726,7 +1745,7 @@ impl Simulator {
                 };
                 for e in [left, right] {
                     Self::put_constants(e, &hidden);
-                    let Some(n) = self.eval_expr(e).to_i64() else {
+                    let Some(n) = self.bound_value(e) else {
                         return false;
                     };
                     **e = int_expr(n);
@@ -1738,6 +1757,27 @@ impl Simulator {
             }
         }
         out
+    }
+
+    /// The value of the bound `e` for the running code. None when it is not
+    /// certain.
+    fn bound_value(&mut self, e: &Expression) -> Option<i64> {
+        let outer = self.bound_depth.replace(self.in_function_depth);
+        let class = self.writing_class().map(str::to_string);
+        let value = value_of(e, &mut |e| {
+            if self.loses_argument(e, true) {
+                return None;
+            }
+            if let (Some(class), Some(name)) = (&class, queried_type(e))
+                && self.class_type_name_is_param_sized(class, name, 0)
+            {
+                let bits = self.param_sized_type_bits(class, name)?;
+                return bits.to_i64().map(integer);
+            }
+            Some(self.eval_expr(e))
+        });
+        self.bound_depth = outer;
+        value
     }
 
     /// §8.13, §23.9: in the arguments `args` that class code gives the

@@ -48,8 +48,10 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   reaches a stopped loop's nets, or a signal that one of its drivers reads
   (the enable of a ring through a plain net), runs their own zero-delay
   drivers again, after a restore from a checkpoint too (§4.4.2.2); so does
-  a write to any cell of a large array that one of its drivers reads
-  through a variable index, though that cell may not be the one it reads.
+  a change to any cell of a large array, or to any element of a queue, a
+  dynamic or an associative array, that one of its drivers reads through
+  a variable index, by a process or another comb driver, though that cell
+  may not be the one it reads.
   An update in flight when a loop stops still commits, and so does a
   change from outside the loop that reaches it then; a change from inside
   a stopped loop does not start it again, and one that a process the loop

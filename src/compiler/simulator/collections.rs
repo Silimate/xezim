@@ -4522,12 +4522,18 @@ impl Simulator {
         if let Some(&id) = self.signal_name_to_id.get(key.as_str()) {
             self.mark_dirty_id(id);
             self.dirty_any = true;
+            if !self.late_gates.is_empty() {
+                self.note_late_gate_touch(id);
+            }
         }
         if let Some((root, _)) = obj_name.split_once('[') {
             let rkey = Self::name_with_suffix(root, ".size");
             if let Some(&id) = self.signal_name_to_id.get(rkey.as_str()) {
                 self.mark_dirty_id(id);
                 self.dirty_any = true;
+                if !self.late_gates.is_empty() {
+                    self.note_late_gate_touch(id);
+                }
             }
         }
     }

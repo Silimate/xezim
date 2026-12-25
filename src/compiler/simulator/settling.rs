@@ -107,9 +107,6 @@ impl Simulator {
         if !self.late_seen.is_empty() && !self.settling {
             self.note_late_inputs();
         }
-        if !(self.late_gate_segs.is_empty() && self.late_gate_ranges.is_empty()) && !self.settling {
-            self.note_late_gate_arrays();
-        }
         // §29: sequential UDPs mutate per-instance state during evaluation,
         // which the parallel/BSP isolated eval (`&self`, view-based) cannot do.
         // Force the serial fixpoint path whenever the design contains any UDP.
@@ -168,7 +165,11 @@ impl Simulator {
         if self.override_stmts != self.late_overrides_seen && !self.settling {
             self.note_late_overrides();
         }
-        if !self.late_gates.is_empty() && !self.settling {
+        if !(self.late_gates.is_empty()
+            && self.late_gate_segs.is_empty()
+            && self.late_gate_ranges.is_empty())
+            && !self.settling
+        {
             self.note_late_gates();
         }
         if !self.late_noted.is_empty() && !self.settling {
@@ -2800,6 +2801,9 @@ impl Simulator {
                             }
                         }
                         if let Some(rdeps) = Self::sig_range_deps_in(&sig_range_deps, id) {
+                            if !self.late_gate_ranges.is_empty() {
+                                self.note_late_gate_cell(id);
+                            }
                             for &eidx_u32 in rdeps {
                                 let eidx = eidx_u32 as usize;
                                 if skip_deferred_at_t0 && entries[eidx].defer_at_time0 {
@@ -3210,6 +3214,9 @@ impl Simulator {
                 if __chg != 0
                     && let Some(__rdeps) = Self::sig_range_deps_in(&sig_range_deps, __tid)
                 {
+                    if !self.late_gate_ranges.is_empty() {
+                        self.note_late_gate_cell(__tid);
+                    }
                     for &__dep_u32 in __rdeps {
                         let __dep = __dep_u32 as usize;
                         if __dep == $eidx

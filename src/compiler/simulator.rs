@@ -2078,7 +2078,8 @@ pub struct Simulator {
     /// The signals off the stopped loops that their comb drivers read, with
     /// the value each had when a settle last looked (`note_late_gates`), and
     /// the large arrays they read, packed or as a run of signals, each with
-    /// a net of the loop that reads it (`note_late_gate_arrays`).
+    /// a net of the loop that reads it (`note_late_gate_seg`,
+    /// `note_late_gate_cell`).
     late_gates: HashMap<usize, Value>,
     late_gate_segs: Vec<(usize, usize)>,
     late_gate_ranges: Vec<(usize, usize, usize)>,

@@ -2549,6 +2549,9 @@ impl Simulator {
     #[inline]
     pub(super) fn note_packed_seg_dirty(&mut self, id: usize) {
         let seg = packed_seg_idx(id);
+        if !self.late_gate_segs.is_empty() {
+            self.note_late_gate_seg(seg);
+        }
         if seg < self.packed_seg_deps.len() && !self.packed_seg_deps[seg].is_empty() {
             if seg < self.packed_seg_dirty.len() && !self.packed_seg_dirty[seg] {
                 self.packed_seg_dirty[seg] = true;

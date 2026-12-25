@@ -6402,6 +6402,8 @@ impl Simulator {
     pub(super) fn note_late_gates(&mut self) {
         if self.late_dirty.is_empty() {
             self.late_gates.clear();
+            self.late_gate_segs.clear();
+            self.late_gate_ranges.clear();
             return;
         }
         for (&g, v) in &mut self.late_gates {
@@ -6414,44 +6416,53 @@ impl Simulator {
         }
     }
 
-    /// §4.4.2.2: a cell was written of a large array that a comb driver of
-    /// a stopped loop reads through a variable index (`keep_late_gates`):
-    /// as for a signal that one reads, the stopped nets that the loop's net
-    /// reaches run their drivers again at the settle's end, whatever the
-    /// cell. A settle looks once at the arrays it starts from, and not at
-    /// all while no loop is stopped.
+    /// §4.4.2.2: a cell changed of packed array `seg`, which a comb driver
+    /// of a stopped loop reads through a variable index (`keep_late_gates`),
+    /// whoever wrote it, a process or another comb driver: as for a signal
+    /// that one reads, the stopped nets that the loop's net reaches run
+    /// their drivers again at the settle's end, whatever the cell.
     #[cold]
     #[inline(never)]
-    pub(super) fn note_late_gate_arrays(&mut self) {
-        if self.late_dirty.is_empty() {
-            self.late_gate_segs.clear();
-            self.late_gate_ranges.clear();
-            return;
-        }
-        for &(seg, net) in &self.late_gate_segs {
-            if self.dirty_packed_segs.contains(&seg) {
+    pub(super) fn note_late_gate_seg(&mut self, seg: usize) {
+        for k in 0..self.late_gate_segs.len() {
+            let (s, net) = self.late_gate_segs[k];
+            if s == seg && !self.late_noted.contains(&net) {
                 self.late_noted.push(net);
             }
         }
-        let mut hit = vec![false; self.late_gate_ranges.len()];
-        for &id in &self.dirty_list {
-            if !self.dirty_signals[id] {
-                continue;
+    }
+
+    /// As `note_late_gate_seg`, for signal `id` of a large array held as a
+    /// run of signals, which woke the comb drivers that read the run.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn note_late_gate_cell(&mut self, id: usize) {
+        for k in 0..self.late_gate_ranges.len() {
+            let (lo, hi, net) = self.late_gate_ranges[k];
+            if (lo..hi).contains(&id) && !self.late_noted.contains(&net) {
+                self.late_noted.push(net);
             }
-            for (k, &(lo, hi, net)) in self.late_gate_ranges.iter().enumerate() {
-                if !hit[k] && (lo..hi).contains(&id) {
-                    hit[k] = true;
-                    self.late_noted.push(net);
-                }
-            }
+        }
+    }
+
+    /// An element of a queue, a dynamic or an associative array changed,
+    /// which marks its size signal `id` without changing it, to wake the
+    /// comb drivers that read the array: as a change of `id`, if one of a
+    /// stopped loop reads it (`keep_late_gates`).
+    #[cold]
+    #[inline(never)]
+    pub(super) fn note_late_gate_touch(&mut self, id: usize) {
+        if self.late_gates.contains_key(&id) && !self.late_noted.contains(&id) {
+            self.late_noted.push(id);
         }
     }
 
     /// Keep the signals off stopped loop `members` that its comb drivers
     /// read, with their values now, and the large arrays they read, with the
     /// net of the loop that reads each (`note_late_gates`,
-    /// `note_late_gate_arrays`): a write to a cell of one counts, whatever
-    /// the cell, so that a large array costs no more than a signal.
+    /// `note_late_gate_seg`, `note_late_gate_cell`): a change of a cell of
+    /// one counts, whatever the cell, so that a large array costs no more
+    /// than a signal.
     fn keep_late_gates(&mut self, members: &[usize]) {
         let on: HashSet<usize> = members.iter().copied().collect();
         for &m in members {
@@ -6875,7 +6886,23 @@ impl Simulator {
     /// settle limit, and go on in the next, unless such an override reached
     /// them: then they catch up again, `LATE_CATCH_UPS` times at most once
     /// the slot has saturated. Returns whether nets ran.
+    #[inline]
     pub(super) fn catch_up_stopped_late_nets(&mut self) -> bool {
+        // Nothing stopped, catching up or pending: a design whose loops
+        // never reach the settle limit pays these checks only.
+        if self.late_stale.is_empty()
+            && self.late_catch.is_none()
+            && self.late_quiet.is_none()
+            && self.late_overridden.is_empty()
+            && self.override_stmts == self.late_overrides_seen
+        {
+            return false;
+        }
+        self.catch_up_stopped_late_nets_now()
+    }
+
+    #[inline(never)]
+    fn catch_up_stopped_late_nets_now(&mut self) -> bool {
         // No late update is left: the last catch-up is over.
         self.late_catch = None;
         if self.late_caught_up.0 != self.time {

@@ -3537,3 +3537,37 @@ fn class_type_param_bits_own_typedefs() {
     assert_eq!(interpreted_t_lines(src), expected);
     assert_eq!(compiled_t_lines(src), expected);
 }
+
+/// §6.18, §8.25, §23.9: the same for an object that a method builds for a local, by its
+/// initializer or by an assignment.
+#[test]
+fn class_type_param_bits_own_typedef_locals() {
+    let expected = [
+        "T|function 8: 8 8 8 8",
+        "T|block 8: 8 8",
+        "T|task 8: 8 8 8",
+        "T|static function 8: 8 8 8",
+        "T|static task 8: 8 8",
+        "T|inherited 8: 12 12",
+        "T|function 40: 40 40 40 40",
+        "T|block 40: 40 40",
+        "T|task 40: 40 40 40",
+        "T|static function 40: 40 40 40",
+        "T|static task 40: 40 40",
+        "T|inherited 40: 12 12",
+        "T|function 9: 9 9 9 9",
+        "T|task 9: 9 9 9",
+        "T|static function 9: 9 9 9",
+        "T|inherited 9: 12 12",
+        "T|module function 6: 10 10 10",
+        "T|module task 6: 10 10",
+        "T|module static function 6: 10 10",
+        "T|module function 9: 13 13 13",
+        "T|module task 9: 13 13",
+        "T|module static function 9: 13 13",
+    ];
+    let src = include_str!("class_type_param_bits_own_typedef_locals.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}

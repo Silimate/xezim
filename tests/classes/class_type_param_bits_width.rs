@@ -3259,3 +3259,198 @@ fn class_type_param_bits_class_queries() {
     assert_eq!(interpreted_t_lines(src), expected);
     assert_eq!(compiled_t_lines(src), expected);
 }
+
+/// §6.19, §7.4.1: a class argument cuts nothing where a bound has a label of an enum
+/// with a value that depends on bits of a constant whose range doesn't end at 0.
+#[test]
+fn class_type_param_bits_enum_labels() {
+    let expected = [
+        "T|3 in typedefs 7 8 25 9 8",
+        "T|3 elsewhere 8 8 8 8 9 9",
+        "T|9 in typedefs 13 14 31 15 14",
+        "T|9 elsewhere 14 14 14 14 15 15",
+    ];
+    let src = include_str!("class_type_param_bits_enum_labels.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}
+
+/// §6.20.3, §7.4.1: the same for the size of a type parameter.
+#[test]
+fn class_type_param_bits_type_parameters() {
+    let expected = [
+        "T|3 module types 8 8 8 8",
+        "T|9 module types 14 14 14 14",
+        "T|class type 9",
+    ];
+    let src = include_str!("class_type_param_bits_type_parameters.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}
+
+/// §23.9, §26.3: a bound reads the constant of the scope that its name has or is in, not
+/// one of the same name elsewhere.
+#[test]
+fn class_type_param_bits_names_of_scopes() {
+    let expected = [
+        "T|3 scoped name 7 10 11",
+        "T|9 scoped name 13 16 17",
+        "T|3 other module 23 15",
+        "T|9 other module 29 21",
+        "T|3 in package 8 9 5",
+        "T|9 in package 14 15 5",
+    ];
+    let src = include_str!("class_type_param_bits_names_of_scopes.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}
+
+/// §6.18, §11.4.10, §26.3: the ranges of the typedefs of a package count as written: a
+/// shift or a comparison of integers in one doesn't hide the size, and a constant that
+/// elaboration reads differently does.
+#[test]
+fn class_type_param_bits_package_ranges() {
+    let expected = [
+        "T|3 sizes 19 11 9",
+        "T|3 names 8 8",
+        "T|9 sizes 25 17 15",
+        "T|9 names 14 14",
+        "T|formal 0000ffff",
+    ];
+    let src = include_str!("class_type_param_bits_package_ranges.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}
+
+/// §13.4.3: a class argument cuts nothing where a constant, a typedef or the bound itself
+/// calls a function with a statement that elaboration doesn't evaluate, and has its size
+/// with the functions that it does.
+#[test]
+fn class_type_param_bits_constant_functions() {
+    let expected = [
+        "T|3 sizes 11 12",
+        "T|3 values 12 13 13 15 21",
+        "T|9 sizes 17 18",
+        "T|9 values 18 19 19 21 21",
+    ];
+    let src = include_str!("class_type_param_bits_constant_functions.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}
+
+/// §8.25, §23.10: a class argument cuts nothing where a bound has a parameter of the
+/// class or the module that got another value than its source says.
+#[test]
+fn class_type_param_bits_given_constants() {
+    let expected = [
+        "T|3 module 7 8 8",
+        "T|9 module 13 14 14",
+        "T|class 8 8 8 8 8 8",
+    ];
+    let src = include_str!("class_type_param_bits_given_constants.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}
+
+/// §8.23, §8.25: a constant with a member of a class sizes a class argument when
+/// elaboration knows it for the arguments that it names there.
+#[test]
+fn class_type_param_bits_class_members() {
+    let expected = [
+        "T|3 19 19 11 13",
+        "T|9 25 25 17 19",
+        "T|3 offset 10",
+        "T|9 offset 16",
+    ];
+    let src = include_str!("class_type_param_bits_class_members.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}
+
+/// §6.20.3, §13.4.3: a class argument cuts nothing where a function in a bound calls one
+/// that elaboration doesn't evaluate.
+#[test]
+fn class_type_param_bits_nested_calls() {
+    let expected = ["T|3 calls 13 13 20", "T|9 calls 19 19 20", "T|default 10"];
+    let src = include_str!("class_type_param_bits_nested_calls.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}
+
+/// §3.12.1, §7.4.1, §13.4.3: the same for the functions, typedefs, labels and variables of
+/// the compilation unit, where elaboration knows less than in a module.
+#[test]
+fn class_type_param_bits_compilation_unit() {
+    let expected = ["T|3 unit 10 9 10 11 10 8", "T|9 unit 16 15 16 17 16 8"];
+    let src = include_str!("class_type_param_bits_compilation_unit.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}
+
+/// §6.19, §7.4.2, §8.10, §26.3: the same for an element of a package's constant that has an
+/// array type, and for a label with a function of a class.
+#[test]
+fn class_type_param_bits_package_elements() {
+    let expected = ["T|3 11 11 11 11 11", "T|9 17 17 17 17 17"];
+    let src = include_str!("class_type_param_bits_package_elements.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}
+
+/// §6.20.3, §8.25, §20.6.2: the same for the size of a type that a class is given, which
+/// can be a typedef or a type parameter that elaboration doesn't read, and for an object
+/// that a class hands such a type on to.
+#[test]
+fn class_type_param_bits_size_constants() {
+    let expected = [
+        "T|module 6 6 6 6 6 4",
+        "T|class bound 6 6 6 6 6 6",
+        "T|class constant 6 6 6 6 6 6",
+        "T|class type 4 4 4 4",
+    ];
+    let src = include_str!("class_type_param_bits_size_constants.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}
+
+/// §6.18, §8.13, §8.25: the same for a typedef that a class is given, where two modules have
+/// types with this name, a parameter of the class sizes it or a base class gets it.
+#[test]
+fn class_type_param_bits_given_typedefs() {
+    let expected = [
+        "T|module 6 6 6 6 6",
+        "T|base 6 default 6",
+        "T|6 class 6 6 6 6",
+        "T|9 class 9 9 9 9",
+    ];
+    let src = include_str!("class_type_param_bits_given_typedefs.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}
+
+/// §6.18, §8.25, §20.6.2: the same for a typedef of a class with the `$bits` of such a type
+/// in its argument: an object of it keeps every bit.
+#[test]
+fn class_type_param_bits_typedef_arguments() {
+    let expected = [
+        "T|module keeps 5",
+        "T|package 0 keeps 5 5 5 5 size 5",
+        "T|package 6 keeps 5 11 5 5 size 11",
+    ];
+    let src = include_str!("class_type_param_bits_typedef_arguments.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}

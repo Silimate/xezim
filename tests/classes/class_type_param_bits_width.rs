@@ -3408,15 +3408,13 @@ fn class_type_param_bits_package_elements() {
 }
 
 /// §6.20.3, §8.25, §20.6.2: the same for the size of a type that a class is given, which
-/// can be a typedef or a type parameter that elaboration doesn't read, and for an object
-/// that a class hands such a type on to.
+/// can be a typedef or a type parameter that elaboration doesn't read.
 #[test]
 fn class_type_param_bits_size_constants() {
     let expected = [
-        "T|module 6 6 6 6 6 4",
+        "T|module 6 6 6 6 6",
         "T|class bound 6 6 6 6 6 6",
         "T|class constant 6 6 6 6 6 6",
-        "T|class type 4 4 4 4",
     ];
     let src = include_str!("class_type_param_bits_size_constants.sv");
     assert_eq!(t_lines(src), expected);
@@ -3424,16 +3422,11 @@ fn class_type_param_bits_size_constants() {
     assert_eq!(compiled_t_lines(src), expected);
 }
 
-/// §6.18, §8.13, §8.25: the same for a typedef that a class is given, where two modules have
-/// types with this name, a parameter of the class sizes it or a base class gets it.
+/// §6.18, §8.25, §20.6.2: the same for a typedef that a class is given, where two modules have
+/// types with this name or a parameter of the class sizes it.
 #[test]
 fn class_type_param_bits_given_typedefs() {
-    let expected = [
-        "T|module 6 6 6 6 6",
-        "T|base 6 default 6",
-        "T|6 class 6 6 6 6",
-        "T|9 class 9 9 9 9",
-    ];
+    let expected = ["T|module 6 6 6", "T|6 class 6 6", "T|9 class 9 9"];
     let src = include_str!("class_type_param_bits_given_typedefs.sv");
     assert_eq!(t_lines(src), expected);
     assert_eq!(interpreted_t_lines(src), expected);
@@ -3450,6 +3443,67 @@ fn class_type_param_bits_typedef_arguments() {
         "T|package 6 keeps 5 11 5 5 size 11",
     ];
     let src = include_str!("class_type_param_bits_typedef_arguments.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}
+
+/// §6.18, §8.25: a type that elaboration has right cuts a value to its width in each class
+/// that another one hands it on to, also where other modules have a type of its name.
+#[test]
+fn class_type_param_bits_handed_types() {
+    let expected = [
+        "T|data_t 8 8 8 8",
+        "T|word_t 16 16 16 16",
+        "T|odd_t 6 6 6 6",
+        "T|sized_t 10 10 10 10",
+        "T|class 8 16 6 6",
+    ];
+    let src = include_str!("class_type_param_bits_handed_types.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}
+
+/// §6.20.3, §8.25, §11.5.1: the default of a type parameter with a constant that elaboration
+/// has with another value sizes no object, but one with a parameter of the class does.
+#[test]
+fn class_type_param_bits_default_constants() {
+    let expected = ["T|keeps 7 7 7 707", "T|own 7 10"];
+    let src = include_str!("class_type_param_bits_default_constants.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}
+
+/// §8.25, §11.5.1, §23.11: the same for a parameter that a `bind` gives such a value, in a
+/// module, in a generate block or in the compilation unit.
+#[test]
+fn class_type_param_bits_bind() {
+    let expected = ["T|unit 7", "T|module 7", "T|block 7"];
+    let src = include_str!("class_type_param_bits_bind.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}
+
+/// §8.25, §26.3: an imported name is the one of the package, whatever another module has
+/// under this name.
+#[test]
+fn class_type_param_bits_imported_names() {
+    let expected = ["T|each 10 11 8 12", "T|named 10 8", "T|package 11 8"];
+    let src = include_str!("class_type_param_bits_imported_names.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}
+
+/// §8.25, §23.9, §27.6: a constant of a generate block that elaboration has with another
+/// value sizes no argument, also where it hides one that elaboration has right.
+#[test]
+fn class_type_param_bits_block_names() {
+    let expected = ["T|block 5 5"];
+    let src = include_str!("class_type_param_bits_block_names.sv");
     assert_eq!(t_lines(src), expected);
     assert_eq!(interpreted_t_lines(src), expected);
     assert_eq!(compiled_t_lines(src), expected);

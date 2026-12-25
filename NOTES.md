@@ -48,28 +48,33 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   base don't share the compiled bodies of its methods, and an element of a
   queue or array member is computed there at the width of the object's
   specialization. A local of a static method declared with a type parameter
-  (`T r;`) keeps the bound type's width, sign and value set once the method
-  is compiled, but not yet with the `T` of a base class in a class without
-  parameters (`class d extends b #(byte);`) or with that of an enclosing
-  class, and a 4-state one can still start at 0 instead of x (§6.8) in an
-  interpreted call. A type named through another specialization (`C #(W)::t`,
-  `C #($bits(T))::t`) has the width of that one in casts, constraints, `%p`
-  labels, locals, results, and static and collection members. The arguments of
-  the classes around a nested class can be any constant expression, such as a
-  call of a constant function (`outer #(f())::inner k;`), a `$bits` or the
-  genvar of a loop generate block. One that has no value leaves the default,
-  and a value of a type parameter whole. A packed range sized by `$bits` of a
-  typedef of the class (`logic [$bits(w_t)-1:0] p;`) has the size of each
-  specialization, but still that of the default with `$bits(C #(W)::t)`, with
-  a typedef of an enclosing class, in a class of a loop generate block
-  where it reads the genvar, or with `$bits` of a select of a constant or a
-  property (`$bits(K[2:0])`) or of an array property. A function called there
-  doesn't read the constants of its module instance. A local variable of a
-  procedure doesn't get the value of a genvar in such an argument yet. `C::p`
-  names the static of the class `C` also where a variable `C` is visible
-  (§6.19, §6.20.3, §6.24.1, §20.6.2, §20.7, §23.9, §8.7, §8.9, §8.10, §8.13,
-  §8.23, §8.25, §11.2.1, §11.6.1, §11.8.2, §13.4.1, §13.4.3, §13.5, §18.5,
-  §26.3, §27.4, §35.5.6). (Silimate/xezim#619)
+  (`T r;`) keeps the bound type's width, sign and value set once the method is
+  compiled, but not yet with the `T` of a base class in a class without
+  parameters (`class d extends b #(byte);`) or with that of an enclosing class,
+  and a 4-state one can still start at 0 instead of x (§6.8) in an interpreted
+  call. In a nested class that extends a base with the `T` of an enclosing
+  class (`class in extends b #(T);`), or that builds an object of such a type,
+  a formal, local, result, property or collection element typed by the
+  parameter of that base doesn't take the width of a vector bound to `T` yet,
+  nor its unsigned kind, and can keep those of the value assigned to it. A type
+  named through another specialization (`C #(W)::t`, `C #($bits(T))::t`) has
+  the width of that one in casts, constraints, `%p` labels, locals, results,
+  and static and collection members. The arguments of the classes around a
+  nested class can be any constant expression, such as a call of a constant
+  function (`outer #(f())::inner k;`), a `$bits` or the genvar of a loop
+  generate block. One that has no value leaves the default, and a value of a
+  type parameter whole. A packed range sized by `$bits` of a typedef of the
+  class (`logic [$bits(w_t)-1:0] p;`) has the size of each specialization, but
+  still that of the default with `$bits(C #(W)::t)`, with a typedef of an
+  enclosing class, in a class of a loop generate block where it reads the
+  genvar, or with `$bits` of a select of a constant or a property
+  (`$bits(K[2:0])`) or of an array property. A function called there doesn't
+  read the constants of its module instance. A local variable of a procedure
+  doesn't get the value of a genvar in such an argument yet. `C::p` names the
+  static of the class `C` also where a variable `C` is visible (§6.19, §6.20.3,
+  §6.24.1, §20.6.2, §20.7, §23.9, §8.7, §8.9, §8.10, §8.13, §8.23, §8.25,
+  §11.2.1, §11.6.1, §11.8.2, §13.4.1, §13.4.3, §13.5, §18.5, §26.3, §27.4,
+  §35.5.6). (Silimate/xezim#619)
 * A continuous assignment of a select of a concatenation whose index is x
   or z (`{a, b}[1'bx]`) reads x (§11.5.1). Compiled code read bit 0.
 * Sized and based literals work as the bounds of a part-select of a formal or

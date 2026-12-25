@@ -2046,11 +2046,13 @@ pub struct Simulator {
     /// The nets of `late_dirty` whose drivers the running settle ran.
     late_noted: Vec<usize>,
     /// The nets the late rounds stopped that have not caught up, the slot of
-    /// the last catch-up and how many it had, and the rounds left to the
+    /// the last catch-up, how many it had and how many ran each net, and the
+    /// rounds left to the
     /// running one, the part of `late_mark` it counts from its start, and
     /// the nets of the loops it runs, sorted (`catch_up_stopped_late_nets`).
     late_stale: Vec<usize>,
     late_caught_up: (u64, u64),
+    late_caught_nets: HashMap<usize, u64>,
     late_catch: Option<(u64, u64, Vec<usize>)>,
     /// The late rounds that committed a net off the loops of the running
     /// catch-up (any net, when none runs), and the nets of the loops the
@@ -2058,9 +2060,15 @@ pub struct Simulator {
     /// last of them (`stop_late_catch_up`).
     late_off: u64,
     late_quiet: Option<(u64, Vec<usize>)>,
-    /// The `force`, `release`, `assign` and `deassign` statements run
-    /// (`late_mark`).
+    /// The `force`, `release`, `assign` and `deassign` statements run, VPI
+    /// and `uvm_hdl_force` forces and releases among them (`late_mark`),
+    /// and their count when the stopped nets last caught up for them
+    /// (`catch_up_stopped_late_nets`).
     override_stmts: u64,
+    late_overrides_seen: u64,
+    /// How often a loop at the settle limit went on in the slot because a
+    /// net reaching it had just changed (`LATE_FEEDER_PASSES`), by net.
+    late_passed: HashMap<usize, u64>,
     /// The nets of the loops the slot's settle-limit warnings named.
     late_warned: HashSet<usize>,
     /// §5.5/§10.3 (#35): when set, the running settle DEFERS cont-assign

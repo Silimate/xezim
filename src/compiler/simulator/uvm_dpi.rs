@@ -1262,6 +1262,9 @@ impl Simulator {
             return true;
         }
         if force {
+            // §4.4.2.2: this may end a loop that the late rounds stopped
+            // (`late_mark`).
+            self.override_stmts += 1;
             // A second force replaces the first (§10.6.2): lift it so the
             // guarded write below lands, then re-arm with the new value.
             if let HdlObj::Slot(id) = t.obj {
@@ -1305,6 +1308,7 @@ impl Simulator {
             ));
             return false;
         }
+        self.override_stmts += 1;
         let id = match t.obj {
             HdlObj::Slot(id) => Some(id),
             HdlObj::Named(_) => None,

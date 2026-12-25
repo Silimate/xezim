@@ -17,8 +17,11 @@ const LATE_LOOP_ROUNDS: u64 = 100;
 /// The rounds a catch-up lets the loops it runs go on past one for each of
 /// their bits (`catch_up_stopped_late_nets`).
 const LATE_CATCH_UP_MARGIN: u64 = 1;
-/// The catch-ups of the loops stopped in one time slot.
+/// The catch-ups of one loop in a time slot.
 const LATE_CATCH_UPS: u64 = 3;
+/// How often in a time slot a loop at the settle limit goes on because a
+/// net that reaches it has just changed (`give_up_late_updates`).
+const LATE_FEEDER_PASSES: u64 = 2;
 
 impl Simulator {
     /// §9.6.2: identity of a statement frame (its address).
@@ -6120,6 +6123,7 @@ impl Simulator {
                 self.late_slot_inputs.clear();
                 self.late_slot_redriven.clear();
                 self.late_warned.clear();
+                self.late_passed.clear();
             }
             if !self.late_slot_saturated() {
                 self.late_rounds = 0;
@@ -6136,6 +6140,9 @@ impl Simulator {
         }
         if self.late_rounds >= limit {
             self.give_up_late_updates(limit);
+        }
+        if self.late_caught_up.0 != self.time {
+            self.late_catch = None;
         }
         if self
             .late_catch
@@ -6469,7 +6476,10 @@ impl Simulator {
     /// then commit. A loop that a net off the cycle reaches through comb
     /// drivers, and that net changed in the rounds the loop takes to go
     /// round, does not stop: that change runs through it, and it starts a new
-    /// count. Warn as a settle does, naming the nets still changing, and drop
+    /// count, `LATE_FEEDER_PASSES` times a slot at most. Past that it stops
+    /// with its updates in flight: what keeps that net changing is the loop
+    /// itself (a process it wakes that writes other bits of a vector it
+    /// reads). Warn as a settle does, naming the nets still changing, and drop
     /// the stopped nets' late updates of zero-delay drivers until the count
     /// restarts. They wait in `late_dirty` for a change that reaches them
     /// (`redrive_reached_late_nets`). The nets of a stopped loop keep their
@@ -6543,6 +6553,7 @@ impl Simulator {
                     continue;
                 }
                 let new = !cycles[c].iter().all(|n| self.late_loop.contains(n));
+                let mut flight = new;
                 if new {
                     let feeders = self.comb_feeders_of(&cycles[c]);
                     // A change from outside it, a process's write among them,
@@ -6554,16 +6565,31 @@ impl Simulator {
                         .sum();
                     let since =
                         (self.late_round_no.saturating_sub(bits + 1)).max(self.late_count_round);
+                    // A net that a process the loop wakes keeps changing does
+                    // so too: past `LATE_FEEDER_PASSES` times, the loop stops
+                    // with its updates in flight, which would wake it again.
                     if feeders
                         .iter()
                         .any(|&f| self.late_when.get(f).is_some_and(|&w| w > since))
                     {
-                        continue;
+                        let passed = cycles[c]
+                            .iter()
+                            .filter_map(|n| self.late_passed.get(n))
+                            .max()
+                            .copied()
+                            .unwrap_or(0);
+                        if passed < LATE_FEEDER_PASSES {
+                            for &n in &cycles[c] {
+                                *self.late_passed.entry(n).or_default() += 1;
+                            }
+                            continue;
+                        }
+                        flight = false;
                     }
                     self.keep_late_feeders(feeders);
                 }
                 let held = |n: &usize| {
-                    changing.contains(n) && !(new && self.delayed_updates.count_of(*n) > 0)
+                    changing.contains(n) && !(flight && self.delayed_updates.count_of(*n) > 0)
                 };
                 stop.extend(cycles[c].iter().copied().filter(held));
                 first |= new && cycles[c].iter().any(|n| !self.late_warned.contains(n));
@@ -6623,16 +6649,26 @@ impl Simulator {
     /// then stops at the settle limit, that such a write reached as the
     /// catch-up ran out, or that the catch-up stopped though something that
     /// may have ended it ran since it began (`late_mark`), catches up again,
-    /// up to `LATE_CATCH_UPS` times a slot.
+    /// up to `LATE_CATCH_UPS` times a slot for each loop. A force or release
+    /// in a later slot catches up the nets still stopped.
     /// Until then, a `#0` continuation or a nonblocking assignment may see a
     /// stopped loop's values, as it sees a loop's values at the settle limit.
     /// The nets a saturated slot stopped that are on no cycle of comb
     /// drivers, a loop through a process, catch up once a slot, under the
     /// settle limit, and go on in the next. Returns whether nets ran.
     pub(super) fn catch_up_stopped_late_nets(&mut self) -> bool {
+        // No late update is left: the last catch-up is over.
+        self.late_catch = None;
         if self.late_caught_up.0 != self.time {
             self.late_caught_up = (self.time, 0);
+            self.late_caught_nets.clear();
             self.late_quiet = None;
+        }
+        // A force or release, in this slot or a later one, may end a loop
+        // that stopped before: the nets left in `late_dirty` catch up.
+        if self.override_stmts != self.late_overrides_seen {
+            self.late_overrides_seen = self.override_stmts;
+            self.late_stale.extend(self.late_dirty.iter().copied());
         }
         if let Some((mark, quiet)) = self.late_quiet.take() {
             if mark == self.late_mark() {
@@ -6650,13 +6686,11 @@ impl Simulator {
         nets.dedup();
         nets.retain(|n| self.late_dirty.contains(n));
         let (cycle_of, cycles) = self.comb_cycles_through(&nets);
-        // Once the slot has caught up as often as it may, the nets on a cycle
+        // Once a loop has caught up as often as it may in the slot, its nets
         // wait in `late_dirty` for a change that reaches them.
         let (mut run, other): (Vec<usize>, Vec<usize>) =
             nets.into_iter().partition(|n| cycle_of.contains_key(n));
-        if done >= LATE_CATCH_UPS {
-            run.clear();
-        }
+        run.retain(|n| self.late_may_catch_up(n));
         if done == 0 {
             run.extend(other);
         } else {
@@ -6677,6 +6711,9 @@ impl Simulator {
             .flat_map(|c| cycles[c].iter().copied())
             .collect();
         members.sort_unstable();
+        for &n in &members {
+            *self.late_caught_nets.entry(n).or_default() += 1;
+        }
         let bits: u64 = members
             .iter()
             .map(|&n| u64::from(self.signal_widths[n]))
@@ -6725,12 +6762,15 @@ impl Simulator {
             .map(|&n| u64::from(self.signal_widths[n]))
             .sum();
         let since = self.late_round_no.saturating_sub(bits + 1);
-        if self.late_caught_up.1 < LATE_CATCH_UPS
+        if members.iter().all(|n| self.late_may_catch_up(n))
             && feeders
                 .iter()
                 .any(|&f| self.late_when.get(f).is_some_and(|&w| w > since))
         {
             self.late_caught_up.1 += 1;
+            for &n in &members {
+                *self.late_caught_nets.entry(n).or_default() += 1;
+            }
             self.late_catch = Some((bits + LATE_CATCH_UP_MARGIN, from, members));
             return;
         }
@@ -6746,6 +6786,13 @@ impl Simulator {
         let mark = from + self.late_resume_epoch + self.active_force_evals;
         self.late_quiet = Some((mark, quiet));
         self.late_loop.extend(members);
+    }
+
+    /// Whether the loop of net `n` may catch up again in the slot.
+    fn late_may_catch_up(&self, n: &usize) -> bool {
+        self.late_caught_nets
+            .get(n)
+            .is_none_or(|&k| k < LATE_CATCH_UPS)
     }
 
     /// Moves when something that may end a loop a catch-up stopped runs: a

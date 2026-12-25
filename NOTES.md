@@ -49,17 +49,19 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   after a restore from a checkpoint too (§4.4.2.2). An update in flight
   when a loop stops still commits, and so does a change from outside the
   loop that reaches it then; a change from inside a stopped loop does not
-  start it again. The nets a time slot stopped catch up once its Active,
-  Inactive and NBA work is done, before the Observed region: their drivers
-  run again and the loop goes round, so one that a force, a store into an
-  array cell or a write to other bits of its vector ended settles, and one
-  that has not ended stops again once a change has had the rounds to go
-  round it, with no second warning. A `#0` continuation or a nonblocking
-  assignment may still see a stopped loop's values before that, and a loop
-  that the Observed or Reactive region starts again, or ends through a
-  force, catches up again before time moves on or the run ends. A chain
-  through the bits of one vector counts as a loop, so one that carries a
-  net changing `--settle-limit` times can stop with the warning.
+  start it again, and one that a process the loop wakes makes to a vector
+  it reads keeps it going twice in a time slot at most. The nets a time
+  slot stopped catch up once its Active, Inactive and NBA work is done,
+  before the Observed region: their drivers run again and the loop goes
+  round, so one that a force, a store into an array cell or a write to
+  other bits of its vector ended settles, and one that has not ended stops
+  again once a change has had the rounds to go round it, with no second
+  warning. A `#0` continuation or a nonblocking assignment may still see a
+  stopped loop's values before that, and a loop that the Observed or
+  Reactive region starts again, or that a force or release (through VPI or
+  `uvm_hdl_force` too) ends then or in a later slot, catches up again. A
+  chain through the bits of one vector counts as a loop, so one that
+  carries a net changing `--settle-limit` times can stop with the warning.
 * A delayed continuous assignment to a 2-state target, element or member
   drops the x and z bits of its value, as the undelayed one does, also
   beside a select of the target with an update pending at another time

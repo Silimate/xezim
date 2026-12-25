@@ -2960,6 +2960,64 @@ fn class_type_param_bits_argument_values() {
     assert_eq!(compiled_t_lines(src), expected);
 }
 
+/// §7.2, §7.4.2, §8.25, §23.9: a value that fits a vector class argument keeps its
+/// bits where an element or a member of a constant sizes the vector, also in a
+/// class of a module instance, an interface or a package. There the bound read 0
+/// for it. The lines but `fits` have the exact sizes, Verilator 5.046's.
+#[test]
+fn class_type_param_bits_argument_places() {
+    let expected = [
+        "T|module 3 element 000000000000321f 00000a987654321f 000000000000121f 000000000004321f",
+        "T|module 3 member 000000000000321f 000000987654321f 000000000000121f",
+        "T|module 3 other 000000000000321f 000000000000001f 000000000014321f",
+        "T|module 3 fits 0000000000001fff 0000000fffffffff 000000000007ffff 000000000007ffff 000000000007ffff 000000000000ffff 00000000000003ff 0000000000ffffff",
+        "T|module 9 element 001cba987654321f 00000a987654321f 000000000004321f 000000000004321f",
+        "T|module 9 member 001cba987654321f 000000987654321f 000000000004321f",
+        "T|module 9 other 000000000000321f 000000000000121f 000000000054321f",
+        "T|module 9 fits 0000000000001fff 0000000fffffffff 000000000007ffff 000000000007ffff 000000000007ffff 000000000000ffff 00000000000003ff 0000000000ffffff",
+        "T|interface 3 element 000000000000321f 00000a987654321f 000000000000121f 000000000004321f",
+        "T|interface 3 member 000000000000321f 000000987654321f 000000000000121f",
+        "T|interface 3 other 000000000000321f 000000000000001f 000000000014321f",
+        "T|interface 3 fits 0000000000001fff 0000000fffffffff 000000000007ffff 000000000007ffff 000000000007ffff 000000000000ffff 00000000000003ff 0000000000ffffff",
+        "T|interface 9 element 001cba987654321f 00000a987654321f 000000000004321f 000000000004321f",
+        "T|interface 9 member 001cba987654321f 000000987654321f 000000000004321f",
+        "T|interface 9 other 000000000000321f 000000000000121f 000000000054321f",
+        "T|interface 9 fits 0000000000001fff 0000000fffffffff 000000000007ffff 000000000007ffff 000000000007ffff 000000000000ffff 00000000000003ff 0000000000ffffff",
+        "T|package 3 element 000000000000321f 00000a987654321f 000000000000121f 000000000004321f",
+        "T|package 3 member 000000000000321f 000000987654321f 000000000000121f",
+        "T|package 3 other 000000000000321f 000000000000001f 000000000014321f",
+        "T|package 3 fits 0000000000001fff 0000000fffffffff 000000000007ffff 000000000007ffff 000000000007ffff 000000000000ffff 00000000000003ff 0000000000ffffff",
+        "T|package 9 element 001cba987654321f 00000a987654321f 000000000004321f 000000000004321f",
+        "T|package 9 member 001cba987654321f 000000987654321f 000000000004321f",
+        "T|package 9 other 000000000000321f 000000000000121f 000000000054321f",
+        "T|package 9 fits 0000000000001fff 0000000fffffffff 000000000007ffff 000000000007ffff 000000000007ffff 000000000000ffff 00000000000003ff 0000000000ffffff",
+    ];
+    let src = include_str!("class_type_param_bits_argument_places.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}
+
+/// §6.23, §13.5.4, §20.6.2, §8.25: so does one with a type query or a function call
+/// in the bound, and `$bits` of an array typedef counts the elements. The `calls`
+/// are values that fit, the others are Verilator 5.046's.
+#[test]
+fn class_type_param_bits_argument_queries() {
+    let expected = [
+        "T|module 3 calls 0000000000003fff 00000000000001ff 00000000000000ff 000000000000ffff 000000000054321f",
+        "T|module 9 calls 0000000000003fff 00000000000001ff 00000000000000ff 000000000000ffff 000000001654321f",
+        "T|queries 3 128 128 5 000000000000021f 000000000004321f fedcba987654321f",
+        "T|queries 9 32 32 11 000000000014321f 000000000254321f 000000000054321f",
+        "T|queries 20 36 36 22 00000a987654321f 000000187654321f 000000000000321f",
+        "T|package 3 calls 0000000000003fff 00000000000001ff 00000000000000ff 000000000000ffff 000000000054321f",
+        "T|package 9 calls 0000000000003fff 00000000000001ff 00000000000000ff 000000000000ffff 000000001654321f",
+    ];
+    let src = include_str!("class_type_param_bits_argument_queries.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}
+
 /// §26.3, §26.6: packages that import each other, or themselves, don't end the
 /// run where such a range has a name that none of them declares. A constant
 /// that an imported package doesn't export is not visible.

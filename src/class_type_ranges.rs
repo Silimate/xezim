@@ -8,7 +8,7 @@ use crate::static_array_bounds::for_each_class;
 use std::sync::Arc;
 use xezim_core::SourceDefinition;
 use xezim_core::ast::Span;
-use xezim_core::ast::decl::ClassItem;
+use xezim_core::ast::decl::{ClassItem, ImportItem, PackageItem};
 use xezim_core::ast::expr::{ExprKind, Expression, NumberBase, NumberLiteral};
 use xezim_core::ast::types::{DataType, PackedDimension};
 use xezim_core::elaborate::{
@@ -23,6 +23,14 @@ use xezim_core::hasher::{HashMap, HashSet};
 type Ranges<'a> = HashMap<(&'a str, Place), Option<([&'a Expression; 2], bool)>>;
 type Place = (u32, u32, u32, u32);
 
+/// What the elaborated design doesn't have of the source.
+#[derive(Default)]
+struct Source<'a> {
+    ranges: Ranges<'a>,
+    /// §26.6: the exports of each package.
+    exports: HashMap<&'a str, Vec<&'a ImportItem>>,
+}
+
 /// Put the packed ranges that `$bits` of a type of the class sizes back into
 /// the property types and typedefs of the class table, as written, where a
 /// parameter of the class can change them.
@@ -30,7 +38,7 @@ pub fn record_class_type_ranges(
     definitions: &HashMap<String, SourceDefinition>,
     elab: &mut ElaboratedModule,
 ) {
-    let mut written = Ranges::default();
+    let mut source = Source::default();
     for_each_class(definitions, &mut |_, c, in_block| {
         for item in &c.items {
             let dt = match item {
@@ -41,7 +49,7 @@ pub fn record_class_type_ranges(
             each_range(dt, &mut |left, right| {
                 if reads_type([left, right], &|_| true) {
                     let at = (c.name.name.as_str(), place(left.span, right.span));
-                    let range = written.entry(at);
+                    let range = source.ranges.entry(at);
                     range
                         .and_modify(|r| *r = None)
                         .or_insert(Some(([left, right], in_block)));
@@ -49,16 +57,27 @@ pub fn record_class_type_ranges(
             });
         }
     });
-    if written.is_empty() {
+    if source.ranges.is_empty() {
         return;
     }
-    let sized: HashSet<&str> = written.keys().map(|(class, _)| *class).collect();
+    for def in definitions.values() {
+        if let SourceDefinition::Package(p) = def {
+            let exports = p.items.iter().filter_map(|item| match item {
+                PackageItem::Export(e) => Some(&e.items),
+                _ => None,
+            });
+            source
+                .exports
+                .insert(&p.name.name, exports.flatten().collect());
+        }
+    }
+    let sized: HashSet<&str> = source.ranges.keys().map(|(class, _)| *class).collect();
     let classes = elab.classes.iter();
     let classes = classes.filter(|(_, cd)| sized.contains(declared_name(cd)));
     let mut keys: Vec<String> = classes.map(|(key, _)| key.clone()).collect();
     keys.sort_unstable();
     // A typedef put back can size others, also those of a derived class.
-    while (keys.iter()).fold(false, |any, key| restore_ranges(elab, key, &written) | any) {}
+    while (keys.iter()).fold(false, |any, key| restore_ranges(elab, key, &source) | any) {}
 }
 
 /// The name that the parsed class of `cd` has: a class of a module instance
@@ -68,7 +87,7 @@ fn declared_name(cd: &ElaboratedClass) -> &str {
 }
 
 /// `record_class_type_ranges` for the class `key`. Whether there was one.
-fn restore_ranges(elab: &mut ElaboratedModule, key: &str, written: &Ranges<'_>) -> bool {
+fn restore_ranges(elab: &mut ElaboratedModule, key: &str, source: &Source<'_>) -> bool {
     let cd = &elab.classes[key];
     let chain = classes_seen(elab, cd);
     let names = sized_names(&chain);
@@ -81,10 +100,10 @@ fn restore_ranges(elab: &mut ElaboratedModule, key: &str, written: &Ranges<'_>) 
             let is_value = |e: &Expression| matches!(e.kind, ExprKind::Number(_));
             if is_value(left)
                 && is_value(right)
-                && let Some(Some((bounds, in_block))) = written.get(&at)
+                && let Some(Some((bounds, in_block))) = source.ranges.get(&at)
                 && reads_type(*bounds, &|name| names.contains(name))
                 && let [Some(l), Some(r)] =
-                    bounds.map(|bound| in_scope(elab, &chain, *in_block, bound))
+                    bounds.map(|bound| in_scope(elab, source, &chain, *in_block, bound))
             {
                 (*left, *right) = (l, r);
                 changed = true;
@@ -146,6 +165,7 @@ fn sized_names(classes: &[&ElaboratedClass]) -> HashSet<String> {
 /// the name could read a wrong value.
 fn in_scope(
     elab: &ElaboratedModule,
+    source: &Source<'_>,
     classes: &[&ElaboratedClass],
     in_block: bool,
     bound: &Expression,
@@ -180,7 +200,7 @@ fn in_scope(
         if stays(first) && !name.contains("::") {
             return None;
         }
-        let value = constant_around(elab, around, in_block, name);
+        let value = constant_around(elab, source, around, in_block, name);
         is_known &= value.is_some();
         value.flatten()
     });
@@ -193,27 +213,35 @@ fn in_scope(
 /// None when the value isn't known.
 fn constant_around(
     elab: &ElaboratedModule,
+    source: &Source<'_>,
     cd: &ElaboratedClass,
     in_block: bool,
     name: &str,
 ) -> Option<Option<i64>> {
+    let imported = |scope: &str| {
+        let seen = HashSet::default();
+        Imports {
+            elab,
+            source,
+            name,
+            seen,
+        }
+        .imported(scope)
+    };
     let of_unit = || constant(elab, &format!("$unit::{name}")).or_else(|| constant(elab, name));
     let mut found = Vec::new();
     if name.contains("::") {
         found.extend(constant(elab, name));
     } else if let Some(package) = elab.class_decl_pkg.get(declared_name(cd)) {
         let own = constant(elab, &format!("{package}::{name}"));
-        found.extend(
-            own.or_else(|| imported(elab, package, name))
-                .or_else(of_unit),
-        );
+        found.extend(own.or_else(|| imported(package)).or_else(of_unit));
     } else if let Some(module) = &cd.declaring_module {
         let scope = match cd.name.rsplit_once('.') {
             Some((instance, _)) => format!("{instance}."),
             None => String::new(),
         };
         let own = constant(elab, &format!("{scope}{name}"));
-        found.extend(own.or_else(|| imported(elab, module, name)));
+        found.extend(own.or_else(|| imported(module)));
         if in_block {
             // Which block has the class isn't known.
             let blocks = elab.parameters.iter().filter(|(key, _)| {
@@ -263,27 +291,57 @@ fn constant(elab: &ElaboratedModule, key: &str) -> Option<Option<i64>> {
     elab.parameters.get(key).map(|v| v.to_i64())
 }
 
-/// §26.3: `constant` for the `name` that the module or package `scope`
-/// imports: an explicit import comes before the wildcard ones, and what a
-/// package has itself before what it exports.
-fn imported(elab: &ElaboratedModule, scope: &str, name: &str) -> Option<Option<i64>> {
-    let first = name.split(['.', '[']).next();
-    let imports = elab.def_pkg_imports.get(scope)?.iter();
-    let imports = imports.filter(|(_, item)| item.is_none() || item.as_deref() == first);
-    let (explicit, all): (Vec<_>, Vec<_>) = imports.partition(|(_, item)| item.is_some());
-    let own = |(package, _): &&(String, _)| constant(elab, &format!("{package}::{name}"));
-    let exported = |(package, _): &&(String, _)| imported(elab, package, name);
-    let lookups: [(_, &dyn Fn(&&(String, Option<String>)) -> _); 4] = [
-        (&explicit, &own),
-        (&explicit, &exported),
-        (&all, &own),
-        (&all, &exported),
-    ];
-    lookups.iter().find_map(|(packages, value)| {
-        let found: Vec<Option<i64>> = packages.iter().filter_map(value).collect();
-        let first = *found.first()?;
-        Some(first.filter(|_| found.iter().all(|v| *v == first)))
-    })
+/// §26.3, §26.6: the search for a constant in imported packages.
+struct Imports<'a, 'r> {
+    elab: &'a ElaboratedModule,
+    source: &'r Source<'a>,
+    name: &'r str,
+    /// The packages whose exports were read: packages can import each other.
+    seen: HashSet<&'a str>,
+}
+
+impl<'a> Imports<'a, '_> {
+    /// `constant` for a name that the module or package `scope` imports: an
+    /// explicit import comes before the wildcard ones.
+    fn imported(&mut self, scope: &str) -> Option<Option<i64>> {
+        let imports = self.elab.def_pkg_imports.get(scope)?.iter();
+        let imports = imports.map(|(package, item)| (package.as_str(), item.as_deref()));
+        let (all, explicit) = imports.partition(|(_, item)| item.is_none());
+        self.first_of(explicit).or_else(|| self.first_of(all))
+    }
+
+    /// `constant` for a name that `package` has or exports.
+    fn member(&mut self, package: &'a str) -> Option<Option<i64>> {
+        let key = format!("{package}::{}", self.name);
+        if let Some(own) = constant(self.elab, &key) {
+            return Some(own);
+        }
+        let exports = self.source.exports.get(package)?;
+        if !self.seen.insert(package) {
+            return None;
+        }
+        let (every, named): (Vec<_>, Vec<_>) = (exports.iter())
+            .map(|e| (e.package.name.as_str(), e.item.as_ref().map(|n| &*n.name)))
+            .partition(|(from, _)| *from == "*");
+        self.first_of(named).or_else(|| {
+            // `export *::*` has what the package imports.
+            every.first().and_then(|_| self.imported(package))
+        })
+    }
+
+    /// What the `packages` have that give the name, or all their names. None
+    /// is known when they differ.
+    fn first_of(&mut self, packages: Vec<(&'a str, Option<&'a str>)>) -> Option<Option<i64>> {
+        let first = self.name.split(['.', '[']).next();
+        let mut found = Vec::new();
+        for (package, item) in packages {
+            if item.is_none() || item == first {
+                found.extend(self.member(package));
+            }
+        }
+        let value = *found.first()?;
+        Some(value.filter(|_| found.iter().all(|v| *v == value)))
+    }
 }
 
 /// Whether the constant `key` is in a module instance below `scope`.

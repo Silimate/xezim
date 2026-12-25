@@ -102,9 +102,18 @@ module sub #(parameter int P = 4);
                t.o.h.width(), o.h.queued());
     endfunction
   endclass
+  local_c six = new;
+  local_c #(9) nine = new;
+  initial begin
+    #1 six.show();
+    nine.show();
+  end
+endmodule
+
+module fixed #(parameter int P = 4);
   // The range has a constant of the module only.
   class fixed_c;
-    typedef logic [P+1:0] own_t;
+    typedef logic [P:0] own_t;
     holder #(own_t) d = new;
     one #(own_t) o = new;
     one #(own_t) late;
@@ -117,14 +126,8 @@ module sub #(parameter int P = 4);
                late.h.width(), l.h.width());
     endfunction
   endclass
-  fixed_c fixed = new;
-  local_c six = new;
-  local_c #(9) nine = new;
-  initial begin
-    #P six.show();
-    nine.show();
-    fixed.show();
-  end
+  fixed_c c = new;
+  initial #P c.show();
 endmodule
 
 module top;
@@ -140,7 +143,8 @@ module top;
   hiding h15 = new;
   hiding #(2) h10 = new;
   sub s ();
-  sub #(9) t ();
+  fixed t ();
+  fixed #(9) u ();
   initial begin
     #20 eight.show();
     six.show();

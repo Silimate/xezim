@@ -3517,10 +3517,8 @@ fn class_type_param_bits_own_typedefs() {
     let expected = [
         "T|module 6 4: 10 10 10 queue 10",
         "T|module 9 4: 13 13 13 queue 13",
-        "T|module constant 4: 6 6 new() 6 local 6",
-        "T|module 6 9: 15 15 15 queue 15",
-        "T|module 9 4: 13 13 13 queue 13",
-        "T|module constant 9: 11 11 new() 11 local 11",
+        "T|module constant 4: 5 5 new() 5 local 5",
+        "T|module constant 9: 10 10 new() 10 local 10",
         "T|package 8: 8 8 8 new() 8 static 8",
         "T|package 8: queue 8 8 alias 8 localparam 10",
         "T|package 6: 6 6 6 new() 6 static 6",

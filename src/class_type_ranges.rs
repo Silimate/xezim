@@ -11,7 +11,7 @@ pub(crate) use bounds::{
     Named, Text, actual, fold_parts, integer, is_query, put_text_order, selects_number, value_of,
 };
 use bounds::{is_order, literal, own_value, settle_bound, value_text};
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 use std::sync::Arc;
 use xezim_core::ast::Span;
 use xezim_core::ast::decl::{ClassItem, ClassMethod, ClassMethodKind, ImportItem, PackageItem};
@@ -43,6 +43,13 @@ struct Source<'a> {
     /// §26.6: the exports of each package.
     exports: HashMap<&'a str, Vec<&'a ImportItem>>,
     selects: SelectRanges,
+    typedefs: OnceCell<TypedefKeys>,
+}
+
+impl Source<'_> {
+    fn keys(&self, elab: &ElaboratedModule) -> &TypedefKeys {
+        self.typedefs.get_or_init(|| TypedefKeys::new(elab))
+    }
 }
 
 /// Put the packed ranges that `$bits` of a type of the class sizes back into
@@ -84,7 +91,7 @@ pub fn record_class_type_ranges<'a>(
                     each_range(dt, &mut |left, right| {
                         if [left, right]
                             .into_iter()
-                            .any(|e| reads_part(e) || has_order(e))
+                            .any(|e| reads_part(e) || needs_source(e))
                         {
                             record(left, right);
                         }
@@ -137,9 +144,7 @@ fn restore_ranges(elab: &mut ElaboratedModule, key: &str, source: &Source<'_>) -
         let is_value = |e: &Expression| matches!(e.kind, ExprKind::Number(_));
         if let Some(Some((bounds, in_block))) = source.ranges.get(&at)
             && match is_arg {
-                true => [&*left, &*right]
-                    .iter()
-                    .any(|e| selects_number(e) || has_order(e)),
+                true => needs_source(left) || needs_source(right),
                 false => reads_type(*bounds, &|name| names.contains(name)),
             }
             && bounds.iter().all(|bound| match is_arg {
@@ -341,7 +346,7 @@ fn in_scope(
         if query == "$bits"
             && let Some(name) = plain_name(whole)
             && !classes.iter().any(|cd| is_member(cd, name))
-            && let Some(bits) = instance_array_bits(elab, &around.name, name)
+            && let Some(bits) = typedef_bits(elab, source.keys(elab), &around.name, name)
         {
             has_sizes &= bits.is_some();
             e.kind = literal(&integer(bits.unwrap_or(0)));
@@ -375,7 +380,7 @@ fn in_scope(
             && call.name == "$__xz_named_cast"
             && let Some(dt) = written_name(&call.args[0])
                 .filter(|name| name.contains("::") || !classes.iter().any(|cd| is_member(cd, name)))
-                .and_then(|name| integral_typedef(elab, around, &name))
+                .and_then(|name| integral_typedef(elab, source, around, &name))
         {
             call.name = "$__xz_type_cast".to_string();
             call.args[0].kind = ExprKind::TypeLiteral(Box::new(dt));
@@ -568,10 +573,17 @@ pub(crate) fn text_of(
 
 /// The vector with the width and sign of the integral typedef `name`, which the
 /// design has where the class `cd` is.
-fn integral_typedef(elab: &ElaboratedModule, cd: &ElaboratedClass, name: &str) -> Option<DataType> {
-    let instance = cd.name.rsplit_once('.');
-    let own = instance.and_then(|(path, _)| elab.typedef_types.get(&format!("{path}.{name}")));
-    let dt = own.or_else(|| elab.typedef_types.get(name))?;
+fn integral_typedef(
+    elab: &ElaboratedModule,
+    source: &Source<'_>,
+    cd: &ElaboratedClass,
+    name: &str,
+) -> Option<DataType> {
+    let key = typedef_key(elab, source.keys(elab), &cd.name, name)??;
+    if !typedef_sizes(elab, &key)?.is_empty() {
+        return None;
+    }
+    let dt = elab.typedef_types.get(&key)?;
     let width = match dt {
         DataType::IntegerVector { .. } | DataType::IntegerAtom { .. } | DataType::Enum(_) => {
             resolve_type_width(dt, Some(&elab.parameters), Some(&elab.typedefs))
@@ -702,34 +714,257 @@ fn array_dims(elab: &ElaboratedModule, key: &str) -> Option<Vec<(i64, i64)>> {
     }])
 }
 
-/// §7.4.2, §20.6.2: the bits of the array typedef `name` of the module instance
-/// around the class `class`. Elaboration keeps its dimensions only under the path
-/// of the instance. None when it is no such type, and Some(None) when a size isn't
-/// known.
-pub(crate) fn instance_array_bits(
+/// The keys of the typedefs of the design, by their own names.
+pub(crate) struct TypedefKeys(HashMap<String, Vec<String>>);
+
+impl TypedefKeys {
+    pub(crate) fn new(elab: &ElaboratedModule) -> Self {
+        let mut keys: HashMap<String, Vec<String>> = HashMap::default();
+        for key in elab.typedefs.keys() {
+            keys.entry(leaf(key).to_string())
+                .or_default()
+                .push(key.clone());
+        }
+        Self(keys)
+    }
+
+    fn of(&self, name: &str) -> std::slice::Iter<'_, String> {
+        let keys = self.0.get(leaf(name));
+        keys.map_or_else(Default::default, |keys| keys.iter())
+    }
+}
+
+/// §23.9, §26.3: the key of the typedef that `name` is where the class `class` is:
+/// one of the module instance or package around it, an imported one or one of the
+/// compilation unit. Some(None) when it can be more than one, and None when it is
+/// none.
+fn typedef_key(
     elab: &ElaboratedModule,
+    keys: &TypedefKeys,
+    class: &str,
+    name: &str,
+) -> Option<Option<String>> {
+    let has = |key: &String| elab.typedefs.contains_key(key);
+    let same = |a: &String, b: &String| {
+        let text = |key: &String| {
+            let dt = elab.typedef_types.get(key);
+            (dt.map(data_type_to_spec_fragment), typedef_sizes(elab, key))
+        };
+        elab.typedefs.get(a) == elab.typedefs.get(b) && text(a) == text(b)
+    };
+    if name.contains("::") {
+        // Each module instance has the typedefs of its classes.
+        let end = format!("::{name}");
+        let key = Some(name.to_string()).filter(has)?;
+        let mut others = keys.of(name).filter(|key| key.ends_with(&end));
+        return Some(others.all(|other| same(other, &key)).then_some(key));
+    }
+    let cd = elab.classes.get(class);
+    let class = cd.map_or(class, |cd| cd.name.as_str());
+    let module = cd.and_then(|cd| cd.declaring_module.as_deref());
+    let package = match (module, cd) {
+        (None, Some(cd)) => elab.class_decl_pkg.get(declared_name(cd)),
+        _ => None,
+    };
+    // The path of the instance, not of a class or a generate block in it.
+    let mut path = class;
+    let instance = loop {
+        match path.rsplit_once('.') {
+            Some((outer, _)) if elab.instances.iter().any(|i| i.path == outer) => break outer,
+            Some((outer, _)) => path = outer,
+            None => break "",
+        }
+    };
+    let scope = match instance {
+        "" => String::new(),
+        path => format!("{path}."),
+    };
+    if package.is_none() {
+        // Which generate block has the class isn't known.
+        let in_block = |key: &String| {
+            let rest = key.strip_prefix(&scope).and_then(|k| k.strip_suffix(name));
+            rest.is_some_and(|rest| rest.ends_with('.')) && !in_instance(elab, &scope, key)
+        };
+        if keys.of(name).any(in_block) {
+            return Some(None);
+        }
+    }
+    let own = match package {
+        Some(package) => Some(format!("{package}::{name}")),
+        None => (!scope.is_empty()).then(|| format!("{scope}{name}")),
+    };
+    if let Some(own) = own.filter(has) {
+        return Some(Some(own));
+    }
+    let around = package.map(String::as_str).or(module);
+    let imports = around.and_then(|scope| elab.def_pkg_imports.get(scope));
+    let imports = imports.into_iter().flat_map(|imports| imports.iter());
+    let imported = |is_named: bool| {
+        let packages = imports.clone().filter(move |(_, item)| match item {
+            Some(item) => is_named && item == name,
+            None => !is_named,
+        });
+        let keys = packages.map(|(package, _)| format!("{package}::{name}"));
+        let keys: Vec<String> = keys.filter(has).collect();
+        let first = keys.first()?.clone();
+        Some(keys.iter().all(|key| same(key, &first)).then_some(first))
+    };
+    // The top module has its own ones under their bare names, where others are too.
+    let is_top = package.is_none() && scope.is_empty();
+    let bare = Some(name.to_string()).filter(has);
+    if !is_top {
+        let found = imported(true).or_else(|| imported(false));
+        let unit = || Some(format!("$unit::{name}")).filter(has).map(Some);
+        if let Some(found) = found.or_else(unit) {
+            return Some(found);
+        }
+    }
+    let bare = bare?;
+    let is_one = keys.of(name).all(|key| same(key, &bare));
+    let is_constant = || elab.parameters.keys().any(|key| leaf(key) == name);
+    match is_one {
+        true => Some(Some(bare)),
+        false if is_top => {
+            // An imported one or one of the compilation unit is there again.
+            let mut scoped = keys.of(name).filter(|key| key.contains("::"));
+            let is_own = scoped.clone().all(|key| !same(key, &bare));
+            let is_one = is_own || scoped.all(|key| same(key, &bare));
+            Some(is_one.then_some(bare))
+        }
+        false if is_constant() => None,
+        false => Some(None),
+    }
+}
+
+/// §7.4.2: the sizes of the unpacked dimensions of the typedef `key`, with those of
+/// the typedef that it names. None when one isn't known.
+fn typedef_sizes(elab: &ElaboratedModule, key: &str) -> Option<Vec<i64>> {
+    let bound = |e: &Expression| const_eval_i64_with_params(e, None);
+    let dims = elab.typedef_unpacked_dims.get(key);
+    let sizes = dims.into_iter().flatten().map(|d| match d {
+        UnpackedDimension::Range { left, right, .. } => {
+            let size = bound(left)?.abs_diff(bound(right)?).checked_add(1);
+            i64::try_from(size?).ok()
+        }
+        UnpackedDimension::Expression { expr, .. } => bound(expr),
+        _ => None,
+    });
+    sizes.collect()
+}
+
+/// §20.6.2: the bits of the typedef that `name` is where the class `class` is. None
+/// when it is no typedef of the design, and Some(None) when that isn't known.
+pub(crate) fn typedef_bits(
+    elab: &ElaboratedModule,
+    keys: &TypedefKeys,
     class: &str,
     name: &str,
 ) -> Option<Option<i64>> {
-    let mut scope = class;
-    while let Some((outer, _)) = scope.rsplit_once('.') {
-        let key = format!("{outer}.{name}");
-        if let Some(element) = elab.typedefs.get(&key) {
-            let bound = |e: &Expression| const_eval_i64_with_params(e, None);
-            let dims = elab.typedef_unpacked_dims.get(&key)?;
-            let mut sizes = dims.iter().map(|d| match d {
-                UnpackedDimension::Range { left, right, .. } => {
-                    let size = bound(left)?.abs_diff(bound(right)?).checked_add(1);
-                    i64::try_from(size?).ok()
-                }
-                UnpackedDimension::Expression { expr, .. } => bound(expr),
-                _ => None,
-            });
-            return Some(sizes.try_fold(i64::from(*element), |n, size| n.checked_mul(size?)));
+    let mut key = match typedef_key(elab, keys, class, name)? {
+        Some(key) => key,
+        None => return Some(None),
+    };
+    let Some(mut sizes) = typedef_sizes(elab, &key) else {
+        return Some(None);
+    };
+    let elements = (sizes.iter()).try_fold(1i64, |n, size| n.checked_mul(*size));
+    for _ in 0..64 {
+        let Some(DataType::TypeReference {
+            name, dimensions, ..
+        }) = elab.typedef_types.get(&key)
+        else {
+            let width = elab.typedefs.get(&key).copied().map(i64::from);
+            return Some(
+                elements
+                    .zip(width)
+                    .and_then(|(n, width)| n.checked_mul(width)),
+            );
+        };
+        let of = name.name.name.as_str();
+        let scope = key.rfind(['.', ':']).map_or("", |at| &key[..=at]);
+        let own = format!("{scope}{of}");
+        key = match elab.typedefs.contains_key(&own) {
+            _ if !dimensions.is_empty() || name.has_scope() => return Some(None),
+            _ if of.contains('.') => of.to_string(),
+            true if !scope.is_empty() => own,
+            _ => match typedef_key(elab, keys, class, of) {
+                Some(Some(key)) => key,
+                _ => return Some(None),
+            },
+        };
+        // Elaboration can have read another typedef of that name.
+        match typedef_sizes(elab, &key) {
+            Some(of_target) if sizes.ends_with(&of_target) => sizes = of_target,
+            _ => return Some(None),
         }
-        scope = outer;
     }
-    None
+    Some(None)
+}
+
+/// The name with a scope whose bits `e` queries: `$bits(pk::t)`.
+pub(crate) fn queried_in_scope(e: &Expression) -> Option<String> {
+    let ExprKind::SystemCall(call) = &e.kind else {
+        return None;
+    };
+    let ([operand], "$bits") = (&call.args[..], call.name.as_str()) else {
+        return None;
+    };
+    match &type_operand(operand).kind {
+        ExprKind::TypeLiteral(dt) => match &**dt {
+            DataType::TypeReference {
+                name, dimensions, ..
+            } if name.scopes.len() == 1 && dimensions.is_empty() => {
+                let scope = name.scopes[0].name.name.as_str();
+                Some(format!("{scope}::{}", name.name.name))
+            }
+            _ => None,
+        },
+        _ => written_name(type_operand(operand)).filter(|name| name.contains("::")),
+    }
+}
+
+/// Whether the design's table has the typedef that `name` is where the class
+/// `class` is under the bare name, as a run reads it. Also when it is none.
+pub(crate) fn typedef_is_bare(
+    elab: &ElaboratedModule,
+    keys: &TypedefKeys,
+    class: &str,
+    name: &str,
+) -> bool {
+    let Some(key) = typedef_key(elab, keys, class, name) else {
+        return true;
+    };
+    key.is_some_and(|key| {
+        let is_same = |a: Option<&DataType>, b: Option<&DataType>| {
+            a.map(data_type_to_spec_fragment) == b.map(data_type_to_spec_fragment)
+        };
+        key == name
+            || elab.typedefs.get(&key) == elab.typedefs.get(name)
+                && typedef_sizes(elab, &key) == typedef_sizes(elab, name)
+                && is_same(elab.typedef_types.get(&key), elab.typedef_types.get(name))
+    })
+}
+
+/// Whether a cast, a query or a type written out in `e` names a type that
+/// `is_other` accepts. Not the operand of a `$bits`.
+pub(crate) fn names_type(e: &Expression, is_other: &dyn Fn(&str) -> bool) -> bool {
+    let mut found = false;
+    for_each_sub_expr(e, &mut |e| {
+        found |= match &e.kind {
+            ExprKind::TypeLiteral(dt) => type_names(dt, is_other),
+            ExprKind::SystemCall(call)
+                if is_named_cast(e) || is_query(e) && call.name != "$bits" =>
+            {
+                let operand = call
+                    .args
+                    .first()
+                    .and_then(|e| written_name(type_operand(e)));
+                operand.is_some_and(|name| is_other(&name))
+            }
+            _ => false,
+        };
+    });
+    found
 }
 
 /// What to read of the constant with a key and a value.
@@ -1073,16 +1308,22 @@ fn reads_part(e: &Expression) -> bool {
         found |= match &e.kind {
             ExprKind::Ident(h) => h.path.len() > 1,
             ExprKind::Index { .. } | ExprKind::RangeSelect(_) | ExprKind::MemberAccess(_) => true,
-            _ => is_query(e),
+            _ => is_query(e) || is_named_cast(e),
         };
     });
     found
 }
 
-/// Whether the bound `e` has an `is_order`.
-fn has_order(e: &Expression) -> bool {
-    let mut found = false;
-    for_each_sub_expr(e, &mut |e| found |= is_order(e));
+/// Whether `e` is a cast to a type, or a size, with a name.
+fn is_named_cast(e: &Expression) -> bool {
+    matches!(&e.kind, ExprKind::SystemCall(call) if call.name == "$__xz_named_cast")
+}
+
+/// Whether elaboration left something in the bound `e` that only its source tells:
+/// what a number that it put stands for, or the type of a cast.
+fn needs_source(e: &Expression) -> bool {
+    let mut found = selects_number(e);
+    for_each_sub_expr(e, &mut |e| found |= is_order(e) || is_named_cast(e));
     found
 }
 

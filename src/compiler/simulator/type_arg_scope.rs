@@ -1110,6 +1110,7 @@ impl Simulator {
         let DataType::IntegerVector { dimensions, .. } = dt else {
             return Settled::Same;
         };
+        let (Site::Class(class) | Site::Around(class)) = site;
         let mut seen = HashMap::default();
         let mut member = false;
         for d in dimensions {
@@ -1119,6 +1120,7 @@ impl Simulator {
             for e in [left, right] {
                 if selects_number(e)
                     || !self.selects_are_known(e)
+                    || !self.types_are_bare(class, e)
                     || !self.place_names(e, site, &mut seen, &mut member)
                 {
                     return Settled::Unplaced;
@@ -1129,7 +1131,6 @@ impl Simulator {
         let DataType::IntegerVector { dimensions, .. } = &mut to else {
             return Settled::Same;
         };
-        let (Site::Class(class) | Site::Around(class)) = site;
         let env = crate::elaborate::ParamEnv::Overlay {
             base: &self.module.parameters,
             top: &seen,
@@ -1157,7 +1158,7 @@ impl Simulator {
                 }
                 let read = &mut |e: &Expression| {
                     let array = queried_type(e);
-                    let array = array.and_then(|name| self.instance_array_bits(class, name));
+                    let array = array.and_then(|name| self.typedef_bits(class, name));
                     match (array, is_query(e)) {
                         (Some(bits), _) => bits.map(integer),
                         (None, true) => const_eval_i64_with_params_env(e, Some(&env)).map(integer),

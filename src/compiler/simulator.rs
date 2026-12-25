@@ -2232,6 +2232,14 @@ pub struct Simulator {
     whole_takers: std::cell::OnceCell<HashMap<String, Vec<Vec<crate::ast::decl::FunctionPort>>>>,
     #[serde(skip)]
     select_ranges: std::cell::OnceCell<crate::class_type_ranges::SelectRanges>,
+    #[serde(skip)]
+    typedef_keys_of: std::cell::OnceCell<crate::class_type_ranges::TypedefKeys>,
+    /// `typedef_is_bare` by class and name.
+    #[serde(skip)]
+    bare_typedefs: std::cell::RefCell<HashMap<(String, String), bool>>,
+    /// `typedef_bits` by class and name.
+    #[serde(skip)]
+    typedef_bits_of: std::cell::RefCell<HashMap<(String, String), Option<Option<i64>>>>,
     /// LRM §25.8 virtual-interface bindings.
     /// Key: `(class_instance_handle, property_name)`.
     /// Value: `(bound_iface_inst_name, modport_opt)`. The modport is

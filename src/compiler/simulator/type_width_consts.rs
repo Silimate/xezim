@@ -16,8 +16,8 @@ use crate::ast::decl::{ClassMethodKind, ConstraintItem, ParamValue};
 use crate::ast::expr::SystemCallData;
 use crate::ast::types::{DataType, IntegerVectorType, PackedDimension, Signing, UnpackedDimension};
 use crate::class_type_ranges::{
-    SelectRanges, instance_array_bits, integer, is_query, is_wide, put_text_order, selects_number,
-    text_of, value_of,
+    SelectRanges, TypedefKeys, integer, is_query, is_wide, names_type, put_text_order,
+    queried_in_scope, selects_number, text_of, typedef_bits, typedef_is_bare, value_of,
 };
 
 /// How the name of a hidden constant starts. No identifier of a source does.
@@ -1651,7 +1651,7 @@ impl Simulator {
             let array = bound.as_deref().unwrap_or(name).trim().to_string();
             let class = self.writing_class().filter(|_| bound.is_none());
             let elements = self.typedef_elements(class, &array)?;
-            let instance = class.and_then(|class| self.instance_array_bits(class, &array));
+            let instance = class.and_then(|class| self.typedef_bits(class, &array));
             let bound = match self.writing_class() {
                 // The design has one width of a typedef that a parameter sizes.
                 Some(class)
@@ -1882,12 +1882,22 @@ impl Simulator {
             if self.loses_argument(e, true) || !self.selects_are_known(e) {
                 return None;
             }
+            if let Some(class) = &class
+                && !self.types_are_bare(class, e)
+            {
+                return None;
+            }
+            if let Some(name) = queried_in_scope(e)
+                && let Some(bits) = self.typedef_bits(class.as_deref().unwrap_or_default(), &name)
+            {
+                return bits.map(integer);
+            }
             if let (Some(class), Some(name)) = (&class, queried_type(e)) {
                 if self.class_type_name_is_param_sized(class, name, 0) {
                     let bits = self.param_sized_type_bits(class, name)?;
                     return bits.to_i64().map(integer);
                 }
-                if let Some(bits) = self.instance_array_bits(class, name) {
+                if let Some(bits) = self.typedef_bits(class, name) {
                     return bits.map(integer);
                 }
             }
@@ -1897,12 +1907,42 @@ impl Simulator {
         value
     }
 
-    /// The function of the same name, for a `name` that `class` doesn't declare.
-    pub(super) fn instance_array_bits(&self, class: &str, name: &str) -> Option<Option<i64>> {
-        match self.class_type_owner(class, name) {
-            Some(_) => None,
-            None => instance_array_bits(&self.module, class, name),
+    /// Whether a run reads the types that `e`, written in `class`, names in a cast,
+    /// a query or a type written out: the evaluator has only their bare names.
+    pub(super) fn types_are_bare(&self, class: &str, e: &Expression) -> bool {
+        !names_type(e, &|name| {
+            let key = (class.to_string(), name.to_string());
+            let mut known = self.bare_typedefs.borrow_mut();
+            !*known.entry(key).or_insert_with(|| {
+                self.class_type_owner(class, name).is_some()
+                    || typedef_is_bare(&self.module, self.typedef_keys(), class, name)
+            })
+        })
+    }
+
+    fn typedef_keys(&self) -> &TypedefKeys {
+        let keys = || TypedefKeys::new(&self.module);
+        self.typedef_keys_of.get_or_init(keys)
+    }
+
+    /// The function of the same name. Also for a typedef that `class` declares, but
+    /// for none that a parameter sizes.
+    pub(super) fn typedef_bits(&self, class: &str, name: &str) -> Option<Option<i64>> {
+        let key = (class.to_string(), name.to_string());
+        if let Some(bits) = self.typedef_bits_of.borrow().get(&key) {
+            return *bits;
         }
+        let bits = match self.class_type_owner(class, name) {
+            None => typedef_bits(&self.module, self.typedef_keys(), class, name),
+            Some(cd) => {
+                let is_open = cd.type_param_names.iter().any(|t| t == name)
+                    || self.class_type_name_is_param_sized(class, name, 0);
+                let own = format!("{}::{name}", cd.name);
+                (!is_open).then(|| typedef_bits(&self.module, self.typedef_keys(), class, &own))?
+            }
+        };
+        self.typedef_bits_of.borrow_mut().insert(key, bits);
+        bits
     }
 
     /// The function of the same name, for the bound `e` written in `class`.

@@ -566,7 +566,7 @@ fn constant_text(elab: &ElaboratedModule, key: &str) -> Text {
         types.find(|(from, _)| is_copied(from)).map(|(_, dt)| dt)
     };
     let own = elab.param_decl_types.get(key);
-    match own.or_else(|| imported().filter(|_| leaf(key) == key)) {
+    match own.or_else(|| (leaf(key) == key).then(imported).flatten()) {
         // The table has it with as many bits as a string can have there.
         Some(dt @ DataType::TypeReference { .. }) if type_text(elab, dt, of_value) == Text::Is => {
             Text::Open(None)
@@ -765,7 +765,11 @@ fn array_dims(elab: &ElaboratedModule, key: &str) -> Option<Vec<(i64, i64)>> {
 }
 
 /// The keys of the typedefs of the design, by their own names.
-pub(crate) struct TypedefKeys(HashMap<String, Vec<String>>);
+pub(crate) struct TypedefKeys {
+    keys: HashMap<String, Vec<String>>,
+    /// The paths of the module instances.
+    instances: HashSet<String>,
+}
 
 impl TypedefKeys {
     pub(crate) fn new(elab: &ElaboratedModule) -> Self {
@@ -775,12 +779,26 @@ impl TypedefKeys {
                 .or_default()
                 .push(key.clone());
         }
-        Self(keys)
+        let instances = elab.instances.iter().map(|i| i.path.to_string());
+        let instances = instances.collect();
+        Self { keys, instances }
     }
 
     fn of(&self, name: &str) -> std::slice::Iter<'_, String> {
-        let keys = self.0.get(leaf(name));
+        let keys = self.keys.get(leaf(name));
         keys.map_or_else(Default::default, |keys| keys.iter())
+    }
+
+    /// Whether the constant or typedef `key` is in a module instance below `scope`.
+    fn in_instance(&self, scope: &str, key: &str) -> bool {
+        let mut path = key;
+        while let Some((outer, _)) = path.rsplit_once('.').filter(|p| p.0.len() > scope.len()) {
+            if self.instances.contains(outer) {
+                return true;
+            }
+            path = outer;
+        }
+        false
     }
 }
 
@@ -820,7 +838,7 @@ fn typedef_key(
     let mut path = class;
     let instance = loop {
         match path.rsplit_once('.') {
-            Some((outer, _)) if elab.instances.iter().any(|i| i.path == outer) => break outer,
+            Some((outer, _)) if keys.instances.contains(outer) => break outer,
             Some((outer, _)) => path = outer,
             None => break "",
         }
@@ -833,7 +851,7 @@ fn typedef_key(
         // Which generate block has the class isn't known.
         let in_block = |key: &String| {
             let rest = key.strip_prefix(&scope).and_then(|k| k.strip_suffix(name));
-            rest.is_some_and(|rest| rest.ends_with('.')) && !in_instance(elab, &scope, key)
+            rest.is_some_and(|rest| rest.ends_with('.')) && !keys.in_instance(&scope, key)
         };
         if keys.of(name).any(in_block) {
             return Some(None);
@@ -1062,7 +1080,8 @@ fn constant_around(
             // Which block has the class isn't known.
             let blocks = elab.parameters.iter().filter(|(key, _)| {
                 let rest = key.strip_prefix(&scope).and_then(|k| k.strip_suffix(name));
-                rest.is_some_and(|rest| rest.ends_with('.')) && !in_instance(elab, &scope, key)
+                rest.is_some_and(|rest| rest.ends_with('.'))
+                    && !source.keys(elab).in_instance(&scope, key)
             });
             found.extend(blocks.filter_map(|(key, _)| constant(key)));
         }
@@ -1162,16 +1181,6 @@ impl<'a> Imports<'a, '_> {
         let is_one = found.windows(2).all(|two| two[0] == two[1]);
         Some(found.pop()?.filter(|_| is_one))
     }
-}
-
-/// Whether the constant `key` is in a module instance below `scope`.
-fn in_instance(elab: &ElaboratedModule, scope: &str, key: &str) -> bool {
-    elab.instances.iter().any(|i| {
-        i.path.len() > scope.len()
-            && key
-                .strip_prefix(i.path.as_str())
-                .is_some_and(|rest| rest.starts_with('.'))
-    })
 }
 
 /// Put the constant that `value` has for a name in `e` in its place, see
@@ -1445,16 +1454,16 @@ impl SelectRanges {
             .map(|k| leaf(k))
             .collect();
         for key in keys() {
+            if elab.param_decl_types.contains_key(key) || elab.unpacked_decl_dims.contains_key(key)
+            {
+                continue;
+            }
             let of = key.rsplit_once('.').map(|(of, _)| of);
             let is_part = key.ends_with(']')
                 || of.is_some_and(|of| of.ends_with(']') || elab.parameters.contains_key(of));
             // An imported constant is here again without its package.
             let is_copy = leaf(key) == key && scoped.contains(key.as_str());
-            if !is_part
-                && !is_copy
-                && !elab.param_decl_types.contains_key(key)
-                && !elab.unpacked_decl_dims.contains_key(key)
-            {
+            if !is_part && !is_copy {
                 merge(&mut offsets, leaf(key), None);
             }
         }

@@ -100,10 +100,14 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   type is a typedef has the width that elaboration gives the typedef, and cuts
   values to it: `typedef logic [K[2:1]:0] t;` has 2 bits in `holder #(t) h;`,
   and in each class that a class with the parameter `T` hands it on to (`holder
-  #(T) h;`). The same goes there for a typedef that a parameter of the class
-  around it sizes, for one of a module that another instantiates where a third
-  has a type of that name, and for the default of a type parameter. A default
-  that a parameter of its own class sizes (`class C #(int W = 4, type T = logic
+  #(T) h;`). The same goes there for one of a module that another instantiates
+  where a third has a type of that name, and for the default of a type
+  parameter. A typedef that a parameter of its class sizes (`typedef logic
+  [N-1:0] own_t;`) has 1 bit in an element of a collection that a method
+  declares (`holder #(own_t) q[2]; q[0] = new;`), and in a nested class that
+  extends `holder #(own_t)`. A parameter of a nested class and one of the class
+  around it have one value where they have the same name. A default that a
+  parameter of its own class sizes (`class C #(int W = 4, type T = logic
   [W:0]);`) has the width that elaboration's value of the parameter gives it.
   `$bits(T)` in a class that gets a type `p::t` of a package in another class,
   which has a property `p`, can be that of a type `t` of a module. A method

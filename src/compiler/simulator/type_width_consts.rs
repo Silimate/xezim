@@ -16,9 +16,9 @@ use crate::ast::decl::{ClassMethodKind, ConstraintItem, ParamValue};
 use crate::ast::expr::SystemCallData;
 use crate::ast::types::{DataType, IntegerVectorType, PackedDimension, Signing, UnpackedDimension};
 use crate::class_type_ranges::{
-    SelectRanges, TypedefKeys, integer, is_query, is_wide, names_type, put_text_order,
-    queried_in_scope, reads_unread, selects_number, text_of, typedef_bits, typedef_is_bare,
-    unread_names, value_of,
+    SelectRanges, TypedefKeys, Unread, integer, is_query, is_wide, names_type,
+    put_text_order, queried_in_scope, selects_number, text_of, typedef_bits, typedef_is_bare,
+    value_of,
 };
 
 /// How the name of a hidden constant starts. No identifier of a source does.
@@ -1314,7 +1314,7 @@ impl Simulator {
             });
             found |= is_sized
                 && (selects_number(e)
-                    || !self.reads_are_known(e)
+                    || !self.reads_are_known(self.writing_class(), e)
                     || !self.class_bound_is_known(cname, e));
         });
         found
@@ -1880,7 +1880,7 @@ impl Simulator {
         }
         let outer = self.bound_depth.replace(self.in_function_depth);
         let value = value_of(e, &mut |e| {
-            if self.loses_argument(e, true) || !self.reads_are_known(e) {
+            if self.loses_argument(e, true) || !self.reads_are_known(class.as_deref(), e) {
                 return None;
             }
             if let Some(class) = &class
@@ -1959,22 +1959,29 @@ impl Simulator {
         })
     }
 
-    /// Whether a run reads what the bound `e` selects and calls as its scope has it.
-    pub(super) fn reads_are_known(&self, e: &Expression) -> bool {
+    fn unread(&self) -> &Unread {
+        (self.unread_names).get_or_init(|| Unread::new(&self.module))
+    }
+
+    /// Whether a run reads what the bound `e` of an argument selects and calls as its scope
+    /// has it, which is `at`, a class or a declaration.
+    pub(super) fn reads_are_known(&self, at: Option<&str>, e: &Expression) -> bool {
+        self.selects_are_known(e) && !self.has_misread_name(at, e)
+    }
+
+    /// Whether a run knows the ranges of what the bound `e` selects from.
+    pub(super) fn selects_are_known(&self, e: &Expression) -> bool {
         let ranges = || SelectRanges::new(&self.module);
         let ranges = self.select_ranges.get_or_init(ranges);
-        let keys = self.typedef_keys();
-        let unread = (self.unread_names).get_or_init(|| unread_names(&self.module));
-        let class = self
-            .writing_class()
-            .and_then(|class| self.module.classes.get(class));
-        let is_param =
-            |name: &str| class.is_some_and(|cd| cd.param_order.iter().any(|p| p == name));
         ranges.are_known(e)
-            && !(!unread.is_empty()
-                && reads_unread(e, &|name| unread.contains(name) && !is_param(name)))
             && !ranges.reads_struct(e)
-            && self.known_calls.are_known(&self.module, ranges, keys, e)
+            && (self.known_calls).are_known(&self.module, ranges, self.typedef_keys(), e)
+    }
+
+    /// Whether elaboration has another value for a name in `e`, written in `at`.
+    pub(super) fn has_misread_name(&self, at: Option<&str>, e: &Expression) -> bool {
+        let scopes = || at.map(|at| self.scopes_at(at)).unwrap_or_default();
+        self.unread().is_in(&scopes, e)
     }
 
     /// §8.13, §23.9: in the arguments `args` that class code gives the

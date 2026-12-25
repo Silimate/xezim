@@ -2234,9 +2234,9 @@ pub struct Simulator {
     select_ranges: std::cell::OnceCell<crate::class_type_ranges::SelectRanges>,
     #[serde(skip)]
     known_calls: crate::class_type_ranges::KnownCalls,
-    /// The names that elaboration reads differently, see `unread_names`.
+    /// The names that elaboration reads differently.
     #[serde(skip)]
-    unread_names: std::cell::OnceCell<HashSet<String>>,
+    unread_names: std::cell::OnceCell<crate::class_type_ranges::Unread>,
     #[serde(skip)]
     typedef_keys_of: std::cell::OnceCell<crate::class_type_ranges::TypedefKeys>,
     /// `typedef_is_bare` by class and name.

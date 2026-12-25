@@ -18,7 +18,7 @@ use super::*;
 use crate::ast::decl::{FunctionPort, ParamValue};
 use crate::ast::types::{DataType, PackedDimension};
 use crate::class_type_ranges::{
-    actual, fold_parts, integer, is_query, map_names, selects_number, value_of,
+    actual, fold_parts, integer, is_query, map_names, scopes_of, selects_number, value_of,
 };
 use crate::elaborate::{const_eval_i64_with_params_env, eval_const_expr_val_env};
 
@@ -890,7 +890,7 @@ impl Simulator {
             }
         }
         for (tp, dt) in &mut new.type_param_default_types {
-            match self.settle_type(dt, site) {
+            match self.settle_type(dt, site, false) {
                 Settled::Same => {}
                 Settled::Unplaced => {
                     let text = crate::elaborate::data_type_to_spec_fragment(dt);
@@ -1066,7 +1066,7 @@ impl Simulator {
             let Some(dt) = Self::type_arg(a) else {
                 continue;
             };
-            let to = match self.settle_type(dt, site) {
+            let to = match self.settle_type(dt, site, true) {
                 Settled::Same => continue,
                 Settled::Unplaced => {
                     open.extend(crate::elaborate::data_type_to_spec_fragment(dt));
@@ -1104,9 +1104,9 @@ impl Simulator {
             .is_some_and(|open| open.contains(text.trim()))
     }
 
-    /// The vector type `dt`, written in `site`, with the value of each
-    /// constant its bounds name.
-    fn settle_type(&self, dt: &DataType, site: Site<'_>) -> Settled {
+    /// The vector type `dt`, written in `site` as an argument or a default, with the
+    /// value of each constant its bounds name.
+    fn settle_type(&self, dt: &DataType, site: Site<'_>, is_argument: bool) -> Settled {
         let DataType::IntegerVector { dimensions, .. } = dt else {
             return Settled::Same;
         };
@@ -1119,7 +1119,8 @@ impl Simulator {
             };
             for e in [left, right] {
                 if selects_number(e)
-                    || !self.reads_are_known(e)
+                    || !self.selects_are_known(e)
+                    || is_argument && self.has_misread_name(Some(class), e)
                     || !self.types_are_bare(class, e)
                     || !self.place_names(e, site, &mut seen, &mut member)
                 {
@@ -1542,6 +1543,19 @@ impl Simulator {
         match instance {
             Some((path, def)) => self.instance_const(path, def, name),
             None => self.top_module_const(name),
+        }
+    }
+
+    /// The scopes in which a name in `at` is, a class or a declaration, inner ones
+    /// first.
+    pub(super) fn scopes_at<'a>(&'a self, at: &'a str) -> Vec<&'a str> {
+        if let Some(cd) = self.module.classes.get(at) {
+            return scopes_of(&self.module, cd);
+        }
+        match (at.rsplit_once("::"), self.instance_around(at)) {
+            (Some((scope, _)), _) => vec![scope],
+            (None, Some((_, module))) => vec![module],
+            (None, None) => vec![&self.module.name],
         }
     }
 

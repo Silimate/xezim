@@ -6,6 +6,7 @@
 
 mod bounds;
 mod calls;
+mod reader;
 mod unread;
 
 use crate::static_array_bounds::for_each_class;
@@ -16,7 +17,7 @@ use bounds::{is_order, literal, own_value, settle_bound, value_text};
 pub(crate) use calls::KnownCalls;
 use std::cell::{Cell, OnceCell};
 use std::sync::Arc;
-pub(crate) use unread::{reads_unread, unread_names};
+pub(crate) use unread::{Unread, scopes_of};
 use xezim_core::ast::Span;
 use xezim_core::ast::decl::{ClassItem, ClassMethod, ClassMethodKind, ImportItem, PackageItem};
 use xezim_core::ast::expr::{ExprKind, Expression};
@@ -46,14 +47,18 @@ struct Source<'a> {
     arrays: HashSet<(&'a str, &'a str)>,
     /// §26.6: the exports of each package.
     exports: HashMap<&'a str, Vec<&'a ImportItem>>,
-    selects: SelectRanges,
-    unread: HashSet<String>,
+    selects: OnceCell<SelectRanges>,
+    unread: Unread,
     typedefs: OnceCell<TypedefKeys>,
 }
 
 impl Source<'_> {
     fn keys(&self, elab: &ElaboratedModule) -> &TypedefKeys {
         self.typedefs.get_or_init(|| TypedefKeys::new(elab))
+    }
+
+    fn selects(&self, elab: &ElaboratedModule) -> &SelectRanges {
+        self.selects.get_or_init(|| SelectRanges::new(elab))
     }
 }
 
@@ -69,7 +74,7 @@ pub fn record_class_type_ranges<'a>(
     if elab.classes.is_empty() {
         return;
     }
-    let selects = SelectRanges::new(elab);
+    let selects = OnceCell::new();
     let unread = unread::record(definitions, elab, &selects);
     let mut source = Source {
         selects,
@@ -157,15 +162,11 @@ fn restore_ranges(elab: &mut ElaboratedModule, key: &str, source: &Source<'_>) -
     let restore = |left: &mut Expression, right: &mut Expression, is_arg: bool| {
         let at = (declared_name(cd), place(left.span, right.span));
         let is_value = |e: &Expression| matches!(e.kind, ExprKind::Number(_));
-        let is_param = |name: &str| {
-            chain
-                .iter()
-                .any(|cd| cd.param_order.iter().any(|p| p == name))
-        };
-        let is_unread = |name: &str| source.unread.contains(name) && !is_param(name);
         if is_arg
             && let Some(Some((bounds, _))) = source.ranges.get(&at)
-            && bounds.iter().any(|bound| reads_unread(bound, &is_unread))
+            && bounds
+                .iter()
+                .any(|bound| source.unread.is_in(&|| scopes_of(elab, cd), bound))
         {
             // A run finds the name, and leaves the argument as it is.
             found.set(true);
@@ -183,8 +184,8 @@ fn restore_ranges(elab: &mut ElaboratedModule, key: &str, source: &Source<'_>) -
                 false => reads_type(*bounds, &|name| names.contains(name)),
             }
             && bounds.iter().all(|bound| match is_arg {
-                true => source.selects.are_known(bound),
-                false => !source.selects.have_offset(bound),
+                true => source.selects(elab).are_known(bound),
+                false => !source.selects(elab).have_offset(bound),
             })
             && let [Some(l), Some(r)] =
                 bounds.map(|bound| in_scope(elab, source, &chain, (*in_block, is_arg), bound))
@@ -504,16 +505,27 @@ pub(crate) fn is_wide(elab: &ElaboratedModule, dt: &DataType) -> bool {
 
 /// Whether a value of type `dt` is a string, or `of_value` when `dt` doesn't tell.
 fn type_text(elab: &ElaboratedModule, dt: &DataType, of_value: Text) -> Text {
+    type_text_with(dt, of_value, &|name| {
+        let types = elab.typedef_types.iter();
+        let types = types.filter(|(key, _)| leaf(key) == name);
+        types.map(|(_, dt)| dt).collect()
+    })
+}
+
+/// `type_text` with the typedefs that `types` has for a name.
+fn type_text_with<'e>(
+    dt: &DataType,
+    of_value: Text,
+    types: &dyn Fn(&str) -> Vec<&'e DataType>,
+) -> Text {
     match dt {
         DataType::Simple { kind, .. } if *kind == SimpleType::String => Text::Is,
         // It has the type of its value.
         DataType::Implicit { dimensions, .. } if dimensions.is_empty() => of_value,
         DataType::TypeReference { name, .. } => {
-            let types = elab.typedef_types.iter();
-            let types = types.filter(|(key, _)| leaf(key) == name.name.name);
-            let mut texts = types.map(|(_, dt)| match dt {
+            let mut texts = types(&name.name.name).into_iter().map(|dt| match dt {
                 DataType::TypeReference { .. } => of_value,
-                _ => type_text(elab, dt, of_value),
+                _ => type_text_with(dt, of_value, types),
             });
             let first = texts.next().unwrap_or(of_value);
             match texts.all(|text| text == first) {
@@ -1290,17 +1302,6 @@ fn reads_name(e: &Expression, known: &dyn Fn(&str) -> bool) -> bool {
         }
     });
     found
-}
-
-/// Whether `known` accepts a name in the arguments that `e` gives a class, which are
-/// there as a text (`cc #(W)::t`).
-fn names_in_arguments(e: &Expression, known: &dyn Fn(&str) -> bool) -> bool {
-    let is_name = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
-    match &e.kind {
-        ExprKind::MemberAccess(m) if m.scoped => names_in_arguments(&m.expr, known),
-        ExprKind::Specialization(d) => (d.type_args_text.split(|c| !is_name(c))).any(known),
-        _ => false,
-    }
 }
 
 /// `e` as the constants are spelled: `N`, `package::N`, `CF.a` or `LIST[1]`. An

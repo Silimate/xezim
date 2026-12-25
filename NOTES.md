@@ -74,11 +74,15 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   still read wrong. A vector class argument has 64 bits where a member of an
   element of a constant (`holder #(logic [CA[1].a:0])`), or an array given to a
   function, sizes it in a class of a module instance, an interface or a
-  package. A local variable of a procedure doesn't get the value of a genvar in
-  such an argument yet. `C::p` names the static of the class `C` also where a
-  variable `C` is visible (§6.19, §6.20.3, §6.24.1, §20.6.2, §20.7, §23.9,
-  §8.7, §8.9, §8.10, §8.13, §8.23, §8.25, §11.2.1, §11.6.1, §11.8.2, §13.4.1,
-  §13.4.3, §13.5, §18.5, §26.3, §27.4, §35.5.6). (Silimate/xezim#619)
+  package. A method formal sized by `$bits` of a class type and such a part of
+  a constant has the width of its actual there. In the range of a property, a
+  local or a result there, an element or a member of a constant is still read
+  wrong (`logic [LIST[2]:0] m;`). A local variable of a procedure doesn't get
+  the value of a genvar in a class argument yet. `C::p` names the static of the
+  class `C` also where a variable `C` is visible (§6.19, §6.20.3, §6.24.1,
+  §20.6.2, §20.7, §23.9, §8.7, §8.9, §8.10, §8.13, §8.23, §8.25, §11.2.1,
+  §11.6.1, §11.8.2, §13.4.1, §13.4.3, §13.5, §18.5, §26.3, §27.4, §35.5.6).
+  (Silimate/xezim#619)
 * An array element can be written with an index that is itself a part-select
   (`mem[addr[5:0]] = data`, `h.a[k[0 +: 4]] = v`) while a class object or a
   static class variable exists. The run ended with a stack overflow (§7.4.5,

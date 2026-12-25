@@ -1166,9 +1166,6 @@ impl Simulator {
                 }
                 if let Some(h) = handle {
                     if let Some(instance) = self.heap.get(h).and_then(Option::as_deref) {
-                        if self.has_open_scoped_type(cd, prop, instance) {
-                            return None;
-                        }
                         if let Some(width) = self.instance_scoped_property_width(cd, prop, instance)
                         {
                             return Some(width);

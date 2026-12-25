@@ -113,21 +113,6 @@ impl Simulator {
             if type_args.is_empty() && name.scopes.iter().any(|scope| !scope.type_args.is_empty()))
     }
 
-    /// Whether `prop` has a type such as `C#(W)::t` in an object that does
-    /// not know its `W`: its values have no known width.
-    pub(super) fn has_open_scoped_type(
-        &self,
-        cdef: &super::elaborate::ElaboratedClass,
-        prop: &str,
-        instance: &ClassInstance,
-    ) -> bool {
-        instance.is_open()
-            && self.class_prop_decl_type(cdef, prop).is_some_and(|dt| {
-                Self::property_type_names_specialization(Some(dt))
-                    && self.dt_names_param(&cdef.name, dt)
-            })
-    }
-
     /// The type of a property named through another class's specialization,
     /// when its ranges or members lay it out. An enum is known by its name.
     pub(super) fn instance_scoped_property_type(
@@ -149,9 +134,7 @@ impl Simulator {
         instance: &ClassInstance,
     ) -> Option<DataType> {
         let dt = self.class_prop_decl_type(cdef, prop)?;
-        if !Self::property_type_names_specialization(Some(dt))
-            || self.has_open_scoped_type(cdef, prop, instance)
-        {
+        if !Self::property_type_names_specialization(Some(dt)) {
             return None;
         }
         let instance_params = instance.unslotted_props_map();
@@ -214,9 +197,6 @@ impl Simulator {
     ) -> Option<u32> {
         if let Some(width) = self.instance_scoped_property_width(cdef, prop, instance) {
             return Some(width);
-        }
-        if self.has_open_scoped_type(cdef, prop, instance) {
-            return Some(0);
         }
         let raw_dt = cdef.property_types.get(prop)?;
         let decl_dt = self.class_prop_decl_type(cdef, prop)?;

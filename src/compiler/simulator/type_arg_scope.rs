@@ -11,7 +11,7 @@
 
 use super::arguments::{same_number, scope_leaf};
 use super::type_width_consts::{
-    arg_expr_mut, int_expr, is_string_param, queried_type, query_arg_text,
+    arg_expr_mut, bare_type_name, int_expr, is_string_param, queried_type, query_arg_text,
     value_expr, width_is_literal,
 };
 use super::*;
@@ -642,15 +642,14 @@ impl Simulator {
     }
 
     /// Whether an open object does not know the size of elements of type `dt`,
-    /// written in `class`. §6.20.3: a type parameter bound to `byte` has one.
+    /// written in `class`: a type parameter bound to a vector, or a typedef of
+    /// it. `W` has its default there, as in the type of a scalar.
     pub(super) fn elem_is_unsized(&self, class: &str, dt: &DataType) -> bool {
-        let bound = match dt {
-            DataType::TypeReference { name, .. } if !name.has_scope() => {
-                self.resolve_type_param_binding(&name.name.name)
-            }
-            _ => None,
-        };
-        bound.is_none_or(|b| vector_fragment_width(&b).is_some()) && self.dt_names_param(class, dt)
+        let of = |name| self.class_typedef_target_chain(class, name);
+        let name = bare_type_name(dt);
+        let name = name.map(|n| of(n).and_then(|(_, to)| bare_type_name(to)).unwrap_or(n));
+        let bound = name.and_then(|n| self.resolve_type_param_binding(n));
+        bound.is_some_and(|b| vector_fragment_width(&b).is_some())
     }
 
     /// `args_are_open` of the type `text`.

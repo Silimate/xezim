@@ -102,11 +102,28 @@ module sub #(parameter int P = 4);
                t.o.h.width(), o.h.queued());
     endfunction
   endclass
+  // The range has a constant of the module only.
+  class fixed_c;
+    typedef logic [P+1:0] own_t;
+    holder #(own_t) d = new;
+    one #(own_t) o = new;
+    one #(own_t) late;
+    function new();
+      late = new;
+    endfunction
+    function void show();
+      one #(own_t) l = new;
+      $display("T|module constant %0d: %0d %0d new() %0d local %0d", P, d.width(), o.h.width(),
+               late.h.width(), l.h.width());
+    endfunction
+  endclass
+  fixed_c fixed = new;
   local_c six = new;
   local_c #(9) nine = new;
   initial begin
-    #1 six.show();
+    #P six.show();
     nine.show();
+    fixed.show();
   end
 endmodule
 
@@ -123,8 +140,9 @@ module top;
   hiding h15 = new;
   hiding #(2) h10 = new;
   sub s ();
+  sub #(9) t ();
   initial begin
-    #2 eight.show();
+    #20 eight.show();
     six.show();
     forty.show();
     ten.a.show();

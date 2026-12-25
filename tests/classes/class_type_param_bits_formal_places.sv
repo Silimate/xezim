@@ -21,9 +21,9 @@
     function longint f4(logic [$bits(w_t) + Q + 8:0] x); return x; endfunction \
     static function longint s0(logic [$bits(w_t) * CF.a - 1:0] x); return x; endfunction \
     static function longint s1(logic [$bits(w_t) + US.x + 8:0] x); return x; endfunction \
-    longint got; \
-    task t0(input logic [$bits(w_t) * CF.a - 1:0] x); got = x; endtask \
-    task t1(input logic [$bits(w_t) + US.x + 8:0] x); got = x; endtask \
+    longint got0, got1; \
+    task t0(input logic [$bits(w_t) * CF.a - 1:0] x); got0 = x; endtask \
+    task t1(input logic [$bits(w_t) + US.x + 8:0] x); got1 = x; endtask \
     static task st(input logic [$bits(w_t) * CF.a - 1:0] x, string at); \
       $display("T|%s static task %h", at, x + 64'd0); \
     endtask \
@@ -32,9 +32,8 @@
           f2(18'h2abcd), f3(16'habcd), f4(18'h2abcd)); \
       $display("T|%s static %h %h", at, s0(18'h2abcd), s1(18'h2abcd)); \
       t0(18'h2abcd); \
-      $write("T|%s tasks %h", at, got); \
       t1(18'h2abcd); \
-      $display(" %h", got); \
+      $display("T|%s tasks %h %h", at, got0, got1); \
       st(18'h2abcd, at); \
     endtask \
   endclass

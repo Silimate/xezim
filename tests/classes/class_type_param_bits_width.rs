@@ -2861,6 +2861,75 @@ fn class_type_param_bits_range_queries() {
     assert_eq!(compiled_t_lines(src), expected);
 }
 
+/// §5.7.1, §7.4.2, §8.25: an element of a constant array in such a range has the
+/// index that its based literal, its negative number or its constant names. The
+/// values are Verilator 5.046's.
+#[test]
+fn class_type_param_bits_range_elements() {
+    let expected = [
+        "T|based 10 4 2 7 9",
+        "T|named 10 9 11 10 4",
+        "T|bounds 5 6 6 6",
+        "T|bits 8 32 2 1",
+        "T|based 10 4 2 7 9",
+        "T|named 10 9 11 10 4",
+        "T|bounds 5 6 6 6",
+        "T|bits 8 32 2 1",
+        "T|ones 22 16",
+    ];
+    let src = include_str!("class_type_param_bits_range_elements.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}
+
+/// §11.6.1, §11.8.2, §6.20.2, §8.25: a constant in such a range has its declared
+/// width and sign: an operand that nothing else sizes is cut to its own width
+/// (`$clog2(Q + 3'd2)` of a 3-bit 7 is 0), and one in an expression has the width
+/// and the sign of that (`P ** 4`). The values are Verilator 5.046's.
+#[test]
+fn class_type_param_bits_range_values() {
+    let expected = [
+        "T|concatenation 4 9 1 255 3 10 3 10 9",
+        "T|operand 1 2 3 4 4 12",
+        "T|sign 13 17 1 13 17 15 10 14 3",
+        "T|context 16 49 9 16 9 7 32 32",
+        "T|compare 1 3 3 3 3 1 1 3",
+        "T|wide 3 70 11 2 2 3 3 2",
+        "T|select 3 6 4 16 50 3",
+        "T|concatenation 4 9 1 255 3 10 3 10 9",
+        "T|operand 1 2 3 4 4 4",
+        "T|sign 13 17 1 13 17 15 2 14 3",
+        "T|context 16 49 9 16 9 7 32 49",
+        "T|compare 1 3 3 3 3 1 1 1",
+        "T|wide 3 70 11 2 2 3 3 2",
+        "T|select 3 6 4 16 50 3",
+    ];
+    let src = include_str!("class_type_param_bits_range_values.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}
+
+/// §6.20.3, §8.25, §11.6.1, §11.8.2: so has a constant in the bounds of a vector
+/// that is a class argument or the default of a type parameter: the values of
+/// the type were cut to fewer bits. They are Verilator 5.046's.
+#[test]
+fn class_type_param_bits_argument_values() {
+    let expected = [
+        "T|argument deff 1eff deff 0deff 1eff eff",
+        "T|argument bits 16 13 16 17 14 12",
+        "T|default deff 1eff deff 0deff 1eff",
+        "T|default bits 16 13 16 17 14",
+        "T|inside 4deff deff 4deff cdeff 0deff 5eff",
+        "T|inside bits 19 16 19 20 17 15",
+    ];
+    let src = include_str!("class_type_param_bits_argument_values.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}
+
 /// §26.3, §26.6: packages that import each other, or themselves, don't end the
 /// run where such a range has a name that none of them declares. A constant
 /// that an imported package doesn't export is not visible.

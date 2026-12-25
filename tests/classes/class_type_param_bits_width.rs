@@ -3514,6 +3514,68 @@ fn class_type_param_bits_long_texts() {
     assert_eq!(compiled_t_lines(src), expected);
 }
 
+/// §11.4.4, §11.6.1, §11.8.1, §8.25: the constants beside an order in the bound of a class
+/// argument keep their own size and sign, so the order is the one that the simulated
+/// expression has. Verilator 5.046 gives these values.
+#[test]
+fn class_type_param_bits_order_constants() {
+    let expected = [
+        "T|package 5 unsigned 7 6 6 7 6 signed 6 7 6 6 new() 7 local 7 6",
+        "T|package 5 parts 7 9 6 13 8 6 8 19 9",
+        "T|package 12 unsigned 14 13 14 14 13 signed 14 13 14 14 new() 14 local 14 13",
+        "T|package 12 parts 14 17 16 20 16 15 15 26 16",
+        "T|module 5 unsigned 7 6 6 7 6 signed 6 7 6 6 new() 7 local 7 6",
+        "T|module 5 parts 7 9 6 13 8 6 8 19 9",
+        "T|module 12 unsigned 14 13 14 14 13 signed 14 13 14 14 new() 14 local 14 13",
+        "T|module 12 parts 14 17 16 20 16 15 15 26 16",
+    ];
+    let src = include_str!("class_type_param_bits_order_constants.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}
+
+/// §11.6.1, §11.8.1, §6.18, §8.13: the same in the argument of a typedef and of an
+/// `extends`, also without an order. Verilator 5.046 gives these values.
+#[test]
+fn class_type_param_bits_typedef_bounds() {
+    let expected = [
+        "T|package 5 typedef 9 15 7 6 local 9 15 extends 9 15 7 6",
+        "T|package 12 typedef 16 22 14 14 local 16 22 extends 16 22 14 14",
+        "T|module 5 typedef 9 15 7 6 local 9 15 extends 9 15 7 6",
+        "T|module 12 typedef 16 22 14 14 local 16 22 extends 16 22 14 14",
+        "T|texts 5 typedef 7 9",
+        "T|texts 12 typedef 14 16",
+    ];
+    let src = include_str!("class_type_param_bits_typedef_bounds.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}
+
+/// §8.25, §20.6.2, §26.3: `$bits(T)` in an object that a module, an interface or a program
+/// builds is that of its `T` also where another argument is an expression over the constants
+/// of a package. Verilator 5.046 gives these values.
+#[test]
+fn class_type_param_bits_module_args() {
+    let expected = [
+        "T|submodule 3: 404 404 always 505 N 6 16 4",
+        "T|submodule 7: 808 808 always 909 N 6 24 8",
+        "T|other package 909 N 10",
+        "T|program 707 707 N 10 -5",
+        "T|interface 909 505 N 6 9",
+        "T|module 909 909 909 909 909 909 N 18 7 4 13 53 3",
+        "T|initial 909 N 21 by name 1111 N 6 array 909 909 formal 9",
+        "T|text 9 10: xy 1.00 1",
+        "T|numbers 9 10: abcd 2.50 -3",
+        "T|by name 5 6: q 1.00 -3",
+    ];
+    let src = include_str!("class_type_param_bits_module_args.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}
+
 /// §8.25, §23.9, §27.6: a constant of a generate block that elaboration has with another
 /// value sizes no argument, also where it hides one that elaboration has right.
 #[test]

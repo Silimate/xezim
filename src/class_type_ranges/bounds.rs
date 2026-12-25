@@ -1,10 +1,14 @@
 //! §11.6, §11.8: the constants in a bound of a packed range, with the width and
 //! sign that each has where it stands.
 
-use super::{each_range, each_range_mut, plain_name, type_names};
+use super::{each_range, each_range_mut, type_names, written_name};
 use xezim_core::Value;
 use xezim_core::ast::expr::{BinaryOp, ExprKind, Expression, NumberBase, NumberLiteral, UnaryOp};
-use xezim_core::elaborate::{eval_const_expr_val_env, for_each_sub_expr, for_each_sub_expr_mut};
+use xezim_core::ast::types::{DataType, IntegerAtomType, Signing};
+use xezim_core::elaborate::{
+    TypeEnv, eval_const_expr_val_env, expression_signedness, for_each_sub_expr,
+    for_each_sub_expr_mut,
+};
 use xezim_core::hasher::HashMap;
 
 /// The value of the integer `n`.
@@ -45,44 +49,103 @@ fn number(n: i64) -> ExprKind {
 
 /// Write the parts of the bound `e` that have no name in them as their values,
 /// each at the width that §11.6.1 gives it: a run evaluates a bound at 64 bits,
-/// where `Q + 3'd2` isn't cut and `4'sd13` isn't negative. `is_unsigned` tells
-/// whether a parameter of the class, whose name stays, is unsigned.
-pub(crate) fn settle(e: &mut Expression, is_unsigned: &dyn Fn(&str) -> bool) {
+/// where `Q + 3'd2` isn't cut and `4'sd13` isn't negative. `sign_of` has the
+/// signs of the names that stay.
+pub(crate) fn settle(e: &mut Expression, sign_of: SignOf<'_>) {
     match own_value(e).and_then(|v| v.to_i64()) {
         Some(n) => e.kind = number(n),
-        None => settle_in_context(&mut [e], is_unsigned),
+        None => settle_in_context(&mut [e], sign_of),
+    }
+}
+
+/// Whether a name of the class, or of the design where the class is, is signed.
+/// None when there is no such name.
+pub(crate) type SignOf<'a> = &'a dyn Fn(Named<'_>) -> Option<bool>;
+
+/// A name in a bound, by what it stands for.
+#[derive(Clone, Copy)]
+pub(crate) enum Named<'a> {
+    /// A parameter or the result of a function.
+    Value(&'a str),
+    Type(&'a str),
+}
+
+/// §11.8.1: the signs of the operands of the operators in a bound.
+struct Signs<'a>(SignOf<'a>);
+
+impl TypeEnv for Signs<'_> {
+    fn leaf_signedness(&mut self, e: &Expression) -> Option<bool> {
+        match &e.kind {
+            ExprKind::Number(n) => match &**n {
+                NumberLiteral::Integer { signed, .. } => Some(*signed),
+                NumberLiteral::UnbasedUnsized(_) => Some(false),
+                _ => None,
+            },
+            // A bit of a parameter.
+            ExprKind::Index { .. } | ExprKind::Inside(_) => Some(false),
+            ExprKind::Call(call) => self.0(Named::Value(&written_name(&call.func)?)),
+            ExprKind::SystemCall(call) => match call.name.as_str() {
+                "$onehot" | "$onehot0" | "$isunknown" => Some(false),
+                // §6.24.1: a cast to a size keeps the sign.
+                "$__xz_size_cast" => expression_signedness(call.args.get(1)?, self),
+                "$__xz_type_cast" | "$__xz_named_cast" => match &call.args.first()?.kind {
+                    ExprKind::TypeLiteral(dt) => match &**dt {
+                        DataType::IntegerVector { signing, .. } => {
+                            Some(*signing == Some(Signing::Signed))
+                        }
+                        DataType::IntegerAtom { kind, signing, .. } => Some(match signing {
+                            Some(signing) => *signing == Signing::Signed,
+                            None => *kind != IntegerAtomType::Time,
+                        }),
+                        _ => None,
+                    },
+                    _ => self.0(Named::Type(&written_name(&call.args[0])?))
+                        .or_else(|| expression_signedness(call.args.get(1)?, self)),
+                },
+                _ => Some(true),
+            },
+            _ => self.0(Named::Value(&written_name(e)?)),
+        }
     }
 }
 
 /// `settle` for `operands` that have the width of a wider expression.
-fn settle_in_context(operands: &mut [&mut Expression], is_unsigned: &dyn Fn(&str) -> bool) {
-    let mut is_signed = true;
-    for e in operands.iter_mut() {
-        each_operand(e, &mut |e, in_context| {
-            is_signed &= !in_context
-                || match own_value(e) {
-                    Some(v) => v.is_signed,
-                    None => !plain_name(e).is_some_and(is_unsigned),
-                };
-        });
-    }
+fn settle_in_context(operands: &mut [&mut Expression], sign_of: SignOf<'_>) {
+    // §11.8.2: one unsigned operand makes the expression unsigned.
+    let is_signed =
+        (operands.iter()).all(|e| expression_signedness(e, &mut Signs(sign_of)) != Some(false));
     for e in operands {
-        each_operand(e, &mut |e, in_context| match own_value(e) {
-            _ if !in_context => settle(e, is_unsigned),
-            Some(mut v) => {
-                // §11.8.2: one unsigned operand makes the expression unsigned.
+        each_operand(e, &mut |e, place| match (place, own_value(e)) {
+            (Place::InContext, Some(mut v)) => {
+                // A run would read a negative number of 32 bits as 2 ** 32 more.
                 v.is_signed &= is_signed || v.width >= 32;
                 e.kind = number(v.to_i64().unwrap_or(0));
             }
-            None => settle_operands(e, is_unsigned),
+            (Place::InContext, None) => settle_operands(e, sign_of),
+            // §11.4.10: the number of bits to shift by is unsigned.
+            (Place::ShiftAmount, Some(mut v)) => {
+                v.is_signed = false;
+                e.kind = number(v.to_i64().unwrap_or(0));
+            }
+            _ => settle(e, sign_of),
         });
     }
 }
 
-/// Table 11-21: call `f` with the operands of the operators in `e`, and whether
-/// an operand takes its width from what `e` is in. `e` is the only one when it
+/// Where an operand is (table 11-21).
+#[derive(Clone, Copy)]
+enum Place {
+    /// It takes its width and its sign from what the expression is in.
+    InContext,
+    ShiftAmount,
+    /// Another place that no other operand sizes.
+    Alone,
+}
+
+/// Call `f` with the operands of the operators in `e` that take their width from
+/// what `e` is in, and with the others beside them. `e` is the only one when it
 /// is no such operator.
-fn each_operand(e: &mut Expression, f: &mut dyn FnMut(&mut Expression, bool)) {
+fn each_operand(e: &mut Expression, f: &mut dyn FnMut(&mut Expression, Place)) {
     use BinaryOp::*;
     match &mut e.kind {
         ExprKind::Paren(inner) => each_operand(inner, f),
@@ -99,30 +162,31 @@ fn each_operand(e: &mut Expression, f: &mut dyn FnMut(&mut Expression, bool)) {
             each_operand(right, f);
         }
         ExprKind::Binary {
-            op: Power | ShiftLeft | ShiftRight | ArithShiftLeft | ArithShiftRight,
+            op: op @ (Power | ShiftLeft | ShiftRight | ArithShiftLeft | ArithShiftRight),
             left,
             right,
         } => {
             each_operand(left, f);
-            f(right, false);
+            let is_power = matches!(op, Power);
+            f(right, if is_power { Place::Alone } else { Place::ShiftAmount });
         }
         ExprKind::Conditional {
             condition,
             then_expr,
             else_expr,
         } => {
-            f(condition, false);
+            f(condition, Place::Alone);
             each_operand(then_expr, f);
             each_operand(else_expr, f);
         }
-        _ => f(e, true),
+        _ => f(e, Place::InContext),
     }
 }
 
 /// `settle` for what is in `e`, which has a name and a width of its own.
-fn settle_operands(e: &mut Expression, is_unsigned: &dyn Fn(&str) -> bool) {
+fn settle_operands(e: &mut Expression, sign_of: SignOf<'_>) {
     use BinaryOp::*;
-    let settle = |e: &mut Expression| settle(e, is_unsigned);
+    let settle = |e: &mut Expression| settle(e, sign_of);
     match &mut e.kind {
         ExprKind::Binary {
             op: LogAnd | LogOr | LogImplies | LogEquiv,
@@ -133,32 +197,37 @@ fn settle_operands(e: &mut Expression, is_unsigned: &dyn Fn(&str) -> bool) {
             settle(right);
         }
         ExprKind::Binary { left, right, .. } => {
-            settle_in_context(&mut [left, right], is_unsigned);
+            settle_in_context(&mut [left, right], sign_of);
         }
         ExprKind::Unary { operand, .. } => settle(operand),
         ExprKind::Inside(d) => {
-            settle_in_context(&mut [&mut d.expr], is_unsigned);
+            settle_in_context(&mut [&mut d.expr], sign_of);
             for range in &mut d.ranges {
                 match &mut range.kind {
-                    ExprKind::Range(low, high) => settle_in_context(&mut [low, high], is_unsigned),
-                    _ => settle_in_context(&mut [range], is_unsigned),
+                    ExprKind::Range(low, high) => settle_in_context(&mut [low, high], sign_of),
+                    _ => settle_in_context(&mut [range], sign_of),
                 }
             }
         }
         ExprKind::Concatenation(parts) => {
-            parts.iter_mut().for_each(|e| settle_bits(e, is_unsigned));
+            parts.iter_mut().for_each(|e| settle_bits(e, sign_of));
         }
         ExprKind::Replication(d) => {
             settle(&mut d.count);
-            d.exprs.iter_mut().for_each(|e| settle_bits(e, is_unsigned));
+            d.exprs.iter_mut().for_each(|e| settle_bits(e, sign_of));
         }
         ExprKind::Call(call) => {
             for arg in &mut call.args {
-                settle_in_context(&mut [arg], is_unsigned);
+                settle_in_context(&mut [arg], sign_of);
             }
         }
         ExprKind::SystemCall(call) if BIT_FUNCTIONS.contains(&call.name.as_str()) => {
-            call.args.iter_mut().for_each(settle);
+            for e in &mut call.args {
+                match own_value(e) {
+                    Some(v) => e.kind = literal(&v),
+                    None => settle(e),
+                }
+            }
         }
         // A run evaluates the operands of the others at their own widths.
         ExprKind::SystemCall(_) | ExprKind::TypeLiteral(_) => {
@@ -176,13 +245,13 @@ fn settle_operands(e: &mut Expression, is_unsigned: &dyn Fn(&str) -> bool) {
 }
 
 /// `settle` for an operand of a concatenation.
-fn settle_bits(e: &mut Expression, is_unsigned: &dyn Fn(&str) -> bool) {
+fn settle_bits(e: &mut Expression, sign_of: SignOf<'_>) {
     match own_value(e) {
         Some(mut v) => {
             v.is_signed = false;
             e.kind = literal(&v);
         }
-        None => settle_operands(e, is_unsigned),
+        None => settle_operands(e, sign_of),
     }
 }
 

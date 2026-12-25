@@ -1129,7 +1129,7 @@ impl Simulator {
                     changed |= is_put;
                     continue;
                 }
-                settle(e, &|_| false);
+                settle(e, &|_| None);
                 if let Some(n) =
                     crate::elaborate::const_eval_i64_with_params_env(e, Some(&env))
                 {

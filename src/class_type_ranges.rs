@@ -8,10 +8,11 @@ mod bounds;
 
 use crate::static_array_bounds::for_each_class;
 use bounds::{literal, own_value};
+use bounds::Named;
 pub(crate) use bounds::{integer, settle};
 use std::sync::Arc;
 use xezim_core::ast::Span;
-use xezim_core::ast::decl::{ClassItem, ImportItem, PackageItem};
+use xezim_core::ast::decl::{ClassItem, ClassMethod, ClassMethodKind, ImportItem, PackageItem};
 use xezim_core::ast::expr::{ExprKind, Expression};
 use xezim_core::ast::types::{DataType, IntegerVectorType, PackedDimension, Signing};
 use xezim_core::elaborate::{
@@ -292,13 +293,44 @@ fn in_scope(
             call.args[0].kind = ExprKind::TypeLiteral(Box::new(dt));
         }
     });
-    let is_unsigned = |name: &str| {
-        let cd = classes.iter().find(|cd| is_member(cd, name));
-        let dt = cd.and_then(|cd| cd.property_types.get(name));
-        dt.is_some_and(|dt| !is_type_signed_resolved(dt, &elab.typedef_types))
-    };
-    settle(&mut result, &is_unsigned);
+    settle(&mut result, &|name| is_signed(elab, classes, name));
     is_known.then_some(result)
+}
+
+/// §11.8.1: whether what `name` is in one of `classes`, or else in the design, is
+/// signed. None when it is in neither, or a parameter with the type of its value.
+/// A type parameter counts as its default.
+fn is_signed(
+    elab: &ElaboratedModule,
+    classes: &[&ElaboratedClass],
+    name: Named<'_>,
+) -> Option<bool> {
+    let result_of = |method: &ClassMethod| match &method.kind {
+        ClassMethodKind::Task(_) => None,
+        ClassMethodKind::Function(f)
+        | ClassMethodKind::PureVirtual(f)
+        | ClassMethodKind::Extern(f) => Some(f.return_type.clone()),
+    };
+    let dt = match name {
+        Named::Type(name) => (classes.iter())
+            .find_map(|cd| {
+                let mut defaults = cd.type_param_default_types.iter();
+                let default = defaults.find(|(n, _)| n == name).map(|(_, dt)| dt);
+                cd.typedef_targets.get(name).or(default)
+            })
+            .or_else(|| elab.typedef_types.get(name))
+            .cloned(),
+        Named::Value(name) => (classes.iter())
+            .find_map(|cd| {
+                let own = cd.param_types.get(name).or_else(|| cd.property_types.get(name));
+                own.cloned().or_else(|| result_of(cd.methods.get(name)?))
+            })
+            .or_else(|| elab.functions.get(name).map(|f| f.return_type.clone())),
+    }?;
+    match &dt {
+        DataType::Implicit { signing: None, dimensions, .. } if dimensions.is_empty() => None,
+        _ => Some(is_type_signed_resolved(&dt, &elab.typedef_types)),
+    }
 }
 
 /// The vector with the width and sign of the integral typedef `name`, which the

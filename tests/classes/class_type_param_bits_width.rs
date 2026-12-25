@@ -3508,3 +3508,32 @@ fn class_type_param_bits_block_names() {
     assert_eq!(interpreted_t_lines(src), expected);
     assert_eq!(compiled_t_lines(src), expected);
 }
+
+/// §6.18, §8.25, §23.9: an object that the declaration of a property builds has the width of
+/// a typedef in the specialization that writes it, also when a class hands the type on. The
+/// class that declares the typedef can be the property's, its base or the one around it.
+#[test]
+fn class_type_param_bits_own_typedefs() {
+    let expected = [
+        "T|module 6 4: 10 10 10 queue 10",
+        "T|module 9 4: 13 13 13 queue 13",
+        "T|package 8: 8 8 8 new() 8 static 8",
+        "T|package 8: queue 8 8 alias 8 localparam 10",
+        "T|package 6: 6 6 6 new() 6 static 6",
+        "T|package 6: queue 6 6 alias 6 localparam 8",
+        "T|package 40: 40 40 40 new() 40 static 40",
+        "T|package 40: queue 40 40 alias 40 localparam 42",
+        "T|package 10: 10 10 10 new() 10 static 10",
+        "T|package 10: queue 10 10 alias 10 localparam 12",
+        "T|nested 7: 7 7",
+        "T|nested 13: 13 13",
+        "T|base 3: 7 7 queue 7",
+        "T|base 9: 13 13 queue 13",
+        "T|hidden 3: 15 15",
+        "T|hidden 2: 10 10",
+    ];
+    let src = include_str!("class_type_param_bits_own_typedefs.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}

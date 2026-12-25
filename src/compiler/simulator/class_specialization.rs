@@ -2,6 +2,8 @@
 
 use super::type_arg_scope::sizes_base;
 use super::*;
+use crate::class_type_ranges::value_of;
+use crate::elaborate::eval_const_expr_val_env;
 #[allow(unused_imports)]
 use crate::{log_eprintln as eprintln, log_println as println};
 
@@ -2992,7 +2994,17 @@ impl Simulator {
                     return Some(t.to_string());
                 }
                 changed = true;
-                self.fold_const_spec_text(t)
+                // §11.6.1: at 64 bits, `~3'd5 % 13` is negative.
+                let (e, params) = self.const_spec_expr(t)?;
+                let mut sized = e.clone();
+                if !self.put_text_order(self.writing_class(), &mut sized) {
+                    return None;
+                }
+                let read = &mut |e: &Expression| Some(eval_const_expr_val_env(e, &params));
+                let n = value_of(sized, read).or_else(|| {
+                    super::elaborate::const_eval_class_param_i64(&e, Some(&params))
+                })?;
+                Some(n.to_string())
             };
             let (l, r) = (bound(l)?, bound(r)?);
             out.push_str(&format!("[{l}:{r}]"));
@@ -3069,6 +3081,12 @@ impl Simulator {
 
     #[inline(never)]
     pub(super) fn fold_const_spec_text(&self, text: &str) -> Option<String> {
+        let (e, params) = self.const_spec_expr(text)?;
+        super::elaborate::const_eval_class_param_i64(&e, Some(&params)).map(|n| n.to_string())
+    }
+
+    /// The constant expression `text`, and the values of the parameters that it names.
+    fn const_spec_expr(&self, text: &str) -> Option<(Expression, HashMap<String, Value>)> {
         // Literals, operators, and parameters in the executing lexical scope.
         let literal_only = |e: &Expression| -> bool {
             fn walk(e: &Expression, ok_name: &dyn Fn(&str) -> bool) -> bool {
@@ -3216,8 +3234,7 @@ impl Simulator {
             };
             ptab.insert(n, v);
         }
-        let v = super::elaborate::const_eval_class_param_i64(&init, Some(&ptab))?;
-        Some(v.to_string())
+        Some((init, ptab))
     }
 
     /// The decimal value of a constant expression whose only names are

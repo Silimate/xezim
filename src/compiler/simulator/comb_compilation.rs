@@ -2692,9 +2692,21 @@ impl Simulator {
                 .as_ref()
                 .and_then(|e| e.origin.as_ref())
                 .map(|(_, s)| Arc::clone(s));
-            if delay_mode() != 0 {
+            // Annex E: the delay mode of a `delay_mode_*` directive applies
+            // in the instance that holds the assignment (a run-time option
+            // overrides it, so the two never both apply).
+            let ca_mode = match origin_scope_preset.as_deref() {
+                Some(scope) => self.directive_delay_mode(scope),
+                None => Self::base_ident_name(&ca.lhs)
+                    .map_or(0, |name| self.directive_delay_mode(&name)),
+            };
+            let ca_mode = if ca_mode != 0 { ca_mode } else { delay_mode() };
+            let apply_delay_mode = |d| {
+                apply_delay_mode(super::delay_mode_directives::mode_delay(ca_mode, d))
+            };
+            if ca_mode != 0 {
                 ca.delay = apply_delay_mode(ca.delay);
-                if delay_mode() == 1 {
+                if ca_mode == 1 {
                     ca.set_delay_fall(None);
                     ca.set_delay_off(None);
                     ca.set_delay_exprs(None);
@@ -3001,10 +3013,24 @@ impl Simulator {
                 };
                 let mut flat_drivers = Vec::new();
                 Self::collect_wres_driver_exprs(&ca.rhs, &mut flat_drivers);
-                for &wid in &wids {
-                    let slot = self.net_driver_exprs.entry(wid).or_default();
-                    for d in &flat_drivers {
-                        slot.push((d.clone(), bit_sel));
+                // Each folded net has its own ordered list of origins. Source
+                // offsets alone repeat across instances and source files.
+                let mut origins = std::collections::HashMap::new();
+                if ca.origin().is_none() && writes.len() == 1
+                    && let Some(drivers) = writes.iter().next()
+                        .and_then(|name| self.module.resolved_driver_scopes.get(name.as_str()))
+                {
+                    for (start, end, scope) in drivers.iter().rev() {
+                        origins.entry((*start, *end)).or_insert_with(Vec::new).push(scope);
+                    }
+                }
+                for d in flat_drivers {
+                    let origin = ca.origin().map(|(_, scope)| scope.clone()).or_else(|| {
+                        origins.get_mut(&(d.span.start, d.span.end))?.pop().cloned()
+                    });
+                    for &wid in &wids {
+                        self.net_driver_exprs.entry(wid).or_default()
+                            .push((d.clone(), bit_sel, origin.clone()));
                     }
                 }
             }
@@ -3145,7 +3171,7 @@ impl Simulator {
             );
             let select_fall = ca.delay_fall().or_else(|| {
                 ca.gate_delay_fall()
-                    .filter(|_| select_target && delay_mode() != 1)
+                    .filter(|_| select_target && ca_mode != 1)
                     .map(apply_delay_mode)
             });
             let has_transition_delay = explicit_delay > 0

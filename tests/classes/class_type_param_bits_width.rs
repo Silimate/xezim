@@ -2936,3 +2936,28 @@ fn class_type_param_bits_results() {
     assert_eq!(interpreted_t_lines(src), expected);
     assert_eq!(compiled_t_lines(src), expected);
 }
+
+/// §8.25, §11.8.1, §13.5: an unsigned actual narrower than the signed vector
+/// that a nested class binds to the type parameter of its base stays positive
+/// in a formal of that type.
+#[test]
+fn class_type_param_bits_nested_signs() {
+    let expected = [
+        "T|n9 0 | 200 -5 200 | 200 200 199985 | 0 1 | 200 200 200 | -16",
+        "T|m9 0 | 200 -5 200 | 200 200 199985 | 0 1 | 200 200 200 | -16",
+        "T|p9 0 | 200 -5 200 | 200 200 199985 | 0 1 | 200 200 200 | -16",
+        "T|n16 0 | 200 -5 200 | 200 200 199985 | 0 1 | 200 200 200 | 496",
+        "T|ni 0 | 200 -5 200 | 200 200 199985 | 0 1 | 200 200 200 | 496",
+        "T|nb 0 | -56 -5 -56 | -56 -56 -56015 | 1 1 | -56 -56 -56 | -16",
+        "T|n9 39 | 239 -5 200 | 239 200 199985 | 0 1 | 239 239 239 | -16",
+        "T|m9 39 | 239 -5 200 | 239 200 199985 | 0 1 | 239 239 239 | -16",
+        "T|p9 39 | 239 -5 200 | 239 200 199985 | 0 1 | 239 239 239 | -16",
+        "T|n16 39 | 239 -5 200 | 239 200 199985 | 0 1 | 239 239 239 | 496",
+        "T|ni 39 | 239 -5 200 | 239 200 199985 | 0 1 | 239 239 239 | 496",
+        "T|nb 39 | -17 -5 -56 | -17 -56 -56015 | 1 1 | -17 -17 -17 | -16",
+    ];
+    let src = include_str!("class_type_param_bits_nested_signs.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}

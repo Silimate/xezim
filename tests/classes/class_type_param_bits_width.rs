@@ -3018,6 +3018,44 @@ fn class_type_param_bits_argument_queries() {
     assert_eq!(compiled_t_lines(src), expected);
 }
 
+/// §7.2, §8.25, §13.5, §23.9: an actual that fits a method formal keeps its bits
+/// where `$bits` of a class type and an element, a member or a constant of the
+/// module instance, the interface or the package size the formal. The formal had
+/// the bits for 0, or for another module's constant of the name.
+#[test]
+fn class_type_param_bits_formal_places() {
+    let expected = [
+        "T|module functions 000000000002abcd 000000000002abcd 000000000002abcd 000000000000abcd 000000000002abcd",
+        "T|module static 000000000002abcd 000000000002abcd",
+        "T|module tasks 000000000002abcd 000000000002abcd",
+        "T|module static task 000000000002abcd",
+        "T|module functions 000000000002abcd 000000000002abcd 000000000002abcd 000000000000abcd 000000000002abcd",
+        "T|module static 000000000002abcd 000000000002abcd",
+        "T|module tasks 000000000002abcd 000000000002abcd",
+        "T|module static task 000000000002abcd",
+        "T|interface functions 000000000002abcd 000000000002abcd 000000000002abcd 000000000000abcd 000000000002abcd",
+        "T|interface static 000000000002abcd 000000000002abcd",
+        "T|interface tasks 000000000002abcd 000000000002abcd",
+        "T|interface static task 000000000002abcd",
+        "T|interface functions 000000000002abcd 000000000002abcd 000000000002abcd 000000000000abcd 000000000002abcd",
+        "T|interface static 000000000002abcd 000000000002abcd",
+        "T|interface tasks 000000000002abcd 000000000002abcd",
+        "T|interface static task 000000000002abcd",
+        "T|package functions 000000000002abcd 000000000002abcd 000000000002abcd 000000000000abcd 000000000002abcd",
+        "T|package static 000000000002abcd 000000000002abcd",
+        "T|package tasks 000000000002abcd 000000000002abcd",
+        "T|package static task 000000000002abcd",
+        "T|package functions 000000000002abcd 000000000002abcd 000000000002abcd 000000000000abcd 000000000002abcd",
+        "T|package static 000000000002abcd 000000000002abcd",
+        "T|package tasks 000000000002abcd 000000000002abcd",
+        "T|package static task 000000000002abcd",
+    ];
+    let src = include_str!("class_type_param_bits_formal_places.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}
+
 /// §26.3, §26.6: packages that import each other, or themselves, don't end the
 /// run where such a range has a name that none of them declares. A constant
 /// that an imported package doesn't export is not visible.

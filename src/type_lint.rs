@@ -3671,6 +3671,10 @@ impl<'a> Ck<'a> {
         )
     }
 
+    /// silimate: §12.6: check the pattern `pat` of a `matches` against a subject of type `st`, and each
+    /// nested pattern against its member's type. A constant pattern shall be integral. A tagged pattern
+    /// needs a tagged union with that member, but is accepted where the subject's type is unknown, or
+    /// where `cond_shadowed` says that an earlier `&&&` clause bound the subject's name.
     fn check_pattern_arm(&mut self, st: &Ty, pat: &Pattern, span: Span, cond_shadowed: bool) {
         match pat {
             Pattern::Wildcard | Pattern::Binding(_) => {}

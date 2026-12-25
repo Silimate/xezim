@@ -344,7 +344,8 @@ thread_local! {}
 // with bound type parameters but no specialization of their own compile their own bodies.
 // §8.25, §13.4.3: the arguments of the classes around a nested class are evaluated before
 // its methods compile.
-const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_3231;
+// §8.10, §8.25: a local of a static method typed by a type parameter has the bound type's width.
+const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_3232;
 
 /// Rows of `Simulator::elem_struct_memo`: object class -> member -> (the
 /// specialization's value parameters, the struct laid out with them).

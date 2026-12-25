@@ -565,6 +565,29 @@ impl Simulator {
             .then_some(TypeParamKind::Class)
     }
 
+    /// §8.10, §8.25: the type that a static call through the specialization
+    /// `spec` binds to the type parameter `name` of `class`, the class named or
+    /// a base of it.
+    fn static_type_param(
+        &self,
+        spec: &(String, String),
+        class: &str,
+        name: &str,
+    ) -> Option<String> {
+        let (base, sig) = spec;
+        let spec = if base == class || self.spec_entry_cow(base, sig) == class {
+            spec.clone()
+        } else {
+            let sig = self.ancestor_spec(base, sig, class)?;
+            (class.to_string(), self.canonicalize_spec_sig(class, &sig))
+        };
+        let bound = self.resolve_type_param_with(name, &Some(spec))?;
+        Some(match self.call_is_open(0) {
+            true => Self::open_binding(bound),
+            false => bound,
+        })
+    }
+
     /// §8.25 / §7.2: does `dt` name a TYPE parameter of `cname` that the
     /// active specialization binds to an UNPACKED struct (or tagged union),
     /// i.e. one stored member-wise? A compiled-method plan is keyed by
@@ -2025,6 +2048,8 @@ impl Simulator {
                 inst.class_name.as_str().hash(&mut h);
             }
         }
+        // A static call has no object that says so.
+        self.call_is_open(handle).hash(&mut h);
         self.current_spec.hash(&mut h);
         cname.hash(&mut h);
         method_name.hash(&mut h);
@@ -3966,6 +3991,13 @@ impl Simulator {
                     let mut local_typedef_types = HashMap::default();
                     let mut unresolved_type_names = HashSet::default();
                     let mut method_enum_constants = HashMap::default();
+                    // §8.10: a static call has no object. The specialization
+                    // that it names, which is in the key of this block, binds
+                    // the type parameters.
+                    let static_spec = self.current_spec.clone().filter(|(base, sig)| {
+                        let entry = self.spec_entry_cow(base, sig);
+                        handle == 0 && (entry == cname || self.class_is_a(&entry, cname))
+                    });
                     let mut cur = Some(cname.to_string());
                     let mut seen = HashSet::default();
                     while let Some(cn) = cur {
@@ -3976,13 +4008,15 @@ impl Simulator {
                             break;
                         };
                         for name in &cd.type_param_names {
-                            let binding = self.obj_type_param(handle, &cn, name).and_then(
-                                |binding| {
-                                    let binding = self.type_at(handle, binding);
-                                    self.bound_type_dt(&binding)
-                                        .or_else(|| self.bound_non_integral_dt(&binding))
-                                },
-                            );
+                            let binding = match &static_spec {
+                                Some(spec) => self.static_type_param(spec, &cn, name),
+                                None => (self.obj_type_param(handle, &cn, name))
+                                    .map(|binding| self.type_at(handle, binding)),
+                            };
+                            let binding = binding.and_then(|binding| {
+                                self.bound_type_dt(&binding)
+                                    .or_else(|| self.bound_non_integral_dt(&binding))
+                            });
                             if let Some(dt) = binding {
                                 // §8.25: compile locals against this receiver's specialization.
                                 local_typedef_types

@@ -340,8 +340,9 @@ thread_local! {}
 // 31e7: a loop counter that is a class property is stepped as one (§8.10, §12.7.1).
 // 31e9: a method result typed by a type parameter has the bound type's width (§8.25, §13.4.1).
 // §11.4.14.1: a stream operand naming an unpacked struct declines.
-// §4.9.1, §10.3.3: an explicit zero delay compiles to a zero-delay store.
-const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_31eb;
+// 31eb: static declaration initializers and deferred continuous assignments.
+// 31ec: §4.9.1, §10.3.3: an explicit zero delay compiles to a zero-delay store.
+const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_31ec;
 
 /// Rows of `Simulator::elem_struct_memo`: object class -> member -> (the
 /// specialization's value parameters, the struct laid out with them).
@@ -995,6 +996,8 @@ const MEMBER_DIST_MARK: &str = "\u{1}member:";
 mod rand_scope;
 mod sv_file;
 mod task_suspend;
+mod evcd;
+mod delay_mode_directives;
 mod timing_checks;
 mod ts_x;
 mod typename;
@@ -1079,9 +1082,11 @@ pub struct Simulator {
     #[serde(skip)]
     pub(super) comb_writer_counts: HashMap<usize, u32>,
     /// Per-net flattened driver expressions `(expr, bit_sel_opt)` captured in
-    /// `comb_compilation` only when the design calls `$countdrivers` (§20.14, #1839).
+    /// `comb_compilation` only when the design calls `$countdrivers` (§20.14, #1839)
+    /// or `$dumpports`, with the instance scope of the `assign` that holds it.
     #[serde(skip)]
-    pub(super) net_driver_exprs: HashMap<usize, Vec<(Expression, Option<i64>)>>,
+    pub(super) net_driver_exprs:
+        HashMap<usize, Vec<(Expression, Option<i64>, Option<std::sync::Arc<str>>)>>,
     /// Current scope selected by `$scope` for `$showscopes`/`$showvars`/`$list`
     /// (§21.2, #1839).
     #[serde(skip)]
@@ -2713,6 +2718,18 @@ pub struct Simulator {
     /// `Insn::CovHit` carries. Empty when the run collects none.
     code_cov_hits: Vec<u64>,
     coverage_control: code_cov::Control,
+    /// §21.7.3: the extended VCD files of `$dumpports`, the instances they
+    /// dump and the time of the calls.
+    #[serde(skip)]
+    port_dumps: Vec<evcd::PortDump>,
+    #[serde(skip)]
+    port_dump_scopes: Vec<String>,
+    #[serde(skip)]
+    port_dump_time: Option<u64>,
+    /// Annex E: the `delay_mode_*` directive's mode of each instance, by its
+    /// path below the top; empty when no directive changes a delay.
+    #[serde(skip)]
+    instance_delay_modes: std::collections::HashMap<String, u8>,
     /// Toggle coverage candidates, named while `new` still has the
     /// elaboration signal table; resolved to ids in `compile`.
     code_cov_toggle_names: Vec<String>,
@@ -3949,6 +3966,7 @@ pub struct Simulator {
     /// `(callee member, caller member)` collection copy-backs of the dynamic
     /// members of an output/inout/ref struct formal, drained into the call's
     /// queue writebacks (see `bind_unpacked_struct_formal`).
+    pending_struct_coll_in: Vec<(String, StructCollKind, DataType, bool, Option<String>)>,
     pending_struct_coll_wb: Vec<(String, String)>,
     /// The staged dynamic members of a struct a `return` handed back (see
     /// `stage_ret_struct_colls`), for the caller's assignment to copy.

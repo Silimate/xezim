@@ -99,9 +99,10 @@ use serde::ser::{SerializeSeq, Serializer};
 // §12.4–12.6: compiled case checks, delayed violations and pattern types.
 // §40.3.2: per-instance coverage controls and assertion counts.
 // §16.14.6.1: per-attempt automatic locals and timing metadata.
+// §30.7.3: PathRt::pulse_percent.
 // §4.9.1, §10.3.3: CombItem::ContAssign records whether the source gives a delay.
 // §4.4.2.2: Simulator::late_dirty, the nets a zero-delay loop left stopped.
-const MAGIC: &[u8; 8] = b"XZCKPT\x00\x55";
+const MAGIC: &[u8; 8] = b"XZCKPT\x00\x56";
 
 #[derive(Default)]
 struct Session {

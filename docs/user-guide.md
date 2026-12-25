@@ -3,15 +3,20 @@
 How to run simulations with xezim and use its main facilities. The full list
 of options and environment variables is in the
 [command-line reference](command-line.md). Topic guides cover
-[UVM](uvm-guide.md), [DPI-C and VPI](dpi-guide.md),
+[VHDL](vhdl-guide.md), [UVM](uvm-guide.md), [DPI-C and VPI](dpi-guide.md),
 [coverage](coverage-guide.md), [power intent (UPF)](upf-guide.md) and
 [debugging](DEBUGGING.md).
 
 * [Running a simulation](#running-a-simulation)
+  * [Checking and reusing a design](#checking-and-reusing-a-design)
+* [VHDL designs](#vhdl-designs)
+* [Saving a transcript](#saving-a-transcript)
 * [Cocotb Python testbenches](#cocotb-python-testbenches)
 * [VPI assertion integration](#vpi-assertion-integration)
 * [Random seeds and weighted distributions](#random-seeds-and-weighted-distributions)
 * [Parameterized class collections](#parameterized-class-collections)
+* [Associative arrays of structs](#associative-arrays-of-structs)
+* [Selects and procedural timing](#selects-and-procedural-timing)
 * [Memory files](#memory-files)
 * [Waveforms](#waveforms)
 * [Checkpoints](#checkpoints)
@@ -29,19 +34,19 @@ of options and environment variables is in the
 xezim <source files> [+plusargs] [options]
 ```
 
-One command preprocesses, parses, elaborates and simulates; there are no
-separate compile or library steps. Top modules are found automatically, or
-named with `-s <top>` (repeat it for several roots, e.g.
-`-s hdl_top -s hvl_top`). From a source checkout, `cargo run --release --
-<files>` builds and runs in one step.
+Xezim preprocesses, parses, elaborates and simulates in one invocation.
+It finds top modules automatically. Use `-s <top>` to choose one, or repeat
+the option for several roots, such as `-s hdl_top -s hvl_top`. From a source
+checkout, `cargo run --release --bin xezim -- counter.sv` builds and runs
+the [quick-start counter](../README.md#quick-start).
 
-A run prints the design's own output (`$display`, UVM messages, assertion
-failures), warnings and errors, and one closing line —
-`Simulation finished at time N`, with ` ($finish called)` when the design
-finished itself. The version banner, `[PHASE]` timings and engine counters are
-behind `--verbose` (or `--profile`). Parse, preprocessor and elaboration errors
-name the original file, line and column — the `include`d file a line came
-from, and the macro invocation for text a macro produced — and quote the line:
+Simulation prints the version and Git revision before the design's output.
+The closing line gives the final simulation time and indicates whether the
+design called `$finish`. Add `--verbose` for phase timings and engine counters,
+or `--profile` for a profiling report.
+
+Preprocessor, parser and elaboration diagnostics identify the source file,
+line and column. For included code, Xezim also shows the include location.
 
 ```text
 In file included from top.sv:2:
@@ -82,6 +87,93 @@ warns when it leaves them out. An image compiled with no C file and no
 `--dpi-lib` or `--vpi-lib` needs `--vpi-net-drivers` if a library loaded when
 it runs deposits values on driven nets with `vpi_put_value`. See the
 [DPI and VPI guide](dpi-guide.md#c-and-c-sources-in-the-file-list).
+
+### Checking and reusing a design
+
+Use the [quick-start counter](../README.md#quick-start) to try each stage.
+The first three commands stop before simulation.
+
+```bash
+xezim --parse counter.sv                    # Check syntax
+xezim --compile counter.sv                  # Check elaboration
+xezim --compile -o counter.xzc counter.sv   # Save the elaborated design
+xezim --tee run.log counter.xzc             # Start a new run and save its output
+```
+
+Each run of `counter.xzc` starts at time zero. Recompile after changing
+the sources, compile options or Xezim build. To resume a simulation at a
+saved time, use a [checkpoint](#checkpoints). For repeated source runs,
+the [warm design cache](#warm-design-cache) handles reuse automatically.
+
+## VHDL designs
+
+Xezim defaults to Verilog and SystemVerilog. Add `--ena-vhd` whenever a
+command uses a VHDL source, a VHDL option or a compiled design containing
+VHDL. This includes sources listed in a `-f` file. Xezim recognizes
+`.vhd` and `.vhdl` regardless of case.
+
+```bash
+xezim --ena-vhd tb.vhd                                    # VHDL-2008
+xezim --ena-vhd --std=19 tb.vhd                           # VHDL-2019
+xezim --ena-vhd --work=mylib pkg.vhd --work=work top.vhd  # design libraries
+xezim --ena-vhd top.sv counter.vhd                        # SV testbench
+xezim --ena-vhd -f sources.f                              # mixed file list
+```
+
+Each `--work` selects the library for the VHDL files that follow it.
+The default library is `work`. For a free-running clock, set a limit such
+as `--max-time 100ns` or arrange for the testbench to stop the simulation.
+
+To check syntax with the standalone parser, use `sv-parse --ena-vhd --check tb.vhd`.
+To compile once and rerun, pass the flag at both stages.
+
+```bash
+xezim --ena-vhd --compile -o tb.xzc tb.vhd
+xezim --ena-vhd tb.xzc
+```
+
+If Xezim asks for `--ena-vhd` on a SystemVerilog run, check the file list
+and any shared options for `--std`, `--work`, `--ieee-asserts` or
+`--assert-level`. Remove unused VHDL options to keep the default mode.
+
+The [VHDL guide](vhdl-guide.md) covers supported features, limitations and
+[how to read record arrays from SystemVerilog](vhdl-guide.md#reading-a-record-array-from-systemverilog).
+
+### Checking a shared clock across languages
+
+Run this example from the repository root with `xezim` on your search path.
+
+```bash
+xezim --ena-vhd tests/vhdl/mixed/mixed_clocked.sv tests/vhdl/mixed/mixed_clocked.vhd
+```
+
+The [SystemVerilog testbench](../tests/vhdl/mixed/mixed_clocked.sv) and
+[VHDL counter](../tests/vhdl/mixed/mixed_clocked.vhd) sample each other's
+registers on the rising edge. The testbench prints the settled values on
+the falling edge. The first two samples are
+
+```text
+20 q=1 dec=14 svq=0 svc=9 seen=8
+30 q=2 dec=13 svq=1 svc=10 seen=9
+```
+
+At time 30, `svq=1` holds the previous VHDL count and `seen=9` holds the
+previous SystemVerilog count. Both sides sampled the values from before
+the rising edge.
+
+## Saving a transcript
+
+Use `--tee` to save standard output and standard error, including output
+from DPI and VPI libraries, while keeping both streams visible on the
+console. Use `--log` to send the transcript to a file only.
+
+```bash
+xezim --tee run.log top.sv
+```
+
+The transcript keeps output produced before a fatal error or termination.
+The exit status remains available to scripts, including 130 for Ctrl-C
+and 143 for SIGTERM.
 
 ## Cocotb Python testbenches
 
@@ -192,6 +284,53 @@ module top;
 endmodule
 ```
 
+## Associative arrays of structs
+
+An unpacked struct can be the key or the element type of an associative
+array (IEEE 1800-2023 §7.8). A write to a whole element or to one of its
+members creates the entry, including a write through a fixed-array member
+of that element. `exists()`, `num()` and `foreach` then see the entry.
+With a struct key, the `foreach` iterator carries the full key in the
+loop's scope.
+
+```systemverilog
+module top;
+  typedef struct { int id; int lane; } key_t;
+  typedef struct { bit valid; int data; } entry_t;
+  entry_t entries[key_t];
+  key_t key = '{7, 2};
+  entry_t item = '{1, 42};
+
+  initial begin
+    entries[key] = item;
+    $display("exists=%0d count=%0d", entries.exists(key), entries.num());
+    foreach (entries[k])
+      $display("id=%0d lane=%0d data=%0d", k.id, k.lane, entries[k].data);
+  end
+endmodule
+```
+
+The example prints `exists=1 count=1` and `id=7 lane=2 data=42`.
+These rules also apply to associative properties of classes, including
+static properties and nested associative dimensions.
+
+## Selects and procedural timing
+
+- A signed select uses its signed value. For a vector with a declared
+  range of `[1:-1]`, `v[2'sb11]` selects bit `-1`. An out-of-range read
+  from a four-state vector produces `x`, and an out-of-range write leaves
+  the vector unchanged, including when the index is wider than 32 bits
+  (§11.5.1).
+- Tasks and functions can access multidimensional unpacked arrays through
+  instance paths such as `u.mem[1][0]` (§7.4.5, §23.6).
+- A partial `release` on a forced net returns the selected bits to their
+  normal drivers. The other bits continue to follow the forcing
+  expression (§10.6.2).
+- A forked process can wait on a shared automatic variable. A parent
+  assignment or a write through a `ref` formal can satisfy that wait when
+  the value changes, even while the writing task is still active
+  (§9.3.2, §9.4, §13.5.2).
+
 ## Memory files
 
 `$readmemh` and `$readmemb` load a memory from a text file, and `$writememh`
@@ -224,6 +363,10 @@ per-signal trace table. Pass `--wave` to enable `$dumpfile`/`$dumpvars`
 
 * **VCD** — `$dumpfile`/`$dumpvars` (IEEE 1800-2017 §21.7); it shows the same
   in GTKWave as the output of other open-source simulators.
+* **Extended VCD** — `$dumpports(<instances>, "<file>")` and its control tasks
+  (IEEE 1800-2023 §21.7.3) write the ports of instances with the side that
+  drives them and both strengths. A constant that drives an `inout` port counts
+  as a driver outside the instance.
 * **FST** — `--fst <file>`, GTKWave's binary format, written on a dedicated
   thread; `--fst-scope <hier>` limits it to a subtree, and `--fst-repack`
   gzip-wraps the finished file (about 1.5x smaller). Fixed-width signals,

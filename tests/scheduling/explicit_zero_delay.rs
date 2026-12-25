@@ -78,6 +78,47 @@ endmodule
     assert_eq!(lines_with(&src.replace("#(0, 0)", ""), &[FLAG], &[]), at_once);
 }
 
+/// Annex E.7: `` `delay_mode_zero `` drops the delays of the modules after it,
+/// as `+delay_mode_zero` does for the whole design. An explicit zero delay is
+/// one of them, so a copy of a clock moves with the clock again.
+#[test]
+fn zero_delay_mode_drops_an_explicit_zero_delay() {
+    let src = |directive: &str, copy: &str| {
+        format!(
+            r#"
+{directive}
+module dcell(input a, output y);
+  {copy}
+endmodule
+`resetall
+module top;
+  logic clk = 0, d = 0, s = 0, q = 0;
+  wire c;
+  dcell u(clk, c);
+  always @(posedge c) q <= s;
+  always @(posedge clk) s = d;
+  initial begin
+    for (int i = 1; i < 4; i++) begin
+      d = i[0]; #1 clk = 1; #1 clk = 0;
+      $display("d=%b s=%b q=%b", d, s, q);
+    end
+    $finish;
+  end
+endmodule
+"#
+        )
+    };
+    let late = ["d=1 s=1 q=1", "d=0 s=0 q=0", "d=1 s=1 q=1"];
+    let at_once = ["d=1 s=1 q=0", "d=0 s=0 q=1", "d=1 s=1 q=0"];
+    for copy in ["buf #(0, 0) (y, a);", "assign #(0, 0) y = a;"] {
+        assert_eq!(lines(&src("", copy)), late, "{copy}");
+        assert_eq!(lines(&src("`delay_mode_unit", copy)), late, "{copy}");
+        assert_eq!(lines(&src("`delay_mode_zero", copy)), at_once, "{copy}");
+        let plus = lines_with(&src("", copy), &[FLAG, "+delay_mode_zero"], &[]);
+        assert_eq!(plus, at_once, "{copy}");
+    }
+}
+
 /// A flop clocked by a zero-delay copy of a clock samples what the flops on
 /// the clock itself wrote at the same edge, blocking or nonblocking.
 #[test]

@@ -10,6 +10,11 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* A store into an associative array through a class handle (`h.a[k] = v`) in
+  a subroutine keeps its entry when the key does not fit 64 bits. The store
+  was dropped for a string key over 8 characters and for a wide integral key,
+  which among others made UVM's `uvm_create_random_seed()` return 0 on every
+  call (§7.8, §7.8.2, #661).
 * A continuous assignment of a select of a concatenation whose index is x
   or z (`{a, b}[1'bx]`) reads x (§11.5.1). Compiled code read bit 0.
 * Sized and based literals work as the bounds of a part-select of a formal or

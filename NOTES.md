@@ -58,10 +58,14 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   again once a change has had the rounds to go round it, with no second
   warning. A `#0` continuation or a nonblocking assignment may still see a
   stopped loop's values before that, and a loop that the Observed or
-  Reactive region starts again, or that a force or release (through VPI or
-  `uvm_hdl_force` too) ends then or in a later slot, catches up again. A
-  chain through the bits of one vector counts as a loop, so one that
-  carries a net changing `--settle-limit` times can stop with the warning.
+  Reactive region starts again catches up again. A force or release that
+  sets or lifts the override on a net of a stopped loop (through VPI or
+  `uvm_hdl_force` too) catches it up again in any slot, with a new count,
+  though no value changed, and a new operand of the expression forced on
+  one runs it again; one on another net, or a release while nothing is
+  forced, leaves it stopped. A chain through the bits of one vector counts
+  as a loop, so one that carries a net changing `--settle-limit` times can
+  stop with the warning.
 * A delayed continuous assignment to a 2-state target, element or member
   drops the x and z bits of its value, as the undelayed one does, also
   beside a select of the target with an update pending at another time

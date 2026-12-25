@@ -5772,6 +5772,7 @@ impl Simulator {
             late_quiet: None,
             override_stmts: 0,
             late_overrides_seen: 0,
+            late_forced: HashSet::default(),
             late_passed: HashMap::default(),
             late_warned: HashSet::default(),
             proc_settle_defer: false,

@@ -2162,7 +2162,7 @@ impl Simulator {
                 ProceduralContinuous::Assign { lvalue, rvalue }
                 | ProceduralContinuous::Force { lvalue, rvalue } => {
                     // §4.4.2.2: this may end a loop that the late rounds
-                    // stopped (`late_mark`).
+                    // stopped (`note_late_overrides`).
                     self.override_stmts += 1;
                     // §10.6.2: the target's indices are evaluated once, when
                     // the statement runs. An x or z index selects nothing
@@ -2365,7 +2365,6 @@ impl Simulator {
                     self.settle_after_proc_write();
                 }
                 ProceduralContinuous::Release(lvalue) | ProceduralContinuous::Deassign(lvalue) => {
-                    self.override_stmts += 1;
                     // §10.6.1, §10.6.2: with no override active anywhere there
                     // is nothing to lift, so the target is not even resolved:
                     // a testbench that releases its idle forces at every clock
@@ -2377,6 +2376,9 @@ impl Simulator {
                         self.release_noop_skips += 1;
                         return;
                     }
+                    // §4.4.2.2: this may end a loop that the late rounds
+                    // stopped (`note_late_overrides`).
+                    self.override_stmts += 1;
                     // §10.6.2, §11.4.1: the release takes the bits its indices
                     // select when it runs, each index evaluated once and in
                     // order, as the force took them; with nothing to release

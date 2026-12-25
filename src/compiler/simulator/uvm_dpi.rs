@@ -1263,7 +1263,7 @@ impl Simulator {
         }
         if force {
             // §4.4.2.2: this may end a loop that the late rounds stopped
-            // (`late_mark`).
+            // (`note_late_overrides`).
             self.override_stmts += 1;
             // A second force replaces the first (§10.6.2): lift it so the
             // guarded write below lands, then re-arm with the new value.

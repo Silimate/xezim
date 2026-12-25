@@ -161,7 +161,10 @@ impl Simulator {
             self.vpi_checkpoint();
         }
         // §4.4.2.2: the settle ran the drivers of nets a zero-delay loop
-        // left stopped.
+        // left stopped, or a statement set or lifted an override on one.
+        if self.override_stmts != self.late_overrides_seen && !self.settling {
+            self.note_late_overrides();
+        }
         if !self.late_noted.is_empty() && !self.settling {
             self.redrive_reached_late_nets();
         }

@@ -37,7 +37,7 @@ pub fn record_static_array_bounds(
     let props = {
         let wanted: HashSet<&str> = arrays.iter().map(|(key, _)| class_leaf(key)).collect();
         let mut props = StaticProps::default();
-        for_each_class(definitions, &mut |owner, c| {
+        for_each_class(definitions, &mut |owner, c, _| {
             collect_props(owner, c, &wanted, &mut props)
         });
         let mut found = Vec::new();
@@ -65,8 +65,8 @@ fn class_leaf(key: &str) -> &str {
 }
 
 /// What to do with a class and the module, interface, program or package that
-/// declares it.
-type ClassFn<'a, 'f> = &'f mut dyn FnMut(&'a str, &'a ClassDeclaration);
+/// declares it, and whether a generate block there does.
+type ClassFn<'a, 'f> = &'f mut dyn FnMut(&'a str, &'a ClassDeclaration, bool);
 
 /// Call `f` with every class of the design, nested ones too.
 pub(crate) fn for_each_class<'a>(
@@ -77,17 +77,17 @@ pub(crate) fn for_each_class<'a>(
     defs.sort_unstable_by(|a, b| a.0.cmp(b.0));
     for (_, def) in defs {
         match def {
-            SourceDefinition::Module(m) => each_item_class(&m.name.name, &m.items, f),
-            SourceDefinition::Interface(i) => each_item_class(&i.name.name, &i.items, f),
-            SourceDefinition::Program(p) => each_item_class(&p.name.name, &p.items, f),
+            SourceDefinition::Module(m) => each_item_class(&m.name.name, &m.items, false, f),
+            SourceDefinition::Interface(i) => each_item_class(&i.name.name, &i.items, false, f),
+            SourceDefinition::Program(p) => each_item_class(&p.name.name, &p.items, false, f),
             SourceDefinition::Package(p) => {
                 for item in &p.items {
                     if let PackageItem::Class(c) = item {
-                        each_nested_class(&p.name.name, c, f);
+                        each_nested_class(&p.name.name, c, false, f);
                     }
                 }
             }
-            SourceDefinition::Class(c) => each_nested_class("", c, f),
+            SourceDefinition::Class(c) => each_nested_class("", c, false, f),
             SourceDefinition::Typedef(_) | SourceDefinition::Udp(_) => {}
         }
     }
@@ -96,20 +96,25 @@ pub(crate) fn for_each_class<'a>(
 /// Call `f` with every class declared in `items`, the body of the
 /// module, interface or program `owner`, and in its generate blocks. Every
 /// branch is read, taken or not: `declared_bounds` picks the declaration.
-fn each_item_class<'a>(owner: &'a str, items: &'a [ModuleItem], f: ClassFn<'a, '_>) {
+fn each_item_class<'a>(
+    owner: &'a str,
+    items: &'a [ModuleItem],
+    in_block: bool,
+    f: ClassFn<'a, '_>,
+) {
     for item in items {
         match item {
-            ModuleItem::ClassDeclaration(c) => each_nested_class(owner, c, f),
-            ModuleItem::GenerateRegion(g) => each_item_class(owner, &g.items, f),
+            ModuleItem::ClassDeclaration(c) => each_nested_class(owner, c, in_block, f),
+            ModuleItem::GenerateRegion(g) => each_item_class(owner, &g.items, in_block, f),
             ModuleItem::GenerateIf(g) => {
                 for (_, items) in &g.branches {
-                    each_item_class(owner, items, f);
+                    each_item_class(owner, items, true, f);
                 }
             }
-            ModuleItem::GenerateFor(g) => each_item_class(owner, &g.items, f),
+            ModuleItem::GenerateFor(g) => each_item_class(owner, &g.items, true, f),
             ModuleItem::GenerateCase(g) => {
                 for arm in &g.arms {
-                    each_item_class(owner, &arm.items, f);
+                    each_item_class(owner, &arm.items, true, f);
                 }
             }
             _ => {}
@@ -118,11 +123,16 @@ fn each_item_class<'a>(owner: &'a str, items: &'a [ModuleItem], f: ClassFn<'a, '
 }
 
 /// Call `f` with the class `c` and the classes nested in it.
-fn each_nested_class<'a>(owner: &'a str, c: &'a ClassDeclaration, f: ClassFn<'a, '_>) {
-    f(owner, c);
+fn each_nested_class<'a>(
+    owner: &'a str,
+    c: &'a ClassDeclaration,
+    in_block: bool,
+    f: ClassFn<'a, '_>,
+) {
+    f(owner, c, in_block);
     for item in &c.items {
         if let ClassItem::Class(inner) = item {
-            each_nested_class(owner, inner, f);
+            each_nested_class(owner, inner, in_block, f);
         }
     }
 }

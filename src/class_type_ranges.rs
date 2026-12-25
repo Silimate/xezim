@@ -17,9 +17,10 @@ use xezim_core::elaborate::{
 use xezim_core::hasher::{HashMap, HashSet};
 
 /// The bounds as written, by the class that declares them and their places in
-/// its source, which the values in the class table keep. None where two
-/// classes of one name share the places.
-type Ranges<'a> = HashMap<(&'a str, Place), Option<[&'a Expression; 2]>>;
+/// its source, which the values in the class table keep, and whether a
+/// generate block has the class. None where two classes of one name share the
+/// places.
+type Ranges<'a> = HashMap<(&'a str, Place), Option<([&'a Expression; 2], bool)>>;
 type Place = (u32, u32, u32, u32);
 
 /// Put the packed ranges that `$bits` of a type of the class sizes back into
@@ -30,7 +31,7 @@ pub fn record_class_type_ranges(
     elab: &mut ElaboratedModule,
 ) {
     let mut written = Ranges::default();
-    for_each_class(definitions, &mut |_, c| {
+    for_each_class(definitions, &mut |_, c, in_block| {
         for item in &c.items {
             let dt = match item {
                 ClassItem::Property(p) => &p.data_type,
@@ -43,7 +44,7 @@ pub fn record_class_type_ranges(
                     let range = written.entry(at);
                     range
                         .and_modify(|r| *r = None)
-                        .or_insert(Some([left, right]));
+                        .or_insert(Some(([left, right], in_block)));
                 }
             });
         }
@@ -80,9 +81,10 @@ fn restore_ranges(elab: &mut ElaboratedModule, key: &str, written: &Ranges<'_>) 
             let is_value = |e: &Expression| matches!(e.kind, ExprKind::Number(_));
             if is_value(left)
                 && is_value(right)
-                && let Some(Some(bounds)) = written.get(&at)
+                && let Some(Some((bounds, in_block))) = written.get(&at)
                 && reads_type(*bounds, &|name| names.contains(name))
-                && let [Some(l), Some(r)] = bounds.map(|bound| in_scope(elab, &chain, bound))
+                && let [Some(l), Some(r)] =
+                    bounds.map(|bound| in_scope(elab, &chain, *in_block, bound))
             {
                 (*left, *right) = (l, r);
                 changed = true;
@@ -140,12 +142,20 @@ fn sized_names(classes: &[&ElaboratedClass]) -> HashSet<String> {
 }
 
 /// §23.9: `bound`, written in the first of `classes`, with the values of the
-/// constants around the class. None when one isn't known.
+/// constants around the class. A name that is no constant stays. None when
+/// the name could read a wrong value.
 fn in_scope(
     elab: &ElaboratedModule,
     classes: &[&ElaboratedClass],
+    in_block: bool,
     bound: &Expression,
 ) -> Option<Expression> {
+    let mut called: HashSet<String> = HashSet::default();
+    for_each_sub_expr(bound, &mut |e| {
+        if let ExprKind::Call(call) = &e.kind {
+            called.extend(plain_name(&call.func).map(str::to_string));
+        }
+    });
     let stays = |name: &str| {
         let is_member = |cd: &&ElaboratedClass| {
             cd.typedef_targets.contains_key(name)
@@ -153,6 +163,7 @@ fn in_scope(
                 || cd.param_defaults.iter().any(|(n, _)| n == name)
         };
         classes.iter().any(is_member)
+            || called.contains(name)
             || elab.typedef_types.contains_key(name)
             || elab.classes.contains_key(name)
             || elab.packages.contains(name)
@@ -161,51 +172,132 @@ fn in_scope(
     while let Some(outer) = around.enclosing.as_ref() {
         around = elab.classes.get(outer)?;
     }
-    let mut bound = bound.clone();
-    for_each_sub_expr_mut(&mut bound, &mut |e| {
-        let constant = package_constant(e).and_then(|name| elab.parameters.get(&name)?.to_i64());
-        if let Some(n) = constant {
-            e.kind = number(n);
-        }
-    });
+    let mut result = bound.clone();
     let mut is_known = true;
-    put_names(&mut bound, &mut |name| {
-        let value = (!stays(name)).then(|| constant_around(elab, around, name));
-        is_known &= value.is_none_or(|v| v.is_some());
+    put_names(&mut result, &mut |name| {
+        // `CF.a` and `LIST[1]` are constants of their own.
+        let first = name.split(['.', '[', ':']).next().unwrap_or(name);
+        if stays(first) && !name.contains("::") {
+            return None;
+        }
+        let value = constant_around(elab, around, in_block, name);
+        is_known &= value.is_some();
         value.flatten()
     });
-    is_known.then_some(bound)
+    is_known.then_some(result)
 }
 
-/// The value of the constant `name` in the module instance, package or
-/// compilation unit that declares `cd`. None when a generate block of the
-/// module can have another one, which can be around the class too.
-fn constant_around(elab: &ElaboratedModule, cd: &ElaboratedClass, name: &str) -> Option<i64> {
-    let value = |key: &str| elab.parameters.get(key)?.to_i64();
-    let mut deferred = elab.deferred_param_exprs.iter();
-    if deferred.any(|(n, _)| n.rsplit(['.', ':']).next() == Some(name)) {
-        return None;
+/// The value of the constant `name` for the class `cd`, which a generate block
+/// has when `in_block`: that of the module instance, package or compilation
+/// unit around it, or an imported one. Some(None) when it is no constant, and
+/// None when the value isn't known.
+fn constant_around(
+    elab: &ElaboratedModule,
+    cd: &ElaboratedClass,
+    in_block: bool,
+    name: &str,
+) -> Option<Option<i64>> {
+    let of_unit = || constant(elab, &format!("$unit::{name}")).or_else(|| constant(elab, name));
+    let mut found = Vec::new();
+    if name.contains("::") {
+        found.extend(constant(elab, name));
+    } else if let Some(package) = elab.class_decl_pkg.get(declared_name(cd)) {
+        let own = constant(elab, &format!("{package}::{name}"));
+        found.extend(
+            own.or_else(|| imported(elab, package, name))
+                .or_else(of_unit),
+        );
+    } else if let Some(module) = &cd.declaring_module {
+        let scope = match cd.name.rsplit_once('.') {
+            Some((instance, _)) => format!("{instance}."),
+            None => String::new(),
+        };
+        let own = constant(elab, &format!("{scope}{name}"));
+        found.extend(own.or_else(|| imported(elab, module, name)));
+        if in_block {
+            // Which block has the class isn't known.
+            let blocks = elab.parameters.iter().filter(|(key, _)| {
+                let rest = key.strip_prefix(&scope).and_then(|k| k.strip_suffix(name));
+                rest.is_some_and(|rest| rest.ends_with('.')) && !in_instance(elab, &scope, key)
+            });
+            found.extend(blocks.filter_map(|(key, _)| constant(elab, key)));
+        }
+    } else {
+        found.extend(of_unit());
     }
-    if let Some(package) = elab.class_decl_pkg.get(declared_name(cd)) {
-        return value(&format!("{package}::{name}"));
+    match found.split_first() {
+        Some((first, rest)) => first.filter(|_| rest.iter().all(|v| v == first)).map(Some),
+        // A bit of a constant, not an element of an array.
+        None if name.ends_with(']') => {
+            let array = leaf(name.rsplit_once('[')?.0);
+            let mut constants = elab.parameters.keys();
+            let of_array = |key: &String| key.rsplit_once('[').is_some_and(|k| leaf(k.0) == array);
+            (!constants.any(of_array)).then_some(None)
+        }
+        // A genvar, or a name that a run would look for in other scopes.
+        None if name.contains('.') => None,
+        None if name.contains("::") => Some(None),
+        None if in_block => None,
+        None => {
+            let mut constants = elab.parameters.keys();
+            (!constants.any(|key| leaf(key) == name)).then_some(None)
+        }
     }
-    let scope = match cd.name.rsplit_once('.') {
-        Some((instance, _)) => format!("{instance}."),
-        None if cd.declaring_module.as_ref() == Some(&elab.name) => String::new(),
-        None => return value(&format!("$unit::{name}")),
-    };
-    let own = value(&format!("{scope}{name}"))?;
-    let inner = elab.parameters.iter().filter(|(key, _)| {
-        let rest = key.strip_prefix(&scope).and_then(|k| k.strip_suffix(name));
-        rest.is_some_and(|rest| rest.ends_with('.'))
-    });
-    inner
-        .map(|(_, v)| v.to_i64())
-        .all(|v| v == Some(own))
-        .then_some(own)
 }
 
-/// Put the number that `value` has for a plain name in `e` in its place.
+/// The constant's own name in its key `key`.
+fn leaf(key: &str) -> &str {
+    key.rsplit(['.', ':']).next().unwrap_or(key)
+}
+
+/// The value of the constant with the key `key`, if there is one: Some(None)
+/// when elaboration leaves it for the start, or it is no number.
+fn constant(elab: &ElaboratedModule, key: &str) -> Option<Option<i64>> {
+    if elab
+        .deferred_param_exprs
+        .iter()
+        .any(|(name, _)| name == key)
+    {
+        return Some(None);
+    }
+    elab.parameters.get(key).map(|v| v.to_i64())
+}
+
+/// §26.3: `constant` for the `name` that the module or package `scope`
+/// imports: an explicit import comes before the wildcard ones, and what a
+/// package has itself before what it exports.
+fn imported(elab: &ElaboratedModule, scope: &str, name: &str) -> Option<Option<i64>> {
+    let first = name.split(['.', '[']).next();
+    let imports = elab.def_pkg_imports.get(scope)?.iter();
+    let imports = imports.filter(|(_, item)| item.is_none() || item.as_deref() == first);
+    let (explicit, all): (Vec<_>, Vec<_>) = imports.partition(|(_, item)| item.is_some());
+    let own = |(package, _): &&(String, _)| constant(elab, &format!("{package}::{name}"));
+    let exported = |(package, _): &&(String, _)| imported(elab, package, name);
+    let lookups: [(_, &dyn Fn(&&(String, Option<String>)) -> _); 4] = [
+        (&explicit, &own),
+        (&explicit, &exported),
+        (&all, &own),
+        (&all, &exported),
+    ];
+    lookups.iter().find_map(|(packages, value)| {
+        let found: Vec<Option<i64>> = packages.iter().filter_map(value).collect();
+        let first = *found.first()?;
+        Some(first.filter(|_| found.iter().all(|v| *v == first)))
+    })
+}
+
+/// Whether the constant `key` is in a module instance below `scope`.
+fn in_instance(elab: &ElaboratedModule, scope: &str, key: &str) -> bool {
+    elab.instances.iter().any(|i| {
+        i.path.len() > scope.len()
+            && key
+                .strip_prefix(i.path.as_str())
+                .is_some_and(|rest| rest.starts_with('.'))
+    })
+}
+
+/// Put the number that `value` has for a name in `e` in its place, see
+/// `written_name`.
 pub(crate) fn put_names(e: &mut Expression, value: &mut dyn FnMut(&str) -> Option<i64>) {
     for_each_sub_expr_mut(e, &mut |e| {
         if let ExprKind::TypeLiteral(dt) = &mut e.kind {
@@ -218,7 +310,7 @@ pub(crate) fn put_names(e: &mut Expression, value: &mut dyn FnMut(&str) -> Optio
             d.type_args_text = map_names(&d.type_args_text, &mut |name| {
                 value(name).map(|n| n.to_string())
             });
-        } else if let Some(n) = plain_name(e).and_then(&mut *value) {
+        } else if let Some(n) = written_name(e).and_then(|name| value(&name)) {
             e.kind = number(n);
         }
     });
@@ -316,12 +408,27 @@ fn number(n: i64) -> ExprKind {
     }))
 }
 
-/// `e` when it is `package::name`, as elaboration also writes the name alone
-/// when more than one package has it.
-fn package_constant(e: &Expression) -> Option<String> {
+/// `e` as the constants are spelled: `N`, `package::N`, `CF.a` or `LIST[1]`. An
+/// index that is no number is left out.
+fn written_name(e: &Expression) -> Option<String> {
     match &e.kind {
-        ExprKind::MemberAccess(m) if m.scoped => {
-            Some(format!("{}::{}", plain_name(&m.expr)?, m.member.name))
+        ExprKind::Ident(h) if h.root.is_none() => {
+            let names: Vec<&str> = h.path.iter().map(|s| s.name.name.as_str()).collect();
+            Some(names.join("."))
+        }
+        ExprKind::MemberAccess(m) => {
+            let dot = if m.scoped { "::" } else { "." };
+            Some(format!("{}{dot}{}", written_name(&m.expr)?, m.member.name))
+        }
+        ExprKind::Index { expr, index } => {
+            let index = match &index.kind {
+                ExprKind::Number(n) => match &**n {
+                    NumberLiteral::Integer { value, .. } => value.as_str(),
+                    _ => "",
+                },
+                _ => "",
+            };
+            Some(format!("{}[{index}]", written_name(expr)?))
         }
         _ => None,
     }

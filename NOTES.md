@@ -71,11 +71,14 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   array property. A function called there doesn't read the constants of its
   module instance. A concatenation of a parameter of the class in a range
   (`logic [{1'b0, W[3:0]}:0] p;`) and a value there that wraps at 32 bits are
-  still read wrong. A local variable of a procedure doesn't get the value of a
-  genvar in such an argument yet. `C::p` names the static of the class `C` also
-  where a variable `C` is visible (§6.19, §6.20.3, §6.24.1, §20.6.2, §20.7,
-  §23.9, §8.7, §8.9, §8.10, §8.13, §8.23, §8.25, §11.2.1, §11.6.1, §11.8.2,
-  §13.4.1, §13.4.3, §13.5, §18.5, §26.3, §27.4, §35.5.6). (Silimate/xezim#619)
+  still read wrong. A vector class argument has 64 bits where a member of an
+  element of a constant (`holder #(logic [CA[1].a:0])`), or an array given to a
+  function, sizes it in a class of a module instance, an interface or a
+  package. A local variable of a procedure doesn't get the value of a genvar in
+  such an argument yet. `C::p` names the static of the class `C` also where a
+  variable `C` is visible (§6.19, §6.20.3, §6.24.1, §20.6.2, §20.7, §23.9,
+  §8.7, §8.9, §8.10, §8.13, §8.23, §8.25, §11.2.1, §11.6.1, §11.8.2, §13.4.1,
+  §13.4.3, §13.5, §18.5, §26.3, §27.4, §35.5.6). (Silimate/xezim#619)
 * A continuous assignment of a select of a concatenation whose index is x
   or z (`{a, b}[1'bx]`) reads x (§11.5.1). Compiled code read bit 0.
 * Sized and based literals work as the bounds of a part-select of a formal or

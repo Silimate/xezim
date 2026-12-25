@@ -56,8 +56,8 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   that has not ended stops again once a change has had the rounds to go
   round it, with no second warning. A `#0` continuation or a nonblocking
   assignment may still see a stopped loop's values before that, and a loop
-  that a Reactive-region write starts again catches up before time moves
-  on or the run ends. A chain
+  that the Observed or Reactive region starts again, or ends through a
+  force, catches up again before time moves on or the run ends. A chain
   through the bits of one vector counts as a loop, so one that carries a
   net changing `--settle-limit` times can stop with the warning.
 * A delayed continuous assignment to a 2-state target, element or member

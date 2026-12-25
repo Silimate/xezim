@@ -2161,6 +2161,9 @@ impl Simulator {
             StatementKind::ProceduralContinuous(pc) => match pc {
                 ProceduralContinuous::Assign { lvalue, rvalue }
                 | ProceduralContinuous::Force { lvalue, rvalue } => {
+                    // §4.4.2.2: this may end a loop that the late rounds
+                    // stopped (`late_mark`).
+                    self.override_stmts += 1;
                     // §10.6.2: the target's indices are evaluated once, when
                     // the statement runs. An x or z index selects nothing
                     // (§11.5.1), so the statement does nothing.
@@ -2362,6 +2365,7 @@ impl Simulator {
                     self.settle_after_proc_write();
                 }
                 ProceduralContinuous::Release(lvalue) | ProceduralContinuous::Deassign(lvalue) => {
+                    self.override_stmts += 1;
                     // §10.6.1, §10.6.2: with no override active anywhere there
                     // is nothing to lift, so the target is not even resolved:
                     // a testbench that releases its idle forces at every clock

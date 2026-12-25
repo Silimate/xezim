@@ -1819,7 +1819,12 @@ impl Simulator {
             if !in_class {
                 let mut names = Vec::new();
                 Self::arg_names(written, &mut names);
-                if !names.is_empty() {
+                // §20.6.2: the type in a `$bits` can have one as well.
+                let mut has_query = false;
+                if let ExprKind::TypeLiteral(dt) = &written.kind {
+                    for_each_range_expr(dt, &mut |e| has_query |= queries_type(e));
+                }
+                if !names.is_empty() || has_query {
                     continue;
                 }
             }

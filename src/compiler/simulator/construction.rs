@@ -3712,7 +3712,8 @@ impl Simulator {
                     } else if let Some((base, sig)) = self.resolve_typedef_spec(name) {
                         Some(format!("{base}#({sig})"))
                     } else {
-                        self.resolve_type_param_binding(name)
+                        let bound = self.resolve_type_param_binding(name);
+                        bound.filter(|to| !self.hands_on_misread(name, to))
                     }
                 }
                 _ => None,
@@ -5863,6 +5864,7 @@ impl Simulator {
                     };
                     bound = Some(
                         self.resolve_type_param_binding(&concrete)
+                            .filter(|to| !self.hands_on_misread(&concrete, to))
                             .unwrap_or(concrete),
                     );
                 }

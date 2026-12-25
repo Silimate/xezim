@@ -16,7 +16,7 @@ use crate::ast::decl::{ClassMethodKind, ConstraintItem, ParamValue};
 use crate::ast::expr::SystemCallData;
 use crate::ast::types::{DataType, IntegerVectorType, PackedDimension, Signing, UnpackedDimension};
 use crate::class_type_ranges::{
-    SelectRanges, TypedefKeys, Unread, integer, is_query, is_wide, names_type,
+    SelectRanges, TypedefKeys, Unread, declared_name, integer, is_query, is_wide, names_type,
     put_text_order, queried_in_scope, selects_number, text_of, typedef_bits, typedef_is_bare,
     value_of,
 };
@@ -1963,6 +1963,51 @@ impl Simulator {
     /// `at`, a class or a declaration.
     pub(super) fn calls_are_known(&self, at: &str, e: &Expression) -> bool {
         !self.unread().is_called_in(&|| self.scopes_at(at), e)
+    }
+
+    /// §8.25: whether the running code gives an object its type parameter `name`, the
+    /// vector `to`, from a typedef or a default of another width: the new object doesn't
+    /// size it then.
+    pub(super) fn hands_on_misread(&self, name: &str, to: &str) -> bool {
+        let unread = self.unread();
+        let is_misread = |text: &str| unread.is_type(text);
+        if unread.is_empty() {
+            return false;
+        }
+        if !to.contains('[') {
+            let types = &self.module.typedef_types;
+            return is_misread(to)
+                && self.bound_typedef_dt(to).is_some_and(|dt| {
+                    let dt = super::elaborate::resolve_typedef_chain(&dt, types);
+                    matches!(dt, DataType::IntegerVector { .. })
+                });
+        }
+        // The text can be the wrong width; the running object has the name.
+        let this = self.this_stack.last().copied().flatten();
+        let Some(inst) = this.and_then(|h| self.heap.get(h)?.as_ref()) else {
+            return false;
+        };
+        let class = |name: &str| self.module.classes.get(name).map(|cd| &**cd);
+        let base = |cd: &&super::elaborate::ElaboratedClass| class(cd.extends.as_deref()?);
+        let chain = std::iter::successors(class(&inst.class_name), base);
+        let chain: Vec<_> = chain.take(64).collect();
+        let around = self.writing_class();
+        let Some(k) = chain.iter().position(|cd| Some(cd.name.as_str()) == around) else {
+            return false;
+        };
+        // The start gives the default its bounds.
+        let is_default = |text: &str| {
+            let is_open = vector_fragment_width(text).is_none();
+            text.contains('[') && (is_open || Self::normalize_spec_ws(text) == to)
+        };
+        let mut defaults = chain[k].type_param_defaults.iter();
+        if unread.is_type_of(declared_name(chain[k]), name)
+            && defaults.any(|(tp, text)| tp == name && is_default(text))
+        {
+            return true;
+        }
+        Self::carried_type_binding(inst.type_bindings(), &chain, k, name)
+            .is_some_and(|b| is_misread(&b) || self.class_member_names().params.contains(&b))
     }
 
     fn unread(&self) -> &Unread {

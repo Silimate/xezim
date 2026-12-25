@@ -15,7 +15,7 @@ use super::type_width_consts::{
     value_expr, width_is_literal,
 };
 use super::*;
-use crate::ast::decl::ParamValue;
+use crate::ast::decl::{FunctionPort, ParamValue};
 use crate::ast::types::{DataType, PackedDimension};
 use crate::class_type_ranges::{actual, integer, is_query, map_names, selects_number, value_of};
 use crate::elaborate::{const_eval_i64_with_params_env, eval_const_expr_val_env};
@@ -1226,7 +1226,6 @@ impl Simulator {
     /// that elaboration put for the name of an array or an unpacked struct, or an
     /// array, which only a run reads, by its plain name.
     pub(super) fn loses_argument(&self, e: &Expression, is_run: bool) -> bool {
-        use crate::ast::decl::{ClassMethodKind, FunctionPort};
         let is_lost = |ports: &[FunctionPort], at: usize, arg: &Expression| {
             let port = match &arg.kind {
                 ExprKind::NamedArg(d) => ports.iter().find(|p| p.name.name == d.name.name),
@@ -1245,23 +1244,46 @@ impl Simulator {
             let ExprKind::Call(call) = &e.kind else {
                 return;
             };
+            let takers = self
+                .whole_takers
+                .get_or_init(|| self.functions_taking_whole());
             let path = Self::flatten_member_path(&call.func).unwrap_or_default();
-            let Some(name) = path.last() else {
-                return;
-            };
-            let functions = self.module.functions.iter();
-            let functions = functions.filter(|(k, _)| scope_leaf(k) == name);
-            let methods = self.module.classes.values();
-            let methods = methods.filter_map(|cd| match &cd.methods.get(name)?.kind {
-                ClassMethodKind::Function(f) | ClassMethodKind::Extern(f) => Some(&f.ports),
-                _ => None,
-            });
-            for ports in functions.map(|(_, f)| &f.ports).chain(methods) {
+            let taking = path.last().and_then(|name| takers.get(name));
+            for ports in taking.into_iter().flatten() {
                 let mut args = call.args.iter().enumerate();
                 found |= args.any(|(at, arg)| is_lost(ports, at, arg));
             }
         });
         found
+    }
+
+    /// The formals of the functions of the design that take an array or an
+    /// unpacked struct, by the name of the function.
+    fn functions_taking_whole(&self) -> HashMap<String, Vec<Vec<FunctionPort>>> {
+        use crate::ast::decl::ClassMethodKind;
+        let functions = self.module.functions.iter();
+        let functions = functions.map(|(k, f)| (scope_leaf(k), &f.ports));
+        let methods = self
+            .module
+            .classes
+            .values()
+            .flat_map(|cd| cd.methods.iter());
+        let methods = methods.filter_map(|(name, m)| match &m.kind {
+            ClassMethodKind::Function(f) | ClassMethodKind::Extern(f) => {
+                Some((name.as_str(), &f.ports))
+            }
+            _ => None,
+        });
+        let mut out: HashMap<String, Vec<Vec<FunctionPort>>> = HashMap::default();
+        for (name, ports) in functions.chain(methods) {
+            let is_whole = |p: &FunctionPort| {
+                !p.dimensions.is_empty() || self.unpacked_struct_of(&p.data_type).is_some()
+            };
+            if ports.iter().any(is_whole) {
+                out.entry(name.to_string()).or_default().push(ports.clone());
+            }
+        }
+        out
     }
 
     /// Whether `e` is a `$bits` of a type that `class` declares.

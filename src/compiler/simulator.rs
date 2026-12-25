@@ -2225,7 +2225,11 @@ pub struct Simulator {
     unplaced_type_args: HashMap<String, HashSet<String>>,
     /// The function depth at which a bound of a vector type is read, while one
     /// is: see `bound_value`.
+    #[serde(skip)]
     bound_depth: Option<u32>,
+    /// See `functions_taking_whole`.
+    #[serde(skip)]
+    whole_takers: std::cell::OnceCell<HashMap<String, Vec<Vec<crate::ast::decl::FunctionPort>>>>,
     /// LRM §25.8 virtual-interface bindings.
     /// Key: `(class_instance_handle, property_name)`.
     /// Value: `(bound_iface_inst_name, modport_opt)`. The modport is

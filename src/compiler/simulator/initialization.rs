@@ -5841,6 +5841,7 @@ impl Simulator {
             sizing_class_type: false,
             unplaced_type_args: HashMap::default(),
             bound_depth: None,
+            whole_takers: Default::default(),
             virtual_iface_bindings: Default::default(),
             static_vif_bindings: HashMap::default(),
             static_vif_names: HashSet::default(),

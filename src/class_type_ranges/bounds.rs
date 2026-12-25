@@ -322,7 +322,7 @@ pub(crate) fn put_text_order(e: &mut Expression, text_of: TextOf<'_>) -> bool {
                             .is_some_and(|name| text_of(Named::Value(&name)) == Text::Is)
                 };
                 match is_text(left) && is_text(right) {
-                    true => [left, right].into_iter().for_each(|e| put_first(e)),
+                    true => put_first(left, right),
                     false => is_known = false,
                 }
             }
@@ -394,22 +394,30 @@ pub(super) fn value_text(v: &Value) -> Text {
     }
 }
 
-/// The bits that `put_text_order` gives a string.
-const TEXT_BITS: i64 = 4096;
-
-/// Write `4096'(text) << (4096 - $bits(text))` for the string `text`.
-fn put_first(text: &mut Expression) {
-    let span = text.span;
-    let new = |kind| Box::new(Expression::new(kind, span));
-    let binary = |op, left, right| new(ExprKind::Binary { op, left, right });
-    let bits = match own_value(text) {
-        Some(v) => number(8 * v.sv_string_bytes().len() as i64),
-        None => system_call("$bits", vec![text.clone()]),
-    };
-    let by = binary(BinaryOp::Sub, new(number(TEXT_BITS)), new(bits));
-    let args = vec![*new(number(TEXT_BITS)), text.clone()];
-    let left = new(system_call("$__xz_size_cast", args));
-    *text = *binary(BinaryOp::ShiftLeft, left, new(ExprKind::Paren(by)));
+/// Write `W'(left) << $bits(right)` and `W'(right) << $bits(left)` for the strings
+/// `left` and `right`, where `W` is `$bits(left) + $bits(right) + 1`: both then start
+/// at bit `W - 2` with their first character, whatever their lengths are. The bit above
+/// is there for two empty strings.
+fn put_first(left: &mut Expression, right: &mut Expression) {
+    let bits = [&*left, &*right].map(|text| {
+        let kind = match own_value(text) {
+            Some(v) => number(8 * v.sv_string_bytes().len() as i64),
+            None => system_call("$bits", vec![text.clone()]),
+        };
+        Expression::new(kind, text.span)
+    });
+    for (text, other) in [(left, &bits[1]), (right, &bits[0])] {
+        let span = text.span;
+        let binary = |op, left, right| {
+            let (left, right) = (Box::new(left), Box::new(right));
+            Expression::new(ExprKind::Binary { op, left, right }, span)
+        };
+        let both = binary(BinaryOp::Add, bits[0].clone(), bits[1].clone());
+        let whole = binary(BinaryOp::Add, both, Expression::new(number(1), span));
+        let cast = system_call("$__xz_size_cast", vec![whole, text.clone()]);
+        let cast = Expression::new(cast, span);
+        *text = binary(BinaryOp::ShiftLeft, cast, other.clone());
+    }
 }
 
 fn system_call(name: &str, args: Vec<Expression>) -> ExprKind {

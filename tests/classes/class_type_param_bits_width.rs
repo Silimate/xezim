@@ -2828,3 +2828,50 @@ fn class_type_param_bits_range_constants() {
     assert_eq!(interpreted_t_lines(src), expected);
     assert_eq!(compiled_t_lines(src), expected);
 }
+
+/// §20.6.2, §20.7, §6.24.1, §23.9: a type query of a constant in such a range
+/// reads the type of the constant (`$bits(K)` of 8 bits is 8), and a size cast
+/// (`M'(35)`) its value. A property hides a constant of its name.
+#[test]
+fn class_type_param_bits_range_queries() {
+    let expected = [
+        "T|properties 15 24 16",
+        "T|inherited 21 18",
+        "T|left 14",
+        "T|bits 19 44 20 20",
+        "T|parts 23 15 76 44",
+        "T|values 18 112 19",
+        "T|expressions 27 20 33",
+        "T|casts 17 15",
+        "T|queries 19 19 43 16 11 16 14",
+        "T|ones 19 23 19",
+        "T|bits 19 44 20 20",
+        "T|parts 23 15 76 44",
+        "T|values 18 112 19",
+        "T|expressions 27 20 33",
+        "T|casts 21 47",
+        "T|queries 19 19 43 16 11 16 14",
+        "T|ones 19 23 19",
+    ];
+    let src = include_str!("class_type_param_bits_range_queries.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}
+
+/// §26.3, §26.6: packages that import each other, or themselves, don't end the
+/// run where such a range has a name that none of them declares. A constant
+/// that an imported package doesn't export is not visible.
+#[test]
+fn class_type_param_bits_range_imports() {
+    let expected = [
+        "T|two 18 14",
+        "T|three 18 21",
+        "T|itself 18 19",
+        "T|exported 18 23",
+    ];
+    let src = include_str!("class_type_param_bits_range_imports.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}

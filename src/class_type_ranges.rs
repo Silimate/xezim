@@ -1340,6 +1340,10 @@ pub(crate) struct SelectRanges {
     /// The dimensions of each constant array. The design doesn't have the type of
     /// an element.
     arrays: HashMap<String, usize>,
+    /// §7.2: the class parameters and constants that aren't known to be, or to have
+    /// elements that are, an integer or a string. A run doesn't read the assignment
+    /// pattern of a struct as one.
+    structs: HashSet<String>,
 }
 
 impl SelectRanges {
@@ -1401,15 +1405,36 @@ impl SelectRanges {
             *count = dims.len().min(*count);
         }
         let offsets = offsets.into_iter();
+        let mut of_types: HashMap<&str, Vec<&DataType>> = HashMap::default();
+        let of_classes = elab.classes.values().flat_map(|cd| &cd.typedef_targets);
+        let design = elab.typedef_types.iter().map(|(key, dt)| (leaf(key), dt));
+        for (name, dt) in design.chain(of_classes.map(|(name, dt)| (leaf(name), dt))) {
+            of_types.entry(name).or_default().push(dt);
+        }
+        let constants = elab.classes.values().flat_map(|cd| &cd.param_types);
+        let structs = constants.filter(|(_, dt)| !is_scalar(&of_types, dt, 0));
         Self {
             offsets: offsets.map(|(name, is)| (name.to_string(), is)).collect(),
             arrays,
+            structs: structs.map(|(name, _)| name.clone()).collect(),
         }
     }
 
     /// Whether `e` selects only bits that count from 0, and elements.
     pub(crate) fn are_known(&self, e: &Expression) -> bool {
         self.all_selects(e, &|is_offset| is_offset == Some(false))
+    }
+
+    /// Whether `e` has the value of one of `structs`, or a part of it.
+    pub(crate) fn reads_struct(&self, e: &Expression) -> bool {
+        let mut found = false;
+        let mut values = e.clone();
+        for_each_sub_expr_mut(&mut values, &mut |e| match &mut e.kind {
+            ExprKind::SystemCall(call) if call.name == "$bits" => call.args.clear(),
+            ExprKind::Ident(h) => found |= self.structs.contains(&h.path[0].name.name),
+            _ => {}
+        });
+        found
     }
 
     /// Whether `e` selects bits that don't count from 0.
@@ -1469,6 +1494,19 @@ impl SelectRanges {
             None if depth > 0 => of_name.flatten().filter(|is_offset| *is_offset),
             None => of_name.flatten(),
         }
+    }
+}
+
+/// Whether `dt` is an integer or a string, with the typedefs `types`.
+fn is_scalar(types: &HashMap<&str, Vec<&DataType>>, dt: &DataType, depth: usize) -> bool {
+    match dt {
+        DataType::Struct(_) => false,
+        DataType::TypeReference { name, .. } => {
+            let of_name = types.get(leaf(&name.name.name));
+            depth < 64
+                && of_name.is_some_and(|of| of.iter().all(|dt| is_scalar(types, dt, depth + 1)))
+        }
+        _ => true,
     }
 }
 

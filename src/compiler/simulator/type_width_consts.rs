@@ -1963,7 +1963,9 @@ impl Simulator {
         let ranges = || SelectRanges::new(&self.module);
         let ranges = self.select_ranges.get_or_init(ranges);
         let keys = self.typedef_keys();
-        ranges.are_known(e) && self.known_calls.are_known(&self.module, ranges, keys, e)
+        ranges.are_known(e)
+            && !ranges.reads_struct(e)
+            && self.known_calls.are_known(&self.module, ranges, keys, e)
     }
 
     /// §8.13, §23.9: in the arguments `args` that class code gives the

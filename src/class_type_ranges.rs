@@ -376,7 +376,11 @@ fn array_dims(elab: &ElaboratedModule, key: &str) -> Option<Vec<(i64, i64)>> {
     }
     let (low, high, _) = *elab.arrays.get(key)?;
     let is_descending = elab.descending_arrays.contains(key);
-    Some(vec![if is_descending { (high, low) } else { (low, high) }])
+    Some(vec![if is_descending {
+        (high, low)
+    } else {
+        (low, high)
+    }])
 }
 
 /// What to read of the constant with a key and a value.

@@ -11,8 +11,8 @@
 
 use super::arguments::{same_number, scope_leaf};
 use super::type_width_consts::{
-    arg_expr_mut, int_expr, is_string_param, queried_type, query_arg_text, value_expr,
-    width_is_literal,
+    arg_expr_mut, int_expr, is_string_param, queried_type, query_arg_text,
+    value_expr, width_is_literal,
 };
 use super::*;
 use crate::ast::decl::ParamValue;
@@ -33,6 +33,16 @@ enum Named {
     /// A parameter or constant of the class, which its objects have.
     Member,
     Unplaced,
+}
+
+impl Named {
+    /// The constant that `value` finds where the name is not placed.
+    fn or_else(self, value: impl FnOnce() -> Option<Value>) -> Self {
+        match self {
+            Named::Unplaced => value().map_or(Named::Unplaced, Named::Constant),
+            named => named,
+        }
+    }
 }
 
 /// What `settle_type` does to a type.
@@ -109,6 +119,27 @@ impl Simulator {
         self.settle_typedef_args();
     }
 
+    /// §6.20.2, §13.4.3: evaluate the constants that elaboration left for the
+    /// start, for the arguments that read them. One without a value stays x.
+    fn settle_deferred_consts(&mut self) {
+        for (name, init) in std::mem::take(&mut self.module.deferred_param_exprs) {
+            let value = self.constant_expr_value(&init);
+            let width = self.lookup_signal_width(&name);
+            let width = width.unwrap_or_else(|| value.as_ref().map_or(32, |v| v.width));
+            match value {
+                Some(v) => {
+                    let v = v.resize(width);
+                    self.set_signal_value_by_name(&name, v.clone());
+                    self.module.parameters.insert(name, v);
+                }
+                None => {
+                    self.set_signal_value_by_name(&name, Value::new(width));
+                    self.module.deferred_param_exprs.push((name, init));
+                }
+            }
+        }
+    }
+
     /// §8.23, §8.25: note the arguments of the classes around a nested class
     /// (`P #(10)::N n;`) as those of the variable or property that has it as
     /// its type: a nested class has the parameters of the class around it.
@@ -172,6 +203,11 @@ impl Simulator {
                     members.push((cname.clone(), prop.clone(), args, calls, at));
                 }
             }
+        }
+        let open = vars.iter().map(|(_, _, calls, _)| calls);
+        let mut open = open.chain(members.iter().map(|(_, _, _, calls, _)| calls));
+        if open.any(|calls| !calls.is_empty()) {
+            self.settle_deferred_consts();
         }
         for (key, mut args, calls, at) in vars {
             self.settle_calls(&mut args, &calls, self.site_of(&at));
@@ -323,8 +359,14 @@ impl Simulator {
 
     /// Give the names in the value arguments among `args` of the nested class
     /// `dt`, written in `site`, their values. The result names the parameters
-    /// whose arguments need more than that (`f()`), see `settle_calls`.
-    fn settle_values(&self, args: &mut [Expression], dt: &DataType, site: Site<'_>) -> Vec<String> {
+    /// whose arguments need more than that (`f()`), see `settle_calls`, and
+    /// tells the string ones.
+    fn settle_values(
+        &self,
+        args: &mut [Expression],
+        dt: &DataType,
+        site: Site<'_>,
+    ) -> Vec<(String, bool)> {
         let mut calls = Vec::new();
         let class = self.nested_class(dt);
         let is_type = |p: &str| class.is_some_and(|c| c.type_param_names.iter().any(|t| t == p));
@@ -337,10 +379,12 @@ impl Simulator {
                 continue;
             };
             let mut seen = HashMap::default();
-            if self.place_names(e, site, &mut seen, &mut false) {
-                Self::put_values(e, &seen, is_text(&d.name.name));
+            let is_text = is_text(&d.name.name);
+            let is_known = |n: &String| matches!(self.argument_name(n, site), Named::Constant(_));
+            if self.place_names(e, site, &mut seen, &mut false) && seen.keys().all(is_known) {
+                Self::put_values(e, &seen, is_text);
             } else {
-                calls.push(d.name.name.clone());
+                calls.push((d.name.name.clone(), is_text));
             }
         }
         calls
@@ -351,20 +395,17 @@ impl Simulator {
     /// function, a member of a structure or a `$bits`. One that reads a
     /// parameter of the class it is in waits for the object. One without a
     /// known value is left open (`.W()`), see `open_type_args`.
-    fn settle_calls(&mut self, args: &mut [Expression], names: &[String], site: Site<'_>) {
+    fn settle_calls(&mut self, args: &mut [Expression], names: &[(String, bool)], site: Site<'_>) {
         for arg in args {
             let ExprKind::NamedArg(d) = &mut arg.kind else {
                 continue;
             };
-            let Some(e) = d
-                .expr
-                .as_deref_mut()
-                .filter(|_| names.contains(&d.name.name))
-            else {
+            let of = names.iter().find(|(n, _)| *n == d.name.name);
+            let (Some(e), Some(&(_, is_text))) = (d.expr.as_deref_mut(), of) else {
                 continue;
             };
             if let Some(value) = self.argument_value(e, site) {
-                d.expr = value.map(|v| Box::new(value_expr(&v, false)));
+                d.expr = value.map(|v| Box::new(value_expr(&v, is_text)));
             }
         }
     }
@@ -402,40 +443,32 @@ impl Simulator {
         None
     }
 
-    /// The index of the loop generate block that has the declaration `key`,
-    /// where there is one such block around it.
-    fn loop_index(&self, key: &str) -> Option<i64> {
-        let instance = self.instance_around(key).map_or(0, |(path, _)| path.len());
-        let (blocks, _) = key[instance..].rsplit_once('.')?;
-        let (index, inner) = blocks.split_once('[')?.1.split_once(']')?;
-        index.parse().ok().filter(|_| !inner.contains('['))
-    }
-
     /// The value of the constant expression `e`, written in `site`, as far as
     /// it has one. None: a parameter of the class `site` is part of it.
     fn argument_value(&mut self, e: &mut Expression, site: Site<'_>) -> Option<Option<Value>> {
         let (Site::Class(key) | Site::Around(key)) = site;
-        let scope = key.rsplit_once('.').map(|(scope, _)| scope.to_string());
         let mut names = Vec::new();
         Self::arg_names(e, &mut names);
-        let (mut selected, mut other) = (Vec::new(), Vec::new());
+        let (mut kept, mut other) = (Vec::new(), Vec::new());
         Self::walk_operands(e, &mut |e| match &e.kind {
             // An array or a structure stays, for what reads it.
-            ExprKind::Index { expr, .. } => Self::arg_names(expr, &mut selected),
-            ExprKind::RangeSelect(d) => Self::arg_names(&d.expr, &mut selected),
-            ExprKind::MemberAccess(d) => Self::arg_names(&d.expr, &mut selected),
+            ExprKind::Index { expr, .. } => Self::arg_names(expr, &mut kept),
+            ExprKind::RangeSelect(d) => Self::arg_names(&d.expr, &mut kept),
+            ExprKind::MemberAccess(d) if matches!(d.expr.kind, ExprKind::Ident(_)) => {
+                Self::arg_names(&d.expr, &mut kept);
+            }
             ExprKind::SystemCall(d)
                 if matches!(
                     d.name.as_str(),
                     "$size" | "$left" | "$right" | "$low" | "$high" | "$increment"
                 ) =>
             {
-                d.args
-                    .iter()
-                    .for_each(|x| Self::arg_names(x, &mut selected));
+                d.args.iter().for_each(|x| Self::arg_names(x, &mut kept));
             }
-            // These are names of functions, scopes and types too.
-            ExprKind::Call(d) => Self::arg_names(&d.func, &mut other),
+            ExprKind::Call(d) if matches!(d.func.kind, ExprKind::Ident(_)) => {
+                Self::arg_names(&d.func, &mut kept);
+            }
+            // These are names of scopes and types too.
             ExprKind::SystemCall(d) if !d.name.starts_with("$__") => {
                 d.args.iter().for_each(|x| Self::arg_names(x, &mut other));
             }
@@ -445,42 +478,43 @@ impl Simulator {
             }
             _ => {}
         });
-        let mut unknown = Vec::new();
+        let mut texts = HashMap::default();
         for name in names {
-            let is_whole = !selected.contains(&name);
-            let named = match is_whole {
-                true => self.written_name(&name, site),
-                false => Named::Unplaced,
+            let (is_kept, is_other) = (kept.contains(&name), other.contains(&name));
+            let named = match (is_kept, is_other) {
+                (true, _) => Named::Unplaced,
+                (_, true) => self.placed_name(&name, site),
+                _ => self.argument_name(&name, site),
             };
             let written = match named {
                 Named::Member => return None,
-                Named::Constant(v) => value_expr(&v, false),
+                Named::Constant(v) => {
+                    texts.insert(name.clone(), value_text(&v));
+                    value_expr(&v, false)
+                }
                 Named::Unplaced => {
-                    let deferred = self.deferred_const(scope.as_deref(), &name);
-                    if let Some(init) = deferred.filter(|_| is_whole) {
-                        init.clone()
-                    } else if let Some(flat) = (self.function_around(key, &name))
-                        .or_else(|| self.signal_around(key, &name))
-                    {
+                    let flat = self.function_around(key, &name);
+                    if let Some(flat) = flat.or_else(|| self.signal_around(key, &name)) {
+                        texts.insert(name.clone(), flat.clone());
                         Self::flat_name_ident(flat, e.span)
-                    } else if self.module.elided_port_leaves.contains(&name) {
+                    } else if self.module.elided_port_leaves.contains(&name)
+                        || !(is_kept || is_other)
+                    {
                         return Some(None);
                     } else {
-                        if is_whole && !other.contains(&name) && !unknown.contains(&name) {
-                            unknown.push(name);
-                        }
                         continue;
                     }
                 }
             };
             Self::subst_ident_expr(e, &name, &written);
         }
-        match (unknown.as_slice(), self.loop_index(key)) {
-            ([], _) => {}
-            // §27.4: what is left in a loop generate block is its genvar.
-            ([genvar], Some(index)) => Self::subst_ident_expr(e, genvar, &int_expr(index)),
-            _ => return Some(None),
-        }
+        // `C #(N)::t` has its arguments as text.
+        crate::elaborate::for_each_sub_expr_mut(e, &mut |e| {
+            if let ExprKind::Specialization(d) = &mut e.kind {
+                d.type_args_text = map_names(&d.type_args_text, &mut |n| texts.get(n).cloned());
+            }
+        });
+        let scope = key.rsplit_once('.').map(|(scope, _)| scope.to_string());
         let hint = self.name_resolve_hint.replace(scope.clone());
         let activation = self.activation_scope.replace(scope);
         let package = key.rsplit_once("::").map(|(p, _)| p.to_string());
@@ -1321,8 +1355,29 @@ impl Simulator {
         }
     }
 
-    /// What `name` is in the scope `site`.
+    /// What `name` is in the scope `site`, or in the whole design where the
+    /// tables do not tell.
     fn written_name(&self, name: &str, site: Site<'_>) -> Named {
+        self.placed_name(name, site)
+            .or_else(|| self.only_const(name, &|_| true))
+    }
+
+    /// What `name` is in the scope `site`, or in all the scopes that can be
+    /// around it. §26.3: the tables have no import into the compilation unit.
+    fn argument_name(&self, name: &str, site: Site<'_>) -> Named {
+        let (Site::Class(key) | Site::Around(key)) = site;
+        let is_around = |scope: &str| {
+            scope.is_empty()
+                || scope == "$unit"
+                || self.module.packages.contains(scope)
+                || (key.strip_prefix(scope)).is_some_and(|rest| rest.starts_with('.'))
+        };
+        self.placed_name(name, site)
+            .or_else(|| self.only_const(name, &is_around))
+    }
+
+    /// §23.9: what `name` is in the scope `site`.
+    fn placed_name(&self, name: &str, site: Site<'_>) -> Named {
         let value = match site {
             Site::Class(class) => {
                 let member = |cd: &super::elaborate::ElaboratedClass| {
@@ -1343,7 +1398,6 @@ impl Simulator {
             Site::Around(_) if self.is_deferred_const(name) => None,
             Site::Around(key) => self.const_around(key, name),
         };
-        let value = value.or_else(|| self.only_const(name));
         value.map_or(Named::Unplaced, Named::Constant)
     }
 
@@ -1389,14 +1443,6 @@ impl Simulator {
         self.module.parameters.get(key).cloned()
     }
 
-    /// The expression of the constant `name` in `scope`, if the constant gets
-    /// its value only when the design starts.
-    fn deferred_const(&self, scope: Option<&str>, name: &str) -> Option<&Expression> {
-        let key = scope.map_or_else(|| name.to_string(), |scope| format!("{scope}.{name}"));
-        let deferred = &self.module.deferred_param_exprs;
-        deferred.iter().find(|(n, _)| *n == key).map(|(_, e)| e)
-    }
-
     /// Whether a constant `name` gets its value only when the design starts.
     fn is_deferred_const(&self, name: &str) -> bool {
         let deferred = &self.module.deferred_param_exprs;
@@ -1423,13 +1469,15 @@ impl Simulator {
         unit.is_none_or(|u| same_number(u, &v)).then_some(v)
     }
 
-    /// The constant `name` when every scope that has one gives it one value.
-    fn only_const(&self, name: &str) -> Option<Value> {
+    /// The constant `name` when every scope that has one, among those that
+    /// `counts` accepts, gives it one value.
+    fn only_const(&self, name: &str, counts: &dyn Fn(&str) -> bool) -> Option<Value> {
         if self.is_deferred_const(name) {
             return None;
         }
         let params = self.module.parameters.iter();
-        let mut found = params.filter(|(k, _)| scope_leaf(k) == name);
+        let scope = |k: &str| counts(k[..k.len() - name.len()].trim_end_matches(['.', ':']));
+        let mut found = params.filter(|(k, _)| scope_leaf(k) == name && scope(k));
         let (_, first) = found.next()?;
         let same = found.all(|(_, v)| same_number(v, first))
             && self.enum_values(name).all(|n| Some(n) == first.to_u64());

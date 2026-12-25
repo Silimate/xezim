@@ -82,6 +82,7 @@ pub fn record_source_details(
 ) {
     static_array_bounds::record_static_array_bounds(definitions, elab);
     class_type_ranges::record_class_type_ranges(definitions, elab);
+    genvar_args::record_genvar_args(definitions, elab);
 }
 
 /// Every opt-in `--relax-<name>` switch: the parser's and the second-pass
@@ -97,6 +98,7 @@ pub mod class_type_ranges;
 pub mod compiler;
 pub mod dpi_sources;
 pub mod env_vars;
+pub mod genvar_args;
 pub mod hier_ref_lint;
 pub mod intra_delay;
 pub mod should_fail_lint;

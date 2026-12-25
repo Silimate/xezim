@@ -111,6 +111,7 @@ impl Simulator {
                 class_metadata!(self.module.packed_struct_fields, insert_if_absent(k, || v));
             }
         }
+        let deferred = self.module.deferred_param_exprs.clone();
         self.settle_type_args();
         self.sanitize_class_hierarchy();
         self.declare_type_width_consts();
@@ -1195,7 +1196,6 @@ impl Simulator {
 
         // Evaluate parameter expressions whose initializers contained function
         // calls and were deferred by the elaborator.
-        let deferred: Vec<(String, Expression)> = self.module.deferred_param_exprs.clone();
         self.in_const_param_eval = true;
         for (pname, expr) in deferred {
             let v = self.eval_expr(&expr);

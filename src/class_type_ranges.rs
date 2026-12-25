@@ -537,6 +537,7 @@ fn type_text_with<'e>(
     }
 }
 
+/// Whether the parameter `name` of the class `cd` is a string, by its type.
 fn param_text(elab: &ElaboratedModule, cd: &ElaboratedClass, name: &str) -> Text {
     let dt = cd.property_types.get(name);
     let dt = dt.or_else(|| cd.param_types.get(name));
@@ -784,6 +785,7 @@ pub(crate) struct TypedefKeys {
 }
 
 impl TypedefKeys {
+    /// The typedefs of all scopes of `elab`, by the name without the scope.
     pub(crate) fn new(elab: &ElaboratedModule) -> Self {
         let mut keys: HashMap<String, Vec<String>> = HashMap::default();
         for key in elab.typedefs.keys() {
@@ -796,6 +798,7 @@ impl TypedefKeys {
         Self { keys, instances }
     }
 
+    /// The keys of the typedefs `name` in all scopes.
     fn of(&self, name: &str) -> std::slice::Iter<'_, String> {
         let keys = self.keys.get(leaf(name));
         keys.map_or_else(Default::default, |keys| keys.iter())
@@ -1234,6 +1237,7 @@ pub(crate) fn put_names_in_args(dt: &mut DataType, value: &mut dyn FnMut(&str) -
     }
 }
 
+/// The place in the source of the range with these bounds.
 fn place(left: Span, right: Span) -> Place {
     (left.start, left.end, right.start, right.end)
 }
@@ -1416,9 +1420,16 @@ pub(crate) struct SelectRanges {
 }
 
 impl SelectRanges {
+    /// Collect `offsets`, `arrays` and `structs` from the constants and typedefs of
+    /// the design and of its classes. They are kept by the name without its scope,
+    /// since a bound doesn't say which scope it is written in. So `merge` keeps what
+    /// all scopes with a name have in common, and None where they differ.
     pub(crate) fn new(elab: &ElaboratedModule) -> Self {
+        // Whether the range of each typedef counts from another number than 0. One
+        // that names another typedef has the range of that one, which can come later
+        // in the map. So each pass reads the result of the pass before it, until
+        // nothing changes. Typedefs that name each other end at 64 passes.
         let mut types: HashMap<&str, Option<bool>> = HashMap::default();
-        // A typedef can name others.
         for _ in 0..64 {
             let mut next = HashMap::default();
             let design = elab.typedef_types.iter();
@@ -1429,6 +1440,7 @@ impl SelectRanges {
                 for (name, dt) in &cd.typedef_targets {
                     merge(&mut next, name, has_offset(&types, dt));
                 }
+                // Each specialization can bind another type to it.
                 let params = cd.type_param_names.iter();
                 params.for_each(|name| merge(&mut next, name, None));
             }
@@ -1438,6 +1450,7 @@ impl SelectRanges {
                 break;
             }
         }
+        // The constants with a type: those of the design, then those of the classes.
         let mut offsets = HashMap::default();
         for (key, dt) in &elab.param_decl_types {
             merge(&mut offsets, leaf(key), has_offset(&types, dt));
@@ -1449,6 +1462,7 @@ impl SelectRanges {
                 merge(&mut offsets, name, has_offset(&types, dt));
             }
         }
+        // The constants without one, whose bits aren't known to count from 0.
         let keys = || elab.parameters.keys();
         let scoped: HashSet<&str> = keys()
             .filter(|k| k.contains("::"))
@@ -1511,6 +1525,7 @@ impl SelectRanges {
         !self.all_selects(e, &|is_offset| is_offset != Some(true))
     }
 
+    /// Whether `is_good` accepts the offset of what each select in `e` is from.
     fn all_selects(&self, e: &Expression, is_good: &dyn Fn(Option<bool>) -> bool) -> bool {
         let mut is_all = true;
         for_each_sub_expr(e, &mut |e| is_all &= self.is_select(e, is_good));

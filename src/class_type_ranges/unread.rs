@@ -58,6 +58,9 @@ impl Unread {
         Self { names }
     }
 
+    /// Write the names into `elab`, from where `new` reads them, also in a restored
+    /// design: a line for each name, with its scopes and a `+` after those whose
+    /// declaration elaboration reads.
     fn keep(&self, elab: &mut ElaboratedModule) {
         if self.names.is_empty() {
             return;
@@ -104,6 +107,10 @@ impl Unread {
         })
     }
 
+    /// Whether `e` has a name that `scopes_of_name` gives scopes for, and that isn't one
+    /// that elaboration reads there. A name without a scope is that of the innermost of
+    /// `scopes_around` that declares it. One that none of them declares counts as not
+    /// read.
     fn finds<'s, 'n>(
         &'s self,
         scopes_around: &dyn Fn() -> Vec<&'n str>,
@@ -153,6 +160,7 @@ pub(super) enum Name<'a> {
 }
 
 impl<'a> Name<'a> {
+    /// The name of a type, with the scope right before it.
     pub(super) fn of_type(name: &'a TypeName) -> Self {
         match name.scopes.last() {
             Some(scope) => Name::Scoped(&scope.name.name, &name.name.name),
@@ -178,6 +186,7 @@ impl<'a> Name<'a> {
         }
     }
 
+    /// The name without its scope.
     fn itself(&self) -> &'a str {
         let (Name::Plain(name) | Name::Scoped(_, name) | Name::Member(_, name) | Name::Part(name)) =
             self;
@@ -226,6 +235,7 @@ pub(super) struct Use {
 }
 
 impl Use {
+    /// The use of a value or a type as that of a member of a class with arguments.
     fn as_member(mut self) -> Self {
         if self.what == As::Itself {
             self.what = As::Member;
@@ -280,6 +290,7 @@ struct Scope<'a> {
     in_block: bool,
 }
 
+/// One declaration of a name.
 struct Declaration<'a> {
     /// The class, module or package that has the name.
     of: &'a str,
@@ -288,6 +299,7 @@ struct Declaration<'a> {
     what: What<'a>,
 }
 
+/// What a name is declared as, with the source that gives its value or its type.
 #[derive(Clone, Copy)]
 enum What<'a> {
     Constant(&'a DataType, &'a ParamAssignment),
@@ -398,11 +410,14 @@ pub(super) fn record(
     unread
 }
 
+/// Whether the class `c` has a type parameter. Without such a class no argument sizes
+/// an object.
 fn has_type_param(c: &ClassDeclaration) -> bool {
     (c.params.iter()).any(|p| matches!(p.kind, ParameterKind::Type { .. }))
 }
 
 impl<'a> Declarations<'a> {
+    /// Find the classes of all definitions, each with its scope and the class around it.
     fn add_classes(&mut self) {
         let mut outer: HashMap<&str, &str> = HashMap::default();
         crate::static_array_bounds::for_each_class(self.definitions, &mut |around, c, in_block| {
@@ -426,6 +441,11 @@ impl<'a> Declarations<'a> {
         });
     }
 
+    /// Add what `def` declares, apart from its classes, which `class` adds. For a module,
+    /// an interface or a program that is its parameters, the ports in its header and its
+    /// items. A package has no ports, and its items are of a type of their own, so they
+    /// are added in the `match`, which then returns. A typedef that isn't in one of these
+    /// is in the compilation unit.
     fn definition(&mut self, def: &'a SourceDefinition) {
         let scope = |around| Scope {
             class: None,
@@ -538,6 +558,9 @@ impl<'a> Declarations<'a> {
         }
     }
 
+    /// Add what the class `c` declares, and what it gives the parameters of its base. The
+    /// names in the default types of its parameters are wanted, and those in the ranges of
+    /// its typedefs and formals that `$bits` sizes.
     fn class(&mut self, c: &'a ClassDeclaration, scope: Scope<'a>) {
         for p in &c.params {
             self.parameter(p, scope);
@@ -597,6 +620,8 @@ impl<'a> Declarations<'a> {
         });
     }
 
+    /// Add a declaration of `name`, which the class of `scope` has, or else the module or
+    /// package.
     fn add(&mut self, name: impl Into<Cow<'a, str>>, scope: Scope<'a>, what: What<'a>) {
         let of = scope.class.unwrap_or(scope.around);
         let declaration = Declaration { of, scope, what };
@@ -604,6 +629,7 @@ impl<'a> Declarations<'a> {
         of_name.push(declaration);
     }
 
+    /// Add the constants or types that `p` declares, and what is in their types and values.
     fn parameter(&mut self, p: &'a ParameterDeclaration, scope: Scope<'a>) {
         match &p.kind {
             ParameterKind::Data {
@@ -627,6 +653,7 @@ impl<'a> Declarations<'a> {
         }
     }
 
+    /// Add the typedef `td` and what is in its type.
     fn typedef(&mut self, td: &'a TypedefDeclaration, scope: Scope<'a>) {
         self.types(&td.data_type, scope);
         self.add(
@@ -636,6 +663,7 @@ impl<'a> Declarations<'a> {
         );
     }
 
+    /// Add a variable, a net or a port. `types` adds what is in its type.
     fn variable(
         &mut self,
         name: &'a str,
@@ -646,17 +674,21 @@ impl<'a> Declarations<'a> {
         self.add(name, scope, What::Variable(dt, dims));
     }
 
+    /// Add the function `f` and what is in it.
     fn function(&mut self, f: &'a FunctionDeclaration, scope: Scope<'a>) {
         self.add(&*f.name.name.name, scope, What::Function(f));
         self.types(&f.return_type, scope);
         self.body(&f.ports, &f.items, scope);
     }
 
+    /// Add what is in the formals and statements of a function or a task.
     fn body(&mut self, ports: &'a [FunctionPort], items: &'a [Statement], scope: Scope<'a>) {
         ports.iter().for_each(|p| self.types(&p.data_type, scope));
         items.iter().for_each(|s| self.statement(s, scope));
     }
 
+    /// Add what is in the types that `s` declares, and the class arguments in its
+    /// expressions.
     fn statement(&mut self, s: &'a Statement, scope: Scope<'a>) {
         // The labels of an enum are only in the block.
         let in_block = Scope {
@@ -673,6 +705,8 @@ impl<'a> Declarations<'a> {
         });
     }
 
+    /// Keep the arguments of the class that `d` names. An expression has them as a text,
+    /// which `record` parses.
     fn text(&mut self, d: &xezim_core::ast::expr::SpecializationData, scope: Scope<'a>) {
         let class = super::reader::name_of(&d.base).map(|name| name.itself());
         let class = class.and_then(|name| self.classes.get_key_value(name));
@@ -757,6 +791,7 @@ impl<'a> Declarations<'a> {
         }
     }
 
+    /// The names in the type `dt`.
     fn wants_names_of(&mut self, dt: &DataType) {
         each_type_name(dt, &mut |name| self.wanted.push(name.itself().to_string()));
     }
@@ -815,6 +850,7 @@ impl<'a> Declarations<'a> {
         }
     }
 
+    /// §23.10.2: the values that an instance gives the parameters of `module`.
     fn overrides(&mut self, module: &str, params: &'a [ParamConnection], scope: Scope<'a>) {
         let mut args = Vec::new();
         for param in params {
@@ -1324,6 +1360,7 @@ fn names_of(p: &ParameterDeclaration) -> Vec<&str> {
     }
 }
 
+/// §23.4: the module or interface around the nested one `def`.
 fn lexical_parent(def: &SourceDefinition) -> Option<&str> {
     match def {
         SourceDefinition::Module(m) => m.lexical_parent.as_deref(),

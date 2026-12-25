@@ -289,6 +289,7 @@ pub(crate) enum Text {
 }
 
 impl Text {
+    /// The width of its value, if that is known.
     fn width(self) -> Option<u32> {
         match self {
             Text::Is | Text::Not => None,
@@ -420,6 +421,7 @@ fn put_first(left: &mut Expression, right: &mut Expression) {
     }
 }
 
+/// The call `name(args)` of a system function.
 fn system_call(name: &str, args: Vec<Expression>) -> ExprKind {
     let name = name.to_string();
     ExprKind::SystemCall(Box::new(SystemCallData { name, args }))
@@ -437,6 +439,9 @@ fn unwrapped(e: &Expression) -> &Expression {
 struct Signs<'a>(SignOf<'a>);
 
 impl TypeEnv for Signs<'_> {
+    /// The sign of the operand `e`: that of its type for a number, a constant or a
+    /// cast to a type, and that of what it casts for a cast to a size. A select is
+    /// unsigned. None when the type of a name isn't known.
     fn leaf_signedness(&mut self, e: &Expression) -> Option<bool> {
         match &e.kind {
             ExprKind::Number(n) => match &**n {

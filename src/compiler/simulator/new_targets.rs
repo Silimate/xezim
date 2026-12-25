@@ -24,6 +24,8 @@ pub(crate) enum TargetDecl {
 pub struct NewTargets(HashMap<(u32, u32), Vec<(String, TargetDecl)>>);
 
 impl NewTargets {
+    /// The target of the `new` whose name is `name`, in a body of `scope` where several
+    /// have the place.
     pub(crate) fn get(
         &self,
         name: &crate::ast::Identifier,
@@ -261,6 +263,7 @@ impl Simulator {
         }
     }
 
+    /// The target of a `new` with the name `name`, in the running class or instance.
     pub(super) fn new_target_at(&self, name: &HierarchicalIdentifier) -> Option<&TargetDecl> {
         let [seg] = name.path.as_slice() else {
             return None;

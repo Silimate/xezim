@@ -629,6 +629,7 @@ impl Simulator {
         }
     }
 
+    /// Whether the object `handle` is open: a parameter in its type has no value.
     pub(super) fn is_open_at(&self, handle: usize) -> bool {
         matches!(self.heap.get(handle), Some(Some(o)) if o.is_open())
     }
@@ -1612,6 +1613,7 @@ impl Simulator {
         None
     }
 
+    /// The value of the constant with the full name `key`.
     fn known_const(&self, key: &str) -> Option<Value> {
         self.module.parameters.get(key).cloned()
     }
@@ -1622,6 +1624,8 @@ impl Simulator {
         deferred.iter().any(|(n, _)| scope_leaf(n) == name)
     }
 
+    /// §26.3: the constant `name` as the package `pkg` sees it: its own, an imported one,
+    /// or that of the compilation unit.
     fn package_const(&self, pkg: &str, name: &str) -> Option<Value> {
         self.known_const(&format!("{pkg}::{name}")).or_else(|| {
             self.imported_const(pkg, name)

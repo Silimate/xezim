@@ -3337,6 +3337,7 @@ impl Simulator {
 
     /// §27.6: `index` of a scope is a constant, read where it is written.
     fn push_scope_index(&mut self, index: &Expression, path: &mut String) -> Option<()> {
+        /// Whether `e` has only numbers and names, so that reading it changes nothing.
         fn is_plain(e: &Expression) -> bool {
             match &e.kind {
                 ExprKind::Number(_) => true,
@@ -3354,6 +3355,7 @@ impl Simulator {
         write!(path, "[{i}]").ok()
     }
 
+    /// The variable or signal that `path` names from the running scope.
     fn stored_around(&self, path: &str) -> Option<String> {
         self.declared_around(path, |name| {
             self.module.var_decl_types.contains_key(name)

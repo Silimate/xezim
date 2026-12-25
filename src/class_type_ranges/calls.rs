@@ -61,6 +61,12 @@ impl KnownCalls {
         is_known
     }
 
+    /// Whether a run evaluates every function of the name `name` as it is written. A
+    /// call gives only the name, so all functions and methods that have it count: those
+    /// of the packages, of each module instance and of the classes. A name without a
+    /// function isn't known. The result is kept for the next call. While the bodies are
+    /// read, it is false, so that one that calls itself, also through others, ends and
+    /// stays unknown.
     fn is_known(
         &self,
         elab: &ElaboratedModule,
@@ -71,10 +77,10 @@ impl KnownCalls {
         if let Some(is_known) = self.0.borrow().get(name) {
             return *is_known;
         }
-        // One that calls itself stays unknown.
         self.0.borrow_mut().insert(name.to_string(), false);
         let of_name = || elab.functions.iter().filter(|(key, _)| leaf(key) == name);
-        // Each module instance has its own, beside that of its module.
+        // Each module instance has its own copy, with the constants of the instance,
+        // beside the function of its module. The copies are read in its place.
         let is_module = |f: &FunctionDeclaration| {
             let mut copies = of_name().filter(|(key, _)| key.contains('.'));
             copies.any(|(_, copy)| copy.span.start == f.span.start && copy.span.end == f.span.end)
@@ -105,6 +111,9 @@ impl KnownCalls {
 }
 
 impl<'a> Body<'a> {
+    /// Whether a run evaluates `f` as it is written: its types are known, and its
+    /// statements and expressions are of kinds that are read right. Adds the names that
+    /// it declares to `locals` first, because the expressions name them.
     fn is_known(&mut self, f: &'a FunctionDeclaration) -> bool {
         let is_void = matches!(f.return_type, DataType::Void(_));
         let mut is_known = !is_void && self.is_type(&f.return_type);
@@ -123,6 +132,8 @@ impl<'a> Body<'a> {
         }
     }
 
+    /// Add the formal or variable `name` to `locals`, and tell whether its type and its
+    /// dimensions are known. None stands for two declarations of one name.
     fn declare(
         &mut self,
         name: &'a str,
@@ -198,6 +209,8 @@ impl<'a> Body<'a> {
         self.is_type_at(dt, 0)
     }
 
+    /// `is_type` after `depth` typedefs of classes. Its ranges are known, and a named
+    /// type is a class or one that all scopes with the name have in common.
     fn is_type_at(&self, dt: &DataType, depth: usize) -> bool {
         let mut has_ranges = true;
         each_range(dt, &mut |left, right| {
@@ -250,12 +263,18 @@ impl<'a> Body<'a> {
         Some((local, indices.matches(']').count(), member.is_empty()))
     }
 
+    /// Whether `is_operand` accepts all parts of `e`.
     fn is_expression(&self, e: &Expression) -> bool {
         let mut is_known = true;
         for_each_sub_expr(e, &mut |e| is_known &= self.is_operand(e));
         is_known
     }
 
+    /// Whether a run gives the operator or operand `e` its value, if it does so for the
+    /// operands in it. An order must not be one of strings, a select must read the bits
+    /// that it names, a call must be of a known function, and `$bits` and the like must
+    /// be of a known type or a whole variable of the function. Any kind that isn't
+    /// listed is unknown.
     fn is_operand(&self, e: &Expression) -> bool {
         match &e.kind {
             ExprKind::Binary { left, right, .. } if is_order(e) => [left, right]
@@ -316,6 +335,8 @@ impl<'a> Body<'a> {
         }
     }
 
+    /// Whether `name` is a string: a variable of the function by its type, or else a
+    /// constant, which must not be one in any scope.
     fn text_of(&self, name: Named<'_>) -> Text {
         let open = Text::Open(None);
         let name = match name {

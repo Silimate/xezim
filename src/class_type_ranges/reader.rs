@@ -75,9 +75,11 @@ const BIT_FUNCTIONS: [&str; 5] = [
     "$countbits",
 ];
 
+/// The functions of real numbers.
 const REAL_FUNCTIONS: [&str; 6] = ["$rtoi", "$itor", "$ceil", "$floor", "$pow", "$sqrt"];
 
 impl<'a> Reader<'a> {
+    /// A reader of the constants of `elab`. It collects each set when it first needs it.
     pub(super) fn new(elab: &'a ElaboratedModule, selects: &'a OnceCell<SelectRanges>) -> Self {
         Self {
             elab,
@@ -88,6 +90,7 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// What the selects in constant expressions are from.
     fn selects(&self) -> &SelectRanges {
         self.selects.get_or_init(|| SelectRanges::new(self.elab))
     }
@@ -356,6 +359,8 @@ impl<'a> Reader<'a> {
         is_plain
     }
 
+    /// Whether elaboration gives the bounds in `dims` their values. All are read, also
+    /// after one that it doesn't, because `uses` gets the names in them.
     pub(super) fn reads_dimensions(
         &self,
         dims: &[UnpackedDimension],
@@ -508,6 +513,7 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// Whether elaboration evaluates the step `e` of a loop: what it assigns, or `e`.
     fn steps(&self, e: &Expression, by: (For<'_>, Option<&str>), uses: &mut Uses) -> bool {
         match &e.kind {
             ExprKind::AssignExpr { rvalue, .. } => self.reads(rvalue, by, uses),
@@ -515,6 +521,7 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// What the constants of the name `name` have in common.
     fn number(&self, name: &str) -> Option<&Number> {
         self.numbers.get_or_init(|| self.all_numbers()).get(name)
     }
@@ -690,6 +697,7 @@ fn is_vector(dt: &DataType) -> bool {
     }
 }
 
+/// Whether `e` is a number with the value 0.
 fn is_zero(e: &Expression) -> bool {
     own_value(e).and_then(|v| v.to_i64()) == Some(0)
 }

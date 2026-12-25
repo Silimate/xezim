@@ -1926,6 +1926,7 @@ impl Simulator {
         })
     }
 
+    /// The typedefs of the design by name, collected at the first use.
     fn typedef_keys(&self) -> &TypedefKeys {
         let keys = || TypedefKeys::new(&self.module);
         self.typedef_keys_of.get_or_init(keys)
@@ -1970,6 +1971,7 @@ impl Simulator {
         !self.unread().is_called_in(&|| self.scopes_at(at), e)
     }
 
+    /// The names that elaboration doesn't read as they are declared.
     fn unread(&self) -> &Unread {
         (self.unread_names).get_or_init(|| Unread::new(&self.module))
     }
@@ -2030,6 +2032,7 @@ impl Simulator {
         }
     }
 
+    /// The class argument `.param(value)`.
     pub(super) fn named_arg(param: String, value: Expression) -> Expression {
         let span = value.span;
         let name = crate::ast::Identifier { name: param, span };

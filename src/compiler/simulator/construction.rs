@@ -3669,16 +3669,29 @@ impl Simulator {
     /// (§8.23). The parameters in the range of the last two are those of the
     /// class that declares it, where `class` can have others of that name.
     fn typedef_vector(&mut self, class: &str, name: &str) -> Option<DataType> {
+        use crate::ast::types::PackedDimension;
         let declares = |c| Some((c, self.class_type_owner(c, name)?));
         let (at, cd) = self.classes_around(class).find_map(declares)?;
         if cd.type_param_names.iter().any(|t| t == name) {
             return None;
         }
         let (owner, dt) = self.class_typedef_target_chain(&cd.name, name)?;
-        if !matches!(dt, DataType::IntegerVector { .. }) {
+        let mut dt = dt.clone();
+        let DataType::IntegerVector { dimensions, .. } = &mut dt else {
             return None;
+        };
+        // Elaboration put `32'sb101` for a constant of the module.
+        for d in dimensions {
+            if let PackedDimension::Range { left, right, .. } = d {
+                for e in [left, right] {
+                    if matches!(e.kind, ExprKind::Number(_))
+                        && let Some(n) = crate::elaborate::const_eval_i64_with_params(e, None)
+                    {
+                        **e = super::type_width_consts::int_expr(n);
+                    }
+                }
+            }
         }
-        let dt = dt.clone();
         if owner == class {
             return Some(dt);
         }

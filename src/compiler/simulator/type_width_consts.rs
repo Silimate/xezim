@@ -1918,7 +1918,8 @@ impl Simulator {
     /// Whether the bound `e` selects bits that don't count from 0.
     pub(super) fn selects_offset(&self, e: &Expression) -> bool {
         let constants = || OffsetConstants::new(&self.module);
-        self.offset_constants.get_or_init(constants).selected_in(e)
+        let constants = self.offset_constants.get_or_init(constants);
+        constants.selected_in(e, true)
     }
 
     /// §8.13, §23.9: in the arguments `args` that class code gives the

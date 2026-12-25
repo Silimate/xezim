@@ -138,7 +138,7 @@ fn restore_ranges(elab: &mut ElaboratedModule, key: &str, source: &Source<'_>) -
                 true => selects_number(left) || selects_number(right),
                 false => reads_type(*bounds, &|name| names.contains(name)),
             }
-            && !bounds.iter().any(|bound| source.offset.selected_in(bound))
+            && !(bounds.iter()).any(|bound| source.offset.selected_in(bound, is_arg))
             && let [Some(l), Some(r)] =
                 bounds.map(|bound| in_scope(elab, source, &chain, *in_block, bound))
         {
@@ -1021,17 +1021,18 @@ impl OffsetConstants {
         }
     }
 
-    /// Whether `e` has a select from the bits of one of these.
-    pub(crate) fn selected_in(&self, e: &Expression) -> bool {
+    /// Whether `e` has a select from the bits of one of these. `or_open`: also from
+    /// something whose range isn't known.
+    pub(crate) fn selected_in(&self, e: &Expression, or_open: bool) -> bool {
         let mut found = false;
         for_each_sub_expr(e, &mut |e| {
             found |= match &e.kind {
                 ExprKind::Ident(h) => h.path.iter().any(|s| match s.selects.len() {
                     0 => false,
-                    count => self.is_offset(&s.name.name, count - 1),
+                    count => self.is_offset(&s.name.name, count - 1, or_open),
                 }),
-                ExprKind::Index { expr, .. } => self.is_base(expr, true),
-                ExprKind::RangeSelect(d) => self.is_base(&d.expr, false),
+                ExprKind::Index { expr, .. } => self.is_base(expr, true, or_open),
+                ExprKind::RangeSelect(d) => self.is_base(&d.expr, false, or_open),
                 _ => false,
             };
         });
@@ -1039,25 +1040,26 @@ impl OffsetConstants {
     }
 
     /// `selected_in` for a select of an element or bit, or of a range, from `base`.
-    fn is_base(&self, base: &Expression, is_index: bool) -> bool {
+    fn is_base(&self, base: &Expression, is_index: bool, or_open: bool) -> bool {
         // See `selects_number` and `put_vector`.
         if let ExprKind::Number(_) = &type_operand(base).kind {
             return false;
         }
-        written_name(base).is_none_or(|name| {
+        written_name(base).map_or(or_open, |name| {
             let mut names = name.split(['.', ':']);
             let of_element = names.next_back().is_some_and(|last| {
                 let (last, indices) = last.split_once('[').unwrap_or((last, ""));
                 let depth = indices.matches(']').count();
-                self.is_offset(last, depth) || depth > 0 && !is_index
+                self.is_offset(last, depth, or_open) || or_open && depth > 0 && !is_index
             });
-            of_element || names.any(|n| n.contains('[') || self.names.contains(n))
+            of_element || names.any(|n| or_open && n.contains('[') || self.names.contains(n))
         })
     }
 
     /// Whether another index after `depth` ones of `name` doesn't count from 0.
-    fn is_offset(&self, name: &str, depth: usize) -> bool {
-        self.names.contains(name) || depth > 0 && self.arrays.get(name).is_none_or(|n| depth >= *n)
+    fn is_offset(&self, name: &str, depth: usize, or_open: bool) -> bool {
+        let is_open = || self.arrays.get(name).is_none_or(|n| depth >= *n);
+        self.names.contains(name) || or_open && depth > 0 && is_open()
     }
 }
 

@@ -108,7 +108,8 @@ impl<'a> Body<'a> {
     fn is_known(&mut self, f: &'a FunctionDeclaration) -> bool {
         let is_void = matches!(f.return_type, DataType::Void(_));
         let mut is_known = !is_void && self.is_type(&f.return_type);
-        self.locals.insert(&f.name.name.name, Some((&f.return_type, 0)));
+        self.locals
+            .insert(&f.name.name.name, Some((&f.return_type, 0)));
         for port in &f.ports {
             is_known &= self.declare(&port.name.name, &port.data_type, port.dimensions.len());
         }
@@ -262,7 +263,9 @@ impl<'a> Body<'a> {
                 let operand = call.args.first().map(type_operand);
                 operand.is_some_and(|e| match &e.kind {
                     ExprKind::TypeLiteral(dt) => self.is_type(dt),
-                    _ => self.local(e).is_some_and(|(local, _, is_all)| local.is_some() && is_all),
+                    _ => self
+                        .local(e)
+                        .is_some_and(|(local, _, is_all)| local.is_some() && is_all),
                 })
             }
             ExprKind::SystemCall(_) if is_named_cast(e) => false,
@@ -295,7 +298,11 @@ impl<'a> Body<'a> {
             Some(Some((dt, _))) if !name.contains('.') => type_text(self.elab, dt, open),
             Some(_) => open,
             None => {
-                let keys = self.elab.parameters.keys().filter(|k| leaf(k) == leaf(name));
+                let keys = self
+                    .elab
+                    .parameters
+                    .keys()
+                    .filter(|k| leaf(k) == leaf(name));
                 let mut texts = keys.map(|key| constant_text(self.elab, key)).peekable();
                 match texts.peek().is_some() && texts.all(|text| text == Text::Not) {
                     true => Text::Not,

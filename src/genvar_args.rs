@@ -3,7 +3,7 @@
 //! leaves the genvar in them, so each gets its index from the parsed modules
 //! before those are dropped.
 
-use crate::class_type_ranges::put_names_in_args;
+use crate::class_type_ranges::{integer, put_names_in_args};
 use xezim_core::SourceDefinition;
 use xezim_core::ast::decl::ModuleItem;
 use xezim_core::ast::types::DataType;
@@ -58,7 +58,7 @@ pub fn record_genvar_args(
         };
         put_names_in_args(&mut dt, &mut |name| {
             let loop_of = names.iter().position(|n| *n == name)?;
-            (!is_hidden(name)).then(|| indices[loop_of].into())
+            (!is_hidden(name)).then(|| integer(indices[loop_of]))
         });
         Some((key.to_string(), dt))
     };

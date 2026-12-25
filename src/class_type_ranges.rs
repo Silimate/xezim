@@ -4,15 +4,20 @@
 //! parameter can change are read back from the parsed classes before those are
 //! dropped.
 
+mod bounds;
+
 use crate::static_array_bounds::for_each_class;
+use bounds::{literal, own_value};
+pub(crate) use bounds::{integer, settle};
 use std::sync::Arc;
 use xezim_core::ast::Span;
 use xezim_core::ast::decl::{ClassItem, ImportItem, PackageItem};
-use xezim_core::ast::expr::{ExprKind, Expression, NumberBase, NumberLiteral};
-use xezim_core::ast::types::{DataType, PackedDimension};
+use xezim_core::ast::expr::{ExprKind, Expression};
+use xezim_core::ast::types::{DataType, IntegerVectorType, PackedDimension, Signing};
 use xezim_core::elaborate::{
     ElaboratedClass, ElaboratedModule, TypeQueryDims, const_eval_i64_with_params,
-    for_each_sub_expr, for_each_sub_expr_mut, type_query_bound, type_query_dims_of,
+    for_each_sub_expr, for_each_sub_expr_mut, is_type_signed_resolved, resolve_type_width,
+    type_query_bound, type_query_dims_of,
 };
 use xezim_core::hasher::{HashMap, HashSet};
 use xezim_core::{SourceDefinition, Value};
@@ -219,6 +224,7 @@ fn in_scope(
     while let Some(outer) = around.enclosing.as_ref() {
         around = elab.classes.get(outer)?;
     }
+    let itself = |_: &str, v: &Value| Some(v.clone());
     let mut result = bound.clone();
     let mut is_known = true;
     let mut constant_of = |name: &str, in_query: bool, read: Read<'_>| {
@@ -259,20 +265,63 @@ fn in_scope(
                 None => Some(1),
             };
             let answer = |key: &str, v: &Value| {
-                let n = query_constant(elab, query, dimension?, key, v)?;
-                Some(Number::from(n))
+                query_constant(elab, query, dimension?, key, v).map(integer)
             };
-            if let Some(n) = constant_of(&name, true, &answer) {
-                e.kind = number(n);
+            if let Some(v) = constant_of(&name, true, &answer) {
+                e.kind = literal(&v);
                 return;
             }
         }
-        put_names(operand, &mut |name| constant_of(name, true, &sized));
+        put_names(operand, &mut |name| constant_of(name, true, &itself));
+        if query == "$bits"
+            && !matches!(operand.kind, ExprKind::TypeLiteral(_))
+            && let Some(v) = own_value(operand)
+        {
+            e.kind = literal(&integer(v.width.into()));
+        }
     });
-    put_names(&mut result, &mut |name| {
-        constant_of(name, false, &|_, v| v.to_i64().map(Number::from))
+    put_names(&mut result, &mut |name| constant_of(name, false, &itself));
+    for_each_sub_expr_mut(&mut result, &mut |e| {
+        if let ExprKind::SystemCall(call) = &mut e.kind
+            && call.name == "$__xz_named_cast"
+            && let Some(dt) = written_name(&call.args[0])
+                .filter(|name| name.contains("::") || !classes.iter().any(|cd| is_member(cd, name)))
+                .and_then(|name| integral_typedef(elab, around, &name))
+        {
+            call.name = "$__xz_type_cast".to_string();
+            call.args[0].kind = ExprKind::TypeLiteral(Box::new(dt));
+        }
     });
+    let is_unsigned = |name: &str| {
+        let cd = classes.iter().find(|cd| is_member(cd, name));
+        let dt = cd.and_then(|cd| cd.property_types.get(name));
+        dt.is_some_and(|dt| !is_type_signed_resolved(dt, &elab.typedef_types))
+    };
+    settle(&mut result, &is_unsigned);
     is_known.then_some(result)
+}
+
+/// The vector with the width and sign of the integral typedef `name`, which the
+/// design has where the class `cd` is.
+fn integral_typedef(elab: &ElaboratedModule, cd: &ElaboratedClass, name: &str) -> Option<DataType> {
+    let instance = cd.name.rsplit_once('.');
+    let own = instance.and_then(|(path, _)| elab.typedef_types.get(&format!("{path}.{name}")));
+    let dt = own.or_else(|| elab.typedef_types.get(name))?;
+    let width = match dt {
+        DataType::IntegerVector { .. } | DataType::IntegerAtom { .. } | DataType::Enum(_) => {
+            resolve_type_width(dt, Some(&elab.parameters), Some(&elab.typedefs))
+        }
+        _ => return None,
+    };
+    let span = Span::dummy();
+    let bound = |n| Box::new(Expression::new(literal(&integer(n)), span));
+    let (left, right) = (bound(i64::from(width) - 1), bound(0));
+    Some(DataType::IntegerVector {
+        kind: IntegerVectorType::Logic,
+        signing: is_type_signed_resolved(dt, &elab.typedef_types).then_some(Signing::Signed),
+        dimensions: vec![PackedDimension::Range { left, right, span }],
+        span,
+    })
 }
 
 /// `type(e)`, as the parser writes it.
@@ -384,35 +433,7 @@ fn array_dims(elab: &ElaboratedModule, key: &str) -> Option<Vec<(i64, i64)>> {
 }
 
 /// What to read of the constant with a key and a value.
-type Read<'r> = &'r dyn Fn(&str, &Value) -> Option<Number>;
-
-/// A number to write in the place of a name, with the width and sign of a
-/// constant (`7'd5`) where its type counts.
-#[derive(Clone, Copy, PartialEq)]
-pub(crate) struct Number {
-    value: i64,
-    size: Option<u32>,
-    signed: bool,
-}
-
-impl From<i64> for Number {
-    fn from(value: i64) -> Self {
-        Number {
-            value,
-            size: None,
-            signed: true,
-        }
-    }
-}
-
-/// The constant `v` with its width and sign.
-fn sized(_: &str, v: &Value) -> Option<Number> {
-    Some(Number {
-        value: v.to_i64()?,
-        size: Some(v.width),
-        signed: v.is_signed,
-    })
-}
+type Read<'r> = &'r dyn Fn(&str, &Value) -> Option<Value>;
 
 /// What `read` gives for the constant `name` of the class `cd`, which a generate
 /// block has when `in_block`: that of the module instance, package or compilation
@@ -425,7 +446,7 @@ fn constant_around(
     in_block: bool,
     name: &str,
     read: Read<'_>,
-) -> Option<Option<Number>> {
+) -> Option<Option<Value>> {
     let constant = |key: &str| constant(elab, key, read);
     let imported = |scope: &str| {
         let seen = HashSet::default();
@@ -464,7 +485,10 @@ fn constant_around(
         found.extend(of_unit());
     }
     match found.split_first() {
-        Some((first, rest)) => first.filter(|_| rest.iter().all(|v| v == first)).map(Some),
+        Some((first, rest)) => {
+            let first = first.clone().filter(|_| rest.iter().all(|v| v == first));
+            first.map(Some)
+        }
         // A bit of a constant, not an element of an array.
         None if name.ends_with(']') => {
             let array = leaf(name.rsplit_once('[')?.0);
@@ -490,7 +514,7 @@ fn leaf(key: &str) -> &str {
 
 /// What `read` gives for the constant with the key `key`, if there is one:
 /// Some(None) when elaboration leaves its value for the start.
-fn constant(elab: &ElaboratedModule, key: &str, read: Read<'_>) -> Option<Option<Number>> {
+fn constant(elab: &ElaboratedModule, key: &str, read: Read<'_>) -> Option<Option<Value>> {
     if elab
         .deferred_param_exprs
         .iter()
@@ -514,7 +538,7 @@ struct Imports<'a, 'r> {
 impl<'a> Imports<'a, '_> {
     /// `constant` for a name that the module or package `scope` imports: an
     /// explicit import comes before the wildcard ones.
-    fn imported(&mut self, scope: &str) -> Option<Option<Number>> {
+    fn imported(&mut self, scope: &str) -> Option<Option<Value>> {
         let imports = self.elab.def_pkg_imports.get(scope)?.iter();
         let imports = imports.map(|(package, item)| (package.as_str(), item.as_deref()));
         let (all, explicit) = imports.partition(|(_, item)| item.is_none());
@@ -522,7 +546,7 @@ impl<'a> Imports<'a, '_> {
     }
 
     /// `constant` for a name that `package` has or exports.
-    fn member(&mut self, package: &'a str) -> Option<Option<Number>> {
+    fn member(&mut self, package: &'a str) -> Option<Option<Value>> {
         let key = format!("{package}::{}", self.name);
         if let Some(own) = constant(self.elab, &key, self.read) {
             return Some(own);
@@ -542,7 +566,7 @@ impl<'a> Imports<'a, '_> {
 
     /// What the `packages` have that give the name, or all their names. None
     /// is known when they differ.
-    fn first_of(&mut self, packages: Vec<(&'a str, Option<&'a str>)>) -> Option<Option<Number>> {
+    fn first_of(&mut self, packages: Vec<(&'a str, Option<&'a str>)>) -> Option<Option<Value>> {
         let first = self.name.split(['.', '[']).next();
         let mut found = Vec::new();
         for (package, item) in packages {
@@ -550,8 +574,8 @@ impl<'a> Imports<'a, '_> {
                 found.extend(self.member(package));
             }
         }
-        let value = *found.first()?;
-        Some(value.filter(|_| found.iter().all(|v| *v == value)))
+        let is_one = found.windows(2).all(|two| two[0] == two[1]);
+        Some(found.pop()?.filter(|_| is_one))
     }
 }
 
@@ -565,9 +589,9 @@ fn in_instance(elab: &ElaboratedModule, scope: &str, key: &str) -> bool {
     })
 }
 
-/// Put the number that `value` has for a name in `e` in its place, see
+/// Put the constant that `value` has for a name in `e` in its place, see
 /// `written_name`.
-pub(crate) fn put_names(e: &mut Expression, value: &mut dyn FnMut(&str) -> Option<Number>) {
+pub(crate) fn put_names(e: &mut Expression, value: &mut dyn FnMut(&str) -> Option<Value>) {
     for_each_sub_expr_mut(e, &mut |e| {
         if let ExprKind::TypeLiteral(dt) = &mut e.kind {
             each_range_mut(dt, &mut |left, right| {
@@ -577,23 +601,24 @@ pub(crate) fn put_names(e: &mut Expression, value: &mut dyn FnMut(&str) -> Optio
             put_names_in_args(dt, value);
         } else if let ExprKind::Specialization(d) = &mut e.kind {
             d.type_args_text = map_names(&d.type_args_text, &mut |name| {
-                value(name).map(|n| n.value.to_string())
+                let v = value(name).filter(|v| !v.is_real && v.width <= 64)?;
+                v.to_i64().map(|n| n.to_string())
             });
-        } else if let Some(n) = written_name(e).and_then(|name| value(&name)) {
-            e.kind = number(n);
+        } else if let Some(v) = name_with_indices(e, value).and_then(|name| value(&name)) {
+            e.kind = literal(&v);
         } else if let ExprKind::SystemCall(call) = &mut e.kind
             && call.name == "$__xz_named_cast"
-            && let Some(n) = plain_name(&call.args[0]).and_then(&mut *value)
+            && let Some(v) = plain_name(&call.args[0]).and_then(&mut *value)
         {
             // §6.24.1: `N'(x)` casts to a size, not to a type.
             call.name = "$__xz_size_cast".to_string();
-            call.args[0].kind = number(n);
+            call.args[0].kind = literal(&v);
         }
     });
 }
 
 /// `put_names` in the class arguments of the type `dt`.
-pub(crate) fn put_names_in_args(dt: &mut DataType, value: &mut dyn FnMut(&str) -> Option<Number>) {
+pub(crate) fn put_names_in_args(dt: &mut DataType, value: &mut dyn FnMut(&str) -> Option<Value>) {
     if let DataType::TypeReference {
         name, type_args, ..
     } = dt
@@ -673,25 +698,8 @@ fn reads_name(e: &Expression, known: &dyn Fn(&str) -> bool) -> bool {
     found
 }
 
-/// The decimal literal `n`.
-fn number(n: Number) -> ExprKind {
-    let value = match n.size {
-        // A sized literal has no sign: -3 in 6 bits is `6'sd61`.
-        Some(size) if size < 64 => (n.value & ((1 << size) - 1)).to_string(),
-        Some(_) => (n.value as u64).to_string(),
-        None => n.value.to_string(),
-    };
-    ExprKind::Number(Box::new(NumberLiteral::Integer {
-        size: n.size,
-        signed: n.signed,
-        base: NumberBase::Decimal,
-        value,
-        cached_val: Default::default(),
-    }))
-}
-
 /// `e` as the constants are spelled: `N`, `package::N`, `CF.a` or `LIST[1]`. An
-/// index that is no number is left out.
+/// index without a known value is left out.
 fn written_name(e: &Expression) -> Option<String> {
     match &e.kind {
         ExprKind::Ident(h) if h.root.is_none() => {
@@ -703,17 +711,31 @@ fn written_name(e: &Expression) -> Option<String> {
             Some(format!("{}{dot}{}", written_name(&m.expr)?, m.member.name))
         }
         ExprKind::Index { expr, index } => {
-            let index = match &index.kind {
-                ExprKind::Number(n) => match &**n {
-                    NumberLiteral::Integer { value, .. } => value.as_str(),
-                    _ => "",
-                },
-                _ => "",
-            };
+            let index = own_value(index).and_then(|v| v.to_i64());
+            let index = index.map_or(String::new(), |i| i.to_string());
             Some(format!("{}[{index}]", written_name(expr)?))
         }
         _ => None,
     }
+}
+
+/// `written_name` with what `value` has for the names in the indices of `e`.
+fn name_with_indices(
+    e: &mut Expression,
+    value: &mut dyn FnMut(&str) -> Option<Value>,
+) -> Option<String> {
+    let mut base = &mut *e;
+    loop {
+        base = match &mut base.kind {
+            ExprKind::Index { expr, index } => {
+                put_names(index, value);
+                expr
+            }
+            ExprKind::MemberAccess(m) => &mut m.expr,
+            _ => break,
+        };
+    }
+    written_name(e)
 }
 
 /// `e` when it is a plain name.

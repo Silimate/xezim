@@ -2230,6 +2230,8 @@ pub struct Simulator {
     /// See `functions_taking_whole`.
     #[serde(skip)]
     whole_takers: std::cell::OnceCell<HashMap<String, Vec<Vec<crate::ast::decl::FunctionPort>>>>,
+    #[serde(skip)]
+    offset_constants: std::cell::OnceCell<crate::class_type_ranges::OffsetConstants>,
     /// LRM §25.8 virtual-interface bindings.
     /// Key: `(class_instance_handle, property_name)`.
     /// Value: `(bound_iface_inst_name, modport_opt)`. The modport is

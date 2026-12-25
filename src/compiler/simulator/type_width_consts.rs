@@ -15,7 +15,7 @@ use super::*;
 use crate::ast::decl::{ClassMethodKind, ConstraintItem, ParamValue};
 use crate::ast::expr::SystemCallData;
 use crate::ast::types::{DataType, IntegerVectorType, PackedDimension, Signing, UnpackedDimension};
-use crate::class_type_ranges::{integer, is_query, selects_number, value_of};
+use crate::class_type_ranges::{OffsetConstants, integer, is_query, selects_number, value_of};
 
 /// How the name of a hidden constant starts. No identifier of a source does.
 const TYPE_WIDTH_PREFIX: &str = "$bits_";
@@ -1300,7 +1300,10 @@ impl Simulator {
             crate::elaborate::for_each_sub_expr(e, &mut |x| {
                 is_sized |= Self::plain_ident_name(x).is_some_and(|n| is_type_width_const(&n));
             });
-            found |= is_sized && (selects_number(e) || !self.class_bound_is_known(cname, e));
+            found |= is_sized
+                && (selects_number(e)
+                    || self.selects_offset(e)
+                    || !self.class_bound_is_known(cname, e));
         });
         found
     }
@@ -1810,7 +1813,7 @@ impl Simulator {
         let outer = self.bound_depth.replace(self.in_function_depth);
         let class = self.writing_class().map(str::to_string);
         let value = value_of(e, &mut |e| {
-            if self.loses_argument(e, true) {
+            if self.loses_argument(e, true) || self.selects_offset(e) {
                 return None;
             }
             if let (Some(class), Some(name)) = (&class, queried_type(e))
@@ -1823,6 +1826,12 @@ impl Simulator {
         });
         self.bound_depth = outer;
         value
+    }
+
+    /// Whether the bound `e` selects bits that don't count from 0.
+    pub(super) fn selects_offset(&self, e: &Expression) -> bool {
+        let constants = || OffsetConstants::new(&self.module);
+        self.offset_constants.get_or_init(constants).selected_in(e)
     }
 
     /// §8.13, §23.9: in the arguments `args` that class code gives the

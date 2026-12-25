@@ -1102,7 +1102,10 @@ impl Simulator {
                 return Settled::Same;
             };
             for e in [left, right] {
-                if selects_number(e) || !self.place_names(e, site, &mut seen, &mut member) {
+                if selects_number(e)
+                    || self.selects_offset(e)
+                    || !self.place_names(e, site, &mut seen, &mut member)
+                {
                     return Settled::Unplaced;
                 }
             }

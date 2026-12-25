@@ -332,7 +332,7 @@ pub(crate) fn put_text_order(e: &mut Expression, text_of: TextOf<'_>) -> bool {
 }
 
 /// Whether the operand `e` is a string.
-fn operand_text(e: &Expression, text_of: TextOf<'_>) -> Text {
+pub(super) fn operand_text(e: &Expression, text_of: TextOf<'_>) -> Text {
     let of_parts = |parts: &mut dyn Iterator<Item = &Expression>| {
         let is_same =
             |a: Text, b: Text| a == b || matches!((a, b), (Text::Literal(_), Text::Literal(_)));
@@ -652,7 +652,7 @@ fn const_value(e: &Expression) -> Option<Value> {
 }
 
 /// Whether the system function `name` has a value without the names of the design.
-fn has_own_value(name: &str) -> bool {
+pub(super) fn has_own_value(name: &str) -> bool {
     VALUE_FUNCTIONS.contains(&name) || BIT_FUNCTIONS.contains(&name)
 }
 

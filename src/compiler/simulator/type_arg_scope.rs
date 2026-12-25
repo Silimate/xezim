@@ -1119,7 +1119,7 @@ impl Simulator {
             };
             for e in [left, right] {
                 if selects_number(e)
-                    || !self.selects_are_known(e)
+                    || !self.reads_are_known(e)
                     || !self.types_are_bare(class, e)
                     || !self.place_names(e, site, &mut seen, &mut member)
                 {

@@ -5,12 +5,14 @@
 //! dropped.
 
 mod bounds;
+mod calls;
 
 use crate::static_array_bounds::for_each_class;
 pub(crate) use bounds::{
     Named, Text, actual, fold_parts, integer, is_query, put_text_order, selects_number, value_of,
 };
 use bounds::{is_order, literal, own_value, settle_bound, value_text};
+pub(crate) use calls::KnownCalls;
 use std::cell::{Cell, OnceCell};
 use std::sync::Arc;
 use xezim_core::ast::Span;
@@ -1417,19 +1419,27 @@ impl SelectRanges {
 
     fn all_selects(&self, e: &Expression, is_good: &dyn Fn(Option<bool>) -> bool) -> bool {
         let mut is_all = true;
-        for_each_sub_expr(e, &mut |e| {
-            is_all &= match &e.kind {
-                ExprKind::Ident(h) => h.path.iter().enumerate().all(|(at, part)| {
-                    let count = part.selects.len();
-                    let name = h.path[0].name.name.as_str();
-                    count == 0 || is_good(self.is_offset(name, at > 0, count - 1, true))
-                }),
-                ExprKind::Index { expr, .. } => is_good(self.is_base_offset(expr, true)),
-                ExprKind::RangeSelect(d) => is_good(self.is_base_offset(&d.expr, false)),
-                _ => true,
-            };
-        });
+        for_each_sub_expr(e, &mut |e| is_all &= self.is_select(e, is_good));
         is_all
+    }
+
+    /// `are_known` for the select `e` alone.
+    fn is_known(&self, e: &Expression) -> bool {
+        self.is_select(e, &|is_offset| is_offset == Some(false))
+    }
+
+    /// Whether `is_good` accepts the offset of what `e` selects from, if it does.
+    fn is_select(&self, e: &Expression, is_good: &dyn Fn(Option<bool>) -> bool) -> bool {
+        match &e.kind {
+            ExprKind::Ident(h) => h.path.iter().enumerate().all(|(at, part)| {
+                let count = part.selects.len();
+                let name = h.path[0].name.name.as_str();
+                count == 0 || is_good(self.is_offset(name, at > 0, count - 1, true))
+            }),
+            ExprKind::Index { expr, .. } => is_good(self.is_base_offset(expr, true)),
+            ExprKind::RangeSelect(d) => is_good(self.is_base_offset(&d.expr, false)),
+            _ => true,
+        }
     }
 
     /// `is_offset` for what a select of an index, or of a range, is from.

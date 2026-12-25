@@ -2233,6 +2233,8 @@ pub struct Simulator {
     #[serde(skip)]
     select_ranges: std::cell::OnceCell<crate::class_type_ranges::SelectRanges>,
     #[serde(skip)]
+    known_calls: crate::class_type_ranges::KnownCalls,
+    #[serde(skip)]
     typedef_keys_of: std::cell::OnceCell<crate::class_type_ranges::TypedefKeys>,
     /// `typedef_is_bare` by class and name.
     #[serde(skip)]

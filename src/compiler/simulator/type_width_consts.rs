@@ -1313,7 +1313,7 @@ impl Simulator {
             });
             found |= is_sized
                 && (selects_number(e)
-                    || !self.selects_are_known(e)
+                    || !self.reads_are_known(e)
                     || !self.class_bound_is_known(cname, e));
         });
         found
@@ -1879,7 +1879,7 @@ impl Simulator {
         }
         let outer = self.bound_depth.replace(self.in_function_depth);
         let value = value_of(e, &mut |e| {
-            if self.loses_argument(e, true) || !self.selects_are_known(e) {
+            if self.loses_argument(e, true) || !self.reads_are_known(e) {
                 return None;
             }
             if let Some(class) = &class
@@ -1958,10 +1958,12 @@ impl Simulator {
         })
     }
 
-    /// Whether the bound `e` selects only bits that count from 0, and elements.
-    pub(super) fn selects_are_known(&self, e: &Expression) -> bool {
+    /// Whether a run reads what the bound `e` selects and calls as its scope has it.
+    pub(super) fn reads_are_known(&self, e: &Expression) -> bool {
         let ranges = || SelectRanges::new(&self.module);
-        self.select_ranges.get_or_init(ranges).are_known(e)
+        let ranges = self.select_ranges.get_or_init(ranges);
+        let keys = self.typedef_keys();
+        ranges.are_known(e) && self.known_calls.are_known(&self.module, ranges, keys, e)
     }
 
     /// §8.13, §23.9: in the arguments `args` that class code gives the

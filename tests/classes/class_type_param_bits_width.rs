@@ -2907,3 +2907,32 @@ fn class_type_param_bits_static_locals() {
     assert_eq!(t_lines(src), expected);
     assert_eq!(compiled_t_lines(src), expected);
 }
+
+/// §8.25, §11.6.1, §13.4.1: a result typed by a type parameter, or sized by a
+/// parameter or by `$bits(T)`, has the width and sign of the specialization,
+/// and `return a + b;` is evaluated at that width.
+#[test]
+fn class_type_param_bits_results() {
+    let expected = [
+        "T|l16 0 bb97 bb97 bb97 ffff 0bb97 97 1b7 f0a7 | bb97 bb97 32f0 32f0 97 0bb97 1 6520",
+        "T|l40 0 217edcbb97 217edcbb97 217edcbb96 ffffffffff 1217edcbb97 17edcbb97 3923455b7 1eca865e0888888a7 | 217edcbb97 217edcbb97 98f65432f0 98f65432f0 17edcbb97 1217edcbb97 0 2066356600",
+        "T|lint 0 876543217edcbb97 876543217edcbb97 876543217edcbb96 ffffffffffffffff 1876543217edcbb97 876543217edcbb97 189abcdef923455b7 fedcba98f65432f088888888888888a7 | 876543217edcbb97 876543217edcbb97 fedcba98f65432f0 fedcba98f65432f0 876543217edcbb97 1876543217edcbb97 0 2066356600",
+        "T|s6 0 17 17 16 3f 57 17 37 207 | 17 17 30 30 17 57 0 -8",
+        "T|byte 0 97 97 96 ff 197 b97 05b7 2f08a7 | 97 97 f0 f0 b97 197 0 -8",
+        "T|st 0 397 397 397 7ff 397 7 7 07 | 397 397 2f0 2f0 7 397 0 376",
+        "T|b1 0 1 1 1 1 1 1 1 1 | 1 1 0 0 1 1 1 0",
+        "T|use 0 12884901894 103079215107 96 4 90 7531eca865e0 98f65432f1f1",
+        "T|l16 39 bb97 bb97 bb97 ffff 0bb97 97 1b7 f0a7 | bb97 bb97 32f0 32f0 97 0bb97 1 6520",
+        "T|l40 39 217edcbb97 217edcbb97 217edcbb96 ffffffffff 1217edcbb97 17edcbb97 3923455b7 1eca865e0888888a7 | 217edcbb97 217edcbb97 98f65432f0 98f65432f0 17edcbb97 1217edcbb97 0 2066356600",
+        "T|lint 39 876543217edcbb97 876543217edcbb97 876543217edcbb96 ffffffffffffffff 1876543217edcbb97 876543217edcbb97 189abcdef923455b7 fedcba98f65432f088888888888888a7 | 876543217edcbb97 876543217edcbb97 fedcba98f65432f0 fedcba98f65432f0 876543217edcbb97 1876543217edcbb97 0 2066356600",
+        "T|s6 39 17 17 16 3f 57 17 37 207 | 17 17 30 30 17 57 0 -8",
+        "T|byte 39 97 97 96 ff 197 b97 05b7 2f08a7 | 97 97 f0 f0 b97 197 0 -8",
+        "T|st 39 397 397 397 7ff 397 7 7 07 | 397 397 2f0 2f0 7 397 0 376",
+        "T|b1 39 1 1 1 1 1 1 1 1 | 1 1 0 0 1 1 1 0",
+        "T|use 39 12884901894 103079215107 96 4 90 7531eca865e0 98f65432f1f1",
+    ];
+    let src = include_str!("class_type_param_bits_results.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}

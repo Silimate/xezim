@@ -52,11 +52,16 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   labels, locals, results, and static and collection members. The arguments of
   the classes around a nested class can be any constant expression, such as a
   call of a constant function (`outer #(f())::inner k;`), a `$bits` or the
-  genvar of a loop generate block; in nested loop generate blocks, a genvar
-  there still leaves the default. `C::p` names the static of the class `C`
-  also where a variable `C` is visible (§6.19, §6.20.3, §6.24.1, §20.6.2,
-  §23.9, §8.7, §8.9, §8.13, §8.23, §8.25, §11.2.1, §11.6.1, §11.8.2, §13.4.1,
-  §13.4.3, §13.5, §18.5, §27.4, §35.5.6). (Silimate/xezim#619)
+  genvar of a loop generate block. One that has no value leaves the default,
+  and a value of a type parameter whole. A packed range sized by `$bits` of a
+  typedef of the class (`logic [$bits(w_t)-1:0] p;`) has the size of each
+  specialization, but still that of the default with `$bits(C #(W)::t)`, with
+  a typedef of an enclosing class, or in a class of a loop generate block
+  where it reads the genvar. A local variable of a procedure doesn't get the
+  value of a genvar in such an argument yet. `C::p` names the static of the
+  class `C` also where a variable `C` is visible (§6.19, §6.20.3, §6.24.1,
+  §20.6.2, §23.9, §8.7, §8.9, §8.13, §8.23, §8.25, §11.2.1, §11.6.1, §11.8.2,
+  §13.4.1, §13.4.3, §13.5, §18.5, §27.4, §35.5.6). (Silimate/xezim#619)
 * A continuous assignment of a select of a concatenation whose index is x
   or z (`{a, b}[1'bx]`) reads x (§11.5.1). Compiled code read bit 0.
 * Sized and based literals work as the bounds of a part-select of a formal or

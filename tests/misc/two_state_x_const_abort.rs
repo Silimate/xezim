@@ -231,3 +231,113 @@ fn x_default_values_match_four_state() {
     assert_eq!(lines(&off, "V"), want, "four-state run:\n{off}");
     assert!(stat(&on, "run_abort=") > 0, "no abort taken:\n{on}");
 }
+
+/// A loop whose second trip reaches the x arm (§12.7.1): the abort is not
+/// admitted in a block with a back edge, since the re-run would repeat the
+/// first trip's effects. Each clock prints three lines, as Icarus Verilog
+/// 13.0 does; the abort printed a fourth.
+const LOOP_DISPLAY: &str = r#"module tb_shape; logic clk=0; integer k=3, n=0; logic [2:0] c=3'b010; logic [3:0] a=4'b0101, y=0;
+ always @(posedge clk) for (int i=0;i<k;i++) begin if (c[i]) y = a & 4'b1x0x; $display("T tick"); n = n + 1; end
+ initial begin #1 clk=1; #1 $display("T n=%0d y=%b", n, y); clk=0; a=4'b01x1; #1 clk=1; #1 $display("T n=%0d y=%b", n, y); $finish; end
+endmodule
+"#;
+
+/// The same loop with an x bit in its input, so the x-plane executor runs
+/// it, where nothing is saved for undoing: `n` ends at 12 (Icarus Verilog
+/// 13.0); the abort left 16.
+const LOOP_XPLANE: &str = r#"module tb_shape; logic clk=0; logic [31:0] k=3, n=0; logic [2:0] c=3'b010; logic [3:0] a=4'b01x1; logic [7:0] y=0;
+ always @(posedge clk) for (int i=0;i<k;i++) begin if (c[i]) y = {a, 4'b1x0x}; n = n + 1; end
+ initial begin repeat (4) begin #1 clk=1; #1 clk=0; end $display("T n=%0d y=%b", n, y); $finish; end
+endmodule
+"#;
+
+#[test]
+fn x_arm_in_a_loop_runs_each_trip_once() {
+    let tick = "T tick";
+    let want_display = [
+        tick,
+        tick,
+        tick,
+        "T n=3 y=0x0x",
+        tick,
+        tick,
+        tick,
+        "T n=6 y=0x0x",
+    ];
+    for two_state in [true, false] {
+        let out = run(LOOP_DISPLAY, two_state);
+        assert_eq!(
+            lines(&out, "T "),
+            want_display,
+            "two_state={two_state}:\n{out}"
+        );
+        let out = run(LOOP_XPLANE, two_state);
+        assert_eq!(
+            lines(&out, "T "),
+            ["T n=12 y=01x11x0x"],
+            "two_state={two_state}:\n{out}"
+        );
+    }
+}
+
+/// Code coverage of a block whose x arm aborts on the x-plane executor (the
+/// input holds an x bit): the always_comb runs 5 times (time 0 and four
+/// changes of `a` or `c`, §9.2.2.2) and the `if` arm 3 times. The aborted
+/// x-plane run left its counts in place, so the VM counted again: 8 and 6.
+const COV: &str = r#"module tb_shape; logic c=0; logic [3:0] a=4'b0101; logic [7:0] b=0, y;
+ always_comb begin if (c) y = {a, 4'b1x0x}; else y = b; end
+ initial begin #1 a=4'b01x1; #1 c=1; #1 a=4'b11x1; #1 a=4'b10x1; #1 $display("T y=%b", y); $finish; end
+endmodule
+"#;
+
+/// Every `"count": N` of the coverage database, in file order, after a run
+/// with `--code-coverage`.
+fn cov_counts(src: &str, two_state: bool) -> (String, Vec<u64>) {
+    static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "xezim_tsxcov_{}_{}_{}",
+        u8::from(two_state),
+        std::process::id(),
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("tb.sv"), src).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_xezim"));
+    cmd.args([
+        "--simulate",
+        "-s",
+        "tb_shape",
+        "tb.sv",
+        "--no-cache",
+        "--code-coverage",
+    ])
+    .current_dir(&dir);
+    cmd.env_remove("XEZIM_JIT");
+    cmd.env_remove("XEZIM_AOT");
+    if !two_state {
+        cmd.env("XEZIM_TWO_STATE", "0");
+    }
+    let out = cmd.output().expect("run xezim");
+    let mut text = String::from_utf8_lossy(&out.stdout).to_string();
+    text.push_str(&String::from_utf8_lossy(&out.stderr));
+    let db = std::fs::read_to_string(dir.join("xezim_cov.json")).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&dir);
+    let counts = db
+        .split("\"count\": ")
+        .skip(1)
+        .filter_map(|t| t.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok())
+        .collect();
+    (text, counts)
+}
+
+#[test]
+fn aborted_x_plane_run_counts_coverage_once() {
+    let (on_text, on) = cov_counts(COV, true);
+    let (off_text, off) = cov_counts(COV, false);
+    assert_eq!(lines(&on_text, "T "), ["T y=10x11x0x"], "{on_text}");
+    assert_eq!(lines(&off_text, "T "), ["T y=10x11x0x"], "{off_text}");
+    // The always_comb, then its `if` arm, lead the statement list.
+    assert_eq!(off.get(..2), Some(&[5, 3][..]), "four-state counts {off:?}");
+    assert_eq!(on, off, "two-state counts differ:\n{on_text}");
+}

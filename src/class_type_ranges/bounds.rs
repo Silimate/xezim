@@ -3,7 +3,9 @@
 
 use super::{TYPE_QUERIES, each_range, each_range_mut, type_names, written_name};
 use xezim_core::Value;
-use xezim_core::ast::expr::{BinaryOp, ExprKind, Expression, NumberBase, NumberLiteral, UnaryOp};
+use xezim_core::ast::expr::{
+    BinaryOp, ExprKind, Expression, NumberBase, NumberLiteral, SystemCallData, UnaryOp,
+};
 use xezim_core::ast::types::{DataType, IntegerAtomType, Signing};
 use xezim_core::elaborate::{
     TypeEnv, eval_const_expr_val_env, expression_signedness, for_each_sub_expr,
@@ -47,13 +49,63 @@ fn number(n: i64) -> ExprKind {
     }))
 }
 
+/// `settle` for the bound `e`. False when a run would read only 64 bits of a string
+/// or a wider constant in it: it has them all in the operand of a cast and as the
+/// argument of a function.
+pub(crate) fn settle_bound(e: &mut Expression, sign_of: SignOf<'_>) -> bool {
+    settle(e, sign_of);
+    let mut rest = e.clone();
+    for_each_sub_expr_mut(&mut rest, &mut |e| match &mut e.kind {
+        ExprKind::Call(call) => call.args.clear(),
+        ExprKind::SystemCall(call) if call.name == "$__xz_size_cast" => call.args.clear(),
+        _ => {}
+    });
+    !is_wide(&rest, sign_of)
+}
+
+/// Write `64'(e)` for an `e` with a string or a constant of more than 64 bits and
+/// without a call, which a cast doesn't read. Whether it did.
+fn cast_wide(e: &mut Expression, sign_of: SignOf<'_>) -> bool {
+    let mut has_call = false;
+    for_each_sub_expr(e, &mut |e| has_call |= matches!(e.kind, ExprKind::Call(_)));
+    if has_call || !is_wide(e, sign_of) {
+        return false;
+    }
+    let inner = std::mem::replace(&mut e.kind, ExprKind::Empty);
+    let args = [number(64), inner].map(|kind| Expression::new(kind, e.span));
+    e.kind = system_call("$__xz_size_cast", args.into());
+    true
+}
+
+/// Whether `e` compares its operands.
+fn is_comparison(e: &Expression) -> bool {
+    use BinaryOp::*;
+    match &e.kind {
+        ExprKind::Binary { op, .. } => matches!(
+            op,
+            Eq | Neq | CaseEq | CaseNeq | WildcardEq | WildcardNeq | Lt | Leq | Gt | Geq
+        ),
+        ExprKind::Inside(_) => true,
+        _ => false,
+    }
+}
+
+/// `v` for a run. One with a size that needs more than 64 bits has all of them.
+fn settled(v: &Value) -> ExprKind {
+    match v.to_i64() {
+        Some(n) if fits(v) => number(n),
+        _ => literal(v),
+    }
+}
+
 /// Write the parts of the bound `e` that have no name in them as their values,
 /// each at the width that §11.6.1 gives it: a run evaluates a bound at 64 bits,
 /// where `Q + 3'd2` isn't cut and `4'sd13` isn't negative. `sign_of` has the
 /// signs of the names that stay.
 pub(crate) fn settle(e: &mut Expression, sign_of: SignOf<'_>) {
-    match const_value(e).and_then(|v| v.to_i64()) {
-        Some(n) => e.kind = number(n),
+    match const_value(e) {
+        Some(v) => e.kind = settled(&v),
+        None if cast_wide(e, sign_of) => {}
         None => settle_in_context(&mut [e], sign_of),
     }
 }
@@ -64,8 +116,7 @@ pub(crate) type ReadOperand<'a> = &'a mut dyn FnMut(&Expression) -> Option<Value
 
 /// §11.6.1, §11.8: the value of the bound `e`, whose operands have the values that
 /// `read` gives, with their widths and signs. None when one is not known.
-pub(crate) fn value_of(e: &Expression, read: ReadOperand<'_>) -> Option<i64> {
-    let mut e = e.clone();
+pub(crate) fn value_of(mut e: Expression, read: ReadOperand<'_>) -> Option<i64> {
     put_operands(&mut e, read)
         .then(|| const_value(&e))??
         .to_i64()
@@ -176,6 +227,109 @@ pub(crate) enum Named<'a> {
     /// A parameter or the result of a function.
     Value(&'a str),
     Type(&'a str),
+    /// A parameter: whether it can need more than 64 bits, not its sign.
+    Wide(&'a str),
+}
+
+/// Whether a constant in `e` can need more than 64 bits.
+fn is_wide(e: &Expression, sign_of: SignOf<'_>) -> bool {
+    let mut found = false;
+    for_each_sub_expr(e, &mut |e| {
+        found |= match &e.kind {
+            ExprKind::StringLiteral(_) => true,
+            ExprKind::Number(_) => own_value(e).is_some_and(|v| !fits(&v)),
+            _ => written_name(e).is_some_and(|name| sign_of(Named::Wide(&name)) == Some(true)),
+        };
+    });
+    found
+}
+
+/// Whether 64 bits have the value of `v`.
+fn fits(v: &Value) -> bool {
+    let is_set = |i: usize| v.get_bit_code(i) != 0;
+    let top = v.is_signed && v.width > 0 && is_set(v.width as usize - 1);
+    v.width <= 64 || (63..v.width as usize).all(|i| is_set(i) == top)
+}
+
+/// Whether a name is that of a string. None when it can be.
+pub(crate) type IsText<'a> = &'a dyn Fn(&str) -> Option<bool>;
+
+/// §6.16, §11.4.4: write `<`, `<=`, `>` and `>=` of strings in `e` as those of
+/// two vectors that start with the characters: the value of a string ends with
+/// them. False when an operand can't be read so.
+pub(crate) fn put_text_order(e: &mut Expression, is_text: IsText<'_>) -> bool {
+    use BinaryOp::{Geq, Gt, Leq, Lt};
+    let mut is_known = true;
+    for_each_sub_expr_mut(e, &mut |e| {
+        let ExprKind::Binary { op, left, right } = &mut e.kind else {
+            return;
+        };
+        if !matches!(op, Lt | Leq | Gt | Geq) {
+            return;
+        }
+        let texts = [&**left, &**right].map(|e| is_text_operand(e, is_text));
+        if texts == [Some(false); 2] {
+            return;
+        }
+        for operand in [left, right] {
+            let plain = unwrapped(operand);
+            // §11.10: elaboration puts a number for the name of a string constant.
+            is_known &= own_value(plain).is_some()
+                || written_name(plain).and_then(|name| is_text(&name)) == Some(true);
+            put_first(operand);
+        }
+    });
+    is_known
+}
+
+/// Whether the operand `e` is a string and no literal, which can be either.
+fn is_text_operand(e: &Expression, is_text: IsText<'_>) -> Option<bool> {
+    let any = |parts: &[&Expression]| {
+        let mut texts = parts.iter().map(|e| is_text_operand(e, is_text));
+        texts.try_fold(false, |any, text| Some(any | text?))
+    };
+    match &e.kind {
+        ExprKind::Paren(inner) => is_text_operand(inner, is_text),
+        ExprKind::Conditional {
+            then_expr,
+            else_expr,
+            ..
+        } => any(&[then_expr, else_expr]),
+        ExprKind::Concatenation(parts) => any(&parts.iter().collect::<Vec<_>>()),
+        ExprKind::Replication(d) => any(&d.exprs.iter().collect::<Vec<_>>()),
+        _ => written_name(e).map_or(Some(false), |name| is_text(&name)),
+    }
+}
+
+/// The bits that `put_text_order` gives a string.
+const TEXT_BITS: i64 = 4096;
+
+/// Write `4096'(text) << (4096 - $bits(text))` for the string `text`.
+fn put_first(text: &mut Expression) {
+    let span = text.span;
+    let new = |kind| Box::new(Expression::new(kind, span));
+    let binary = |op, left, right| new(ExprKind::Binary { op, left, right });
+    let bits = match own_value(text) {
+        Some(v) => number(8 * v.sv_string_bytes().len() as i64),
+        None => system_call("$bits", vec![text.clone()]),
+    };
+    let by = binary(BinaryOp::Sub, new(number(TEXT_BITS)), new(bits));
+    let args = vec![*new(number(TEXT_BITS)), text.clone()];
+    let left = new(system_call("$__xz_size_cast", args));
+    *text = *binary(BinaryOp::ShiftLeft, left, new(ExprKind::Paren(by)));
+}
+
+fn system_call(name: &str, args: Vec<Expression>) -> ExprKind {
+    let name = name.to_string();
+    ExprKind::SystemCall(Box::new(SystemCallData { name, args }))
+}
+
+/// `e` without parentheses.
+fn unwrapped(e: &Expression) -> &Expression {
+    match &e.kind {
+        ExprKind::Paren(inner) => unwrapped(inner),
+        _ => e,
+    }
 }
 
 /// §11.8.1: the signs of the operands of the operators in a bound.
@@ -227,13 +381,13 @@ fn settle_in_context(operands: &mut [&mut Expression], sign_of: SignOf<'_>) {
             (Place::InContext, Some(mut v)) => {
                 // A run would read a negative number of 32 bits as 2 ** 32 more.
                 v.is_signed &= is_signed || v.width >= 32;
-                e.kind = number(v.to_i64().unwrap_or(0));
+                e.kind = settled(&v);
             }
             (Place::InContext, None) => settle_operands(e, sign_of),
             // §11.4.10: the number of bits to shift by is unsigned.
             (Place::ShiftAmount, Some(mut v)) => {
                 v.is_signed = false;
-                e.kind = number(v.to_i64().unwrap_or(0));
+                e.kind = settled(&v);
             }
             _ => settle(e, sign_of),
         });
@@ -301,6 +455,9 @@ fn each_operand(e: &mut Expression, f: &mut dyn FnMut(&mut Expression, Place)) {
 /// `settle` for what is in `e`, which has a name and a width of its own.
 fn settle_operands(e: &mut Expression, sign_of: SignOf<'_>) {
     use BinaryOp::*;
+    if is_comparison(e) && cast_wide(e, sign_of) {
+        return;
+    }
     let settle = |e: &mut Expression| settle(e, sign_of);
     match &mut e.kind {
         ExprKind::Binary {
@@ -333,7 +490,9 @@ fn settle_operands(e: &mut Expression, sign_of: SignOf<'_>) {
         }
         ExprKind::Call(call) => {
             for arg in &mut call.args {
-                settle_in_context(&mut [arg], sign_of);
+                if !matches!(arg.kind, ExprKind::StringLiteral(_)) {
+                    settle_in_context(&mut [arg], sign_of);
+                }
             }
         }
         ExprKind::SystemCall(call) if BIT_FUNCTIONS.contains(&call.name.as_str()) => {

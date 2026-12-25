@@ -8,13 +8,13 @@ mod bounds;
 
 use crate::static_array_bounds::for_each_class;
 use bounds::Named;
-pub(crate) use bounds::{actual, integer, is_query, selects_number, value_of};
-use bounds::{literal, own_value, settle};
+pub(crate) use bounds::{actual, integer, is_query, put_text_order, selects_number, value_of};
+use bounds::{literal, own_value, settle_bound};
 use std::sync::Arc;
 use xezim_core::ast::Span;
 use xezim_core::ast::decl::{ClassItem, ClassMethod, ClassMethodKind, ImportItem, PackageItem};
 use xezim_core::ast::expr::{ExprKind, Expression};
-use xezim_core::ast::types::{DataType, IntegerVectorType, PackedDimension, Signing};
+use xezim_core::ast::types::{DataType, IntegerVectorType, PackedDimension, Signing, SimpleType};
 use xezim_core::elaborate::{
     ElaboratedClass, ElaboratedModule, TypeQueryDims, const_eval_i64_with_params,
     for_each_sub_expr, for_each_sub_expr_mut, is_type_signed_resolved, resolve_type_width,
@@ -257,6 +257,17 @@ fn in_scope(
     }
     let itself = |_: &str, v: &Value| Some(v.clone());
     let mut result = bound.clone();
+    let is_text = |name: &str| {
+        if let Some(cd) = classes.iter().find(|cd| is_member(cd, name)) {
+            return Some(cd.property_types.get(name).is_some_and(is_string));
+        }
+        let read = |key: &str, _: &Value| Some(integer(is_string_constant(elab, key).into()));
+        let read = constant_around(elab, source, around, in_block, name, &read)?;
+        Some(read.is_some_and(|v| v.to_i64() == Some(1)))
+    };
+    if !put_text_order(&mut result, &is_text) {
+        return None;
+    }
     let mut is_known = true;
     let mut constant_of = |name: &str, in_query: bool, read: Read<'_>| {
         // `CF.a` and `LIST[1]` are constants of their own.
@@ -322,7 +333,7 @@ fn in_scope(
             call.args[0].kind = ExprKind::TypeLiteral(Box::new(dt));
         }
     });
-    settle(&mut result, &|name| is_signed(elab, classes, name));
+    is_known &= settle_bound(&mut result, &|name| is_signed(elab, classes, name));
     is_known.then_some(result)
 }
 
@@ -341,6 +352,10 @@ fn is_signed(
         | ClassMethodKind::Extern(f) => Some(f.return_type.clone()),
     };
     let dt = match name {
+        Named::Wide(name) => {
+            let dt = (classes.iter()).find_map(|cd| cd.property_types.get(name));
+            return dt.map(is_wide);
+        }
         Named::Type(name) => (classes.iter())
             .find_map(|cd| {
                 let mut defaults = cd.type_param_default_types.iter();
@@ -367,6 +382,59 @@ fn is_signed(
         } if dimensions.is_empty() => None,
         _ => Some(is_type_signed_resolved(&dt, &elab.typedef_types)),
     }
+}
+
+/// Whether a value of type `dt` can need more than 64 bits: a string, or a vector
+/// with such a range.
+pub(crate) fn is_wide(dt: &DataType) -> bool {
+    let bound = |e: &Expression| const_eval_i64_with_params(e, None);
+    match dt {
+        DataType::IntegerVector { dimensions, .. } => dimensions.iter().any(|d| match d {
+            PackedDimension::Range { left, right, .. } => (bound(left).zip(bound(right)))
+                .is_some_and(|(left, right)| left.abs_diff(right) >= 64),
+            _ => false,
+        }),
+        _ => is_string(dt),
+    }
+}
+
+fn is_string(dt: &DataType) -> bool {
+    let kind = SimpleType::String;
+    matches!(dt, DataType::Simple { kind: of, .. } if *of == kind)
+}
+
+fn is_string_constant(elab: &ElaboratedModule, key: &str) -> bool {
+    elab.param_decl_types
+        .get(key)
+        .is_some_and(|dt| is_string(dt))
+}
+
+/// Whether `name`, read in the first of `classes`, is a string. None when a
+/// constant that may not be the one it names tells otherwise.
+pub(crate) fn is_text(
+    elab: &ElaboratedModule,
+    classes: &[&ElaboratedClass],
+    name: &str,
+) -> Option<bool> {
+    let has = |cd: &&&ElaboratedClass| cd.param_order.iter().any(|p| p == name);
+    if let Some(cd) = classes.iter().find(has) {
+        return Some(cd.property_types.get(name).is_some_and(is_string));
+    }
+    let first = classes.first();
+    let package = first.and_then(|cd| elab.class_decl_pkg.get(declared_name(cd)));
+    let own = match (package, first.and_then(|cd| cd.name.rsplit_once('.'))) {
+        _ if name.contains("::") => name.to_string(),
+        (Some(package), _) => format!("{package}::{name}"),
+        (None, Some((instance, _))) => format!("{instance}.{name}"),
+        (None, None) => name.to_string(),
+    };
+    if elab.parameters.contains_key(&own) {
+        return Some(is_string_constant(elab, &own));
+    }
+    let keys = elab.parameters.keys().filter(|key| leaf(key) == leaf(name));
+    let mut found = keys.map(|key| is_string_constant(elab, key));
+    let first = found.next().unwrap_or(false);
+    found.all(|is_text| is_text == first).then_some(first)
 }
 
 /// The vector with the width and sign of the integral typedef `name`, which the

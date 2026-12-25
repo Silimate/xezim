@@ -1114,6 +1114,7 @@ impl Simulator {
         let DataType::IntegerVector { dimensions, .. } = &mut to else {
             return Settled::Same;
         };
+        let (Site::Class(class) | Site::Around(class)) = site;
         let env = crate::elaborate::ParamEnv::Overlay {
             base: &self.module.parameters,
             top: &seen,
@@ -1127,6 +1128,9 @@ impl Simulator {
                 if matches!(e.kind, ExprKind::Number(_)) {
                     continue;
                 }
+                if !self.put_text_order(Some(class), e) {
+                    return Settled::Unplaced;
+                }
                 let is_put = Self::put_constants(e, &seen);
                 if member {
                     // An object evaluates it with the widths of its operands.
@@ -1137,7 +1141,7 @@ impl Simulator {
                     true => const_eval_i64_with_params_env(e, Some(&env)).map(integer),
                     false => Some(eval_const_expr_val_env(e, &env)),
                 };
-                let Some(n) = value_of(e, read) else {
+                let Some(n) = value_of((**e).clone(), read) else {
                     return Settled::Unplaced;
                 };
                 **e = int_expr(n);

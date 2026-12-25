@@ -15,7 +15,9 @@ use super::*;
 use crate::ast::decl::{ClassMethodKind, ConstraintItem, ParamValue};
 use crate::ast::expr::SystemCallData;
 use crate::ast::types::{DataType, IntegerVectorType, PackedDimension, Signing, UnpackedDimension};
-use crate::class_type_ranges::{OffsetConstants, integer, is_query, selects_number, value_of};
+use crate::class_type_ranges::{
+    OffsetConstants, integer, is_query, is_text, is_wide, put_text_order, selects_number, value_of,
+};
 
 /// How the name of a hidden constant starts. No identifier of a source does.
 const TYPE_WIDTH_PREFIX: &str = "$bits_";
@@ -1336,7 +1338,9 @@ impl Simulator {
                     let has = |cd: &super::elaborate::ElaboratedClass| {
                         cd.param_defaults.iter().any(|(p, _)| *p == n)
                     };
-                    self.class_up(cname, has).is_some()
+                    // 64 bits don't have the value of a string.
+                    (self.class_up(cname, has))
+                        .is_some_and(|cd| !cd.property_types.get(&n).is_some_and(is_wide))
                 });
                 is_own || self.class_site_reads_design(cname, e)
             }
@@ -1857,8 +1861,12 @@ impl Simulator {
     /// The value of the bound `e` for the running code. None when it is not
     /// certain.
     fn bound_value(&mut self, e: &Expression) -> Option<i64> {
-        let outer = self.bound_depth.replace(self.in_function_depth);
         let class = self.writing_class().map(str::to_string);
+        let mut e = e.clone();
+        if !self.put_text_order(class.as_deref(), &mut e) {
+            return None;
+        }
+        let outer = self.bound_depth.replace(self.in_function_depth);
         let value = value_of(e, &mut |e| {
             if self.loses_argument(e, true) || self.selects_offset(e) {
                 return None;
@@ -1873,6 +1881,19 @@ impl Simulator {
         });
         self.bound_depth = outer;
         value
+    }
+
+    /// The function of the same name, for the bound `e` written in `class`.
+    pub(super) fn put_text_order(&self, class: Option<&str>, e: &mut Expression) -> bool {
+        put_text_order(e, &|name| {
+            let mut classes: Vec<&super::elaborate::ElaboratedClass> = Vec::new();
+            let mut cur = class.and_then(|class| self.module.classes.get(class));
+            while let Some(cd) = cur.filter(|_| classes.len() < 64) {
+                classes.push(cd);
+                cur = (cd.extends.as_ref()).and_then(|base| self.module.classes.get(base));
+            }
+            is_text(&self.module, &classes, name)
+        })
     }
 
     /// Whether the bound `e` selects bits that don't count from 0.

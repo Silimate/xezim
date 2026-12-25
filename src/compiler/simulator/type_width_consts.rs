@@ -16,8 +16,9 @@ use crate::ast::decl::{ClassMethodKind, ConstraintItem, ParamValue};
 use crate::ast::expr::SystemCallData;
 use crate::ast::types::{DataType, IntegerVectorType, PackedDimension, Signing, UnpackedDimension};
 use crate::class_type_ranges::{
-    SelectRanges, TypedefKeys, Unread, integer, is_query, is_wide, names_type, put_text_order,
-    queried_in_scope, selects_number, text_of, typedef_bits, typedef_is_bare, value_of,
+    SelectRanges, TypedefKeys, Unread, classes_seen, integer, is_query, is_wide, names_type,
+    put_text_order, queried_in_scope, selects_number, text_of, typedef_bits, typedef_is_bare,
+    value_of,
 };
 
 /// How the name of a hidden constant starts. No identifier of a source does.
@@ -1992,6 +1993,19 @@ impl Simulator {
     pub(super) fn has_misread_name(&self, at: Option<&str>, e: &Expression) -> bool {
         let scopes = || at.map(|at| self.scopes_at(at)).unwrap_or_default();
         self.unread().is_in(&scopes, e)
+    }
+
+    /// The same for the bound `e` of a type parameter's default in `class`, apart from the
+    /// class's parameters: each object has its own values of those.
+    pub(super) fn default_has_misread_name(&self, class: &str, e: &Expression) -> bool {
+        let is_param = |name: &str| {
+            let cd = self.module.classes.get(class);
+            let classes = cd.map_or(Vec::new(), |cd| classes_seen(&self.module, cd));
+            let mut params = classes.iter().flat_map(|cd| &cd.param_order);
+            params.any(|param| param == name)
+        };
+        let scopes = || self.scopes_at(class);
+        self.unread().is_in_apart_from(&is_param, &scopes, e)
     }
 
     /// §8.13, §23.9: in the arguments `args` that class code gives the

@@ -77,7 +77,20 @@ impl Unread {
 
     /// Whether `e`, written in the `scopes`, has a name with another value or type.
     pub(crate) fn is_in<'n>(&self, scopes: &dyn Fn() -> Vec<&'n str>, e: &Expression) -> bool {
-        self.finds(scopes, e, &|name| self.names.get(name))
+        self.finds(scopes, e, &|name| self.names.get(name.itself()))
+    }
+
+    /// The same without the names that `is_param` finds and that have no scope before them.
+    pub(crate) fn is_in_apart_from<'n>(
+        &self,
+        is_param: &dyn Fn(&str) -> bool,
+        scopes: &dyn Fn() -> Vec<&'n str>,
+        e: &Expression,
+    ) -> bool {
+        self.finds(scopes, e, &|name| match name {
+            Name::Plain(name) if is_param(name) => None,
+            _ => self.names.get(name.itself()),
+        })
     }
 
     /// Whether `e` calls a function that elaboration doesn't evaluate.
@@ -86,21 +99,23 @@ impl Unread {
         scopes: &dyn Fn() -> Vec<&'n str>,
         e: &Expression,
     ) -> bool {
-        self.finds(scopes, e, &|name| self.names.get(&format!("{name}{CALL}")))
+        self.finds(scopes, e, &|name| {
+            self.names.get(&format!("{}{CALL}", name.itself()))
+        })
     }
 
     fn finds<'s, 'n>(
         &'s self,
         scopes_around: &dyn Fn() -> Vec<&'n str>,
         e: &Expression,
-        scopes_of_name: &dyn Fn(&str) -> Option<&'s HashMap<String, bool>>,
+        scopes_of_name: &dyn Fn(Name<'_>) -> Option<&'s HashMap<String, bool>>,
     ) -> bool {
         if self.names.is_empty() {
             return false;
         }
         let mut found = false;
         each_name(e, &mut |name| {
-            let Some(scopes) = scopes_of_name(name.itself()) else {
+            let Some(scopes) = scopes_of_name(name) else {
                 return;
             };
             let is_read = match name {

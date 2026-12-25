@@ -234,7 +234,7 @@ fn restore_ranges(elab: &mut ElaboratedModule, key: &str, source: &Source<'_>) -
 }
 
 /// The class `cd`, its bases and the classes around them, inner scopes first.
-fn classes_seen<'a>(
+pub(crate) fn classes_seen<'a>(
     elab: &'a ElaboratedModule,
     cd: &'a ElaboratedClass,
 ) -> Vec<&'a ElaboratedClass> {

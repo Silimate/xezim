@@ -1150,9 +1150,13 @@ impl Simulator {
                 return Settled::Same;
             };
             for e in [left, right] {
+                let is_misread = || match is_argument {
+                    true => self.has_misread_name(Some(class), e),
+                    false => self.default_has_misread_name(class, e),
+                };
                 if selects_number(e)
                     || !self.selects_are_known(e)
-                    || is_argument && self.has_misread_name(Some(class), e)
+                    || is_misread()
                     || !self.types_are_bare(class, e)
                     || !self.place_names(e, site, &mut seen, &mut member)
                 {

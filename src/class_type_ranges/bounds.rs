@@ -344,6 +344,10 @@ pub(super) fn operand_text(e: &Expression, text_of: TextOf<'_>) -> Text {
         });
         all.unwrap_or(Text::Not)
     };
+    let whole = |text: Text| match text {
+        Text::Number(_) | Text::Open(_) => Text::Open(None),
+        _ => text,
+    };
     let text = match &e.kind {
         ExprKind::StringLiteral(_) => Text::Literal(0),
         ExprKind::Paren(inner) => operand_text(inner, text_of),
@@ -352,8 +356,9 @@ pub(super) fn operand_text(e: &Expression, text_of: TextOf<'_>) -> Text {
             else_expr,
             ..
         } => of_parts(&mut [&**then_expr, &**else_expr].into_iter()),
-        ExprKind::Concatenation(parts) => of_parts(&mut parts.iter()),
-        ExprKind::Replication(d) => of_parts(&mut d.exprs.iter()),
+        // The width of a part isn't that of the whole.
+        ExprKind::Concatenation(parts) => whole(of_parts(&mut parts.iter())),
+        ExprKind::Replication(d) => whole(of_parts(&mut d.exprs.iter())),
         ExprKind::Number(_) => own_value(e).map_or(Text::Not, |v| match value_text(&v) {
             Text::Open(Some(width)) => Text::Number(width),
             text => text,

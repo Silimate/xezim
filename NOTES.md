@@ -69,7 +69,9 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   enclosing class, in a class of a loop generate block where it reads the
   genvar, or with `$bits` of a select of a property (`$bits(q[2:0])`) or of an
   array property. A function called there doesn't read the constants of its
-  module instance. A local variable of a procedure doesn't get the value of a
+  module instance. A concatenation of a parameter of the class in a range
+  (`logic [{1'b0, W[3:0]}:0] p;`) and a value there that wraps at 32 bits are
+  still read wrong. A local variable of a procedure doesn't get the value of a
   genvar in such an argument yet. `C::p` names the static of the class `C` also
   where a variable `C` is visible (§6.19, §6.20.3, §6.24.1, §20.6.2, §20.7,
   §23.9, §8.7, §8.9, §8.10, §8.13, §8.23, §8.25, §11.2.1, §11.6.1, §11.8.2,

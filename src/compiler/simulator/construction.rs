@@ -4737,11 +4737,15 @@ impl Simulator {
                     let sized = self.class_has_type_width_const(&class_name_owned);
                     let frags: Vec<String> = ta
                         .iter()
-                        .filter_map(|e| {
+                        .enumerate()
+                        .filter_map(|(at, e)| {
                             self.expr_to_spec_fragment(e)
                                 .or_else(|| self.fold_enclosing_param_expr(e))
                                 .or_else(|| {
                                     sized.then(|| self.scoped_type_arg_fragment(e)).flatten()
+                                })
+                                .or_else(|| {
+                                    sized.then(|| self.arg_value_fragment(class_def, at, e))?
                                 })
                         })
                         .collect();

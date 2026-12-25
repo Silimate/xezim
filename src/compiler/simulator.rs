@@ -2076,8 +2076,12 @@ pub struct Simulator {
     /// (`catch_up_stopped_late_nets`).
     late_overridden: HashSet<usize>,
     /// The signals off the stopped loops that their comb drivers read, with
-    /// the value each had when a settle last looked (`note_late_gates`).
+    /// the value each had when a settle last looked (`note_late_gates`), and
+    /// the large arrays they read, packed or as a run of signals, each with
+    /// a net of the loop that reads it (`note_late_gate_arrays`).
     late_gates: HashMap<usize, Value>,
+    late_gate_segs: Vec<(usize, usize)>,
+    late_gate_ranges: Vec<(usize, usize, usize)>,
     /// How often a loop at the settle limit went on in the slot because a
     /// net reaching it had just changed (`LATE_FEEDER_PASSES`), by net.
     late_passed: HashMap<usize, u64>,

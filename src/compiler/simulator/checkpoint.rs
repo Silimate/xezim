@@ -1314,6 +1314,9 @@ impl Simulator {
             count.set(0);
         }
         super::super::interrupt::publish_sim_time(self.time);
+        // §4.4.2.2: what the stopped loops keep beside `late_dirty`, from
+        // the restored entry table and overrides.
+        self.rebuild_late_records();
         self.checkpoint_restored = true;
         audit::write_digests(self, &format!("{path}.restore"));
         Ok(())

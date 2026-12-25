@@ -107,6 +107,9 @@ impl Simulator {
         if !self.late_seen.is_empty() && !self.settling {
             self.note_late_inputs();
         }
+        if !(self.late_gate_segs.is_empty() && self.late_gate_ranges.is_empty()) && !self.settling {
+            self.note_late_gate_arrays();
+        }
         // §29: sequential UDPs mutate per-instance state during evaluation,
         // which the parallel/BSP isolated eval (`&self`, view-based) cannot do.
         // Force the serial fixpoint path whenever the design contains any UDP.

@@ -5776,6 +5776,8 @@ impl Simulator {
             late_override_hits: Vec::new(),
             late_overridden: HashSet::default(),
             late_gates: HashMap::default(),
+            late_gate_segs: Vec::new(),
+            late_gate_ranges: Vec::new(),
             late_passed: HashMap::default(),
             late_warned: HashSet::default(),
             proc_settle_defer: false,

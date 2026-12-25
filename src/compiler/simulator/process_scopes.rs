@@ -6414,22 +6414,100 @@ impl Simulator {
         }
     }
 
+    /// §4.4.2.2: a cell was written of a large array that a comb driver of
+    /// a stopped loop reads through a variable index (`keep_late_gates`):
+    /// as for a signal that one reads, the stopped nets that the loop's net
+    /// reaches run their drivers again at the settle's end, whatever the
+    /// cell. A settle looks once at the arrays it starts from, and not at
+    /// all while no loop is stopped.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn note_late_gate_arrays(&mut self) {
+        if self.late_dirty.is_empty() {
+            self.late_gate_segs.clear();
+            self.late_gate_ranges.clear();
+            return;
+        }
+        for &(seg, net) in &self.late_gate_segs {
+            if self.dirty_packed_segs.contains(&seg) {
+                self.late_noted.push(net);
+            }
+        }
+        let mut hit = vec![false; self.late_gate_ranges.len()];
+        for &id in &self.dirty_list {
+            if !self.dirty_signals[id] {
+                continue;
+            }
+            for (k, &(lo, hi, net)) in self.late_gate_ranges.iter().enumerate() {
+                if !hit[k] && (lo..hi).contains(&id) {
+                    hit[k] = true;
+                    self.late_noted.push(net);
+                }
+            }
+        }
+    }
+
     /// Keep the signals off stopped loop `members` that its comb drivers
-    /// read, with their values now (`note_late_gates`).
+    /// read, with their values now, and the large arrays they read, with the
+    /// net of the loop that reads each (`note_late_gates`,
+    /// `note_late_gate_arrays`): a write to a cell of one counts, whatever
+    /// the cell, so that a large array costs no more than a signal.
     fn keep_late_gates(&mut self, members: &[usize]) {
         let on: HashSet<usize> = members.iter().copied().collect();
         for &m in members {
             for e in self.comb_writers_of(m) {
-                for &r in &self.comb_entries[e].cold.read_signal_ids {
+                let cold = &self.comb_entries[e].cold;
+                let mut segs: Vec<usize> = cold.read_packed_segs.clone();
+                for &r in &cold.read_signal_ids {
                     let r = r as usize;
-                    if !on.contains(&r)
+                    if is_packed_id(r) {
+                        segs.push(packed_seg_idx(r));
+                    } else if !on.contains(&r)
                         && let Some(v) = self.signal_table.get(r)
                     {
                         self.late_gates.insert(r, v.clone());
                     }
                 }
+                for &(lo, hi) in &cold.read_sig_ranges {
+                    if !self.late_gate_ranges.contains(&(lo, hi, m)) {
+                        self.late_gate_ranges.push((lo, hi, m));
+                    }
+                }
+                for seg in segs {
+                    if !self.late_gate_segs.contains(&(seg, m)) {
+                        self.late_gate_segs.push((seg, m));
+                    }
+                }
             }
         }
+    }
+
+    /// After a restore from a checkpoint: the stopped loops keep again what
+    /// they kept when they stopped (`keep_late_gates`, `keep_late_forced`),
+    /// with the values there are now, which a settle had noted before the
+    /// checkpoint was taken, so no override already there counts as new.
+    pub(super) fn rebuild_late_records(&mut self) {
+        self.late_gates.clear();
+        self.late_gate_segs.clear();
+        self.late_gate_ranges.clear();
+        self.late_forced.clear();
+        self.late_override_hits.clear();
+        self.late_overridden.clear();
+        if self.late_dirty.is_empty() {
+            return;
+        }
+        let nets: Vec<usize> = self.late_dirty.iter().copied().collect();
+        let (cycle_of, cycles) = self.comb_cycles_through(&nets);
+        let mut loops: Vec<usize> = nets
+            .iter()
+            .filter_map(|n| cycle_of.get(n).copied())
+            .collect();
+        loops.sort_unstable();
+        loops.dedup();
+        for c in loops {
+            self.keep_late_gates(&cycles[c]);
+        }
+        self.late_forced = self.forced_signals.keys().copied().collect();
     }
 
     /// The loops that stop see the overrides there are now

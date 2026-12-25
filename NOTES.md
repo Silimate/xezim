@@ -47,19 +47,22 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   100 times the settle limit of rounds in a time slot, and a change that
   reaches a stopped loop's nets, or a signal that one of its drivers reads
   (the enable of a ring through a plain net), runs their own zero-delay
-  drivers again, after a restore from a checkpoint too (§4.4.2.2). An update in flight
-  when a loop stops still commits, and so does a change from outside the
-  loop that reaches it then; a change from inside a stopped loop does not
-  start it again, and one that a process the loop wakes makes to a vector
-  it reads keeps it going twice in a time slot at most. The nets a time
-  slot stopped catch up once its Active, Inactive and NBA work is done,
-  before the Observed region: their drivers run again and the loop goes
-  round, so one that a force, a store into an array cell or a write to
-  other bits of its vector ended settles, and one that has not ended stops
-  again once a change has had the rounds to go round it, with no second
-  warning. A `#0` continuation or a nonblocking assignment may still see a
-  stopped loop's values before that, and a loop that the Observed or
-  Reactive region starts again catches up again. A force or release that
+  drivers again, after a restore from a checkpoint too (§4.4.2.2); so does
+  a write to any cell of a large array that one of its drivers reads
+  through a variable index, though that cell may not be the one it reads.
+  An update in flight when a loop stops still commits, and so does a
+  change from outside the loop that reaches it then; a change from inside
+  a stopped loop does not start it again, and one that a process the loop
+  wakes makes to a vector it reads keeps it going twice in a time slot at
+  most. The nets a time slot stopped catch up once its Active, Inactive
+  and NBA work is done, before the Observed region: their drivers run
+  again and the loop goes round, so one that a force, a store into an
+  array cell or a write to other bits of its vector ended settles, and
+  one that has not ended stops again once a change has had the rounds to
+  go round it, with no second warning. A `#0` continuation or a
+  nonblocking assignment may still see a stopped loop's values before
+  that, and a loop that the Observed or Reactive region starts again
+  catches up again. A force or release that
   sets, replaces or lifts the override on a net that reaches a stopped
   loop (through VPI or `uvm_hdl_force` too) catches it up again in any
   slot, with a new count, though no value changed, and a new operand of

@@ -3156,3 +3156,39 @@ fn class_type_param_bits_nested_signs() {
     assert_eq!(interpreted_t_lines(src), expected);
     assert_eq!(compiled_t_lines(src), expected);
 }
+
+/// §7.4, §6.16, §5.7.1, §11.4.4, §11.6.1, §8.25: a bound of a class argument counts
+/// the bits of a select from the declared range, `$bits` of an array typedef has all
+/// elements, `'1` is 1, and strings and constants of more than 64 bits are read
+/// whole. An argument or a formal whose bound isn't known cuts nothing.
+#[test]
+fn class_type_param_bits_whole_bounds() {
+    let expected = [
+        "T|3 selects 12 7 7 7 f 6",
+        "T|9 selects 18 13 13 13 f 12",
+        "T|8 arrays 32 16 16 6 24",
+        "T|8 array arguments 16 14 24",
+        "T|5 arrays 20 15 24 16 24",
+        "T|5 array arguments 24 11 24",
+        "T|3 fills 4 3 4",
+        "T|9 fills 10 9 9",
+        "T|wide_mode texts 12 4 4 12 12 12",
+        "T|wide_mode text arguments 12 4 4 12 12 12",
+        "T|wide_mode wide 7 12 7 10 f 4",
+        "T|tide_mode texts 5 13 13 5 5 13",
+        "T|tide_mode text arguments 5 13 13 5 5 13",
+        "T|tide_mode wide 8 13 8 5 f 13",
+        "T|ide_mode texts 6 14 14 6 6 14",
+        "T|ide_mode text arguments 6 14 14 6 6 14",
+        "T|ide_mode wide 9 14 6 6 f 14",
+        "T|a_wide_mode texts 7 7 15 7 7 15",
+        "T|a_wide_mode text arguments 7 7 15 7 7 15",
+        "T|a_wide_mode wide 10 15 10 7 f 15",
+        "T|wide_mode order in a package 4 4",
+        "T|a_wide_mode order in a package 13 13",
+    ];
+    let src = include_str!("class_type_param_bits_whole_bounds.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}

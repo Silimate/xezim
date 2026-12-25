@@ -732,6 +732,13 @@ impl Simulator {
         self.names_param(class, &names, 0)
     }
 
+    /// Adds to `out` the names in the type `dt` that can be parameters of a
+    /// class: those in its packed dimensions, its own, and those in the class
+    /// arguments of the type and of its scopes. A struct member and a type
+    /// argument (`C #(T)::t`) are types too, so it calls itself for them.
+    /// `names_param`, `dt_names_param` and `arg_names` use the names to tell
+    /// whether the type depends on a parameter that an open object
+    /// (`is_open_at`) has no value for.
     fn type_names(dt: &DataType, out: &mut Vec<String>) {
         Self::type_dim_idents(dt, 0, out);
         match dt {

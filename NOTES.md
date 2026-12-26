@@ -138,13 +138,10 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   and a function is the top module's where that has one of the same name. An
   element of a local array with a size (`logic [W-1:0] g [3];`), of a local
   queue or of a parameter's type has a wrong width in a concatenation (`{g[0],
-  g[1]} = {g[1], g[0]};`). A constant of a package, or of a module that another
-  instantiates, takes `$bits` of a variable of a package for 0 (`localparam int
-  G = $bits(v) * 4;`), so a class argument that it sizes (`holder #(logic
-  [G-1:0]) h;`) cuts values. `C::p` names the static of the class `C` also
-  where a variable `C` is visible (§6.19, §6.20.3, §6.24.1, §20.6.2, §20.7,
-  §23.9, §8.7, §8.9, §8.10, §8.13, §8.23, §8.25, §11.2.1, §11.6.1, §11.8.2,
-  §13.4.1, §13.4.3, §13.5, §18.5, §26.3, §27.4, §35.5.6).
+  g[1]} = {g[1], g[0]};`). `C::p` names the static of the class `C` also where
+  a variable `C` is visible (§6.19, §6.20.3, §6.24.1, §20.6.2, §20.7, §23.9,
+  §8.7, §8.9, §8.10, §8.13, §8.23, §8.25, §11.2.1, §11.6.1, §11.8.2, §13.4.1,
+  §13.4.3, §13.5, §18.5, §26.3, §27.4, §35.5.6).
   (Silimate/xezim#619)
 * An array element can be written with an index that is itself a part-select
   (`mem[addr[5:0]] = data`, `h.a[k[0 +: 4]] = v`) while a class object or a

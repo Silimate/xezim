@@ -377,3 +377,188 @@ endmodule
         &["'{3, 4, 5, 6}", "'{0, 1, 2, 3}", "2 2 2 2", "1 '{3, 4, 5}"],
     );
 }
+
+/// §7.10.1: the index of an append is evaluated once, before the queue grows.
+#[test]
+fn append_at_the_size_through_ref() {
+    check(
+        r#"module top;
+  int a[$], w[$], n; string s[$]; byte y[$]; int rr[$][$];
+  function automatic int nxt(); n++; return w.size(); endfunction
+  function automatic void one(ref int q[$]); q[q.size()] = 10; endfunction
+  function automatic void two(ref int q[$]); q[q.size()] = 5; q[q.size()] = 6; endfunction
+  function automatic void str(ref string q[$]); q[q.size()] = "x"; q[q.size()] = "y"; endfunction
+  function automatic void byt(ref byte q[$]); q[q.size()] = 300; endfunction
+  function automatic void expr(ref int q[$]); q[q.size() - 1 + 1] = 3; q[q[0] + 1] = 4; endfunction
+  function automatic void add(ref int q[$]); q[q.size()] += 5; endfunction
+  function automatic void nest(ref int q[$]); one(q); q[q.size()] = 32; endfunction
+  function automatic void row(ref int q[$][$]); q[0][q[0].size()] = 5; q[0][q[0].size()] = 6; endfunction
+  function automatic void eff(ref int q[$]); q[nxt()] = 14; endfunction
+  function automatic void inc(ref int q[$]); int k = q.size(); q[k++] = 1; q[k++] = 2; q[k] = k; endfunction
+  function automatic void past(ref int q[$]); q[q.size() + 1] = 3; q[q.size() - 1] = 9; q[-1] = 3; endfunction
+  task automatic tk(ref int q[$]); q[q.size()] = 41; #1 q[q.size()] = 42; endtask
+  function automatic void out(output int v); v = 77; endfunction
+  initial begin
+    a = '{1, 2}; one(a); $display("T|one %p", a);
+    a = '{1, 2}; two(a); $display("T|two %p", a);
+    a = {}; two(a); $display("T|empty %p", a);
+    str(s); $display("T|str %p", s);
+    byt(y); $display("T|byt %p", y);
+    a = '{1}; expr(a); $display("T|expr %p", a);
+    a = '{1}; add(a); $display("T|add %p", a);
+    a = '{8}; nest(a); $display("T|nest %p", a);
+    rr = '{'{1}}; row(rr); $display("T|row %p", rr);
+    w = '{1, 2}; eff(w); $display("T|eff %0d %p", n, w);
+    a = '{8}; inc(a); $display("T|inc %p", a);
+    a = '{1, 2}; past(a); $display("T|past %p", a);
+    a = '{8}; tk(a); $display("T|tk %p", a);
+    a = '{1}; out(a[a.size()]); $display("T|out %p", a);
+    $finish;
+  end
+endmodule
+"#,
+        &[
+            "one '{1, 2, 10}",
+            "two '{1, 2, 5, 6}",
+            "empty '{5, 6}",
+            r#"str '{"x", "y"}"#,
+            "byt '{44}",
+            "expr '{1, 3, 4}",
+            "add '{1, 5}",
+            "nest '{8, 10, 32}",
+            "row '{'{1, 5, 6}}",
+            "eff 1 '{1, 2, 14}",
+            "inc '{8, 1, 2, 3}",
+            "past '{1, 9}",
+            "tk '{8, 41, 42}",
+            "out '{1, 77}",
+        ],
+    );
+}
+
+#[test]
+fn append_at_the_size_of_a_bounded_queue() {
+    check(
+        r#"module top;
+  class c; int q[$:2]; endclass
+  int b[$:2]; c o;
+  function automatic void add(ref int q[$:2]); q[q.size()] = 7; q[q.size()] = 8; q[q.size()] = 9; endfunction
+  initial begin
+    b = '{1}; add(b); $display("T|%p", b); add(b); $display("T|%p", b);
+    o = new; o.q = '{1}; add(o.q); $display("T|%p", o.q);
+    $finish;
+  end
+endmodule
+"#,
+        &["'{1, 7, 8}", "'{1, 7, 8}", "'{1, 7, 8}"],
+    );
+}
+
+#[test]
+fn append_at_the_size_of_a_class_queue() {
+    check(
+        r#"module top;
+  int m[$];
+  class c; int q[$]; static int s[$];
+    function void app(int v); q[q.size()] = v; endfunction
+    function void sapp(int v); s[s.size()] = v; endfunction
+    function void mapp(int v); m[m.size()] = v; endfunction
+  endclass
+  c o;
+  function automatic void two(ref int q[$]); q[q.size()] = 5; q[q.size()] = 6; endfunction
+  initial begin
+    o = new; o.q = '{1, 2}; two(o.q); $display("T|ref %p", o.q);
+    c::s = '{1}; two(c::s); $display("T|static ref %p", c::s);
+    o.app(2); o.app(3); o.q[o.q.size()] = 4; $display("T|method %p", o.q);
+    o.sapp(2); $display("T|static %p", c::s);
+    m = '{1}; o.mapp(2); o.mapp(3); $display("T|module %p", m);
+    $finish;
+  end
+endmodule
+"#,
+        &[
+            "ref '{1, 2, 5, 6}",
+            "static ref '{1, 5, 6}",
+            "method '{1, 2, 5, 6, 2, 3, 4}",
+            "static '{1, 5, 6, 2}",
+            "module '{1, 2, 3}",
+        ],
+    );
+}
+
+#[test]
+fn append_at_the_size_of_a_row() {
+    check(
+        r#"module top;
+  typedef struct { int n; int q[$]; } st;
+  class c; int r[$][$]; int aq[string][$];
+    function void app(int v); r[0][r[0].size()] = v; endfunction
+    function void aapp(int v); aq["k"][aq["k"].size()] = v; endfunction
+  endclass
+  int rr[$][$], sa[string][$], ia[int][$], a[$], n; st s; c o;
+  function automatic void two(ref int q[$]); q[q.size()] = 5; q[q.size()] = 6; endfunction
+  initial begin
+    rr = '{'{1}}; rr[0][rr[0].size()] = 2; rr[0][rr[0].size()] = 3; $display("T|queue %p", rr);
+    sa["k"] = '{1}; sa["k"][sa["k"].size()] = 2; $display("T|string key %p", sa["k"]);
+    ia[3] = '{1}; ia[3][ia[3].size()] = 2; ia[3][ia[3].size()] = 3; $display("T|int key %p", ia[3]);
+    o = new; o.r.push_back('{1}); o.app(2); two(o.r[0]); $display("T|class %p", o.r[0]);
+    o.aq["k"] = '{1}; o.aapp(2); o.aq["k"][o.aq["k"].size()] = 3; $display("T|class key %p", o.aq["k"]);
+    s.q = '{1}; s.q[s.q.size()] = 2; two(s.q); $display("T|struct %p", s.q);
+    a = '{1}; n = $sscanf("42", "%d", a[a.size()]); $display("T|sscanf %0d %p", n, a);
+    $finish;
+  end
+endmodule
+"#,
+        &[
+            "queue '{'{1, 2, 3}}",
+            "string key '{1, 2}",
+            "int key '{1, 2, 3}",
+            "class '{1, 2, 5, 6}",
+            "class key '{1, 2, 3}",
+            "struct '{1, 2, 5, 6}",
+            "sscanf 1 '{1, 42}",
+        ],
+    );
+}
+
+/// §11.4.1: the expression that selects the row is evaluated once.
+#[test]
+fn append_to_a_row_chosen_by_a_call() {
+    check(
+        r#"module top;
+  int q[$][$], aq[string][$], i, n, s;
+  function automatic int f(); n++; return 1; endfunction
+  function automatic string k(); n++; return "k"; endfunction
+  function automatic void out(output int v); v = 7; endfunction
+  function automatic void rst(); q = '{'{1}, '{2, 3}, '{4}}; i = 1; n = 0; endfunction
+  initial begin
+    rst(); q[i++][q[1].size()] = 7; $display("T|inc %0d %p", i, q);
+    rst(); q[i++][2] = 7; $display("T|inc literal %0d %p", i, q);
+    rst(); i = 0; q[i++][q[0].size()] = 7; $display("T|first row %0d %p", i, q);
+    rst(); s = 2; q[f()][s] = 7; $display("T|call %0d %p", n, q);
+    rst(); q[f()][2] = 7; $display("T|call literal %0d %p", n, q);
+    rst(); q[f()][q[f()].size()] = 7; $display("T|two calls %0d %p", n, q);
+    rst(); out(q[f()][q[1].size()]); $display("T|output %0d %p", n, q);
+    rst(); out(q[f()][2]); $display("T|output literal %0d %p", n, q);
+    rst(); out(q[i++][q[1].size()]); $display("T|output inc %0d %p", i, q);
+    n = 0; aq["k"] = '{1}; aq[k()][aq["k"].size()] = 7; $display("T|key %0d %p", n, aq["k"]);
+    n = 0; aq["k"] = '{1}; out(aq[k()][aq["k"].size()]); $display("T|output key %0d %p", n, aq["k"]);
+    $finish;
+  end
+endmodule
+"#,
+        &[
+            "inc 2 '{'{1}, '{2, 3, 7}, '{4}}",
+            "inc literal 2 '{'{1}, '{2, 3, 7}, '{4}}",
+            "first row 1 '{'{1, 7}, '{2, 3}, '{4}}",
+            "call 1 '{'{1}, '{2, 3, 7}, '{4}}",
+            "call literal 1 '{'{1}, '{2, 3, 7}, '{4}}",
+            "two calls 2 '{'{1}, '{2, 3, 7}, '{4}}",
+            "output 1 '{'{1}, '{2, 3, 7}, '{4}}",
+            "output literal 1 '{'{1}, '{2, 3, 7}, '{4}}",
+            "output inc 2 '{'{1}, '{2, 3, 7}, '{4}}",
+            "key 1 '{1, 7}",
+            "output key 1 '{1, 7}",
+        ],
+    );
+}

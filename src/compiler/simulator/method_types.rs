@@ -15,6 +15,65 @@ impl Simulator {
             .map_or(&self.module.typedef_types, |t| &t.1)
     }
 
+    /// §6.8, §13.4.1: whether the implicit return variable of a subroutine
+    /// returning `rt` starts at 0, its type being 2-state, rather than x. A
+    /// type name resolves in the scope that declares it: the class `class`
+    /// and its ancestors, else the package `pkg`, then the design. `None`
+    /// when a name names no type there, or a type parameter of the class,
+    /// which only a specialization binds.
+    pub(super) fn return_var_two_state(
+        &self,
+        rt: &DataType,
+        class: Option<&str>,
+        pkg: Option<&str>,
+    ) -> Option<bool> {
+        let tt = self.method_typedef_types();
+        let mut dt = rt;
+        let mut class = class;
+        for _ in 0..64 {
+            let DataType::TypeReference { name, .. } = dt else {
+                break;
+            };
+            let n = name.name.name.as_str();
+            let next = match (name.single_scope(), class) {
+                // `C::t`: a typedef of class `C` (a package's is in the table).
+                (Some(scope), _) => self.class_local_typedef_decl(&scope.name, n),
+                (None, _) if name.has_scope() => None,
+                (None, Some(c)) => match self.class_local_typedef_decl(c, n) {
+                    None if self.class_chain_type_param(c, n) => return None,
+                    found => found,
+                },
+                (None, None) => pkg.and_then(|p| tt.get(&format!("{p}::{n}")).map(|t| ("", t))),
+            };
+            let Some((owner, next)) = next else {
+                break;
+            };
+            // The target's own names resolve where the typedef is declared.
+            if !owner.is_empty() {
+                class = Some(owner);
+            }
+            dt = next;
+        }
+        let resolved = super::elaborate::resolve_typedef_chain(dt, tt);
+        (!matches!(resolved, DataType::TypeReference { .. }))
+            .then(|| super::elaborate::is_type_two_state_resolved(resolved, tt))
+    }
+
+    /// Whether class `c` or an ancestor declares the type parameter `n`.
+    fn class_chain_type_param(&self, c: &str, n: &str) -> bool {
+        let mut cur = Some(c);
+        for _ in 0..64 {
+            let Some(cd) = cur.and_then(|c| self.module.classes.get(c)) else {
+                return false;
+            };
+            if cd.type_param_names.iter().any(|t| t == n) {
+                return true;
+            }
+            cur = cd.extends.as_deref();
+        }
+        false
+    }
+
     /// Declared return width of the function `func` names, without calling it.
     /// `None` when the callee is not a plain module-scope function (a method,
     /// a class constructor, an array builtin), where the caller falls back to

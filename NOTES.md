@@ -10,6 +10,14 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* The implicit return variable of a function whose return type is a named
+  2-state type (`typedef int int_t`, an enum or packed struct over `bit`, a
+  class's `typedef bit [7:0] t_t`, a package's, an instance's or a type
+  parameter bound to one) starts at 0, as its type's default (§6.8, §13.4.1).
+  It started at x when the function ran interpreted, so a body that reads it
+  first (`f += 5`, `f++`, `if (5 > f)`) returned x, or 0 when assigned to a
+  2-state variable. A name resolves in the scope that declares the function:
+  its class and the class's ancestors, then its package (Silimate/xezim#675).
 * An array element can be written with an index that is itself a part-select
   (`mem[addr[5:0]] = data`, `h.a[k[0 +: 4]] = v`) while a class object or a
   static class variable exists. The run ended with a stack overflow (§7.4.5,

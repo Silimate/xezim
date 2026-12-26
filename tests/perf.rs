@@ -112,6 +112,8 @@ mod scoped_package_calls;
 mod queue_capture_loop;
 #[path = "perf/sva_idle_sites.rs"]
 mod sva_idle_sites;
+#[path = "perf/sva_clock_cell_scan.rs"]
+mod sva_clock_cell_scan;
 #[path = "perf/class_spec_caching.rs"]
 mod class_spec_caching;
 #[path = "perf/struct_operand_type_probe.rs"]

@@ -3806,3 +3806,26 @@ fn class_type_param_bits_own_typedef_locals() {
     assert_eq!(interpreted_t_lines(src), expected);
     assert_eq!(compiled_t_lines(src), expected);
 }
+
+/// §7.4.1, §8.25, §11.5.1: a write to an index outside the declared range of a property
+/// changes no bit, also when `$bits` of a type parameter or a value parameter sizes it.
+#[test]
+fn class_type_param_bits_outside_range() {
+    let expected = [
+        "T|below 1111111 1111111 0000000 0000000",
+        "T|below 111111111 111111111 000000000 000000000",
+        "T|below 1111111 0000000 00000000",
+        "T|ends 1111110 1111110 1000000 0000009",
+        "T|ends 111111110 111111110 100000000 000000009",
+        "T|ends 1111110 1000000 00000001",
+        "T|at 0011110 0011110 1000011 0000009",
+        "T|at 011111110 011111110 100000001 000000009",
+        "T|flip 0011110 0011110 1000011 0000009",
+        "T|flip 011111110 011111110 100000001 000000009",
+        "T|derived 011111111 111111111 000000000 000000000",
+    ];
+    let src = include_str!("class_type_param_bits_outside_range.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}

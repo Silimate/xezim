@@ -1288,6 +1288,7 @@ impl Simulator {
         self.build_mux_guards();
         self.method_plans.borrow_mut().clear();
         self.two_state_name_memo.borrow_mut().clear();
+        self.free_ret_memo.borrow_mut().clear();
         self.fsm_clobber_cache.clear();
         // Annex D.9 / §8.3: this derived index borrows the class table.
         // Serializing its Arc values duplicates every declaring class for

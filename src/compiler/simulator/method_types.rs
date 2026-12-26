@@ -2,6 +2,15 @@
 
 use super::*;
 
+/// One remembered `return_var_two_state` answer of a free function
+/// (`Simulator::free_function_two_state`).
+pub(super) struct FreeRetAnswer {
+    span: crate::ast::Span,
+    pkg: Option<String>,
+    tables: u64,
+    v: Option<bool>,
+}
+
 impl Simulator {
     pub(super) fn method_typedef_widths(&self) -> &super::elaborate::TypedefTable {
         self.declaration_typedefs
@@ -211,7 +220,13 @@ impl Simulator {
             let Some(cd) = cur.and_then(|c| self.module.classes.get(c)) else {
                 return Some(None);
             };
-            if let Some(dt) = cd.typedef_targets.get(n) {
+            // Elaboration keys a class's typedefs by their whole name
+            // (`C::t`) once it has written them out.
+            if let Some(dt) = cd
+                .typedef_targets
+                .get(n)
+                .or_else(|| cd.typedef_targets.get(&format!("{}::{n}", cd.name)))
+            {
                 return Some(Some((&cd.name, dt)));
             }
             cur = cd.extends.as_deref();
@@ -224,15 +239,48 @@ impl Simulator {
         Some(None)
     }
 
+    /// `return_var_two_state` of free function `name` declared at `span`
+    /// with return type `rt`, in package `pkg` if any. Remembered until the
+    /// type tables change, since each call asks it.
+    pub(super) fn free_function_two_state(
+        &self,
+        name: &str,
+        span: crate::ast::Span,
+        rt: &DataType,
+        pkg: Option<&str>,
+    ) -> Option<bool> {
+        let tables = self.type_tables_gen;
+        let same = |a: &FreeRetAnswer| a.span == span && a.pkg.as_deref() == pkg;
+        let known = self.free_ret_memo.borrow().get(name).and_then(|v| {
+            v.iter()
+                .find(|a| same(a) && a.tables == tables)
+                .map(|a| a.v)
+        });
+        if let Some(v) = known {
+            return v;
+        }
+        let inst = pkg
+            .is_none()
+            .then(|| self.free_function_scope(name, span))
+            .flatten();
+        let v = self.return_var_two_state(rt, None, pkg, inst);
+        let mut memo = self.free_ret_memo.borrow_mut();
+        let answers = memo.entry(name.to_string()).or_default();
+        answers.retain(|a| !same(a));
+        answers.push(FreeRetAnswer {
+            span,
+            pkg: pkg.map(str::to_string),
+            tables,
+            v,
+        });
+        v
+    }
+
     /// The scope a free function `name` declared at `span` runs in, for
     /// `return_var_two_state`: its path without the leaf (`u0.g` for
     /// `u0.g.f`, "" in the top module), `None` for a function of the
     /// compilation unit, which sees no module's names (§3.12.1).
-    pub(super) fn free_function_scope<'a>(
-        &self,
-        name: &'a str,
-        span: crate::ast::Span,
-    ) -> Option<&'a str> {
+    fn free_function_scope<'a>(&self, name: &'a str, span: crate::ast::Span) -> Option<&'a str> {
         let (p, leaf) = name.rsplit_once('.').unwrap_or(("", name));
         (self.module.unit_subr_scope.get(leaf) != Some(&span)).then_some(p)
     }
@@ -277,7 +325,7 @@ impl Simulator {
         if !self.module.classes.contains_key(s) {
             return None;
         }
-        self.scope_type(s, p).map(Some)
+        self.scope_type(s, p)
     }
 
     /// The module that declares class `c` or a class around it, if any.
@@ -294,21 +342,23 @@ impl Simulator {
     }
 
     /// The type that a type parameter or typedef `s` stands for in scope
-    /// `p` of a module ("" in the top module). The search goes out through
-    /// generate blocks to the instance, and past it only from a nested
-    /// module (§23.4): a child instance does not see its parent's names.
-    /// Elaboration keeps an instance's type parameters and typedefs under
-    /// the scope's path (`u0.T`), the top module's under the bare name.
-    fn scope_type(&self, s: &str, mut p: &str) -> Option<&DataType> {
+    /// `p` of a module ("" in the top module), `Some(None)` if that is not
+    /// certain. The search goes out through generate blocks to the
+    /// instance, and past it only from a nested module (§23.4): a child
+    /// instance does not see its parent's names. Elaboration keeps an
+    /// instance's type parameters and typedefs under the scope's path
+    /// (`u0.T`), the top module's under the bare name. An instance's typedef
+    /// and a class's can be left under the bare name too, so a bare entry
+    /// copied from one of them is not certain (`bare_type_copied`).
+    fn scope_type(&self, s: &str, mut p: &str) -> Option<Option<&DataType>> {
         let tt = self.method_typedef_types();
         loop {
-            let hit = if p.is_empty() {
-                tt.get(s)
-            } else {
-                tt.get(&format!("{p}.{s}"))
-            };
-            if hit.is_some() || p.is_empty() {
-                return hit;
+            if p.is_empty() {
+                let t = tt.get(s)?;
+                return Some((!self.bare_type_copied(s, t)).then_some(t));
+            }
+            if let Some(t) = tt.get(&format!("{p}.{s}")) {
+                return Some(Some(t));
             }
             // A nested module's definition is named `outer::inner`.
             if self
@@ -321,6 +371,30 @@ impl Simulator {
             }
             p = p.rsplit_once('.').map_or("", |(q, _)| q);
         }
+    }
+
+    /// Whether `t`, the bare typedef-table entry of `s`, is another scope's
+    /// declaration of `s`, left there by elaboration: an instance's (`u0.s`,
+    /// §23.9) or a class's typedef. Each copy keeps the span of its
+    /// declaration, which the top module's own type parameter or typedef
+    /// does not share.
+    fn bare_type_copied(&self, s: &str, t: &DataType) -> bool {
+        let DataType::TypeReference { span, .. } = t else {
+            return false;
+        };
+        let same = |u: &DataType| matches!(u, DataType::TypeReference { span: v, .. } if v == span);
+        let tt = self.method_typedef_types();
+        self.module
+            .instances
+            .iter()
+            .any(|i| tt.get(&format!("{}.{s}", i.path)).is_some_and(same))
+            || self.module.classes.values().any(|cd| {
+                cd.typedef_targets.get(s).is_some_and(same)
+                    || cd
+                        .typedef_targets
+                        .get(&format!("{}::{s}", cd.name))
+                        .is_some_and(same)
+            })
     }
 
     /// Whether `n` is a type parameter of class `c`, of an ancestor or of a

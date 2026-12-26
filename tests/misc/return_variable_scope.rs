@@ -8,7 +8,8 @@
 //! 2-state in the package, the class and the module; design B swaps every
 //! state. A third design declares the same names in sibling scopes, so
 //! no answer may carry over from one scope to another. Another declares
-//! type parameters named like a class, which hide it. Each body compares its
+//! type parameters named like a class, which hide it, and the last typedefs
+//! named like a class in other scopes, which do not. Each body compares its
 //! return variable with 0 first: a 2-state start takes the first branch (the
 //! value Verilator gives), an x start the `else` branch (§12.4).
 
@@ -188,8 +189,8 @@ const ROWS_SIBLINGS: [(&str, bool); 14] = [
 /// program and the top module, whose `T` keeps its default. Elsewhere `T` is
 /// the class: in a child instance of a module with a `T` but none of its own
 /// (a type name is not looked up upwards through instances, §23.9), a class
-/// declared in that child, a package and the compilation unit. `{T}`, `{A}` and `{B}` are the states of the typedefs
-/// of classes `T`, `A` and `B`.
+/// declared in that child, a package and the compilation unit. `{T}`, `{A}`
+/// and `{B}` are the states of the typedefs of classes `T`, `A` and `B`.
 const SRC_TPARAM: &str = r#"
 class A; typedef {A} [7:0] n_t; endclass
 class B; typedef {B} [7:0] n_t; endclass
@@ -329,6 +330,40 @@ const TPARAM_ROWS: [(&str, &str, bool); 28] = [
     ("class_nested_module_B", "B", false),
 ];
 
+/// §3.13, §23.9: a typedef named like a class in a module, a package or a
+/// class does not hide the class in the top module, whose functions name it
+/// as a scope. Elaboration leaves the module's and the class's typedef under
+/// the bare name, where the top module keeps its own, so those two rows stay
+/// undecided: only their 4-state rows are checked, and they must not take
+/// the state of the class the typedefs stand for. `{C}` is the state of the
+/// typedefs of the classes the functions name, `{Z}` that of class `Z`.
+const SRC_BARE: &str = r#"
+class Z; typedef {Z} [7:0] n_t; endclass
+class M; typedef {C} [7:0] n_t; endclass
+class K; typedef {C} [7:0] n_t; endclass
+class L; typedef {C} [7:0] n_t; endclass
+package bp; typedef Z K; endpackage
+class X; typedef Z L; endclass
+module bsub (); typedef Z M; typedef M m2_t; endmodule
+module top;
+  function automatic M::n_t fm(); if (fm == 0) fm = 9; else fm = 10; endfunction
+  function automatic K::n_t fk(); if (fk == 0) fk = 9; else fk = 10; endfunction
+  function automatic L::n_t fl(); if (fl == 0) fl = 9; else fl = 10; endfunction
+  bsub bs ();
+  initial begin
+    $display("R|bare_module %0d", fm()); $display("R|bare_package %0d", fk());
+    $display("R|bare_class %0d", fl());
+  end
+endmodule
+"#;
+
+/// Rows of `SRC_BARE` and whether each is decided.
+const BARE_ROWS: [(&str, bool); 3] = [
+    ("bare_module", false),
+    ("bare_package", true),
+    ("bare_class", false),
+];
+
 fn run(tag: &str, src: &str, env: Option<(&str, &str)>, args: &[&str]) -> Vec<String> {
     let dir = std::env::temp_dir().join(format!(
         "xezim_return_variable_scope_{}_{tag}_{}",
@@ -394,6 +429,18 @@ fn check(env: Option<(&str, &str)>, four_state: bool) {
                     "{env:?}, T {t}, A {a}, B {b}: no {w:?} in {got:?}"
                 );
             }
+        }
+    }
+    for (c, z) in [("bit", "logic"), ("logic", "bit")] {
+        let src = SRC_BARE.replace("{C}", c).replace("{Z}", z);
+        let got = run(&format!("bare_{c}"), &src, env, &[]);
+        let x = c == "logic";
+        for (row, decided) in BARE_ROWS {
+            if !(x || decided) || (x && !four_state) {
+                continue;
+            }
+            let w = format!("R|{row} {}", if x { 10 } else { 9 });
+            assert!(got.contains(&w), "{env:?}, {c}: no {w:?} in {got:?}");
         }
     }
     // Both orders, each also first in a run of its own.

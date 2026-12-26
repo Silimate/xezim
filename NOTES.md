@@ -10,6 +10,12 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* An enum member whose value is as wide as the enum's base type is legal
+  whatever the sign of the value (§6.19): `Size'(R)` with an `int` `R`, a
+  signed parameter, `$signed(3'b100)` or `-4` in an `int unsigned`. It was
+  refused as negative when its top bit was 1. The width and the sign of a
+  value are now its own (§11.6.1, §11.8.1), also in the check for equal
+  values. A value that loses a significant bit is still an error.
 * An array element can be written with an index that is itself a part-select
   (`mem[addr[5:0]] = data`, `h.a[k[0 +: 4]] = v`) while a class object or a
   static class variable exists. The run ended with a stack overflow (§7.4.5,

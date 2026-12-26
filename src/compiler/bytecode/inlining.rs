@@ -1418,6 +1418,8 @@ impl<'a> BytecodeCompiler<'a> {
                 real_formal_names.push(p.name.name.clone());
             }
             let eff_dt = Self::port_effective_type(&sfd.ports, i);
+            self.note_local_decl_type(slot, eff_dt);
+            self.note_formal_actual(slot, p, a, &items);
             if let Some(k) = self.inlined_local_kind_of(eff_dt, scope) {
                 self.local_kinds.insert(slot, k);
                 self.emit_local_fit(slot);
@@ -2229,6 +2231,9 @@ impl<'a> BytecodeCompiler<'a> {
             let formal_is_real = self.decl_is_real(&p.data_type, Some(&name));
             let slot = self.alloc_reg();
             self.record_local_packed_type(slot, &p.data_type);
+            // §13.4: a formal that omits its type (`input s_t a, b`) has the
+            // one before it.
+            self.note_local_decl_type(slot, Self::port_effective_type(&fd.ports, i));
             if matches!(p.direction, PortDirection::Output) {
                 // §13.5.3: an output formal does NOT read the actual; it
                 // starts at its type's default and is copied out on return.
@@ -2270,6 +2275,7 @@ impl<'a> BytecodeCompiler<'a> {
                 self.emit_local_fit(slot);
             }
             binds.push((p.name.name.clone(), (slot, w)));
+            self.note_formal_actual(slot, p, a, &items);
             if let Some(fields) =
                 self.packed_formal_layout(Self::port_effective_type(&fd.ports, i), w)
             {
@@ -2384,6 +2390,7 @@ impl<'a> BytecodeCompiler<'a> {
         // register too, so a body that assigns it (possibly across several
         // statements) works exactly like the single-assignment form.
         let ret_slot = self.alloc_reg();
+        self.note_local_decl_type(ret_slot, &fd.return_type);
         let ret_init = self.type_default_value_in(&fd.return_type, ret_w, Some(&name));
         self.emit(Insn::LoadConst(ret_slot, Box::new(ret_init)));
         if let Some(kind) = self.inlined_local_kind_of(&fd.return_type, Some(&name)) {
@@ -3456,6 +3463,7 @@ impl<'a> BytecodeCompiler<'a> {
             if is_string {
                 string_formals.push(p.name.name.clone());
             }
+            self.note_local_decl_type(slot, eff_dt);
             if let Some(fields) = self.packed_formal_layout(eff_dt, w) {
                 struct_binds.push((p.name.name.clone(), (slot, fields)));
             }

@@ -1088,3 +1088,9 @@ mod member_select_width;
 mod cast_operand_width;
 #[path = "types/inlined_name_widths.rs"]
 mod inlined_name_widths;
+#[path = "types/packed_field_select_range.rs"]
+mod packed_field_select_range;
+#[path = "types/member_chain_width.rs"]
+mod member_chain_width;
+#[path = "types/frame_names_hide_signals.rs"]
+mod frame_names_hide_signals;

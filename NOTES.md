@@ -10,6 +10,49 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* A bit-select or part-select of a struct member declared with a range other
+  than `[N-1:0]` reads the bits its labels name when the member is reached
+  through an element select (`a.R[1].d[2]` and `a.R[k].u[2:4]` on
+  `logic [9:2] d` and `logic [0:7] u`) (§7.2.1, §7.4.1). Compiled code
+  counted the labels from bit 0, so `d[2]` read bit 2, `d[9]` read x and a
+  `[0:7]` member read reversed. The bounds are read with the parameters of
+  the scope the type is written in: an instance's, a package's, or a local
+  typedef's (§23.10, §26.3). An index into a member with two packed
+  dimensions selects the element at its label, and a label outside the range
+  reads x (§11.5.1). A select whose range the declared types do not give
+  keeps the interpreter.
+* A bit-select or part-select of a class property declared with a range
+  other than `[N-1:0]` reads the bits its labels name when the property is
+  read through a handle (`q[i].odd[1]` and `h.rev[0:3]` on `logic [8:1] odd`
+  and `logic [0:7] rev`) (§8.5, §7.4.1). Compiled methods counted the labels
+  from bit 0. A property whose range names a class parameter and does not
+  start at 0 keeps the interpreter.
+* A struct member reached through an element select (`a.R[k].d`,
+  `u[1].n.h`, `m2[1][k].d`, a member of a union element) has its declared
+  width and sign in compiled code, and an element of a member with several
+  packed dimensions (`a.R[1].m[k]`, `a.R[1].t[1][k]`) has the width of that
+  element (§7.2.1, §7.4.1, §11.6.1, §11.8.1). Compiled code sized the member
+  at 0 bits and the element at 1 bit, so an operator under a comparison, a
+  concatenation, a cast or a shift amount worked at the wrong width
+  (`(a.R[1].d ^ a.R[0].d) == '0` was 1 for 9 and 3), and a signed member
+  read as unsigned (`a.R[k].sd < 0` was 0 for -7). An expression that mixes
+  such a member with an unsigned operand is unsigned (`ps + a.R[k].d` of a
+  signed `ps` was sign-extended), an element of a member array of a signed
+  named type (`a.R[k].ts[1]`) or of an enum type is signed, and the whole
+  array is not (§7.4.1), also when a typedef names the array
+  (`typedef s5_t [1:0] sa_t;`): such a member read as signed, through an
+  element select or through a plain structure (`pa.x`). An index into a
+  member that is a packed array of structures (`c.R[k].ga[j]`, `v[k].ga[j]`)
+  selects a whole element at its label, with its width and sign, in
+  compiled code (`c.R[k].ga[j] < ps` was wrong). A select of a member of an element of a
+  two-dimensional unpacked array (`m2[i][k].d[2]`) is placed by the member's
+  declared range as well.
+* A formal or local of a subroutine names that variable in compiled code
+  even where a design signal spelt the same way is visible: a module
+  variable, net or port, a package or compilation-unit variable, or the
+  signals of an instance or generate block spelt as its members (§6.21,
+  §13.4). A read could load the design signal and a store could overwrite
+  it.
 * An array element can be written with an index that is itself a part-select
   (`mem[addr[5:0]] = data`, `h.a[k[0 +: 4]] = v`) while a class object or a
   static class variable exists. The run ended with a stack overflow (§7.4.5,

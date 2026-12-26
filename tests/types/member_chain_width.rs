@@ -464,3 +464,165 @@ endmodule
         ],
     );
 }
+
+#[test]
+fn typedefs_of_packed_arrays_of_signed_types_are_unsigned_members() {
+    // §7.4.1: a member whose type is a typedef of a packed array of a
+    // signed type (`sa_t x` with `typedef s5_t [1:0] sa_t`), or an alias of
+    // one, is unsigned as a whole, with a signed vector, packed structure or
+    // enum element alike: alone in a wide target and beside a signed operand
+    // it is not sign-extended. One select (`x[1]`, `g[0]`, `en[1]`, and
+    // `xx[k][0]` of `sa_t [1:0] xx`) gives a signed element.
+    let rows = [
+        "a.R[k].x",
+        "a.R[k].x + ps",
+        "a.R[k].xb",
+        "a.R[k].xb + ps",
+        "a.R[k].g",
+        "a.R[k].g + ps",
+        "a.R[k].gb",
+        "a.R[k].gb + ps",
+        "a.R[k].en",
+        "a.R[k].en + ps",
+        "a.R[k].eb",
+        "a.R[k].eb + ps",
+        "a.R[k].xx[1]",
+        "a.R[k].xx[1] + ps",
+        "u[k].x",
+        "u[k].x + ps",
+        "pa.x",
+        "pa.xb + ps",
+        "a.R[k].x[1] + ps",
+        "a.R[k].g[0] + ps",
+        "a.R[k].en[1] + ps",
+        "a.R[1].xx[k][0] + ps",
+    ];
+    let names = (0..rows.len())
+        .map(|i| format!("w{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut src = String::from(
+        r#"module top;
+  typedef logic signed [4:0] s5_t;
+  typedef s5_t [1:0] sa_t;
+  typedef sa_t sb_t;
+  typedef struct packed signed { logic signed [2:0] p; logic [1:0] q; } sg_t;
+  typedef sg_t [1:0] ga_t;
+  typedef ga_t gb_t;
+  typedef enum logic signed [2:0] { NEG = -3, POS = 2 } e_t;
+  typedef e_t [1:0] ea_t;
+  typedef ea_t eb_t;
+  typedef struct packed {
+    sa_t x; sb_t xb; ga_t g; gb_t gb; ea_t en; eb_t eb; sa_t [1:0] xx;
+  } el_t;
+  typedef struct packed { el_t [1:0] R; } one_t;
+  one_t a; el_t u [2]; el_t pa; logic k; logic signed [3:0] ps; logic clk = 0;
+"#,
+    );
+    src += &format!("  logic [40:0] {names};\n");
+    for (i, e) in rows.iter().enumerate() {
+        src += &format!("  always_ff @(posedge clk) w{i} <= {e};\n");
+    }
+    src += r#"  initial begin
+    for (int i = 0; i < 4; i++) begin
+      k = i[0]; ps = 4'(5 - 4 * i);
+      a.R[1] = 82'(82'h2_d3a7_15c9_e6b4_8f20_1d * (i + 1));
+      a.R[0] = 82'(82'h1_7e4c_93a1_0bd5_6f8e_2c * (i + 3));
+      a.R[1].en = i[1] ? {NEG, POS} : {POS, NEG}; a.R[0].en = {NEG, NEG};
+      a.R[1].eb = i[0] ? {NEG, NEG} : {POS, NEG}; a.R[0].eb = {POS, POS};
+      u[1] = a.R[1]; u[0] = a.R[0]; pa = a.R[k];
+      #1 clk = 1; #1 clk = 0;
+"#;
+    let fmt = vec!["%h"; rows.len()].join(" ");
+    src += &format!("      $display(\"T %0d {fmt}\", i, {names});\n");
+    src += "    end\n    $finish;\n  end\nendmodule\n";
+    check(
+        "typedef_arrays",
+        &src,
+        &[
+            "0 000000001eb 000000001f0 0000000025b 00000000260 000000002b8 000000002bd 00000000323 00000000328 0000000002d 00000000032 00000000012 00000000017 000000003aa 000000003af 000000001eb 000000001f0 000000001eb 00000000260 00000000014 1fffffffffd 00000000002 00000000002",
+            "1 0000000029d 0000000029e 000000000e2 000000000e3 000000002e4 000000002e5 000000003cd 000000003ce 00000000015 00000000016 0000000002d 0000000002e 00000000390 00000000391 0000000029d 0000000029e 0000000029d 000000000e3 1fffffffff5 00000000005 00000000003 1fffffffff1",
+            "2 000000001dd 000000001ea 000000003ee 000000003fb 00000000089 00000000096 0000000013b 00000000148 0000000002d 0000000003a 00000000012 0000000001f 00000000371 0000000037e 000000001dd 000000001ea 000000001dd 000000003fb 0000000000b 00000000006 1fffffffffa 1fffffffff4",
+            "3 0000000013a 00000000143 000000001c5 000000001ce 000000001c9 000000001d2 0000000039a 000000003a3 0000000002a 00000000033 0000000002d 00000000036 00000000320 00000000329 0000000013a 00000000143 0000000013a 000000001ce 00000000002 00000000002 1fffffffff6 1fffffffff9",
+        ],
+    );
+}
+
+#[test]
+fn elements_of_member_arrays_of_structures_are_placed_by_label() {
+    // §7.4.1: an index into a member that is a packed array of signed
+    // packed structures (`v[k].ga[j]` on `ga_t ga` with `typedef sg_t [1:0]
+    // ga_t`) selects a whole, signed element at its label, also in an
+    // element of an unpacked array (`v[2+k]`) whose type has members of each
+    // integer atom type, and a comparison on it works at its operands'
+    // width (`(v[2+k].ga[k] + 1'b1) == '0` is 1 for 7'h7f). The integer
+    // atom members keep their width and sign.
+    let rows = [
+        "v[2+k].ga[0]",
+        "v[2+k].ga[k]",
+        "{1'b0, v[2+k].ga[k]}",
+        "v[2+k].ga[0] < 8'd3",
+        "(v[2+k].ga[k] + 1'b0) == 1'b0",
+        "v[2+k].ga[k] + ps",
+        "c.R[2+k].ga[k]",
+        "c.R[2+k].ga[k] < ps",
+        "(v[2+k].ga[k] + 1'b1) == '0",
+        "(v[2+k].ga[0] + 1'b1) == '0",
+        "(c.R[2+k].ga[k] + 1'b1) == '0",
+        "v[2+k].b",
+        "v[2+k].b < 0",
+        "v[2+k].s",
+        "v[2+k].s < 0",
+        "v[2+k].i",
+        "v[2+k].i < 0",
+        "v[2+k].l",
+        "v[2+k].l < 0",
+        "v[2+k].g",
+        "v[2+k].g < 0",
+        "v[2+k].t",
+        "v[2+k].t < 0",
+    ];
+    let names = (0..rows.len())
+        .map(|i| format!("w{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut src = String::from(
+        r#"module top;
+  typedef struct packed signed { logic signed [2:0] p; logic [3:0] q; } sg_t;
+  typedef sg_t [1:0] ga_t;
+  typedef union packed { logic signed [6:0] us; sg_t ug; } un_t;
+  typedef struct packed {
+    logic signed [3:0] sd; un_t u; byte b; shortint s; int i; longint l; integer g; time t;
+    ga_t ga; logic [3:0] d;
+  } el_t;
+  typedef struct packed { logic y; el_t [3:2] R; } two_t;
+  two_t c; el_t v [3:2]; logic k; logic signed [3:0] ps; logic clk = 0;
+"#,
+    );
+    src += &format!("  logic [40:0] {names};\n");
+    for (i, e) in rows.iter().enumerate() {
+        src += &format!("  always_ff @(posedge clk) w{i} <= {e};\n");
+    }
+    src += r#"  initial begin
+    for (int i = 0; i < 4; i++) begin
+      k = i[0]; ps = 4'(5 - 4 * i);
+      v[2] = 245'({2{124'h2d3_a715_c9e6_b48f_201d_9c5a_36e1_1f7d}} * (i + 1));
+      v[3] = 245'({2{124'h17e_4c93_a10b_d56f_8e2c_6b8e_4c77_19d3}} * (i + 3));
+      if (i[1]) begin v[3].ga[1] = 7'h7f; v[2].ga[0] = 7'h7f; end
+      c.R[2] = v[3]; c.R[3] = v[2]; c.y = 1'b1;
+      #1 clk = 1; #1 clk = 0;
+"#;
+    let fmt = vec!["%h"; rows.len()].join(" ");
+    src += &format!("      $display(\"T %0d {fmt}\", i, {names});\n");
+    src += "    end\n    $finish;\n  end\nendmodule\n";
+    check(
+        "struct_elements",
+        &src,
+        &[
+            "0 1fffffffff7 1fffffffff7 00000000077 00000000000 00000000000 1fffffffffc 1ffffffffd7 00000000001 00000000000 00000000000 00000000000 1ffffffff9c 00000000001 00000005727 00000000000 1ff9ad23c80 00000000001 0db847df4b4 00000000000 1ffe9c57279 00000000001 00767168db8 00000000000",
+            "1 1fffffffff4 0000000000c 0000000000c 00000000000 00000000000 0000000000d 1ffffffffc7 00000000001 00000000000 00000000000 00000000000 1ffffffffc9 00000000001 00000003a10 00000000000 1ffbd56f8e2 00000000001 0c7719d317e 00000000001 0004c93a10b 00000000000 02c6b8e4c77 00000000000",
+            "2 1ffffffffff 1ffffffffff 0000000007f 00000000000 00000000000 1fffffffffc 00000000011 00000000000 00000000001 00000000001 00000000000 1ffffffffd5 00000000001 00000000576 00000000000 1ffd076b581 00000000001 0928d79de1e 00000000000 1ffbd50576d 00000000001 0163543a928 00000000000",
+            "3 0000000002f 1ffffffffff 0000000007f 00000000000 00000000000 1fffffffff8 0000000000f 00000000000 00000000001 00000000000 00000000000 0000000002d 00000000000 1ffffffd719 00000000001 0001c027554 00000000000 12b2a6bca3d 00000000000 00072dd7191 00000000000 142a15572b2 00000000000",
+        ],
+    );
+}

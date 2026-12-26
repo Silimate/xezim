@@ -10,6 +10,20 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* A type cast to an integral type as the left operand of a shift in a compiled
+  statement is extended to the shift's width first, by the sign of the
+  expression: `int'(sb) >> 1` into a 64-bit target is `64'h7fff_ffff_ffff_ffc0`
+  for `sb = -128`, and `int'(sb) << 40` into 96 bits keeps its bits. The shift
+  was done at 32 bits (§6.24.1, §11.4.10, §11.6.1, §11.8.2).
+* An assignment to a part-select whose bounds are constant but not foldable by
+  the bytecode compiler (a size or type cast, a parameter wider than 64 bits,
+  as in `w[40 - (P70 >> 66):0] = '1`) runs in the interpreter. Compiled, it
+  took a 32-bit context: `'1` filled 32 bits and a wider right-hand side was
+  cut to 32 bits, though the whole range was written (§11.5.1, §11.6.1).
+* `$bits` of a string variable in a compiled statement is the size of the
+  string's current value, as the interpreter has it (§20.6.2); it was the
+  width of the variable's storage (1024 for `"abcd"`), and a replication
+  counted by one took that width too.
 * An array element can be written with an index that is itself a part-select
   (`mem[addr[5:0]] = data`, `h.a[k[0 +: 4]] = v`) while a class object or a
   static class variable exists. The run ended with a stack overflow (§7.4.5,
@@ -186,6 +200,19 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Performance**
 
+* `$bits` of an element of an array, a bit of a vector, a member of a packed
+  structure, an enum literal or a parameter, and of an operator expression of
+  integral operands among those, is a constant to the bytecode compiler
+  (§20.6.2, §11.6.1, §11.3.1). Only
+  `$bits` of a plain name was, so a statement with `$bits(v[i])` or
+  `$bits(s.f)` ran in the interpreter, and so did a replication counted by
+  one, as in the extension idiom `{{(W - $bits(x)){x[$bits(x) - 1]}}, x}`.
+* `$clog2` of a constant expression is a constant as a replication count
+  (`{$clog2(N){1'b1}}`), as the width of an indexed part-select
+  (`a[i +: $clog2(M)]`) and as an operand (§20.8.1, §11.4.12.1, §11.5.1);
+  such statements ran in the interpreter. With the change above, a 3 µs run
+  of a 64-core design's I/O test interprets 73,000 statements of these kinds
+  instead of 1.36 million.
 * A continuous assignment that reads a constant bit or part of an input
   port connected to a concatenation (`i_clk` of a port wired to
   `i_clkph[j]`, with `i_clkph` connected to `{p15, ..., p0}`) reads only the

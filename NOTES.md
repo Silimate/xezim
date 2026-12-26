@@ -127,12 +127,12 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   within a type argument (`c #(box #(W > 5 ? 3 : W)) x;`) makes a
   specialization for each `W`. A method formal of a base class that gets a
   typedef of a module instance (`class F extends B #(w_t);`) keeps the whole
-  value. A write to bit 0 of a `logic [$bits(T):1] p;` changes bit 1. A static
-  packed struct that the class around its class sizes doesn't equal a cast to
-  its type of a value that is too wide. `C::p` names the static of the class
-  `C` also where a variable `C` is visible (§6.19, §6.20.3, §6.24.1, §20.6.2,
-  §20.7, §23.9, §8.7, §8.9, §8.10, §8.13, §8.23, §8.25, §11.2.1, §11.6.1,
-  §11.8.2, §13.4.1, §13.4.3, §13.5, §18.5, §26.3, §27.4, §35.5.6).
+  value. A static packed struct that the class around its class sizes doesn't
+  equal a cast to its type of a value that is too wide. `C::p` names the static
+  of the class `C` also where a variable `C` is visible (§6.19, §6.20.3,
+  §6.24.1, §20.6.2, §20.7, §23.9, §8.7, §8.9, §8.10, §8.13, §8.23, §8.25,
+  §11.2.1, §11.6.1, §11.8.2, §13.4.1, §13.4.3, §13.5, §18.5, §26.3, §27.4,
+  §35.5.6).
   (Silimate/xezim#619)
 * An array element can be written with an index that is itself a part-select
   (`mem[addr[5:0]] = data`, `h.a[k[0 +: 4]] = v`) while a class object or a

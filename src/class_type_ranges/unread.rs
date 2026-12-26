@@ -292,8 +292,8 @@ struct Scope<'a> {
     class: Option<&'a str>,
     around: &'a str,
     in_block: bool,
-    /// Whether it is read before the variables of packages are imported: a parameter in
-    /// the header of a module, or a `defparam`.
+    /// Whether it is a parameter in a header or a `defparam`, which a module has before the
+    /// variables of packages are imported, or what a class gives its base.
     is_early: bool,
 }
 
@@ -576,8 +576,12 @@ impl<'a> Declarations<'a> {
     /// names in the default types of its parameters are wanted, and those in the ranges of
     /// its typedefs and formals that `$bits` sizes.
     fn class(&mut self, c: &'a ClassDeclaration, scope: Scope<'a>) {
+        let in_header = Scope {
+            is_early: true,
+            ..scope
+        };
         for p in &c.params {
-            self.parameter(p, scope);
+            self.parameter(p, in_header);
             if let ParameterKind::Type { assignments } = &p.kind {
                 let defaults = assignments.iter().filter_map(|a| a.init.as_ref());
                 defaults.for_each(|dt| self.wants_names_of(dt));
@@ -587,7 +591,7 @@ impl<'a> Declarations<'a> {
             self.values(
                 &base.name.name,
                 base.args.iter().map(|arg| (None, arg)),
-                scope,
+                in_header,
             );
         }
         for item in &c.items {
@@ -989,6 +993,9 @@ impl<'a> Declarations<'a> {
                     !matches!(used.what, As::Variable | As::Number)
                         || !self.has_size(used, d, reader)
                 });
+                let is_read = is_read
+                    && (matches!(what, As::Argument | As::Member)
+                        || uses.iter().all(|used| self.has_value(used, d, reader)));
                 let is_sure = self.is_sure(d);
                 let node = graph.add((name.clone(), what), is_sure.then_some(d.of), is_read);
                 if !is_sure {
@@ -1149,6 +1156,8 @@ impl<'a> Declarations<'a> {
         match d.what {
             What::Given(_) if in_class => false,
             What::Argument(_) => true,
+            // Elaboration reads it for all but the types of the properties.
+            What::Constant(..) if in_class && !d.scope.is_early && !of_number => false,
             // A run evaluates what else a class has.
             _ if in_class && !matches!(d.what, What::Typedef(_) | What::Variable(..)) => true,
             _ if is_scoped => false,
@@ -1166,6 +1175,56 @@ impl<'a> Declarations<'a> {
             What::Typedef(_) => !in_class && !is_early && around != UNIT,
             _ => false,
         }
+    }
+
+    /// §8.23, §13.4.3: whether elaboration has the value of `used` for what `d` declares. It
+    /// has no classes of a module that another one instantiates, and none by the name of a
+    /// typedef. For a constant of a class it calls no function of a class, and has neither
+    /// the constants of such a module nor the arguments of another class.
+    fn has_value(&self, used: &Use, d: &Declaration<'a>, reader: &Reader<'_>) -> bool {
+        let (in_class, is_early) = (d.scope.class.is_some(), d.scope.is_early);
+        let is_constant = in_class && matches!(d.what, What::Constant(..));
+        // A run evaluates the others.
+        let is_read = match d.what {
+            What::Argument(_) => is_early,
+            What::Constant(..) => !in_class || !is_early,
+            What::Variable(..) => true,
+            _ => !in_class,
+        };
+        let Some(scope) = used.scope.as_deref().filter(|_| is_read) else {
+            return true;
+        };
+        let has = |of: &str, is_it: fn(&What<'_>) -> bool| {
+            let mut of_name = self.declared.get(used.name.as_str()).into_iter().flatten();
+            of_name.any(|d| d.of == of && is_it(&d.what))
+        };
+        if scope.is_empty() {
+            let of = |is_it| {
+                self.scopes_of(d.scope)
+                    .into_iter()
+                    .find(|of| has(of, is_it))
+            };
+            return match used.what {
+                As::Call if is_constant => of(|what| matches!(what, What::Function(_)))
+                    .is_none_or(|of| !self.classes.contains_key(of)),
+                As::Itself if is_constant => of(|what| matches!(what, What::Constant(..)))
+                    .is_none_or(|of| !reader.is_instantiated(of)),
+                _ => true,
+            };
+        }
+        let classes = self.classes.get(scope);
+        let is_type = |what: &What<'_>| matches!(what, What::Typedef(_) | What::Type(_));
+        // A class that several modules declare has the name of its module before it.
+        let is_around = classes.is_none() && self.definitions.contains_key(scope);
+        if is_around || scope == UNIT || in_class && classes.is_some() && has(scope, is_type) {
+            return true;
+        }
+        let is_there = |c: &Class<'_>| !reader.is_instantiated(c.scope.around);
+        // §23.10.1, §27.3: a `defparam`, or an instance in a generate block.
+        let is_late = matches!(d.what, What::Override(_)) && (is_early || d.scope.in_block);
+        !(is_constant && used.what == As::Member)
+            && !(is_late && used.what == As::Call)
+            && classes.is_some_and(|classes| classes.iter().all(is_there))
     }
 
     /// §8.13, §23.4, §23.9: the scopes in which a name in `scope` is, inner ones first.
@@ -1264,9 +1323,10 @@ impl<'a> Declarations<'a> {
                 return None;
             }
             let mut of_itself = Uses::default();
-            let is_read = self.reads((name, d), As::Itself, reader, &mut of_itself);
+            let is_read = self.reads((name, d), As::Itself, reader, &mut of_itself)?;
+            let is_read = is_read && (of_itself.iter()).all(|used| self.has_value(used, d, reader));
             uses.extend(of_itself.into_iter().map(Use::as_member));
-            return is_read;
+            return Some(is_read);
         }
         if what == As::Array {
             if let What::Type(dt) = d.what

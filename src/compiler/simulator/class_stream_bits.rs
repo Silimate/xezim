@@ -417,9 +417,7 @@ impl Simulator {
                 Some(b) if self.class_of_type_text(&b).is_some() || b == "string" => 0,
                 Some(b) if matches!(b.as_str(), "real" | "realtime") => 64,
                 Some(b) if b == "shortreal" => 32,
-                Some(b) => self
-                    .concrete_type_width(&b)
-                    .map_or(u64::from(sig.width), u64::from),
+                Some(b) => self.width_here(&b).map_or(u64::from(sig.width), u64::from),
                 None => u64::from(sig.width),
             }
         } else if self.current_spec.is_some()

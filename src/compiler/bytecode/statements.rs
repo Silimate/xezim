@@ -3326,9 +3326,28 @@ impl<'a> BytecodeCompiler<'a> {
             && h.path.len() == 1
             && h.path[0].selects.is_empty()
         {
-            return self.new_type_map.get(h.path[0].name.name.as_str()).cloned();
+            return self.new_class_of(&h.path[0].name);
         }
         None
+    }
+
+    /// The class that `name = new` builds, when it has no parameters.
+    pub(super) fn new_class_of(&self, name: &crate::ast::Identifier) -> Option<String> {
+        match self.new_targets.get(name, None)? {
+            TargetDecl::Local { plain, .. } if plain.is_some() => plain.clone(),
+            // An inlined body can be another class's.
+            _ if !self.inlining_stack.is_empty() => None,
+            // §8.25: a type parameter of the class.
+            TargetDecl::Local { dt, .. } => match dt {
+                crate::ast::types::DataType::TypeReference { name, .. } if !name.has_scope() => {
+                    let bound = self.new_type_map.get(&format!("#{}", name.name.name));
+                    bound.cloned()
+                }
+                _ => None,
+            },
+            TargetDecl::Outside(_) => self.new_type_map.get(&name.name).cloned(),
+            _ => None,
+        }
     }
 
     /// `new[n]` / `new[n](src)` (§7.5.1): a dynamic-array constructor, which
@@ -3381,6 +3400,7 @@ impl<'a> BytecodeCompiler<'a> {
         let call_start = self.insns.len();
         let call_next = self.next_reg;
         let mut arg_values: Vec<RegId> = Vec::with_capacity(args.len());
+        let callee_widths = self.callee_actual_widths(class, "new");
         // §13.5.3: an empty actual (`new(a, , c)`) takes its default; the
         // positions travel with the class name (`class\0mask`).
         let mut empty_mask: u64 = 0;
@@ -3398,7 +3418,10 @@ impl<'a> BytecodeCompiler<'a> {
                 arg_values.push(r);
                 continue;
             }
-            match self.compile_expr(a, 0) {
+            // §11.6.1, §13.5: the constructor's formal gives the actual its
+            // width, as any method's does.
+            let ctx = self.actual_ctx_in(callee_widths.as_ref(), i, a);
+            match ctx.and_then(|ctx| self.compile_actual(a, ctx)) {
                 Some(r) => arg_values.push(r),
                 None => {
                     self.truncate_insns(call_start);
@@ -3473,7 +3496,7 @@ impl<'a> BytecodeCompiler<'a> {
                 && let Some(index) = ports.iter().position(|p| p.name.name == bare)
                 && (!ports[index].dimensions.is_empty()
                     || matches!(
-                        Self::port_effective_type(ports, index),
+                        &ports[index].data_type,
                         crate::ast::types::DataType::TypeReference { name, .. }
                             if self.typedef_entry(&self.typedef_coll_dims, name, None)
                                 .is_some_and(|(_, dims)| !dims.is_empty())
@@ -3607,7 +3630,7 @@ impl<'a> BytecodeCompiler<'a> {
         let Some(i) = ports.iter().position(|p| p.name.name == name) else {
             return false;
         };
-        let dt = Self::port_effective_type(ports, i);
+        let dt = &ports[i].data_type;
         matches!(dt,
             crate::ast::types::DataType::TypeReference { name: tn, .. }
             if self

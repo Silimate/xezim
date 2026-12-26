@@ -2302,6 +2302,7 @@ impl Simulator {
             }
             Insn::CallStaticScoped(b_call_static_scoped) => {let (dest, names, arg_start, n_args) = (&b_call_static_scoped.dest, &b_call_static_scoped.target, &b_call_static_scoped.arg_start, &b_call_static_scoped.n_args);
                 let (recv, method) = (names.0.as_ref(), names.1.as_ref());
+                self.next_static_open = self.type_is_open(recv);
                 // Step 9h: class-scope static call — marshal register
                 // args and re-enter the interpreter's SHARED resolution
                 // (type-param binding, embedded spec, class name, typedef

@@ -779,6 +779,79 @@ impl<'a> BytecodeCompiler<'a> {
         None
     }
 
+    /// §11.6.1, §13.5: the widths that the formals of `method`, called on
+    /// class `class`, give their actuals; None when the class isn't known.
+    pub(super) fn callee_actual_widths(&self, class: &str, method: &str) -> Option<Vec<u32>> {
+        let adm = self.method_admission.as_ref()?;
+        let mut cur = class.split('#').next().unwrap_or(class);
+        for _ in 0..64 {
+            let declared = adm.actual_widths.get(cur)?;
+            if let Some(widths) = declared.get(method) {
+                return Some(widths.clone());
+            }
+            match adm.class_parents.get(cur) {
+                Some(parent) => cur = parent,
+                None => return Some(Vec::new()),
+            }
+        }
+        None
+    }
+
+    /// The context width of the actual `a` of formal `i`, from `widths` of
+    /// `callee_actual_widths`. An operator whose formal's width only the
+    /// receiver's specialization tells is left to the interpreter: None.
+    pub(super) fn actual_ctx_in(
+        &mut self,
+        widths: Option<&Vec<u32>>,
+        i: usize,
+        a: &crate::ast::expr::Expression,
+    ) -> Option<u32> {
+        let width = widths.map_or(OPEN_WIDTH, |w| w.get(i).copied().unwrap_or(0));
+        if width != OPEN_WIDTH {
+            return Some(width);
+        }
+        if crate::compiler::simulator::Simulator::actual_takes_context(a) {
+            self.bail("open_formal_width");
+            return None;
+        }
+        Some(0)
+    }
+
+    /// Compile the actual `a` at the width `ctx` that its formal gives it
+    /// (§13.5). `'1` fills that width (§5.7.1); a register holds it as one
+    /// bit until it is resized.
+    pub(super) fn compile_actual(
+        &mut self,
+        a: &crate::ast::expr::Expression,
+        ctx: u32,
+    ) -> Option<RegId> {
+        let r = self.compile_expr(a, ctx)?;
+        if ctx == 0 || !Self::is_fill(a) {
+            return Some(r);
+        }
+        let filled = self.alloc_reg();
+        self.emit(Insn::MoveResize(filled, r, ctx));
+        Some(filled)
+    }
+
+    /// Whether `e` is, or may select, an unbased unsized literal other than
+    /// `'0`, whose value the width doesn't change.
+    fn is_fill(e: &crate::ast::expr::Expression) -> bool {
+        use crate::ast::expr::{ExprKind, NumberLiteral};
+        match &e.kind {
+            ExprKind::Paren(x) => Self::is_fill(x),
+            ExprKind::Number(n) => {
+                matches!(**n, NumberLiteral::UnbasedUnsized(c) if c != '0')
+            }
+            ExprKind::Conditional {
+                then_expr,
+                else_expr,
+                ..
+            } => Self::is_fill(then_expr) || Self::is_fill(else_expr),
+            _ => false,
+        }
+    }
+
     pub(super) fn is_class_signal(&self, expr: &Expression) -> bool {
         use crate::ast::types::DataType;
 

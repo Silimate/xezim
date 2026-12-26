@@ -2690,6 +2690,17 @@ impl Simulator {
                 return;
             }
         }
+        // §27.6: a variable of a generate block of the running instance.
+        let (ctor, ctor_args) = match &rvalue.kind {
+            ExprKind::Call(d) => (&*d.func, d.args.as_slice()),
+            _ => (rvalue, &[][..]),
+        };
+        let is_new = matches!(&ctor.kind, ExprKind::Ident(h)
+            if h.path.len() == 1 && h.path[0].name.name == "new");
+        if is_new && let Some(lv) = self.indexed_scope_target(lvalue) {
+            self.exec_stmt_blocking_assign_body(stmt, &lv, rvalue);
+            return;
+        }
         // §11.4.1: an lvalue index with a side effect (`x[i++] = v`)
         // is evaluated exactly ONCE. The assign_value machinery
         // re-evaluates the index in several candidate branches, so
@@ -2699,6 +2710,13 @@ impl Simulator {
         // on the RHS — point that clone at the same folded index so
         // the increment still happens once.
         if Self::lvalue_has_incdec_index(lvalue) {
+            // A copy of the call that `f().a[i++]` starts with would run it
+            // again: its held result takes its place.
+            if is_new && Self::recv_chain_call(lvalue).is_some() {
+                let lv = self.freeze_conditional_path(lvalue, true);
+                self.exec_stmt_blocking_assign_body(stmt, &lv, rvalue);
+                return;
+            }
             if let Some(new_lhs) = self.rewrite_lvalue_index_side_effects(lvalue) {
                 let new_rhs: Expression = match &rvalue.kind {
                     ExprKind::Binary { op, left, right }
@@ -2723,6 +2741,11 @@ impl Simulator {
                 self.exec_stmt_blocking_assign_body(stmt, &new_lhs, &new_rhs);
                 return;
             }
+        }
+        if is_new && let Some(object) = self.new_property(lvalue, ctor_args) {
+            self.assign_value(lvalue, &object);
+            self.settle_after_proc_write();
+            return;
         }
         // §7.6, §11.3.2: parentheses preserve an unpacked row operand.
         // Capture side-effecting selects before the copy and scalar probes.
@@ -3873,7 +3896,6 @@ impl Simulator {
                             .and_then(|o| o.as_ref())
                             .map(|i| i.class_name.to_string());
                         let mut mtn: Option<String> = None;
-                        let mut decl_cn: Option<String> = None;
                         let mut cur = hcn;
                         while let Some(cn) = cur {
                             if let Some(cd) = self.module.classes.get(&cn) {
@@ -3883,7 +3905,6 @@ impl Simulator {
                                     .and_then(|s| s.type_name.as_deref().cloned())
                                 {
                                     mtn = Some(tn);
-                                    decl_cn = Some(cn);
                                     break;
                                 }
                                 cur = cd.extends.clone();
@@ -3891,6 +3912,8 @@ impl Simulator {
                                 break;
                             }
                         }
+                        let is_open =
+                            (mtn.as_ref()).is_some_and(|tn| self.target_is_open(lvalue, tn));
                         // §8.25: an element type that is a class type
                         // parameter takes this object's binding (#576).
                         if mtn
@@ -3930,31 +3953,9 @@ impl Simulator {
                                 _ => &[],
                             };
                             let (cn, spec) = mcls;
-                            // §8.8, §8.25: an element of `C #(args) arr[N]`
-                            // takes those args, read where they mean the
-                            // same as in the declaring class: through
-                            // `this`, or for a class without parameters.
-                            let type_args = decl_cn
-                                .as_deref()
-                                .filter(|d| {
-                                    spec.is_none()
-                                        && (this_recv
-                                            || self.this_stack.last().copied().flatten()
-                                                == Some(handle)
-                                            || !self.class_is_parameterized(d))
-                                })
-                                .and_then(|d| self.module.classes.get(d))
-                                .and_then(|d| d.property_type_args.get(&member_name))
-                                .filter(|ta| !ta.is_empty())
-                                .cloned();
                             if let Some(cd) = self.module.classes.get(&cn).cloned() {
-                                let v = if let Some(ta) = type_args {
-                                    self.instantiate_class_with_type_args(
-                                        &cd,
-                                        ctor_args,
-                                        Some(ta.as_slice()),
-                                    )
-                                } else if let Some((b, s)) = spec {
+                                self.new_is_open = is_open;
+                                let v = if let Some((b, s)) = spec {
                                     let saved = self.current_spec.take();
                                     self.current_spec = Some((b, s));
                                     let r = self.instantiate_class(&cd, ctor_args);
@@ -4067,20 +4068,27 @@ impl Simulator {
                     // A method-LOCAL collection stores under a
                     // per-process RENAMED key; its declared element
                     // type shadows a same-named class member (§8.10).
-                    let local_elem_cls = self.local_class_type_of(&bname).or_else(|| {
-                        self.dyn_name_lookup(&bname)
-                            .map(str::to_string)
-                            .and_then(|rn| {
-                                self.module
-                                    .array_elem_class
-                                    .get(&rn)
-                                    .cloned()
-                                    .or_else(|| self.declared_collection_elem_class(&rn))
-                            })
-                    });
+                    let named_local = || {
+                        self.local_class_type_of(&bname).or_else(|| {
+                            self.dyn_name_lookup(&bname)
+                                .map(str::to_string)
+                                .and_then(|rn| {
+                                    self.module
+                                        .array_elem_class
+                                        .get(&rn)
+                                        .cloned()
+                                        .or_else(|| self.declared_collection_elem_class(&rn))
+                                })
+                        })
+                    };
+                    let (local_elem_cls, outside) = match self.new_target(lvalue) {
+                        Some(TargetDecl::Outside(dt)) => (None, dt.as_ref()),
+                        _ => (self.new_local_class(lvalue).or_else(named_local), None),
+                    };
                     let elem_cls = recv_elem_cls
                         .or_else(|| local_elem_cls)
                         .or_else(|| member_elem_cls)
+                        .or_else(|| self.derive_var_decl_class_name(outside?))
                         .or_else(|| self.module.array_elem_class.get(&bname).cloned())
                         .or_else(|| self.var_class_types.get(&bname).cloned())
                         .or_else(|| self.declared_collection_elem_class(&bname))
@@ -4172,6 +4180,8 @@ impl Simulator {
                     // type lives under the instance scope (`u.lp`). Try that
                     // name before the bare one.
                     let elem_cls = self.instance_scoped_elem_type(bh, elem_cls);
+                    let is_open =
+                        (elem_cls.as_ref()).is_some_and(|tn| self.target_is_open(lvalue, tn));
                     if let Some(t) = elem_cls.as_deref()
                         && self.construct_covergroup_into(t, lvalue, rvalue)
                     {
@@ -4270,34 +4280,8 @@ impl Simulator {
                             // (its `type_name`/`get_object_type`),
                             // mirroring the plain `lvalue = new()`
                             // path via `instantiate_class_with_type_args`.
-                            let mut ta: Option<Vec<Expression>> = None;
-                            if let Some(dt) = self.module.var_decl_types.get(&bname).or_else(|| {
-                                self.module.var_decl_types.get(
-                                    &self
-                                        .dyn_name_lookup(&bname)
-                                        .map(str::to_string)
-                                        .unwrap_or_default(),
-                                )
-                            }) {
-                                if let crate::ast::types::DataType::TypeReference {
-                                    type_args,
-                                    ..
-                                } = dt
-                                {
-                                    if !type_args.is_empty() {
-                                        ta = Some(type_args.clone());
-                                    }
-                                }
-                            }
-                            if ta.is_none() {
-                                ta = self
-                                    .module
-                                    .class_type_args
-                                    .get(&bname)
-                                    .cloned()
-                                    .or_else(|| self.this_property_type_args(&bname))
-                                    .or_else(|| self.var_type_args.get(&bname).cloned());
-                            }
+                            let ta = self.element_type_args(bh);
+                            self.new_is_open = is_open;
                             let v = if let Some(ta_args) = ta {
                                 self.instantiate_class_with_type_args(
                                     &cd,
@@ -5287,7 +5271,7 @@ impl Simulator {
                     // class-handle (shallow copy).
                     let is_class = struct_member_cls
                         .clone()
-                        .or_else(|| self.get_expr_type_name(lvalue))
+                        .or_else(|| self.new_class(lvalue))
                         .and_then(|tn| self.resolve_type_param_binding(&tn).or(Some(tn)))
                         .map(|tn| {
                             self.resolve_simple_typedef_class(&tn)
@@ -5335,7 +5319,8 @@ impl Simulator {
                 self.settle_after_proc_write();
                 return;
             }
-            let type_name = struct_member_cls.or_else(|| self.get_expr_type_name(lvalue));
+            let type_name = struct_member_cls.or_else(|| self.new_class(lvalue));
+            let is_open = (type_name.as_ref()).is_some_and(|tn| self.target_is_open(lvalue, tn));
             // §6.20.3 type-parameter construction: if the declared
             // type is a class type parameter (e.g. `T obj = new;`),
             // resolve it through the current instance's bindings to
@@ -5364,6 +5349,7 @@ impl Simulator {
                         self.ensure_spec_statics(&base, &sig);
                         let saved_spec = self.current_spec.clone();
                         self.current_spec = Some((base.clone(), sig));
+                        self.new_is_open = is_open;
                         let handle = self.instantiate_class(&class_def, ctor_args);
                         self.current_spec = saved_spec;
                         self.assign_value(lvalue, &handle.resize(w));
@@ -5385,17 +5371,12 @@ impl Simulator {
                 // (`typedef C#(int) c_t; c_t h; h = new;`): the lookup below
                 // only follows NON-parameterized aliases, so `h` stayed null
                 // and every call through it was silently dropped.
-                let member_spec = match self.receiver_member_spec(lvalue) {
-                    Some(s) => Some(s),
-                    None => self
-                        .this_member_typedef_spec(lvalue)
-                        .or_else(|| self.resolve_typedef_spec(&tname)),
-                };
-                if let Some((base, sig)) = member_spec {
+                if let Some((base, sig)) = self.resolve_typedef_spec(&tname) {
                     if let Some(class_def) = self.module.classes.get(&base).cloned() {
                         self.ensure_spec_statics(&base, &sig);
                         let saved_spec = self.current_spec.clone();
                         self.current_spec = Some((base.clone(), sig));
+                        self.new_is_open = is_open;
                         let handle = self.instantiate_class(&class_def, ctor_args);
                         self.current_spec = saved_spec;
                         self.assign_value(lvalue, &handle.resize(w));
@@ -5417,6 +5398,7 @@ impl Simulator {
                         None
                     };
                     let ta_cloned = self.resolve_ctor_type_args(lvalue, lname_opt.as_deref());
+                    self.new_is_open = is_open;
                     let handle = self.instantiate_class_with_type_args(
                         &class_def,
                         ctor_args,
@@ -5672,7 +5654,9 @@ impl Simulator {
                         self.settle_after_proc_write();
                         return;
                     }
-                    let type_name = self.get_expr_type_name(lvalue);
+                    let type_name = self.new_class(lvalue);
+                    let is_open =
+                        (type_name.as_ref()).is_some_and(|tn| self.target_is_open(lvalue, tn));
                     // §6.20.3 type-parameter construction: resolve a
                     // declared type that is a class type parameter (e.g.
                     // `T obj; obj = new(n);`) through the current
@@ -5717,6 +5701,7 @@ impl Simulator {
                             };
                             let ta_cloned =
                                 self.resolve_ctor_type_args(lvalue, lname_opt.as_deref());
+                            self.new_is_open = is_open;
                             self.instantiate_class_with_type_args(
                                 &class_def,
                                 args,
@@ -6492,9 +6477,7 @@ impl Simulator {
             .or_else(|| match self.module.var_decl_types.get(&full) {
                 // A fixed array inlined from an instance records only its
                 // declared type.
-                Some(DataType::TypeReference { name, type_args, .. })
-                    if name.scopes.is_empty() && type_args.is_empty() =>
-                {
+                Some(DataType::TypeReference { name, .. }) if name.scopes.is_empty() => {
                     Some(name.name.name.clone())
                 }
                 _ => None,

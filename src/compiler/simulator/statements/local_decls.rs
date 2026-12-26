@@ -166,9 +166,7 @@ impl Simulator {
             },
         };
         let data_type: &DataType = resolved_dt.as_ref();
-        let tp_width = tp_concrete
-            .as_deref()
-            .and_then(|c| self.concrete_type_width(c));
+        let tp_width = tp_concrete.as_deref().and_then(|c| self.width_here(c));
         let scoped_class_w = if let Some(res) = spec_res.as_ref().filter(|_| spec_res_used) {
             Some(res.width)
         } else {
@@ -217,6 +215,7 @@ impl Simulator {
         let w0 = match tp_width
             .or(scoped_class_w)
             .or_else(|| self.bound_agg_width(data_type))
+            .or_else(|| self.bound_type_param_width(data_type))
             .or_else(|| self.class_param_sized_width(data_type))
         {
             Some(w) => w,
@@ -359,6 +358,12 @@ impl Simulator {
             decl_signed,
             default_v,
         };
+        let folded = if plain_class {
+            None
+        } else {
+            self.class_folded_packed(&resolved_dt)
+        };
+        let resolved_dt = folded.map_or(resolved_dt, std::borrow::Cow::Owned);
         (resolved_dt, shape)
     }
 
@@ -421,6 +426,13 @@ impl Simulator {
                     produced = Some(Value::from_u64(handle as u64, 32));
                 }
             }
+            let is_open = self.runs_open() && {
+                let dt = Expression::new(
+                    ExprKind::TypeLiteral(Box::new(data_type.clone())),
+                    init_expr.span,
+                );
+                self.args_are_open(&[dt])
+            };
             if produced.is_none() && is_new.is_some() && !self.module.classes.contains_key(cn) {
                 if let Some((base, sig)) = self.extract_spec_from_string(cn) {
                     if let Some(class_def) = self.module.classes.get(&base).cloned() {
@@ -428,6 +440,7 @@ impl Simulator {
                         self.ensure_spec_statics(&base, &sig);
                         let saved_spec = self.current_spec.clone();
                         self.current_spec = Some((base.clone(), sig));
+                        self.new_is_open = is_open;
                         produced = Some(self.instantiate_class(&class_def, &call_args));
                         self.current_spec = saved_spec;
                     }
@@ -457,26 +470,25 @@ impl Simulator {
                             crate::ast::types::DataType::TypeReference {
                                 name, type_args, ..
                             } if type_args.is_empty() => {
-                                match self.lookup_typedef_target(&name.name.name) {
-                                    Some(crate::ast::types::DataType::TypeReference {
-                                        type_args: t2,
-                                        ..
-                                    }) if !t2.is_empty() => Some(t2.clone()),
-                                    _ => None,
-                                }
+                                let target = self.lookup_typedef_target(&name.name.name);
+                                target.and_then(|dt| self.written_type_args(&dt))
                             }
                             _ => None,
                         };
                         let scoped_args = self.scoped_class_type_args(data_type);
+                        let mut own_args;
                         let ta: Option<&[Expression]> = match data_type {
                             _ if scoped_args.is_some() => scoped_args.as_deref(),
                             crate::ast::types::DataType::TypeReference { type_args, .. }
                                 if !type_args.is_empty() =>
                             {
-                                Some(type_args.as_slice())
+                                own_args = type_args.clone();
+                                self.put_typedef_vectors(&mut own_args);
+                                Some(own_args.as_slice())
                             }
                             _ => td_args.as_deref(),
                         };
+                        self.new_is_open = is_open;
                         produced = Some(self.instantiate_class_with_type_args(
                             &class_def,
                             &call_args,
@@ -865,6 +877,13 @@ impl Simulator {
             }
         } else {
             Vec::new()
+        };
+        // §8.25: `C#(W)::t`, resolved for an open object, has the default's
+        // width: a fixed array there keeps the type that names `W`.
+        let elem_type = if self.runs_open() {
+            orig_data_type
+        } else {
+            data_type
         };
         for d in declarators {
             // Set below for an unpacked collection; never carried over.
@@ -1369,7 +1388,7 @@ impl Simulator {
                     self.widths.insert(name.clone(), w);
                     class_metadata!(
                         self.module.var_decl_types,
-                        insert(name.clone(), data_type.clone())
+                        insert(name.clone(), elem_type.clone())
                     );
                     if super::elaborate::is_type_two_state_resolved(
                         &data_type,
@@ -1928,7 +1947,7 @@ impl Simulator {
                 // module-scope declarations recorded one.
                 class_metadata!(
                     self.module.var_decl_types,
-                    insert(name.clone(), data_type.clone())
+                    insert(name.clone(), elem_type.clone())
                 );
                 // A local FIXED array's declaration initializer was
                 // dropped, so `int a[4] = '{10,20,30,40};` inside a block

@@ -2858,7 +2858,7 @@ impl Simulator {
                     // A real module/package alias has a separate declaration span.
                     None => generic_alias_spans.contains(&(key.as_str(), span.start, span.end)),
                 };
-                (!generic_local).then(|| dt.clone())
+                (!generic_local).then(|| (key.clone(), dt.clone()))
             })
             .collect();
         Self::inline_class_member_typedefs(&mut module);
@@ -5630,6 +5630,7 @@ impl Simulator {
             port_formal_two_state,
             collapse_settled: None,
             deferred_always,
+            new_targets: Default::default(),
             deferred_always_static_hoists: Vec::new(),
             shortreal_signals,
             signal_type_names,
@@ -5832,6 +5833,21 @@ impl Simulator {
             class_gc_runs: 0,
             class_metadata_keys: Default::default(),
             has_extra_class_colls: false,
+            has_type_width_consts: false,
+            has_open_objects: false,
+            new_is_open: false,
+            next_static_open: false,
+            static_open: None,
+            sizing_class_type: false,
+            unplaced_type_args: HashMap::default(),
+            bound_depth: None,
+            whole_takers: Default::default(),
+            select_ranges: Default::default(),
+            known_calls: Default::default(),
+            unread_names: Default::default(),
+            typedef_keys_of: Default::default(),
+            typedef_bits_of: Default::default(),
+            bare_typedefs: Default::default(),
             virtual_iface_bindings: Default::default(),
             static_vif_bindings: HashMap::default(),
             static_vif_names: HashSet::default(),
@@ -6232,6 +6248,11 @@ impl Simulator {
             enum_recv_cache_gen: 0,
             decl_type_memo: HashMap::default(),
             decl_type_memo_gen: 0,
+            named_formals: HashMap::default(),
+            named_formals_gen: 0,
+            fixed_base_spec_ids: Vec::new(),
+            object_specs: Default::default(),
+            classes_that_see_params: Default::default(),
             elem_struct_memo: std::cell::RefCell::new((0, HashMap::default())),
             type_clone_rows_count: std::cell::Cell::new(0),
             param_table_rows_copied: std::cell::Cell::new(0),

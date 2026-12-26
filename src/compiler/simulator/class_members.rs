@@ -3675,14 +3675,18 @@ impl Simulator {
         (!effective.is_empty()).then_some(effective)
     }
 
-    /// Record a class-typed formal's declared `#(...)` arguments, as a local
-    /// declaration records its own (§8.25: they name its specialization).
-    pub(super) fn note_formal_type_args(&mut self, name: &str, type_args: &[Expression]) {
-        if !type_args.is_empty() {
-            class_metadata!(
-                self.var_type_args,
-                insert(name.to_string(), type_args.to_vec())
-            );
+    /// Record the `#(...)` arguments in the declared type `dt` of the
+    /// class-typed formal `name`, as a local declaration records its own
+    /// (§8.25: they name its specialization). `class` declares the called
+    /// method, which does not run yet; a function of a module has none.
+    pub(super) fn note_formal_type_args(
+        &mut self,
+        class: Option<&str>,
+        name: &str,
+        dt: &crate::ast::types::DataType,
+    ) {
+        if let Some(args) = self.type_args_written_in(class, dt) {
+            class_metadata!(self.var_type_args, insert(name.to_string(), args));
         } else if !self.var_type_args.is_empty() {
             class_metadata!(self.var_type_args, remove(name));
         }
@@ -4227,7 +4231,10 @@ impl Simulator {
                 let ctx = self.lexical_class()?;
                 self.module.classes.get(&ctx)?.extends.clone()?
             }
-            _ if !rest.is_empty() && path[0].selects.is_empty() && self.class_scope_head(head) => {
+            _ if path[0].selects.is_empty()
+                && (rest.first())
+                    .is_some_and(|m| self.class_scope_head(head, &m.name.name, m.scoped)) =>
+            {
                 // `Class::static_prop...`: the class itself, through a
                 // typedef of a specialization as well.
                 let c = self
@@ -4258,7 +4265,7 @@ impl Simulator {
             return None;
         }
         let head = h.path[0].name.name.as_str();
-        if !self.class_scope_head(head) {
+        if !self.class_scope_head(head, &h.path[1].name.name, h.path[1].scoped) {
             return None;
         }
         let cls = self
@@ -4276,9 +4283,20 @@ impl Simulator {
         Some(cur)
     }
 
+    /// §8.23: whether the path `h` is `C::...` for a class `C`, whatever
+    /// variable has the name `C`.
+    pub(super) fn starts_with_class(&self, h: &HierarchicalIdentifier) -> bool {
+        h.path.get(1).is_some_and(|s| s.scoped)
+            && self.module.classes.contains_key(&h.path[0].name.name)
+    }
+
     /// Does `head` name a class (or a typedef of one) rather than a variable,
-    /// as the head of `head::member`?
-    fn class_scope_head(&self, head: &str) -> bool {
+    /// as the head of `head::member` (`scoped`)? In `head.member`, a variable
+    /// that is visible hides a class of its name (`cfg #(7) cfg;`, §23.9).
+    pub(super) fn class_scope_head(&self, head: &str, member: &str, scoped: bool) -> bool {
+        if scoped && self.module.classes.contains_key(head) {
+            return true;
+        }
         if self
             .local_stack
             .last()
@@ -4286,11 +4304,70 @@ impl Simulator {
         {
             return false;
         }
-        self.module.classes.contains_key(head)
-            || self
-                .resolve_typeref_class_name_str(head)
-                .is_some_and(|c| self.module.classes.contains_key(&c))
-                && !self.signal_name_to_id.contains_key(head)
+        if self.module.classes.contains_key(head) {
+            return !self.hides_class(head, member);
+        }
+        self.resolve_typeref_class_name_str(head)
+            .is_some_and(|c| self.module.classes.contains_key(&c))
+            && !self.signal_name_to_id.contains_key(head)
+    }
+
+    /// Whether a property of the running method's class, or a variable that
+    /// this code can see, hides the class `name` of `name::member` (§23.9).
+    /// Inside that class the name is its own.
+    fn hides_class(&self, name: &str, member: &str) -> bool {
+        let around = self.writing_class();
+        let is_nearer = |cd: &super::elaborate::ElaboratedClass| {
+            cd.name == name || cd.properties.contains_key(name)
+        };
+        if let Some(cd) = around.and_then(|c| self.class_up(c, is_nearer)) {
+            return cd.properties.contains_key(name);
+        }
+        // A class sees the variables of a module only if it is declared there,
+        // and one of a package those that the package has or imports (§26.3).
+        let mut scope = around.is_none().then(|| self.running_instance_scope());
+        for class in around.into_iter().flat_map(|c| self.classes_around(c)) {
+            if let Some(pkg) = self.module.class_decl_pkg.get(class) {
+                let vars = &self.module.pkg_var_decls;
+                let has = |pkg: &str| vars.contains_key(&format!("{pkg}::{name}"));
+                let imports = self.module.def_pkg_imports.get(pkg);
+                return has(pkg)
+                    || imports.into_iter().flatten().any(|(from, item)| {
+                        item.as_deref().is_none_or(|item| item == name) && has(from)
+                    });
+            }
+            let cd = self.module.classes.get(class);
+            // Its name begins with the instance, and the block, that it is in,
+            // which need not be those that call the method.
+            if let Some(cd) = cd.filter(|cd| cd.declaring_module.is_some()) {
+                scope = Some(cd.name.rsplit_once('.').map_or("", |(scope, _)| scope));
+            }
+        }
+        // One of the compilation unit goes by its plain name, as those of the
+        // top module do: there, only a handle that has the member counts.
+        let id = self.signal_name_to_id.get(name);
+        let of = id.and_then(|id| self.class_through_typedefs(self.signal_type_names.get(id)?));
+        let has = |cd: &super::elaborate::ElaboratedClass| cd.properties.contains_key(member);
+        let of = of.and_then(|t| self.class_up(t.split('#').next()?, has));
+        scope.is_some_and(|scope| self.module_declares(scope, name)) || of.is_some()
+    }
+
+    /// Whether `scope` or a scope around it in its module instance declares `name`.
+    fn module_declares(&self, mut scope: &str, name: &str) -> bool {
+        loop {
+            let key = format!("{scope}.{name}");
+            let key = key.trim_start_matches('.');
+            if self.signal_name_to_id.contains_key(key)
+                || self.sig_contains_key(key)
+                || self.module.parameters.contains_key(key)
+            {
+                return true;
+            }
+            if scope.is_empty() || self.instance_by_path(scope).is_some() {
+                return false;
+            }
+            scope = scope.rsplit_once('.').map_or("", |(outer, _)| outer);
+        }
     }
 
     /// The declared class of a handle VARIABLE `name` (a local, a module
@@ -4769,7 +4846,16 @@ impl Simulator {
     ) -> bool {
         let cn = cn.to_string();
         let mut v = val;
-        if let Some(w) = self.class_prop_width(&cn, member) {
+        // §8.25: the cell's own width where a class parameter sizes it, not
+        // the one the default specialization has.
+        let cell_w = if self.class_chain_is_parameterized(&cn) {
+            self.static_prop_key_spec(&cn, member, spec.as_ref())
+                .and_then(|key| self.static_cell_width(&key, member))
+                .map(|(w, _)| w)
+        } else {
+            None
+        };
+        if let Some(w) = cell_w.or_else(|| self.class_prop_width(&cn, member)) {
             if w != v.width && !v.is_real {
                 v = v.resize_for_assign(w);
             }
@@ -6866,7 +6952,27 @@ impl Simulator {
         v
     }
 
+    /// `exec_static_method_body` with `next_static_open` as the mark of this
+    /// call (see `runs_open`), and the caller's put back after it.
     fn exec_static_method_inner(
+        &mut self,
+        class_name: &str,
+        method_name: &str,
+        args: &[Expression],
+    ) -> Option<Value> {
+        let is_open = std::mem::take(&mut self.next_static_open);
+        let called = Some((self.this_stack.len(), is_open));
+        let caller = std::mem::replace(&mut self.static_open, called);
+        let v = self.exec_static_method_body(class_name, method_name, args);
+        self.static_open = caller;
+        v
+    }
+
+    /// Run the static method `class_name::method_name`, found in the class or a
+    /// base. One that is not static runs on the object of the caller if that is
+    /// of the class (§8.23), and is an error otherwise. None for `new`, and when
+    /// there is no such method.
+    fn exec_static_method_body(
         &mut self,
         class_name: &str,
         method_name: &str,
@@ -6992,49 +7098,14 @@ impl Simulator {
         None
     }
 
-    /// §8.25: the specialization of an object built without one recorded
-    /// (`C #(p::pkt_t) c; c = new();`), from its type-parameter bindings,
-    /// when `method` is declared by the object's own class and that class has
-    /// only type parameters. A static method called through the handle then
-    /// sees the bound types (`T loc;` in it was unsized and had no members).
-    fn type_bindings_spec(
-        &self,
-        handle: usize,
-        class_name: &str,
-        method: &str,
-    ) -> Option<(String, String)> {
-        let inst = self.heap.get(handle)?.as_ref()?;
-        if inst.type_bindings().is_empty() {
-            return None;
-        }
-        let origin = self.class_origin(&inst.class_name).to_string();
-        let cd = self.module.classes.get(inst.class_name.as_str())?;
-        if !cd.methods.contains_key(method)
-            || self.class_origin(class_name) != origin
-            || cd.param_order.is_empty()
-            || cd
-                .param_order
-                .iter()
-                .any(|p| !cd.type_param_names.contains(p))
-        {
-            return None;
-        }
-        let sig = cd
-            .param_order
-            .iter()
-            .map(|p| inst.type_bindings().get(p).map(String::as_str))
-            .collect::<Option<Vec<_>>>()?
-            .join(",");
-        Some((origin.clone(), self.canonicalize_spec_sig(&origin, &sig)))
-    }
-
     /// §8.25 + §8.10: a static method called through an object handle
     /// (`c.depth()`) belongs to the object's specialization: `c` of type
     /// `St#(2)` runs `St#(2)::depth`, whose bare parameter `N` reads 2, not
     /// the default. The object carries its specialization in `spec`; for a
     /// method inherited from a parameterized ancestor the ancestor's binding
-    /// is derived from it. A null handle (or an object built without a
-    /// specialization) keeps the plain class dispatch.
+    /// is derived from it. One built without a recorded specialization
+    /// (`C #(p::pkt_t) c; c = new();`) has it from what its parameters are
+    /// bound to. A null handle keeps the plain class dispatch.
     #[inline(never)]
     pub(super) fn exec_static_method_via_object(
         &mut self,
@@ -7046,7 +7117,13 @@ impl Simulator {
         let spec = (handle != 0)
             .then(|| self.heap.get(handle).and_then(|o| o.as_ref()))
             .flatten()
-            .and_then(|inst| inst.spec().cloned())
+            .and_then(|inst| {
+                inst.spec().cloned().or_else(|| {
+                    let (base, sig) = self.bound_instance_spec(inst)?;
+                    let sig = self.canonicalize_spec_sig(&base, &sig);
+                    Some((base, sig))
+                })
+            })
             .and_then(|(base, sig)| {
                 // The class in the receiver's chain that declares the method.
                 let mut cur = Some(class_name.to_string());
@@ -7066,7 +7143,9 @@ impl Simulator {
                     self.inherited_method_spec(handle, &declaring)
                 }
             });
-        let spec = spec.or_else(|| self.type_bindings_spec(handle, class_name, method_name));
+        if handle != 0 {
+            self.next_static_open = self.is_open_at(handle);
+        }
         match spec {
             Some(spec) => {
                 let saved = std::mem::replace(&mut self.current_spec, Some(spec));

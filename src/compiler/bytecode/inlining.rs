@@ -492,7 +492,7 @@ impl<'a> BytecodeCompiler<'a> {
             self.plain_vector_bounds(dt).map(Some)
         };
         for (i, p) in fd.ports.iter().enumerate() {
-            let range = range_of(Self::port_effective_type(&fd.ports, i))?;
+            let range = range_of(&p.data_type)?;
             // An assignment pattern actual is built by the formal's labels.
             if range.is_some()
                 && (!p.dimensions.is_empty()
@@ -507,7 +507,7 @@ impl<'a> BytecodeCompiler<'a> {
                 return None;
             }
             declared.push((p.name.name.as_str(), range));
-            let w = type_width(Self::port_effective_type(&fd.ports, i));
+            let w = type_width(&p.data_type);
             widths.insert(p.name.name.clone(), w);
         }
         declared.push((fd.name.name.name.as_str(), range_of(&fd.return_type)?));
@@ -667,7 +667,7 @@ impl<'a> BytecodeCompiler<'a> {
                 ExprKind::Ident(h) if h.root.is_none() && h.path.len() == 1
                     && h.path[0].selects.is_empty() => {
                     let i = fd.ports.iter().position(|p| p.name.name == h.path[0].name.name)?;
-                    let dt = Self::port_effective_type(&fd.ports, i);
+                    let dt = &fd.ports[i].data_type;
                     let w = name_width(h);
                     ((1..32).contains(&w) && self.decl_signedness(dt, None) == Some(false)
                         && fd.ports[i].dimensions.is_empty())
@@ -1279,6 +1279,7 @@ impl<'a> BytecodeCompiler<'a> {
             || sfd.ports.iter().zip(&sargs).any(|(p, a)| {
                 !matches!(p.direction, PortDirection::Input)
                     || (!p.dimensions.is_empty() && !(is_unsized_dim(p) && dyn_array_formal(p, a)))
+                    || Self::names_specialized_type(&p.data_type)
             })
         {
             return None;
@@ -1311,7 +1312,7 @@ impl<'a> BytecodeCompiler<'a> {
         let mut array_binds: Vec<(String, LocalArrayBind)> = Vec::new();
         let mut struct_binds: Vec<(String, (RegId, Vec<(String, FormalMember)>))> = Vec::new();
         let mut elem_struct_binds: Vec<(String, (RegId, FormalStructElems))> = Vec::new();
-        for (i, (p, a)) in sfd.ports.iter().zip(&sargs).enumerate() {
+        for (p, a) in sfd.ports.iter().zip(&sargs) {
             if is_unsized_dim(p) {
                 let ExprKind::AssignmentPattern(pat_items) = &a.kind else {
                     self.truncate_insns(start);
@@ -1389,13 +1390,13 @@ impl<'a> BytecodeCompiler<'a> {
             let w = if formal_is_string {
                 0
             } else {
-                self.port_effective_width(&sfd.ports, i, scope)
+                self.decl_width_in(&p.data_type, scope)
             };
             let slot = self.alloc_reg();
             if p.dimensions.is_empty() {
                 self.pattern_ctx = Some(p.data_type.clone());
             }
-            let Some(v) = self.compile_expr(a, w) else {
+            let Some(v) = self.compile_actual(a, if formal_is_real { 0 } else { w }) else {
                 self.truncate_insns(start);
                 self.next_reg = next;
                 self.bail_reason = saved_reason;
@@ -1417,7 +1418,7 @@ impl<'a> BytecodeCompiler<'a> {
             if formal_is_real {
                 real_formal_names.push(p.name.name.clone());
             }
-            let eff_dt = Self::port_effective_type(&sfd.ports, i);
+            let eff_dt = &p.data_type;
             if let Some(k) = self.inlined_local_kind_of(eff_dt, scope) {
                 self.local_kinds.insert(slot, k);
                 self.emit_local_fit(slot);
@@ -1668,10 +1669,8 @@ impl<'a> BytecodeCompiler<'a> {
             let call_next = self.next_reg;
             let mut arg_values: Vec<RegId> = Vec::with_capacity(args.len());
             for (i, a) in args.iter().enumerate() {
-                // §13.5, §11.6.1: an integral input actual is evaluated at
-                // its formal's width, as the interpreter's import call does.
-                let w = self.actual_ctx_width_of(&idf.ports, i, &name, true);
-                match self.compile_expr(a, w) {
+                let w = self.import_actual_width(&idf.ports[i]);
+                match self.compile_actual(a, w) {
                     Some(r) => arg_values.push(r),
                     None => {
                         ok = false;
@@ -1789,6 +1788,14 @@ impl<'a> BytecodeCompiler<'a> {
         let mut fn_pure_memo: Option<bool> = None;
         let mut fn_pure = |me: &Self| -> bool {
             *fn_pure_memo.get_or_insert_with(|| {
+                // Bound at another specialization's width, inlined.
+                if fd
+                    .ports
+                    .iter()
+                    .any(|p| Self::names_specialized_type(&p.data_type))
+                {
+                    return false;
+                }
                 let ext = me.callee_ext_reads_ok(&name);
                 me.fn_is_pure_in_ext(&fd, &name, ext)
             })
@@ -1839,11 +1846,8 @@ impl<'a> BytecodeCompiler<'a> {
                 let mut ok = true;
                 let mut arg_values: Vec<RegId> = Vec::with_capacity(args.len());
                 for (i, a) in args.iter().enumerate() {
-                    // §13.5, §11.6.1: as `exec_function_call` binds the
-                    // actual, at its formal's width; the register reaches it
-                    // as a value, too late to widen the operands.
-                    let w = self.actual_ctx_width_of(&fd.ports, i, &name, false);
-                    match self.compile_expr(a, w) {
+                    let w = self.free_actual_width(&fd.ports[i]);
+                    match self.compile_actual(a, w) {
                         Some(r) => arg_values.push(r),
                         None => {
                             ok = false;
@@ -2224,7 +2228,7 @@ impl<'a> BytecodeCompiler<'a> {
             let w = if formal_is_string {
                 0
             } else {
-                self.port_effective_width(&fd.ports, i, Some(&name))
+                self.decl_width_in(&p.data_type, Some(&name))
             };
             let formal_is_real = self.decl_is_real(&p.data_type, Some(&name));
             let slot = self.alloc_reg();
@@ -2238,7 +2242,8 @@ impl<'a> BytecodeCompiler<'a> {
                 if p.dimensions.is_empty() {
                     self.pattern_ctx = Some(p.data_type.clone());
                 }
-                let v = self.compile_expr(a, w)?;
+                // §11.8.2: a real target gives its integral source no width.
+                let v = self.compile_actual(a, if formal_is_real { 0 } else { w })?;
                 self.emit(Insn::Move(slot, v));
                 // §13.5, §6.12.1: a real actual of an integral formal rounds.
                 if !formal_is_real && !formal_is_string {
@@ -2258,9 +2263,7 @@ impl<'a> BytecodeCompiler<'a> {
             if formal_is_real {
                 real_formal_names.push(p.name.name.clone());
             }
-            if let Some(k) =
-                self.inlined_local_kind_of(Self::port_effective_type(&fd.ports, i), Some(&name))
-            {
+            if let Some(k) = self.inlined_local_kind_of(&p.data_type, Some(&name)) {
                 self.local_kinds.insert(slot, k);
                 // §13.5: binding an input fits its declared type, including
                 // signing before any wider use of the formal.
@@ -2270,13 +2273,10 @@ impl<'a> BytecodeCompiler<'a> {
                 self.emit_local_fit(slot);
             }
             binds.push((p.name.name.clone(), (slot, w)));
-            if let Some(fields) =
-                self.packed_formal_layout(Self::port_effective_type(&fd.ports, i), w)
-            {
+            if let Some(fields) = self.packed_formal_layout(&p.data_type, w) {
                 struct_binds.push((p.name.name.clone(), (slot, fields)));
             }
-            let formal_elems =
-                self.packed_formal_elem_layout(Self::port_effective_type(&fd.ports, i), w);
+            let formal_elems = self.packed_formal_elem_layout(&p.data_type, w);
             if let Some(ew) = self.decl_elem_width_in(&p.data_type, Some(&name)) {
                 if ew > 0 && w >= ew && w % ew == 0 {
                     if self.decl_outer_dim_unnormalized(&p.data_type) {
@@ -2624,12 +2624,11 @@ impl<'a> BytecodeCompiler<'a> {
             // As a class-typed automatic local's initializer (Step 6).
             let new_cls = Some(expr)
                 .filter(|e| Self::is_new_shape(e))
-                .and_then(|_| self.new_type_map.get(name))
+                .and_then(|_| self.new_class_of(&decl.name))
                 .filter(|cls| {
                     matches!(data_type, crate::ast::types::DataType::TypeReference { name, .. }
                         if name.name.name.rsplit("::").next() == Some(cls.as_str()))
-                })
-                .cloned();
+                });
             let value = match new_cls {
                 Some(cls) => self.compile_new_construct(expr, &cls),
                 None => self.compile_expr(expr, 0),
@@ -2954,12 +2953,11 @@ impl<'a> BytecodeCompiler<'a> {
                 .init
                 .as_ref()
                 .filter(|e| Self::is_new_shape(e))
-                .and_then(|_| self.new_type_map.get(&decl.name.name))
+                .and_then(|_| self.new_class_of(&decl.name))
                 .filter(|cls| {
                     matches!(data_type, crate::ast::types::DataType::TypeReference { name, .. }
                         if name.name.name.rsplit("::").next() == Some(cls.as_str()))
-                })
-                .cloned();
+                });
             match &decl.init {
                 Some(expr) if new_cls.is_some() => {
                     let cls = new_cls.expect("checked");
@@ -3374,6 +3372,7 @@ impl<'a> BytecodeCompiler<'a> {
             || ports.iter().any(|p| {
                 !matches!(p.direction, PortDirection::Input | PortDirection::Output)
                     || !p.dimensions.is_empty()
+                    || Self::names_specialized_type(&p.data_type)
             })
         {
             return false;
@@ -3396,10 +3395,8 @@ impl<'a> BytecodeCompiler<'a> {
         let mut ok = true;
         let mut string_formals: Vec<String> = Vec::new();
         let mut real_formals: Vec<String> = Vec::new();
-        for (i, (p, a)) in ports.iter().zip(args).enumerate() {
-            // §13.5.2: a formal that omits its type inherits the previous
-            // formal's (the parser leaves it `Implicit`).
-            let eff_dt = Self::port_effective_type(&ports, i);
+        for (p, a) in ports.iter().zip(args) {
+            let eff_dt = &p.data_type;
             // §6.16 string formal: no declared width, so no Resize — a
             // resize would truncate the front of the text.
             let is_string = self.decl_is_string(eff_dt, Some(task_name));
@@ -3407,7 +3404,7 @@ impl<'a> BytecodeCompiler<'a> {
             let w = if is_string {
                 0
             } else {
-                self.port_effective_width(&ports, i, Some(task_name))
+                self.decl_width_in(eff_dt, Some(task_name))
             };
             let kind = if is_string {
                 Some(LocalKind::Str)
@@ -3437,7 +3434,7 @@ impl<'a> BytecodeCompiler<'a> {
                 self.emit(Insn::LoadConst(slot, Box::new(init)));
                 out_writes.push((a.clone(), slot, w));
             } else {
-                match self.compile_expr(a, w) {
+                match self.compile_actual(a, if is_real { 0 } else { w }) {
                     Some(v) => self.emit(Insn::Move(slot, v)),
                     None => {
                         ok = false;

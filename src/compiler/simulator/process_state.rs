@@ -1832,6 +1832,7 @@ pub(super) struct ProcessContext {
     pub(super) current_spec: Option<(String, String)>,
     pub(super) spec_scope_stack: Vec<(String, String)>,
     pub(super) cg_this: Option<usize>,
+    pub(super) static_open: Option<(usize, bool)>,
     pub(super) return_value: Option<Value>,
     pub(super) break_flag: bool,
     pub(super) continue_flag: bool,

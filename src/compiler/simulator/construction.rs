@@ -13,6 +13,27 @@ enum VifParamKind {
     Value,
 }
 
+/// The class of a property, the arguments of its declaration if that has them,
+/// the text of its specialization, and whether an object of the type is open.
+type PropertyType = (
+    std::sync::Arc<super::elaborate::ElaboratedClass>,
+    Option<Vec<Expression>>,
+    Option<String>,
+    bool,
+);
+
+/// The property that a `new` is assigned to.
+#[derive(Default)]
+struct NewTarget {
+    /// The object that has it, 0 for a class.
+    owner: usize,
+    /// The specialization `C` of `C::prop`.
+    scope: Option<(String, String)>,
+    /// The class that declares it.
+    decl: String,
+    prop: String,
+}
+
 impl Simulator {
     /// Register the object-scoped dynamic or queue member `scoped` in the
     /// array tables with the shape a module-scope declaration of the same
@@ -92,9 +113,21 @@ impl Simulator {
             if type_args.is_empty() && name.scopes.iter().any(|scope| !scope.type_args.is_empty()))
     }
 
+    /// The type of a property named through another class's specialization,
+    /// when its ranges or members lay it out. An enum is known by its name.
+    pub(super) fn instance_scoped_property_type(
+        &self,
+        cdef: &super::elaborate::ElaboratedClass,
+        prop: &str,
+        instance: &ClassInstance,
+    ) -> Option<DataType> {
+        self.instance_scoped_type(cdef, prop, instance)
+            .filter(super::elaborate::packed_specialized_type)
+    }
+
     /// §8.25: bind the declaring object's parameters before resolving a
     /// property named through another class's specialization.
-    pub(super) fn instance_scoped_property_type(
+    fn instance_scoped_type(
         &self,
         cdef: &super::elaborate::ElaboratedClass,
         prop: &str,
@@ -133,7 +166,7 @@ impl Simulator {
             None => super::elaborate::ParamEnv::Single(&self.module.parameters),
         };
         super::elaborate::specialized_decl_type_in(dt, &self.module, &params)
-            .filter(super::elaborate::packed_specialized_type)
+            .filter(Self::is_packed_scoped_type)
     }
 
     pub(super) fn instance_scoped_property_width(
@@ -142,7 +175,7 @@ impl Simulator {
         prop: &str,
         instance: &ClassInstance,
     ) -> Option<u32> {
-        let dt = self.instance_scoped_property_type(cdef, prop, instance)?;
+        let dt = self.instance_scoped_type(cdef, prop, instance)?;
         let width = resolve_type_width(
             &dt,
             Some(&self.module.parameters),
@@ -1047,16 +1080,18 @@ impl Simulator {
                 .cloned()
                 .collect()
         };
-        if names.is_empty() {
+        if names.is_empty() && !self.has_type_width_consts {
             return None;
         }
+        let none = names.is_empty();
         let mut m = HashMap::default();
         for n in names {
             if let Some(v) = self.resolve_value_param_from_spec(&n) {
                 m.insert(n, v);
             }
         }
-        Some(m)
+        self.bind_type_width_consts(&base, false, &mut m);
+        (!none || !m.is_empty()).then_some(m)
     }
 
     /// §8.5, §6.20.4: the parameters that size a type written inside a class
@@ -1071,6 +1106,11 @@ impl Simulator {
         let Some(Some(ctx)) = self.class_context_stack.last().cloned() else {
             return env;
         };
+        let mut widths = HashMap::default();
+        self.bind_type_width_consts(&ctx, true, &mut widths);
+        if !widths.is_empty() {
+            env.get_or_insert_with(HashMap::default).extend(widths);
+        }
         let mut names: Vec<String> = Vec::new();
         Self::type_dim_idents(dt, 0, &mut names);
         for n in names {
@@ -1103,7 +1143,7 @@ impl Simulator {
     }
 
     /// The plain identifiers the packed dimensions of `dt` read.
-    fn type_dim_idents(dt: &DataType, depth: u32, out: &mut Vec<String>) {
+    pub(super) fn type_dim_idents(dt: &DataType, depth: u32, out: &mut Vec<String>) {
         use crate::ast::types::PackedDimension;
         if depth > 8 {
             return;
@@ -1189,6 +1229,141 @@ impl Simulator {
             }
         }
         None
+    }
+
+    /// §6.20.2, §11.6.1 (#1800): the value of the argument `a` for the parameter
+    /// `pname` of `class`. An operator expression for a typed integral parameter
+    /// evaluates in the parameter's declared width context (`c#(-8'd5)` → -5,
+    /// `8'd200 + 8'd100` → 300). `known` has the parameters that the declared
+    /// range reads. §6.20.2: one without a type or range has no such context.
+    pub(super) fn eval_param_arg(
+        &mut self,
+        class: &super::elaborate::ElaboratedClass,
+        pname: &str,
+        a: &Expression,
+        known: Option<&HashMap<String, Value>>,
+    ) -> Value {
+        if matches!(
+            a.kind,
+            ExprKind::Unary { .. }
+                | ExprKind::Binary { .. }
+                | ExprKind::Paren(_)
+                | ExprKind::Conditional { .. }
+        ) {
+            let declared = self.fit_class_value_param(class, pname, Value::zero(1), known);
+            let mut a = std::borrow::Cow::Borrowed(a);
+            if Self::has_unsized_operand(&a) {
+                self.pin_operands(a.to_mut(), true);
+            }
+            return match declared.width {
+                0 | 1 => self.eval_expr(&a),
+                width => self.eval_expr_ctx(&a, width),
+            };
+        }
+        self.eval_expr(a)
+    }
+
+    /// Whether `e` has an operand, other than a plain name, that `pin_operands` may give
+    /// its value.
+    fn has_unsized_operand(e: &Expression) -> bool {
+        match &e.kind {
+            ExprKind::Paren(x) | ExprKind::Unary { operand: x, .. } => Self::has_unsized_operand(x),
+            ExprKind::Binary { left, right, .. } => {
+                Self::has_unsized_operand(left) || Self::has_unsized_operand(right)
+            }
+            ExprKind::Conditional { condition, then_expr, else_expr } => {
+                [condition, then_expr, else_expr].iter().any(|x| Self::has_unsized_operand(x))
+            }
+            ExprKind::Ident(h) => h.path.len() > 1,
+            ExprKind::Number(_) | ExprKind::StringLiteral(_) => false,
+            _ => true,
+        }
+    }
+
+    /// §11.6.1, §11.8.1: puts its value for each operand in `e` whose width or sign is not
+    /// known before it is evaluated, such as a call of a static method. Both go into those
+    /// of the whole expression, and the sides of a comparison are as wide as the wider one,
+    /// not as the parameter that takes the result. `runs` is whether `e` is evaluated.
+    fn pin_operands(&mut self, e: &mut Expression, runs: bool) {
+        match &mut e.kind {
+            ExprKind::Paren(x) | ExprKind::Unary { operand: x, .. } => self.pin_operands(x, runs),
+            // Each side is evaluated by itself, the right one only if it matters.
+            ExprKind::Binary { op: BinaryOp::LogAnd | BinaryOp::LogOr, .. } => return,
+            ExprKind::Binary { left, right, .. } => {
+                self.pin_operands(left, runs);
+                self.pin_operands(right, runs);
+            }
+            ExprKind::Conditional { condition, then_expr, else_expr } => {
+                self.pin_operands(condition, runs);
+                let taken = if runs { self.eval_expr(condition).is_nonzero() } else { None };
+                self.pin_operands(then_expr, runs && taken != Some(false));
+                self.pin_operands(else_expr, runs && taken != Some(true));
+            }
+            ExprKind::Call(_)
+            | ExprKind::SystemCall(_)
+            | ExprKind::Ident(_)
+            | ExprKind::MemberAccess(_)
+            | ExprKind::Index { .. }
+            | ExprKind::RangeSelect(_)
+            | ExprKind::Concatenation(_)
+            | ExprKind::Replication(_) => {
+                if let Some(value) = self.operand_value(e, runs).filter(|v| !v.is_fill) {
+                    *e = super::type_width_consts::value_expr(&value, false);
+                }
+                return;
+            }
+            _ => return,
+        }
+        e.cached_width = crate::ast::cache::WidthCache::new(None);
+    }
+
+    /// The value of the operand `e` if only that has its width and sign. A string has none.
+    /// Without `runs` it is a zero of the declared type: a call in the arm of a conditional
+    /// that is not taken may never return.
+    fn operand_value(&mut self, e: &Expression, runs: bool) -> Option<Value> {
+        if self.lrm_self_width(e).is_some() && self.expression_signed_hint(e).is_some() {
+            return None;
+        }
+        let declared = Self::static_call(e)
+            .and_then(|(class, name)| self.class_method_return_type(&class, name));
+        if self.operand_has_string_type(e)
+            || declared.as_ref().is_some_and(|dt| self.dt_is_string(dt))
+        {
+            return None;
+        }
+        if runs || matches!(e.kind, ExprKind::Ident(_)) {
+            return Some(self.eval_expr(e));
+        }
+        let dt = declared?;
+        if self.dt_is_real(&dt) {
+            return Some(Value::from_f64(0.0));
+        }
+        let (params, types) = (&self.module.parameters, &self.module.typedefs);
+        let width = super::elaborate::resolve_type_width(&dt, Some(params), Some(types));
+        let mut zero = Value::zero(width.max(1));
+        zero.is_signed =
+            super::elaborate::is_type_signed_resolved(&dt, &self.module.typedef_types);
+        Some(zero)
+    }
+
+    /// The class and the name of the static method that `e` calls: `C::f()`, `C #(..)::f()`.
+    fn static_call(e: &Expression) -> Option<(String, &str)> {
+        let ExprKind::Call(call) = &e.kind else {
+            return None;
+        };
+        match &call.func.kind {
+            ExprKind::Ident(h) if h.path.len() == 2 => {
+                Some((h.path[0].name.name.clone(), h.path[1].name.name.as_str()))
+            }
+            ExprKind::MemberAccess(access) => {
+                let class = match &access.expr.kind {
+                    ExprKind::Specialization(d) => Self::leaf_ident_name(&d.base)?,
+                    _ => Self::leaf_ident_name(&access.expr)?,
+                };
+                Some((class, access.member.name.as_str()))
+            }
+            _ => None,
+        }
     }
 
     /// §6.20.2, §8.25 (#1788): convert a class header value parameter's value
@@ -1314,12 +1489,39 @@ impl Simulator {
         let Some(cd) = self.module.classes.get(class_name).cloned() else {
             return value;
         };
+        let known = self.param_range_values(&cd, pname);
+        self.fit_class_value_param(&cd, pname, value, known.as_ref())
+    }
+
+    /// The value that `init`, the default or the constant expression of the parameter
+    /// `pname` of the class `class_name`, has in the running specialization.
+    pub(super) fn eval_named_class_param(
+        &mut self,
+        class_name: &str,
+        pname: &str,
+        init: &Expression,
+    ) -> Value {
+        let Some(cd) = self.module.classes.get(class_name).cloned() else {
+            return self.eval_expr(init);
+        };
+        let known = self.param_range_values(&cd, pname);
+        let value = self.eval_param_arg(&cd, pname, init, known.as_ref());
+        self.fit_class_value_param(&cd, pname, value, known.as_ref())
+    }
+
+    /// The values of the parameters that the declared range of the parameter `pname` of
+    /// `cd` reads, None if it reads none.
+    fn param_range_values(
+        &mut self,
+        cd: &super::elaborate::ElaboratedClass,
+        pname: &str,
+    ) -> Option<HashMap<String, Value>> {
         let mut deps = Vec::new();
         if let Some(dt) = cd.param_types.get(pname).or_else(|| cd.property_types.get(pname)) {
             Self::type_dim_idents(self.resolve_dt_ref(dt), 0, &mut deps);
         }
         if deps.is_empty() {
-            return self.fit_class_value_param(&cd, pname, value, None);
+            return None;
         }
         let mut params = HashMap::default();
         for dep in deps {
@@ -1327,7 +1529,7 @@ impl Simulator {
                 params.insert(dep, v);
             }
         }
-        self.fit_class_value_param(&cd, pname, value, Some(&params))
+        Some(params)
     }
 
     pub(super) fn resolve_value_param_in_current(&mut self, name: &str) -> Option<Value> {
@@ -1383,8 +1585,7 @@ impl Simulator {
             // specialization bound; the cycle guard above covers a
             // self-referential initializer.
             if let Some(init) = local_init {
-                let value = self.eval_expr(&init);
-                return Some(self.fit_named_class_value_param(&base, name, value));
+                return Some(self.eval_named_class_param(&base, name, &init));
             }
             // Declared by an ANCESTOR: `return W;` in a method inherited
             // from `Base#(N*3)` runs with the LEAF spec active, and W is
@@ -1430,8 +1631,7 @@ impl Simulator {
                     if let Some(init) = ancestor_init {
                         let saved = self.current_spec.clone();
                         self.current_spec = Some((anc.clone(), asig));
-                        let v = self.eval_expr(&init);
-                        let v = self.fit_named_class_value_param(&anc, name, v);
+                        let v = self.eval_named_class_param(&anc, name, &init);
                         self.current_spec = saved;
                         return Some(v);
                     }
@@ -1445,6 +1645,12 @@ impl Simulator {
         // split would break on commas inside a string literal or a nested
         // call), then evaluate the fragment at `name`'s position.
         let frags = Self::split_spec_args(&sig);
+        // The object has a real value or call of an `extends`. The text has a mark
+        // for it, outside of any string: that of a string parameter can have it too.
+        let mut unquoted = frags.get(idx).map_or("", |f| f).split('"').step_by(2);
+        if unquoted.any(|text| text.contains("<unknown>")) {
+            return None;
+        }
         // A slot spelled as the parameter's own name is one a named list
         // left at its default (see `canonicalize_spec_sig`).
         if let Some(frag) = frags.get(idx).filter(|f| f.trim() != name) {
@@ -1470,11 +1676,11 @@ impl Simulator {
         self.class_context_stack.push(Some(base.clone()));
         self.this_stack.push(None);
         self.push_local_frame(frame);
-        let v = self.eval_expr(&init);
+        let v = self.eval_named_class_param(&base, name, &init);
         self.pop_local_frame();
         self.this_stack.pop();
         self.class_context_stack.pop();
-        Some(self.fit_named_class_value_param(&base, name, v))
+        Some(v)
     }
 
     /// Fragment `idx` of `split_spec_args(sig)`, borrowed: the same
@@ -2003,11 +2209,14 @@ impl Simulator {
                     // ALL args positionally, so we index by param_order.
                     if let Some(idx) = acd.param_order.iter().position(|p| p == tn) {
                         // A projection `BASE#[i]` depends on the binding one
-                        // level down: the ancestor-spec path below derives it.
-                        if let Some(arg) = cur_type_args
-                            .get(idx)
-                            .filter(|a| Self::spec_projection(a).is_none())
-                        {
+                        // level down, a vector's bounds may name parameters:
+                        // the ancestor-spec path below derives them.
+                        if let Some(arg) = cur_type_args.get(idx).filter(|a| {
+                            Self::spec_projection(a).is_none()
+                                && (!a.contains('[')
+                                    || a.contains("#(")
+                                    || vector_fragment_width(a).is_some())
+                        }) {
                             let arg = arg.trim();
                             // Check if arg is a type param of the ORIGINAL
                             // spec base class
@@ -3080,6 +3289,22 @@ impl Simulator {
         self.instantiate_class_with_type_args(class_def, args, None)
     }
 
+    /// The class of `this`, or in a static method (§8.10) the class that
+    /// declares the method.
+    pub(super) fn running_class(&self) -> Option<&str> {
+        let this = self.this_stack.last().copied().flatten();
+        match this.and_then(|h| self.heap.get(h)?.as_ref()) {
+            Some(inst) => Some(inst.class_name.as_str()),
+            None => self.class_context_stack.last()?.as_deref(),
+        }
+    }
+
+    /// §8.14, §8.23: the class whose method runs, which writes the types of
+    /// its locals, whatever class derived from it the object has.
+    pub(super) fn writing_class(&self) -> Option<&str> {
+        self.class_context_stack.last()?.as_deref()
+    }
+
     /// Resolve a class PROPERTY's declared `#(...)` specialization args by
     /// walking the current `this` instance's class hierarchy. Locals are in
     /// `var_type_args` and module-level decls in `class_type_args`, but a
@@ -3087,15 +3312,10 @@ impl Simulator {
     /// (`special_comp#(1) a1;`) had neither, so `this.a1 = new(...)` bound no
     /// type-args and value parameters defaulted — collapsing `#(1)`/`#(2)`
     /// to `#(0)`. Elaboration now records these in
-    /// `ElaboratedClass::property_type_args`; this looks them up.
+    /// `ElaboratedClass::property_type_args`; this looks them up. In a static
+    /// method (§8.10) the property is a static one of the running class.
     pub(super) fn this_property_type_args(&self, prop_name: &str) -> Option<Vec<Expression>> {
-        let h = self.this_stack.last().copied().flatten()?;
-        let class_name = self
-            .heap
-            .get(h)
-            .and_then(|o| o.as_ref())?
-            .class_name
-            .as_str();
+        let class_name = self.running_class()?;
         let mut cur = self.module.classes.get(class_name).cloned();
         while let Some(c) = cur {
             if let Some(ta) = c.property_type_args.get(prop_name) {
@@ -3109,27 +3329,260 @@ impl Simulator {
         None
     }
 
-    /// Resolve the declared `#(...)` specialization args to use when
-    /// constructing `lvalue = new(...)`. Checks module-level decls, then
-    /// procedural locals, then class properties of the current `this`
-    /// instance. `resolved_name` is the lvalue's `resolve_hier_name` result
-    /// (used as the key for the first two); the property fallback keys off
-    /// the lvalue's leaf identifier so `this.prop` and bare `prop` both work.
-    pub(super) fn resolve_ctor_type_args(
+    /// §23.9: the `#(...)` arguments of `var` as a local of the running
+    /// method or a property of its class declares it, None inside for a
+    /// declaration without any. None when neither has the name, which is then
+    /// one of the module's.
+    pub(super) fn inner_type_args(&self, var: &str) -> Option<Option<Vec<Expression>>> {
+        if self.local_stack.last().is_some_and(|f| f.contains_key(var)) {
+            return Some(self.var_type_args.get(var).cloned());
+        }
+        self.property_type_args(var)
+    }
+
+    /// `inner_type_args` of a property.
+    fn property_type_args(&self, var: &str) -> Option<Option<Vec<Expression>>> {
+        self.class_up(self.running_class()?, |cd| cd.properties.contains_key(var))
+            .map(|cd| cd.property_type_args.get(var).cloned())
+    }
+
+    /// The `#(...)` arguments in the type `dt` that the running method, or the
+    /// module, declares.
+    pub(super) fn written_type_args(
         &self,
+        dt: &crate::ast::types::DataType,
+    ) -> Option<Vec<Expression>> {
+        self.type_args_written_in(self.writing_class(), dt)
+    }
+
+    /// The `#(...)` arguments in the type `dt`, written in `class`.
+    pub(super) fn type_args_written_in(
+        &self,
+        class: Option<&str>,
+        dt: &crate::ast::types::DataType,
+    ) -> Option<Vec<Expression>> {
+        if let Some(args) = self.class_type_args_in(class, dt) {
+            return Some(args);
+        }
+        match dt {
+            crate::ast::types::DataType::TypeReference { type_args, .. }
+                if !type_args.is_empty() =>
+            {
+                Some(type_args.clone())
+            }
+            _ => None,
+        }
+    }
+
+    /// The `#(...)` arguments to build an element of the collection `root`
+    /// with (`q[0] = new`). A local collection hides a property, and that a
+    /// variable of the module (§23.9).
+    pub(super) fn element_type_args(
+        &self,
+        root: &crate::ast::expr::HierarchicalIdentifier,
+    ) -> Option<Vec<Expression>> {
+        let var = root.path.last()?.name.name.as_str();
+        let declared = |key: &str| self.module.var_decl_types.get(key);
+        let full = self.resolve_hier_name(root);
+        match self.new_target_at(root) {
+            Some(TargetDecl::Local { dt, .. }) => return self.local_type_args(dt),
+            Some(TargetDecl::Outside(Some(dt))) => {
+                return self.property_type_args(var).unwrap_or_else(|| {
+                    let args = self.module.class_type_args.get(full.as_ref()).cloned();
+                    args.or_else(|| self.local_type_args(dt))
+                });
+            }
+            _ => {}
+        }
+        if root.path.len() == 1 {
+            // A per-call key is a local's alone, a bare one can be shared.
+            let key = self.dyn_name_lookup(var).filter(|k| *k != var);
+            if let Some(dt) = key.and_then(declared) {
+                return self.local_type_args(dt);
+            }
+            if let Some(args) = self.inner_type_args(var) {
+                return args;
+            }
+        }
+        [full.as_ref(), var]
+            .into_iter()
+            .find_map(|name| {
+                let args = self.module.class_type_args.get(name).cloned();
+                args.or_else(|| declared(name).and_then(|dt| self.written_type_args(dt)))
+            })
+            .or_else(|| self.this_property_type_args(var))
+            .or_else(|| self.var_type_args.get(var).cloned())
+    }
+
+    /// §23.6, §27.6: the target `lvalue` of a `new` that enters a scope
+    /// through a select (`h[2].c`, `h[2].q[0]`), with the declaration it
+    /// reaches as one stored name. None for any other target.
+    pub(super) fn indexed_scope_target(&mut self, lvalue: &Expression) -> Option<Expression> {
+        if !Self::select_entered_member_shape(lvalue) {
+            return None;
+        }
+        // An element of a variable is no scope.
+        let root = Self::expr_root_first_seg(lvalue)?;
+        if self.inner_type_args(root).is_some()
+            || self.dyn_name_lookup(root).is_some()
+            || self
+                .declared_around(root, |name| self.module.var_decl_types.contains_key(name))
+                .is_some()
+        {
+            return None;
+        }
+        self.stored_scope_target(lvalue)
+    }
+
+    /// The target `e` with the scope path that it starts with, `h[2].c` in
+    /// `h[2].c.q[0]`, as the one name that the variable is stored by, and the
+    /// selects and members after it as they are. None when no part of `e` is a
+    /// path of constants to a variable.
+    fn stored_scope_target(&mut self, e: &Expression) -> Option<Expression> {
+        let mut path = String::new();
+        let mut out = e.clone();
+        let base = match &mut out.kind {
+            ExprKind::Index { expr, .. } => expr,
+            ExprKind::Ident(h) => {
+                let selects = std::mem::take(&mut h.path.last_mut()?.selects);
+                self.push_scope_path(&out, &mut path)?;
+                let ident = Self::flat_name_ident(self.stored_around(&path)?, e.span);
+                return Some(selects.into_iter().fold(ident, |base, sel| {
+                    let (expr, index) = (Box::new(base), Box::new(sel));
+                    Expression::new(ExprKind::Index { expr, index }, e.span)
+                }));
+            }
+            ExprKind::MemberAccess(d) => {
+                if self.push_scope_path(e, &mut path).is_some()
+                    && let Some(name) = self.stored_around(&path)
+                {
+                    return Some(Self::flat_name_ident(name, e.span));
+                }
+                &mut d.expr
+            }
+            _ => return None,
+        };
+        **base = self.stored_scope_target(base)?;
+        Some(out)
+    }
+
+    /// Append the scope path `e` to `path` with the values of its selects.
+    /// None for an expression that is no path of constants.
+    fn push_scope_path(&mut self, e: &Expression, path: &mut String) -> Option<()> {
+        match &e.kind {
+            ExprKind::Ident(h) if h.root.is_none() => {
+                for seg in &h.path {
+                    if !path.is_empty() {
+                        path.push('.');
+                    }
+                    path.push_str(&seg.name.name);
+                    for sel in &seg.selects {
+                        self.push_scope_index(sel, path)?;
+                    }
+                }
+            }
+            ExprKind::MemberAccess(d) => {
+                self.push_scope_path(&d.expr, path)?;
+                path.push('.');
+                path.push_str(&d.member.name);
+            }
+            ExprKind::Index { expr, index } => {
+                self.push_scope_path(expr, path)?;
+                self.push_scope_index(index, path)?;
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+
+    /// §27.6: `index` of a scope is a constant, read where it is written.
+    fn push_scope_index(&mut self, index: &Expression, path: &mut String) -> Option<()> {
+        /// Whether `e` has only numbers and names, so that reading it changes nothing.
+        fn is_plain(e: &Expression) -> bool {
+            match &e.kind {
+                ExprKind::Number(_) => true,
+                ExprKind::Ident(h) => h.path.iter().all(|s| s.selects.is_empty()),
+                ExprKind::Paren(x) | ExprKind::Unary { operand: x, .. } => is_plain(x),
+                ExprKind::Binary { left, right, .. } => is_plain(left) && is_plain(right),
+                _ => false,
+            }
+        }
+        if !is_plain(index) {
+            return None;
+        }
+        let i = self.eval_expr(index).to_i64()?;
+        use std::fmt::Write;
+        write!(path, "[{i}]").ok()
+    }
+
+    /// The variable or signal that `path` names from the running scope.
+    fn stored_around(&self, path: &str) -> Option<String> {
+        self.declared_around(path, |name| {
+            self.module.var_decl_types.contains_key(name)
+                || self.signal_name_to_id.contains_key(name)
+        })
+    }
+
+    /// The name of the variable that `path` names from the running scope: in
+    /// the innermost scope where it is `declared` (§23.8).
+    fn declared_around(&self, path: &str, declared: impl Fn(&str) -> bool) -> Option<String> {
+        let activation = self.activation_scope.borrow();
+        let hint = self.name_resolve_hint.borrow();
+        let mut scope = activation.as_deref().or(hint.as_deref()).unwrap_or("");
+        while !scope.is_empty() {
+            let name = format!("{scope}.{path}");
+            if declared(&name) {
+                return Some(name);
+            }
+            scope = scope.rsplit_once('.').map_or("", |(outer, _)| outer);
+        }
+        let top = path.strip_prefix(self.module.name.as_str());
+        let path = top.and_then(|p| p.strip_prefix('.')).unwrap_or(path);
+        declared(path).then(|| path.to_string())
+    }
+
+    /// Resolve the declared `#(...)` specialization args to use when
+    /// constructing `lvalue = new(...)`. Checks the locals and properties a
+    /// bare name can mean, then module-level decls, then procedural locals,
+    /// then class properties of the current `this` instance.
+    /// `resolved_name` is the lvalue's `resolve_hier_name` result; the
+    /// property fallback keys off the lvalue's leaf identifier so
+    /// `this.prop` and bare `prop` both work.
+    pub(super) fn resolve_ctor_type_args(
+        &mut self,
         lvalue: &Expression,
         resolved_name: Option<&str>,
     ) -> Option<Vec<Expression>> {
+        let target = self.new_target(lvalue);
+        if let Some(TargetDecl::Local { dt, .. }) = target {
+            // The arguments in a typedef are those of its scope.
+            let is_written = matches!(dt, DataType::TypeReference { type_args, .. }
+                if !type_args.is_empty());
+            let mut args = self.local_type_args(dt)?;
+            if is_written {
+                self.put_typedef_vectors(&mut args);
+            }
+            return Some(args);
+        }
+        let outside = matches!(target, Some(TargetDecl::Outside(_)));
+        let inner = |name: &str| match outside {
+            true => self.property_type_args(name),
+            false => self.inner_type_args(name),
+        };
+        if let ExprKind::Ident(h) = &lvalue.kind
+            && let [seg] = h.path.as_slice()
+            && seg.selects.is_empty()
+            && let Some(args) = inner(&seg.name.name)
+        {
+            return args;
+        }
         if let Some(n) = resolved_name {
             if let Some(ta) = self.module.class_type_args.get(n) {
                 return Some(ta.clone());
             }
-            if let Some(ta) = self.var_type_args.get(n) {
+            if let Some(ta) = self.var_type_args.get(n).filter(|_| !outside) {
                 return Some(ta.clone());
             }
-        }
-        if let Some(ta) = self.member_target_type_args(lvalue) {
-            return Some(ta);
         }
         if let ExprKind::Ident(lh) = &lvalue.kind {
             if let Some(leaf) = lh.path.last() {
@@ -3141,201 +3594,460 @@ impl Simulator {
         None
     }
 
-    /// §8.8, §8.25: `obj.m = new` (or `this.m = new`) where the class of
-    /// `obj` declares `C #(args) m;` constructs that specialization, as a
-    /// bare `m = new` in a method of `obj` would. Only where `args` mean the
-    /// same in the running scope: `obj` is `this`, or the declaring class
-    /// has no parameters (a parameterized owner's member specialization is
-    /// `receiver_member_spec`'s).
-    fn member_target_type_args(&self, lvalue: &Expression) -> Option<Vec<Expression>> {
-        let (owner, cn, prop) = self.member_target_decl(lvalue)?;
-        let cd = self.module.classes.get(&cn)?;
-        let is_this = self.this_stack.last().copied().flatten() == Some(owner);
-        if !is_this && self.class_is_parameterized(&cn) {
-            return None;
-        }
-        cd.property_type_args
-            .get(&prop)
-            .filter(|ta| !ta.is_empty())
-            .cloned()
-    }
-
-    /// For a `new` target naming a member through an object (`obj.m`,
-    /// `this.m`): the object, the class in its chain that declares the
-    /// member, and the member's name. `None` for any other target, a null
-    /// object, or a collection member (an element of one is constructed on
-    /// the element path of `exec_stmt_blocking_assign_body`).
-    fn member_target_decl(&self, lvalue: &Expression) -> Option<(usize, String, String)> {
-        let (owner, prop) = match &lvalue.kind {
-            ExprKind::MemberAccess(bx_member_access4) => {let (expr, member) = (&bx_member_access4.expr, &bx_member_access4.member);
-                (self.eval_handle_expr(expr)?, member.name.as_str())
-            }
-            ExprKind::Ident(h)
-                if h.path.len() == 2 && h.path.iter().all(|s| s.selects.is_empty()) =>
-            {
-                (
-                    self.eval_ident_handle(&h.path[0].name.name)?,
-                    h.path[1].name.name.as_str(),
-                )
-            }
-            _ => return None,
-        };
-        if owner == 0 {
-            return None;
-        }
-        let mut cur = Some(self.heap.get(owner)?.as_ref()?.class_name.to_string());
-        for _ in 0..64 {
-            let cn = cur?;
-            let cd = self.module.classes.get(&cn)?;
-            if cd.properties.contains_key(prop) {
-                let coll = cd.array_properties.contains_key(prop)
-                    || cd.array_nd_properties.contains_key(prop)
-                    || cd.queue_properties.contains_key(prop)
-                    || cd.assoc_properties.contains_key(prop);
-                if coll {
-                    return None;
-                }
-                return Some((owner, cn, prop.to_string()));
-            }
-            cur = cd.extends.clone();
-        }
-        None
-    }
-
-    /// When the lvalue is a class MEMBER whose declared type is a TYPEDEF
-    /// ALIAS to a PARAMETERIZED class — e.g. UVM's
-    /// `typedef uvm_object_string_pool#(uvm_event#(uvm_object))
-    /// uvm_event_pool;  ...  uvm_event_pool event_pool;` — recover the
-    /// target specialization `(base, sig)` so a later
-    /// `event_pool = new(...)` binds the pool's `T` to the concrete
-    /// element (`uvm_event#(uvm_object)`) instead of the class default
-    /// (`uvm_object`). The field's own `#(...)` is empty (the args live on
-    /// the alias target), so `get_expr_type_name` returns just the base
-    /// class and `resolve_ctor_type_args` finds no args.
-    ///
-    /// Returns the specialization only when the member's raw declared type
-    /// is a typedef alias (not a direct class/`#` spelling). Walks the
-    /// `this`-instance inheritance chain so a base-class property (e.g.
-    /// `uvm_component.event_pool`) resolves from a derived component.
-    pub(super) fn this_member_typedef_spec(&self, lvalue: &Expression) -> Option<(String, String)> {
-        // §8.8: `obj.m = new` through another object (or an element of its
-        // member array) declares `m` in `obj`'s class, not in `this`'s.
-        if let Some((owner, cn, prop)) = self.member_target_decl(lvalue)
-            && self.this_stack.last().copied().flatten() != Some(owner)
-            && !self.class_is_parameterized(&cn)
+    /// The property that `target = new` gives an object, whole or one element
+    /// of it. None for any other target, or where finding the object could run
+    /// code twice.
+    fn target_property(&mut self, target: &Expression) -> Option<NewTarget> {
+        let mut member = Self::collection_of(target);
+        let chain;
+        if let ExprKind::Ident(h) = &member.kind
+            && h.path.iter().any(|s| !s.selects.is_empty())
         {
-            let raw = self.module.classes.get(&cn)?.properties.get(&prop)?.type_name.as_ref()?;
-            return self.resolve_typedef_spec(raw);
+            chain = Self::hier_select_chain_from(h, member.span, 0);
+            member = Self::collection_of(&chain);
         }
-        let leaf = match &lvalue.kind {
-            ExprKind::Ident(h) => h.path.last()?.name.name.clone(),
-            ExprKind::MemberAccess(bx_member_access5) => { let member = &bx_member_access5.member; member.name.clone() },
-            _ => return None,
+        let mut selects = 0;
+        let mut whole = target;
+        while let ExprKind::Index { expr, .. } = &whole.kind {
+            (whole, selects) = (expr, selects + 1);
+        }
+        if let ExprKind::Ident(h) = &whole.kind {
+            selects += h.path.last().map_or(0, |s| s.selects.len());
+        }
+        let split;
+        let (of, prop) = match &member.kind {
+            // Not a copy: a held call is known by its place.
+            ExprKind::MemberAccess(d) => (Some(&*d.expr), d.member.name.clone()),
+            _ => {
+                split = Self::split_trailing_member(member);
+                let of = split.as_ref().map(|(of, _)| of);
+                (of, Self::leaf_ident_name(member)?)
+            }
         };
-        let h = self.this_stack.last().copied().flatten()?;
-        let this_cn = self
-            .heap
-            .get(h)
-            .and_then(|o| o.as_ref())?
-            .class_name
-            .as_str();
-        let mut cur = Some(this_cn);
-        while let Some(cn) = cur {
-            let cd = self.module.classes.get(cn)?;
-            if let Some(prop) = cd.properties.get(&leaf) {
-                if let Some(raw) = &prop.type_name {
-                    // `raw` is the declared type name. If it is a typedef
-                    // alias to a parameterized class, `resolve_typedef_spec`
-                    // follows it. Base classes / non-aliases yield None.
-                    if let Some(spec) = self.resolve_typedef_spec(raw) {
-                        return Some(spec);
+        let this = self.this_stack.last().copied().flatten().unwrap_or(0);
+        let of_class = |class: String, spec: Option<(String, String)>| {
+            let scope = spec.unwrap_or((class, String::new()));
+            (0, scope.0.clone(), Some(scope))
+        };
+        let (owner, class, scope) = match of {
+            Some(of) => {
+                let head = match &of.kind {
+                    ExprKind::Specialization(_) => Self::leaf_ident_name(of),
+                    ExprKind::Ident(h) if h.path.len() == 1 => {
+                        let scoped = match &member.kind {
+                            ExprKind::Ident(h) => h.path.last().is_some_and(|s| s.scoped),
+                            ExprKind::MemberAccess(d) => d.scoped,
+                            _ => false,
+                        };
+                        Self::leaf_ident_name(of)
+                            .filter(|n| self.class_scope_head(n, &prop, scoped))
                     }
+                    _ => None,
+                };
+                if head.is_some() && head.as_deref() == self.writing_class() {
+                    (this, head?, None)
+                } else if let Some(head) = head {
+                    let spec = self.resolve_typedef_spec(&head);
+                    let spec = spec.or_else(|| self.extract_spec_from_string(&head));
+                    of_class(head, spec)
+                } else if let Some(owner) = self.receiver_object(member, of) {
+                    let own = self.heap[owner].as_ref()?.class_name.to_string();
+                    // §8.14: a member is the one that the declared class has.
+                    let view = self.ref_view_class(of).filter(|c| {
+                        let view = self.module.classes.get(c);
+                        view.is_some_and(|v| self.class_up(&own, |cd| cd.name == v.name).is_some())
+                    });
+                    (owner, view.unwrap_or(own), None)
+                } else {
+                    // §8.9: a static property needs no object. The declaration
+                    // of the null handle gives the class.
+                    let var = Self::plain_ident_name(of)?;
+                    // `class_of_var` takes a name for the class, if it is one.
+                    let local = self.local_class_type_of(&var);
+                    let local = local.or_else(|| self.var_class_types.get(&var).cloned());
+                    let is_class = |c: &String| self.module.classes.contains_key(c);
+                    let is_prop = self.this_property_decl(&var).is_some();
+                    let (class, spec) = match local.filter(|c| !is_prop && is_class(c)) {
+                        Some(class) => {
+                            let args = self.declared_type_args(&var, None);
+                            let sig = self.spec_sig_for_args(&class, args.as_deref());
+                            (class.clone(), sig.map(|s| (class, s)))
+                        }
+                        None => self.declared_class_own_spec(&var, None)?,
+                    };
+                    self.class_up(&class, |cd| cd.static_properties.contains(&prop))?;
+                    of_class(class, spec)
                 }
+            }
+            None if self.is_local_name(&prop) => return None,
+            None => (this, self.writing_class()?.to_string(), None),
+        };
+        let cd = self.class_up(&class, |cd| cd.properties.contains_key(&prop))?;
+        let is_collection = cd.array_properties.contains_key(&prop)
+            || cd.array_nd_properties.contains_key(&prop)
+            || cd.queue_properties.contains_key(&prop)
+            || cd.assoc_properties.contains_key(&prop)
+            || cd.static_collections.iter().any(|(n, ..)| *n == prop)
+            || cd.static_fixed_arrays.iter().any(|(n, ..)| *n == prop);
+        // `rows[1] = new[3]` gives a row of an array of arrays its size.
+        let rows = cd.prop_coll_shapes.get(&prop);
+        let is_object =
+            is_collection == (selects > 0) && rows.is_none_or(|shape| shape.dims.len() == selects);
+        let decl = cd.name.clone();
+        is_object.then_some(NewTarget {
+            owner,
+            scope,
+            decl,
+            prop,
+        })
+    }
+
+    /// `a` of `a[i][j]`, and any other expression itself.
+    pub(super) fn collection_of(e: &Expression) -> &Expression {
+        Self::select_chain_base(e).unwrap_or(e)
+    }
+
+    /// The object that `of` names in the target `member`, `of.prop`.
+    fn receiver_object(&mut self, member: &Expression, of: &Expression) -> Option<usize> {
+        let is_object = |sim: &Self, h: &usize| sim.heap.get(*h).is_some_and(Option::is_some);
+        if let Some(h) = self.eval_handle_expr(of).filter(|h| is_object(self, h)) {
+            return Some(h);
+        }
+        // The statement holds the result of a call that the target starts with.
+        let is_readable = match Self::recv_chain_call(member) {
+            Some(_) => {
+                self.recv_call_to_memoize(member).is_none() && !Self::chain_has_impure_index(of)
+            }
+            None => {
+                Self::cond_expr_is_effect_free(of, false) && !self.is_unpacked_aggregate_operand(of)
+            }
+        };
+        let handle = is_readable.then(|| self.eval_expr(of).to_u64())?? as usize;
+        Some(handle).filter(|h| is_object(self, h))
+    }
+
+    /// §8.8, §8.25: the object that `target = new(args)` builds for a property
+    /// whose type is a specialization, with the arguments that its declaration
+    /// writes. They are read in the class that declares it, as the object that
+    /// has it binds them (§8.14, §23.9). None for any other target.
+    pub(super) fn new_property(
+        &mut self,
+        target: &Expression,
+        args: &[Expression],
+    ) -> Option<Value> {
+        let (class, given, sig, is_open) = self.property_type(target)?;
+        if let Some(copy) = self.copy_for_handle_new(&class.name, args) {
+            return Some(copy);
+        }
+        let saved = self.current_spec.clone();
+        if let (None, Some(sig)) = (&given, sig) {
+            self.ensure_spec_statics(&class.name, &sig);
+            self.current_spec = Some((class.name.clone(), sig));
+        }
+        self.new_is_open = is_open;
+        let object = self.instantiate_class_with_type_args(&class, args, given.as_deref());
+        self.current_spec = saved;
+        Some(object)
+    }
+
+    /// The type of the property `target`. None if it has no arguments.
+    fn property_type(&mut self, target: &Expression) -> Option<PropertyType> {
+        let place = self.target_property(target)?;
+        let (decl, prop) = (&place.decl, &place.prop);
+        let cd = self.module.classes.get(decl)?.clone();
+        let name = cd.properties.get(prop)?.type_name.as_deref()?;
+        let written = cd.property_type_args.get(prop).filter(|a| !a.is_empty());
+        let named = self.module.classes.get(name).cloned();
+        if named.is_some() && written.is_none() {
+            return None;
+        }
+        let mut is_open = self.target_is_open(target, name);
+
+        // The arguments of `C #(args) prop;` in the class that declares it.
+        if let (Some(class), Some(written)) = (named, written) {
+            if !self.class_is_parameterized(&class.name) {
                 return None;
             }
-            cur = cd.extends.as_deref();
+            let known = self.open_type_args(&class, written);
+            is_open |= known.is_some();
+            let mut given = known.unwrap_or_else(|| written.clone());
+            let count = given.len();
+            given = self.in_declaring_class(&place, |sim| sim.settled_args(decl, &class, &given));
+            let mut names = Vec::new();
+            given.iter().for_each(|a| Self::arg_names(a, &mut names));
+            // An argument that keeps a parameter's name is not known here.
+            let is_param = |n| self.class_up(decl, |cd| cd.param_order.contains(n));
+            is_open |= names.iter().any(|n| is_param(n).is_some());
+            // An argument that fits no parameter is not understood, nor is one
+            // without an expression: that is `open_type_args`' mark for a value
+            // that is not known, as the parser drops a `.W()` of the source.
+            is_open |= self.class_param_arg_map(&class, &given).len() < count;
+            let sig = self.spec_sig_for_args(&class.name, Some(&given));
+            return Some((class, Some(given), sig, is_open));
         }
-        None
+
+        // A typedef of a specialization, or a parameter bound to one.
+        let (base, sig) = self.in_declaring_class(&place, |sim| {
+            if !cd.type_param_names.iter().any(|t| t == name) {
+                return sim.resolve_typedef_spec(name);
+            }
+            sim.extract_spec_from_string(&sim.resolve_type_param_binding(name)?)
+        })?;
+        let class = self.module.classes.get(&base)?.clone();
+        Some((class, None, Some(sig), is_open))
     }
 
-    /// §8.25: `obj.m = new` where `obj` is another object of a parameterized
-    /// class and `m` is declared through that class's parameters (`self_t
-    /// m;` with `typedef G#(T) self_t;`, or `G#(T) m;`): the specialization
-    /// `(base, sig)` those parameters name on `obj`, as a method of `obj`
-    /// executing `m = new` would build. `None` when the lvalue has no such
-    /// receiver or the member's type takes no parameters.
-    pub(super) fn receiver_member_spec(&mut self, lvalue: &Expression) -> Option<(String, String)> {
-        let (recv, prop) = Self::split_trailing_member(lvalue)?;
-        // Only a receiver that names an object (no call to run twice).
-        fn names_object(e: &Expression) -> bool {
-            match &e.kind {
-                ExprKind::Ident(_) => true,
-                ExprKind::MemberAccess(bx_member_access6) => { let expr = &bx_member_access6.expr; names_object(expr) },
-                ExprKind::Index { expr, index } => {
-                    names_object(expr)
-                        && matches!(index.kind, ExprKind::Ident(_) | ExprKind::Number(_))
-                }
-                _ => false,
-            }
-        }
-        if !names_object(&recv) {
-            return None;
-        }
-        let h = self.eval_expr(&recv).to_u64()? as usize;
-        if h == 0 || self.this_stack.last().copied().flatten() == Some(h) {
-            return None;
-        }
-        let inst = self.heap.get(h)?.as_ref()?;
-        if inst.spec().is_none() && inst.type_bindings().is_empty() {
-            return None;
-        }
-        let (cls, spec) = (inst.class_name.to_string(), inst.spec().cloned());
-        // The class in `obj`'s chain that declares `m`, and its declared type.
-        let mut cur = Some(cls.as_str());
-        let mut decl = None;
-        for _ in 0..64 {
-            let Some(cd) = cur.and_then(|c| self.module.classes.get(c)) else {
-                break;
-            };
-            if let Some(sig) = cd.properties.get(&prop) {
-                decl = Some((
-                    sig.type_name.clone()?,
-                    cd.property_type_args.get(&prop).cloned(),
-                ));
-                break;
-            }
-            cur = cd.extends.as_deref();
-        }
-        let (tn, args) = decl?;
-        let saved_spec = std::mem::replace(&mut self.current_spec, spec);
-        self.this_stack.push(Some(h));
-        self.class_context_stack.push(Some(cls));
-        let out = match args.filter(|a| !a.is_empty()) {
-            // `G#(T) m;`: the arguments resolved through `obj`'s bindings.
-            Some(type_args) => {
-                let dt = DataType::TypeReference {
-                    name: Box::new(crate::ast::types::TypeName {
-                        scopes: Vec::new(),
-                        name: crate::ast::Identifier {
-                            name: tn.to_string(),
-                            span: crate::ast::Span::dummy(),
-                        },
-                        span: crate::ast::Span::dummy(),
-                        bound: Default::default(),
-                    }),
-                    dimensions: Vec::new(),
-                    type_args,
-                    span: crate::ast::Span::dummy(),
-                };
-                self.spec_from_typedef_dt(&dt)
-            }
-            // `self_t m;`: a typedef of a specialization.
-            None => self.resolve_typedef_spec(&tn),
+    /// Run `f` as a method of the class that declares `place`, on the object
+    /// that has it, without the locals of the running method.
+    fn in_declaring_class<R>(&mut self, place: &NewTarget, f: impl FnOnce(&mut Self) -> R) -> R {
+        let (owner, class) = (place.owner, place.decl.as_str());
+        let frame = self.take_pooled_frame();
+        self.push_local_frame(frame);
+        self.this_stack.push((owner != 0).then_some(owner));
+        let saved = self.current_spec.clone();
+        let object = self.heap.get(owner).and_then(|o| o.as_ref());
+        let (own, spec) = match (object, &place.scope) {
+            (Some(o), _) => (Some(o.class_name.to_string()), o.spec().cloned()),
+            (None, Some(spec)) => (Some(spec.0.clone()), Some(spec.clone())),
+            (None, None) => (self.writing_class().map(str::to_string), saved.clone()),
         };
+        self.current_spec = spec;
+        self.class_context_stack.push(own);
+        // The arguments of a base class are read as those of the object's.
+        let spec = self.object_class_spec(class);
+        self.current_spec = Some(spec.unwrap_or_else(|| self.spec_of_class(class)));
         self.class_context_stack.pop();
+        self.class_context_stack.push(Some(class.to_string()));
+        let r = f(self);
+        self.class_context_stack.pop();
+        self.current_spec = saved;
         self.this_stack.pop();
-        self.current_spec = saved_spec;
-        out
+        self.pop_local_frame();
+        r
+    }
+
+    /// §6.18, §8.25: the vector that the typedef `name` stands for in `class`,
+    /// which runs: its own, one that it inherits, or one of a class around it
+    /// (§8.23). The parameters in the range of the last two are those of the
+    /// class that declares it, where `class` can have others of that name.
+    fn typedef_vector(&mut self, class: &str, name: &str) -> Option<DataType> {
+        use crate::ast::types::PackedDimension;
+        let declares = |c| Some((c, self.class_type_owner(c, name)?));
+        let (at, cd) = self.classes_around(class).find_map(declares)?;
+        if cd.type_param_names.iter().any(|t| t == name) {
+            return None;
+        }
+        let (owner, dt) = self.class_typedef_target_chain(&cd.name, name)?;
+        let mut dt = dt.clone();
+        let DataType::IntegerVector { dimensions, .. } = &mut dt else {
+            return None;
+        };
+        // Elaboration put `32'sb101` for a constant of the module.
+        for d in dimensions {
+            if let PackedDimension::Range { left, right, .. } = d {
+                for e in [left, right] {
+                    if matches!(e.kind, ExprKind::Number(_))
+                        && let Some(n) = crate::elaborate::const_eval_i64_with_params(e, None)
+                    {
+                        **e = super::type_width_consts::int_expr(n);
+                    }
+                }
+            }
+        }
+        if owner == class {
+            return Some(dt);
+        }
+        // A nested class has the parameters of the one around it before its own.
+        let count = self.module.classes.get(at)?.param_order.len();
+        let spec = self.object_class_spec(class);
+        let (_, sig) = spec.unwrap_or_else(|| self.spec_of_class(class));
+        let args = Self::split_spec_args(&sig);
+        let is_outer = at != class && count < args.len();
+        let args = if is_outer { &args[..count] } else { &args };
+        let place = NewTarget {
+            scope: Some((at.to_string(), args.join(","))),
+            decl: owner.to_string(),
+            ..Default::default()
+        };
+        let arg = ExprKind::TypeLiteral(Box::new(dt.clone()));
+        let arg = Expression::new(arg, crate::ast::Span::dummy());
+        let folded = self.in_declaring_class(&place, |sim| sim.folded_type_args(&[arg]));
+        match folded.and_then(|mut args| args.pop()).map(|arg| arg.kind) {
+            Some(ExprKind::TypeLiteral(dt)) => Some(*dt),
+            _ => Some(dt),
+        }
+    }
+
+    /// Put the vectors for the typedefs that the running class names in the
+    /// arguments `args` of the type of a property or a local.
+    pub(super) fn put_typedef_vectors(&mut self, args: &mut [Expression]) {
+        let Some(class) = self.writing_class().map(str::to_string) else {
+            return;
+        };
+        for arg in args {
+            let arg = super::type_width_consts::arg_expr_mut(arg);
+            if let ExprKind::Ident(h) = &arg.kind
+                && let [name] = h.path.as_slice()
+                && let Some(vector) = self.typedef_vector(&class, &name.name.name)
+            {
+                arg.kind = ExprKind::TypeLiteral(Box::new(vector));
+            }
+        }
+    }
+
+    /// The arguments `args` that `decl`, whose method runs, gives `class`, by
+    /// name, with the values and types of its parameters for their names.
+    fn settled_args(
+        &mut self,
+        decl: &str,
+        class: &super::elaborate::ElaboratedClass,
+        args: &[Expression],
+    ) -> Vec<Expression> {
+        use super::type_width_consts::is_string_param;
+        use crate::ast::types::PackedDimension;
+        let mut values = self.enclosing_value_params().unwrap_or_default();
+        // A `localparam` of `decl` goes by the parameters of `decl`, too.
+        if let Some(cd) = self.module.classes.get(decl).cloned() {
+            for (name, value) in &cd.param_defaults {
+                if let Some(mut value) = value.clone()
+                    && !cd.param_order.contains(name)
+                    && Self::put_constants(&mut value, &values)
+                {
+                    let value = self.eval_param_arg(&cd, name, &value, Some(&values));
+                    let value = self.fit_class_value_param(&cd, name, value, Some(&values));
+                    values.insert(name.clone(), value);
+                }
+            }
+        }
+        let mut named = Vec::new();
+        for (param, mut arg) in self.class_param_arg_map(class, args) {
+            let text = match &mut arg.kind {
+                ExprKind::Specialization(_) => self.expr_to_spec_fragment(&arg),
+                ExprKind::MemberAccess(d) if matches!(d.expr.kind, ExprKind::Specialization(_)) => {
+                    if let ExprKind::Specialization(c) = &mut d.expr.kind {
+                        c.type_args_text = self.substitute_spec_params(&c.type_args_text);
+                    }
+                    let is_type = class.type_param_names.contains(&param);
+                    is_type.then(|| self.expr_to_spec_fragment(&arg)).flatten()
+                }
+                ExprKind::TypeLiteral(dt) => {
+                    if let Some(bound) = self.bind_type_params_in(dt, &|n| self.binding_here(n)) {
+                        **dt = bound;
+                    }
+                    if let DataType::IntegerVector { dimensions, .. } = &mut **dt {
+                        for d in dimensions {
+                            if let PackedDimension::Range { left, right, .. } = d {
+                                Self::put_constants(left, &values);
+                                Self::put_constants(right, &values);
+                            }
+                        }
+                    }
+                    None
+                }
+                ExprKind::Ident(h) if h.path.len() == 1 => {
+                    let name = &h.path[0].name.name;
+                    if let Some(vector) = self.typedef_vector(decl, name) {
+                        arg.kind = ExprKind::TypeLiteral(Box::new(vector));
+                        None
+                    } else if let Some((base, sig)) = self.resolve_typedef_spec(name) {
+                        Some(format!("{base}#({sig})"))
+                    } else {
+                        self.resolve_type_param_binding(name)
+                    }
+                }
+                _ => None,
+            };
+            if let Some(text) = text {
+                let text = self.substitute_spec_params(&text);
+                arg = self.static_spec_arg_expr(&text, arg.span);
+            } else {
+                let is_text = is_string_param(class, &param);
+                Self::put_values(&mut arg, &values, is_text);
+                // §8.25: the value names the specialization, not the call.
+                let mut has_call = false;
+                Self::walk_operands(&arg, &mut |e| {
+                    has_call |= matches!(e.kind, ExprKind::Call(_));
+                });
+                if has_call
+                    && !class.type_param_names.contains(&param)
+                    && let Some(value) = self.constant_arg(class, &param, &arg)
+                {
+                    arg = value;
+                }
+            }
+            named.push(Self::named_arg(param, arg));
+        }
+        self.folded_type_args(&named).unwrap_or(named)
+    }
+
+    /// `values`, of parameters of `class`, with the defaults of its other ones.
+    fn with_default_params(
+        class: &super::elaborate::ElaboratedClass,
+        values: &HashMap<String, Value>,
+    ) -> HashMap<String, Value> {
+        let mut values = values.clone();
+        for (name, default) in &class.param_defaults {
+            if !values.contains_key(name)
+                && let Some(e) = default
+                && let Some(v) = crate::elaborate::const_eval_class_param_i64(e, Some(&values))
+            {
+                values.insert(name.clone(), Self::signed_i64_value(v));
+            }
+        }
+        values
+    }
+
+    /// §8.13, §23.9: the value of `arg`, which `child` writes in its `extends`
+    /// for the parameter `param` of its base, with the `values` of its own
+    /// parameters and the `known` ones of the base. None if it has a name that is
+    /// not surely known there: the code that calls `new` can have another.
+    fn extends_arg_value(
+        &mut self,
+        child: &str,
+        arg: &Expression,
+        mut values: HashMap<String, Value>,
+        (base, param): (&super::elaborate::ElaboratedClass, &str),
+        known: &HashMap<String, Value>,
+    ) -> Option<Value> {
+        let mut is_sure = |name: &str, alone: bool| {
+            let value = self.class_site_const(child, name);
+            values.extend(value.map(|v| (name.to_string(), v)));
+            let is_ty = self.module.classes.contains_key(name) || self.class_site_type(child, name);
+            values.contains_key(name) && alone
+                || self.module.packages.contains(name)
+                || is_ty && !self.names_param(child, &[name.to_string()], 0)
+                || self.class_site_function(child, name)
+        };
+        let mut is_known = true;
+        Self::walk_operands(arg, &mut |e| {
+            is_known &= match &e.kind {
+                ExprKind::Ident(h) => is_sure(&h.path[0].name.name, h.path.len() == 1),
+                ExprKind::TypeLiteral(dt) => {
+                    matches!(**dt, DataType::IntegerAtom { .. } | DataType::Real { .. })
+                }
+                ExprKind::Specialization(d) => {
+                    let class = Self::flatten_member_path(&d.base).unwrap_or_default();
+                    // A call in the arguments of another is not evaluated right.
+                    let nested = d.type_args_text.replace(' ', "").contains(")::");
+                    let mut all = !nested && class.first().is_some_and(|c| is_sure(c, false));
+                    crate::class_type_ranges::map_names(&d.type_args_text, &mut |name| {
+                        all &= is_sure(name, true);
+                        None
+                    });
+                    all
+                }
+                _ => true,
+            };
+        });
+        let mut arg = is_known.then(|| arg.clone())?;
+        Self::put_constants(&mut arg, &values);
+        let place = NewTarget {
+            decl: child.to_string(),
+            ..Default::default()
+        };
+        let known = Self::with_default_params(base, known);
+        let eval = |sim: &mut Self| sim.eval_param_arg(base, param, &arg, Some(&known));
+        Some(self.in_declaring_class(&place, eval)).filter(|v| !v.has_xz())
     }
 
     /// Value parameters of the running instance, for a specialization
@@ -3386,7 +4098,7 @@ impl Simulator {
     }
 
     /// IEEE 1800-2017 §6.20.2 / §8.25: the value of the declared default `e`
-    /// of a parameter of `chain[0]` (the declaring class, `chain[1..]` its
+    /// of the parameter `pname` of `chain[0]` (the declaring class, `chain[1..]` its
     /// ancestors) for an object under construction. A default belongs to the
     /// CLASS's scope, where the parameters before it are visible with the
     /// values THIS specialization bound (`int D = W*2`) — not to the `new`
@@ -3394,6 +4106,7 @@ impl Simulator {
     /// calling module.
     pub(super) fn eval_param_default(
         &mut self,
+        pname: &str,
         e: &Expression,
         chain: &[std::sync::Arc<crate::compiler::elaborate::ElaboratedClass>],
         instance: &ClassInstance,
@@ -3434,7 +4147,7 @@ impl Simulator {
         self.class_context_stack.push(Some(decl.name.clone()));
         self.this_stack.push(None);
         self.push_local_frame(frame);
-        let v = self.eval_expr(e);
+        let v = self.eval_param_arg(decl, pname, e, instance.unslotted_props_map());
         self.pop_local_frame();
         self.this_stack.pop();
         self.class_context_stack.pop();
@@ -3446,23 +4159,53 @@ impl Simulator {
     /// declared inside a parameterized class, which the elaborator gives the
     /// enclosing class's parameters first — from inside a method of the
     /// enclosing object: that object's binding of each such parameter.
-    /// `None` when `nested` is no such class or `this` is not an object of
-    /// the enclosing class.
+    /// Without one, in a static method or a class beside `nested`, the
+    /// running specialization has them. `None` when `nested` is no such class
+    /// or neither has its parameters.
     pub(super) fn enclosing_param_args(
-        &self,
+        &mut self,
         nested: &crate::compiler::elaborate::ElaboratedClass,
     ) -> Option<Vec<Expression>> {
         let enc = nested.enclosing.as_deref()?;
+        let hidden = self.hidden_value_params();
         let enc_cd = self.module.classes.get(enc)?;
         if enc_cd.param_order.is_empty() {
             return None;
         }
-        let h = self.this_stack.last().copied().flatten()?;
-        let inst = self.heap.get(h)?.as_ref()?;
-        if inst.class_name != enc && !self.class_extends(&inst.class_name, enc) {
-            return None;
-        }
+        let this = self.this_stack.last().copied().flatten();
+        let this = this.and_then(|h| {
+            let inst = self.heap.get(h)?.as_ref()?;
+            let inside = inst.class_name == enc || self.class_extends(&inst.class_name, enc);
+            inside.then_some((h, inst))
+        });
         let span = crate::ast::Span::dummy();
+        let Some((h, inst)) = this else {
+            let running = self.running_class()?;
+            let inside = self.class_is_a(running, enc)
+                || self.module.classes.get(running)?.enclosing == nested.enclosing;
+            let shared = nested
+                .param_order
+                .strip_prefix(enc_cd.param_order.as_slice());
+            if !inside || shared.is_none() {
+                return None;
+            }
+            let outer = enc_cd.param_order.iter();
+            return Some(
+                outer
+                    .map(|p| {
+                        let name = crate::ast::Identifier {
+                            name: p.clone(),
+                            span,
+                        };
+                        let expr = Some(Box::new(Self::flat_name_ident(p.clone(), span)));
+                        Expression::new(
+                            ExprKind::NamedArg(Box::new(NamedArgData { name, expr })),
+                            span,
+                        )
+                    })
+                    .collect(),
+            );
+        };
         let mut out = Vec::new();
         for p in &nested.param_order {
             if !enc_cd.param_order.contains(p) {
@@ -3500,7 +4243,8 @@ impl Simulator {
                     )
                 }
             } else {
-                let v = inst.get_unslotted_prop(p)?;
+                let own = hidden.as_ref().and_then(|h| h.get(p));
+                let v = own.or_else(|| inst.get_unslotted_prop(p))?;
                 if v.has_xz() {
                     return None;
                 }
@@ -4117,15 +4861,45 @@ impl Simulator {
         // §8.23/§8.25: a nested class built without its own `#(...)` takes
         // the enclosing class's parameters from the enclosing object.
         let nested_args;
+        // An object is open when an argument of its class has no known value, as in
+        // `P #(f())::N n;` where nothing can evaluate `f()`. The parameter has its default
+        // then, which isn't its real value: a type that names it has no known width, and what
+        // is stored there keeps all its bits instead of those that the default leaves.
+        // `new_is_open` is what the caller found in the declaration. An argument that is
+        // unknown here makes the object open as well: one that names a parameter of an open
+        // object whose method runs (`args_are_open`, `runs_open`), or one that was left out
+        // because it has no value (`open_type_args`).
+        let mut is_open = std::mem::take(&mut self.new_is_open);
         let type_args = match type_args {
-            Some(t) if !t.is_empty() => Some(t),
+            Some(t) if !t.is_empty() => {
+                is_open |= self.args_are_open(t);
+                Some(t)
+            }
             _ => match self.enclosing_param_args(class_def) {
                 Some(a) => {
+                    is_open |= self.runs_open();
                     nested_args = a;
                     Some(nested_args.as_slice())
                 }
                 None => type_args,
             },
+        };
+        let known_args;
+        let type_args = match type_args.and_then(|t| self.open_type_args(class_def, t)) {
+            Some(args) => {
+                known_args = args;
+                is_open = true;
+                Some(known_args.as_slice())
+            }
+            None => type_args,
+        };
+        let folded_args;
+        let type_args = match type_args.and_then(|t| self.folded_type_args(t)) {
+            Some(a) => {
+                folded_args = a;
+                Some(folded_args.as_slice())
+            }
+            None => type_args,
         };
         let class_name_owned = class_def.name.clone();
         let active_targets_leaf = self
@@ -4133,6 +4907,8 @@ impl Simulator {
             .as_ref()
             .is_some_and(|(base, _)| self.class_names_alias(base, &class_name_owned));
         let mut computed_spec = None;
+        let mut settled = Vec::new();
+        let mut is_unplaced = false;
         if self.class_is_parameterized(&class_name_owned) {
             // §8.25.1: two specializations are the SAME when their parameter
             // values are the same — so an unspecialized `C c = new();` and an
@@ -4151,14 +4927,31 @@ impl Simulator {
                     // §8.25 (#1842): an argument computed from the enclosing
                     // specialization's parameters (`box #(W + 1)` in a
                     // method of `holder #(2)`) keys by the value it folds to.
+                    // A type named in a package or class scope
+                    // (`box #(pk::word_t)`, §26.3) has no fragment there; a
+                    // class sized by `$bits(T)` needs its name.
+                    let sized = self.class_has_type_width_const(&class_name_owned);
                     let frags: Vec<String> = ta
                         .iter()
-                        .filter_map(|e| {
+                        .enumerate()
+                        .filter_map(|(at, e)| {
                             self.expr_to_spec_fragment(e)
                                 .or_else(|| self.fold_enclosing_param_expr(e))
+                                .or_else(|| {
+                                    sized.then(|| self.scoped_type_arg_fragment(e)).flatten()
+                                })
+                                .or_else(|| {
+                                    let (param, value) = self.constant_arg_at(class_def, at, e)?;
+                                    // One evaluation gives the name and the value.
+                                    settled.push((param.clone(), value.clone()));
+                                    self.expr_to_spec_fragment(&Self::named_arg(param, value))
+                                })
                         })
                         .collect();
-                    (frags.len() == ta.len()).then(|| frags.join(","))
+                    is_unplaced = self.args_are_unplaced(class_def, &frags);
+                    // A type parameter of the code running this `new`
+                    // (`box #(T) b = new;`) keys by what it is bound to.
+                    (frags.len() == ta.len()).then(|| self.bind_type_args_here(&frags.join(",")))
                 }
                 // An UNSPECIALIZED `new()` (or a `create()` whose receiver
                 // lost its `#(...)` args) of a parameterized class built
@@ -4254,9 +5047,11 @@ impl Simulator {
         // class's parameters BY NAME (type and value params interleave in
         // `param_order`), so value-parameter overrides land on the right
         // parameter and type args never clobber a value parameter.
-        let arg_map: HashMap<String, Expression> = type_args
+        let mut arg_map: HashMap<String, Expression> = type_args
             .map(|ta| self.class_param_arg_map(class_def, ta))
             .unwrap_or_default();
+        arg_map.extend(settled);
+        self.put_hidden_values(class_def, &mut arg_map);
         // The whole ancestor chain used to be DEEP-CLONED here on every
         // `new()` (ElaboratedClass includes method ASTs) — 30% of a UVM
         // testbench run. `module.classes` now stores Arcs, so the chain
@@ -4338,11 +5133,14 @@ impl Simulator {
             // disagreed with the specialization `$cast` checks.
             let enclosing_params = self.enclosing_value_params();
             let mut leaf_params: HashMap<String, Value> = HashMap::default();
+            let literal = |e: &&Expression| matches!(e.kind, ExprKind::Number(_));
             for (pname, pdefault) in class_def.param_defaults.iter() {
                 // An actual argument belongs to the specialization site's
                 // scope; a default to the class's, where the parameters
                 // before it are visible (§6.20.2, `int B = A*2`).
+                let is_real = super::type_width_consts::is_real_param(class_def, pname);
                 let v = match (arg_map.get(pname), pdefault) {
+                    _ if is_real => None,
                     (Some(e), _) => {
                         crate::elaborate::const_eval_class_param_i64(e, enclosing_params.as_ref())
                     }
@@ -4353,6 +5151,15 @@ impl Simulator {
                 };
                 if let Some(v) = v {
                     leaf_params.insert(pname.clone(), Self::signed_i64_value(v));
+                } else if let Some(e) = arg_map.get(pname).or(pdefault.as_ref().filter(literal))
+                    && !class_def.type_param_names.contains(pname)
+                {
+                    // A real, a string, or one of 64 bits, is no `i64`.
+                    let v = self.eval_param_arg(class_def, pname, e, Some(&leaf_params));
+                    if !v.has_xz() {
+                        let v = self.fit_class_value_param(class_def, pname, v, Some(&leaf_params));
+                        leaf_params.insert(pname.clone(), v);
+                    }
                 }
             }
             let mut out: HashMap<String, HashMap<String, Value>> = HashMap::default();
@@ -4371,19 +5178,8 @@ impl Simulator {
                 let child_params: std::borrow::Cow<HashMap<String, Value>> = if wi == 0 {
                     std::borrow::Cow::Borrowed(&leaf_params)
                 } else {
-                    let mut m = out.get(&child.name).cloned().unwrap_or_default();
-                    for (pname, pdefault) in child.param_defaults.iter() {
-                        if m.contains_key(pname) {
-                            continue;
-                        }
-                        if let Some(v) = pdefault
-                            .as_ref()
-                            .and_then(|e| crate::elaborate::const_eval_class_param_i64(e, Some(&m)))
-                        {
-                            m.insert(pname.clone(), Self::signed_i64_value(v));
-                        }
-                    }
-                    std::borrow::Cow::Owned(m)
+                    let bound = out.get(&child.name).cloned().unwrap_or_default();
+                    std::borrow::Cow::Owned(Self::with_default_params(child, &bound))
                 };
                 let leaf_params: &HashMap<String, Value> = &child_params;
                 let mut binds: HashMap<String, Value> = HashMap::default();
@@ -4444,14 +5240,26 @@ impl Simulator {
                                 crate::ast::decl::ParamValue::Type(_) => None,
                             })
                         };
-                        if let Some(e) = expr {
-                            if let Some(v) = crate::elaborate::const_eval_class_param_i64(
-                                e,
-                                Some(&leaf_params),
-                            ) {
-                                binds.insert(pname.clone(), Self::signed_i64_value(v));
-                            }
-                        }
+                        // A real is no `i64`; a function can be another of its name.
+                        let is_real = super::type_width_consts::is_real_param(parent, pname);
+                        let v = expr
+                            .filter(|_| !is_real)
+                            .and_then(|e| {
+                                crate::elaborate::const_eval_class_param_i64(e, Some(&leaf_params))
+                            })
+                            .or_else(|| {
+                                let leaf = (class_name_owned.as_str(), computed_spec.as_ref());
+                                self.extends_bits_arg(leaf, &parent.name, i, frag)
+                            })
+                            .map(Self::signed_i64_value);
+                        let is_own = |e| self.names_own(&child.name, e);
+                        let is_sure = v.is_some() && expr.is_none_or(is_own);
+                        let own = expr.filter(|_| !is_sure).and_then(|e| {
+                            let to = (&**parent, pname.as_str());
+                            self.extends_arg_value(&child.name, e, leaf_params.clone(), to, &binds)
+                        });
+                        is_open |= !is_sure && own.is_none();
+                        binds.extend(own.or(v).map(|v| (pname.clone(), v)));
                     }
                 }
                 if !binds.is_empty() {
@@ -4460,6 +5268,10 @@ impl Simulator {
             }
             out
         };
+        if is_open {
+            instance.set_open();
+            self.has_open_objects = true;
+        }
         // §8.10: a property redeclared in a derived class is a SEPARATE
         // variable — the chain has one copy per declaring class. Seeding
         // everything under the bare name collapsed them into one slot (the
@@ -4629,23 +5441,7 @@ impl Simulator {
                     }
                 }
                 if let Some(a) = arg_map.get(pname).filter(|_| is_leaf) {
-                    // §6.20.2, §11.6.1 (#1800): an operator expression actual
-                    // for a typed integral parameter evaluates in the
-                    // parameter's declared width context (`c#(-8'd5)` → -5,
-                    // `8'd200 + 8'd100` → 300).
-                    let v = if matches!(
-                        a.kind,
-                        ExprKind::Unary { .. }
-                            | ExprKind::Binary { .. }
-                            | ExprKind::Paren(_)
-                            | ExprKind::Conditional { .. }
-                    ) && let Some((w, _)) =
-                        self.value_param_integral_context(&cdef.name, pname)
-                    {
-                        self.eval_expr_ctx(a, w)
-                    } else {
-                        self.eval_expr(a)
-                    };
+                    let v = self.eval_param_arg(cdef, pname, a, instance.unslotted_props_map());
                     let v = self.fit_class_value_param(
                         cdef,
                         pname,
@@ -4658,6 +5454,7 @@ impl Simulator {
                         self.eval_expr(e)
                     } else {
                         self.eval_param_default(
+                            pname,
                             e,
                             &classes_to_init[ci..],
                             &instance,
@@ -4700,9 +5497,8 @@ impl Simulator {
                     {
                         continue;
                     }
-                    let Some(w) =
-                        self.resolve_prop_packed_width(cdef, prop, &instance, pcache)
-                    else {
+                    let w = self.resolve_prop_packed_width(cdef, prop, &instance, pcache);
+                    let Some(w) = w.filter(|&w| w > 0) else {
                         continue;
                     };
                     // Resize the property's packed width in `fields[slot]` (or
@@ -5357,18 +6153,27 @@ impl Simulator {
                         // §8.25.4(ii): a default may reference a SIBLING type
                         // parameter of the same class (`uvm_sequencer#(type
                         // REQ, type RSP=REQ)`). Resolve it through THIS
-                        // specialization's own concrete bindings — the arg
-                        // map first, then a parameter already bound on the
-                        // instance — so RSP binds REQ's concrete argument
+                        // specialization's own concrete bindings — a
+                        // parameter already bound on the instance first, then
+                        // the arg map — so RSP binds REQ's concrete argument
                         // (e.g. simple_item), not the literal name "REQ";
                         // a $cast against the specialization then matches.
                         let resolved = if class_def.type_param_names.iter().any(|n| n == dflt) {
-                            arg_map
+                            instance
+                                .type_bindings()
                                 .get(dflt)
-                                .and_then(Self::leaf_ident_name)
-                                .or_else(|| instance.type_bindings().get(dflt).cloned())
+                                .cloned()
+                                .or_else(|| arg_map.get(dflt).and_then(Self::leaf_ident_name))
                                 .or_else(|| self.resolve_type_param_binding(dflt))
                                 .unwrap_or_else(|| dflt.to_string())
+                        } else if dflt.contains('[')
+                            && !self.type_arg_is_unplaced(&class_name_owned, tp_name, dflt)
+                            && let Some((_, sig)) = &computed_spec
+                            && let Some(i) = class_def.param_order.iter().position(|p| p == tp_name)
+                            && let Some(b) = Self::spec_arg_at(sig, i)
+                        {
+                            // `type T = logic [W-1:0]` with this object's W.
+                            b.trim().to_string()
                         } else {
                             self.resolve_type_param_binding(dflt)
                                 .unwrap_or_else(|| dflt.to_string())
@@ -5416,20 +6221,57 @@ impl Simulator {
         } else {
             self.current_spec.as_ref().or(computed_spec.as_ref())
         };
+        // §8.25: a `res #(byte, 2)` built in a method of `res #(T, N)`, or of
+        // a class that extends it, is no object of the running one.
+        let active_spec = match (active_spec, computed_spec.as_ref()) {
+            (Some((b, sig)), Some(own)) if explicit_args => {
+                let active = if active_targets_leaf || b == c_base {
+                    Some(std::borrow::Cow::Borrowed(sig.as_str()))
+                } else if self.class_extends(b, c_base) {
+                    self.ancestor_spec(b, sig, c_base).map(Into::into)
+                } else {
+                    None
+                };
+                let own_differs =
+                    |a: std::borrow::Cow<str>| !self.same_spec_args(&class_name_owned, &a, &own.1);
+                if active.is_some_and(own_differs) {
+                    Some(own)
+                } else {
+                    active_spec
+                }
+            }
+            _ => active_spec,
+        };
         if let Some((b, sig)) = active_spec {
             if active_targets_leaf || b == c_base {
-                instance.set_spec(Some((c_base.to_string(), sig.clone())));
+                instance.set_spec(Some(self.shared_spec(c_base, sig)));
             } else if self.class_extends(b, c_base) {
                 if let Some(anc_sig) = self.ancestor_spec(b, sig, c_base) {
                     let anc_sig = self.canonicalize_spec_sig(c_base, &anc_sig);
-                    instance.set_spec(Some((c_base.to_string(), anc_sig)));
+                    instance.set_spec(Some(self.shared_spec(c_base, &anc_sig)));
                 }
             }
         }
-        // §8.25: retain typed defaults before parameter fields initialize.
-        if caller_spec.is_some() && instance.spec().is_none() {
-            instance.set_spec(computed_spec.clone());
+        // §8.25: retain typed defaults before parameter fields initialize. An
+        // object of a specialization's own class entry always names it: its
+        // statics are found by the declared class and this signature. So does one
+        // that a class builds with arguments: a name made from the values of its
+        // parameters can be spelled in another way (`S = {"a", "b"}`). A name with a
+        // type that can be wider than its text would cut the values of that type.
+        let is_known = |(_, sig): &(String, String)| {
+            !is_unplaced && !self.args_are_unplaced(class_def, &Self::split_spec_args(sig))
+        };
+        let is_named = caller_spec.is_some()
+            || param_vif_entry.is_some()
+            || explicit_args && computed_spec.as_ref().is_some_and(is_known);
+        if is_named && instance.spec().is_none() {
+            let spec = computed_spec
+                .as_ref()
+                .map(|(b, sig)| self.shared_spec(b, sig));
+            instance.set_spec(spec);
         }
+        let sig = (instance.spec().or(computed_spec.as_ref())).map(|(_, sig)| sig.clone());
+        self.bind_base_vectors(&mut instance, classes_to_init, sig.unwrap_or_default());
         self.heap.place(handle, Some(Box::new(instance)));
         // §8.25 / §6.20.2: the ELEMENT width of a fixed-array or queue member
         // follows this specialization too (`bit [W-1:0] a[2]`, `T q[$]`).
@@ -5641,11 +6483,11 @@ impl Simulator {
         self.call_on_null_receiver_of(None, decl, method_name, args)
     }
 
-    /// `call_on_null_receiver` for a receiver that is the variable `var`,
+    /// `call_on_null_receiver` for the receiver `receiver`,
     /// whose declaration names its specialization (`C #(8) h`).
     pub(super) fn call_on_null_receiver_of(
         &mut self,
-        var: Option<&str>,
+        receiver: Option<&Expression>,
         decl: &str,
         method_name: &str,
         args: &[Expression],
@@ -5663,10 +6505,21 @@ impl Simulator {
         // handling (a report, or its later fallbacks) stays in charge.
         let target = self.nonvirtual_target_class(base, method_name)?;
         // §8.25: the declared specialization supplies the body's parameters.
-        let saved = self
-            .spec_for_null_receiver(var, decl)
-            .map(|s| std::mem::replace(&mut self.current_spec, Some(s)));
+        let (spec, is_open) = match receiver.and_then(|r| self.property_type(r)) {
+            Some((class, _, Some(sig), is_open)) => (Some((class.name.clone(), sig)), is_open),
+            // With no object and no known specialization, nothing cuts a value.
+            _ => {
+                let var = receiver.and_then(Self::plain_ident_name);
+                let spec = self.spec_for_null_receiver(var.as_deref(), decl);
+                (spec.clone(), spec.is_none())
+            }
+        };
+        let saved = spec.map(|s| std::mem::replace(&mut self.current_spec, Some(s)));
+        self.has_open_objects |= is_open;
+        let called = Some((self.this_stack.len(), is_open));
+        let caller = std::mem::replace(&mut self.static_open, called);
         let v = self.exec_method_in_class_hierarchy(0, &target, method_name, args);
+        self.static_open = caller;
         if let Some(prev) = saved {
             self.current_spec = prev;
         }
@@ -6131,7 +6984,7 @@ impl Simulator {
             && compiled_methods_enabled()
         {
             if let Some(md) = self.method_defining_class(&class_name, method_name) {
-                let spec_id = self.instance_spec_id(handle);
+                let spec_id = self.method_spec_id(handle, &md.class);
                 if let Some(entry) =
                     self.vm_fast_entry_for(&md.class, method_name, &md.method, spec_id)
                 {
@@ -6156,15 +7009,27 @@ impl Simulator {
                             }
                             return result;
                         }
-                        FastAccessor::Setter(field) if args.len() == 1 => {
-                            let arg_val = self.eval_expr(&args[0]);
+                        // §11.6.1, §13.5: an operator is evaluated at the
+                        // formal's width; a formal without one in the entry
+                        // takes the full call.
+                        FastAccessor::Setter(field)
+                            if args.len() == 1
+                                && (entry.coerce.first().is_some_and(|c| c.1 > 0)
+                                    || !Self::actual_takes_context(&args[0])) =>
+                        {
+                            let arg_val = match entry.coerce.first() {
+                                Some((_, w, _)) if *w > 0 => self.eval_expr_ctx(&args[0], *w),
+                                _ => self.eval_expr(&args[0]),
+                            };
                             let fitted = {
                                 let mut v = arg_val;
-                                if let Some(w) = entry.coerce.first().map(|c| c.1)
-                                    && w > 0
-                                    && v.width != w
-                                {
-                                    v = v.resize_for_assign(w);
+                                if let Some((_, w, signed)) = entry.coerce.first() {
+                                    if *w > 0 && v.width != *w {
+                                        v = v.resize_for_assign(*w);
+                                    }
+                                    if let Some(s) = signed {
+                                        v.is_signed = *s;
+                                    }
                                 }
                                 self.fit_class_prop(handle, field.as_ref(), &v)
                             };

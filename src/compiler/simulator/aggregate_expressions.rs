@@ -1760,7 +1760,7 @@ impl Simulator {
     /// the object `handle` binds them, or as `spec` does for a static named
     /// without an object. `None` for an element with no packed layout
     /// (string, real, handle, unpacked struct) or one that cannot be sized.
-    fn class_elem_layout(
+    pub(super) fn class_elem_layout(
         &self,
         class: &str,
         handle: Option<usize>,
@@ -1772,8 +1772,10 @@ impl Simulator {
             .and_then(|i| i.spec());
         let spec = obj_spec.or(spec);
         // An object built without a recorded specialization is sized by the
-        // method that runs, so its answer is not one to keep.
-        let keep = spec.is_some() || !self.class_is_parameterized(class);
+        // method that runs, so its answer is not one to keep, nor is that of
+        // an open object, which can have the specialization of another.
+        let keep = (spec.is_some() || !self.class_is_parameterized(class))
+            && !handle.is_some_and(|h| self.is_open_at(h));
         let sig: std::borrow::Cow<'_, str> = match spec {
             Some((base, sig)) if base != class => format!("{base}#{sig}").into(),
             Some((_, sig)) => sig.as_str().into(),
@@ -1809,6 +1811,16 @@ impl Simulator {
         layout
     }
 
+    /// The width of the array element `cell` (`<handle>#prop[i]`) of an object.
+    pub(super) fn object_cell_layout_width(&self, cell: &str) -> Option<u32> {
+        let (handle, rest) = cell.split_once('#')?;
+        let handle: usize = handle.parse().ok()?;
+        let prop = rest.split('[').next()?;
+        let class = &self.heap.get(handle)?.as_ref()?.class_name;
+        let layout = self.class_elem_layout(class, Some(handle), None, prop)?;
+        Some(layout.width)
+    }
+
     /// `class_elem_layout` worked out from the declaration, without its memo.
     /// Finds the class in the `extends` chain that declares `prop` (§8.13),
     /// binds the type and value parameters its type names from the object
@@ -1839,6 +1851,9 @@ impl Simulator {
             owner = cd.extends.as_deref()?;
         };
         let dt = self.class_prop_decl_type(cd, prop)?;
+        if handle.is_some_and(|h| self.is_open_at(h)) && self.dt_names_param(owner, dt) {
+            return None;
+        }
         let spec = spec.cloned();
         let bound = if cd.type_param_names.is_empty() {
             None
@@ -2202,7 +2217,6 @@ impl Simulator {
         expr: &Expression,
         below: usize,
     ) -> Option<DeclaredStaticAccess> {
-        let mut coll_only = false;
         let (class, spec, member) = match &expr.kind {
             ExprKind::Ident(h) if h.path.iter().all(|s| s.selects.is_empty()) => {
                 if self.frame_bound_bare_name(h).is_some()
@@ -2242,8 +2256,7 @@ impl Simulator {
                 {
                     (h.path[0].name.name.clone(), None, member.name.clone())
                 } else if matches!(recv.kind, ExprKind::Specialization { .. }) {
-                    // §8.25: `C#(16)::p[i]`.
-                    coll_only = true;
+                    // §8.25: `C#(16)::p[i]`, `C #(int)::st[1]`.
                     let spec = self.resolve_call_spec_params(
                         Self::extract_call_spec(recv),
                         &self.current_spec,
@@ -2287,9 +2300,6 @@ impl Simulator {
         // backing store; their element type is not the property's shape.
         let fixed = self.static_fixed_key_in_spec(&class, &member, spec.as_ref());
         let coll = fixed.is_some() || self.member_is_static_coll(&class, &member);
-        if coll_only && !coll {
-            return None;
-        }
         // The store whole-element accesses of the same spelling use.
         let shared = if coll {
             self.expr_assoc_name(expr)
@@ -2315,14 +2325,37 @@ impl Simulator {
                 let store = shared.or(fixed).unwrap_or_else(|| {
                     self.spec_static_coll_key_in_class_with(&member, &class, spec.as_ref())
                 });
+                // §8.15: `super.s` is the base class's, with the type declared
+                // there, and the object's class can have an `s` of its own.
+                let base = Self::chain_root_is_super(expr)
+                    .then(|| self.static_array_store_class(&store))
+                    .flatten()
+                    .map(|(cd, _)| (cd.name.clone(), self.static_array_store_spec(&store)));
+                let (class, active) = base.unwrap_or((class, active));
                 let layout = self.class_elem_layout(&class, None, active.as_ref(), &member)?;
+                // §8.23: a packed struct of the class around this one is laid
+                // out without its parameters; the store has the right width,
+                // unless it is that of the default specialization.
+                let own = active.is_none() || self.static_array_store_spec(&store).is_some();
+                let stored = own.then(|| self.array_store_width(&store)).flatten();
+                if stored.is_some_and(|w| w != layout.width) || self.static_elem_is_open(&store) {
+                    return None;
+                }
                 let dims = self.class_store_dims(&store, &class, &member)?;
                 return self.class_elem_access(store, dims, &layout, below);
             }
-            self.static_prop_key_spec(&class, &member, spec.as_ref())?;
-            let (dt, unpacked) = self.class_property_decl_type(&class, &member)?;
+            let key = self.static_prop_key_spec(&class, &member, spec.as_ref())?;
+            let (mut dt, unpacked) = self.class_property_decl_type(&class, &member)?;
             if !unpacked.is_empty() {
                 return None;
+            }
+            // §8.25: the bounds a class parameter sizes, in the
+            // specialization the cell belongs to.
+            if !Self::packed_dims_are_literal(&dt)
+                && self.class_chain_is_parameterized(&class)
+                && let Some(folded) = self.in_cell_spec(&key, |sim| sim.fold_class_packed(&dt))
+            {
+                dt = folded;
             }
             // §8.9/§7.2.1: a PACKED struct static is one integral cell too;
             // its member and element selects slice it (an unpacked struct
@@ -5115,6 +5148,7 @@ impl Simulator {
                 }
                 Value::zero(n.max(1))
             }
+            super::type_width_consts::CLASS_TYPE_BITS => self.class_type_bits(args),
             "$clog2" => {
                 let log = args
                     .first()
@@ -5155,8 +5189,14 @@ impl Simulator {
                     }
                     // §20.6.2: `$bits(logic [7:0])` — a TYPE operand.
                     if let ExprKind::TypeLiteral(dt) = &arg.kind {
-                        if let Some(w) = self.bound_type_param_width(dt) {
+                        if let Some(w) = self
+                            .scoped_binding_width(dt)
+                            .or_else(|| self.bound_type_param_width(dt))
+                        {
                             return Value::from_u64(w as u64, 32);
+                        }
+                        if let Some(w) = self.class_type_literal_bits_here(dt) {
+                            return w;
                         }
                         if let Some(w) = self.bound_agg_width(dt) {
                             return Value::from_u64(w as u64, 32);
@@ -5228,7 +5268,30 @@ impl Simulator {
                                 type_args: Vec::new(),
                                 span: arg.span,
                             };
-                            if let Some(dflt) = self.class_type_param_default(&as_ty) {
+                            let dflt = self.class_type_param_default(&as_ty);
+                            // §23.9: the class's parameter hides a design
+                            // typedef of its name. A default that names
+                            // another parameter (`type U = T`) is sized by
+                            // what it is bound to.
+                            if hier.path.len() == 1
+                                && dflt.as_ref().is_none_or(|d| self.names_type_param(d))
+                                && let Some(w) = self
+                                    .scoped_binding_width(&as_ty)
+                                    .or_else(|| self.bound_type_param_width(&as_ty))
+                                    .or_else(|| self.object_type_param_width(&as_ty))
+                            {
+                                return Value::from_u64(w as u64, 32);
+                            }
+                            // A type of a module below the top has no entry
+                            // in the width table the lookup after this reads.
+                            if let Some(w) = dflt
+                                .as_ref()
+                                .and_then(super::type_width_consts::bare_type_name)
+                                .and_then(|n| self.concrete_type_width(n))
+                            {
+                                return Value::from_u64(w as u64, 32);
+                            }
+                            if let Some(dflt) = dflt {
                                 let spec = self.class_spec_value_params();
                                 let params = self.spec_param_env(&spec);
                                 let w = super::elaborate::resolve_type_width_env(
@@ -5318,6 +5381,13 @@ impl Simulator {
                                 .map(|(l, h)| (h - l).unsigned_abs() + 1)
                                 .product();
                             return Value::from_u64(n * ew as u64, 32);
+                        }
+                        // §8.25/§6.18: a class typedef whose range reads the
+                        // width of a type parameter (`logic [$bits(T):0]`).
+                        if hier.path.len() == 1
+                            && let Some(w) = self.class_type_name_bits_here(&name)
+                        {
+                            return w;
                         }
                         // §8.25/§6.18: a typedef of a parameterized class
                         // (`typedef logic [W-1:0] r;`) is sized by the
@@ -6622,7 +6692,7 @@ impl Simulator {
                     // casts to the type the active object or specialization
                     // binds to it.
                     if let Some(b) = self.resolve_type_param_binding(&nm)
-                        && let Some(w) = self.concrete_type_width(b.trim())
+                        && let Some(w) = self.width_here(b.trim())
                     {
                         let mut out = inner_v.resize(w.max(1));
                         out.is_signed = self.bound_type_is_signed(b.trim());

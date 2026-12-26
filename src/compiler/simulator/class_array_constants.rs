@@ -450,9 +450,10 @@ impl Simulator {
         }
         let dt = self.class_prop_decl_type(&cd, leaf)?.clone();
         let dt = self
-            .bind_type_params_in(&dt, &|n| self.resolve_type_param_binding(n))
+            .bind_type_params_in(&dt, &|n| self.binding_here(n))
             .unwrap_or(dt);
-        let resolved = self.resolve_dt(&dt);
+        let scoped = self.scoped_decl_type(class, &dt);
+        let resolved = scoped.unwrap_or_else(|| self.resolve_dt(&dt));
         let env = super::elaborate::ParamEnv::Overlay {
             base: &self.module.parameters,
             top: &param_overrides,
@@ -787,7 +788,7 @@ impl Simulator {
 
     /// The class that declares the static class array store `key` (`Cls::S`,
     /// or a specialization's `Cls#sig::S`), and the member's name.
-    fn static_array_store_class<'k>(
+    pub(super) fn static_array_store_class<'k>(
         &self,
         key: &'k str,
     ) -> Option<(&super::elaborate::ElaboratedClass, &'k str)> {
@@ -798,6 +799,17 @@ impl Simulator {
             .get(cls)
             .or_else(|| self.module.classes.get(cls.split('#').next()?))?;
         Some((cd, member))
+    }
+
+    /// Whether the elements of the static collection `key`, one of the running
+    /// method's own, have a type that an open object does not cut values to.
+    pub(super) fn static_elem_is_open(&self, key: &str) -> bool {
+        let class = self.runs_open().then(|| self.static_array_store_class(key));
+        class.flatten().is_some_and(|(cd, prop)| {
+            self.class_prop_decl_type(cd, prop).is_some_and(|dt| {
+                self.elem_is_unsized(&cd.name, dt) && self.cell_is_open(key, prop)
+            })
+        })
     }
 
     /// §8.9: is `key` the store of a whole static class array, of one or more
@@ -830,17 +842,38 @@ impl Simulator {
         Some(self.array_store_elem_type(key, dt))
     }
 
+    /// §8.23, §8.25: the width that `C#(W)::t`, the declared element type of
+    /// the static class array store `key`, has in the specialization of the
+    /// store, 0 when it has none. None for any other type.
+    pub(super) fn scoped_static_elem_width(&mut self, key: &str) -> Option<u32> {
+        let (cd, prop) = self.static_array_store_class(key)?;
+        let dt = self.class_prop_decl_type(cd, prop)?;
+        if !Self::property_type_names_specialization(Some(dt)) || !self.dt_names_param(&cd.name, dt)
+        {
+            return None;
+        }
+        let (class, dt) = (cd.name.clone(), dt.clone());
+        let sized = self.in_cell_spec(key, |sim| sim.scoped_decl_type(&class, &dt));
+        let params = Some(&self.module.parameters);
+        let width = |dt| resolve_type_width(&dt, params, Some(&self.module.typedefs));
+        Some(sized.map_or(0, width))
+    }
+
+    /// The width of an element of the class array or map store `key`.
+    pub(super) fn array_store_width(&self, key: &str) -> Option<u32> {
+        self.array_bounds_opt(key)
+            .map(|(_, _, w)| w)
+            .or_else(|| self.array_2d_opt(key).map(|(_, _, w)| w))
+            .or_else(|| self.array_nd_opt(key).map(|(_, w)| w))
+            .or_else(|| self.module.assoc_elem_widths.get(key).copied())
+            .filter(|&w| w > 0)
+    }
+
     /// §8.25: `dt`, the declared element type of the class array store `key`,
     /// at the element width of the store: `logic [W-1:0]` names a parameter
     /// of the class, whose value is the specialization's.
     pub(super) fn array_store_elem_type(&self, key: &str, mut dt: DataType) -> DataType {
-        let Some(width) = self
-            .array_bounds_opt(key)
-            .map(|(_, _, w)| w)
-            .or_else(|| self.array_2d_opt(key).map(|(_, _, w)| w))
-            .or_else(|| self.array_nd_opt(key).map(|(_, w)| w))
-            .filter(|&w| w > 0)
-        else {
+        let Some(width) = self.array_store_width(key) else {
             return dt;
         };
         let declared = super::elaborate::resolve_type_width(
@@ -921,7 +954,11 @@ impl Simulator {
         let (cd, member) = self.static_array_store_class(key)?;
         let spec = self.static_array_store_spec(key);
         let (signed, two_state) = self.static_array_integral_elem(cd, member, spec)?;
-        let w = self.widths.get(elem).copied().filter(|&w| w > 0)?;
+        let mut w = self.widths.get(elem).copied().filter(|&w| w > 0)?;
+        if !val.is_fill && self.static_elem_is_open(key) {
+            // The width is not known: every bit stays, and so does the sign.
+            w = w.max(val.width + u32::from(signed && !val.is_signed));
+        }
         let mut fitted = if val.is_real {
             Self::real_to_int(val.to_f64(), w)
         } else if val.width != w || val.is_fill {

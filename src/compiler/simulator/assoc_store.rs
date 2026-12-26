@@ -1358,6 +1358,11 @@ impl Simulator {
             fitted.is_signed = sg;
         } else if !fitted.is_signed && self.signed_class_coll(name) {
             fitted = self.fit_signed_class_coll_elem(name, fitted);
+        } else if fitted.is_signed
+            && let Some((_, false, _)) = self.integral_queue_elem(name)
+        {
+            // `T aa [int]` of an object, with `T` unsigned.
+            fitted.is_signed = false;
         }
         fitted
     }

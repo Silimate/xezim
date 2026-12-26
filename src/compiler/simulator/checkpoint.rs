@@ -98,7 +98,8 @@ use serde::ser::{SerializeSeq, Serializer};
 // §8.25: PreboundCompiledMethod::is_type_param_result and ::returns_type_param.
 // §12.4–12.6: compiled case checks, delayed violations and pattern types.
 // Downstream assertion counts and coverage state accompany upstream's scheduler state.
-const MAGIC: &[u8; 8] = b"XZCKPT\x00\x81";
+// §8.25: ClassInstanceExtra::is_open, ProcessContext::static_open, Simulator::has_open_objects.
+const MAGIC: &[u8; 8] = b"XZCKPT\x00\x82";
 
 #[derive(Default)]
 struct Session {
@@ -1051,6 +1052,12 @@ impl Simulator {
             else {
                 continue;
             };
+            // The objects of one specialization share its name, as before.
+            let spec = self.heap.get(handle).and_then(|o| o.as_deref()?.spec());
+            let spec = spec.map(|(class, sig)| self.shared_spec(class, sig));
+            if let Some(Some(inst)) = self.heap.get_mut(handle).filter(|_| spec.is_some()) {
+                inst.set_spec(spec);
+            }
             let mut chain: Vec<Arc<crate::compiler::elaborate::ElaboratedClass>> = Vec::new();
             let mut cur: Option<&str> = Some(cn.as_str());
             while let Some(name) = cur {
@@ -1308,6 +1315,9 @@ impl Simulator {
         self.class_value_param_names.borrow_mut().clear();
         self.decl_type_memo.clear();
         self.decl_type_memo_gen = self.type_tables_gen;
+        self.named_formals.clear();
+        self.fixed_base_spec_ids.clear();
+        self.classes_that_see_params.clear();
         *self.elem_struct_memo.borrow_mut() = (self.type_tables_gen, HashMap::default());
         self.type_clone_rows_count.set(0);
         self.param_table_rows_copied.set(0);
@@ -1735,6 +1745,7 @@ checkpoint_state!(
     has_static_class_arrays,
     has_extra_class_colls,
     has_modclass,
+    has_open_objects,
     heap,
     hint_key_scratch,
     hint_string_pool,

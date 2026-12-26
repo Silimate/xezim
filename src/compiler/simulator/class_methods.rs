@@ -155,6 +155,20 @@ impl Simulator {
         target
     }
 
+    /// `cached_class_method` of a method that has been called, without making
+    /// the copy of another one's body.
+    pub(super) fn called_class_method(
+        &self,
+        class_name: &str,
+        method_name: &str,
+    ) -> Option<Arc<crate::ast::decl::ClassMethod>> {
+        self.class_method_cache
+            .borrow()
+            .get(self.class_origin(class_name))?
+            .get(method_name)?
+            .clone()
+    }
+
     pub(super) fn cached_class_method(
         &self,
         class_name: &str,
@@ -1572,22 +1586,24 @@ impl Simulator {
         }
     }
 
-    /// The call plan of `method` (see `MethodCallPlan`).
+    /// The call plan of `method`, which `class` defines (see `MethodCallPlan`).
     pub(super) fn method_call_plan(
         &self,
+        class: &str,
         method: &Arc<crate::ast::decl::ClassMethod>,
     ) -> std::rc::Rc<MethodCallPlan> {
         let key = Arc::as_ptr(method) as usize;
         if let Some(p) = self.method_plans.borrow().get(&key) {
             return p.clone();
         }
-        let plan = std::rc::Rc::new(self.build_method_call_plan(method));
+        let plan = std::rc::Rc::new(self.build_method_call_plan(class, method));
         self.method_plans.borrow_mut().insert(key, plan.clone());
         plan
     }
 
     pub(super) fn build_method_call_plan(
         &self,
+        cname: &str,
         method: &Arc<crate::ast::decl::ClassMethod>,
     ) -> MethodCallPlan {
         use crate::ast::decl::ClassMethodKind;
@@ -1603,17 +1619,20 @@ impl Simulator {
                 let dt = &port.data_type;
                 // §8.25: a formal named through a class specialization has
                 // that specialization's width.
-                let fixed_width = self.specialized_decl_width(dt).or_else(|| {
-                    (matches!(dt, DataType::IntegerAtom { .. })
-                        || Self::packed_dims_are_constant(dt))
-                    .then(|| {
-                        super::elaborate::resolve_type_width(
-                            dt,
-                            Some(&self.module.parameters),
-                            Some(&self.module.typedefs),
-                        )
+                let fixed_width = self
+                    .specialized_decl_width(Some(cname), dt)
+                    .or_else(|| {
+                        (matches!(dt, DataType::IntegerAtom { .. })
+                            || Self::packed_dims_are_constant(dt))
+                        .then(|| {
+                            super::elaborate::resolve_type_width(
+                                dt,
+                                Some(&self.module.parameters),
+                                Some(&self.module.typedefs),
+                            )
+                        })
                     })
-                });
+                    .or_else(|| self.design_sized_formal_width(cname, dt));
                 let never_vif = match dt {
                     DataType::Interface { .. } => false,
                     DataType::TypeReference { .. } => self.plain_class_ref(dt).is_some(),
@@ -1671,13 +1690,15 @@ impl Simulator {
                     is_string,
                     dyn_ret,
                     unpacked: self.unpacked_struct_of(rt),
-                    width: self.specialized_decl_width(rt).unwrap_or_else(|| {
-                        super::elaborate::resolve_type_width(
-                            rt,
-                            Some(&self.module.parameters),
-                            Some(self.method_typedef_widths()),
-                        )
-                    }),
+                    width: self
+                        .specialized_decl_width(Some(cname), rt)
+                        .unwrap_or_else(|| {
+                            super::elaborate::resolve_type_width(
+                                rt,
+                                Some(&self.module.parameters),
+                                Some(self.method_typedef_widths()),
+                            )
+                        }),
                     signed: super::elaborate::is_type_signed(rt),
                     real: self.dt_is_real(rt),
                     // §8.4: a class handle starts as `null` (zero), so the
@@ -1751,16 +1772,35 @@ impl Simulator {
         let saved_spec = self.seed_callee_spec_from_instance(handle, cname);
         self.this_stack.push(Some(handle));
         self.class_context_stack.push(Some(cname.to_string()));
-        self.register_formal_type_metadata(name, dt, no_unpacked_dims);
+        self.register_formal_type_metadata(Some(cname), name, dt, no_unpacked_dims);
         self.class_context_stack.pop();
         self.this_stack.pop();
         self.restore_spec_pooled(saved_spec);
     }
 
+    /// `note_plain_formal_range` for a formal or return variable of a method
+    /// of `cname` called on `handle`, whose range a class parameter may size
+    /// (`logic [W:1] a`, §8.25).
+    fn note_method_formal_range(&mut self, handle: usize, cname: &str, name: &str, dt: &DataType) {
+        if !Self::has_open_packed_range(dt) {
+            self.note_plain_formal_range(name, dt);
+            return;
+        }
+        let saved_spec = self.seed_callee_spec_from_instance(handle, cname);
+        self.this_stack.push(Some(handle));
+        self.class_context_stack.push(Some(cname.to_string()));
+        let folded = self.class_folded_packed(dt);
+        self.class_context_stack.pop();
+        self.this_stack.pop();
+        self.restore_spec_pooled(saved_spec);
+        self.note_plain_formal_range(name, folded.as_ref().unwrap_or(dt));
+    }
+
     /// §7.2.1, §13.5: the width of a formal declared with a packed struct or
     /// union type name; None for any other type.
     pub(super) fn packed_struct_formal_width(&self, dt: &DataType) -> Option<u32> {
-        if let Some(w) = self.specialized_decl_width(dt) {
+        let ctx = self.class_context_stack.last().and_then(|c| c.as_deref());
+        if let Some(w) = self.specialized_decl_width(ctx, dt) {
             return Some(w);
         }
         if let DataType::TypeReference { name, .. } = dt
@@ -1768,25 +1808,32 @@ impl Simulator {
         {
             return None;
         }
+        Self::packed_struct_width(&self.module, dt)
+    }
+
+    /// The width of `dt` when it is a packed struct or union by the tables of
+    /// `module`; None for any other type.
+    pub(super) fn packed_struct_width(module: &ElaboratedModule, dt: &DataType) -> Option<u32> {
         if !matches!(
-            super::elaborate::resolve_typedef_chain(dt, &self.module.typedef_types),
+            super::elaborate::resolve_typedef_chain(dt, &module.typedef_types),
             DataType::Struct(su) if su.packed && !su.tagged
         ) {
             return None;
         }
         let w = super::elaborate::resolve_type_width(
             dt,
-            Some(&self.module.parameters),
-            Some(&self.module.typedefs),
+            Some(&module.parameters),
+            Some(&module.typedefs),
         );
         (w > 0).then_some(w)
     }
 
     /// §8.25, §13.5: the width of a formal or return type named through a
     /// class specialization (`box#(PX)::item_t`), the specialization's
-    /// struct; the bare name is the default specialization's.
-    fn specialized_decl_width(&self, dt: &DataType) -> Option<u32> {
-        let st = self.design_specialized_decl_type(dt)?;
+    /// struct; the bare name is the default specialization's. `class`: the
+    /// class that the type is written in.
+    pub(super) fn specialized_decl_width(&self, class: Option<&str>, dt: &DataType) -> Option<u32> {
+        let st = self.design_specialized_decl_type_in(class, dt)?;
         Some(super::elaborate::resolve_type_width(
             &st,
             Some(&self.module.parameters),
@@ -1800,12 +1847,26 @@ impl Simulator {
         cname: &str,
         dt: &DataType,
     ) -> Option<u32> {
+        if self.misreads_sized_range(cname, dt) {
+            return None;
+        }
+        self.method_type_param_width(handle, cname, dt)
+    }
+
+    /// `method_formal_param_width` for the type `dt` of a result.
+    pub(super) fn method_type_param_width(
+        &mut self,
+        handle: usize,
+        cname: &str,
+        dt: &DataType,
+    ) -> Option<u32> {
         if Self::packed_dims_are_literal(dt) {
             return None;
         }
         // Only a typedef of the class itself can be sized by its parameters;
         // look before seeding the receiver's specialization.
         if let DataType::TypeReference { name, .. } = dt
+            && !Self::property_type_names_specialization(Some(dt))
             && (name.has_scope() || self.class_local_typedef(cname, &name.name.name).is_none())
         {
             return None;
@@ -1818,6 +1879,85 @@ impl Simulator {
         self.this_stack.pop();
         self.restore_spec_pooled(saved);
         w
+    }
+
+    /// §8.25, §13.5: the width, sign and value set of a formal of a method
+    /// of `cname` declared with a class type parameter (`T io`), as `handle`
+    /// binds it. None unless it is bound to an integral type.
+    pub(super) fn type_param_formal_shape(
+        &mut self,
+        handle: usize,
+        cname: &str,
+        dt: &DataType,
+    ) -> Option<(u32, bool, bool)> {
+        if self.call_is_open(handle) {
+            return None;
+        }
+        let named = self.names_type_param(dt)
+            || super::type_width_consts::bare_type_name(dt)
+                .is_some_and(|n| self.class_local_typedef(cname, n).is_some());
+        if !named {
+            return None;
+        }
+        let saved = self.seed_callee_spec_from_instance(handle, cname);
+        self.this_stack.push(Some(handle));
+        self.class_context_stack.push(Some(cname.to_string()));
+        let shape = self.type_param_shape_here(dt);
+        self.class_context_stack.pop();
+        self.this_stack.pop();
+        self.restore_spec_pooled(saved);
+        shape
+    }
+
+    /// How the formal of a method of `cname` declared with the type name `dt`
+    /// binds on `handle` (see `NamedFormal`).
+    pub(super) fn named_formal(
+        &mut self,
+        handle: usize,
+        cname: &str,
+        dt: &DataType,
+    ) -> NamedFormal {
+        let class_width = self.method_formal_param_width(handle, cname, dt);
+        let shape = match class_width {
+            None => self.type_param_formal_shape(handle, cname, dt),
+            Some(_) => None,
+        };
+        NamedFormal {
+            class_width,
+            shape,
+            actual_width: class_width
+                .or(shape.map(|(w, ..)| w))
+                .or_else(|| self.typedef_formal_width(cname, dt)),
+        }
+    }
+
+    /// `named_formal` of formal `i` of `method`, worked out once per
+    /// specialization of its class.
+    pub(super) fn method_named_formal(
+        &mut self,
+        method: &Arc<crate::ast::decl::ClassMethod>,
+        i: usize,
+        handle: usize,
+        cname: &str,
+        dt: &DataType,
+    ) -> NamedFormal {
+        let spec = self.method_spec_id(handle, cname);
+        if self.named_formals_gen != self.type_tables_gen {
+            self.named_formals.clear();
+            self.named_formals_gen = self.type_tables_gen;
+        }
+        let key = (Arc::as_ptr(method) as usize, i, spec);
+        if let Some(n) = self.named_formals.get(&key) {
+            return *n;
+        }
+        let n = self.named_formal(handle, cname, dt);
+        // An object whose specialization isn't known has the id 0 of one
+        // without parameters. A class that declares none fixes those of its
+        // bases, so that its answer holds for every such object.
+        if spec != 0 || !self.class_is_parameterized(cname) {
+            self.named_formals.insert(key, n);
+        }
+        n
     }
 
     /// §8.25: the type that THIS receiver's specialization binds to the
@@ -1862,7 +2002,6 @@ impl Simulator {
         let saved = self.clone_spec_pooled();
         if let Some(inst) = self.heap.get(handle).and_then(|o| o.as_ref()) {
             let cn = &inst.class_name;
-            let bindings = inst.type_bindings();
             // Override the active spec with THIS instance's own
             // specialization when it differs from the active
             // spec's class. Prefer the instance's captured full
@@ -1914,29 +2053,8 @@ impl Simulator {
                         }
                         None => self.current_spec = Some(src.clone()),
                     }
-                } else if let Some(cd) = self.module.classes.get(cn.as_str()) {
-                    let param_names: &[String] = if cd.param_order.is_empty() {
-                        &cd.type_param_names
-                    } else {
-                        &cd.param_order
-                    };
-                    if !param_names.is_empty() {
-                        let sig_frags: Vec<String> = param_names
-                            .iter()
-                            .filter_map(|p| {
-                                if let Some(b) = bindings.get(p) {
-                                    Some(b.clone())
-                                } else if let Some(v) = inst.get_unslotted_prop(p) {
-                                    Some(v.to_string())
-                                } else {
-                                    None
-                                }
-                            })
-                            .collect();
-                        if sig_frags.len() == param_names.len() {
-                            self.current_spec = Some((cn.to_string(), sig_frags.join(",")));
-                        }
-                    }
+                } else if let Some(spec) = self.bound_instance_spec(inst) {
+                    self.current_spec = Some(spec);
                 }
             }
         }
@@ -1952,6 +2070,53 @@ impl Simulator {
             self.current_spec = Some(spec);
         }
         saved
+    }
+
+    /// §8.25: the specialization of an object without a `spec`, from what its
+    /// own type parameters are bound to and the values of the others. None
+    /// for a class without parameters, or before each one is in place.
+    pub(super) fn bound_instance_spec(&self, inst: &ClassInstance) -> Option<(String, String)> {
+        let cn = &inst.class_name;
+        let cd = self.module.classes.get(cn.as_str())?;
+        let param_names: &[String] = if cd.param_order.is_empty() {
+            &cd.type_param_names
+        } else {
+            &cd.param_order
+        };
+        if param_names.is_empty() {
+            return None;
+        }
+        let bindings = inst.type_bindings();
+        let args: Option<Vec<String>> = param_names
+            .iter()
+            .map(|p| {
+                bindings.get(p).cloned().or_else(|| {
+                    let v = inst.get_unslotted_prop(p)?;
+                    let is_string = super::type_width_consts::is_string_param(cd, p);
+                    Some(Self::value_spec_arg(v, is_string))
+                })
+            })
+            .collect();
+        // A class with a virtual interface property of type `T` has an entry of
+        // its own per interface; its statics are those of the declared class.
+        Some((self.class_origin(cn).to_string(), args?.join(",")))
+    }
+
+    /// §8.25: the value `v` of a class parameter as an argument of a
+    /// specialization signature, spelled as `canonicalize_spec_sig` spells
+    /// it: `4`, `-5`, `"name"`. `Value::to_string` decodes the bits as text.
+    pub(super) fn value_spec_arg(v: &Value, is_string: bool) -> String {
+        if is_string {
+            return format!("\"{}\"", v.to_string());
+        }
+        if v.is_real {
+            return format!("{:?}", v.to_f64());
+        }
+        match v.to_i64() {
+            Some(n) if v.width <= 64 && !v.has_xz() && i32::try_from(n).is_ok() => n.to_string(),
+            // A sized literal: an unsized one has 32 bits.
+            _ => format!("{v}"),
+        }
     }
 
     /// A copy of `current_spec` in recycled buffers (see `recycle_spec`):
@@ -2471,7 +2636,7 @@ impl Simulator {
                         self.method_plans
                             .borrow_mut()
                             .remove(&(Arc::as_ptr(&method) as usize));
-                        let p = self.method_call_plan(&method);
+                        let p = self.method_call_plan(cname, &method);
                         if let Some(c) = found_plan.as_ref() {
                             *c.borrow_mut() = Some(p.clone());
                         }
@@ -2969,18 +3134,40 @@ impl Simulator {
                     // §8.25/§13.5: a packed formal sized by a class value
                     // parameter (`bit [W-1:0] a`, or a class typedef of one)
                     // is as wide as the receiver's specialization makes it.
-                    let param_w = if plan.ports[i].fixed_width.is_none()
-                        && !plain_class
+                    let named = if !plain_class
+                        && port.dimensions.is_empty()
+                        && matches!(&port.data_type, DataType::TypeReference { .. })
+                    {
+                        // By the declared type: objects of one
+                        // specialization may spell its argument differently
+                        // (`vt`, `logic [8:0]`), and share this answer.
+                        self.method_named_formal(&method, i, handle, cname, &ports[i].data_type)
+                    } else {
+                        NamedFormal::default()
+                    };
+                    let param_w = if plan.ports[i].fixed_width.is_some() {
+                        None
+                    } else if !plain_class
                         && (Self::actual_ctx_shape(port)
-                            || (port.dimensions.is_empty()
-                                && matches!(&port.data_type, DataType::TypeReference { .. })))
+                            || (port.direction == PortDirection::Inout
+                                && Self::port_is_plain_scalar(port)))
                     {
                         self.method_formal_param_width(handle, cname, &port.data_type)
                     } else {
-                        None
+                        named.class_width
                     };
-                    let actual_ctx = if arg_supplied(i) && Self::actual_ctx_shape(port) {
+                    let actual_ctx = if !arg_supplied(i) {
+                        None
+                    } else if Self::actual_ctx_shape(port) {
                         plan.ports[i].fixed_width.filter(|w| *w > 0).or(param_w)
+                    } else if port.direction == PortDirection::Input
+                        && args.get(i).is_some_and(Self::actual_takes_context)
+                    {
+                        // The value itself is fitted to the type below.
+                        plan.ports[i]
+                            .fixed_width
+                            .filter(|w| *w > 0 && port.dimensions.is_empty())
+                            .or(named.actual_width)
                     } else {
                         None
                     };
@@ -3013,8 +3200,14 @@ impl Simulator {
                         } else if self.method_dt_is_real(handle, cname, dt) {
                             Value::from_f64(0.0)
                         } else {
+                            let is_open =
+                                self.call_is_open(handle) && self.names_type_param(&port.data_type);
                             let width = match plan.ports[i].fixed_width.filter(|w| *w > 0) {
                                 Some(w) => w,
+                                // A type of no known width: as its actual.
+                                None if is_open && arg_supplied(i) => {
+                                    self.infer_lhs_width(&args[i])
+                                }
                                 None => self
                                     .method_formal_param_width(handle, cname, dt)
                                     .unwrap_or_else(|| {
@@ -3130,6 +3323,17 @@ impl Simulator {
                             if two_state && val.has_xz() {
                                 val = val.to_two_state();
                             }
+                        } else if let Some(shape) = named.shape
+                            && (std::ptr::eq(port, &ports[i])
+                                || !arg_supplied(i)
+                                || !self.expr_is_string_valued(&args[i]))
+                        {
+                            // §6.16: no string goes to an integral formal
+                            // without a cast, so its text is never cut. A
+                            // typedef takes a literal at its width, below.
+                            if !arg_supplied(i) || !self.expr_is_string_valued(&args[i]) {
+                                val = self.fit_class_sized_formal(shape, val);
+                            }
                         } else if let Some((pw, signed)) =
                             self.scalar_formal_integral(&port.data_type)
                         {
@@ -3171,10 +3375,19 @@ impl Simulator {
                             self.this_stack.push(Some(handle));
                             self.class_context_stack.push(Some(cname.clone()));
                             let is_signed = self.type_is_signed_concrete(&port.data_type);
+                            // The width is the actual's: the sign needs a bit.
+                            let is_widened = is_signed
+                                && !val.is_signed
+                                && (self.call_is_open(handle)
+                                    || named.shape.is_none()
+                                        && self.needs_sign_bit(cname, &port.data_type, val.width));
                             self.class_context_stack.pop();
                             self.this_stack.pop();
                             self.restore_spec_pooled(saved);
                             if is_signed {
+                                if is_widened {
+                                    val = val.resize(val.width + 1);
+                                }
                                 val.is_signed = true;
                             }
                         }
@@ -3198,14 +3411,14 @@ impl Simulator {
                         };
                         if val.is_real {
                             val = Self::real_to_int(val.to_f64(), pw.max(1));
-                        } else if pw > 0 && pw != val.width {
+                        } else if pw > 0 && (pw != val.width || val.is_fill) {
                             val = val.resize_for_assign(pw);
                         }
                         val.is_signed = pp.signed;
                     } else if let Some(pw) = param_w {
                         if val.is_real {
                             val = Self::real_to_int(val.to_f64(), pw);
-                        } else if pw != val.width {
+                        } else if pw != val.width || val.is_fill {
                             val = val.resize_for_assign(pw);
                         }
                         val.is_signed = plan.ports[i].signed;
@@ -3215,12 +3428,7 @@ impl Simulator {
                     if plan.ports[i].two_state && val.has_xz() {
                         val = val.to_two_state();
                     }
-                    if let DataType::TypeReference {
-                        name: tn,
-                        type_args,
-                        ..
-                    } = &port.data_type
-                    {
+                    if let DataType::TypeReference { name: tn, .. } = &port.data_type {
                         let type_name = if Self::is_process_state_type_ref(tn) {
                             "process::state".to_string()
                         } else {
@@ -3246,7 +3454,11 @@ impl Simulator {
                             frame_types
                                 .0
                                 .insert(port.name.name.clone(), type_name.clone());
-                            self.note_formal_type_args(&port.name.name, type_args);
+                            self.note_formal_type_args(
+                                Some(cname),
+                                &port.name.name,
+                                &port.data_type,
+                            );
                             if self.var_class_types.get(port.name.name.as_str()) != Some(&type_name)
                             {
                                 self.meta_note(&port.name.name);
@@ -3333,7 +3545,12 @@ impl Simulator {
                         }
                     }
                     if plan.ports[i].plain_scalar {
-                        self.note_plain_formal_range(&port.name.name, &port.data_type);
+                        self.note_method_formal_range(
+                            handle,
+                            cname,
+                            &port.name.name,
+                            &port.data_type,
+                        );
                     }
                     locals.insert(port.name.name.clone(), val);
                 }
@@ -3421,7 +3638,14 @@ impl Simulator {
                             // get();`) the type bound there: the plan, made
                             // without a receiver, has 32 bits for any `T`.
                             let bound = ret_bound.as_deref().map(str::trim);
-                            let bound_w = bound.and_then(|b| self.type_param_result_width(b));
+                            // An open object only has the default of a
+                            // vector: its cell is no narrower than before.
+                            let open = self.call_is_open(handle);
+                            let bound_w = bound.and_then(|b| {
+                                let w = self.type_param_result_width(b)?;
+                                let known = !open || vector_fragment_width(b).is_none();
+                                Some(if known { w } else { w.max(rp.width) })
+                            });
                             let bound_real =
                                 matches!(bound, Some("real" | "realtime" | "shortreal"));
                             let (rw, signed, two_state) =
@@ -3434,7 +3658,7 @@ impl Simulator {
                                 } else if bound_real {
                                     (64, true, false)
                                 } else if let Some(w) =
-                                    self.method_formal_param_width(handle, cname, &f.return_type)
+                                    self.method_type_param_width(handle, cname, &f.return_type)
                                 {
                                     (w, rp.signed, rp.two_state)
                                 } else {
@@ -3492,7 +3716,7 @@ impl Simulator {
                         locals.insert(rn.to_string(), init);
                     }
                     if let ClassMethodKind::Function(f) = &method.kind {
-                        self.note_plain_formal_range(rn, &f.return_type);
+                        self.note_method_formal_range(handle, cname, rn, &f.return_type);
                     }
                     // Register the return variable's class type so an
                     // implicit-return `funcname = new()` knows WHICH class to
@@ -3507,6 +3731,18 @@ impl Simulator {
                     // the report-server `$display` fires natively.
                     let ret_class = plan.ret.as_ref().and_then(|r| r.class.as_deref());
                     if let Some(cn) = ret_class.or(ret_bound_class.as_deref()) {
+                        // §8.25: and the specialization it names.
+                        if let ClassMethodKind::Function(f) = &method.kind
+                            && let DataType::TypeReference {
+                                name, type_args, ..
+                            } = &f.return_type
+                            && (!type_args.is_empty()
+                                || !name.scopes.is_empty()
+                                || self.var_type_args.contains_key(rn))
+                        {
+                            self.meta_note(rn);
+                            self.note_formal_type_args(Some(cname), rn, &f.return_type);
+                        }
                         frame_types.0.insert(rn.to_string(), cn.to_string());
                         if self.var_class_types.get(rn).map(String::as_str) != Some(cn) {
                             self.meta_note(rn);
@@ -3624,9 +3860,13 @@ impl Simulator {
                 // host signals even when the call comes from the top level.
                 // §8/§23.9: an object of a class declared inside a module
                 // runs in its instance (`modclass_instance`), whichever scope
-                // made the call.
+                // made the call. A static method has the one its class is in.
                 let modclass_inst = if self.any_modclass() {
-                    self.modclass_instance(handle)
+                    self.modclass_instance(handle).or_else(|| {
+                        let class = self.module.classes.get(cname).filter(|_| handle == 0)?;
+                        let (inst, _) = class.name.rsplit_once('.')?;
+                        self.instance_by_path(inst).map(|_| inst.to_string())
+                    })
                 } else {
                     None
                 };
@@ -3717,7 +3957,7 @@ impl Simulator {
                     }
                 }
                 // Push the callee's lexical class context BEFORE resolving its
-                // return-type metadata (`tp_ret_fit`, `ret_conv`, `static_dyn_w`).
+                // return-type metadata (`tp_ret_fit`, `ret_conv`, `class_ret_w`).
                 // All actual arguments have already been evaluated above, so the
                 // caller's scope is no longer active; leaving the caller's class
                 // on `class_context_stack` caused `arg_scope_caller_spec()` to
@@ -3735,10 +3975,12 @@ impl Simulator {
                             self.type_param_concrete_in(&f.return_type, &cname)
                                 .and_then(|c| {
                                     let c = c.trim();
-                                    Some((
-                                        self.type_param_result_width(c)?,
-                                        self.concrete_type_signed(c),
-                                    ))
+                                    // An open object only has the default of a
+                                    // vector (see `width_here`).
+                                    let w = self.type_param_result_width(c).filter(|_| {
+                                        !self.runs_open() || vector_fragment_width(c).is_none()
+                                    })?;
+                                    Some((w, self.concrete_type_signed(c)))
                                 })
                         }
                         _ => None,
@@ -3759,12 +4001,38 @@ impl Simulator {
                     }
                     _ => RetConv::Keep,
                 };
-                // A STATIC call (no object) of a function whose return is
-                // sized by a class parameter: the call's specialization
-                // sizes it, there being no instance to read it from.
-                let static_dyn_w: Option<u32> = match &dyn_ret_type {
-                    Some(rt) if self.heap.get(handle).and_then(|o| o.as_ref()).is_none() => {
-                        self.class_param_sized_width(rt)
+                // §8.25: the width of a return type sized by a class
+                // parameter, for the context of `return e;` and for the
+                // clamp of the result.
+                let class_ret_w: Option<u32> = match (&dyn_ret_type, &method.kind) {
+                    (Some(rt), _) => {
+                        // A STATIC call (no object): the call's specialization
+                        // sizes it, there being no instance to read it from.
+                        let spec_w = if self.heap.get(handle).and_then(|o| o.as_ref()).is_none() {
+                            self.class_param_sized_width(rt)
+                        } else {
+                            None
+                        };
+                        spec_w
+                            .or_else(|| {
+                                let values: HashMap<String, Value> =
+                                    self.instance_value_params(handle).into_iter().collect();
+                                let scope = self.instance_param_env(&values);
+                                Some(super::elaborate::resolve_type_width_env(
+                                    rt,
+                                    Some(&scope),
+                                    Some(&self.module.typedefs),
+                                ))
+                            })
+                            .filter(|w| *w > 0)
+                    }
+                    // A return typed by a class typedef sized by a class
+                    // value parameter (`typedef bit [W-1:0] vec_t;`).
+                    (None, ClassMethodKind::Function(f))
+                        if !ret_is_string
+                            && matches!(&f.return_type, DataType::TypeReference { .. }) =>
+                    {
+                        self.method_type_param_width(handle, &cname, &f.return_type)
                     }
                     _ => None,
                 };
@@ -3801,15 +4069,13 @@ impl Simulator {
                 };
                 self.fn_ret_assoc_stack.push(method_ret_assoc);
                 let method_ret_ctx = match &method.kind {
-                    // §11.6.1: `return a + b;` is sized by the type bound to
-                    // `T`, not by its operands.
-                    ClassMethodKind::Function(f) => tp_ret_fit.map_or_else(
-                        || {
-                            self.scalar_formal_integral(&f.return_type)
-                                .map_or(0, |(w, _)| w)
-                        },
-                        |(w, _)| w,
-                    ),
+                    // §11.6.1: `return a + b;` is sized by the class's
+                    // parameters or by the type bound to `T`, not by its
+                    // operands.
+                    ClassMethodKind::Function(f) => class_ret_w
+                        .or(tp_ret_fit.map(|(w, _)| w))
+                        .or_else(|| Some(self.scalar_formal_integral(&f.return_type)?.0))
+                        .unwrap_or(0),
                     _ => 0,
                 };
                 self.fn_ret_ctx_stack.push(method_ret_ctx);
@@ -4004,7 +4270,7 @@ impl Simulator {
                             self.compiled_class_method_ids.get(method_name).copied(),
                         ) {
                             (Some(c), Some(m)) => {
-                                let key = (c, m, self.instance_spec_id(handle));
+                                let key = (c, m, self.method_spec_id(handle, &cname));
                                 if self.is_loop_candidate(key, cname, &kind_of, body) {
                                     Some(key)
                                 } else {
@@ -4163,8 +4429,7 @@ impl Simulator {
                     && !ret.is_real
                     && !ret_is_string
                     && let ClassMethodKind::Function(f) = &method.kind
-                    && matches!(&f.return_type, DataType::TypeReference { .. })
-                    && let Some(w) = self.method_formal_param_width(handle, &cname, &f.return_type)
+                    && let Some(w) = class_ret_w
                 {
                     if w != ret.width || ret.is_fill {
                         ret = ret.resize_for_assign(w);
@@ -4181,22 +4446,12 @@ impl Simulator {
                 // last assignment happened to carry.
                 if let Some(rt) = &dyn_ret_type {
                     if !ret.is_real {
-                        let w = match static_dyn_w {
-                            Some(w) => w,
-                            None => {
-                                let values: HashMap<String, Value> =
-                                    self.instance_value_params(handle).into_iter().collect();
-                                let scope = self.instance_param_env(&values);
-                                super::elaborate::resolve_type_width_env(
-                                    rt,
-                                    Some(&scope),
-                                    Some(&self.module.typedefs),
-                                )
-                            }
-                        };
-                        if w > 0 && (w != ret.width || ret.is_fill) {
+                        if let Some(w) = class_ret_w
+                            && (w != ret.width || ret.is_fill)
+                        {
                             ret = ret.resize_for_assign(w);
                         }
+                        ret.is_signed = super::elaborate::is_type_signed(rt);
                     }
                 }
                 // §6.20.2 / §8.25: a return typed by a TYPE PARAMETER

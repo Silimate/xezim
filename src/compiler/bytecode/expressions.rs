@@ -3754,7 +3754,7 @@ impl<'a> BytecodeCompiler<'a> {
                             .as_ref()
                             .and_then(|w| w.get(ai).copied())
                             .unwrap_or(0);
-                        match self.compile_expr(a, ctx) {
+                        match self.compile_actual(a, ctx) {
                             Some(r) => arg_values.push(r),
                             None => {
                                 ok = false;
@@ -3830,8 +3830,20 @@ impl<'a> BytecodeCompiler<'a> {
                     let call_next = self.next_reg;
                     let mut ok = true;
                     let mut arg_values: Vec<RegId> = Vec::with_capacity(args.len());
-                    for a in args {
-                        match self.compile_expr(a, 0) {
+                    // §11.6.1, §13.5: as for the bare call below.
+                    let on_this = matches!(&base.kind, ExprKind::This)
+                        || matches!(&base.kind, ExprKind::Ident(h)
+                            if h.path.len() == 1 && h.path[0].name.name == "this");
+                    let own_widths = on_this
+                        .then(|| self.method_formal_widths.get(member.name.as_str()).cloned())
+                        .flatten();
+                    let callee_widths = own_widths.or_else(|| {
+                        let class = self.method_handle_chain_class(base)?;
+                        self.callee_actual_widths(&class, member.name.as_str())
+                    });
+                    for (ai, a) in args.iter().enumerate() {
+                        let ctx = self.actual_ctx_in(callee_widths.as_ref(), ai, a);
+                        match ctx.and_then(|ctx| self.compile_actual(a, ctx)) {
                             Some(r) => arg_values.push(r),
                             None => {
                                 ok = false;
@@ -3987,8 +3999,16 @@ impl<'a> BytecodeCompiler<'a> {
                         let call_next = self.next_reg;
                         let mut ok = true;
                         let mut arg_values: Vec<RegId> = Vec::with_capacity(args.len());
-                        for a in args {
-                            match self.compile_expr(a, 0) {
+                        let callee_widths: Option<Vec<u32>> = self
+                            .method_formal_widths
+                            .get(h.path[0].name.name.as_str())
+                            .cloned();
+                        for (ai, a) in args.iter().enumerate() {
+                            let ctx = callee_widths
+                                .as_ref()
+                                .and_then(|w| w.get(ai).copied())
+                                .unwrap_or(0);
+                            match self.compile_actual(a, ctx) {
                                 Some(r) => arg_values.push(r),
                                 None => {
                                     ok = false;
@@ -4041,7 +4061,7 @@ impl<'a> BytecodeCompiler<'a> {
                     // `a + b` at 9 bits (300); compiling it self-determined
                     // yields 8-bit 44 and the callee compares 44 !== 300.
                     // Mirrors the inline path, which binds with
-                    // `port_effective_width`.  Unknown callee / non-scalar
+                    // `decl_width_in`.  Unknown callee / non-scalar
                     // port = width 0 = the previous self-determined behavior.
                     let callee_widths: Option<Vec<u32>> = self
                         .method_formal_widths
@@ -4056,7 +4076,7 @@ impl<'a> BytecodeCompiler<'a> {
                             .as_ref()
                             .and_then(|w| w.get(ai).copied())
                             .unwrap_or(0);
-                        match self.compile_expr(a, ctx) {
+                        match self.compile_actual(a, ctx) {
                             Some(r) => arg_values.push(r),
                             None => {
                                 ok = false;
@@ -4163,22 +4183,13 @@ impl<'a> BytecodeCompiler<'a> {
                     let call_next = self.next_reg;
                     let mut ok = true;
                     let mut arg_values: Vec<RegId> = Vec::with_capacity(args.len());
-                    // §13.5.1: a scalar input formal is the actual's context
-                    // width (the inline path binds the same way); unpacked
-                    // formals keep the self-determined compile.
                     let fn_scope = name.rsplit_once('.').map(|(s, _)| s.to_string());
                     for (ai, a) in args.iter().enumerate() {
-                        let port_dt = Self::port_effective_type(&fd.ports, ai);
+                        let port_dt = &fd.ports[ai].data_type;
                         let port_is_str = fd.ports[ai].dimensions.is_empty()
                             && self.decl_is_string(port_dt, fn_scope.as_deref());
-                        let ctx = if port_is_str {
-                            0
-                        } else if fd.ports[ai].dimensions.is_empty() {
-                            self.port_effective_width(&fd.ports, ai, fn_scope.as_deref())
-                        } else {
-                            0
-                        };
-                        match self.compile_expr(a, ctx) {
+                        let ctx = self.free_actual_width(&fd.ports[ai]);
+                        match self.compile_actual(a, ctx) {
                             Some(r) => {
                                 if port_is_str && !self.expr_has_string_type_static(a) {
                                     let tr = self.alloc_reg();
@@ -4307,8 +4318,11 @@ impl<'a> BytecodeCompiler<'a> {
                     let call_next = self.next_reg;
                     let mut ok = true;
                     let mut arg_values: Vec<RegId> = Vec::with_capacity(args.len());
-                    for a in args {
-                        match self.compile_expr(a, 0) {
+                    let callee_widths = self
+                        .callee_actual_widths(h.path[0].name.name.as_str(), member.name.as_str());
+                    for (ai, a) in args.iter().enumerate() {
+                        let ctx = self.actual_ctx_in(callee_widths.as_ref(), ai, a);
+                        match ctx.and_then(|ctx| self.compile_actual(a, ctx)) {
                             Some(r) => arg_values.push(r),
                             None => {
                                 ok = false;

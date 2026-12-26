@@ -544,6 +544,11 @@ impl Simulator {
             let ragged = self.coll_shape_at(&scoped).is_some_and(|(shape, depth)| {
                 matches!(shape.dims.get(depth + 1), Some(Dim::Dyn | Dim::Queue))
             });
+            // §8.25: this object's width of an element, as `push_back` has it.
+            let ew = match self.integral_queue_elem(&scoped) {
+                Some((width, ..)) => width,
+                None => ew,
+            };
             let elem_dt = self.class_member_coll_type(&scoped).cloned();
             let struct_elem = elem_dt.as_ref().filter(|dt| {
                 matches!(
@@ -897,10 +902,11 @@ impl Simulator {
                 return;
             }
         }
+        let cell = self.param_sized_cell_width(target, dt);
         let value = if self_dterm {
-            self.eval_default_leaf_value(dt, e, None)
+            self.eval_default_leaf_value(dt, e, cell)
         } else {
-            self.eval_pattern_leaf_value(dt, e, None)
+            self.eval_pattern_leaf_value(dt, e, cell)
         };
         self.pattern_nba_leaves = capture;
         if self.pattern_nba_leaves.is_none()
@@ -909,6 +915,35 @@ impl Simulator {
             self.set_signal_value_by_name(target, value);
         } else {
             self.write_pattern_leaf(target, value);
+        }
+    }
+
+    /// §8.25: the width of the array element `target` when a class parameter
+    /// sizes its type `dt`. 0 in an open object, which doesn't know the
+    /// parameter: the value then keeps its bits. None when `dt` gives it.
+    fn param_sized_cell_width(&mut self, target: &str, dt: &DataType) -> Option<u32> {
+        if let Some((_, member)) = target.rsplit_once("::") {
+            let index = member.len() - member.find('[')?;
+            let key = &target[..target.len() - index];
+            if self.static_elem_is_open(key) {
+                return Some(0);
+            }
+            if let Some(width) = self.scoped_static_elem_width(key) {
+                return Some(width);
+            }
+            let is_struct = matches!(self.resolve_dt_ref(dt), DataType::Struct(_));
+            let width = self.widths.get(target).copied().filter(|&w| w > 0);
+            return width.filter(|_| is_struct);
+        }
+        if target.starts_with('@') {
+            let class = self.runs_open().then(|| self.writing_class()).flatten()?;
+            return self.elem_is_unsized(class, dt).then_some(0);
+        }
+        match self.resolve_dt_ref(dt) {
+            DataType::TypeReference { dimensions, .. } if !dimensions.is_empty() => {
+                self.object_cell_layout_width(target)
+            }
+            _ => None,
         }
     }
 
@@ -4896,6 +4931,17 @@ impl Simulator {
         }
     }
 
+    /// §11.6.1, §13.5: whether the width of its formal matters to the actual
+    /// `e`: an operator takes it, unless its result is one bit whatever the
+    /// context (`a < b`, `a && b`).
+    pub(crate) fn actual_takes_context(e: &Expression) -> bool {
+        match &e.kind {
+            ExprKind::Paren(x) => Self::actual_takes_context(x),
+            ExprKind::Binary { op, .. } => !Self::binary_yields_one_bit(*op),
+            _ => Self::rhs_takes_context(e),
+        }
+    }
+
     /// §5.7.1, §6.12.1: an unbased unsized literal stored into a real target
     /// converts at its self-determined one bit (`r <= '1` stores 1.0); the
     /// target's 64-bit storage width would otherwise widen it to 2**64-1
@@ -6826,6 +6872,9 @@ impl Simulator {
             {
                 return None;
             }
+            if self.cell_is_open(coll, member) && vector_fragment_width(&b).is_some() {
+                return None;
+            }
             let w = self.concrete_type_width(&b)?;
             return Some((
                 w,
@@ -7515,22 +7564,47 @@ impl Simulator {
             return None;
         }
         let (owner, dt) = self.class_typedef_target_chain(class, name)?;
+        let scoped = Self::property_type_names_specialization(Some(dt));
         let packed = match dt {
             DataType::IntegerVector { dimensions, .. } => !dimensions.is_empty(),
             DataType::Struct(su) => su.packed,
             DataType::Enum(_) => true,
-            _ => false,
+            _ => scoped,
         };
         if !packed || Self::typedef_dims_via_tables(&self.module, class, name).is_some() {
             return None;
         }
         let (owner, dt) = (owner.to_string(), dt.clone());
+        if scoped {
+            return self.scoped_decl_type(&owner, &dt);
+        }
         let top = self.class_param_overlay(&owner);
         let env = super::elaborate::ParamEnv::Overlay {
             base: &self.module.parameters,
             top: &top,
         };
         Some(Self::fold_packed_dims_with_params(&dt, &env))
+    }
+
+    /// §8.23, §8.25: `C#(W)::t`, a type declared in `class`, written out for the
+    /// specialization in force; `W` may be a parameter of an enclosing class.
+    /// None when it isn't a packed type.
+    pub(super) fn scoped_decl_type(&mut self, class: &str, dt: &DataType) -> Option<DataType> {
+        if !Self::property_type_names_specialization(Some(dt)) {
+            return None;
+        }
+        let top = self.class_param_overlay(class);
+        let env = super::elaborate::ParamEnv::Overlay {
+            base: &self.module.parameters,
+            top: &top,
+        };
+        super::elaborate::specialized_decl_type_in(dt, &self.module, &env)
+            .filter(Self::is_packed_scoped_type)
+    }
+
+    /// §6.19, §7.2.1: whether `C#(W)::t`, written out as `dt`, is a packed type.
+    pub(super) fn is_packed_scoped_type(dt: &DataType) -> bool {
+        matches!(dt, DataType::Enum(_)) || super::elaborate::packed_specialized_type(dt)
     }
 
     pub(super) fn try_eval_specialized_named_cast(

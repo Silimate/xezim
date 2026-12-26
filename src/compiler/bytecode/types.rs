@@ -115,7 +115,13 @@ impl<'a> BytecodeCompiler<'a> {
                 D::TypeReference {
                     name, type_args, ..
                 } => {
-                    if !type_args.is_empty() || name.has_specialized_scope() {
+                    if name.has_specialized_scope() {
+                        // `C#(W)::t`, with an argument the compiler cannot fold.
+                        let mut args = name.scopes.iter().flat_map(|scope| &scope.type_args);
+                        return self.method_mode
+                            && args.any(|arg| self.eval_const_expr(arg).is_none());
+                    }
+                    if !type_args.is_empty() {
                         return false;
                     }
                     let Some((key, next)) = self.typedef_type_entry(name, owner) else {
@@ -337,69 +343,33 @@ impl<'a> BytecodeCompiler<'a> {
         value
     }
 
+    /// §13.5, §11.6.1: the width at which the actual of `port` is evaluated,
+    /// a formal of a function that the compiled code calls through the
+    /// interpreter; 0 for a self-determined one. The interpreter's binder
+    /// asks the same functions; the register reaches it as a value, too late
+    /// to widen the operands.
+    pub(super) fn free_actual_width(&self, port: &crate::ast::decl::FunctionPort) -> u32 {
+        self.module
+            .and_then(|m| crate::compiler::simulator::Simulator::free_formal_width(m, port))
+            .unwrap_or(0)
+    }
+
+    /// `free_actual_width` of a formal of an import (§35.5).
+    pub(super) fn import_actual_width(&self, port: &crate::ast::decl::FunctionPort) -> u32 {
+        self.module
+            .and_then(|m| crate::compiler::simulator::Simulator::dpi_formal_ctx_width(m, port))
+            .unwrap_or(0)
+    }
+
+    /// §8.25: whether `dt` is named through a class specialization
+    /// (`box#(8)::vec_t`), whose type `decl_width_in` doesn't resolve.
+    pub(super) fn names_specialized_type(dt: &crate::ast::types::DataType) -> bool {
+        matches!(dt, crate::ast::types::DataType::TypeReference { name, .. }
+            if name.has_specialized_scope())
+    }
+
     /// Declared width of a block-local variable's data type, resolved against
     /// the module's parameters/typedefs (0 when unknown, meaning "leave as-is").
-    /// §13.5.2: a formal that omits its type inherits the PREVIOUS formal's.
-    /// The parser leaves such a port's data_type Implicit, and sizing it
-    /// directly gives 1 bit — `input logic [7:0] a0, a1` bound a1 one bit
-    /// wide and truncated every argument passed through it.
-    pub(super) fn port_effective_type(
-        ports: &[crate::ast::decl::FunctionPort],
-        i: usize,
-    ) -> &crate::ast::types::DataType {
-        for k in (0..=i).rev() {
-            let dt = &ports[k].data_type;
-            if !matches!(dt, crate::ast::types::DataType::Implicit { dimensions, .. } if dimensions.is_empty())
-            {
-                return dt;
-            }
-        }
-        &ports[i].data_type
-    }
-
-    /// The context width of the actual of formal `i` of a call the compiled
-    /// code delegates to the interpreter (an import, an impure function):
-    /// the formal's width where the interpreter binds at it
-    /// (`Simulator::actual_ctx_fixed`; for an import also a typedef of a
-    /// fixed-width integral type, `Simulator::dpi_typedef_ctx_type`), else 0
-    /// (self-determined).
-    pub(super) fn actual_ctx_width_of(
-        &self,
-        ports: &[crate::ast::decl::FunctionPort],
-        i: usize,
-        callee: &str,
-        import: bool,
-    ) -> u32 {
-        use crate::compiler::simulator::Simulator;
-        let Some(p) = ports.get(i) else {
-            return 0;
-        };
-        if Simulator::actual_ctx_fixed(p) {
-            return self.port_effective_width(ports, i, Some(callee));
-        }
-        match self.typedef_types {
-            Some(tt) if import => Simulator::dpi_typedef_ctx_type(p, tt)
-                .map_or(0, |dt| self.decl_width_in(&dt, Some(callee))),
-            _ => 0,
-        }
-    }
-
-    pub(super) fn port_effective_width(
-        &self,
-        ports: &[crate::ast::decl::FunctionPort],
-        i: usize,
-        scope: Option<&str>,
-    ) -> u32 {
-        for k in (0..=i).rev() {
-            let dt = &ports[k].data_type;
-            if !matches!(dt, crate::ast::types::DataType::Implicit { dimensions, .. } if dimensions.is_empty())
-            {
-                return self.decl_width_in(dt, scope);
-            }
-        }
-        self.decl_width_in(&ports[i].data_type, scope)
-    }
-
     pub(super) fn decl_width(&self, dt: &crate::ast::types::DataType) -> u32 {
         self.decl_width_in(dt, None)
     }

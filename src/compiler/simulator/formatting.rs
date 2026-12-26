@@ -810,7 +810,14 @@ impl Simulator {
             let Some(c) = self.module.classes.get(cn) else {
                 break;
             };
-            if c.param_order.iter().any(|p| !c.type_param_names.contains(p)) {
+            // §20.6.2: the width of a parameterized type is such a value too.
+            if c.param_order
+                .iter()
+                .any(|p| !c.type_param_names.contains(p))
+                || c.param_defaults
+                    .first()
+                    .is_some_and(|(n, _)| super::type_width_consts::is_type_width_const(n))
+            {
                 return true;
             }
             cur = c.extends.as_deref();
@@ -1158,17 +1165,19 @@ impl Simulator {
                     return Some(w);
                 }
                 if let Some(h) = handle {
-                    if let Some(instance) = self.heap.get(h).and_then(Option::as_deref)
-                        && let Some(width) = self.instance_scoped_property_width(cd, prop, instance)
-                    {
-                        return Some(width);
+                    if let Some(instance) = self.heap.get(h).and_then(Option::as_deref) {
+                        if let Some(width) = self.instance_scoped_property_width(cd, prop, instance)
+                        {
+                            return Some(width);
+                        }
                     }
                     // §8.25/§7.2: a packed struct or enum whose members name
                     // a type parameter is sized by this object's bindings.
                     if Self::agg_names_type_param(cd, prop)
                         && let Some(dt) = cd.property_types.get(prop)
-                        && let Some(b) =
-                            self.bind_type_params_in(dt, &|n| self.obj_type_param(h, cn, n))
+                        && let Some(b) = self.bind_type_params_in(dt, &|n| {
+                            Some(self.type_at(h, self.obj_type_param(h, cn, n)?))
+                        })
                     {
                         let params = self.instance_param_scope(h);
                         let w = resolve_type_width(&b, Some(&params), Some(&self.module.typedefs));

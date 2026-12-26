@@ -10,12 +10,17 @@ impl Simulator {
         run: impl FnOnce(&mut Self) -> R,
     ) -> R {
         let spec = self.heap.get(handle).and_then(|o| o.as_ref()).map(|o| {
-            o.spec().cloned().unwrap_or_else(|| {
-                (
-                    o.class_name.to_string(),
-                    self.canonicalize_spec_sig(&o.class_name, ""),
-                )
-            })
+            // §8.25: an object built by another one's initializer has its
+            // parameters bound but often no `spec`.
+            o.spec()
+                .cloned()
+                .or_else(|| self.bound_instance_spec(o))
+                .unwrap_or_else(|| {
+                    (
+                        o.class_name.to_string(),
+                        self.canonicalize_spec_sig(&o.class_name, ""),
+                    )
+                })
         });
         let signature = spec
             .and_then(|(base, sig)| self.ancestor_spec(&base, &sig, class))
@@ -237,6 +242,10 @@ impl Simulator {
                         .get(&pname)
                         .and_then(|s| s.type_name.as_deref().cloned())
                 });
+                let declared = cdef.properties.get(&pname);
+                let declared = declared.and_then(|s| s.type_name.as_deref().cloned());
+                let target = Self::flat_name_ident(pname.clone(), crate::ast::Span::dummy());
+                let is_open = declared.is_some_and(|tn| self.target_is_open(&target, &tn));
                 if let Some(tn) = prop_tn {
                     // §8.25: a bound type can itself name a specialization.
                     // Construct that type, rather than dispatching a bare new
@@ -247,6 +256,7 @@ impl Simulator {
                         let sig = self.canonicalize_spec_sig(&base, &sig);
                         self.ensure_spec_statics(&base, &sig);
                         let saved = self.current_spec.replace((base, sig));
+                        self.new_is_open = is_open;
                         let value = self.instantiate_class(&cd2, ctor_args);
                         self.current_spec = saved;
                         if let Some(Some(inst)) = self.heap.get_mut(handle) {
@@ -265,6 +275,7 @@ impl Simulator {
                             self.ensure_spec_statics(&base, &sig);
                             let saved_spec = self.current_spec.clone();
                             self.current_spec = Some((base, sig));
+                            self.new_is_open = is_open;
                             let v = self.instantiate_class(&cd2, ctor_args);
                             self.current_spec = saved_spec;
                             if let Some(Some(inst)) = self.heap.get_mut(handle) {
@@ -285,7 +296,11 @@ impl Simulator {
                         if let Some(cd2) = self.module.classes.get(&concrete_tn).cloned() {
                             // Resolve any type-parameter bindings the
                             // ctor args may need from the active spec.
-                            let ta = self.this_property_type_args(&pname);
+                            let mut ta = self.this_property_type_args(&pname);
+                            if let Some(ta) = &mut ta {
+                                self.put_typedef_vectors(ta);
+                            }
+                            self.new_is_open = is_open;
                             let v = self.instantiate_class_with_type_args(
                                 &cd2,
                                 ctor_args,

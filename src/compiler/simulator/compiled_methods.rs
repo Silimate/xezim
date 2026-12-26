@@ -219,7 +219,11 @@ impl Simulator {
         if !dimensions.is_empty() {
             return None;
         }
-        let tp = &name.name.name;
+        self.type_param_class(handle, cname, &name.name.name)
+    }
+
+    /// The class bound to the type parameter `tp` of `cname` or an ancestor.
+    fn type_param_class(&self, handle: usize, cname: &str, tp: &str) -> Option<String> {
         let mut cur = Some(cname.to_string());
         let mut seen = HashSet::default();
         while let Some(cn) = cur {
@@ -559,6 +563,29 @@ impl Simulator {
             .classes
             .contains_key(class)
             .then_some(TypeParamKind::Class)
+    }
+
+    /// §8.10, §8.25: the type that a static call through the specialization
+    /// `spec` binds to the type parameter `name` of `class`, the class named or
+    /// a base of it.
+    fn static_type_param(
+        &self,
+        spec: &(String, String),
+        class: &str,
+        name: &str,
+    ) -> Option<String> {
+        let (base, sig) = spec;
+        let spec = if base == class || self.spec_entry_cow(base, sig) == class {
+            spec.clone()
+        } else {
+            let sig = self.ancestor_spec(base, sig, class)?;
+            (class.to_string(), self.canonicalize_spec_sig(class, &sig))
+        };
+        let bound = self.resolve_type_param_with(name, &Some(spec))?;
+        Some(match self.call_is_open(0) {
+            true => Self::open_binding(bound),
+            false => bound,
+        })
     }
 
     /// §8.25 / §7.2: does `dt` name a TYPE parameter of `cname` that the
@@ -1582,7 +1609,7 @@ impl Simulator {
     /// `function bit wide9(logic [8:0] v)`, the call site `wide9(a + b)`
     /// must evaluate `a + b` at 9 bits (300), not at its 8-bit self width
     /// (44).  The inline path already binds actuals with
-    /// `port_effective_width`; the `CallMethod` / `CallScopedMethod`
+    /// `decl_width_in`; the `CallMethod` / `CallScopedMethod`
     /// lowerings have no class table in scope and compiled every actual
     /// against `ctx_width = 0`, so the widths have to be resolved here.
     ///
@@ -1592,18 +1619,24 @@ impl Simulator {
     /// First definition in the lexical chain wins: §8.20 binds a non-virtual
     /// bare call to the first defining class, and a virtual override may only
     /// redeclare the same prototype.
-    pub(super) fn class_method_formal_widths(&self, cname: &str) -> HashMap<String, Vec<u32>> {
-        let mut out = self.chain_method_formal_widths(cname);
+    /// The widths are those of the specialization of `handle` (the running
+    /// one when it is 0), the one the calling method is compiled for (§8.25).
+    pub(super) fn class_method_formal_widths(
+        &mut self,
+        handle: usize,
+        cname: &str,
+    ) -> HashMap<String, Vec<u32>> {
+        let mut out = self.chain_method_formal_widths(handle, cname);
         // `super.m` calls the PARENT's `m`, so its widths come from the
         // parent's chain, kept under `super.<m>` apart from an `m` this class
         // hides (§13.5.1).
-        if let Some(parent) = self
+        let parent = self
             .module
             .classes
             .get(cname)
-            .and_then(|cd| cd.extends.as_deref())
-        {
-            for (m, w) in self.chain_method_formal_widths(parent) {
+            .and_then(|cd| cd.extends.clone());
+        if let Some(parent) = parent {
+            for (m, w) in self.chain_method_formal_widths(handle, &parent) {
                 out.insert(format!("super.{m}"), w);
             }
         }
@@ -1611,42 +1644,108 @@ impl Simulator {
     }
 
     /// `class_method_formal_widths` of the class chain from `cname` up.
-    fn chain_method_formal_widths(&self, cname: &str) -> HashMap<String, Vec<u32>> {
-        use crate::ast::decl::ClassMethodKind as Kind;
-        use crate::ast::types::PortDirection;
+    fn chain_method_formal_widths(
+        &mut self,
+        handle: usize,
+        cname: &str,
+    ) -> HashMap<String, Vec<u32>> {
         let mut out: HashMap<String, Vec<u32>> = HashMap::default();
         let mut seen: HashSet<String> = HashSet::default();
-        let mut cur = cname.to_string();
-        while let Some(cd) = self.module.classes.get(&cur) {
-            if !seen.insert(cur.clone()) {
+        let mut cur = Some(cname.to_string());
+        while let Some(class) = cur {
+            let Some(cd) = self.module.classes.get(&class).cloned() else {
+                break;
+            };
+            if !seen.insert(class.clone()) {
                 break;
             }
             for (mname, md) in cd.methods.iter() {
                 if out.contains_key(mname.as_str()) {
                     continue;
                 }
-                let ports = match &md.kind {
-                    Kind::Function(f) | Kind::Extern(f) | Kind::PureVirtual(f) => &f.ports,
-                    Kind::Task(t) => &t.ports,
-                };
-                let widths = ports
+                // The binder has the answers for a method it has called.
+                let called = self.called_class_method(&class, mname);
+                let widths = Self::method_ports(md)
                     .iter()
-                    .map(|p| {
-                        if p.direction == PortDirection::Input && p.dimensions.is_empty() {
-                            self.scalar_formal_integral(&p.data_type)
-                                .map(|(w, _)| w)
-                                .unwrap_or(0)
-                        } else {
-                            0
-                        }
+                    .enumerate()
+                    .map(|(i, p)| {
+                        let called = called.as_ref().map(|m| (m, i));
+                        self.method_actual_width(handle, &class, p, called)
                     })
                     .collect();
                 out.insert(mname.clone(), widths);
             }
-            match &cd.extends {
-                Some(b) => cur = b.clone(),
-                None => break,
+            cur = cd.extends.clone();
+        }
+        out
+    }
+
+    /// The formals of a method of any kind.
+    fn method_ports(md: &crate::ast::decl::ClassMethod) -> &[crate::ast::decl::FunctionPort] {
+        use crate::ast::decl::ClassMethodKind as Kind;
+        match &md.kind {
+            Kind::Function(f) | Kind::Extern(f) | Kind::PureVirtual(f) => &f.ports,
+            Kind::Task(t) => &t.ports,
+        }
+    }
+
+    /// §11.6.1, §13.5: the width that the formal `port` of a method of `cname`
+    /// called on `handle` gives its actual, 0 for a self-determined one.
+    /// `called`: the method as `called_class_method` has it, and the formal's
+    /// position.
+    fn method_actual_width(
+        &mut self,
+        handle: usize,
+        cname: &str,
+        port: &crate::ast::decl::FunctionPort,
+        called: Option<(&std::sync::Arc<crate::ast::decl::ClassMethod>, usize)>,
+    ) -> u32 {
+        use crate::ast::types::PortDirection;
+        let dt = &port.data_type;
+        if port.direction != PortDirection::Input || !port.dimensions.is_empty() {
+            return 0;
+        }
+        let width = if matches!(dt, DataType::TypeReference { .. }) {
+            let named = match called {
+                Some((method, i)) => self.method_named_formal(method, i, handle, cname, dt),
+                None => self.named_formal(handle, cname, dt),
+            };
+            named.actual_width
+        } else if Self::actual_ctx_fixed(port) {
+            self.actual_context_width(port)
+        } else if Self::port_is_plain_scalar(port) {
+            self.method_formal_param_width(handle, cname, dt)
+                .or_else(|| self.design_sized_formal_width(cname, dt))
+        } else {
+            None
+        };
+        width.unwrap_or(0)
+    }
+
+    /// `MethodAdmission::actual_widths` of the methods that `class` declares.
+    fn declared_actual_widths(&mut self, class: &str) -> HashMap<String, Vec<u32>> {
+        let Some(cd) = self.module.classes.get(class).cloned() else {
+            return HashMap::default();
+        };
+        let mut out = HashMap::default();
+        for (mname, md) in cd.methods.iter() {
+            let ports = Self::method_ports(md);
+            if ports.is_empty() {
+                continue;
             }
+            let widths = ports
+                .iter()
+                .map(|p| {
+                    let open = p.dimensions.is_empty()
+                        && self.class_type_is_param_sized(class, &p.data_type, 0);
+                    if open {
+                        super::bytecode::OPEN_WIDTH
+                    } else {
+                        self.method_actual_width(0, class, p, None)
+                    }
+                })
+                .collect();
+            out.insert(mname.clone(), widths);
         }
         out
     }
@@ -1797,8 +1896,13 @@ impl Simulator {
     /// bytecode compiler as a plan fact — its width inference has no
     /// other table for a member element select, and sized one at 1 bit
     /// when every table missed (a `(base[i] < base[j])` condition in a
-    /// compiled method then compared the elements' LSBs).
-    pub(super) fn class_coll_elem_widths(&self, cname: &str) -> HashMap<String, u32> {
+    /// compiled method then compared the elements' LSBs). An element sized
+    /// by a class parameter has its width in the object `handle` (§8.25).
+    pub(super) fn class_coll_elem_widths(
+        &self,
+        handle: usize,
+        cname: &str,
+    ) -> HashMap<String, u32> {
         let mut out = HashMap::default();
         if cname.starts_with("__free_fn__") {
             return out;
@@ -1818,12 +1922,37 @@ impl Simulator {
             // String collections have no integral element width (their
             // reads lower outside the element path entirely).
             let strings = self.class_string_coll_member_names(&cur);
+            let has_params = self.class_is_parameterized(&cur);
+            let width = |p: &str, w: u32| {
+                if !has_params {
+                    return w;
+                }
+                // §7.4.1: an element of `T [1:0] a [3]` is two `T` wide.
+                if let Some(DataType::TypeReference { dimensions, .. }) =
+                    self.class_prop_decl_type(cd, p)
+                    && !dimensions.is_empty()
+                    && let Some(layout) = self.class_elem_layout(&cur, Some(handle), None, p)
+                {
+                    return layout.width;
+                }
+                if let Some(s) = self.spec_member_elem_width(cd, handle, p) {
+                    return if s > 0 { s } else { w };
+                }
+                // A `T` bound to a real type: its values have 64 bits.
+                let is_real = cd.properties.get(p).is_some_and(|s| s.type_name.is_some())
+                    && self
+                        .class_prop_type_name(handle, p)
+                        .is_some_and(|t| matches!(&*t, "real" | "realtime" | "shortreal"));
+                if is_real { 64 } else { w }
+            };
             for (p, &(_, _, w)) in cd.array_properties.iter() {
+                let w = width(p, w);
                 if w > 0 && !declared.contains(p) && !strings.contains(p) {
                     out.insert(p.clone(), w);
                 }
             }
             for (p, &(w, _)) in cd.queue_properties.iter() {
+                let w = width(p, w);
                 if w > 0 && !declared.contains(p) && !strings.contains(p) {
                     out.insert(p.clone(), w);
                 }
@@ -1831,7 +1960,10 @@ impl Simulator {
             for p in cd.assoc_properties.keys() {
                 if !declared.contains(p)
                     && !strings.contains(p)
-                    && let Some(Some(w)) = self.class_prop_width_fixed(&cur, p)
+                    && let w = width(
+                        p,
+                        self.class_prop_width_fixed(&cur, p).flatten().unwrap_or(0),
+                    )
                     && w > 0
                 {
                     out.insert(p.clone(), w);
@@ -1907,11 +2039,17 @@ impl Simulator {
         context.hash(&mut h);
         // §8.25: identical formal widths can still have different local T types.
         if let Some(inst) = self.heap.get(handle).and_then(|inst| inst.as_ref()) {
-            inst.spec().hash(&mut h);
+            (inst.spec(), inst.is_open()).hash(&mut h);
             let mut bindings: Vec<_> = inst.type_bindings().iter().collect();
             bindings.sort_unstable_by(|a, b| a.0.cmp(b.0));
             bindings.hash(&mut h);
+            // §8.13: a class without parameters inherits from a specialization.
+            if self.class_chain_is_parameterized(&inst.class_name) {
+                inst.class_name.as_str().hash(&mut h);
+            }
         }
+        // A static call has no object that says so.
+        self.call_is_open(handle).hash(&mut h);
         self.current_spec.hash(&mut h);
         cname.hash(&mut h);
         method_name.hash(&mut h);
@@ -1980,7 +2118,7 @@ impl Simulator {
         }
         // A task already known never to compile (it can suspend, or its body
         // does not lower) returns before any frame bookkeeping.
-        let spec_id = self.instance_spec_id(handle);
+        let spec_id = self.method_spec_id(handle, mclass);
         let ids = &self.compiled_class_method_ids;
         if let (Some(&cid), Some(&mid)) = (ids.get(mclass), ids.get(mname))
             && self.compiled_method_skip.contains(&(cid, mid, spec_id))
@@ -2251,7 +2389,7 @@ impl Simulator {
         // per-spec plan/skip/fast key so `Cache#(string)::getv` is never
         // confused with `Cache#(int)::getv`. Non-parameterized methods always
         // yield 0 (untouched behavior).
-        let spec_id = self.instance_spec_id(handle);
+        let spec_id = self.method_spec_id(handle, cname);
         // Fast decision cache: a (class, method) already decided it can never
         // run as bytecode is looked up BEFORE re-running the whole gate +
         // type-resolution (and, with adaptive tiering, before the tier
@@ -2523,7 +2661,8 @@ impl Simulator {
                 // Collection return: the VALUE leaves via the side channel;
                 // the result register is never consumed by the caller.
                 (0u32, false)
-            } else if let Some(pair) = self.scalar_integral_in(
+            } else if let Some(pair) = Self::scalar_integral_in(
+                &self.module,
                 &_f.return_type,
                 self.method_typedef_types(),
                 self.method_typedef_widths(),
@@ -2543,6 +2682,7 @@ impl Simulator {
             // we treat `.member` on it as heap access; any doubt keeps the whole
             // method on the AST path (safe).
             let mut formals: Vec<(String, u32)> = Vec::with_capacity(ports.len());
+            let mut type_param_signs = vec![None; ports.len()];
             let mut class_formals: HashSet<String> = Default::default();
             let mut string_formals: HashSet<String> = Default::default();
             for port in ports {
@@ -2649,11 +2789,32 @@ impl Simulator {
                     // §13.5.1 / §8.25: mirror the interpreter's declared
                     // formal width, resolving class parameters in this
                     // specialization rather than through module defaults.
-                    let keep_source = !matches!(port.data_type, DT::TypeReference { .. })
-                        && !matches!(port.data_type, DT::IntegerAtom { .. })
-                        && !Self::packed_dims_are_constant(&port.data_type);
-                    let param_w =
+                    let is_open =
+                        self.names_type_param(&port.data_type) && self.call_is_open(handle);
+                    let keep_source = is_open
+                        || !matches!(port.data_type, DT::TypeReference { .. })
+                            && !matches!(port.data_type, DT::IntegerAtom { .. })
+                            && !Self::packed_dims_are_constant(&port.data_type);
+                    let mut param_w =
                         self.method_formal_param_width(handle, cname, &port.data_type);
+                    if param_w.is_none()
+                        && let Some((w, signed, _)) =
+                            self.type_param_formal_shape(handle, cname, &port.data_type)
+                    {
+                        type_param_signs[formals.len()] = Some(signed);
+                        param_w = Some(w);
+                    }
+                    if param_w.is_none() && !is_open {
+                        // The binder narrows the actual to this width; `pw`
+                        // is the default specialization's for a type such as
+                        // `box#(8)::vec_t`.
+                        param_w = if cname.starts_with("__free_fn__") {
+                            Self::free_formal_width(&self.module, port)
+                        } else {
+                            self.specialized_decl_width(Some(cname), &port.data_type)
+                                .or_else(|| self.design_sized_formal_width(cname, &port.data_type))
+                        };
+                    }
                     if let Some(w) = param_w {
                         w
                     } else if keep_source {
@@ -2708,12 +2869,13 @@ impl Simulator {
                     self.without_hidden_colls(self.class_coll_elem_member_names(handle, cname)),
                 ),
                 coll_elem_packed_dims: std::rc::Rc::new(self.class_coll_elem_packed_dims(cname)),
-                coll_elem_widths: std::rc::Rc::new(self.class_coll_elem_widths(cname)),
+                coll_elem_widths: std::rc::Rc::new(self.class_coll_elem_widths(handle, cname)),
                 writeback_formals: std::rc::Rc::new(writeback_formals),
                 static_result_width,
                 result_signed,
                 param_able_result,
                 formals,
+                type_param_signs,
             });
             self.compiled_method_plans
                 .insert((cid, mid, spec_id), pre.clone());
@@ -2746,7 +2908,7 @@ impl Simulator {
             // typedef of 32 bits, which cut every wider value.
             type_param_width.unwrap_or(0)
         } else if pre.param_able_result
-            && let Some(w) = self.method_formal_param_width(handle, cname, &pre.return_type)
+            && let Some(w) = self.method_type_param_width(handle, cname, &pre.return_type)
         {
             // §8.25: packed bounds and class typedefs use this specialization,
             // including a static call whose receiver handle is zero.
@@ -2950,7 +3112,7 @@ impl Simulator {
                 // LRM 11.6/11.8.2: declared input widths of every callee
                 // visible from this class, so the CallMethod lowerings can
                 // give each ACTUAL its formal's context width.
-                let method_formal_widths = self.class_method_formal_widths(cname);
+                let method_formal_widths = self.class_method_formal_widths(handle, cname);
                 // Step 9f: parent-chain method names for `super.m` admission.
                 let super_method_set = self.super_method_name_set(cname);
                 // Step 9f: baked dispatch inputs — the defining class's
@@ -3341,9 +3503,8 @@ impl Simulator {
                 // class-perf P2: unanimous string-returning method names
                 // (string concat operand typing).
                 let string_method_names = self.class_unanimous_string_methods();
-                // Step 9g: DECLARED class types of bare lvalues — locals
-                // (from the method body's own VarDecls), static members,
-                // and instance members of the enclosing chain — filtered
+                // Step 9g: DECLARED class types of static and instance
+                // members of the enclosing chain, filtered
                 // to NON-parameterized classes (the ctor's specialization
                 // is runtime state). Drives `lhs = new(...)` lowering.
                 let mut new_type_map: HashMap<String, String> = HashMap::default();
@@ -3375,46 +3536,18 @@ impl Simulator {
                         }
                     }
                 }
-                // Step 9g locals: VarDecls at ANY nesting depth (a
-                // `ctxt = new;` inside `else begin…end` — uvm_objection::
-                // m_drop — has the same declared class as a top-level one).
-                for (n, t) in self.class_typed_local_types(body) {
-                    if !self.class_is_parameterized(&t) {
-                        new_type_map.entry(n).or_insert(t);
-                    }
-                }
-                // Locals declared with a TYPE PARAMETER of the defining
-                // class (`T obj; obj = new(name);` — uvm_object_registry::
-                // create_object): §8.25 makes T the class this
-                // specialization binds, and the block cache key carries the
-                // specialization, so the binding is fixed for this body.
-                // Admitted only when the bound class is itself not
-                // parameterized (ConstructObject names a class, not a
-                // specialization).
+                // §8.25: the class that this specialization binds to each type
+                // parameter `T`, under the key `#T`, for `T obj; obj = new(name);`
+                // (uvm_object_registry::create_object). The block cache key has
+                // the specialization, so the binding is fixed for this body.
+                // Same restriction: ConstructObject names a class, not a
+                // specialization.
                 if let Some(cd) = self.module.classes.get(cname) {
-                    let mut tp_locals = HashMap::default();
-                    for st in body {
-                        Self::walk_type_param_locals(st, cd, &mut tp_locals);
-                    }
-                    for (n, tp) in tp_locals {
-                        let dt = crate::ast::types::DataType::TypeReference {
-                            name: Box::new(crate::ast::types::TypeName {
-                                scopes: Vec::new(),
-                                name: crate::ast::Identifier {
-                                    name: tp,
-                                    span: crate::ast::Span::dummy(),
-                                },
-                                span: crate::ast::Span::dummy(),
-                                bound: Default::default(),
-                            }),
-                            dimensions: Vec::new(),
-                            type_args: Vec::new(),
-                            span: crate::ast::Span::dummy(),
-                        };
-                        if let Some(t) = self.resolve_type_param_class_for(handle, cname, &dt)
+                    for tp in &cd.type_param_names {
+                        if let Some(t) = self.type_param_class(handle, cname, tp)
                             && !self.class_is_parameterized(&t)
                         {
-                            new_type_map.entry(n).or_insert(t);
+                            new_type_map.insert(format!("#{tp}"), t);
                         }
                     }
                 }
@@ -3878,6 +4011,11 @@ impl Simulator {
                             }
                         }
                     }
+                    let classes: Vec<String> = self.module.classes.keys().cloned().collect();
+                    for class in classes {
+                        let widths = self.declared_actual_widths(&class);
+                        facts.actual_widths.insert(class, widths);
+                    }
                     let facts = std::rc::Rc::new(facts);
                     self.compiled_method_admission = Some(facts.clone());
                     facts
@@ -3889,6 +4027,13 @@ impl Simulator {
                     let mut local_typedef_types = HashMap::default();
                     let mut unresolved_type_names = HashSet::default();
                     let mut method_enum_constants = HashMap::default();
+                    // §8.10: a static call has no object. The specialization
+                    // that it names, which is in the key of this block, binds
+                    // the type parameters.
+                    let static_spec = self.current_spec.clone().filter(|(base, sig)| {
+                        let entry = self.spec_entry_cow(base, sig);
+                        handle == 0 && (entry == cname || self.class_is_a(&entry, cname))
+                    });
                     let mut cur = Some(cname.to_string());
                     let mut seen = HashSet::default();
                     while let Some(cn) = cur {
@@ -3899,12 +4044,15 @@ impl Simulator {
                             break;
                         };
                         for name in &cd.type_param_names {
-                            let binding = self.obj_type_param(handle, &cn, name).and_then(
-                                |binding| {
-                                    self.bound_type_dt(&binding)
-                                        .or_else(|| self.bound_non_integral_dt(&binding))
-                                },
-                            );
+                            let binding = match &static_spec {
+                                Some(spec) => self.static_type_param(spec, &cn, name),
+                                None => (self.obj_type_param(handle, &cn, name))
+                                    .map(|binding| self.type_at(handle, binding)),
+                            };
+                            let binding = binding.and_then(|binding| {
+                                self.bound_type_dt(&binding)
+                                    .or_else(|| self.bound_non_integral_dt(&binding))
+                            });
                             if let Some(dt) = binding {
                                 // §8.25: compile locals against this receiver's specialization.
                                 local_typedef_types
@@ -4088,6 +4236,7 @@ impl Simulator {
                         &static_members,
                         &const_names,
                         &new_type_map,
+                        &self.new_targets,
                         &scope_static_receivers,
                         &handle_local_types,
                         &string_method_names,
@@ -4444,7 +4593,17 @@ impl Simulator {
             for (i, port) in ports.iter().enumerate() {
                 if pre.writeback_formals.iter().any(|n| n == &port.name.name) {
                     let reg = this_reg as usize + 1usize + i;
-                    if let Some(v) = self.vm_regs.get(reg).cloned() {
+                    if let Some(mut v) = self.vm_regs.get(reg).cloned() {
+                        // §6.11.3: the formal keeps its own sign, which its
+                        // copy to a wider actual extends by.
+                        if let Some(old) = self
+                            .local_stack
+                            .last()
+                            .and_then(|fr| fr.get(&port.name.name))
+                            && old.width == v.width
+                        {
+                            v.is_signed = old.is_signed;
+                        }
                         outs.push((port.name.name.clone(), v));
                     }
                 }
@@ -4694,12 +4853,19 @@ impl Simulator {
             let dt = &port.data_type;
             let c = if self.typeref_names_class(dt) || Self::is_string_data_type(dt) {
                 (0, None)
+            } else if let Some(Some(signed)) = pre.type_param_signs.get(i) {
+                (pre.formals[i].1, Some(*signed))
             } else if matches!(dt, DT::TypeReference { .. }) {
                 if let Some((pw, signed)) = self.scalar_formal_integral(dt) {
                     // `scalar_formal_integral` sizes a class typedef from module
                     // scope; the plan's width is this specialization's.
                     (pre.formal_widths.get(i).copied().unwrap_or(pw), Some(signed))
                 } else if self.type_is_signed_concrete(dt) {
+                    if self.names_type_param(dt) {
+                        // An open object's: only the full call widens it.
+                        never(self);
+                        return None;
+                    }
                     (0, Some(true))
                 } else {
                     (0, None)
@@ -4711,6 +4877,9 @@ impl Simulator {
                     Some(&self.module.typedefs),
                 );
                 (pw.max(1), Some(super::elaborate::is_type_signed(dt)))
+            } else if pre.formals[i].1 > 0 {
+                // §8.25: `[W-1:0]` has this specialization's width.
+                (pre.formals[i].1, Some(super::elaborate::is_type_signed(dt)))
             } else if super::elaborate::is_type_signed(dt) {
                 (0, Some(true))
             } else {
@@ -5011,12 +5180,13 @@ impl Simulator {
         }
         use crate::ast::types::DataType as DT;
         let mut coerce: Vec<(Box<str>, u32, Option<bool>)> = Vec::with_capacity(fd.ports.len());
-        for port in fd.ports.iter() {
+        for (i, port) in fd.ports.iter().enumerate() {
             let dt = &port.data_type;
             let c = if self.typeref_names_class(dt) || Self::is_string_data_type(dt) {
                 (0, None)
             } else if matches!(dt, DT::TypeReference { .. }) {
                 if let Some((pw, signed)) = self.scalar_formal_integral(dt) {
+                    let pw = pre.formal_widths.get(i).copied().unwrap_or(pw);
                     (pw, Some(signed))
                 } else if self.type_is_signed_concrete(dt) {
                     (0, Some(true))
@@ -5030,6 +5200,9 @@ impl Simulator {
                     Some(&self.module.typedefs),
                 );
                 (pw.max(1), Some(super::elaborate::is_type_signed(dt)))
+            } else if let Some(&pw) = pre.formal_widths.get(i).filter(|w| **w > 0) {
+                // `[W-1:0]`, as the plan sized it.
+                (pw, Some(super::elaborate::is_type_signed(dt)))
             } else if super::elaborate::is_type_signed(dt) {
                 (0, Some(true))
             } else {
@@ -5722,8 +5895,9 @@ impl Simulator {
                     (md.class, md.method, cid, mid)
                 };
 
+                let body_spec = self.method_spec_id(handle, def_cls.as_str());
                 // Fast-path accessor check: executes before the tier threshold.
-                if let Some(entry) = self.vm_fast_entry_for(&def_cls, method, &mdef, spec_id) {
+                if let Some(entry) = self.vm_fast_entry_for(&def_cls, method, &mdef, body_spec) {
                     if matches!(
                         (&entry.accessor, n),
                         (FastAccessor::Getter(_), 0) | (FastAccessor::Setter(_), 1)
@@ -5765,11 +5939,13 @@ impl Simulator {
                                 };
                                 let fitted = {
                                     let mut v = src.clone();
-                                    if let Some(w) = entry.coerce.first().map(|c| c.1)
-                                        && w > 0
-                                        && v.width != w
-                                    {
-                                        v = v.resize_for_assign(w);
+                                    if let Some((_, w, signed)) = entry.coerce.first() {
+                                        if *w > 0 && v.width != *w {
+                                            v = v.resize_for_assign(*w);
+                                        }
+                                        if let Some(s) = signed {
+                                            v.is_signed = *s;
+                                        }
                                     }
                                     self.fit_class_prop(handle, field.as_ref(), &v)
                                 };
@@ -5794,14 +5970,14 @@ impl Simulator {
                     let loop_hot = method_boost_enabled()
                         && self
                             .compiled_method_loop_heat
-                            .get(&(cid, mid, spec_id))
+                            .get(&(cid, mid, body_spec))
                             .copied()
                             .unwrap_or(0)
                             >= tier as u64;
                     if !loop_hot {
                         let calls = self
                             .compiled_method_call_counts
-                            .entry((cid, mid, spec_id))
+                            .entry((cid, mid, body_spec))
                             .or_insert(0);
                         if *calls < tier {
                             *calls += 1;
@@ -5809,14 +5985,14 @@ impl Simulator {
                         }
                     }
                 }
-                let entry_opt = self.vm_fast_entry_for(&def_cls, method, &mdef, spec_id);
+                let entry_opt = self.vm_fast_entry_for(&def_cls, method, &mdef, body_spec);
                 if let Some((cid_key, slot)) = vslot_idx
                     && let Some(vs) = self.class_vtables.get_mut(&(cid_key, spec_id, slot))
                 {
                     if let Some(ref e) = entry_opt {
                         vs.fast_entry = Some(e.clone());
                     } else if matches!(
-                        self.compiled_fast_calls.get(&(cid, mid, spec_id)),
+                        self.compiled_fast_calls.get(&(cid, mid, body_spec)),
                         Some(FastCallState::Never)
                     ) {
                         vs.set_fast_never();
@@ -5856,11 +6032,13 @@ impl Simulator {
                 };
                 let fitted = {
                     let mut v = src.clone();
-                    if let Some(w) = entry.coerce.first().map(|c| c.1)
-                        && w > 0
-                        && v.width != w
-                    {
-                        v = v.resize_for_assign(w);
+                    if let Some((_, w, signed)) = entry.coerce.first() {
+                        if *w > 0 && v.width != *w {
+                            v = v.resize_for_assign(*w);
+                        }
+                        if let Some(s) = signed {
+                            v.is_signed = *s;
+                        }
                     }
                     self.fit_class_prop(handle, field.as_ref(), &v)
                 };
@@ -5997,6 +6175,9 @@ impl Simulator {
                     if let Some((w, signed)) = *fit
                         && !v.is_real
                     {
+                        if let Some((_, _, Some(formal_signed))) = entry.coerce.get(i) {
+                            v.is_signed = *formal_signed;
+                        }
                         if v.width != w {
                             v = v.resize_for_assign(w);
                         }
@@ -6085,7 +6266,7 @@ impl Simulator {
         if n > ports.len() {
             return false;
         }
-        let plan = self.method_call_plan(&md.method);
+        let plan = self.method_call_plan(&md.class, &md.method);
         if plan.type_gen != self.type_tables_gen || plan.ports.len() < n {
             return false;
         }
@@ -6143,6 +6324,19 @@ impl Simulator {
         if v.is_real {
             return Expression::new(
                 ExprKind::Number(Box::new(NumberLiteral::Real(v.to_f64()))),
+                crate::ast::Span::dummy(),
+            );
+        }
+        // §5.7.1: `'1` still has to fill the width of the formal.
+        if v.is_fill && v.width == 1 {
+            let digit = match v.get_bit(0) {
+                LogicBit::Zero => '0',
+                LogicBit::One => '1',
+                LogicBit::X => 'x',
+                LogicBit::Z => 'z',
+            };
+            return Expression::new(
+                ExprKind::Number(Box::new(NumberLiteral::UnbasedUnsized(digit))),
                 crate::ast::Span::dummy(),
             );
         }

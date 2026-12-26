@@ -134,29 +134,10 @@ impl Simulator {
         // the args are hidden in the typedef chain — resolve
         // them so the new() populates type_bindings (§8.25).
         // Clear a stale same-named entry when this decl has none.
-        let resolved_ta =
-            if let crate::ast::types::DataType::TypeReference { name: tref, .. } = data_type {
-                self.resolve_typeref_class_with_type_args(tref)
-                    .and_then(|(_, ta)| ta)
-            } else {
-                None
-            };
-        if let Some(ta) = self.scoped_class_type_args(data_type) {
-            class_metadata!(self.var_type_args, insert(name.to_string(), ta));
-        } else if let crate::ast::types::DataType::TypeReference { type_args, .. } = data_type {
-            if !type_args.is_empty() {
-                class_metadata!(
-                    self.var_type_args,
-                    insert(name.to_string(), type_args.clone())
-                );
-            } else if let Some(ta) = resolved_ta {
-                class_metadata!(self.var_type_args, insert(name.to_string(), ta));
-            } else {
-                class_metadata!(self.var_type_args, remove(name));
-            }
-        } else {
-            class_metadata!(self.var_type_args, remove(name));
-        }
+        match self.local_type_args(data_type) {
+            Some(ta) => class_metadata!(self.var_type_args, insert(name.to_string(), ta)),
+            None => class_metadata!(self.var_type_args, remove(name)),
+        };
         // §15.3/§15.4: record a mailbox/semaphore-typed local so
         // a later separate `name = new(bound)` allocates the right
         // container. Clear any stale same-named entry from another
@@ -1011,11 +992,19 @@ impl Simulator {
             }
         }
         let v = self.eval_expr(e);
-        let w = super::elaborate::resolve_type_width(
-            data_type,
-            Some(&self.module.parameters),
-            Some(&self.module.typedefs),
-        );
+        // §8.25: a type of the executing class's parameters (`logic
+        // [W-1:0] i`, `T i`) has its width in this specialization.
+        let class_w = match self.bound_type_param_width(data_type) {
+            Some(w) => Some(w),
+            None => self.class_param_sized_width(data_type),
+        };
+        let w = class_w.unwrap_or_else(|| {
+            super::elaborate::resolve_type_width(
+                data_type,
+                Some(&self.module.parameters),
+                Some(&self.module.typedefs),
+            )
+        });
         self.widths.insert(name.to_string(), w);
         let mut v = v.resize(w);
         // §6.11.2: a 2-state variable takes an x or z bit as 0.

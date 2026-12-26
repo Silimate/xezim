@@ -124,6 +124,20 @@ pub(super) struct PortPlan {
     pub(super) never_vif: bool,
 }
 
+/// §8.25, §13.5: what one specialization of a class makes of a formal that a
+/// method declares with a type name (`T x`, `word_t x`). Every field is None
+/// for a type that isn't integral: a string, a real, a class handle, an event,
+/// an unpacked struct or a virtual interface.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct NamedFormal {
+    /// `method_formal_param_width`: a class typedef that a parameter sizes.
+    pub(super) class_width: Option<u32>,
+    /// `type_param_formal_shape`: the type a type parameter is bound to.
+    pub(super) shape: Option<(u32, bool, bool)>,
+    /// §11.6.1, §11.8.2: the width the actual is evaluated at.
+    pub(super) actual_width: Option<u32>,
+}
+
 /// §13.4.1: the conversion a function's value takes to its declared return
 /// type (see `Simulator::ret_convert`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

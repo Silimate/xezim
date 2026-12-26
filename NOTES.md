@@ -10,6 +10,156 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* `$bits` of a class type parameter in a declared range (`logic
+  [$bits(T)*2-1:0] w`) has the width of the type each specialization binds:
+  method locals, formals, return types, properties, class typedefs,
+  collection elements and static properties. It was one bit in a method and
+  the default type's width in a property. A return type sized by a class
+  parameter also gives `return e;` its width and sign, a type parameter's
+  default may name another parameter (`type T = logic [W-1:0]`), objects
+  built inside a parameterized class no longer share method bodies compiled
+  for another specialization, and a constraint reads the class constants of
+  the object's own specialization, not the default one's. A constant in the
+  default of a type parameter is the one that the class sees, and one in an
+  argument (`C #(logic [W-1:0]) c;`) is that of the code using the class. An
+  `inout` formal sized by a class parameter has its own width, not the
+  actual's: a carry out of `io = io + 1` no longer reaches the caller's upper
+  bits. An object built by a property initializer or a constructor of an
+  object that was itself built that way gets the type its builder's parameter
+  is bound to, not the default, and so does one that a static method builds
+  into a static property or a method into its return variable. A member or
+  local that a method builds (`q = new`) gets the arguments of its own
+  declaration, not those of a module variable of that name, and an element
+  of a method's own collection not those of a class property. An object
+  built through the name of a generate block (`h[2].c = new`) gets them too,
+  not the defaults. A class nested in a parameterized class has the
+  parameters of the specialization it is named through (`P #(10)::N n;`), and
+  a base-class method builds with its own parameters where a derived class
+  has one of the same name. A static reached through a handle (`o.n`) is that
+  of the object's own specialization, also in a class that extends another
+  specialization of the handle's class. `$bits(T)`
+  works in the arguments of `#(...)` there and in an `extends` clause. A class
+  argument that calls a static method is evaluated at the width of its
+  parameter: `extends B #(S::f() + 4'd12)` keeps the carry for an `int`. So are
+  a default and a constant of a class with parameters. An actual is evaluated
+  at the width of a formal declared with a type name (`T x`, a typedef, a
+  packed struct) or sized by a parameter (`[W-1:0]`, the `W`
+  of the scope that declares the subroutine or its class), of a method, a
+  function or an import: with 8-bit `a` and `b`, `f(a + b)` keeps its carry,
+  in compiled code too. A formal without a type (`input y`) is one bit.
+  Classes without parameters that extend different specializations of one
+  base don't share the compiled bodies of its methods, and an element of a
+  queue or array member is computed there at the width of the object's
+  specialization. A local of a static method declared with a type parameter
+  (`T r;`) keeps the bound type's width, sign and value set once the method is
+  compiled, but not yet with the `T` of a base class in a class without
+  parameters (`class d extends b #(byte);`) or with that of an enclosing class,
+  and a 4-state one can still start at 0 instead of x (§6.8) in an interpreted
+  call. In a nested class that extends a base with the `T` of an enclosing
+  class (`class in extends b #(T);`), or that builds an object of such a type,
+  a formal, local, result, property or collection element typed by the
+  parameter of that base doesn't take the width of a vector bound to `T` yet,
+  nor its unsigned kind, and can keep those of the value assigned to it. A type
+  named through another specialization (`C #(W)::t`, `C #($bits(T))::t`) has
+  the width of that one in casts, constraints, `%p` labels, locals, results,
+  and static and collection members. The arguments of the classes around a
+  nested class can be any constant expression, such as a call of a constant
+  function (`outer #(f())::inner k;`), a `$bits` or the genvar of a loop
+  generate block. One that has no value leaves the default, and a value of a
+  type parameter whole. A packed range sized by `$bits` of a typedef of the
+  class (`logic [$bits(w_t)-1:0] p;`) has the size of each specialization, but
+  still that of the default with `$bits(C #(W)::t)`, with a typedef of an
+  enclosing class, in a class of a loop generate block where it reads the
+  genvar, or with `$bits` of a select of a property (`$bits(q[2:0])`) or of an
+  array property. A function called there doesn't read the constants of its
+  module instance. A concatenation of a parameter of the class in a range
+  (`logic [{1'b0, W[3:0]}:0] p;`) and a value there that wraps at 32 bits are
+  still read wrong. A vector class argument, or the default of a type
+  parameter, has 64 bits where a member of an element of a constant (`holder
+  #(logic [CA[1].a:0])`), or an array given to a function, sizes it in a class
+  of a module instance, an interface or a package. It has them in every class
+  where one of these does: a select from a constant whose range doesn't end at
+  0 (`K[2:1]` of a `logic [4:1] K`) or that has no type, the order of an
+  element of a string array (`SA[0] < "x"`) or of what isn't known to be a
+  string or an integer, a struct constant of the class or its member (`P.a`), a
+  part or the size of a constant of a package where another package, a module
+  or the compilation unit has one of that name, a typedef name that can stand
+  for several types, a call of a function that calls itself, makes an object or
+  reads one of these, and any constant, typedef, enum label, type parameter or
+  function whose own ranges or value need one of these, the type of another
+  class with arguments (`$bits(C #(W)::t)`) or a function with statements that
+  elaboration doesn't evaluate. A parameter of a class or a module that gets
+  such a value or type in one place counts as one in all of them. So does a
+  name of a generate block where any other scope has such a one of that name,
+  and, in a `$bits`, a type parameter of a class that gets a typedef which a
+  parameter or a constant of the class around it sizes, or one of a module
+  where another scope has a type of that name with another width, and, in a
+  class, `$bits` of the latter. In the compilation unit and in the typedefs of
+  a module that no other instantiates, elements, members, real numbers and
+  calls in the range of a type count as well. Those have the values that
+  elaboration gives them elsewhere, which are wrong (`localparam int L =
+  K[2:1];`). A typedef of a class with such an argument (`typedef holder
+  #(logic [K[2:1]:0]) t;`) has the default type of the class. So does one whose
+  bound has a parameter of the class around it beside a concatenation, an
+  `inside`, a select, a call or a cast (`typedef holder #(logic [W + 3'(9):0])
+  t;`). An object whose type is a typedef has the width that elaboration gives
+  the typedef, and cuts values to it: `typedef logic [K[2:1]:0] t;` has 2 bits
+  in `holder #(t) h;`, and in each class that a class with the parameter `T`
+  hands it on to (`holder #(T) h;`). The same goes there for one of a module
+  that another instantiates where a third has a type of that name, and for the
+  default of a type parameter. A typedef that a parameter of its class sizes
+  (`typedef logic [N-1:0] own_t;`) has 1 bit in an element of a collection that
+  a method declares (`holder #(own_t) q[2]; q[0] = new;`), and in a nested
+  class that extends `holder #(own_t)`. A parameter of a nested class and one
+  of the class around it have one value where they have the same name. A
+  default that a parameter of its own class sizes (`class C #(int W = 4, type T
+  = logic [W:0]);`) has the width that elaboration's value of the parameter
+  gives it. A member declared with one that `$bits` of another type parameter
+  sizes (`type U = logic [$bits(T):0]`, `U u;`) has 1 bit. `$bits(T)` in a
+  class that gets a type `p::t` of a package in another class, which has a
+  property `p`, can be that of a type `t` of a module. A method formal sized by
+  `$bits` of a class type and one of these, or of such a type, has the width of
+  its actual there, also one sized by a string or by a parameter of more than
+  64 bits. The range of a property can't call a function with a string argument
+  yet. In the range of a property, a local or a result there, an element or a
+  member of a constant is still read wrong (`logic [LIST[2]:0] m;`). A local
+  variable of a procedure doesn't get the value of a genvar in a class argument
+  yet. A `$display` in a function that a class argument calls prints no line.
+  A call counts as 0 in an argument of `extends` where a function of the module
+  returns a parameter of the module instance (`B #(f() + 4'd12)`), and in a
+  constant of a class without parameters (`localparam int J = S::f() + 1;`). A
+  typedef of a class whose argument calls a static method (`typedef B #(S::f())
+  t;`) has the default.
+  The methods of a class in a loop generate block use the constants of the last
+  block, and cut values to a width that one of these gives. A conditional
+  within a type argument (`c #(box #(W > 5 ? 3 : W)) x;`) makes a
+  specialization for each `W`. A method formal of a base class that gets a
+  typedef of a module instance (`class F extends B #(w_t);`) keeps the whole
+  value. A static packed struct that the class around its class sizes doesn't
+  equal a cast to its type of a value that is too wide. An object that another
+  module builds (`u.c = new;`) takes the names in a class argument within a
+  type argument (`holds #(box #(f(W))) c;`) from that module, or leaves the
+  default. Specializations that write one value in two ways share no statics
+  where it is a 64-bit one with bit 63 set (`64'hffff_ffff_ffff_fffe` and `-2`)
+  or a `'1`, which counts as 1. In a range that a parameter sizes, a size cast
+  beside an unsigned operand (`4'(W) + 32'd20`) is extended by its own sign,
+  and a function is the top module's where that has one of the same name. An
+  element of a local array with a size (`logic [W-1:0] g [3];`), of a local
+  queue or of a parameter's type has a wrong width in a concatenation (`{g[0],
+  g[1]} = {g[1], g[0]};`). A class argument has 64 bits where a constant of a
+  class sizes it that has the `$bits` of a variable, calls a function of the
+  class or reads one of a class with arguments (`D #(2)::N`), where another
+  scope reads the default of a parameter with one of these (`D #()::M`), and
+  where the type of a variable does (`typedef type(v) t;`, `$bits(t)`), or
+  where a `defparam` or a constant of a generate block calls a function of a
+  class. In a module that another instantiates it also has them where a
+  constant or a base class gets one of a class of the module (`localparam int N
+  = D::N;`), or a constant of such a class one of the module (`localparam int G
+  = M + 1;`). `C::p` names the static of the class `C` also where a variable
+  `C` is visible (§6.19, §6.20.3, §6.24.1, §20.6.2, §20.7, §23.9, §8.7, §8.9,
+  §8.10, §8.13, §8.23, §8.25, §11.2.1, §11.6.1, §11.8.2, §13.4.1, §13.4.3,
+  §13.5, §18.5, §26.3, §27.4, §35.5.6).
+  (Silimate/xezim#619)
 * An array element can be written with an index that is itself a part-select
   (`mem[addr[5:0]] = data`, `h.a[k[0 +: 4]] = v`) while a class object or a
   static class variable exists. The run ended with a stack overflow (§7.4.5,

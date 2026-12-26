@@ -38,6 +38,7 @@ use two_state::fuse_ts_pairs;
 mod tests;
 
 use super::simulator::NameMap;
+use super::simulator::new_targets::{NewTargets, TargetDecl};
 use super::value::Value;
 use super::{elaborate, fb_scan, struct_sra};
 use crate::ast::decl::{FunctionDeclaration, TaskDeclaration};
@@ -96,6 +97,9 @@ const MAX_INLINE_DEPTH: usize = 8;
 /// (a handle local/formal with no carried declared type). `emit_arg_slot_writeback`
 /// treats UNTYPED receivers with the conservative name-global writeback rule.
 const UNTYPED: &str = "\u{0}";
+
+/// See `MethodAdmission::actual_widths`.
+pub(crate) const OPEN_WIDTH: u32 = u32::MAX;
 
 /// Immutable admission facts shared by all method compiles in one design.
 #[derive(Default, serde::Serialize, serde::Deserialize)]
@@ -162,6 +166,11 @@ pub(crate) struct MethodAdmission {
     /// Fixed scalar integral return (width, signed) of class methods, keyed by
     /// `(class, method_name)` including inherited methods.
     pub method_return_types: HashMap<(String, String), (u32, bool)>,
+    /// §11.6.1, §13.5: declaring class -> method -> the width each formal
+    /// gives its actual: 0 when the actual is self-determined, `OPEN_WIDTH`
+    /// when a parameter of the class sizes the formal, so that only the
+    /// receiver's specialization tells.
+    pub actual_widths: HashMap<String, HashMap<String, Vec<u32>>>,
     /// Free-function facts the method compiles keep asking for; the function
     /// table they come from is the same for every method compile.
     pub fn_facts: FnFacts,
@@ -455,6 +464,9 @@ pub(super) struct PreboundCompiledMethod {
     /// Identity-bound aggregates (ref queues/arrays/structs) are NOT here
     /// — they still decline.
     pub writeback_formals: std::rc::Rc<Vec<String>>,
+    /// §8.25: per formal, the sign of the integral type its class type
+    /// parameter is bound to; None for any other formal.
+    pub type_param_signs: Vec<Option<bool>>,
 }
 
 fn default_true() -> bool {
@@ -940,7 +952,7 @@ pub struct BytecodeCompiler<'a> {
     /// ACTUAL is context-determined by the callee's declared formal — with
     /// `function bit wide9(logic [8:0] v)`, the call site `wide9(a + b)`
     /// must evaluate `a + b` at 9 bits (300), not at its 8-bit self width
-    /// (44).  The inline path already gets this from `port_effective_width`;
+    /// (44).  The inline path already gets this from `decl_width_in`;
     /// the CallMethod/CallScopedMethod lowerings compile their actuals
     /// against `ctx_width = 0` and so silently truncated.  Missing entry or
     /// width 0 = keep the old self-determined behavior.
@@ -965,10 +977,12 @@ pub struct BytecodeCompiler<'a> {
     /// `param_defaults`). Reads lower to LoadClassStatic; stores decline.
     class_const_names: HashSet<String>,
     /// Step 9g: bare name -> the DECLARED class type of that lvalue
-    /// (locals, statics, and instance members of the enclosing chain) —
+    /// (statics and instance members of the enclosing chain) —
     /// the target of a `lhs = new(...)` lowering. Only non-parameterized
     /// targets are admitted (compile-site filtered).
     new_type_map: HashMap<String, String>,
+    /// The declarations that the targets of `new` name.
+    new_targets: Arc<NewTargets>,
     scope_static_receivers: HashSet<String>,
     /// class-perf Step 9e: the static CLASS of the method being compiled —
     /// the `this` root's type for TYPED handle-chain admission.
@@ -1321,6 +1335,8 @@ pub struct BytecodeCompiler<'a> {
     coll_shapes: Option<&'a HashMap<String, crate::compiler::elaborate::CollShape>>,
     descending_arrays: Option<&'a HashSet<String>>,
     packed_full_dims: Option<&'a xezim_core::shared_names::SharedSliceMap<(i64, i64)>>,
+    /// The design, for the widths that formals give their actuals.
+    module: Option<&'a elaborate::ElaboratedModule>,
     /// Declared variable types, for the type a pattern assigned to a
     /// variable takes (§10.8).
     var_decl_types: Option<&'a xezim_core::decl_types::DeclTypeMap>,
@@ -1509,6 +1525,7 @@ impl<'a> BytecodeCompiler<'a> {
             static_member_names: HashSet::default(),
             class_const_names: HashSet::default(),
             new_type_map: HashMap::default(),
+            new_targets: Arc::default(),
             scope_static_receivers: HashSet::default(),
             method_class: None,
             handle_member_types: None,
@@ -1594,6 +1611,7 @@ impl<'a> BytecodeCompiler<'a> {
             coll_shapes: None,
             descending_arrays: None,
             packed_full_dims: None,
+            module: None,
             var_decl_types: None,
             classes: None,
             pkg_callee_owners: None,
@@ -1861,6 +1879,10 @@ impl<'a> BytecodeCompiler<'a> {
         d: &'a xezim_core::shared_names::SharedSliceMap<(i64, i64)>,
     ) {
         self.packed_full_dims = Some(d);
+    }
+
+    pub(crate) fn set_module(&mut self, module: &'a elaborate::ElaboratedModule) {
+        self.module = Some(module);
     }
 
     pub fn set_var_decl_types(&mut self, t: &'a xezim_core::decl_types::DeclTypeMap) {

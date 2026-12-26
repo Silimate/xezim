@@ -73,6 +73,11 @@ impl Simulator {
     }
 
     pub(super) fn get_expr_type_name(&self, expr: &Expression) -> Option<String> {
+        self.expr_type_name(expr, false)
+    }
+
+    /// `get_expr_type_name`, of a name that is no local when it `is_outside`.
+    pub(super) fn expr_type_name(&self, expr: &Expression, is_outside: bool) -> Option<String> {
         match &expr.kind {
             ExprKind::Ident(hier) => {
                 let name = self.resolve_hier_name(hier);
@@ -121,6 +126,7 @@ impl Simulator {
                     }
                 }
                 if hier.path.len() == 2
+                    && !self.starts_with_class(hier)
                     && hier.path.iter().all(|s| s.selects.is_empty())
                     && self
                         .signal_name_to_id
@@ -182,7 +188,8 @@ impl Simulator {
                         || self
                             .ref_alias_stack
                             .last()
-                            .is_some_and(|m| m.contains_key(&*name)));
+                            .is_some_and(|m| m.contains_key(&*name)))
+                    && !is_outside;
                 if in_any_frame {
                     // The frame overlay first: `var_class_types` is one flat
                     // map, so while another process is suspended in a
@@ -290,7 +297,9 @@ impl Simulator {
                 // Multi-segment path resolution (e.g. `stor.handle`, `ClassName::static_prop`, `obj.field.subfield`)
                 if hier.path.len() >= 2 && hier.path.iter().all(|s| s.selects.is_empty()) {
                     let root = &hier.path[0].name.name;
-                    let curr_type = if let Some(t) = self.var_class_types.get(root) {
+                    let curr_type = if self.starts_with_class(hier) {
+                        Some(root.clone())
+                    } else if let Some(t) = self.var_class_types.get(root) {
                         Some(t.clone())
                     } else if let Some(t) = self.var_typedef_types.get(root) {
                         Some(t.clone())
@@ -1050,7 +1059,7 @@ impl Simulator {
     /// Whether the member and select chain `e` starts at `super` — a walk
     /// without allocation, so the reads that reach [`Self::super_rewrite`]
     /// pay nothing for the chain rewrite.
-    fn chain_root_is_super(e: &Expression) -> bool {
+    pub(super) fn chain_root_is_super(e: &Expression) -> bool {
         let mut cur = e;
         loop {
             match &cur.kind {
@@ -1622,6 +1631,7 @@ impl Simulator {
                 }
             }
         }
+        let name = &*self.own_class_named_item(name);
         if let Some(&id) = self.signal_name_to_id.get(name) {
             return self.signal_table[id].to_u64().map(|h| h as usize);
         }

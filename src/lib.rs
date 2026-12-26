@@ -74,6 +74,17 @@ pub fn rss_trace(label: &str) {
     );
 }
 
+/// Note in `elab` what elaboration drops of the parsed `definitions` and the
+/// simulator needs, for a run and for a compiled image.
+pub fn record_source_details(
+    definitions: &xezim_core::hasher::HashMap<String, SourceDefinition>,
+    elab: &mut xezim_core::elaborate::ElaboratedModule,
+) {
+    static_array_bounds::record_static_array_bounds(definitions, elab);
+    class_type_ranges::record_class_type_ranges(definitions, elab);
+    genvar_args::record_genvar_args(definitions, elab);
+}
+
 /// Every opt-in `--relax-<name>` switch: the parser's and the second-pass
 /// lint's, for the command line, `--help` and the design-cache key.
 pub fn relax_flags() -> impl Iterator<Item = &'static sv_parser::RelaxFlag> {
@@ -83,9 +94,11 @@ pub fn relax_flags() -> impl Iterator<Item = &'static sv_parser::RelaxFlag> {
 }
 
 pub mod benchw;
+pub mod class_type_ranges;
 pub mod compiler;
 pub mod dpi_sources;
 pub mod env_vars;
+pub mod genvar_args;
 pub mod hier_ref_lint;
 pub mod intra_delay;
 pub mod should_fail_lint;
@@ -1711,7 +1724,7 @@ fn simulate_multi_inner(
         // were const-folded to garbage by elaboration — re-issue them as time-0
         // static-init assignments before the AST is dropped (issue #26).
         defer_static_syscall_inits(&definitions, &mut elab);
-        static_array_bounds::record_static_array_bounds(&definitions, &mut elab);
+        record_source_details(&definitions, &mut elab);
         phase("constraint bodies, lint, static inits");
 
         // Drop the parsed AST and scope trees before constructing runtime

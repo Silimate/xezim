@@ -346,19 +346,33 @@ pub(super) struct ClassInstanceExtra {
     /// to the concrete class name it was specialized with (e.g. `Base`).
     pub(super) type_bindings: HashMap<String, String>,
     /// Active specialization (`(base_class, sig)`) captured for virtual
-    /// method dispatch on parameterized instances.
-    pub(super) spec: Option<(String, String)>,
+    /// method dispatch on parameterized instances. The objects of one share it.
+    pub(super) spec: Option<Rc<(String, String)>>,
     /// §23.8 / §23.10.1: instance scope whose process ran `new()`, empty at
     /// top scope.
     pub(super) creation_scope: String,
+    /// §8.23, §8.25: whether an argument of this object's declaration, or of
+    /// the class around it, is not known (`P #(f())::N n;`). Parameters
+    /// have their defaults then, but a type that names one has no width.
+    pub(super) is_open: bool,
+    /// `instance_spec_id` of an object without a `spec`, once known (0 until
+    /// then).
+    #[serde(skip)]
+    pub(super) bindings_id: u32,
 }
 
 impl ClassInstanceExtra {
     #[inline]
     fn is_empty(&self) -> bool {
-        self.type_bindings.is_empty() && self.spec.is_none() && self.creation_scope.is_empty()
+        self.type_bindings.is_empty()
+            && self.spec.is_none()
+            && self.creation_scope.is_empty()
+            && !self.is_open
     }
 }
+
+/// The name that the objects of a specialization share, by class and arguments.
+pub(super) type ObjectSpecs = HashMap<String, HashMap<String, Rc<(String, String)>>>;
 
 /// Declared metadata for a per-object collection slot on [`ClassLayout`].
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1829,11 +1843,11 @@ impl ClassInstance {
 
     #[inline]
     pub(super) fn spec(&self) -> Option<&(String, String)> {
-        self.extra.as_deref().and_then(|e| e.spec.as_ref())
+        self.extra.as_deref().and_then(|e| e.spec.as_deref())
     }
 
     #[inline]
-    pub(super) fn set_spec(&mut self, spec: Option<(String, String)>) {
+    pub(super) fn set_spec(&mut self, spec: Option<Rc<(String, String)>>) {
         if spec.is_none() {
             if let Some(extra) = &mut self.extra {
                 extra.spec = None;
@@ -1855,10 +1869,36 @@ impl ClassInstance {
 
     #[inline]
     pub(super) fn type_bindings_mut(&mut self) -> &mut HashMap<String, String> {
-        &mut self
-            .extra
-            .get_or_insert_with(Default::default)
-            .type_bindings
+        let extra = self.extra.get_or_insert_with(Default::default);
+        extra.bindings_id = 0;
+        &mut extra.type_bindings
+    }
+
+    /// Whether the arguments of this object are not all known.
+    #[inline]
+    pub(super) fn is_open(&self) -> bool {
+        self.extra.as_deref().is_some_and(|e| e.is_open)
+    }
+
+    pub(super) fn set_open(&mut self) {
+        self.extra.get_or_insert_with(Default::default).is_open = true;
+    }
+
+    /// `instance_spec_id` of an object without a `spec`: `None` for one with
+    /// no type parameter bound either, `Some(0)` for one not yet known.
+    #[inline]
+    pub(super) fn bindings_id(&self) -> Option<u32> {
+        self.extra
+            .as_deref()
+            .filter(|e| !e.type_bindings.is_empty())
+            .map(|e| e.bindings_id)
+    }
+
+    /// Record `id` for `bindings_id` until a type parameter is bound again.
+    pub(super) fn set_bindings_id(&mut self, id: u32) {
+        if let Some(extra) = &mut self.extra {
+            extra.bindings_id = id;
+        }
     }
 
     /// Read instance property `key`.

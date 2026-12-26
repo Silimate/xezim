@@ -180,12 +180,16 @@ const ROWS_SIBLINGS: [(&str, bool); 14] = [
 ];
 
 /// §8.25, §6.20.3: a type parameter named like a class hides the class, so
-/// `T::n_t` and the typedefs of an `extends T` base are those of the class a
-/// specialization or an instance binds, in a class (`E`), a derived class
-/// (`D`), a class nested in a parameterized one (`O#(..)::I`), a module
-/// instance (`m`) and the top module, whose `T` keeps its default. `{T}`,
-/// `{A}` and `{B}` are the states of the typedefs of classes `T`, `A` and
-/// `B`.
+/// `T::n_t` and the typedefs of an `extends T` base are those of the class
+/// that a specialization or an instance binds: in a class (`E`), a derived
+/// class (`D`), a class nested in a parameterized one (`O#(..)::I`), a
+/// module instance (`m`), a generate block in it, a for-generate block, a
+/// module nested in it (§23.4), an interface, a program and the top module,
+/// whose `T` keeps its default. Elsewhere `T` is the class: in a child
+/// instance of a module with a `T` but none of its own (a type name is not
+/// looked up upwards through instances, §23.9), in a package and in the
+/// compilation unit. `{T}`, `{A}` and `{B}` are the states of the typedefs
+/// of classes `T`, `A` and `B`.
 const SRC_TPARAM: &str = r#"
 class A; typedef {A} [7:0] n_t; endclass
 class B; typedef {B} [7:0] n_t; endclass
@@ -201,13 +205,40 @@ class O #(type T = A);
     function T::n_t m(); if (m == 0) m = 9; else m = 10; endfunction
   endclass
 endclass
-module m #(type T = A);
+function automatic T::n_t uf(); if (uf == 0) uf = 9; else uf = 10; endfunction
+package pk;
   function automatic T::n_t f(); if (f == 0) f = 9; else f = 10; endfunction
+endpackage
+interface ifc #(type T = A) ();
+  function automatic T::n_t f(); if (f == 0) f = 9; else f = 10; endfunction
+endinterface
+program prg #(type T = A) ();
+  function automatic T::n_t f(); if (f == 0) f = 9; else f = 10; endfunction
+  initial #2 begin
+    $display("R|1.program_B %0d", f()); $display("R|2.program_B %0d", f());
+  end
+endprogram
+module kid ();
+  function automatic T::n_t f(); if (f == 0) f = 9; else f = 10; endfunction
+endmodule
+module m #(type T = A) ();
+  function automatic T::n_t f(); if (f == 0) f = 9; else f = 10; endfunction
+  if (1) begin : g
+    function automatic T::n_t f(); if (f == 0) f = 9; else f = 10; endfunction
+  end
+  for (genvar i = 0; i < 2; i++) begin : fg
+    function automatic T::n_t f(); if (f == 0) f = 9; else f = 10; endfunction
+  end
+  module nest ();
+    function automatic T::n_t f(); if (f == 0) f = 9; else f = 10; endfunction
+  endmodule
+  nest un ();
+  kid uk ();
 endmodule
 module top #(type T = B);
   function automatic T::n_t f(); if (f == 0) f = 9; else f = 10; endfunction
   E #(A) ea; E #(B) eb; D #(A) da; D #(B) db; O#(A)::I ia; O#(B)::I ib;
-  m #(A) ma (); m #(.T(B)) mb ();
+  m #(A) ma (); m #(.T(B)) mb (); ifc #(B) ui (); prg #(B) up (); kid uk ();
   initial begin
     ea = new; eb = new; da = new; db = new; ia = new; ib = new;
     // order 1
@@ -215,24 +246,64 @@ module top #(type T = B);
     $display("R|1.extends_A %0d", da.m()); $display("R|1.extends_B %0d", db.m());
     $display("R|1.nested_A %0d", ia.m()); $display("R|1.nested_B %0d", ib.m());
     $display("R|1.module_A %0d", ma.f()); $display("R|1.module_B %0d", mb.f());
-    $display("R|1.top_B %0d", f());
+    $display("R|1.generate_A %0d", ma.g.f()); $display("R|1.generate_B %0d", mb.g.f());
+    $display("R|1.for_generate_A %0d", ma.fg[1].f());
+    $display("R|1.for_generate_B %0d", mb.fg[1].f());
+    $display("R|1.nested_module_A %0d", ma.un.f()); $display("R|1.nested_module_B %0d", mb.un.f());
+    $display("R|1.interface_B %0d", ui.f()); $display("R|1.top_B %0d", f());
+    $display("R|1.child_A %0d", ma.uk.f()); $display("R|1.child_B %0d", mb.uk.f());
+    $display("R|1.child_top %0d", uk.f()); $display("R|1.package %0d", pk::f());
+    $display("R|1.unit %0d", uf());
     // order 2
     $display("R|2.scope_B %0d", eb.m()); $display("R|2.scope_A %0d", ea.m());
     $display("R|2.extends_B %0d", db.m()); $display("R|2.extends_A %0d", da.m());
     $display("R|2.nested_B %0d", ib.m()); $display("R|2.nested_A %0d", ia.m());
     $display("R|2.module_B %0d", mb.f()); $display("R|2.module_A %0d", ma.f());
-    $display("R|2.top_B %0d", f());
+    $display("R|2.generate_B %0d", mb.g.f()); $display("R|2.generate_A %0d", ma.g.f());
+    $display("R|2.for_generate_B %0d", mb.fg[1].f());
+    $display("R|2.for_generate_A %0d", ma.fg[1].f());
+    $display("R|2.nested_module_B %0d", mb.un.f()); $display("R|2.nested_module_A %0d", ma.un.f());
+    $display("R|2.interface_B %0d", ui.f()); $display("R|2.top_B %0d", f());
+    $display("R|2.child_B %0d", mb.uk.f()); $display("R|2.child_A %0d", ma.uk.f());
+    $display("R|2.child_top %0d", uk.f()); $display("R|2.package %0d", pk::f());
+    $display("R|2.unit %0d", uf());
   end
 endmodule
 "#;
 
-/// Designs of `SRC_TPARAM`: the states of `T`, `A` and `B`, and the
-/// specializations checked, which start at x. A row of a 2-state binding is
-/// not checked: its start value is x until a specialization's binding is
-/// resolved.
-const TPARAM_DESIGNS: [(&str, &str, &str, &[&str]); 2] = [
-    ("bit", "logic", "logic", &["A", "B"]),
-    ("logic", "bit", "logic", &["B"]),
+/// The states of `T`, `A` and `B` in each design of `SRC_TPARAM`.
+const TPARAM_DESIGNS: [(&str, &str, &str); 3] = [
+    ("bit", "logic", "logic"),
+    ("logic", "bit", "logic"),
+    ("logic", "logic", "bit"),
+];
+
+/// Rows of `SRC_TPARAM` (after `R|<order>.`), the class whose `n_t` each
+/// returns, and whether the binding is resolved. A class's is not: its
+/// start value stays x, so only the rows of a 4-state binding are checked.
+const TPARAM_ROWS: [(&str, &str, bool); 22] = [
+    ("scope_A", "A", false),
+    ("scope_B", "B", false),
+    ("extends_A", "A", false),
+    ("extends_B", "B", false),
+    ("nested_A", "A", false),
+    ("nested_B", "B", false),
+    ("module_A", "A", true),
+    ("module_B", "B", true),
+    ("generate_A", "A", true),
+    ("generate_B", "B", true),
+    ("for_generate_A", "A", true),
+    ("for_generate_B", "B", true),
+    ("nested_module_A", "A", true),
+    ("nested_module_B", "B", true),
+    ("interface_B", "B", true),
+    ("program_B", "B", true),
+    ("top_B", "B", true),
+    ("child_A", "T", true),
+    ("child_B", "T", true),
+    ("child_top", "T", true),
+    ("package", "T", true),
+    ("unit", "T", true),
 ];
 
 fn run(tag: &str, src: &str, env: Option<(&str, &str)>, args: &[&str]) -> Vec<String> {
@@ -277,24 +348,28 @@ fn check(env: Option<(&str, &str)>, four_state: bool) {
             );
         }
     }
-    if four_state {
-        for (t, a, b, specs) in TPARAM_DESIGNS {
-            let src = SRC_TPARAM
-                .replace("{T}", t)
-                .replace("{A}", a)
-                .replace("{B}", b);
-            let got = run(&format!("tparam_{t}"), &src, env, &[]);
+    for (t, a, b) in TPARAM_DESIGNS {
+        let src = SRC_TPARAM
+            .replace("{T}", t)
+            .replace("{A}", a)
+            .replace("{B}", b);
+        let got = run(&format!("tparam_{t}_{a}_{b}"), &src, env, &[]);
+        let state = |c: &str| match c {
+            "A" => a,
+            "B" => b,
+            _ => t,
+        };
+        for (row, c, resolved) in TPARAM_ROWS {
+            let x = state(c) == "logic";
+            if !(x || resolved) || (x && !four_state) {
+                continue;
+            }
             for order in ["1", "2"] {
-                for form in ["scope", "extends", "nested", "module", "top"] {
-                    // The top module binds only its default, `B`.
-                    for spec in specs.iter().filter(|s| form != "top" || **s == "B") {
-                        let w = format!("R|{order}.{form}_{spec} 10");
-                        assert!(
-                            got.contains(&w),
-                            "{env:?}, class T {t}: no {w:?} in {got:?}"
-                        );
-                    }
-                }
+                let w = format!("R|{order}.{row} {}", if x { 10 } else { 9 });
+                assert!(
+                    got.contains(&w),
+                    "{env:?}, T {t}, A {a}, B {b}: no {w:?} in {got:?}"
+                );
             }
         }
     }

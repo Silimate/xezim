@@ -22,11 +22,10 @@ impl Simulator {
     /// package or compilation unit that declares the class; in the package
     /// `pkg` of a package subroutine; the member types of a struct and the
     /// base of an enum where that struct or enum is declared. `inst` is the
-    /// instance path of a free function outside a package ("" in the top
+    /// scope path of a free function outside a package ("" in the top
     /// module). `None` when the answer is not certain: a type parameter of
-    /// the class or module, which only a specialization or an instance
-    /// binds, or a name left to the design-wide table whose declarations
-    /// disagree (`design_two_state`).
+    /// the class, which only a specialization binds, or a name left to the
+    /// design-wide table whose declarations disagree (`design_two_state`).
     pub(super) fn return_var_two_state(
         &self,
         rt: &DataType,
@@ -59,13 +58,30 @@ impl Simulator {
                 // name; only a specialization or an instance binds it. The
                 // name may come written out whole (`T::t`), as the typedef
                 // tables key it.
-                let scope_name = match name.single_scope() {
-                    Some(s) => Some(s.name.as_str()),
-                    None if !name.has_scope() => n.split_once("::").map(|(s, _)| s),
-                    None => None,
+                let (scope_name, leaf) = match name.single_scope() {
+                    Some(s) => (Some(s.name.as_str()), n),
+                    None if !name.has_scope() => match n.split_once("::") {
+                        Some((s, l)) => (Some(s), l),
+                        None => (None, n),
+                    },
+                    None => (None, n),
                 };
-                if scope_name.is_some_and(|s| self.scope_hidden(s, class, inst)) {
-                    return None;
+                if let Some(bound) = scope_name.and_then(|s| self.scope_binding(s, class, inst)) {
+                    // An instance's binding of a class: that class's typedef.
+                    let DataType::TypeReference {
+                        name: b,
+                        dimensions,
+                        type_args,
+                        ..
+                    } = bound?
+                    else {
+                        return None;
+                    };
+                    if b.has_scope() || !dimensions.is_empty() || !type_args.is_empty() {
+                        return None;
+                    }
+                    let (owner, t) = self.chain_typedef_decl(&b.name.name, leaf)??;
+                    return self.scoped_two_state(t, Some(owner), None, None, d);
                 }
                 if let Some(scope) = name.single_scope() {
                     // `C::t`: a typedef of class `C`; `p::t`, `$unit::t`: one
@@ -208,30 +224,63 @@ impl Simulator {
         Some(None)
     }
 
-    /// Whether `s`, the scope of a class-scoped type name, names something
-    /// other than the class `s` there (§8.25, §6.20.3, §3.13): a type
-    /// parameter of class `class`, of an ancestor or of a class around them;
-    /// for a free function of instance `inst`, a type parameter or typedef
-    /// of that instance or of a scope around it.
-    fn scope_hidden(&self, s: &str, class: Option<&str>, inst: Option<&str>) -> bool {
+    /// The scope a free function `name` declared at `span` runs in, for
+    /// `return_var_two_state`: its path without the leaf (`u0.g` for
+    /// `u0.g.f`, "" in the top module), `None` for a function of the
+    /// compilation unit, which sees no module's names (§3.12.1).
+    pub(super) fn free_function_scope<'a>(
+        &self,
+        name: &'a str,
+        span: crate::ast::Span,
+    ) -> Option<&'a str> {
+        let (p, leaf) = name.rsplit_once('.').unwrap_or(("", name));
+        (self.module.unit_subr_scope.get(leaf) != Some(&span)).then_some(p)
+    }
+
+    /// What `s`, the scope of a class-scoped type name, names where it is
+    /// not the class `s` (§8.25, §6.20.3, §3.13): `Some(None)` for a type
+    /// parameter of class `class`, of an ancestor or of a class around them,
+    /// which only a specialization binds; for a free function in scope
+    /// `inst`, `Some(Some(t))` for the type `t` that a type parameter or
+    /// typedef `s` of that scope stands for. The search goes out through
+    /// generate blocks to the instance, and past it only from a nested
+    /// module (§23.4): a child instance does not see its parent's names.
+    /// Elaboration keeps an instance's type parameters and typedefs under
+    /// the scope's path (`u0.T`), the top module's under the bare name.
+    fn scope_binding(
+        &self,
+        s: &str,
+        class: Option<&str>,
+        inst: Option<&str>,
+    ) -> Option<Option<&DataType>> {
         if let Some(c) = class {
-            return self.scope_type_param(c, s);
+            return self.scope_type_param(c, s).then_some(None);
         }
-        let Some(mut p) = inst else {
-            return false;
-        };
+        let mut p = inst?;
+        if !self.module.classes.contains_key(s) {
+            return None;
+        }
         let tt = self.method_typedef_types();
         loop {
             let hit = if p.is_empty() {
-                tt.contains_key(s)
+                tt.get(s)
             } else {
-                tt.contains_key(&format!("{p}.{s}"))
+                tt.get(&format!("{p}.{s}"))
             };
-            if hit {
-                return true;
+            if hit.is_some() {
+                return Some(hit);
             }
             if p.is_empty() {
-                return false;
+                return None;
+            }
+            // A nested module's definition is named `outer::inner`.
+            if self
+                .module
+                .instances
+                .iter()
+                .any(|i| i.path == p && !i.def_name.contains("::"))
+            {
+                return None;
             }
             p = p.rsplit_once('.').map_or("", |(q, _)| q);
         }

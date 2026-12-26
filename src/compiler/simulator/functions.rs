@@ -676,7 +676,8 @@ impl Simulator {
                 pkg_scope.as_deref(),
                 pkg_scope
                     .is_none()
-                    .then(|| ret_name.rsplit_once('.').map_or("", |(p, _)| p)),
+                    .then(|| self.free_function_scope(&ret_name, fd.span))
+                    .flatten(),
             )
             .unwrap_or_else(|| super::elaborate::is_type_two_state(&fd.return_type))
         {

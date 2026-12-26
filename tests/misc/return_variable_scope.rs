@@ -7,10 +7,10 @@
 //! enum is declared. Design A declares the names 4-state in `$unit` and
 //! 2-state in the package, the class and the module; design B swaps every
 //! state. A third design declares the same names in sibling scopes, so
-//! no answer may carry over from one scope to another.
-//! Another declares a type parameter named like a class, which hides it. Each body compares its return variable with 0 first: a 2-state
-//! start takes the first branch (the value Verilator gives), an x start the
-//! `else` branch (§12.4).
+//! no answer may carry over from one scope to another. Another declares
+//! type parameters named like a class, which hide it. Each body compares its
+//! return variable with 0 first: a 2-state start takes the first branch (the
+//! value Verilator gives), an x start the `else` branch (§12.4).
 
 /// `{U}` is the state of the `$unit` typedefs, `{O}` that of the others.
 const SRC: &str = r#"
@@ -179,11 +179,13 @@ const ROWS_SIBLINGS: [(&str, bool); 14] = [
     ("inst_integer_typedef", true),
 ];
 
-/// §8.25: a type parameter named like a class hides the class, so
+/// §8.25, §6.20.3: a type parameter named like a class hides the class, so
 /// `T::n_t` and the typedefs of an `extends T` base are those of the class a
-/// specialization binds, in a class (`E`), a derived class (`D`) and a class
-/// nested in a parameterized one (`O#(..)::I`). `{T}`, `{A}` and `{B}` are
-/// the states of the typedefs of classes `T`, `A` and `B`.
+/// specialization or an instance binds, in a class (`E`), a derived class
+/// (`D`), a class nested in a parameterized one (`O#(..)::I`), a module
+/// instance (`m`) and the top module, whose `T` keeps its default. `{T}`,
+/// `{A}` and `{B}` are the states of the typedefs of classes `T`, `A` and
+/// `B`.
 const SRC_TPARAM: &str = r#"
 class A; typedef {A} [7:0] n_t; endclass
 class B; typedef {B} [7:0] n_t; endclass
@@ -199,18 +201,27 @@ class O #(type T = A);
     function T::n_t m(); if (m == 0) m = 9; else m = 10; endfunction
   endclass
 endclass
-module top;
+module m #(type T = A);
+  function automatic T::n_t f(); if (f == 0) f = 9; else f = 10; endfunction
+endmodule
+module top #(type T = B);
+  function automatic T::n_t f(); if (f == 0) f = 9; else f = 10; endfunction
   E #(A) ea; E #(B) eb; D #(A) da; D #(B) db; O#(A)::I ia; O#(B)::I ib;
+  m #(A) ma (); m #(.T(B)) mb ();
   initial begin
     ea = new; eb = new; da = new; db = new; ia = new; ib = new;
     // order 1
     $display("R|1.scope_A %0d", ea.m()); $display("R|1.scope_B %0d", eb.m());
     $display("R|1.extends_A %0d", da.m()); $display("R|1.extends_B %0d", db.m());
     $display("R|1.nested_A %0d", ia.m()); $display("R|1.nested_B %0d", ib.m());
+    $display("R|1.module_A %0d", ma.f()); $display("R|1.module_B %0d", mb.f());
+    $display("R|1.top_B %0d", f());
     // order 2
     $display("R|2.scope_B %0d", eb.m()); $display("R|2.scope_A %0d", ea.m());
     $display("R|2.extends_B %0d", db.m()); $display("R|2.extends_A %0d", da.m());
     $display("R|2.nested_B %0d", ib.m()); $display("R|2.nested_A %0d", ia.m());
+    $display("R|2.module_B %0d", mb.f()); $display("R|2.module_A %0d", ma.f());
+    $display("R|2.top_B %0d", f());
   end
 endmodule
 "#;
@@ -274,8 +285,9 @@ fn check(env: Option<(&str, &str)>, four_state: bool) {
                 .replace("{B}", b);
             let got = run(&format!("tparam_{t}"), &src, env, &[]);
             for order in ["1", "2"] {
-                for form in ["scope", "extends", "nested"] {
-                    for spec in specs {
+                for form in ["scope", "extends", "nested", "module", "top"] {
+                    // The top module binds only its default, `B`.
+                    for spec in specs.iter().filter(|s| form != "top" || **s == "B") {
                         let w = format!("R|{order}.{form}_{spec} 10");
                         assert!(
                             got.contains(&w),

@@ -279,9 +279,11 @@ fn clashing_type_names_resolve_in_their_scope_after_restore() {
         ));
         let ck = ck.to_str().unwrap();
         let shown = src.matches("$display(\"R|").count();
-        let saved = run(unit, &src, None, &["--save-at", &format!("7ns,{ck}")]);
+        // A directory of its own: the default-mode test uses `unit`'s.
+        let tag = format!("restore_{unit}");
+        let saved = run(&tag, &src, None, &["--save-at", &format!("7ns,{ck}")]);
         assert_eq!(saved.len(), 2 * shown, "$unit {unit}: {saved:?}");
-        let restored = run(unit, &src, None, &["--restore", ck]);
+        let restored = run(&tag, &src, None, &["--restore", ck]);
         let _ = std::fs::remove_file(ck);
         assert_eq!(restored.len(), shown, "$unit {unit}: {restored:?}");
         for (w, _) in rows {

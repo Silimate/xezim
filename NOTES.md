@@ -10,6 +10,11 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* A type cast to an integral type as the left operand of a shift in a compiled
+  statement is extended to the shift's width first, by the sign of the
+  expression: `int'(sb) >> 1` into a 64-bit target is `64'h7fff_ffff_ffff_ffc0`
+  for `sb = -128`, and `int'(sb) << 40` into 96 bits keeps its bits. The shift
+  was done at 32 bits (§6.24.1, §11.4.10, §11.6.1, §11.8.2).
 * An assignment to a part-select whose bounds are constant but not foldable by
   the bytecode compiler (a size or type cast, a parameter wider than 64 bits,
   as in `w[40 - (P70 >> 66):0] = '1`) runs in the interpreter. Compiled, it

@@ -853,6 +853,27 @@ impl<'a> BytecodeCompiler<'a> {
                             .map(|n| (n as u32).max(1))
                     })
             }),
+            // §6.24.1: `int'(x)`, `logic [7:0]'(x)` is as wide as its
+            // integral target type. Without it the width oracle had 0 for
+            // the cast, and a shift took its left operand at that unknown
+            // width: `int'(sb) >> 1` into 64 bits shifted at 32 and
+            // zero-filled the top (§11.4.10, §11.6.1). How the cast is then
+            // extended follows the sign of the whole expression (§11.8.2).
+            "$__xz_type_cast" => match args.first().map(|a| &a.kind) {
+                Some(ExprKind::TypeLiteral(dt))
+                    if matches!(
+                        dt.as_ref(),
+                        crate::ast::types::DataType::IntegerAtom { .. }
+                            | crate::ast::types::DataType::IntegerVector { .. }
+                    ) =>
+                {
+                    Some(
+                        crate::compiler::elaborate::resolve_type_width(dt, self.params, None)
+                            .max(1),
+                    )
+                }
+                _ => None,
+            },
             _ => None,
         }
     }

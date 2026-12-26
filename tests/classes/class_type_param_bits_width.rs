@@ -3879,3 +3879,41 @@ fn class_type_param_bits_constant_places() {
     assert_eq!(interpreted_t_lines(src), expected);
     assert_eq!(compiled_t_lines(src), expected);
 }
+
+/// §10.8, §11.6.1: the argument of a parameter is evaluated as an assignment to it: `f() + 4'd12`
+/// is 16 for an `int`, not 0, also where `f` is a static method, whose call only the run can
+/// evaluate. So is a default, a constant of a class and an argument that a class hands on to its
+/// base. The parts with a width of their own keep it: a concatenation, a shift amount, an
+/// argument of a call and both sides of a comparison. §6.20.2: a parameter without a type or a
+/// range takes the width of the argument. The values are worked out by hand: Verilator 5.046
+/// reports the calls as unsupported.
+#[test]
+fn class_type_param_bits_argument_widths() {
+    let expected = [
+        "T|sum 16 17 16 16 16 20",
+        "T|operators -5 -4 16 8 16 -10 12",
+        "T|own width 0 15 2 0 16",
+        "T|comparison 1 0 16 16 1 1 3",
+        "T|types -1 4294967298 16 255 -5 16 16 16 1",
+        "T|no type 0 4 7 4 5.5 0.0 four",
+        "T|handed on 17 16 17",
+        "T|default 16 17 17 18 -5",
+        "T|nested 16 -5 -1 0",
+        "T|property 16 -1 0 0 4",
+        "T|constant 16 -1 20 1",
+        "T|property handed on 16 17",
+        "T|local 16 16",
+        "T|new 16 0 4",
+        "T|bits 16 17",
+        "T|in methods 16 17 16 17",
+        "T|in methods 16 251 1 16 -5 16",
+        "T|in methods 17 506 0 17 -6 17",
+        "T|in subclasses 17 17 16 16",
+        "T|one specialization 1",
+        "T|one specialization 2",
+    ];
+    let src = include_str!("class_type_param_bits_argument_widths.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}

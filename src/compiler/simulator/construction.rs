@@ -1234,20 +1234,114 @@ impl Simulator {
     /// §6.20.2, §11.6.1 (#1800): the value of the argument `a` for the parameter
     /// `pname` of `class`. An operator expression for a typed integral parameter
     /// evaluates in the parameter's declared width context (`c#(-8'd5)` → -5,
-    /// `8'd200 + 8'd100` → 300).
-    pub(super) fn eval_param_arg(&mut self, class: &str, pname: &str, a: &Expression) -> Value {
+    /// `8'd200 + 8'd100` → 300). `known` has the parameters that the declared
+    /// range reads. §6.20.2: one without a type or range has no such context.
+    pub(super) fn eval_param_arg(
+        &mut self,
+        class: &super::elaborate::ElaboratedClass,
+        pname: &str,
+        a: &Expression,
+        known: Option<&HashMap<String, Value>>,
+    ) -> Value {
         if matches!(
             a.kind,
             ExprKind::Unary { .. }
                 | ExprKind::Binary { .. }
                 | ExprKind::Paren(_)
                 | ExprKind::Conditional { .. }
-        ) && let Some((w, _)) = self.value_param_integral_context(class, pname)
-        {
-            self.eval_expr_ctx(a, w)
-        } else {
-            self.eval_expr(a)
+        ) {
+            let declared = self.fit_class_value_param(class, pname, Value::zero(1), known);
+            let pinned = self.pin_compared_operands(a, false);
+            let a = pinned.as_ref().unwrap_or(a);
+            if declared.width > 1 {
+                return self.eval_expr_ctx(a, declared.width);
+            }
         }
+        self.eval_expr(a)
+    }
+
+    /// §11.6.1: `e` with its value for each operand of a comparison whose width is not
+    /// known before it is evaluated, such as a call of a static method. None if it has no
+    /// such operand. Both sides of a comparison are as wide as the wider one, never as the
+    /// parameter that takes the result. `compared` is whether `e` is a part of a side.
+    fn pin_compared_operands(&mut self, e: &Expression, compared: bool) -> Option<Expression> {
+        let kind = match &e.kind {
+            ExprKind::Paren(x) => {
+                ExprKind::Paren(Box::new(self.pin_compared_operands(x, compared)?))
+            }
+            ExprKind::Unary { op, operand } => ExprKind::Unary {
+                op: *op,
+                operand: Box::new(self.pin_compared_operands(operand, compared)?),
+            },
+            ExprKind::Binary { op, left, right } => {
+                let compared = match op {
+                    BinaryOp::LogAnd | BinaryOp::LogOr => return None,
+                    // Without an operator in a side, its width makes no difference.
+                    _ if Self::is_comparison(op) => {
+                        Self::has_operator(left) || Self::has_operator(right)
+                    }
+                    _ => compared,
+                };
+                let l = self.pin_compared_operands(left, compared);
+                let r = self.pin_compared_operands(right, compared);
+                if l.is_none() && r.is_none() {
+                    return None;
+                }
+                ExprKind::Binary {
+                    op: *op,
+                    left: l.map_or_else(|| left.clone(), Box::new),
+                    right: r.map_or_else(|| right.clone(), Box::new),
+                }
+            }
+            ExprKind::Conditional { condition, then_expr, else_expr } => {
+                let pinned = self.pin_compared_operands(condition, false);
+                let is_changed = pinned.is_some();
+                let condition = pinned.map_or_else(|| condition.clone(), Box::new);
+                let (mut then_expr, mut else_expr) = (then_expr.clone(), else_expr.clone());
+                // Only the one that is taken: a call in the other one may never return.
+                let taken = match self.eval_expr(&condition).is_true() {
+                    true => &mut then_expr,
+                    false => &mut else_expr,
+                };
+                match self.pin_compared_operands(taken, compared) {
+                    Some(x) => **taken = x,
+                    None if !is_changed => return None,
+                    None => {}
+                }
+                ExprKind::Conditional { condition, then_expr, else_expr }
+            }
+            ExprKind::Number(_) | ExprKind::StringLiteral(_) => return None,
+            _ if compared && self.lrm_self_width(e).is_none() => {
+                let v = self.eval_expr(e);
+                return Some(super::type_width_consts::value_expr(&v, false));
+            }
+            _ => return None,
+        };
+        Some(Expression::new(kind, e.span))
+    }
+
+    fn is_comparison(op: &BinaryOp) -> bool {
+        matches!(
+            op,
+            BinaryOp::Eq
+                | BinaryOp::Neq
+                | BinaryOp::CaseEq
+                | BinaryOp::CaseNeq
+                | BinaryOp::WildcardEq
+                | BinaryOp::WildcardNeq
+                | BinaryOp::Lt
+                | BinaryOp::Leq
+                | BinaryOp::Gt
+                | BinaryOp::Geq
+        )
+    }
+
+    /// Whether `e` is an operator expression, in parentheses or not.
+    fn has_operator(e: &Expression) -> bool {
+        matches!(
+            Self::peel_parens(e).kind,
+            ExprKind::Unary { .. } | ExprKind::Binary { .. } | ExprKind::Conditional { .. }
+        )
     }
 
     /// §6.20.2, §8.25 (#1788): convert a class header value parameter's value
@@ -1373,12 +1467,39 @@ impl Simulator {
         let Some(cd) = self.module.classes.get(class_name).cloned() else {
             return value;
         };
+        let known = self.param_range_values(&cd, pname);
+        self.fit_class_value_param(&cd, pname, value, known.as_ref())
+    }
+
+    /// The value that `init`, the default or the constant expression of the parameter
+    /// `pname` of the class `class_name`, has in the running specialization.
+    pub(super) fn eval_named_class_param(
+        &mut self,
+        class_name: &str,
+        pname: &str,
+        init: &Expression,
+    ) -> Value {
+        let Some(cd) = self.module.classes.get(class_name).cloned() else {
+            return self.eval_expr(init);
+        };
+        let known = self.param_range_values(&cd, pname);
+        let value = self.eval_param_arg(&cd, pname, init, known.as_ref());
+        self.fit_class_value_param(&cd, pname, value, known.as_ref())
+    }
+
+    /// The values of the parameters that the declared range of the parameter `pname` of
+    /// `cd` reads, None if it reads none.
+    fn param_range_values(
+        &mut self,
+        cd: &super::elaborate::ElaboratedClass,
+        pname: &str,
+    ) -> Option<HashMap<String, Value>> {
         let mut deps = Vec::new();
         if let Some(dt) = cd.param_types.get(pname).or_else(|| cd.property_types.get(pname)) {
             Self::type_dim_idents(self.resolve_dt_ref(dt), 0, &mut deps);
         }
         if deps.is_empty() {
-            return self.fit_class_value_param(&cd, pname, value, None);
+            return None;
         }
         let mut params = HashMap::default();
         for dep in deps {
@@ -1386,7 +1507,7 @@ impl Simulator {
                 params.insert(dep, v);
             }
         }
-        self.fit_class_value_param(&cd, pname, value, Some(&params))
+        Some(params)
     }
 
     pub(super) fn resolve_value_param_in_current(&mut self, name: &str) -> Option<Value> {
@@ -1442,8 +1563,7 @@ impl Simulator {
             // specialization bound; the cycle guard above covers a
             // self-referential initializer.
             if let Some(init) = local_init {
-                let value = self.eval_expr(&init);
-                return Some(self.fit_named_class_value_param(&base, name, value));
+                return Some(self.eval_named_class_param(&base, name, &init));
             }
             // Declared by an ANCESTOR: `return W;` in a method inherited
             // from `Base#(N*3)` runs with the LEAF spec active, and W is
@@ -1489,8 +1609,7 @@ impl Simulator {
                     if let Some(init) = ancestor_init {
                         let saved = self.current_spec.clone();
                         self.current_spec = Some((anc.clone(), asig));
-                        let v = self.eval_expr(&init);
-                        let v = self.fit_named_class_value_param(&anc, name, v);
+                        let v = self.eval_named_class_param(&anc, name, &init);
                         self.current_spec = saved;
                         return Some(v);
                     }
@@ -1535,11 +1654,11 @@ impl Simulator {
         self.class_context_stack.push(Some(base.clone()));
         self.this_stack.push(None);
         self.push_local_frame(frame);
-        let v = self.eval_expr(&init);
+        let v = self.eval_named_class_param(&base, name, &init);
         self.pop_local_frame();
         self.this_stack.pop();
         self.class_context_stack.pop();
-        Some(self.fit_named_class_value_param(&base, name, v))
+        Some(v)
     }
 
     /// Fragment `idx` of `split_spec_args(sig)`, borrowed: the same
@@ -3766,13 +3885,16 @@ impl Simulator {
         use crate::ast::types::PackedDimension;
         let mut values = self.enclosing_value_params().unwrap_or_default();
         // A `localparam` of `decl` goes by the parameters of `decl`, too.
-        let cd = self.module.classes.get(decl).cloned();
-        for (name, value) in cd.iter().flat_map(|cd| &cd.param_defaults) {
-            if let Some(mut value) = value.clone()
-                && cd.as_ref().is_some_and(|cd| !cd.param_order.contains(name))
-                && Self::put_constants(&mut value, &values)
-            {
-                values.insert(name.clone(), self.eval_expr(&value));
+        if let Some(cd) = self.module.classes.get(decl).cloned() {
+            for (name, value) in &cd.param_defaults {
+                if let Some(mut value) = value.clone()
+                    && !cd.param_order.contains(name)
+                    && Self::put_constants(&mut value, &values)
+                {
+                    let value = self.eval_param_arg(&cd, name, &value, Some(&values));
+                    let value = self.fit_class_value_param(&cd, name, value, Some(&values));
+                    values.insert(name.clone(), value);
+                }
             }
         }
         let mut named = Vec::new();
@@ -3836,14 +3958,34 @@ impl Simulator {
         self.folded_type_args(&named).unwrap_or(named)
     }
 
-    /// §8.13, §23.9: the value of `arg`, which `child` writes in its `extends`,
-    /// with the `values` of its parameters. None if it has a name that is not
-    /// surely known there: the code that calls `new` can have another.
+    /// `values`, of parameters of `class`, with the defaults of its other ones.
+    fn with_default_params(
+        class: &super::elaborate::ElaboratedClass,
+        values: &HashMap<String, Value>,
+    ) -> HashMap<String, Value> {
+        let mut values = values.clone();
+        for (name, default) in &class.param_defaults {
+            if !values.contains_key(name)
+                && let Some(e) = default
+                && let Some(v) = crate::elaborate::const_eval_class_param_i64(e, Some(&values))
+            {
+                values.insert(name.clone(), Self::signed_i64_value(v));
+            }
+        }
+        values
+    }
+
+    /// §8.13, §23.9: the value of `arg`, which `child` writes in its `extends`
+    /// for the parameter `param` of its base, with the `values` of its own
+    /// parameters and the `known` ones of the base. None if it has a name that is
+    /// not surely known there: the code that calls `new` can have another.
     fn extends_arg_value(
         &mut self,
         child: &str,
         arg: &Expression,
         mut values: HashMap<String, Value>,
+        (base, param): (&super::elaborate::ElaboratedClass, &str),
+        known: &HashMap<String, Value>,
     ) -> Option<Value> {
         let mut is_sure = |name: &str, alone: bool| {
             let value = self.class_site_const(child, name);
@@ -3881,7 +4023,9 @@ impl Simulator {
             decl: child.to_string(),
             ..Default::default()
         };
-        Some(self.in_declaring_class(&place, |sim| sim.eval_expr(&arg))).filter(|v| !v.has_xz())
+        let known = Self::with_default_params(base, known);
+        let eval = |sim: &mut Self| sim.eval_param_arg(base, param, &arg, Some(&known));
+        Some(self.in_declaring_class(&place, eval)).filter(|v| !v.has_xz())
     }
 
     /// Value parameters of the running instance, for a specialization
@@ -3932,7 +4076,7 @@ impl Simulator {
     }
 
     /// IEEE 1800-2017 §6.20.2 / §8.25: the value of the declared default `e`
-    /// of a parameter of `chain[0]` (the declaring class, `chain[1..]` its
+    /// of the parameter `pname` of `chain[0]` (the declaring class, `chain[1..]` its
     /// ancestors) for an object under construction. A default belongs to the
     /// CLASS's scope, where the parameters before it are visible with the
     /// values THIS specialization bound (`int D = W*2`) — not to the `new`
@@ -3940,6 +4084,7 @@ impl Simulator {
     /// calling module.
     pub(super) fn eval_param_default(
         &mut self,
+        pname: &str,
         e: &Expression,
         chain: &[std::sync::Arc<crate::compiler::elaborate::ElaboratedClass>],
         instance: &ClassInstance,
@@ -3980,7 +4125,7 @@ impl Simulator {
         self.class_context_stack.push(Some(decl.name.clone()));
         self.this_stack.push(None);
         self.push_local_frame(frame);
-        let v = self.eval_expr(e);
+        let v = self.eval_param_arg(decl, pname, e, instance.unslotted_props_map());
         self.pop_local_frame();
         self.this_stack.pop();
         self.class_context_stack.pop();
@@ -4694,6 +4839,14 @@ impl Simulator {
         // §8.23/§8.25: a nested class built without its own `#(...)` takes
         // the enclosing class's parameters from the enclosing object.
         let nested_args;
+        // An object is open when an argument of its class has no known value, as in
+        // `P #(f())::N n;` where nothing can evaluate `f()`. The parameter has its default
+        // then, which isn't its real value: a type that names it has no known width, and what
+        // is stored there keeps all its bits instead of those that the default leaves.
+        // `new_is_open` is what the caller found in the declaration. An argument that is
+        // unknown here makes the object open as well: one that names a parameter of an open
+        // object whose method runs (`args_are_open`, `runs_open`), or one that was left out
+        // because it has no value (`open_type_args`).
         let mut is_open = std::mem::take(&mut self.new_is_open);
         let type_args = match type_args {
             Some(t) if !t.is_empty() => {
@@ -4980,8 +5133,9 @@ impl Simulator {
                     && !class_def.type_param_names.contains(pname)
                 {
                     // A real, a string, or one of 64 bits, is no `i64`.
-                    let v = self.eval_expr(e);
+                    let v = self.eval_param_arg(class_def, pname, e, Some(&leaf_params));
                     if !v.has_xz() {
+                        let v = self.fit_class_value_param(class_def, pname, v, Some(&leaf_params));
                         leaf_params.insert(pname.clone(), v);
                     }
                 }
@@ -5002,19 +5156,8 @@ impl Simulator {
                 let child_params: std::borrow::Cow<HashMap<String, Value>> = if wi == 0 {
                     std::borrow::Cow::Borrowed(&leaf_params)
                 } else {
-                    let mut m = out.get(&child.name).cloned().unwrap_or_default();
-                    for (pname, pdefault) in child.param_defaults.iter() {
-                        if m.contains_key(pname) {
-                            continue;
-                        }
-                        if let Some(v) = pdefault
-                            .as_ref()
-                            .and_then(|e| crate::elaborate::const_eval_class_param_i64(e, Some(&m)))
-                        {
-                            m.insert(pname.clone(), Self::signed_i64_value(v));
-                        }
-                    }
-                    std::borrow::Cow::Owned(m)
+                    let bound = out.get(&child.name).cloned().unwrap_or_default();
+                    std::borrow::Cow::Owned(Self::with_default_params(child, &bound))
                 };
                 let leaf_params: &HashMap<String, Value> = &child_params;
                 let mut binds: HashMap<String, Value> = HashMap::default();
@@ -5090,7 +5233,8 @@ impl Simulator {
                         let is_own = |e| self.names_own(&child.name, e);
                         let is_sure = v.is_some() && expr.is_none_or(is_own);
                         let own = expr.filter(|_| !is_sure).and_then(|e| {
-                            self.extends_arg_value(&child.name, e, leaf_params.clone())
+                            let to = (&**parent, pname.as_str());
+                            self.extends_arg_value(&child.name, e, leaf_params.clone(), to, &binds)
                         });
                         is_open |= !is_sure && own.is_none();
                         binds.extend(own.or(v).map(|v| (pname.clone(), v)));
@@ -5275,7 +5419,7 @@ impl Simulator {
                     }
                 }
                 if let Some(a) = arg_map.get(pname).filter(|_| is_leaf) {
-                    let v = self.eval_param_arg(&cdef.name, pname, a);
+                    let v = self.eval_param_arg(cdef, pname, a, instance.unslotted_props_map());
                     let v = self.fit_class_value_param(
                         cdef,
                         pname,
@@ -5288,6 +5432,7 @@ impl Simulator {
                         self.eval_expr(e)
                     } else {
                         self.eval_param_default(
+                            pname,
                             e,
                             &classes_to_init[ci..],
                             &instance,

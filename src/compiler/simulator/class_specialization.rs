@@ -5905,7 +5905,7 @@ impl Simulator {
                         self.class_context_stack.push(Some(decl_class.to_string()));
                         self.this_stack.push(None);
                         self.push_local_frame(frame);
-                        let v = self.eval_expr(&pd);
+                        let v = self.eval_named_class_param(decl_class, prop, &pd);
                         self.pop_local_frame();
                         self.this_stack.pop();
                         self.class_context_stack.pop();

@@ -61,6 +61,13 @@ fn words(text: &str) -> impl Iterator<Item = String> + '_ {
     text.split(around).map(str::to_string)
 }
 
+/// The parameters of `class`, a nested one, whose arguments need the running design.
+#[derive(Default)]
+struct OpenArgs {
+    class: Option<std::sync::Arc<super::elaborate::ElaboratedClass>>,
+    params: Vec<String>,
+}
+
 /// The literal for `v` in the text of an argument.
 fn value_text(v: &Value) -> String {
     let sign = if v.is_signed { "s" } else { "" };
@@ -180,7 +187,7 @@ impl Simulator {
         for (cname, cd) in &self.module.classes {
             for (prop, dt) in &cd.property_types {
                 if let Some(args) = self.sibling_class_type_args(cname, dt) {
-                    members.push((cname.clone(), prop.clone(), args, Vec::new(), None));
+                    members.push((cname.clone(), prop.clone(), args, OpenArgs::default(), None));
                     continue;
                 }
                 let (at, dt) = if outer_args(dt) {
@@ -209,7 +216,7 @@ impl Simulator {
         }
         let open = vars.iter().map(|(_, _, calls, _)| calls);
         let mut open = open.chain(members.iter().map(|(_, _, _, calls, _)| calls));
-        if open.any(|calls| !calls.is_empty()) {
+        if open.any(|calls| !calls.params.is_empty()) {
             self.settle_deferred_consts();
         }
         for (key, mut args, calls, at) in vars {
@@ -322,15 +329,16 @@ impl Simulator {
     /// The class that the scoped name `dt` stands for. The name of a nested
     /// class can hold its scope already (`N` of `P` where another class has
     /// an `N` too).
-    fn nested_class(&self, dt: &DataType) -> Option<&crate::compiler::elaborate::ElaboratedClass> {
+    fn nested_class(
+        &self,
+        dt: &DataType,
+    ) -> Option<&std::sync::Arc<crate::compiler::elaborate::ElaboratedClass>> {
         let DataType::TypeReference { name, .. } = dt else {
             return None;
         };
         let classes = &self.module.classes;
         let found = classes.get(&name.qualified());
-        found
-            .or_else(|| classes.get(&name.name.name))
-            .map(|cd| &**cd)
+        found.or_else(|| classes.get(&name.name.name))
     }
 
     /// The typedef that `dt`, the type of the declaration `key`, names: its
@@ -361,16 +369,15 @@ impl Simulator {
     }
 
     /// Give the names in the value arguments among `args` of the nested class
-    /// `dt`, written in `site`, their values. The result names the parameters
-    /// whose arguments need more than that (`f()`), see `settle_calls`, and
-    /// tells the string ones.
+    /// `dt`, written in `site`, their values. The result has those that need
+    /// more than that (`f()`), see `settle_calls`.
     fn settle_values(
         &self,
         args: &mut [Expression],
         dt: &DataType,
         site: Site<'_>,
-    ) -> Vec<(String, bool)> {
-        let mut calls = Vec::new();
+    ) -> OpenArgs {
+        let mut params = Vec::new();
         let class = self.nested_class(dt);
         let is_type = |p: &str| class.is_some_and(|c| c.type_param_names.iter().any(|t| t == p));
         let is_text = |p: &str| class.is_some_and(|c| is_string_param(c, p));
@@ -387,27 +394,32 @@ impl Simulator {
             if self.place_names(e, site, &mut seen, &mut false) && seen.keys().all(is_known) {
                 Self::put_values(e, &seen, is_text);
             } else {
-                calls.push((d.name.name.clone(), is_text));
+                params.push(d.name.name.clone());
             }
         }
-        calls
+        OpenArgs {
+            class: class.cloned(),
+            params,
+        }
     }
 
-    /// §8.25, §11.2.1, §13.4.3: evaluate the arguments of the parameters
-    /// `names` among `args`, written in `site`, for a call of a constant
+    /// §8.25, §11.2.1, §13.4.3: evaluate the arguments `open` among `args`,
+    /// written in `site`, for a call of a constant
     /// function, a member of a structure or a `$bits`. One that reads a
     /// parameter of the class it is in waits for the object. One without a
     /// known value is left open (`.W()`), see `open_type_args`.
-    fn settle_calls(&mut self, args: &mut [Expression], names: &[(String, bool)], site: Site<'_>) {
+    fn settle_calls(&mut self, args: &mut [Expression], open: &OpenArgs, site: Site<'_>) {
         for arg in args {
             let ExprKind::NamedArg(d) = &mut arg.kind else {
                 continue;
             };
-            let of = names.iter().find(|(n, _)| *n == d.name.name);
-            let (Some(e), Some(&(_, is_text))) = (d.expr.as_deref_mut(), of) else {
+            let param = open.params.iter().find(|p| **p == d.name.name);
+            let (Some(e), Some(param)) = (d.expr.as_deref_mut(), param) else {
                 continue;
             };
-            if let Some(value) = self.argument_value(e, site) {
+            let to = open.class.as_deref().map(|class| (class, param.as_str()));
+            let is_text = to.is_some_and(|(class, param)| is_string_param(class, param));
+            if let Some(value) = self.argument_value(e, site, to) {
                 d.expr = value.map(|v| Box::new(value_expr(&v, is_text)));
             }
         }
@@ -446,9 +458,15 @@ impl Simulator {
         None
     }
 
-    /// The value of the constant expression `e`, written in `site`, as far as
-    /// it has one. None: a parameter of the class `site` is part of it.
-    fn argument_value(&mut self, e: &mut Expression, site: Site<'_>) -> Option<Option<Value>> {
+    /// The value of the constant expression `e`, written in `site` for the
+    /// parameter `to` of a class, as far as it has one. None: a parameter of the
+    /// class `site` is part of it.
+    fn argument_value(
+        &mut self,
+        e: &mut Expression,
+        site: Site<'_>,
+        to: Option<(&super::elaborate::ElaboratedClass, &str)>,
+    ) -> Option<Option<Value>> {
         let (Site::Class(key) | Site::Around(key)) = site;
         let mut names = Vec::new();
         Self::arg_names(e, &mut names);
@@ -528,7 +546,13 @@ impl Simulator {
             self.class_context_stack.push(Some(key.to_string()));
             self.this_stack.push(None);
         }
-        let value = self.constant_expr_value(e);
+        let value = match to {
+            Some((class, param)) => {
+                let value = self.muted_value(|sim| sim.eval_param_arg(class, param, e, None));
+                value.map(|v| self.fit_to_literal_type(class, param, v))
+            }
+            None => self.constant_expr_value(e),
+        };
         if in_class {
             self.this_stack.pop();
             self.class_context_stack.pop();
@@ -570,7 +594,7 @@ impl Simulator {
         if matches!(e.kind, ExprKind::AssignmentPattern(..)) {
             return None;
         }
-        let value = self.muted_value(|sim| sim.eval_param_arg(&class.name, param, e))?;
+        let value = self.muted_value(|sim| sim.eval_param_arg(class, param, e, None))?;
         let value = self.fit_to_literal_type(class, param, value);
         Some(value_expr(&value, is_string_param(class, param)))
     }

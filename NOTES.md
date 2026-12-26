@@ -38,8 +38,10 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   has one of the same name. A static reached through a handle (`o.n`) is that
   of the object's own specialization, also in a class that extends another
   specialization of the handle's class. `$bits(T)`
-  works in the arguments of `#(...)` there and in an `extends` clause. An
-  actual is evaluated at the width of a formal declared with a type name (`T
+  works in the arguments of `#(...)` there and in an `extends` clause. A class
+  argument that calls a static method is evaluated at the width of its
+  parameter: `extends B #(S::f() + 4'd12)` keeps the carry for an `int`. So are
+  a default and a constant of a class with parameters. An actual is evaluated at the width of a formal declared with a type name (`T
   x`, a typedef, a packed struct) or sized by a parameter (`[W-1:0]`, the `W`
   of the scope that declares the subroutine or its class), of a method, a
   function or an import: with 8-bit `a` and `b`, `f(a + b)` keeps its carry,
@@ -122,6 +124,11 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   member of a constant is still read wrong (`logic [LIST[2]:0] m;`). A local
   variable of a procedure doesn't get the value of a genvar in a class argument
   yet. A `$display` in a function that a class argument calls prints no line.
+  A call counts as 0 in an argument of `extends` where a function of the module
+  returns a parameter of the module instance (`B #(f() + 4'd12)`), and in a
+  constant of a class without parameters (`localparam int J = S::f() + 1;`). A
+  typedef of a class whose argument calls a static method (`typedef B #(S::f())
+  t;`) has the default.
   The methods of a class in a loop generate block use the constants of the last
   block, and cut values to a width that one of these gives. A conditional
   within a type argument (`c #(box #(W > 5 ? 3 : W)) x;`) makes a

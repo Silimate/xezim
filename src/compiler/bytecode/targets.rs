@@ -923,7 +923,12 @@ impl<'a> BytecodeCompiler<'a> {
         if h.root.is_some() || h.path.len() != 1 {
             return false;
         }
-        let name = h.path[0].name.name.as_str();
+        self.frame_bound_name(h.path[0].name.name.as_str())
+    }
+
+    /// Whether `name` is bound in the compiled frame: a formal or local of
+    /// the block or an inlined subroutine, or a member of the method's class.
+    pub(super) fn frame_bound_name(&self, name: &str) -> bool {
         self.local_var_regs.contains_key(name)
             || self.local_var_array.contains_key(name)
             || self.local_array_regs.contains_key(name)

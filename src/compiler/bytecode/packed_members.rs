@@ -1172,11 +1172,21 @@ impl<'a> BytecodeCompiler<'a> {
             .and_then(|d| d.first().copied())
     }
 
+    /// §13.4: notes the declared type of the formal or local held in `reg`
+    /// when it can hold a member, for `member_chain_dims`.
+    pub(super) fn note_local_decl_type(&mut self, reg: RegId, dt: &crate::ast::types::DataType) {
+        use crate::ast::types::DataType as D;
+        if matches!(dt, D::TypeReference { .. } | D::Struct(_)) {
+            self.local_decl_types.insert(reg, dt.clone());
+        }
+    }
+
     pub(super) fn record_local_packed_type(
         &mut self,
         reg: RegId,
         dt: &crate::ast::types::DataType,
     ) {
+        self.note_local_decl_type(reg, dt);
         let (Some(params), Some(types)) = (self.params, self.typedef_types) else {
             return;
         };

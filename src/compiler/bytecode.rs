@@ -1227,6 +1227,11 @@ pub struct BytecodeCompiler<'a> {
     local_var_struct_elems: HashMap<String, (RegId, FormalStructElems)>,
     /// Packed geometry follows a local's register through inlined frames.
     local_packed_types: HashMap<RegId, crate::ast::types::DataType>,
+    /// §13.4: the declared type of each register-backed formal and local
+    /// that can hold a member (a named or a struct type), by its register.
+    /// A member select chain rooted in it places its labels by this type
+    /// (`member_chain_dims`), never by a design variable of the same name.
+    local_decl_types: HashMap<RegId, crate::ast::types::DataType>,
     /// §6.11.1, §7.2.1: register-backed locals of a 2-state packed type
     /// that `local_kinds` does not type (`bit [3:0][7:0]`, a packed struct
     /// of `bit` members); `emit_local_fit` drops their x and z.
@@ -1572,6 +1577,7 @@ impl<'a> BytecodeCompiler<'a> {
             local_var_struct: HashMap::default(),
             local_var_struct_elems: HashMap::default(),
             local_packed_types: HashMap::default(),
+            local_decl_types: HashMap::default(),
             two_state_packed_locals: HashSet::default(),
             local_array_types: HashMap::default(),
             cast_widths: None,
@@ -2037,6 +2043,9 @@ impl<'a> BytecodeCompiler<'a> {
         }
         if !self.local_packed_types.is_empty() {
             self.local_packed_types.remove(&r);
+        }
+        if !self.local_decl_types.is_empty() {
+            self.local_decl_types.remove(&r);
         }
         if !self.local_array_types.is_empty() {
             self.local_array_types.remove(&r);

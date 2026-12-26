@@ -112,22 +112,27 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   default that a parameter of its own class sizes (`class C #(int W = 4, type T
   = logic [W:0]);`) has the width that elaboration's value of the parameter
   gives it. A member declared with one that `$bits` of another type parameter
-  sizes (`type U = logic [$bits(T):0]`, `U u;`) has 1 bit. In an object that
-  class code builds, `$bits(T)` is that of the default type where another
-  argument is a concatenation, a select of a constant or a call (`box #(logic
-  [8:0], {"a", "b"}) b = new;`), but not in one that a module, an interface or
-  a program builds. `$bits(T)` in a class that gets a type `p::t` of a package
-  in another class, which has a property `p`, can be that of a type `t` of a
-  module. A method formal sized by `$bits` of a class type and one of these, or
-  of such a type, has the width of its actual there, also one sized by a string
-  or by a parameter of more than 64 bits. The range of a property can't call a
-  function with a string argument yet. In the range of a property, a local or a
-  result there, an element or a member of a constant is still read wrong
-  (`logic [LIST[2]:0] m;`). A local variable of a procedure doesn't get the
-  value of a genvar in a class argument yet. `C::p` names the static of the
-  class `C` also where a variable `C` is visible (§6.19, §6.20.3, §6.24.1,
-  §20.6.2, §20.7, §23.9, §8.7, §8.9, §8.10, §8.13, §8.23, §8.25, §11.2.1,
-  §11.6.1, §11.8.2, §13.4.1, §13.4.3, §13.5, §18.5, §26.3, §27.4, §35.5.6).
+  sizes (`type U = logic [$bits(T):0]`, `U u;`) has 1 bit. `$bits(T)` in a
+  class that gets a type `p::t` of a package in another class, which has a
+  property `p`, can be that of a type `t` of a module. A method formal sized by
+  `$bits` of a class type and one of these, or of such a type, has the width of
+  its actual there, also one sized by a string or by a parameter of more than
+  64 bits. The range of a property can't call a function with a string argument
+  yet. In the range of a property, a local or a result there, an element or a
+  member of a constant is still read wrong (`logic [LIST[2]:0] m;`). A local
+  variable of a procedure doesn't get the value of a genvar in a class argument
+  yet. A `$display` in a function that a class argument calls prints no line.
+  The methods of a class in a loop generate block use the constants of the last
+  block, and cut values to a width that one of these gives. A conditional
+  within a type argument (`c #(box #(W > 5 ? 3 : W)) x;`) makes a
+  specialization for each `W`. A method formal of a base class that gets a
+  typedef of a module instance (`class F extends B #(w_t);`) keeps the whole
+  value. A write to bit 0 of a `logic [$bits(T):1] p;` changes bit 1. A static
+  packed struct that the class around its class sizes doesn't equal a cast to
+  its type of a value that is too wide. `C::p` names the static of the class
+  `C` also where a variable `C` is visible (§6.19, §6.20.3, §6.24.1, §20.6.2,
+  §20.7, §23.9, §8.7, §8.9, §8.10, §8.13, §8.23, §8.25, §11.2.1, §11.6.1,
+  §11.8.2, §13.4.1, §13.4.3, §13.5, §18.5, §26.3, §27.4, §35.5.6).
   (Silimate/xezim#619)
 * An array element can be written with an index that is itself a part-select
   (`mem[addr[5:0]] = data`, `h.a[k[0 +: 4]] = v`) while a class object or a

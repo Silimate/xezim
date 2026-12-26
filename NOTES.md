@@ -186,6 +186,18 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Performance**
 
+* A statement that compiled code hands to the interpreter skips the probes
+  that cannot answer in the design it runs in: the rewrite of a package
+  class's static member, asked of every select and member read, when no
+  package declares a class; the receiver of a class property, when no class
+  object is alive and the receiver is a name or a member or element of one;
+  and the hash of each bare name against the names that two packages
+  declare, now a test of the name's length and end bytes. A select of a
+  packed variable declared outside any instance keeps its laid-out type,
+  which every read and write resolved and copied again; a typedef or an
+  enum declared at run time drops what is kept. A loop over the members of
+  a top-level packed struct (`v.valid[i] = w[i]`, `v.dest[r % 8] = 6'(r)`)
+  takes about a third less time.
 * A continuous assignment that reads a constant bit or part of an input
   port connected to a concatenation (`i_clk` of a port wired to
   `i_clkph[j]`, with `i_clkph` connected to `{p15, ..., p0}`) reads only the

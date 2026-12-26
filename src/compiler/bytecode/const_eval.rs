@@ -410,7 +410,7 @@ impl<'a> BytecodeCompiler<'a> {
                 // associative array or a collection of collections (or a
                 // property a method names like one) is sized by its
                 // current contents at run time.
-                if self.sized_at_run_time(nm) || self.module_string_select_base(a).is_some() {
+                if self.sized_at_run_time(nm) {
                     return None;
                 }
                 self.cast_widths
@@ -500,16 +500,7 @@ impl<'a> BytecodeCompiler<'a> {
             {
                 return None;
             }
-            let &(lo, hi, ew) = self.arrays.get(&name)?;
-            // §6.16, §20.6.2: an element of an array of strings is sized by
-            // its contents. The string registry names the elements
-            // (`sa[0]`), not the array; without the registry a string
-            // element is a 1024-bit row like any other.
-            let strings = match self.string_signals {
-                Some(set) => set.contains(&format!("{name}[{}]", lo.min(hi))),
-                None => ew == 1024,
-            };
-            return (!strings).then_some(ew);
+            return self.arrays.get(&name).map(|&(_, _, ew)| ew);
         }
         if let Some(ew) = self.packed_elem_width_of(h) {
             return Some(ew);
@@ -519,12 +510,6 @@ impl<'a> BytecodeCompiler<'a> {
             .signal_real
             .is_some_and(|r| r.get(id).copied().unwrap_or(false))
         {
-            return None;
-        }
-        // §6.16: a select of a string is a byte. The bare name misses a
-        // sub-instance's string (held as `u.s`), and a compiler without the
-        // string registry cannot tell a string from a 1024-bit vector.
-        if self.module_string_select_base(base).is_some() {
             return None;
         }
         Some(1)

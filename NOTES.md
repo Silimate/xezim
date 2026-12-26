@@ -201,8 +201,7 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   (`a[i +: $clog2(M)]`) and as an operand (§20.8.1, §11.4.12.1, §11.5.1);
   such statements ran in the interpreter. With the change above, a 3 µs run
   of a 64-core design's I/O test interprets 73,000 statements of these kinds
-  instead of 1.36 million, and simulates the time after time 0 in 151 s
-  instead of 196 s.
+  instead of 1.36 million.
 * A continuous assignment that reads a constant bit or part of an input
   port connected to a concatenation (`i_clk` of a port wired to
   `i_clkph[j]`, with `i_clkph` connected to `{p15, ..., p0}`) reads only the

@@ -785,24 +785,30 @@ impl Simulator {
                             return changed;
                         }
                     }
+                    let elem = Self::name_with_index(&base, i);
+                    let stored_here = self.signal_name_to_id.contains_key(elem.as_str())
+                        || self.sig_contains_key(&elem)
+                        || (may_create && base.contains('.'));
                     // §7.4.6, §7.5, §7.10.1: no element past the end of a
-                    // struct member that is a dynamic array or a queue.
+                    // struct member that is a dynamic array or a queue. An
+                    // element that a later arm appends is left to it: once the
+                    // queue is longer, `q[q.size()]` names another one.
+                    let appended_later = !stored_here
+                        && self.is_queue_store(&base)
+                        && u64::try_from(i).is_ok_and(|i| i == self.get_queue_size(&base));
                     if self.has_dynamic_array(&base)
+                        && !appended_later
                         && self.prepare_sequence_index(&base, Some(i)).is_none()
                     {
                         return false;
                     }
-                    let elem = Self::name_with_index(&base, i);
                     // A module-level struct has its element signals
                     // pre-registered. A PROCEDURAL-LOCAL one does not —
                     // nothing is registered for it at all — so create the
                     // element on first write. Restricted to a member path
                     // (`base` contains a dot), so a plain local vector's
                     // bit-write is never diverted here.
-                    if self.signal_name_to_id.contains_key(elem.as_str())
-                        || self.sig_contains_key(&elem)
-                        || (may_create && base.contains('.'))
-                    {
+                    if stored_here {
                         // A block-local fixed array's element is fitted to
                         // its declared type (see `fit_block_local_array_elem`).
                         // §7.4.5, §8.9 (#1811): a static struct array's array

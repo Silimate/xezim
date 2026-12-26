@@ -184,11 +184,11 @@ const ROWS_SIBLINGS: [(&str, bool); 14] = [
 /// that a specialization or an instance binds: in a class (`E`), a derived
 /// class (`D`), a class nested in a parameterized one (`O#(..)::I`), a
 /// module instance (`m`), a generate block in it, a for-generate block, a
-/// module nested in it (§23.4), an interface, a program and the top module,
-/// whose `T` keeps its default. Elsewhere `T` is the class: in a child
-/// instance of a module with a `T` but none of its own (a type name is not
-/// looked up upwards through instances, §23.9), in a package and in the
-/// compilation unit. `{T}`, `{A}` and `{B}` are the states of the typedefs
+/// module nested in it (§23.4), a class declared in it, an interface, a
+/// program and the top module, whose `T` keeps its default. Elsewhere `T` is
+/// the class: in a child instance of a module with a `T` but none of its own
+/// (a type name is not looked up upwards through instances, §23.9), a class
+/// declared in that child, a package and the compilation unit. `{T}`, `{A}` and `{B}` are the states of the typedefs
 /// of classes `T`, `A` and `B`.
 const SRC_TPARAM: &str = r#"
 class A; typedef {A} [7:0] n_t; endclass
@@ -220,6 +220,8 @@ program prg #(type T = A) ();
 endprogram
 module kid ();
   function automatic T::n_t f(); if (f == 0) f = 9; else f = 10; endfunction
+  class KK; function T::n_t f(); if (f == 0) f = 9; else f = 10; endfunction endclass
+  KK kk = new;
 endmodule
 module m #(type T = A) ();
   function automatic T::n_t f(); if (f == 0) f = 9; else f = 10; endfunction
@@ -231,13 +233,19 @@ module m #(type T = A) ();
   end
   module nest ();
     function automatic T::n_t f(); if (f == 0) f = 9; else f = 10; endfunction
+    class NK; function T::n_t f(); if (f == 0) f = 9; else f = 10; endfunction endclass
+    NK nk = new;
   endmodule
+  class MK; function T::n_t f(); if (f == 0) f = 9; else f = 10; endfunction endclass
+  MK mk = new;
   nest un ();
   kid uk ();
 endmodule
 module top #(type T = B);
   function automatic T::n_t f(); if (f == 0) f = 9; else f = 10; endfunction
   E #(A) ea; E #(B) eb; D #(A) da; D #(B) db; O#(A)::I ia; O#(B)::I ib;
+  class TK; function T::n_t f(); if (f == 0) f = 9; else f = 10; endfunction endclass
+  TK tk = new;
   m #(A) ma (); m #(.T(B)) mb (); ifc #(B) ui (); prg #(B) up (); kid uk ();
   initial begin
     ea = new; eb = new; da = new; db = new; ia = new; ib = new;
@@ -254,6 +262,10 @@ module top #(type T = B);
     $display("R|1.child_A %0d", ma.uk.f()); $display("R|1.child_B %0d", mb.uk.f());
     $display("R|1.child_top %0d", uk.f()); $display("R|1.package %0d", pk::f());
     $display("R|1.unit %0d", uf());
+    $display("R|1.class_module_A %0d", ma.mk.f()); $display("R|1.class_module_B %0d", mb.mk.f());
+    $display("R|1.class_top_B %0d", tk.f()); $display("R|1.class_child %0d", uk.kk.f());
+    $display("R|1.class_nested_module_A %0d", ma.un.nk.f());
+    $display("R|1.class_nested_module_B %0d", mb.un.nk.f());
     // order 2
     $display("R|2.scope_B %0d", eb.m()); $display("R|2.scope_A %0d", ea.m());
     $display("R|2.extends_B %0d", db.m()); $display("R|2.extends_A %0d", da.m());
@@ -267,6 +279,10 @@ module top #(type T = B);
     $display("R|2.child_B %0d", mb.uk.f()); $display("R|2.child_A %0d", ma.uk.f());
     $display("R|2.child_top %0d", uk.f()); $display("R|2.package %0d", pk::f());
     $display("R|2.unit %0d", uf());
+    $display("R|2.class_module_B %0d", mb.mk.f()); $display("R|2.class_module_A %0d", ma.mk.f());
+    $display("R|2.class_top_B %0d", tk.f()); $display("R|2.class_child %0d", uk.kk.f());
+    $display("R|2.class_nested_module_B %0d", mb.un.nk.f());
+    $display("R|2.class_nested_module_A %0d", ma.un.nk.f());
   end
 endmodule
 "#;
@@ -279,9 +295,10 @@ const TPARAM_DESIGNS: [(&str, &str, &str); 3] = [
 ];
 
 /// Rows of `SRC_TPARAM` (after `R|<order>.`), the class whose `n_t` each
-/// returns, and whether the binding is resolved. A class's is not: its
-/// start value stays x, so only the rows of a 4-state binding are checked.
-const TPARAM_ROWS: [(&str, &str, bool); 22] = [
+/// returns, and whether the binding is resolved. In a class, including one
+/// declared in a module, it is not: the start value stays x, so only the
+/// rows of a 4-state binding are checked.
+const TPARAM_ROWS: [(&str, &str, bool); 28] = [
     ("scope_A", "A", false),
     ("scope_B", "B", false),
     ("extends_A", "A", false),
@@ -304,6 +321,12 @@ const TPARAM_ROWS: [(&str, &str, bool); 22] = [
     ("child_top", "T", true),
     ("package", "T", true),
     ("unit", "T", true),
+    ("class_module_A", "A", false),
+    ("class_module_B", "B", false),
+    ("class_top_B", "B", false),
+    ("class_child", "T", true),
+    ("class_nested_module_A", "A", false),
+    ("class_nested_module_B", "B", false),
 ];
 
 fn run(tag: &str, src: &str, env: Option<(&str, &str)>, args: &[&str]) -> Vec<String> {

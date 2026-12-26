@@ -2989,6 +2989,15 @@ impl Simulator {
                     // FSM streams run on the control executor only.
                     bail!();
                 }
+                // §10.6.1, §10.6.2: as in four-state compiled code. Only in an
+                // edge block, whose fallback sets no scope.
+                TsInsn::Fallback(st)
+                    if self.ts_cur_eidx == u32::MAX && self.skip_idle_release(st) =>
+                {
+                    if self.finished {
+                        return true;
+                    }
+                }
                 TsInsn::Fallback(st) => {
                     let st = st.clone();
                     self.prof_fallback_insns += 1;
@@ -4104,6 +4113,15 @@ impl Simulator {
                     TsInsn::WaitEdge { .. } | TsInsn::WaitDelayRaw { .. } => {
                         // FSM streams run on the control executor only.
                         return false;
+                    }
+                    // §10.6.1, §10.6.2: as in four-state compiled code. Only in an
+                    // edge block, whose fallback sets no scope.
+                    TsInsn::Fallback(st)
+                        if self.ts_cur_eidx == u32::MAX && self.skip_idle_release(st) =>
+                    {
+                        if self.finished {
+                            return true;
+                        }
                     }
                     TsInsn::Fallback(st) => {
                         let st = st.clone();

@@ -186,6 +186,22 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Performance**
 
+* A `release` or `deassign` in compiled code while no `force` and no
+  procedural continuous `assign` is active anywhere returns before the
+  interpreter's set-up (§10.6.1, §10.6.2). The interpreter already returned
+  at once for such a release, but compiled code handed each one to it, and
+  that hand-over cost more than the test; a testbench that releases its idle
+  forces at every clock ran about 600 million of them in one run. Such a
+  release no longer counts on the `fallbacks=` line of `[PROF] edge_detect`;
+  `[PROF] release_noop_skips` counts it as before.
+* A statement or expression that compiled code hands to the interpreter
+  (a `force`, a system function compiled code does not evaluate) reads the
+  clock and adds to the `[PROF] fallback_reason` table only when profiling
+  (`--profile`, `XEZIM_PROFILE_TIMING=1`). Each one read the clock twice
+  and hashed its reason at every execution, about 120 ns, more than many of
+  the statements themselves cost; a run that hands 600 million statements to
+  the interpreter spent about 75 s on it. `--verbose` still counts them
+  (`fallbacks=` on the `[PROF] edge_detect` line).
 * A continuous assignment that reads a constant bit or part of an input
   port connected to a concatenation (`i_clk` of a port wired to
   `i_clkph[j]`, with `i_clkph` connected to `{p15, ..., p0}`) reads only the

@@ -142,14 +142,15 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   class sizes it that has the `$bits` of a variable, calls a function of the
   class or reads one of a class with arguments (`D #(2)::N`), where another
   scope reads the default of a parameter with one of these (`D #()::M`), and
-  where the type of a variable does (`typedef type(v) t;`, `$bits(t)`). In a
-  module that another instantiates it also has them where a constant or a base
-  class gets one of a class of the module (`localparam int N = D::N;`), or a
-  constant of such a class one of the module (`localparam int G = M + 1;`).
-  `C::p` names the static of the class `C` also where a variable `C` is visible
-  (§6.19, §6.20.3, §6.24.1, §20.6.2, §20.7, §23.9, §8.7, §8.9, §8.10, §8.13,
-  §8.23, §8.25, §11.2.1, §11.6.1, §11.8.2, §13.4.1, §13.4.3, §13.5, §18.5,
-  §26.3, §27.4, §35.5.6).
+  where the type of a variable does (`typedef type(v) t;`, `$bits(t)`), or
+  where a `defparam` or a constant of a generate block calls a function of a
+  class. In a module that another instantiates it also has them where a
+  constant or a base class gets one of a class of the module (`localparam int N
+  = D::N;`), or a constant of such a class one of the module (`localparam int G
+  = M + 1;`). `C::p` names the static of the class `C` also where a variable
+  `C` is visible (§6.19, §6.20.3, §6.24.1, §20.6.2, §20.7, §23.9, §8.7, §8.9,
+  §8.10, §8.13, §8.23, §8.25, §11.2.1, §11.6.1, §11.8.2, §13.4.1, §13.4.3,
+  §13.5, §18.5, §26.3, §27.4, §35.5.6).
   (Silimate/xezim#619)
 * An array element can be written with an index that is itself a part-select
   (`mem[addr[5:0]] = data`, `h.a[k[0 +: 4]] = v`) while a class object or a

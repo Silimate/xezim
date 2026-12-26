@@ -186,6 +186,20 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Performance**
 
+* The assertion edge pass visits only the concurrent assertion sites that
+  can have a clock event or something to cancel: those on a scalar clock
+  cell that moved since its last pass, those whose clock has no such cell
+  (an expression or a clocking event), those whose `disable iff` is looked
+  at between ticks (one that is not made of signal reads) and those that may
+  have an attempt in flight (§16.5, §16.12, #1654). It visited every site at
+  every pass of every time slot, and found most of them with nothing to do:
+  256 asserts on four slow clocks next to a signal that changes every
+  picosecond were 512,000 visits in 2,000 ps and are now 14,080. The index
+  of sites by clock cell is built at the first pass, extended for sites
+  registered later, built again after a checkpoint restore or a run-time
+  `default disable iff`, and set aside while VPI assertion callbacks are on.
+  `XEZIM_PROFILE_TIMING=1` prints its size: `[PROF] sva_scan sites=…
+  clock_cells=… every_pass=… loud_guards=…`.
 * A continuous assignment that reads a constant bit or part of an input
   port connected to a concatenation (`i_clk` of a port wired to
   `i_clkph[j]`, with `i_clkph` connected to `{p15, ..., p0}`) reads only the

@@ -1730,6 +1730,14 @@ pub struct Simulator {
     /// sva_guard_evals=…`): the sites visited, those whose clock events were
     /// evaluated, and the `disable iff` guards evaluated (#1654).
     sva_edge_counts: [u64; 3],
+    /// The sites each assertion clock cell can tick (`SvaScan`). Derived,
+    /// not saved.
+    #[serde(skip)]
+    sva_scan: SvaScan,
+    /// Moves when a site's guard or clocks change after registration, so
+    /// `sva_scan` is built again.
+    #[serde(skip)]
+    sva_sites_gen: u64,
     /// A site's clock event is recorded (`fired`) and not evaluated yet.
     sva_owed: bool,
     /// §16.13: while a multiclocked site steps its attempts, the clocks

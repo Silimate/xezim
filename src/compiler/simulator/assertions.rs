@@ -4684,54 +4684,275 @@ impl Simulator {
 
     /// Mark each site whose clock event happened since the last call, with
     /// its `iff` guard checked then.
+    ///
+    /// §16.5, #1654: no clock event without a clock that moved. The pass
+    /// visits the sites on the clock cells that moved since the last pass
+    /// (`SvaScan`), the sites with a clock that has no cell, and those whose
+    /// `disable iff` is looked at between ticks; any other site would find
+    /// its clocks unmoved and do nothing. A site evaluated in the pass that
+    /// can run a call has the cells read again, so a clock it moves reaches
+    /// the later sites in the same pass, as when every site was visited.
+    /// While VPI assertion callbacks are on, which can move a clock from any
+    /// site's cancel, every site is visited.
     pub(super) fn sva_note_edges(&mut self) {
-        self.sva_edge_counts[0] += self.sva_sites.len() as u64;
-        for i in 0..self.sva_sites.len() {
-            if self.sva_sites[i].future.is_some() {
-                self.sva_note_future_edge(i);
+        if self.vpi_assert_on {
+            self.sva_scan.built = None;
+            self.sva_edge_counts[0] += self.sva_sites.len() as u64;
+            for i in 0..self.sva_sites.len() {
+                self.sva_note_site(i);
             }
-            // §16.5: no clock event without a clock that moved. A scalar
-            // clock cell whose bit is the one the site saw last cannot have
-            // an edge or a change, and its `iff` is not looked at (#1654).
-            let site = &self.sva_sites[i];
-            if site
-                .events
-                .iter()
-                .chain(site.sub_clocks.iter().flatten())
-                .all(|e| self.sva_clock_cell_unmoved(e))
-            {
-                if !site.quiet_disable || !site.idle() {
-                    self.sva_cancel_disabled(i);
+            return;
+        }
+        let mut visit = std::mem::take(&mut self.sva_scan.visit);
+        visit.clear();
+        self.sva_scan_prepare(&mut visit);
+        let mut k = 0;
+        while k < visit.len() {
+            let i = visit[k];
+            k += 1;
+            self.sva_note_site(i);
+            if self.sva_scan.writes[i] {
+                self.sva_scan_moved_since(&mut visit, k, i);
+            }
+        }
+        self.sva_edge_counts[0] += visit.len() as u64;
+        self.sva_scan.visit = visit;
+    }
+
+    /// One site of `sva_note_edges`.
+    fn sva_note_site(&mut self, i: usize) {
+        if self.sva_sites[i].future.is_some() {
+            self.sva_note_future_edge(i);
+        }
+        // §16.5: no clock event without a clock that moved. A scalar
+        // clock cell whose bit is the one the site saw last cannot have
+        // an edge or a change, and its `iff` is not looked at (#1654).
+        let site = &self.sva_sites[i];
+        if site
+            .events
+            .iter()
+            .chain(site.sub_clocks.iter().flatten())
+            .all(|e| self.sva_clock_cell_unmoved(e))
+        {
+            if !site.quiet_disable || !site.idle() {
+                self.sva_cancel_disabled(i);
+            }
+            return;
+        }
+        self.sva_edge_counts[1] += 1;
+        let mut events = std::mem::take(&mut self.sva_sites[i].events);
+        let mut mask = u64::from(self.sva_events_fired(&mut events));
+        self.sva_sites[i].events = events;
+        // §16.13: each clock of a multiclocked sequence keeps its own
+        // previous value, whichever of them ticked.
+        if !self.sva_sites[i].sub_clocks.is_empty() {
+            let mut subs = std::mem::take(&mut self.sva_sites[i].sub_clocks);
+            for (k, ev) in subs.iter_mut().enumerate() {
+                if self.sva_events_fired(ev) {
+                    mask |= 1u64 << (k + 1);
                 }
-                continue;
             }
-            self.sva_edge_counts[1] += 1;
-            let mut events = std::mem::take(&mut self.sva_sites[i].events);
-            let mut mask = u64::from(self.sva_events_fired(&mut events));
-            self.sva_sites[i].events = events;
-            // §16.13: each clock of a multiclocked sequence keeps its own
-            // previous value, whichever of them ticked.
-            if !self.sva_sites[i].sub_clocks.is_empty() {
-                let mut subs = std::mem::take(&mut self.sva_sites[i].sub_clocks);
-                for (k, ev) in subs.iter_mut().enumerate() {
-                    if self.sva_events_fired(ev) {
-                        mask |= 1u64 << (k + 1);
+            self.sva_sites[i].sub_clocks = subs;
+        }
+        let fired = mask != 0;
+        if !fired {
+            let site = &self.sva_sites[i];
+            if !site.quiet_disable || !site.idle() {
+                self.sva_cancel_disabled(i);
+            }
+            return;
+        }
+        self.sva_sites[i].fired = true;
+        self.sva_sites[i].clk_mask |= mask;
+        self.sva_owed = true;
+        self.sva_scan.fired.push(i);
+    }
+
+    /// The sites `sva_note_edges` visits, in index order, into `visit`; the
+    /// index is extended for the sites registered since the last pass (which
+    /// are visited) or built again with every site visited.
+    fn sva_scan_prepare(&mut self, visit: &mut Vec<usize>) {
+        let n = self.sva_sites.len();
+        let from = match self.sva_scan.built {
+            Some((m, g)) if g == self.sva_sites_gen && m <= n => m,
+            _ => {
+                let mut fresh = SvaScan {
+                    visit: std::mem::take(&mut self.sva_scan.visit),
+                    ..SvaScan::default()
+                };
+                // The tick of a site recorded before the rebuild still waits.
+                fresh.fired = std::mem::take(&mut self.sva_scan.fired);
+                self.sva_scan = fresh;
+                0
+            }
+        };
+        for j in from..n {
+            self.sva_scan_add_site(j);
+            visit.push(j);
+        }
+        self.sva_scan.built = Some((n, self.sva_sites_gen));
+        let scan = &mut self.sva_scan;
+        for (k, cell) in scan.cells.iter_mut().enumerate() {
+            let now = self.signal_table[cell.0].get_bit_code(cell.1);
+            if now != cell.2 {
+                cell.2 = now;
+                visit.extend_from_slice(&scan.cell_sites[k]);
+            }
+        }
+        visit.extend_from_slice(&scan.every);
+        visit.extend_from_slice(&scan.loud);
+        let flags = &scan.busy_flag;
+        scan.busy.retain(|&i| flags[i]);
+        visit.extend_from_slice(&scan.busy);
+        visit.sort_unstable();
+        visit.dedup();
+    }
+
+    /// Index site `j` (`SvaScan`).
+    fn sva_scan_add_site(&mut self, j: usize) {
+        let site = &self.sva_sites[j];
+        let scan = &mut self.sva_scan;
+        let mut every = site.future.is_some();
+        let mut writes = every
+            || site
+                .disable
+                .as_ref()
+                .is_some_and(|g| !Self::sva_expr_pure(g));
+        for e in site.events.iter().chain(site.sub_clocks.iter().flatten()) {
+            match e.scalar_clock_id {
+                Some(id) => {
+                    let key = (id, e.scalar_clock_bit.unwrap_or(0) as usize);
+                    let k = *scan.cell_of.entry(key).or_insert_with(|| {
+                        scan.cells.push((key.0, key.1, SVA_CELL_UNSEEN));
+                        scan.cell_sites.push(Vec::new());
+                        scan.cells.len() - 1
+                    });
+                    if scan.cell_sites[k].last() != Some(&j) {
+                        scan.cell_sites[k].push(j);
                     }
                 }
-                self.sva_sites[i].sub_clocks = subs;
-            }
-            let fired = mask != 0;
-            if !fired {
-                let site = &self.sva_sites[i];
-                if !site.quiet_disable || !site.idle() {
-                    self.sva_cancel_disabled(i);
+                None => {
+                    every = true;
+                    writes |= !Self::sva_expr_pure(&e.event.expr);
                 }
-                continue;
             }
-            self.sva_sites[i].fired = true;
-            self.sva_sites[i].clk_mask |= mask;
-            self.sva_owed = true;
+            writes |= e
+                .event
+                .iff
+                .as_ref()
+                .is_some_and(|g| !Self::sva_expr_pure(g));
         }
+        if every {
+            scan.every.push(j);
+        }
+        // `sva_cancel_disabled` does nothing for a site with no guard and no
+        // remembered result.
+        if !site.quiet_disable && (site.disable.is_some() || site.guard_memo.is_some()) {
+            scan.loud.push(j);
+        }
+        scan.writes.push(writes);
+        let busy = !site.idle();
+        scan.busy_flag.push(busy);
+        if busy {
+            scan.busy.push(j);
+        }
+    }
+
+    /// A call run at site `i` may have moved a clock cell: the sites after
+    /// `i` on a cell that moved since the pass began join `visit` from `k`.
+    /// The cell is marked unseen, so the next pass visits all its sites,
+    /// those before `i` among them, which have not seen the move.
+    fn sva_scan_moved_since(&mut self, visit: &mut Vec<usize>, k: usize, i: usize) {
+        let scan = &mut self.sva_scan;
+        let mut more = Vec::new();
+        for (c, cell) in scan.cells.iter_mut().enumerate() {
+            let now = self.signal_table[cell.0].get_bit_code(cell.1);
+            if now != cell.2 {
+                cell.2 = SVA_CELL_UNSEEN;
+                more.extend(scan.cell_sites[c].iter().copied().filter(|&j| j > i));
+            }
+        }
+        if !more.is_empty() {
+            let mut tail = visit.split_off(k);
+            tail.extend(more);
+            tail.sort_unstable();
+            tail.dedup();
+            visit.extend(tail);
+        }
+    }
+
+    /// Whether evaluating `e` runs no call and assigns nothing: reads,
+    /// operators and selects (§11.3).
+    fn sva_expr_pure(e: &Expression) -> bool {
+        use crate::ast::expr::UnaryOp as U;
+        let mut pure = true;
+        Self::walk_operands(e, &mut |x| {
+            pure &= match &x.kind {
+                ExprKind::Number(_)
+                | ExprKind::StringLiteral(_)
+                | ExprKind::Ident(_)
+                | ExprKind::Binary { .. }
+                | ExprKind::Conditional { .. }
+                | ExprKind::Concatenation(_)
+                | ExprKind::Replication(_)
+                | ExprKind::Inside(_)
+                | ExprKind::MemberAccess(_)
+                | ExprKind::Index { .. }
+                | ExprKind::RangeSelect(_)
+                | ExprKind::Range(..)
+                | ExprKind::Paren(_) => true,
+                ExprKind::Unary { op, .. } => {
+                    !matches!(op, U::PreIncr | U::PreDecr | U::PostIncr | U::PostDecr)
+                }
+                ExprKind::SystemCall(call) => call.name == SVA_SIG_MARKER,
+                _ => false,
+            };
+        });
+        pure
+    }
+
+    /// The sites `tick_sva_sites_inner` steps, in index order: those whose
+    /// clock event is recorded, those every pass visits and those that may
+    /// have something in flight. Any other site would only skip. `None`
+    /// while the index does not cover every site (one registered during the
+    /// edge pass, by a sequence end point read for the first time): then
+    /// all are stepped, and the next pass builds the index again with every
+    /// site visited, as the attempts this tick starts are not in
+    /// `SvaScan::busy`.
+    fn sva_tick_order(&mut self) -> Option<Vec<usize>> {
+        let fired = std::mem::take(&mut self.sva_scan.fired);
+        match self.sva_scan.built {
+            Some((m, g)) if m == self.sva_sites.len() && g == self.sva_sites_gen => {}
+            _ => {
+                self.sva_scan.built = None;
+                return None;
+            }
+        }
+        let mut order = fired;
+        order.extend_from_slice(&self.sva_scan.every);
+        let flags = &self.sva_scan.busy_flag;
+        order.extend(self.sva_scan.busy.iter().copied().filter(|&i| flags[i]));
+        order.sort_unstable();
+        order.dedup();
+        Some(order)
+    }
+
+    /// After a tick: whether each stepped site may still have something in
+    /// flight (`SvaScan::busy`).
+    fn sva_scan_note_busy(&mut self, order: &[usize]) {
+        for &i in order {
+            if i < self.sva_scan.busy_flag.len() {
+                self.sva_scan_set_busy(i, !self.sva_sites[i].idle());
+            }
+        }
+    }
+
+    fn sva_scan_set_busy(&mut self, i: usize, busy: bool) {
+        let scan = &mut self.sva_scan;
+        if busy && !scan.busy_flag[i] {
+            scan.busy.push(i);
+        }
+        scan.busy_flag[i] = busy;
     }
 
     pub(super) fn tick_sva_sites_inner(&mut self) {
@@ -4742,6 +4963,9 @@ impl Simulator {
             for (idx, _, env) in std::mem::take(&mut self.sva_proc_pending) {
                 if let Some(site) = self.sva_sites.get_mut(idx) {
                     site.matured.push(env);
+                    if idx < self.sva_scan.busy_flag.len() {
+                        self.sva_scan_set_busy(idx, true);
+                    }
                 }
             }
         }
@@ -4750,8 +4974,12 @@ impl Simulator {
         self.sva_note_edges();
         self.sva_owed = false;
         // Use indices so we can call &mut self methods inside the loop
-        // without holding a borrow on self.sva_sites.
-        for i in 0..self.sva_sites.len() {
+        // without holding a borrow on self.sva_sites. The sites any of whose
+        // steps below can do something (`sva_tick_order`), or all of them.
+        let order = self.sva_tick_order();
+        let steps = order.as_ref().map_or(self.sva_sites.len(), Vec::len);
+        for k in 0..steps {
+            let i = order.as_ref().map_or(k, |o| o[k]);
             if self.finished {
                 break;
             }
@@ -4936,6 +5164,9 @@ impl Simulator {
             }
             self.active_sva_site = prev_active;
             *self.activation_scope.borrow_mut() = prev_activation_scope;
+        }
+        if let Some(order) = order {
+            self.sva_scan_note_busy(&order);
         }
         // §16.9.5 (#1717): fire sequence-monitor events after the loop so no
         // `&mut self` conflicts with the `sva_sites` borrows. Dedup so aliased

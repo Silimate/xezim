@@ -5676,6 +5676,8 @@ impl Simulator {
             sva_preponed_slot: None,
             sva_preponed_sites: 0,
             sva_edge_counts: [0; 3],
+            sva_scan: SvaScan::default(),
+            sva_sites_gen: 0,
             sva_owed: false,
             sva_clk_mask: u64::MAX,
             sva_mc_clocks: None,

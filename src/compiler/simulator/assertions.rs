@@ -2047,8 +2047,8 @@ impl Simulator {
             for ei in 0..nfa.states[pc].len() {
                 match &nfa.states[pc][ei] {
                     SvaEdge::Eps(t) => work.push((*t, env.clone())),
-                    SvaEdge::Check(c, t) => {
-                        if self.sva_eval_env(c, &mut env).is_true() {
+                    SvaEdge::Check(c, t, code) => {
+                        if self.sva_eval_leaf(c, code, &mut env) {
                             work.push((*t, env.clone()));
                         }
                     }

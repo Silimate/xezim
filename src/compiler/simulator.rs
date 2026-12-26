@@ -959,6 +959,7 @@ mod process_control;
 mod process_scopes;
 mod processes;
 mod profiling;
+mod pure_code;
 mod self_latch;
 mod sens_check;
 mod sensitivity;
@@ -1661,6 +1662,10 @@ pub struct Simulator {
     /// edge-detect the clock signal each loop iteration; `pending`
     /// queues consequents deferred by `|=>` or `##N`.
     sva_sites: Vec<SvaClockedSite>,
+    /// `[PROF] pure_exprs`: the compiled booleans of concurrent
+    /// assertions (see `pure_code`).
+    #[serde(skip)]
+    pure_stats: pure_code::PureStats,
     /// §16.9.5 (#1717): for each sequence-monitor site (`kind == 3`), the
     /// canonical event name its match fires (`fire_named_event`), keyed by
     /// the site's `stat_key`. Not saved: monitors re-register on restore.

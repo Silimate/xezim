@@ -227,6 +227,30 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   without the waiter index (`XEZIM_WAITER_INDEX=0`) compare every cell, as
   before. `XEZIM_PROFILE_TIMING=1` prints the counts: `[PROF] sva_preponed
   cells=… full=… taken=…`.
+* The booleans of a concurrent assertion's sequences are compiled to
+  bytecode the first time they are evaluated, and later evaluations run the
+  program (§16.7, Silimate/xezim#ISSUE_S4). The interpreter resolved every
+  name and worked out every width again at each evaluation: 400 assertions
+  over members of packed structures, whose 800 booleans are evaluated 5,018
+  times in ten clock cycles, took 65.7 million instructions over those
+  cycles and now take 29.2 million; the same assertions over plain names
+  cost about the same as before (25.5 million instructions interpreted, 26.0
+  million compiled). A boolean stays with the interpreter when it reads a
+  sequence's local variable (§16.10), calls a sampled-value function
+  (§16.9.3), a system function other than `$isunknown`, `$signed` and
+  `$unsigned` or a function that does not inline, names a variable through
+  `$root` or a select that does not fold, or reads an automatic variable, a
+  class member, a string, a real, a dynamic, associative or queue variable
+  or an array of the packed memory arena; so does the copy a property with a
+  future sampled-value function makes at each tick. Its first four
+  evaluations also run the interpreter; a disagreement leaves the boolean
+  there, prints `[PURE-DIVERGE]` and counts in `audit_off`.
+  `XEZIM_PROFILE_TIMING=1` prints `[PROF] pure_exprs sva_leaf compiled=…
+  refused=… evals_compiled=… evals_interpreted=… audit_off=…` and the
+  booleans and evaluations left to the interpreter by reason;
+  `XEZIM_PURE_EXPRS=0` compiles none, `XEZIM_PURE_VERIFY=1` checks every
+  evaluation and `XEZIM_PURE_SITES=1` names each boolean left to the
+  interpreter and why.
 * A continuous assignment that reads a constant bit or part of an input
   port connected to a concatenation (`i_clk` of a port wired to
   `i_clkph[j]`, with `i_clkph` connected to `{p15, ..., p0}`) reads only the

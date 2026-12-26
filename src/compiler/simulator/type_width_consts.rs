@@ -1635,26 +1635,22 @@ impl Simulator {
             .or_else(|| Self::expr_scoped_chain_key(e))
     }
 
-    /// §8.25: the fragment for the value of `e`, the argument number `at` that code
-    /// outside a class gives `class`. Elaboration put the parameters of its module in
-    /// `e`, not those of a package. None for a type and for an unknown value.
-    pub(super) fn arg_value_fragment(
+    /// §8.25: the parameter that `e`, the argument number `at` of `class`, sets and a
+    /// literal for its value. None for a type and for an unknown value.
+    pub(super) fn constant_arg_at(
         &mut self,
         class: &super::elaborate::ElaboratedClass,
         at: usize,
         e: &Expression,
-    ) -> Option<String> {
+    ) -> Option<(String, Expression)> {
         let (param, value) = match &e.kind {
             ExprKind::NamedArg(d) => (&d.name.name, d.expr.as_deref()?),
             _ => (class.param_order.get(at)?, e),
         };
-        let in_class = self.class_context_stack.last().is_some_and(Option::is_some);
-        if in_class || class.type_param_names.contains(param) {
+        if class.type_param_names.contains(param) {
             return None;
         }
-        let value = self.constant_expr_value(value)?;
-        let value = value_expr(&value, is_string_param(class, param));
-        self.expr_to_spec_fragment(&Self::named_arg(param.clone(), value))
+        Some((param.clone(), self.constant_arg(class, param, value)?))
     }
 
     /// `text` with each `$bits(T)` of a type parameter of the running code, or

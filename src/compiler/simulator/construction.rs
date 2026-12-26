@@ -1231,6 +1231,25 @@ impl Simulator {
         None
     }
 
+    /// §6.20.2, §11.6.1 (#1800): the value of the argument `a` for the parameter
+    /// `pname` of `class`. An operator expression for a typed integral parameter
+    /// evaluates in the parameter's declared width context (`c#(-8'd5)` → -5,
+    /// `8'd200 + 8'd100` → 300).
+    pub(super) fn eval_param_arg(&mut self, class: &str, pname: &str, a: &Expression) -> Value {
+        if matches!(
+            a.kind,
+            ExprKind::Unary { .. }
+                | ExprKind::Binary { .. }
+                | ExprKind::Paren(_)
+                | ExprKind::Conditional { .. }
+        ) && let Some((w, _)) = self.value_param_integral_context(class, pname)
+        {
+            self.eval_expr_ctx(a, w)
+        } else {
+            self.eval_expr(a)
+        }
+    }
+
     /// §6.20.2, §8.25 (#1788): convert a class header value parameter's value
     /// to its declared data type's width, two-state/four-state value set, and
     /// signing, leaving untyped (`parameter P = ...`), string, real, class,
@@ -3807,9 +3826,9 @@ impl Simulator {
                 });
                 if has_call
                     && !class.type_param_names.contains(&param)
-                    && let Some(value) = self.constant_expr_value(&arg)
+                    && let Some(value) = self.constant_arg(class, &param, &arg)
                 {
-                    arg = super::type_width_consts::value_expr(&value, is_text);
+                    arg = value;
                 }
             }
             named.push(Self::named_arg(param, arg));
@@ -4713,6 +4732,7 @@ impl Simulator {
             .as_ref()
             .is_some_and(|(base, _)| self.class_names_alias(base, &class_name_owned));
         let mut computed_spec = None;
+        let mut settled = Vec::new();
         let mut is_unplaced = false;
         if self.class_is_parameterized(&class_name_owned) {
             // §8.25.1: two specializations are the SAME when their parameter
@@ -4746,7 +4766,10 @@ impl Simulator {
                                     sized.then(|| self.scoped_type_arg_fragment(e)).flatten()
                                 })
                                 .or_else(|| {
-                                    sized.then(|| self.arg_value_fragment(class_def, at, e))?
+                                    let (param, value) = self.constant_arg_at(class_def, at, e)?;
+                                    // One evaluation gives the name and the value.
+                                    settled.push((param.clone(), value.clone()));
+                                    self.expr_to_spec_fragment(&Self::named_arg(param, value))
                                 })
                         })
                         .collect();
@@ -4852,6 +4875,7 @@ impl Simulator {
         let mut arg_map: HashMap<String, Expression> = type_args
             .map(|ta| self.class_param_arg_map(class_def, ta))
             .unwrap_or_default();
+        arg_map.extend(settled);
         self.put_hidden_values(class_def, &mut arg_map);
         // The whole ancestor chain used to be DEEP-CLONED here on every
         // `new()` (ElaboratedClass includes method ASTs) — 30% of a UVM
@@ -5251,23 +5275,7 @@ impl Simulator {
                     }
                 }
                 if let Some(a) = arg_map.get(pname).filter(|_| is_leaf) {
-                    // §6.20.2, §11.6.1 (#1800): an operator expression actual
-                    // for a typed integral parameter evaluates in the
-                    // parameter's declared width context (`c#(-8'd5)` → -5,
-                    // `8'd200 + 8'd100` → 300).
-                    let v = if matches!(
-                        a.kind,
-                        ExprKind::Unary { .. }
-                            | ExprKind::Binary { .. }
-                            | ExprKind::Paren(_)
-                            | ExprKind::Conditional { .. }
-                    ) && let Some((w, _)) =
-                        self.value_param_integral_context(&cdef.name, pname)
-                    {
-                        self.eval_expr_ctx(a, w)
-                    } else {
-                        self.eval_expr(a)
-                    };
+                    let v = self.eval_param_arg(&cdef.name, pname, a);
                     let v = self.fit_class_value_param(
                         cdef,
                         pname,

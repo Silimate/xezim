@@ -4060,10 +4060,12 @@ impl Simulator {
             let typed = order.get(i).is_some_and(|p| {
                 self.value_param_integral_context(class_name, p).is_some()
             });
-            typed
-                .then(|| self.fold_const_spec_frag(f.trim(), true))
-                .flatten()
-                .unwrap_or_else(|| self.canonicalize_spec_frag(f))
+            let folded = typed.then(|| self.fold_const_spec_frag(f.trim(), true)).flatten();
+            let text = folded.unwrap_or_else(|| self.canonicalize_spec_frag(f));
+            match order.get(i) {
+                Some(param) if typed => self.fit_number(cd, param, text),
+                _ => text,
+            }
         };
         // Resolve each provided fragment: if it is the bare name of the
         // parameter at its own position and that param has a default,

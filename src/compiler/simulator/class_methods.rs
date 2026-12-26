@@ -2105,7 +2105,7 @@ impl Simulator {
     /// §8.25: the value `v` of a class parameter as an argument of a
     /// specialization signature, spelled as `canonicalize_spec_sig` spells
     /// it: `4`, `-5`, `"name"`. `Value::to_string` decodes the bits as text.
-    fn value_spec_arg(v: &Value, is_string: bool) -> String {
+    pub(super) fn value_spec_arg(v: &Value, is_string: bool) -> String {
         if is_string {
             return format!("\"{}\"", v.to_string());
         }

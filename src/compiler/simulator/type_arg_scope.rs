@@ -542,14 +542,73 @@ impl Simulator {
     /// §13.4.3: the value of `e`, a call of a constant function for example,
     /// whose system tasks are ignored. None when it isn't known.
     pub(super) fn constant_expr_value(&mut self, e: &Expression) -> Option<Value> {
+        self.muted_value(|sim| sim.eval_expr(e))
+    }
+
+    /// The value that `eval` finds, as `constant_expr_value`.
+    fn muted_value(&mut self, eval: impl FnOnce(&mut Self) -> Value) -> Option<Value> {
         let muted = std::mem::replace(&mut self.checkpoint_muted, true);
         let evaluating = std::mem::replace(&mut self.in_const_param_eval, true);
         let shown = self.output.len();
-        let value = self.eval_expr(e);
+        let value = eval(self);
         self.output.truncate(shown);
         self.in_const_param_eval = evaluating;
         self.checkpoint_muted = muted;
         (!value.has_xz()).then_some(value)
+    }
+
+    /// §6.20.2, §8.25: a literal for the value that the parameter `param` of `class`
+    /// gets from the argument `e`. None when it is not known.
+    pub(super) fn constant_arg(
+        &mut self,
+        class: &super::elaborate::ElaboratedClass,
+        param: &str,
+        e: &Expression,
+    ) -> Option<Expression> {
+        use super::type_width_consts::{is_string_param, value_expr};
+        // §10.9: an assignment pattern has no value without its type.
+        if matches!(e.kind, ExprKind::AssignmentPattern(..)) {
+            return None;
+        }
+        let value = self.muted_value(|sim| sim.eval_param_arg(&class.name, param, e))?;
+        let value = self.fit_to_literal_type(class, param, value);
+        Some(value_expr(&value, is_string_param(class, param)))
+    }
+
+    /// §8.25, §10.8: `value` as the type of the parameter `param` of `class` holds it. The
+    /// same `value` when the range of the type goes by a constant or another parameter.
+    fn fit_to_literal_type(
+        &self,
+        class: &super::elaborate::ElaboratedClass,
+        param: &str,
+        value: Value,
+    ) -> Value {
+        let ty = self.class_param_decl_type(&class.name, param).map(|dt| self.resolve_dt(&dt));
+        match ty {
+            Some(DataType::IntegerAtom { .. }) => {}
+            Some(dt) if Self::packed_dims_are_literal(&dt) => {}
+            _ => return value,
+        }
+        self.fit_class_value_param(class, param, value, None)
+    }
+
+    /// `fit_to_literal_type` of the number `text` in the name of a specialization: `9` and
+    /// `1` name one for a `bit [2:0]`.
+    pub(super) fn fit_number(
+        &self,
+        class: &super::elaborate::ElaboratedClass,
+        param: &str,
+        text: String,
+    ) -> String {
+        let Ok(number) = text.parse::<i64>() else {
+            return text;
+        };
+        let value = self.fit_to_literal_type(class, param, Self::signed_i64_value(number));
+        match value.to_i64() {
+            // -1 for a `bit [63:0]`.
+            Some(n) if n < 0 && !value.is_signed => format!("{value}"),
+            _ => Self::value_spec_arg(&value, false),
+        }
     }
 
     /// §8.23, §8.25: the arguments `args` of `class`, one nested in a class

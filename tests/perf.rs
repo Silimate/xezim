@@ -203,3 +203,5 @@ mod reused_register_marks;
 mod block_array_two_state_elements;
 #[path = "perf/fallback_table_profiling_only.rs"]
 mod fallback_table_profiling_only;
+#[path = "perf/release_idle_compiled.rs"]
+mod release_idle_compiled;

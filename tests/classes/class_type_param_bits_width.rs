@@ -3850,3 +3850,29 @@ fn class_type_param_bits_variable_sizes() {
     assert_eq!(interpreted_t_lines(src), expected);
     assert_eq!(compiled_t_lines(src), expected);
 }
+
+/// §7.4.1, §8.23, §8.25, §13.4.3, §20.6.2: a class argument keeps every bit where a constant
+/// of a class sizes it that has the size of a variable, calls a function of the class or uses
+/// one of a class with arguments: in a property, a local, a nested class, another class and a
+/// constant of a module that another one instantiates. The classes and constants that such a
+/// module declares aren't there for elaboration either. Other numbers and sums of them give
+/// the argument its width.
+#[test]
+fn class_type_param_bits_constant_places() {
+    let expected = [
+        "T|property 8 9 20 6",
+        "T|local 8 9 20 6",
+        "T|nested 8 9 20 6",
+        "T|sized 9 10 9 10 9 10",
+        "T|another 8 9 20 6",
+        "T|another sized 9",
+        "T|module 8 20 9 20 6 6 5",
+        "T|module sized 9 9",
+        "T|module constant in a class 11 11",
+        "T|base 9",
+    ];
+    let src = include_str!("class_type_param_bits_constant_places.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}

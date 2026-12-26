@@ -27,6 +27,17 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   and `logic [0:7] rev`) (§8.5, §7.4.1). Compiled methods counted the labels
   from bit 0. A property whose range names a class parameter and does not
   start at 0 keeps the interpreter.
+* A struct member reached through an element select (`a.R[k].d`,
+  `u[1].n.h`, `m2[1][k].d`, a member of a union element) has its declared
+  width and sign in compiled code, and an element of a member with several
+  packed dimensions (`a.R[1].m[k]`, `a.R[1].t[1][k]`) has the width of that
+  element (§7.2.1, §7.4.1, §11.6.1, §11.8.1). Compiled code sized the member
+  at 0 bits and the element at 1 bit, so an operator under a comparison, a
+  concatenation, a cast or a shift amount worked at the wrong width
+  (`(a.R[1].d ^ a.R[0].d) == '0` was 1 for 9 and 3), and a signed member
+  read as unsigned (`a.R[k].sd < 0` was 0 for -7). A select of a member of
+  an element of a two-dimensional unpacked array (`m2[i][k].d[2]`) is placed
+  by the member's declared range as well.
 * A formal or local of a subroutine names that variable in compiled code
   even where a design signal spelt the same way is visible: a module
   variable, net or port, a package or compilation-unit variable, or the

@@ -25,6 +25,10 @@ class with_args #(int N = 1);
   localparam int G = N + 4;
 endclass
 
+class with_default #(int M = $bits(sizes::vector));
+  holder #(logic [M-1:0]) h = new;
+endclass
+
 class constants;
   localparam int SIZE = $bits(sizes::vector);
   localparam int NEXT = SIZE + 1;
@@ -150,11 +154,25 @@ module sub;
 endmodule
 
 module top;
+  logic [5:0] six;
+  typedef type(six) six_t;
+  localparam int DEFAULT = with_default#()::M;
+
+  // The default of a parameter that another scope reads, and the type of a variable.
+  class of_top;
+    holder #(logic [DEFAULT-1:0]) h0 = new;
+    holder #(logic [$bits(six_t)-1:0]) h1 = new;
+  endclass
+
+  of_top t = new;
+  with_default d = new;
   constants c = new;
   another a = new;
   sub s ();
   initial begin
     #1 c.show();
     a.show();
+    $display("T|top %0d %0d", t.h0.keeps(8), t.h1.keeps(6));
+    $display("T|top sized %0d", d.h.keeps(64));
   end
 endmodule

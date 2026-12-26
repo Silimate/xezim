@@ -340,11 +340,25 @@ impl<'a> Reader<'a> {
         each_type_name(dt, &mut |name| {
             uses.insert(name.used(As::Itself));
         });
-        let mut is_read = true;
+        let mut is_read = !self.has_type_of(dt);
         each_range(dt, &mut |left, right| {
             is_read &= self.reads(left, by, uses) & self.reads(right, by, uses);
         });
         is_read
+    }
+
+    /// §6.23: whether `dt` or a member of it is the type of a value (`type(v)`), of which
+    /// the parser keeps only the place.
+    fn has_type_of(&self, dt: &DataType) -> bool {
+        match dt {
+            DataType::Implicit { span, .. } => {
+                let range = span.start as usize..span.end as usize;
+                let mut texts = self.elab.source_texts.iter();
+                texts.any(|text| (text.get(range.clone())).is_some_and(|t| t.starts_with("type")))
+            }
+            DataType::Struct(su) => su.members.iter().any(|m| self.has_type_of(&m.data_type)),
+            _ => false,
+        }
     }
 
     /// Whether a constant of a class can have the size of `dt`, the default of a type

@@ -991,11 +991,11 @@ impl<'a> Declarations<'a> {
                 };
                 uses.retain(|used| {
                     !matches!(used.what, As::Variable | As::Number)
-                        || !self.has_size(used, d, reader)
+                        || !self.has_size(used, (what, d), reader)
                 });
                 let is_read = is_read
                     && (matches!(what, As::Argument | As::Member)
-                        || uses.iter().all(|used| self.has_value(used, d, reader)));
+                        || (uses.iter()).all(|used| self.has_value(used, (what, d), reader)));
                 let is_sure = self.is_sure(d);
                 let node = graph.add((name.clone(), what), is_sure.then_some(d.of), is_read);
                 if !is_sure {
@@ -1120,7 +1120,7 @@ impl<'a> Declarations<'a> {
     /// that is a variable or, for an `As::Number`, a constant. A module that another one
     /// instantiates has only its own then, and a package its variables only for its
     /// typedefs.
-    fn has_size(&self, used: &Use, d: &Declaration<'a>, reader: &Reader<'_>) -> bool {
+    fn has_size(&self, used: &Use, (what, d): (As, &Declaration<'a>), reader: &Reader<'_>) -> bool {
         let (in_class, around) = (d.scope.class.is_some(), d.scope.around);
         let is_scoped = used.scope.as_deref().is_some_and(|scope| !scope.is_empty());
         let of_number = used.what == As::Number;
@@ -1157,9 +1157,18 @@ impl<'a> Declarations<'a> {
             What::Given(_) if in_class => false,
             What::Argument(_) => true,
             // Elaboration reads it for all but the types of the properties.
-            What::Constant(..) if in_class && !d.scope.is_early && !of_number => false,
+            What::Constant(..)
+                if in_class && !of_number && (!d.scope.is_early || what == As::Member) =>
+            {
+                false
+            }
             // A run evaluates what else a class has.
-            _ if in_class && !matches!(d.what, What::Typedef(_) | What::Variable(..)) => true,
+            _ if in_class
+                && what != As::Call
+                && !matches!(d.what, What::Typedef(_) | What::Variable(..)) =>
+            {
+                true
+            }
             _ if is_scoped => false,
             _ if in_class && of_class() => false,
             What::Typedef(_) if !in_class && is_in(around) => true,
@@ -1179,24 +1188,31 @@ impl<'a> Declarations<'a> {
 
     /// §8.23, §13.4.3: whether elaboration has the value of `used` for what `d` declares. It
     /// has no classes of a module that another one instantiates, and none by the name of a
-    /// typedef. For a constant of a class it calls no function of a class, and has neither
-    /// the constants of such a module nor the arguments of another class.
-    fn has_value(&self, used: &Use, d: &Declaration<'a>, reader: &Reader<'_>) -> bool {
+    /// typedef. For a constant or a function of a class it calls no function of a class, and
+    /// for a constant it has neither the constants of such a module nor the arguments of
+    /// another class.
+    fn has_value(
+        &self,
+        used: &Use,
+        (what, d): (As, &Declaration<'a>),
+        reader: &Reader<'_>,
+    ) -> bool {
         let (in_class, is_early) = (d.scope.class.is_some(), d.scope.is_early);
         let is_constant = in_class && matches!(d.what, What::Constant(..));
-        // A run evaluates the others.
+        let is_function = in_class && what == As::Call;
+        // A run evaluates the others, also a parameter in its own class.
         let is_read = match d.what {
             What::Argument(_) => is_early,
-            What::Constant(..) => !in_class || !is_early,
+            What::Constant(..) => !in_class || !is_early || what == As::Member,
             What::Variable(..) => true,
-            _ => !in_class,
+            _ => !in_class || is_function,
         };
         let Some(scope) = used.scope.as_deref().filter(|_| is_read) else {
             return true;
         };
-        let has = |of: &str, is_it: fn(&What<'_>) -> bool| {
+        let has = |of: &str, is_it: fn(&Declaration<'_>) -> bool| {
             let mut of_name = self.declared.get(used.name.as_str()).into_iter().flatten();
-            of_name.any(|d| d.of == of && is_it(&d.what))
+            of_name.any(|d| d.of == of && is_it(d))
         };
         if scope.is_empty() {
             let of = |is_it| {
@@ -1205,25 +1221,32 @@ impl<'a> Declarations<'a> {
                     .find(|of| has(of, is_it))
             };
             return match used.what {
-                As::Call if is_constant => of(|what| matches!(what, What::Function(_)))
-                    .is_none_or(|of| !self.classes.contains_key(of)),
-                As::Itself if is_constant => of(|what| matches!(what, What::Constant(..)))
+                As::Call if is_constant || is_function => {
+                    of(|d| matches!(d.what, What::Function(_)))
+                        .is_none_or(|of| !self.classes.contains_key(of))
+                }
+                As::Itself if is_constant => of(|d| matches!(d.what, What::Constant(..)))
                     .is_none_or(|of| !reader.is_instantiated(of)),
                 _ => true,
             };
         }
         let classes = self.classes.get(scope);
-        let is_type = |what: &What<'_>| matches!(what, What::Typedef(_) | What::Type(_));
+        let is_type = |d: &Declaration<'_>| matches!(d.what, What::Typedef(_) | What::Type(_));
         // A class that several modules declare has the name of its module before it.
         let is_around = classes.is_none() && self.definitions.contains_key(scope);
         if is_around || scope == UNIT || in_class && classes.is_some() && has(scope, is_type) {
             return true;
         }
         let is_there = |c: &Class<'_>| !reader.is_instantiated(c.scope.around);
+        // §8.25.1: only the class itself has its parameter without arguments.
+        let is_param = |d: &Declaration<'_>| {
+            d.scope.is_early && matches!(d.what, What::Constant(..) | What::Argument(_))
+        };
         // §23.10.1, §27.3: a `defparam`, or an instance in a generate block.
         let is_late = matches!(d.what, What::Override(_)) && (is_early || d.scope.in_block);
         !(is_constant && used.what == As::Member)
             && !(is_late && used.what == As::Call)
+            && (used.what == As::Member || !has(scope, is_param))
             && classes.is_some_and(|classes| classes.iter().all(is_there))
     }
 
@@ -1324,7 +1347,8 @@ impl<'a> Declarations<'a> {
             }
             let mut of_itself = Uses::default();
             let is_read = self.reads((name, d), As::Itself, reader, &mut of_itself)?;
-            let is_read = is_read && (of_itself.iter()).all(|used| self.has_value(used, d, reader));
+            let is_read =
+                is_read && (of_itself.iter()).all(|used| self.has_value(used, (what, d), reader));
             uses.extend(of_itself.into_iter().map(Use::as_member));
             return Some(is_read);
         }

@@ -21,6 +21,12 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   dimensions selects the element at its label, and a label outside the range
   reads x (§11.5.1). A select whose range the declared types do not give
   keeps the interpreter.
+* A bit-select or part-select of a class property declared with a range
+  other than `[N-1:0]` reads the bits its labels name when the property is
+  read through a handle (`q[i].odd[1]` and `h.rev[0:3]` on `logic [8:1] odd`
+  and `logic [0:7] rev`) (§8.5, §7.4.1). Compiled methods counted the labels
+  from bit 0. A property whose range names a class parameter and does not
+  start at 0 keeps the interpreter.
 * A formal or local of a subroutine names that variable in compiled code
   even where a design signal spelt the same way is visible: a module
   variable, net or port, a package or compilation-unit variable, or the

@@ -744,6 +744,7 @@ impl Simulator {
                         class_metadata!(self.module.arrays_nd, insert(name.clone(), (dims, width)));
                     }
                 }
+                self.note_string_static(&name);
                 self.set_queue_size(&name, 0);
             }
         }

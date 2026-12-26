@@ -31,7 +31,10 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   `c_t::m.size()` and `C#(30)::m[3]` used the class's. `c_t::m = {1, 2}`, a
   function's result and `c_t::m.first(k)` go there too, and `D::m[3]` of a
   class without parameters no longer names the
-  module's `m`. (Silimate/xezim#665)
+  module's `m`. A string element of a static collection takes a longer string
+  (§6.16), a pattern item is evaluated in the element's type, and `default:`
+  works for an associative array of packed structs (§7.9.11).
+  (Silimate/xezim#665)
 * An append whose index reads the queue's size (`q[q.size()] = v`, also in a
   row or through a `ref` formal) stores its value in the new element. The
   index was evaluated again after the queue had grown, so the value went one

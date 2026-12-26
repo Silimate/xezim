@@ -1839,6 +1839,7 @@ impl Simulator {
                 })
                 .filter(|&w| w > 0)
                 .unwrap_or_else(|| default_w.max(1));
+            self.note_string_static(&spec_key);
             if is_queue {
                 class_metadata!(self.module.queue_vars, insert(spec_key.clone()));
                 if let Some(bound) = queue_bound {

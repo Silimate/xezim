@@ -2889,8 +2889,10 @@ impl Simulator {
         // nesting and element types kept), then store the captured values.
         // A replicated item with a side effect (`'{2{f()}}`) is captured the
         // same way, so it is evaluated once (§11.4.12.1), not per element.
+        // A class's static collection does that itself, at its element's type.
         if matches!(rvalue.kind, ExprKind::AssignmentPattern(_))
             && (Self::pattern_reads_target(lvalue, rvalue)
+                && !self.static_pattern_evaluates_first(lvalue)
                 || Self::pattern_replicates_effect(rvalue))
         {
             let (saved, release) = self.capture_intra_rhs(lvalue, rvalue, rvalue.span);

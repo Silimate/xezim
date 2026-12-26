@@ -392,6 +392,13 @@ impl Simulator {
             }
             // §11.6.1: each item in the element type, as without the delay.
             let shape = self.intra_element_shape(&dst);
+            let item = |sim: &mut Self, e: &Expression| {
+                let of_class = match shape {
+                    None => sim.class_static_item(&dst, e),
+                    Some(_) => None,
+                };
+                of_class.unwrap_or_else(|| sim.intra_item_value(shape.as_ref(), e))
+            };
             let mut values = Vec::new();
             for x in xs {
                 match &x.expr().kind {
@@ -399,15 +406,12 @@ impl Simulator {
                     // n times.
                     ExprKind::Replication(bx_replication) => {let (count, exprs) = (&bx_replication.count, &bx_replication.exprs);
                         let n = self.eval_expr(count).to_u64().unwrap_or(0) as usize;
-                        let once: Vec<Value> = exprs
-                            .iter()
-                            .map(|e| self.intra_item_value(shape.as_ref(), e))
-                            .collect();
+                        let once: Vec<Value> = exprs.iter().map(|e| item(self, e)).collect();
                         for _ in 0..n {
                             values.extend(once.iter().cloned());
                         }
                     }
-                    _ => values.push(self.intra_item_value(shape.as_ref(), x.expr())),
+                    _ => values.push(item(self, x.expr())),
                 }
             }
             return Some(values);

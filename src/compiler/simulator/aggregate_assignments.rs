@@ -661,6 +661,76 @@ impl Simulator {
         })
     }
 
+    /// Whether a pattern for `lvalue` goes to `assign_static_collection_pattern`
+    /// for a collection whose items are all evaluated, each at the element's
+    /// type, before the first one is stored.
+    pub(super) fn static_pattern_evaluates_first(&mut self, lvalue: &Expression) -> bool {
+        let (scope, member) = match &lvalue.kind {
+            ExprKind::Ident(h) if h.path.len() == 1 => {
+                return self
+                    .bare_static_coll(lvalue)
+                    .is_some_and(|(class, member, key)| {
+                        self.static_store_evaluates_first(&class, &member, &key)
+                    });
+            }
+            ExprKind::Ident(h)
+                if h.path.len() == 2
+                    && h.path[1].scoped
+                    && h.path.iter().all(|s| s.selects.is_empty()) =>
+            {
+                (&h.path[0].name.name, &h.path[1].name.name)
+            }
+            ExprKind::MemberAccess(access) if access.scoped => match &access.expr.kind {
+                ExprKind::Ident(h) if h.path.len() == 1 && h.path[0].selects.is_empty() => {
+                    (&h.path[0].name.name, &access.member.name)
+                }
+                _ => return false,
+            },
+            _ => return false,
+        };
+        let class = if self.module.classes.contains_key(scope) {
+            scope.clone()
+        } else if let Some(class) = self.typedef_class(scope) {
+            class
+        } else {
+            return false;
+        };
+        self.member_is_static_coll(&class, member)
+            && self.expr_assoc_name(lvalue).is_some_and(|key| {
+                self.stores_items_whole(&class, member, &key)
+                    && self.static_store_evaluates_first(&class, member, &key)
+            })
+    }
+
+    /// `static_pattern_evaluates_first` for a collection known to store its
+    /// items whole. An associative array assigns a struct in place, also a
+    /// packed one.
+    fn static_store_evaluates_first(&self, class: &str, member: &str, key: &str) -> bool {
+        !self.static_elem_type_unknown(key, member)
+            && !(self.is_associative_array(key)
+                && self
+                    .static_elem_type(class, member, key)
+                    .is_some_and(|dt| matches!(self.resolve_dt_ref(&dt), DataType::Struct(_))))
+    }
+
+    /// §11.6.1: the item `e` of a pattern for the class's static queue or
+    /// dynamic array stored at `key`, evaluated in the type of an element.
+    /// None for any other store and for elements that a pattern spreads.
+    pub(super) fn class_static_item(&mut self, key: &str, e: &Expression) -> Option<Value> {
+        let (store, member) = key.rsplit_once("::")?;
+        let class = store.split('#').next()?;
+        if !self.member_is_static_coll(class, member)
+            || !self.stores_items_whole(class, member, key)
+            || self.static_elem_type_unknown(key, member)
+        {
+            return None;
+        }
+        let elem = self.spec_static_elem(key);
+        let width = self.array_bounds_opt(key).map(|(_, _, width)| width);
+        (elem.is_some() || width.is_some())
+            .then(|| self.static_item_value(&elem, width.unwrap_or(0), e))
+    }
+
     /// §8.9, §10.9: assign the pattern to the STATIC associative array,
     /// queue or dynamic array `member` of `class`'s chain, stored at `key`
     /// (see `handle_collection_name`). Keyed items replace an associative
@@ -844,6 +914,16 @@ impl Simulator {
         })
     }
 
+    /// §6.16: a string element has no width to fit a value to, so the static
+    /// collection stored at `key` is known as one of strings if it is.
+    pub(super) fn note_string_static(&mut self, key: &str) {
+        if self.spec_static_elem(key).is_some_and(|(dt, _)| {
+            super::elaborate::is_type_string_resolved(&dt, &self.module.typedef_types)
+        }) {
+            class_metadata!(self.string_signals, insert(key.to_string()));
+        }
+    }
+
     /// §8.25: the element type of the static collection or fixed array stored
     /// at `key`, and its width, in the specialization the key names
     /// (`Class#spec::member`), or in a class without parameters
@@ -952,7 +1032,14 @@ impl Simulator {
         let mut entries = Vec::with_capacity(items.len());
         for item in items {
             if let AssignmentPatternItem::Default(e) = item {
-                if elem_dt.is_none() {
+                let packed = elem_dt.as_ref().filter(
+                    |dt| matches!(self.resolve_dt_ref(dt), DataType::Struct(su) if su.packed),
+                );
+                if let Some(dt) = packed
+                    && matches!(e.kind, ExprKind::AssignmentPattern(_))
+                {
+                    default = self.eval_in_packed_type(e, dt);
+                } else if elem_dt.is_none() || packed.is_some() {
                     default = Some(match &spec_elem {
                         // §10.8: `default:` is not an assignment-like context.
                         Some((dt, width)) => {

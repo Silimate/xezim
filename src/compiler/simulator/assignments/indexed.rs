@@ -814,7 +814,10 @@ impl Simulator {
                         // §7.4.5, §8.9 (#1811): a static struct array's array
                         // member leaf keeps its seeded width, signedness,
                         // realness, and 2-state x->0 conversion.
-                        let fitted = if elem.contains("::") {
+                        // §6.16: a string element takes a text of any length.
+                        let fitted = if elem.contains("::") && self.is_string_collection(&base) {
+                            val.clone()
+                        } else if elem.contains("::") {
                             self.fit_struct_leaf_store(&elem, val)
                         } else {
                             let f = self.fit_block_local_array_elem(&base, &elem, val.clone());

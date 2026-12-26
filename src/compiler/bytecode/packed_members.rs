@@ -1181,6 +1181,81 @@ impl<'a> BytecodeCompiler<'a> {
         }
     }
 
+    /// §13.5.1: notes an input formal held in `reg` that was copied from a
+    /// whole design signal of the formal's own named type, when the body
+    /// `items` never writes the formal. The callee is pure and writes no
+    /// design signal, so for the whole call a read of that signal is a read
+    /// of the formal, as `frame_chain_hides` allows.
+    pub(super) fn note_formal_actual(
+        &mut self,
+        reg: RegId,
+        formal: &crate::ast::decl::FunctionPort,
+        actual: &Expression,
+        items: &[Statement],
+    ) {
+        if let Some(id) = self.formal_actual_signal(formal, actual, items) {
+            self.formal_actual_signals.insert(reg, id);
+        }
+    }
+
+    fn formal_actual_signal(
+        &self,
+        formal: &crate::ast::decl::FunctionPort,
+        actual: &Expression,
+        items: &[Statement],
+    ) -> Option<usize> {
+        use crate::ast::types::DataType as D;
+        if !matches!(formal.direction, PortDirection::Input) || !formal.dimensions.is_empty() {
+            return None;
+        }
+        let D::TypeReference {
+            name: formal_ty,
+            dimensions,
+            ..
+        } = &formal.data_type
+        else {
+            return None;
+        };
+        let ExprKind::Ident(h) = &actual.kind else {
+            return None;
+        };
+        if !dimensions.is_empty()
+            || h.root.is_some()
+            || h.path.len() != 1
+            || !h.path[0].selects.is_empty()
+        {
+            return None;
+        }
+        let raw = h.path[0].name.name.as_str();
+        if self.frame_binds(raw) {
+            return None;
+        }
+        let id = self.lookup_signal_id(h)?;
+        let scoped = self.scope_hint.as_deref().map(|s| cat_dot(s, raw));
+        let name = scoped
+            .into_iter()
+            .chain([raw.to_string()])
+            .find(|n| self.signal_name_to_id.get(n.as_str()) == Some(&id))?;
+        let decls = self.var_decl_types?;
+        let D::TypeReference {
+            name: actual_ty,
+            dimensions,
+            ..
+        } = crate::compiler::packed_assignment_pattern_plan::declared_type(
+            &name,
+            decls,
+            self.port_aliases,
+        )?
+        else {
+            return None;
+        };
+        let body: Vec<&Statement> = items.iter().collect();
+        (dimensions.is_empty()
+            && actual_ty.name.name == formal_ty.name.name
+            && super::locals::static_local_never_written(&body, 0, &formal.name.name, false))
+        .then_some(id)
+    }
+
     pub(super) fn record_local_packed_type(
         &mut self,
         reg: RegId,

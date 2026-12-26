@@ -182,6 +182,7 @@ impl<'a> BytecodeCompiler<'a> {
         // makes the call itself, so the compiled one must not stay.
         let call_start =
             matches!(expr.kind, ExprKind::Call(_)).then(|| (self.insns.len(), self.next_reg));
+        let start = self.insns.len();
         let Some(result) = self.compile_expr_inner(expr, ctx_width, unsigned_context) else {
             if let Some((start, first_reg)) = call_start {
                 self.truncate_insns(start);
@@ -189,6 +190,18 @@ impl<'a> BytecodeCompiler<'a> {
             }
             return None;
         };
+        // §6.21, §13.4: a select chain rooted in a formal or local reads it,
+        // never a design signal of its name.
+        if matches!(
+            expr.kind,
+            ExprKind::Ident(_)
+                | ExprKind::Index { .. }
+                | ExprKind::RangeSelect(_)
+                | ExprKind::MemberAccess(_)
+        ) && self.frame_chain_hides(expr, start)
+        {
+            return None;
+        }
         // §7.4.1: an element of a packed array of a named signed type
         // (`lane_t [0:8] x; x[1]`) is signed; the slice that read it is not.
         if matches!(expr.kind, ExprKind::Index { .. }) && self.packed_named_select_signed(expr) {

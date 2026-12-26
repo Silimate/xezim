@@ -1419,6 +1419,7 @@ impl<'a> BytecodeCompiler<'a> {
             }
             let eff_dt = Self::port_effective_type(&sfd.ports, i);
             self.note_local_decl_type(slot, eff_dt);
+            self.note_formal_actual(slot, p, a, &items);
             if let Some(k) = self.inlined_local_kind_of(eff_dt, scope) {
                 self.local_kinds.insert(slot, k);
                 self.emit_local_fit(slot);
@@ -2271,6 +2272,7 @@ impl<'a> BytecodeCompiler<'a> {
                 self.emit_local_fit(slot);
             }
             binds.push((p.name.name.clone(), (slot, w)));
+            self.note_formal_actual(slot, p, a, &items);
             if let Some(fields) =
                 self.packed_formal_layout(Self::port_effective_type(&fd.ports, i), w)
             {

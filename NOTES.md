@@ -39,7 +39,12 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   such a member with an unsigned operand is unsigned (`ps + a.R[k].d` of a
   signed `ps` was sign-extended), an element of a member array of a signed
   named type (`a.R[k].ts[1]`) or of an enum type is signed, and the whole
-  array is not (§7.4.1). A select of a member of an element of a
+  array is not (§7.4.1), also when a typedef names the array
+  (`typedef s5_t [1:0] sa_t;`): such a member read as signed, through an
+  element select or through a plain structure (`pa.x`). An index into a
+  member that is a packed array of structures (`c.R[k].ga[j]`, `v[k].ga[j]`)
+  selects a whole element at its label, with its width and sign, in
+  compiled code (`c.R[k].ga[j] < ps` was wrong). A select of a member of an element of a
   two-dimensional unpacked array (`m2[i][k].d[2]`) is placed by the member's
   declared range as well.
 * A formal or local of a subroutine names that variable in compiled code

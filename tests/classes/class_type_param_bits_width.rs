@@ -3829,3 +3829,24 @@ fn class_type_param_bits_outside_range() {
     assert_eq!(interpreted_t_lines(src), expected);
     assert_eq!(compiled_t_lines(src), expected);
 }
+
+/// §7.4.1, §8.25, §20.6.2, §26.3: a class argument keeps every bit where a constant sizes it
+/// by `$bits` of a variable or a constant that elaboration doesn't have for it: a variable of
+/// a package, in the package itself or in a module that another one instantiates, and a
+/// constant with its package before it. The size of a type, of another constant and of the
+/// module's own variable gives the argument its width.
+#[test]
+fn class_type_param_bits_variable_sizes() {
+    let expected = [
+        "T|package 8 32 7 9 9 8",
+        "T|package sized 7 5",
+        "T|module 8 32 7 9 9 8 9 5 6",
+        "T|module sized 7 5 6",
+        "T|top 8",
+        "T|top sized 8 8",
+    ];
+    let src = include_str!("class_type_param_bits_variable_sizes.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}

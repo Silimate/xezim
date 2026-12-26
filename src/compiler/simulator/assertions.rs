@@ -3168,7 +3168,10 @@ impl Simulator {
         // disable condition applies.
         let explicit_disable = disable.is_some();
         let disable_scope = self.m_path();
-        let disable = disable.or_else(|| self.sva_default_disable_for(&disable_scope));
+        let mut disable = disable.or_else(|| self.sva_default_disable_for(&disable_scope));
+        if let Some(guard) = &mut disable {
+            self.sva_resolve_rooted_reads(guard);
+        }
         let mut m_chain = self.m_scope_stack.clone();
         if let Some(l) = &a.label {
             m_chain.push(l.name.clone());
@@ -5358,6 +5361,92 @@ impl Simulator {
         self.sva_sites[site_idx].past_names = names;
     }
 
+    /// The `SVA_SIG_MARKER` read of the signal `h` names, when it names a
+    /// whole signal of the table (not an array, a queue, an associative
+    /// array or a string): resolved as `fast_signal_read` resolves it, and
+    /// read as it reads the cell (`sva_signal_value`).
+    fn sva_whole_signal_marker(
+        &self,
+        h: &HierarchicalIdentifier,
+        span: Span,
+    ) -> Option<Expression> {
+        let name = self.resolve_hier_name(h).into_owned();
+        let &id = self.signal_name_to_id.get(name.as_str())?;
+        if self.has_array_entry(&name)
+            || self.has_array_2d_or_nd(&name)
+            || self.has_dynamic_array(&name)
+            || self.has_assoc_entry(&name)
+            || self.string_signals.contains(&name)
+        {
+            return None;
+        }
+        Some(Expression::new(
+            ExprKind::SystemCall(Box::new(SystemCallData {
+                name: SVA_SIG_MARKER.to_string(),
+                args: vec![Expression::new(
+                    ExprKind::Number(Box::new(NumberLiteral::Integer {
+                        size: None,
+                        signed: false,
+                        base: NumberBase::Decimal,
+                        value: id.to_string(),
+                        cached_val: crate::ast::cache::LiteralCache::new(None),
+                    })),
+                    span,
+                )],
+            })),
+            span,
+        ))
+    }
+
+    /// §16.12, §23.3.3: a `disable iff` guard's whole reads of the parent
+    /// nets that port connections pasted into the instance as rooted names
+    /// (`$root.<parent>.<net>`, see core's `mark_actual_rooted`), as signal
+    /// markers. When such a name's joined path is hierarchical (has a `.`)
+    /// and names a table entry, `resolve_hier_name_slow` returns that path
+    /// from every scope and at every time: the probes that depend on the
+    /// running frame match bare identifiers only. The guard can then count
+    /// as quiet (`sva_quiet_disable`) and keep its result while its cells
+    /// hold (`SvaClockedSite::guard_memo`), as a guard of the instance's own
+    /// names does. Only the operators of a quiet guard are walked; a
+    /// selected or bare rooted name, or one that resolves to anything but
+    /// its own path, stays a name, and the guard is then evaluated at every
+    /// pass as before.
+    fn sva_resolve_rooted_reads(&self, e: &mut Expression) {
+        match &mut e.kind {
+            ExprKind::Ident(h) => {
+                if h.root != Some(crate::ast::expr::HierRoot::Root)
+                    || h.path.iter().any(|s| !s.selects.is_empty())
+                {
+                    return;
+                }
+                let raw = h
+                    .path
+                    .iter()
+                    .map(|s| s.name.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(".");
+                if !raw.contains('.') || self.resolve_hier_name(h) != raw.as_str() {
+                    return;
+                }
+                if let Some(marker) = self.sva_whole_signal_marker(h, e.span) {
+                    *e = marker;
+                }
+            }
+            ExprKind::Paren(inner) | ExprKind::Unary { operand: inner, .. } => {
+                self.sva_resolve_rooted_reads(inner)
+            }
+            ExprKind::Binary { left, right, .. } => {
+                if !has_pattern(right) {
+                    self.sva_resolve_rooted_reads(left);
+                }
+                if !has_pattern(left) {
+                    self.sva_resolve_rooted_reads(right);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Replace each plain signal read in a concurrent assertion's body with
     /// an `SVA_SIG_MARKER` read of its signal id, resolved once in the
     /// registering scope: the generic identifier path re-ran its class,
@@ -5370,35 +5459,9 @@ impl Simulator {
                 if h.root.is_some() || h.path.iter().any(|s| !s.selects.is_empty()) {
                     return;
                 }
-                let name = self.resolve_hier_name(h).into_owned();
-                let Some(&id) = self.signal_name_to_id.get(name.as_str()) else {
-                    return;
-                };
-                if self.has_array_entry(&name)
-                    || self.has_array_2d_or_nd(&name)
-                    || self.has_dynamic_array(&name)
-                    || self.has_assoc_entry(&name)
-                    || self.string_signals.contains(&name)
-                {
-                    return;
+                if let Some(marker) = self.sva_whole_signal_marker(h, e.span) {
+                    *e = marker;
                 }
-                let span = e.span;
-                *e = Expression::new(
-                    ExprKind::SystemCall(Box::new(SystemCallData {
-                        name: SVA_SIG_MARKER.to_string(),
-                        args: vec![Expression::new(
-                            ExprKind::Number(Box::new(NumberLiteral::Integer {
-                                size: None,
-                                signed: false,
-                                base: NumberBase::Decimal,
-                                value: id.to_string(),
-                                cached_val: crate::ast::cache::LiteralCache::new(None),
-                            })),
-                            span,
-                        )],
-                    })),
-                    span,
-                );
             }
             ExprKind::SystemCall(bx_system_call24) => {let (name, args) = (&mut bx_system_call24.name, &mut bx_system_call24.args);
                 if matches!(

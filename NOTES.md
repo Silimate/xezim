@@ -200,6 +200,17 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   `default disable iff`, and set aside while VPI assertion callbacks are on.
   `XEZIM_PROFILE_TIMING=1` prints its size: `[PROF] sva_scan sites=…
   clock_cells=… every_pass=… loud_guards=…`.
+* A `disable iff` guard that reads a parent's net through a port
+  connection, which the elaborator pastes into the instance as a rooted name
+  (`$root.<parent>.<net>`), counts as a guard of signal reads: the edge pass
+  does not look at it while its site is idle, and it keeps its result while
+  the cells it reads hold (§16.12, §23.3.3, #1654). It was evaluated at every
+  pass: two such guards next to a signal that changes every picosecond were
+  400 evaluations in 200 ps and are now 8. Only a name whose path is
+  hierarchical and resolves to itself is read as a cell; a bare rooted name
+  (a net of the top module), a select, or a guard that calls a function is
+  still evaluated at every pass. After a checkpoint restore every guard is
+  evaluated at every pass, as before.
 * A continuous assignment that reads a constant bit or part of an input
   port connected to a concatenation (`i_clk` of a port wired to
   `i_clkph[j]`, with `i_clkph` connected to `{p15, ..., p0}`) reads only the

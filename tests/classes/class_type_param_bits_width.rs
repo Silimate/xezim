@@ -3919,3 +3919,28 @@ fn class_type_param_bits_argument_widths() {
     assert_eq!(interpreted_t_lines(src), expected);
     assert_eq!(compiled_t_lines(src), expected);
 }
+
+/// §6.20.4, §8.25: a constant that a method reads in a loop has the value of the object's class:
+/// in a class without parameters, one with them, one that extends a specialization
+/// (`extends C #(7)`) or its own argument (`class G #(type T = int) extends T`), and in the
+/// methods of others that a class calls while its own specialization is active. The values
+/// agree with Verilator 5.046.
+#[test]
+fn class_type_param_bits_constant_reads() {
+    let expected = [
+        "T|plain 15 15 1530",
+        "T|argument 48 57 506 1017",
+        "T|fixed 66 66 2040 2040",
+        "T|below 66 66 66 72",
+        "T|mapped 57 57 1017 1017",
+        "T|type 57 57 | 66 66 | 15 15 | 84 84",
+        "T|two arguments 57 5826 15 1629",
+        "T|called 101: 15 1530 | 48 506 | 66 66 | 57 57 | 57 57 | 66 66: 101",
+        "T|called 102: 15 1530 | 48 506 | 66 66 | 57 57 | 57 57 | 66 66: 102",
+        "T|statics 6 9 5 8 9",
+    ];
+    let src = include_str!("class_type_param_bits_constant_reads.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}

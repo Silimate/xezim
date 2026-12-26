@@ -313,6 +313,12 @@ impl<'a> BytecodeCompiler<'a> {
             // §11.5.1: an x or z bit names no bit either; folded in 64 bits
             // as 0, `d[PX]` with a `PX` of `4'bx` read `d[0]`.
             None if self.const_has_xz(e) => None,
+            // §20.6.2: nor does an operator over `$bits` that
+            // `fold_self_index` does not model; the 64-bit fold gives its
+            // other operands the wrong width. One over `$clog2` alone keeps
+            // that fold, which a bound beside a parameter wider than 64 bits
+            // needs.
+            None if Self::operator_holds_call(e, &["$bits"]) => None,
             None => self.eval_const_bound_wide(e),
         }
     }
@@ -962,6 +968,11 @@ impl<'a> BytecodeCompiler<'a> {
             }
             ExprKind::SystemCall(call) => match call.name.as_str() {
                 "$clog2" => fit(i128::from(self.fold_clog2(&call.args[0])?)),
+                // §20.6.2: `$bits` of an operand of fixed type is the number
+                // of bits of that type.
+                "$bits" if call.args.len() == 1 => {
+                    fit(i128::from(self.static_bits(&call.args[0])?))
+                }
                 name if Self::is_int_query(name) => return None,
                 // §6.24.1: the value a variable of the type holds once the
                 // operand is assigned to it, so the operand is evaluated at
@@ -993,8 +1004,9 @@ impl<'a> BytecodeCompiler<'a> {
     }
 
     /// §20.6.2, §20.7, §20.9: a system function that returns an `int`. Only
-    /// its type is known here, which is enough where its value isn't used:
-    /// in the arm that a constant condition does not select.
+    /// its type is known here (and the value of a `$bits` that `static_bits`
+    /// sizes), which is enough where its value isn't used: in the arm that a
+    /// constant condition does not select.
     fn is_int_query(name: &str) -> bool {
         matches!(
             name,
@@ -1065,10 +1077,56 @@ impl<'a> BytecodeCompiler<'a> {
         Some(v.clog2_unsigned())
     }
 
+    /// §20.6.2, §20.8.1: whether `e` is an operator expression, a cast or a
+    /// conversion with a call of one of `names` among its operands. A bare
+    /// call of one is not.
+    fn operator_holds_call(e: &Expression, names: &[&str]) -> bool {
+        fn holds(e: &Expression, names: &[&str]) -> bool {
+            match &e.kind {
+                ExprKind::SystemCall(call) => {
+                    names.contains(&call.name.as_str()) || call.args.iter().any(|a| holds(a, names))
+                }
+                ExprKind::Paren(x) | ExprKind::Unary { operand: x, .. } => holds(x, names),
+                ExprKind::Binary { left, right, .. } => holds(left, names) || holds(right, names),
+                ExprKind::Conditional {
+                    condition,
+                    then_expr,
+                    else_expr,
+                } => holds(condition, names) || holds(then_expr, names) || holds(else_expr, names),
+                ExprKind::Concatenation(parts) => parts.iter().any(|p| holds(p, names)),
+                ExprKind::MemberAccess(m) => holds(&m.expr, names),
+                ExprKind::Index { expr, index } => holds(expr, names) || holds(index, names),
+                ExprKind::Ident(h) => h
+                    .path
+                    .iter()
+                    .any(|s| s.selects.iter().any(|x| holds(x, names))),
+                _ => false,
+            }
+        }
+        match &e.kind {
+            ExprKind::Paren(x) => Self::operator_holds_call(x, names),
+            ExprKind::SystemCall(call) if names.contains(&call.name.as_str()) => false,
+            _ => holds(e, names),
+        }
+    }
+
     pub(super) fn eval_const_expr(&self, e: &Expression) -> Option<u32> {
+        // §11.6.1, §20.6.2, §20.8.1: an operator over `$bits` or `$clog2`
+        // folds at its own width (`fold_self_index`) or stays at run time.
+        // The 64-bit folds give its operands no width, so
+        // `$bits(v) << (3'd7 + 3'd1)` shifted by 8 instead of 0.
+        if Self::operator_holds_call(e, &["$bits", "$clog2"]) {
+            return self.fold_self_index(e).and_then(|v| u32::try_from(v).ok());
+        }
+        self.eval_const_expr_u64(e)
+    }
+
+    /// `eval_const_expr` in 64-bit integers, of an expression with no
+    /// operator over `$bits` or `$clog2`; no part of it holds one either.
+    fn eval_const_expr_u64(&self, e: &Expression) -> Option<u32> {
         match &e.kind {
             ExprKind::Number(n) => self.eval_number_static(n)?.to_u64().map(|v| v as u32),
-            ExprKind::Paren(inner) => self.eval_const_expr(inner),
+            ExprKind::Paren(inner) => self.eval_const_expr_u64(inner),
             ExprKind::Ident(hier) => {
                 if hier.path.len() == 1 && hier.path[0].selects.is_empty() {
                     if let Some(&v) = self.const_var_binds.get(hier.path[0].name.name.as_str()) {
@@ -1121,25 +1179,25 @@ impl<'a> BytecodeCompiler<'a> {
                 // circuit on the LHS to match §11.4.7.
                 match op {
                     BinaryOp::LogAnd => {
-                        let l = self.eval_const_expr(left)? as u64;
+                        let l = self.eval_const_expr_u64(left)? as u64;
                         if l == 0 {
                             return Some(0);
                         }
-                        let r = self.eval_const_expr(right)? as u64;
+                        let r = self.eval_const_expr_u64(right)? as u64;
                         return Some(if r != 0 { 1 } else { 0 });
                     }
                     BinaryOp::LogOr => {
-                        let l = self.eval_const_expr(left)? as u64;
+                        let l = self.eval_const_expr_u64(left)? as u64;
                         if l != 0 {
                             return Some(1);
                         }
-                        let r = self.eval_const_expr(right)? as u64;
+                        let r = self.eval_const_expr_u64(right)? as u64;
                         return Some(if r != 0 { 1 } else { 0 });
                     }
                     _ => {}
                 }
-                let l = self.eval_const_expr(left)? as u64;
-                let r = self.eval_const_expr(right)? as u64;
+                let l = self.eval_const_expr_u64(left)? as u64;
+                let r = self.eval_const_expr_u64(right)? as u64;
                 let v: u64 = match op {
                     BinaryOp::Add => l.wrapping_add(r),
                     BinaryOp::Sub => l.wrapping_sub(r),
@@ -1205,7 +1263,7 @@ impl<'a> BytecodeCompiler<'a> {
                         | UnaryOp::BitXnor
                 );
                 if !is_reduction {
-                    let v = self.eval_const_expr(operand)? as u64;
+                    let v = self.eval_const_expr_u64(operand)? as u64;
                     let r: u64 = match op {
                         UnaryOp::Plus => v,
                         UnaryOp::Minus => 0u64.wrapping_sub(v),
@@ -1234,12 +1292,12 @@ impl<'a> BytecodeCompiler<'a> {
                 // §11.4.11: the condition is self-determined.
                 let c = match self.fold_self_index(condition) {
                     Some(v) => v != 0,
-                    None => self.eval_const_expr(condition)? != 0,
+                    None => self.eval_const_expr_u64(condition)? != 0,
                 };
                 if c {
-                    self.eval_const_expr(then_expr)
+                    self.eval_const_expr_u64(then_expr)
                 } else {
-                    self.eval_const_expr(else_expr)
+                    self.eval_const_expr_u64(else_expr)
                 }
             }
             // §6.24.1: `unsigned'(e)` / `signed'(e)` keep the operand's bits,
@@ -1247,7 +1305,7 @@ impl<'a> BytecodeCompiler<'a> {
             ExprKind::SystemCall(bx_system_call5)
                 if (bx_system_call5.name.as_str() == "$unsigned" || bx_system_call5.name.as_str() == "$signed") && bx_system_call5.args.len() == 1 =>
             {
-                self.eval_const_expr(&bx_system_call5.args[0])
+                self.eval_const_expr_u64(&bx_system_call5.args[0])
             }
             ExprKind::SystemCall(call) if call.name == "$__xz_type_cast" => {
                 self.fold_const(e)?.to_i64().map(|value| value as u32)

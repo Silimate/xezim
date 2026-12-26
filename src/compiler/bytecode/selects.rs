@@ -1363,18 +1363,18 @@ impl<'a> BytecodeCompiler<'a> {
     /// §7.2.1, §11.8.1: the sign of the member the member-select chain `e`
     /// ends in (`a.R[k].sd` on `logic signed [3:0] sd`, `a.R[k].n` on a
     /// `struct packed signed`): its declared type's. A packed array of a
-    /// named type or of an enum is unsigned as a whole (§7.4.1). None when
+    /// named type or of an enum, also through a typedef of one, is unsigned
+    /// as a whole (§7.4.1). None when
     /// `e` ends in a select or when the walk does not resolve the chain.
     /// The compiled read stamps the sign this gives, and the sign lookup
     /// (`expr_leaf_signedness`) answers from it, so the two agree.
     pub(super) fn member_chain_signed(&self, e: &Expression) -> Option<bool> {
-        use crate::ast::types::DataType;
-        self.member_chain_walk(e, |_, _, _, member| match member? {
-            (DataType::TypeReference { dimensions, .. }, _) if !dimensions.is_empty() => {
-                Some(false)
+        self.member_chain_walk(e, |_, _, _, member| {
+            let (dt, at) = member?;
+            if self.decl_is_named_packed_array(dt, at.lookup_scope()) {
+                return Some(false);
             }
-            (DataType::Enum(en), _) if !en.dimensions.is_empty() => Some(false),
-            (dt, at) => self.decl_signedness(dt, at.lookup_scope()),
+            self.decl_signedness(dt, at.lookup_scope())
         })
     }
 

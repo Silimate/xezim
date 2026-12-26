@@ -1934,6 +1934,15 @@ impl<'a> BytecodeCompiler<'a> {
                 .find(|m| m.declarators.iter().any(|d| d.name.name == segment))?
                 .data_type;
         }
+        // §7.4.1: a packed array of a named type is unsigned as a whole.
+        if is_named_packed_array(dt, |t| match t {
+            D::TypeReference { name, .. } => {
+                crate::compiler::elaborate::lookup_scoped_type(name, types)
+            }
+            _ => None,
+        }) {
+            return Some(false);
+        }
         let resolved = crate::compiler::elaborate::resolve_typedef_chain(dt, types);
         match resolved {
             D::IntegerAtom { .. } | D::IntegerVector { .. } | D::Enum(_) | D::Struct(_) => Some(

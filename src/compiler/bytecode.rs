@@ -2410,6 +2410,31 @@ pub(crate) fn signed_named_packed_elem_depth(
     None
 }
 
+/// §7.4.1: whether `dt`, followed through its typedefs one at a time, is a
+/// packed array of a named type (`s5_t [1:0]`, or a typedef of one) or of an
+/// enum, which is unsigned as a whole whatever its element's sign. Following
+/// the whole typedef chain at once reaches the element and loses the
+/// dimensions a step added.
+pub(crate) fn is_named_packed_array<'t>(
+    dt: &'t crate::ast::types::DataType,
+    mut lookup: impl FnMut(&'t crate::ast::types::DataType) -> Option<&'t crate::ast::types::DataType>,
+) -> bool {
+    use crate::ast::types::DataType as D;
+    let mut cur = dt;
+    for _ in 0..64 {
+        match cur {
+            D::TypeReference { dimensions, .. } if !dimensions.is_empty() => return true,
+            D::Enum(en) => return !en.dimensions.is_empty(),
+            D::TypeReference { .. } => match lookup(cur) {
+                Some(next) => cur = next,
+                None => return false,
+            },
+            _ => return false,
+        }
+    }
+    false
+}
+
 pub(crate) fn system_function_result(name: &str) -> Option<(u32, bool)> {
     Some(match name {
         "$countones"

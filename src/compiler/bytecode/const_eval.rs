@@ -402,10 +402,33 @@ impl<'a> BytecodeCompiler<'a> {
     /// shape `value_may_be_real` cannot type. A name or select on its own is
     /// not an operator; `static_bits` sizes it by its declaration.
     fn operator_operand_may_be_real(&self, e: &Expression) -> bool {
+        // A member access, or a name with a select before its last segment.
+        fn through_scope(e: &Expression) -> bool {
+            match &e.kind {
+                ExprKind::MemberAccess(_) => true,
+                ExprKind::Ident(h) => {
+                    h.path.len() > 1 && h.path.iter().any(|s| !s.selects.is_empty())
+                }
+                _ => false,
+            }
+        }
         fn operands(c: &BytecodeCompiler<'_>, e: &Expression) -> bool {
             match &e.kind {
                 ExprKind::Paren(x) | ExprKind::Unary { operand: x, .. } => operands(c, x),
                 ExprKind::Binary { left, right, .. } => operands(c, left) || operands(c, right),
+                // §23.6: a name reached through a selected scope
+                // (`gb[0].u.w`) has the type of the variable it names, the
+                // declaration `name_bits` sizes it by; one that names no
+                // variable may still be real. A name whose first name a
+                // local or formal hides is typed as any other.
+                _ if through_scope(e) => c.hier_query_name(e).map_or_else(
+                    || c.value_may_be_real(e),
+                    |nm| {
+                        c.signal_name_to_id
+                            .get(nm.as_str())
+                            .is_none_or(|&id| c.signal_is_real(id))
+                    },
+                ),
                 _ => c.value_may_be_real(e),
             }
         }

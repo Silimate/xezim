@@ -1998,6 +1998,11 @@ impl<'a> BytecodeCompiler<'a> {
                     self.bail("member_chain_local_type");
                     return None;
                 }
+                // §7.4.1: an index into a member that is a packed array of
+                // structures selects a whole element at its label.
+                if let Some(dims) = self.member_chain_struct_elem_dims(expr) {
+                    return self.compile_member_elem_select(whole, ctx_width, expr, index, &dims);
+                }
                 if self.member_range_unresolved(expr) {
                     self.bail("member_range_unknown");
                     return None;

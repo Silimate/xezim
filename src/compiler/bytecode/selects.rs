@@ -1305,6 +1305,22 @@ impl<'a> BytecodeCompiler<'a> {
         elem.is_none().then_some(dims)
     }
 
+    /// §7.4.1: for a member select chain `e` that names a packed array of
+    /// packed structures or unions (`v[k].ga` on `ga_t ga` with `typedef
+    /// sg_t [1:0] ga_t`), its dimensions with the element's bits as the
+    /// last one, so that an index into it selects a whole element at its
+    /// label (`compile_member_elem_select`). None for any other chain.
+    pub(super) fn member_chain_struct_elem_dims(&self, e: &Expression) -> Option<Vec<(i64, i64)>> {
+        self.member_chain_walk(e, |mut dims, elem, at, _| {
+            if dims.is_empty() {
+                return None;
+            }
+            let w = self.packed_shape_width(&[], Some(elem?), at)?;
+            dims.push((i64::from(w) - 1, 0));
+            Some(dims)
+        })
+    }
+
     /// §7.2.1, §7.4.1: a select of a member reached through an element
     /// select (`a[i].f[3:0]`, `a.R[k].d[2]`) whose declared range the walk
     /// over the declared types does not find (`member_chain_shape`), or whose

@@ -1198,6 +1198,13 @@ impl<'a> BytecodeCompiler<'a> {
         }
     }
 
+    /// §13.5.1: the design signal that `formal` stays equal to during the call,
+    /// for `note_formal_actual`. There is one only if all of these hold:
+    /// - `formal` is an input of a named type, with no dimensions of its own;
+    /// - `actual` is the plain name of a design signal, not a select, a member
+    ///   or a formal or local of the calling frame;
+    /// - that signal is declared with the same named type, with no dimensions;
+    /// - the body `items` never writes the formal.
     fn formal_actual_signal(
         &self,
         formal: &crate::ast::decl::FunctionPort,

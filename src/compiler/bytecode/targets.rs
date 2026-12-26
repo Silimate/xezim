@@ -1270,6 +1270,9 @@ impl<'a> BytecodeCompiler<'a> {
             && !self.frame_chain_hides(lhs, start)
     }
 
+    /// Emits the store of `val_reg` to `lhs` (`lhs <= v`), or returns false if
+    /// it can't be compiled. It doesn't check whether the store touches a design
+    /// signal that a formal or local hides: `compile_nba_target` does.
     fn compile_nba_target_unchecked(
         &mut self,
         lhs: &Expression,
@@ -2645,6 +2648,9 @@ impl<'a> BytecodeCompiler<'a> {
             && !self.frame_chain_hides(lhs, start)
     }
 
+    /// Emits the store of `val_reg` to `lhs` (`lhs = v`), or returns false if
+    /// it can't be compiled. It doesn't check whether the store touches a design
+    /// signal that a formal or local hides: `compile_blocking_target` does.
     fn compile_blocking_target_unchecked(
         &mut self,
         lhs: &Expression,

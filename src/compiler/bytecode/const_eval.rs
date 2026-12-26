@@ -1354,7 +1354,9 @@ impl super::elaborate::TypeEnv for StaticBits<'_, '_> {
 
     fn leaf_width_opt(&mut self, e: &Expression) -> Option<u32> {
         match &e.kind {
-            ExprKind::Ident(_) => self.0.name_bits(e),
+            // §23.6: `gb[1].u.mem` names a variable through a selected
+            // scope, as `u.mem` does.
+            ExprKind::Ident(_) | ExprKind::MemberAccess(_) => self.0.name_bits(e),
             ExprKind::Index { expr, .. } => self.0.select_bits(expr),
             _ => None,
         }

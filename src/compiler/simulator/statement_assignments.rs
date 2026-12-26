@@ -5642,17 +5642,21 @@ impl Simulator {
             // is shadowed for the module-scope lookup but is still an
             // unpacked array of the object (`<handle>#q`), or a static
             // collection of its class.
-            let name = (!self.ident_shadowed_by_non_collection(hier))
+            // `c_t::q` is the store its other references use (§8.25).
+            let scoped = (hier.path.len() == 2 && hier.path[1].scoped)
+                .then(|| self.expr_assoc_name(lvalue))
+                .flatten()
+                .filter(|name| self.has_array_entry(name));
+            let name = (scoped.is_none() && !self.ident_shadowed_by_non_collection(hier))
                 .then(|| {
                     let name = self.resolve_hier_name(hier);
                     self.instance_assoc_member(&name)
                         .unwrap_or_else(|| name.into_owned())
                 })
                 .filter(|name| self.has_array_entry(name));
-            let target = name.or_else(|| {
-                self.expr_assoc_name(lvalue).filter(|n| {
-                    self.class_queue_prop(n) || self.has_array_entry(n)
-                })
+            let target = scoped.or(name).or_else(|| {
+                self.expr_assoc_name(lvalue)
+                    .filter(|n| self.class_queue_prop(n) || self.has_array_entry(n))
             });
             if let Some(name) = target {
                 self.assign_unpacked_concat(&name, parts, check_remaining_rows, first_row);
@@ -5818,7 +5822,15 @@ impl Simulator {
         // its `return` statement): copy it into a collection lvalue.
         if matches!(&rvalue.kind, ExprKind::Call(_)) {
             if let Some(src) = self.take_pending_ret_collection() {
-                let dst: Option<std::borrow::Cow<str>> = {
+                // §8.23, §8.25: `c_t::q` or `h.q` is the class's store, not a
+                // variable `q`.
+                let member = matches!(&lvalue.kind, ExprKind::Ident(h) if h.path.len() > 1)
+                    .then(|| self.expr_assoc_name(lvalue))
+                    .flatten()
+                    .filter(|name| !self.is_associative_array(name));
+                let dst: Option<std::borrow::Cow<str>> = if let Some(name) = member {
+                    Some(std::borrow::Cow::Owned(name))
+                } else {
                     let byname = if let ExprKind::Ident(h) = &lvalue.kind {
                         // The LHS may itself be a renamed local dyn
                         // (`byte_array b;` inside an initial/method).

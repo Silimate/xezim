@@ -568,8 +568,13 @@ impl Simulator {
                 .static_fixed_key_in(head, member)
                 .or_else(|| self.class_scoped_static_coll(head, member));
         }
-        let (base, sig) = self.scope_prefix_spec(head)?;
-        let spec = (base, sig);
+        let Some(spec) = self.scope_prefix_spec(head) else {
+            // §6.18: a queue, dynamic or associative array through a typedef
+            // without parameters (`typedef c c_t;`).
+            self.typedef_class(head)
+                .filter(|class| scoped && self.member_is_static_coll(class, member))?;
+            return self.class_alias_static_key(head, member, true);
+        };
         if let Some(k) = self.static_fixed_key_in_spec(&spec.0, member, Some(&spec)) {
             self.ensure_spec_statics(&spec.0, &spec.1);
             return Some(k);

@@ -1433,7 +1433,16 @@ impl Simulator {
             }
             return raw;
         }
-        if let Some((head, rest)) = raw.split_once('.') {
+        // §8.23: `c::q` is the class's static, not a module's variable `q`.
+        // A store of its own is found below.
+        let class_store = hier.path.len() == 2 && hier.path[1].scoped && {
+            let (class, member) = (&hier.path[0].name.name, &hier.path[1].name.name);
+            self.member_is_static_coll(class, member)
+                && !self.class_is_parameterized(class)
+                && (self.static_coll_name_collides(member)
+                    || self.class_declares_coll(class, member))
+        };
+        if !class_store && let Some((head, rest)) = raw.split_once('.') {
             if (self.module.classes.contains_key(head) || self.class_of_var(head).is_none())
                 && !self
                     .local_stack

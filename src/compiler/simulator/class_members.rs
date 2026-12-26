@@ -161,8 +161,9 @@ impl Simulator {
     /// already evaluated in the caller's scope, to be resolved with the
     /// specialization active. A typedef of a specialization (`typedef p#(3)
     /// p3_t;`, `p3_t::SQ`) or of a class names it too (§6.18), a
-    /// one-dimensional array included: that chain comes back spelled
-    /// `p#(3)::SQ[..]` or `c::SQ[..]`, with no specialization to activate.
+    /// one-dimensional array or a collection included: that chain comes back
+    /// spelled `p#(3)::SQ[..]` or `c::SQ[..]`, with no specialization to
+    /// activate.
     /// None for any other shape.
     pub(super) fn spec_static_nd_chain(
         &mut self,
@@ -185,6 +186,11 @@ impl Simulator {
                 _ => break,
             }
         }
+        // `c_t::m`, which can only name a static of the class (§8.23).
+        let mut typedef_scope = false;
+        // A default that cannot be folded leaves the default specialization
+        // without a signature, and its statics in the class's own store.
+        let mut known_default = true;
         let (spec, member, via_typedef) = match &root.kind {
             ExprKind::MemberAccess(bx_member_access1) if matches!(bx_member_access1.expr.kind, ExprKind::Specialization(_)) => {let (scope, member) = (&bx_member_access1.expr, &bx_member_access1.member);
                 let lexical = self.lexical_spec();
@@ -301,9 +307,14 @@ impl Simulator {
                 let spec = match self.resolve_typedef_spec(alias) {
                     Some(spec) => spec,
                     None => match self.class_alias_spec(alias)? {
-                        (_, Some(spec)) => spec,
+                        (_, Some(spec)) => {
+                            known_default = self.default_spec_sig(&spec.0).is_some();
+                            spec
+                        }
                         (class, None) => {
-                            self.static_fixed_key_in(&class, member)?;
+                            if !h.path[1].scoped || !self.member_is_static_coll(&class, member) {
+                                self.static_fixed_key_in(&class, member)?;
+                            }
                             let mut path = h.clone();
                             path.path[0].name.name = class;
                             path.cached_signal_id = crate::ast::cache::SignalCache::new(None);
@@ -314,6 +325,7 @@ impl Simulator {
                         }
                     },
                 };
+                typedef_scope = h.path[1].scoped;
                 (spec, member.as_str(), true)
             }
             _ => return None,
@@ -321,13 +333,23 @@ impl Simulator {
         if !self.module.classes.contains_key(&spec.0) {
             return None;
         }
+        // A dynamic array, queue or associative array has a store per
+        // specialization too, which `c_t::q` as a whole already names.
+        let typedef_coll = typedef_scope
+            && known_default
+            && self.member_is_static_coll(&spec.0, member)
+            && !self
+                .static_prop_key_spec(&spec.0, member, Some(&spec))
+                .is_some_and(|key| self.static_elem_type_unknown(&key, member));
         self.ensure_spec_statics(&spec.0, &spec.1);
-        let key = self.static_fixed_key_in_spec(&spec.0, member, Some(&spec))?;
-        if !self.module.arrays_2d.contains_key(&key)
-            && !self.module.arrays_nd.contains_key(&key)
-            && !(via_typedef && self.module.arrays.contains_key(&key))
-        {
-            return None;
+        if !typedef_coll {
+            let key = self.static_fixed_key_in_spec(&spec.0, member, Some(&spec))?;
+            if !self.module.arrays_2d.contains_key(&key)
+                && !self.module.arrays_nd.contains_key(&key)
+                && !(via_typedef && self.module.arrays.contains_key(&key))
+            {
+                return None;
+            }
         }
         if via_typedef {
             let class_ref = Expression::new(
@@ -731,8 +753,29 @@ impl Simulator {
     }
 
     /// `typedef_static_fixed_key` for a typedef that gives no parameters (see
-    /// `class_alias_spec`).
-    fn class_alias_static_key(&mut self, alias: &str, member: &str) -> Option<String> {
+    /// `class_alias_spec`). With `scoped`, a reference `alias::member`, also
+    /// the store of a static queue, dynamic or associative array.
+    pub(super) fn class_alias_static_key(
+        &mut self,
+        alias: &str,
+        member: &str,
+        scoped: bool,
+    ) -> Option<String> {
+        if scoped && self.class_member_names().static_or_param.contains(member) {
+            let (class, spec) = self.class_alias_spec(alias)?;
+            if self.member_is_static_coll(&class, member) {
+                let Some(spec) = spec else {
+                    return self.class_scoped_static_coll(&class, member);
+                };
+                self.default_spec_sig(&class)?;
+                let key = self.static_prop_key_spec(&class, member, Some(&spec))?;
+                if self.static_elem_type_unknown(&key, member) {
+                    return None;
+                }
+                self.ensure_spec_statics(&spec.0, &spec.1);
+                return Some(key);
+            }
+        }
         if !self.has_static_class_arrays {
             return None;
         }
@@ -752,6 +795,13 @@ impl Simulator {
         }
         let sig = self.spec_sig_for_args(&class, None)?;
         Some((class.clone(), Some((class, sig))))
+    }
+
+    /// The class that `alias`, a typedef with or without parameters, names.
+    pub(super) fn typedef_class(&self, alias: &str) -> Option<String> {
+        self.resolve_typedef_spec(alias)
+            .map(|(class, _)| class)
+            .or_else(|| self.class_alias_spec(alias).map(|(class, _)| class))
     }
 
     /// §8.25: the specialization of the parameterized class `class` that the
@@ -2562,9 +2612,11 @@ impl Simulator {
                             {
                                 return Some(k);
                             }
-                        } else if let Some(k) =
-                            self.class_alias_static_key(&bh.path[0].name.name, &member.name)
-                        {
+                        } else if let Some(k) = self.class_alias_static_key(
+                            &bh.path[0].name.name,
+                            &member.name,
+                            bx_member_access7.scoped,
+                        ) {
                             return Some(k);
                         }
                     }
@@ -2803,9 +2855,11 @@ impl Simulator {
                         {
                             return Some(k);
                         }
-                    } else if let Some(k) =
-                        self.class_alias_static_key(&h.path[0].name.name, &h.path[1].name.name)
-                    {
+                    } else if let Some(k) = self.class_alias_static_key(
+                        &h.path[0].name.name,
+                        &h.path[1].name.name,
+                        h.path[1].scoped,
+                    ) {
                         return Some(k);
                     }
                 }

@@ -449,22 +449,23 @@ impl Simulator {
                     self.resolve_call_spec_params(
                         Self::extract_call_spec(&access.expr),
                         &self.current_spec,
-                    ),
+                    )
+                    .map(|(class, _)| class),
                     &access.member.name,
                 )),
                 ExprKind::Ident(h) if access.scoped && h.path.len() == 1 => Some((
-                    self.resolve_typedef_spec(&h.path[0].name.name),
+                    self.typedef_class(&h.path[0].name.name),
                     &access.member.name,
                 )),
                 _ => None,
             },
             ExprKind::Ident(h) if h.path.len() == 2 && h.path[1].scoped => Some((
-                self.resolve_typedef_spec(&h.path[0].name.name),
+                self.typedef_class(&h.path[0].name.name),
                 &h.path[1].name.name,
             )),
             _ => None,
         };
-        if let Some((Some((class, _)), member)) = scoped {
+        if let Some((Some(class), member)) = scoped {
             return match self.expr_assoc_name(lvalue) {
                 Some(key) => self.assign_static_collection_pattern(&class, member, &key, items),
                 None => false,
@@ -677,18 +678,7 @@ impl Simulator {
         // later would empty them.
         if let Some((declared_by, sig)) = self.static_array_store_spec(key) {
             self.ensure_spec_statics(&declared_by, &sig);
-            // The key does not spell a default that cannot be folded
-            // (`type T = logic [$clog2(W):0]`): the element type is unknown.
-            let args = Self::split_spec_args(&sig).len();
-            let unknown = self.module.classes.get(&declared_by).is_some_and(|cd| {
-                matches!(
-                    self.class_prop_decl_type(cd, member),
-                    Some(DataType::TypeReference { name, .. }) if !name.has_scope()
-                        && cd.type_param_names.contains(&name.name.name)
-                        && cd.param_order.iter().skip(args).any(|p| *p == name.name.name)
-                )
-            });
-            if unknown {
+            if self.static_elem_type_unknown(key, member) {
                 return false;
             }
         }
@@ -834,6 +824,24 @@ impl Simulator {
         }
         self.set_queue_size(key, exprs.len() as u64);
         true
+    }
+
+    /// §8.25: `member`, stored at `key`, has elements of a type parameter whose
+    /// default cannot be folded (`type T = logic [$clog2(W):0]`). The key does
+    /// not spell such a default, so the element type is unknown.
+    pub(super) fn static_elem_type_unknown(&self, key: &str, member: &str) -> bool {
+        let Some((class, sig)) = self.static_array_store_spec(key) else {
+            return false;
+        };
+        let args = Self::split_spec_args(&sig).len();
+        self.module.classes.get(&class).is_some_and(|cd| {
+            matches!(
+                self.class_prop_decl_type(cd, member),
+                Some(DataType::TypeReference { name, .. }) if !name.has_scope()
+                    && cd.type_param_names.contains(&name.name.name)
+                    && cd.param_order.iter().skip(args).any(|p| *p == name.name.name)
+            )
+        })
     }
 
     /// §8.25: the element type of the static collection or fixed array stored

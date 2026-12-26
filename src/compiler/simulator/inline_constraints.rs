@@ -839,6 +839,16 @@ impl Simulator {
             return (self.has_array_entry(&name) || self.has_dynamic_array(&name))
                 .then_some(name);
         }
+        // §8.23: `c_t::q` is the static queue or dynamic array of the class, in
+        // the store that its other references use, not a module's `q`.
+        if let ExprKind::Ident(h) = &expr.kind
+            && h.path.len() == 2
+            && h.path[1].scoped
+            && let Some(nm) = self.expr_assoc_name(expr)
+            && (self.has_dynamic_array(&nm) || self.is_queue_store(&nm))
+        {
+            return Some(nm);
+        }
         if let ExprKind::Ident(h) = &expr.kind
             && !self.ident_shadowed_by_non_collection(h)
         {

@@ -2298,6 +2298,25 @@ impl Simulator {
             {
                 return res;
             }
+            // The same methods on a class's array through a typedef
+            // (`c_t::m.first(k)`, §8.25).
+            if len == 3
+                && !args.is_empty()
+                && path[1].scoped
+                && matches!(
+                    path[2].name.name.as_str(),
+                    "first" | "last" | "next" | "prev"
+                )
+            {
+                let base_expr = self.method_receiver_expr(hier, 2);
+                if let Some(store) = self.expr_assoc_name(&base_expr)
+                    && self.is_associative_array(&store)
+                    && let Some(res) =
+                        self.eval_builtin_method(&store, path[2].name.name.as_str(), args)
+                {
+                    return res;
+                }
+            }
             if len >= 2
                 && (Self::is_array_builtin_method(path[len - 1].name.name.as_str())
                     || matches!(

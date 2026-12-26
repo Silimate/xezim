@@ -24,6 +24,14 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   are evaluated before the first one is stored, so `s = '{s[1], s[0]}` swaps,
   also in a method of a class without parameters, where it stored zeros if
   another class had a static of the same name. (Silimate/xezim#665)
+* An element of a static queue, array or associative array named through a
+  typedef (`c_t::m[3]`, with `typedef C#(30) c_t;`) is that of the
+  specialization (§6.18, §8.25). A read, a write, `+=` or `foreach` used an
+  array of the bare name `m`, which could be a variable of the module, while
+  `c_t::m.size()` and `C#(30)::m[3]` used the class's. `c_t::m = {1, 2}`, a
+  function's result and `c_t::m.first(k)` go there too, and `D::m[3]` of a
+  class without parameters no longer names the
+  module's `m`. (Silimate/xezim#665)
 * An append whose index reads the queue's size (`q[q.size()] = v`, also in a
   row or through a `ref` formal) stores its value in the new element. The
   index was evaluated again after the queue had grown, so the value went one

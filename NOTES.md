@@ -128,11 +128,20 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   specialization for each `W`. A method formal of a base class that gets a
   typedef of a module instance (`class F extends B #(w_t);`) keeps the whole
   value. A static packed struct that the class around its class sizes doesn't
-  equal a cast to its type of a value that is too wide. `C::p` names the static
-  of the class `C` also where a variable `C` is visible (§6.19, §6.20.3,
-  §6.24.1, §20.6.2, §20.7, §23.9, §8.7, §8.9, §8.10, §8.13, §8.23, §8.25,
-  §11.2.1, §11.6.1, §11.8.2, §13.4.1, §13.4.3, §13.5, §18.5, §26.3, §27.4,
-  §35.5.6).
+  equal a cast to its type of a value that is too wide. An object that another
+  module builds (`u.c = new;`) takes the names in a class argument within a
+  type argument (`holds #(box #(f(W))) c;`) from that module, or leaves the
+  default. Specializations that write one value in two ways share no statics
+  where it is a 64-bit one with bit 63 set (`64'hffff_ffff_ffff_fffe` and `-2`)
+  or a `'1`, which counts as 1. In a range that a parameter sizes, a size cast
+  beside an unsigned operand (`4'(W) + 32'd20`) is extended by its own sign,
+  and a function is the top module's where that has one of the same name. An
+  element of a local array with a size (`logic [W-1:0] g [3];`), of a local
+  queue or of a parameter's type has a wrong width in a concatenation (`{g[0],
+  g[1]} = {g[1], g[0]};`). `C::p` names the static of the class `C` also where
+  a variable `C` is visible (§6.19, §6.20.3, §6.24.1, §20.6.2, §20.7, §23.9,
+  §8.7, §8.9, §8.10, §8.13, §8.23, §8.25, §11.2.1, §11.6.1, §11.8.2, §13.4.1,
+  §13.4.3, §13.5, §18.5, §26.3, §27.4, §35.5.6).
   (Silimate/xezim#619)
 * An array element can be written with an index that is itself a part-select
   (`mem[addr[5:0]] = data`, `h.a[k[0 +: 4]] = v`) while a class object or a

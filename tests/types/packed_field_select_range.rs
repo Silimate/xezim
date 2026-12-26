@@ -538,11 +538,50 @@ endmodule
 }
 
 /// §7.4.1: a select below a member whose range the declared types do not
-/// give here (an element of a two-dimensional unpacked array of structs)
+/// give here (an element of a three-dimensional unpacked array of structs)
 /// keeps the interpreter rather than counting the labels from bit 0, in a
 /// continuous assignment and in `always_comb`.
 #[test]
 fn unresolved_member_ranges_bail() {
+    let src = r#"
+typedef struct packed { logic [4:1] f; logic [0:2] g; } n_t;
+typedef struct packed { logic [9:2] d; n_t [2:1] w; logic [3:0] z; } el_t;
+typedef struct packed { el_t [1:0] R; logic [2:0] t; } one_t;
+module top;
+  one_t a; el_t m3 [2][2][2]; int k, j;
+  logic b0, b1, b2; logic [2:0] p0;
+  assign b0 = m3[1][0][1].d[3];
+  assign b1 = m3[k][j][1].d[9];
+  assign p0 = m3[k][1][j].d[4:2];
+  always_comb b2 = m3[j][k][0].d[2];
+  initial begin
+    a = 'h3a51_c60f_97e4_1d3c_5a96;
+    for (int i = 0; i < 2; i++) for (int q = 0; q < 2; q++) for (int r = 0; r < 2; r++)
+      m3[i][q][r] = a.R[q] ^ {i[3:0], q[3:0], r[1:0], 16'h2a5a};
+    k = 1; j = 0;
+    for (int n = 0; n < 3; n++) begin
+      #1 $display("T %0d %b%b%b %b", n, b0, b1, b2, p0);
+      for (int i = 0; i < 2; i++) for (int q = 0; q < 2; q++) for (int r = 0; r < 2; r++)
+        m3[i][q][r] = {m3[i][q][r][24:0], m3[i][q][r][25]};
+      k = 1 - k; j = 1 - j;
+    end
+  end
+endmodule
+"#;
+    check_bails(
+        "unresolved",
+        src,
+        Some(&["0 010 110", "1 101 100", "2 110 000"]),
+        "member_range_unknown",
+    );
+}
+
+/// §7.4.1: a select below a member of an element of a two-dimensional
+/// unpacked array of structs (`m2[k][j].d[9]`) takes its labels from the
+/// member's declared range in compiled code, in a continuous assignment and
+/// in `always_comb`.
+#[test]
+fn two_dimensional_root_member_ranges_compile() {
     let src = r#"
 typedef struct packed { logic [4:1] f; logic [0:2] g; } n_t;
 typedef struct packed { logic [9:2] d; n_t [2:1] w; logic [3:0] z; } el_t;
@@ -566,12 +605,23 @@ module top;
   end
 endmodule
 "#;
-    check_bails(
-        "unresolved",
-        src,
-        Some(&["0 010 110", "1 100 101", "2 010 010"]),
-        "member_range_unknown",
-    );
+    for (mode, env) in MODES {
+        let mut env = env.to_vec();
+        env.extend([
+            ("XEZIM_COMPILE_FAIL_STATS", "1"),
+            ("XEZIM_FALLBACK_SITES", "1"),
+        ]);
+        let (got, err) = run(&format!("two_dim_{mode}"), src, &env);
+        assert_eq!(
+            got,
+            ["0 010 110", "1 100 101", "2 010 010"],
+            "two_dim ({mode})"
+        );
+        assert!(
+            !err.contains("member_range_unknown"),
+            "two_dim ({mode})\n{err}"
+        );
+    }
 }
 
 /// §13.4: a member select of a local whose declared type is not on file

@@ -16,8 +16,12 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   parameter bound to one) starts at 0, as its type's default (§6.8, §13.4.1).
   It started at x when the function ran interpreted, so a body that reads it
   first (`f += 5`, `f++`, `if (5 > f)`) returned x, or 0 when assigned to a
-  2-state variable. A name resolves in the scope that declares the function:
-  its class and the class's ancestors, then its package (Silimate/xezim#675).
+  2-state variable. A name resolves where it is declared (§3.13, §26.3): the
+  function's class, its ancestors and the classes around it, then the package
+  or compilation unit that declares the class, or the function's package; a
+  struct's member types and an enum's base where the struct or enum is
+  declared. A name still left over, declared with different states in
+  different scopes, keeps the old start value (Silimate/xezim#675).
 * An array element can be written with an index that is itself a part-select
   (`mem[addr[5:0]] = data`, `h.a[k[0 +: 4]] = v`) while a class object or a
   static class variable exists. The run ended with a stack overflow (§7.4.5,

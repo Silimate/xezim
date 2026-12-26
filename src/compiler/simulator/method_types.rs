@@ -16,47 +16,154 @@ impl Simulator {
     }
 
     /// §6.8, §13.4.1: whether the implicit return variable of a subroutine
-    /// returning `rt` starts at 0, its type being 2-state, rather than x. A
-    /// type name resolves in the scope that declares it: the class `class`
-    /// and its ancestors, else the package `pkg`, then the design. `None`
-    /// when a name names no type there, or a type parameter of the class,
-    /// which only a specialization binds.
+    /// returning `rt` starts at 0, its type being 2-state, rather than x.
+    /// Names resolve where the LRM looks them up (§3.13, §8.13, §26.3): in
+    /// the class `class` and its ancestors, the class around it, then the
+    /// package or compilation unit that declares the class; in the package
+    /// `pkg` of a package subroutine; the member types of a struct and the
+    /// base of an enum where that struct or enum is declared. `None` when
+    /// the answer is not certain: a type parameter of the class, which only
+    /// a specialization binds, or a name left to the design-wide table whose
+    /// declarations disagree (`design_two_state`).
     pub(super) fn return_var_two_state(
         &self,
         rt: &DataType,
         class: Option<&str>,
         pkg: Option<&str>,
     ) -> Option<bool> {
-        let tt = self.method_typedef_types();
-        let mut dt = rt;
-        let mut class = class;
-        for _ in 0..64 {
-            let DataType::TypeReference { name, .. } = dt else {
-                break;
-            };
-            let n = name.name.name.as_str();
-            let next = match (name.single_scope(), class) {
-                // `C::t`: a typedef of class `C` (a package's is in the table).
-                (Some(scope), _) => self.class_local_typedef_decl(&scope.name, n),
-                (None, _) if name.has_scope() => None,
-                (None, Some(c)) => match self.class_local_typedef_decl(c, n) {
-                    None if self.class_chain_type_param(c, n) => return None,
-                    found => found,
-                },
-                (None, None) => pkg.and_then(|p| tt.get(&format!("{p}::{n}")).map(|t| ("", t))),
-            };
-            let Some((owner, next)) = next else {
-                break;
-            };
-            // The target's own names resolve where the typedef is declared.
-            if !owner.is_empty() {
-                class = Some(owner);
-            }
-            dt = next;
+        self.scoped_two_state(rt, class, pkg, 0)
+    }
+
+    /// `return_var_two_state` of `dt`, its names seen from class `class` or
+    /// package `pkg`.
+    fn scoped_two_state(
+        &self,
+        dt: &DataType,
+        class: Option<&str>,
+        pkg: Option<&str>,
+        depth: u32,
+    ) -> Option<bool> {
+        if depth > 32 {
+            return None;
         }
-        let resolved = super::elaborate::resolve_typedef_chain(dt, tt);
-        (!matches!(resolved, DataType::TypeReference { .. }))
-            .then(|| super::elaborate::is_type_two_state_resolved(resolved, tt))
+        let tt = self.method_typedef_types();
+        let d = depth + 1;
+        match dt {
+            DataType::TypeReference { name, .. } => {
+                let n = name.name.name.as_str();
+                if let Some(scope) = name.single_scope() {
+                    // `C::t`: a typedef of class `C`; `p::t`, `$unit::t`: one
+                    // of that package or of the compilation unit.
+                    if let Some((owner, t)) = self.class_local_typedef_decl(&scope.name, n) {
+                        return self.scoped_two_state(t, Some(owner), None, d);
+                    }
+                    if self.module.classes.contains_key(&scope.name) {
+                        return None;
+                    }
+                    let t = tt.get(&format!("{}::{n}", scope.name))?;
+                    return self.scoped_two_state(t, None, Some(scope.name.as_str()), d);
+                }
+                if name.has_scope() {
+                    return None;
+                }
+                // An instance's own typedef, under its instance-qualified
+                // name (`u0.t`).
+                if n.contains('.') {
+                    return self.scoped_two_state(tt.get(n)?, None, None, d);
+                }
+                let pkg = match class {
+                    Some(c) => {
+                        if let Some((owner, t)) = self.class_local_typedef_decl(c, n) {
+                            return self.scoped_two_state(t, Some(owner), None, d);
+                        }
+                        if self.class_chain_type_param(c, n) {
+                            return None;
+                        }
+                        let cd = self.module.classes.get(c);
+                        // §8.23: a nested class sees the names of the class
+                        // around it.
+                        if let Some(e) = cd.and_then(|cd| cd.enclosing.as_deref()) {
+                            return self.scoped_two_state(dt, Some(e), None, d);
+                        }
+                        // Then the package that declares the class, or the
+                        // compilation unit; a class inside a module sees the
+                        // module's names first.
+                        match self.module.class_decl_pkg.get(c) {
+                            Some(p) => Some(p.as_str()),
+                            None if cd.is_some_and(|cd| cd.declaring_module.is_none()) => {
+                                Some("$unit")
+                            }
+                            None => None,
+                        }
+                    }
+                    None => pkg,
+                };
+                if let Some(p) = pkg
+                    && let Some(t) = tt.get(&format!("{p}::{n}"))
+                {
+                    return self.scoped_two_state(t, None, Some(p), d);
+                }
+                self.design_two_state(n, d)
+            }
+            // §7.2.1: a packed struct with only 2-state members is 2-state;
+            // one 4-state member makes it 4-state.
+            DataType::Struct(su) => {
+                if !su.packed || su.members.is_empty() {
+                    return Some(false);
+                }
+                let mut all = Some(true);
+                for m in &su.members {
+                    match self.scoped_two_state(&m.data_type, class, pkg, d) {
+                        Some(false) => return Some(false),
+                        None => all = None,
+                        Some(true) => {}
+                    }
+                }
+                all
+            }
+            // §6.19: an enum has the state of its base type, `int` if none.
+            DataType::Enum(e) => match e.base_type.as_deref() {
+                Some(b) => self.scoped_two_state(b, class, pkg, d),
+                None => Some(true),
+            },
+            _ => Some(super::elaborate::is_type_two_state(dt)),
+        }
+    }
+
+    /// The state of bare type name `n` that no scope searched so far
+    /// declares. The design's table holds it under `n` and under `$unit::n`
+    /// and `p::n` for each package declaring it, and the bare entry is
+    /// whichever scope registered last (a module's typedef overwrites the
+    /// compilation unit's), so the answer counts only when they all agree.
+    fn design_two_state(&self, n: &str, depth: u32) -> Option<bool> {
+        let tables = self.type_tables_gen;
+        if let Some(&(g, v)) = self.two_state_name_memo.borrow().get(n)
+            && g == tables
+        {
+            return v;
+        }
+        // Not certain while it is being worked out: a name reached again
+        // through its own declarations answers `None`.
+        self.two_state_name_memo
+            .borrow_mut()
+            .insert(n.to_string(), (tables, None));
+        let tt = self.method_typedef_types();
+        let v = tt
+            .get(n)
+            .and_then(|t| self.scoped_two_state(t, None, None, depth))
+            .filter(|&v| {
+                std::iter::once("$unit")
+                    .chain(self.module.packages.iter().map(String::as_str))
+                    .all(|p| {
+                        tt.get(&format!("{p}::{n}")).is_none_or(|t| {
+                            self.scoped_two_state(t, None, Some(p), depth) == Some(v)
+                        })
+                    })
+            });
+        self.two_state_name_memo
+            .borrow_mut()
+            .insert(n.to_string(), (tables, v));
+        v
     }
 
     /// Whether class `c` or an ancestor declares the type parameter `n`.

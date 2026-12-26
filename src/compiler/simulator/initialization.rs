@@ -6318,6 +6318,7 @@ impl Simulator {
             queue_name_pool: Vec::new(),
             spec_buf_pool: Vec::new(),
             method_plans: std::cell::RefCell::new(HashMap::default()),
+            two_state_name_memo: std::cell::RefCell::new(HashMap::default()),
             meta_frames: Vec::new(),
             meta_pending: 0,
             declaration_typedefs: None,

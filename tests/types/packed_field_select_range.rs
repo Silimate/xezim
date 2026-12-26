@@ -5,10 +5,11 @@
 //! `d[9]` read x, and a `[0:7]` member read reversed. An index into a member
 //! with two packed dimensions (`m[k]` on `logic [2:1][0:3] m`) selects an
 //! element at that label. Bounds are read with the parameters of the scope
-//! the type is written in (§23.10, §26.3). A select whose range the declared
-//! types do not give keeps the interpreter. Verilator 5.046 prints the
-//! expected lines; it reads labels outside the declared range as bits of the
-//! vector, where the LRM gives x (§11.5.1).
+//! the type is written in (§23.10, §26.3). A select of a class property read
+//! through a handle takes the range the class declares (§8.5). A select whose
+//! range the declared types do not give keeps the interpreter. Verilator 5.046
+//! prints the expected lines; it reads labels outside the declared range as
+//! bits of the vector, where the LRM gives x (§11.5.1).
 
 use std::process::Command;
 
@@ -72,6 +73,41 @@ fn check_bails(tag: &str, src: &str, want: Option<&[&str]>, reason: &str) {
             assert_eq!(got, want, "{tag} ({mode})");
         }
         assert!(err.contains(reason), "{tag} ({mode}): no {reason}\n{err}");
+    }
+}
+
+/// Each mode prints `want`, and the two modes that compile methods report a
+/// statement that keeps the interpreter for `reason` (interpreted methods
+/// are never compiled).
+fn check_method_bails(tag: &str, src: &str, want: &[&str], reason: &str) {
+    for (mode, env) in MODES {
+        let mut env = env.to_vec();
+        env.extend([
+            ("XEZIM_COMPILE_FAIL_STATS", "1"),
+            ("XEZIM_FALLBACK_SITES", "1"),
+        ]);
+        let (got, err) = run(&format!("{tag}_{mode}"), src, &env);
+        assert_eq!(got, want, "{tag} ({mode})");
+        if mode != "interp" {
+            assert!(err.contains(reason), "{tag} ({mode}): no {reason}\n{err}");
+        }
+    }
+}
+
+/// Each mode prints `want`, and no statement keeps the interpreter for
+/// any of `reasons`.
+fn check_compiles(tag: &str, src: &str, want: &[&str], reasons: &[&str]) {
+    for (mode, env) in MODES {
+        let mut env = env.to_vec();
+        env.extend([
+            ("XEZIM_COMPILE_FAIL_STATS", "1"),
+            ("XEZIM_FALLBACK_SITES", "1"),
+        ]);
+        let (got, err) = run(&format!("{tag}_{mode}"), src, &env);
+        assert_eq!(got, want, "{tag} ({mode})");
+        for reason in reasons {
+            assert!(!err.contains(reason), "{tag} ({mode}): {reason}\n{err}");
+        }
     }
 }
 
@@ -564,4 +600,150 @@ module top;
 endmodule
 "#;
     check_bails("localtype", src, None, "member_chain_local_type");
+}
+
+/// §13.4, §13.4.1: a function's return variable and a formal that omits its
+/// type (`input s_t a, b`, which has the type before it) have declared types
+/// that place their selects; the function stays inlined.
+#[test]
+fn return_variables_and_untyped_formals_place_selects() {
+    let src = r#"
+typedef struct packed { logic [9:2] d; logic [0:3] u; } el_t;
+typedef struct packed { el_t [1:0] R; logic [3:0] e; } s_t;
+typedef struct packed { logic [9:2] d; logic [0:3] u; } s9_t;
+module top;
+  logic [27:0] a, b; logic [11:0] y1; logic [11:0] y2;
+  function automatic logic [11:0] f(input s_t a, b);
+    return {a.R[0].d[5:2], b.R[1].d[9:6], b.R[0].u[1:3], b.e[0]};
+  endfunction
+  function automatic s9_t g(input logic [11:0] x);
+    g = x;
+    if (g.d[9:6] == 4'h3 || g.u[0]) g = ~x;
+  endfunction
+  always_comb y1 = f(a, b);
+  always_comb y2 = g(a[11:0]);
+  initial begin
+    a = 28'h3a5_c71e; b = 28'hc5e_0f93;
+    #1 $display("T %h %h", y1, y2);
+    a = 28'h0f1_93ea; b = 28'h9e3_3a5c;
+    #1 $display("T %h %h", y1, y2);
+    a = 28'h6b2_e5d4; b = 28'h171_c0de;
+    #1 $display("T %h %h", y1, y2);
+  end
+endmodule
+"#;
+    check_compiles(
+        "retvar",
+        src,
+        &["7c3 8e1", "39a c15", "51a 5d4"],
+        &["member_chain_local_type", "member_range_unknown"],
+    );
+}
+
+/// §8.5, §7.4.1: a select of a class property read through a handle takes
+/// the range the class declares: `[7:0]`, `[8:1]` (inherited) and `[0:7]`,
+/// through a queue, a fixed array and an associative array of handles, and
+/// `[W-1:0]` in a parameterized class, whose labels count from 0 in each
+/// specialization. Methods compiled on the first call read `[8:1]` from
+/// bit 0 before.
+#[test]
+fn class_property_ranges() {
+    let src = r#"
+class base;
+  logic [8:1] odd;
+endclass
+class item extends base;
+  logic [7:0] data; logic [0:7] rev;
+  function new(logic [7:0] x); data = x; odd = ~x; rev = {x[3:0], x[7:4]}; endfunction
+endclass
+class pitem #(int W = 8);
+  logic [W-1:0] data;
+  function new(logic [W-1:0] x); data = x; endfunction
+endclass
+class box;
+  item q [$]; item arr [3]; item aa [int]; pitem #(12) pq [$];
+  function new();
+    item t; pitem #(12) p;
+    for (int i = 0; i < 3; i++) begin
+      t = new(8'h3c + 8'(i * 77)); q.push_back(t);
+      arr[i] = new(8'ha5 ^ 8'(i * 19));
+      aa[i * 5] = new(8'h5a + 8'(i * 33));
+      p = new(12'h9c3 + 12'(i * 301)); pq.push_back(p);
+    end
+  endfunction
+  function int sum();
+    int s = 0;
+    for (int i = 0; i < q.size(); i++) s += q[i].data[7:0] + q[i].data[3];
+    return s;
+  endfunction
+  function int odds();
+    int s = 0;
+    for (int i = 0; i < 3; i++) s += q[i].odd[8:5] + arr[i].odd[1] + aa[i * 5].odd[4:1];
+    return s;
+  endfunction
+  function int revs();
+    int s = 0;
+    for (int i = 0; i < 3; i++) s += q[i].rev[0:3] + this.q[i].rev[7] + aa[i * 5].rev[1:2];
+    return s;
+  endfunction
+  function int psum();
+    int s = 0;
+    for (int i = 0; i < pq.size(); i++) s += pq[i].data[11:8] + pq[i].data[0];
+    return s;
+  endfunction
+  function logic [5:0] bits();
+    return {q[0].data[7], q[1].odd[1], arr[2].odd[8], this.q[2].data[0], q[1].rev[0], aa[10].odd[8]};
+  endfunction
+endclass
+module top;
+  box b;
+  initial begin
+    b = new;
+    $display("T %0d %0d %0d %0d %b", b.sum(), b.odds(), b.revs(), b.psum(), b.bits());
+    b.q[1].odd = 8'h81; b.arr[2].odd = 8'h7f; b.q[1].rev = 8'h80; b.aa[10].odd = 8'h80; b.q[0].data = 8'h80;
+    $display("T %0d %0d %0d %0d %b", b.sum(), b.odds(), b.revs(), b.psum(), b.bits());
+  end
+endmodule
+"#;
+    check_compiles(
+        "classprop",
+        src,
+        &["413 34 33 33 000010", "480 33 32 33 110011"],
+        &["member_range_unknown"],
+    );
+}
+
+/// §8.5, §7.4.1: a property whose range the class declares with a
+/// parameter and not from 0 (`logic [W:1] up`) cannot be placed here, so the
+/// select keeps the interpreter.
+#[test]
+fn unresolved_class_property_ranges_bail() {
+    let src = r#"
+class pitem #(int W = 8);
+  logic [W:1] up; logic [W-1:0] data;
+  function new(logic [W-1:0] x); up = x; data = x; endfunction
+endclass
+class box;
+  pitem #(12) pq [$];
+  function new();
+    pitem #(12) p;
+    for (int i = 0; i < 3; i++) begin p = new(12'h9c3 + 12'(i * 301)); pq.push_back(p); end
+  endfunction
+  function int usum();
+    int s = 0;
+    for (int i = 0; i < pq.size(); i++) s += pq[i].up[12:9] + pq[i].up[1];
+    return s;
+  endfunction
+endclass
+module top;
+  box b;
+  initial begin
+    b = new;
+    $display("T %0d", b.usum());
+    b.pq[1].up = 12'h801;
+    $display("T %0d", b.usum());
+  end
+endmodule
+"#;
+    check_method_bails("classpropbail", src, &["33", "32"], "member_range_unknown");
 }

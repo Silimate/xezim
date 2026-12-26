@@ -1196,6 +1196,9 @@ impl<'a> BytecodeCompiler<'a> {
     /// rather than bits, and when the chain's types are not known here,
     /// which leaves the zero-based reading in place.
     fn member_sel_dim(&self, base: &Expression) -> Option<(i64, i64)> {
+        if let Some(range) = self.class_member_range(base) {
+            return range.flatten();
+        }
         let dims = match self.member_chain_dims(base) {
             Some(dims) => dims,
             None => {
@@ -1207,6 +1210,35 @@ impl<'a> BytecodeCompiler<'a> {
             return None;
         };
         Some(dim)
+    }
+
+    /// §8.5, §7.4.1: when `e` reads a property through a class handle
+    /// (`q[i].data`, `this.q[i].data`, `h.data`), how its declared range
+    /// places a select: `Some(Some(range))`, `Some(None)` when its labels
+    /// count from 0 at a width fixed per specialization (`[W-1:0]`), and
+    /// None when the class does not declare a range the compiler can use
+    /// (`class_prop_range`). The outer None: `e` is not such a read.
+    #[allow(clippy::option_option)]
+    fn class_member_range(&self, e: &Expression) -> Option<Option<Option<(i64, i64)>>> {
+        if !self.method_mode {
+            return None;
+        }
+        let ExprKind::MemberAccess(m) = &e.kind else {
+            return None;
+        };
+        let class = self
+            .method_handle_chain_class(&m.expr)
+            .filter(|c| c != UNTYPED)?;
+        Some(
+            self.method_admission
+                .as_ref()
+                .and_then(|a| {
+                    a.instance_field_ranges
+                        .get(&class)?
+                        .get(m.member.name.as_str())
+                })
+                .copied(),
+        )
     }
 
     /// §23.6, §25.5: the signal that a select chain through an element of an
@@ -1295,6 +1327,9 @@ impl<'a> BytecodeCompiler<'a> {
                 _ => break false,
             }
         };
+        if let Some(range) = self.class_member_range(e) {
+            return below && range.is_none();
+        }
         below
             && self.member_chain_flat_signal(e).is_none()
             && match self.member_chain_shape(e) {

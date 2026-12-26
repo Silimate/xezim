@@ -120,6 +120,12 @@ pub(crate) struct MethodAdmission {
     /// the context width of a compiled `recv.field = rhs`. Strings, reals,
     /// handles and parameter-sized fields are absent (stored self-determined).
     pub instance_field_widths: HashMap<String, HashMap<String, u32>>,
+    /// §7.2.1, §7.4.1: how the declared range of each integral instance
+    /// field places a select through a handle, per declared class
+    /// (`class_prop_range`): `Some((left, right))`, or None for a `[W-1:0]`
+    /// range whose width is fixed per specialization. A field missing here
+    /// has a range the compiler does not place.
+    pub instance_field_ranges: HashMap<String, HashMap<String, Option<(i64, i64)>>>,
     /// Declared width of each UNPACKED-STRUCT instance-property member cell
     /// (`p.<member>`) per declared class, for the struct-member fast path
     /// (`p.a` read/write loads a `ClassMemberRef::struct_cell`). Only

@@ -205,3 +205,5 @@ mod block_array_two_state_elements;
 mod size_constants_compiled;
 #[path = "perf/bits_sized_at_run_time.rs"]
 mod bits_sized_at_run_time;
+#[path = "perf/target_and_cast_widths.rs"]
+mod target_and_cast_widths;

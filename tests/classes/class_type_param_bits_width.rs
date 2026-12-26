@@ -3884,7 +3884,8 @@ fn class_type_param_bits_constant_places() {
 /// is 16 for an `int`, not 0, also where `f` is a static method, whose call only the run can
 /// evaluate. So is a default, a constant of a class and an argument that a class hands on to its
 /// base. The parts with a width of their own keep it: a concatenation, a shift amount, an
-/// argument of a call and both sides of a comparison. §6.20.2: a parameter without a type or a
+/// argument of a call and both sides of a comparison. §11.8.1: the sign of a call counts for
+/// the whole argument. §6.20.2: a parameter without a type or a
 /// range takes the width of the argument. The values are worked out by hand: Verilator 5.046
 /// reports the calls as unsupported.
 #[test]
@@ -3894,6 +3895,7 @@ fn class_type_param_bits_argument_widths() {
         "T|operators -5 -4 16 8 16 -10 12",
         "T|own width 0 15 2 0 16",
         "T|comparison 1 0 16 16 1 1 3",
+        "T|sign 6 13 -2 -14",
         "T|types -1 4294967298 16 255 -5 16 16 16 1",
         "T|no type 0 4 7 4 5.5 0.0 four",
         "T|handed on 17 16 17",

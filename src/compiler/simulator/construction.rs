@@ -1251,97 +1251,119 @@ impl Simulator {
                 | ExprKind::Conditional { .. }
         ) {
             let declared = self.fit_class_value_param(class, pname, Value::zero(1), known);
-            let pinned = self.pin_compared_operands(a, false);
-            let a = pinned.as_ref().unwrap_or(a);
-            if declared.width > 1 {
-                return self.eval_expr_ctx(a, declared.width);
+            let mut a = std::borrow::Cow::Borrowed(a);
+            if Self::has_unsized_operand(&a) {
+                self.pin_operands(a.to_mut(), true);
             }
+            return match declared.width {
+                0 | 1 => self.eval_expr(&a),
+                width => self.eval_expr_ctx(&a, width),
+            };
         }
         self.eval_expr(a)
     }
 
-    /// §11.6.1: `e` with its value for each operand of a comparison whose width is not
-    /// known before it is evaluated, such as a call of a static method. None if it has no
-    /// such operand. Both sides of a comparison are as wide as the wider one, never as the
-    /// parameter that takes the result. `compared` is whether `e` is a part of a side.
-    fn pin_compared_operands(&mut self, e: &Expression, compared: bool) -> Option<Expression> {
-        let kind = match &e.kind {
-            ExprKind::Paren(x) => {
-                ExprKind::Paren(Box::new(self.pin_compared_operands(x, compared)?))
-            }
-            ExprKind::Unary { op, operand } => ExprKind::Unary {
-                op: *op,
-                operand: Box::new(self.pin_compared_operands(operand, compared)?),
-            },
-            ExprKind::Binary { op, left, right } => {
-                let compared = match op {
-                    BinaryOp::LogAnd | BinaryOp::LogOr => return None,
-                    // Without an operator in a side, its width makes no difference.
-                    _ if Self::is_comparison(op) => {
-                        Self::has_operator(left) || Self::has_operator(right)
-                    }
-                    _ => compared,
-                };
-                let l = self.pin_compared_operands(left, compared);
-                let r = self.pin_compared_operands(right, compared);
-                if l.is_none() && r.is_none() {
-                    return None;
-                }
-                ExprKind::Binary {
-                    op: *op,
-                    left: l.map_or_else(|| left.clone(), Box::new),
-                    right: r.map_or_else(|| right.clone(), Box::new),
-                }
+    /// Whether `e` has an operand, other than a plain name, that `pin_operands` may give
+    /// its value.
+    fn has_unsized_operand(e: &Expression) -> bool {
+        match &e.kind {
+            ExprKind::Paren(x) | ExprKind::Unary { operand: x, .. } => Self::has_unsized_operand(x),
+            ExprKind::Binary { left, right, .. } => {
+                Self::has_unsized_operand(left) || Self::has_unsized_operand(right)
             }
             ExprKind::Conditional { condition, then_expr, else_expr } => {
-                let pinned = self.pin_compared_operands(condition, false);
-                let is_changed = pinned.is_some();
-                let condition = pinned.map_or_else(|| condition.clone(), Box::new);
-                let (mut then_expr, mut else_expr) = (then_expr.clone(), else_expr.clone());
-                // Only the one that is taken: a call in the other one may never return.
-                let taken = match self.eval_expr(&condition).is_true() {
-                    true => &mut then_expr,
-                    false => &mut else_expr,
-                };
-                match self.pin_compared_operands(taken, compared) {
-                    Some(x) => **taken = x,
-                    None if !is_changed => return None,
-                    None => {}
+                [condition, then_expr, else_expr].iter().any(|x| Self::has_unsized_operand(x))
+            }
+            ExprKind::Ident(h) => h.path.len() > 1,
+            ExprKind::Number(_) | ExprKind::StringLiteral(_) => false,
+            _ => true,
+        }
+    }
+
+    /// §11.6.1, §11.8.1: puts its value for each operand in `e` whose width or sign is not
+    /// known before it is evaluated, such as a call of a static method. Both go into those
+    /// of the whole expression, and the sides of a comparison are as wide as the wider one,
+    /// not as the parameter that takes the result. `runs` is whether `e` is evaluated.
+    fn pin_operands(&mut self, e: &mut Expression, runs: bool) {
+        match &mut e.kind {
+            ExprKind::Paren(x) | ExprKind::Unary { operand: x, .. } => self.pin_operands(x, runs),
+            // Each side is evaluated by itself, the right one only if it matters.
+            ExprKind::Binary { op: BinaryOp::LogAnd | BinaryOp::LogOr, .. } => return,
+            ExprKind::Binary { left, right, .. } => {
+                self.pin_operands(left, runs);
+                self.pin_operands(right, runs);
+            }
+            ExprKind::Conditional { condition, then_expr, else_expr } => {
+                self.pin_operands(condition, runs);
+                let taken = if runs { self.eval_expr(condition).is_nonzero() } else { None };
+                self.pin_operands(then_expr, runs && taken != Some(false));
+                self.pin_operands(else_expr, runs && taken != Some(true));
+            }
+            ExprKind::Call(_)
+            | ExprKind::SystemCall(_)
+            | ExprKind::Ident(_)
+            | ExprKind::MemberAccess(_)
+            | ExprKind::Index { .. }
+            | ExprKind::RangeSelect(_)
+            | ExprKind::Concatenation(_)
+            | ExprKind::Replication(_) => {
+                if let Some(value) = self.operand_value(e, runs).filter(|v| !v.is_fill) {
+                    *e = super::type_width_consts::value_expr(&value, false);
                 }
-                ExprKind::Conditional { condition, then_expr, else_expr }
+                return;
             }
-            ExprKind::Number(_) | ExprKind::StringLiteral(_) => return None,
-            _ if compared && self.lrm_self_width(e).is_none() => {
-                let v = self.eval_expr(e);
-                return Some(super::type_width_consts::value_expr(&v, false));
-            }
-            _ => return None,
+            _ => return,
+        }
+        e.cached_width = crate::ast::cache::WidthCache::new(None);
+    }
+
+    /// The value of the operand `e` if only that has its width and sign. A string has none.
+    /// Without `runs` it is a zero of the declared type: a call in the arm of a conditional
+    /// that is not taken may never return.
+    fn operand_value(&mut self, e: &Expression, runs: bool) -> Option<Value> {
+        if self.lrm_self_width(e).is_some() && self.expression_signed_hint(e).is_some() {
+            return None;
+        }
+        let declared = Self::static_call(e)
+            .and_then(|(class, name)| self.class_method_return_type(&class, name));
+        if self.operand_has_string_type(e)
+            || declared.as_ref().is_some_and(|dt| self.dt_is_string(dt))
+        {
+            return None;
+        }
+        if runs || matches!(e.kind, ExprKind::Ident(_)) {
+            return Some(self.eval_expr(e));
+        }
+        let dt = declared?;
+        if self.dt_is_real(&dt) {
+            return Some(Value::from_f64(0.0));
+        }
+        let (params, types) = (&self.module.parameters, &self.module.typedefs);
+        let width = super::elaborate::resolve_type_width(&dt, Some(params), Some(types));
+        let mut zero = Value::zero(width.max(1));
+        zero.is_signed =
+            super::elaborate::is_type_signed_resolved(&dt, &self.module.typedef_types);
+        Some(zero)
+    }
+
+    /// The class and the name of the static method that `e` calls: `C::f()`, `C #(..)::f()`.
+    fn static_call(e: &Expression) -> Option<(String, &str)> {
+        let ExprKind::Call(call) = &e.kind else {
+            return None;
         };
-        Some(Expression::new(kind, e.span))
-    }
-
-    fn is_comparison(op: &BinaryOp) -> bool {
-        matches!(
-            op,
-            BinaryOp::Eq
-                | BinaryOp::Neq
-                | BinaryOp::CaseEq
-                | BinaryOp::CaseNeq
-                | BinaryOp::WildcardEq
-                | BinaryOp::WildcardNeq
-                | BinaryOp::Lt
-                | BinaryOp::Leq
-                | BinaryOp::Gt
-                | BinaryOp::Geq
-        )
-    }
-
-    /// Whether `e` is an operator expression, in parentheses or not.
-    fn has_operator(e: &Expression) -> bool {
-        matches!(
-            Self::peel_parens(e).kind,
-            ExprKind::Unary { .. } | ExprKind::Binary { .. } | ExprKind::Conditional { .. }
-        )
+        match &call.func.kind {
+            ExprKind::Ident(h) if h.path.len() == 2 => {
+                Some((h.path[0].name.name.clone(), h.path[1].name.name.as_str()))
+            }
+            ExprKind::MemberAccess(access) => {
+                let class = match &access.expr.kind {
+                    ExprKind::Specialization(d) => Self::leaf_ident_name(&d.base)?,
+                    _ => Self::leaf_ident_name(&access.expr)?,
+                };
+                Some((class, access.member.name.as_str()))
+            }
+            _ => None,
+        }
     }
 
     /// §6.20.2, §8.25 (#1788): convert a class header value parameter's value

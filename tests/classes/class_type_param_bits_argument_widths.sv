@@ -51,6 +51,11 @@ module m #(parameter int K = 4);
   class C4 #(int W = 4) extends I #(({S::get(W)} + 4'd12) == 4'd0); endclass
   class C5 #(int W = 4) extends I #((S::neg(12) + 4'sd4) == 4'sd0); endclass
   class C6 #(int W = 4) extends I #(W > 9 ? (S::down(-1) + 4'd1 == 4'd0) : 3); endclass
+  // §11.8.1: one operand without a sign makes all of them unsigned, also in the arm that is not taken
+  class S1 #(int W = 4) extends I #((S::neg(13) >> 1) & S::get(W + 3)); endclass
+  class S2 #(int W = 4) extends I #(W > 9 ? S::get(W) : S::neg(13)); endclass
+  class S3 #(int W = 4) extends I #(W > 9 ? S::down(-1) : S::neg(13) + 4'sd1); endclass
+  class S4 #(int W = 4) extends I #((7 - S::get(8)) & (~S::neg(W + 9))); endclass
   // the types of the parameter
   class T1 #(int W = 4) extends L #(S::get(W) - 4'd5); endclass
   class T2 #(int W = 4) extends L #(S::get(W) + 32'hffff_fffe); endclass
@@ -103,6 +108,7 @@ module m #(parameter int K = 4);
   P1 #() p1 = new; P2 #() p2 = new; P3 #() p3 = new; P4 #() p4 = new; P5 #() p5 = new;
   C1 #() c1 = new; C1 #(5) c1_5 = new; C2 #() c2 = new; C3 #() c3 = new; C4 #() c4 = new; C5 #() c5 = new; C6 #() c6 = new;
   K1 #() k1 = new; K1 #(5) k1_5 = new; K2 #(5) k2 = new; K3 k3 = new;
+  S1 #() s1 = new; S2 #() s2 = new; S3 #() s3 = new; S4 #() s4 = new;
   T1 #() t1 = new; T2 #() t2 = new; T3 #() t3 = new; T4 #() t4 = new; T5 #() t5 = new; T6 #() t6 = new; T7 #() t7 = new; T8 #() t8 = new; T9 #() t9 = new;
   N1 #() n1 = new; N2 #() n2 = new; N3 #() n3 = new; N4 #() n4 = new; N5 #() n5 = new;
   H1 #() h1 = new; H2 #(S::get(4) + 4'd12) h2 = new; H3 #(S::get(4) + 4'd12) h3 = new; D1 #() d1 = new; D1 #(5) d1_5 = new; D2 #() d2 = new;
@@ -114,6 +120,7 @@ module m #(parameter int K = 4);
     $display("T|operators %0d %0d %0d %0d %0d %0d %0d", e5.v, e6.v, e7.v, e8.v, e9.v, e10.v, e11.v);
     $display("T|own width %0d %0d %0d %0d %0d", p1.v, p2.v, p3.v, p4.v, p5.v);
     $display("T|comparison %0d %0d %0d %0d %0d %0d %0d", c1.v, c1_5.v, c2.v, c3.v, c4.v, c5.v, c6.v);
+    $display("T|sign %0d %0d %0d %0d", s1.v, s2.v, s3.v, s4.v);
     $display("T|types %0d %0d %0d %0d %0d %0d %0d %0d %0d", t1.v, t2.v, t3.v, t4.v, t5.v, t6.v, t7.v, t8.v, t9.v);
     $display("T|no type %0d %0d %0d %0d %0.1f %0.1f %s", n1.v, n1.b, n2.v, n2.b, n3.v, n4.v, n5.v);
     $display("T|handed on %0d %0d %0d", h1.v, h2.v, h3.v);

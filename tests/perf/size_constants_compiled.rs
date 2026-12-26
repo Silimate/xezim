@@ -14,6 +14,10 @@
 //! Icarus 13.0, x bits included.
 
 fn run(src: &str) -> String {
+    run_env(src, &[])
+}
+
+fn run_env(src: &str, env: &[(&str, &str)]) -> String {
     static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let dir = std::env::temp_dir().join(format!(
         "xezim_size_constants_{}_{}",
@@ -28,6 +32,7 @@ fn run(src: &str) -> String {
         .args(["--no-cache", "-s", "top"])
         .arg(&path)
         .env("XEZIM_FALLBACK_SITES", "1")
+        .envs(env.iter().copied())
         .output()
         .expect("run design");
     let _ = std::fs::remove_dir_all(&dir);
@@ -201,6 +206,72 @@ module top;
 endmodule
 "#;
 
+/// §11.6.1, §20.6.2: `$bits` is an `int`, so an operator over it is at least
+/// 32 bits wide, while a shift amount under it stays self-determined:
+/// `$bits(v) << (3'd7 + 3'd1)` with a 4-bit `v` shifts by 0 (the 3-bit sum
+/// wraps) and is 4, as a replication count, the width of an indexed
+/// part-select of a variable and of a local, a bound, an index and a loop
+/// bound; `$bits(v) + (3'd7 + 3'd2)` is 13 and `$clog2($bits(v))` is 2. These
+/// compile. A size cast in the shift amount (`4'(3'd7 + 3'd1)` is 8, §6.24.1)
+/// is not modelled at its own width, so that statement stays in the
+/// interpreter and counts 1024 ones. The values match Verilator 5.046 and
+/// Icarus 13.0.
+#[test]
+fn bits_under_an_operator_is_self_determined() {
+    let text = run(DESIGN_BITS_OPERATOR);
+    check_lines(
+        &text,
+        &[
+            "0: 000f 0000 1fff 0084 0010 0001 ffff 0003 0000 000f",
+            "1: 000f 0008 1fff 0084 0010 0001 ffff 0003 0008 000f",
+            "2: 000f 0004 1fff 0084 0010 0001 ffff 0003 0004 000f",
+        ],
+    );
+    assert_eq!(text.matches("[FALLBACK]").count(), 1, "{text}");
+    assert!(text.contains("reason=Replication_nonconst_count"), "{text}");
+}
+
+/// §11.3.1, §20.6.2: an operator with a real, realtime or shortreal operand
+/// (a variable, a parameter, a literal or an element of a real array) gives
+/// a real, 64 bits, whatever the width of its integral operand:
+/// `$bits(r + wide)` with a 128-bit `wide` is 64, not 128. Those stay in the
+/// interpreter; `$bits` of a real or a shortreal on its own and of an
+/// integral operator compile. The values match Verilator 5.046 (Icarus 13.0
+/// sizes a real as one bit).
+#[test]
+fn bits_of_an_operator_with_a_real_operand_is_real() {
+    let text = run(DESIGN_BITS_REAL);
+    check_lines(
+        &text,
+        &[
+            "0: 67 67 67 67 67 67 67 11 67 67 67 4",
+            "1: 68 68 68 68 68 68 68 12 68 68 68 5",
+        ],
+    );
+    assert_eq!(text.matches("reason=SystemCall_bits").count(), 9, "{text}");
+}
+
+/// §11.5.1, §20.8.1: a bound of a continuous assignment's target over
+/// `$clog2` beside a parameter wider than 64 bits (`W66 + $clog2(256) - 1`)
+/// still folds, and one over `$bits` (`unsigned'($clog2(65536)) + LU - 1 :
+/// $bits(v)`) folds at its own width; a bound that does not fold sizes the
+/// target as 32 bits and writes the wrong bits. Bits nothing drives stay z.
+/// In the default, four-state and JIT modes; the values match Icarus 13.0
+/// (Verilator 5.046 is two-state and reads the z bits as 0).
+#[test]
+fn bounds_of_continuous_assignment_targets_fold() {
+    for env in [&[][..], &[("XEZIM_TWO_STATE", "0")], &[("XEZIM_JIT", "1")]] {
+        let text = run_env(DESIGN_ASSIGN_BOUNDS, env);
+        check_lines(
+            &text,
+            &[
+                "0: zzdcba9876543210 zzba9876543210zz",
+                "1: zz23456789abcdef zz456789abcdefzz",
+            ],
+        );
+    }
+}
+
 const DESIGN_BITS: &str = r#"
 typedef enum logic { WR_L2 = 1'b0, WR_L3 = 1'b1 } wc_t;
 module sub #(parameter int W = 8) (input logic [1:0] i, output logic [7:0] o, output logic [15:0] e);
@@ -321,6 +392,97 @@ module top;
   initial begin
     str = "abc"; q = '{1, 2, 3}; p2 = '0;
     for (idx = 0; idx < 2; idx++) #1 $display("%0d: %0d %0d %0d %0d", idx, r0, r1, r2, r3);
+    $finish;
+  end
+endmodule
+"#;
+
+const DESIGN_BITS_OPERATOR: &str = r#"
+module top;
+  logic [3:0] v;
+  logic [127:0] wide;
+  logic [15:0] h;
+  int idx;
+  localparam logic [2:0] P = 7;
+  logic [15:0] a, b, c, d, e, f, g, k, m;
+  always_comb begin
+    a = 16'({($bits(v) << (3'd7 + 3'd1)){1'b1}});
+    b = 16'(wide[idx +: ($bits(v) << (P + 3'd1))]);
+    c = 16'({($bits(v) + (3'd7 + 3'd2)){1'b1}});
+    d = 16'(wide[($bits(v) >> (P + 3'd2)) +: 8]);
+    e = 16'(wide[($bits(v) << (3'd7 + 3'd1)) + 3 : 0]);
+    f = 16'(wide[$bits(v) << (3'd7 + 3'd1)]);
+    g = 16'({($bits(v) << 4'(3'd7 + 3'd1)){1'b1}});
+    k = 16'({($clog2($bits(v)) << (P + 3'd1)){1'b1}});
+    begin
+      logic [127:0] t;
+      t = wide;
+      m = 16'(t[idx +: ($bits(v) << (3'd7 + 3'd1))]);
+    end
+    h = '0;
+    for (int i = 0; i < ($bits(v) << (3'd7 + 3'd1)); i++) h[i] = 1'b1;
+  end
+  initial begin
+    wide = 128'h0123_4567_89ab_cdef_fedc_ba98_7654_3210; v = 4'h5;
+    for (idx = 0; idx < 3; idx++) begin
+      #1 $display("%0d: %h %h %h %h %h %h %h %h %h %h", idx, a, b, c, d, e, f, g, k, m, h);
+    end
+    $finish;
+  end
+endmodule
+"#;
+
+const DESIGN_BITS_REAL: &str = r#"
+module top;
+  real r;
+  realtime rt;
+  shortreal sr;
+  real ra [2];
+  logic [127:0] wide;
+  logic [3:0] v;
+  logic [7:0] n;
+  localparam real PR = 2.5;
+  int d0, d1, d2, d3, d4, d5, d6, d7, d8, d9, d10, d11;
+  always_comb begin
+    d0 = $bits(r + wide) + n;
+    d1 = $bits(PR * wide) + n;
+    d2 = $bits(rt - wide) + n;
+    d3 = $bits(ra[0] / wide) + n;
+    d4 = $bits(1.5 + wide) + n;
+    d5 = $bits(-r) + n;
+    d6 = $bits(r) + n;
+    d7 = $bits(n + v) + n;
+    d8 = $bits(wide ** r) + n;
+    d9 = $bits(sr + wide) + n;
+    d10 = $bits(sr) + n;
+    d11 = $bits(r < wide) + n;
+  end
+  initial begin
+    r = 1.5; rt = 2.0; sr = 1.0; ra[0] = 0.5; ra[1] = 1.0;
+    wide = 128'h0123_4567_89ab_cdef_fedc_ba98_7654_3210; v = 4'h5;
+    for (int i = 0; i < 2; i++) begin
+      n = 8'(i + 3);
+      #1 $display("%0d: %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d", i, d0, d1, d2, d3, d4, d5, d6, d7, d8, d9, d10, d11);
+    end
+    $finish;
+  end
+endmodule
+"#;
+
+const DESIGN_ASSIGN_BOUNDS: &str = r#"
+module top;
+  logic [63:0] d;
+  logic [7:0] v;
+  localparam logic [65:0] W66 = 66'd48;
+  localparam longint unsigned LU = 40;
+  wire [63:0] w1, w2;
+  assign w1[W66 + $clog2(256) - 1 : 0] = d[55:0];
+  assign w2[unsigned'($clog2(65536)) + LU - 1 : $bits(v)] = d[47:0];
+  initial begin
+    d = 64'hfedc_ba98_7654_3210; v = 3;
+    #1 $display("0: %h %h", w1, w2);
+    d = 64'h0123_4567_89ab_cdef;
+    #1 $display("1: %h %h", w1, w2);
     $finish;
   end
 endmodule

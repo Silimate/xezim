@@ -343,6 +343,13 @@ impl Simulator {
         rhs: &Expression,
     ) -> Option<Vec<Value>> {
         let dst = self.array_operand_name(lhs)?;
+        // §23.9: a struct of the subroutine hides the class's static array.
+        if dst.contains("::")
+            && matches!(&lhs.kind, ExprKind::Ident(h) if h.path.len() == 1
+                && self.frame_struct_hides(&h.path[0].name.name))
+        {
+            return None;
+        }
         if self.is_associative_array(&dst)
             || self.has_array_2d_or_nd(&dst)
             || self.queue_elem_struct(&dst).is_some()

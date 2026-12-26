@@ -470,32 +470,8 @@ impl Simulator {
                 None => false,
             };
         }
-        // §8.9, §8.25: a method's bare `s` is the static of its class or of
-        // the running specialization. Rows, unpacked structs, events and
-        // virtual interfaces keep the element-wise spread of a declared
-        // variable.
-        if let ExprKind::Ident(hi) = &lvalue.kind
-            && hi.path.len() == 1
-            && hi.path[0].selects.is_empty()
-            && let member = &hi.path[0].name.name
-            && let Some(key) = self.instance_assoc_member(member)
-            && let Some((store, _)) = key.rsplit_once("::")
-            && let Some(class) = store.split('#').next().map(str::to_string)
-            && (self.module.classes.get(&class))
-                .is_some_and(|cd| cd.static_collections.iter().any(|(n, ..)| n == member))
-            && self
-                .coll_shape_at(&key)
-                .is_none_or(|(shape, depth)| depth + 1 >= shape.dims.len())
-            && !self.is_event_collection(&key)
-            && !self.is_vif_collection(&key)
-            && !self.spec_static_elem(&key).is_some_and(|(dt, _)| {
-                matches!(
-                    self.resolve_dt_ref(&dt),
-                    DataType::Struct(su) if Self::spreads_member_wise(su)
-                )
-            })
-        {
-            return self.assign_static_collection_pattern(&class, member, &key, items);
+        if let Some((class, member, key)) = self.bare_static_coll(lvalue) {
+            return self.assign_static_collection_pattern(&class, &member, &key, items);
         }
         // The lvalue is either `obj.q`/`this.q` (MemberAccess) or a two-
         // segment `c.q` (flattened Ident). Resolve the object handle + member
@@ -630,6 +606,58 @@ impl Simulator {
             return true;
         }
         false
+    }
+
+    /// §8.9, §8.25: the class, name and store of the static collection that a
+    /// method's bare `s` names: of its class, or of the running specialization.
+    /// None for rows, unpacked structs, events and virtual interfaces, which
+    /// keep the element-wise spread of a declared variable.
+    fn bare_static_coll(&mut self, lvalue: &Expression) -> Option<(String, String, String)> {
+        let ExprKind::Ident(hi) = &lvalue.kind else {
+            return None;
+        };
+        if hi.path.len() != 1 || !hi.path[0].selects.is_empty() {
+            return None;
+        }
+        let member = &hi.path[0].name.name;
+        // An unpacked struct of the subroutine hides it (§23.9).
+        if self.frame_struct_hides(member) {
+            return None;
+        }
+        let key = self.instance_assoc_member(member)?;
+        let class = key.rsplit_once("::")?.0.split('#').next()?.to_string();
+        let declares = (self.module.classes.get(&class))
+            .is_some_and(|cd| cd.static_collections.iter().any(|(n, ..)| n == member));
+        (declares && self.stores_items_whole(&class, member, &key))
+            .then(|| (class, member.clone(), key))
+    }
+
+    /// Whether every element of the static collection `member` of `class`,
+    /// stored at `key`, is one value: not a row, an unpacked struct, an event
+    /// or a virtual interface.
+    fn stores_items_whole(&self, class: &str, member: &str, key: &str) -> bool {
+        let spreads = |dt: &DataType| {
+            matches!(
+                self.resolve_dt_ref(dt),
+                DataType::Struct(su) if Self::spreads_member_wise(su)
+            )
+        };
+        self.coll_shape_at(key)
+            .is_none_or(|(shape, depth)| depth + 1 >= shape.dims.len())
+            && !self.is_event_collection(key)
+            && !self.is_vif_collection(key)
+            && !self
+                .static_elem_type(class, member, key)
+                .is_some_and(|dt| spreads(&dt))
+    }
+
+    /// The element type of the static collection or fixed array `member` of
+    /// `class`, stored at `key`: that of the specialization if it has one.
+    fn static_elem_type(&self, class: &str, member: &str, key: &str) -> Option<DataType> {
+        self.spec_static_elem(key).map(|(dt, _)| dt).or_else(|| {
+            let cd = self.module.classes.get(class)?;
+            self.class_prop_decl_type(cd, member).cloned()
+        })
     }
 
     /// §8.9, §10.9: assign the pattern to the STATIC associative array,

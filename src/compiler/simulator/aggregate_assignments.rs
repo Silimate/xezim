@@ -441,6 +441,23 @@ impl Simulator {
         {
             return self.assign_static_collection_pattern(&owner, &member, &key, items);
         }
+        // §8.25: `C#(int)::d = '{...}` names the static of that specialization.
+        if let ExprKind::MemberAccess(access) = &lvalue.kind
+            && matches!(access.expr.kind, ExprKind::Specialization(_))
+        {
+            let Some((class, _)) = self.resolve_call_spec_params(
+                Self::extract_call_spec(&access.expr),
+                &self.current_spec,
+            ) else {
+                return false;
+            };
+            return match self.expr_assoc_name(lvalue) {
+                Some(key) => {
+                    self.assign_static_collection_pattern(&class, &access.member.name, &key, items)
+                }
+                None => false,
+            };
+        }
         // The lvalue is either `obj.q`/`this.q` (MemberAccess) or a two-
         // The lvalue is either `obj.q`/`this.q` (MemberAccess) or a two-
         // segment `c.q` (flattened Ident). Resolve the object handle + member

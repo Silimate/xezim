@@ -1768,3 +1768,6 @@ mod class_typedef_cast;
 mod static_callee_same_type_param;
 #[path = "classes/type_param_return_width.rs"]
 mod type_param_return_width;
+
+#[path = "classes/dynamic_array_write_past_end.rs"]
+mod dynamic_array_write_past_end;

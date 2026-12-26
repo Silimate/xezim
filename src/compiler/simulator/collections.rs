@@ -4370,10 +4370,18 @@ impl Simulator {
             .and_then(|(shape, depth)| shape.queue_max_size_at(depth))
     }
 
-    /// Check a sequence element write before touching its backing store. Queues
-    /// append only at their current size (IEEE 1800-2023 §7.10.1).
+    /// Check a sequence element write before touching its backing store: the
+    /// element `index` selects, or `None` when the write does nothing. Queues
+    /// append only at their current size (IEEE 1800-2023 §7.10.1); a dynamic
+    /// array changes size only through `new[]`, a whole assignment or a method
+    /// (§7.4.6, §7.5).
     pub(super) fn prepare_sequence_write(&mut self, name: &str, index: &Value) -> Option<i64> {
-        let i = index.to_index();
+        self.prepare_sequence_index(name, index.to_index())
+    }
+
+    /// [`Self::prepare_sequence_write`] of an index already evaluated, `None`
+    /// for one with x or z bits.
+    pub(super) fn prepare_sequence_index(&mut self, name: &str, i: Option<i64>) -> Option<i64> {
         let size = self.get_queue_size(name);
         if i.is_some_and(|i| i >= 0 && (i as u64) < size) {
             return i;
@@ -4389,7 +4397,10 @@ impl Simulator {
             self.warn_invalid_queue_write(name, i, size);
             return None;
         }
-        // Other sequence stores retain their existing assignment behavior.
+        if self.is_dynamic_store(name) {
+            return None;
+        }
+        // A store with no declared shape keeps its assignment behavior.
         if let Some(i) = i && i >= 0 {
             self.set_queue_size(name, i as u64 + 1);
         }
@@ -4403,6 +4414,11 @@ impl Simulator {
                 self.module.classes.get(owner.split('#').next().unwrap_or(owner))
                     .is_some_and(|cd| cd.queue_property_names.contains(member))
             })
+    }
+
+    /// Whether `name` is a dynamic array (`int d[]`), a row of one included.
+    fn is_dynamic_store(&self, name: &str) -> bool {
+        self.has_dynamic_array(name) || matches!(self.declared_dim(name), Some(Dim::Dyn))
     }
 
     pub(super) fn warn_invalid_queue_write(&self, name: &str, index: Option<i64>, size: u64) {

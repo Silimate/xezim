@@ -87,7 +87,21 @@ impl Simulator {
                     match iv.to_u64().filter(|_| !iv.has_xz()) {
                         Some(i) if i < sz => {}
                         Some(i) if i == sz && dim == Dim::Queue => {
-                            self.set_queue_size(&row, sz + 1)
+                            self.set_queue_size(&row, sz + 1);
+                            // The row is longer now: an index that reads its
+                            // size (`q[0][q[0].size()] = v`) is not evaluated
+                            // again, the arms below take this element.
+                            if !matches!(index.kind, ExprKind::Number(_)) {
+                                let at = Box::new(Self::int_lit_expr(i as i64, index.span));
+                                let target = Expression::new(
+                                    ExprKind::Index {
+                                        expr: expr.clone(),
+                                        index: at.clone(),
+                                    },
+                                    lhs.span,
+                                );
+                                return self.assign_value_index(&target, val, expr, &at);
+                            }
                         }
                         _ => {
                             if dim == Dim::Queue {
@@ -771,6 +785,13 @@ impl Simulator {
                             return changed;
                         }
                     }
+                    // §7.4.6, §7.5, §7.10.1: no element past the end of a
+                    // struct member that is a dynamic array or a queue.
+                    if self.has_dynamic_array(&base)
+                        && self.prepare_sequence_index(&base, Some(i)).is_none()
+                    {
+                        return false;
+                    }
                     let elem = Self::name_with_index(&base, i);
                     // A module-level struct has its element signals
                     // pre-registered. A PROCEDURAL-LOCAL one does not —
@@ -802,6 +823,12 @@ impl Simulator {
                     // (`q[0].arr[i]` in a method) keeps its leaves under the
                     // instance (`<h>#q[0].arr[i]`).
                     if let Some(elem) = self.class_coll_elem_leaf(&base, i) {
+                        if let Some((member, _)) = elem.rsplit_once('[')
+                            && self.has_dynamic_array(member)
+                            && self.prepare_sequence_index(member, Some(i)).is_none()
+                        {
+                            return false;
+                        }
                         let fitted = self.fit_struct_leaf_store(&elem, val);
                         let fitted = self.fit_coll_elem_leaf(&elem, fitted);
                         let prev = self.get_signal_value_by_name(&elem);
@@ -1761,6 +1788,13 @@ impl Simulator {
                 return changed;
             }
             let idx_val = self.eval_expr(index);
+            // §7.4.6, §7.5, §7.10.1: a `ref` formal names its actual's store
+            // here, which has no element past its end to write.
+            if self.has_dynamic_array(&name)
+                && self.prepare_sequence_write(&name, &idx_val).is_none()
+            {
+                return false;
+            }
             let idx_str = idx_val.to_u64().unwrap_or(0).to_string();
             // Check if this is an array element assignment
             if self.has_array_entry(&*name) {

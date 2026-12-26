@@ -287,6 +287,19 @@ impl Simulator {
         } else {
             lhs
         };
+        // §11.4.1: a statement's target comes with its selects evaluated. That
+        // of an `output` actual or of `$sscanf` does not (`f(q[g()][i])`), and
+        // the arms below read a select several times: evaluate each once here.
+        let selects_once;
+        let lhs: &Expression = if matches!(lhs.kind, ExprKind::Index { .. })
+            && !Self::cond_expr_is_effect_free(lhs, false)
+            && let Some(once) = self.rewrite_lvalue_index_side_effects(lhs)
+        {
+            selects_once = once;
+            &selects_once
+        } else {
+            lhs
+        };
 
         if let ExprKind::Index { expr: base, index } = &lhs.kind
             && let ExprKind::MemberAccess(member) = &base.kind
@@ -318,6 +331,7 @@ impl Simulator {
         // alone. The index folded to 0 through `to_u64`, so it silently
         // clobbered a[0]. The right-hand side is still evaluated by the caller
         // (its side effects stand); only the store is dropped.
+        let mut appended_at = None;
         if let ExprKind::Index { expr: base, index } = &lhs.kind {
             // §7.8.5: a key of a dimension declared with an unpacked struct
             // type is no vector, and the write path evaluates it once
@@ -342,13 +356,35 @@ impl Simulator {
                     let qn = self.resolve_hier_name(h);
                     if self.has_queue_var(&*qn) {
                         let name = qn.into_owned();
-                        if self.prepare_sequence_write(&name, &iv).is_none() {
+                        let size = self.get_queue_size(&name);
+                        let Some(i) = self.prepare_sequence_write(&name, &iv) else {
                             return false;
+                        };
+                        if i as u64 == size && !matches!(index.kind, ExprKind::Number(_)) {
+                            appended_at = Some(i);
                         }
                     }
                 }
             }
         }
+        // §7.10.1: the append made the queue longer, so an index that reads
+        // its size (`q[q.size()] = v`) would name another element if an arm
+        // below evaluated it again. They all take the element prepared here.
+        let appended;
+        let lhs: &Expression = match (&lhs.kind, appended_at) {
+            (ExprKind::Index { expr, index }, Some(i)) => {
+                let index = Box::new(Self::int_lit_expr(i, index.span));
+                appended = Expression::new(
+                    ExprKind::Index {
+                        expr: expr.clone(),
+                        index,
+                    },
+                    lhs.span,
+                );
+                &appended
+            }
+            _ => lhs,
+        };
 
         // §18.4: writing a member of a struct/union CLASS property goes to the
         // aggregate's own storage — for a packed struct/union that means

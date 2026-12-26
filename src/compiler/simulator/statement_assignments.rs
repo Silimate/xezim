@@ -3375,6 +3375,18 @@ impl Simulator {
                 return;
             }
             let target = match &lvalue.kind {
+                // §8.9, §8.25: `h.s` of a static member resolves to the bare
+                // leaf `s`; the object's class and specialization name its store.
+                ExprKind::Ident(lh)
+                    if lh.path.len() > 1
+                        && lh.path.last().is_some_and(|leaf| {
+                            leaf.selects.is_empty() && *self.resolve_hier_name(lh) == leaf.name.name
+                        }) =>
+                {
+                    self.expr_assoc_name(lvalue)
+                        .map(std::borrow::Cow::Owned)
+                        .or_else(|| Some(self.resolve_hier_name(lh)))
+                }
                 ExprKind::Ident(lh) => Some(self.resolve_hier_name(lh)),
                 // `dq[1] = new[n]` on an array-of-dynamic-arrays
                 // class property: the element collection's key.

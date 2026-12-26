@@ -233,3 +233,37 @@ endmodule
         &["T|pa 12 fff", "T|pb 12 1fff", "T|pa 4 f", "T|pb 4 1f"],
     );
 }
+
+/// §6.23, §8.25: a constant sizes a class argument also where another file has a `typedef`
+/// at its place. The size of the type of a variable (`type(v)`) cuts no value.
+#[test]
+fn class_type_range_beside_a_typedef_of_another_file() {
+    let top = "package sizes;
+  localparam signed [7:0] N = 9;
+endpackage
+class holder #(type T = logic [2:0]);
+  T v;
+  function int keeps(int n);
+    logic [63:0] a;
+    a = (64'd1 << n) - 64'd1;
+    v = a;
+    a = v;
+    return $countones(a);
+  endfunction
+endclass
+module top;
+  logic [5:0] six;
+  typedef type(six) six_t;
+  class c;
+    holder #(logic [sizes::N-1:0]) h = new;
+    holder #(logic [$bits(six_t)-1:0]) t = new;
+  endclass
+  c x = new;
+  initial $display(\"T|%0d %0d\", x.h.keeps(20), x.t.keeps(6));
+endmodule
+";
+    let place = top.find("signed").unwrap();
+    let other = format!("{:place$}typedef logic [3:0] other_t;\n", "");
+    Fixture::new(&[("top.sv", top), ("other.sv", &other)])
+        .check_all_paths(&["top.sv", "other.sv"], &["T|9 6"]);
+}

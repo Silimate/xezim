@@ -35,9 +35,13 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   at 0 bits and the element at 1 bit, so an operator under a comparison, a
   concatenation, a cast or a shift amount worked at the wrong width
   (`(a.R[1].d ^ a.R[0].d) == '0` was 1 for 9 and 3), and a signed member
-  read as unsigned (`a.R[k].sd < 0` was 0 for -7). A select of a member of
-  an element of a two-dimensional unpacked array (`m2[i][k].d[2]`) is placed
-  by the member's declared range as well.
+  read as unsigned (`a.R[k].sd < 0` was 0 for -7). An expression that mixes
+  such a member with an unsigned operand is unsigned (`ps + a.R[k].d` of a
+  signed `ps` was sign-extended), an element of a member array of a signed
+  named type (`a.R[k].ts[1]`) or of an enum type is signed, and the whole
+  array is not (§7.4.1). A select of a member of an element of a
+  two-dimensional unpacked array (`m2[i][k].d[2]`) is placed by the member's
+  declared range as well.
 * A formal or local of a subroutine names that variable in compiled code
   even where a design signal spelt the same way is visible: a module
   variable, net or port, a package or compilation-unit variable, or the

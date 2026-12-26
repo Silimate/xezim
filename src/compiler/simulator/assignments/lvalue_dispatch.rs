@@ -632,8 +632,8 @@ impl Simulator {
                     ExprKind::MemberAccess(_) | ExprKind::Ident(_) | ExprKind::This
                 )
             {
-                if let Some(r) = self.class_packed_elem_ref(expr, index) {
-                    return self.write_class_agg(&r, val);
+                if let Some(slot) = self.class_packed_elem_slot(expr, index) {
+                    return slot.is_some_and(|r| self.write_class_agg(&r, val));
                 }
             }
         }

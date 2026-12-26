@@ -5580,6 +5580,16 @@ impl Simulator {
         base: &Expression,
         index: &Expression,
     ) -> Option<ClassAggRef> {
+        self.class_packed_elem_slot(base, index).flatten()
+    }
+
+    /// `class_packed_elem_ref`, with an inner `None` for an index outside the declared
+    /// range of the property, which selects nothing (§11.5.1).
+    pub(super) fn class_packed_elem_slot(
+        &mut self,
+        base: &Expression,
+        index: &Expression,
+    ) -> Option<Option<ClassAggRef>> {
         if self.no_class_objects() {
             return None;
         }
@@ -5598,7 +5608,9 @@ impl Simulator {
         let (elem_w, total, left, right) = self.class_prop_packed_shape(handle, &prop)?;
         let idx = self.eval_expr(index).to_index()?;
         if idx < left.min(right) || idx > left.max(right) {
-            return None;
+            // A value of another width has more bits than the range tells.
+            let stored = self.heap.get(handle)?.as_ref()?.read_prop(&prop)?;
+            return (stored.width == total).then_some(None);
         }
         // `[1:0]` puts index 1 at the MS end; an ascending `[0:1]` puts index 0
         // there instead (§7.4.1).
@@ -5612,7 +5624,7 @@ impl Simulator {
             return None;
         }
         let two_state = self.class_prop_two_state(handle, &prop);
-        Some(ClassAggRef::Packed {
+        Some(Some(ClassAggRef::Packed {
             handle,
             prop,
             off,
@@ -5620,7 +5632,7 @@ impl Simulator {
             total,
             two_state,
             signed: false,
-        })
+        }))
     }
 
     /// §7.4.1 / §6.18: followed through typedef aliases, does a declaration

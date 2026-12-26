@@ -1771,3 +1771,6 @@ mod type_param_return_width;
 
 #[path = "classes/dynamic_array_write_past_end.rs"]
 mod dynamic_array_write_past_end;
+
+#[path = "classes/specialized_static_patterns.rs"]
+mod specialized_static_patterns;

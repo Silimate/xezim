@@ -10,6 +10,12 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* A write to an element past the end of a dynamic array does nothing when the
+  array is a class property (`p.d = new[1]; p.d[1] = 3`), a member of a struct
+  or a `ref` formal (§7.4.6, §7.5). It made the array longer, and a negative
+  index through a `ref` formal asked for 2^32 elements. `p.s = new[n]` and
+  `C#(T)::s = '{...}` now give a static array of a parameterized class its
+  size (§8.9, §8.25). (Silimate/xezim#665)
 * An array element can be written with an index that is itself a part-select
   (`mem[addr[5:0]] = data`, `h.a[k[0 +: 4]] = v`) while a class object or a
   static class variable exists. The run ended with a stack overflow (§7.4.5,

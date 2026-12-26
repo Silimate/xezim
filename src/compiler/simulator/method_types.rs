@@ -240,13 +240,11 @@ impl Simulator {
     /// What `s`, the scope of a class-scoped type name, names where it is
     /// not the class `s` (§8.25, §6.20.3, §3.13): `Some(None)` for a type
     /// parameter of class `class`, of an ancestor or of a class around them,
-    /// which only a specialization binds; for a free function in scope
-    /// `inst`, `Some(Some(t))` for the type `t` that a type parameter or
-    /// typedef `s` of that scope stands for. The search goes out through
-    /// generate blocks to the instance, and past it only from a nested
-    /// module (§23.4): a child instance does not see its parent's names.
-    /// Elaboration keeps an instance's type parameters and typedefs under
-    /// the scope's path (`u0.T`), the top module's under the bare name.
+    /// which only a specialization binds, and for a type parameter or
+    /// typedef of the module that declares the class, which every instance
+    /// of the module shares; for a free function in scope `inst`,
+    /// `Some(Some(t))` for the type `t` that a type parameter or typedef `s`
+    /// of that scope stands for (`scope_type`).
     fn scope_binding(
         &self,
         s: &str,
@@ -254,12 +252,54 @@ impl Simulator {
         inst: Option<&str>,
     ) -> Option<Option<&DataType>> {
         if let Some(c) = class {
-            return self.scope_type_param(c, s).then_some(None);
+            if self.scope_type_param(c, s) {
+                return Some(None);
+            }
+            let m = self.class_declaring_module(c)?;
+            if !self.module.classes.contains_key(s) {
+                return None;
+            }
+            // A nested module's instances name it `outer::inner`.
+            let leaf = |n: &str| n.rsplit("::").next().unwrap_or(n).to_owned();
+            let mut paths = self
+                .module
+                .instances
+                .iter()
+                .filter(|i| leaf(i.def_name.as_str()) == leaf(m))
+                .peekable();
+            let hidden = match paths.peek() {
+                None => self.scope_type(s, "").is_some(),
+                Some(_) => paths.any(|i| self.scope_type(s, i.path.as_str()).is_some()),
+            };
+            return hidden.then_some(None);
         }
-        let mut p = inst?;
+        let p = inst?;
         if !self.module.classes.contains_key(s) {
             return None;
         }
+        self.scope_type(s, p).map(Some)
+    }
+
+    /// The module that declares class `c` or a class around it, if any.
+    fn class_declaring_module(&self, c: &str) -> Option<&str> {
+        let mut cur = Some(c);
+        for _ in 0..64 {
+            let cd = self.module.classes.get(cur?)?;
+            if let Some(m) = cd.declaring_module.as_deref() {
+                return Some(m);
+            }
+            cur = cd.enclosing.as_deref();
+        }
+        None
+    }
+
+    /// The type that a type parameter or typedef `s` stands for in scope
+    /// `p` of a module ("" in the top module). The search goes out through
+    /// generate blocks to the instance, and past it only from a nested
+    /// module (§23.4): a child instance does not see its parent's names.
+    /// Elaboration keeps an instance's type parameters and typedefs under
+    /// the scope's path (`u0.T`), the top module's under the bare name.
+    fn scope_type(&self, s: &str, mut p: &str) -> Option<&DataType> {
         let tt = self.method_typedef_types();
         loop {
             let hit = if p.is_empty() {
@@ -267,11 +307,8 @@ impl Simulator {
             } else {
                 tt.get(&format!("{p}.{s}"))
             };
-            if hit.is_some() {
-                return Some(hit);
-            }
-            if p.is_empty() {
-                return None;
+            if hit.is_some() || p.is_empty() {
+                return hit;
             }
             // A nested module's definition is named `outer::inner`.
             if self

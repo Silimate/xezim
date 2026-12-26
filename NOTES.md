@@ -10,10 +10,10 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
-* `$bits` of a string variable in a compiled statement is the size of the
-  string's current value, as the interpreter has it (§20.6.2); it was the
-  width of the variable's storage (1024 for `"abcd"`), and a replication
-  counted by one took that width too.
+* `$bits` of a string variable in a compiled statement, in the top module
+  or in a sub-instance, is the size of the string's current value, as the
+  interpreter has it (§20.6.2); it was the width of the variable's storage
+  (1024 for `"abcd"`), and a replication counted by one took that width too.
 * An array element can be written with an index that is itself a part-select
   (`mem[addr[5:0]] = data`, `h.a[k[0 +: 4]] = v`) while a class object or a
   static class variable exists. The run ended with a stack overflow (§7.4.5,

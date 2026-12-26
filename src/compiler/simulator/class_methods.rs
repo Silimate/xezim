@@ -2092,7 +2092,8 @@ impl Simulator {
             .map(|p| {
                 bindings.get(p).cloned().or_else(|| {
                     let v = inst.get_unslotted_prop(p)?;
-                    Some(Self::value_spec_arg(v, cd.string_properties.contains(p)))
+                    let is_string = super::type_width_consts::is_string_param(cd, p);
+                    Some(Self::value_spec_arg(v, is_string))
                 })
             })
             .collect();

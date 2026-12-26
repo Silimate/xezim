@@ -257,7 +257,7 @@ impl Simulator {
         let spec = key
             .split_once("::")
             .and_then(|(head, _)| head.split_once('#'))
-            .map(|(b, sig)| (b.to_string(), sig.to_string()));
+            .map(|(b, sig)| self.shared_spec(b, sig));
         let mut inst = ClassInstance::shell(decl, String::new());
         inst.set_spec(spec);
         let h = self.heap.push(Some(Box::new(inst)));

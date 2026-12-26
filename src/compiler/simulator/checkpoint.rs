@@ -1052,6 +1052,12 @@ impl Simulator {
             else {
                 continue;
             };
+            // The objects of one specialization share its name, as before.
+            let spec = self.heap.get(handle).and_then(|o| o.as_deref()?.spec());
+            let spec = spec.map(|(class, sig)| self.shared_spec(class, sig));
+            if let Some(Some(inst)) = self.heap.get_mut(handle).filter(|_| spec.is_some()) {
+                inst.set_spec(spec);
+            }
             let mut chain: Vec<Arc<crate::compiler::elaborate::ElaboratedClass>> = Vec::new();
             let mut cur: Option<&str> = Some(cn.as_str());
             while let Some(name) = cur {

@@ -4713,6 +4713,7 @@ impl Simulator {
             .as_ref()
             .is_some_and(|(base, _)| self.class_names_alias(base, &class_name_owned));
         let mut computed_spec = None;
+        let mut is_unplaced = false;
         if self.class_is_parameterized(&class_name_owned) {
             // §8.25.1: two specializations are the SAME when their parameter
             // values are the same — so an unspecialized `C c = new();` and an
@@ -4749,6 +4750,7 @@ impl Simulator {
                                 })
                         })
                         .collect();
+                    is_unplaced = self.args_are_unplaced(class_def, &frags);
                     // A type parameter of the code running this `new`
                     // (`box #(T) b = new;`) keys by what it is bound to.
                     (frags.len() == ta.len()).then(|| self.bind_type_args_here(&frags.join(",")))
@@ -6067,19 +6069,29 @@ impl Simulator {
         };
         if let Some((b, sig)) = active_spec {
             if active_targets_leaf || b == c_base {
-                instance.set_spec(Some((c_base.to_string(), sig.clone())));
+                instance.set_spec(Some(self.shared_spec(c_base, sig)));
             } else if self.class_extends(b, c_base) {
                 if let Some(anc_sig) = self.ancestor_spec(b, sig, c_base) {
                     let anc_sig = self.canonicalize_spec_sig(c_base, &anc_sig);
-                    instance.set_spec(Some((c_base.to_string(), anc_sig)));
+                    instance.set_spec(Some(self.shared_spec(c_base, &anc_sig)));
                 }
             }
         }
         // §8.25: retain typed defaults before parameter fields initialize. An
         // object of a specialization's own class entry always names it: its
-        // statics are found by the declared class and this signature.
-        if (caller_spec.is_some() || param_vif_entry.is_some()) && instance.spec().is_none() {
-            instance.set_spec(computed_spec.clone());
+        // statics are found by the declared class and this signature. So does one
+        // that a class builds with arguments: a name made from the values of its
+        // parameters can be spelled in another way (`S = {"a", "b"}`). A name with a
+        // type that can be wider than its text would cut the values of that type.
+        let is_known = |(_, sig): &(String, String)| {
+            !is_unplaced && !self.args_are_unplaced(class_def, &Self::split_spec_args(sig))
+        };
+        let is_named = caller_spec.is_some()
+            || param_vif_entry.is_some()
+            || explicit_args && computed_spec.as_ref().is_some_and(is_known);
+        if is_named && instance.spec().is_none() {
+            let spec = computed_spec.as_ref().map(|(b, sig)| self.shared_spec(b, sig));
+            instance.set_spec(spec);
         }
         let sig = (instance.spec().or(computed_spec.as_ref())).map(|(_, sig)| sig.clone());
         self.bind_base_vectors(&mut instance, classes_to_init, sig.unwrap_or_default());

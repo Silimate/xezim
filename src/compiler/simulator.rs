@@ -3688,6 +3688,10 @@ pub struct Simulator {
     /// `fixed_base_spec_id` by class layout id, None until asked for.
     #[serde(skip)]
     fixed_base_spec_ids: Vec<Option<u32>>,
+    /// The specializations of the objects built so far, by class and arguments: the
+    /// objects of one share its name (`shared_spec`).
+    #[serde(skip)]
+    object_specs: std::cell::RefCell<class_state::ObjectSpecs>,
     /// `class_sees_params` of each class asked for.
     #[serde(skip)]
     classes_that_see_params: HashMap<String, bool>,

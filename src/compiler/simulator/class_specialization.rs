@@ -4537,6 +4537,18 @@ impl Simulator {
         self.intern_spec_id(spec)
     }
 
+    /// The name of the specialization `sig` of `class`, which its objects share.
+    pub(super) fn shared_spec(&self, class: &str, sig: &str) -> std::rc::Rc<(String, String)> {
+        let mut known = self.object_specs.borrow_mut();
+        if let Some(spec) = known.get(class).and_then(|specs| specs.get(sig)) {
+            return spec.clone();
+        }
+        let spec = std::rc::Rc::new((class.to_string(), sig.to_string()));
+        let specs = known.entry(class.to_string()).or_default();
+        specs.insert(sig.to_string(), spec.clone());
+        spec
+    }
+
     /// The id of the specialization `spec`, a new one the first time.
     fn intern_spec_id(&mut self, spec: (String, String)) -> u32 {
         if let Some(&id) = self.compiled_spec_intern.get(&spec) {

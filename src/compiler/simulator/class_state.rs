@@ -346,8 +346,8 @@ pub(super) struct ClassInstanceExtra {
     /// to the concrete class name it was specialized with (e.g. `Base`).
     pub(super) type_bindings: HashMap<String, String>,
     /// Active specialization (`(base_class, sig)`) captured for virtual
-    /// method dispatch on parameterized instances.
-    pub(super) spec: Option<(String, String)>,
+    /// method dispatch on parameterized instances. The objects of one share it.
+    pub(super) spec: Option<Rc<(String, String)>>,
     /// §23.8 / §23.10.1: instance scope whose process ran `new()`, empty at
     /// top scope.
     pub(super) creation_scope: String,
@@ -370,6 +370,9 @@ impl ClassInstanceExtra {
             && !self.is_open
     }
 }
+
+/// The name that the objects of a specialization share, by class and arguments.
+pub(super) type ObjectSpecs = HashMap<String, HashMap<String, Rc<(String, String)>>>;
 
 /// Declared metadata for a per-object collection slot on [`ClassLayout`].
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1840,11 +1843,11 @@ impl ClassInstance {
 
     #[inline]
     pub(super) fn spec(&self) -> Option<&(String, String)> {
-        self.extra.as_deref().and_then(|e| e.spec.as_ref())
+        self.extra.as_deref().and_then(|e| e.spec.as_deref())
     }
 
     #[inline]
-    pub(super) fn set_spec(&mut self, spec: Option<(String, String)>) {
+    pub(super) fn set_spec(&mut self, spec: Option<Rc<(String, String)>>) {
         if spec.is_none() {
             if let Some(extra) = &mut self.extra {
                 extra.spec = None;

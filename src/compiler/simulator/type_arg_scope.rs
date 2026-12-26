@@ -1137,6 +1137,31 @@ impl Simulator {
             .is_some_and(|open| open.contains(text.trim()))
     }
 
+    /// Whether one of the arguments `args` of `class` is a type that
+    /// `type_arg_is_unplaced`, or a type parameter of the running code bound to one.
+    pub(super) fn args_are_unplaced(
+        &self,
+        class: &super::elaborate::ElaboratedClass,
+        args: &[String],
+    ) -> bool {
+        let is_unplaced = |(at, arg): (usize, &String)| {
+            let (param, text) = match Self::named_spec_arg(arg) {
+                Some((param, text)) => (param, text.trim()),
+                None => (class.param_order.get(at).map_or("", String::as_str), arg.trim()),
+            };
+            // In a class of a module instance, elaboration writes the value that it read
+            // for a constant (`logic[32'sb0111:0]`): that one can be wrong too.
+            if text.contains('\'') && class.type_param_names.iter().any(|t| t == param) {
+                return true;
+            }
+            let handed_on = || self.writing_class().zip(self.resolve_type_param_binding(text));
+            !self.unplaced_type_args.is_empty()
+                && (self.type_arg_is_unplaced(&class.name, param, text)
+                    || handed_on().is_some_and(|(by, to)| self.type_arg_is_unplaced(by, text, &to)))
+        };
+        args.iter().enumerate().any(is_unplaced)
+    }
+
     /// The vector type `dt`, written in `site` as an argument or a default, with the
     /// value of each constant its bounds name.
     fn settle_type(&self, dt: &DataType, site: Site<'_>, is_argument: bool) -> Settled {

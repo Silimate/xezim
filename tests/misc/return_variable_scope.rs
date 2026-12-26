@@ -7,9 +7,9 @@
 //! enum is declared. Design A declares the names 4-state in `$unit` and
 //! 2-state in the package, the class and the module; design B swaps every
 //! state. A third design declares the same names in sibling scopes, so
-//! no answer may carry over from one scope to another. Another declares
-//! type parameters named like a class, which hide it, and the last typedefs
-//! named like a class in other scopes, which do not. Each body compares its
+//! no answer may carry over from one scope to another. The last two name a
+//! class's typedef as `C::t` where something besides class `C` declares a
+//! type `C` too, which keeps the start value x. Each body compares its
 //! return variable with 0 first: a 2-state start takes the first branch (the
 //! value Verilator gives), an x start the `else` branch (§12.4).
 
@@ -180,17 +180,19 @@ const ROWS_SIBLINGS: [(&str, bool); 14] = [
     ("inst_integer_typedef", true),
 ];
 
-/// §8.25, §6.20.3: a type parameter named like a class hides the class, so
-/// `T::n_t` and the typedefs of an `extends T` base are those of the class
-/// that a specialization or an instance binds: in a class (`E`), a derived
-/// class (`D`), a class nested in a parameterized one (`O#(..)::I`), a
-/// module instance (`m`), a generate block in it, a for-generate block, a
-/// module nested in it (§23.4), a class declared in it, an interface, a
-/// program and the top module, whose `T` keeps its default. Elsewhere `T` is
-/// the class: in a child instance of a module with a `T` but none of its own
-/// (a type name is not looked up upwards through instances, §23.9), a class
-/// declared in that child, a package and the compilation unit. `{T}`, `{A}`
-/// and `{B}` are the states of the typedefs of classes `T`, `A` and `B`.
+/// §8.25, §6.20.3: a type parameter named like a class hides the class, and
+/// the tables do not say which scopes see which declaration of `T`, so
+/// `T::n_t` keeps the start value x wherever something besides class `T`
+/// declares a type `T`: in a class (`E`), a derived class (`D`), a class
+/// nested in a parameterized one (`O#(..)::I`), a module instance (`m`), a
+/// generate block in it, a for-generate block, a module nested in it
+/// (§23.4), a class declared in it, an interface, a program, the top
+/// module, a child instance of a module with a `T` but none of its own
+/// (§23.9), a class declared in that child, a package, the compilation unit
+/// and instances that pass `T` on (`m #(T)`), one in a generate block.
+/// `A::n_t` and `B::n_t`, which nothing else declares, name the typedefs of
+/// classes `A` and `B`. `{T}`, `{A}` and `{B}` are the states of the
+/// typedefs of classes `T`, `A` and `B`.
 const SRC_TPARAM: &str = r#"
 class A; typedef {A} [7:0] n_t; endclass
 class B; typedef {B} [7:0] n_t; endclass
@@ -242,12 +244,27 @@ module m #(type T = A) ();
   nest un ();
   kid uk ();
 endmodule
+module pass #(type T = A) ();
+  m #(T) pm ();
+  if (1) begin : g
+    m #(T) gm ();
+  end
+endmodule
+module host ();
+  m #(T) hm ();
+  pass #(T) hp ();
+endmodule
 module top #(type T = B);
   function automatic T::n_t f(); if (f == 0) f = 9; else f = 10; endfunction
+  function automatic A::n_t fa(); if (fa == 0) fa = 9; else fa = 10; endfunction
   E #(A) ea; E #(B) eb; D #(A) da; D #(B) db; O#(A)::I ia; O#(B)::I ib;
-  class TK; function T::n_t f(); if (f == 0) f = 9; else f = 10; endfunction endclass
+  class TK;
+    function T::n_t f(); if (f == 0) f = 9; else f = 10; endfunction
+    function B::n_t fb(); if (fb == 0) fb = 9; else fb = 10; endfunction
+  endclass
   TK tk = new;
   m #(A) ma (); m #(.T(B)) mb (); ifc #(B) ui (); prg #(B) up (); kid uk ();
+  host uh (); pass #(B) pb ();
   initial begin
     ea = new; eb = new; da = new; db = new; ia = new; ib = new;
     // order 1
@@ -267,6 +284,11 @@ module top #(type T = B);
     $display("R|1.class_top_B %0d", tk.f()); $display("R|1.class_child %0d", uk.kk.f());
     $display("R|1.class_nested_module_A %0d", ma.un.nk.f());
     $display("R|1.class_nested_module_B %0d", mb.un.nk.f());
+    $display("R|1.module_class_T %0d", uh.hm.f());
+    $display("R|1.pass_class_T %0d", uh.hp.pm.f());
+    $display("R|1.pass_generate_class_T %0d", uh.hp.g.gm.f());
+    $display("R|1.pass_B %0d", pb.pm.f()); $display("R|1.pass_generate_B %0d", pb.g.gm.f());
+    $display("R|1.class_A %0d", fa()); $display("R|1.class_method_B %0d", tk.fb());
     // order 2
     $display("R|2.scope_B %0d", eb.m()); $display("R|2.scope_A %0d", ea.m());
     $display("R|2.extends_B %0d", db.m()); $display("R|2.extends_A %0d", da.m());
@@ -284,6 +306,11 @@ module top #(type T = B);
     $display("R|2.class_top_B %0d", tk.f()); $display("R|2.class_child %0d", uk.kk.f());
     $display("R|2.class_nested_module_B %0d", mb.un.nk.f());
     $display("R|2.class_nested_module_A %0d", ma.un.nk.f());
+    $display("R|2.module_class_T %0d", uh.hm.f());
+    $display("R|2.pass_generate_class_T %0d", uh.hp.g.gm.f());
+    $display("R|2.pass_class_T %0d", uh.hp.pm.f());
+    $display("R|2.pass_generate_B %0d", pb.g.gm.f()); $display("R|2.pass_B %0d", pb.pm.f());
+    $display("R|2.class_method_B %0d", tk.fb()); $display("R|2.class_A %0d", fa());
   end
 endmodule
 "#;
@@ -296,47 +323,53 @@ const TPARAM_DESIGNS: [(&str, &str, &str); 3] = [
 ];
 
 /// Rows of `SRC_TPARAM` (after `R|<order>.`), the class whose `n_t` each
-/// returns, and whether the binding is resolved. In a class, including one
-/// declared in a module, it is not: the start value stays x, so only the
-/// rows of a 4-state binding are checked.
-const TPARAM_ROWS: [(&str, &str, bool); 28] = [
+/// returns, and whether the start value is decided. An undecided row keeps
+/// x, so only the rows of a 4-state type are checked.
+const TPARAM_ROWS: [(&str, &str, bool); 35] = [
     ("scope_A", "A", false),
     ("scope_B", "B", false),
     ("extends_A", "A", false),
     ("extends_B", "B", false),
     ("nested_A", "A", false),
     ("nested_B", "B", false),
-    ("module_A", "A", true),
-    ("module_B", "B", true),
-    ("generate_A", "A", true),
-    ("generate_B", "B", true),
-    ("for_generate_A", "A", true),
-    ("for_generate_B", "B", true),
-    ("nested_module_A", "A", true),
-    ("nested_module_B", "B", true),
-    ("interface_B", "B", true),
-    ("program_B", "B", true),
-    ("top_B", "B", true),
-    ("child_A", "T", true),
-    ("child_B", "T", true),
-    ("child_top", "T", true),
-    ("package", "T", true),
-    ("unit", "T", true),
+    ("module_A", "A", false),
+    ("module_B", "B", false),
+    ("generate_A", "A", false),
+    ("generate_B", "B", false),
+    ("for_generate_A", "A", false),
+    ("for_generate_B", "B", false),
+    ("nested_module_A", "A", false),
+    ("nested_module_B", "B", false),
+    ("interface_B", "B", false),
+    ("program_B", "B", false),
+    ("top_B", "B", false),
+    ("child_A", "T", false),
+    ("child_B", "T", false),
+    ("child_top", "T", false),
+    ("package", "T", false),
+    ("unit", "T", false),
     ("class_module_A", "A", false),
     ("class_module_B", "B", false),
     ("class_top_B", "B", false),
-    ("class_child", "T", true),
+    ("class_child", "T", false),
     ("class_nested_module_A", "A", false),
     ("class_nested_module_B", "B", false),
+    ("module_class_T", "T", false),
+    ("pass_class_T", "T", false),
+    ("pass_generate_class_T", "T", false),
+    ("pass_B", "B", false),
+    ("pass_generate_B", "B", false),
+    ("class_A", "A", true),
+    ("class_method_B", "B", true),
 ];
 
-/// §3.13, §23.9: a typedef named like a class in a module, a package or a
-/// class does not hide the class in the top module, whose functions name it
-/// as a scope. Elaboration leaves the module's and the class's typedef under
-/// the bare name, where the top module keeps its own, so those two rows stay
-/// undecided: only their 4-state rows are checked, and they must not take
-/// the state of the class the typedefs stand for. `{C}` is the state of the
-/// typedefs of the classes the functions name, `{Z}` that of class `Z`.
+/// §3.13, §23.9, §26.3: a typedef named like a class in a module, a package
+/// or a class, a module type parameter bound to such a name, and an import
+/// of a package's typedef named like a class leave `C::t` with the start
+/// value x: the tables do not say which scopes see those declarations, so
+/// only the rows of a 4-state type are checked. `{C}` is the state of the
+/// typedefs of classes `M`, `K` and `L`, `{Z}` that of class `Z`, which the
+/// other declarations stand for.
 const SRC_BARE: &str = r#"
 class Z; typedef {Z} [7:0] n_t; endclass
 class M; typedef {C} [7:0] n_t; endclass
@@ -345,23 +378,60 @@ class L; typedef {C} [7:0] n_t; endclass
 package bp; typedef Z K; endpackage
 class X; typedef Z L; endclass
 module bsub (); typedef Z M; typedef M m2_t; endmodule
+module bleaf #(type M = Z, type L = Z, type K = Z) ();
+  function automatic M::n_t fm(); if (fm == 0) fm = 9; else fm = 10; endfunction
+  function automatic L::n_t fl(); if (fl == 0) fl = 9; else fl = 10; endfunction
+  function automatic K::n_t fk(); if (fk == 0) fk = 9; else fk = 10; endfunction
+endmodule
+module bwild ();
+  import bp::*;
+  function automatic K::n_t f(); if (f == 0) f = 9; else f = 10; endfunction
+  class WK; function K::n_t f(); if (f == 0) f = 9; else f = 10; endfunction endclass
+  WK wk = new;
+endmodule
+module bexpl ();
+  import bp::K;
+  function automatic K::n_t f(); if (f == 0) f = 9; else f = 10; endfunction
+endmodule
+package bq;
+  import bp::*;
+  class QK; function K::n_t f(); if (f == 0) f = 9; else f = 10; endfunction endclass
+endpackage
 module top;
   function automatic M::n_t fm(); if (fm == 0) fm = 9; else fm = 10; endfunction
   function automatic K::n_t fk(); if (fk == 0) fk = 9; else fk = 10; endfunction
   function automatic L::n_t fl(); if (fl == 0) fl = 9; else fl = 10; endfunction
   bsub bs ();
+  bleaf #(.M(M)) bm (); bleaf #(.L(L)) bl (); bleaf #(.L(X::L)) bx (); bleaf #(.K(bp::K)) bk ();
+  bwild bw (); bexpl be ();
+  bq::QK qk = new;
   initial begin
     $display("R|bare_module %0d", fm()); $display("R|bare_package %0d", fk());
     $display("R|bare_class %0d", fl());
+    $display("R|binding_module %0d", bm.fm()); $display("R|binding_class %0d", bl.fl());
+    $display("R|binding_class_scoped %0d", bx.fl());
+    $display("R|binding_package_scoped %0d", bk.fk());
+    $display("R|import_wildcard %0d", bw.f()); $display("R|import_explicit %0d", be.f());
+    $display("R|import_class_module %0d", bw.wk.f());
+    $display("R|import_class_package %0d", qk.f());
   end
 endmodule
 "#;
 
-/// Rows of `SRC_BARE` and whether each is decided.
-const BARE_ROWS: [(&str, bool); 3] = [
-    ("bare_module", false),
-    ("bare_package", true),
-    ("bare_class", false),
+/// Rows of `SRC_BARE` and the class whose `n_t` each names: `C` for `M`,
+/// `K` and `L`, `Z` where the name stands for class `Z`.
+const BARE_ROWS: [(&str, &str); 11] = [
+    ("bare_module", "C"),
+    ("bare_package", "C"),
+    ("bare_class", "C"),
+    ("binding_module", "C"),
+    ("binding_class", "C"),
+    ("binding_class_scoped", "Z"),
+    ("binding_package_scoped", "Z"),
+    ("import_wildcard", "Z"),
+    ("import_explicit", "Z"),
+    ("import_class_module", "Z"),
+    ("import_class_package", "Z"),
 ];
 
 fn run(tag: &str, src: &str, env: Option<(&str, &str)>, args: &[&str]) -> Vec<String> {
@@ -431,16 +501,25 @@ fn check(env: Option<(&str, &str)>, four_state: bool) {
             }
         }
     }
+    // Also with `bp` imported into the compilation unit, which makes `K` in
+    // the top module `bp::K`, so class `Z`.
     for (c, z) in [("bit", "logic"), ("logic", "bit")] {
-        let src = SRC_BARE.replace("{C}", c).replace("{Z}", z);
-        let got = run(&format!("bare_{c}"), &src, env, &[]);
-        let x = c == "logic";
-        for (row, decided) in BARE_ROWS {
-            if !(x || decided) || (x && !four_state) {
-                continue;
+        let plain = SRC_BARE.replace("{C}", c).replace("{Z}", z);
+        let unit = plain.replace("module top;", "import bp::*;\nmodule top;");
+        for (tag, src, in_unit) in [("bare", plain, false), ("bare_unit", unit, true)] {
+            let got = run(&format!("{tag}_{c}"), &src, env, &[]);
+            for (row, class) in BARE_ROWS {
+                let class = if in_unit && row == "bare_package" {
+                    "Z"
+                } else {
+                    class
+                };
+                if !four_state || (if class == "Z" { z } else { c }) == "bit" {
+                    continue;
+                }
+                let w = format!("R|{row} 10");
+                assert!(got.contains(&w), "{env:?}, {tag}, {c}: no {w:?} in {got:?}");
             }
-            let w = format!("R|{row} {}", if x { 10 } else { 9 });
-            assert!(got.contains(&w), "{env:?}, {c}: no {w:?} in {got:?}");
         }
     }
     // Both orders, each also first in a run of its own.

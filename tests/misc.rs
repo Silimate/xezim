@@ -857,3 +857,5 @@ mod comb_qualified_branches;
 
 #[path = "misc/return_variable_default.rs"]
 mod return_variable_default;
+#[path = "misc/return_variable_scope.rs"]
+mod return_variable_scope;

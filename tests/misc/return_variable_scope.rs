@@ -1,0 +1,294 @@
+//! IEEE 1800-2023 §6.8, §13.4.1: the start value of a named return type
+//! when the same type name has a 2-state declaration in one scope and a
+//! 4-state one in another. The name resolves where the LRM looks it up
+//! (§3.13, §8.13, §26.3): a class's own and inherited typedefs, then the
+//! package or compilation unit around the class; a package subroutine's
+//! package; a struct's member types and an enum's base where the struct or
+//! enum is declared. Design A declares the names 4-state in `$unit` and
+//! 2-state in the package, the class and the module; design B swaps every
+//! state. A third design declares the same names in sibling scopes, so
+//! no answer may carry over from one scope to another. Each body compares its return variable with 0 first: a 2-state
+//! start takes the first branch (the value Verilator gives), an x start the
+//! `else` branch (§12.4).
+
+/// `{U}` is the state of the `$unit` typedefs, `{O}` that of the others.
+const SRC: &str = r#"
+typedef {U} [7:0] w_t;
+typedef {U} [3:0] n_t;
+typedef enum n_t {UE0, UE1, UE2} ue_t;
+package p;
+  typedef {O} [7:0] w_t;
+  typedef {O} [3:0] n_t;
+  typedef struct packed { n_t a; n_t b; } ps_t;
+  typedef enum n_t {PE0, PE1, PE2} pe_t;
+  class C;
+    function w_t m(); if (m == 0) m = 9; else m = 10; endfunction
+    function pe_t m_pe(); if (m_pe == pe_t'(0)) m_pe = pe_t'(2); else m_pe = pe_t'(1); endfunction
+  endclass
+  class B; typedef w_t b_t; endclass
+  function automatic w_t pf(); if (pf == 0) pf = 9; else pf = 10; endfunction
+endpackage
+class U extends p::B;
+  typedef {O} [3:0] n_t;
+  typedef struct packed { n_t a; n_t b; } ls_t;
+  typedef enum n_t {LE0, LE1, LE2} le_t;
+  typedef struct packed { w_t a; } us_t;
+  function b_t m_inherited(); if (m_inherited == 0) m_inherited = 9; else m_inherited = 10; endfunction
+  function w_t m_unit(); if (m_unit == 0) m_unit = 9; else m_unit = 10; endfunction
+  function p::ps_t m_pkg_struct(); if (m_pkg_struct == 0) m_pkg_struct = 9; else m_pkg_struct = 10; endfunction
+  function ls_t m_struct_members(); if (m_struct_members == 0) m_struct_members = 9; else m_struct_members = 10; endfunction
+  function le_t m_enum_base(); if (m_enum_base == le_t'(0)) m_enum_base = le_t'(2); else m_enum_base = le_t'(1); endfunction
+  function us_t m_struct_unit_member(); if (m_struct_unit_member == 0) m_struct_unit_member = 9; else m_struct_unit_member = 10; endfunction
+  function ue_t m_unit_enum(); if (m_unit_enum == ue_t'(0)) m_unit_enum = ue_t'(2); else m_unit_enum = ue_t'(1); endfunction
+endclass
+module sub;
+  typedef enum n_t {SE0, SE1, SE2} se_t;
+  function automatic se_t f_enum_unit_base(); if (f_enum_unit_base == se_t'(0)) f_enum_unit_base = se_t'(2); else f_enum_unit_base = se_t'(1); endfunction
+  initial #1 $display("R|inst_enum_unit_base %0d", f_enum_unit_base());
+endmodule
+module top;
+  typedef {O} [7:0] w_t;
+  typedef {O} [3:0] n_t;
+  function automatic p::ps_t f_pkg_struct(); if (f_pkg_struct == 0) f_pkg_struct = 9; else f_pkg_struct = 10; endfunction
+  function automatic ue_t f_unit_enum(); if (f_unit_enum == ue_t'(0)) f_unit_enum = ue_t'(2); else f_unit_enum = ue_t'(1); endfunction
+  p::C c; U u;
+  sub u0 ();
+  initial begin
+    c = new; u = new;
+    $display("R|pkg_class %0d", c.m());
+    $display("R|pkg_class_enum %0d", c.m_pe());
+    $display("R|pkg_function %0d", p::pf());
+    $display("R|inherited %0d", u.m_inherited());
+    $display("R|unit_class %0d", u.m_unit());
+    $display("R|pkg_struct %0d", u.m_pkg_struct());
+    $display("R|struct_members %0d", u.m_struct_members());
+    $display("R|enum_base %0d", u.m_enum_base());
+    $display("R|struct_unit_member %0d", u.m_struct_unit_member());
+    $display("R|unit_enum %0d", u.m_unit_enum());
+    $display("R|module_pkg_struct %0d", f_pkg_struct());
+    $display("R|module_unit_enum %0d", f_unit_enum());
+  end
+endmodule
+
+"#;
+
+/// Rows of design A (`$unit` 4-state), each with whether its type is
+/// 4-state.
+const ROWS_A: [(&str, bool); 13] = [
+    ("R|pkg_class 9", false),
+    ("R|pkg_class_enum 2", false),
+    ("R|pkg_function 9", false),
+    ("R|inherited 9", false),
+    ("R|unit_class 10", true),
+    ("R|pkg_struct 9", false),
+    ("R|struct_members 9", false),
+    ("R|enum_base 2", false),
+    ("R|struct_unit_member 10", true),
+    ("R|unit_enum 1", true),
+    ("R|module_pkg_struct 9", false),
+    ("R|module_unit_enum 1", true),
+    ("R|inst_enum_unit_base 1", true),
+];
+
+/// Rows of design B (`$unit` 2-state). The module's own typedefs hide the
+/// `$unit` ones there, so its `$unit` enum rows are not checked: the start
+/// value of a name whose declarations disagree stays x.
+const ROWS_B: [(&str, bool); 11] = [
+    ("R|pkg_class 10", true),
+    ("R|pkg_class_enum 1", true),
+    ("R|pkg_function 10", true),
+    ("R|inherited 10", true),
+    ("R|unit_class 9", false),
+    ("R|pkg_struct 10", true),
+    ("R|struct_members 10", true),
+    ("R|enum_base 1", true),
+    ("R|struct_unit_member 9", false),
+    ("R|unit_enum 2", false),
+    ("R|module_pkg_struct 10", true),
+];
+
+/// The same names declared with different states in sibling scopes: two
+/// classes, two packages with a function and a class each, two
+/// specializations of one class and two instances of one module, each
+/// returning its type parameter and a typedef of it. `// order 1` calls the
+/// 2-state one of each pair first, `// order 2` the 4-state one; the run is
+/// repeated with the two blocks swapped. A 2-state row reads 9, a 4-state
+/// one 10.
+const SRC_SIBLINGS: &str = r#"
+package pa; typedef bit [7:0] n_t;
+  function automatic n_t pf(); if (pf == 0) pf = 9; else pf = 10; endfunction
+  class pc; function n_t f(); if (f == 0) f = 9; else f = 10; endfunction endclass
+endpackage
+package pb; typedef logic [7:0] n_t;
+  function automatic n_t pf(); if (pf == 0) pf = 9; else pf = 10; endfunction
+  class pc2; function n_t f(); if (f == 0) f = 9; else f = 10; endfunction endclass
+endpackage
+class ca; typedef bit [7:0] n_t; function n_t f(); if (f == 0) f = 9; else f = 10; endfunction endclass
+class cb; typedef logic [7:0] n_t; function n_t f(); if (f == 0) f = 9; else f = 10; endfunction endclass
+class cp #(type T = int);
+  typedef T t_t;
+  function T f(); if (f == 0) f = 9; else f = 10; endfunction
+  function t_t g(); if (g == 0) g = 9; else g = 10; endfunction
+endclass
+module m #(parameter type T = int) ();
+  typedef T t_t;
+  function automatic T f(); if (f == 0) f = 9; else f = 10; endfunction
+  function automatic t_t g(); if (g == 0) g = 9; else g = 10; endfunction
+endmodule
+module top;
+  ca a; cb b; pa::pc xa; pb::pc2 xb; cp #(int) si; cp #(integer) sl;
+  m #(.T(int)) ui (); m #(.T(integer)) ul ();
+  initial begin
+    a = new; b = new; xa = new; xb = new; si = new; sl = new;
+    // order 1
+    $display("R|1.class_bit %0d", a.f()); $display("R|1.class_logic %0d", b.f());
+    $display("R|1.pkg_bit %0d", pa::pf()); $display("R|1.pkg_logic %0d", pb::pf());
+    $display("R|1.pkgclass_bit %0d", xa.f()); $display("R|1.pkgclass_logic %0d", xb.f());
+    $display("R|1.spec_int_T %0d", si.f()); $display("R|1.spec_integer_T %0d", sl.f());
+    $display("R|1.spec_int_typedef %0d", si.g()); $display("R|1.spec_integer_typedef %0d", sl.g());
+    $display("R|1.inst_int_T %0d", ui.f()); $display("R|1.inst_integer_T %0d", ul.f());
+    $display("R|1.inst_int_typedef %0d", ui.g()); $display("R|1.inst_integer_typedef %0d", ul.g());
+    // order 2
+    $display("R|2.class_logic %0d", b.f()); $display("R|2.class_bit %0d", a.f());
+    $display("R|2.pkg_logic %0d", pb::pf()); $display("R|2.pkg_bit %0d", pa::pf());
+    $display("R|2.pkgclass_logic %0d", xb.f()); $display("R|2.pkgclass_bit %0d", xa.f());
+    $display("R|2.spec_integer_T %0d", sl.f()); $display("R|2.spec_int_T %0d", si.f());
+    $display("R|2.spec_integer_typedef %0d", sl.g()); $display("R|2.spec_int_typedef %0d", si.g());
+    $display("R|2.inst_integer_T %0d", ul.f()); $display("R|2.inst_int_T %0d", ui.f());
+    $display("R|2.inst_integer_typedef %0d", ul.g()); $display("R|2.inst_int_typedef %0d", ui.g());
+  end
+endmodule
+"#;
+
+/// Rows of `SRC_SIBLINGS`, each with whether its type is 4-state.
+const ROWS_SIBLINGS: [(&str, bool); 14] = [
+    ("class_bit", false),
+    ("class_logic", true),
+    ("pkg_bit", false),
+    ("pkg_logic", true),
+    ("pkgclass_bit", false),
+    ("pkgclass_logic", true),
+    ("spec_int_T", false),
+    ("spec_integer_T", true),
+    ("spec_int_typedef", false),
+    ("spec_integer_typedef", true),
+    ("inst_int_T", false),
+    ("inst_integer_T", true),
+    ("inst_int_typedef", false),
+    ("inst_integer_typedef", true),
+];
+
+fn run(tag: &str, src: &str, env: Option<(&str, &str)>, args: &[&str]) -> Vec<String> {
+    let dir = std::env::temp_dir().join(format!(
+        "xezim_return_variable_scope_{}_{tag}_{}",
+        std::process::id(),
+        env.map_or("default", |(k, _)| k)
+    ));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    std::fs::write(dir.join("design.sv"), src).expect("write source");
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_xezim"));
+    cmd.arg("--no-cache")
+        .args(args)
+        .arg("design.sv")
+        .current_dir(&dir);
+    if let Some((k, v)) = env {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().expect("run xezim");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        out.status.success(),
+        "{env:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| l.starts_with("R|"))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Every design; `four_state` also checks the rows of 4-state types.
+fn check(env: Option<(&str, &str)>, four_state: bool) {
+    for (unit, other, rows) in [("logic", "bit", &ROWS_A[..]), ("bit", "logic", &ROWS_B[..])] {
+        let src = SRC.replace("{U}", unit).replace("{O}", other);
+        let got = run(unit, &src, env, &[]);
+        for (w, _) in rows.iter().filter(|(_, x)| four_state || !x) {
+            assert!(
+                got.iter().any(|g| g == w),
+                "{env:?}, $unit {unit}: no {w:?} in {got:?}"
+            );
+        }
+    }
+    // Both orders, each also first in a run of its own.
+    let (head, rest) = SRC_SIBLINGS.split_at(SRC_SIBLINGS.find("    // order 1").unwrap());
+    let (one, rest) = rest.split_at(rest.find("    // order 2").unwrap());
+    let (two, tail) = rest.split_at(rest.find("  end").unwrap());
+    for (tag, src) in [
+        ("siblings", SRC_SIBLINGS.to_string()),
+        ("siblings_swapped", format!("{head}{two}{one}{tail}")),
+    ] {
+        let got = run(tag, &src, env, &[]);
+        for (n, x) in ROWS_SIBLINGS.iter().filter(|(_, x)| four_state || !x) {
+            for order in ["1", "2"] {
+                let w = format!("R|{order}.{n} {}", if *x { 10 } else { 9 });
+                assert!(got.contains(&w), "{env:?}, {tag}: no {w:?} in {got:?}");
+            }
+        }
+    }
+}
+
+/// Default tiers: these bodies run interpreted for their first calls.
+#[test]
+fn clashing_type_names_resolve_in_their_scope() {
+    check(None, true);
+}
+
+/// Everything interpreted.
+#[test]
+fn clashing_type_names_resolve_in_their_scope_interpreted() {
+    check(Some(("XEZIM_COMPILE_METHODS", "0")), true);
+}
+
+/// Methods compiled on their first call; compiled code starts a 4-state
+/// return at 0, a separate fault, so the 4-state rows are not checked here.
+#[test]
+fn clashing_type_names_resolve_in_their_scope_first_call_tier() {
+    check(Some(("XEZIM_METHOD_TIER", "0")), false);
+}
+
+/// Annex D.9: a run restored from a checkpoint starts these return
+/// variables as the uninterrupted run does. Each row is shown at 0 or 5 and
+/// again at 10; the checkpoint is taken at 7, so the restored run shows the
+/// later ones only.
+#[test]
+fn clashing_type_names_resolve_in_their_scope_after_restore() {
+    for (unit, other, rows) in [("logic", "bit", &ROWS_A[..]), ("bit", "logic", &ROWS_B[..])] {
+        let src = SRC
+            .replace("{U}", unit)
+            .replace("{O}", other)
+            .replace("initial #1 $display", "initial repeat (2) #5 $display")
+            .replace("u = new;\n", "u = new;\n    repeat (2) begin\n")
+            .replace(
+                "f_unit_enum());\n  end\n",
+                "f_unit_enum());\n      #10;\n    end\n  end\n",
+            );
+        let ck = std::env::temp_dir().join(format!(
+            "xezim_return_variable_scope_{}_{unit}.ckpt",
+            std::process::id()
+        ));
+        let ck = ck.to_str().unwrap();
+        let shown = src.matches("$display(\"R|").count();
+        let saved = run(unit, &src, None, &["--save-at", &format!("7ns,{ck}")]);
+        assert_eq!(saved.len(), 2 * shown, "$unit {unit}: {saved:?}");
+        let restored = run(unit, &src, None, &["--restore", ck]);
+        let _ = std::fs::remove_file(ck);
+        assert_eq!(restored.len(), shown, "$unit {unit}: {restored:?}");
+        for (w, _) in rows {
+            assert!(
+                restored.iter().any(|g| g == w),
+                "$unit {unit}: no {w:?} after restore in {restored:?}"
+            );
+        }
+    }
+}

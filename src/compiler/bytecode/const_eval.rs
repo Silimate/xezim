@@ -1019,12 +1019,16 @@ impl<'a> BytecodeCompiler<'a> {
 
     /// §20.8.1: the operand of a `$clog2` that folds, as the unsigned value
     /// the interpreter's `$clog2` reads: a full-width literal, a parameter,
-    /// or an unrolled loop's index, optionally in parentheses.
-    /// An operator expression is self-determined (§11.6.1: `8'hff + 8'h01` is
-    /// 0, `64'd1 << 33` keeps bit 33), which neither `eval_const_bound`
-    /// (64-bit integers) nor `eval_const_expr` (32 bits) models, so it keeps
-    /// the interpreter's call. So does a frame local that hides a parameter
-    /// (§23.9), and an x/z value.
+    /// an unrolled loop's index, optionally in parentheses, or an operator
+    /// expression of those. An operator expression is self-determined
+    /// (§11.6.1), so it is evaluated at its own width and signedness
+    /// (`fold_self_index`): with a 3-bit `P` of 5, `(P + P) / 1` is 10 and
+    /// `P + P` is 2; `8'hff + 9'h01` is 256 and `64'd1 << 33` keeps bit 33.
+    /// A negative value is read as unsigned at that width (`$clog2(-3)` of
+    /// an `int` is 32). Folding from the leaves up (`fold_const`) gives each
+    /// operator its operands' width instead, so an operator
+    /// `fold_self_index` does not model keeps the interpreter's call. So
+    /// does a frame local that hides a parameter (§23.9), and an x/z value.
     fn fold_clog2(&self, e: &Expression) -> Option<u32> {
         let v = match &e.kind {
             ExprKind::Paren(inner) => return self.fold_clog2(inner),
@@ -1043,9 +1047,17 @@ impl<'a> BytecodeCompiler<'a> {
                     None => self.lookup_param_value(h)?,
                 }
             }
-            // §11.2.1: an operator expression of constants
-            // (`$clog2(512 / 256)`).
-            _ => self.fold_const(e)?,
+            // §11.2.1, §11.6.1: an operator expression of constants
+            // (`$clog2(512 / 256)`), at its own width.
+            _ => {
+                let (w, signed) = self.self_index_type(e)?;
+                if w == 0 || w > 64 {
+                    return None;
+                }
+                let v = self.self_index_value(e, w, signed)?;
+                let bits = (v as u128) & ((1u128 << w) - 1);
+                Value::from_u64(u64::try_from(bits).ok()?, w)
+            }
         };
         if v.has_xz() || v.is_real {
             return None;

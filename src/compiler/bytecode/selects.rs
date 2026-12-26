@@ -1362,16 +1362,59 @@ impl<'a> BytecodeCompiler<'a> {
 
     /// §7.2.1, §11.8.1: the sign of the member the member-select chain `e`
     /// ends in (`a.R[k].sd` on `logic signed [3:0] sd`, `a.R[k].n` on a
-    /// `struct packed signed`): its declared type's. None when `e` ends in
-    /// a select, when the member is a packed array of a named type (§7.4.1:
-    /// signed only when declared so, which `decl_signedness` does not
-    /// tell), or when the walk does not resolve the chain.
+    /// `struct packed signed`): its declared type's. A packed array of a
+    /// named type or of an enum is unsigned as a whole (§7.4.1). None when
+    /// `e` ends in a select or when the walk does not resolve the chain.
+    /// The compiled read stamps the sign this gives, and the sign lookup
+    /// (`expr_leaf_signedness`) answers from it, so the two agree.
     pub(super) fn member_chain_signed(&self, e: &Expression) -> Option<bool> {
         use crate::ast::types::DataType;
         self.member_chain_walk(e, |_, _, _, member| match member? {
-            (DataType::TypeReference { dimensions, .. }, _) if !dimensions.is_empty() => None,
-            (DataType::Enum(en), _) if !en.dimensions.is_empty() => None,
+            (DataType::TypeReference { dimensions, .. }, _) if !dimensions.is_empty() => {
+                Some(false)
+            }
+            (DataType::Enum(en), _) if !en.dimensions.is_empty() => Some(false),
             (dt, at) => self.decl_signedness(dt, at.lookup_scope()),
+        })
+    }
+
+    /// §7.4.1, §11.8.1: the sign of a select chain `e` that ends in selects
+    /// of a member reached through member selects (`a.R[k].d[2]`,
+    /// `a.R[k].ts[1]`, `a.R[k]`). A select that takes a whole element of a
+    /// packed array of a named type has the element type's sign, as an
+    /// enum element has its base type's; any other select is unsigned.
+    /// None when `e` ends in no select of a member or when the walk does not
+    /// resolve the chain. The compiled read stamps the sign this gives.
+    pub(super) fn member_select_signed(&self, e: &Expression) -> Option<bool> {
+        use crate::ast::types::DataType;
+        let mut root = e;
+        let mut selects = 0usize;
+        while let ExprKind::Index { expr, .. } = &root.kind {
+            selects += 1;
+            root = expr;
+        }
+        if selects == 0 || !matches!(root.kind, ExprKind::MemberAccess(_)) {
+            return None;
+        }
+        // The whole chain must resolve, not just the member it selects in.
+        self.member_chain_walk(e, |_, _, _, _| Some(()))?;
+        self.member_chain_walk(root, |_, _, _, member| {
+            let (dt, at) = member?;
+            if let Some(types) = self.typedef_types
+                && signed_named_packed_elem_depth(dt, types) == Some(selects)
+            {
+                return Some(true);
+            }
+            if let DataType::Enum(en) = self.resolved_decl_type(dt, at.lookup_scope())
+                && en.dimensions.len() == selects
+            {
+                // §6.19: the default base type is `int`.
+                return match en.base_type.as_deref() {
+                    Some(base) => self.decl_signedness(base, at.lookup_scope()),
+                    None => Some(true),
+                };
+            }
+            Some(false)
         })
     }
 

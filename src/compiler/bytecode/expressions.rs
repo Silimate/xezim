@@ -204,7 +204,13 @@ impl<'a> BytecodeCompiler<'a> {
         }
         // §7.4.1: an element of a packed array of a named signed type
         // (`lane_t [0:8] x; x[1]`) is signed; the slice that read it is not.
-        if matches!(expr.kind, ExprKind::Index { .. }) && self.packed_named_select_signed(expr) {
+        // A select of a member reached through member selects
+        // (`a.R[k].ts[1]`) is signed in the same way, as
+        // `member_select_signed` tells the sign lookup.
+        if matches!(expr.kind, ExprKind::Index { .. })
+            && (self.packed_named_select_signed(expr)
+                || self.member_select_signed(expr) == Some(true))
+        {
             self.emit(Insn::SetSigned(result));
         }
         let propagates = matches!(
@@ -3368,11 +3374,12 @@ impl<'a> BytecodeCompiler<'a> {
                 let member_start = self.insns.len();
                 let member_reg = self.next_reg;
                 if let Some(dest) = self.compile_indexed_packed_member(base, &member.name) {
-                    // §7.2.1: the member keeps its declared type's sign. A
-                    // select with run-time bounds leaves its width unknown to
-                    // the JIT, which then cannot sign-extend it; a resize to
-                    // the member's width gives the JIT that width.
-                    if self.member_chain_signed(expr) == Some(true) {
+                    // §7.2.1: the member keeps its declared type's sign, the
+                    // one the sign lookup gives. A select with run-time
+                    // bounds leaves its width unknown to the JIT, which then
+                    // cannot sign-extend it; a resize to the member's width
+                    // gives the JIT that width.
+                    if self.packed_member_read_signed(expr) == Some(true) {
                         if matches!(self.insns.last(), Some(Insn::RangeSelect(s)) if s.dest == dest)
                             && let Some(w) = self.member_chain_width(expr)
                         {
@@ -3420,7 +3427,8 @@ impl<'a> BytecodeCompiler<'a> {
                     self.emit(Insn::RangeSelectConst(RangeSelectConstData::boxed(dest, root, off + width - 1, off)));
                     // §7.2.1: the member keeps its declared type's sign, also
                     // through an element select of a member (`a.R[k].sd`,
-                    // whose element is keyed `a.R`).
+                    // whose element is keyed `a.R`), as the sign lookup
+                    // (`packed_member_read_signed`) gives it.
                     let var = Self::hier_raw_name(&hier);
                     if self
                         .packed_member_signed(&key, &member.name)

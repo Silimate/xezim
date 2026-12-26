@@ -506,29 +506,25 @@ impl<'a> BytecodeCompiler<'a> {
                 if let Some(v) = self.member_constant(e) {
                     return Some(v.is_signed);
                 }
-                self.handle_member_width(base, &member.name)?;
+                if self.handle_member_width(base, &member.name).is_none() {
+                    // Not a class member: a packed member read, which
+                    // stamps the sign `packed_member_read_signed` gives.
+                    return self.packed_member_read_signed(e);
+                }
                 let class = self.method_handle_chain_class(base)?;
                 Some(self.class_field_signed(&class, &member.name))
             }
-            // §7.2.1: a member of a packed-structure element (`a[0].f`) has
-            // its declared type's sign, as the direct member read gives it.
-            ExprKind::MemberAccess(bx_member_access5) => {let (base, member) = (&bx_member_access5.expr, &bx_member_access5.member);
-                let mut root = base.as_ref();
-                while let ExprKind::Index { expr, .. } | ExprKind::Paren(expr) = &root.kind {
-                    root = &**expr;
-                }
-                let ExprKind::Ident(hier) = &root.kind else {
-                    return None;
-                };
-                let (key, layout) = self.packed_struct_layout_for_hier(hier)?;
-                layout.get(&member.name)?;
-                self.packed_member_signed(&key, &member.name)
-                    .or_else(|| self.packed_member_signed(&Self::hier_raw_name(hier), &member.name))
-            }
+            ExprKind::MemberAccess(_) => self.packed_member_read_signed(e),
             // Part-selects, concatenations and replications are UNSIGNED
             // regardless of their operands (§11.8.1).
             ExprKind::Index { .. } if self.packed_named_select_signed(e) => Some(true),
             ExprKind::Index { expr, .. } => {
+                // §7.4.1, §11.8.1: a select of a member reached through
+                // member selects (`a.R[k].d[2]`, `a.R[k].ts[1]`), as its read
+                // stamps it.
+                if let Some(signed) = self.member_select_signed(e) {
+                    return Some(signed);
+                }
                 // §11.8.1: a select inside an element of a one-dimensional
                 // unpacked array (`q[i][3]`) is unsigned, whatever the
                 // element's sign: `q[i] + q[i][3]` of `logic signed [15:0]
@@ -614,6 +610,41 @@ impl<'a> BytecodeCompiler<'a> {
                 // unsigned or unknown.
                 _ => None,
             } },
+            _ => None,
+        }
+    }
+
+    /// §7.2.1, §11.8.1: the sign of a packed member read (`a[0].f`,
+    /// `a.R[k].sd`): its declared type's, from the structure layout of the
+    /// name the container is an element of, or else from the declared-type
+    /// walk. None when neither resolves it. The compiled read
+    /// stamps the sign this gives, so a mixed expression sees the same sign
+    /// at compile time as the value carries at run time.
+    pub(super) fn packed_member_read_signed(&mut self, e: &Expression) -> Option<bool> {
+        let ExprKind::MemberAccess(m) = &e.kind else {
+            return None;
+        };
+        if let Some(hier) = Self::member_base_name(&m.expr)
+            && let Some((key, layout)) = self.packed_struct_layout_for_hier(hier)
+            && layout.get(&m.member.name).is_some()
+            && let Some(signed) = self
+                .packed_member_signed(&key, &m.member.name)
+                .or_else(|| self.packed_member_signed(&Self::hier_raw_name(hier), &m.member.name))
+        {
+            return Some(signed);
+        }
+        self.member_chain_signed(e)
+    }
+
+    /// The name a member's container is an element of (`a` of `a[0]`, or
+    /// of `a` itself), or None when the container is a member (`a.R[k]`).
+    pub(super) fn member_base_name(base: &Expression) -> Option<&HierarchicalIdentifier> {
+        let mut root = base;
+        while let ExprKind::Index { expr, .. } | ExprKind::Paren(expr) = &root.kind {
+            root = &**expr;
+        }
+        match &root.kind {
+            ExprKind::Ident(h) => Some(h),
             _ => None,
         }
     }

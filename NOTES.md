@@ -186,6 +186,12 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Performance**
 
+* `$bits` of an element of an array, a bit of a vector, a member of a packed
+  structure, an enum literal or a parameter, and of an operator expression of
+  those, is a constant to the bytecode compiler (§20.6.2, §11.6.1). Only
+  `$bits` of a plain name was, so a statement with `$bits(v[i])` or
+  `$bits(s.f)` ran in the interpreter, and so did a replication counted by
+  one, as in the extension idiom `{{(W - $bits(x)){x[$bits(x) - 1]}}, x}`.
 * A continuous assignment that reads a constant bit or part of an input
   port connected to a concatenation (`i_clk` of a port wired to
   `i_clkph[j]`, with `i_clkph` connected to `{p15, ..., p0}`) reads only the

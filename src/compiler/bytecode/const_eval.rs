@@ -364,6 +364,178 @@ impl<'a> BytecodeCompiler<'a> {
         }
     }
 
+    /// §20.6.2: `$bits` of an operand whose type elaboration fixes: the
+    /// number of bits of that type, a constant. An operator expression is
+    /// sized by the §11.6.1 rules of the shared oracle over its operands,
+    /// each of them
+    /// - a name, sized by its declaration (`name_bits`);
+    /// - a select of a variable (`x[i]`, `select_bits`);
+    /// - a member of a packed-structure variable (`s.f`, `member_bits`).
+    ///
+    /// The operand has to be free of calls, assignments and increments: the
+    /// interpreter evaluates it to learn its width. `None` for every other
+    /// shape and for a type sized at run time (a string, a class handle, a
+    /// collection or a row of one); those keep the interpreter.
+    pub(super) fn static_bits(&self, e: &Expression) -> Option<u32> {
+        if !matches!(e.kind, ExprKind::Ident(_)) && !Self::incdec_operand_pure(e) {
+            return None;
+        }
+        let mut env = StaticBits(self);
+        super::elaborate::expression_self_width_opt(e, &mut env).filter(|&w| w > 0)
+    }
+
+    /// `static_bits` of a name: a variable, a type or a constant.
+    fn name_bits(&self, a: &Expression) -> Option<u32> {
+        // §20.6.2, §23.6: a hierarchical name is sized by the
+        // declaration it names, as a local name is.
+        if let Some(nm) = self.hier_query_name(a) {
+            return self.declared_bits(&nm);
+        }
+        match &a.kind {
+            ExprKind::Ident(h)
+                if h.root.is_none() && h.path.len() == 1 && h.path[0].selects.is_empty() =>
+            {
+                let nm = &h.path[0].name.name;
+                // §8.5, §20.6.2: in a method a bare name of the
+                // class's own members is that property, not a
+                // design variable of the same name; its size is
+                // read at run time.
+                if self.method_mode
+                    && (self.bare_member_names.contains(nm.as_str())
+                        || self.class_shadow_names.contains(nm.as_str()))
+                {
+                    return None;
+                }
+                // §20.6.2: an associative array or a collection
+                // of collections (or a property a method names
+                // like one) is sized by its current contents at
+                // run time.
+                if self.assoc_arrays.is_some_and(|a| a.contains_key(nm))
+                    || self.coll_shapes.is_some_and(|c| c.contains_key(nm))
+                {
+                    return None;
+                }
+                self.cast_widths
+                    .and_then(|m| m.get(nm).map(|&(w, _)| w))
+                    .or_else(|| {
+                        // §20.6.2, §11.4.14.1: a class handle is
+                        // sized by its object at run time, not
+                        // by the handle's storage.
+                        if self.decl_names_class(nm) {
+                            return None;
+                        }
+                        self.lookup_signal_id(h).map(|id| self.signal_widths[id])
+                    })
+                    .or_else(|| self.constant_bits(h))
+            }
+            ExprKind::Ident(h)
+                if h.root.is_none()
+                    && h.path.len() > 1
+                    && h.path.iter().all(|s| s.selects.is_empty()) =>
+            {
+                self.member_bits(h)
+            }
+            _ => None,
+        }
+    }
+
+    /// §20.6.2, §6.20: `$bits` of a parameter, a local parameter or an enum
+    /// literal is the width of its value, which is what the interpreter
+    /// reads (a subroutine's local of the same name hides it).
+    fn constant_bits(&self, h: &HierarchicalIdentifier) -> Option<u32> {
+        let nm = h.path[0].name.name.as_str();
+        if self.method_mode
+            || self.names_local(nm)
+            || self.local_const_vars.contains_key(nm)
+            || self.const_var_binds.contains_key(nm)
+        {
+            return None;
+        }
+        let v = self.lookup_param_value(h)?;
+        (!v.is_real && !v.is_fill && v.width > 0).then_some(v.width)
+    }
+
+    /// §7.2.1, §20.6.2: `$bits(s.f)` of a member of a packed-structure
+    /// variable is the member's width in the structure's layout.
+    fn member_bits(&self, h: &HierarchicalIdentifier) -> Option<u32> {
+        if self.method_mode || self.names_local(h.path[0].name.name.as_str()) {
+            return None;
+        }
+        self.packed_struct_member_target(h).map(|(_, _, w)| w)
+    }
+
+    /// §7.4.1, §7.4.6, §20.6.2: `$bits(x[i])` of a select of a variable: an
+    /// element of a one-dimensional unpacked array, one element of the
+    /// outermost dimension of a packed array, or one bit of a vector. These
+    /// are the widths the compiled read gives the select whatever the index:
+    /// an index out of range or with an x or z bit reads an element of x.
+    /// A row of a multi-dimensional array, a collection, a string, a real,
+    /// a class handle and a subroutine's local are refused.
+    fn select_bits(&self, base: &Expression) -> Option<u32> {
+        let ExprKind::Ident(h) = &base.kind else {
+            return None;
+        };
+        if self.method_mode
+            || h.root.is_some()
+            || h.path.len() != 1
+            || !h.path[0].selects.is_empty()
+        {
+            return None;
+        }
+        let nm = h.path[0].name.name.as_str();
+        if self.names_local(nm)
+            || self.local_var_array.contains_key(nm)
+            || self.local_var_elem.contains_key(nm)
+            || self.local_const_vars.contains_key(nm)
+            || self.const_var_binds.contains_key(nm)
+            || self.frame_bound_target(base)
+            || self.is_assoc_target(h)
+            || self.sized_at_run_time(nm)
+            || self.names_multi_dim_array(nm)
+        {
+            return None;
+        }
+        if let Some(name) = self.lookup_array_name(h) {
+            if self.is_dynamic_collection(&name)
+                || self.sized_at_run_time(&name)
+                || self.names_multi_dim_array(&name)
+            {
+                return None;
+            }
+            return self.arrays.get(&name).map(|&(_, _, ew)| ew);
+        }
+        if let Some(ew) = self.packed_elem_width_of(h) {
+            return Some(ew);
+        }
+        let id = self.lookup_signal_id(h)?;
+        if self
+            .signal_real
+            .is_some_and(|r| r.get(id).copied().unwrap_or(false))
+        {
+            return None;
+        }
+        Some(1)
+    }
+
+    /// §20.6.2: a name whose size is a property of its current contents or
+    /// object: a collection, a string or a class handle.
+    pub(super) fn sized_at_run_time(&self, nm: &str) -> bool {
+        self.assoc_arrays.is_some_and(|a| a.contains_key(nm))
+            || self.coll_shapes.is_some_and(|c| c.contains_key(nm))
+            || self.dynamic_arrays.is_some_and(|d| d.contains(nm))
+            || self.queue_vars.is_some_and(|q| q.contains(nm))
+            || self.string_signals.is_some_and(|s| s.contains(nm))
+            || self.decl_names_class(nm)
+    }
+
+    /// An unpacked array of two or more dimensions, whose element select is
+    /// a row.
+    fn names_multi_dim_array(&self, nm: &str) -> bool {
+        self.arrays_2d.is_some_and(|m| m.contains_key(nm))
+            || self.arrays_nd.is_some_and(|m| m.contains_key(nm))
+            || self.multi_dim_arrays.is_some_and(|m| m.contains(nm))
+    }
+
     /// §11.5.1, §11.6.1: a constant that nothing around it sizes: an index, a
     /// bound or the width of a select, a replication count, the size of a
     /// cast. It is evaluated at its own width as a bound is: `(2'd3 + 2'd3)`
@@ -1068,6 +1240,11 @@ impl<'a> BytecodeCompiler<'a> {
             ExprKind::SystemCall(call) if call.name == "$__xz_type_cast" => {
                 self.fold_const(e)?.to_i64().map(|value| value as u32)
             }
+            // §20.6.2: `$bits` of an operand of fixed type is a constant
+            // (`{(W - $bits(x)){x[$bits(x) - 1]}}`).
+            ExprKind::SystemCall(call) if call.name == "$bits" && call.args.len() == 1 => {
+                self.static_bits(&call.args[0])
+            }
             _ => None,
         }
     }
@@ -1130,6 +1307,23 @@ impl<'a> BytecodeCompiler<'a> {
             // §5.7.1: unbased-unsized literal — a 1-bit FILL value; the Value
             // binary ops and resize replicate it to the consuming context.
             NumberLiteral::UnbasedUnsized(c) => Some(Value::fill_of(*c)),
+        }
+    }
+}
+
+/// The leaves of `static_bits` for the shared §11.6.1 operator oracle.
+struct StaticBits<'c, 'a>(&'c BytecodeCompiler<'a>);
+
+impl super::elaborate::TypeEnv for StaticBits<'_, '_> {
+    fn leaf_signedness(&mut self, _: &Expression) -> Option<bool> {
+        None
+    }
+
+    fn leaf_width_opt(&mut self, e: &Expression) -> Option<u32> {
+        match &e.kind {
+            ExprKind::Ident(_) => self.0.name_bits(e),
+            ExprKind::Index { expr, .. } => self.0.select_bits(expr),
+            _ => None,
         }
     }
 }

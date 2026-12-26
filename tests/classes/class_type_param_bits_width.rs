@@ -3944,3 +3944,43 @@ fn class_type_param_bits_constant_reads() {
     assert_eq!(interpreted_t_lines(src), expected);
     assert_eq!(compiled_t_lines(src), expected);
 }
+
+/// §8.13, §8.20, §8.25: a non-virtual method of `class G #(type T = plain) extends T` runs with
+/// the base of the object, not that of the default type, also where both have the same names. It
+/// is called from the module, from a class with a constant of that name and from a plain class,
+/// through a variable, a property, a local and a variable of the class `G #(C #(8))` that holds
+/// an object of a class extending it. A static of `G` stays one per specialization. The values
+/// agree with Verilator 5.046.
+#[test]
+fn class_type_param_bits_type_base_calls() {
+    let expected = [
+        "T|returned 1019 1022",
+        "T|methods 1019 19 38 2019 19 1057 660 | 1022 22 5022 1022 2022 1066 660 | 1025 7025 1025 1075 660 | 1005 1015 2005 550",
+        "T|named 1019 101 1019 19 1057 660 | 1005 550",
+        "T|variable 1019 19 1057 660",
+        "T|variable 1022 5022 1022 660",
+        "T|local 1019 660",
+        "T|tasks 19 22 5",
+        "T|static 1 2 3",
+    ];
+    let src = include_str!("class_type_param_bits_type_base_calls.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}
+
+/// §8.13, §8.25: with `class E #(int W) extends C #(9)` as the type argument, where C and E both
+/// declare J, methods of G and E read E's J, for the three kinds of caller. The values agree with
+/// Verilator 5.046. Not checked with the methods compiled at their first call: those of G then
+/// read the J of E's default specialization.
+#[test]
+fn class_type_param_bits_type_base_two_levels() {
+    let expected = [
+        "T|module 1600 600 2600",
+        "T|user 1600 600 2600",
+        "T|named 1600 600 2600, own 101",
+    ];
+    let src = include_str!("class_type_param_bits_type_base_two_levels.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+}

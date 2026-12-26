@@ -1832,6 +1832,17 @@ impl Simulator {
                 ExprKind::NamedArg(d) => d.expr.as_deref().unwrap_or(a),
                 _ => a,
             };
+            if let ExprKind::Specialization(d) = &written.kind
+                && let Some(base) = Self::flatten_member_path(&d.base).and_then(|p| p.last().cloned())
+                && let Some(text) = self.settled_spec_text(&base, &d.type_args_text)
+            {
+                let mut folded = a.clone();
+                if let ExprKind::Specialization(d) = &mut arg_expr_mut(&mut folded).kind {
+                    d.type_args_text = text;
+                }
+                out.get_or_insert_with(|| args.to_vec())[i] = folded;
+                continue;
+            }
             let open_vector = matches!(&written.kind, ExprKind::TypeLiteral(dt)
                 if matches!(**dt, DataType::IntegerVector { .. }) && !width_is_literal(dt));
             if !in_class {
@@ -1891,6 +1902,55 @@ impl Simulator {
             }
         }
         out
+    }
+
+    /// §8.25: the arguments `text` of `class` within a type argument, with the value of
+    /// each call and concatenation for it (`box #(f(W))`): another class, which takes
+    /// the type, has another `W`. None when there is none.
+    fn settled_spec_text(&mut self, class: &str, text: &str) -> Option<String> {
+        if !text.contains(['(', '{']) {
+            return None;
+        }
+        let class = self.module.classes.get(class)?.clone();
+        let mut is_settled = false;
+        let mut args = Vec::new();
+        for (at, arg) in Self::split_spec_args(text).into_iter().enumerate() {
+            let (param, value) = match Self::named_spec_arg(&arg) {
+                Some((param, value)) => (param.to_string(), value.to_string()),
+                None => (class.param_order.get(at)?.clone(), arg.trim().to_string()),
+            };
+            let settled = if class.type_param_names.contains(&param) {
+                self.extract_spec_from_string(&value).and_then(|(base, sig)| {
+                    let sig = self.settled_spec_text(&base, &sig)?;
+                    Some(format!("{base}#({sig})"))
+                })
+            } else {
+                self.settled_value_text(&class, &param, &value)
+            };
+            is_settled |= settled.is_some();
+            args.push(format!(".{param}({})", settled.unwrap_or(value)));
+        }
+        is_settled.then(|| args.join(","))
+    }
+
+    /// The value, as text, of the call or concatenation `text` for `param` of `class`.
+    fn settled_value_text(
+        &mut self,
+        class: &super::elaborate::ElaboratedClass,
+        param: &str,
+        text: &str,
+    ) -> Option<String> {
+        if !text.contains(['(', '{']) || self.fold_const_spec_frag(text, true).is_some() {
+            return None;
+        }
+        let parsed = self.spec_expr_parse_cache.borrow().get(text).cloned().flatten();
+        let e = parsed.or_else(|| {
+            let e = Self::parse_spec_arg_expr(text);
+            self.spec_expr_parse_cache.borrow_mut().insert(text.to_string(), e.clone());
+            e
+        })?;
+        let value = self.constant_arg(class, param, &e)?;
+        self.expr_to_spec_fragment(&value)
     }
 
     /// The value of the bound `e` for the running code. None when it is not

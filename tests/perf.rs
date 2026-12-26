@@ -116,6 +116,8 @@ mod sva_idle_sites;
 mod sva_clock_cell_scan;
 #[path = "perf/sva_rooted_guards.rs"]
 mod sva_rooted_guards;
+#[path = "perf/sva_preponed_writes.rs"]
+mod sva_preponed_writes;
 #[path = "perf/class_spec_caching.rs"]
 mod class_spec_caching;
 #[path = "perf/struct_operand_type_probe.rs"]

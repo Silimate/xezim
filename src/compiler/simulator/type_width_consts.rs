@@ -2071,10 +2071,8 @@ impl Simulator {
         let bound: Vec<Option<String>> = args
             .iter()
             .map(|a| match Self::named_spec_arg(a.trim()) {
-                Some((n, v)) => self
-                    .resolve_type_param_binding(v.trim())
-                    .map(|b| format!(".{n}({b})")),
-                None => self.resolve_type_param_binding(a.trim()),
+                Some((n, v)) => self.bind_type_here(v.trim()).map(|b| format!(".{n}({b})")),
+                None => self.bind_type_here(a.trim()),
             })
             .collect();
         if bound.iter().all(Option::is_none) {
@@ -2085,6 +2083,19 @@ impl Simulator {
             .map(|(a, b)| b.unwrap_or_else(|| a.trim().to_string()))
             .collect::<Vec<_>>()
             .join(",")
+    }
+
+    /// The type parameter `text` of the running code as it is bound, or the type `virtual
+    /// bus_if #(U)` with the arguments that are one (§25.9). None for another type.
+    fn bind_type_here(&self, text: &str) -> Option<String> {
+        if let Some(bound) = self.resolve_type_param_binding(text) {
+            return Some(bound);
+        }
+        let (name, args, modport) = self.parse_vif_frag(text)?;
+        let args = args.join(",");
+        let bound = self.bind_type_args_here(&args);
+        let modport = modport.map(|m| format!(".{m}")).unwrap_or_default();
+        (bound != args).then(|| format!("virtual {name}#({bound}){modport}"))
     }
 
     /// The specialization of `cls` in force: the active one, the one the

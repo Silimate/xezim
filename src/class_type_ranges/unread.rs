@@ -1233,7 +1233,10 @@ impl<'a> Declarations<'a> {
         let classes = self.classes.get(scope);
         let is_type = |d: &Declaration<'_>| matches!(d.what, What::Typedef(_) | What::Type(_));
         // A class that several modules declare has the name of its module before it.
-        let is_around = classes.is_none() && self.definitions.contains_key(scope);
+        let is_around = match self.definitions.get(scope) {
+            Some(SourceDefinition::Typedef(_) | SourceDefinition::Class(_)) | None => false,
+            Some(_) => classes.is_none(),
+        };
         if is_around || scope == UNIT || in_class && classes.is_some() && has(scope, is_type) {
             return true;
         }
@@ -1242,8 +1245,8 @@ impl<'a> Declarations<'a> {
         let is_param = |d: &Declaration<'_>| {
             d.scope.is_early && matches!(d.what, What::Constant(..) | What::Argument(_))
         };
-        // §23.10.1, §27.3: a `defparam`, or an instance in a generate block.
-        let is_late = matches!(d.what, What::Override(_)) && (is_early || d.scope.in_block);
+        // §23.10.1, §27.3: a `defparam`, or what is in a generate block.
+        let is_late = d.scope.in_block || is_early && matches!(d.what, What::Override(_));
         !(is_constant && used.what == As::Member)
             && !(is_late && used.what == As::Call)
             && (used.what == As::Member || !has(scope, is_param))

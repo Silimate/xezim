@@ -386,8 +386,34 @@ impl<'a> BytecodeCompiler<'a> {
         if !matches!(e.kind, ExprKind::Ident(_)) && !Self::incdec_operand_pure(e) {
             return None;
         }
+        // §11.3.1, §11.8.1: an operator with a real, shortreal or realtime
+        // operand gives a real, whatever the width of the other operand
+        // (`$bits(r + w)` with a 128-bit `w` is 64). The oracle sizes
+        // integral operands only.
+        if self.operator_operand_may_be_real(e) {
+            return None;
+        }
         let mut env = StaticBits(self);
         super::elaborate::expression_self_width_opt(e, &mut env).filter(|&w| w > 0)
+    }
+
+    /// Whether an operator in `e` has an operand that may be real: a real,
+    /// shortreal or realtime variable, parameter, literal or element, or a
+    /// shape `value_may_be_real` cannot type. A name or select on its own is
+    /// not an operator; `static_bits` sizes it by its declaration.
+    fn operator_operand_may_be_real(&self, e: &Expression) -> bool {
+        fn operands(c: &BytecodeCompiler<'_>, e: &Expression) -> bool {
+            match &e.kind {
+                ExprKind::Paren(x) | ExprKind::Unary { operand: x, .. } => operands(c, x),
+                ExprKind::Binary { left, right, .. } => operands(c, left) || operands(c, right),
+                _ => c.value_may_be_real(e),
+            }
+        }
+        match &e.kind {
+            ExprKind::Paren(x) => self.operator_operand_may_be_real(x),
+            ExprKind::Unary { .. } | ExprKind::Binary { .. } => operands(self, e),
+            _ => false,
+        }
     }
 
     /// `static_bits` of a name: a variable, a type or a constant.

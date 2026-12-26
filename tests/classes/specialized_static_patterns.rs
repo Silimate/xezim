@@ -194,17 +194,21 @@ endmodule
     );
 }
 
-/// §10.9: the items are evaluated before the first one is stored.
+/// §10.9: the items are evaluated before the first one is stored, each in the
+/// type of an element (§11.6.1).
 #[test]
 fn items_that_read_the_collection() {
     check(
         r#"typedef struct { int a; string n; } rec_t;
+typedef struct packed { bit [7:0] a; bit [7:0] b; } pair_t;
 class C #(int W = 8);
-  static bit [W-1:0] s []; static bit [W-1:0] q [$]; static bit [W-1:0] a [int];
+  static bit [W-1:0] s []; static bit [W-1:0] q [$]; static bit [W-1:0] a [int]; static bit [W-1:0] f [3];
   static function void swap(); s = '{s[1], s[0]}; endfunction
 endclass
 class D #(type T = byte); static T s []; endclass
+class P; static pair_t a [int]; static rec_t r [2]; endclass
 module top;
+  typedef P p_t;
   function automatic int sum(); return C#(16)::q.size() * 1000 + C#(16)::q[1]; endfunction
   initial begin
     C#(40)::s = '{40'h12_3456_789a, 2}; C#(40)::s = '{C#(40)::s[1], C#(40)::s[0]}; $display("T|a %h %h", C#(40)::s[0], C#(40)::s[1]);
@@ -212,6 +216,9 @@ module top;
     C#(16)::q = '{7, 8}; C#(16)::q = '{1, sum(), sum()}; $display("T|c %0d %0d %0d", C#(16)::q[0], C#(16)::q[1], C#(16)::q[2]);
     C#(40)::a = '{1: 40'h12_3456_789a, 2: 6}; C#(40)::a = '{1: C#(40)::a[2], 2: C#(40)::a[1]}; $display("T|d %h %h", C#(40)::a[1], C#(40)::a[2]);
     D#(rec_t)::s = '{'{1, "one"}, '{2, "two"}}; D#(rec_t)::s = '{D#(rec_t)::s[1], D#(rec_t)::s[0]}; $display("T|e %0d %s %0d %s", D#(rec_t)::s[0].a, D#(rec_t)::s[0].n, D#(rec_t)::s[1].a, D#(rec_t)::s[1].n);
+    C#(40)::f = '{1, 2, 3}; C#(40)::f = '{8'ha4 + 8'hf9, C#(40)::f[1], -1}; $display("T|f %0d %0d %h", C#(40)::f[0], C#(40)::f[1], C#(40)::f[2]);
+    P::a = '{1: '{2, 3}, 5: 7}; P::a = '{0: P::a[1], 1: P::a[5], 7: 9}; $display("T|g %0d %h %h %h", P::a.num(), P::a[0], P::a[1], P::a[7]);
+    p_t::r = '{'{1, "one"}, '{2, "two"}}; p_t::r = '{p_t::r[1], '{3, "three"}}; $display("T|h %0d %s %0d %s", P::r[0].a, P::r[0].n, P::r[1].a, P::r[1].n);
     $finish;
   end
 endmodule
@@ -222,6 +229,9 @@ endmodule
             "c 1 2008 2008",
             "d 0000000006 123456789a",
             "e 2 two 1 one",
+            "f 413 2 ffffffffff",
+            "g 3 0203 0007 0009",
+            "h 2 two 3 three",
         ],
     );
 }
@@ -299,6 +309,276 @@ endmodule
             "d 5c3 fff -5 -4096",
             "e abc def",
             "f cdef01 000003",
+        ],
+    );
+}
+
+/// §23.9: a pattern for a struct, an array or a formal of the subroutine leaves
+/// the static of that name alone.
+#[test]
+fn locals_that_hide_a_static() {
+    check(
+        r#"typedef struct {int a; int b;} st_t;
+typedef struct {st_t x; int c;} ns_t;
+typedef struct packed {bit [7:0] a; bit [7:0] b;} pk_t;
+`define BODY \
+  static int s[]; \
+  static bit n[]; \
+  static function int narrow(); st_t n; n = '{41, 52}; n = '{n.b, n.a}; return n.a * 100 + n.b; endfunction \
+  static function int block_local(); begin st_t s; s = '{5, 6}; return s.a * 10 + s.b; end endfunction \
+  function int nested(); ns_t s; s = '{'{1, 2}, 3}; return s.x.a * 100 + s.x.b * 10 + s.c; endfunction \
+  static function int packed_local(); pk_t s; s = '{3, 4}; return s; endfunction \
+  static function int array_local(); int s[2]; s = '{1, 2}; return s[0] * 10 + s[1]; endfunction \
+  static function int static_local(); static st_t s; s = '{1, 8}; return s.a * 10 + s.b; endfunction \
+  static function int keyed(); st_t s; s = '{b: 3, a: 4}; return s.a * 10 + s.b; endfunction \
+  static function int in_formal(st_t s); s = '{s.b, 4}; return s.a * 10 + s.b; endfunction \
+  static function void out_formal(output st_t s); s = '{5, 6}; endfunction \
+  static function automatic void ref_formal(ref st_t s); s = '{s.b + 1, 6}; endfunction \
+  static task automatic delayed(output int r); st_t s; #1 s = '{3, 4}; #1 s = '{s.b, s.a}; #1 r = s.a * 10 + s.b; endtask \
+  static function int after_block(); int r; begin st_t s; s = '{5, 6}; r = s.b; end s = '{7, 8}; return r * 10 + s.size(); endfunction \
+  function int method_local(); st_t s; s = '{3, 4}; return s.a * 10 + s.b; endfunction \
+  function void method_out(output st_t s); s = '{5, 6}; endfunction \
+  task automatic method_task(output st_t s); #1 s = '{7, 8}; #1; endtask
+class P #(int W = 8);
+  `BODY
+endclass
+class N;
+  `BODY
+endclass
+`define RUN(c, C, h) \
+  C::s = '{1, 2, 3}; \
+  $display("T|%s %0d %0d %0d %0d %0d %0d", c, C::block_local(), h.nested(), C::packed_local(), C::array_local(), C::static_local(), C::keyed()); \
+  v = '{1, 2}; r = C::in_formal(v); $display("T|%s in %0d, kept %0d %0d", c, r, v.a, v.b); \
+  C::out_formal(v); $display("T|%s out %0d %0d", c, v.a, v.b); \
+  C::ref_formal(v); $display("T|%s ref %0d %0d", c, v.a, v.b); \
+  C::delayed(r); $display("T|%s task %0d", c, r); \
+  r = h.method_local(); h.method_out(v); $display("T|%s method %0d, %0d %0d", c, r, v.a, v.b); \
+  h.method_task(v); $display("T|%s method task %0d %0d", c, v.a, v.b); \
+  $display("T|%s s %0d %0d %0d %0d", c, C::s.size(), C::s[0], C::s[1], C::s[2]); \
+  r = C::after_block(); $display("T|%s after block %0d, s %0d %0d", c, r, C::s.size(), C::s[1]); \
+  C::n = '{1, 0}; r = C::narrow(); $display("T|%s narrow %0d, n %0d %0d", c, r, C::n.size(), C::n[0]);
+module top;
+  typedef P#(20) p20;
+  p20 p = new;
+  N n = new;
+  st_t v;
+  int r;
+  initial begin
+    `RUN("P#(20)", P#(20), p)
+    `RUN("N", N, n)
+    $display("T|P#() %0d", P#()::s.size());
+    $finish;
+  end
+endmodule
+"#,
+        &[
+            "P#(20) 56 123 772 12 18 43",
+            "P#(20) in 24, kept 1 2",
+            "P#(20) out 5 6",
+            "P#(20) ref 7 6",
+            "P#(20) task 43",
+            "P#(20) method 34, 5 6",
+            "P#(20) method task 7 8",
+            "P#(20) s 3 1 2 3",
+            "P#(20) after block 62, s 2 8",
+            "P#(20) narrow 5241, n 2 1",
+            "N 56 123 772 12 18 43",
+            "N in 24, kept 1 2",
+            "N out 5 6",
+            "N ref 7 6",
+            "N task 43",
+            "N method 34, 5 6",
+            "N method task 7 8",
+            "N s 3 1 2 3",
+            "N after block 62, s 2 8",
+            "N narrow 5241, n 2 1",
+            "P#() 0",
+        ],
+    );
+}
+
+/// §6.18, §8.25: reads, writes, `+=` and `foreach` of `c_t::m[i]` use the store
+/// of the specialization, not a variable `m` of the module.
+#[test]
+fn elements_through_a_typedef() {
+    check(
+        r#"package pk;
+  class C #(int W = 8);
+    static int m[int];
+    static function int get(int k); return m[k]; endfunction
+  endclass
+endpackage
+typedef struct {int a; int b;} st_t;
+typedef struct packed {bit [7:0] a; bit [7:0] b;} pk_t;
+class C #(int W = 8, type T = byte);
+  static int m[int];
+  static string n[string];
+  static bit [W-1:0] w[bit [W-1:0]];
+  static int d[];
+  static T q[$];
+  static string s[];
+  static st_t r[];
+  static pk_t k[int];
+  static int dd[][];
+  static function int get(int k); return m[k]; endfunction
+endclass
+class D;
+  static int d[];
+  static int m[int];
+  static function void fill(); d = '{3, 4}; m = '{3: 4}; endfunction
+endclass
+class U #(int W = 8);
+  typedef pk::C#(W) in_t;
+  static function int go(); in_t::m = '{1: 7}; in_t::m[2] = 8; in_t::m[1] += 3; return in_t::m[1] * 10 + in_t::m[2]; endfunction
+endclass
+module top;
+  typedef C#(30, bit [69:0]) c;
+  typedef pk::C#(30) p;
+  typedef C#() c0;
+  typedef D plain;
+  int m[int] = '{3: 901, 5: 902};
+  int d[] = '{903, 904, 905};
+  int q[$] = '{906, 907, 908};
+  int i = 1;
+  initial begin
+    c::m = '{3: 4, 5: 6}; $display("T|keyed %0d %0d %0d %0d", c::m[3], c::m[5], c::m.exists(3), c::get(3));
+    c::m[3] += 1; c::m[5]++; c::m[7] = 9; $display("T|written %0d %0d %0d, %0d %0d", c::m[3], c::m[5], c::m[7], c::get(3), c::m.num());
+    foreach (c::m[k]) $display("T|each %0d %0d", k, c::m[k]);
+    c::m = '{3: 4, default: 9}; $display("T|default %0d %0d", c::m[3], c::m[8]);
+    c::n = '{"x": "yy"}; c::n["z"] = "zz"; $display("T|strings %s %s", c::n["x"], c::n["z"]);
+    c::w = '{30'h2abcdef1: 30'h3fffffff}; c::w[30'h1] = 30'h2abcdef1; $display("T|widths %h %h %0d", c::w[30'h2abcdef1], c::w[30'h1], c::w.num());
+    c::d = '{1, 2}; c::d[0] = 5; c::d[i] *= 7; $display("T|array %0d %0d %0d", c::d[0], c::d[i], c::d.size());
+    c::d = new[3](c::d); c::d[2] = 6; $display("T|grown %0d %0d %0d", c::d[1], c::d[2], c::d.sum());
+    foreach (c::d[k]) $display("T|each %0d %0d", k, c::d[k]);
+    c::q = '{70'h20_0000_0000_0000_0004, 2}; c::q.push_back(6); $display("T|queue %h %h %h %0d", c::q[0], c::q[2], c::q[$], c::q.size());
+    c::q[1][69:68] = 2'b10; $display("T|bits %h %h", c::q[1], c::q[1][69 -: 4]);
+    c::s = '{"abc", "d"}; c::s[1] = "a longer one"; $display("T|string array %s, %s, %0d", c::s[0], c::s[1], c::s[1].len());
+    c::s = new[2]; c::s[1] = "zz"; $display("T|string array %0d %s %0d", c::s[0].len(), c::s[1], c::s[1].len());
+    c::k = '{3: 16'h0102, default: 16'h0304}; $display("T|packed %h %h %h", c::k[3], c::k[8], c::k[8].b);
+    c::r = '{'{1, 2}, '{3, 4}}; c::r[0].b = 8; $display("T|structs %0d %0d %0d", c::r[0].b, c::r[1].a, c::r[1].b);
+    c::dd = new[2]; c::dd[1] = '{4, 5}; c::dd[1][0] = 7; $display("T|rows %0d %0d %0d", c::dd[1][0], c::dd[1][1], c::dd[1].size());
+    p::m = '{3: 4}; p::m[3]++; $display("T|package %0d %0d %0d", p::m[3], p::get(3), pk::C#(30)::m[3]);
+    $display("T|in a class %0d", U#(9)::go());
+    c0::d = '{1, 2}; c0::d[1] = 5; c0::q = '{70'h123}; $display("T|no argument %0d %0d %h %0d", c0::d[1], C#()::d[1], c0::q[0], c::d.size());
+    plain::d = new[4]; plain::d[1] = 7; plain::d[3]++; $display("T|plain %0d %0d %0d %0d", plain::d[1], D::d[3], D::d.size(), plain::d.sum());
+    D::fill(); plain::m[5] = 6; $display("T|plain %0d %0d %0d %0d", plain::d[1], plain::m[3], D::m[5], plain::m.num());
+    $display("T|module %0d %0d, %0d %0d %0d, %0d %0d", m[3], m[5], d[0], d[1], d[2], q[0], q.size());
+    $display("T|other %0d %0d", C#(31)::m.num(), C#(31)::d.size());
+    $finish;
+  end
+endmodule
+"#,
+        &[
+            "keyed 4 6 1 4",
+            "written 5 7 9, 5 3",
+            "each 3 5",
+            "each 5 7",
+            "each 7 9",
+            "default 4 9",
+            "strings yy zz",
+            "widths 3fffffff 2abcdef1 2",
+            "array 5 14 2",
+            "grown 14 6 25",
+            "each 0 5",
+            "each 1 14",
+            "each 2 6",
+            "queue 200000000000000004 000000000000000006 000000000000000006 3",
+            "bits 200000000000000002 8",
+            "string array abc, a longer one, 12",
+            "string array 0 zz 2",
+            "packed 0102 0304 04",
+            "structs 8 3 4",
+            "rows 7 5 2",
+            "package 5 5 5",
+            "in a class 108",
+            "no argument 5 5 23 3",
+            "plain 7 1 4 8",
+            "plain 4 4 6 2",
+            "module 901 902, 903 904 905, 906 3",
+            "other 0 0",
+        ],
+    );
+}
+
+/// §10.10: `c_t::d = {1, 2, 3}` fills the same store, for every later use. So
+/// do the array a function returns and `c_t::a.first(k)`. An append at
+/// `q[q.size()]` adds one element, and a string element takes a longer text
+/// (§6.16).
+#[test]
+fn concatenations_and_arguments_through_a_typedef() {
+    check(
+        r#"class C #(int W = 8);
+  static int d[];
+  static int q[$];
+  static string s[$];
+  static int a[int];
+  static function int sum(int z); return d.sum() + 10 * q.size(); endfunction
+endclass
+class D;
+  static int d[];
+  static int q[$];
+  static string s[$];
+  static int a[int];
+  static function int sum(int z); return d.sum() + 10 * q.size(); endfunction
+endclass
+module top;
+  typedef int list_t[];
+  typedef C#() c0; typedef C#(30) c; typedef D t;
+  int d[] = '{903, 904, 905}; int q[$] = '{906, 907}; int a[int] = '{1: 908};
+  int k, ld[]; D h = new;
+  function automatic list_t three(int n); return '{n, n + 1, n + 2}; endfunction
+  task automatic bump(ref int a[]); a[0] = 50; a[2] += 100; endtask
+  function automatic int count(input int a[]); return a.size() * 1000 + a[1]; endfunction
+  initial begin
+    c0::d = {1, 2, 3}; c::d = {4, 5, 6, 7}; t::d = {8, 9, 10};
+    $display("T|concat %0d %0d %0d %0d %0d %0d", c0::d[1], c0::d.size(), c::d[1], c::d.size(), t::d[1], t::d.size());
+    c0::d[1] = 20; c::d[1] += 5; t::d[1]++;
+    $display("T|write %0d %0d %0d", C#()::d[1], C#(30)::d[1], D::d[1]);
+    bump(c0::d); bump(c::d); bump(t::d);
+    $display("T|ref %0d %0d %0d %0d", c0::d[0], c0::d[2], c::d[2], t::d[2]);
+    $display("T|input %0d %0d %0d", count(c0::d), count(c::d), count(t::d));
+    k = 0; foreach (c0::d[i]) k += c0::d[i] * (i + 1); foreach (t::d[i]) k += t::d[i];
+    $display("T|foreach %0d", k);
+    c0::d = new[4](c0::d); t::d = new[4](t::d);
+    $display("T|new %0d %0d %0d %0d %0d %0d", c0::d[1], c0::d[3], c0::d.size(), t::d[1], t::d[3], t::d.size());
+    ld = c::d; c::d.delete();
+    $display("T|copy %0d %0d %0d %0d %0d", ld[3], ld.size(), c::d.size(), c0::sum(0), t::sum(0));
+    c0::q = {1, 2, 3}; c::q = '{1, 2}; t::q = {4};
+    c0::q[c0::q.size()] = 9; C#(30)::q[C#(30)::q.size()] = 9; t::q[t::q.size()] = 9; D::q[D::q.size()] = 8;
+    $display("T|append %0d %0d %0d %0d %0d %0d", c0::q[3], c0::q.size(), c::q[2], c::q.size(), t::q[2], t::q.size());
+    c0::q = {c0::q, 5}; t::q = {7, t::q};
+    $display("T|self %0d %0d %0d %0d", c0::q[4], c0::q.size(), t::q[3], t::q.size());
+    c::s = '{"a", "b"}; c::s[1] = "a longer text"; t::s = {"c"}; t::s[0] = "another one";
+    $display("T|string %s %s %s", c::s[0], c::s[1], t::s[0]);
+    c0::d = '{1, 2}; c0::d = '{c0::d[1], 8'hd8 + 8'hf8}; t::d = '{1, 2}; t::d = '{t::d[1], 8'hd8 + 8'hf8};
+    d = {c0::d, t::d, D::d};
+    $display("T|items %0d %0d %0d %0d %0d %0d", c0::d[0], c0::d[1], t::d[0], t::d[1], d[5], d.size());
+    c0::a = '{1: 5, 4: 6, 9: 7}; t::a = '{2: 8, 3: 9};
+    $write("T|walk"); if (c0::a.first(k)) do $write(" %0d:%0d", k, c0::a[k]); while (c0::a.next(k));
+    if (t::a.last(k)) do $write(" %0d:%0d", k, t::a[k]); while (t::a.prev(k));
+    $display(" %0d", a.num());
+    d = '{903, 904}; c0::d = three(4); $write("T|result %0d %0d", c0::d[1], c0::d.size());
+    t::d = three(6); $write(" %0d %0d", t::d[2], D::d.size()); h.d = three(7); $display(" %0d %0d", D::d[2], D::d.size());
+    $display("T|module %0d %0d %0d %0d", d[1], d.size(), q[0], q.size());
+    $finish;
+  end
+endmodule
+"#,
+        &[
+            "concat 2 3 5 4 9 3",
+            "write 20 10 10",
+            "ref 50 103 106 110",
+            "input 3020 4010 3010",
+            "foreach 569",
+            "new 20 0 4 10 0 4",
+            "copy 7 4 0 173 170",
+            "append 9 4 9 3 8 3",
+            "self 5 5 8 4",
+            "string a a longer text another one",
+            "items 2 464 2 464 464 6",
+            "walk 1:5 4:6 9:7 3:9 2:8 1",
+            "result 5 3 8 3 9 3",
+            "module 904 2 906 2",
         ],
     );
 }

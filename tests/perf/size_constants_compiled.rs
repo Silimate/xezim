@@ -155,6 +155,25 @@ fn bits_through_a_selected_scope_compile() {
     assert!(!text.contains("reason=SystemCall_bits"), "{text}");
 }
 
+/// §11.3.1, §20.6.2, §23.6: an operand reached through a selected scope has
+/// the type of the variable it names. A real, shortreal, realtime or
+/// typedef-of-real variable, a real array element, a real member of an
+/// unpacked structure and a real parameter keep `$bits` of the operator in
+/// the interpreter, on either side and nested beside integral names; the
+/// integral ones compile. A local that hides the generate block, unpacked or
+/// packed, is sized by its own type; the block with the packed one goes
+/// back whole, as before.
+#[test]
+fn bits_through_a_selected_scope_keeps_real_operands() {
+    let text = run(DESIGN_SCOPE_REAL);
+    check_lines(&text, &["0: 5 64 64 64 64 64 64 64 64 64 12 12 6409 2109"]);
+    assert_eq!(
+        text.matches("reason=SystemCall_bits").count(),
+        FALLBACKS_SCOPE_REAL,
+        "{text}"
+    );
+}
+
 const DESIGN_CLOG2_SELF: &str = r#"
 module top;
   localparam logic [2:0] P = 5;
@@ -201,6 +220,68 @@ module top;
   initial begin
     x = 4'd3;
     #1 $display("0: %0d %0d %0d", d1, d2, d3);
+    $finish;
+  end
+endmodule
+"#;
+
+const FALLBACKS_SCOPE_REAL: usize = 10;
+
+const DESIGN_SCOPE_REAL: &str = r#"
+module leaf;
+  logic [11:0] v;
+  logic [4:0] w;
+  real r;
+  localparam real RP = 2.5;
+endmodule
+module top;
+  typedef real real_t;
+  typedef struct { real r; logic [6:0] b; } us_t;
+  typedef struct { real w; logic [8:0] r; } hs_t;
+  typedef struct { hs_t u; } hg_t;
+  typedef struct packed { logic [20:0] w; logic [8:0] r; } hps_t;
+  typedef struct packed { hps_t u; } hpg_t;
+  for (genvar g = 0; g < 2; g++) begin : gb
+    leaf u();
+    real r;
+    shortreal sr;
+    realtime rt;
+    real_t tr;
+    real ra [2];
+    us_t s;
+    localparam real RP = 1.5;
+  end
+  logic [3:0] x;
+  hg_t lg [2];
+  hpg_t [1:0] lp;
+  int k1, k2, k3, k4, k5, k6, k7, k8, k9, k10, k11, k12, m1, m2;
+  always_comb begin
+    k1 = $bits(gb[0].u.w ^ x);
+    k2 = $bits(gb[0].r + x);
+    k3 = $bits(gb[0].sr + x);
+    k4 = $bits(gb[0].rt * x);
+    k5 = $bits(gb[0].tr - x);
+    k6 = $bits(gb[0].ra[1] + x);
+    k7 = $bits(gb[0].s.r + x);
+    k8 = $bits(gb[1].u.RP * x);
+    k9 = $bits(x + gb[1].u.r);
+    k10 = $bits((gb[0].u.w ^ x) + gb[0].u.r);
+    k11 = $bits(gb[0].u.w + gb[1].u.v);
+    k12 = $bits((gb[0].u.w ^ x) - gb[1].u.v);
+  end
+  always_comb begin : hid
+    hg_t gb [2];
+    gb = lg;
+    m1 = $bits(gb[1].u.w + x) * 100 + $bits(gb[1].u.r + x);
+  end
+  always_comb begin : hidp
+    hpg_t [1:0] gb;
+    gb = lp;
+    m2 = $bits(gb[1].u.w + x) * 100 + $bits(gb[1].u.r + x);
+  end
+  initial begin
+    x = 4'd3;
+    #1 $display("0: %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d", k1, k2, k3, k4, k5, k6, k7, k8, k9, k10, k11, k12, m1, m2);
     $finish;
   end
 endmodule

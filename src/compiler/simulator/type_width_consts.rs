@@ -1833,7 +1833,8 @@ impl Simulator {
                 _ => a,
             };
             if let ExprKind::Specialization(d) = &written.kind
-                && let Some(base) = Self::flatten_member_path(&d.base).and_then(|p| p.last().cloned())
+                && let Some(base) =
+                    Self::flatten_member_path(&d.base).and_then(|p| p.last().cloned())
                 && let Some(text) = self.settled_spec_text(&base, &d.type_args_text)
             {
                 let mut folded = a.clone();
@@ -1920,10 +1921,11 @@ impl Simulator {
                 None => (class.param_order.get(at)?.clone(), arg.trim().to_string()),
             };
             let settled = if class.type_param_names.contains(&param) {
-                self.extract_spec_from_string(&value).and_then(|(base, sig)| {
-                    let sig = self.settled_spec_text(&base, &sig)?;
-                    Some(format!("{base}#({sig})"))
-                })
+                self.extract_spec_from_string(&value)
+                    .and_then(|(base, sig)| {
+                        let sig = self.settled_spec_text(&base, &sig)?;
+                        Some(format!("{base}#({sig})"))
+                    })
             } else {
                 self.settled_value_text(&class, &param, &value)
             };
@@ -1943,10 +1945,17 @@ impl Simulator {
         if !text.contains(['(', '{']) || self.fold_const_spec_frag(text, true).is_some() {
             return None;
         }
-        let parsed = self.spec_expr_parse_cache.borrow().get(text).cloned().flatten();
+        let parsed = self
+            .spec_expr_parse_cache
+            .borrow()
+            .get(text)
+            .cloned()
+            .flatten();
         let e = parsed.or_else(|| {
             let e = Self::parse_spec_arg_expr(text);
-            self.spec_expr_parse_cache.borrow_mut().insert(text.to_string(), e.clone());
+            self.spec_expr_parse_cache
+                .borrow_mut()
+                .insert(text.to_string(), e.clone());
             e
         })?;
         let value = self.constant_arg(class, param, &e)?;

@@ -3701,7 +3701,12 @@ fn class_type_param_statics_virtual_interfaces() {
 /// class hands it on. Verilator 5.046 gives these values.
 #[test]
 fn class_type_param_unread_ranges() {
-    let expected = ["T|1 a[K:0], 1 a[K:0], 1 a[K:0]", "T|1 a[K:0], 1 a[K:0], 1 a[K:0]", "T|8 8", "T|instance 1 1 1 1"];
+    let expected = [
+        "T|1 a[K:0], 1 a[K:0], 1 a[K:0]",
+        "T|1 a[K:0], 1 a[K:0], 1 a[K:0]",
+        "T|8 8",
+        "T|instance 1 1 1 1",
+    ];
     let src = include_str!("class_type_param_unread_ranges.sv");
     assert_eq!(t_lines(src), expected);
     assert_eq!(interpreted_t_lines(src), expected);

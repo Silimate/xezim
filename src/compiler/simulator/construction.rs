@@ -6098,7 +6098,9 @@ impl Simulator {
             || param_vif_entry.is_some()
             || explicit_args && computed_spec.as_ref().is_some_and(is_known);
         if is_named && instance.spec().is_none() {
-            let spec = computed_spec.as_ref().map(|(b, sig)| self.shared_spec(b, sig));
+            let spec = computed_spec
+                .as_ref()
+                .map(|(b, sig)| self.shared_spec(b, sig));
             instance.set_spec(spec);
         }
         let sig = (instance.spec().or(computed_spec.as_ref())).map(|(_, sig)| sig.clone());

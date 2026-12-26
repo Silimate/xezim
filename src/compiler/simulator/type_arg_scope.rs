@@ -583,7 +583,9 @@ impl Simulator {
         param: &str,
         value: Value,
     ) -> Value {
-        let ty = self.class_param_decl_type(&class.name, param).map(|dt| self.resolve_dt(&dt));
+        let ty = self
+            .class_param_decl_type(&class.name, param)
+            .map(|dt| self.resolve_dt(&dt));
         match ty {
             Some(DataType::IntegerAtom { .. }) => {}
             Some(dt) if Self::packed_dims_are_literal(&dt) => {}
@@ -1206,14 +1208,20 @@ impl Simulator {
         let is_unplaced = |(at, arg): (usize, &String)| {
             let (param, text) = match Self::named_spec_arg(arg) {
                 Some((param, text)) => (param, text.trim()),
-                None => (class.param_order.get(at).map_or("", String::as_str), arg.trim()),
+                None => (
+                    class.param_order.get(at).map_or("", String::as_str),
+                    arg.trim(),
+                ),
             };
             // In a class of a module instance, elaboration writes the value that it read
             // for a constant (`logic[32'sb0111:0]`): that one can be wrong too.
             if text.contains('\'') && class.type_param_names.iter().any(|t| t == param) {
                 return true;
             }
-            let handed_on = || self.writing_class().zip(self.resolve_type_param_binding(text));
+            let handed_on = || {
+                self.writing_class()
+                    .zip(self.resolve_type_param_binding(text))
+            };
             !self.unplaced_type_args.is_empty()
                 && (self.type_arg_is_unplaced(&class.name, param, text)
                     || handed_on().is_some_and(|(by, to)| self.type_arg_is_unplaced(by, text, &to)))

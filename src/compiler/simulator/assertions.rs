@@ -4446,24 +4446,30 @@ impl Simulator {
             return;
         }
         self.sva_preponed_slot = Some(self.time);
-        // §16.5.1: every cell a site samples keeps its entry from slot to
-        // slot and is refreshed in place, so a slot costs a comparison per
-        // distinct cell, not a hash insert and a copy per cell of each site
-        // (#1654). A cell no site samples any more keeps an entry that
-        // nothing reads.
-        let table = &self.signal_table;
-        for (&id, v) in self.sva_preponed.iter_mut() {
-            if let Some(cur) = table.get(id) {
-                if cur != v {
-                    v.clone_from(cur);
-                }
-            } else if is_packed_id(id) {
-                *v = self.packed.read(id);
-            }
-        }
         // Sites registered since the last slot add their cells; the cells of
         // a variable select move with its index and are taken again.
         let resync = self.sva_preponed_sites != self.sva_sites.len();
+        if self.sva_preponed_watched && !resync {
+            self.sva_take_written_cells();
+        } else {
+            // §16.5.1: every cell a site samples keeps its entry from slot to
+            // slot and is refreshed in place, so a slot costs a comparison per
+            // distinct cell, not a hash insert and a copy per cell of each
+            // site (#1654). A cell no site samples any more keeps an entry
+            // that nothing reads.
+            self.sva_preponed_watched = false;
+            self.sva_preponed_counts[0] += 1;
+            let table = &self.signal_table;
+            for (&id, v) in self.sva_preponed.iter_mut() {
+                if let Some(cur) = table.get(id) {
+                    if cur != v {
+                        v.clone_from(cur);
+                    }
+                } else if is_packed_id(id) {
+                    *v = self.packed.read(id);
+                }
+            }
+        }
         self.sva_preponed_sites = self.sva_sites.len();
         self.sva_preponed_names.clear();
         for i in 0..self.sva_sites.len() {
@@ -4492,6 +4498,71 @@ impl Simulator {
                 }
             }
         }
+        // Past time 0, whose samples are the default sampled values rather
+        // than the cells' values (§16.5.1), every cell now holds its sample.
+        if !self.sva_preponed_watched && self.time > 0 && self.waiter_index_on && !self.settling {
+            self.sva_watch_cells();
+        }
+    }
+
+    /// §16.5.1: take again the Preponed samples of the cells written since
+    /// the last slot, which the write notes queued (`EventWaiters::note_write`,
+    /// reached from every write path through `write_sig!`,
+    /// `after_signal_write` and the gate-lane and fused commits of a signal
+    /// made observable), and of the memory-arena cells. Every other cell
+    /// still holds the value it was sampled with.
+    fn sva_take_written_cells(&mut self) {
+        let mut written = std::mem::take(&mut self.event_waiters.sva_dirty);
+        self.sva_preponed_counts[1] += written.len() as u64;
+        for &id in &written {
+            let id = id as usize;
+            if let Some(f) = self.event_waiters.watch.get_mut(id) {
+                *f = (*f & !event_waiters::QUEUED_SVA) | event_waiters::WATCH_SVA;
+            }
+            if let (Some(v), Some(cur)) =
+                (self.sva_preponed.get_mut(&id), self.signal_table.get(id))
+                && cur != v
+            {
+                v.clone_from(cur);
+            }
+        }
+        written.clear();
+        self.event_waiters.sva_dirty = written;
+        self.sva_preponed_counts[1] += self.sva_preponed_arena.len() as u64;
+        for &id in &self.sva_preponed_arena {
+            if let Some(v) = self.sva_preponed.get_mut(&id) {
+                *v = self.packed.read(id);
+            }
+        }
+    }
+
+    /// Watch every signal-table cell of `sva_preponed`, each of which now
+    /// holds its value: a write to one queues it for the next slot. A cell
+    /// is made observable for the parked-waiter index (`hook_waiter_signal`)
+    /// so that the in-place, gate-lane and fused commit paths note its
+    /// writes too; the write-observer tables are rebuilt by the next settle.
+    #[inline(never)]
+    fn sva_watch_cells(&mut self) {
+        let nsig = self.signal_table.len();
+        if self.event_waiters.watch.len() < nsig {
+            self.event_waiters.watch.resize(nsig, 0);
+        }
+        self.event_waiters.sva_dirty.clear();
+        self.sva_preponed_arena.clear();
+        let ids: Vec<usize> = self.sva_preponed.keys().copied().collect();
+        for id in ids {
+            if id < nsig {
+                let f = &mut self.event_waiters.watch[id];
+                *f = (*f & !event_waiters::QUEUED_SVA) | event_waiters::WATCH_SVA;
+                if !self.waiter_signal_hooked(id) {
+                    self.hook_waiter_signal(id);
+                }
+            } else if is_packed_id(id) {
+                self.sva_preponed_arena.push(id);
+            }
+        }
+        self.event_waiters.sva_on = true;
+        self.sva_preponed_watched = true;
     }
 
     /// The value of cell `id`, in the signal table or the packed arena.
@@ -4552,6 +4623,17 @@ impl Simulator {
     pub(super) fn install_preponed(&mut self, ids: &[usize]) -> Vec<(usize, Value)> {
         let mut saved: Vec<(usize, Value)> = Vec::new();
         for &id in ids {
+            // A watched cell not written since the slot began holds its
+            // sample already.
+            if self.sva_preponed_watched
+                && self
+                    .event_waiters
+                    .watch
+                    .get(id)
+                    .is_some_and(|f| f & event_waiters::WATCH_SVA != 0)
+            {
+                continue;
+            }
             // Only cells of the signal table or the packed arena are sampled.
             if let Some(pre) = self.sva_preponed.get(&id) {
                 let pre = pre.clone();

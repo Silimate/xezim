@@ -211,6 +211,18 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   (a net of the top module), a select, or a guard that calls a function is
   still evaluated at every pass. After a checkpoint restore every guard is
   evaluated at every pass, as before.
+* The Preponed samples of the cells that concurrent assertions read are
+  taken again only for the cells written since the last time slot
+  (§16.5.1, #1654). Every sampled cell was compared with its value at every
+  time slot. Now each one is watched by the parked-waiter index, and a write
+  from any path queues it for the next slot: 28 sampled cells over 200 time
+  slots were compared at every slot and are now compared at 2, with 121
+  cells taken again at the others. A cell of the packed memory arena, which
+  no write note reaches, is taken at every slot; time 0, the slot after a
+  site is registered, the first slot after a checkpoint restore and a run
+  without the waiter index (`XEZIM_WAITER_INDEX=0`) compare every cell, as
+  before. `XEZIM_PROFILE_TIMING=1` prints the counts: `[PROF] sva_preponed
+  cells=… full=… taken=…`.
 * A continuous assignment that reads a constant bit or part of an input
   port connected to a concatenation (`i_clk` of a port wired to
   `i_clkph[j]`, with `i_clkph` connected to `{p15, ..., p0}`) reads only the

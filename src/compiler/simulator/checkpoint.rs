@@ -1267,6 +1267,9 @@ impl Simulator {
         self.comb_writer_index = None;
         // §16.5: the clock cells of the restored sites are indexed again.
         self.sva_scan = SvaScan::default();
+        // §16.5.1: the restored samples are compared with every cell at the
+        // next slot (the watch flags are not saved).
+        self.sva_preponed_watched = false;
         // Caches keyed by an address in the run that wrote the checkpoint.
         self.recv_call_memo.clear();
         // §23.10: the scopes that have parameters come from the restored table.

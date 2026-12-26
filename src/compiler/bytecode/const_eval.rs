@@ -406,13 +406,11 @@ impl<'a> BytecodeCompiler<'a> {
                 {
                     return None;
                 }
-                // §20.6.2: an associative array or a collection
-                // of collections (or a property a method names
-                // like one) is sized by its current contents at
-                // run time.
-                if self.assoc_arrays.is_some_and(|a| a.contains_key(nm))
-                    || self.coll_shapes.is_some_and(|c| c.contains_key(nm))
-                {
+                // §20.6.2: a string, a dynamic array, a queue, an
+                // associative array or a collection of collections (or a
+                // property a method names like one) is sized by its
+                // current contents at run time.
+                if self.sized_at_run_time(nm) {
                     return None;
                 }
                 self.cast_widths

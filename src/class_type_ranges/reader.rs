@@ -248,6 +248,13 @@ impl<'a> Reader<'a> {
                 "$__xz_named_cast" => is_range || matches!(by, For::Constant | For::Label),
                 "$bits" => {
                     let operand = call.args.first().map(type_operand);
+                    // Elaboration looks in fewer places for the `v` of `(v)` or `type(v)`.
+                    let inner = operand.and_then(last_name);
+                    let inner = inner.filter(|_| call.args.iter().all(|e| name_of(e).is_none()));
+                    if let Some(name) = inner {
+                        let sizes = [As::Variable, As::Number];
+                        uses.extend(sizes.map(|what| Name::Part(name).used(what)));
+                    }
                     // §23.9: a class has the type of a module by its bare name.
                     let name = operand.and_then(|e| match &e.kind {
                         ExprKind::TypeLiteral(dt) => match &**dt {
@@ -259,6 +266,7 @@ impl<'a> Reader<'a> {
                     let is_other = matches!(by, For::Class | For::Argument)
                         && matches!(name, Some(Name::Plain(name)) if self.has_several_widths(name));
                     !matches!(by, For::Function(_))
+                        && !(inner.is_some() && matches!(by, For::Instance))
                         && !is_other
                         && operand.is_some_and(|e| {
                             let is_name = !matches!(&e.kind, ExprKind::TypeLiteral(dt)
@@ -290,17 +298,21 @@ impl<'a> Reader<'a> {
     /// Whether elaboration knows the `$bits` of `e`. It gives that of an element for an
     /// array type (`name[]`) of an instance.
     fn reads_size(&self, e: &Expression, is_constant: bool, uses: &mut Uses) -> bool {
+        let of_size = |name: Name<'_>| {
+            let sizes = [As::Array, As::Variable, As::Number];
+            sizes.map(|what| name.used(what))
+        };
         match &e.kind {
             ExprKind::TypeLiteral(dt) => {
                 if let DataType::TypeReference { name, .. } = &**dt {
-                    uses.insert(Name::of_type(name).used(As::Array));
+                    uses.extend(of_size(Name::of_type(name)));
                 }
                 true
             }
             ExprKind::MemberAccess(m) if matches!(m.expr.kind, ExprKind::Specialization(_)) => true,
             _ if depth(e) > 0 => false,
             _ => name_of(e).is_some_and(|name| {
-                uses.insert(name.used(As::Array));
+                uses.extend(of_size(name));
                 if !is_constant {
                     uses.insert(name.used(As::Size));
                 }

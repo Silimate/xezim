@@ -220,6 +220,10 @@ pub(super) enum As {
     Array,
     /// The size in the range of a type, which isn't there for a constant.
     Size,
+    /// The size of a variable that elaboration doesn't have there.
+    Variable,
+    /// The same for a constant or a label.
+    Number,
     /// Its value in a class with the arguments that the name has.
     Member,
     /// Its type for a type parameter of a class.
@@ -288,6 +292,9 @@ struct Scope<'a> {
     class: Option<&'a str>,
     around: &'a str,
     in_block: bool,
+    /// Whether it is read before the variables of packages are imported: a parameter in
+    /// the header of a module, or a `defparam`.
+    is_early: bool,
 }
 
 /// One declaration of a name.
@@ -402,6 +409,7 @@ pub(super) fn record(
             class: None,
             around: UNIT,
             in_block: false,
+            is_early: false,
         };
         found.add(&*f.name.name.name, scope, What::Function(f));
     }
@@ -434,6 +442,7 @@ impl<'a> Declarations<'a> {
                     class: Some(name),
                     around,
                     in_block,
+                    is_early: false,
                 },
                 outer: outer.get(name).copied(),
             };
@@ -451,6 +460,7 @@ impl<'a> Declarations<'a> {
             class: None,
             around,
             in_block: false,
+            is_early: false,
         };
         let (name, params, ports, (items, span)) = match def {
             SourceDefinition::Module(m) => (&m.name.name, &m.params, &m.ports, (&m.items, m.span)),
@@ -481,7 +491,11 @@ impl<'a> Declarations<'a> {
             _ => return,
         };
         let scope = scope(name);
-        params.iter().for_each(|p| self.parameter(p, scope));
+        let in_header = Scope {
+            is_early: true,
+            ..scope
+        };
+        params.iter().for_each(|p| self.parameter(p, in_header));
         if let PortList::Ansi(ports) = ports {
             for port in ports {
                 if let Some(dt) = &port.data_type {
@@ -884,6 +898,7 @@ impl<'a> Declarations<'a> {
                         class: None,
                         around,
                         in_block: false,
+                        is_early: false,
                     };
                     self.overrides(module, bound.params.as_deref().unwrap_or_default(), scope);
                 }
@@ -937,6 +952,10 @@ impl<'a> Declarations<'a> {
         let Some(name) = super::reader::name_of(param).map(|name| name.itself()) else {
             return;
         };
+        let scope = Scope {
+            is_early: true,
+            ..scope
+        };
         for (of, def) in self.definitions {
             if !matches!(
                 def,
@@ -966,6 +985,10 @@ impl<'a> Declarations<'a> {
                 let Some(is_read) = self.reads((&name, d), what, reader, &mut uses) else {
                     continue;
                 };
+                uses.retain(|used| {
+                    !matches!(used.what, As::Variable | As::Number)
+                        || !self.has_size(used, d, reader)
+                });
                 let is_sure = self.is_sure(d);
                 let node = graph.add((name.clone(), what), is_sure.then_some(d.of), is_read);
                 if !is_sure {
@@ -1086,6 +1109,65 @@ impl<'a> Declarations<'a> {
             && classes + others - usize::from(is_unit) <= 1
     }
 
+    /// §20.6.2, §26.3: whether elaboration has the size of `used` for what `d` declares, if
+    /// that is a variable or, for an `As::Number`, a constant. A module that another one
+    /// instantiates has only its own then, and a package its variables only for its
+    /// typedefs.
+    fn has_size(&self, used: &Use, d: &Declaration<'a>, reader: &Reader<'_>) -> bool {
+        let (in_class, around) = (d.scope.class.is_some(), d.scope.around);
+        let is_scoped = used.scope.as_deref().is_some_and(|scope| !scope.is_empty());
+        let of_number = used.what == As::Number;
+        let of_kind = || {
+            let of_name = self.declared.get(used.name.as_str()).into_iter().flatten();
+            of_name.filter(|d| match d.what {
+                What::Constant(..) => of_number,
+                What::Variable(..) => !of_number,
+                _ => false,
+            })
+        };
+        let is_in = |scope: &str| of_kind().any(|d| d.of == scope);
+        let of_class = || {
+            let of = self.scopes_of(d.scope).into_iter().find(|of| is_in(of));
+            of.is_some_and(|of| self.classes.contains_key(of))
+        };
+        let elab = reader.elab;
+        let of_top = elab.def_pkg_imports.get(&elab.name);
+        let in_top = |d: &Declaration<'_>| {
+            let mut imports = of_top.into_iter().flatten();
+            d.of == UNIT
+                || imports.any(|(package, item)| {
+                    package == d.of && item.as_ref().is_none_or(|item| *item == used.name)
+                })
+        };
+        // §6.19: it loses the size of a label only with the scope before it.
+        if !is_scoped && of_kind().next().is_none() {
+            return true;
+        }
+        // The uses of `(v)` and `type(v)` have no scope: no imported `v` is found for them.
+        let is_early = d.scope.is_early || used.scope.is_none();
+        let is_instantiated = reader.is_instantiated(around);
+        match d.what {
+            What::Given(_) if in_class => false,
+            What::Argument(_) => true,
+            // A run evaluates what else a class has.
+            _ if in_class && !matches!(d.what, What::Typedef(_) | What::Variable(..)) => true,
+            _ if is_scoped => false,
+            _ if in_class && of_class() => false,
+            What::Typedef(_) if !in_class && is_in(around) => true,
+            _ if elab.packages.contains(around) => of_number,
+            _ if is_in(around) => true,
+            What::Override(_) if !is_early => true,
+            // It finds a constant that the top module imports there.
+            _ if is_instantiated => of_number && !d.scope.is_early && of_kind().all(in_top),
+            _ if is_in(UNIT) => true,
+            What::Constant(..) | What::Label(_) | What::Override(_) => {
+                !in_class && (of_number || !is_early)
+            }
+            What::Typedef(_) => !in_class && !is_early && around != UNIT,
+            _ => false,
+        }
+    }
+
     /// §8.13, §23.4, §23.9: the scopes in which a name in `scope` is, inner ones first.
     fn scopes_of(&self, scope: Scope<'a>) -> Vec<&'a str> {
         let mut scopes = Vec::new();
@@ -1139,6 +1221,12 @@ impl<'a> Declarations<'a> {
         }
         if what == As::Size {
             return Some(!matches!(d.what, What::Constant(..)));
+        }
+        if what == As::Variable {
+            return Some(!matches!(d.what, What::Variable(..)));
+        }
+        if what == As::Number {
+            return Some(!matches!(d.what, What::Constant(..) | What::Label(_)));
         }
         if what == As::Argument {
             return match d.what {
@@ -1282,7 +1370,11 @@ impl<'a> Declarations<'a> {
                         uses.insert(Name::of_type(name).used(As::Argument));
                         reader.reads_type(dt, (For::Class, None), uses) && dimensions.is_empty()
                     }
-                    _ => reader.reads_type(dt, (For::ArgumentRange, None), uses),
+                    // Only an object that a class builds has the sizes in it.
+                    _ => {
+                        reader.reads_type(dt, (For::ArgumentRange, None), uses)
+                            && (in_class || !has_query(dt))
+                    }
                 },
                 _ => {
                     uses.extend(super::reader::name_of(e).map(|name| name.used(As::Argument)));
@@ -1346,6 +1438,17 @@ impl<'a> Declarations<'a> {
         }
         is_read
     }
+}
+
+/// Whether a range in the type `dt` has a size of a type or a variable.
+fn has_query(dt: &DataType) -> bool {
+    let mut is_found = false;
+    each_range(dt, &mut |left, right| {
+        for e in [left, right] {
+            for_each_sub_expr(e, &mut |e| is_found |= super::is_query(e));
+        }
+    });
+    is_found
 }
 
 /// The parameters that `p` declares.

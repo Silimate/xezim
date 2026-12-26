@@ -10,6 +10,23 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* A bit-select or part-select of a struct member declared with a range other
+  than `[N-1:0]` reads the bits its labels name when the member is reached
+  through an element select (`a.R[1].d[2]` and `a.R[k].u[2:4]` on
+  `logic [9:2] d` and `logic [0:7] u`) (§7.2.1, §7.4.1). Compiled code
+  counted the labels from bit 0, so `d[2]` read bit 2, `d[9]` read x and a
+  `[0:7]` member read reversed. The bounds are read with the parameters of
+  the scope the type is written in: an instance's, a package's, or a local
+  typedef's (§23.10, §26.3). An index into a member with two packed
+  dimensions selects the element at its label, and a label outside the range
+  reads x (§11.5.1). A select whose range the declared types do not give
+  keeps the interpreter.
+* A formal or local of a subroutine names that variable in compiled code
+  even where a design signal spelt the same way is visible: a module
+  variable, net or port, a package or compilation-unit variable, or the
+  signals of an instance or generate block spelt as its members (§6.21,
+  §13.4). A read could load the design signal and a store could overwrite
+  it.
 * An array element can be written with an index that is itself a part-select
   (`mem[addr[5:0]] = data`, `h.a[k[0 +: 4]] = v`) while a class object or a
   static class variable exists. The run ended with a stack overflow (§7.4.5,

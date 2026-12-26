@@ -21,7 +21,10 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   or compilation unit that declares the class, or the function's package; a
   struct's member types and an enum's base where the struct or enum is
   declared. A name still left over, declared with different states in
-  different scopes, keeps the old start value (Silimate/xezim#675).
+  different scopes, keeps the old start value, and so does `C::t` where
+  something besides class `C` declares a type `C`: a type parameter, a
+  typedef, or a package's type that an import can bring in
+  (Silimate/xezim#675).
 * An array element can be written with an index that is itself a part-select
   (`mem[addr[5:0]] = data`, `h.a[k[0 +: 4]] = v`) while a class object or a
   static class variable exists. The run ended with a stack overflow (§7.4.5,

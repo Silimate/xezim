@@ -3995,11 +3995,9 @@ pub struct Simulator {
     /// `design_two_state` by bare type name, with the `type_tables_gen` of
     /// each answer.
     two_state_name_memo: std::cell::RefCell<HashMap<String, (u64, Option<bool>)>>,
-    /// `return_var_two_state` of each free function, by its name (which
-    /// carries its instance path), with its declaration span, its package
-    /// and the `type_tables_gen` of the answer: each call asks it.
-    #[serde(skip)]
-    free_ret_memo: std::cell::RefCell<HashMap<String, Vec<method_types::FreeRetAnswer>>>,
+    /// `class_scope_shared` by class name, with the `type_tables_gen` of
+    /// each answer.
+    class_scope_memo: std::cell::RefCell<HashMap<String, (u64, bool)>>,
     /// Declaration-scope typedefs before a procedural typedef shadows a name.
     /// The tables share storage until a write (§6.18, §23.9).
     declaration_typedefs: Option<(

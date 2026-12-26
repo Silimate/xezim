@@ -670,7 +670,7 @@ impl Simulator {
                 Value::new(ret_w)
             }
         } else if self
-            .free_function_two_state(&ret_name, fd.span, &fd.return_type, pkg_scope.as_deref())
+            .return_var_two_state(&fd.return_type, None, pkg_scope.as_deref())
             .unwrap_or_else(|| super::elaborate::is_type_two_state(&fd.return_type))
         {
             // §6.18: a typedef'd 2-state type (`function int_t f()`) starts

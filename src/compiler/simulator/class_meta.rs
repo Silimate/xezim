@@ -15,6 +15,9 @@ const META_FLAG_INTERFACE: u8 = 1 << 0;
 const META_FLAG_FINAL: u8 = 1 << 1;
 const META_FLAG_HAS_PARAMS: u8 = 1 << 2;
 const META_FLAG_IS_DEP: u8 = 1 << 3;
+/// The class or a class it extends has a parameter list. Constants in a
+/// class body, which `META_FLAG_HAS_PARAMS` counts, do not.
+const META_FLAG_CHAIN_PARAMS: u8 = 1 << 4;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ClassMeta {
@@ -258,6 +261,12 @@ impl Simulator {
         if is_dep {
             flags |= META_FLAG_IS_DEP;
         }
+        if !cd.param_order.is_empty()
+            || !cd.type_param_names.is_empty()
+            || parent_id.is_some_and(|p| self.class_meta_chain_params(p))
+        {
+            flags |= META_FLAG_CHAIN_PARAMS;
+        }
 
         let mut tbl = self.class_meta.borrow_mut();
         if let Some(&id) = tbl.canon_to_id.get(canon) {
@@ -293,6 +302,12 @@ impl Simulator {
         let tbl = self.class_meta.borrow();
         let m = tbl.meta(id);
         (m.has_params(), m.is_dep())
+    }
+
+    /// `class_chain_is_parameterized` for a class by its id.
+    #[inline]
+    pub(super) fn class_meta_chain_params(&self, id: u32) -> bool {
+        self.class_meta.borrow().meta(id).flags & META_FLAG_CHAIN_PARAMS != 0
     }
 
     #[inline]

@@ -5738,8 +5738,25 @@ impl Simulator {
     /// shared cell has the value of the default specialization. None for
     /// any other static.
     fn object_class_constant(&self, start_class: &str, prop: &str) -> Option<Value> {
+        // The usual read, in a method of the class whose specialization is
+        // active: its shared cell has the value. A class entry made for one
+        // binding (`G<C>` of `class G #(type T) extends T`) has a base that
+        // `G` itself lacks, so the chain below decides for it.
+        if let Some((b, _)) = &self.current_spec
+            && b == start_class
+            && b.as_bytes().last() != Some(&b'>')
+        {
+            return None;
+        }
         let this = self.this_stack.last().copied().flatten()?;
         let inst = self.heap.get(this)?.as_ref()?;
+        // Every read in a class without parameters ends here.
+        if self
+            .instance_meta_id(inst)
+            .is_some_and(|id| !self.class_meta_chain_params(id))
+        {
+            return None;
+        }
         let v = inst.get_unslotted_prop(prop)?;
         let is_const = |cd: &super::elaborate::ElaboratedClass| {
             cd.param_defaults.iter().any(|(n, _)| n == prop)

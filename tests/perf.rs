@@ -124,6 +124,8 @@ mod release_idle_state;
 mod release_without_overrides;
 #[path = "perf/instance_packed_member_reads.rs"]
 mod instance_packed_member_reads;
+#[path = "perf/interpreted_statement_probes.rs"]
+mod interpreted_statement_probes;
 #[path = "perf/array_elem_dyn_bit_store.rs"]
 mod array_elem_dyn_bit_store;
 #[path = "perf/sva_packed_member_clocks.rs"]

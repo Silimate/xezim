@@ -128,6 +128,79 @@ fn bits_operands_sized_at_run_time_stay_interpreted() {
     assert_eq!(sites, 4, "{text}");
 }
 
+/// §11.6.1, §20.8.1: an operator expression under `$clog2` is evaluated
+/// at its own width and read as unsigned: `(P + P) / 1` with a 3-bit `P` of
+/// 5 is 10 (32 bits, from the literal), `P + P` is 2, `~P` is 2, a 4-bit 15
+/// plus `5'd1` carries into 16, `8'hff + 9'h01` is 256, `64'd1 << 33` keeps
+/// bit 33 and `N + 0` of an `int` -3 is read as 2**32 - 3; as an operand, a
+/// replication count and the width of an indexed part-select.
+#[test]
+fn clog2_of_operator_expressions_is_self_determined() {
+    let text = run(DESIGN_CLOG2_SELF);
+    check_lines(&text, &["0: 4 1 1 4 8 33 32 00001111 00001100"]);
+    assert!(!text.contains("[FALLBACK]"), "{text}");
+}
+
+/// §20.6.2, §23.6: `$bits` of a variable named through a selected scope
+/// (`gb[1].u.v`), alone, in an operator expression and in a sum.
+#[test]
+fn bits_through_a_selected_scope_compile() {
+    let text = run(DESIGN_SCOPE_MEMBER);
+    check_lines(&text, &["0: 12 5 -8"]);
+    assert!(!text.contains("reason=SystemCall_bits"), "{text}");
+}
+
+const DESIGN_CLOG2_SELF: &str = r#"
+module top;
+  localparam logic [2:0] P = 5;
+  localparam logic [3:0] A = 15;
+  localparam int N = -3;
+  logic [15:0] q;
+  logic [7:0] r1, r2;
+  int o1, o2, o3, o4, o5, o6, o7;
+  always_comb begin
+    o1 = $clog2((P + P) / 1);
+    o2 = $clog2(P + P);
+    o3 = $clog2(~P);
+    o4 = $clog2(A + 5'd1);
+    o5 = $clog2(8'hff + 9'h01);
+    o6 = $clog2(64'd1 << 33);
+    o7 = $clog2(N + 0);
+    r1 = 8'({$clog2((P + P) / 1){1'b1}});
+    r2 = 8'(q[0 +: $clog2((P + P) / 1)]);
+  end
+  initial begin
+    q = 16'hfedc;
+    #1 $display("0: %0d %0d %0d %0d %0d %0d %0d %b %b", o1, o2, o3, o4, o5, o6, o7, r1, r2);
+    $finish;
+  end
+endmodule
+"#;
+
+const DESIGN_SCOPE_MEMBER: &str = r#"
+module leaf;
+  logic [11:0] v;
+  logic [4:0] w;
+endmodule
+module top;
+  for (genvar g = 0; g < 2; g++) begin : gb
+    leaf u();
+  end
+  logic [3:0] x;
+  int d1, d2, d3;
+  always_comb begin
+    d1 = $bits(gb[1].u.v);
+    d2 = $bits(gb[0].u.w ^ x);
+    d3 = $bits(gb[1].u.v) - 20;
+  end
+  initial begin
+    x = 4'd3;
+    #1 $display("0: %0d %0d %0d", d1, d2, d3);
+    $finish;
+  end
+endmodule
+"#;
+
 const DESIGN_BITS: &str = r#"
 typedef enum logic { WR_L2 = 1'b0, WR_L3 = 1'b1 } wc_t;
 module sub #(parameter int W = 8) (input logic [1:0] i, output logic [7:0] o, output logic [15:0] e);

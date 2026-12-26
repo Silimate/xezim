@@ -52,6 +52,56 @@ fn bits_of_dynamically_sized_variables_follow_their_size() {
     );
 }
 
+/// §6.16, §20.6.2: `$bits` of an element of an array of strings follows
+/// the element, and `$bits` of a character of a string is 8, in an
+/// `always_comb` and in a continuous assignment, of the top module and of a
+/// sub-instance; `$bits` of the sub-instance's string follows the string.
+#[test]
+fn bits_of_string_elements_and_characters() {
+    let text = run(DESIGN_STRINGS);
+    let got: Vec<&str> = text
+        .lines()
+        .filter(|l| {
+            l.split_once(": ")
+                .is_some_and(|(n, _)| n.parse::<u32>().is_ok())
+        })
+        .collect();
+    assert_eq!(
+        got,
+        ["0: 48 8 8 48 | 8 8 40", "1: 16 8 8 16 | 8 8 24"],
+        "{text}"
+    );
+}
+
+const DESIGN_STRINGS: &str = r#"
+module sub;
+  string s;
+  logic [1:0] i;
+  int b1, b2, b3;
+  always_comb b1 = $bits(s[i]);
+  assign b2 = $bits(s[i]);
+  always_comb b3 = $bits(s);
+  initial begin s = "hello"; i = 2'd1; end
+endmodule
+module top;
+  string sa [4];
+  string ts;
+  logic [1:0] idx;
+  int c1, c2, c3, c4;
+  sub u();
+  always_comb c1 = $bits(sa[idx]);
+  always_comb c2 = $bits(ts[idx]);
+  assign c3 = $bits(ts[idx]);
+  assign c4 = $bits(sa[idx]);
+  initial begin
+    sa[0] = "ab"; sa[1] = "abcdef"; ts = "xyz"; idx = 2'd1;
+    #1 $display("0: %0d %0d %0d %0d | %0d %0d %0d", c1, c2, c3, c4, u.b1, u.b2, u.b3);
+    idx = 2'd0; u.s = "hey"; sa[1] = "a";
+    #1 $display("1: %0d %0d %0d %0d | %0d %0d %0d", c1, c2, c3, c4, u.b1, u.b2, u.b3);
+  end
+endmodule
+"#;
+
 const DESIGN: &str = r#"
 module top;
   int dyn [];

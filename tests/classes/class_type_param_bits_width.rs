@@ -3576,6 +3576,156 @@ fn class_type_param_bits_module_args() {
     assert_eq!(compiled_t_lines(src), expected);
 }
 
+/// §8.25, §20.6.2: `$bits(T)` in an object that class code builds with an expression as
+/// another argument is that of its `T`: in a property, a constructor, a local, a static
+/// method, a base class, a type handed on and a nested specialization, in a class of a
+/// package and of a module. Verilator 5.046 gives these values.
+#[test]
+fn class_type_param_bits_class_args() {
+    let expected = [
+        "T|user 4: 5,4,zzzz 5,5,pd 5,6,q+5 5,1,pp 5,13,abcp",
+        "T|user 9: 10,5,zzzzzzzzz 10,10,rd 10,11,q+10 10,2,rr 10,13,abcr",
+        "T|static: 6,6,pabc 11,11,rabc",
+        "T|outer 3: 5,4,zzzz 5,5,owd 5,1,owow 5,13,abcow",
+        "T|outer 3: base 9,7,ooe handed 7,5,hi 7,4,q+2",
+        "T|outer 5: 7,6,zzzzzz 7,7,kwd 7,2,kwkw 7,13,abckw",
+        "T|outer 5: base 13,11,kke handed 9,7,hi 9,6,q+2",
+        "T|module 4: 5,4,zzzz 5,5,md 5,6,q+5 5,13,mm",
+        "T|module 12: 13,4,zzzzzzzzzzzz 13,13,nd 13,14,q+13 13,13,nn",
+    ];
+    let src = include_str!("class_type_param_bits_class_args.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}
+
+/// §8.25, §23.9: a call and a concatenation inside a type argument have their value where
+/// they are written, also when another class with an own `W` hands the type on. Verilator
+/// 5.046 gives these values.
+#[test]
+fn class_type_param_bits_nested_args() {
+    let expected = [
+        "T|class 3: 4q 4q 4q | 7q 7q 7q | 3pz 3pz 3pz | 5pp 5pp 5pp | 4q 4q 4q",
+        "T|class 5: 6q 6q 6q | 5q 5q 5q | 5rz 5rz 5rz | 7rr 7rr 7rr | 6q 6q 6q",
+        "T|module 4: 5q 5q 5q | 4q 4q 4q | 5q",
+        "T|module 9: 10q 10q 10q | 5q 5q 5q | 10q",
+    ];
+    let src = include_str!("class_type_param_bits_nested_args.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}
+
+/// §8.9, §8.25: objects with equal arguments share their statics, whatever spells the
+/// arguments and the defaults left out, and those with other arguments don't. Verilator
+/// 5.046 gives these values.
+#[test]
+fn class_type_param_statics() {
+    let expected = [
+        "T|text 4: 2 3 2 2 2 local 3 static 2 2",
+        "T|text 9: 1 2 1 1 1 local 2 static 1 1",
+        "T|text 4: 2 4 2 2 2 local 4 static 2 2",
+        "T|int 4: 2 3 2 2 2 local 3 static 2 2",
+        "T|int 9: 1 2 1 1 1 local 2 static 1 1",
+        "T|int 4: 2 4 2 2 2 local 4 static 2 2",
+        "T|joined 4: 2 3 2 local 3 static 2 2",
+        "T|wide 4: 2 3 2 local 3 static 2 2",
+        "T|joined 9: 1 2 1 local 2 static 1 1",
+        "T|wide 9: 1 2 1 local 2 static 1 1",
+        "T|joined 4: 2 4 2 local 4 static 2 2",
+        "T|wide 4: 2 4 2 local 4 static 2 2",
+        "T|module text: 3 3 3 1 static 3",
+        "T|module int: 3 3 3 1 static 3",
+    ];
+    let src = include_str!("class_type_param_statics.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}
+
+/// §6.20.2, §10.8, §11.6.1: an argument with a call is evaluated in the type of its
+/// parameter, in class code as in a module. Verilator 5.046 evaluates it at its own size
+/// (`n4(4) + 4'd12` is 0), so the rows with an `int` and a `longint` differ there.
+#[test]
+fn class_type_param_arg_context() {
+    let expected = [
+        "T|4: local 7,16,2 7,16,2 7,0,2 7,15,4",
+        "T|4: 7,16,2 7,16,2 7,0,2 7,15,4",
+        "T|13: local 7,25,2 7,52,2 7,1,2 7,8191,13",
+        "T|13: 7,25,2 7,52,2 7,1,2 7,8191,13",
+        "T|module: 7,18,1 7,2,1 pattern 5.6",
+    ];
+    let src = include_str!("class_type_param_arg_context.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}
+
+/// §8.9, §8.12, §8.13, §8.25, §18.4, §25.9: an object keeps the statics of its
+/// specialization when it is copied, handed to a base class, randomized, built by a derived
+/// class or has a virtual interface. Verilator 5.046 gives these values.
+#[test]
+fn class_type_param_statics_objects() {
+    let expected = [
+        "T|new 7 7 3 2 3 | 2 2 1 2 2 | 7 7 3 1 3",
+        "T|4: copy 18 18 base 18 18 4 random 18 18 derived 18 4",
+        "T|7: copy 13 13 base 13 13 2 random 13 13 derived 13 2",
+        "T|queue 18 18",
+        "T|queue 2 2",
+        "T|queue 18 18",
+        "T|queue 18 18",
+        "T|static 18 13 18",
+    ];
+    let src = include_str!("class_type_param_statics_objects.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}
+
+/// §8.25, §25.9: a type `virtual bus_if #(B)` with a type parameter of the class that writes
+/// it makes a specialization for each `B`. Verilator 5.046 gives these values.
+#[test]
+fn class_type_param_statics_virtual_interfaces() {
+    let expected = [
+        "T|2 2 2 4 4 2 4 | 1 1 1 2 2 1 4 | 1 1 1 2 2 1 4",
+        "T|3 1 1 1 | 4 2 2 2 | 2 1 1 1 | 2 1 1 1",
+        "T|scoped 4 2 1",
+    ];
+    let src = include_str!("class_type_param_statics_virtual_interfaces.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}
+
+/// §8.25, §11.5.1: a type whose range names a part-select of a constant keeps its bits when a
+/// class hands it on. Verilator 5.046 gives these values.
+#[test]
+fn class_type_param_unread_ranges() {
+    let expected = ["T|1 a[K:0], 1 a[K:0], 1 a[K:0]", "T|1 a[K:0], 1 a[K:0], 1 a[K:0]", "T|8 8", "T|instance 1 1 1 1"];
+    let src = include_str!("class_type_param_unread_ranges.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}
+
+/// §8.25, §10.8: arguments that give a parameter one value name one specialization. Verilator
+/// 5.046 compares the arguments before the assignment and counts some of them apart.
+#[test]
+fn class_type_param_converted_args() {
+    let expected = [
+        "T|b 9/5 9/5 9/5 9/5 9/5",
+        "T|s 45/4 45/4 45/4 45/4",
+        "T|q ffffffffffffffff/ffffffffffffffff/ffffffffff/3 ffffffffffffffff/ffffffffffffffff/ffffffffff/3 ffffffffffffffff/ffffffffffffffff/ffffffffff/3",
+        "T|l 100000004/-4/2 100000004/-4/2 ffffffff00000000/-4/2 ffffffff00000000/-4/2",
+        "T|made 5 5 5 5",
+        "T|module 9/11 9/11 9/11 9/11 9/11 9/11",
+    ];
+    let src = include_str!("class_type_param_converted_args.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}
+
 /// §8.25, §23.9, §27.6: a constant of a generate block that elaboration has with another
 /// value sizes no argument, also where it hides one that elaboration has right.
 #[test]

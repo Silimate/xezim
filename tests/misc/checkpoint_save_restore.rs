@@ -589,3 +589,30 @@ endmodule
     assert_eq!(restored, expected[2..], "{err}");
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// §8.9, §8.25: objects of a restored run, and those that it builds, count in the static of
+/// their specialization, as in the uninterrupted run.
+#[test]
+fn a_restored_object_shares_its_statics() {
+    let d = dir("shared_statics");
+    let f = d.join("tb.sv");
+    std::fs::write(&f, include_str!("checkpoint_class_statics.sv")).unwrap();
+    let modes: [&[(&str, &str)]; 3] =
+        [&[], &[("XEZIM_METHOD_TIER", "0")], &[("XEZIM_COMPILE_METHODS", "0")]];
+    for mode in modes {
+        let (first, second) = (d.join("first.ckpt"), d.join("second.ckpt"));
+        let save_at = |t: &str, file: &Path| format!("{t},{}", file.display());
+        let saves = [save_at("5ns", &first), save_at("15ns", &second)];
+        let args = ["-s", "tb", "--save-at", &saves[0], "--save-at", &saves[1]];
+        let (whole, err) = run(&f, &args, mode);
+        assert_eq!(whole.len(), 12, "{err}");
+        assert_eq!(whole[8], "R 30 4: 9/5/5/m 9/5/5/m 7/5/5 7/5/5 | 5/5/4/zz 3/5/vi vi");
+        assert_eq!(whole[11], "R 30 module 9/5/5/m 9/5/5/m 7/5/5");
+        for (file, lines) in [(&first, 12), (&second, 8)] {
+            let args = ["-s", "tb", "--restore", file.to_str().unwrap()];
+            let (rest, err) = run(&f, &args, mode);
+            assert_eq!(rest, whole[12 - lines..], "{err}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}

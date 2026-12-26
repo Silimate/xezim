@@ -358,3 +358,109 @@ endmodule
         ],
     );
 }
+
+#[test]
+fn signed_members_beside_unsigned_operands_make_the_expression_unsigned() {
+    // §11.8.1: a signed member read through an element select (`a.R[k].sd`)
+    // beside an unsigned member, a whole member array (`m`), a union member
+    // (`u`) or an unsigned signal makes the expression unsigned, so the
+    // signed member is not sign-extended; beside a signed signal it is. An
+    // element of a member array of a signed named type (`ts[1]`) or of an
+    // enum type (`en[1]`) is signed, the whole array (`ts`) and a bit of a
+    // member are not (§7.4.1). Each row goes to a 6-bit target in
+    // `always_comb` (n) and a 41-bit one in `always_ff` (w); x holds rows in
+    // a continuous assignment and an `always` block.
+    let rows = [
+        "a.R[k].sd + a.R[k].d",
+        "a.R[1].sd | a.R[1].m",
+        "a.R[1].sd | a.R[0].u",
+        "a.R[k].sd + pu",
+        "a.R[k].sd + ps",
+        "a.R[1].sd < a.R[1].d",
+        "a.R[k].sd < ps",
+        "a.R[k].sd < a.R[k].m",
+        "k ? a.R[k].sd : a.R[0].d",
+        "k ? a.R[1].sd : ps",
+        "(a.R[k].sd | pu) >>> 1",
+        "a.R[k].sd >>> a.R[1].d[1:0]",
+        "ps + a.R[k].d",
+        "ps | a.R[1].m",
+        "a.R[k].ts[1] + ps",
+        "a.R[k].ts + ps",
+        "a.R[k].en[1] + ps",
+        "a.R[k].en[1] + pu",
+        "a.R[k].sd[3] + ps",
+        "a.R[k].m[1] < ps",
+    ];
+    let names = |p: &str| {
+        (0..rows.len())
+            .map(|i| format!("{p}{i}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let fmt = vec!["%h"; rows.len()].join(" ");
+    let mut src = String::from(
+        r#"module top;
+  typedef union packed { logic signed [6:0] us; logic [6:0] uu; } un_t;
+  typedef logic signed [4:0] s5_t;
+  typedef enum logic signed [2:0] { NEG = -3, POS = 2 } e_t;
+  typedef struct packed {
+    logic signed [3:0] sd; logic [3:0] d; un_t u; logic [1:0][3:0] m;
+    s5_t [1:0] ts; e_t [1:0] en;
+  } el_t;
+  typedef struct packed { el_t [1:0] R; } one_t;
+  one_t a; logic k; logic [3:0] pu; logic signed [3:0] ps; logic clk = 0;
+  logic [15:0] x0, x1, y0, y1;
+"#,
+    );
+    src += &format!(
+        "  logic [5:0] {};\n  logic [40:0] {};\n",
+        names("n"),
+        names("w")
+    );
+    for (i, e) in rows.iter().enumerate() {
+        src += &format!("  always_comb n{i} = {e};\n  always_ff @(posedge clk) w{i} <= {e};\n");
+    }
+    src += r#"  assign x0 = a.R[1].sd | a.R[1].m;
+  assign x1 = a.R[k].sd + a.R[k].d;
+  always @(posedge clk) begin y0 = a.R[1].sd | a.R[0].u; y1 = a.R[k].sd < a.R[k].m; end
+  initial begin
+    for (int i = 0; i < 4; i++) begin
+      k = i[0]; pu = 4'(i * 5 + 3); ps = 4'(5 - 4 * i);
+      a = '0;
+      a.R[1].sd = 4'(i * 5 - 7); a.R[0].sd = 4'(6 - 5 * i);
+      a.R[1].d = 4'(2 + 3 * i); a.R[0].d = 4'(9 - 2 * i);
+      a.R[1].u = 7'(5 + 40 * i); a.R[0].u = 7'(6 + 50 * i);
+      a.R[1].m = 8'(8'h12 + 8'h35 * i); a.R[0].m = 8'(8'hc4 - 8'h27 * i);
+      a.R[1].ts = 10'(10'h2d3 + 10'h11b * i); a.R[0].ts = 10'(10'h1b6 - 10'h0d9 * i);
+      a.R[1].en[1] = i[1] ? NEG : POS; a.R[1].en[0] = i[0] ? POS : NEG;
+      a.R[0].en[1] = i[0] ? NEG : POS; a.R[0].en[0] = POS;
+      #1 clk = 1; #1 clk = 0;
+"#;
+    src += &format!("      $display(\"T %0d n {fmt}\", i, {});\n", names("n"));
+    src += &format!("      $display(\"T %0d w {fmt}\", i, {});\n", names("w"));
+    src += r#"      $display("T %0d x %h %h %h %h", i, x0, x1, y0, y1);
+    end
+    $finish;
+  end
+endmodule
+"#;
+    check(
+        "mixed_signs",
+        &src,
+        &[
+            "0 n 0f 1b 0f 09 0b 00 00 01 09 05 03 01 0e 17 12 3b 07 05 05 00",
+            "0 w 0000000000f 0000000001b 0000000000f 00000000009 0000000000b 00000000000 00000000000 00000000001 00000000009 00000000005 00000000003 00000000001 0000000000e 00000000017 00000000012 000000001bb 00000000007 00000000005 00000000005 00000000000",
+            "0 x 001b 000f 000f 0001",
+            "1 n 13 0f 3e 16 3f 00 01 01 0e 3e 07 3f 06 07 00 2f 03 0a 02 00",
+            "1 w 00000000013 0000000004f 0000000003e 00000000016 1ffffffffff 00000000000 00000000001 00000000001 0000000000e 1fffffffffe 00000000007 1ffffffffff 00000000006 00000000047 00000000000 000000003ef 00000000003 0000000000a 00000000002 00000000000",
+            "1 x 004f 0013 003e 0001",
+            "2 n 11 3f 2b 19 39 01 01 01 05 3d 06 3c 12 3d 3d 11 3f 0f 0e 01",
+            "2 w 00000000011 0000000007f 0000000006b 00000000019 1fffffffff9 00000000001 00000000001 00000000001 00000000005 1fffffffffd 00000000006 1fffffffffc 00000000012 0000000007d 1fffffffffd 00000000011 1ffffffffff 0000000000f 0000000000e 00000000001",
+            "2 x 007f 0011 006b 0001",
+            "3 n 13 39 1c 0a 31 01 01 01 08 38 05 3f 14 39 2a 2d 36 07 0a 00",
+            "3 w 00000000013 000000000b9 0000000001c 0000000000a 1fffffffff1 00000000001 00000000001 00000000001 00000000008 1fffffffff8 00000000005 1ffffffffff 00000000014 000000000b9 1ffffffffea 0000000022d 1fffffffff6 00000000007 0000000000a 00000000000",
+            "3 x 00b9 0013 001c 0001",
+        ],
+    );
+}

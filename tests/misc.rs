@@ -854,3 +854,6 @@ mod scope_and_array_regressions;
 
 #[path = "misc/comb_qualified_branches.rs"]
 mod comb_qualified_branches;
+
+#[path = "misc/return_variable_default.rs"]
+mod return_variable_default;

@@ -21,26 +21,30 @@ impl Simulator {
     /// the class `class` and its ancestors, the class around it, then the
     /// package or compilation unit that declares the class; in the package
     /// `pkg` of a package subroutine; the member types of a struct and the
-    /// base of an enum where that struct or enum is declared. `None` when
-    /// the answer is not certain: a type parameter of the class, which only
-    /// a specialization binds, or a name left to the design-wide table whose
-    /// declarations disagree (`design_two_state`).
+    /// base of an enum where that struct or enum is declared. `inst` is the
+    /// instance path of a free function outside a package ("" in the top
+    /// module). `None` when the answer is not certain: a type parameter of
+    /// the class or module, which only a specialization or an instance
+    /// binds, or a name left to the design-wide table whose declarations
+    /// disagree (`design_two_state`).
     pub(super) fn return_var_two_state(
         &self,
         rt: &DataType,
         class: Option<&str>,
         pkg: Option<&str>,
+        inst: Option<&str>,
     ) -> Option<bool> {
-        self.scoped_two_state(rt, class, pkg, 0)
+        self.scoped_two_state(rt, class, pkg, inst, 0)
     }
 
-    /// `return_var_two_state` of `dt`, its names seen from class `class` or
-    /// package `pkg`.
+    /// `return_var_two_state` of `dt`, its names seen from class `class`,
+    /// package `pkg` or instance `inst`.
     fn scoped_two_state(
         &self,
         dt: &DataType,
         class: Option<&str>,
         pkg: Option<&str>,
+        inst: Option<&str>,
         depth: u32,
     ) -> Option<bool> {
         if depth > 32 {
@@ -51,35 +55,42 @@ impl Simulator {
         match dt {
             DataType::TypeReference { name, .. } => {
                 let n = name.name.name.as_str();
+                // §8.25, §6.20.3: a type parameter hides a class of the same
+                // name; only a specialization or an instance binds it. The
+                // name may come written out whole (`T::t`), as the typedef
+                // tables key it.
+                let scope_name = match name.single_scope() {
+                    Some(s) => Some(s.name.as_str()),
+                    None if !name.has_scope() => n.split_once("::").map(|(s, _)| s),
+                    None => None,
+                };
+                if scope_name.is_some_and(|s| self.scope_hidden(s, class, inst)) {
+                    return None;
+                }
                 if let Some(scope) = name.single_scope() {
-                    // §8.25: a type parameter hides a class of the same name;
-                    // only a specialization binds it.
-                    if class.is_some_and(|c| self.scope_type_param(c, &scope.name)) {
-                        return None;
-                    }
                     // `C::t`: a typedef of class `C`; `p::t`, `$unit::t`: one
                     // of that package or of the compilation unit.
                     if let Some((owner, t)) = self.chain_typedef_decl(&scope.name, n)? {
-                        return self.scoped_two_state(t, Some(owner), None, d);
+                        return self.scoped_two_state(t, Some(owner), None, None, d);
                     }
                     if self.module.classes.contains_key(&scope.name) {
                         return None;
                     }
                     let t = tt.get(&format!("{}::{n}", scope.name))?;
-                    return self.scoped_two_state(t, None, Some(scope.name.as_str()), d);
+                    return self.scoped_two_state(t, None, Some(scope.name.as_str()), None, d);
                 }
                 if name.has_scope() {
                     return None;
                 }
                 // An instance's own typedef, under its instance-qualified
                 // name (`u0.t`).
-                if n.contains('.') {
-                    return self.scoped_two_state(tt.get(n)?, None, None, d);
+                if let Some((p, _)) = n.rsplit_once('.') {
+                    return self.scoped_two_state(tt.get(n)?, None, None, Some(p), d);
                 }
                 let pkg = match class {
                     Some(c) => {
                         if let Some((owner, t)) = self.chain_typedef_decl(c, n)? {
-                            return self.scoped_two_state(t, Some(owner), None, d);
+                            return self.scoped_two_state(t, Some(owner), None, None, d);
                         }
                         if self.class_chain_type_param(c, n) {
                             return None;
@@ -88,7 +99,7 @@ impl Simulator {
                         // §8.23: a nested class sees the names of the class
                         // around it.
                         if let Some(e) = cd.and_then(|cd| cd.enclosing.as_deref()) {
-                            return self.scoped_two_state(dt, Some(e), None, d);
+                            return self.scoped_two_state(dt, Some(e), None, None, d);
                         }
                         // Then the package that declares the class, or the
                         // compilation unit; a class inside a module sees the
@@ -106,7 +117,7 @@ impl Simulator {
                 if let Some(p) = pkg
                     && let Some(t) = tt.get(&format!("{p}::{n}"))
                 {
-                    return self.scoped_two_state(t, None, Some(p), d);
+                    return self.scoped_two_state(t, None, Some(p), None, d);
                 }
                 self.design_two_state(n, d)
             }
@@ -118,7 +129,7 @@ impl Simulator {
                 }
                 let mut all = Some(true);
                 for m in &su.members {
-                    match self.scoped_two_state(&m.data_type, class, pkg, d) {
+                    match self.scoped_two_state(&m.data_type, class, pkg, inst, d) {
                         Some(false) => return Some(false),
                         None => all = None,
                         Some(true) => {}
@@ -128,7 +139,7 @@ impl Simulator {
             }
             // §6.19: an enum has the state of its base type, `int` if none.
             DataType::Enum(e) => match e.base_type.as_deref() {
-                Some(b) => self.scoped_two_state(b, class, pkg, d),
+                Some(b) => self.scoped_two_state(b, class, pkg, inst, d),
                 None => Some(true),
             },
             _ => Some(super::elaborate::is_type_two_state(dt)),
@@ -155,13 +166,13 @@ impl Simulator {
         let tt = self.method_typedef_types();
         let v = tt
             .get(n)
-            .and_then(|t| self.scoped_two_state(t, None, None, depth))
+            .and_then(|t| self.scoped_two_state(t, None, None, None, depth))
             .filter(|&v| {
                 std::iter::once("$unit")
                     .chain(self.module.packages.iter().map(String::as_str))
                     .all(|p| {
                         tt.get(&format!("{p}::{n}")).is_none_or(|t| {
-                            self.scoped_two_state(t, None, Some(p), depth) == Some(v)
+                            self.scoped_two_state(t, None, Some(p), None, depth) == Some(v)
                         })
                     })
             });
@@ -174,7 +185,10 @@ impl Simulator {
     /// `class_local_typedef_decl` for `scoped_two_state`: the typedef `n` of
     /// class `c` or an ancestor, `None` (not certain) once the walk reaches
     /// an `extends` that names a type parameter of the class it leaves, which
-    /// only a specialization binds (§8.25), whatever class has that name.
+    /// only a specialization binds (§8.25), whatever class has that name. The
+    /// class entry links such a base to its default specialization's
+    /// (`link_type_param_bases`), and its specializations share its method
+    /// plans, so that link counts as the type parameter too.
     fn chain_typedef_decl(&self, c: &str, n: &str) -> Option<Option<(&str, &DataType)>> {
         let mut cur = Some(c);
         for _ in 0..64 {
@@ -185,11 +199,42 @@ impl Simulator {
                 return Some(Some((&cd.name, dt)));
             }
             cur = cd.extends.as_deref();
-            if cur.is_some_and(|e| cd.type_param_names.iter().any(|t| t == e)) {
+            if cur.is_some_and(|e| cd.type_param_names.iter().any(|t| t == e))
+                || (cur.is_some() && self.dep_type_param(self.class_origin(&cd.name)).is_some())
+            {
                 return None;
             }
         }
         Some(None)
+    }
+
+    /// Whether `s`, the scope of a class-scoped type name, names something
+    /// other than the class `s` there (§8.25, §6.20.3, §3.13): a type
+    /// parameter of class `class`, of an ancestor or of a class around them;
+    /// for a free function of instance `inst`, a type parameter or typedef
+    /// of that instance or of a scope around it.
+    fn scope_hidden(&self, s: &str, class: Option<&str>, inst: Option<&str>) -> bool {
+        if let Some(c) = class {
+            return self.scope_type_param(c, s);
+        }
+        let Some(mut p) = inst else {
+            return false;
+        };
+        let tt = self.method_typedef_types();
+        loop {
+            let hit = if p.is_empty() {
+                tt.contains_key(s)
+            } else {
+                tt.contains_key(&format!("{p}.{s}"))
+            };
+            if hit {
+                return true;
+            }
+            if p.is_empty() {
+                return false;
+            }
+            p = p.rsplit_once('.').map_or("", |(q, _)| q);
+        }
     }
 
     /// Whether `n` is a type parameter of class `c`, of an ancestor or of a

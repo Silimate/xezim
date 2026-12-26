@@ -1691,7 +1691,7 @@ impl Simulator {
                     // typedefs of the class that declares the method.
                     two_state: class.is_some()
                         || self
-                            .return_var_two_state(rt, Some(cname), None)
+                            .return_var_two_state(rt, Some(cname), None, None)
                             .unwrap_or_else(|| super::elaborate::is_type_two_state(rt))
                         || Self::dt_is_class_handle(rt, &self.module),
                     class,

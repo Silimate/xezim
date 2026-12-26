@@ -192,6 +192,13 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   `$bits` of a plain name was, so a statement with `$bits(v[i])` or
   `$bits(s.f)` ran in the interpreter, and so did a replication counted by
   one, as in the extension idiom `{{(W - $bits(x)){x[$bits(x) - 1]}}, x}`.
+* `$clog2` of a constant expression is a constant as a replication count
+  (`{$clog2(N){1'b1}}`), as the width of an indexed part-select
+  (`a[i +: $clog2(M)]`) and as an operand (§20.8.1, §11.4.12.1, §11.5.1);
+  such statements ran in the interpreter. With the change above, a 3 µs run
+  of a 64-core design's I/O test interprets 73,000 statements of these kinds
+  instead of 1.36 million, and simulates the time after time 0 in 151 s
+  instead of 196 s.
 * A continuous assignment that reads a constant bit or part of an input
   port connected to a concatenation (`i_clk` of a port wired to
   `i_clkph[j]`, with `i_clkph` connected to `{p15, ..., p0}`) reads only the

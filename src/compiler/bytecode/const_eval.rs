@@ -1045,7 +1045,9 @@ impl<'a> BytecodeCompiler<'a> {
                     None => self.lookup_param_value(h)?,
                 }
             }
-            _ => return None,
+            // §11.2.1: an operator expression of constants
+            // (`$clog2(512 / 256)`).
+            _ => self.fold_const(e)?,
         };
         if v.has_xz() || v.is_real {
             return None;
@@ -1239,6 +1241,12 @@ impl<'a> BytecodeCompiler<'a> {
             }
             ExprKind::SystemCall(call) if call.name == "$__xz_type_cast" => {
                 self.fold_const(e)?.to_i64().map(|value| value as u32)
+            }
+            // §20.8.1: `$clog2` of a constant is a constant, as a replication
+            // count (`{$clog2(N){1'b0}}`) or the width of a select
+            // (`a[i +: $clog2(M)]`).
+            ExprKind::SystemCall(call) if call.name == "$clog2" && call.args.len() == 1 => {
+                self.fold_clog2(&call.args[0])
             }
             // §20.6.2: `$bits` of an operand of fixed type is a constant
             // (`{(W - $bits(x)){x[$bits(x) - 1]}}`).

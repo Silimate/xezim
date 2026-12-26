@@ -41,8 +41,9 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   works in the arguments of `#(...)` there and in an `extends` clause. A class
   argument that calls a static method is evaluated at the width of its
   parameter: `extends B #(S::f() + 4'd12)` keeps the carry for an `int`. So are
-  a default and a constant of a class with parameters. An actual is evaluated at the width of a formal declared with a type name (`T
-  x`, a typedef, a packed struct) or sized by a parameter (`[W-1:0]`, the `W`
+  a default and a constant of a class with parameters. An actual is evaluated
+  at the width of a formal declared with a type name (`T x`, a typedef, a
+  packed struct) or sized by a parameter (`[W-1:0]`, the `W`
   of the scope that declares the subroutine or its class), of a method, a
   function or an import: with 8-bit `a` and `b`, `f(a + b)` keeps its carry,
   in compiled code too. A formal without a type (`input y`) is one bit.

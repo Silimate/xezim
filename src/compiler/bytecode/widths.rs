@@ -1218,6 +1218,8 @@ impl<'a> BytecodeCompiler<'a> {
                     .member_coll_elem_index_width(root)
                     .or_else(|| self.multi_dim_unpacked_elem_width(expr).filter(|&w| w > 0))
                     .or_else(|| self.unpacked_elem_select_width(base, index))
+                    // §7.4.1: an element of a member (`a.R[1].t[1][2]`).
+                    .or_else(|| self.member_chain_width(expr))
                     .unwrap_or(1),
                 // `this.base[i]`: the same width sources as the bare
                 // spelling, in the same order — multi-dim packed dims
@@ -1233,7 +1235,12 @@ impl<'a> BytecodeCompiler<'a> {
                 }
                 // A collection reached through a handle has the element
                 // width of the receiver's declared class.
-                ExprKind::MemberAccess(_bx_member_access11) => { self.member_coll_elem_width(base).unwrap_or(1) },
+                // §7.4.1: an element of a member with several packed
+                // dimensions (`a.R[1].m[1]`) is that element.
+                ExprKind::MemberAccess(_bx_member_access11) => self
+                    .member_coll_elem_width(base)
+                    .or_else(|| self.member_chain_width(expr))
+                    .unwrap_or(1),
                 _ => 1,
             },
             ExprKind::Replication(bx_replication) => {let (count, exprs) = (&bx_replication.count, &bx_replication.exprs);
@@ -1244,8 +1251,10 @@ impl<'a> BytecodeCompiler<'a> {
             // `base.member` in MemberAccess spelling — the same packed-struct
             // member width as the dotted-Ident form above.
             ExprKind::MemberAccess(bx_member_access12) => {let (base, member) = (&bx_member_access12.expr, &bx_member_access12.member);
+                // §7.2.1: a member reached through an element select
+                // (`a.R[k].d`, `u[1].n.h`) has its declared type's width.
                 let ExprKind::Ident(bh) = &base.kind else {
-                    return 0;
+                    return self.member_chain_width(expr).unwrap_or(0);
                 };
                 let mut h = bh.clone();
                 h.path.push(crate::ast::expr::HierPathSegment {

@@ -1346,6 +1346,88 @@ impl<'a> BytecodeCompiler<'a> {
         &self,
         e: &Expression,
     ) -> Option<(Vec<(i64, i64)>, Option<&crate::ast::types::DataType>)> {
+        self.member_chain_walk(e, |dims, elem, _, _| Some((dims, elem)))
+    }
+
+    /// §7.2.1, §7.4.1, §11.6.1: the width of the value the member-select
+    /// chain `e` names (`a.R[k].d`, `a.R[1].m[1]`, `u[1].n`), from the same
+    /// walk over the declared types that places its selects: the packed
+    /// dimensions left on it times its element, a packed structure's members
+    /// summed. None when the walk does not resolve the chain.
+    pub(super) fn member_chain_width(&self, e: &Expression) -> Option<u32> {
+        self.member_chain_walk(e, |dims, elem, at, _| {
+            self.packed_shape_width(&dims, elem, at)
+        })
+    }
+
+    /// §7.2.1, §11.8.1: the sign of the member the member-select chain `e`
+    /// ends in (`a.R[k].sd` on `logic signed [3:0] sd`, `a.R[k].n` on a
+    /// `struct packed signed`): its declared type's. None when `e` ends in
+    /// a select, when the member is a packed array of a named type (§7.4.1:
+    /// signed only when declared so, which `decl_signedness` does not
+    /// tell), or when the walk does not resolve the chain.
+    pub(super) fn member_chain_signed(&self, e: &Expression) -> Option<bool> {
+        use crate::ast::types::DataType;
+        self.member_chain_walk(e, |_, _, _, member| match member? {
+            (DataType::TypeReference { dimensions, .. }, _) if !dimensions.is_empty() => None,
+            (DataType::Enum(en), _) if !en.dimensions.is_empty() => None,
+            (dt, at) => self.decl_signedness(dt, at.lookup_scope()),
+        })
+    }
+
+    /// §7.2.1, §7.3.1: the width of a packed value of the shape
+    /// `packed_type_shape` gives: each dimension times the element, the
+    /// members of a packed structure summed and those of a packed union
+    /// the widest. None for anything else.
+    fn packed_shape_width(
+        &self,
+        dims: &[(i64, i64)],
+        elem: Option<&crate::ast::types::DataType>,
+        at: TypeAt<'_>,
+    ) -> Option<u32> {
+        use crate::ast::types::{DataType, StructUnionKind};
+        let count = dims.iter().try_fold(1u32, |n, &(l, r)| {
+            n.checked_mul(u32::try_from(l.abs_diff(r)).ok()?.checked_add(1)?)
+        })?;
+        let ew = match elem {
+            None => 1,
+            Some(DataType::Struct(su)) if su.packed && !su.tagged => {
+                let (mut sum, mut max) = (0u32, 0u32);
+                for m in &su.members {
+                    let (d, el, a) = self.packed_type_shape(&m.data_type, at)?;
+                    let w = self.packed_shape_width(&d, el, a)?;
+                    for decl in &m.declarators {
+                        if !decl.dimensions.is_empty() {
+                            return None;
+                        }
+                        sum = sum.checked_add(w)?;
+                        max = max.max(w);
+                    }
+                }
+                match su.kind {
+                    StructUnionKind::Union => max,
+                    _ => sum,
+                }
+            }
+            _ => return None,
+        };
+        count.checked_mul(ew)
+    }
+
+    /// The walk `member_chain_shape` describes; `finish` receives the
+    /// packed dimensions left, the element type and where it was found, and
+    /// the declared type of the member the chain ends in, with where that is
+    /// written (None when a select follows the last member).
+    fn member_chain_walk<'t, R>(
+        &'t self,
+        e: &Expression,
+        finish: impl FnOnce(
+            Vec<(i64, i64)>,
+            Option<&'t crate::ast::types::DataType>,
+            TypeAt<'_>,
+            Option<(&'t crate::ast::types::DataType, TypeAt<'_>)>,
+        ) -> Option<R>,
+    ) -> Option<R> {
         use crate::ast::types::DataType;
         use crate::compiler::packed_assignment_pattern_plan as pp;
         // A select of a plain name (`a[i]`, `a[i][j]`) has no member: it
@@ -1392,7 +1474,7 @@ impl<'a> BytecodeCompiler<'a> {
             FrameRoot::Design => None,
             FrameRoot::Packed => Some(
                 self.frame_local_type(seg(0))
-                    .map(|(ty, unpacked)| (ty, unpacked, 1, None::<String>)),
+                    .map(|(ty, unpacked)| (ty, usize::from(unpacked), 1, None::<String>)),
             ),
             // A class handle, a class member or a frame value of the running
             // process keeps the path it had.
@@ -1442,8 +1524,9 @@ impl<'a> BytecodeCompiler<'a> {
             return None;
         }
         // An element select of an unpacked array picks the stored element,
-        // whose packed type is the declared one.
-        if unpacked {
+        // whose packed type is the declared one: one select per unpacked
+        // dimension (§7.4.5).
+        for _ in 0..unpacked {
             match path.first() {
                 Some(None) => {
                     path.remove(0);
@@ -1453,10 +1536,12 @@ impl<'a> BytecodeCompiler<'a> {
         }
         let at = scope.as_deref().map_or(TypeAt::Caller, TypeAt::Scope);
         let (mut dims, mut elem, mut at) = self.packed_type_shape(ty, at)?;
+        let mut member = None;
         for step in path {
             match step {
                 None if !dims.is_empty() => {
                     dims.remove(0);
+                    member = None;
                 }
                 Some(name) if dims.is_empty() => {
                     let DataType::Struct(su) = elem? else {
@@ -1468,12 +1553,13 @@ impl<'a> BytecodeCompiler<'a> {
                             .any(|d| d.name.name == name && d.dimensions.is_empty())
                     })?;
                     // A member's type is written in the struct's scope.
+                    member = Some((&m.data_type, at));
                     (dims, elem, at) = self.packed_type_shape(&m.data_type, at)?;
                 }
                 _ => return None,
             }
         }
-        Some((dims, elem))
+        finish(dims, elem, at, member)
     }
 
     /// The identifier a select chain (`a.R[i].d`, `s.e`) roots in, when the
@@ -1601,16 +1687,20 @@ impl<'a> BytecodeCompiler<'a> {
     }
 
     /// The width of the module variable `name`'s signal, or of one element
-    /// of it for a one-dimensional unpacked array (flagged).
-    fn member_chain_root_width(&self, name: &str) -> Option<(u32, bool)> {
+    /// of it for an unpacked array of one or two dimensions, with the number
+    /// of unpacked dimensions.
+    fn member_chain_root_width(&self, name: &str) -> Option<(u32, usize)> {
+        if let Some(&(_, _, w)) = self.arrays_2d.and_then(|m| m.get(name)) {
+            return Some((w, 2));
+        }
         if self.multi_dim_arrays.is_some_and(|m| m.contains(name)) {
             return None;
         }
         if let Some(a) = self.arrays.get(name) {
-            return Some((a.2, true));
+            return Some((a.2, 1));
         }
         let id = *self.signal_name_to_id.get(name)?;
-        Some((*self.signal_widths.get(id)?, false))
+        Some((*self.signal_widths.get(id)?, 0))
     }
 
     /// §7.4.1: the packed dimensions written on `dt` and on the typedefs it

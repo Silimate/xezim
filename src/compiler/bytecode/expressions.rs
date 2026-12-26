@@ -3368,6 +3368,18 @@ impl<'a> BytecodeCompiler<'a> {
                 let member_start = self.insns.len();
                 let member_reg = self.next_reg;
                 if let Some(dest) = self.compile_indexed_packed_member(base, &member.name) {
+                    // §7.2.1: the member keeps its declared type's sign. A
+                    // select with run-time bounds leaves its width unknown to
+                    // the JIT, which then cannot sign-extend it; a resize to
+                    // the member's width gives the JIT that width.
+                    if self.member_chain_signed(expr) == Some(true) {
+                        if matches!(self.insns.last(), Some(Insn::RangeSelect(s)) if s.dest == dest)
+                            && let Some(w) = self.member_chain_width(expr)
+                        {
+                            self.emit(Insn::Resize(dest, w));
+                        }
+                        self.emit(Insn::SetSigned(dest));
+                    }
                     return Some(dest);
                 }
                 self.truncate_insns(member_start);
@@ -3406,11 +3418,14 @@ impl<'a> BytecodeCompiler<'a> {
                     let (off, width) = (f.offset, f.width);
                     let dest = self.alloc_reg();
                     self.emit(Insn::RangeSelectConst(RangeSelectConstData::boxed(dest, root, off + width - 1, off)));
-                    // §7.2.1: the member keeps its declared type's sign.
+                    // §7.2.1: the member keeps its declared type's sign, also
+                    // through an element select of a member (`a.R[k].sd`,
+                    // whose element is keyed `a.R`).
                     let var = Self::hier_raw_name(&hier);
                     if self
                         .packed_member_signed(&key, &member.name)
                         .or_else(|| self.packed_member_signed(&var, &member.name))
+                        .or_else(|| self.member_chain_signed(expr))
                         == Some(true)
                     {
                         self.emit(Insn::SetSigned(dest));

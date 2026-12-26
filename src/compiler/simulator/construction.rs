@@ -1532,6 +1532,23 @@ impl Simulator {
         Some(params)
     }
 
+    /// §8.25: the value that the active specialization gives `name`, a value
+    /// parameter or a constant of its class or of a base. None without an
+    /// active specialization, for a type parameter, for a name that neither
+    /// the class nor a base declares, for a base whose own arguments can't be
+    /// told, and for a parameter whose value is being worked out already.
+    ///
+    /// The class of the specialization comes first. The walk up its bases
+    /// then starts at
+    /// - the base that the class records, if the specialization has no class
+    ///   entry of its own, since that base depends on no parameter or is of
+    ///   the same class as the default's;
+    /// - the running method's class, if there is such an entry
+    ///   (`G<C>` for a `G #(C)` of `class G #(type T) extends T`)
+    ///   and that class is a base of the entry. The method sees the constants
+    ///   of its own class, whatever a class below it declares (§23.9);
+    /// - the base of that entry in all other cases, such as a method of `G`.
+    ///   The base that `G` records is that of its default type.
     pub(super) fn resolve_value_param_in_current(&mut self, name: &str) -> Option<Value> {
         // Cycle guard: a value param's specialization argument can itself
         // be a bare name that resolves back into value-param resolution for
@@ -1574,7 +1591,18 @@ impl Simulator {
             } else {
                 None
             };
-            (idx, local_init, cd.extends.clone())
+            // §8.25: a base that is a type parameter is that of the
+            // specialization's own class entry. The walk starts at the
+            // running method's class where that is one of the entry's bases:
+            // a method sees its own constants and those above it, not one of
+            // the same name in a class that extends it (§8.13, §23.9).
+            let entry = self.spec_entry_cow(&base, &sig);
+            let first = match self.class_context_stack.last() {
+                _ if entry == base => cd.extends.clone(),
+                Some(Some(c)) if *c != *entry && self.class_is_a(&entry, c) => Some(c.clone()),
+                _ => self.module.classes.get(entry.as_ref())?.extends.clone(),
+            };
+            (idx, local_init, first)
         };
         let Some(idx) = idx else {
             // Not a positional class parameter — but a class-BODY localparam

@@ -2581,6 +2581,24 @@ impl Simulator {
         self.dt_names_string(resolved, cd)
     }
 
+    /// §8.25: the class entry in which a call that names `class` looks up its
+    /// method for object `handle`, if that is not `class` itself. For a
+    /// `G #(C)` of `class G #(type T = B) extends T` it is `G<C>`, whose base
+    /// is C; `G` records the default's, B. None, so that the lookup starts at
+    /// `class`, when its base depends on no parameter, when the object's base
+    /// is of the same class as the default's, and when there is no such object
+    /// or none of its classes is a specialization of `class`.
+    fn own_class_entry(&self, handle: usize, class: &str) -> Option<String> {
+        if !self.is_dep_class(class) {
+            return None;
+        }
+        let mut entry = self.heap.get(handle)?.as_ref()?.class_name.as_str();
+        while self.class_origin(entry) != class {
+            entry = self.module.classes.get(entry)?.extends.as_deref()?;
+        }
+        (entry != class).then(|| entry.to_string())
+    }
+
     pub(super) fn exec_method_in_class_hierarchy(
         &mut self,
         handle: usize,
@@ -2602,6 +2620,8 @@ impl Simulator {
             }
             return value;
         }
+        let own_entry = self.own_class_entry(handle, start_class);
+        let start_class = own_entry.as_deref().unwrap_or(start_class);
         // Find the DEFINING class by borrow before doing any work: the old
         // form allocated `start_class.to_string()` plus one `extends.clone()`
         // per ancestor level on every method call, and UVM dispatch is the

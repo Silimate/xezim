@@ -10,6 +10,11 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* An assignment to a part-select whose bounds are constant but not foldable by
+  the bytecode compiler (a size or type cast, a parameter wider than 64 bits,
+  as in `w[40 - (P70 >> 66):0] = '1`) runs in the interpreter. Compiled, it
+  took a 32-bit context: `'1` filled 32 bits and a wider right-hand side was
+  cut to 32 bits, though the whole range was written (§11.5.1, §11.6.1).
 * `$bits` of a string variable in a compiled statement is the size of the
   string's current value, as the interpreter has it (§20.6.2); it was the
   width of the variable's storage (1024 for `"abcd"`), and a replication

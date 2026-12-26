@@ -3,8 +3,22 @@
 use super::*;
 
 impl<'a> BytecodeCompiler<'a> {
-    pub fn infer_lhs_width_pub(&self, lhs: &Expression) -> u32 {
-        self.infer_lhs_width(lhs)
+    /// The context width of a continuous assignment's target, or 0 when it
+    /// is unknown and the assignment must stay in the interpreter (a
+    /// part-select whose bounds do not fold, §11.5.1).
+    pub fn infer_lhs_width_pub(&mut self, lhs: &Expression) -> u32 {
+        let w = self.infer_lhs_width(lhs);
+        if self.lhs_width_unresolved.get() {
+            self.bail("lhs_range_unresolved");
+            return 0;
+        }
+        w
+    }
+
+    /// True when a target met since the compiler was made had a part-select
+    /// whose bounds did not fold (see `infer_lhs_width`).
+    pub fn lhs_width_unresolved(&self) -> bool {
+        self.lhs_width_unresolved.get()
     }
 
     pub(super) fn infer_lhs_width(&self, lhs: &Expression) -> u32 {
@@ -216,7 +230,15 @@ impl<'a> BytecodeCompiler<'a> {
                         Some(ew) => n.saturating_mul(ew),
                         None => n,
                     },
-                    None => 32,
+                    // §11.5.1, §11.6.1: the bounds are constant expressions
+                    // this compiler cannot fold (a size or type cast, a
+                    // parameter wider than 64 bits). A 32-bit guess filled
+                    // `'1` and cut the right-hand side to 32 bits while the
+                    // store wrote the whole range; the statement is refused.
+                    None => {
+                        self.lhs_width_unresolved.set(true);
+                        32
+                    }
                 }
             }
             ExprKind::Concatenation(parts) => parts.iter().map(|p| self.infer_lhs_width(p)).sum(),

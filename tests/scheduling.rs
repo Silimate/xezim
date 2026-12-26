@@ -276,6 +276,8 @@ mod specify_delays_and_event_list;
 mod star_sensitivity_and_implicit_port_net;
 #[path = "scheduling/static_local_nba_per_instance.rs"]
 mod static_local_nba_per_instance;
+#[path = "scheduling/struct_member_read_deps.rs"]
+mod struct_member_read_deps;
 #[path = "scheduling/struct_member_read_sensitivity.rs"]
 mod struct_member_read_sensitivity;
 #[path = "scheduling/suspending_loop_depth_and_continue.rs"]

@@ -10,6 +10,19 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* A comb `always` block that reads a static property of a class declared in
+  its instance or in a generate block (`C::a`) wakes when the property
+  changes, and one that reads the size of a queue member of a struct port
+  (`a[0].q.size()`) when the queue does (§9.2.2.2, §8.9, §7.10.2.1). Such a
+  read stopped at its longest prefix in the signal table, the instance's
+  placeholder (which nothing writes) or the unpacked struct holding the
+  queue, when it was the block's first read of that prefix; the property or
+  the queue size was found only for a later read. A block in the top module
+  that reads a compilation-unit variable as `$unit::x` wakes when it
+  changes, where the read had no dependency, and one that reads a static
+  property of a class declared in an instance named like a
+  compilation-unit vector depends on the property, not the vector
+  (§3.12.1).
 * An array element can be written with an index that is itself a part-select
   (`mem[addr[5:0]] = data`, `h.a[k[0 +: 4]] = v`) while a class object or a
   static class variable exists. The run ended with a stack overflow (§7.4.5,
@@ -186,6 +199,15 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Performance**
 
+* A comb `always` block that reads a struct and a member of it (`s == '0`,
+  `s.m`), or an array whole and an element of it, no longer depends on the
+  placeholder of the instance it sits in, whatever the order of its reads.
+  The second read of a listed signal went on to the fallback for names that
+  resolve nowhere, which returned the instance's placeholder; a settle that
+  defers a process write re-dirties the reads of the blocks it skips, so the
+  placeholder then woke every such block of the instance at each of those
+  writes. A block reading one element of a struct port no longer depends on
+  the whole port and its other members either (§9.2.2.2).
 * A continuous assignment that reads a constant bit or part of an input
   port connected to a concatenation (`i_clk` of a port wired to
   `i_clkph[j]`, with `i_clkph` connected to `{p15, ..., p0}`) reads only the

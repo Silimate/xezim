@@ -866,7 +866,9 @@ macro_rules! write_sig {
 // §11.5.1, §12.7.1: loops with constant part-select stores compile with a register loop variable.
 // Downstream scheduling, coverage and collection behavior merged with the above.
 // §11.4.12, §11.5.1: a constant select of a concatenation reads only the operands it names.
-const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMB180";
+// §9.2.2.2: a struct member or whole array read listed second no longer depends on the slot of
+// the top-level instance it sits in.
+const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMB185";
 
 // Register the actual names written to each table, including dynamically
 // created associative rows and metadata with no corresponding signal value.

@@ -203,3 +203,5 @@ mod reused_register_marks;
 mod block_array_two_state_elements;
 #[path = "perf/size_constants_compiled.rs"]
 mod size_constants_compiled;
+#[path = "perf/bits_sized_at_run_time.rs"]
+mod bits_sized_at_run_time;

@@ -201,3 +201,5 @@ mod local_array_element_kinds;
 mod reused_register_marks;
 #[path = "perf/block_array_two_state_elements.rs"]
 mod block_array_two_state_elements;
+#[path = "perf/fallback_table_profiling_only.rs"]
+mod fallback_table_profiling_only;

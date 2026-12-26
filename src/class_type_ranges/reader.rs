@@ -351,10 +351,16 @@ impl<'a> Reader<'a> {
     /// the parser keeps only the place.
     fn has_type_of(&self, dt: &DataType) -> bool {
         match dt {
-            DataType::Implicit { span, .. } => {
+            // Its place doesn't say in which file it is.
+            DataType::Implicit {
+                dimensions, span, ..
+            } => {
                 let range = span.start as usize..span.end as usize;
-                let mut texts = self.elab.source_texts.iter();
-                texts.any(|text| (text.get(range.clone())).is_some_and(|t| t.starts_with("type")))
+                let is_operator = |text: &String| {
+                    let rest = text.get(range.clone()).and_then(|t| t.strip_prefix("type"));
+                    rest.is_some_and(|t| t.trim_start().starts_with('(') && t.ends_with(')'))
+                };
+                dimensions.is_empty() && self.elab.source_texts.iter().any(is_operator)
             }
             DataType::Struct(su) => su.members.iter().any(|m| self.has_type_of(&m.data_type)),
             _ => false,

@@ -52,9 +52,14 @@ impl Simulator {
             DataType::TypeReference { name, .. } => {
                 let n = name.name.name.as_str();
                 if let Some(scope) = name.single_scope() {
+                    // §8.25: a type parameter hides a class of the same name;
+                    // only a specialization binds it.
+                    if class.is_some_and(|c| self.scope_type_param(c, &scope.name)) {
+                        return None;
+                    }
                     // `C::t`: a typedef of class `C`; `p::t`, `$unit::t`: one
                     // of that package or of the compilation unit.
-                    if let Some((owner, t)) = self.class_local_typedef_decl(&scope.name, n) {
+                    if let Some((owner, t)) = self.chain_typedef_decl(&scope.name, n)? {
                         return self.scoped_two_state(t, Some(owner), None, d);
                     }
                     if self.module.classes.contains_key(&scope.name) {
@@ -73,7 +78,7 @@ impl Simulator {
                 }
                 let pkg = match class {
                     Some(c) => {
-                        if let Some((owner, t)) = self.class_local_typedef_decl(c, n) {
+                        if let Some((owner, t)) = self.chain_typedef_decl(c, n)? {
                             return self.scoped_two_state(t, Some(owner), None, d);
                         }
                         if self.class_chain_type_param(c, n) {
@@ -164,6 +169,43 @@ impl Simulator {
             .borrow_mut()
             .insert(n.to_string(), (tables, v));
         v
+    }
+
+    /// `class_local_typedef_decl` for `scoped_two_state`: the typedef `n` of
+    /// class `c` or an ancestor, `None` (not certain) once the walk reaches
+    /// an `extends` that names a type parameter of the class it leaves, which
+    /// only a specialization binds (§8.25), whatever class has that name.
+    fn chain_typedef_decl(&self, c: &str, n: &str) -> Option<Option<(&str, &DataType)>> {
+        let mut cur = Some(c);
+        for _ in 0..64 {
+            let Some(cd) = cur.and_then(|c| self.module.classes.get(c)) else {
+                return Some(None);
+            };
+            if let Some(dt) = cd.typedef_targets.get(n) {
+                return Some(Some((&cd.name, dt)));
+            }
+            cur = cd.extends.as_deref();
+            if cur.is_some_and(|e| cd.type_param_names.iter().any(|t| t == e)) {
+                return None;
+            }
+        }
+        Some(None)
+    }
+
+    /// Whether `n` is a type parameter of class `c`, of an ancestor or of a
+    /// class around them.
+    fn scope_type_param(&self, c: &str, n: &str) -> bool {
+        let mut cur = Some(c);
+        for _ in 0..64 {
+            let Some(cd) = cur.and_then(|c| self.module.classes.get(c)) else {
+                return false;
+            };
+            if self.class_chain_type_param(&cd.name, n) {
+                return true;
+            }
+            cur = cd.enclosing.as_deref();
+        }
+        false
     }
 
     /// Whether class `c` or an ancestor declares the type parameter `n`.

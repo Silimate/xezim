@@ -16,6 +16,12 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   index through a `ref` formal asked for 2^32 elements. `p.s = new[n]` and
   `C#(T)::s = '{...}` now give a static array of a parameterized class its
   size (§8.9, §8.25). (Silimate/xezim#665)
+* An append whose index reads the queue's size (`q[q.size()] = v`, also in a
+  row or through a `ref` formal) stores its value in the new element. The
+  index was evaluated again after the queue had grown, so the value went one
+  element further or was lost (§7.10.1). (Silimate/xezim#665)
+* The indexes of an `output` actual or a `$sscanf` target are evaluated once.
+  `f(q[g()][2])` called `g` three times (§11.4.1). (Silimate/xezim#665)
 * An array element can be written with an index that is itself a part-select
   (`mem[addr[5:0]] = data`, `h.a[k[0 +: 4]] = v`) while a class object or a
   static class variable exists. The run ended with a stack overflow (§7.4.5,

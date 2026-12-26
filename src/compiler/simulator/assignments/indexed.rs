@@ -87,7 +87,21 @@ impl Simulator {
                     match iv.to_u64().filter(|_| !iv.has_xz()) {
                         Some(i) if i < sz => {}
                         Some(i) if i == sz && dim == Dim::Queue => {
-                            self.set_queue_size(&row, sz + 1)
+                            self.set_queue_size(&row, sz + 1);
+                            // The row is longer now: an index that reads its
+                            // size (`q[0][q[0].size()] = v`) is not evaluated
+                            // again, the arms below take this element.
+                            if !matches!(index.kind, ExprKind::Number(_)) {
+                                let at = Box::new(Self::int_lit_expr(i as i64, index.span));
+                                let target = Expression::new(
+                                    ExprKind::Index {
+                                        expr: expr.clone(),
+                                        index: at.clone(),
+                                    },
+                                    lhs.span,
+                                );
+                                return self.assign_value_index(&target, val, expr, &at);
+                            }
                         }
                         _ => {
                             if dim == Dim::Queue {

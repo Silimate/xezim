@@ -16,6 +16,14 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   index through a `ref` formal asked for 2^32 elements. `p.s = new[n]` and
   `C#(T)::s = '{...}` now give a static array of a parameterized class its
   size (§8.9, §8.25). (Silimate/xezim#665)
+* An assignment pattern for a static queue, array or associative array of a
+  parameterized class stores its items in the element type of the
+  specialization (§8.25, §10.9). `h.s = '{...}` of a `C#(128)`, a typedef of
+  it or a class derived from it kept 8 bits when 8 was the default, and a
+  string or a real bound to `T` was stored as the default `byte`. The items
+  are evaluated before the first one is stored, so `s = '{s[1], s[0]}` swaps,
+  also in a method of a class without parameters, where it stored zeros if
+  another class had a static of the same name. (Silimate/xezim#665)
 * An append whose index reads the queue's size (`q[q.size()] = v`, also in a
   row or through a `ref` formal) stores its value in the new element. The
   index was evaluated again after the queue had grown, so the value went one

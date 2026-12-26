@@ -1679,6 +1679,47 @@ impl Simulator {
         false
     }
 
+    /// §8.25: the vector bound to the type parameter that `dt` names: a bare
+    /// `bit`, `logic` or `reg`, or one with ranges, which are returned with
+    /// the values of their constants (`logic [W-1:0]`, `logic [pkg::N-1:0]`,
+    /// which `bind_type_params_in` does not size). `None` for another type,
+    /// or when a range names a constant that the running specialization does
+    /// not declare.
+    fn bound_vector_type(&mut self, dt: &DataType) -> Option<DataType> {
+        let DataType::TypeReference {
+            name, dimensions, ..
+        } = dt
+        else {
+            return None;
+        };
+        if !dimensions.is_empty() || name.has_scope() {
+            return None;
+        }
+        let binding = self.resolve_type_param_binding(&name.name.name)?;
+        let mut bound = self.resolve_type_binding_dt(&binding)?;
+        let mut names = Vec::new();
+        Self::type_dim_idents(&bound, 0, &mut names);
+        let env = self.class_type_env(&bound);
+        let known = |n: &String| {
+            env.as_ref().is_some_and(|m| m.contains_key(n)) || self.module.packages.contains(n)
+        };
+        if !names.iter().all(known) {
+            return None;
+        }
+        let DataType::IntegerVector { dimensions, .. } = &mut bound else {
+            return None;
+        };
+        for dim in dimensions {
+            if let crate::ast::types::PackedDimension::Range { left, right, span } = dim {
+                for end in [left, right] {
+                    let value = self.eval_expr(end).to_i64()?;
+                    **end = super::event_bits::int_literal(value, *span);
+                }
+            }
+        }
+        Some(bound)
+    }
+
     pub(super) fn run_one_spec_statics(&mut self, base: &str, sig: &str) {
         // Collect all static-call initializers from the class hierarchy.
         // §8.25: the chain of THIS specialization — its own class entry when
@@ -1778,14 +1819,17 @@ impl Simulator {
                 continue;
             };
             let elem_type = elem_type.map(|dt| {
-                self.bind_type_params_in(&dt, &|n| self.resolve_type_param_binding(n))
+                self.bound_vector_type(&dt)
+                    .or_else(|| {
+                        self.bind_type_params_in(&dt, &|n| self.resolve_type_param_binding(n))
+                    })
                     .unwrap_or(dt)
             });
             let width = elem_type
                 .as_ref()
                 .map(|dt| {
                     let resolved = self.resolve_dt(dt);
-                    let spec_params = self.class_spec_value_params();
+                    let spec_params = self.class_type_env(&resolved);
                     let env = self.spec_param_env(&spec_params);
                     super::elaborate::resolve_type_width_env(
                         &resolved,

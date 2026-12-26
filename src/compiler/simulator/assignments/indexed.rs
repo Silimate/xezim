@@ -823,6 +823,9 @@ impl Simulator {
                     // (`q[0].arr[i]` in a method) keeps its leaves under the
                     // instance (`<h>#q[0].arr[i]`).
                     if let Some(elem) = self.class_coll_elem_leaf(&base, i) {
+                        // §7.4.6, §7.5: the element can belong to a dynamic
+                        // array inside a struct element of a class property
+                        // (`c.s[1].d[i]`): a write past its end is ignored.
                         if let Some((member, _)) = elem.rsplit_once('[')
                             && self.has_dynamic_array(member)
                             && self.prepare_sequence_index(member, Some(i)).is_none()

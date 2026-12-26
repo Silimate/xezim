@@ -441,24 +441,62 @@ impl Simulator {
         {
             return self.assign_static_collection_pattern(&owner, &member, &key, items);
         }
-        // §8.25: `C#(int)::d = '{...}` names the static of that specialization.
-        if let ExprKind::MemberAccess(access) = &lvalue.kind
-            && matches!(access.expr.kind, ExprKind::Specialization(_))
-        {
-            let Some((class, _)) = self.resolve_call_spec_params(
-                Self::extract_call_spec(&access.expr),
-                &self.current_spec,
-            ) else {
-                return false;
-            };
+        // §8.25, §6.18: `C#(int)::d = '{...}` names the static of that
+        // specialization, and so does `c_t::d` for a typedef of it.
+        let scoped = match &lvalue.kind {
+            ExprKind::MemberAccess(access) => match &access.expr.kind {
+                ExprKind::Specialization(_) => Some((
+                    self.resolve_call_spec_params(
+                        Self::extract_call_spec(&access.expr),
+                        &self.current_spec,
+                    ),
+                    &access.member.name,
+                )),
+                ExprKind::Ident(h) if access.scoped && h.path.len() == 1 => Some((
+                    self.resolve_typedef_spec(&h.path[0].name.name),
+                    &access.member.name,
+                )),
+                _ => None,
+            },
+            ExprKind::Ident(h) if h.path.len() == 2 && h.path[1].scoped => Some((
+                self.resolve_typedef_spec(&h.path[0].name.name),
+                &h.path[1].name.name,
+            )),
+            _ => None,
+        };
+        if let Some((Some((class, _)), member)) = scoped {
             return match self.expr_assoc_name(lvalue) {
-                Some(key) => {
-                    self.assign_static_collection_pattern(&class, &access.member.name, &key, items)
-                }
+                Some(key) => self.assign_static_collection_pattern(&class, member, &key, items),
                 None => false,
             };
         }
-        // The lvalue is either `obj.q`/`this.q` (MemberAccess) or a two-
+        // §8.9, §8.25: a method's bare `s` is the static of its class or of
+        // the running specialization. Rows, unpacked structs, events and
+        // virtual interfaces keep the element-wise spread of a declared
+        // variable.
+        if let ExprKind::Ident(hi) = &lvalue.kind
+            && hi.path.len() == 1
+            && hi.path[0].selects.is_empty()
+            && let member = &hi.path[0].name.name
+            && let Some(key) = self.instance_assoc_member(member)
+            && let Some((store, _)) = key.rsplit_once("::")
+            && let Some(class) = store.split('#').next().map(str::to_string)
+            && (self.module.classes.get(&class))
+                .is_some_and(|cd| cd.static_collections.iter().any(|(n, ..)| n == member))
+            && self
+                .coll_shape_at(&key)
+                .is_none_or(|(shape, depth)| depth + 1 >= shape.dims.len())
+            && !self.is_event_collection(&key)
+            && !self.is_vif_collection(&key)
+            && !self.spec_static_elem(&key).is_some_and(|(dt, _)| {
+                matches!(
+                    self.resolve_dt_ref(&dt),
+                    DataType::Struct(su) if Self::spreads_member_wise(su)
+                )
+            })
+        {
+            return self.assign_static_collection_pattern(&class, member, &key, items);
+        }
         // The lvalue is either `obj.q`/`this.q` (MemberAccess) or a two-
         // segment `c.q` (flattened Ident). Resolve the object handle + member
         // from both forms.
@@ -606,6 +644,26 @@ impl Simulator {
         key: &str,
         items: &[AssignmentPatternItem],
     ) -> bool {
+        // §8.25: an object of a derived class can be the first to name this
+        // specialization (`class E extends C#(128)`). Creating its statics
+        // later would empty them.
+        if let Some((declared_by, sig)) = self.static_array_store_spec(key) {
+            self.ensure_spec_statics(&declared_by, &sig);
+            // The key does not spell a default that cannot be folded
+            // (`type T = logic [$clog2(W):0]`): the element type is unknown.
+            let args = Self::split_spec_args(&sig).len();
+            let unknown = self.module.classes.get(&declared_by).is_some_and(|cd| {
+                matches!(
+                    self.class_prop_decl_type(cd, member),
+                    Some(DataType::TypeReference { name, .. }) if !name.has_scope()
+                        && cd.type_param_names.contains(&name.name.name)
+                        && cd.param_order.iter().skip(args).any(|p| *p == name.name.name)
+                )
+            });
+            if unknown {
+                return false;
+            }
+        }
         let mut cur = Some(class);
         let mut decl = None;
         while let Some(cn) = cur {
@@ -650,7 +708,11 @@ impl Simulator {
                 return false;
             };
             let exprs = self.pattern_ordered(items);
-            let elem_dt = self.class_member_coll_type(key).cloned();
+            let spec_elem = self.spec_static_elem(key);
+            let elem_dt = match &spec_elem {
+                Some((dt, _)) => Some(dt.clone()),
+                None => self.class_member_coll_type(key).cloned(),
+            };
             let struct_elem = elem_dt.as_ref().filter(|dt| {
                 matches!(
                     self.resolve_dt_ref(dt),
@@ -698,7 +760,8 @@ impl Simulator {
                 if let Some(dt) = struct_elem {
                     self.assign_pattern_or_leaf(&elem, dt, e);
                 } else {
-                    self.pattern_leaf_at_elem_width(&elem, e, w);
+                    let v = self.static_item_value(&spec_elem, w, e);
+                    self.set_signal_value_by_name(&elem, v);
                 }
             }
             return true;
@@ -708,26 +771,124 @@ impl Simulator {
             return true;
         }
         let exprs = self.pattern_ordered(items);
-        let elem_dt = self.class_member_coll_type(key).cloned();
-        let struct_elem = elem_dt.as_ref().filter(|dt| {
-            matches!(
-                self.resolve_dt_ref(dt),
-                DataType::Struct(su) if Self::spreads_member_wise(su)
-            )
+        let spec_elem = self.spec_static_elem(key);
+        let elem_dt = match &spec_elem {
+            Some((dt, _)) => Some(dt.clone()),
+            None => self.class_member_coll_type(key).cloned(),
+        };
+        let struct_elem = elem_dt.and_then(|dt| match self.resolve_dt_ref(&dt) {
+            DataType::Struct(su) if Self::spreads_member_wise(su) => Some((su.clone(), dt)),
+            _ => None,
         });
+        // §10.9: an item can read the collection itself (`s = '{s[1], s[0]}`),
+        // so every item is evaluated before the first one is stored.
+        let held = format!("@pattern#{}", self.next_dyn_id);
+        self.next_dyn_id += 1;
+        let mut values = Vec::with_capacity(exprs.len());
         for (i, e) in exprs.iter().enumerate() {
-            let elem = format!("{}[{}]", key, i);
-            if self.assoc_row_item(&elem, None, e) {
+            if self.assoc_row_item(&format!("{key}[{i}]"), None, e) {
                 continue;
             }
-            if let Some(dt) = struct_elem {
-                self.assign_pattern_or_leaf(&elem, dt, e);
+            if let Some((_, dt)) = &struct_elem {
+                self.assign_pattern_or_leaf(&format!("{held}[{i}]"), dt, e);
             } else {
-                self.pattern_leaf_at_elem_width(&elem, e, w);
+                values.push((i, self.static_item_value(&spec_elem, w, e)));
             }
+        }
+        if let Some((su, _)) = &struct_elem {
+            for i in 0..exprs.len() {
+                self.copy_unpacked_struct(&format!("{key}[{i}]"), &format!("{held}[{i}]"), su);
+            }
+            self.cleanup_dyn_storage(&held);
+        }
+        for (i, v) in values {
+            self.set_signal_value_by_name(&format!("{key}[{i}]"), v);
         }
         self.set_queue_size(key, exprs.len() as u64);
         true
+    }
+
+    /// §8.25: the element type of the static collection or fixed array stored
+    /// at `key`, and its width, in the specialization the key names
+    /// (`Class#spec::member`), or in a class without parameters
+    /// (`Class::member`). A parameterized class itself knows only the defaults
+    /// of its parameters. The width is 0 for a type that is not integral.
+    /// None for any other store.
+    fn spec_static_elem(&self, key: &str) -> Option<(DataType, u32)> {
+        let (store, member) = key.rsplit_once("::")?;
+        let Some((class, sig)) = self.static_array_store_spec(key) else {
+            let cd = self.module.classes.get(store)?;
+            let (_, _, width) = cd.static_collections.iter().find(|(n, ..)| n == member)?;
+            let dt = self.class_prop_decl_type(cd, member)?.clone();
+            let integral = Self::integral_dt(self.resolve_dt_ref(&dt));
+            return (!self.class_is_parameterized(store))
+                .then(|| (dt, if integral { *width } else { 0 }));
+        };
+        let cd = self.module.classes.get(&class)?;
+        let decl = self.class_prop_decl_type(cd, member)?;
+        let args = Self::split_spec_args(&sig);
+        let type_arg = |name: &str| {
+            let i = cd.param_order.iter().position(|p| p == name)?;
+            let is_type = cd.type_param_names.iter().any(|t| t == name);
+            args.get(i)
+                .filter(|_| is_type)
+                .map(|a| a.trim().to_string())
+        };
+        let bound = match decl {
+            DataType::TypeReference {
+                name, dimensions, ..
+            } if dimensions.is_empty() && !name.has_scope() => {
+                type_arg(&name.name.name).and_then(|arg| {
+                    self.bound_typedef_dt(&arg)
+                        .or_else(|| self.resolve_type_binding_dt(&arg))
+                })
+            }
+            _ => self.bind_type_params_in(decl, &type_arg),
+        };
+        let dt = bound.unwrap_or_else(|| decl.clone());
+        // The store was registered at the width of this specialization.
+        let width = self
+            .array_bounds_opt(key)
+            .map(|(_, _, w)| w)
+            .or_else(|| self.module.assoc_elem_widths.get(key).copied())
+            .filter(|_| Self::integral_dt(self.resolve_dt_ref(&dt)))
+            .unwrap_or(0);
+        Some((dt, width))
+    }
+
+    /// §10.9, §10.7: the value that the pattern item `e` stores in an element,
+    /// not an unpacked struct, of a static collection: one of the type
+    /// `spec_elem` (see `spec_static_elem`), or `declared` bits wide in a
+    /// class without parameters.
+    fn static_item_value(
+        &mut self,
+        spec_elem: &Option<(DataType, u32)>,
+        declared: u32,
+        e: &Expression,
+    ) -> Value {
+        let Some((dt, width)) = spec_elem else {
+            return self.eval_at_elem_width(e, declared);
+        };
+        let v = match self.eval_in_packed_type(e, dt) {
+            Some(v) => v,
+            None => self.eval_at_elem_width(e, *width),
+        };
+        self.fit_to_spec_elem(dt, *width, v)
+    }
+
+    /// §10.7: `v` converted to `dt`, the element type of a specialization's
+    /// static collection, `width` bits wide (see `spec_static_elem`).
+    fn fit_to_spec_elem(&self, dt: &DataType, width: u32, v: Value) -> Value {
+        let types = &self.module.typedef_types;
+        if super::elaborate::is_type_shortreal_resolved(dt, types) {
+            Value::from_f64(v.to_f64() as f32 as f64)
+        } else if super::elaborate::is_type_real_resolved(dt, types) {
+            Value::from_f64(v.to_f64())
+        } else if super::elaborate::is_type_string_resolved(dt, types) {
+            Self::sv_string_cast(&v)
+        } else {
+            Self::fit_queue_elem_to(self.integral_queue_type(dt, width), v)
+        }
     }
 
     /// §7.9.11 / §10.9.2: assign the pattern `'{k: v, ..., default: d}` to
@@ -740,38 +901,40 @@ impl Simulator {
         val_w: u32,
         items: &[AssignmentPatternItem],
     ) {
-        self.assoc_clear(scoped, true);
-        let elem_dt = self
-            .class_member_coll_type(scoped)
-            .cloned()
+        let spec_elem = self.spec_static_elem(scoped);
+        let decl_dt = match &spec_elem {
+            Some((dt, _)) => Some(dt.clone()),
+            None => self.class_member_coll_type(scoped).cloned(),
+        };
+        let elem_dt = decl_dt
+            .clone()
             .filter(|dt| matches!(self.resolve_dt_ref(dt), DataType::Struct(_)));
+        // §10.9: an item can read the array itself (`m = '{0: m[1]}`), so the
+        // items are evaluated before its contents go. A row or a struct is
+        // assigned in place.
+        let mut default = None;
+        let mut entries = Vec::with_capacity(items.len());
         for item in items {
             if let AssignmentPatternItem::Default(e) = item {
                 if elem_dt.is_none() {
-                    let mut v = if val_w > 0 {
-                        self.eval_expr_ctx(e, val_w)
-                    } else {
-                        self.eval_expr(e)
-                    };
-                    if val_w > 0 && !v.is_real && v.width != val_w {
-                        v = v.resize_for_assign(val_w);
-                    }
-                    if let Some(dt) = self.class_member_coll_type(scoped) {
-                        if super::elaborate::is_type_two_state_resolved(
-                            dt,
-                            &self.module.typedef_types,
-                        ) {
-                            v = v.to_two_state();
+                    default = Some(match &spec_elem {
+                        // §10.8: `default:` is not an assignment-like context.
+                        Some((dt, width)) => {
+                            let v = self.eval_expr(e);
+                            self.fit_to_spec_elem(dt, *width, v)
                         }
-                        v.is_signed = super::elaborate::is_type_signed_resolved(
-                            dt,
-                            &self.module.typedef_types,
-                        );
-                    }
-                    // §7.9.11: the decoded `default:` rides the AssocTable's
-                    // evaluated_default (per-object), never an owned `{h}#...`
-                    // key in a global metadata table (#1714 E.6).
-                    self.assoc_table_or_default(scoped).evaluated_default = Some(v);
+                        None => {
+                            let mut v = self.eval_at_elem_width(e, val_w);
+                            if let Some(dt) = &decl_dt {
+                                let types = &self.module.typedef_types;
+                                if super::elaborate::is_type_two_state_resolved(dt, types) {
+                                    v = v.to_two_state();
+                                }
+                                v.is_signed = super::elaborate::is_type_signed_resolved(dt, types);
+                            }
+                            v
+                        }
+                    });
                 }
                 continue;
             }
@@ -782,23 +945,35 @@ impl Simulator {
                 continue;
             };
             let target = Self::name_with_key(scoped, &key.to_canon_string());
-            if self.assoc_row_item(&target, None, item.expr()) {
+            let value = if elem_dt.is_some() || self.coll_row_kind(&target).is_some() {
+                None
+            } else if spec_elem.is_some() {
+                Some(self.static_item_value(&spec_elem, val_w, item.expr()))
+            } else {
+                let v = if val_w > 0 {
+                    self.eval_expr_ctx(item.expr(), val_w)
+                } else {
+                    self.eval_expr(item.expr())
+                };
+                Some(self.fit_assoc_elem_val(scoped, v))
+            };
+            entries.push((key, target, value, item.expr()));
+        }
+        self.assoc_clear(scoped, true);
+        if default.is_some() {
+            // §7.9.11: the decoded `default:` rides the AssocTable's
+            // evaluated_default (per-object), never an owned `{h}#...`
+            // key in a global metadata table (#1714 E.6).
+            self.assoc_table_or_default(scoped).evaluated_default = default;
+        }
+        for (key, target, value, e) in entries {
+            if let Some(value) = value {
+                self.assoc_set_scalar(scoped, key, value);
+            } else if self.assoc_row_item(&target, None, e) {
                 continue;
-            }
-            match &elem_dt {
-                Some(dt) => {
-                    self.assign_pattern_or_leaf(&target, dt, item.expr());
-                    self.assoc_mark_compound(scoped, key, target);
-                }
-                None => {
-                    let v = if val_w > 0 {
-                        self.eval_expr_ctx(item.expr(), val_w)
-                    } else {
-                        self.eval_expr(item.expr())
-                    };
-                    let fitted = self.fit_assoc_elem_val(scoped, v);
-                    self.assoc_set_scalar(scoped, key, fitted);
-                }
+            } else if let Some(dt) = &elem_dt {
+                self.assign_pattern_or_leaf(&target, dt, e);
+                self.assoc_mark_compound(scoped, key, target);
             }
         }
     }
@@ -808,15 +983,20 @@ impl Simulator {
     /// `assign_pattern_or_leaf` (whose width comes from a typed declaration,
     /// which a by-handle class collection lacks).
     pub(super) fn pattern_leaf_at_elem_width(&mut self, target: &str, e: &Expression, ew: u32) {
-        let mut v = if ew > 0 {
-            self.eval_expr_ctx(e, ew)
-        } else {
-            self.eval_expr(e)
-        };
-        if ew > 0 && !v.is_real && v.width != ew {
-            v = v.resize_for_assign(ew);
-        }
+        let v = self.eval_at_elem_width(e, ew);
         self.set_signal_value_by_name(target, v);
+    }
+
+    /// `e` evaluated for an element `ew` bits wide, self-determined for 0.
+    fn eval_at_elem_width(&mut self, e: &Expression, ew: u32) -> Value {
+        if ew == 0 {
+            return self.eval_expr(e);
+        }
+        let v = self.eval_expr_ctx(e, ew);
+        if v.is_real || v.width == ew {
+            return v;
+        }
+        v.resize_for_assign(ew)
     }
 
     /// Whether an aggregate keeps each member in its OWN signal, so an
@@ -1560,23 +1740,14 @@ impl Simulator {
     /// row's whole value: create the row and assign it the item. Written as
     /// one leaf value, the row kept no entries. Returns whether it did.
     fn assoc_row_item(&mut self, cell: &str, elem_dt: Option<&DataType>, e: &Expression) -> bool {
-        if !self.has_coll_rows {
-            return false;
-        }
         // §7.4.5/§7.10: the caller sizes a queue or dynamic parent after its
         // items. A row that is itself a QUEUE or DYNAMIC array (`q = '{'{1,2},…}`
         // on `int q[$][$]`) must be routed through `assign_whole_coll` the same
         // way an associative-of-array row is; it was skipped, so such a row fell
         // to the scalar element fill (#1875).
-        let mut is_str = false;
-        match self.coll_shape_at(cell) {
-            Some((shape, depth)) if depth >= 1 => match shape.dims.get(depth) {
-                Some(Dim::Assoc(k)) => is_str = *k == KeyKind::String,
-                Some(Dim::Queue | Dim::Dyn) => {}
-                _ => return false,
-            },
-            _ => return false,
-        }
+        let Some(is_str) = self.coll_row_kind(cell) else {
+            return false;
+        };
         if !self.ensure_row(cell) {
             class_metadata!(
                 self.module.associative_arrays,
@@ -1585,6 +1756,20 @@ impl Simulator {
         }
         self.assign_whole_coll(cell, elem_dt, e);
         true
+    }
+
+    /// Whether the collection element `cell` is itself declared a queue,
+    /// dynamic or associative array, and if so whether string keys index it.
+    fn coll_row_kind(&self, cell: &str) -> Option<bool> {
+        if !self.has_coll_rows {
+            return None;
+        }
+        let (shape, depth) = self.coll_shape_at(cell)?;
+        match shape.dims.get(depth).filter(|_| depth >= 1)? {
+            Dim::Assoc(k) => Some(*k == KeyKind::String),
+            Dim::Queue | Dim::Dyn => Some(false),
+            _ => None,
+        }
     }
 
     /// §7.9.9: `dst = src` where one side is a class property (`l_assoc` /

@@ -2163,6 +2163,9 @@ impl Simulator {
             slot_time: None,
             default,
             site: clock_site,
+            op_code: Default::default(),
+            gate_code: Default::default(),
+            gate_span: None,
         });
         let mut sample_ids = Vec::new();
         self.collect_sva_signal_ids(operand, &mut sample_ids);
@@ -2226,13 +2229,11 @@ impl Simulator {
                 self.activation_scope
                     .replace(Some(self.sva_sites[s].scope.clone()))
             });
-            let gate = self.sampled_watches[i].gate.clone();
+            let gate = self.sampled_watches[i].gate.as_ref().map(|_| ());
             let deferred_gate = self.sampled_watches[i].action_gate && gate.is_some();
-            let qualifies =
-                deferred_gate || gate.as_ref().is_none_or(|g| self.eval_expr(g).is_true());
+            let qualifies = deferred_gate || gate.is_none() || self.watch_sample(i, true).is_true();
             let sample = if qualifies {
-                let e = self.sampled_watches[i].expr.clone();
-                Some(self.eval_expr(&e))
+                Some(self.watch_sample(i, false))
             } else {
                 None
             };

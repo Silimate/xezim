@@ -8,6 +8,16 @@
 //! Timing-check conditions (§31.7) share the compiler set-up and the kept
 //! program type.
 //!
+//! The operand and the `$past` gate of each sampled-value function
+//! (§16.9.3) are evaluated at every tick of their clock to fill its history,
+//! and are compiled under the same rules (kind `sampled_operand`, with
+//! counts of its own; `sva_leaf` is the booleans). Their programs read the
+//! Preponed samples the tick installs, in the clocking assertion's scope,
+//! and the check against the interpreter compares the whole value (width,
+//! sign and x and z bits), since the sample is kept. A function whose clock
+//! no concurrent assertion gives (a clocking argument, a procedure) stays
+//! with the interpreter as `no_site`.
+//!
 //! A boolean compiles only when it writes nothing and reads only variables
 //! of the design and constants. A sequence's local variable (§16.10), a
 //! sampled-value function (§16.9.3), an automatic variable, a class member,
@@ -105,6 +115,26 @@ impl PureCode {
 impl std::fmt::Debug for PureCode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("PureCode")
+    }
+}
+
+/// The kinds of compiled expression, each with counts of its own: the
+/// booleans of a concurrent assertion's sequences, and the operands and
+/// `$past` gates of sampled-value functions (§16.9.3), evaluated at each
+/// tick of their clock.
+#[derive(Clone, Copy)]
+pub(super) enum PureKind {
+    SvaLeaf,
+    SampledOperand,
+}
+
+impl PureKind {
+    /// The kind's name in the `[PROF]` and `[PURE]` lines.
+    fn label(self) -> &'static str {
+        match self {
+            PureKind::SvaLeaf => "sva_leaf",
+            PureKind::SampledOperand => "sampled_operand",
+        }
     }
 }
 
@@ -315,25 +345,48 @@ impl Simulator {
     /// interpreter: the index in `PureStats::reasons` of a reason of
     /// `compile_sva_leaf`, or of `disabled` with `XEZIM_PURE_EXPRS=0`.
     fn build_sva_leaf(&mut self, e: &Expression) -> Result<PureProg, u8> {
-        let built = if pure_on() {
-            self.compile_sva_leaf(e)
-        } else {
-            Err("disabled")
+        self.build_pure(PureKind::SvaLeaf, e, None)
+    }
+
+    /// The counts of `kind`.
+    fn pure_stats_of(&mut self, kind: PureKind) -> &mut PureStats {
+        match kind {
+            PureKind::SvaLeaf => &mut self.pure_stats,
+            PureKind::SampledOperand => &mut self.pure_stats_op,
+        }
+    }
+
+    /// The program for `e`, an expression of `kind`, or why it stays with
+    /// the interpreter (an index in the kind's `PureStats::reasons`):
+    /// `refuse` when the caller has a reason, `disabled` with
+    /// `XEZIM_PURE_EXPRS=0`, else a reason of `compile_sva_leaf`.
+    fn build_pure(
+        &mut self,
+        kind: PureKind,
+        e: &Expression,
+        refuse: Option<&'static str>,
+    ) -> Result<PureProg, u8> {
+        let built = match refuse {
+            Some(why) => Err(why),
+            None if !pure_on() => Err("disabled"),
+            None => self.compile_sva_leaf(e),
         };
         match built {
             Ok(prog) => {
-                self.pure_stats.counts[0] += 1;
+                self.pure_stats_of(kind).counts[0] += 1;
                 Ok(prog)
             }
             Err(why) => {
-                self.pure_stats.counts[1] += 1;
-                let i = self.pure_stats.reason(why);
-                if let Some(r) = self.pure_stats.reasons.get_mut(i as usize) {
+                let stats = self.pure_stats_of(kind);
+                stats.counts[1] += 1;
+                let i = stats.reason(why);
+                if let Some(r) = stats.reasons.get_mut(i as usize) {
                     r.1 += 1;
                 }
                 if pure_sites() {
                     eprintln!(
-                        "[PURE] sva_leaf refused={why} site={:?} bytes={}..{} `{}`",
+                        "[PURE] {} refused={why} site={:?} bytes={}..{} `{}`",
+                        kind.label(),
                         self.active_sva_site,
                         e.span.start,
                         e.span.end,
@@ -343,6 +396,104 @@ impl Simulator {
                 Err(i)
             }
         }
+    }
+
+    /// §16.9.3: the value at this tick of the operand (`gate` false) or of
+    /// the `$past` gate (`gate` true) of sampled watch `i`, which
+    /// `tick_sampled_watches` evaluates with the Preponed samples in the
+    /// signal table and the clocking assertion's scope active. Through the
+    /// watch's program when it has one, built at the first tick, else
+    /// through the interpreter. A watch whose clock no concurrent assertion
+    /// gives (a clocking argument, a sampled-value call in a procedure)
+    /// stays with the interpreter: its names are not resolved in an
+    /// assertion's scope.
+    pub(super) fn watch_sample(&mut self, i: usize, gate: bool) -> Value {
+        let code = {
+            let w = &mut self.sampled_watches[i];
+            if gate {
+                let span = w
+                    .gate
+                    .as_ref()
+                    .map(|g| (g.span.start as usize, g.span.end as usize));
+                if w.gate_span != span {
+                    w.gate_code = PureCode::default();
+                    w.gate_span = span;
+                }
+                std::mem::take(&mut w.gate_code)
+            } else {
+                std::mem::take(&mut w.op_code)
+            }
+        };
+        let v = self.watch_sample_with(i, gate, &code);
+        let w = &mut self.sampled_watches[i];
+        if gate {
+            w.gate_code = code;
+        } else {
+            w.op_code = code;
+        }
+        v
+    }
+
+    /// The operand or the gate of sampled watch `i`.
+    fn watch_expr(&self, i: usize, gate: bool) -> Expression {
+        let w = &self.sampled_watches[i];
+        match &w.gate {
+            Some(g) if gate => g.clone(),
+            _ => w.expr.clone(),
+        }
+    }
+
+    fn watch_sample_with(&mut self, i: usize, gate: bool, code: &PureCode) -> Value {
+        let built = match code.prog.get() {
+            Some(b) => b,
+            None => {
+                let e = self.watch_expr(i, gate);
+                let refuse = self.sampled_watches[i].site.is_none().then_some("no_site");
+                let b = self.build_pure(PureKind::SampledOperand, &e, refuse);
+                code.audits.store(COND_AUDIT_EVALS, Relaxed);
+                code.prog.get_or_init(|| b)
+            }
+        };
+        let prog = match built {
+            Ok(_) if code.off.load(Relaxed) => Err(AUDIT_OFF),
+            b => b.as_ref().map_err(|&why| why),
+        };
+        let prog = match prog {
+            Ok(p) => p,
+            Err(why) => {
+                self.pure_stats_op.counts[3] += 1;
+                if let Some(r) = self.pure_stats_op.reasons.get_mut(why as usize) {
+                    r.2 += 1;
+                }
+                let e = self.watch_expr(i, gate);
+                return self.eval_expr(&e);
+            }
+        };
+        self.pure_stats_op.counts[2] += 1;
+        let mut v = self.run_pure_prog(prog);
+        let audits = code.audits.load(Relaxed);
+        if audits > 0 || pure_verify() {
+            code.audits.store(audits.saturating_sub(1), Relaxed);
+            let e = self.watch_expr(i, gate);
+            let want = self.eval_expr(&e);
+            // A gate counts by its truth; an operand's sample is kept, so
+            // its width, sign and x/z bits must agree too.
+            let same = if gate {
+                want.is_true() == v.is_true()
+            } else {
+                want == v
+            };
+            if !same {
+                self.pure_stats_op.counts[4] += 1;
+                eprintln!(
+                    "[PURE-DIVERGE] sampled_operand watch={i} gate={gate} bytes={}..{} compiled={v:?} interpreted={want:?}",
+                    e.span.start, e.span.end
+                );
+                code.off.store(true, Relaxed);
+                v = want;
+            }
+        }
+        v
     }
 
     /// Compile `e`, a boolean of a concurrent assertion, under the rules in
@@ -814,25 +965,31 @@ impl Simulator {
 
     /// The `[PROF] pure_exprs` and `[PROF] pure_refused` lines.
     pub(super) fn pure_stats_lines(&self) -> Vec<String> {
-        let c = self.pure_stats.counts;
-        let mut out = vec![format!(
-            "[PROF] pure_exprs sva_leaf compiled={} refused={} evals_compiled={} evals_interpreted={} audit_off={}",
-            c[0], c[1], c[2], c[3], c[4]
-        )];
-        // One line per reason met, by name: the booleans refused for it and
-        // their evaluations (`folded` and `audit_off` count no refused
-        // boolean).
-        let mut met: Vec<&(&str, u64, u64)> = self
-            .pure_stats
-            .reasons
-            .iter()
-            .filter(|r| r.1 > 0 || r.2 > 0)
-            .collect();
-        met.sort_unstable_by_key(|r| r.0);
-        for (why, n, evals) in met {
+        let mut out = Vec::new();
+        for (kind, stats) in [
+            (PureKind::SvaLeaf, &self.pure_stats),
+            (PureKind::SampledOperand, &self.pure_stats_op),
+        ] {
+            let label = kind.label();
+            let c = stats.counts;
             out.push(format!(
-                "[PROF] pure_refused sva_leaf {why}={n} evals={evals}"
+                "[PROF] pure_exprs {label} compiled={} refused={} evals_compiled={} evals_interpreted={} audit_off={}",
+                c[0], c[1], c[2], c[3], c[4]
             ));
+            // One line per reason met, by name: the expressions refused for
+            // it and their evaluations (`folded` and `audit_off` count no
+            // refused expression).
+            let mut met: Vec<&(&str, u64, u64)> = stats
+                .reasons
+                .iter()
+                .filter(|r| r.1 > 0 || r.2 > 0)
+                .collect();
+            met.sort_unstable_by_key(|r| r.0);
+            for (why, n, evals) in met {
+                out.push(format!(
+                    "[PROF] pure_refused {label} {why}={n} evals={evals}"
+                ));
+            }
         }
         out
     }

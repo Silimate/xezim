@@ -1009,6 +1009,16 @@ pub(super) struct SampledWatch {
     /// The concurrent assertion that clocks this watch, if any.
     #[serde(default)]
     pub(super) site: Option<usize>,
+    /// The program of the operand (`pure_code`), built at the first tick.
+    /// Not saved: a restored watch builds it again.
+    #[serde(skip)]
+    pub(super) op_code: super::pure_code::PureCode,
+    /// The program of the `$past` gate, and the span of the gate it was
+    /// built for: a reader that sets another gate drops it.
+    #[serde(skip)]
+    pub(super) gate_code: super::pure_code::PureCode,
+    #[serde(skip)]
+    pub(super) gate_span: Option<(usize, usize)>,
 }
 
 /// One `assert` / `assume` / `cover` statement in one instance, with the

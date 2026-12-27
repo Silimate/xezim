@@ -10,6 +10,12 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* A signed signal, local variable or `$past`/`$sampled` value in an
+  assertion's boolean is extended by its sign when its operand is wider, as
+  in `(-a) > u` with `a` signed and narrower than `u` (§11.8.1, §16.5.1).
+  It was extended as unsigned. With compiled booleans the counts also
+  depended on whether the first four evaluations agreed with that reading
+  and on `XEZIM_PURE_VERIFY`.
 * An array element can be written with an index that is itself a part-select
   (`mem[addr[5:0]] = data`, `h.a[k[0 +: 4]] = v`) while a class object or a
   static class variable exists. The run ended with a stack overflow (§7.4.5,

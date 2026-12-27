@@ -385,6 +385,18 @@ impl super::elaborate::TypeEnv for Simulator {
                     super::elaborate::is_type_signed_resolved(dt, &self.module.typedef_types)
                 })
             }
+            // §11.8.1, §16.10: a signal, local variable or kept operand an
+            // assertion reads through its marker has the sign of what it reads.
+            ExprKind::SystemCall(call) if call.name == SVA_SIG_MARKER => {
+                self.sva_sig_signed(&call.args)
+            }
+            // §16.9.3: `$sampled` and `$past` return a value of the type of
+            // their first argument.
+            ExprKind::SystemCall(call) if matches!(call.name.as_str(), "$sampled" | "$past") => {
+                call.args
+                    .first()
+                    .and_then(|a| super::elaborate::expression_signedness(a, self))
+            }
             ExprKind::Call(bx_call) => { let func = &bx_call.func; self.call_return_type(func).map(|dt| {
                 super::elaborate::is_type_signed_resolved(&dt, &self.module.typedef_types)
             }) },

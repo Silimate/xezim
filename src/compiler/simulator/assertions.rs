@@ -5683,6 +5683,23 @@ impl Simulator {
         self.signal_widths.get(k).copied()
     }
 
+    /// The sign of an `SVA_SIG_MARKER` read (§11.8.1): with one argument its
+    /// signal's declared sign, with two (a local variable, §16.10) its slot's
+    /// type, with three (an operand kept from the tick) the kept value's.
+    /// None when the marker names no signal, slot or kept operand.
+    pub(super) fn sva_sig_signed(&self, args: &[Expression]) -> Option<bool> {
+        let k = Self::sva_signal_marker_id(args)?;
+        match args.len() {
+            2 => self
+                .sva_lv_types
+                .get(k)
+                .map(|t| t.1)
+                .or_else(|| self.sva_lv.get(k).map(|v| v.is_signed)),
+            3 => self.sva_consts.get(k).map(|v| v.is_signed),
+            _ => self.signal_signed.get(k).copied(),
+        }
+    }
+
     /// §16.10: a local variable read (a two-argument `SVA_SIG_MARKER`: the
     /// slot, then 1) from the thread being evaluated.
     #[inline(never)]

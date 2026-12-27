@@ -22,6 +22,9 @@
 //!
 //! Booleans that mix signed and unsigned operands of different widths
 //! (§11.8.1) are checked against the same expressions in an `always` block.
+//! A signed literal that `===` or `!==` compares with a wider operand not
+//! known to be signed, which the interpreter extends by its sign, stays
+//! with the interpreter; the forms both readings agree on compile.
 //!
 //! xezim gave the same counts before the booleans were compiled.
 use std::path::{Path, PathBuf};
@@ -268,6 +271,92 @@ const MIXED_EXPECTED: [&str; 10] = [
 /// Booleans of `MIXED` compiled; none is left to the interpreter.
 const MIXED_COMPILED: u64 = 10;
 
+const LITERALS: &str = r#"
+// Signed literals compared by `===`, `!==` and `==?`, each next to the same
+// comparison in an always block. The first four keep the interpreter's
+// reading, which extends the literal by its sign (2'sd3 is 3'b111 next to
+// u3), and an always block does not share it. The clock rises at 5, 15,
+// ..., 395.
+`timescale 1ns/1ns
+module top;
+  logic clk = 0;
+  always #5 clk = ~clk;
+  int n = 0;
+  logic [2:0] u3 = 0;
+  logic [7:0] u8 = 0;
+  logic [63:0] w = 0;
+  logic [3:0] x4 = 0;
+  logic signed [2:0] s3 = 0;
+  int p [11], e [11];
+  always @(negedge clk) begin
+    n <= n + 1;
+    u3 <= n[2:0];
+    s3 <= n[4:2];
+    w <= n[0] ? '1 : 64'hff;
+    case (n[2:0])
+      0, 2, 5: u8 <= 8'hf8;
+      1, 6: u8 <= 8'h08;
+      3: u8 <= 8'hff;
+      default: u8 <= 8'h00;
+    endcase
+    case (n[1:0])
+      0, 2: x4 <= 4'b0x01;
+      1: x4 <= 4'bxx01;
+      3: x4 <= 4'b0101;
+    endcase
+  end
+  l0: assert property (@(posedge clk) 2'sd3 !== u3) p[0]++;
+  l1: assert property (@(posedge clk) w === 8'shff) p[1]++;
+  l2: assert property (@(posedge clk) x4 !== 3'sbx01) p[2]++;
+  l3: assert property (@(posedge clk) -4'sd8 === u8) p[3]++;
+  l4: assert property (@(posedge clk) u8 === 0) p[4]++;
+  l5: assert property (@(posedge clk) u3 !== 1) p[5]++;
+  l6: assert property (@(posedge clk) -4'd1 === u8) p[6]++;
+  l7: assert property (@(posedge clk) -1 === w) p[7]++;
+  l8: assert property (@(posedge clk) s3 === 2'sd3) p[8]++;
+  l9: assert property (@(posedge clk) 2'sd3 === u3[1:0]) p[9]++;
+  l10: assert property (@(posedge clk) u3 ==? 2'sb1?) p[10]++;
+  always @(posedge clk) begin
+    if (2'sd3 !== u3) e[0]++;
+    if (w === 8'shff) e[1]++;
+    if (x4 !== 3'sbx01) e[2]++;
+    if (-4'sd8 === u8) e[3]++;
+    if (u8 === 0) e[4]++;
+    if (u3 !== 1) e[5]++;
+    if (-4'd1 === u8) e[6]++;
+    if (-1 === w) e[7]++;
+    if (s3 === 2'sd3) e[8]++;
+    if (2'sd3 === u3[1:0]) e[9]++;
+    if (u3 ==? 2'sb1?) e[10]++;
+  end
+  initial #403 begin
+    foreach (p[k]) $display("T %0d pass %0d always %0d", k, p[k], e[k]);
+    $finish;
+  end
+endmodule
+"#;
+
+/// The passes of `LITERALS`' assertions and of their `always` twins.
+const LITERALS_EXPECTED: [&str; 11] = [
+    "T 0 pass 36 always 35",
+    "T 1 pass 19 always 20",
+    "T 2 pass 30 always 20",
+    "T 3 pass 10 always 15",
+    "T 4 pass 10 always 10",
+    "T 5 pass 35 always 35",
+    "T 6 pass 5 always 5",
+    "T 7 pass 19 always 19",
+    "T 8 pass 4 always 4",
+    "T 9 pass 9 always 9",
+    "T 10 pass 9 always 9",
+];
+
+/// `LITERALS`' booleans compiled, and those left to the interpreter: the
+/// first four and the `==?`, at each of their 40 evaluations.
+const LITERALS_COMPILED: u64 = 6;
+const LITERALS_REFUSED: [(&str, u64, u64); 2] =
+    [("BinaryOp_other", 1, 40), ("signed_literal", 4, 160)];
+
 /// A fresh directory holding `design.sv`.
 fn design_dir(tag: &str, design: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("xezim_sva_leaf_{tag}_{}", std::process::id()));
@@ -459,6 +548,52 @@ fn mixed_signs_count_as_in_an_always_block() {
     }
     let interpreted = run_in(&dir, &[("XEZIM_PURE_EXPRS", "0")], &[]);
     assert_eq!(t_lines(&interpreted), MIXED_EXPECTED, "{interpreted}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A signed literal that `===` or `!==` compares with a wider operand not
+/// known to be signed stays with the interpreter, which extends it by its
+/// sign where a compiled boolean would extend it with zeros, and counts
+/// under `signed_literal`: a top bit of 1 or x, and a sign in front of a
+/// signed number. A literal with 0 on top, an unsigned number under a sign,
+/// a signed other operand and one as wide as the literal compile and count
+/// what their `always` twins count; so does `==?`, which stays with the
+/// interpreter because compiled code has no wildcard equality (it counts
+/// under `BinaryOp_other`). The counts are the same in every
+/// mode, with every evaluation checked and with nothing compiled. Before,
+/// the first four compiled, and their audit turned them off or they counted
+/// as the `always` block.
+#[test]
+fn a_signed_literal_the_interpreter_extends_by_its_sign_stays_there() {
+    let dir = design_dir("literals", LITERALS);
+    let want: Vec<(String, u64, u64)> = LITERALS_REFUSED
+        .iter()
+        .map(|&(w, n, e)| (w.to_string(), n, e))
+        .collect();
+    for env in MODES {
+        for verify in [false, true] {
+            let mut env = env.to_vec();
+            if verify {
+                env.push(("XEZIM_PURE_VERIFY", "1"));
+            }
+            let text = run_in(&dir, &env, &[]);
+            assert_eq!(t_lines(&text), LITERALS_EXPECTED, "{env:?}:\n{text}");
+            assert_no_divergence(&text, &format!("{env:?}"));
+            assert_eq!(
+                counter(&text, "compiled="),
+                LITERALS_COMPILED,
+                "{env:?}:\n{text}"
+            );
+            assert_eq!(refused(&text), want, "{env:?}:\n{text}");
+            assert_evals_add_up(&text, &format!("{env:?}"));
+        }
+    }
+    for l in &LITERALS_EXPECTED[4..] {
+        let n: Vec<&str> = l.split_whitespace().collect();
+        assert_eq!(n[3], n[5], "{l}");
+    }
+    let interpreted = run_in(&dir, &[("XEZIM_PURE_EXPRS", "0")], &[]);
+    assert_eq!(t_lines(&interpreted), LITERALS_EXPECTED, "{interpreted}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -237,6 +237,53 @@ fn without_compiling_the_operands_the_counts_are_the_same() {
     assert_eq!(counter_of(&text, "sva_leaf", "compiled="), 0, "{text}");
 }
 
+/// §16.9.3: `$past` has the type of its operand, also before the operand
+/// has the history it asks for. An operand that is a `$past` with its own
+/// clock, of another such `$past` of a signed expression, reads the inner
+/// one at ticks where it has no history yet, in each of two instances; the
+/// compiled operand gives that default value signed, and the interpreter
+/// must too, or the audit, which compares whole values, prints
+/// `[PURE-DIVERGE]` in the default mode for a design with nothing wrong.
+/// The bits are the same, so the counts are the same either way.
+const PAST_DEFAULT_SIGN: &str = "`timescale 1ps/1ps
+module unit (input logic clk, input logic ck2);
+  logic signed [3:0] s;
+  logic signed [12:0] w = 13'sd5;
+  int pc [3], fc [3];
+  always @(negedge clk) w <= w - 13'sd11;
+  a0: assert property (@(posedge clk) $rose($past($past(s, 1, , @(posedge ck2)), 1, , @(posedge ck2))))
+    pc[0]++; else fc[0]++;
+  a1: assert property (@(posedge clk) $stable($past($past(w, 1, , @(posedge ck2)), 1, , @(posedge ck2))))
+    pc[1]++; else fc[1]++;
+  a2: assert property (@(posedge clk) $past($past(16'shdd54), 1, , @(posedge ck2)) != 16'sd0)
+    pc[2]++; else fc[2]++;
+  final for (int i = 0; i < 3; i++) $display(\"T %m %0d pass %0d fail %0d\", i, pc[i], fc[i]);
+endmodule
+module top;
+  logic clk = 0, ck2 = 0;
+  always #5 clk = ~clk;
+  always #7 ck2 = ~ck2;
+  unit u0(.clk(clk), .ck2(ck2));
+  unit u1(.clk(clk), .ck2(ck2));
+  initial #205 $finish;
+endmodule
+";
+
+#[test]
+fn a_past_before_its_history_has_its_operands_sign() {
+    let dir = design_dir("past_default", PAST_DEFAULT_SIGN);
+    let on = run_in(&dir, &[], &[]);
+    let verify = run_in(&dir, &[("XEZIM_PURE_VERIFY", "1")], &[]);
+    let off = run_in(&dir, &[("XEZIM_PURE_EXPRS", "0")], &[]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(t_lines(&on).len(), 6, "{on}");
+    assert_eq!(t_lines(&on), t_lines(&off), "{on}\n{off}");
+    assert_eq!(t_lines(&verify), t_lines(&off), "{verify}\n{off}");
+    assert_no_divergence(&on, "default mode");
+    assert_no_divergence(&verify, "every evaluation checked");
+    assert!(counter(&on, "compiled=") >= 4, "{on}");
+}
+
 /// `lines` without `a0`'s.
 fn but_a0(lines: Vec<&str>) -> Vec<&str> {
     lines

@@ -670,6 +670,13 @@ impl Simulator {
         e: &Expression,
         h: &HierarchicalIdentifier,
     ) -> Option<(DataType, Rank)> {
+        // §26.3: `pkg::c_t::q` is the `c_t::q` that the next step resolves.
+        if self.has_static_class_arrays
+            && let Some(name) = self.pkg_typedef_static_ref(e)
+            && let ExprKind::Ident(h) = &name.kind
+        {
+            return self.ident_decl_type(&name, h);
+        }
         // §6.18, §8.25: a static collection named through a typedef of its
         // class (`c_t::q`) has the element type recorded for its store.
         let typedef_static = match h.path.as_slice() {

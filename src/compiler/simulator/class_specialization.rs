@@ -4110,6 +4110,15 @@ impl Simulator {
                 };
                 if let Some(v) = enclosing {
                     frags[i] = v;
+                } else if !omitted_slot.get(i).copied().unwrap_or(false)
+                    && self.type_arg_is_design_type(cd, &frags[i])
+                {
+                    // §23.9: a written argument names the design's type, not
+                    // the parameter of the same name. A built-in type is
+                    // written out, so that no later lookup can mix them up.
+                    if let Some(spelled) = self.design_builtin_type_frag(&frags[i]) {
+                        frags[i] = spelled;
+                    }
                 } else if let Some(d) = self.param_default_fragment(cd, i, &frags[..i]) {
                     frags[i] = d;
                 }
@@ -4139,6 +4148,68 @@ impl Simulator {
             }
         }
         frags.join(",")
+    }
+
+    /// §8.25, §23.9: whether the type argument `name`, spelled like the type
+    /// parameter of `cd` that it is for, is a type of the design (`C #(T)`
+    /// with `typedef struct {..} T;` for `class C #(type T = int)`). True
+    /// outside a class, and in one without a type or a parameter of that name.
+    /// In a class with such a parameter, true if its specialization binds the
+    /// parameter to that type.
+    fn type_arg_is_design_type(
+        &self,
+        cd: &crate::compiler::elaborate::ElaboratedClass,
+        name: &str,
+    ) -> bool {
+        if !cd.type_param_names.iter().any(|t| t == name)
+            || !(self.module.typedef_types.contains_key(name)
+                || self.module.classes.contains_key(name))
+        {
+            return false;
+        }
+        let Some(Some(ctx)) = self.class_context_stack.last() else {
+            return true;
+        };
+        if self.class_local_typedef_decl(ctx, name).is_some() {
+            return false;
+        }
+        let Some((base, sig)) = self.lexical_value_spec() else {
+            return true;
+        };
+        let place = (self.module.classes.get(&base))
+            .and_then(|class| class.param_order.iter().position(|p| p == name));
+        match place {
+            Some(i) => Self::spec_arg_at(&sig, i).is_some_and(|arg| arg.trim() == name),
+            None => true,
+        }
+    }
+
+    /// §6.18, §6.22.1: the built-in type that the design's typedef `name`
+    /// stands for, written out (`logic[11:0]`), whatever a class calls its
+    /// type parameters. None for a typedef of any other type and for no
+    /// typedef.
+    fn design_builtin_type_frag(&self, name: &str) -> Option<String> {
+        let mut dt = self.module.typedef_types.get(name)?;
+        for _ in 0..8 {
+            match dt {
+                DataType::TypeReference {
+                    name: target,
+                    dimensions,
+                    type_args,
+                    ..
+                } if dimensions.is_empty() && type_args.is_empty() && !target.has_scope() => {
+                    dt = self.module.typedef_types.get(&target.name.name)?;
+                }
+                DataType::IntegerAtom { .. }
+                | DataType::IntegerVector { .. }
+                | DataType::Real { .. }
+                | DataType::Simple { .. } => {
+                    return crate::elaborate::data_type_to_spec_fragment(dt);
+                }
+                _ => return None,
+            }
+        }
+        None
     }
 
     /// The active method's lexical specialization, including an inherited
@@ -4205,9 +4276,10 @@ impl Simulator {
         std::borrow::Cow::Owned(self.spec_static_coll_key_in_class(name, &ctx))
     }
 
-    /// The per-specialization store of the static collection `name` when
-    /// running a static method of a parameterized class (see
-    /// `spec_static_coll_key`); `None` everywhere else.
+    /// The store of the static collection `name` in a static method, if a
+    /// specialization qualifies it (see `spec_static_coll_key`) or, for a
+    /// collection of structs, a class (`N::q`, §8.9); `None` for one kept under
+    /// its bare name and everywhere else.
     #[inline]
     pub(super) fn static_method_coll_key(&self, name: &str) -> Option<String> {
         if !matches!(self.class_context_stack.last(), Some(Some(_)))
@@ -4233,7 +4305,9 @@ impl Simulator {
             return None;
         }
         let k = self.spec_static_coll_key_in_class(name, ctx);
-        k.contains('#').then_some(k)
+        // The rows of `static int d[][]` are found under the bare name.
+        (k.contains('#') || k.contains("::") && self.queue_elem_struct_cow(&k).is_some())
+            .then_some(k)
     }
 
     /// Resolve a bare static-collection member `name` to its storage key,

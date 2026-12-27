@@ -1446,7 +1446,11 @@ impl Simulator {
             cur = b.as_ref();
         }
         // A bare name, or a class member reached through a handle (`h.m`).
-        let base_name = match self.assoc_array_storage_name(cur) {
+        let named = match self.method_static_store(cur) {
+            Some(store) if self.is_associative_array(&store) => Some(store),
+            _ => self.assoc_array_storage_name(cur),
+        };
+        let base_name = match named {
             Some(n) => n,
             None if matches!(&cur.kind, ExprKind::MemberAccess(_))
                 || matches!(&cur.kind, ExprKind::Ident(h) if h.path.len() >= 2) =>

@@ -2224,6 +2224,7 @@ impl Simulator {
     #[inline]
     pub(super) fn sig_insert(&mut self, name: String, val: Value) -> Option<Value> {
         if self.has_static_class_arrays
+            && name.as_bytes().contains(&b':')
             && let Some(scope_end) = name.rfind("::")
             && let Some(index_start) = name[scope_end..].find('[')
         {

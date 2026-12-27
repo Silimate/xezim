@@ -2681,6 +2681,13 @@ impl Simulator {
             self.exec_stmt_blocking_assign_body(stmt, &canon, rvalue);
             return;
         }
+        // §26.3: so is `pkg::c_t::d`, for a typedef `c_t`.
+        if self.has_static_class_arrays
+            && let Some(target) = self.pkg_typedef_static_ref(lvalue)
+        {
+            self.exec_stmt_blocking_assign_body(stmt, &target, rvalue);
+            return;
+        }
         // §23.6, §25.9: a virtual-interface variable named hierarchically
         // (`top.vif = a;`) is assigned as its bare name is.
         let hier_lvalue = match &lvalue.kind {
@@ -3283,6 +3290,15 @@ impl Simulator {
                 ExprKind::AssignmentPattern(_) | ExprKind::Concatenation(_)
             )
             && self.assign_unpacked_row(lvalue, rvalue)
+        {
+            self.settle_after_proc_write();
+            return;
+        }
+        // §13.4.1: and an array that a call returns to such an element.
+        if self.has_coll_rows
+            && matches!(lvalue.kind, ExprKind::Index { .. })
+            && matches!(rvalue.kind, ExprKind::Call(_))
+            && self.assign_call_to_coll_row(lvalue, rvalue)
         {
             self.settle_after_proc_write();
             return;

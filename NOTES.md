@@ -35,6 +35,16 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   (§6.16), a pattern item is evaluated in the element's type, and `default:`
   works for an associative array of packed structs (§7.9.11).
   (Silimate/xezim#665)
+* A static queue, dynamic or associative array is one array under every name
+  of its class (§8.9, §8.25). Writes were lost or went to a module's variable
+  of the same name for a row or a struct (`c_t::d[1] = row`; an append at
+  `c_t::q[c_t::q.size()]` left the size alone, §7.10.1), through a class that
+  extends a specialization (`class PL extends C#(6)`, `PL::d[1] = 4`, §8.13),
+  for a type argument spelled like the parameter (`C#(T)` of
+  `class C #(type T = byte)`, §23.9), as the first use of a default
+  specialization, and through a package's typedef (`pkg::c_t::d = new[2]`,
+  §26.3). `always_comb` and `assign` that read such an array run again after
+  a write to it (§9.2.2.2.1, §10.3.2). (Silimate/xezim#665)
 * An append whose index reads the queue's size (`q[q.size()] = v`, also in a
   row or through a `ref` formal) stores its value in the new element. The
   index was evaluated again after the queue had grown, so the value went one

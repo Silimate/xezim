@@ -162,7 +162,7 @@ impl Simulator {
         self.init_two_state_struct_members();
         self.init_static_struct_holders();
         self.has_static_class_arrays =
-            (self.module.classes.values()).any(|cd| !cd.static_fixed_arrays.is_empty());
+            (self.module.classes.values()).any(|cd| Self::holds_static_arrays(cd));
         self.static_vif_array_names = self.static_vif_array_name_set();
         self.may_bind_static_vif =
             !self.vif_capable_static_set().is_empty() || !self.static_vif_array_names.is_empty();
@@ -1157,7 +1157,8 @@ impl Simulator {
             .filter_map(|dt| self.spec_from_typedef_dt(dt))
             .collect();
         // §8.25: so does a typedef that gives no parameters (`typedef P #() PD;`)
-        // of a class whose static arrays the default specialization holds.
+        // of a class whose static arrays and queues the default
+        // specialization holds.
         referenced_specs.extend(referenced.iter().filter_map(|dt| {
             let DataType::TypeReference {
                 name, type_args, ..
@@ -1166,7 +1167,7 @@ impl Simulator {
                 return None;
             };
             let class = self.module.classes.get(&name.name.name)?;
-            if !type_args.is_empty() || class.static_fixed_arrays.is_empty() {
+            if !type_args.is_empty() || !Self::holds_static_arrays(class) {
                 return None;
             }
             Some((
@@ -1175,7 +1176,7 @@ impl Simulator {
             ))
         }));
         // §8.9, §8.13: so does `class E extends P #(12)`, whose objects never
-        // construct a `P #(12)` that would size its static arrays. An argument
+        // construct a `P #(12)` that would set up its static arrays. An argument
         // that may name a parameter of a module with several instances waits
         // for `new`, which knows the instance (§23.9).
         let per_instance = self.any_multi_modclass();

@@ -353,9 +353,14 @@ impl Simulator {
                     return false;
                 }
                 if let ExprKind::Ident(h) = &base.kind {
-                    let qn = self.resolve_hier_name(h);
-                    if self.has_queue_var(&*qn) {
-                        let name = qn.into_owned();
+                    // §8.13, §8.25: a static that a class inherits from a
+                    // specialization (`PL::q`) has the store of that one, not
+                    // the one its bare name spells.
+                    let store = (self.names_class_static(base))
+                        .then(|| self.expr_assoc_name(base))
+                        .flatten();
+                    let name = store.unwrap_or_else(|| self.resolve_hier_name(h).into_owned());
+                    if self.has_queue_var(&name) {
                         let size = self.get_queue_size(&name);
                         let Some(i) = self.prepare_sequence_write(&name, &iv) else {
                             return false;

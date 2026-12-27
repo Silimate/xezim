@@ -1938,8 +1938,8 @@ pub struct Simulator {
     /// Names of the static unpacked-struct properties any class declares
     /// (gates the `static_struct_holders` lookups).
     static_struct_names: HashSet<String>,
-    /// §8.9: a class declares a static fixed-size array, which is storage
-    /// that needs no object (see `no_class_objects`).
+    /// §8.9: a class declares a static array of any kind or a static queue,
+    /// which is storage that needs no object (see `no_class_objects`).
     has_static_class_arrays: bool,
     /// Interned per-variable packed-struct layouts (O(1) field lookup +
     /// precomputed 2-state bitmask for mixed structs), shared across

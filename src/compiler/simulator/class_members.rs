@@ -682,13 +682,20 @@ impl Simulator {
         Some((declaring.to_string(), sig))
     }
 
+    /// §8.9: whether the class `cd` itself declares a static array of a fixed
+    /// size, dynamic array, associative array or queue.
+    pub(super) fn holds_static_arrays(cd: &crate::compiler::elaborate::ElaboratedClass) -> bool {
+        !cd.static_fixed_arrays.is_empty() || !cd.static_collections.is_empty()
+    }
+
     /// §8.9, §8.13: the specialization that class `class_name`, not
-    /// parameterized itself, extends, when it brings in static fixed arrays.
+    /// parameterized itself, extends, when it brings in static arrays or
+    /// queues.
     pub(super) fn inherited_array_spec(&self, class_name: &str) -> Option<(String, String)> {
         let mut cur = self.get_class_def(class_name)?.extends.as_deref();
         for _ in 0..64 {
             let cd = self.get_class_def(cur?)?;
-            if !cd.static_fixed_arrays.is_empty() && self.class_is_parameterized(&cd.name) {
+            if Self::holds_static_arrays(cd) && self.class_is_parameterized(&cd.name) {
                 return self.inherited_param_spec(class_name);
             }
             cur = cd.extends.as_deref();
@@ -842,30 +849,91 @@ impl Simulator {
             .filter(|key| !self.static_elem_type_unknown(key, member))
     }
 
+    /// §8.23: whether `e` names a static of a class through the class or a
+    /// typedef of it (`N::q`, `n::q`).
+    pub(super) fn names_class_static(&self, e: &Expression) -> bool {
+        let (scope, member) = match &e.kind {
+            ExprKind::Ident(h) if h.root.is_none() => match h.path.as_slice() {
+                [scope, member] if scope.selects.is_empty() && member.selects.is_empty() => {
+                    (&scope.name.name, &member.name.name)
+                }
+                _ => return false,
+            },
+            ExprKind::MemberAccess(access) => match &access.expr.kind {
+                ExprKind::Ident(h) if h.path.len() == 1 && h.path[0].selects.is_empty() => {
+                    (&h.path[0].name.name, &access.member.name)
+                }
+                _ => return false,
+            },
+            _ => return false,
+        };
+        self.class_member_names().static_or_param.contains(member)
+            && (self.module.classes.contains_key(scope) || self.typedef_class(scope).is_some())
+    }
+
+    /// Whether a method of a class runs. A static task with a delay runs in a
+    /// class context without a `this` entry, any other static method with
+    /// handle 0.
+    pub(super) fn in_class_method(&self) -> bool {
+        self.this_stack.last().copied().flatten().is_some()
+            || matches!(self.class_context_stack.last(), Some(Some(_)))
+    }
+
+    /// §8.9, §8.25: the store of the static collection that the bare name `e`
+    /// names in a method, if a class or a specialization qualifies it
+    /// (`C#5::m`). None outside a method, for a local or formal of that name,
+    /// and for a static kept under its bare name.
+    pub(super) fn method_static_store(&mut self, e: &Expression) -> Option<String> {
+        if !matches!(self.class_context_stack.last(), Some(Some(_))) {
+            return None;
+        }
+        let ExprKind::Ident(h) = &e.kind else {
+            return None;
+        };
+        let [seg] = h.path.as_slice() else {
+            return None;
+        };
+        if !seg.selects.is_empty()
+            || !self
+                .class_member_names()
+                .static_or_param
+                .contains(&seg.name.name)
+        {
+            return None;
+        }
+        self.expr_assoc_name(e).filter(|store| store.contains("::"))
+    }
+
     /// Whether a select chain on the static collection `alias::member` is
     /// evaluated as it is written, and not under the class's own name. The
     /// chain resolves to the same store (see `typedef_static_coll_key`), and
     /// only this spelling reaches what is below an element: a character of a
     /// string, a member of a struct, anything in an associative array, and, if
     /// the store shares its name with a module's variable, any part of an
-    /// element. The rows of a queue or dynamic array (`static int d[][]`) are
-    /// found under the class's name.
+    /// element. So is a row of a fixed size (`static int d[][2]`), and what is
+    /// below it. The rows of a queue or dynamic array that change size
+    /// themselves (`static int d[][]`) are found under the class's name.
     fn typedef_chain_stays(&self, alias: &str, member: &str) -> bool {
         let Some(key) = self.typedef_static_coll_key(alias, member) else {
             return false;
         };
+        if self.is_associative_array(&key) {
+            return true;
+        }
+        let shape = self
+            .typedef_class(alias)
+            .and_then(|class| self.class_prop_shape(&class, member));
+        let rows = shape.map_or(&[][..], |shape| shape.dims.get(1..).unwrap_or_default());
+        if !rows.is_empty() {
+            return rows.iter().all(|dim| matches!(dim, Dim::Fixed(_)));
+        }
         let string = self.is_string_collection(&key);
-        let Some(dt) = self.module.var_decl_types.get(&key) else {
-            return key != member && string;
-        };
-        let rows = || {
-            self.typedef_class(alias)
-                .and_then(|class| self.class_prop_shape(&class, member))
-                .is_some_and(|shape| shape.dims.len() > 1)
-        };
-        let below =
-            key == member || string || matches!(self.resolve_dt_ref(dt), DataType::Struct(_));
-        self.is_associative_array(&key) || below && !rows()
+        match self.module.var_decl_types.get(&key) {
+            Some(dt) => {
+                key == member || string || matches!(self.resolve_dt_ref(dt), DataType::Struct(_))
+            }
+            None => key != member && string,
+        }
     }
 
     /// The class that `alias`, a typedef with or without parameters, names, or
@@ -2177,7 +2245,15 @@ impl Simulator {
             return None;
         }
         self.ensure_bare_class_scope_statics(class);
-        Some(self.spec_static_coll_key_in_class(member, class))
+        // §8.25.1: outside every specialization the name of a parameterized
+        // class is its default one, which a base class can depend on
+        // (`class H #(int N = 1) extends C #(N + 1)`). None if a default is
+        // not known: the store is then the class's own.
+        let spec = match self.current_spec {
+            None => (self.default_spec_sig(class)).map(|sig| (class.to_string(), sig)),
+            Some(_) => None,
+        };
+        Some(self.spec_static_coll_key_in_class_with(member, class, spec.as_ref()))
     }
 
     /// Initialize the statics a bare class-scope reference (`Cls::member`,
@@ -2187,7 +2263,8 @@ impl Simulator {
     /// this a first access through the bare spelling leaves the store
     /// unregistered/uninitialized and a later `Cls#(W)::member` access
     /// initializes it then, resetting what the bare access already wrote.
-    /// A non-parameterized class has no per-spec statics to initialize.
+    /// A non-parameterized class has no per-spec statics of its own, only
+    /// those of the specialization it extends (§8.13).
     pub(super) fn ensure_bare_class_scope_statics(&mut self, class: &str) {
         if self.is_mangled_pkg_class(class) || self.class_is_parameterized(class) {
             let sig = match &self.current_spec {
@@ -2195,6 +2272,8 @@ impl Simulator {
                 _ => self.canonicalize_spec_sig(class, ""),
             };
             self.ensure_spec_statics(class, &sig);
+        } else if let Some((base, sig)) = self.inherited_array_spec(class) {
+            self.ensure_spec_statics(&base, &sig);
         }
     }
 
@@ -2559,6 +2638,98 @@ impl Simulator {
         Some(out)
     }
 
+    /// §26.3, §8.23: the reference `pkg::alias::m`, or a part of `m`, without
+    /// the package, where `alias` is a typedef of a class in the package and
+    /// `m` a static queue, dynamic or associative array of that class. None for
+    /// any other expression.
+    pub(super) fn pkg_typedef_static_ref(&self, e: &Expression) -> Option<Expression> {
+        let kind = match &e.kind {
+            ExprKind::Index { expr, index } => ExprKind::Index {
+                expr: Box::new(self.pkg_typedef_static_ref(expr)?),
+                index: index.clone(),
+            },
+            ExprKind::RangeSelect(range) => ExprKind::RangeSelect(Box::new(RangeSelectData {
+                expr: Box::new(self.pkg_typedef_static_ref(&range.expr)?),
+                ..(**range).clone()
+            })),
+            // A module's process has the name in one identifier.
+            ExprKind::Ident(h) => {
+                let [pkg, alias, member, ..] = h.path.as_slice() else {
+                    return None;
+                };
+                if h.root.is_some() || !pkg.selects.is_empty() || !alias.selects.is_empty() {
+                    return None;
+                }
+                let name = self.pkg_static_coll_alias(
+                    &pkg.name.name,
+                    &alias.name.name,
+                    &member.name.name,
+                )?;
+                let mut hier = h.clone();
+                hier.path.remove(0);
+                hier.path[0].name.name = name;
+                hier.path[1].scoped = true;
+                hier.cached_signal_id = crate::ast::cache::SignalCache::new(None);
+                hier.cached_resolved_name = crate::ast::cache::NameCache::new();
+                ExprKind::Ident(hier)
+            }
+            // A subroutine has one member access for each scope.
+            ExprKind::MemberAccess(access) => {
+                let owner = match &access.expr.kind {
+                    ExprKind::MemberAccess(link) => match &link.expr.kind {
+                        ExprKind::Ident(h) if h.path.len() == 1 && h.path[0].selects.is_empty() => {
+                            self.pkg_static_coll_alias(
+                                &h.path[0].name.name,
+                                &link.member.name,
+                                &access.member.name,
+                            )
+                            .map(|name| (h, name))
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let (expr, scoped) = match owner {
+                    Some((h, name)) => {
+                        let mut hier = h.clone();
+                        hier.path[0].name.name = name;
+                        hier.cached_signal_id = crate::ast::cache::SignalCache::new(None);
+                        hier.cached_resolved_name = crate::ast::cache::NameCache::new();
+                        (Expression::new(ExprKind::Ident(hier), e.span), true)
+                    }
+                    None => (self.pkg_typedef_static_ref(&access.expr)?, access.scoped),
+                };
+                ExprKind::MemberAccess(Box::new(crate::ast::expr::MemberAccessData {
+                    expr: Box::new(expr),
+                    member: access.member.clone(),
+                    scoped,
+                }))
+            }
+            _ => return None,
+        };
+        Some(Expression::new(kind, e.span))
+    }
+
+    /// The name in the typedef table of `alias`, a typedef of the package
+    /// `pkg` for a class with the static collection `member`. A typedef name
+    /// that several scopes declare is entered as `pkg::alias`. None if `pkg`
+    /// is no package, or a variable hides it, and for any other `alias` or
+    /// `member`.
+    fn pkg_static_coll_alias(&self, pkg: &str, alias: &str, member: &str) -> Option<String> {
+        if !self.class_member_names().static_or_param.contains(member)
+            || !self.module.packages.contains(pkg)
+            || self.signal_name_to_id.contains_key(pkg)
+            || self.local_stack.last().is_some_and(|m| m.contains_key(pkg))
+        {
+            return None;
+        }
+        let name = [format!("{pkg}::{alias}"), alias.to_string()]
+            .into_iter()
+            .find(|name| self.module.typedef_types.contains_key(name))?;
+        self.typedef_static_coll_key(&name, member)?;
+        Some(name)
+    }
+
     /// Whether `expr` names a whole associative array, so that a select of it
     /// takes a key and not an index (§7.8).
     pub(super) fn names_assoc_array(&mut self, expr: &Expression) -> bool {
@@ -2576,6 +2747,12 @@ impl Simulator {
         // reference's declared class sees.
         if let Some(seen) = self.shadowed_rewrite(expr) {
             return self.expr_assoc_name(&seen);
+        }
+        // §26.3: `pkg::c_t::d` names the store that `c_t::d` does.
+        if self.has_static_class_arrays
+            && let Some(target) = self.pkg_typedef_static_ref(expr)
+        {
+            return self.expr_assoc_name(&target);
         }
         // §7.8: a collection MEMBER OF A STRUCT property (`obj.pkt.qmem[k]`,
         // `pkt.qmem.push_back(v)`, `pkt.dmem = new[n]`) stores under the

@@ -611,8 +611,9 @@ impl Simulator {
 
     /// §8.9, §8.25: the class, name and store of the static collection that a
     /// method's bare `s` names: of its class, or of the running specialization.
-    /// None for rows, unpacked structs, events and virtual interfaces, which
-    /// keep the element-wise spread of a declared variable.
+    /// None for unpacked structs, events, virtual interfaces and the rows of a
+    /// queue or dynamic array, which keep the element-wise spread of a declared
+    /// variable.
     fn bare_static_coll(&mut self, lvalue: &Expression) -> Option<(String, String, String)> {
         let ExprKind::Ident(hi) = &lvalue.kind else {
             return None;
@@ -629,7 +630,11 @@ impl Simulator {
         let class = key.rsplit_once("::")?.0.split('#').next()?.to_string();
         let declares = (self.module.classes.get(&class))
             .is_some_and(|cd| cd.static_collections.iter().any(|(n, ..)| n == member));
-        (declares && self.stores_items_whole(&class, member, &key))
+        // §7.8, §7.4.5: the spread of an associative array's rows would name a
+        // module's variable of the same name.
+        let assoc_rows =
+            self.is_associative_array(&key) && self.coll_fixed_row_dims(&key).is_some();
+        (declares && (assoc_rows || self.stores_items_whole(&class, member, &key)))
             .then(|| (class, member.clone(), key))
     }
 
@@ -973,6 +978,20 @@ impl Simulator {
             _ => self.bind_type_params_in(decl, &type_arg),
         };
         let dt = bound.unwrap_or_else(|| decl.clone());
+        // §8.25, §23.9: an argument spelled like a type parameter of the class
+        // (`C #(T)` with `typedef struct {..} T;` for `class C #(type T)`) is
+        // the type outside the class, not the parameter again.
+        let dt = match &dt {
+            DataType::TypeReference {
+                name, dimensions, ..
+            } if dimensions.is_empty()
+                && !name.has_scope()
+                && cd.type_param_names.contains(&name.name.name) =>
+            {
+                self.resolve_dt_ref(&dt).clone()
+            }
+            _ => dt,
+        };
         // The store was registered at the width of this specialization.
         let width = self
             .array_bounds_opt(key)
@@ -1040,6 +1059,12 @@ impl Simulator {
         let elem_dt = decl_dt
             .clone()
             .filter(|dt| matches!(self.resolve_dt_ref(dt), DataType::Struct(_)));
+        // §7.4.5: an item for an array of rows of a fixed size
+        // (`int m[int][3]`) is a row, not one value.
+        let rows = decl_dt.as_ref().and_then(|dt| {
+            let (dims, descending) = self.coll_fixed_row_dims(scoped)?;
+            Some((dims, descending, self.leaf_elem_type(dt)))
+        });
         // §10.9: an item can read the array itself (`m = '{0: m[1]}`), so the
         // items are evaluated before its contents go. A row or a struct is
         // assigned in place.
@@ -1085,18 +1110,19 @@ impl Simulator {
                 continue;
             };
             let target = Self::name_with_key(scoped, &key.to_canon_string());
-            let value = if elem_dt.is_some() || self.coll_row_kind(&target).is_some() {
-                None
-            } else if spec_elem.is_some() {
-                Some(self.static_item_value(&spec_elem, val_w, item.expr()))
-            } else {
-                let v = if val_w > 0 {
-                    self.eval_expr_ctx(item.expr(), val_w)
+            let value =
+                if elem_dt.is_some() || rows.is_some() || self.coll_row_kind(&target).is_some() {
+                    None
+                } else if spec_elem.is_some() {
+                    Some(self.static_item_value(&spec_elem, val_w, item.expr()))
                 } else {
-                    self.eval_expr(item.expr())
+                    let v = if val_w > 0 {
+                        self.eval_expr_ctx(item.expr(), val_w)
+                    } else {
+                        self.eval_expr(item.expr())
+                    };
+                    Some(self.fit_assoc_elem_val(scoped, v))
                 };
-                Some(self.fit_assoc_elem_val(scoped, v))
-            };
             entries.push((key, target, value, item.expr()));
         }
         self.assoc_clear(scoped, true);
@@ -1109,6 +1135,8 @@ impl Simulator {
         for (key, target, value, e) in entries {
             if let Some(value) = value {
                 self.assoc_set_scalar(scoped, key, value);
+            } else if let Some((dims, descending, dt)) = &rows {
+                self.assign_fixed_row(&target, dims, descending, dt, e);
             } else if self.assoc_row_item(&target, None, e) {
                 continue;
             } else if let Some(dt) = &elem_dt {
@@ -8452,17 +8480,22 @@ impl Simulator {
             idx_exprs.push(index);
             cur = expr;
         }
-        let ExprKind::Ident(h) = &cur.kind else {
-            return false;
-        };
         // §8.4, §23.9: in a method a bare name is the property of `this` (or
         // a local), not a same-named module array; the class row spread
         // owns it.
-        if idx_exprs.is_empty() || self.bare_selected_storage_shadows_signal(h) {
+        if idx_exprs.is_empty()
+            || matches!(&cur.kind, ExprKind::Ident(h) if self.bare_selected_storage_shadows_signal(h))
+        {
             return false;
         }
         idx_exprs.reverse();
-        let name = self.resolve_hier_name(h).into_owned();
+        // §8.9, §8.25: the rows of a class's static are in the store that
+        // its name stands for, not in a variable of that name.
+        let name = match (self.static_rows_store(cur), &cur.kind) {
+            (Some(store), _) => store,
+            (None, ExprKind::Ident(h)) => self.resolve_hier_name(h).into_owned(),
+            _ => return false,
+        };
         if self.has_dynamic_array(&name) || self.is_associative_array(&name) {
             return self.assign_coll_fixed_row(&name, &idx_exprs, rvalue, row_value);
         }
@@ -8524,6 +8557,66 @@ impl Simulator {
         };
         let base = Self::elem_name(&name, &idx);
         self.assign_fixed_row(&base, &dims[k..], &descending, &dt, rvalue)
+    }
+
+    /// §7.6, §13.4.1: `target = call` for an element of a queue, dynamic or
+    /// associative array of fixed-size arrays (`q[1] = f(r)`): the array that
+    /// the call returns is copied left to right. The element just past the end
+    /// of a queue is appended, and any other missing one is not written
+    /// (§7.10.1, §7.4.6). True once the call has run. False, with nothing
+    /// evaluated, for any other target or call.
+    pub(super) fn assign_call_to_coll_row(
+        &mut self,
+        target: &Expression,
+        call: &Expression,
+    ) -> bool {
+        let ExprKind::Index { expr: base, .. } = &target.kind else {
+            return false;
+        };
+        if !Self::cond_expr_is_effect_free(target, false) {
+            return false;
+        }
+        let store = match (self.static_rows_store(base), &base.kind) {
+            (Some(store), _) => store,
+            (None, ExprKind::Ident(h))
+                if h.path.iter().all(|seg| seg.selects.is_empty())
+                    && !self.bare_selected_storage_shadows_signal(h) =>
+            {
+                self.resolve_hier_name(h).into_owned()
+            }
+            _ => return false,
+        };
+        if self.coll_fixed_row_dims(&store).is_none() || self.queue_elem_struct(&store).is_some() {
+            return false;
+        }
+        let Some(source) = self.ret_collection_operand(call) else {
+            return false;
+        };
+        let Some(source) = source else {
+            return true;
+        };
+        let Some((row, suffixes, _)) = self.nd_array_operand(target) else {
+            return true;
+        };
+        if self.get_queue_size(&source) != suffixes.len() as u64 {
+            return true;
+        }
+        if self.has_dynamic_array(&store) {
+            let index = (row.strip_suffix(']'))
+                .and_then(|row| row.rsplit_once('['))
+                .and_then(|(_, index)| index.parse::<i64>().ok());
+            if self.prepare_sequence_index(&store, index).is_none() {
+                return true;
+            }
+        }
+        for (k, suffix) in suffixes.iter().enumerate() {
+            let value = self
+                .get_signal_value_by_name(&Self::name_with_index(&source, k as i64))
+                .unwrap_or_else(|| Value::zero(32));
+            self.write_pattern_leaf(&format!("{row}{suffix}"), value);
+        }
+        self.touch_queue(&store);
+        true
     }
 
     /// §7.4.5: the dimensions of one element of the collection `name` (a

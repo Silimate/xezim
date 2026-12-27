@@ -718,7 +718,7 @@ impl Simulator {
             // member lift that the read side and `expr_assoc_name` use).
             let member_shadows = |sim: &Self, b: &str| -> bool {
                 !b.contains('.')
-                    && matches!(sim.this_stack.last(), Some(Some(_)))
+                    && sim.in_class_method()
                     && sim.instance_assoc_member(b).is_some()
             };
             if let Some(base) = base.filter(|b| !base_is_packed_member(self, b)) {
@@ -1000,6 +1000,16 @@ impl Simulator {
             fitted = self.fit_queue_push_elem(&an, fitted);
             if !fitted.is_real && !fitted.is_signed && self.signed_class_coll(&an) {
                 fitted = self.fit_signed_class_coll_elem(&an, fitted);
+            }
+            // §8.9: a static kept under its bare name shares its cells with a
+            // module's variable of that name, whose elements can be signals.
+            if !an.contains('#') && self.signal_name_to_id.contains_key(elem_name.as_str()) {
+                let changed = self.get_signal_value_by_name(&elem_name).as_ref() != Some(&fitted);
+                if changed {
+                    self.set_signal_value_by_name(&elem_name, fitted);
+                    self.touch_queue(&an);
+                }
+                return changed;
             }
             let changed = self.sig_get(&elem_name) != Some(&fitted);
             self.sig_insert(elem_name, fitted);

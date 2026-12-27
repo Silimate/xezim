@@ -3528,32 +3528,30 @@ impl Simulator {
             ExprKind::Index { expr, index } => {
                 let name: String = match &expr.kind {
                     ExprKind::Ident(h) if h.path.iter().all(|s| s.selects.is_empty()) => {
-                        let n = self.resolve_hier_name(h).into_owned();
+                        // §8.9: a class's static before a variable.
+                        let n = match self.static_rows_store(expr) {
+                            Some(store) => store,
+                            None => self.resolve_hier_name(h).into_owned(),
+                        };
                         if let Some(store) = self.class_nd_store(expr, &n) {
                             store
                         } else if self.has_array_2d_or_nd(&n) {
                             n
-                        } else if self.is_associative_array(&n)
-                            && let Some((dims, desc)) = self.coll_fixed_row_dims(&n)
-                        {
-                            // §7.8, §7.6: an element of an associative array
-                            // of fixed-size arrays (`aa["k"]` of `int
-                            // aa[string][2]`) is a row, in declared order.
-                            let kv = self.eval_expr(index);
-                            if kv.has_xz() {
-                                return None;
-                            }
-                            let key = self.assoc_key_str(&n, &kv);
-                            return Some((
-                                format!("{n}[{key}]"),
-                                Self::fixed_row_suffixes(&dims, &desc),
-                                true,
-                            ));
                         } else {
-                            return None;
+                            return self.assoc_fixed_row_operand(&n, index);
                         }
                     }
-                    ExprKind::MemberAccess(_bx_member_access10) => { self.class_nd_store(expr, "")? },
+                    ExprKind::MemberAccess(_bx_member_access10) => {
+                        if let Some(store) = self.class_nd_store(expr, "") {
+                            store
+                        } else {
+                            let store = self.static_rows_store(expr)?;
+                            if self.is_associative_array(&store) {
+                                return self.assoc_fixed_row_operand(&store, index);
+                            }
+                            store
+                        }
+                    }
                     _ => return None,
                 };
                 let rest: Vec<(i64, i64)> =
@@ -3589,6 +3587,28 @@ impl Simulator {
         }
     }
 
+    /// §7.8, §7.6: the element `index` of the associative array `store` of
+    /// fixed-size arrays (`aa["k"]` of `int aa[string][2]`) as the operand
+    /// that `nd_array_operand` returns: a row, in declared order. None for
+    /// any other store and for an unknown key.
+    fn assoc_fixed_row_operand(
+        &mut self,
+        store: &str,
+        index: &Expression,
+    ) -> Option<(String, Vec<String>, bool)> {
+        if !self.is_associative_array(store) {
+            return None;
+        }
+        let (dims, descending) = self.coll_fixed_row_dims(store)?;
+        let key = self.eval_expr(index);
+        if key.has_xz() {
+            return None;
+        }
+        let key = self.assoc_key_str(store, &key);
+        let suffixes = Self::fixed_row_suffixes(&dims, &descending);
+        Some((format!("{store}[{key}]"), suffixes, true))
+    }
+
     /// §7.4.2/§8: the per-object store (`<handle>#m`) of a fixed
     /// multi-dimensional class member named by `e` (`c.m`, `this.m`, or a
     /// bare `m` in a method, whose resolved name is `bare`).
@@ -3603,6 +3623,30 @@ impl Simulator {
         })?;
         (self.has_array_2d_or_nd(&store) && !self.has_dynamic_array(&store))
             .then_some(store)
+    }
+
+    /// §8.9, §8.25: the store of a static collection of fixed-size rows
+    /// (`static int m[int][3]`) that `e` names, in a method (`m`), through an
+    /// object (`o.m`) or through a class (`E::m`, `C#(5)::m`), if a class or a
+    /// specialization qualifies it. None for anything else, also for a static
+    /// kept under its bare name.
+    pub(super) fn static_rows_store(&mut self, e: &Expression) -> Option<String> {
+        let member = match &e.kind {
+            ExprKind::Ident(h) => &h.path.last()?.name.name,
+            ExprKind::MemberAccess(access)
+                if matches!(access.expr.kind, ExprKind::Specialization(_)) =>
+            {
+                &access.member.name
+            }
+            _ => return None,
+        };
+        if self.module.classes.is_empty()
+            || !self.class_member_names().static_or_param.contains(member)
+        {
+            return None;
+        }
+        let store = self.expr_assoc_name(e)?;
+        (store.contains("::") && self.coll_fixed_row_dims(&store).is_some()).then_some(store)
     }
 
     /// Whether a single index selects a fixed unpacked row (§7.6)
@@ -3676,6 +3720,18 @@ impl Simulator {
             });
         if lbase == rbase && lsfx == rsfx {
             return true;
+        }
+        // §7.10.1, §7.4.6: a row of a queue or dynamic array. The one just
+        // past the end of a queue is appended, and any other is not written.
+        if let Some((rows, index)) = lbase.strip_suffix(']').and_then(|row| row.rsplit_once('['))
+            && self.has_dynamic_array(rows)
+            && let Ok(index) = index.parse::<i64>()
+        {
+            let rows = rows.to_string();
+            if self.prepare_sequence_index(&rows, Some(index)).is_none() {
+                return true;
+            }
+            self.touch_queue(&rows);
         }
         // §7.8.6: an element of a row an associative array does not hold
         // reads the element type's default.

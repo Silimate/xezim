@@ -4584,12 +4584,40 @@ impl Simulator {
             }
         }
         self.sig_insert(key, Self::int_count(size));
+        if size != old_size {
+            self.touch_static_coll(obj_name);
+        }
+    }
+
+    /// §9.2.2.2.1, §8.9: run the blocks and assignments that read the static
+    /// collection of a class that `store` is or belongs to, after a change of
+    /// it. They depend on its proxy signal (see `static_coll_read_key`), which
+    /// exists only if there are any.
+    fn touch_static_coll(&mut self, store: &str) {
+        if self.module.classes.is_empty() || store.starts_with(|c: char| c.is_ascii_digit()) {
+            return;
+        }
+        // The key of a specialization can hold a range (`C#logic [3:0]::q`).
+        let member_at = store.rfind("::").map_or(0, |at| at + 2);
+        let member_end = store[member_at..]
+            .find('[')
+            .unwrap_or(store.len() - member_at);
+        let member = &store[member_at..member_at + member_end];
+        if !self.class_member_names().static_or_param.contains(member) {
+            return;
+        }
+        let proxy = format!("{STATIC_PROXY_PREFIX}{}", &store[..member_at + member_end]);
+        if let Some(&id) = self.signal_name_to_id.get(proxy.as_str()) {
+            self.mark_dirty_id(id);
+            self.dirty_any = true;
+        }
     }
 
     /// Mark a queue's `.size` proxy dirty WITHOUT changing the size — used by
     /// element-level mutations (`q[i] = v`, `q[i].member = v`) so comb readers
     /// of the queue re-evaluate.
     pub(super) fn touch_queue(&mut self, obj_name: &str) {
+        self.touch_static_coll(obj_name);
         let key = Self::name_with_suffix(obj_name, ".size");
         if let Some(&id) = self.signal_name_to_id.get(key.as_str()) {
             self.mark_dirty_id(id);

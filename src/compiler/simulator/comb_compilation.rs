@@ -2072,6 +2072,37 @@ impl Simulator {
         None
     }
 
+    /// §8.9, §8.23: the store of the static queue, dynamic or associative
+    /// array of a class that the read or written name `r` (`c.m`, `C.m`,
+    /// `p.C.m`, or a part of one) belongs to, where `c` is a typedef of the
+    /// class. The blocks that read it depend on a proxy signal of this key,
+    /// which `touch_static_coll` marks. None for any other name, and for a
+    /// name that is a signal's.
+    fn static_coll_read_key(&self, r: &str) -> Option<String> {
+        if self.module.classes.is_empty()
+            || !r.contains('.')
+            || self.signal_name_to_id.contains_key(r)
+        {
+            return None;
+        }
+        r.match_indices('.').find_map(|(dot, _)| {
+            let scope = &r[..dot];
+            let member = r[dot + 1..].split(['.', '[']).next()?;
+            if !self.class_member_names().static_or_param.contains(member) {
+                return None;
+            }
+            if let Some((pkg, class)) = scope.split_once('.') {
+                let owner = self.pkg_class_static_owner(pkg, class, member)?;
+                return (self.member_is_static_coll(&owner, member))
+                    .then(|| self.spec_static_coll_key_in_class(member, &owner));
+            }
+            if self.member_is_static_coll(scope, member) {
+                return Some(self.spec_static_coll_key_in_class(member, scope));
+            }
+            self.typedef_static_coll_key(scope, member)
+        })
+    }
+
     pub(super) fn ensure_static_proxy_id(
         &mut self,
         key: &str,
@@ -3697,6 +3728,19 @@ impl Simulator {
             let mut read_sig_ranges: Vec<(usize, usize)> = Vec::new();
             for r in &reads {
                 let mut found = false;
+                // §10.3.2, §8.23: a class's static collection (`c::m[1]`),
+                // whatever variable of the module has its name. The entry
+                // still re-evaluates at every settle, as for any operand
+                // without a signal of its own.
+                if let Some(key) = self.static_coll_read_key(r) {
+                    let (id, added) = self.ensure_static_proxy_id(&key, 1, false);
+                    dynamic_static_proxy_added |= added;
+                    if !rids.contains(&id) {
+                        rids.push(id);
+                    }
+                    unresolved_count += 1;
+                    continue;
+                }
                 // Root-marked read: the name is absolute by construction —
                 // never scope-qualify it (bytecode resolve_ident and the AST
                 // resolver both honor the root the same way).
@@ -4196,6 +4240,17 @@ impl Simulator {
                 let mut latch_ids: Vec<usize> = Vec::new();
                 for r in sens_reads.iter() {
                     let first_rid = rids.len();
+                    // §9.2.2.2.1, §8.23: a class's static collection
+                    // (`c::m[1]`), whatever variable of the module has its
+                    // name. A block that also writes it does not wait for it.
+                    if let Some(key) = self.static_coll_read_key(r) {
+                        let written =
+                            |w: &String| self.static_coll_read_key(w).is_some_and(|k| k == key);
+                        if !writes.iter().any(written) {
+                            pending_static_proxies.push((entries.len(), key, 1, false));
+                        }
+                        continue;
+                    }
                     if let Some(scope) = &scope_hint {
                         let q = format!("{}.{}", scope, r);
                         if let Some(&id) = self.signal_name_to_id.get(q.as_str()) {

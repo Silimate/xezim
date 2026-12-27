@@ -231,7 +231,7 @@ impl Simulator {
         let store = if self.is_associative_array(base) {
             match self.instance_assoc_member(base) {
                 Some(st)
-                    if self.this_stack.last().copied().flatten().is_some()
+                    if self.in_class_method()
                         && self.is_associative_array(&st) =>
                 {
                     st
@@ -452,7 +452,7 @@ impl Simulator {
                 // element. A write with it is ignored and a read returns the
                 // default, so it names none here (`aa[0]` was named instead).
                 if self.is_associative_array(&base) {
-                    if self.this_stack.last().copied().flatten().is_some()
+                    if self.in_class_method()
                         && let Some(st) = self.instance_assoc_member(&base)
                         && self.is_associative_array(&st)
                     {

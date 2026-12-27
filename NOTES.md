@@ -272,7 +272,7 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   full=… taken=…`.
 * The booleans of a concurrent assertion's sequences are compiled to
   bytecode the first time they are evaluated, and later evaluations run the
-  program (§16.7, Silimate/xezim#ISSUE_S4). The interpreter resolved every
+  program (§16.7, Silimate/xezim#684). The interpreter resolved every
   name and worked out every width again at each evaluation: 400 assertions
   over members of packed structures, whose 800 booleans are evaluated 5,018
   times in ten clock cycles, took 65.7 million instructions over those

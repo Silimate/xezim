@@ -17,7 +17,13 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   a dynamic array's `d[k]` wrote a real element or bit. The interpreter's
   stores did the same. Such an index is widened only where its negative
   values would reach an element, so an `int` index costs no extra
-  instruction.
+  instruction. A size cast of a signed value counts as signed here
+  (§6.24.1): `mem[3'(i)]` with `int i = 4` selects nothing, and
+  `mem[3'(unsigned'(i))]` indexes with its bits.
+* A bit store into a vector with negative labels takes a narrow signed index
+  (§7.4.6, §11.5.1). With `k = -4` of `logic signed [2:0] k`, `a[k] = 1` of
+  `logic [-1:-5] a` changed nothing, and neither did any store with a
+  negative `k` into `logic [1:-3] c`, blocking or nonblocking.
 * An array element can be written with an index that is itself a part-select
   (`mem[addr[5:0]] = data`, `h.a[k[0 +: 4]] = v`) while a class object or a
   static class variable exists. The run ended with a stack overflow (§7.4.5,

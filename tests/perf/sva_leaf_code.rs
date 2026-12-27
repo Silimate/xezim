@@ -1,0 +1,402 @@
+//! §16.7: the booleans of a concurrent assertion's sequences are compiled
+//! to bytecode at their first evaluation and kept (`pure_code`). Each one
+//! must give what the interpreter gives: x and z through `===`, `!==`,
+//! `==?`, `&&`, `||`, `->`, `<->`, `?:` and `$isunknown` (§11.4, §20.9);
+//! package enum constants and parameters; array elements behind constant
+//! and variable selects and members of packed structures; the same names in
+//! two generate scopes, two instances and the top; a local variable named
+//! like a design signal (§16.10); a sequence that changes clock (§16.13);
+//! and `disable iff` (§16.12). The design's counts are checked in every
+//! mode, with every evaluation checked against the interpreter
+//! (`XEZIM_PURE_VERIFY=1`) and with nothing compiled
+//! (`XEZIM_PURE_EXPRS=0`), and after a checkpoint restore, which builds the
+//! programs again. A boolean the audit sends back to the interpreter would
+//! show as `[PURE-DIVERGE]` and in `audit_off` of `[PROF] pure_exprs`
+//! (`XEZIM_PROFILE_TIMING=1`); both must stay empty. The booleans the
+//! compiler leaves to the interpreter (a local variable, a sampled-value
+//! function, another system function, a rooted name) are counted by reason,
+//! with their evaluations. The copies of the booleans that a property with a
+//! future sampled-value function makes at every tick (§16.9.3) are not
+//! compiled, and a boolean over an array of the packed memory arena is
+//! refused as one.
+//!
+//! xezim gave the same counts before the booleans were compiled.
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const LEAVES: &str = r#"
+// Booleans of every shape the compiler takes, and of each kind it leaves to
+// the interpreter, each in an assertion whose action counts its passes and
+// failures. The clock rises at 5, 15, ..., 195; ck2 at 7, 21, ....
+`timescale 1ps/1ps
+package pk;
+  typedef enum logic [1:0] {IDLE, RUN, DONE, ERR} st_e;
+  parameter int LIM = 5;
+endpackage
+
+typedef struct packed { logic [3:0] hi; logic [3:0] lo; } pair_t;
+
+// The same names in two instances: each one's boolean reads its own cells.
+module leaf_sub(input logic clk, input logic [7:0] i);
+  logic [3:0] cnt = 0;
+  int sp = 0, sf = 0;
+  always @(posedge clk) cnt <= cnt + 1;
+  a_sub: assert property (@(posedge clk) cnt != i[3:0]) sp++; else sf++;
+endmodule
+
+module top;
+  import pk::*;
+  localparam int P = 3;
+  logic clk = 0, ck2 = 0;
+  initial forever #5 clk = ~clk;
+  initial forever #7 ck2 = ~ck2;
+  int pc [14], fc [14];
+  logic [7:0] v = 0, xv = 8'bx;
+  logic a = 0, b = 0, xa = 1'bz;
+  pair_t s = 0;
+  st_e st = IDLE;
+  logic [3:0] cnt = 4'h7;
+  logic [7:0] mem [0:3];
+  int j = 0;
+
+  leaf_sub u1 (.clk(clk), .i(v));
+  leaf_sub u2 (.clk(ck2), .i(xv));
+
+  // The same name in two generate scopes and at the top.
+  for (genvar g = 0; g < 2; g++) begin : gb
+    logic [3:0] cnt = 0;
+    always @(posedge clk) cnt <= cnt + g + 1;
+    a_g: assert property (@(posedge clk) cnt != 4'd5 && cnt != top.cnt) pc[12+g]++; else fc[12+g]++;
+  end
+
+  // x and z through the 4-state operators (§11.4.5, §11.4.6, §11.4.7,
+  // §11.4.11) and $isunknown (§20.9).
+  a0: assert property (@(posedge clk) (xv === 8'bx) || (v == 8'h5a)) pc[0]++; else fc[0]++;
+  a1: assert property (@(posedge clk) (xv ==? 8'b1x0x_xxxx) -> (xa !== 1'bz)) pc[1]++; else fc[1]++;
+  a2: assert property (@(posedge clk) $isunknown(xv) <-> !a) pc[2]++; else fc[2]++;
+  a3: assert property (@(posedge clk) (a ? (xv != 0) : (s.hi < 4'd8)) && (xa || b || !a)) pc[3]++; else fc[3]++;
+  // Package enum constants and parameters, a sequence over two ticks.
+  a4: assert property (@(posedge clk) (st == RUN) |-> ##1 (v < LIM || cnt != P)) pc[4]++; else fc[4]++;
+  // Array elements behind a constant and a variable select, a member bit.
+  a5: assert property (@(posedge clk) mem[j] != mem[1] || s.lo[2]) pc[5]++; else fc[5]++;
+  // A local variable named like a design signal (§16.10): `v` in the
+  // property is the local, not the module's `v`.
+  property lp;
+    logic [7:0] v;
+    (a, v = s) |=> (v == s) || b;
+  endproperty
+  a6: assert property (@(posedge clk) lp) pc[6]++; else fc[6]++;
+  // A sequence that changes clock (§16.13).
+  a7: assert property (@(posedge clk) a ##1 @(posedge ck2) (v != 0 && xa !== 1'bx)) pc[7]++; else fc[7]++;
+  // disable iff (§16.12) next to x and z.
+  a8: assert property (@(posedge clk) disable iff (b) (a && v[0]) |=> (xv !== v)) pc[8]++; else fc[8]++;
+  // Left to the interpreter: a sampled-value function (§16.9.3), another
+  // system function and a rooted name.
+  a9: assert property (@(posedge clk) $rose(a) |-> (v != 0)) pc[9]++; else fc[9]++;
+  a10: assert property (@(posedge clk) $onehot0(s) || a) pc[10]++; else fc[10]++;
+  a11: assert property (@(posedge clk) $root.top.cnt != 4'd0) pc[11]++; else fc[11]++;
+
+  initial begin
+    foreach (mem[i]) mem[i] = i;
+    #12 a = 1; v = 8'h5a; s = 8'h93;
+    #10 xv = 8'b1x0z_01xz; xa = 1'b1; st = RUN;
+    #10 j = 1; mem[1] = 8'h01; cnt = 4'h3;
+    #10 a = 0; xv = 8'h11; s = 8'h0f;
+    #10 b = 1; v = 8'h03; st = DONE;
+    #10 b = 0; a = 1; xa = 1'bx; v = 8'h00;
+    #10 xv = 8'bz; s.lo = 4'bx0z1; cnt = 4'h0;
+    #10 a = 0; v = 8'h04; st = RUN; xa = 1'b0;
+    #10 xv = 8'h04; mem[j] = 8'hxz; s = 8'h21;
+    #10 a = 1; b = 1; v = 8'h05; cnt = 4'h5;
+    #10 b = 0; xv = 8'bx; st = IDLE; j = 3;
+    #10 a = 0; s = 8'hc4; xa = 1'bz;
+    #10 v = 8'h81; mem[3] = 8'h81; cnt = 4'h9;
+    #10 a = 1; xv = 8'h80; st = ERR;
+    #10 a = 0; v = 8'h00;
+    #43 foreach (pc[i]) $display("T %0d pass %0d fail %0d", i, pc[i], fc[i]);
+    $display("T sub pass %0d %0d fail %0d %0d", u1.sp, u2.sp, u1.sf, u2.sf);
+    $finish;
+  end
+endmodule
+"#;
+
+/// The modes every expected value holds in.
+const MODES: [&[(&str, &str)]; 5] = [
+    &[("XEZIM_PROFILE_TIMING", "1")],
+    &[("XEZIM_COMPILE_METHODS", "0")],
+    &[("XEZIM_TWO_STATE", "0")],
+    &[("XEZIM_JIT", "1")],
+    &[("XEZIM_JIT", "1"), ("XEZIM_TWO_STATE", "0")],
+];
+
+/// The counts of `LEAVES`, the same in every mode.
+const EXPECTED: [&str; 15] = [
+    "T 0 pass 8 fail 11",
+    "T 1 pass 10 fail 9",
+    "T 2 pass 7 fail 12",
+    "T 3 pass 8 fail 11",
+    "T 4 pass 4 fail 2",
+    "T 5 pass 13 fail 6",
+    "T 6 pass 4 fail 4",
+    "T 7 pass 6 fail 13",
+    "T 8 pass 2 fail 0",
+    "T 9 pass 3 fail 1",
+    "T 10 pass 10 fail 9",
+    "T 11 pass 16 fail 3",
+    "T 12 pass 17 fail 2",
+    "T 13 pass 18 fail 1",
+    "T sub pass 17 8 fail 2 6",
+];
+
+/// Booleans of `LEAVES` compiled, and those left to the interpreter by
+/// reason with their evaluations.
+const COMPILED: u64 = 17;
+const REFUSED: [(&str, u64, u64); 4] = [
+    ("BinaryOp_other", 1, 19),
+    ("sampled_value", 1, 19),
+    ("sequence_local", 1, 8),
+    ("system_call", 1, 19),
+];
+
+const FOLDED: &str = r#"
+// A property with a future sampled-value function, whose automaton is copied
+// at every tick of the global clock, and a boolean over an array of the
+// packed memory arena. The clock rises at 5, 15, ..., the global clock at
+// every odd picosecond.
+`timescale 1ps/1ps
+module top;
+  logic clk = 0, gclk = 0;
+  logic [7:0] a = 0;
+  logic [7:0] big [0:131071];
+  int pc = 0, fc = 0;
+  global clocking gc @(posedge gclk); endclocking
+  always #5 clk = ~clk;
+  always #1 gclk = ~gclk;
+  always @(negedge clk) a <= a + 7;
+  initial begin
+    big[2] = 8'd9;
+    big[9] = 8'd9;
+  end
+  for (genvar g = 0; g < 2; g++) begin : gb
+    x: assert property (@(posedge gclk) $rising_gclk(clk) |-> ((a[2] || a != 8'd9) && (a[3:0] + a[7:4] != g)))
+      pc++;
+    else fc++;
+  end
+  y: assert property (@(posedge clk) big[a[3:0]] != 8'd9) pc++; else fc++;
+  initial #400 begin
+    $display("T pass %0d fail %0d", pc, fc);
+    $finish;
+  end
+endmodule
+"#;
+
+/// `FOLDED`'s counts, the same in xezim before the booleans were compiled.
+const FOLDED_EXPECTED: [&str; 1] = ["T pass 79 fail 41"];
+
+/// Booleans of `FOLDED` compiled, and those left to the interpreter by
+/// reason with their evaluations: the per-tick copies count under `folded`
+/// with no refused boolean.
+const FOLDED_COMPILED: u64 = 0;
+const FOLDED_REFUSED: [(&str, u64, u64); 2] = [("arena_array", 1, 40), ("folded", 0, 478)];
+
+/// A fresh directory holding `design.sv`.
+fn design_dir(tag: &str, design: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("xezim_sva_leaf_{tag}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temporary directory");
+    std::fs::write(dir.join("design.sv"), design).expect("write design");
+    dir
+}
+
+/// Simulate `design.sv` in `dir` with `env` set and `args` added; its stdout
+/// and stderr.
+fn run_in(dir: &Path, env: &[(&str, &str)], args: &[&str]) -> String {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_xezim"));
+    cmd.current_dir(dir)
+        .args([
+            "--simulate",
+            "-s",
+            "top",
+            "design.sv",
+            "--no-cache",
+            "--relax-use-before-decl",
+        ])
+        .args(args)
+        .env("XEZIM_PROFILE_TIMING", "1");
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().expect("run xezim");
+    let mut text = String::from_utf8_lossy(&out.stdout).to_string();
+    text.push_str(&String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success(), "simulation failed:\n{text}");
+    text
+}
+
+/// The `T` lines of `text`.
+fn t_lines(text: &str) -> Vec<&str> {
+    text.lines().filter(|l| l.starts_with("T ")).collect()
+}
+
+/// The counter `key` of the `[PROF] pure_exprs sva_leaf` line.
+fn counter(text: &str, key: &str) -> u64 {
+    let l = text
+        .lines()
+        .find(|l| l.starts_with("[PROF] pure_exprs sva_leaf "))
+        .unwrap_or_else(|| panic!("missing [PROF] pure_exprs sva_leaf:\n{text}"));
+    l.split_whitespace()
+        .find_map(|w| w.strip_prefix(key))
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("missing {key} in {l}"))
+}
+
+/// The booleans left to the interpreter and their evaluations, by reason,
+/// from the `[PROF] pure_refused sva_leaf <why>=<booleans> evals=<n>` lines.
+fn refused(text: &str) -> Vec<(String, u64, u64)> {
+    let mut out: Vec<(String, u64, u64)> = text
+        .lines()
+        .filter_map(|l| l.strip_prefix("[PROF] pure_refused sva_leaf "))
+        .filter_map(|r| {
+            let (head, evals) = r.split_once(" evals=")?;
+            let (why, n) = head.split_once('=')?;
+            Some((why.to_string(), n.parse().ok()?, evals.trim().parse().ok()?))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// The reasons' evaluations add up to `evals_interpreted`.
+fn assert_evals_add_up(text: &str, what: &str) {
+    let sum: u64 = refused(text).iter().map(|r| r.2).sum();
+    assert_eq!(sum, counter(text, "evals_interpreted="), "{what}:\n{text}");
+}
+
+/// No compiled boolean disagreed with the interpreter.
+fn assert_no_divergence(text: &str, what: &str) {
+    assert!(!text.contains("[PURE-DIVERGE]"), "{what}:\n{text}");
+    assert_eq!(counter(text, "audit_off="), 0, "{what}:\n{text}");
+}
+
+/// Every boolean of every shape gives the interpreter's counts in every
+/// mode, with the first evaluations or every evaluation checked.
+#[test]
+fn compiled_booleans_give_the_interpreters_counts() {
+    let dir = design_dir("modes", LEAVES);
+    let want: Vec<(String, u64, u64)> = REFUSED
+        .iter()
+        .map(|&(w, n, e)| (w.to_string(), n, e))
+        .collect();
+    for env in MODES {
+        for verify in [false, true] {
+            let mut env = env.to_vec();
+            if verify {
+                env.push(("XEZIM_PURE_VERIFY", "1"));
+            }
+            let text = run_in(&dir, &env, &[]);
+            assert_eq!(t_lines(&text), EXPECTED, "{env:?}:\n{text}");
+            assert_no_divergence(&text, &format!("{env:?}"));
+            assert_eq!(counter(&text, "compiled="), COMPILED, "{env:?}:\n{text}");
+            assert_eq!(refused(&text), want, "{env:?}:\n{text}");
+            assert_evals_add_up(&text, &format!("{env:?}"));
+            assert!(counter(&text, "evals_compiled=") > 0, "{env:?}:\n{text}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The copies a property with a future sampled-value function makes at
+/// every tick are evaluated by the interpreter without being compiled (each
+/// copy is evaluated once), and count as `folded` evaluations, not as
+/// refused booleans. Before, every copy compiled its booleans again, so
+/// `compiled` grew with the ticks. A boolean over an arena array is refused
+/// as `arena_array`.
+#[test]
+fn folded_copies_and_arena_arrays_stay_with_the_interpreter() {
+    let dir = design_dir("folded", FOLDED);
+    let want: Vec<(String, u64, u64)> = FOLDED_REFUSED
+        .iter()
+        .map(|&(w, n, e)| (w.to_string(), n, e))
+        .collect();
+    for env in MODES {
+        let text = run_in(&dir, env, &[]);
+        assert_eq!(t_lines(&text), FOLDED_EXPECTED, "{env:?}:\n{text}");
+        assert_no_divergence(&text, &format!("{env:?}"));
+        assert_eq!(
+            counter(&text, "compiled="),
+            FOLDED_COMPILED,
+            "{env:?}:\n{text}"
+        );
+        assert_eq!(refused(&text), want, "{env:?}:\n{text}");
+        assert_evals_add_up(&text, &format!("{env:?}"));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// With nothing compiled the counts are the same.
+#[test]
+fn without_compiling_the_counts_are_the_same() {
+    let dir = design_dir("off", LEAVES);
+    let text = run_in(&dir, &[("XEZIM_PURE_EXPRS", "0")], &[]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(t_lines(&text), EXPECTED, "{text}");
+    assert_eq!(counter(&text, "compiled="), 0, "{text}");
+    assert_eq!(counter(&text, "evals_compiled="), 0, "{text}");
+}
+
+/// A restored run builds the programs again (they are not saved) and ends
+/// with the same counts.
+#[test]
+fn a_restored_run_builds_the_programs_again() {
+    let dir = design_dir("ckpt", LEAVES);
+    let saved = run_in(&dir, MODES[0], &["--save-at", "97ps,leaves.ckpt"]);
+    assert_eq!(t_lines(&saved), EXPECTED, "{saved}");
+    let restored = run_in(&dir, MODES[0], &["--restore", "leaves.ckpt"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(restored.contains("restored"), "{restored}");
+    assert_eq!(t_lines(&restored), EXPECTED, "{restored}");
+    assert_no_divergence(&restored, "restored");
+    assert!(counter(&restored, "compiled=") > 0, "{restored}");
+}
+
+/// `n` assertions of two booleans each over 1-bit and 8-bit names, at 20
+/// clock edges.
+fn bulk(n: usize) -> String {
+    let mut s = String::from(
+        "`timescale 1ps/1ps\nmodule top;\n  logic clk = 0;\n  initial forever #5 clk = ~clk;\n  \
+         logic [63:0] r = 64'h9e37_79b9_7f4a_7c15;\n  int pc = 0, fc = 0;\n  \
+         always @(negedge clk) r <= {r[62:0], r[63] ^ r[62] ^ r[60] ^ r[59]};\n",
+    );
+    for i in 0..n {
+        s.push_str(&format!(
+            "  a{i}: assert property (@(posedge clk) r[{}] && !r[{}] |-> ##1 (r[{} +: 8] != 8'd{})) pc++; else fc++;\n",
+            i % 64,
+            (i + 7) % 64,
+            i % 56,
+            (i * 37) % 256
+        ));
+    }
+    s.push_str(
+        "  initial begin #200 $display(\"T pass %0d fail %0d\", pc, fc); $finish; end\nendmodule\n",
+    );
+    s
+}
+
+/// Each boolean is compiled once, at its first evaluation, and every later
+/// evaluation runs its program: 64 assertions are 128 programs, and the
+/// interpreter evaluates none of their booleans. Before, the interpreter
+/// evaluated every one at every tick.
+#[test]
+fn each_boolean_is_compiled_once() {
+    let dir = design_dir("bulk", &bulk(64));
+    let text = run_in(&dir, &[], &[]);
+    let off = run_in(&dir, &[("XEZIM_PURE_EXPRS", "0")], &[]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(t_lines(&text), t_lines(&off), "{text}\n{off}");
+    assert_no_divergence(&text, "bulk");
+    assert_eq!(counter(&text, "compiled="), 128, "{text}");
+    assert_eq!(counter(&text, "evals_interpreted="), 0, "{text}");
+    let evals = counter(&text, "evals_compiled=");
+    assert_eq!(evals, counter(&off, "evals_interpreted="), "{text}\n{off}");
+    assert!(evals >= 64 * 20, "{evals} evaluations:\n{text}");
+}

@@ -21,19 +21,6 @@ impl Simulator {
         structural
     }
 
-    /// §7.4.5, §7.6: records the bounds of the class static stored at `name`
-    /// as they are declared (`[2:0]`), if they fit its shape. Without them each
-    /// dimension of its rows counts as ascending.
-    pub(super) fn note_declared_rows(&mut self, name: &str, declared: Option<Vec<(i64, i64)>>) {
-        let rank = (self.module.coll_shapes.get(name)).map_or(0, |shape| shape.dims.len());
-        if let Some(declared) = declared.filter(|d| d.len() == rank) {
-            class_metadata!(
-                self.module.unpacked_decl_dims,
-                insert(name.to_string(), declared)
-            );
-        }
-    }
-
     /// §7.4.5, §8.9: gives the static queue or dynamic array stored at `name`
     /// the row layout of a module's collection, if its elements are rows of a
     /// fixed size (`static int q[$][3]`) `width` bits an element. Any other
@@ -59,7 +46,12 @@ impl Simulator {
             return;
         };
         class_metadata!(self.module.coll_shapes, insert(name.to_string(), shape));
-        self.note_declared_rows(name, declared_dims);
+        if let Some(declared) = declared_dims.filter(|d| d.len() == dims.len() + 1) {
+            class_metadata!(
+                self.module.unpacked_decl_dims,
+                insert(name.to_string(), declared)
+            );
+        }
         if dims.len() == 1 {
             class_metadata!(
                 self.module.arrays_2d,
@@ -763,12 +755,8 @@ impl Simulator {
                 // element type, regardless of the value last written.
                 class_metadata!(self.module.assoc_elem_widths, entry(name.clone()))
                     .or_insert(width);
-                // A module's array of this name keeps its own rows.
-                if let Some(shape) = shape
-                    && !self.module.coll_shapes.contains_key(&name)
-                {
-                    class_metadata!(self.module.coll_shapes, insert(name.clone(), shape));
-                    self.note_declared_rows(&name, declared_dims);
+                if let Some(shape) = shape {
+                    class_metadata!(self.module.coll_shapes, entry(name.clone())).or_insert(shape);
                 }
             } else {
                 class_metadata!(self.module.dynamic_arrays, insert(name.clone()));

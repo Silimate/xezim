@@ -1935,7 +1935,6 @@ impl Simulator {
             if let Some(shape) = shape {
                 if is_assoc {
                     class_metadata!(self.module.coll_shapes, insert(spec_key.clone(), shape));
-                    self.note_declared_rows(&spec_key, declared_dims);
                 } else {
                     self.register_static_rows(&spec_key, shape, declared_dims, width);
                 }

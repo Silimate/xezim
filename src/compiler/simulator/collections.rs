@@ -5085,15 +5085,7 @@ impl Simulator {
         {
             return false;
         }
-        let mut dims = shape.dims.clone();
-        // §12.7.3: a row declared `[2:0]` is walked from 2 down to 0.
-        if let Some((_, descending)) = self.coll_fixed_row_dims(name) {
-            for (dim, descending) in dims[1..].iter_mut().zip(descending) {
-                if let (Dim::Fixed(Some((first, last))), true) = (dim, descending) {
-                    std::mem::swap(first, last);
-                }
-            }
-        }
+        let dims = shape.dims.clone();
         self.foreach_shaped_level(name, &dims, vars, 0, body, iterations);
         true
     }

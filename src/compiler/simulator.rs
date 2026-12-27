@@ -1233,6 +1233,10 @@ pub struct Simulator {
     /// copied (`Simulator::decl_param_rows`).
     #[serde(skip)]
     decl_param_rows: std::cell::Cell<u64>,
+    /// Names process loops have asked about as static block variables
+    /// (`Simulator::process_loop_cell_lookups`).
+    #[serde(skip)]
+    process_loop_cell_lookups: std::cell::Cell<u64>,
     #[serde(skip)]
     aggregate_type_generation: std::cell::Cell<u64>,
     /// Immutable class parameter names; values are always read from the object.
@@ -5571,6 +5575,10 @@ pub struct Simulator {
     /// variable is created and initialized once; its block's later
     /// activations (and loop iterations) keep its value.
     static_block_decls: HashMap<(usize, usize), Vec<String>>,
+    /// Derived index: every name in `static_block_decls`, so that a process
+    /// loop asks about one name in constant time (§6.21). Rebuilt from it on
+    /// checkpoint restore.
+    static_block_decl_names: HashSet<String>,
     /// Generations of the frames a `for`/`foreach` loop pushes for its
     /// loop variables when its process has no call frame: a block local
     /// declared under one is still a process-block local (§6.21).

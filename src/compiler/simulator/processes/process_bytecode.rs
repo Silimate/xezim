@@ -276,26 +276,27 @@ impl Simulator {
         acc | 1
     }
 
-    /// §6.21: the static variables of process blocks that the interpreter
-    /// keeps in cells of `signals`, by cell name, with their declared types:
-    /// the names a process loop may hold in registers (`load_static_cells`).
-    /// Empty in a call frame or with an object, where a frame local or a
-    /// property of the same name would hide the cell from the interpreter.
-    /// Read when a loop is compiled: a cell, once declared, stays.
-    fn process_loop_static_cells(&self) -> HashMap<String, crate::ast::types::DataType> {
-        let mut out = HashMap::default();
-        if !self.local_stack.is_empty() || self.this_stack.last().copied().flatten().is_some() {
-            return out;
+    /// §6.21: the declared type of the static variable of a process block
+    /// that the interpreter keeps in the cell `name` of `signals`, a name a
+    /// process loop may hold in a register (`load_static_cells`); None for
+    /// any other name, and for every name in a call frame or with an object,
+    /// where a frame local or a property of the same name would hide the
+    /// cell from the interpreter. Asked when a loop is compiled, for the
+    /// names it uses only, through the index of the declared names
+    /// (`static_block_decl_names`): a cell, once declared, stays. Each
+    /// question counts in `process_loop_cell_lookups`.
+    fn process_loop_static_cell_type(&self, name: &str) -> Option<crate::ast::types::DataType> {
+        self.process_loop_cell_lookups
+            .set(self.process_loop_cell_lookups.get().saturating_add(1));
+        if !self.local_stack.is_empty()
+            || self.this_stack.last().copied().flatten().is_some()
+            || !self.static_block_decl_names.contains(name)
+            || self.static_local_names.contains(name)
+            || self.sig_get(name).is_none()
+        {
+            return None;
         }
-        for name in self.static_block_decls.values().flatten() {
-            if self.static_local_names.contains(name) || self.sig_get(name).is_none() {
-                continue;
-            }
-            if let Some(dt) = self.module.var_decl_types.get(name) {
-                out.insert(name.clone(), dt.clone());
-            }
-        }
-        out
+        self.module.var_decl_types.get(name).cloned()
     }
 
     pub(in crate::compiler::simulator) fn try_exec_process_loop_bytecode(
@@ -418,8 +419,7 @@ impl Simulator {
             if let Some(frame) = self.local_stack.last() {
                 compiler.set_process_locals(frame);
             }
-            let cells = self.process_loop_static_cells();
-            compiler.load_static_cells(stmt, &cells);
+            compiler.load_static_cells(stmt, &|name| self.process_loop_static_cell_type(name));
             // The feedback walk is per-SPAN (cached below), not per
             // activation — collect_stmt_reads is too heavy to re-run on a
             // 10k-cycle stimulus loop.

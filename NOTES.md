@@ -219,7 +219,10 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   name is never reached instead. An unpacked array, a real, a variable a
   called function or task reaches by its hierarchical name, a loop with a
   delay, a subroutine's static variable and an implicitly static variable
-  with an initializer keep the loop on the interpreter.
+  with an initializer keep the loop on the interpreter. Compiling a loop
+  looks up only the names it uses, so the start-up work grows with the
+  number of loops, not with loops times the block variables of every
+  instance.
 * A process loop whose assignment takes the whole of a `$urandom` or
   `$urandom_range` call with plain arguments as its right side runs
   compiled (§18.13.1, §18.13.2): the call runs in the interpreter, from the

@@ -697,9 +697,12 @@ impl<'a> BytecodeCompiler<'a> {
     }
 
     /// §6.21: bind as registers the static variables of the process's
-    /// blocks that the process loop `stmt` names. `cells` maps the name of
-    /// each variable's cell (the name the loop spells it with) to its
-    /// declared type. Each is loaded from its cell here and written back by
+    /// blocks that the process loop `stmt` names. `cell_type` gives the
+    /// declared type of the variable whose cell a name is (the name the loop
+    /// spells it with), or None for a name that is not one; it is asked only
+    /// for the names the loop uses, so the work follows the loop, not the
+    /// number of block variables in the design. Each is loaded from its cell
+    /// here and written back by
     /// `store_static_cells`: the loop runs to its end without suspending,
     /// so nothing else writes the cell meanwhile. Only integral variables
     /// are taken, and only where nothing else could be meant by the name:
@@ -710,26 +713,26 @@ impl<'a> BytecodeCompiler<'a> {
     pub fn load_static_cells(
         &mut self,
         stmt: &Statement,
-        cells: &HashMap<String, crate::ast::types::DataType>,
+        cell_type: &dyn Fn(&str) -> Option<crate::ast::types::DataType>,
     ) {
         use super::fb_scan::HIER;
-        if cells.is_empty() || self.method_mode || !self.inlining_stack.is_empty() {
+        if self.method_mode || !self.inlining_stack.is_empty() {
             return;
         }
         let scan = self.fb_scan_with(|s| s.stmt(stmt));
         let mut names: Vec<&str> = scan
             .names
             .iter()
-            .filter(|(n, flags)| {
-                flags & HIER == 0 && cells.contains_key(n) && !scan.decls.contains(n)
-            })
+            .filter(|(n, flags)| flags & HIER == 0 && !scan.decls.contains(n))
             .map(|(n, _)| n.as_str())
             .collect();
         names.sort_unstable();
         names.dedup();
         for name in names {
-            let dt = &cells[name];
-            let integral = match dt {
+            let Some(dt) = cell_type(name) else {
+                continue;
+            };
+            let integral = match &dt {
                 crate::ast::types::DataType::IntegerAtom { .. } => true,
                 crate::ast::types::DataType::IntegerVector { dimensions, .. } => {
                     dimensions.len() <= 1
@@ -781,7 +784,7 @@ impl<'a> BytecodeCompiler<'a> {
                 self.truncate_insns(start);
                 continue;
             }
-            match self.static_cell_reg(name, dt) {
+            match self.static_cell_reg(name, &dt) {
                 Some((reg, default)) => {
                     self.emit(Insn::LoadStaticLocal(reg, Box::new((name.into(), default))));
                     self.loop_static_cells.push((name.to_string(), reg));

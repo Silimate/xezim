@@ -1169,6 +1169,16 @@ pub struct BytecodeCompiler<'a> {
     /// site that takes the forms gated on it; methods, comb and edge blocks
     /// keep their own rules.
     process_loop: bool,
+    /// In a process loop, the right side of the assignment being compiled,
+    /// by address (0 for none). A `$urandom` or `$urandom_range` call with
+    /// plain arguments that is the whole right side compiles as an
+    /// expression fallback (§18.13.1, §18.13.2): the call runs in the
+    /// interpreter, in the same process, so it draws the same numbers from
+    /// the same generator (§18.14.1), and the rest of the loop stays
+    /// compiled. A call anywhere else (an operand, a condition, an index, a
+    /// case selector) keeps the statement on the interpreter, whose order of
+    /// draws a compiled operand need not keep.
+    urandom_rhs: usize,
     /// User-task table for inlining zero-arg, non-blocking task bodies.
     /// Task-enable (`task_name;`) statements that resolve here get their
     /// bodies compiled in place instead of emitting a single StmtFallback
@@ -1559,6 +1569,7 @@ impl<'a> BytecodeCompiler<'a> {
             allow_expr_fallback: false,
             cov_fallback: false,
             process_loop: false,
+            urandom_rhs: 0,
             tasks: None,
             functions: None,
             function_scope_index: None,

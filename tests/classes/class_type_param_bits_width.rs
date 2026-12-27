@@ -4040,3 +4040,85 @@ fn class_type_param_bits_type_base_hot() {
     assert_eq!(compiled_t_lines(src), expected);
     assert_eq!(t_lines_with("XEZIM_TWO_STATE", src), expected);
 }
+
+/// §8.9, §8.20, §8.25: methods of the object of a static handle that the scope of a specialization
+/// names (`pk::held #(..)::one.max(3)`), among them ones with the names of the built-in methods of
+/// arrays, strings and enumerations, called from a module, a class and the class itself. The object
+/// is that of the named specialization, also where the default one has none. The built-in methods
+/// of a static array keep their meaning. The values agree with Verilator 5.046.
+#[test]
+fn class_type_param_bits_static_object() {
+    let expected = [
+        "T|module: 165010 165013 165010 82020 82020 82020",
+        "T|module, statements: 82023 165014",
+        "T|module, virtual and static: 165010 82023 82000 160043 80050",
+        "T|class 16: 165010 165013 165010 165010 165010 165010 165013",
+        "T|class 8: 82020 82023 82020 82020 82020 82020 82023",
+        "T|class, others: 165010 165013 165000 160043 82020 82023 82000 80053",
+        "T|constructor: 165013 165010 165010 82023 82020 82020",
+        "T|task: 165014",
+        "T|built-in: 3 15 2 1 1, 2 6",
+        "T|randomize: 1 5",
+        "T|derived object: 165063 165060 165065",
+        "T|module, default too: 165010 165013 165010 82020 82020 82020",
+        "T|module, statements, default too: 82023 165014",
+        "T|module, virtual and static, default too: 165010 82023 82000 160043 80050",
+        "T|class 16, default too: 165010 165013 165010 165010 165010 165010 165013",
+        "T|class 8, default too: 82020 82023 82020 82020 82020 82020 82023",
+        "T|class, others, default too: 165010 165013 165000 160043 82020 82023 82000 80053",
+        "T|constructor, default too: 165013 165010 165010 82023 82020 82020",
+        "T|task, default too: 165014",
+        "T|built-in, default too: 3 15 2 1 1, 2 6",
+        "T|randomize, default too: 1 5",
+        "T|derived object, default too: 165063 165060 165065",
+        "T|inside: 82021 82020 82020, 165011 165010 123030",
+        "T|later: 0",
+    ];
+    let src = include_str!("class_type_param_bits_static_object.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+    assert_eq!(t_lines_with("XEZIM_TWO_STATE", src), expected);
+}
+
+/// §8.25: the same where the handle is null. A method that is not virtual and uses no member of the
+/// object returns the values of the named specialization, whether or not the default one has an
+/// object. §8.4 leaves such a call undefined.
+#[test]
+fn class_type_param_bits_static_null() {
+    let expected = [
+        "T|module: 165000 165003 165000",
+        "T|unit: 160000 160003",
+        "T|class: 165000 165003 165000 160003",
+        "T|inside: 165001 165000 165001 82001",
+        "T|static: 165000 82000",
+        "T|module, default has one: 165000 165003 165000",
+        "T|unit, default has one: 160000 160003",
+        "T|class, default has one: 165000 165003 165000 160003",
+        "T|inside, default has one: 165001 165000 165001 82001",
+        "T|static, default has one: 165000 82000",
+        "T|later: 0",
+    ];
+    let src = include_str!("class_type_param_bits_static_null.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+    assert_eq!(t_lines_with("XEZIM_TWO_STATE", src), expected);
+}
+
+/// §8.7, §8.9, §8.25: `new` assigned to such a handle, and to a member of its object, with the
+/// arguments by name, out of order, and with the parameters of the class that runs it. The values
+/// agree with Verilator 5.046.
+#[test]
+fn class_type_param_bits_static_target() {
+    let expected = [
+        "T|module, by name: 166010 166013 166020 83030",
+        "T|class: 235040 235053 236060 236063 87070 87083 88090 88093",
+        "T|later: 0",
+    ];
+    let src = include_str!("class_type_param_bits_static_target.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+    assert_eq!(t_lines_with("XEZIM_TWO_STATE", src), expected);
+}

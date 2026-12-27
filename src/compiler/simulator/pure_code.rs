@@ -14,20 +14,25 @@
 //! counts of its own; `sva_leaf` is the booleans). Their programs read the
 //! Preponed samples the tick installs, in the clocking assertion's scope,
 //! and the check against the interpreter compares the whole value (width,
-//! sign and x and z bits), since the sample is kept. A function whose clock
+//! sign and x and z bits), since the sample is kept. A sampled-value
+//! function inside an operand (`$stable($past(x))`) is read off its own
+//! watch's history, as in a boolean. A function whose clock
 //! no concurrent assertion gives (a clocking argument, a procedure) stays
 //! with the interpreter as `no_site`.
 //!
 //! A boolean compiles only when it writes nothing and reads only variables
-//! of the design and constants. A sequence's local variable (§16.10), a
-//! sampled-value function (§16.9.3), an automatic variable, a class member,
-//! a dynamic array, queue or associative array, a string, a real, a call
-//! that does not inline, a system function other than the pure ones below,
-//! an array of the packed memory arena, a signed literal that `===` or `!==`
-//! compares with a wider operand not known to be signed (the interpreter
-//! extends it by its sign, the compiler with zeros), or a name that does not
-//! denote the same variable in the flat namespace as in the assertion's scope
-//! leaves the boolean to the interpreter (`[PROF] pure_refused` counts the booleans and
+//! of the design, constants and sampled-value functions (§16.9.3), whose
+//! values are read off their watches' histories before the program runs
+//! and handed to it as inputs. A sequence's local variable (§16.10), a
+//! `$sampled` call or a `$past` whose number of ticks is not a number, an
+//! automatic variable, a class member, a dynamic array, queue or
+//! associative array, a string, a real, a call that does not inline, a
+//! system function other than the pure ones below, an array of the packed
+//! memory arena, a signed literal that `===` or `!==` compares with a wider
+//! operand not known to be signed (the interpreter extends it by its sign,
+//! the compiler with zeros), or a name that does not denote the same
+//! variable in the flat namespace as in the assertion's scope leaves the
+//! boolean to the interpreter (`[PROF] pure_refused` counts the booleans and
 //! their evaluations by reason). The copy of a boolean that a property with a
 //! future sampled-value function makes for one tick (`sva_fold_edge`) is
 //! evaluated once, so it is not compiled; its evaluations count under
@@ -58,6 +63,11 @@ pub(super) struct PureProg {
     pub(super) insns: Box<[Insn]>,
     pub(super) num_regs: u32,
     pub(super) reg: RegId,
+    /// The sampled-value functions the expression reads, whose values are
+    /// put in their registers before it runs.
+    inputs: Box<[SampledInput]>,
+    /// The concurrent assertion the inputs' watches belong to.
+    input_site: Option<usize>,
 }
 
 impl PureProg {
@@ -67,8 +77,38 @@ impl PureProg {
             insns: block.instructions.into_boxed_slice(),
             num_regs: block.num_regs,
             reg,
+            inputs: Box::default(),
+            input_site: None,
         }
     }
+}
+
+/// The name of the `k`th sampled-value function in a boolean rewritten for
+/// the compiler (`sva_sampled_inputs`) is this prefix and `k`: a register
+/// the program reads, not a signal.
+const SAMPLED_INPUT: &str = "__xz_sv_in";
+
+/// A sampled-value function that a compiled boolean reads (§16.9.3). Its
+/// value comes from the history its watch keeps, as the interpreter
+/// computes it (`sampled_fn_via_watch`), and is put in register `reg`
+/// before the program runs.
+pub(super) struct SampledInput {
+    reg: RegId,
+    /// `$past`, `$rose`, `$fell`, `$stable` or `$changed`.
+    name: &'static str,
+    widx: usize,
+    /// The operand the watch's samples are read with.
+    operand: Expression,
+    /// `$past`'s number of ticks.
+    n: usize,
+    /// `$past`'s width, and its value's before the history reaches back
+    /// `n` ticks with no default kept.
+    width: u32,
+    /// Whether `$past` is signed (its operand's sign, §16.9.3).
+    signed: bool,
+    /// The call, for the interpreter to evaluate when the boolean is
+    /// evaluated for another assertion than the one it was compiled for.
+    call: Expression,
 }
 
 /// The program of one boolean of a concurrent assertion (an
@@ -268,13 +308,167 @@ impl Simulator {
     /// with `XEZIM_JIT` or `XEZIM_INLINE_BITS=1`) still holds the live
     /// values, so the VM's mirror reads are off while the program runs.
     pub(super) fn run_pure_prog(&mut self, prog: &PureProg) -> Value {
+        let inputs: Vec<Value> = prog
+            .inputs
+            .iter()
+            .map(|i| self.sampled_input_value(i, prog.input_site))
+            .collect();
         let frame = self.vm_regs.push_frame(prog.num_regs as usize);
+        for (i, v) in prog.inputs.iter().zip(inputs) {
+            self.vm_regs[i.reg as usize] = v;
+        }
         let mirror = std::mem::take(&mut self.soa_read_ok);
         self.exec_insns(&prog.insns);
         self.soa_read_ok = mirror;
         let v = self.vm_regs[prog.reg as usize].clone();
         self.vm_regs.pop_frame(frame);
         v
+    }
+
+    /// The value of the sampled-value function `i` now, read off its
+    /// watch's history as `sampled_fn_via_watch` and the interpreter's
+    /// sampled-value functions read it. For another assertion than `site`,
+    /// whose watch may differ, the interpreter evaluates the call.
+    fn sampled_input_value(&mut self, i: &SampledInput, site: Option<usize>) -> Value {
+        if self.active_sva_site != site {
+            return self.eval_expr(&i.call);
+        }
+        if i.name == "$past" {
+            let (_, past) = self.sampled_cur_and_past(i.widx, &i.operand, i.n);
+            return past.unwrap_or_else(|| Value::new(i.width));
+        }
+        let (cur, prev) = self.sampled_cur_and_past(i.widx, &i.operand, 1);
+        if Self::sampled_change_fn(i.name, &cur, prev.as_ref()) {
+            Value::ones(1)
+        } else {
+            Value::zero(1)
+        }
+    }
+
+    /// Replace each sampled-value function in the boolean `e` by the name
+    /// of an input (`SAMPLED_INPUT`), in `$signed` or `$unsigned` for
+    /// `$past` as its operand's sign gives, and add it to `out`. Its watch
+    /// is looked up as the interpreter looks it up at each evaluation. Err:
+    /// a `$past` whose number of ticks is not a number, or a function with
+    /// no clock to sample on.
+    fn sva_sampled_inputs(
+        &mut self,
+        e: &mut Expression,
+        out: &mut Vec<SampledInput>,
+    ) -> Result<(), &'static str> {
+        const FNS: [&str; 5] = ["$past", "$rose", "$fell", "$stable", "$changed"];
+        let name = match &e.kind {
+            ExprKind::SystemCall(call) => FNS.into_iter().find(|f| *f == call.name),
+            _ => None,
+        };
+        if let Some(name) = name {
+            let call = e.clone();
+            let ExprKind::SystemCall(c) = &call.kind else {
+                return Err("sampled_value");
+            };
+            let args = c.args.clone();
+            let n = match args
+                .get(1)
+                .filter(|a| name == "$past" && !matches!(a.kind, ExprKind::Null | ExprKind::Empty))
+            {
+                None => 1,
+                Some(a) if matches!(a.kind, ExprKind::Number(_)) => {
+                    self.eval_expr(a).to_u64().unwrap_or(1) as usize
+                }
+                Some(_) => return Err("sampled_value"),
+            };
+            let (widx, operand) = self
+                .sampled_watch_index(&call, &args, n)
+                .ok_or("sampled_value")?;
+            let width = args
+                .first()
+                .map(|a| self.infer_width(a))
+                .unwrap_or(1)
+                .max(1);
+            let signed = name == "$past" && self.expression_signed_hint(&call) == Some(true);
+            let mut input = super::vpi_model::ident_expr(&format!("{SAMPLED_INPUT}{}", out.len()));
+            if name == "$past" {
+                input = Expression::new(
+                    ExprKind::SystemCall(Box::new(SystemCallData {
+                        name: if signed { "$signed" } else { "$unsigned" }.to_string(),
+                        args: vec![input],
+                    })),
+                    e.span,
+                );
+            }
+            input.span = e.span;
+            out.push(SampledInput {
+                reg: 0,
+                name,
+                widx,
+                operand,
+                n,
+                width,
+                signed,
+                call,
+            });
+            *e = input;
+            return Ok(());
+        }
+        match &mut e.kind {
+            ExprKind::Paren(x) => self.sva_sampled_inputs(x, out)?,
+            ExprKind::Unary { operand, .. } => self.sva_sampled_inputs(operand, out)?,
+            ExprKind::Binary { left, right, .. } => {
+                self.sva_sampled_inputs(left, out)?;
+                self.sva_sampled_inputs(right, out)?;
+            }
+            ExprKind::Conditional {
+                condition,
+                then_expr,
+                else_expr,
+            } => {
+                self.sva_sampled_inputs(condition, out)?;
+                self.sva_sampled_inputs(then_expr, out)?;
+                self.sva_sampled_inputs(else_expr, out)?;
+            }
+            ExprKind::Concatenation(xs) => {
+                for x in xs.iter_mut() {
+                    self.sva_sampled_inputs(x, out)?;
+                }
+            }
+            ExprKind::Replication(r) => {
+                self.sva_sampled_inputs(&mut r.count, out)?;
+                for x in r.exprs.iter_mut() {
+                    self.sva_sampled_inputs(x, out)?;
+                }
+            }
+            ExprKind::Index { expr, index } => {
+                self.sva_sampled_inputs(expr, out)?;
+                self.sva_sampled_inputs(index, out)?;
+            }
+            ExprKind::RangeSelect(r) => {
+                self.sva_sampled_inputs(&mut r.expr, out)?;
+                self.sva_sampled_inputs(&mut r.left, out)?;
+                self.sva_sampled_inputs(&mut r.right, out)?;
+            }
+            ExprKind::MemberAccess(m) => self.sva_sampled_inputs(&mut m.expr, out)?,
+            ExprKind::SystemCall(call) => {
+                for a in call.args.iter_mut() {
+                    self.sva_sampled_inputs(a, out)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Compile the boolean `e` (`compile_sva_leaf`) with its sampled-value
+    /// functions read as inputs (`sva_sampled_inputs`).
+    fn compile_sva_leaf_sampled(&mut self, e: &Expression) -> Result<PureProg, &'static str> {
+        let mut flat = e.clone();
+        let mut inputs = Vec::new();
+        self.sva_sampled_inputs(&mut flat, &mut inputs)?;
+        let mut prog = self.compile_sva_leaf(&flat, &mut inputs)?;
+        if !inputs.is_empty() {
+            prog.inputs = inputs.into_boxed_slice();
+            prog.input_site = self.active_sva_site;
+        }
+        Ok(prog)
     }
 
     /// Whether the boolean `e` of a sequence's `Check` edge (§16.7) holds
@@ -369,7 +563,7 @@ impl Simulator {
         let built = match refuse {
             Some(why) => Err(why),
             None if !pure_on() => Err("disabled"),
-            None => self.compile_sva_leaf(e),
+            None => self.compile_sva_leaf_sampled(e),
         };
         match built {
             Ok(prog) => {
@@ -497,12 +691,25 @@ impl Simulator {
     }
 
     /// Compile `e`, a boolean of a concurrent assertion, under the rules in
-    /// the module comment. Err: why it stays with the interpreter.
-    pub(super) fn compile_sva_leaf(&mut self, e: &Expression) -> Result<PureProg, &'static str> {
+    /// the module comment, with `inputs`, whose names `e` reads, bound to
+    /// registers of their own. Err: why it stays with the interpreter.
+    fn compile_sva_leaf(
+        &mut self,
+        e: &Expression,
+        inputs: &mut [SampledInput],
+    ) -> Result<PureProg, &'static str> {
         let mut flat = e.clone();
         let mut reads = Vec::new();
         self.sva_leaf_flat(&mut flat, &mut reads)?;
         let mut compiler = self.pure_compiler();
+        for (k, i) in inputs.iter_mut().enumerate() {
+            let (width, signed) = if i.name == "$past" {
+                (i.width, i.signed)
+            } else {
+                (1, false)
+            };
+            i.reg = compiler.bind_input(&format!("{SAMPLED_INPUT}{k}"), width, signed);
+        }
         let Some(reg) = compiler.compile_root_expr(&flat) else {
             return Err(compiler.bail_reason.unwrap_or("not_compiled"));
         };
@@ -535,6 +742,14 @@ impl Simulator {
                 None
             }
             ExprKind::StringLiteral(_) => return Err("string"),
+            // A sampled-value function's value (`sva_sampled_inputs`).
+            ExprKind::Ident(h)
+                if h.path.len() == 1
+                    && h.path[0].selects.is_empty()
+                    && h.path[0].name.name.starts_with(SAMPLED_INPUT) =>
+            {
+                None
+            }
             ExprKind::Ident(h) => self.sva_leaf_name(h, reads)?,
             ExprKind::SystemCall(call) => match call.name.as_str() {
                 SVA_SIG_MARKER => Some(self.sva_leaf_marker(&call.args, reads)?),

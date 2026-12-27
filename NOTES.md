@@ -230,7 +230,9 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 * The operand and the `$past` gate of a sampled-value function in a
   concurrent assertion are compiled once and kept, rather than interpreted
   at every tick of their clock (§16.9.3). `[PROF] pure_exprs
-  sampled_operand` counts them; `XEZIM_PURE_EXPRS=0` turns it off.
+  sampled_operand` counts them; `XEZIM_PURE_EXPRS=0` turns it off. A
+  boolean that reads `$past`, `$rose`, `$fell`, `$stable` or `$changed` is
+  compiled too, the functions' values read off their histories.
 
 * The assertion edge pass visits only the concurrent assertion sites that
   can have a clock event or something to cancel: those on a scalar clock

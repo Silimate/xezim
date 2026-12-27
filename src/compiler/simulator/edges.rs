@@ -846,6 +846,20 @@ impl Simulator {
         args: &[Expression],
         n: usize,
     ) -> Option<(Value, Option<Value>)> {
+        let (widx, operand) = self.sampled_watch_index(expr, args, n)?;
+        Some(self.sampled_cur_and_past(widx, &operand, n))
+    }
+
+    /// The watch that keeps the history of the sampled-value call `expr`
+    /// (`sampled_fn_via_watch`), made at its first lookup, and the operand
+    /// its samples are read with; None when the call has no clock to sample
+    /// on.
+    pub(super) fn sampled_watch_index(
+        &mut self,
+        expr: &Expression,
+        args: &[Expression],
+        n: usize,
+    ) -> Option<(usize, Expression)> {
         // Explicit `@(...)` argument anywhere in the arg list.
         let mut edge_code: Option<u8> = None;
         let mut clk_id: Option<usize> = None;
@@ -935,9 +949,9 @@ impl Simulator {
             )
         {
             let cells = self.sampled_watches[widx].expr.clone();
-            return Some(self.sampled_cur_and_past(widx, &cells, n));
+            return Some((widx, cells));
         }
-        Some(self.sampled_cur_and_past(widx, &operand, n))
+        Some((widx, operand))
     }
 
     /// (current sample, `n` edges back) for a sampled-value call. The per-slot

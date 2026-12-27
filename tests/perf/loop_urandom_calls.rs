@@ -9,7 +9,8 @@
 //! their numbers. A seed argument, and a call that is an operand, a branch
 //! of a conditional, an index, a case selector or a condition keep the loop
 //! on the interpreter, whose order of draws a compiled operand need not
-//! keep.
+//! keep. So does an argument with a hierarchical name, which can reach a
+//! block variable the loop holds in a register (§6.21, §23.6).
 //!
 //! Every expected line holds in every mode and was the same before these
 //! loops compiled.
@@ -130,6 +131,54 @@ const CALLS_EXPECTED: [&str; 18] = [
     "T always 14 5 15 3",
 ];
 
+/// `$urandom_range` given the loop's block variable by its one-part name
+/// and by a hierarchical name, in an instance and in the top module: equal
+/// bounds draw that value.
+const PATHS: &str = r#"
+`timescale 1ns/1ps
+module m;
+  int a [0:3];
+  initial begin : b
+    int s;
+    s = 0;
+    for (int k = 0; k < 4; k++) begin s = s + 10; a[k] = $urandom_range(b.s, b.s); end
+    $display("T %m path %0d %0d %0d %0d", a[0], a[1], a[2], a[3]);
+    for (int k = 0; k < 4; k++) begin s = s + 10; a[k] = $urandom_range(s, s); end
+    $display("T %m name %0d %0d %0d %0d", a[0], a[1], a[2], a[3]);
+    for (int k = 0; k < 4; k++) begin s = s + 10; a[k] = $urandom_range(b.s + 1, s + 1); end
+    $display("T %m mixed %0d %0d", a[0], a[3]);
+  end
+endmodule
+module top;
+  m u1 ();
+  m u2 ();
+  int a [0:3];
+  initial begin : tb
+    int s;
+    s = 0;
+    #1;
+    for (int k = 0; k < 4; k++) begin s = s + 10; a[k] = $urandom_range(tb.s, tb.s); end
+    $display("T top block %0d %0d", a[0], a[3]);
+    for (int k = 0; k < 4; k++) begin s = s + 10; a[k] = $urandom_range(top.tb.s, tb.s); end
+    $display("T top rooted %0d %0d", a[0], a[3]);
+    for (int k = 0; k < 4; k++) begin s = s + 10; a[k] = $urandom_range(s, s); end
+    $display("T top name %0d %0d", a[0], a[3]);
+  end
+endmodule
+"#;
+
+const PATHS_EXPECTED: [&str; 9] = [
+    "T top.u1.b path 10 20 30 40",
+    "T top.u1.b name 50 60 70 80",
+    "T top.u1.b mixed 91 121",
+    "T top.u2.b path 10 20 30 40",
+    "T top.u2.b name 50 60 70 80",
+    "T top.u2.b mixed 91 121",
+    "T top block 10 40",
+    "T top rooted 50 80",
+    "T top name 90 120",
+];
+
 /// The modes every expected line holds in.
 const MODES: [&[(&str, &str)]; 5] = [
     &[],
@@ -140,9 +189,9 @@ const MODES: [&[(&str, &str)]; 5] = [
 ];
 
 /// Simulate `design` with `env` set; its stdout and stderr.
-fn run(design: &str, env: &[(&str, &str)]) -> String {
+fn run(design: &str, tag: &str, env: &[(&str, &str)]) -> String {
     let dir: PathBuf =
-        std::env::temp_dir().join(format!("xezim_loop_urandom_{}", std::process::id()));
+        std::env::temp_dir().join(format!("xezim_loop_urandom_{tag}_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create temporary directory");
     std::fs::write(dir.join("design.sv"), design).expect("write design");
@@ -173,10 +222,31 @@ fn loops(text: &str, what: &str) -> usize {
 #[test]
 fn loops_assigning_random_numbers_compile_and_keep_their_draws() {
     for env in MODES {
-        let text = run(CALLS, env);
+        let text = run(CALLS, "calls", env);
         let t: Vec<&str> = text.lines().filter(|l| l.starts_with("T ")).collect();
         assert_eq!(t, CALLS_EXPECTED, "{env:?}:\n{text}");
         assert_eq!(loops(&text, "compiled=true"), 16, "{env:?}:\n{text}");
+        assert_eq!(
+            loops(&text, "reason=SystemCall_other"),
+            6,
+            "{env:?}:\n{text}"
+        );
+    }
+}
+
+/// The loops whose call names the block variable by a hierarchical name
+/// stay on the interpreter and draw its current value; the loops that name
+/// it by its one-part name compile. Before, every loop compiled, and the
+/// call read the variable's cell, which the loop updates only where it
+/// ends: `0 0 0 0` for `b.s` in an instance, `0 0` for `tb.s` and `40 40`
+/// for `top.tb.s` in the top module.
+#[test]
+fn a_hierarchical_argument_keeps_the_loop_interpreted() {
+    for env in MODES {
+        let text = run(PATHS, "paths", env);
+        let t: Vec<&str> = text.lines().filter(|l| l.starts_with("T ")).collect();
+        assert_eq!(t, PATHS_EXPECTED, "{env:?}:\n{text}");
+        assert_eq!(loops(&text, "compiled=true"), 3, "{env:?}:\n{text}");
         assert_eq!(
             loops(&text, "reason=SystemCall_other"),
             6,

@@ -5794,6 +5794,35 @@ impl Simulator {
         v
     }
 
+    /// §8.25: the arguments of `class` with which a constant that it declares
+    /// is evaluated for the cell `head` (`C#16`), where `class` isn't the
+    /// class of the active specialization itself. They are those that the
+    /// active specialization gives `class` as an ancestor of its class, and
+    /// otherwise the ones that the cell is kept for: a method of `class G
+    /// extends C #(16)` runs without a specialization, and a `class G #(type
+    /// T) extends T` records the base of its default type. None for a cell
+    /// without arguments and for that of the default specialization: they
+    /// hold the elaborated value.
+    fn constant_cell_sig(&self, head: &str, class: &str) -> Option<String> {
+        if let Some((b, sig)) = &self.current_spec
+            && let origin = self.class_origin(b)
+            && origin != class
+            && self.class_is_a(origin, class)
+            && let Some(asig) = self.ancestor_spec(origin, sig, class)
+        {
+            return Some(asig);
+        }
+        let mut sig = head.split_once('#')?.1;
+        // A class of a module with several instances has cells for each.
+        if self.any_multi_modclass()
+            && let Some(inst) = self.modclass_static_inst(class)
+        {
+            sig = sig.strip_suffix(inst.as_str())?.strip_suffix('@')?;
+        }
+        let default = self.default_spec_sig(class);
+        (!sig.is_empty() && default.as_deref() != Some(sig)).then(|| sig.to_string())
+    }
+
     fn class_static_get_inner(&mut self, start_class: &str, prop: &str) -> Option<Value> {
         let key = self.static_prop_key(start_class, prop)?;
         if !self.class_statics.contains_key(&key) {
@@ -5849,11 +5878,7 @@ impl Simulator {
                     self.class_context_stack.pop();
                     v
                 } else if pd_expr.is_some()
-                    && let Some((b, sig)) = self.current_spec.clone()
-                    && let origin = self.class_origin(&b)
-                    && origin != decl_class
-                    && self.class_is_a(&origin, decl_class)
-                    && let Some(asig) = self.ancestor_spec(&origin, &sig, decl_class)
+                    && let Some(asig) = self.constant_cell_sig(head, decl_class)
                 {
                     // §8.25 / §8.13: a constant declared by an ANCESTOR of
                     // the active specialization (`Derived#(10)::LP` with

@@ -1289,6 +1289,7 @@ impl Simulator {
         self.method_plans.borrow_mut().clear();
         self.two_state_name_memo.borrow_mut().clear();
         self.class_scope_memo.borrow_mut().clear();
+        *self.type_name_index.borrow_mut() = None;
         self.fsm_clobber_cache.clear();
         // Annex D.9 / §8.3: this derived index borrows the class table.
         // Serializing its Arc values duplicates every declaring class for

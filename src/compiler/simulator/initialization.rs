@@ -6320,6 +6320,7 @@ impl Simulator {
             method_plans: std::cell::RefCell::new(HashMap::default()),
             two_state_name_memo: std::cell::RefCell::new(HashMap::default()),
             class_scope_memo: std::cell::RefCell::new(HashMap::default()),
+            type_name_index: std::cell::RefCell::new(None),
             meta_frames: Vec::new(),
             meta_pending: 0,
             declaration_typedefs: None,

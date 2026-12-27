@@ -3998,6 +3998,10 @@ pub struct Simulator {
     /// `class_scope_shared` by class name, with the `type_tables_gen` of
     /// each answer.
     class_scope_memo: std::cell::RefCell<HashMap<String, (u64, bool)>>,
+    /// The design's type names by their last name (`TypeNameIndex`), a
+    /// cache that a restored run builds again.
+    #[serde(skip)]
+    type_name_index: std::cell::RefCell<Option<Rc<method_types::TypeNameIndex>>>,
     /// Declaration-scope typedefs before a procedural typedef shadows a name.
     /// The tables share storage until a write (§6.18, §23.9).
     declaration_typedefs: Option<(

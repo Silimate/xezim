@@ -2,6 +2,33 @@
 
 use super::*;
 
+/// The design's type names by their last name, which `design_two_state` and
+/// `class_scope_shared` look up instead of walking the tables on each call
+/// (the type tables generation changes whenever a procedural typedef runs).
+/// The tables of `method_typedef_types` keep their names from
+/// initialization on, so it is built again only when they or the class
+/// table change size.
+#[derive(Default)]
+pub(super) struct TypeNameIndex {
+    /// The address and size of the typedef table, and the number of classes.
+    stamp: (usize, usize, usize),
+    /// Typedef-table keys with a path or a scope (`u0.g.n`, `p::n`, `C::n`),
+    /// by `last_name`.
+    scoped_keys: HashMap<String, Vec<String>>,
+    /// Class typedef names (`t`, `C::t`), by `last_name`.
+    class_typedefs: HashMap<String, Vec<String>>,
+    /// The type parameter names of all classes.
+    class_type_params: HashSet<String>,
+}
+
+/// The name after the last `.` or `::` of `k`, all of `k` if neither occurs.
+/// A key that ends in `.n` or `::n` has the same last name as `n`.
+fn last_name(k: &str) -> &str {
+    let dot = k.rfind('.').map_or(0, |i| i + 1);
+    let scope = k.rfind("::").map_or(0, |i| i + 2);
+    &k[dot.max(scope)..]
+}
+
 impl Simulator {
     pub(super) fn method_typedef_widths(&self) -> &super::elaborate::TypedefTable {
         self.declaration_typedefs
@@ -144,10 +171,14 @@ impl Simulator {
     }
 
     /// The state of bare type name `n` that no scope searched so far
-    /// declares. The design's table holds it under `n` and under `$unit::n`
-    /// and `p::n` for each package declaring it, and the bare entry is
+    /// declares. The design's table holds it under `n`, under `$unit::n` and
+    /// `p::n` for each package declaring it, and under `u0.n` or `u0.g.n`
+    /// for an instance or a block in one that declares it. The bare entry is
     /// whichever scope registered last (a module's typedef overwrites the
-    /// compilation unit's), so the answer counts only when they all agree.
+    /// compilation unit's), and a name in a class nested in a module's class
+    /// or in a module nested in another (§23.4) is not written out with its
+    /// instance, so the answer counts only when they all agree and no class
+    /// has a type parameter `n`.
     fn design_two_state(&self, n: &str, depth: u32) -> Option<bool> {
         let tables = self.type_tables_gen;
         if let Some(&(g, v)) = self.two_state_name_memo.borrow().get(n)
@@ -170,6 +201,19 @@ impl Simulator {
                     .all(|p| {
                         tt.get(&format!("{p}::{n}")).is_none_or(|t| {
                             self.scoped_two_state(t, None, Some(p), depth) == Some(v)
+                        })
+                    })
+            })
+            .filter(|&v| {
+                let ix = self.type_name_index();
+                !ix.class_type_params.contains(n)
+                    && ix.scoped_keys.get(last_name(n)).is_none_or(|keys| {
+                        keys.iter().all(|k| {
+                            !k.strip_suffix(n).is_some_and(|h| h.ends_with('.'))
+                                || tt
+                                    .get(k)
+                                    .and_then(|t| self.scoped_two_state(t, None, None, depth))
+                                    == Some(v)
                         })
                     })
             });
@@ -229,20 +273,60 @@ impl Simulator {
             k.strip_suffix(s)
                 .is_some_and(|h| h.is_empty() || h.ends_with('.') || h.ends_with("::"))
         };
+        let ix = self.type_name_index();
+        let any = |m: &HashMap<String, Vec<String>>| {
+            m.get(last_name(s))
+                .is_some_and(|keys| keys.iter().any(|k| names(k)))
+        };
         let v = self.module.classes.contains_key(s)
             && (self.module.packages.contains(s)
-                || self.module.classes.values().any(|cd| {
-                    cd.type_param_names.iter().any(|t| t == s)
-                        || cd.typedef_targets.keys().any(|k| names(k.as_str()))
-                })
-                || self
-                    .method_typedef_types()
-                    .keys()
-                    .any(|k| names(k.as_str())));
+                || ix.class_type_params.contains(s)
+                || any(&ix.class_typedefs)
+                || self.method_typedef_types().contains_key(s)
+                || any(&ix.scoped_keys));
         self.class_scope_memo
             .borrow_mut()
             .insert(s.to_string(), (tables, v));
         v
+    }
+
+    /// `TypeNameIndex` of the current tables, built anew when its stamp no
+    /// longer matches them.
+    fn type_name_index(&self) -> Rc<TypeNameIndex> {
+        let tt = self.method_typedef_types();
+        let stamp = (
+            std::ptr::from_ref(tt) as usize,
+            tt.len(),
+            self.module.classes.len(),
+        );
+        if let Some(ix) = self.type_name_index.borrow().as_ref()
+            && ix.stamp == stamp
+        {
+            return ix.clone();
+        }
+        let mut ix = TypeNameIndex {
+            stamp,
+            ..Default::default()
+        };
+        for k in tt.keys().filter(|k| k.contains('.') || k.contains("::")) {
+            ix.scoped_keys
+                .entry(last_name(k).to_string())
+                .or_default()
+                .push(k.clone());
+        }
+        for cd in self.module.classes.values() {
+            ix.class_type_params
+                .extend(cd.type_param_names.iter().cloned());
+            for k in cd.typedef_targets.keys() {
+                ix.class_typedefs
+                    .entry(last_name(k).to_string())
+                    .or_default()
+                    .push(k.clone());
+            }
+        }
+        let ix = Rc::new(ix);
+        *self.type_name_index.borrow_mut() = Some(ix.clone());
+        ix
     }
 
     /// Whether class `c` or an ancestor declares the type parameter `n`.

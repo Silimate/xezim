@@ -7,7 +7,8 @@
 //!
 //! Every case runs with compiled methods, with methods compiled from their
 //! first call, and interpreted. The expected values are those of Verilator
-//! 5.046.
+//! 5.046, or for a select that it does not build, those of a plain variable of
+//! the element's type.
 
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -581,4 +582,155 @@ endmodule
             "module 904 2 906 2",
         ],
     );
+}
+
+/// §7.4.5, §7.10.1, §8.25: `%p` of a slice, a character of a string, a packed
+/// member, a row, a struct pattern and an enum method, for names that one class
+/// alone declares and for element types that are class parameters (a vector, a
+/// string, a class handle, a real), with and without variables of these names
+/// in the module.
+#[test]
+fn selects_below_an_element_through_a_typedef() {
+    let design = r#"typedef struct packed {bit [7:0] a; bit [7:0] b;} pk_t;
+typedef struct {pk_t p; int k;} ns_t;
+typedef struct {int a; bit [7:0] v; string s;} us_t;
+typedef struct packed {bit [13:0] a; bit [2:0] b;} pp_t;
+typedef enum {RED, GREEN, BLUE} col_t;
+class C #(int W = 8);
+  static int q[$];
+  static int d[];
+  static string sm[int];
+  static string sg[string];
+  static ns_t nm[int];
+  static us_t um[int];
+  static int md[int][3];
+  static string sd[];
+  static col_t en[$];
+endclass
+class D;
+  static int pq[$];
+  static string pm[int];
+  static int pd[int][3];
+  static bit [15:0] pb[int];
+  static us_t both[int];
+endclass
+class E;
+  static us_t both[int];
+endclass
+class P #(int N = 14, type TU = us_t, type TS = string, type TV = bit [99:0]);
+  typedef struct packed {bit [N-1:0] a; bit [2:0] b;} pl_t;
+  static pl_t pp[$];
+  static int si[];
+  static TU ua[int];
+  static TS ts[int];
+  static bit [N-1:0] wn[int];
+  static TV tv[$];
+endclass
+class Obj;
+  int x;
+  string s;
+endclass
+class B #(type T = int);
+  static T va[int];
+  static T vq[$];
+  static T vd[];
+endclass
+module top;
+  typedef C#(5) c;
+  typedef C#() c0;
+  typedef D p;
+  typedef B#(string) bs;
+  typedef B#(Obj) bo;
+  typedef B#(real) br;
+  typedef B#() bi;
+  typedef P#(14, us_t, string, bit [99:0]) pn;
+`ifdef VARS
+  int q[$] = '{901, 902, 903};
+  int d[] = '{904, 905, 906};
+  int pq[$] = '{907, 908, 909};
+  string sm[int] = '{3: "module"};
+  string pm[int] = '{3: "module"};
+  us_t um[int] = '{1: '{91, 92, "module"}};
+  int md[int][3] = '{2: '{93, 94, 95}};
+  string sd[] = '{"module"};
+  bit [15:0] pb[int] = '{1: 16'hffff};
+  col_t en[$] = '{RED};
+  pp_t pp[$] = '{17'h1ffff, 17'h1ffff};
+  int si[] = '{910, 911};
+  us_t ua[int] = '{3: '{96, 97, "module"}};
+  string ts[int] = '{1: "module"};
+  bit [13:0] wn[int] = '{1: 14'h3fff};
+  bit [99:0] tv[$] = '{100'd912};
+  int va[int] = '{1: 913};
+  int vq[$] = '{914, 915};
+  int vd[] = '{916, 917};
+`endif
+  typedef E e;
+  int l[$], r[3], k;
+  byte b;
+  col_t n;
+  pn h = new;
+  initial begin
+    c::q = '{1, 2, 3, 4}; c::d = '{5, 6, 7, 8}; p::pq = '{9, 10, 11}; k = 2; l = c::q[1:2];
+    $display("T|slices %p %p %p %p", c::q[1:2], c::q[k:$], c::d[0:1], p::pq[1:$]);
+    $display("T|slices %s %p", $sformatf("%p", c::d[k:3]), l);
+    c::sm[3] = "abc"; b = c::sm[3][1]; k = 2; $display("T|character %0d %0d", b, c::sm[3][k]);
+    c::sm[3][0] = "Z"; c::sm[3][k] = "Y"; $display("T|character %s %s", c::sm[3], C#(5)::sm[3]);
+    c::sg["key"] = "def"; c::sg["key"][1] = "Q"; $display("T|character %s %0d", c::sg["key"], c::sg["key"][2]);
+    c0::sm[3] = "ghi"; c0::sm[3][2] = "X"; $display("T|character %s %s", c0::sm[3], c::sm[3]);
+    p::pm[3] = "jkl"; p::pm[3][1] = "W"; b = p::pm[3][2]; $display("T|character %s %0d", p::pm[3], b);
+    c::nm[1].p = 0; c::nm[1].p.a = 5; c::nm[1].p.b[7:4] = 3; c::nm[1].k = 6; $display("T|packed %h %h %0d", c::nm[1].p, c::nm[1].p.b, c::nm[1].k);
+    c::um[1] = '{7, 8, "x"}; $display("T|struct %0d %0d %s", c::um[1].a, c::um[1].v, c::um[1].s);
+    c::um[1] = '{a: 5, v: 6, s: "yy"}; c::um[1].a += 4; $display("T|struct %0d %0d %s", c::um[1].a, c::um[1].v, c::um[1].s);
+    c::md[2] = '{7, 8, 9}; c::md[2][1] = 3; c::md[2][0]++; $display("T|row %0d %0d %0d", c::md[2][0], c::md[2][1], c::md[2][2]);
+    r = '{4, 5, 6}; p::pd[2] = r; r = '{0, 0, 0}; r = p::pd[2]; $display("T|row %0d %0d", r[1], p::pd[2][2]);
+    r = '{1, 2, 3}; c0::md[3] = r; c::md[3] = '{0, 0, 0}; $display("T|row %0d %0d", c0::md[3][0], c0::md[3][2]);
+    c0::sd = '{"mno", "pqr"}; c0::sd[1][0] = "V"; c::sd = '{"stu"}; c::sd[0][2] = "U"; $display("T|character %s %s", c0::sd[1], c::sd[0]);
+    p::pb[1] = 0; p::pb[1][3] = 1; p::pb[1][15:12] = 9; $display("T|bits %h %b", p::pb[1], p::pb[1][4:2]);
+    p::both[1] = '{1, 2, "p"}; e::both[1] = '{3, 4, "e"}; $display("T|struct %0d %s %0d %s", p::both[1].a, p::both[1].s, e::both[1].a, e::both[1].s);
+    c::en = '{RED, BLUE}; n = c::en[1].prev(); $display("T|enum %s %s %s", n.name(), c::en[1].name(), c::en[0].next().name());
+    pn::pp = '{0, 0}; pn::pp[1].a = 14'h2abc; pn::pp[1].b = 5; $display("T|bound %h %h %0d", pn::pp[1], pn::pp[1].a, pn::pp[0]);
+    pn::si = new[2]; pn::si[1] = -4; pn::si[1] += 1; pn::wn[1] = 0; pn::wn[1][13:8] = 6'h2a; $display("T|bound %0d %h", pn::si[1], pn::wn[1]);
+    h.ua[3] = '{7, 8, "x"}; pn::ts[1] = "abcdefgh"; pn::ts[1][0] = "Z"; $display("T|bound %0d %0d %s %s", h.ua[3].a, h.ua[3].v, h.ua[3].s, pn::ts[1]);
+    pn::tv = '{1, 2}; pn::tv[1][99:92] = 8'ha5; $display("T|bound %h %h", pn::tv[1], pn::tv[1][95:88]);
+    bs::va[1] = "abcdefgh"; bs::va[1][0] = "Z"; bs::vq = '{"ijklmnop", ""}; bs::vq[1] = {bs::vq[0], "qr"}; bs::vd = new[2]; bs::vd[1] = "stuvwxyz"; bs::vd[1][7] = "Y";
+    $display("T|string %s %s %s %0d %0d", bs::va[1], bs::vq[1], bs::vd[1], bs::vq[1].len(), bs::vd[1][6]);
+    bo::va[1] = new; bo::va[1].x = 7; bo::va[1].s = "object"; bo::vq.push_back(null); bo::vq.push_back(bo::va[1]); bo::vq[1].x += 2; bo::vd = new[2]; bo::vd[1] = bo::vq[1]; bo::vd[1].s = "Object";
+    $display("T|handle %0d %s %0d %0d %0d", bo::vd[1].x, bo::va[1].s, bo::vq[0] == null, bo::vq[1] == bo::va[1], bo::vd[0] == null);
+    br::va[1] = 2.5; br::va[1] += 1; br::vq = '{1.25, 3}; br::vq[1] = br::vq[0] * 3; br::vd = new[2]; br::vd[1] = 7; br::vd[1] /= 2;
+    $display("T|real %0.3f %0.3f %0.3f %0.3f", br::va[1], br::vq[0], br::vq[1], br::vd[1]);
+    bi::va[1] = 40; bi::vq = '{41}; bi::vd = '{42}; bi::vd[0]++; $display("T|default %0d %0d %0d %0.3f", bi::va[1], bi::vq[0], bi::vd[0], br::va[1]);
+    $finish;
+  end
+endmodule
+"#;
+    let expected = &[
+        "slices '{2, 3} '{3, 4} '{5, 6} '{10, 11}",
+        "slices '{7, 8} '{2, 3}",
+        "character 98 99",
+        "character ZbY ZbY",
+        "character dQf 102",
+        "character ghX ZbY",
+        "character jWl 108",
+        "packed 0530 30 6",
+        "struct 7 8 x",
+        "struct 9 6 yy",
+        "row 8 3 9",
+        "row 5 6",
+        "row 1 3",
+        "character Vqr stU",
+        "bits 9008 010",
+        "struct 1 p 3 e",
+        "enum GREEN BLUE GREEN",
+        "bound 155e5 2abc 0",
+        "bound -3 2a00",
+        "bound 7 8 x Zbcdefgh",
+        "bound a500000000000000000000002 50",
+        "string Zbcdefgh ijklmnopqr stuvwxyY 10 121",
+        "handle 9 Object 1 1 1",
+        "real 3.500 1.250 3.750 3.500",
+        "default 40 41 43 3.500",
+    ];
+    check(design, expected);
+    check(&format!("`define VARS\n{design}"), expected);
 }

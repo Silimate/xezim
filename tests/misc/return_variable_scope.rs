@@ -499,6 +499,8 @@ const NESTED_ROWS: [(&str, bool); 8] = [
     ("unit_param", false),
 ];
 
+/// The `R|` lines of `src` run with `args`, in a directory of its own named
+/// by `tag` and `env`, with `env` set.
 fn run(tag: &str, src: &str, env: Option<(&str, &str)>, args: &[&str]) -> Vec<String> {
     let dir = std::env::temp_dir().join(format!(
         "xezim_return_variable_scope_{}_{tag}_{}",

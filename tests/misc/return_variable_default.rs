@@ -128,6 +128,8 @@ const FOUR_STATE: [&str; 4] = [
     "X|top.u1.inst_four_state x",
 ];
 
+/// The sorted `T|`, `X|` and `S|` lines of `SRC`, run in a directory of its
+/// own with `env` set.
 fn run(env: Option<(&str, &str)>) -> Vec<String> {
     let dir = std::env::temp_dir().join(format!(
         "xezim_return_variable_default_{}_{}",
@@ -157,6 +159,7 @@ fn run(env: Option<(&str, &str)>) -> Vec<String> {
     lines
 }
 
+/// The rows of 2-state types, and with `four_state` those of 4-state ones.
 fn check(env: Option<(&str, &str)>, four_state: bool) {
     let got = run(env);
     let mut want: Vec<&str> = TWO_STATE.to_vec();

@@ -63,7 +63,9 @@ impl Simulator {
     }
 
     /// `return_var_two_state` of `dt`, its names seen from class `class` or
-    /// package `pkg`.
+    /// package `pkg`: `Some(true)` for a 2-state type, `Some(false)` for a
+    /// 4-state one (or one that is not integral), `None` when the answer is
+    /// not certain, which includes a chain of names more than 32 deep.
     fn scoped_two_state(
         &self,
         dt: &DataType,
@@ -71,6 +73,7 @@ impl Simulator {
         pkg: Option<&str>,
         depth: u32,
     ) -> Option<bool> {
+        // A typedef that names itself, directly or through others.
         if depth > 32 {
             return None;
         }
@@ -97,12 +100,15 @@ impl Simulator {
                     if let Some((owner, t)) = self.chain_typedef_decl(&scope.name, n)? {
                         return self.scoped_two_state(t, Some(owner), None, d);
                     }
+                    // A class whose chain does not declare `t` (bound by a
+                    // specialization, say) is not certain.
                     if self.module.classes.contains_key(&scope.name) {
                         return None;
                     }
                     let t = tt.get(&format!("{}::{n}", scope.name))?;
                     return self.scoped_two_state(t, None, Some(scope.name.as_str()), d);
                 }
+                // More than one scope (`p::C::t`): not resolved here.
                 if name.has_scope() {
                     return None;
                 }
@@ -116,6 +122,8 @@ impl Simulator {
                         if let Some((owner, t)) = self.chain_typedef_decl(c, n)? {
                             return self.scoped_two_state(t, Some(owner), None, d);
                         }
+                        // §8.25: only a specialization binds a type
+                        // parameter, and they share one method plan.
                         if self.class_chain_type_param(c, n) {
                             return None;
                         }
@@ -148,6 +156,7 @@ impl Simulator {
             // §7.2.1: a packed struct with only 2-state members is 2-state;
             // one 4-state member makes it 4-state.
             DataType::Struct(su) => {
+                // Not an integral type: the start value stays as on main.
                 if !su.packed || su.members.is_empty() {
                     return Some(false);
                 }
@@ -177,8 +186,9 @@ impl Simulator {
     /// whichever scope registered last (a module's typedef overwrites the
     /// compilation unit's), and a name in a class nested in a module's class
     /// or in a module nested in another (§23.4) is not written out with its
-    /// instance, so the answer counts only when they all agree and no class
-    /// has a type parameter `n`.
+    /// instance. So it answers `Some(true)` or `Some(false)` only when they
+    /// all agree and no class has a type parameter `n`, and `None` otherwise
+    /// (also for a name reached again while its answer is worked out).
     fn design_two_state(&self, n: &str, depth: u32) -> Option<bool> {
         let tables = self.type_tables_gen;
         if let Some(&(g, v)) = self.two_state_name_memo.borrow().get(n)
@@ -204,6 +214,10 @@ impl Simulator {
                         })
                     })
             })
+            // A name in a class nested in a module's class or in a nested
+            // module arrives bare, so the instances' and blocks' own
+            // declarations must agree as well; a class type parameter is
+            // bound per specialization.
             .filter(|&v| {
                 let ix = self.type_name_index();
                 !ix.class_type_params.contains(n)
@@ -224,7 +238,9 @@ impl Simulator {
     }
 
     /// `class_local_typedef_decl` for `scoped_two_state`: the typedef `n` of
-    /// class `c` or an ancestor, `None` (not certain) once the walk reaches
+    /// class `c` or an ancestor with the class that declares it, `Some(None)`
+    /// when none of them declares `n`, and `None` (not certain) once the
+    /// walk reaches
     /// an `extends` that names a type parameter of the class it leaves, which
     /// only a specialization binds (§8.25), whatever class has that name. The
     /// class entry links such a base to its default specialization's
@@ -246,6 +262,7 @@ impl Simulator {
                 return Some(Some((&cd.name, dt)));
             }
             cur = cd.extends.as_deref();
+            // `extends T`, or a base linked to a default specialization.
             if cur.is_some_and(|e| cd.type_param_names.iter().any(|t| t == e))
                 || (cur.is_some() && self.dep_type_param(self.class_origin(&cd.name)).is_some())
             {
@@ -269,6 +286,7 @@ impl Simulator {
         {
             return v;
         }
+        // `s` itself, or a path or package name ending in `.s` or `::s`.
         let names = |k: &str| {
             k.strip_suffix(s)
                 .is_some_and(|h| h.is_empty() || h.ends_with('.') || h.ends_with("::"))

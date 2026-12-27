@@ -1587,6 +1587,8 @@ impl Simulator {
         plan
     }
 
+    /// The call plan of `method`, which class `cname` defines, built anew;
+    /// `method_call_plan` keeps it.
     pub(super) fn build_method_call_plan(
         &self,
         cname: &str,

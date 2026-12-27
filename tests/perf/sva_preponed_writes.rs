@@ -11,9 +11,12 @@
 //! one-bit gate, a VPI deposit (§38.34), a DPI output argument (§35.5.1),
 //! `$readmemh` (§21.4), a member of a packed struct, a hierarchical write, a
 //! `ref` argument, a whole-array assignment and a write in the edge's own
-//! slot; and after a checkpoint restore. A cell of the packed memory arena,
-//! which no write note reaches, and a run without the waiter index
-//! (`XEZIM_WAITER_INDEX=0`) compare every cell at every slot, as before.
+//! slot; and after a checkpoint restore. A cell that a variable select
+//! names and then leaves keeps its sample, which `$sampled` and a
+//! procedural assertion registered later still read. A cell of the packed
+//! memory arena, which no write note reaches, is taken at every slot, and
+//! a run without the waiter index (`XEZIM_WAITER_INDEX=0`) compares every
+//! cell at every slot, as before.
 //! `[PROF] sva_preponed cells=… full=… taken=…` (`XEZIM_PROFILE_TIMING=1`)
 //! counts the slots that compared every cell and the cells the other slots
 //! took again.
@@ -203,6 +206,74 @@ module top;
 endmodule
 "#;
 
+const VARSEL: &str = r#"
+// Cells that a variable select names and then leaves. Their samples are
+// still read: by `$sampled` in a procedure, and by a procedural assertion
+// that registers later. Each cell is written after the index left it,
+// in a slot of a clock edge, so `$sampled` there must give the value the
+// cell had when the slot began. `big` is large enough for the packed
+// memory arena.
+`timescale 1ps/1ps
+module top;
+  logic clk = 0;
+  initial forever #5 clk = ~clk;
+  int j = 0, passes = 0, fails = 0;
+  bit late = 0;
+  logic [7:0] mem [0:7];
+  logic [7:0] big [0:131071];
+  a_sel: assert property (@(posedge clk) mem[j] === mem[j] && big[70000 + j] === big[70000 + j]);
+  always @(posedge clk) begin
+    $display("T %0t m2=%0d m3=%0d m4=%0d b2=%0d b3=%0d", $time, $sampled(mem[2]),
+             $sampled(mem[3]), $sampled(mem[4]), $sampled(big[70002]), $sampled(big[70003]));
+    if (late)
+      a_late: assert property (mem[4] == 8'd44 && big[70003] == 8'd133)
+        passes++;
+      else fails++;
+  end
+  initial begin
+    for (int i = 0; i < 8; i++) begin
+      mem[i] = 8'(i);
+      big[70000 + i] = 8'(i + 100);
+    end
+    #12 j = 1;
+    #10 j = 2;
+    #10 j = 3;
+    #10 j = 4;
+    #10 j = 5;
+    // The index has left 2, 3 and 4. Blocking writes at the edge at 55,
+    // nonblocking ones at the edge at 65, and one between edges.
+    #3 mem[2] = 8'd22;
+    big[70002] = 8'd122;
+    #10 mem[3] <= 8'd33;
+    big[70003] <= 8'd133;
+    #12 mem[4] = 8'd44;
+    // `a_late` registers at the edge at 95.
+    #10 late = 1;
+    #41 $display("T late passes %0d fails %0d", passes, fails);
+    $finish;
+  end
+endmodule
+"#;
+
+/// The `T` lines of `VARSEL`, as before the samples were watched; without
+/// `a_late`, which it does not accept, Verilator 5.046 prints the same.
+const VARSEL_EXPECTED: [&str; 14] = [
+    "T 5 m2=2 m3=3 m4=4 b2=102 b3=103",
+    "T 15 m2=2 m3=3 m4=4 b2=102 b3=103",
+    "T 25 m2=2 m3=3 m4=4 b2=102 b3=103",
+    "T 35 m2=2 m3=3 m4=4 b2=102 b3=103",
+    "T 45 m2=2 m3=3 m4=4 b2=102 b3=103",
+    "T 55 m2=2 m3=3 m4=4 b2=102 b3=103",
+    "T 65 m2=22 m3=3 m4=4 b2=122 b3=103",
+    "T 75 m2=22 m3=33 m4=4 b2=122 b3=133",
+    "T 85 m2=22 m3=33 m4=44 b2=122 b3=133",
+    "T 95 m2=22 m3=33 m4=44 b2=122 b3=133",
+    "T 105 m2=22 m3=33 m4=44 b2=122 b3=133",
+    "T 115 m2=22 m3=33 m4=44 b2=122 b3=133",
+    "T 125 m2=22 m3=33 m4=44 b2=122 b3=133",
+    "T late passes 4 fails 0",
+];
+
 /// The modes every expected value holds in.
 const MODES: [&[(&str, &str)]; 5] = [
     &[("XEZIM_PROFILE_TIMING", "1")],
@@ -286,6 +357,15 @@ fn counter(text: &str, key: &str) -> u64 {
         .unwrap_or_else(|| panic!("missing {key} in {l}"))
 }
 
+/// A fresh directory holding `VARSEL`.
+fn varsel_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("xezim_sva_preponed_{tag}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temporary directory");
+    std::fs::write(dir.join("design.sv"), VARSEL).expect("write design");
+    dir
+}
+
 /// Every write path reaches the samples. Two slots compare every cell: the
 /// first past time 0, and the one after the procedural assertion registers;
 /// the other 198 take again only the cells written since the last slot.
@@ -359,4 +439,35 @@ fn an_arena_cell_is_taken_at_every_slot() {
         assert!(counter(&text, "taken=") >= 198, "{env:?}:\n{text}");
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A cell that a variable select named and then left keeps its sample:
+/// `$sampled` of it after a blocking and a nonblocking write, at the edge
+/// of the write and at the later ones, and a procedural assertion that
+/// registers after the write read the value the cell had when the slot
+/// began, for a signal-table cell and an arena cell alike. Two slots
+/// compare every cell: the first past time 0, and the one after `a_late`
+/// registers.
+#[test]
+fn a_cell_a_select_left_keeps_its_sample() {
+    let dir = varsel_dir("varsel");
+    for env in MODES {
+        let text = run_in(&dir, env, &[]);
+        assert_eq!(t_lines(&text), VARSEL_EXPECTED, "{env:?}:\n{text}");
+        assert_eq!(counter(&text, "full="), 2, "{env:?}:\n{text}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// So does a run restored before the index moves: it leaves the cells
+/// after the restore, once the samples are watched again.
+#[test]
+fn a_restored_run_keeps_the_samples_of_cells_a_select_left() {
+    let dir = varsel_dir("varsel_ckpt");
+    let saved = run_in(&dir, MODES[0], &["--save-at", "7ps,varsel.ckpt"]);
+    assert_eq!(t_lines(&saved), VARSEL_EXPECTED, "{saved}");
+    let restored = run_in(&dir, MODES[0], &["--restore", "varsel.ckpt"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(restored.contains("restored"), "{restored}");
+    assert_eq!(t_lines(&restored), VARSEL_EXPECTED[1..], "{restored}");
 }

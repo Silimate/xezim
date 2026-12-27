@@ -357,6 +357,35 @@ const LITERALS_COMPILED: u64 = 6;
 const LITERALS_REFUSED: [(&str, u64, u64); 2] =
     [("BinaryOp_other", 1, 40), ("signed_literal", 4, 160)];
 
+const NEG_INDEX: &str = r#"
+// An element read through a narrow signed index (§7.4.6, §11.8.1): `3'(s)`
+// keeps the sign of `s`, so the index runs 0 to 3, then -4 to -1, and again.
+// It first leaves `mem` at the fifth tick, and a read outside it is x. The
+// clock rises at 5, 15, ..., 195.
+`timescale 1ps/1ps
+module top;
+  logic clk = 0;
+  initial forever #5 clk = ~clk;
+  logic [7:0] mem [8];
+  logic signed [15:0] s = 0;
+  int p = 0, f = 0, e = 0, g = 0;
+  initial foreach (mem[i]) mem[i] = 8'(i + 1);
+  always @(negedge clk) s <= s + 1;
+  a: assert property (@(posedge clk) mem[3'(s)] != 8'h00) p++; else f++;
+  always @(posedge clk) if (mem[3'(s)] != 8'h00) e++; else g++;
+  initial #200 begin
+    $display("T pass %0d fail %0d always %0d %0d", p, f, e, g);
+    $finish;
+  end
+endmodule
+"#;
+
+/// `NEG_INDEX`'s counts: elements 0 to 3 at 12 ticks, x at the other 8.
+const NEG_EXPECTED: [&str; 1] = ["T pass 12 fail 8 always 12 8"];
+
+/// Booleans of `NEG_INDEX` compiled.
+const NEG_COMPILED: u64 = 1;
+
 /// A fresh directory holding `design.sv`.
 fn design_dir(tag: &str, design: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("xezim_sva_leaf_{tag}_{}", std::process::id()));
@@ -595,6 +624,33 @@ fn a_signed_literal_the_interpreter_extends_by_its_sign_stays_there() {
     let interpreted = run_in(&dir, &[("XEZIM_PURE_EXPRS", "0")], &[]);
     assert_eq!(t_lines(&interpreted), LITERALS_EXPECTED, "{interpreted}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A narrow signed index turns negative at the fifth tick, after the
+/// evaluations the audit checks by default: the compiled boolean reads x
+/// outside the array there, as the interpreter and the `always` block do.
+#[test]
+fn a_narrow_signed_index_turns_negative_after_the_audit() {
+    let dir = design_dir("negidx", NEG_INDEX);
+    for env in MODES {
+        for verify in [false, true] {
+            let mut env = env.to_vec();
+            if verify {
+                env.push(("XEZIM_PURE_VERIFY", "1"));
+            }
+            let text = run_in(&dir, &env, &[]);
+            assert_eq!(t_lines(&text), NEG_EXPECTED, "{env:?}:\n{text}");
+            assert_no_divergence(&text, &format!("{env:?}"));
+            assert_eq!(
+                counter(&text, "compiled="),
+                NEG_COMPILED,
+                "{env:?}:\n{text}"
+            );
+        }
+    }
+    let interpreted = run_in(&dir, &[("XEZIM_PURE_EXPRS", "0")], &[]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(t_lines(&interpreted), NEG_EXPECTED, "{interpreted}");
 }
 
 /// `n` assertions of two booleans each over 1-bit and 8-bit names, at 20

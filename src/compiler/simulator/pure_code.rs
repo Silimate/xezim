@@ -13,9 +13,11 @@
 //! sampled-value function (§16.9.3), an automatic variable, a class member,
 //! a dynamic array, queue or associative array, a string, a real, a call
 //! that does not inline, a system function other than the pure ones below,
-//! an array of the packed memory arena, or a name that does not denote the
-//! same variable in the flat namespace as in the assertion's scope leaves the
-//! boolean to the interpreter (`[PROF] pure_refused` counts the booleans and
+//! an array of the packed memory arena, a signed literal that `===` or `!==`
+//! compares with a wider operand not known to be signed (the interpreter
+//! extends it by its sign, the compiler with zeros), or a name that does not
+//! denote the same variable in the flat namespace as in the assertion's scope
+//! leaves the boolean to the interpreter (`[PROF] pure_refused` counts the booleans and
 //! their evaluations by reason). The copy of a boolean that a property with a
 //! future sampled-value function makes for one tick (`sva_fold_edge`) is
 //! evaluated once, so it is not compiled; its evaluations count under
@@ -345,7 +347,7 @@ impl Simulator {
 
     /// Compile `e`, a boolean of a concurrent assertion, under the rules in
     /// the module comment. Err: why it stays with the interpreter.
-    pub(super) fn compile_sva_leaf(&self, e: &Expression) -> Result<PureProg, &'static str> {
+    pub(super) fn compile_sva_leaf(&mut self, e: &Expression) -> Result<PureProg, &'static str> {
         let mut flat = e.clone();
         let mut reads = Vec::new();
         self.sva_leaf_flat(&mut flat, &mut reads)?;
@@ -369,7 +371,7 @@ impl Simulator {
     /// as (first id, count). Err: why the boolean stays with the
     /// interpreter.
     fn sva_leaf_flat(
-        &self,
+        &mut self,
         e: &mut Expression,
         reads: &mut Vec<(usize, usize)>,
     ) -> Result<(), &'static str> {
@@ -479,6 +481,11 @@ impl Simulator {
                 ) {
                     return Err("operator");
                 }
+                if matches!(op, B::CaseEq | B::CaseNeq)
+                    && self.sva_leaf_literal_reads_apart(&**left, &**right)
+                {
+                    return Err("signed_literal");
+                }
                 self.sva_leaf_flat(left, reads)?;
                 self.sva_leaf_flat(right, reads)?;
                 None
@@ -528,6 +535,43 @@ impl Simulator {
             *e = x;
         }
         Ok(())
+    }
+
+    /// Whether the interpreter and a compiled program read `left === right`
+    /// or `left !== right` differently. The interpreter keeps a signed
+    /// literal operand signed (`expr_is_signed_literal`) and extends it by
+    /// its sign, where §11.8.2 makes the comparison unsigned when the other
+    /// operand is, and the compiler extends the literal with zeros. They
+    /// differ when the number (under any parentheses and a sign in front) is
+    /// signed, its top bit is not 0, and the other operand is wider and not
+    /// known to be signed. An operand of unknown width counts as wider.
+    fn sva_leaf_literal_reads_apart(&mut self, left: &Expression, right: &Expression) -> bool {
+        for (lit, other) in [(left, right), (right, left)] {
+            if !Self::expr_is_signed_literal(lit) {
+                continue;
+            }
+            let mut n = lit;
+            while let ExprKind::Paren(x) | ExprKind::Unary { operand: x, .. } = &n.kind {
+                n = x;
+            }
+            let ExprKind::Number(num) = &n.kind else {
+                continue;
+            };
+            if !matches!(**num, NumberLiteral::Integer { signed: true, .. }) {
+                continue;
+            }
+            let v = self.eval_number(num);
+            if v.width == 0 || v.get_bit(v.width as usize - 1) == LogicBit::Zero {
+                continue;
+            }
+            if self.expression_signed_hint(other) == Some(true) {
+                continue;
+            }
+            if self.lrm_self_width(other).is_none_or(|w| w > v.width) {
+                return true;
+            }
+        }
+        false
     }
 
     /// The name a one-argument `SVA_SIG_MARKER` reads. Err: the marker

@@ -205,3 +205,5 @@ mod block_array_two_state_elements;
 mod loop_two_d_element_stores;
 #[path = "perf/loop_block_variables.rs"]
 mod loop_block_variables;
+#[path = "perf/loop_urandom_calls.rs"]
+mod loop_urandom_calls;

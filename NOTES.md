@@ -223,7 +223,7 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   increment a variable, and a process compiled whole into a state machine,
   keep the interpreter's store, as does a store to an array of strings,
   reals, handles or structs (§6.16): the element store keeps integral
-  values only, and would pad a string to 1,024 bits.
+  values only, and would pad a string to 1,024 bits. (Silimate/xezim#685)
 * A process loop that reads or writes static variables of its process's
   named or unnamed blocks runs compiled (§6.21, §9.3.4): it holds each in a
   register, loaded where the loop starts and written back where it ends, and
@@ -238,14 +238,14 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   and an implicitly static variable with an initializer keep the loop on the
   interpreter. Compiling a loop looks up only the names it uses, so the
   start-up work grows with the number of loops, not with loops times the
-  block variables of every instance.
+  block variables of every instance. (Silimate/xezim#685)
 * A process loop whose assignment takes the whole of a `$urandom` or
   `$urandom_range` call with plain arguments as its right side runs
   compiled (§18.13.1, §18.13.2): the call runs in the interpreter, from the
   same process's generator, so it draws the same numbers (§18.14.1). A call
   that is an operand, a condition, an index or a case selector, or one with
   a seed argument or a hierarchical name as an argument, keeps the loop on
-  the interpreter.
+  the interpreter. (Silimate/xezim#685)
 
 **Coverage**
 

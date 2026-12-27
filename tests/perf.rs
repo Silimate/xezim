@@ -120,6 +120,8 @@ mod sva_rooted_guards;
 mod sva_preponed_writes;
 #[path = "perf/sva_leaf_code.rs"]
 mod sva_leaf_code;
+#[path = "perf/sampled_operand_code.rs"]
+mod sampled_operand_code;
 #[path = "perf/class_spec_caching.rs"]
 mod class_spec_caching;
 #[path = "perf/struct_operand_type_probe.rs"]

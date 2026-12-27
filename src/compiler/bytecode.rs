@@ -1124,6 +1124,10 @@ pub struct BytecodeCompiler<'a> {
     /// are read-only for the compiled statement; writes leave compilation so
     /// the process interpreter can preserve full local-lifetime semantics.
     process_local_names: HashSet<String>,
+    /// §6.21: the static variables of the process's blocks a process loop
+    /// holds in registers (`load_static_cells`), by the name of the cell the
+    /// interpreter keeps each in, to be written back where the loop ends.
+    loop_static_cells: Vec<(String, RegId)>,
     /// Declared type of each register-backed local that an AST fallback may
     /// carry (see `FbLocal`), keyed by its register. A local bound without an
     /// entry (an unsupported type, a process-frame import) makes any fallback
@@ -1547,6 +1551,7 @@ impl<'a> BytecodeCompiler<'a> {
             method_ret_jumps: Vec::new(),
             decl_local_regs: std::collections::HashSet::default(),
             process_local_names: HashSet::default(),
+            loop_static_cells: Vec::new(),
             local_kinds: HashMap::default(),
             inline_foreign: 0,
             reg_var_loop_depth: 0,

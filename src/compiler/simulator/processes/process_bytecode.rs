@@ -276,6 +276,28 @@ impl Simulator {
         acc | 1
     }
 
+    /// §6.21: the static variables of process blocks that the interpreter
+    /// keeps in cells of `signals`, by cell name, with their declared types:
+    /// the names a process loop may hold in registers (`load_static_cells`).
+    /// Empty in a call frame or with an object, where a frame local or a
+    /// property of the same name would hide the cell from the interpreter.
+    /// Read when a loop is compiled: a cell, once declared, stays.
+    fn process_loop_static_cells(&self) -> HashMap<String, crate::ast::types::DataType> {
+        let mut out = HashMap::default();
+        if !self.local_stack.is_empty() || self.this_stack.last().copied().flatten().is_some() {
+            return out;
+        }
+        for name in self.static_block_decls.values().flatten() {
+            if self.static_local_names.contains(name) || self.sig_get(name).is_none() {
+                continue;
+            }
+            if let Some(dt) = self.module.var_decl_types.get(name) {
+                out.insert(name.clone(), dt.clone());
+            }
+        }
+        out
+    }
+
     pub(in crate::compiler::simulator) fn try_exec_process_loop_bytecode(
         &mut self,
         pid: usize,
@@ -396,6 +418,8 @@ impl Simulator {
             if let Some(frame) = self.local_stack.last() {
                 compiler.set_process_locals(frame);
             }
+            let cells = self.process_loop_static_cells();
+            compiler.load_static_cells(stmt, &cells);
             // The feedback walk is per-SPAN (cached below), not per
             // activation — collect_stmt_reads is too heavy to re-run on a
             // 10k-cycle stimulus loop.
@@ -407,6 +431,9 @@ impl Simulator {
             let stmt = folded.as_ref().unwrap_or(stmt);
             let feedback = self.stmt_has_comb_feedback(stmt);
             let ok = !feedback && compiler.compile_stmt(stmt);
+            if ok {
+                compiler.store_static_cells();
+            }
             if std::env::var_os("XEZIM_PROC_LOOP_STATS").is_some() {
                 eprintln!(
                     "[PROC-LOOP] pid={} span={}..{} compiled={} reason={}",

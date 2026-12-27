@@ -208,6 +208,16 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   nothing, as before. A loop whose indices call an impure function or
   increment a variable, and a process compiled whole into a state machine,
   keep the interpreter's store.
+* A process loop that reads or writes static variables of its process's
+  named or unnamed blocks runs compiled (§6.21, §9.3.4): it holds each in a
+  register, loaded where the loop starts and written back where it ends. It
+  stayed on the interpreter, which looked each name up in the block scopes
+  at every use. Only integral variables are held, and only names that
+  nothing else could mean, so a module or instance variable of the same
+  name is never reached instead. An unpacked array, a real, a variable a
+  called function or task reaches by its hierarchical name, a loop with a
+  delay, a subroutine's static variable and an implicitly static variable
+  with an initializer keep the loop on the interpreter.
 
 **Coverage**
 

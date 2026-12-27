@@ -4010,10 +4010,7 @@ fn class_type_param_bits_constant_cells() {
 /// its own in each. The values agree with Verilator 5.046.
 #[test]
 fn class_type_param_bits_constant_cells_instances() {
-    let expected = [
-        "T|instance 1: 480 480",
-        "T|instance 2: 480 480",
-    ];
+    let expected = ["T|instance 1: 480 480", "T|instance 2: 480 480"];
     let src = include_str!("class_type_param_bits_constant_cells_instances.sv");
     assert_eq!(t_lines(src), expected);
     assert_eq!(interpreted_t_lines(src), expected);

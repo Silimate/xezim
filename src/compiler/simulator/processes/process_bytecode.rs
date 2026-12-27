@@ -362,6 +362,7 @@ impl Simulator {
             );
             compiler.set_unpacked_structs(&self.unpacked_struct_leaves);
             compiler.set_ast_fallback(false);
+            compiler.set_process_loop(true);
             compiler.set_pkg_enum_consts(&self.pkg_enum_consts);
             compiler.set_scope_hint(scope_hint);
             compiler.set_tasks(&self.module.tasks);

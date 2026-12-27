@@ -200,6 +200,14 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   its operands is written, like a process waiting on any other expression of
   names and operators (§9.4.2, §11.4.12.1). It was examined at every
   scheduling pass.
+* A process loop that stores to elements of a two-dimensional unpacked
+  array with blocking assignments (`a[i][j] = v`) runs compiled (§7.4.2,
+  §7.4.6). It stayed on the interpreter, which built the element's name for
+  every store. The store uses the row-major index of the element's read; an
+  index out of range or with an x or z bit in either dimension writes
+  nothing, as before. A loop whose indices call an impure function or
+  increment a variable, and a process compiled whole into a state machine,
+  keep the interpreter's store.
 
 **Coverage**
 

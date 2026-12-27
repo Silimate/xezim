@@ -3067,6 +3067,34 @@ impl<'a> BytecodeCompiler<'a> {
                         return true;
                     }
                 }
+                // §7.4.2, §7.4.6: in a process loop, `a[i][j] = v` on a 2-D
+                // unpacked array is an element store at the row-major flat
+                // index the read and the nonblocking store already use; an
+                // index out of range or with x or z in either dimension
+                // writes nothing. An index that calls an impure function or
+                // increments a variable keeps the loop on the interpreter,
+                // so the order of the indices and the right side is not
+                // observable. Other compile sites keep the interpreter's
+                // store: a process compiled whole into a state machine with
+                // it would hold its block's variables where a hierarchical
+                // read misses them.
+                if self.process_loop
+                    && let ExprKind::Index {
+                        expr: base,
+                        index: i_expr,
+                    } = &expr.kind
+                    && let ExprKind::Ident(hier) = &base.kind
+                    && self.arrays_2d_entry(hier).is_some()
+                {
+                    let start = self.insns.len();
+                    if let Some((array, flat)) = self.compile_2d_flat_index(hier, i_expr, index) {
+                        self.emit(Insn::BlockingAssignArray(BlockingAssignArrayData::boxed(
+                            array, flat, val_reg, width,
+                        )));
+                        return true;
+                    }
+                    self.truncate_insns(start);
+                }
                 if let Some(done) = self.compile_unpacked_elem_bit_store(expr, index, val_reg) {
                     return done;
                 }

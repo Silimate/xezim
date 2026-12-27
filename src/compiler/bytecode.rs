@@ -1161,6 +1161,10 @@ pub struct BytecodeCompiler<'a> {
     /// continuous-assignment compile sites, where it is safe: an
     /// assignment's reads come from its expression, not its compiled stream.
     cov_fallback: bool,
+    /// Compiling a process loop (`try_exec_process_loop_bytecode`), the one
+    /// site that takes the forms gated on it; methods, comb and edge blocks
+    /// keep their own rules.
+    process_loop: bool,
     /// User-task table for inlining zero-arg, non-blocking task bodies.
     /// Task-enable (`task_name;`) statements that resolve here get their
     /// bodies compiled in place instead of emitting a single StmtFallback
@@ -1549,6 +1553,7 @@ impl<'a> BytecodeCompiler<'a> {
             loop_index_bounds: HashMap::default(),
             allow_expr_fallback: false,
             cov_fallback: false,
+            process_loop: false,
             tasks: None,
             functions: None,
             function_scope_index: None,
@@ -1918,6 +1923,11 @@ impl<'a> BytecodeCompiler<'a> {
     /// See `cov_fallback`.
     pub fn set_cov_fallback(&mut self, on: bool) {
         self.cov_fallback = on;
+    }
+
+    /// See `process_loop`.
+    pub fn set_process_loop(&mut self, on: bool) {
+        self.process_loop = on;
     }
 
     pub fn set_scope_hint(&mut self, scope: Option<String>) {

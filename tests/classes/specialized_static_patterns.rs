@@ -734,3 +734,434 @@ endmodule
     check(design, expected);
     check(&format!("`define VARS\n{design}"), expected);
 }
+
+/// §7.10.1, §8.13, §8.25, §9.2.2.2.1: elements, rows and structs written or
+/// appended through a typedef, a class that extends a specialization, and a
+/// type argument spelled like the parameter (§23.9), and the `always_comb`
+/// blocks and assignments that read them. Each case runs with one class or two
+/// that declare the names, and with and without variables of these names in the
+/// module.
+#[test]
+fn statics_through_every_name_of_the_class() {
+    let design = r#"typedef struct {int a; string s;} us_t;
+typedef struct {int a; string s;} T;
+typedef struct packed {bit [3:0] h; bit [3:0] l;} TP;
+class C #(int W = 8);
+  static int dd[][2];
+  static int d3[][2][2];
+  static int qq[$][3];
+  static us_t uq[$];
+  static us_t um[int];
+  static TP pm[int];
+  static int q[$] = '{W, 2, 3};
+endclass
+class G #(int W = 8);
+  static int md[int][3] = '{2: '{1, 2, W}};
+  static int gq[$][3];
+endclass
+class P #(int W = 8);
+  static int d[];
+  static int di[int];
+  static int pd[int][3];
+  static int pq[$] = '{W, 2};
+endclass
+class PL extends P #(6);
+endclass
+class N;
+  static us_t nu[$];
+  static int nq[$][3];
+  static int nm[int];
+endclass
+class A #(type T = byte, type TP = int);
+  static T tq[$];
+  static T tm[int];
+  static T td[];
+  static TP pp[$];
+  static TP pa[int];
+endclass
+`ifdef TWO
+class D;
+  static int dd[][2];
+  static int d3[][2][2];
+  static int qq[$][3];
+  static us_t uq[$];
+  static us_t um[int];
+  static TP pm[int];
+  static int q[$];
+  static int md[int][3];
+  static int gq[$][3];
+  static int d[];
+  static int di[int];
+  static int pd[int][3];
+  static int pq[$];
+  static us_t nu[$];
+  static int nq[$][3];
+  static int nm[int];
+  static T tq[$];
+  static T tm[int];
+  static T td[];
+  static TP pp[$];
+  static TP pa[int];
+endclass
+`endif
+module top;
+`ifdef VARS
+  int dd[][2], d3[][2][2], qq[$][3], q[$] = '{1, 1, 1}, md[int][3], gq[$][3];
+  int d[], di[int], pd[int][3], pq[$] = '{1, 1}, nq[$][3], nm[int];
+  us_t uq[$], um[int], nu[$];
+  TP pm[int], pp[$], pa[int];
+  T tq[$], tm[int], td[];
+`endif
+  typedef C #(5) c5;
+  typedef C #() c0;
+  typedef G #() g;
+  typedef PL pl;
+  typedef N n;
+  typedef A #(T, TP) a;
+  typedef int row_t[3];
+  int s2[2] = '{7, 8};
+  int s[2][3] = '{'{1, 1, 1}, '{7, 8, 9}};
+  row_t r = '{4, 5, 6}, o;
+  us_t v = '{3, "v"};
+  T t = '{9, "t"};
+  int c1, c2, c3, c4, c5q, a1, a2, a3, k1, runs;
+  function automatic row_t twice(row_t x);
+    foreach (x[i]) x[i] *= 2;
+    return x;
+  endfunction
+  always_comb c1 = c5::um[1].a;
+  always_comb c2 = c5::q[0];
+  always_comb c3 = n::nm[3];
+  always_comb c4 = pl::di[4];
+  always_comb begin
+    c5q = c5::q.size();
+    runs++;
+  end
+  assign a1 = c5::pm[2].l;
+  assign a2 = c0::um[1].a;
+  assign a3 = PL::di[4];
+  always @* k1 = c5::um[1].a;
+  initial begin
+    // The first use of the default specialization is a write of a row.
+    g::md[7] = s[1];
+    $display("T|first %0d %0d", g::md[7][2], g::md.num());
+    // Rows of a fixed size.
+    c5::dd = new[2];
+    c5::dd[0][1] = 5;
+    c5::dd[0][1] += 2;
+    c5::dd[1][0]++;
+    c5::dd[1][1] = 9;
+    $display("T|rows %0d %0d %0d %0d", c5::dd[0][0], c5::dd[0][1], c5::dd[1][0], c5::dd[1][1]);
+    c0::dd = new[3];
+    c0::dd[1] = s2;
+    c0::dd[2][0] = 4;
+    c0::dd[5] = s2;
+    $display("T|row %0d %0d %0d %0d", c0::dd[1][1], c0::dd[2][0], c0::dd.size(), c5::dd.size());
+    c5::d3 = new[1];
+    c5::d3[0][1][1] = 3;
+    c5::d3[0][1][0] = c5::d3[0][1][1] + 1;
+    $display("T|deep %0d %0d", c5::d3[0][1][1], c5::d3[0][1][0]);
+    // Rows appended to a queue.
+    c5::qq[0] = r;
+    c5::qq[1] = s[1];
+    c5::qq[2] = twice(r);
+    c5::qq[9] = r;
+    c5::qq[1][0] = 2;
+    $display("T|append %0d %0d %0d %0d", c5::qq.size(), c5::qq[0][2], c5::qq[1][0], c5::qq[2][1]);
+    n::nq[0] = s[1];
+    n::nq[1] = n::nq[0];
+    n::nq[$+1] = r;
+    $display("T|plain %0d %0d %0d", n::nq.size(), n::nq[1][2], n::nq[2][0]);
+    // Structs appended to a queue.
+    n::nu[0] = v;
+    n::nu[n::nu.size()] = '{6, "w"};
+    N::nu[2] = n::nu[1];
+    $display("T|structs %0d %0d %s", n::nu.size(), n::nu[1].a, n::nu[2].s);
+    c0::uq.push_back(v);
+    c0::uq[1] = '{4, "z"};
+    c0::uq[7] = v;
+    c5::uq[0] = v;
+    $display("T|uq %0d %0d %s %0d", c0::uq.size(), c0::uq[1].a, c0::uq[1].s, c5::uq.size());
+    // The statics of the specialization a plain class extends.
+    PL::di[1] = 4;
+    pl::d = new[2];
+    pl::d[1] = 5;
+    pl::pd[7] = '{7, 8, 9};
+    pl::pq[1] = 3;
+    pl::pq.push_back(1);
+    $display("T|base %0d %0d %0d", pl::di[1], PL::d[1], pl::pd[7][2]);
+    $display("T|store %0d %0d %0d", P #(6)::di[1], P #(6)::d[1], P #(6)::pd[7][1]);
+    $display("T|pq %0d %0d %0d", P #(6)::pq[0], PL::pq[1], pl::pq.size());
+    // Type arguments spelled like the parameters.
+    a::tq.push_back(t);
+    a::tq[0].a += 1;
+    a::tm[4] = t;
+    a::tm[5].s = "five";
+    a::td = new[1];
+    a::td[0] = a::tq[0];
+    $display("T|types %0d %s %0d %s %0d", a::tq[0].a, a::tq[0].s, a::tm[4].a, a::tm[5].s, a::td[0].a);
+    a::pp.push_back(8'h5a);
+    a::pp[0].h = 1;
+    a::pa[1] = 8'h34;
+    a::pa[1].l = 9;
+    $display("T|packed %h %h %h", a::pp[0], a::pa[1], a::pa[1].h);
+    // Blocks that read them.
+    #1 c5::um[1].a = 50;
+    c5::q[0] = 51;
+    n::nm[3] = 52;
+    pl::di[4] = 53;
+    c5::pm[2].l = 4;
+    c0::um[1].a = 54;
+    #1 $display("T|comb %0d %0d %0d %0d %0d", c1, c2, c3, c4, c5q);
+    $display("T|assign %0d %0d %0d %0d", a1, a2, a3, k1);
+    c5::um[1] = '{60, "x"};
+    c5::q = '{61};
+    n::nm.delete(3);
+    P #(6)::di[4] = 63;
+    c5::pm[2] = 8'h15;
+    c0::um = '{1: '{64, "y"}};
+    #1 $display("T|comb %0d %0d %0d %0d %0d", c1, c2, c3, c4, c5q);
+    $display("T|assign %0d %0d %0d %0d", a1, a2, a3, k1);
+    $finish;
+  end
+endmodule
+"#;
+    let expected = &[
+        "first 9 2",
+        "rows 0 7 1 9",
+        "row 8 4 3 2",
+        "deep 3 4",
+        "append 3 6 2 10",
+        "plain 3 9 4",
+        "structs 3 6 w",
+        "uq 2 4 z 1",
+        "base 4 5 9",
+        "store 4 5 8",
+        "pq 6 3 3",
+        "types 10 t 9 five 10",
+        "packed 1a 39 3",
+        "comb 50 51 52 53 3",
+        "assign 4 54 53 50",
+        "comb 60 61 0 63 1",
+        "assign 5 64 63 60",
+    ];
+    for names in [
+        "",
+        "`define VARS\n",
+        "`define TWO\n",
+        "`define VARS\n`define TWO\n",
+    ] {
+        check(&format!("{names}{design}"), expected);
+    }
+}
+
+/// §8.10, §8.25, §26.3: a task with a delay, other methods, a derived class
+/// with default parameters, rows that a function returns or that `C#(5)::m[k]`
+/// names, and `pkg::c_t::d`, with the same four sets of names.
+#[test]
+fn statics_in_methods_and_through_packages() {
+    let design = r#"typedef struct {int a; string s;} us_t;
+typedef int row_t[3];
+typedef struct {int a; string s;} T;
+typedef logic [11:0] U;
+package pk;
+  class E #(int W = 8);
+    static int pd[];
+    static string ps[];
+    static int pm[int][3];
+  endclass
+  typedef E #(7) k7;
+endpackage
+class C #(int W = 8);
+  static int md[int][3];
+  static int qq[$][3];
+  static int d[];
+  static us_t uq[$];
+  static task late();
+    automatic us_t v = '{W, "x"};
+    d = new[2];
+    d[1] = W;
+    d[0]++;
+    md[7] = '{7, 8, 9};
+    md[7][1] = 50;
+    md[8][0] += W;
+    qq.push_back('{1, 2, W});
+    qq[0][1]++;
+    uq.push_back(v);
+    uq[0].a += 1;
+    $display("T|task %0d %0d %0d %0d %0d", d[1], md[7][1], md[8][0], qq[0][1], uq[0].a);
+    #1 d[0] += 3;
+    md[7][2] = 51;
+    uq[0].s = "late";
+  endtask
+  static function int total();
+    total = d.sum();
+    foreach (md[k, i]) total += md[k][i];
+    foreach (qq[k, i]) total += qq[k][i];
+  endfunction
+  static function void now();
+    d[1] += 100;
+    md[7][0] = 52;
+    qq[0][0] = W;
+    uq[0].a = 53;
+  endfunction
+  function void inst();
+    md[9][2] = W;
+    qq[0][2] = 54;
+  endfunction
+  static function void whole();
+    md = '{1: '{4, 5, W}, 3: '{6, 7, 8}};
+  endfunction
+  function void again();
+    md = '{4: '{9, 10, W}};
+  endfunction
+endclass
+class H #(int N = 1) extends C #(N + 1);
+endclass
+class B #(type T = byte, type U = int);
+  static T bt[$];
+  static U bu[$];
+  static function void add(T t, U u);
+    bt.push_back(t);
+    bu.push_back(u);
+  endfunction
+endclass
+class BE #(type T = byte) extends B #(T, U);
+  static function void two(T t);
+    add(t, 5);
+    B #(T, U)::add(t, 16'hffff);
+  endfunction
+endclass
+class N;
+  static int d[];
+  static int q[$];
+  static us_t uq[$];
+  static task late();
+    automatic us_t v = '{4, "v"};
+    uq.push_back(v);
+    uq[0].a += 1;
+    d[1] = 7;
+    #1 $display("T|plain %0d %0d", uq[0].a, d[1]);
+  endtask
+endclass
+`ifdef TWO
+class D;
+  static int md[int][3];
+  static int qq[$][3];
+  static int d[];
+  static int q[$];
+  static us_t uq[$];
+  static int pd[];
+  static string ps[];
+  static int pm[int][3];
+  static T bt[$];
+  static U bu[$];
+endclass
+`endif
+module top;
+`ifdef VARS
+  int md[int][3], qq[$][3], d[], q[$];
+  us_t uq[$];
+  int pd[], pm[int][3];
+  string ps[];
+  T bt[$];
+  U bu[$];
+`endif
+  typedef C #(5) c5;
+  typedef H #() h0;
+  row_t r = '{4, 5, 6}, o;
+  C #(5) x;
+  typedef B #(T, U) b;
+  typedef BE #(T) be;
+  T t = '{9, "t"};
+  int sums;
+  function automatic row_t twice(row_t x);
+    foreach (x[i]) x[i] *= 2;
+    return x;
+  endfunction
+  initial begin
+    c5::late();
+    $display("T|total %0d %0d", c5::total(), C #(5)::total());
+    c5::now();
+    x = new;
+    x.inst();
+    $display("T|rows %0d %0d %0d %0d", c5::md[7][0], c5::md[7][2], c5::md[9][2], c5::md.num());
+    $display("T|queue %0d %0d %0d %0d", c5::qq[0][0], c5::qq[0][2], c5::d[0], c5::d[1]);
+    $display("T|struct %0d %s", c5::uq[0].a, c5::uq[0].s);
+    // The default specialization of a class that extends another one.
+    h0::d = new[2];
+    h0::d[1] = 4;
+    h0::md[3] = r;
+    h0::md[3][1] = 55;
+    $display("T|derived %0d %0d %0d %0d", h0::d.size(), C #(2)::d[1], C #(2)::md[3][1], h0::md.num());
+    // A class without parameters.
+    N::d = new[3];
+    N::d[2] = 6;
+    N::q.push_back(5);
+    N::q[0] += 3;
+    sums = N::d.sum();
+    $display("T|sum %0d %0d %0d", sums, N::q.sum(), N::d.sum() with (item + 1));
+    N::late();
+    // Rows through the specialization and from a function.
+    C #(5)::md[2] = r;
+    o = c5::md[2];
+    C #(5)::md[4] = twice(r);
+    c5::md[5] = twice(o);
+    C #(5)::qq[1] = '{7, 8, 9};
+    C #(5)::qq[2] = c5::md[4];
+    o = C #(5)::md[4];
+    $display("T|direct %0d %0d %0d %0d", c5::md[2][2], c5::md[4][1], c5::md[5][0], o[2]);
+    $display("T|direct %0d %0d %0d", c5::qq.size(), c5::qq[1][2], C #(5)::qq[2][0]);
+    // A pattern for the whole array in a method.
+    c5::whole();
+    $display("T|whole %0d %0d %0d", c5::md.num(), c5::md[1][2], c5::md[3][0]);
+    x.again();
+    $display("T|whole %0d %0d %0d", c5::md.num(), c5::md[4][0], c5::md.exists(1));
+    // A typedef named through its package.
+    pk::k7::pd = new[2];
+    pk::k7::pd[1] = 4;
+    pk::k7::pd[1] += 1;
+    pk::k7::ps = new[3];
+    pk::k7::ps[2] = "two";
+    pk::k7::pm[1] = r;
+    $display("T|package %0d %0d %0d", pk::k7::pd.size(), pk::k7::pd[1], pk::k7::pm[1][2]);
+    $display("T|package %0d %s", pk::k7::ps.size(), pk::k7::ps[2]);
+    pk::k7::pd = '{6, 7, 8};
+    $display("T|package %0d %0d", pk::k7::pd.size(), pk::k7::pd[2]);
+    // Type arguments spelled like the parameters, in a derived class too.
+    be::two(t);
+    b::add(t, 3);
+    $display("T|types %0d %h %h %h", b::bu.size(), b::bu[0], b::bu[1], b::bu[2]);
+    $display("T|types %0d %0d %s", b::bt.size(), be::bt[2].a, b::bt[1].s);
+    $finish;
+  end
+endmodule
+"#;
+    let expected = &[
+        "task 5 50 5 3 6",
+        "total 131 131",
+        "rows 52 51 5 3",
+        "queue 5 54 4 105",
+        "struct 53 late",
+        "derived 2 4 55 1",
+        "sum 6 8 9",
+        "plain 5 7",
+        "direct 6 10 8 12",
+        "direct 3 9 8",
+        "whole 2 5 6",
+        "whole 1 9 0",
+        "package 2 5 6",
+        "package 3 two",
+        "package 3 8",
+        "types 3 005 fff 003",
+        "types 3 9 t",
+    ];
+    for names in [
+        "",
+        "`define VARS\n",
+        "`define TWO\n",
+        "`define VARS\n`define TWO\n",
+    ] {
+        check(&format!("{names}{design}"), expected);
+    }
+}

@@ -10,6 +10,10 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* `$past` before its operand has the history it asks for gives the default
+  value of the operand's type with the operand's sign; it was unsigned
+  (§16.9.3). The bits were the same, but a comparison of whole values, as
+  the audit of compiled assertion code makes, saw two different values.
 * A size cast (`5'(u)`, `W'(u)` with `W` a parameter) has the sign of its
   operand, and a cast to an integral type (`int'(v)`, `byte'(v)`, a typedef
   of the design) the sign of that type, where they set the sign of the

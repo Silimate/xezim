@@ -10,6 +10,15 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* A size cast (`5'(u)`, `W'(u)` with `W` a parameter) has the sign of its
+  operand, and a cast to an integral type (`int'(v)`, `byte'(v)`, a typedef
+  of the design) the sign of that type, where they set the sign of the
+  expression around them (§6.24.1, §11.8.1). In `12'(u) >= (a & s)` with
+  `u` unsigned and `a` signed and narrower than `s`, `a` is now extended
+  with zeros in interpreted code, as compiled code already did; it was
+  extended by its sign. An assertion's boolean and its twin in an `always`
+  block counted differently, and a compiled boolean's audit then turned
+  the right program off.
 * `$rose`, `$fell`, `$stable`, `$changed`, `$onehot`, `$onehot0` and
   `$isunknown` are unsigned and `$countones` is signed where they set the
   sign of the expression around them (§11.8.1, §16.9.3, §20.9). In

@@ -7,11 +7,13 @@
 //! enum is declared. Design A declares the names 4-state in `$unit` and
 //! 2-state in the package, the class and the module; design B swaps every
 //! state. A third design declares the same names in sibling scopes, so
-//! no answer may carry over from one scope to another. The last two name a
+//! no answer may carry over from one scope to another. Two more name a
 //! class's typedef as `C::t` where something besides class `C` declares a
-//! type `C` too, which keeps the start value x. Each body compares its
-//! return variable with 0 first: a 2-state start takes the first branch (the
-//! value Verilator gives), an x start the `else` branch (§12.4).
+//! type `C` too, which keeps the start value x. The last returns bare names
+//! from classes and a module nested in a module that declares them, as the
+//! compilation unit does. Each body compares its return variable with 0
+//! first: a 2-state start takes the first branch (the value Verilator
+//! gives), an x start the `else` branch (§12.4).
 
 /// `{U}` is the state of the `$unit` typedefs, `{O}` that of the others.
 const SRC: &str = r#"
@@ -434,6 +436,69 @@ const BARE_ROWS: [(&str, &str); 11] = [
     ("import_class_package", "Z"),
 ];
 
+/// §3.13, §23.4: the bare names `n_t` and `T` in a class nested in a
+/// module's class, in a class derived from it and in a module nested in
+/// another name the module's declarations, which the tables do not tie to
+/// the instance, so where the compilation unit declares the same name with
+/// the other state the start value stays x, and only the rows of a 4-state
+/// type are checked. Where every declaration has the same state the start
+/// value is decided. `{U}` is the state of the compilation unit's `n_t` and
+/// `T`, `{M}` that of the modules' `n_t` and of the type bound to `T`.
+const SRC_NESTED: &str = r#"
+typedef {U} [7:0] n_t;
+typedef {U} [31:0] T;
+module nm #(type T = int) ();
+  typedef {M} [7:0] n_t;
+  class K;
+    class I;
+      function n_t f(); if (f == 0) f = 9; else f = 10; endfunction
+      function T g(); if (g == 0) g = 9; else g = 10; endfunction
+    endclass
+  endclass
+  class F extends K::I;
+    function n_t h(); if (h == 0) h = 9; else h = 10; endfunction
+  endclass
+  K::I ki = new;
+  F fe = new;
+endmodule
+module nout ();
+  typedef {M} [7:0] n_t;
+  module nin ();
+    function automatic n_t f(); if (f == 0) f = 9; else f = 10; endfunction
+  endmodule
+  nin ni ();
+endmodule
+module top;
+  function automatic n_t f(); if (f == 0) f = 9; else f = 10; endfunction
+  function automatic T g(); if (g == 0) g = 9; else g = 10; endfunction
+  nm #({M} [7:0]) u ();
+  nout no ();
+  initial begin
+    $display("R|nested_class %0d", u.ki.f());
+    $display("R|nested_class_param %0d", u.ki.g());
+    $display("R|derived_inherited %0d", u.fe.f());
+    $display("R|derived_inherited_param %0d", u.fe.g());
+    $display("R|derived_own %0d", u.fe.h());
+    $display("R|nested_module %0d", no.ni.f());
+    $display("R|unit %0d", f());
+    $display("R|unit_param %0d", g());
+  end
+endmodule
+"#;
+
+/// Rows of `SRC_NESTED`, each with whether it names the modules'
+/// declaration rather than the compilation unit's.
+const NESTED_ROWS: [(&str, bool); 8] = [
+    ("nested_class", true),
+    ("nested_class_param", true),
+    ("derived_inherited", true),
+    ("derived_inherited_param", true),
+    ("derived_own", true),
+    ("nested_module", true),
+    ("unit", false),
+    ("unit_param", false),
+];
+
 fn run(tag: &str, src: &str, env: Option<(&str, &str)>, args: &[&str]) -> Vec<String> {
     let dir = std::env::temp_dir().join(format!(
         "xezim_return_variable_scope_{}_{tag}_{}",
@@ -520,6 +585,22 @@ fn check(env: Option<(&str, &str)>, four_state: bool) {
                 let w = format!("R|{row} 10");
                 assert!(got.contains(&w), "{env:?}, {tag}, {c}: no {w:?} in {got:?}");
             }
+        }
+    }
+    // The two states each way round, and the same state everywhere.
+    for (u, m) in [("bit", "logic"), ("logic", "bit"), ("bit", "bit")] {
+        let src = SRC_NESTED.replace("{U}", u).replace("{M}", m);
+        let got = run(&format!("nested_{u}_{m}"), &src, env, &[]);
+        for (row, in_module) in NESTED_ROWS {
+            let x = (if in_module { m } else { u }) == "logic";
+            if (x && !four_state) || (!x && u != m) {
+                continue;
+            }
+            let w = format!("R|{row} {}", if x { 10 } else { 9 });
+            assert!(
+                got.contains(&w),
+                "{env:?}, $unit {u}, modules {m}: no {w:?} in {got:?}"
+            );
         }
     }
     // Both orders, each also first in a run of its own.

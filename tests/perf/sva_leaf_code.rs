@@ -20,6 +20,9 @@
 //! compiled, and a boolean over an array of the packed memory arena is
 //! refused as one.
 //!
+//! Booleans that mix signed and unsigned operands of different widths
+//! (§11.8.1) are checked against the same expressions in an `always` block.
+//!
 //! xezim gave the same counts before the booleans were compiled.
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -199,6 +202,72 @@ const FOLDED_EXPECTED: [&str; 1] = ["T pass 79 fail 41"];
 const FOLDED_COMPILED: u64 = 0;
 const FOLDED_REFUSED: [(&str, u64, u64); 2] = [("arena_array", 1, 40), ("folded", 0, 478)];
 
+const MIXED: &str = r#"
+// Booleans that mix signed and unsigned operands of different widths, each
+// next to the same expression in an always block (§11.8.1). The clock rises
+// at 5, 15, ..., 1995.
+`timescale 1ns/1ns
+module top;
+  logic clk = 0;
+  always #5 clk = ~clk;
+  logic [31:0] r = 32'h1234_5679;
+  logic signed [2:0] sa = 0;
+  logic signed [4:0] sb = 0;
+  logic [3:0] u = 0;
+  logic [7:0] w = 0;
+  logic [2:0] q = 0;
+  logic i = 0;
+  int p [10], e [10];
+  always @(negedge clk) begin
+    r = {r[30:0], r[31] ^ r[21] ^ r[1] ^ r[0]};
+    {i, q, sa, u, sb, w} <= r[23:0];
+  end
+  m0: assert property (@(posedge clk) (sa | u) < w) p[0]++;
+  m1: assert property (@(posedge clk) sa + w > 8'd100) p[1]++;
+  m2: assert property (@(posedge clk) (sa >>> 1) < w) p[2]++;
+  m3: assert property (@(posedge clk) (-sa) > u) p[3]++;
+  m4: assert property (@(posedge clk) (sa ? sb : u) == w[4:0]) p[4]++;
+  m5: assert property (@(posedge clk) sa < sb + 0) p[5]++;
+  m6: assert property (@(posedge clk) (~sa ^ 1'b0) > w) p[6]++;
+  m7: assert property (@(posedge clk) (i ? sa : u) + q > 4'd7) p[7]++;
+  m8: assert property (@(posedge clk) (sa + sb) > $signed(w)) p[8]++;
+  m9: assert property (@(posedge clk) ((sb ^ sa) & 8'hff) > 8'd20) p[9]++;
+  always @(posedge clk) begin
+    if ((sa | u) < w) e[0]++;
+    if (sa + w > 8'd100) e[1]++;
+    if ((sa >>> 1) < w) e[2]++;
+    if ((-sa) > u) e[3]++;
+    if ((sa ? sb : u) == w[4:0]) e[4]++;
+    if (sa < sb + 0) e[5]++;
+    if ((~sa ^ 1'b0) > w) e[6]++;
+    if ((i ? sa : u) + q > 4'd7) e[7]++;
+    if ((sa + sb) > $signed(w)) e[8]++;
+    if (((sb ^ sa) & 8'hff) > 8'd20) e[9]++;
+  end
+  initial #2003 begin
+    foreach (p[k]) $display("T %0d pass %0d always %0d", k, p[k], e[k]);
+    $finish;
+  end
+endmodule
+"#;
+
+/// The passes of `MIXED`'s assertions and of their `always` twins.
+const MIXED_EXPECTED: [&str; 10] = [
+    "T 0 pass 192 always 192",
+    "T 1 pass 129 always 129",
+    "T 2 pass 199 always 199",
+    "T 3 pass 143 always 143",
+    "T 4 pass 5 always 5",
+    "T 5 pass 94 always 94",
+    "T 6 pass 200 always 200",
+    "T 7 pass 92 always 92",
+    "T 8 pass 103 always 103",
+    "T 9 pass 66 always 66",
+];
+
+/// Booleans of `MIXED` compiled; none is left to the interpreter.
+const MIXED_COMPILED: u64 = 10;
+
 /// A fresh directory holding `design.sv`.
 fn design_dir(tag: &str, design: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("xezim_sva_leaf_{tag}_{}", std::process::id()));
@@ -357,6 +426,40 @@ fn a_restored_run_builds_the_programs_again() {
     assert_eq!(t_lines(&restored), EXPECTED, "{restored}");
     assert_no_divergence(&restored, "restored");
     assert!(counter(&restored, "compiled=") > 0, "{restored}");
+}
+
+/// Booleans that mix signed and unsigned operands of different widths
+/// count what the same expressions count in an `always` block, in every
+/// mode and with every evaluation checked: the interpreter extends a signed
+/// signal by its sign, as the compiled boolean does, so the audit keeps the
+/// compiled one.
+#[test]
+fn mixed_signs_count_as_in_an_always_block() {
+    let dir = design_dir("mixed", MIXED);
+    for env in MODES {
+        for verify in [false, true] {
+            let mut env = env.to_vec();
+            if verify {
+                env.push(("XEZIM_PURE_VERIFY", "1"));
+            }
+            let text = run_in(&dir, &env, &[]);
+            assert_eq!(t_lines(&text), MIXED_EXPECTED, "{env:?}:\n{text}");
+            for l in t_lines(&text) {
+                let n: Vec<&str> = l.split_whitespace().collect();
+                assert_eq!(n[3], n[5], "{env:?}: {l}");
+            }
+            assert_no_divergence(&text, &format!("{env:?}"));
+            assert_eq!(
+                counter(&text, "compiled="),
+                MIXED_COMPILED,
+                "{env:?}:\n{text}"
+            );
+            assert_eq!(counter(&text, "evals_interpreted="), 0, "{env:?}:\n{text}");
+        }
+    }
+    let interpreted = run_in(&dir, &[("XEZIM_PURE_EXPRS", "0")], &[]);
+    assert_eq!(t_lines(&interpreted), MIXED_EXPECTED, "{interpreted}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `n` assertions of two booleans each over 1-bit and 8-bit names, at 20

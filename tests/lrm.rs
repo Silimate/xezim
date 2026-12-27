@@ -105,3 +105,6 @@ mod compiled_local_part_select_incdec;
 
 #[path = "lrm/review_declarations_and_assignments.rs"]
 mod review_declarations_and_assignments;
+
+#[path = "lrm/sva_signed_operands.rs"]
+mod sva_signed_operands;

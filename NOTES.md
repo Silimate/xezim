@@ -32,6 +32,13 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   It was extended as unsigned. With compiled booleans the counts also
   depended on whether the first four evaluations agreed with that reading
   and on `XEZIM_PURE_VERIFY`.
+* A cast to an integral type (`shortint'(u)`, `int'(u)`, `time'(u)`) is as
+  wide as that type, and has its sign, where it sizes the expression around
+  it (§6.24.1, §11.6.1, §11.8.1). Compiled code counted it as 0 bits wide,
+  so an operator around it took the width of the other operands and cut off
+  the top bits: `s > (c ? 1'b0 : shortint'(u))` with `s` of 9 bits compared
+  only the low 9 bits of the cast. A cast to `time` (unsigned) left
+  `sb + time'(u)` signed, and a signed `sb` was extended by its sign.
 * A negative signed index narrower than 32 bits selects nothing (§7.4.6,
   §11.5.1). With `k = -1` of `logic signed [1:0] k`, compiled code read
   `mem[3]` for `mem[k]` of `logic [7:0] mem [0:3]` (also `m2[1][k]` and

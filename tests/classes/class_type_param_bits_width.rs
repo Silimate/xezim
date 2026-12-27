@@ -4019,3 +4019,27 @@ fn class_type_param_bits_constant_cells_instances() {
     assert_eq!(interpreted_t_lines(src), expected);
     assert_eq!(compiled_t_lines(src), expected);
 }
+
+/// §8.13, §8.25: methods of `class G #(type T = plain) extends T` and of its base, called 200
+/// times each from two classes and the module. A run starts them interpreted and compiles them
+/// after some calls, and both forms read the constants and call the methods of the object's own
+/// base. Each line has the number of wrong values per form. Verilator 5.046 has none.
+#[test]
+fn class_type_param_bits_type_base_hot() {
+    let expected = [
+        "T|class, plain base: 0 0 0 0 0 0 0",
+        "T|class, base with a parameter: 0 0 0 0 0 0 0",
+        "T|class, two levels: 0 0 0 0 0 0 0",
+        "T|class, default: 0 0 0 0 0 0 0",
+        "T|class, derived: 0 0 0 0 0 0 0",
+        "T|class, own: 0 101",
+        "T|plain class, in turn: 0 0 0 0 0 0 0",
+        "T|module, plain base: 0 0 0 0 0 0 0",
+        "T|module, base with a parameter: 0 0 0 0 0 0 0",
+    ];
+    let src = include_str!("class_type_param_bits_type_base_hot.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+    assert_eq!(t_lines_with("XEZIM_TWO_STATE", src), expected);
+}

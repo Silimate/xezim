@@ -45,6 +45,11 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   specialization, and through a package's typedef (`pkg::c_t::d = new[2]`,
   §26.3). `always_comb` and `assign` that read such an array run again after
   a write to it (§9.2.2.2.1, §10.3.2). (Silimate/xezim#665)
+* A fixed-size row of a class's static collection, or of a module's
+  associative array, is copied from the left bound that it is declared with
+  (§7.6). With `[2:0]` rows, `m[1] = r`, `m[1] = '{...}` and `m[1] = f()`
+  stored them in reverse. A row of strings that a function returns keeps the
+  length of each string (§6.16). (Silimate/xezim#665)
 * An append whose index reads the queue's size (`q[q.size()] = v`, also in a
   row or through a `ref` formal) stores its value in the new element. The
   index was evaluated again after the queue had grown, so the value went one

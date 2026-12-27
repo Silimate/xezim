@@ -4736,6 +4736,23 @@ impl Simulator {
             }
             return;
         }
+        // §7.6: a row of more dimensions is copied left to right.
+        if self.array_nd_opt(src_obj).is_some()
+            && let Some((dims, descending)) = self.coll_fixed_row_dims(src_obj)
+        {
+            let from = Self::fixed_row_suffixes(&dims, &descending);
+            let to = match self.coll_fixed_row_dims(dst_obj) {
+                Some((dims, descending)) => Self::fixed_row_suffixes(&dims, &descending),
+                None => from.clone(),
+            };
+            for (s, d) in from.iter().zip(&to) {
+                let v = self
+                    .get_signal_value_by_name(&format!("{src}{s}"))
+                    .unwrap_or_else(|| Value::zero(32));
+                self.set_signal_value_by_name(&format!("{dst}{d}"), v);
+            }
+            return;
+        }
         // A queue/dynamic of FIXED-of-collections row (e.g. `da2d[i]` of
         // `int da2d[][2][string]`): copy each fixed sub-row recursively.
         if self.has_extra_class_colls
@@ -8609,11 +8626,24 @@ impl Simulator {
                 return true;
             }
         }
+        // §6.16: a string has the length of its text, not the width that is
+        // reserved for an element of a module's queue.
+        let strings = (self.module.var_decl_types.get(&store)).is_some_and(|dt| {
+            super::elaborate::is_type_string_resolved(
+                &self.leaf_elem_type(dt),
+                &self.module.typedef_types,
+            )
+        });
         for (k, suffix) in suffixes.iter().enumerate() {
             let value = self
                 .get_signal_value_by_name(&Self::name_with_index(&source, k as i64))
                 .unwrap_or_else(|| Value::zero(32));
-            self.write_pattern_leaf(&format!("{row}{suffix}"), value);
+            let cell = format!("{row}{suffix}");
+            if strings {
+                self.set_signal_value_by_name(&cell, value);
+            } else {
+                self.write_pattern_leaf(&cell, value);
+            }
         }
         self.touch_queue(&store);
         true
@@ -8812,7 +8842,11 @@ impl Simulator {
         {
             return false;
         }
-        let Some(dt) = self.module.var_decl_types.get(name).cloned() else {
+        // The static of a class can be stored under its bare name, which no
+        // variable declares.
+        let declared =
+            (self.module.var_decl_types.get(name)).or_else(|| self.static_coll_elem_type(name));
+        let Some(dt) = declared.cloned() else {
             return false;
         };
         let assoc = self.is_associative_array(name);

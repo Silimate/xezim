@@ -7882,7 +7882,7 @@ impl Simulator {
 
     /// §6.11.1, §7.2 (#1802): element type of a class static collection stored
     /// under its bare name (not a module variable).
-    fn static_coll_elem_type(&self, name: &str) -> Option<&DataType> {
+    pub(super) fn static_coll_elem_type(&self, name: &str) -> Option<&DataType> {
         if self.module.classes.is_empty()
             || self.module.var_decl_types.contains_key(name)
             || self.signal_name_to_id.contains_key(name)

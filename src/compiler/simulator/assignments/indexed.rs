@@ -1761,16 +1761,30 @@ impl Simulator {
                 return changed;
             }
             let idx_val = self.eval_expr(index);
+            // §7.4.6, §11.5.1: a signed index addresses by its signed value.
+            // Read unsigned, a narrow negative one (`k = -1` of `logic
+            // signed [1:0] k` reads as 3) wrote a real element of a fixed
+            // array, or a real bit of a vector below.
+            let idx_neg = (idx_val.is_signed && idx_val.width < 64 && !idx_val.has_xz())
+                .then(|| idx_val.to_i64())
+                .flatten()
+                .filter(|&i| i < 0);
             let idx_str = idx_val.to_u64().unwrap_or(0).to_string();
             // Check if this is an array element assignment
             if self.has_array_entry(&*name) {
+                if let Some(i) = idx_neg
+                    && let Some((lo, hi, _)) = self.array_bounds_opt(&name)
+                    && !(lo.min(hi)..=lo.max(hi)).contains(&i)
+                {
+                    return false;
+                }
                 // Compact-resolver fast path for 1D arrays: compute
                 // signal_id directly without `format!()` + HashMap
                 // lookup. Required for correctness now that 1D
                 // array elements are no longer materialised as
                 // per-element entries in signal_name_to_id.
                 if let Some(&(first_id, lo, hi)) = self.array_first_id.get(name.as_ref()) {
-                    let idx = idx_val.to_u64().unwrap_or(0) as i64;
+                    let idx = idx_neg.unwrap_or_else(|| idx_val.to_u64().unwrap_or(0) as i64);
                     if idx >= lo && idx <= hi {
                         let id = first_id + (idx - lo) as usize;
                         if is_packed_id(id) {
@@ -2061,6 +2075,9 @@ impl Simulator {
                 }
             }
             // Fall back to bit select assignment
+            if idx_neg.is_some() {
+                return false;
+            }
             let idx = idx_val.to_u64().unwrap_or(0) as usize;
             // Bit-select write on a LOCAL packed vector (e.g.
             // `bit [7:0] seen; seen[i] = 1'b1;` inside an initial /

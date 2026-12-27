@@ -4389,6 +4389,20 @@ impl Simulator {
             self.warn_invalid_queue_write(name, i, size);
             return None;
         }
+        // §7.5.1, §7.4.6: a negative index names no element of a dynamic
+        // array, and the write is ignored. Returned, it wrote the element its
+        // bits name unsigned (`d[k] = v` with `k = -1` of `logic signed [1:0]
+        // k` wrote `d[3]`). A fixed array can have negative labels (a class's
+        // `int g[-2:2]`), so its stores go on.
+        if i.is_some_and(|i| i < 0) {
+            let dynamic = match self.coll_shape_at(name) {
+                Some((shape, depth)) => matches!(shape.dims.get(depth), Some(Dim::Dyn)),
+                None => self.has_dynamic_array(name),
+            };
+            if dynamic {
+                return None;
+            }
+        }
         // Other sequence stores retain their existing assignment behavior.
         if let Some(i) = i && i >= 0 {
             self.set_queue_size(name, i as u64 + 1);

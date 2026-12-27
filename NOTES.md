@@ -155,10 +155,23 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   class. In a module that another instantiates it also has them where a
   constant or a base class gets one of a class of the module (`localparam int N
   = D::N;`), or a constant of such a class one of the module (`localparam int G
-  = M + 1;`). `C::p` names the static of the class `C` also where a variable
-  `C` is visible (§6.19, §6.20.3, §6.24.1, §20.6.2, §20.7, §23.9, §8.7, §8.9,
-  §8.10, §8.13, §8.23, §8.25, §11.2.1, §11.6.1, §11.8.2, §13.4.1, §13.4.3,
-  §13.5, §18.5, §26.3, §27.4, §35.5.6).
+  = M + 1;`). In an object of a class that extends its type parameter (`class G
+  #(type T = B) extends T`), a method of the base and a constant that a method
+  reads are those of the type it was given. They were those of `B`: a constant
+  (`return J;`) from the 33rd call on, when the method is compiled, and in a
+  call from a module from the first. A constant that a class and its base both
+  declare has the value of `C #(16)` where a method of a class that extends `C
+  #(16)` is the first to read it, not that of `C #()`. A constant of a base
+  (`localparam int J = W * 7;` in a `class A #(int W)`) is still worked out
+  with the `W` of the object's class where that has one too (`class C #(int W)
+  extends A #(23)`), but not with `XEZIM_METHOD_TIER=0`, and a method of a base
+  reads its own `W` or one that it inherits as that `W`. A method of `G` called
+  on a `G #(G #(P))` through a handle of type `G #(P)` runs with the base of
+  the object's class, and `G #(C #(7))::J`, for a `J` that the base declares,
+  is that of the default type. `C::p` names the static of the class `C` also
+  where a variable `C` is visible (§6.19, §6.20.3, §6.20.4, §6.24.1, §20.6.2,
+  §20.7, §23.9, §8.7, §8.9, §8.10, §8.13, §8.20, §8.23, §8.25, §11.2.1,
+  §11.6.1, §11.8.2, §13.4.1, §13.4.3, §13.5, §18.5, §26.3, §27.4, §35.5.6).
   (Silimate/xezim#619)
 * An array element can be written with an index that is itself a part-select
   (`mem[addr[5:0]] = data`, `h.a[k[0 +: 4]] = v`) while a class object or a

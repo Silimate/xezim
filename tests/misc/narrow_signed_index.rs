@@ -5,7 +5,8 @@
 //! addressed label 3, and the interpreter's stores did the same. Each
 //! program runs in the default mode, with XEZIM_COMPILE_METHODS=0, with
 //! XEZIM_TWO_STATE=0 and with XEZIM_JIT=1 (the JIT in a `--features jit`
-//! build). Each test says where its expected lines come from.
+//! build), except the last, which runs with the rustc backend. Each test
+//! says where its expected lines come from.
 
 const MODES: &[(&str, &str)] = &[
     ("", ""),
@@ -486,5 +487,86 @@ endmodule
             "T|e 50505757 51515050 52525151 53535252 00540053 00550054 00560055 00570056",
             "T|g 00001111 11111111 00001111 11111111",
         ],
+    );
+}
+
+/// `+:` stores into `logic [2:-1]` vectors with a base that runs through
+/// every value of `logic signed [2:0] k`, blocking and nonblocking, in
+/// blocks compiled by the rustc backend (XEZIM_JIT=1 XEZIM_AOT=1, in a
+/// `--features jit` build). With `k = -2` a store names bits -1 and -2 and
+/// writes only bit -1. The base is widened to 64 bits, and the native range
+/// store took the bounds 0 and -1 as unsigned 32-bit numbers: it dropped the
+/// blocking store and read -1 of the nonblocking one as 2**32 - 1. A clocked
+/// counter shows that the backend compiled blocks. Values from the LRM;
+/// Icarus Verilog 13.0 prints the same lines.
+#[cfg(feature = "jit")]
+#[test]
+fn native_part_stores_below_the_low_label() {
+    let dir = std::env::temp_dir().join(format!("xezim_narrow_signed_aot_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("tb.sv"),
+        r#"
+module t;
+  logic signed [2:0] k;
+  logic [2:-1] v, vn;
+  logic clk = 0;
+  int n = 0;
+  always @(posedge clk) v[k +: 2] = 2'b10;
+  always @(posedge clk) vn[k +: 2] <= 2'b11;
+  always @(negedge clk) n <= n + 1;
+  initial begin
+    for (int j = -4; j < 4; j++) begin
+      v = '0;
+      vn = '0;
+      k = 3'(j);
+      #1 clk = 1;
+      #1 clk = 0;
+      #1 $display("T|%0d %b %b", k, v, vn);
+    end
+    $display("T|n %0d", n);
+  end
+endmodule
+"#,
+    )
+    .unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_xezim"))
+        .current_dir(&dir)
+        .args(["--no-cache", "--verbose", "tb.sv", "-s", "t"])
+        .env("XEZIM_JIT", "1")
+        .env("XEZIM_AOT", "1")
+        .env("XEZIM_AOT_OPT", "0")
+        .env("XEZIM_NO_NATIVE_CACHE", "1")
+        .output()
+        .expect("spawn xezim");
+    let _ = std::fs::remove_dir_all(&dir);
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let compiled: u32 = text
+        .lines()
+        .find_map(|l| l.strip_prefix("[AOT] edge blocks compiled "))
+        .and_then(|r| r.split('/').next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0);
+    assert!(compiled > 0, "no block compiled natively\n{text}");
+    let got: Vec<&str> = text.lines().filter(|l| l.starts_with("T|")).collect();
+    assert_eq!(
+        got,
+        [
+            "T|-4 0000 0000",
+            "T|-3 0000 0000",
+            "T|-2 0001 0001",
+            "T|-1 0010 0011",
+            "T|0 0100 0110",
+            "T|1 1000 1100",
+            "T|2 0000 1000",
+            "T|3 0000 0000",
+            "T|n 8",
+        ],
+        "{text}"
     );
 }

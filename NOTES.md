@@ -234,42 +234,42 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   cell that moved since its last pass, those whose clock has no such cell
   (an expression or a clocking event), those whose `disable iff` is looked
   at between ticks (one that is not made of signal reads) and those that may
-  have an attempt in flight (§16.5, §16.12, #1654). It visited every site at
-  every pass of every time slot, and found most of them with nothing to do:
-  256 asserts on four slow clocks next to a signal that changes every
-  picosecond were 512,000 visits in 2,000 ps and are now 14,080. The index
-  of sites by clock cell is built at the first pass, extended for sites
-  registered later, built again after a checkpoint restore or a run-time
-  `default disable iff`, and set aside while VPI assertion callbacks are on.
-  `XEZIM_PROFILE_TIMING=1` prints its size: `[PROF] sva_scan sites=…
-  clock_cells=… every_pass=… loud_guards=…`.
-* A `disable iff` guard that reads a parent's net through a port
-  connection, which the elaborator pastes into the instance as a rooted name
+  have an attempt in flight (§16.5, §16.12, Silimate/xezim#680). It visited
+  every site at every pass of every time slot, and found most of them with
+  nothing to do: 256 asserts on four slow clocks next to a signal that
+  changes every picosecond were 512,000 visits in 2,000 ps and are now
+  14,080. The index of sites by clock cell is built at the first pass,
+  extended for sites registered later, built again after a checkpoint
+  restore or a run-time `default disable iff`, and set aside while VPI
+  assertion callbacks are on. `XEZIM_PROFILE_TIMING=1` prints its size:
+  `[PROF] sva_scan sites=… clock_cells=… every_pass=… loud_guards=…`.
+* A `disable iff` guard that reads a parent's net through a port connection,
+  which the elaborator pastes into the instance as a rooted name
   (`$root.<parent>.<net>`), counts as a guard of signal reads: the edge pass
   does not look at it while its site is idle, and it keeps its result while
-  the cells it reads hold (§16.12, §23.3.3, #1654). It was evaluated at every
-  pass: two such guards next to a signal that changes every picosecond were
-  400 evaluations in 200 ps and are now 8. Only a name whose path is
-  hierarchical and resolves to itself is read as a cell; a bare rooted name
-  (a net of the top module), a select, or a guard that calls a function is
-  still evaluated at every pass. After a checkpoint restore every guard is
-  evaluated at every pass, as before.
+  the cells it reads hold (§16.12, §23.3.3, Silimate/xezim#680). It was
+  evaluated at every pass: two such guards next to a signal that changes
+  every picosecond were 400 evaluations in 200 ps and are now 8. Only a name
+  whose path is hierarchical and resolves to itself is read as a cell; a
+  bare rooted name (a net of the top module), a select, or a guard that
+  calls a function is still evaluated at every pass. After a checkpoint
+  restore every guard is evaluated at every pass, as before.
 * The Preponed samples of the cells that concurrent assertions read are
-  taken again only for the cells written since the last time slot
-  (§16.5.1, #1654). Every sampled cell was compared with its value at every
-  time slot. Now each one is watched by the parked-waiter index, and a write
-  from any path queues it for the next slot: 28 sampled cells over 200 time
-  slots were compared at every slot and are now compared at 2, with 121
-  cells taken again at the others. A cell that a variable select names
-  later is watched from then on, as its sample is still read after the
-  index moves on (by `$sampled`, and by a site registered later). A cell
-  of the packed memory arena, which no write note reaches, is taken at
-  every slot, and so is a signal whose writes cannot be made observable
-  when a select first names it; time 0, the slot after a
-  site is registered, the first slot after a checkpoint restore and a run
-  without the waiter index (`XEZIM_WAITER_INDEX=0`) compare every cell, as
-  before. `XEZIM_PROFILE_TIMING=1` prints the counts: `[PROF] sva_preponed
-  cells=… full=… taken=…`.
+  taken again only for the cells written since the last time slot (§16.5.1,
+  Silimate/xezim#680). Every sampled cell was compared with its value at
+  every time slot. Now each one is watched by the parked-waiter index, and a
+  write from any path queues it for the next slot: 28 sampled cells over 200
+  time slots were compared at every slot and are now compared at 2, with 121
+  cells taken again at the others. A cell that a variable select names later
+  is watched from then on, as its sample is still read after the index moves
+  on (by `$sampled`, and by a site registered later). A cell of the packed
+  memory arena, which no write note reaches, is taken at every slot, and so
+  is a signal whose writes cannot be made observable when a select first
+  names it; time 0, the slot after a site is registered, the first slot
+  after a checkpoint restore and a run without the waiter index
+  (`XEZIM_WAITER_INDEX=0`) compare every cell, as before.
+  `XEZIM_PROFILE_TIMING=1` prints the counts: `[PROF] sva_preponed cells=…
+  full=… taken=…`.
 * The booleans of a concurrent assertion's sequences are compiled to
   bytecode the first time they are evaluated, and later evaluations run the
   program (§16.7, Silimate/xezim#ISSUE_S4). The interpreter resolved every

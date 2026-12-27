@@ -597,6 +597,10 @@ impl<'a> BytecodeCompiler<'a> {
             ExprKind::SystemCall(bx_system_call2) => { let (name, args) = (&bx_system_call2.name, &bx_system_call2.args); match name.as_str() {
                 // §6.24.1: a SIZE cast preserves the operand's signedness.
                 "$__xz_size_cast" => args.get(1).and_then(|a| self.expr_signedness(a)),
+                // §6.24.1: a cast to an integral type (`shortint'(x)`,
+                // `time'(x)`) has that type's sign.
+                "$__xz_type_cast" => Self::integral_cast_type(args)
+                    .map(crate::compiler::elaborate::is_type_signed),
                 // §6.24.1: a type cast (`u8_t'(x)`) has the type's sign; a
                 // size cast through a parameter (`N'(x)`) keeps the operand's.
                 "$__xz_named_cast" => {
@@ -808,7 +812,8 @@ impl<'a> BytecodeCompiler<'a> {
     /// `((9)'(cnt) + step) > 8'hff` adds at 9 bits, so 255+1 saturates
     /// instead of wrapping. The system-call fallback reported 0, the sum
     /// stayed 8 bits, and the compare saw 0. A named target (`W'(x)`,
-    /// `(W)'(x)`) contributes the parameter value or the typedef width.
+    /// `(W)'(x)`) contributes the parameter value or the typedef width, and
+    /// an integral type (`shortint'(x)`, `int'(x)`) its own width.
     fn cast_self_width(&self, name: &str, args: &[Expression]) -> Option<u32> {
         let literal = args.first().and_then(|a| self.literal_cast_size(a));
         match name {
@@ -831,8 +836,47 @@ impl<'a> BytecodeCompiler<'a> {
                             .map(|n| (n as u32).max(1))
                     })
             }),
+            "$__xz_type_cast" => self.integral_cast_width(args),
             _ => None,
         }
+    }
+
+    /// §6.24.1: the width of a cast to an integral type: a keyword type's own
+    /// (`shortint'(x)` is 16 bits), or a vector type's packed dimensions when
+    /// every bound folds here to the width the cast itself is given. A
+    /// dimension that does not fold (a name with no value here) leaves the
+    /// width unknown: a wrong one would resize the operators around the cast.
+    fn integral_cast_width(&self, args: &[Expression]) -> Option<u32> {
+        let dt = Self::integral_cast_type(args)?;
+        let w = crate::compiler::elaborate::resolve_type_width(dt, self.params, None);
+        if let crate::ast::types::DataType::IntegerVector { dimensions, .. } = dt {
+            let mut folded = 1u64;
+            for d in dimensions {
+                let crate::ast::types::PackedDimension::Range { left, right, .. } = d else {
+                    return None;
+                };
+                let (l, r) = (self.eval_const_bound(left)?, self.eval_const_bound(right)?);
+                folded = folded.checked_mul(l.abs_diff(r).checked_add(1)?)?;
+            }
+            if folded != u64::from(w) {
+                return None;
+            }
+        }
+        Some(w.max(1))
+    }
+
+    /// The target of a cast to an integral type (`shortint'(x)`, `int'(x)`,
+    /// `bit'(x)`); None for a real, string or other target.
+    fn integral_cast_type(args: &[Expression]) -> Option<&crate::ast::types::DataType> {
+        let ExprKind::TypeLiteral(dt) = &args.first()?.kind else {
+            return None;
+        };
+        matches!(
+            dt.as_ref(),
+            crate::ast::types::DataType::IntegerAtom { .. }
+                | crate::ast::types::DataType::IntegerVector { .. }
+        )
+        .then_some(dt.as_ref())
     }
 
     /// §6.24.1: a cast whose casting type is a constant primary is a SIZE

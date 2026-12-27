@@ -343,7 +343,8 @@ thread_local! {}
 // Downstream scheduling, coverage and collection behavior merged with the above.
 // IEEE 1364-2005 §6.2.1: Verilog declaration assignments come from --verilog-2005-initializers.
 // §7.4.6, §11.5.1: a narrow signed index is widened before it addresses an element or bit.
-const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_324e;
+// §6.24.1, §11.6.1: a cast to an integral type has that type's width and sign.
+const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_324f;
 
 /// Rows of `Simulator::elem_struct_memo`: object class -> member -> (the
 /// specialization's value parameters, the struct laid out with them).
@@ -868,7 +869,8 @@ macro_rules! write_sig {
 // Downstream scheduling, coverage and collection behavior merged with the above.
 // §11.4.12, §11.5.1: a constant select of a concatenation reads only the operands it names.
 // §7.4.6, §11.5.1: a narrow signed index is widened before it addresses an element or bit.
-const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMB195";
+// §6.24.1, §11.6.1: a cast to an integral type has that type's width and sign.
+const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMB196";
 
 // Register the actual names written to each table, including dynamically
 // created associative rows and metadata with no corresponding signal value.

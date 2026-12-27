@@ -203,3 +203,5 @@ mod reused_register_marks;
 mod block_array_two_state_elements;
 #[path = "perf/loop_two_d_element_stores.rs"]
 mod loop_two_d_element_stores;
+#[path = "perf/loop_block_variables.rs"]
+mod loop_block_variables;

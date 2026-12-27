@@ -1433,6 +1433,14 @@ impl Simulator {
             }
             return raw;
         }
+        // §6.18, §8.25: `c_t::q` is the store of the class behind the typedef.
+        if hier.path.len() == 2
+            && hier.path[1].scoped
+            && let Some(key) =
+                self.typedef_static_coll_key(&hier.path[0].name.name, &hier.path[1].name.name)
+        {
+            return key;
+        }
         // §8.23: `c::q` is the class's static, not a module's variable `q`.
         // A store of its own is found below.
         let class_store = hier.path.len() == 2 && hier.path[1].scoped && {

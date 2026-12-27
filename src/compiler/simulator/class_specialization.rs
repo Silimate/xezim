@@ -1720,6 +1720,28 @@ impl Simulator {
         Some(bound)
     }
 
+    /// §8.25: the element type to record for the store `key` of the static
+    /// collection `member`, whose elements are `width` bits wide in the running
+    /// specialization: type parameters are bound, and ranges hold the values
+    /// of their constants. None if that type is not known, or if its width is
+    /// not the store's because a range or a member still names a parameter.
+    fn spec_store_elem_type(&mut self, key: &str, member: &str, width: u32) -> Option<DataType> {
+        if self.static_elem_type_unknown(key, member) {
+            return None;
+        }
+        let (dt, _) = self.spec_static_elem(key)?;
+        let params = self.class_type_env(&dt);
+        let dt = Self::fold_packed_dims_with_params(&dt, &self.spec_param_env(&params));
+        let sized = Self::integral_dt(self.resolve_dt_ref(&dt));
+        (!sized
+            || super::elaborate::resolve_type_width(
+                &dt,
+                Some(&self.module.parameters),
+                Some(&self.module.typedefs),
+            ) == width)
+            .then_some(dt)
+    }
+
     pub(super) fn run_one_spec_statics(&mut self, base: &str, sig: &str) {
         // Collect all static-call initializers from the class hierarchy.
         // §8.25: the chain of THIS specialization — its own class entry when
@@ -1803,21 +1825,32 @@ impl Simulator {
             }
             self.class_context_stack.push(Some(cname.clone()));
             self.this_stack.push(None);
-            let Some((key_type, is_queue, default_iw, elem_type, queue_bound)) =
-                self.module.classes.get(&cname).map(|cd| {
-                    (
-                        cd.static_assoc_key_types.get(&prop).cloned(),
-                        cd.queue_property_names.contains(&prop),
-                        cd.static_assoc_index_props.get(&prop).copied(),
-                        self.class_prop_elem_type(cd, &prop).cloned(),
-                        cd.queue_property_bounds.get(&prop).cloned(),
-                    )
-                })
+            let Some((
+                key_type,
+                is_queue,
+                default_iw,
+                elem_type,
+                queue_bound,
+                shape,
+                declared_dims,
+            )) = self.module.classes.get(&cname).map(|cd| {
+                (
+                    cd.static_assoc_key_types.get(&prop).cloned(),
+                    cd.queue_property_names.contains(&prop),
+                    cd.static_assoc_index_props.get(&prop).copied(),
+                    self.class_prop_elem_type(cd, &prop).cloned(),
+                    cd.queue_property_bounds.get(&prop).cloned(),
+                    cd.prop_coll_shapes.get(&prop).cloned(),
+                    cd.array_prop_decl_dims.get(&prop).cloned(),
+                )
+            })
             else {
                 self.this_stack.pop();
                 self.class_context_stack.pop();
                 continue;
             };
+            // §8.25: the element type of this specialization: a type parameter
+            // is replaced by its argument, with ranges that are constants.
             let elem_type = elem_type.map(|dt| {
                 self.bound_vector_type(&dt)
                     .or_else(|| {
@@ -1892,6 +1925,19 @@ impl Simulator {
                     .or_insert((0, 63, width));
                 self.widths.insert(spec_key.clone(), width);
                 self.set_queue_size(&spec_key, 0);
+            }
+            // §7.8, §8.25: what is recorded for the shared store of a class
+            // without parameters: the type of an element, with the values of
+            // the parameters in its ranges, and the layout of its rows.
+            if let Some(dt) = self.spec_store_elem_type(&spec_key, &prop, width) {
+                class_metadata!(self.module.var_decl_types, insert(spec_key.clone(), dt));
+            }
+            if let Some(shape) = shape {
+                if is_assoc {
+                    class_metadata!(self.module.coll_shapes, insert(spec_key.clone(), shape));
+                } else {
+                    self.register_static_rows(&spec_key, shape, declared_dims, width);
+                }
             }
             if let Some(init) = init {
                 let (pattern, assoc_items) = match &self.unpacked_pattern(&init).kind {

@@ -1465,7 +1465,7 @@ impl Simulator {
                         // the collection's `.size` proxy, so mark it or
                         // `always_comb` blocks reading `q[i]` never
                         // re-fire on an element write.
-                        if let Some(b) = elem_name.find('[').map(|i| &elem_name[..i]) {
+                        if let Some(b) = Self::elem_store(&elem_name) {
                             if self.has_dynamic_array(b)
                                 || self.has_assoc_entry(b)
                             {

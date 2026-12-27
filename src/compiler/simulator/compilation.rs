@@ -21,6 +21,51 @@ impl Simulator {
         structural
     }
 
+    /// §7.4.5, §8.9: gives the static queue or dynamic array stored at `name`
+    /// the row layout of a module's collection, if its elements are rows of a
+    /// fixed size (`static int q[$][3]`) `width` bits an element. Any other
+    /// `shape` is left alone.
+    pub(super) fn register_static_rows(
+        &mut self,
+        name: &str,
+        shape: CollShape,
+        declared_dims: Option<Vec<(i64, i64)>>,
+        width: u32,
+    ) {
+        let Some((_, tail)) = shape.dims.split_first() else {
+            return;
+        };
+        let rows: Option<Vec<_>> = tail
+            .iter()
+            .map(|d| match d {
+                Dim::Fixed(bounds) => *bounds,
+                _ => None,
+            })
+            .collect();
+        let Some(mut dims) = rows.filter(|d| !d.is_empty()) else {
+            return;
+        };
+        class_metadata!(self.module.coll_shapes, insert(name.to_string(), shape));
+        if let Some(declared) = declared_dims.filter(|d| d.len() == dims.len() + 1) {
+            class_metadata!(
+                self.module.unpacked_decl_dims,
+                insert(name.to_string(), declared)
+            );
+        }
+        if dims.len() == 1 {
+            class_metadata!(
+                self.module.arrays_2d,
+                insert(name.to_string(), ((0, 63), dims[0], width))
+            );
+        } else {
+            dims.insert(0, (0, 63));
+            class_metadata!(
+                self.module.arrays_nd,
+                insert(name.to_string(), (dims, width))
+            );
+        }
+    }
+
     fn prearm_initial_structural_event_waits(&mut self, structural_outputs: &[bool]) {
         let eligible = |stmt: &Statement| {
             Self::plain_structural_event_head(stmt).is_some() && !Self::stmt_has_static_decl(stmt)
@@ -621,7 +666,9 @@ impl Simulator {
                     cd.queue_property_names.contains(name),
                     cd.prop_coll_shapes.get(name).cloned(),
                     cd.array_prop_decl_dims.get(name).cloned(),
-                    is_assoc
+                    // A bare store of a queue or dynamic array takes no type:
+                    // a module variable's type marks a name as its own.
+                    (*is_assoc || keyed)
                         .then(|| self.class_prop_elem_type(cd, name).cloned())
                         .flatten(),
                     cd.queue_property_bounds.get(name).and_then(|bound| {
@@ -698,6 +745,9 @@ impl Simulator {
                     class_metadata!(self.module.queue_max_sizes, insert(name.clone(), capacity));
                 }
             }
+            if let Some(dt) = elem_type {
+                self.module.var_decl_types.entry(name.clone()).or_insert(dt);
+            }
             if is_assoc {
                 class_metadata!(self.module.associative_arrays, entry(name.clone()))
                     .or_insert(is_str);
@@ -705,44 +755,14 @@ impl Simulator {
                 // element type, regardless of the value last written.
                 class_metadata!(self.module.assoc_elem_widths, entry(name.clone()))
                     .or_insert(width);
-                if let Some(dt) = elem_type {
-                    self.module.var_decl_types.entry(name.clone()).or_insert(dt);
-                }
                 if let Some(shape) = shape {
                     class_metadata!(self.module.coll_shapes, entry(name.clone())).or_insert(shape);
                 }
             } else {
                 class_metadata!(self.module.dynamic_arrays, insert(name.clone()));
                 class_metadata!(self.module.arrays, entry(name.clone())).or_insert((0, 63, width));
-                if let Some(shape) = shape
-                    && let Some((_, tail)) = shape.dims.split_first()
-                    && let Some(mut dims) = tail
-                        .iter()
-                        .map(|d| match d {
-                            Dim::Fixed(bounds) => *bounds,
-                            _ => None,
-                        })
-                        .collect::<Option<Vec<_>>>()
-                    && !dims.is_empty()
-                {
-                    // §7.4.5, §8.9: static collections of fixed-size rows use
-                    // the same row layout as module collections.
-                    class_metadata!(self.module.coll_shapes, insert(name.clone(), shape));
-                    if let Some(declared) = declared_dims.filter(|d| d.len() == dims.len() + 1) {
-                        class_metadata!(
-                            self.module.unpacked_decl_dims,
-                            insert(name.clone(), declared)
-                        );
-                    }
-                    if dims.len() == 1 {
-                        class_metadata!(
-                            self.module.arrays_2d,
-                            insert(name.clone(), ((0, 63), dims[0], width))
-                        );
-                    } else {
-                        dims.insert(0, (0, 63));
-                        class_metadata!(self.module.arrays_nd, insert(name.clone(), (dims, width)));
-                    }
+                if let Some(shape) = shape {
+                    self.register_static_rows(&name, shape, declared_dims, width);
                 }
                 self.note_string_static(&name);
                 self.set_queue_size(&name, 0);

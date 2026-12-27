@@ -1371,6 +1371,11 @@ impl Simulator {
             if member.contains('.') {
                 return None;
             }
+            // §8.25: the store of a specialization has a type of its own, in
+            // which the class's parameters are bound.
+            if let Some(dt) = self.module.var_decl_types.get(base) {
+                return Some(dt);
+            }
             let cls = cls.split('#').next()?;
             let member = member.split('[').next()?;
             let cd = self.module.classes.get(cls)?;

@@ -81,6 +81,14 @@ impl Simulator {
             let static_member_dt = name.rsplit_once("::").and_then(|(head, member)| {
                 let mut cur = head.split_once('#').map(|(c, _)| c).unwrap_or(head);
                 let member = member.split('[').next().unwrap_or(member);
+                // §8.25: the type of a specialization's own store comes first.
+                if let Some(dt) = self
+                    .module
+                    .var_decl_types
+                    .get(&name[..head.len() + 2 + member.len()])
+                {
+                    return Some(dt);
+                }
                 for _ in 0..32 {
                     let cd = self.module.classes.get(cur)?;
                     if let Some(dt) = cd.property_types.get(member) {
@@ -4072,7 +4080,7 @@ impl Simulator {
         // A queue/dynamic-array ELEMENT (or element member) lives only in the
         // runtime map — mark the queue's `.size` comb proxy dirty so readers
         // re-fire (see Simulator::new).
-        if let Some(base) = name.find('[').map(|i| &name[..i]) {
+        if let Some(base) = Self::elem_store(name) {
             if !base.is_empty()
                 && (self.has_dynamic_array(base)
                     || self.has_assoc_entry(base))
@@ -4124,12 +4132,49 @@ impl Simulator {
         self.sig_insert(name.to_string(), val);
     }
 
+    /// The collection that the element `name` (`q[2]`, `C#8::m[k].f`) belongs
+    /// to: the text before its first select, or None without one. A range in
+    /// the arguments of a specialization (`C#bit [7:0]::m[2]`) is no select:
+    /// `::` or another argument follows it.
+    pub(super) fn elem_store(name: &str) -> Option<&str> {
+        let first = name.find('[')?;
+        let head = &name[..first];
+        if !head.contains('#') || head.starts_with(|c: char| c.is_ascii_digit() || c == '@') {
+            return Some(head);
+        }
+        // `open` is the start of the latest run of adjacent brackets. The run
+        // that ends the name, or that a member follows, holds the selects.
+        let (mut open, mut depth) = (first, 0usize);
+        for (i, c) in name.char_indices().skip_while(|&(i, _)| i < first) {
+            match c {
+                '[' => {
+                    if depth == 0 && !name[..i].ends_with(']') {
+                        open = i;
+                    }
+                    depth += 1;
+                }
+                ']' => {
+                    depth = depth.saturating_sub(1);
+                    let rest = &name[i + 1..];
+                    if depth == 0
+                        && (rest.is_empty() || rest.starts_with('.'))
+                        && name[..open].contains("::")
+                    {
+                        return Some(&name[..open]);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Some(head)
+    }
+
     /// §9.2.2.2: a changed table signal named `name` that is an element of a
     /// queue, dynamic or associative array (`q[i]`) also marks the
     /// collection's size proxy, which is what a variable-index reader of the
     /// collection depends on.
     pub(super) fn touch_elem_base(&mut self, name: &str) {
-        if let Some(base) = name.find('[').map(|i| &name[..i]) {
+        if let Some(base) = Self::elem_store(name) {
             if !base.is_empty()
                 && (self.has_dynamic_array(base)
                     || self.has_assoc_entry(base))
@@ -4380,7 +4425,9 @@ impl Simulator {
     }
 
     /// [`Self::prepare_sequence_write`] of an index already evaluated, `None`
-    /// for one with x or z bits.
+    /// for one with x or z bits. Returns the index to write, after an append
+    /// has grown a queue, or None for a write to be ignored: outside a dynamic
+    /// array, past the end of a queue, or past its bound.
     pub(super) fn prepare_sequence_index(&mut self, name: &str, i: Option<i64>) -> Option<i64> {
         let size = self.get_queue_size(name);
         if i.is_some_and(|i| i >= 0 && (i as u64) < size) {

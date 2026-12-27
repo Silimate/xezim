@@ -306,14 +306,20 @@ impl Simulator {
                 let (alias, member) = (&h.path[0].name.name, &h.path[1].name.name);
                 let spec = match self.resolve_typedef_spec(alias) {
                     Some(spec) => spec,
+                    // A typedef without parameters names the default
+                    // specialization, or a class that has none.
                     None => match self.class_alias_spec(alias)? {
                         (_, Some(spec)) => {
                             known_default = self.default_spec_sig(&spec.0).is_some();
                             spec
                         }
+                        // A class without parameters: the chain is respelled
+                        // `D::m[i]`, for a fixed array or a collection.
                         (class, None) => {
                             if !h.path[1].scoped || !self.member_is_static_coll(&class, member) {
                                 self.static_fixed_key_in(&class, member)?;
+                            } else if self.typedef_chain_stays(alias, member) {
+                                return None;
                             }
                             let mut path = h.clone();
                             path.path[0].name.name = class;
@@ -342,6 +348,14 @@ impl Simulator {
                 .static_prop_key_spec(&spec.0, member, Some(&spec))
                 .is_some_and(|key| self.static_elem_type_unknown(&key, member));
         self.ensure_spec_statics(&spec.0, &spec.1);
+        if typedef_coll
+            && let ExprKind::Ident(h) = &root.kind
+            && self.typedef_chain_stays(&h.path[0].name.name, member)
+        {
+            return None;
+        }
+        // Any other member has to be an array of a fixed size: of one dimension
+        // through a typedef, else of two or more.
         if !typedef_coll {
             let key = self.static_fixed_key_in_spec(&spec.0, member, Some(&spec))?;
             if !self.module.arrays_2d.contains_key(&key)
@@ -754,7 +768,9 @@ impl Simulator {
 
     /// `typedef_static_fixed_key` for a typedef that gives no parameters (see
     /// `class_alias_spec`). With `scoped`, a reference `alias::member`, also
-    /// the store of a static queue, dynamic or associative array.
+    /// the store of a static queue, dynamic or associative array. None if
+    /// `alias` names no class or `member` no such static, and for a collection
+    /// whose default specialization or element type is not known.
     pub(super) fn class_alias_static_key(
         &mut self,
         alias: &str,
@@ -797,7 +813,63 @@ impl Simulator {
         Some((class.clone(), Some((class, sig))))
     }
 
-    /// The class that `alias`, a typedef with or without parameters, names.
+    /// §8.25: the store of the static queue, dynamic or associative array
+    /// `member` of the class that the typedef `alias` names. None if the type
+    /// of its elements or the default specialization is not known.
+    pub(super) fn typedef_static_coll_key(&self, alias: &str, member: &str) -> Option<String> {
+        if !self.class_member_names().static_or_param.contains(member)
+            || self.module.classes.contains_key(alias)
+        {
+            return None;
+        }
+        let (class, spec) = match self.resolve_typedef_spec(alias) {
+            Some(spec) => (spec.0.clone(), Some(spec)),
+            None => {
+                let (class, spec) = self.class_alias_spec(alias)?;
+                if spec.is_some() {
+                    self.default_spec_sig(&class)?;
+                }
+                (class, spec)
+            }
+        };
+        if !self.member_is_static_coll(&class, member) {
+            return None;
+        }
+        let Some(spec) = spec else {
+            return Some(self.spec_static_coll_key_in_class(member, &class));
+        };
+        self.static_prop_key_spec(&class, member, Some(&spec))
+            .filter(|key| !self.static_elem_type_unknown(key, member))
+    }
+
+    /// Whether a select chain on the static collection `alias::member` is
+    /// evaluated as it is written, and not under the class's own name. The
+    /// chain resolves to the same store (see `typedef_static_coll_key`), and
+    /// only this spelling reaches what is below an element: a character of a
+    /// string, a member of a struct, anything in an associative array, and, if
+    /// the store shares its name with a module's variable, any part of an
+    /// element. The rows of a queue or dynamic array (`static int d[][]`) are
+    /// found under the class's name.
+    fn typedef_chain_stays(&self, alias: &str, member: &str) -> bool {
+        let Some(key) = self.typedef_static_coll_key(alias, member) else {
+            return false;
+        };
+        let string = self.is_string_collection(&key);
+        let Some(dt) = self.module.var_decl_types.get(&key) else {
+            return key != member && string;
+        };
+        let rows = || {
+            self.typedef_class(alias)
+                .and_then(|class| self.class_prop_shape(&class, member))
+                .is_some_and(|shape| shape.dims.len() > 1)
+        };
+        let below =
+            key == member || string || matches!(self.resolve_dt_ref(dt), DataType::Struct(_));
+        self.is_associative_array(&key) || below && !rows()
+    }
+
+    /// The class that `alias`, a typedef with or without parameters, names, or
+    /// None if it names no class.
     pub(super) fn typedef_class(&self, alias: &str) -> Option<String> {
         self.resolve_typedef_spec(alias)
             .map(|(class, _)| class)
@@ -2612,6 +2684,8 @@ impl Simulator {
                             {
                                 return Some(k);
                             }
+                        // §6.18: a typedef without parameters has no
+                        // specialization of its own (`typedef C#() c_t;`).
                         } else if let Some(k) = self.class_alias_static_key(
                             &bh.path[0].name.name,
                             &member.name,
@@ -2855,6 +2929,7 @@ impl Simulator {
                         {
                             return Some(k);
                         }
+                    // §6.18: a typedef without parameters, as above.
                     } else if let Some(k) = self.class_alias_static_key(
                         &h.path[0].name.name,
                         &h.path[1].name.name,

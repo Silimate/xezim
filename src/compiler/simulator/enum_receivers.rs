@@ -670,9 +670,17 @@ impl Simulator {
         e: &Expression,
         h: &HierarchicalIdentifier,
     ) -> Option<(DataType, Rank)> {
+        // §6.18, §8.25: a static collection named through a typedef of its
+        // class (`c_t::q`) has the element type recorded for its store.
+        let typedef_static = match h.path.as_slice() {
+            [alias, member] if member.scoped && member.selects.is_empty() => {
+                self.typedef_static_coll_key(&alias.name.name, &member.name.name)
+            }
+            _ => None,
+        };
         // A variable, or a member path below a struct variable, by its
         // storage name; an instance prefix is part of that name.
-        if let Some(flat) = self.flat_member_name(e)
+        if let Some(flat) = typedef_static.or_else(|| self.flat_member_name(e))
             && let Some(found) = self.flat_decl_type(&flat)
         {
             return Some(found);

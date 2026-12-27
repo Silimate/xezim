@@ -1918,7 +1918,7 @@ impl Simulator {
         let Some(target) = self.class_struct_element_path(lhs) else {
             return false;
         };
-        let Some((base, _)) = target.split_once('[') else {
+        let Some(base) = Self::elem_store(&target) else {
             return false;
         };
         let assoc_row = if self.is_associative_array(base) {
@@ -1929,7 +1929,11 @@ impl Simulator {
         } else {
             None
         };
-        let queue_index = if self.is_queue_store(base) {
+        // §8.9: also a dynamic array in a class's own store. The paths below
+        // would write `h.d[1]` to a module's variable `d`.
+        let is_sequence =
+            self.is_queue_store(base) || base.contains("::") && self.has_dynamic_array(base);
+        let queue_index = if is_sequence {
             let Some(index) = target[base.len()..].strip_prefix('[')
                 .and_then(|s| s.strip_suffix(']')).and_then(|s| s.parse::<i64>().ok())
             else {
@@ -2812,7 +2816,7 @@ impl Simulator {
             && let Some((shape, depth)) = self.coll_shape_at(&row)
             && depth + 1 == shape.dims.len()
             && matches!(shape.dims[depth], Dim::Assoc(_))
-            && let Some((root, _)) = row.split_once('[')
+            && let Some(root) = Self::elem_store(&row)
             && let Some(ty) = self.class_member_coll_type(root).cloned()
             && let Some(value) = self.eval_in_packed_type(rvalue, &ty)
         {
@@ -4566,8 +4570,11 @@ impl Simulator {
         // scoped store.
         if let ExprKind::Index { expr: base, .. } = &lvalue.kind {
             if let Some(an) = self.expr_assoc_name(base) {
-                // §7.6: a row of a multi-dimensional property is an array.
-                if self.has_array_nd(&an) && self.copy_multi_dim_array(lvalue, rvalue) {
+                // §7.6: a row of a multi-dimensional property is an array, and
+                // so is an element of a collection of fixed-size rows.
+                if (self.has_array_nd(&an) || self.coll_fixed_row_dims(&an).is_some())
+                    && self.copy_multi_dim_array(lvalue, rvalue)
+                {
                     self.settle_after_proc_write();
                     return;
                 }

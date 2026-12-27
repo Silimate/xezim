@@ -7676,7 +7676,9 @@ impl Simulator {
             }
         }
         let elem_path = self.class_struct_element_path(cur)?;
-        let coll_base = elem_path.split('[').next()?.to_string();
+        let coll_base = Self::elem_store(&elem_path)
+            .unwrap_or(&elem_path)
+            .to_string();
         let is_static_fixed = coll_base.contains("::") && self.has_array_entry(&coll_base);
         if !self.has_dynamic_array(&coll_base)
             && !self.is_associative_array(&coll_base)
@@ -7903,10 +7905,8 @@ impl Simulator {
             return None;
         }
         let split = leaf.find("].")?;
-        let head = &leaf[..split];
         let tail = &leaf[split + 2..];
-        let bracket = head.find('[')?;
-        let coll = &head[..bracket];
+        let coll = Self::elem_store(&leaf[..=split])?;
         let elem_dt: &DataType = if let Some((hstr, prop)) = coll.split_once('#')
             && let Ok(h) = hstr.parse::<usize>()
         {

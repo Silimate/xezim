@@ -653,7 +653,8 @@ impl Simulator {
     }
 
     /// The element type of the static collection or fixed array `member` of
-    /// `class`, stored at `key`: that of the specialization if it has one.
+    /// `class`, stored at `key`: that of the specialization if it has one, else
+    /// the declared one. None if `class` declares no such member.
     fn static_elem_type(&self, class: &str, member: &str, key: &str) -> Option<DataType> {
         self.spec_static_elem(key).map(|(dt, _)| dt).or_else(|| {
             let cd = self.module.classes.get(class)?;
@@ -663,7 +664,9 @@ impl Simulator {
 
     /// Whether a pattern for `lvalue` goes to `assign_static_collection_pattern`
     /// for a collection whose items are all evaluated, each at the element's
-    /// type, before the first one is stored.
+    /// type, before the first one is stored. The names it takes are a method's
+    /// bare `s`, `C::s` and `c_t::s`; false for any other target, also for
+    /// `C#(3)::s` and `obj.s`.
     pub(super) fn static_pattern_evaluates_first(&mut self, lvalue: &Expression) -> bool {
         let (scope, member) = match &lvalue.kind {
             ExprKind::Ident(h) if h.path.len() == 1 => {
@@ -703,8 +706,9 @@ impl Simulator {
     }
 
     /// `static_pattern_evaluates_first` for a collection known to store its
-    /// items whole. An associative array assigns a struct in place, also a
-    /// packed one.
+    /// items whole. False if the element type is unknown, and for an
+    /// associative array of structs, which assigns one in place, also a packed
+    /// one.
     fn static_store_evaluates_first(&self, class: &str, member: &str, key: &str) -> bool {
         !self.static_elem_type_unknown(key, member)
             && !(self.is_associative_array(key)
@@ -715,7 +719,8 @@ impl Simulator {
 
     /// §11.6.1: the item `e` of a pattern for the class's static queue or
     /// dynamic array stored at `key`, evaluated in the type of an element.
-    /// None for any other store and for elements that a pattern spreads.
+    /// None for any other store, for elements that a pattern spreads, and if
+    /// neither the type nor the width of an element is known.
     pub(super) fn class_static_item(&mut self, key: &str, e: &Expression) -> Option<Value> {
         let (store, member) = key.rsplit_once("::")?;
         let class = store.split('#').next()?;
@@ -796,6 +801,8 @@ impl Simulator {
                 return false;
             };
             let exprs = self.pattern_ordered(items);
+            // §8.25: the class declares `T`; the store's specialization says
+            // which type that is.
             let spec_elem = self.spec_static_elem(key);
             let elem_dt = match &spec_elem {
                 Some((dt, _)) => Some(dt.clone()),
@@ -859,6 +866,7 @@ impl Simulator {
             return true;
         }
         let exprs = self.pattern_ordered(items);
+        // §8.25: the element type of the store's specialization, as above.
         let spec_elem = self.spec_static_elem(key);
         let elem_dt = match &spec_elem {
             Some((dt, _)) => Some(dt.clone()),
@@ -872,6 +880,8 @@ impl Simulator {
         // so every item is evaluated before the first one is stored.
         let held = format!("@pattern#{}", self.next_dyn_id);
         self.next_dyn_id += 1;
+        // A struct is evaluated into `held`, member by member, any other item
+        // into `values`. A row is a collection of its own, assigned in place.
         let mut values = Vec::with_capacity(exprs.len());
         for (i, e) in exprs.iter().enumerate() {
             if self.assoc_row_item(&format!("{key}[{i}]"), None, e) {
@@ -883,6 +893,7 @@ impl Simulator {
                 values.push((i, self.static_item_value(&spec_elem, w, e)));
             }
         }
+        // No item is left to evaluate, so the elements can change now.
         if let Some((su, _)) = &struct_elem {
             for i in 0..exprs.len() {
                 self.copy_unpacked_struct(&format!("{key}[{i}]"), &format!("{held}[{i}]"), su);
@@ -930,7 +941,7 @@ impl Simulator {
     /// (`Class::member`). A parameterized class itself knows only the defaults
     /// of its parameters. The width is 0 for a type that is not integral.
     /// None for any other store.
-    fn spec_static_elem(&self, key: &str) -> Option<(DataType, u32)> {
+    pub(super) fn spec_static_elem(&self, key: &str) -> Option<(DataType, u32)> {
         let (store, member) = key.rsplit_once("::")?;
         let Some((class, sig)) = self.static_array_store_spec(key) else {
             let cd = self.module.classes.get(store)?;
@@ -993,7 +1004,9 @@ impl Simulator {
     }
 
     /// §10.7: `v` converted to `dt`, the element type of a specialization's
-    /// static collection, `width` bits wide (see `spec_static_elem`).
+    /// static collection, `width` bits wide (see `spec_static_elem`): rounded
+    /// to a shortreal, made a real or a string, or else cut or extended to the
+    /// width, sign and states of the type.
     fn fit_to_spec_elem(&self, dt: &DataType, width: u32, v: Value) -> Value {
         let types = &self.module.typedef_types;
         if super::elaborate::is_type_shortreal_resolved(dt, types) {
@@ -1017,6 +1030,8 @@ impl Simulator {
         val_w: u32,
         items: &[AssignmentPatternItem],
     ) {
+        // §8.25: the type of the specialization's elements, or the declared one
+        // for an object's array, whose store names no class.
         let spec_elem = self.spec_static_elem(scoped);
         let decl_dt = match &spec_elem {
             Some((dt, _)) => Some(dt.clone()),
@@ -1046,6 +1061,8 @@ impl Simulator {
                             let v = self.eval_expr(e);
                             self.fit_to_spec_elem(dt, *width, v)
                         }
+                        // §6.3.1, §6.8: a two-state element holds no x or z,
+                        // and its reads extend by the sign it declares.
                         None => {
                             let mut v = self.eval_at_elem_width(e, val_w);
                             if let Some(dt) = &decl_dt {
@@ -1373,7 +1390,7 @@ impl Simulator {
                 let capture = self.pattern_nba_leaves.take();
                 let packed = self.try_read_whole_struct_class_prop(e).or_else(|| {
                     let path = self.class_struct_element_path(e)?;
-                    let coll = path.split('[').next()?;
+                    let coll = Self::elem_store(&path).unwrap_or(&path);
                     self.queue_elem_struct(coll)?;
                     Some(self.pack_struct_elem_ref(e, su))
                 });
@@ -1395,7 +1412,7 @@ impl Simulator {
                 let capture = self.pattern_nba_leaves.take();
                 let packed = self.try_read_whole_struct_class_prop(e).or_else(|| {
                     let path = self.class_struct_element_path(e)?;
-                    let coll = path.split('[').next()?;
+                    let coll = Self::elem_store(&path).unwrap_or(&path);
                     self.queue_elem_struct(coll)?;
                     Some(self.pack_struct_elem_ref(e, su))
                 });
@@ -1417,7 +1434,7 @@ impl Simulator {
                 let capture = self.pattern_nba_leaves.take();
                 let packed = self.try_read_whole_struct_class_prop(e).or_else(|| {
                     let path = self.class_struct_element_path(e)?;
-                    let coll = path.split('[').next()?;
+                    let coll = Self::elem_store(&path).unwrap_or(&path);
                     self.queue_elem_struct(coll)?;
                     Some(self.pack_struct_elem_ref(e, su))
                 });
@@ -1882,7 +1899,9 @@ impl Simulator {
     }
 
     /// Whether the collection element `cell` is itself declared a queue,
-    /// dynamic or associative array, and if so whether string keys index it.
+    /// dynamic or associative array, and if so whether string keys index it:
+    /// `Some(true)` for string keys, `Some(false)` for any other index, None
+    /// for an element that is a value or a row of a fixed size.
     fn coll_row_kind(&self, cell: &str) -> Option<bool> {
         if !self.has_coll_rows {
             return None;

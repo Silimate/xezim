@@ -8,7 +8,9 @@
 //! whose index calls an impure function or increments a variable stays on
 //! the interpreter, which evaluates each call once, in its own order, and so
 //! does a process compiled whole into a state machine, whose block
-//! variables a hierarchical read must still see.
+//! variables a hierarchical read must still see. A store to an array of
+//! strings (`string`, or a typedef of it) or of reals keeps the loop on the
+//! interpreter too: a string element holds a value of its own length.
 //!
 //! Every expected line holds in every mode and was the same before these
 //! loops compiled. Verilator 5.046 differs where its 2-state values, its
@@ -164,6 +166,57 @@ endmodule
 
 const STATE_MACHINE_EXPECTED: [&str; 2] = ["T top.u1 d.k=8 g=8", "T top.u2 d.k=8 g=8"];
 
+/// Blocking stores to elements of 2-D arrays of strings, of a string typedef
+/// and of reals from process loops, beside a loop over an integral array.
+const STRINGS: &str = r#"
+`timescale 1ns/1ps
+module top;
+  typedef string str_t;
+  string s2 [0:1][0:2];
+  str_t ts [0:1][0:1];
+  real r2 [0:1][0:1];
+  logic [7:0] n2 [0:1][0:2];
+  string src [0:2];
+  string w, l;
+  initial begin
+    src[0] = "x"; src[1] = ""; src[2] = "hello world";
+    for (int i = 0; i < 2; i++) for (int j = 0; j < 3; j++) s2[i][j] = src[j];
+    $display("T copy [%s][%s][%s] %0d %0d %0d", s2[0][0], s2[0][1], s2[1][2],
+             s2[0][0].len(), s2[0][1].len(), s2[1][2].len());
+    for (int j = 0; j < 3; j++) s2[1][j] = "ab";
+    l = $sformatf("<%s>", s2[1][2]);
+    $display("T lit [%s] [%5s] [%0s] %0d %b %s %0d", s2[1][2], s2[1][2], s2[1][2],
+             s2[1][2].len(), s2[1][2] == "ab", l, l.len());
+    for (int j = 0; j < 3; j++) s2[0][j] = (j == 1) ? "abc" : "";
+    $display("T empty [%s][%s] %0d %0d %b", s2[0][1], s2[0][0], s2[0][1].len(),
+             s2[0][0].len(), s2[0][0] == "");
+    w = "pq";
+    for (int j = 0; j < 3; j++) s2[1][j] = {w, "yz"};
+    $display("T cat [%s] %0d", s2[1][1], s2[1][1].len());
+    for (int j = 0; j < 3; j++) s2[0][j] = w;
+    $display("T var [%s] %0d", s2[0][2], s2[0][2].len());
+    for (int i = 0; i < 2; i++) for (int j = 0; j < 2; j++) ts[i][j] = "cd";
+    l = {ts[1][1], "-", ts[0][0]};
+    $display("T typedef [%s] [%5s] %s %0d", ts[1][1], ts[1][1], l, l.len());
+    for (int i = 0; i < 2; i++) for (int j = 0; j < 2; j++) r2[i][j] = i * 1.5 + j;
+    $display("T real %0.2f %0.2f", r2[1][1], r2[0][1]);
+    for (int i = 0; i < 2; i++) for (int j = 0; j < 3; j++) n2[i][j] = 8'(i * 3 + j);
+    $display("T int %0d %0d", n2[1][2], n2[0][1]);
+  end
+endmodule
+"#;
+
+const STRINGS_EXPECTED: [&str; 8] = [
+    "T copy [x][][hello world] 1 0 11",
+    "T lit [ab] [   ab] [ab] 2 1 <ab> 4",
+    "T empty [abc][] 3 0 1",
+    "T cat [pqyz] 4",
+    "T var [pq] 2",
+    "T typedef [cd] [   cd] cd-cd 5",
+    "T real 2.50 1.00",
+    "T int 5 1",
+];
+
 /// The modes every expected line holds in.
 const MODES: [&[(&str, &str)]; 5] = [
     &[],
@@ -239,6 +292,25 @@ fn an_increment_in_a_store_keeps_the_loop_interpreted() {
         assert_eq!(
             loops(&text, "reason=Expr_IncrExprIndex"),
             3,
+            "{env:?}:\n{text}"
+        );
+    }
+}
+
+/// The loops storing to arrays of strings and reals stay on the
+/// interpreter and keep each string's own length; the loop over the
+/// integral array compiles. Before, every one compiled, and the string
+/// elements were stored as 1,024-bit vectors: `%s` printed 126 or more
+/// spaces before `ab`, and the `$sformatf` copy was 130 characters long.
+#[test]
+fn loops_storing_strings_keep_the_interpreted_store() {
+    for env in MODES {
+        let text = run(STRINGS, "strings", env);
+        assert_eq!(t_lines(&text), STRINGS_EXPECTED, "{env:?}:\n{text}");
+        assert_eq!(loops(&text, "compiled=true"), 1, "{env:?}:\n{text}");
+        assert_eq!(
+            loops(&text, "reason=blocking_target"),
+            7,
             "{env:?}:\n{text}"
         );
     }

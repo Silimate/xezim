@@ -3177,9 +3177,9 @@ impl<'a> BytecodeCompiler<'a> {
                 }
                 // §18.13.1, §18.13.2: see `urandom_rhs`. Anywhere but the
                 // whole right side of an assignment, and with a seed argument,
-                // an argument with a call, a select or a write, or inside an
-                // inlined body, the call keeps the statement on the
-                // interpreter, as before.
+                // an argument with a call, a select, a write or a
+                // hierarchical name, or inside an inlined body, the call
+                // keeps the statement on the interpreter, as before.
                 "$urandom" | "$urandom_range"
                     if self.urandom_rhs == expr as *const Expression as usize
                         && !self.allow_ast_fallback
@@ -5002,12 +5002,23 @@ impl crate::compiler::elaborate::ParamLookup for InstanceParams<'_> {
 
 impl BytecodeCompiler<'_> {
     /// An argument of `$urandom_range` that the interpreter can evaluate on
-    /// its own each time the call runs: literals and names without selects,
-    /// combined by operators, with no call, assignment or increment.
+    /// its own each time the call runs: literals and names of one part
+    /// without selects, combined by operators, with no call, assignment or
+    /// increment. A hierarchical name (`blk.v`, `top.blk.v`) may reach a
+    /// static variable the loop holds in a register (`load_static_cells`),
+    /// whose cell the interpreter would read before the loop writes it
+    /// back (§6.21, §23.6); the fallback hands the interpreter only the
+    /// names it finds as written.
     fn urandom_arg_plain(e: &Expression) -> bool {
         match &e.kind {
             ExprKind::Number(_) => true,
-            ExprKind::Ident(h) => h.path.iter().all(|s| s.selects.is_empty()),
+            ExprKind::Ident(h) => {
+                h.root.is_none()
+                    && !h.module_scoped
+                    && h.path.len() == 1
+                    && h.path[0].selects.is_empty()
+                    && !h.path[0].scoped
+            }
             ExprKind::Paren(inner) => Self::urandom_arg_plain(inner),
             ExprKind::Unary { op, operand } => {
                 !matches!(

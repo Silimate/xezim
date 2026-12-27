@@ -225,7 +225,8 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   compiled (§18.13.1, §18.13.2): the call runs in the interpreter, from the
   same process's generator, so it draws the same numbers (§18.14.1). A call
   that is an operand, a condition, an index or a case selector, or one with
-  a seed argument, keeps the loop on the interpreter.
+  a seed argument or a hierarchical name as an argument, keeps the loop on
+  the interpreter.
 
 **Coverage**
 

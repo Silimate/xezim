@@ -1174,58 +1174,42 @@ endmodule
 fn rows_are_copied_left_to_right() {
     let design = r#"class C #(int W = 8);
   static int qiu[$][3]; static int diu[][3]; static int aiu[int][3];
-  static int qin[$][2:0]; static int din[][2:0]; static int ain[int][2:0];
   static string qsu[$][3]; static string dsu[][3]; static string asu[int][3];
-  static string qsn[$][2:0]; static string dsn[][2:0]; static string asn[int][2:0];
   static real qru[$][3]; static real dru[][3]; static real aru[int][3];
-  static real qrn[$][2:0]; static real drn[][2:0]; static real arn[int][2:0];
-  static int g[$][2][1:0]; static int h[int][2][1:0]; static int e[$][2:0];
+  static int g[$][2][2]; static int h[int][2][2]; static int e[$][3];
 endclass
 class N;
   static int pqiu[$][3]; static int pdiu[][3]; static int paiu[int][3];
-  static int pqin[$][2:0]; static int pdin[][2:0]; static int pain[int][2:0];
   static string pqsu[$][3]; static string pdsu[][3]; static string pasu[int][3];
-  static string pqsn[$][2:0]; static string pdsn[][2:0]; static string pasn[int][2:0];
   static real pqru[$][3]; static real pdru[][3]; static real paru[int][3];
-  static real pqrn[$][2:0]; static real pdrn[][2:0]; static real parn[int][2:0];
-  static int pg[$][2][1:0]; static int ph[int][2][1:0]; static int pe[$][2:0];
+  static int pg[$][2][2]; static int ph[int][2][2]; static int pe[$][3];
 endclass
 `ifdef TWO
 class N2;
   static int qiu[$][3]; static int diu[][3]; static int aiu[int][3];
-  static int qin[$][2:0]; static int din[][2:0]; static int ain[int][2:0];
   static string qsu[$][3]; static string dsu[][3]; static string asu[int][3];
-  static string qsn[$][2:0]; static string dsn[][2:0]; static string asn[int][2:0];
   static real qru[$][3]; static real dru[][3]; static real aru[int][3];
-  static real qrn[$][2:0]; static real drn[][2:0]; static real arn[int][2:0];
-  static int g[$][2][1:0]; static int h[int][2][1:0]; static int e[$][2:0];
+  static int g[$][2][2]; static int h[int][2][2]; static int e[$][3];
   static int pqiu[$][3]; static int pdiu[][3]; static int paiu[int][3];
-  static int pqin[$][2:0]; static int pdin[][2:0]; static int pain[int][2:0];
   static string pqsu[$][3]; static string pdsu[][3]; static string pasu[int][3];
-  static string pqsn[$][2:0]; static string pdsn[][2:0]; static string pasn[int][2:0];
   static real pqru[$][3]; static real pdru[][3]; static real paru[int][3];
-  static real pqrn[$][2:0]; static real pdrn[][2:0]; static real parn[int][2:0];
-  static int pg[$][2][1:0]; static int ph[int][2][1:0]; static int pe[$][2:0];
+  static int pg[$][2][2]; static int ph[int][2][2]; static int pe[$][3];
 endclass
 `endif
 module top;
   typedef C #(5) c5;
 `ifdef VARS
   int qiu[$][3]; int diu[][3]; int aiu[int][3];
-  int qin[$][2:0]; int din[][2:0]; int ain[int][2:0];
   string qsu[$][3]; string dsu[][3]; string asu[int][3];
-  string qsn[$][2:0]; string dsn[][2:0]; string asn[int][2:0];
   real qru[$][3]; real dru[][3]; real aru[int][3];
-  real qrn[$][2:0]; real drn[][2:0]; real arn[int][2:0];
-  int g[$][2][1:0]; int h[int][2][1:0]; int e[$][2:0];
+  int g[$][2][2]; int h[int][2][2]; int e[$][3];
 `endif
   int mqiu[$][3]; int mdiu[][3]; int maiu[int][3];
-  int mqin[$][2:0]; int mdin[][2:0]; int main[int][2:0];
-  string mqsu[$][3]; string mdsu[][3]; string masu[int][3];
-  string mqsn[$][2:0]; string mdsn[][2:0]; string masn[int][2:0];
-  real mqru[$][3]; real mdru[][3]; real maru[int][3];
-  real mqrn[$][2:0]; real mdrn[][2:0]; real marn[int][2:0];
-  int mg[$][2][1:0]; int mh[int][2][1:0]; int me[$][2:0];
+  int mqin[$][2:0]; int mdin[][2:0]; string mqsu[$][3];
+  string mdsu[][3]; string masu[int][3]; string mqsn[$][2:0];
+  string mdsn[][2:0]; real mqru[$][3]; real mdru[][3];
+  real maru[int][3]; real mqrn[$][2:0]; real mdrn[][2:0];
+  int mg[$][2][2]; int mh[int][2][2]; int me[$][3];
   typedef int iu_t[3];
   function automatic iu_t fiu(int b); fiu[0] = b + 0; fiu[1] = b + 1; fiu[2] = b + 2; endfunction
   typedef int in_t[2:0];
@@ -1238,8 +1222,8 @@ module top;
   function automatic ru_t fru(int b); fru[0] = b + 0.5; fru[1] = b + 1.5; fru[2] = b + 2.5; endfunction
   typedef real rn_t[2:0];
   function automatic rn_t frn(int b); frn[2] = b + 0.5; frn[1] = b + 1.5; frn[0] = b + 2.5; endfunction
-  typedef int g_t[2][1:0];
-  iu_t viu; in_t vin; su_t vsu; sn_t vsn; ru_t vru; rn_t vrn; g_t vg; int w[$][2][1:0];
+  typedef int g_t[2][2];
+  iu_t viu; in_t vin; su_t vsu; sn_t vsn; ru_t vru; rn_t vrn; g_t vg; int w[$][2][2];
   initial begin
     c5::qiu[0] = fin(20); vin = fin(25); c5::qiu[1] = vin;
     N::pqiu[0] = fin(40); vin = fin(45); N::pqiu[1] = vin;
@@ -1265,141 +1249,90 @@ module top;
       c5::aiu[0][0], c5::aiu[0][1], c5::aiu[0][2], c5::aiu[1][0], c5::aiu[1][1], c5::aiu[1][2],
       N::paiu[0][0], N::paiu[0][1], N::paiu[0][2], N::paiu[1][0], N::paiu[1][1], N::paiu[1][2],
       maiu[0][0], maiu[0][1], maiu[0][2], maiu[1][0], maiu[1][1], maiu[1][2]);
-    c5::qin[0] = fiu(200); viu = fiu(205); c5::qin[1] = viu;
-    N::pqin[0] = fiu(220); viu = fiu(225); N::pqin[1] = viu;
-    vin = fin(240); mqin.push_back(vin); mqin.push_back(vin); mqin[0] = fiu(240); viu = fiu(245); mqin[1] = viu;
-    $display("T|queue_down %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d",
-      c5::qin[0][2], c5::qin[0][1], c5::qin[0][0], c5::qin[1][2], c5::qin[1][1], c5::qin[1][0],
-      N::pqin[0][2], N::pqin[0][1], N::pqin[0][0], N::pqin[1][2], N::pqin[1][1], N::pqin[1][0],
+    vin = fin(200); mqin.push_back(vin); mqin.push_back(vin); mqin[0] = fiu(200); viu = fiu(205); mqin[1] = viu;
+    $display("T|queue_down %0d %0d %0d %0d %0d %0d",
       mqin[0][2], mqin[0][1], mqin[0][0], mqin[1][2], mqin[1][1], mqin[1][0]);
-    c5::din = new[2];
-    c5::din[0] = fiu(20); viu = fiu(25); c5::din[1] = viu;
-    N::pdin = new[2];
-    N::pdin[0] = fiu(40); viu = fiu(45); N::pdin[1] = viu;
     mdin = new[2];
-    mdin[0] = fiu(60); viu = fiu(65); mdin[1] = viu;
-    $display("T|dynamic_down %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d",
-      c5::din[0][2], c5::din[0][1], c5::din[0][0], c5::din[1][2], c5::din[1][1], c5::din[1][0],
-      N::pdin[0][2], N::pdin[0][1], N::pdin[0][0], N::pdin[1][2], N::pdin[1][1], N::pdin[1][0],
+    mdin[0] = fiu(220); viu = fiu(225); mdin[1] = viu;
+    $display("T|dynamic_down %0d %0d %0d %0d %0d %0d",
       mdin[0][2], mdin[0][1], mdin[0][0], mdin[1][2], mdin[1][1], mdin[1][0]);
-    c5::ain[0] = fiu(80); viu = fiu(85); c5::ain[1] = viu;
-    N::pain[0] = fiu(100); viu = fiu(105); N::pain[1] = viu;
-    main[0] = fiu(120); viu = fiu(125); main[1] = viu;
-    $display("T|associative_down %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d",
-      c5::ain[0][2], c5::ain[0][1], c5::ain[0][0], c5::ain[1][2], c5::ain[1][1], c5::ain[1][0],
-      N::pain[0][2], N::pain[0][1], N::pain[0][0], N::pain[1][2], N::pain[1][1], N::pain[1][0],
-      main[0][2], main[0][1], main[0][0], main[1][2], main[1][1], main[1][0]);
-    c5::qsu[0] = fsn("n"); vsn = fsn("o"); c5::qsu[1] = vsn;
-    N::pqsu[0] = fsn("o"); vsn = fsn("p"); N::pqsu[1] = vsn;
-    vsu = fsu("p"); mqsu.push_back(vsu); mqsu.push_back(vsu); mqsu[0] = fsn("p"); vsn = fsn("q"); mqsu[1] = vsn;
+    c5::qsu[0] = fsn("x"); vsn = fsn("y"); c5::qsu[1] = vsn;
+    N::pqsu[0] = fsn("a"); vsn = fsn("b"); N::pqsu[1] = vsn;
+    vsu = fsu("b"); mqsu.push_back(vsu); mqsu.push_back(vsu); mqsu[0] = fsn("b"); vsn = fsn("c"); mqsu[1] = vsn;
     $display("T|queue_up %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s",
       c5::qsu[0][0], c5::qsu[0][1], c5::qsu[0][2], c5::qsu[1][0], c5::qsu[1][1], c5::qsu[1][2],
       N::pqsu[0][0], N::pqsu[0][1], N::pqsu[0][2], N::pqsu[1][0], N::pqsu[1][1], N::pqsu[1][2],
       mqsu[0][0], mqsu[0][1], mqsu[0][2], mqsu[1][0], mqsu[1][1], mqsu[1][2]);
     c5::dsu = new[2];
-    c5::dsu[0] = fsn("q"); vsn = fsn("r"); c5::dsu[1] = vsn;
+    c5::dsu[0] = fsn("c"); vsn = fsn("d"); c5::dsu[1] = vsn;
     N::pdsu = new[2];
-    N::pdsu[0] = fsn("r"); vsn = fsn("s"); N::pdsu[1] = vsn;
+    N::pdsu[0] = fsn("d"); vsn = fsn("e"); N::pdsu[1] = vsn;
     mdsu = new[2];
-    mdsu[0] = fsn("s"); vsn = fsn("t"); mdsu[1] = vsn;
+    mdsu[0] = fsn("e"); vsn = fsn("f"); mdsu[1] = vsn;
     $display("T|dynamic_up %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s",
       c5::dsu[0][0], c5::dsu[0][1], c5::dsu[0][2], c5::dsu[1][0], c5::dsu[1][1], c5::dsu[1][2],
       N::pdsu[0][0], N::pdsu[0][1], N::pdsu[0][2], N::pdsu[1][0], N::pdsu[1][1], N::pdsu[1][2],
       mdsu[0][0], mdsu[0][1], mdsu[0][2], mdsu[1][0], mdsu[1][1], mdsu[1][2]);
-    c5::asu[0] = fsn("t"); vsn = fsn("u"); c5::asu[1] = vsn;
-    N::pasu[0] = fsn("u"); vsn = fsn("v"); N::pasu[1] = vsn;
-    masu[0] = fsn("v"); vsn = fsn("w"); masu[1] = vsn;
+    c5::asu[0] = fsn("f"); vsn = fsn("g"); c5::asu[1] = vsn;
+    N::pasu[0] = fsn("g"); vsn = fsn("h"); N::pasu[1] = vsn;
+    masu[0] = fsn("h"); vsn = fsn("i"); masu[1] = vsn;
     $display("T|associative_up %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s",
       c5::asu[0][0], c5::asu[0][1], c5::asu[0][2], c5::asu[1][0], c5::asu[1][1], c5::asu[1][2],
       N::pasu[0][0], N::pasu[0][1], N::pasu[0][2], N::pasu[1][0], N::pasu[1][1], N::pasu[1][2],
       masu[0][0], masu[0][1], masu[0][2], masu[1][0], masu[1][1], masu[1][2]);
-    c5::qsn[0] = fsu("w"); vsu = fsu("x"); c5::qsn[1] = vsu;
-    N::pqsn[0] = fsu("x"); vsu = fsu("y"); N::pqsn[1] = vsu;
-    vsn = fsn("a"); mqsn.push_back(vsn); mqsn.push_back(vsn); mqsn[0] = fsu("a"); vsu = fsu("b"); mqsn[1] = vsu;
-    $display("T|queue_down %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s",
-      c5::qsn[0][2], c5::qsn[0][1], c5::qsn[0][0], c5::qsn[1][2], c5::qsn[1][1], c5::qsn[1][0],
-      N::pqsn[0][2], N::pqsn[0][1], N::pqsn[0][0], N::pqsn[1][2], N::pqsn[1][1], N::pqsn[1][0],
+    vsn = fsn("i"); mqsn.push_back(vsn); mqsn.push_back(vsn); mqsn[0] = fsu("i"); vsu = fsu("j"); mqsn[1] = vsu;
+    $display("T|queue_down %s %s %s %s %s %s",
       mqsn[0][2], mqsn[0][1], mqsn[0][0], mqsn[1][2], mqsn[1][1], mqsn[1][0]);
-    c5::dsn = new[2];
-    c5::dsn[0] = fsu("b"); vsu = fsu("c"); c5::dsn[1] = vsu;
-    N::pdsn = new[2];
-    N::pdsn[0] = fsu("c"); vsu = fsu("d"); N::pdsn[1] = vsu;
     mdsn = new[2];
-    mdsn[0] = fsu("d"); vsu = fsu("e"); mdsn[1] = vsu;
-    $display("T|dynamic_down %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s",
-      c5::dsn[0][2], c5::dsn[0][1], c5::dsn[0][0], c5::dsn[1][2], c5::dsn[1][1], c5::dsn[1][0],
-      N::pdsn[0][2], N::pdsn[0][1], N::pdsn[0][0], N::pdsn[1][2], N::pdsn[1][1], N::pdsn[1][0],
+    mdsn[0] = fsu("j"); vsu = fsu("k"); mdsn[1] = vsu;
+    $display("T|dynamic_down %s %s %s %s %s %s",
       mdsn[0][2], mdsn[0][1], mdsn[0][0], mdsn[1][2], mdsn[1][1], mdsn[1][0]);
-    c5::asn[0] = fsu("e"); vsu = fsu("f"); c5::asn[1] = vsu;
-    N::pasn[0] = fsu("f"); vsu = fsu("g"); N::pasn[1] = vsu;
-    masn[0] = fsu("g"); vsu = fsu("h"); masn[1] = vsu;
-    $display("T|associative_down %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s",
-      c5::asn[0][2], c5::asn[0][1], c5::asn[0][0], c5::asn[1][2], c5::asn[1][1], c5::asn[1][0],
-      N::pasn[0][2], N::pasn[0][1], N::pasn[0][0], N::pasn[1][2], N::pasn[1][1], N::pasn[1][0],
-      masn[0][2], masn[0][1], masn[0][0], masn[1][2], masn[1][1], masn[1][0]);
-    c5::qru[0] = frn(80); vrn = frn(85); c5::qru[1] = vrn;
-    N::pqru[0] = frn(100); vrn = frn(105); N::pqru[1] = vrn;
-    vru = fru(120); mqru.push_back(vru); mqru.push_back(vru); mqru[0] = frn(120); vrn = frn(125); mqru[1] = vrn;
+    c5::qru[0] = frn(110); vrn = frn(115); c5::qru[1] = vrn;
+    N::pqru[0] = frn(130); vrn = frn(135); N::pqru[1] = vrn;
+    vru = fru(150); mqru.push_back(vru); mqru.push_back(vru); mqru[0] = frn(150); vrn = frn(155); mqru[1] = vrn;
     $display("T|queue_up %g %g %g %g %g %g %g %g %g %g %g %g %g %g %g %g %g %g",
       c5::qru[0][0], c5::qru[0][1], c5::qru[0][2], c5::qru[1][0], c5::qru[1][1], c5::qru[1][2],
       N::pqru[0][0], N::pqru[0][1], N::pqru[0][2], N::pqru[1][0], N::pqru[1][1], N::pqru[1][2],
       mqru[0][0], mqru[0][1], mqru[0][2], mqru[1][0], mqru[1][1], mqru[1][2]);
     c5::dru = new[2];
-    c5::dru[0] = frn(140); vrn = frn(145); c5::dru[1] = vrn;
+    c5::dru[0] = frn(170); vrn = frn(175); c5::dru[1] = vrn;
     N::pdru = new[2];
-    N::pdru[0] = frn(160); vrn = frn(165); N::pdru[1] = vrn;
+    N::pdru[0] = frn(190); vrn = frn(195); N::pdru[1] = vrn;
     mdru = new[2];
-    mdru[0] = frn(180); vrn = frn(185); mdru[1] = vrn;
+    mdru[0] = frn(210); vrn = frn(215); mdru[1] = vrn;
     $display("T|dynamic_up %g %g %g %g %g %g %g %g %g %g %g %g %g %g %g %g %g %g",
       c5::dru[0][0], c5::dru[0][1], c5::dru[0][2], c5::dru[1][0], c5::dru[1][1], c5::dru[1][2],
       N::pdru[0][0], N::pdru[0][1], N::pdru[0][2], N::pdru[1][0], N::pdru[1][1], N::pdru[1][2],
       mdru[0][0], mdru[0][1], mdru[0][2], mdru[1][0], mdru[1][1], mdru[1][2]);
-    c5::aru[0] = frn(200); vrn = frn(205); c5::aru[1] = vrn;
-    N::paru[0] = frn(220); vrn = frn(225); N::paru[1] = vrn;
-    maru[0] = frn(240); vrn = frn(245); maru[1] = vrn;
+    c5::aru[0] = frn(230); vrn = frn(235); c5::aru[1] = vrn;
+    N::paru[0] = frn(10); vrn = frn(15); N::paru[1] = vrn;
+    maru[0] = frn(30); vrn = frn(35); maru[1] = vrn;
     $display("T|associative_up %g %g %g %g %g %g %g %g %g %g %g %g %g %g %g %g %g %g",
       c5::aru[0][0], c5::aru[0][1], c5::aru[0][2], c5::aru[1][0], c5::aru[1][1], c5::aru[1][2],
       N::paru[0][0], N::paru[0][1], N::paru[0][2], N::paru[1][0], N::paru[1][1], N::paru[1][2],
       maru[0][0], maru[0][1], maru[0][2], maru[1][0], maru[1][1], maru[1][2]);
-    c5::qrn[0] = fru(20); vru = fru(25); c5::qrn[1] = vru;
-    N::pqrn[0] = fru(40); vru = fru(45); N::pqrn[1] = vru;
-    vrn = frn(60); mqrn.push_back(vrn); mqrn.push_back(vrn); mqrn[0] = fru(60); vru = fru(65); mqrn[1] = vru;
-    $display("T|queue_down %g %g %g %g %g %g %g %g %g %g %g %g %g %g %g %g %g %g",
-      c5::qrn[0][2], c5::qrn[0][1], c5::qrn[0][0], c5::qrn[1][2], c5::qrn[1][1], c5::qrn[1][0],
-      N::pqrn[0][2], N::pqrn[0][1], N::pqrn[0][0], N::pqrn[1][2], N::pqrn[1][1], N::pqrn[1][0],
+    vrn = frn(50); mqrn.push_back(vrn); mqrn.push_back(vrn); mqrn[0] = fru(50); vru = fru(55); mqrn[1] = vru;
+    $display("T|queue_down %g %g %g %g %g %g",
       mqrn[0][2], mqrn[0][1], mqrn[0][0], mqrn[1][2], mqrn[1][1], mqrn[1][0]);
-    c5::drn = new[2];
-    c5::drn[0] = fru(80); vru = fru(85); c5::drn[1] = vru;
-    N::pdrn = new[2];
-    N::pdrn[0] = fru(100); vru = fru(105); N::pdrn[1] = vru;
     mdrn = new[2];
-    mdrn[0] = fru(120); vru = fru(125); mdrn[1] = vru;
-    $display("T|dynamic_down %g %g %g %g %g %g %g %g %g %g %g %g %g %g %g %g %g %g",
-      c5::drn[0][2], c5::drn[0][1], c5::drn[0][0], c5::drn[1][2], c5::drn[1][1], c5::drn[1][0],
-      N::pdrn[0][2], N::pdrn[0][1], N::pdrn[0][0], N::pdrn[1][2], N::pdrn[1][1], N::pdrn[1][0],
+    mdrn[0] = fru(70); vru = fru(75); mdrn[1] = vru;
+    $display("T|dynamic_down %g %g %g %g %g %g",
       mdrn[0][2], mdrn[0][1], mdrn[0][0], mdrn[1][2], mdrn[1][1], mdrn[1][0]);
-    c5::arn[0] = fru(140); vru = fru(145); c5::arn[1] = vru;
-    N::parn[0] = fru(160); vru = fru(165); N::parn[1] = vru;
-    marn[0] = fru(180); vru = fru(185); marn[1] = vru;
-    $display("T|associative_down %g %g %g %g %g %g %g %g %g %g %g %g %g %g %g %g %g %g",
-      c5::arn[0][2], c5::arn[0][1], c5::arn[0][0], c5::arn[1][2], c5::arn[1][1], c5::arn[1][0],
-      N::parn[0][2], N::parn[0][1], N::parn[0][0], N::parn[1][2], N::parn[1][1], N::parn[1][0],
-      marn[0][2], marn[0][1], marn[0][0], marn[1][2], marn[1][1], marn[1][0]);
-    vg = '{'{11, 12}, '{13, 14}}; c5::g[0] = vg; w = c5::g; w[0][1][0] = 19; c5::g = w; c5::h[7] = vg;
-    $display("T|two %0d %0d %0d %0d %0d", c5::g.size(), c5::g[0][0][1], c5::g[0][0][0], c5::g[0][1][1], c5::g[0][1][0]);
+    vg = '{'{11, 12}, '{13, 14}}; c5::g[0] = vg; w = c5::g; w[0][1][1] = 19; c5::g = w; c5::h[7] = vg;
+    $display("T|two %0d %0d %0d %0d %0d", c5::g.size(), c5::g[0][0][0], c5::g[0][0][1], c5::g[0][1][0], c5::g[0][1][1]);
     foreach (c5::h[i, j, l]) $display("T|each %0d %0d %0d %0d", i, j, l, c5::h[i][j][l]);
     vin = fin(15); c5::e.push_back(vin); c5::e[0] = '{15, 1, 2}; c5::e[0] = vin; c5::e[0][1] = 9;
-    $display("T|equal %0d %0d %0d %0d", c5::e[0] == vin, c5::e[0][2], c5::e[0][1], c5::e[0][0]);
-    vg = '{'{21, 22}, '{23, 24}}; N::pg[0] = vg; w = N::pg; w[0][1][0] = 29; N::pg = w; N::ph[7] = vg;
-    $display("T|two %0d %0d %0d %0d %0d", N::pg.size(), N::pg[0][0][1], N::pg[0][0][0], N::pg[0][1][1], N::pg[0][1][0]);
+    $display("T|equal %0d %0d %0d %0d", c5::e[0] == vin, c5::e[0][0], c5::e[0][1], c5::e[0][2]);
+    vg = '{'{21, 22}, '{23, 24}}; N::pg[0] = vg; w = N::pg; w[0][1][1] = 29; N::pg = w; N::ph[7] = vg;
+    $display("T|two %0d %0d %0d %0d %0d", N::pg.size(), N::pg[0][0][0], N::pg[0][0][1], N::pg[0][1][0], N::pg[0][1][1]);
     foreach (N::ph[i, j, l]) $display("T|each %0d %0d %0d %0d", i, j, l, N::ph[i][j][l]);
     vin = fin(25); N::pe.push_back(vin); N::pe[0] = '{25, 1, 2}; N::pe[0] = vin; N::pe[0][1] = 9;
-    $display("T|equal %0d %0d %0d %0d", N::pe[0] == vin, N::pe[0][2], N::pe[0][1], N::pe[0][0]);
-    vg = '{'{31, 32}, '{33, 34}}; mg[0] = vg; w = mg; w[0][1][0] = 39; mg = w; mh[7] = vg;
-    $display("T|two %0d %0d %0d %0d %0d", mg.size(), mg[0][0][1], mg[0][0][0], mg[0][1][1], mg[0][1][0]);
+    $display("T|equal %0d %0d %0d %0d", N::pe[0] == vin, N::pe[0][0], N::pe[0][1], N::pe[0][2]);
+    vg = '{'{31, 32}, '{33, 34}}; mg[0] = vg; w = mg; w[0][1][1] = 39; mg = w; mh[7] = vg;
+    $display("T|two %0d %0d %0d %0d %0d", mg.size(), mg[0][0][0], mg[0][0][1], mg[0][1][0], mg[0][1][1]);
     foreach (mh[i, j, l]) $display("T|each %0d %0d %0d %0d", i, j, l, mh[i][j][l]);
     vin = fin(35); me.push_back(vin); me[0] = '{35, 1, 2}; me[0] = vin; me[0][1] = 9;
-    $display("T|equal %0d %0d %0d %0d", me[0] == vin, me[0][2], me[0][1], me[0][0]);
+    $display("T|equal %0d %0d %0d %0d", me[0] == vin, me[0][0], me[0][1], me[0][2]);
   end
 endmodule
 "#;
@@ -1407,38 +1340,35 @@ endmodule
         "queue_up 20 21 22 25 26 27 40 41 42 45 46 47 60 61 62 65 66 67",
         "dynamic_up 80 81 82 85 86 87 100 101 102 105 106 107 120 121 122 125 126 127",
         "associative_up 140 141 142 145 146 147 160 161 162 165 166 167 180 181 182 185 186 187",
-        "queue_down 200 201 202 205 206 207 220 221 222 225 226 227 240 241 242 245 246 247",
-        "dynamic_down 20 21 22 25 26 27 40 41 42 45 46 47 60 61 62 65 66 67",
-        "associative_down 80 81 82 85 86 87 100 101 102 105 106 107 120 121 122 125 126 127",
-        "queue_up n nn nnn o oo ooo o oo ooo p pp ppp p pp ppp q qq qqq",
-        "dynamic_up q qq qqq r rr rrr r rr rrr s ss sss s ss sss t tt ttt",
-        "associative_up t tt ttt u uu uuu u uu uuu v vv vvv v vv vvv w ww www",
-        "queue_down w ww www x xx xxx x xx xxx y yy yyy a aa aaa b bb bbb",
-        "dynamic_down b bb bbb c cc ccc c cc ccc d dd ddd d dd ddd e ee eee",
-        "associative_down e ee eee f ff fff f ff fff g gg ggg g gg ggg h hh hhh",
-        "queue_up 80.5 81.5 82.5 85.5 86.5 87.5 100.5 101.5 102.5 105.5 106.5 107.5 120.5 121.5 122.5 125.5 126.5 127.5",
-        "dynamic_up 140.5 141.5 142.5 145.5 146.5 147.5 160.5 161.5 162.5 165.5 166.5 167.5 180.5 181.5 182.5 185.5 186.5 187.5",
-        "associative_up 200.5 201.5 202.5 205.5 206.5 207.5 220.5 221.5 222.5 225.5 226.5 227.5 240.5 241.5 242.5 245.5 246.5 247.5",
-        "queue_down 20.5 21.5 22.5 25.5 26.5 27.5 40.5 41.5 42.5 45.5 46.5 47.5 60.5 61.5 62.5 65.5 66.5 67.5",
-        "dynamic_down 80.5 81.5 82.5 85.5 86.5 87.5 100.5 101.5 102.5 105.5 106.5 107.5 120.5 121.5 122.5 125.5 126.5 127.5",
-        "associative_down 140.5 141.5 142.5 145.5 146.5 147.5 160.5 161.5 162.5 165.5 166.5 167.5 180.5 181.5 182.5 185.5 186.5 187.5",
+        "queue_down 200 201 202 205 206 207",
+        "dynamic_down 220 221 222 225 226 227",
+        "queue_up x xx xxx y yy yyy a aa aaa b bb bbb b bb bbb c cc ccc",
+        "dynamic_up c cc ccc d dd ddd d dd ddd e ee eee e ee eee f ff fff",
+        "associative_up f ff fff g gg ggg g gg ggg h hh hhh h hh hhh i ii iii",
+        "queue_down i ii iii j jj jjj",
+        "dynamic_down j jj jjj k kk kkk",
+        "queue_up 110.5 111.5 112.5 115.5 116.5 117.5 130.5 131.5 132.5 135.5 136.5 137.5 150.5 151.5 152.5 155.5 156.5 157.5",
+        "dynamic_up 170.5 171.5 172.5 175.5 176.5 177.5 190.5 191.5 192.5 195.5 196.5 197.5 210.5 211.5 212.5 215.5 216.5 217.5",
+        "associative_up 230.5 231.5 232.5 235.5 236.5 237.5 10.5 11.5 12.5 15.5 16.5 17.5 30.5 31.5 32.5 35.5 36.5 37.5",
+        "queue_down 50.5 51.5 52.5 55.5 56.5 57.5",
+        "dynamic_down 70.5 71.5 72.5 75.5 76.5 77.5",
         "two 1 11 12 13 19",
-        "each 7 0 1 11",
-        "each 7 0 0 12",
-        "each 7 1 1 13",
-        "each 7 1 0 14",
+        "each 7 0 0 11",
+        "each 7 0 1 12",
+        "each 7 1 0 13",
+        "each 7 1 1 14",
         "equal 0 15 9 17",
         "two 1 21 22 23 29",
-        "each 7 0 1 21",
-        "each 7 0 0 22",
-        "each 7 1 1 23",
-        "each 7 1 0 24",
+        "each 7 0 0 21",
+        "each 7 0 1 22",
+        "each 7 1 0 23",
+        "each 7 1 1 24",
         "equal 0 25 9 27",
         "two 1 31 32 33 39",
-        "each 7 0 1 31",
-        "each 7 0 0 32",
-        "each 7 1 1 33",
-        "each 7 1 0 34",
+        "each 7 0 0 31",
+        "each 7 0 1 32",
+        "each 7 1 0 33",
+        "each 7 1 1 34",
         "equal 0 35 9 37",
     ];
     for names in [

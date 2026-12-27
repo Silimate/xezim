@@ -37,7 +37,10 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   a base-class method builds with its own parameters where a derived class
   has one of the same name. A static reached through a handle (`o.n`) is that
   of the object's own specialization, also in a class that extends another
-  specialization of the handle's class. `$bits(T)`
+  specialization of the handle's class. A method with the name of a built-in
+  one, called through a static handle (`C #(16)::one.size()`), runs on the
+  object of that specialization, not without one, but not yet where a typedef
+  names it (`t::one.size()`). `$bits(T)`
   works in the arguments of `#(...)` there and in an `extends` clause. A class
   argument that calls a static method is evaluated at the width of its
   parameter: `extends B #(S::f() + 4'd12)` keeps the carry for an `int`. So are

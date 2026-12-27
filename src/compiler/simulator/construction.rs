@@ -3672,11 +3672,21 @@ impl Simulator {
                     }
                     _ => None,
                 };
-                if head.is_some() && head.as_deref() == self.writing_class() {
+                let spec = match &of.kind {
+                    ExprKind::Specialization(_) => {
+                        let written = Self::extract_call_spec(of);
+                        self.resolve_call_spec_params(written, &self.lexical_spec())
+                    }
+                    // The call `C #(8)::one.m()` has put `C #(8)` in force.
+                    _ => {
+                        let active = self.current_spec.as_ref();
+                        active.filter(|(c, _)| Some(c) == head.as_ref()).cloned()
+                    }
+                };
+                if spec.is_none() && head.is_some() && head.as_deref() == self.writing_class() {
                     (this, head?, None)
                 } else if let Some(head) = head {
-                    let spec = self.resolve_typedef_spec(&head);
-                    let spec = spec.or_else(|| self.extract_spec_from_string(&head));
+                    let spec = spec.or_else(|| self.resolve_typedef_spec(&head));
                     of_class(head, spec)
                 } else if let Some(owner) = self.receiver_object(member, of) {
                     let own = self.heap[owner].as_ref()?.class_name.to_string();
@@ -6552,6 +6562,22 @@ impl Simulator {
             self.current_spec = prev;
         }
         Some(v)
+    }
+
+    /// §8.9, §8.25: the object of the static handle `C::prop`, where `path` is
+    /// that, in the specialization of `C` that is in force. None if it is null.
+    pub(super) fn static_handle_object(&self, path: &[HierPathSegment]) -> Option<usize> {
+        let [class, prop] = path else {
+            return None;
+        };
+        let (class, name) = (&class.name.name, &prop.name.name);
+        // The key first: few names are those of static properties.
+        let key = self.static_prop_key(class, name)?;
+        if !prop.selects.is_empty() || !self.class_scope_head(class, name, prop.scoped) {
+            return None;
+        }
+        let object = self.class_statics.get(&key)?.to_u64()? as usize;
+        self.heap.get(object)?.is_some().then_some(object)
     }
 
     /// The declared class of a receiver expression whose value is null: a

@@ -2169,17 +2169,30 @@ impl Simulator {
                 })
             {
                 let recv = self.method_receiver_expr(hier, len - 1);
+                let method = &path[len - 1].name.name;
+                // §8.25: `recv` is without the arguments of `C #(8)::one`, so
+                // that its value can be another specialization's.
+                if let Some(object) = self.static_handle_object(&path[..len - 1])
+                    && let Some(decl) = self.null_receiver_class(&recv)
+                {
+                    let class = decl.split('#').next().unwrap_or(&decl).trim();
+                    if self.class_has_method(class, method) {
+                        // §8.20: a method that is not virtual is that of the
+                        // class of the handle.
+                        return match self.nonvirtual_target_class(class, method) {
+                            Some(c) => {
+                                self.exec_method_in_class_hierarchy(object, &c, method, args)
+                            }
+                            None => self.exec_method_call(object, method, args),
+                        };
+                    }
+                }
                 // Null for certain: the receiver's value itself (a chain
                 // through a static property has no handle to walk).
                 if self.eval_handle_expr(&recv).unwrap_or(0) == 0
                     && self.eval_expr(&recv).to_u64() == Some(0)
                     && let Some(decl) = self.null_receiver_class(&recv)
-                    && let Some(v) = self.call_on_null_receiver_of(
-                        Some(&recv),
-                        &decl,
-                        &path[len - 1].name.name,
-                        args,
-                    )
+                    && let Some(v) = self.call_on_null_receiver_of(Some(&recv), &decl, method, args)
                 {
                     return v;
                 }

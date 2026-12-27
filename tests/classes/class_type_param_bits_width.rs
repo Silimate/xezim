@@ -3971,8 +3971,7 @@ fn class_type_param_bits_type_base_calls() {
 
 /// §8.13, §8.25: with `class E #(int W) extends C #(9)` as the type argument, where C and E both
 /// declare J, methods of G and E read E's J, for the three kinds of caller. The values agree with
-/// Verilator 5.046. Not checked with the methods compiled at their first call: those of G then
-/// read the J of E's default specialization.
+/// Verilator 5.046.
 #[test]
 fn class_type_param_bits_type_base_two_levels() {
     let expected = [
@@ -3983,4 +3982,40 @@ fn class_type_param_bits_type_base_two_levels() {
     let src = include_str!("class_type_param_bits_type_base_two_levels.sv");
     assert_eq!(t_lines(src), expected);
     assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}
+
+/// §6.20.4, §8.25: a constant that a class and its base both declare has the value of `C #(16)`
+/// where a method of a class that extends `C #(16)`, by name, two levels up or as its type
+/// parameter, reads it first, and in the methods of C that read it later. The values agree with
+/// Verilator 5.046.
+#[test]
+fn class_type_param_bits_constant_cells() {
+    let expected = [
+        "T|type 23600 23600 23600 c_s 16 5",
+        "T|default with a constant 24200 24200 24200",
+        "T|plain 24800 24800 24800 o_s 18 5",
+        "T|two below 25400 25400 25400 m_s 19 5",
+        "T|defaults 18200 18200 18200 c_s 7 5",
+        "T|argument 27800 27800 27800 r_s 23 5",
+        "T|again 118 121 124 127 91 139",
+    ];
+    let src = include_str!("class_type_param_bits_constant_cells.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+}
+
+/// §6.20.4, §8.25, §23.9: the same for classes of a module with two instances, which has cells of
+/// its own in each. The values agree with Verilator 5.046.
+#[test]
+fn class_type_param_bits_constant_cells_instances() {
+    let expected = [
+        "T|instance 1: 480 480",
+        "T|instance 2: 480 480",
+    ];
+    let src = include_str!("class_type_param_bits_constant_cells_instances.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
 }

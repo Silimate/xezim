@@ -397,6 +397,24 @@ impl super::elaborate::TypeEnv for Simulator {
                     .first()
                     .and_then(|a| super::elaborate::expression_signedness(a, self))
             }
+            // §16.9.3, §20.9: the value-change functions, `$onehot`,
+            // `$onehot0` and `$isunknown` return a 1-bit unsigned value, and
+            // `$countones` an `int`.
+            ExprKind::SystemCall(call)
+                if matches!(
+                    call.name.as_str(),
+                    "$rose"
+                        | "$fell"
+                        | "$stable"
+                        | "$changed"
+                        | "$onehot"
+                        | "$onehot0"
+                        | "$isunknown"
+                ) =>
+            {
+                Some(false)
+            }
+            ExprKind::SystemCall(call) if call.name == "$countones" => Some(true),
             ExprKind::Call(bx_call) => { let func = &bx_call.func; self.call_return_type(func).map(|dt| {
                 super::elaborate::is_type_signed_resolved(&dt, &self.module.typedef_types)
             }) },

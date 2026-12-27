@@ -10,6 +10,13 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* `$rose`, `$fell`, `$stable`, `$changed`, `$onehot`, `$onehot0` and
+  `$isunknown` are unsigned and `$countones` is signed where they set the
+  sign of the expression around them (§11.8.1, §16.9.3, §20.9). In
+  `$past(c ? $rose(q) : (s2 ? s0 : s3))` with `s0` and `s3` signed, `s3` is
+  now extended with zeros, and in `c ? $countones(v) : s3` by its sign. Both
+  were extended the other way in an assertion's boolean, and a compiled
+  boolean's audit then turned the right program off.
 * A signed signal, local variable or `$past`/`$sampled` value in an
   assertion's boolean is extended by its sign when its operand is wider, as
   in `(-a) > u` with `a` signed and narrower than `u` (§11.8.1, §16.5.1).

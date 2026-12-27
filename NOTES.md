@@ -32,6 +32,14 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   It was extended as unsigned. With compiled booleans the counts also
   depended on whether the first four evaluations agreed with that reading
   and on `XEZIM_PURE_VERIFY`.
+* A negative signed index narrower than 32 bits selects nothing (§7.4.6,
+  §11.5.1). With `k = -1` of `logic signed [1:0] k`, compiled code read
+  `mem[3]` for `mem[k]` of `logic [7:0] mem [0:3]` (also `m2[1][k]` and
+  `mem[k][3:0]`), and stores to `mem[k]`, `m2[1][k]`, `v[k]`, `v[k +: 2]` and
+  a dynamic array's `d[k]` wrote a real element or bit. The interpreter's
+  stores did the same. Such an index is widened only where its negative
+  values would reach an element, so an `int` index costs no extra
+  instruction.
 * An array element can be written with an index that is itself a part-select
   (`mem[addr[5:0]] = data`, `h.a[k[0 +: 4]] = v`) while a class object or a
   static class variable exists. The run ended with a stack overflow (§7.4.5,

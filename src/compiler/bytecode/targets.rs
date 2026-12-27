@@ -51,7 +51,7 @@ impl<'a> BytecodeCompiler<'a> {
             lo_reg,
             Box::new(Value::from_u64(off as u64, 32)),
         ));
-        let (array, idx_reg) = self.array_operand_index(name, idx_reg)?;
+        let (array, idx_reg) = self.array_operand_index(name, Some(index), idx_reg)?;
         Some((array, idx_reg, hi_reg, lo_reg, resized))
     }
 
@@ -1180,7 +1180,8 @@ impl<'a> BytecodeCompiler<'a> {
                     }
                     if let Some(name) = self.lookup_array_name(hier) {
                         if let Some(idx_reg) = self.compile_expr(index, 0) {
-                            let Some((array, idx_reg)) = self.array_operand_index(name, idx_reg)
+                            let Some((array, idx_reg)) =
+                                self.array_operand_index(name, Some(index), idx_reg)
                             else {
                                 return false;
                             };
@@ -1219,7 +1220,7 @@ impl<'a> BytecodeCompiler<'a> {
                         }
                         if let Some(idx_reg) = self.compile_expr(index, 0) {
                             // §7.4.1: rebase for non-zero-based vectors.
-                            let idx_reg = self.emit_rebased_index(hier, idx_reg);
+                            let idx_reg = self.rebased_bit_index(hier, id, index, idx_reg);
                             self.emit(Insn::NbaAssignBitDyn(as_sig_id(id), idx_reg, val_reg));
                             return true;
                         }
@@ -1339,7 +1340,7 @@ impl<'a> BytecodeCompiler<'a> {
                                     return false;
                                 };
                                 // §7.4.1: rebase for non-zero-based vectors.
-                                let idx = self.emit_rebased_index(hier, idx);
+                                let idx = self.rebased_part_base(hier, left, idx);
                                 let (hi_reg, lo_reg) = if width == 1 {
                                     (idx, idx)
                                 } else {
@@ -1518,7 +1519,7 @@ impl<'a> BytecodeCompiler<'a> {
                                 };
                                 if let Some((hi_reg, lo_reg)) = regs {
                                     let Some((array, idx_reg)) =
-                                        self.array_operand_index(name, idx_reg)
+                                        self.array_operand_index(name, Some(index), idx_reg)
                                     else {
                                         return false;
                                     };
@@ -1726,7 +1727,9 @@ impl<'a> BytecodeCompiler<'a> {
                     b_reg,
                     Box::new(Value::from_u64(b as u64, 32)),
                 ));
-                let Some((array, idx_reg)) = self.array_operand_index(name, idx_reg) else {
+                let Some((array, idx_reg)) =
+                    self.array_operand_index(name, Some(elem_idx), idx_reg)
+                else {
                     return Some(false);
                 };
                 self.emit(Insn::BlockingAssignArrayRange(
@@ -1803,7 +1806,7 @@ impl<'a> BytecodeCompiler<'a> {
         }
         let skip = self.insns.len();
         self.emit(Insn::BranchIfFalse(known, 0));
-        let Some((array, idx_reg)) = self.array_operand_index(name, idx_reg) else {
+        let Some((array, idx_reg)) = self.array_operand_index(name, Some(elem_idx), idx_reg) else {
             return Some(false);
         };
         self.emit(Insn::BlockingAssignArrayRange(
@@ -2989,7 +2992,8 @@ impl<'a> BytecodeCompiler<'a> {
                     }
                     if let Some(name) = self.lookup_array_name(hier) {
                         if let Some(idx_reg) = self.compile_expr(index, 0) {
-                            let Some((array, idx_reg)) = self.array_operand_index(name, idx_reg)
+                            let Some((array, idx_reg)) =
+                                self.array_operand_index(name, Some(index), idx_reg)
                             else {
                                 return false;
                             };
@@ -3043,19 +3047,7 @@ impl<'a> BytecodeCompiler<'a> {
                             // §7.4.1: rebase a declared bit index to a
                             // physical offset on a non-zero-based vector
                             // (`logic [3:1] w; w[3] = …` writes offset 2).
-                            let base_lo = self.declared_low_bound(hier);
-                            let idx_reg = if base_lo != 0 {
-                                let base_reg = self.alloc_reg();
-                                self.emit(Insn::LoadConst(
-                                    base_reg,
-                                    Box::new(Value::from_u64(base_lo as u64, 32)),
-                                ));
-                                let adj = self.alloc_reg();
-                                self.emit(Insn::Sub(adj, idx_reg, base_reg));
-                                adj
-                            } else {
-                                idx_reg
-                            };
+                            let idx_reg = self.rebased_bit_index(hier, id, index, idx_reg);
                             self.emit(Insn::BlockingAssignBitDyn(as_sig_id(id), idx_reg, val_reg));
                             return true;
                         }
@@ -3195,7 +3187,7 @@ impl<'a> BytecodeCompiler<'a> {
                                     return false;
                                 };
                                 // §7.4.1: rebase for non-zero-based vectors.
-                                let idx = self.emit_rebased_index(hier, idx);
+                                let idx = self.rebased_part_base(hier, left, idx);
                                 let (hi_reg, lo_reg) = if width == 1 {
                                     (idx, idx)
                                 } else {
@@ -3426,7 +3418,7 @@ impl<'a> BytecodeCompiler<'a> {
                                 };
                                 if let Some((hi_reg, lo_reg)) = regs {
                                     let Some((array, idx_reg)) =
-                                        self.array_operand_index(name, idx_reg)
+                                        self.array_operand_index(name, Some(index), idx_reg)
                                     else {
                                         return false;
                                     };

@@ -18,6 +18,13 @@
 //! builds the programs again. A program the audit sends back to the
 //! interpreter would show as `[PURE-DIVERGE]` and in `audit_off` of
 //! `[PROF] pure_exprs` (`XEZIM_PROFILE_TIMING=1`); both must stay empty.
+//! The booleans that read the functions are compiled too, each function's
+//! value read off its watch's history and handed to the program, and so is
+//! an operand that is itself a sampled-value function (`$stable($past(x))`,
+//! `$past($past(x, 2), 3)`, `$changed($past(x, 1, en))`), from the first
+//! ticks on: the same
+//! design's booleans are counted under `sva_leaf`, and only a real and a
+//! string, which the compiler refuses anywhere, stay with the interpreter.
 //! Operands the compiler leaves to the interpreter (a call with a side
 //! effect, a class member, a queue method, a real, a string, and every
 //! function whose clock no concurrent assertion gives: one with a clocking
@@ -41,7 +48,7 @@ const MODES: [&[(&str, &str)]; 5] = [
 
 /// The counts of `SAMPLED`, the same in every mode and before the operands
 /// were compiled.
-const EXPECTED: [&str; 17] = [
+const EXPECTED: [&str; 20] = [
     "T 0 pass 10 fail 9",
     "T 1 pass 7 fail 12",
     "T 10 pass 19 fail 0",
@@ -57,13 +64,16 @@ const EXPECTED: [&str; 17] = [
     "T 8 pass 19 fail 0",
     "T 9 pass 19 fail 0",
     "T chk pass 4 fail 2",
+    "T nest 0 pass 10 fail 9",
+    "T nest 1 pass 10 fail 9",
+    "T nest 2 pass 12 fail 7",
     "T proc 5 action 7 calls 21",
     "T sub pass 19 14 fail 0 0",
 ];
 
 /// Operands and gates of `SAMPLED` compiled, and those left to the
 /// interpreter by reason with their evaluations.
-const COMPILED: u64 = 22;
+const COMPILED: u64 = 30;
 const REFUSED: [(&str, u64, u64); 5] = [
     ("no_site", 4, 61),
     ("not_a_variable", 1, 19),
@@ -71,6 +81,12 @@ const REFUSED: [(&str, u64, u64); 5] = [
     ("shape", 2, 38),
     ("string", 1, 19),
 ];
+
+/// Booleans of `SAMPLED` compiled, and those left to the interpreter by
+/// reason with their evaluations: every boolean with a sampled-value
+/// function compiles but those with a real or a string literal.
+const LEAF_COMPILED: u64 = 20;
+const LEAF_REFUSED: [(&str, u64, u64); 2] = [("real", 1, 19), ("string", 1, 19)];
 
 /// A fresh directory holding `design.sv`.
 fn design_dir(tag: &str, design: &str) -> PathBuf {
@@ -134,9 +150,17 @@ fn counter(text: &str, key: &str) -> u64 {
 /// The operands left to the interpreter and their evaluations, by reason,
 /// from the `[PROF] pure_refused sampled_operand <why>=<n> evals=<n>` lines.
 fn refused(text: &str) -> Vec<(String, u64, u64)> {
+    refused_of(text, "sampled_operand")
+}
+
+/// The expressions of `kind` left to the interpreter and their evaluations,
+/// by reason, from the `[PROF] pure_refused <kind> <why>=<n> evals=<n>`
+/// lines.
+fn refused_of(text: &str, kind: &str) -> Vec<(String, u64, u64)> {
+    let head = format!("[PROF] pure_refused {kind} ");
     let mut out: Vec<(String, u64, u64)> = text
         .lines()
-        .filter_map(|l| l.strip_prefix("[PROF] pure_refused sampled_operand "))
+        .filter_map(|l| l.strip_prefix(head.as_str()))
         .filter_map(|r| {
             let (head, evals) = r.split_once(" evals=")?;
             let (why, n) = head.split_once('=')?;
@@ -173,6 +197,10 @@ fn compiled_operands_give_the_interpreters_counts() {
         .iter()
         .map(|&(w, n, e)| (w.to_string(), n, e))
         .collect();
+    let want_leaf: Vec<(String, u64, u64)> = LEAF_REFUSED
+        .iter()
+        .map(|&(w, n, e)| (w.to_string(), n, e))
+        .collect();
     for env in MODES {
         for verify in [false, true] {
             let mut env = env.to_vec();
@@ -186,6 +214,12 @@ fn compiled_operands_give_the_interpreters_counts() {
             assert_eq!(refused(&text), want, "{env:?}:\n{text}");
             assert_evals_add_up(&text, &format!("{env:?}"));
             assert!(counter(&text, "evals_compiled=") > 0, "{env:?}:\n{text}");
+            assert_eq!(
+                counter_of(&text, "sva_leaf", "compiled="),
+                LEAF_COMPILED,
+                "{env:?}:\n{text}"
+            );
+            assert_eq!(refused_of(&text, "sva_leaf"), want_leaf, "{env:?}:\n{text}");
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -200,6 +234,7 @@ fn without_compiling_the_operands_the_counts_are_the_same() {
     assert_eq!(t_lines(&text), EXPECTED, "{text}");
     assert_eq!(counter(&text, "compiled="), 0, "{text}");
     assert_eq!(counter(&text, "evals_compiled="), 0, "{text}");
+    assert_eq!(counter_of(&text, "sva_leaf", "compiled="), 0, "{text}");
 }
 
 /// `lines` without `a0`'s.
@@ -261,7 +296,9 @@ fn bulk(n: usize) -> String {
 /// Each operand and gate is compiled once, at its first tick, and every
 /// later tick runs its program: 64 assertions are 256 programs (three
 /// operands and a gate each), and the interpreter evaluates none of them.
-/// Before, the interpreter evaluated every one at every tick.
+/// Each assertion's boolean, which reads the three functions, is one more
+/// program, and the interpreter evaluates none of those either. Before,
+/// the interpreter evaluated every operand and boolean at every tick.
 #[test]
 fn each_operand_is_compiled_once() {
     let dir = design_dir("bulk", &bulk(64));
@@ -275,4 +312,16 @@ fn each_operand_is_compiled_once() {
     let evals = counter(&text, "evals_compiled=");
     assert_eq!(evals, counter(&off, "evals_interpreted="), "{text}\n{off}");
     assert!(evals >= 64 * 3 * 20, "{evals} evaluations:\n{text}");
+    assert_eq!(counter_of(&text, "sva_leaf", "compiled="), 64, "{text}");
+    assert_eq!(
+        counter_of(&text, "sva_leaf", "evals_interpreted="),
+        0,
+        "{text}"
+    );
+    let leaf_evals = counter_of(&text, "sva_leaf", "evals_compiled=");
+    assert_eq!(
+        leaf_evals,
+        counter_of(&off, "sva_leaf", "evals_interpreted="),
+        "{text}\n{off}"
+    );
 }

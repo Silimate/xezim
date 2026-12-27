@@ -39,6 +39,7 @@ module top;
   logic [3:0] u = 4'h1;
   logic [3:0] mem [0:3];
   int j = 0, rc = 0, ac = 0, k = 0;
+  int np [3], nf [3];
   int dq [$];
   real r = 1.5;
   string s = "ab";
@@ -82,6 +83,11 @@ module top;
   a8: assert property (@(posedge clk) $past(dq.size()) < 9) pc[8]++; else fc[8]++;
   a9: assert property (@(posedge clk) $past(r) < 9.0) pc[9]++; else fc[9]++;
   a10: assert property (@(posedge clk) $past(s) != "zz") pc[10]++; else fc[10]++;
+  // Sampled-value functions of sampled-value functions: the outer operand
+  // reads the inner function's history, from the first ticks on.
+  a12: assert property (@(posedge clk) $stable($past(v)) || $rose(a)) np[0]++; else nf[0]++;
+  a13: assert property (@(posedge clk) $past($past(w, 2), 3) != 4'h9 || a) np[1]++; else nf[1]++;
+  a14: assert property (@(posedge clk) $changed($past(u, 1, en)) || b) np[2]++; else nf[2]++;
   // In an action block.
   a11: assert property (@(posedge clk) a || b) pc[11]++; else if ($rose(b) || $past(w) == 4'h9) ac++;
 
@@ -111,6 +117,7 @@ module top;
     #48 foreach (pc[i]) $display("T %0d pass %0d fail %0d", i, pc[i], fc[i]);
     $display("T sub pass %0d %0d fail %0d %0d", u1.sp, u2.sp, u1.sf, u2.sf);
     $display("T proc %0d action %0d calls %0d", rc, ac, k);
+    foreach (np[i]) $display("T nest %0d pass %0d fail %0d", i, np[i], nf[i]);
     $finish;
   end
 endmodule

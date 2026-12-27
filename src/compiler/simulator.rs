@@ -1728,14 +1728,17 @@ pub struct Simulator {
     sva_preponed_sites: usize,
     /// Every signal-table cell of `sva_preponed` is watched (`WATCH_SVA`)
     /// and holds its value unless a write has queued it since, so a slot
-    /// takes again only the queued cells and `sva_preponed_arena` (§16.5.1).
+    /// takes again only the queued cells and `sva_preponed_retake` (§16.5.1).
     /// Derived, not saved: the watch flags are not either.
     #[serde(skip)]
     sva_preponed_watched: bool,
-    /// The memory-arena cells of `sva_preponed`, which no write note
-    /// reaches: taken again at every slot while the others are watched.
+    /// The cells of `sva_preponed` that no write note reaches: those of the
+    /// memory arena, and the signal-table cells a variable select first
+    /// named once the others were watched whose writes could not be made
+    /// observable then. Taken again at every slot while the others are
+    /// watched.
     #[serde(skip)]
-    sva_preponed_arena: Vec<usize>,
+    sva_preponed_retake: Vec<usize>,
     /// Preponed refresh work (`[PROF] sva_preponed cells=… full=… taken=…`):
     /// slots that compared every cell, and the cells a watched slot took.
     #[serde(skip)]

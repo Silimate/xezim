@@ -217,8 +217,12 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   time slot. Now each one is watched by the parked-waiter index, and a write
   from any path queues it for the next slot: 28 sampled cells over 200 time
   slots were compared at every slot and are now compared at 2, with 121
-  cells taken again at the others. A cell of the packed memory arena, which
-  no write note reaches, is taken at every slot; time 0, the slot after a
+  cells taken again at the others. A cell that a variable select names
+  later is watched from then on, as its sample is still read after the
+  index moves on (by `$sampled`, and by a site registered later). A cell
+  of the packed memory arena, which no write note reaches, is taken at
+  every slot, and so is a signal whose writes cannot be made observable
+  when a select first names it; time 0, the slot after a
   site is registered, the first slot after a checkpoint restore and a run
   without the waiter index (`XEZIM_WAITER_INDEX=0`) compare every cell, as
   before. `XEZIM_PROFILE_TIMING=1` prints the counts: `[PROF] sva_preponed

@@ -5676,7 +5676,7 @@ impl Simulator {
             sva_preponed_slot: None,
             sva_preponed_sites: 0,
             sva_preponed_watched: false,
-            sva_preponed_arena: Vec::new(),
+            sva_preponed_retake: Vec::new(),
             sva_preponed_counts: [0; 2],
             sva_edge_counts: [0; 3],
             sva_scan: SvaScan::default(),

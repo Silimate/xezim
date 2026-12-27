@@ -4484,10 +4484,15 @@ impl Simulator {
             if resync || sels {
                 for j in 0..self.sva_sites[i].sampled_ids.len() {
                     let id = self.sva_sites[i].sampled_ids[j];
-                    if let Some(cur) = self.signal_table.get(id) {
-                        self.sva_preponed.insert(id, cur.clone());
+                    let old = if let Some(cur) = self.signal_table.get(id) {
+                        self.sva_preponed.insert(id, cur.clone())
                     } else if is_packed_id(id) {
-                        self.sva_preponed.insert(id, self.packed.read(id));
+                        self.sva_preponed.insert(id, self.packed.read(id))
+                    } else {
+                        continue;
+                    };
+                    if old.is_none() && self.sva_preponed_watched {
+                        self.sva_watch_new_cell(id);
                     }
                 }
             }
@@ -4509,8 +4514,9 @@ impl Simulator {
     /// the last slot, which the write notes queued (`EventWaiters::note_write`,
     /// reached from every write path through `write_sig!`,
     /// `after_signal_write` and the gate-lane and fused commits of a signal
-    /// made observable), and of the memory-arena cells. Every other cell
-    /// still holds the value it was sampled with.
+    /// made observable), and of the cells no write note reaches
+    /// (`sva_preponed_retake`). Every other cell still holds the value it
+    /// was sampled with.
     fn sva_take_written_cells(&mut self) {
         let mut written = std::mem::take(&mut self.event_waiters.sva_dirty);
         self.sva_preponed_counts[1] += written.len() as u64;
@@ -4528,10 +4534,16 @@ impl Simulator {
         }
         written.clear();
         self.event_waiters.sva_dirty = written;
-        self.sva_preponed_counts[1] += self.sva_preponed_arena.len() as u64;
-        for &id in &self.sva_preponed_arena {
+        self.sva_preponed_counts[1] += self.sva_preponed_retake.len() as u64;
+        for &id in &self.sva_preponed_retake {
             if let Some(v) = self.sva_preponed.get_mut(&id) {
-                *v = self.packed.read(id);
+                if let Some(cur) = self.signal_table.get(id) {
+                    if cur != v {
+                        v.clone_from(cur);
+                    }
+                } else {
+                    *v = self.packed.read(id);
+                }
             }
         }
     }
@@ -4548,7 +4560,7 @@ impl Simulator {
             self.event_waiters.watch.resize(nsig, 0);
         }
         self.event_waiters.sva_dirty.clear();
-        self.sva_preponed_arena.clear();
+        self.sva_preponed_retake.clear();
         let ids: Vec<usize> = self.sva_preponed.keys().copied().collect();
         for id in ids {
             if id < nsig {
@@ -4558,11 +4570,36 @@ impl Simulator {
                     self.hook_waiter_signal(id);
                 }
             } else if is_packed_id(id) {
-                self.sva_preponed_arena.push(id);
+                self.sva_preponed_retake.push(id);
             }
         }
         self.event_waiters.sva_on = true;
         self.sva_preponed_watched = true;
+    }
+
+    /// §16.5.1: a cell that a variable select names for the first time
+    /// once the samples are watched, whose entry holds its value now. Its
+    /// entry stays after the index moves on, and `$sampled` and a site
+    /// registered later read it, so it must not go stale: the cell is
+    /// watched like the others when its writes are observable or may be
+    /// made so now (`may_hook_waiter_signal` bounds the rebuilds that a
+    /// select moving to a new cell at every slot would cost), and otherwise
+    /// taken again at every slot.
+    #[inline(never)]
+    fn sva_watch_new_cell(&mut self, id: usize) {
+        let nsig = self.signal_table.len();
+        if id < nsig && (self.waiter_signal_hooked(id) || self.may_hook_waiter_signal()) {
+            if !self.waiter_signal_hooked(id) {
+                self.hook_waiter_signal(id);
+            }
+            if self.event_waiters.watch.len() < nsig {
+                self.event_waiters.watch.resize(nsig, 0);
+            }
+            let f = &mut self.event_waiters.watch[id];
+            *f = (*f & !event_waiters::QUEUED_SVA) | event_waiters::WATCH_SVA;
+        } else {
+            self.sva_preponed_retake.push(id);
+        }
     }
 
     /// The value of cell `id`, in the signal table or the packed arena.

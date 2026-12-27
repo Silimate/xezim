@@ -167,11 +167,13 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   extends A #(23)`), but not with `XEZIM_METHOD_TIER=0`, and a method of a base
   reads its own `W` or one that it inherits as that `W`. A method of `G` called
   on a `G #(G #(P))` through a handle of type `G #(P)` runs with the base of
-  the object's class, and `G #(C #(7))::J`, for a `J` that the base declares,
-  is that of the default type. `C::p` names the static of the class `C` also
-  where a variable `C` is visible (§6.19, §6.20.3, §6.20.4, §6.24.1, §20.6.2,
-  §20.7, §23.9, §8.7, §8.9, §8.10, §8.13, §8.20, §8.23, §8.25, §11.2.1,
-  §11.6.1, §11.8.2, §13.4.1, §13.4.3, §13.5, §18.5, §26.3, §27.4, §35.5.6).
+  the object's class. `G #(C #(7))::J`, for a `J` that the base declares, and a
+  static method of the base (`g.sf()`) that a module calls, or a method of
+  another class once that is compiled, are still those of the default type.
+  `C::p` names the static of the class `C` also where a variable `C` is visible
+  (§6.19, §6.20.3, §6.20.4, §6.24.1, §20.6.2, §20.7, §23.9, §8.7, §8.9, §8.10,
+  §8.13, §8.20, §8.23, §8.25, §11.2.1, §11.6.1, §11.8.2, §13.4.1, §13.4.3,
+  §13.5, §18.5, §26.3, §27.4, §35.5.6).
   (Silimate/xezim#619)
 * An array element can be written with an index that is itself a part-select
   (`mem[addr[5:0]] = data`, `h.a[k[0 +: 4]] = v`) while a class object or a

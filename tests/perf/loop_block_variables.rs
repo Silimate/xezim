@@ -15,6 +15,10 @@
 //! loops compiled. Verilator 5.046 gives the same lines for the first two
 //! designs and for the last, and for the kinds except a value with x bits;
 //! it does not take the calls of the refused shapes, checked by hand.
+//!
+//! Compiling a loop looks up only the names the loop uses: the work counter
+//! `process_loop_cell_lookups` grows with the number of loops, not with the
+//! loops times the block variables of every instance.
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -304,4 +308,59 @@ fn only_a_static_cell_is_held() {
         assert_eq!(loops(&text, "compiled=true"), 2, "{env:?}:\n{text}");
         assert_eq!(loops(&text, "reason=ident_lookup"), 1, "{env:?}:\n{text}");
     }
+}
+
+/// `n` instances, each with a process loop over its named block's static
+/// variables.
+fn instances(n: usize) -> String {
+    format!(
+        r#"
+module sub;
+  int o;
+  initial begin : b
+    int a, c, s;
+    a = 1; c = 2; s = 0;
+    for (int k = 0; k < 3; k++) s = s + a + c + k;
+    o = s;
+  end
+endmodule
+module top;
+  for (genvar g = 0; g < {n}; g++) begin : gg
+    sub u ();
+  end
+  initial #1 $display("SCALE %0d %0d", gg[0].u.o, gg[{last}].u.o);
+endmodule
+"#,
+        last = n - 1
+    )
+}
+
+/// The `SCALE` line of `n` instances and the names their loops asked about.
+fn scale(n: usize) -> (String, u64) {
+    let sim = xezim::simulate(&instances(n), 10).expect("simulate the instance design");
+    let line = sim
+        .output
+        .iter()
+        .map(|o| o.message.clone())
+        .find(|m| m.starts_with("SCALE"))
+        .unwrap_or_else(|| panic!("no SCALE line in {:?}", sim.output));
+    (line, sim.process_loop_cell_lookups())
+}
+
+/// Four times the instances ask about four times the names. Before, each
+/// loop's compile copied the name and type of every block variable of every
+/// instance, so four times the instances did sixteen times the work: with
+/// 4,000 instances, 48 to 53 s of start-up against 0.6 to 0.8 s before the
+/// loops compiled.
+#[test]
+fn loop_compile_work_grows_with_instances() {
+    let (small_line, small) = scale(64);
+    let (large_line, large) = scale(256);
+    assert_eq!(small_line, "SCALE 12 12");
+    assert_eq!(large_line, "SCALE 12 12");
+    assert!(small > 0, "no loop asked about a block variable");
+    assert!(
+        large <= small * 6,
+        "names asked about: {small} for 64 instances, {large} for 256"
+    );
 }

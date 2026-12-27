@@ -10,7 +10,9 @@
 //! does a process compiled whole into a state machine, whose block
 //! variables a hierarchical read must still see. A store to an array of
 //! strings (`string`, or a typedef of it) or of reals keeps the loop on the
-//! interpreter too: a string element holds a value of its own length.
+//! interpreter too: a string element holds a value of its own length. A
+//! narrow signed index that goes negative selects no element (§7.4.6), in
+//! either dimension.
 //!
 //! Every expected line holds in every mode and was the same before these
 //! loops compiled. Verilator 5.046 differs where its 2-state values, its
@@ -217,6 +219,26 @@ const STRINGS_EXPECTED: [&str; 8] = [
     "T int 5 1",
 ];
 
+/// Stores through a 2-bit signed index that runs from -2 to 1, in the second
+/// and in the first dimension: the stores at -2 and -1 select no element.
+const SIGNED_INDEX: &str = r#"
+module top;
+  logic [7:0] m2 [0:1][0:3];
+  logic [7:0] r2 [0:3][0:1];
+  logic signed [1:0] k;
+  initial begin
+    for (int i = 0; i < 2; i++) for (int j = 0; j < 4; j++) m2[i][j] = i * 16 + j;
+    for (int i = -2; i < 2; i++) begin k = i; m2[0][k] = 8'h60 + i; end
+    $display("T %h %h %h %h", m2[0][0], m2[0][1], m2[0][2], m2[0][3]);
+    for (int i = 0; i < 4; i++) for (int j = 0; j < 2; j++) r2[i][j] = i * 16 + j;
+    for (int i = -2; i < 2; i++) begin k = i; r2[k][1] = 8'h70 + i; end
+    $display("T %h %h %h %h", r2[0][1], r2[1][1], r2[2][1], r2[3][1]);
+  end
+endmodule
+"#;
+
+const SIGNED_INDEX_EXPECTED: [&str; 2] = ["T 60 61 02 03", "T 70 71 21 31"];
+
 /// The modes every expected line holds in.
 const MODES: [&[(&str, &str)]; 5] = [
     &[],
@@ -313,6 +335,20 @@ fn loops_storing_strings_keep_the_interpreted_store() {
             7,
             "{env:?}:\n{text}"
         );
+    }
+}
+
+/// The loops through a negative signed index compile and store nothing at
+/// -2 and -1. Before the compiler took a narrow signed index as signed, the
+/// compiled loop stored those values to elements 2 and 3 (`T 60 61 5e 5f`),
+/// as Verilator 5.046 does.
+#[test]
+fn a_negative_signed_index_selects_no_element() {
+    for env in MODES {
+        let text = run(SIGNED_INDEX, "signed", env);
+        assert_eq!(t_lines(&text), SIGNED_INDEX_EXPECTED, "{env:?}:\n{text}");
+        assert_eq!(loops(&text, "compiled=true"), 4, "{env:?}:\n{text}");
+        assert_eq!(loops(&text, "compiled=false"), 0, "{env:?}:\n{text}");
     }
 }
 

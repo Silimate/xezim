@@ -207,7 +207,9 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   index out of range or with an x or z bit in either dimension writes
   nothing, as before. A loop whose indices call an impure function or
   increment a variable, and a process compiled whole into a state machine,
-  keep the interpreter's store.
+  keep the interpreter's store, as does a store to an array of strings,
+  reals, handles or structs (§6.16): the element store keeps integral
+  values only, and would pad a string to 1,024 bits.
 * A process loop that reads or writes static variables of its process's
   named or unnamed blocks runs compiled (§6.21, §9.3.4): it holds each in a
   register, loaded where the loop starts and written back where it ends. It

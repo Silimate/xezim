@@ -486,6 +486,39 @@ impl<'a> BytecodeCompiler<'a> {
             })
     }
 
+    /// §6.16, §7.4.2: whether the elements of the 2-D unpacked array `hier`
+    /// are integral, so that a store at the element width keeps the value
+    /// the interpreter's store keeps. A string element holds a value of its
+    /// own length, which such a store would pad to the 1,024 bits the array
+    /// gives a string element; a real, a handle or a struct element has
+    /// conversions of its own. The declared element type decides, with
+    /// typedefs resolved, where it is known; otherwise only an element that
+    /// is not 1,024 bits wide, of an array the string registry does not
+    /// name, counts as integral.
+    pub(super) fn array_2d_elem_integral(
+        &self,
+        hier: &crate::ast::expr::HierarchicalIdentifier,
+    ) -> bool {
+        use crate::ast::types::DataType;
+        let Some((key, (_, _, elem_w))) = self.arrays_2d_entry(hier) else {
+            return false;
+        };
+        if self.signal_is_string_name(hier)
+            || self
+                .string_signals
+                .is_some_and(|s| s.contains(key.as_str()))
+        {
+            return false;
+        }
+        match self.var_decl_types.and_then(|t| t.get(key.as_str())) {
+            Some(dt) => matches!(
+                self.resolved_decl_type(dt, None),
+                DataType::IntegerAtom { .. } | DataType::IntegerVector { .. } | DataType::Enum(_)
+            ),
+            None => elem_w != 1024,
+        }
+    }
+
     /// Declared width of a fully indexed element of a multidimensional
     /// unpacked array (§7.4.5): the materialized cell's width when the indices
     /// are constant, the `arrays_2d` element width when they are not. Anything

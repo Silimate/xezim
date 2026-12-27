@@ -3077,14 +3077,17 @@ impl<'a> BytecodeCompiler<'a> {
                 // observable. Other compile sites keep the interpreter's
                 // store: a process compiled whole into a state machine with
                 // it would hold its block's variables where a hierarchical
-                // read misses them.
+                // read misses them. An element that is not integral (a
+                // string, which holds a value of its own length, a real, a
+                // handle) keeps the interpreter's store too
+                // (`array_2d_elem_integral`).
                 if self.process_loop
                     && let ExprKind::Index {
                         expr: base,
                         index: i_expr,
                     } = &expr.kind
                     && let ExprKind::Ident(hier) = &base.kind
-                    && self.arrays_2d_entry(hier).is_some()
+                    && self.array_2d_elem_integral(hier)
                 {
                     let start = self.insns.len();
                     if let Some((array, flat)) = self.compile_2d_flat_index(hier, i_expr, index) {

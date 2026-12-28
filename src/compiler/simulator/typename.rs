@@ -697,8 +697,13 @@ impl Simulator {
             }
         }
         let resolved = self.resolve_hier_name(h);
-        let base = resolved.split('[').next().unwrap_or(&resolved);
-        if let Some(d) = self.module.unpacked_decl_dims.get(base) {
+        self.tn_store_dims(resolved.split('[').next().unwrap_or(&resolved))
+    }
+
+    /// The registered fixed, queue, dynamic or associative shape of the
+    /// store `base`.
+    fn tn_store_dims(&self, base: &str) -> Vec<TnDim> {
+        if let Some(d) = self.unpacked_decl_dims_opt(base) {
             return d.iter().map(|&(l, r)| TnDim::Fixed(l, r)).collect();
         }
         if self.has_queue_var(base) {
@@ -731,6 +736,10 @@ impl Simulator {
         // §20.6.1: a class value parameter has the type in its own
         // declaration, including when it is read from a static method.
         let class_param = |class: &str, name: &str| {
+            // An array or collection property is an operand of its own.
+            if self.tn_class_array_prop(class, name) {
+                return None;
+            }
             self.class_param_decl_type(class, name).map(|dt| TnOperand {
                 dt,
                 dims: Vec::new(),
@@ -764,7 +773,10 @@ impl Simulator {
                 .class_context_stack
                 .last()
                 .and_then(Option::as_deref)
-                .is_some_and(|class| self.class_property_decl_type(class, first).is_some())
+                .is_some_and(|class| {
+                    self.class_property_decl_type(class, first).is_some()
+                        || self.tn_class_array_prop(class, first)
+                })
         {
             return None;
         }
@@ -902,8 +914,25 @@ impl Simulator {
                 if owners.iter().any(|s| !s.selects.is_empty()) {
                     return None;
                 }
-                let mut op = if owners.is_empty() {
-                    let name = last.name.name.as_str();
+                let name = last.name.name.as_str();
+                // The operand without its trailing selects.
+                let whole = if last.selects.is_empty() {
+                    std::borrow::Cow::Borrowed(e)
+                } else {
+                    let mut bare = h.clone();
+                    bare.path.last_mut()?.selects.clear();
+                    bare.cached_resolved_name = crate::ast::cache::NameCache::new();
+                    bare.cached_signal_id = crate::ast::cache::SignalCache::new(None);
+                    std::borrow::Cow::Owned(Expression::new(ExprKind::Ident(bare), e.span))
+                };
+                let own_class = (owners.is_empty() && !self.method_local_shadows(name))
+                    .then(|| self.class_context_stack.last().cloned().flatten())
+                    .flatten();
+                let mut op = if let Some(op) =
+                    own_class.and_then(|class| self.tn_class_store_operand(&whole, &class, name))
+                {
+                    op
+                } else if owners.is_empty() {
                     let (dt, fixed, is_prop) = self.query_root_decl_type(name)?;
                     let dims = if is_prop {
                         fixed.iter().map(|&(l, r)| TnDim::Fixed(l, r)).collect()
@@ -926,10 +955,11 @@ impl Simulator {
                     }
                 } else {
                     let (first, rest) = owners.split_first()?;
-                    let (dt, fixed, _) = self.query_root_decl_type(&first.name.name)?;
-                    if !fixed.is_empty() {
-                        return None;
-                    }
+                    let dt = match self.query_root_decl_type(&first.name.name) {
+                        Some((dt, fixed, _)) if fixed.is_empty() => dt,
+                        Some(_) => return None,
+                        None => self.tn_class_root(&first.name.name)?,
+                    };
                     let mut op = TnOperand {
                         dt,
                         dims: Vec::new(),
@@ -939,16 +969,29 @@ impl Simulator {
                     for seg in rest {
                         op = self.tn_member(op, &seg.name.name)?;
                     }
-                    self.tn_member(op, &last.name.name)?
+                    self.tn_member_of(op, name, &whole)?
                 };
+                if owners.is_empty() && !self.method_local_shadows(name)
+                    && let Some(class) = self.class_context_stack.last().and_then(Option::as_deref)
+                {
+                    self.tn_specialize_property(&mut op.dt, class, name, &whole);
+                }
                 for s in &last.selects {
                     Self::tn_select(&mut op, s);
                 }
                 Some(op)
             }
             ExprKind::MemberAccess(bx_member_access2) => {let (expr, member) = (&bx_member_access2.expr, &bx_member_access2.member);
-                let op = self.tn_operand(expr)?;
-                self.tn_member(op, &member.name)
+                let op = match self.tn_operand(expr) {
+                    Some(op) => op,
+                    None => TnOperand {
+                        dt: self.tn_class_receiver(expr)?,
+                        dims: Vec::new(),
+                        packed_member: false,
+                        vec_selects: Vec::new(),
+                    },
+                };
+                self.tn_member_of(op, &member.name, e)
             }
             ExprKind::Index { expr, index } => {
                 let mut op = self.tn_operand(expr)?;
@@ -981,6 +1024,201 @@ impl Simulator {
             packed_member: packed || op.packed_member,
             vec_selects: Vec::new(),
         })
+    }
+
+    /// Member `m` of `op`; `e` is the whole member operand, whose store
+    /// gives the shape that the declaration alone does not.
+    fn tn_member_of(&mut self, op: TnOperand, m: &str, e: &Expression) -> Option<TnOperand> {
+        let class = match &op.dt {
+            DataType::TypeReference { name, .. }
+                if op.dims.is_empty() && op.vec_selects.is_empty() =>
+            {
+                Some(name.name.name.clone())
+            }
+            _ => None,
+        };
+        let mut member = self.tn_member(op, m)
+            .or_else(|| self.tn_class_store_operand(e, class.as_deref()?, m))?;
+        if let Some(class) = class {
+            self.tn_specialize_property(&mut member.dt, &class, m, e);
+        }
+        Some(member)
+    }
+
+    /// §8.25, §20.6.1: resolve the declaration without evaluating the
+    /// receiver. A null handle still has a declared specialization.
+    fn tn_specialize_property(&self, dt: &mut DataType, class: &str, prop: &str, e: &Expression) {
+        if !matches!(dt, DataType::TypeReference { .. } | DataType::IntegerVector { .. })
+            || !self.class_is_parameterized(class)
+        {
+            return;
+        }
+        let Some(cd) = self.module.classes.get(class) else { return };
+        if !cd.property_types.contains_key(prop) {
+            return;
+        }
+        let spec = match &e.kind {
+            ExprKind::Ident(h) if h.path.len() == 2 => {
+                let root = &h.path[0].name.name;
+                if root == "this" {
+                    self.lexical_value_spec()
+                } else {
+                    self.declared_class_spec(root, None).and_then(|(_, spec)| spec)
+                        .or_else(|| self.resolve_typedef_spec(root))
+                }
+            }
+            ExprKind::Ident(h) if h.path.len() == 1 => self.lexical_value_spec(),
+            ExprKind::MemberAccess(access) => match &access.expr.kind {
+                ExprKind::This => self.lexical_value_spec(),
+                ExprKind::Ident(h) if h.path.len() == 1 =>
+                    self.declared_class_spec(&h.path[0].name.name, None).and_then(|(_, spec)| spec),
+                ExprKind::Specialization(_) => Self::extract_call_spec(e)
+                    .map(|(_, sig)| (class.to_string(), self.canonicalize_spec_sig(class, &sig))),
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some((base, sig)) = spec.as_ref().filter(|(base, _)| base == class) else { return };
+        if let Some(bound) = self.bind_type_params_in(dt, &|n| {
+            cd.type_param_names.iter().any(|p| p == n)
+                .then(|| self.resolve_type_param_with(n, &spec)).flatten()
+        }) {
+            *dt = bound;
+        }
+        if let DataType::IntegerVector { dimensions, .. } = dt
+            && !dimensions.is_empty()
+            && let Some(params) = self.class_param_table(base, sig, class)
+        {
+            for dim in dimensions {
+                if let PackedDimension::Range { left, right, span } = dim
+                    && let (Some(l), Some(r)) = (
+                        super::elaborate::const_eval_i64_with_params(left, Some(&params)),
+                        super::elaborate::const_eval_i64_with_params(right, Some(&params)),
+                    )
+                {
+                    **left = Self::int_lit_expr(l, *span);
+                    **right = Self::int_lit_expr(r, *span);
+                }
+            }
+        }
+    }
+
+    /// Whether `class` declares or inherits `name` as a property with
+    /// unpacked dimensions.
+    fn tn_class_array_prop(&self, class: &str, name: &str) -> bool {
+        let mut cur = Some(class);
+        for _ in 0..64 {
+            let Some(cd) = cur.and_then(|c| self.module.classes.get(c)) else {
+                return false;
+            };
+            if cd.properties.contains_key(name) {
+                return cd.queue_properties.contains_key(name)
+                    || cd.assoc_properties.contains_key(name)
+                    || cd.array_of_coll_properties.contains_key(name)
+                    || cd.param_sized_props.contains_key(name)
+                    || cd.prop_coll_shapes.contains_key(name)
+                    || cd.array_properties.contains_key(name)
+                    || cd.array_nd_properties.contains_key(name)
+                    || cd.static_nd_arrays.contains_key(name)
+                    || cd.static_fixed_arrays.iter().any(|(n, ..)| n == name)
+                    || cd.static_collections.iter().any(|(n, ..)| n == name);
+            }
+            cur = cd.extends.as_deref();
+        }
+        false
+    }
+
+    /// §8.25, §20.6.1: the property `m` of class `class` that `e` names, when
+    /// it is a queue, a dynamic or associative array, or an array sized by a
+    /// class parameter. Its dimensions come from the store that `e` reaches.
+    fn tn_class_store_operand(
+        &mut self,
+        e: &Expression,
+        class: &str,
+        m: &str,
+    ) -> Option<TnOperand> {
+        let mut cur = Some(class.split('#').next().unwrap_or(class));
+        let mut dt = None;
+        for _ in 0..64 {
+            let cd = self.module.classes.get(cur?)?;
+            if cd.properties.contains_key(m) {
+                // An array of collections has no one-dimensional store.
+                if cd.prop_coll_shapes.contains_key(m)
+                    || self.class_property_decl_type(cur?, m).is_some()
+                {
+                    return None;
+                }
+                if let Some(key @ DataType::IntegerAtom { .. }) = cd.assoc_key_decl_types.get(m) {
+                    return Some(TnOperand {
+                        dt: cd.property_types.get(m)?.clone(),
+                        dims: vec![TnDim::Assoc(self.tn_base_text(key, false)?)],
+                        packed_member: false,
+                        vec_selects: Vec::new(),
+                    });
+                }
+                dt = cd.property_types.get(m).cloned();
+                break;
+            }
+            cur = cd.extends.as_deref();
+        }
+        let dt = dt?;
+        let store = match self.assoc_operand_name(e) {
+            Some(name) => {
+                // Without a recorded index type the text would be a guess.
+                if self.assoc_string_keyed_opt(&name) != Some(true)
+                    && !self.module.assoc_key_type_names.contains_key(&name)
+                {
+                    return None;
+                }
+                name
+            }
+            None => self.resolve_query_var_name(e)?.into_owned(),
+        };
+        let mut dims = self.tn_store_dims(&store);
+        if dims.is_empty() {
+            dims = self
+                .foreach_dims(&store)?
+                .into_iter()
+                .map(|(l, r)| TnDim::Fixed(l, r))
+                .collect();
+        }
+        Some(TnOperand {
+            dt,
+            dims,
+            packed_member: false,
+            vec_selects: Vec::new(),
+        })
+    }
+
+    /// The class a member operand is selected from when `expr` is not a
+    /// variable: `this`, `super`, or a class scope (`C::m`, `C#(3)::m`).
+    fn tn_class_receiver(&self, expr: &Expression) -> Option<DataType> {
+        match &expr.kind {
+            ExprKind::Paren(inner) => self.tn_class_receiver(inner),
+            ExprKind::This => self.tn_class_root("this"),
+            ExprKind::Specialization(_) => self.tn_class_root(&Self::class_scope_chain(expr)?),
+            ExprKind::Ident(h) if h.root.is_none() && h.path.len() == 1 => {
+                self.tn_class_root(&h.path[0].name.name)
+            }
+            _ => None,
+        }
+    }
+
+    /// The class that `name` stands for as the first part of an operand.
+    fn tn_class_root(&self, name: &str) -> Option<DataType> {
+        let class = match name {
+            "this" => self.class_context_stack.last()?.clone()?,
+            "super" => {
+                let ctx = self.class_context_stack.last()?.as_deref()?;
+                self.module.classes.get(ctx)?.extends.clone()?
+            }
+            _ if self.module.classes.contains_key(name) => name.to_string(),
+            _ => match self.resolve_typedef_spec(name) {
+                Some((class, _)) => class,
+                None => self.resolve_simple_typedef_class(name)?,
+            },
+        };
+        Some(Self::class_type_ref(&class))
     }
 
     /// The declared type of a scalar operand, excluding packed bit selects.

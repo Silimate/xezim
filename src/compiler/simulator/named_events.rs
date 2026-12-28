@@ -1068,12 +1068,24 @@ impl Simulator {
         }
     }
 
+    /// `event_reads_class_state` of an expression that is no reference to an
+    /// event, whose trigger is waited for and not its value (§15.5.2).
+    fn event_reads_class_value(&mut self, expr: &Expression) -> bool {
+        let leaf = match &expr.kind {
+            ExprKind::MemberAccess(m) => Some(m.member.name.as_str()),
+            ExprKind::Ident(h) => h.path.last().map(|s| s.name.name.as_str()),
+            _ => None,
+        };
+        if self.event_is_class_scoped_static(expr) {
+            return self.static_class_event_key(expr).is_none();
+        }
+        !leaf.is_some_and(|n| n == "triggered" || self.class_event_names().contains(n))
+            && self.event_reads_class_state(expr)
+    }
+
     fn class_prop_value_change_expr(&mut self, event: &EventControl) -> Option<Expression> {
         let expr = Self::event_control_single_expr(event)?;
-        if !self.expr_has_non_event_prop(&expr)
-            && !(self.event_is_class_scoped_static(&expr)
-                && self.static_class_event_key(&expr).is_none())
-        {
+        if !self.expr_has_non_event_prop(&expr) && !self.event_reads_class_value(&expr) {
             return None;
         }
         Some(expr)
@@ -1277,7 +1289,7 @@ impl Simulator {
         {
             return false;
         }
-        if self.selected_receiver_value_property(e) {
+        if self.selected_receiver_value_property(e) || self.event_reads_class_value(e) {
             return true;
         }
         if let Some((h, f)) = self.expr_handle_prop_any(e) {
@@ -2429,7 +2441,7 @@ impl Simulator {
             self.event_triggered_time.insert(obj_key.clone(), now);
             let woken = self.instance_event_waiters.take_key(&(0, obj_key));
             for (pid, cont) in woken {
-                self.event_queue.schedule(now, pid, cont);
+                self.wake_now(pid, cont);
             }
         }
         for key in slots {
@@ -2451,7 +2463,7 @@ impl Simulator {
         }
         let woken = self.instance_event_waiters.take_key(key);
         for (pid, cont) in woken {
-            self.event_queue.schedule(now, pid, cont);
+            self.wake_now(pid, cont);
         }
     }
 
@@ -2812,7 +2824,7 @@ impl Simulator {
                 .instance_event_waiters
                 .take_key(&(0, canon.to_string()));
             for (pid, cont) in woken {
-                self.event_queue.schedule(now, pid, cont);
+                self.wake_now(pid, cont);
             }
             let slots = self.event_obj_slots.get(&id).cloned().unwrap_or_default();
             for slot in slots {
@@ -2841,7 +2853,7 @@ impl Simulator {
                 .instance_event_waiters
                 .take_key(&(0, canon.to_string()));
             for (pid, cont) in woken {
-                self.event_queue.schedule(now, pid, cont);
+                self.wake_now(pid, cont);
             }
             self.settle_combinatorial();
             return;
@@ -2857,6 +2869,19 @@ impl Simulator {
         }
         let event = self.event_triggered_time.intern(canon);
         let plan = self.named_event_plan(event);
+        // §15.5.4: a process may resume after several triggers in one
+        // time slot. Advance once per trigger, irrespective of aliases.
+        if !self.wait_order_remaining.is_empty() {
+            let fired = |id: &EventId| *id == event || plan.targets.iter().any(|t| t.stamp == *id);
+            for state in self.wait_order_remaining.values_mut() {
+                let Some(pending) = state else { continue };
+                if pending.last().is_some_and(fired) {
+                    pending.pop();
+                } else if pending.iter().any(fired) {
+                    *state = None;
+                }
+            }
+        }
         if !self.static_event_merges.is_empty() {
             self.toggle_static_event_merges(canon);
         }
@@ -2900,7 +2925,7 @@ impl Simulator {
             self.event_triggered_time.insert(key.1.clone(), now);
             let woken = self.instance_event_waiters.take_key(&key);
             for (pid, cont) in woken {
-                self.event_queue.schedule(now, pid, cont);
+                self.wake_now(pid, cont);
             }
         }
         // Preserve scheduler, force, VPI and combinational checkpoints. A

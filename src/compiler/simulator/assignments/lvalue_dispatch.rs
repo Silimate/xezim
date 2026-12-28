@@ -131,6 +131,27 @@ impl Simulator {
             }
             return true;
         }
+        // §26.3: a packed member in a package routine belongs to the
+        // declaring package even when the caller has its own struct.
+        if let Some(Some(pkg)) = self.pkg_scope_stack.last()
+            && !self.contested_pkg_vars.is_empty()
+            && matches!(lhs.kind, ExprKind::Ident(_) | ExprKind::MemberAccess(_))
+        {
+            let pkg = pkg.clone();
+            if let Some(flat) = self.flat_member_name(lhs)
+                && let Some((head, field)) = flat.split_once('.')
+                && !self.locals_may_hide(head)
+                && let Some(key) = self.pkg_var_storage(&pkg, head)
+                && let Some((base, off, width)) =
+                    self.packed_struct_member_named(&format!("{key}.{field}"))
+                && let Some(&id) = self.signal_name_to_id.get(base.as_str())
+            {
+                let piece = self.packed_member_piece(&base, field, val.resize_for_assign(width));
+                if let Some(changed) = self.splice_signal_bits(id, off as usize, &piece) {
+                    return changed;
+                }
+            }
+        }
         if !self.module.packages.is_empty() {
             if let Some(stripped) = self.strip_package_lvalue(lhs) {
                 return self.assign_value_inner(&stripped, val);
@@ -313,6 +334,7 @@ impl Simulator {
             return changed;
         }
 
+        let mut queue_lhs = None;
         // §7.4.6 / §11.5.1: an ELEMENT index containing x or z selects nothing,
         // so the write is discarded — `a['hx] = v` must leave every element
         // alone. The index folded to 0 through `to_u64`, so it silently
@@ -340,15 +362,28 @@ impl Simulator {
                 }
                 if let ExprKind::Ident(h) = &base.kind {
                     let qn = self.resolve_hier_name(h);
-                    if self.has_queue_var(&*qn) {
-                        let name = qn.into_owned();
-                        if self.prepare_sequence_write(&name, &iv).is_none() {
+                    let key = self.dyn_name_lookup(&qn).unwrap_or(&qn);
+                    if self.has_queue_var(key) {
+                        let name = key.to_owned();
+                        let Some(label) = self.prepare_sequence_write(&name, &iv) else {
                             return false;
+                        };
+                        // §7.10.1: growing q changes q.size(). Keep the original
+                        // index for the store, including calls with side effects.
+                        if !matches!(index.kind, ExprKind::Number(_)) {
+                            queue_lhs = Some(Expression::new(
+                                ExprKind::Index {
+                                    expr: base.clone(),
+                                    index: Box::new(Self::int_lit_expr(label, index.span)),
+                                },
+                                lhs.span,
+                            ));
                         }
                     }
                 }
             }
         }
+        let lhs = queue_lhs.as_ref().unwrap_or(lhs);
 
         // §18.4: writing a member of a struct/union CLASS property goes to the
         // aggregate's own storage — for a packed struct/union that means
@@ -1166,15 +1201,15 @@ impl Simulator {
                     if hier.path.len() >= 3 && hier.path.iter().all(|s| s.selects.is_empty()) {
                         let cls = &hier.path[0].name.name;
                         let sprop = &hier.path[1].name.name;
-                        if self.module.classes.contains_key(cls)
-                            && self.static_prop_key(cls, sprop).is_some()
-                        {
-                            let cur0 = self
-                                .static_prop_key(cls, sprop)
-                                .and_then(|k| self.class_statics.get(&k))
-                                .and_then(|v| v.to_u64())
-                                .map(|h| h as usize)
-                                .unwrap_or(0);
+                        let holder = if self.module.classes.contains_key(cls) {
+                            self.static_prop_key(cls, sprop)
+                                .map(|k| self.class_statics.get(&k).and_then(|v| v.to_u64()))
+                                .map(|h| h.unwrap_or(0) as usize)
+                        } else {
+                            // §8.25: a typedef of a specialization.
+                            self.scoped_static_handle(cls, sprop)
+                        };
+                        if let Some(cur0) = holder {
                             if cur0 != 0 && cur0 < self.heap.len() {
                                 let mut cur = cur0;
                                 let mut done = false;
@@ -2258,6 +2293,22 @@ impl Simulator {
                     }
                     return changed;
                 }
+                // §11.5.1: fit the RHS to the full select before clipping.
+                // A negative starting bit drops the corresponding low bits.
+                let fitted;
+                let val = if !matches!(kind, RangeKind::Constant)
+                    && (matches!(&expr.kind, ExprKind::Ident(h) if h.path.len() > 1)
+                        || matches!(&expr.kind, ExprKind::MemberAccess(_)))
+                {
+                    if msb_i < 0 { return false; }
+                    let width = u32::try_from(ri).unwrap_or(0);
+                    if width == 0 || width > crate::compiler::elaborate::max_packed_width() { return false; }
+                    let full = val.resize_for_assign(width);
+                    fitted = if src_base < 0 {
+                        full.range_select(width as usize - 1, src_base.unsigned_abs() as usize)
+                    } else { full };
+                    &fitted
+                } else { val };
                 // Fall-through for LHS range-select on storage NOT backed by
                 // signal_table — local-stack vars (`logic [3:0] r; r[3:0] = ...`
                 // inside an initial/task), this.<prop> instance fields, and
@@ -2989,6 +3040,11 @@ impl Simulator {
                 // flattened name names a signal, write it directly, honouring the
                 // declared width / signedness / real-ness.
                 if let Some(flat) = self.flat_member_name(lhs) {
+                    // §7.10.1: a table slot can outlive the element after
+                    // delete/pop. Its existence does not authorize a write.
+                    if flat.contains('[') && self.member_of_missing_elem(&flat) {
+                        return false;
+                    }
                     if let Some(&id) = self.signal_name_to_id.get(flat.as_str()) {
                         let width = self.signal_widths[id];
                         let mut resized = if self.signal_real[id] {
@@ -3026,6 +3082,9 @@ impl Simulator {
                             self.mark_assoc_struct_entry(&target);
                         }
                         let prev = self.get_signal_value_by_name(&target);
+                        if self.member_of_missing_elem(&target) {
+                            return false;
+                        }
                         let (w, is_signed, is_two_state, is_real, is_string) = su
                             .members
                             .iter()
@@ -3139,6 +3198,9 @@ impl Simulator {
                                 && self.queue_elem_struct(&cont_s).is_some()
                             {
                                 let prev = self.get_signal_value_by_name(&flat_s);
+                                if self.member_of_missing_elem(&flat_s) {
+                                    return false;
+                                }
                                 let fitted = match prev.as_ref() {
                                     Some(p) if p.is_real => {
                                         if self.name_is_shortreal(&flat_s) {

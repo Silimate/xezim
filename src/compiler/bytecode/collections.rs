@@ -779,6 +779,29 @@ impl<'a> BytecodeCompiler<'a> {
         None
     }
 
+    pub(super) fn is_conditional(expr: &Expression) -> bool {
+        match &expr.kind {
+            ExprKind::Paren(inner) => Self::is_conditional(inner),
+            ExprKind::Conditional { .. } => true,
+            _ => false,
+        }
+    }
+
+    /// §11.4.11: does `expr` give a handle, as far as it shows? `null` and
+    /// `this` do whatever the other arm of a conditional is.
+    pub(super) fn yields_handle(&self, expr: &Expression) -> bool {
+        match &expr.kind {
+            ExprKind::Null | ExprKind::This => true,
+            ExprKind::Paren(inner) => self.yields_handle(inner),
+            ExprKind::Conditional {
+                then_expr,
+                else_expr,
+                ..
+            } => self.yields_handle(then_expr) || self.yields_handle(else_expr),
+            _ => self.method_handle_chain_class(expr).is_some() || self.is_class_signal(expr),
+        }
+    }
+
     pub(super) fn is_class_signal(&self, expr: &Expression) -> bool {
         use crate::ast::types::DataType;
 
@@ -1046,6 +1069,13 @@ impl<'a> BytecodeCompiler<'a> {
         args: &[Expression],
     ) -> Option<RegId> {
         let (recv, method) = Self::coll_call_receiver(func)?;
+        // §13.5.2: a frame formal can only be an actual of a method call
+        // (`call_frame_args`); a collection method takes registers, and
+        // `first(k)` writes its key into one.
+        if args.iter().any(|a| self.targets_frame_formal(a)) {
+            self.bail("frame_formal_coll_arg");
+            return None;
+        }
         let start = self.insns.len();
         let first_reg = self.next_reg;
         let result = self.compile_coll_method_call(&recv, method, args);
@@ -1627,8 +1657,8 @@ impl<'a> BytecodeCompiler<'a> {
         let idx_opt = self.compile_expr(index, 0);
         self.dollar_reg = saved_dollar;
         let idx_reg = idx_opt?;
-        let elem_is_string =
-            Self::split_local_coll_key(&coll).is_some_and(|n| self.local_coll_strings.contains(n));
+        let elem_is_string = self.member_string_coll(expr)
+            || Self::split_local_coll_key(&coll).is_some_and(|n| self.local_coll_strings.contains(n));
         let dest = self.alloc_reg();
         self.emit(Insn::LoadCollElem(LoadCollElemData::boxed(
             dest,

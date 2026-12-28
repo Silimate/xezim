@@ -4,6 +4,11 @@ use super::*;
 #[allow(unused_imports)]
 use crate::{log_eprintln as eprintln, log_println as println};
 
+enum OpenArrayTargets {
+    Names(Vec<Option<String>>, u32),
+    Member(Box<Expression>, Vec<Vec<i64>>),
+}
+
 impl Simulator {
     pub(super) fn load_dpi_libraries(&mut self) {
         // §35.5.4 DPI EXPORT: a user DPI library references each exported SV
@@ -984,13 +989,64 @@ impl Simulator {
         }
     }
 
-    pub(super) fn dpi_collect_open_array(
+    // §35.5.6.1: a fixed array within an unpacked struct may live in
+    // object or collection storage without a signal-table entry. Keep the
+    // original bounds and capture the containing element once for copy-out.
+    fn dpi_struct_array(
+        &mut self,
+        e: &Expression,
+    ) -> Option<(Vec<Value>, Vec<(i64, i64)>, OpenArrayTargets)> {
+        let (ty, _, dims, member, unpacked, _) = self.struct_member_chain_decl(e)?;
+        if !member
+            || !unpacked
+            || dims.is_empty()
+            || dims.len() > 4
+            || self.unpacked_struct_of(&ty).is_some()
+        {
+            return None;
+        }
+        let mut indices = self.member_dim_indices(&dims)?;
+        let mut bounds = Vec::with_capacity(indices.len());
+        for labels in &mut indices {
+            let (left, right) = (*labels.first()?, *labels.last()?);
+            bounds.push((left, right));
+            // The DPI buffer is indexed from svLow even for descending ranges.
+            if left > right {
+                labels.reverse();
+            }
+        }
+        let base = self.freeze_lvalue_indices(e);
+        Some(self.dpi_indexed_values(base, bounds, indices))
+    }
+
+    fn dpi_indexed_values(
+        &mut self,
+        base: Expression,
+        bounds: Vec<(i64, i64)>,
+        indices: Vec<Vec<i64>>,
+    ) -> (Vec<Value>, Vec<(i64, i64)>, OpenArrayTargets) {
+        let values = Self::cartesian_indices(&indices)
+            .into_iter()
+            .map(|tuple| {
+                let target = tuple
+                    .into_iter()
+                    .fold(base.clone(), |expr, i| Self::append_index_expr(&expr, i));
+                self.eval_expr(&target)
+            })
+            .collect();
+        (values, bounds, OpenArrayTargets::Member(Box::new(base), indices))
+    }
+
+    fn dpi_collect_open_array(
         &mut self,
         expr: Option<&Expression>,
-    ) -> (Vec<Value>, Vec<(i64, i64)>, Option<(Vec<Option<String>>, u32)>) {
+    ) -> (Vec<Value>, Vec<(i64, i64)>, Option<OpenArrayTargets>) {
         let Some(e) = expr else {
             return (Vec::new(), vec![(0, -1)], None);
         };
+        if let Some((values, bounds, targets)) = self.dpi_struct_array(e) {
+            return (values, bounds, Some(targets));
+        }
         if let Some(name) = self.dpi_open_array_actual_name(e) {
             // §35.5.6.1: a multi-dimensional actual (`int a[2][3]`) — every
             // element, row-major.
@@ -1054,12 +1110,15 @@ impl Simulator {
         // Captures element storage names once so `inout`/`output` writeback
         // never re-evaluates side-effecting slice indices.
         if let Some((vals, shape, names, elem_w)) = self.dpi_collect_open_array_slice(e) {
-            return (vals, shape, Some((names, elem_w)));
+            return (vals, shape, Some(OpenArrayTargets::Names(names, elem_w)));
         }
         // §10.9.1: an assignment pattern (`'{1, 2, 3}`, `'{'{1, 2}, '{3, 4}}`)
         // is an unpacked array value — every element, not just the last.
         if let Some((vals, shape)) = self.dpi_collect_pattern(e) {
             return (vals, shape, None);
+        }
+        if let Some((values, shape, targets)) = self.dpi_array_elements(e) {
+            return (values, shape, Some(targets));
         }
         if !self.dpi_open_array_fallback_is_scalar(e) {
             let key = format!("dpi_open_array:{}:{}", e.span.start, e.span.end);
@@ -1076,6 +1135,47 @@ impl Simulator {
             }
         }
         (vec![self.eval_expr(e)], vec![(0, 0)], None)
+    }
+
+    /// §35.5.6.1: a dynamic member has no standalone storage name. Query
+    /// each dimension on its first element and reuse the captured indices
+    /// for copy-out. Bound the whole product before expanding it.
+    fn dpi_array_elements(
+        &mut self,
+        e: &Expression,
+    ) -> Option<(Vec<Value>, Vec<(i64, i64)>, OpenArrayTargets)> {
+        let (_, rank) = self.receiver_decl_type(e, 0)?;
+        if rank.is_element() {
+            return None;
+        }
+        let base = self.freeze_lvalue_indices(e);
+        let mut first = base.clone();
+        let mut shape = Vec::new();
+        let mut indices = Vec::new();
+        let mut total = 1u64;
+        while !self.receiver_decl_type(&first, 0)?.1.is_element() {
+            let left = self.dpi_dimension_bound("$left", &first)?;
+            let right = self.dpi_dimension_bound("$right", &first)?;
+            let (lo, hi) = (left.min(right), left.max(right));
+            total = total.checked_mul(hi.abs_diff(lo).checked_add(1)?)?;
+            if total > 1 << 20 || shape.len() >= 8 {
+                return None;
+            }
+            shape.push((left, right));
+            if left == 0 && right == -1 {
+                indices.push(Vec::new());
+                break;
+            }
+            indices.push((lo..=hi).collect());
+            first = Self::append_index_expr(&first, lo);
+        }
+        Some(self.dpi_indexed_values(base, shape, indices))
+    }
+
+    /// `$left` or `$right` (`query`) of array `e`.
+    fn dpi_dimension_bound(&mut self, query: &str, e: &Expression) -> Option<i64> {
+        let call = SystemCallData { name: query.to_string(), args: vec![e.clone()] };
+        self.eval_expr(&Expression::new(ExprKind::SystemCall(Box::new(call)), e.span)).to_i64()
     }
 
     /// The elements (row-major) and shape of a positional assignment
@@ -1166,13 +1266,27 @@ impl Simulator {
 
     /// Write an output open array back to its actual, element by element
     /// in the order `dpi_collect_open_array` read them.
-    pub(super) fn dpi_writeback_open_array(
+    fn dpi_writeback_open_array(
         &mut self,
         expr: &Expression,
         data: &[Value],
-        captured: Option<&(Vec<Option<String>>, u32)>,
+        captured: Option<&OpenArrayTargets>,
     ) {
-        if let Some((names, elem_w)) = captured {
+        if let Some(OpenArrayTargets::Member(base, indices)) = captured {
+            for (tuple, value) in Self::cartesian_indices(indices).into_iter().zip(data) {
+                let target = tuple.into_iter().fold((**base).clone(), |expr, i| {
+                    Self::append_index_expr(&expr, i)
+                });
+                let v = if value.is_real {
+                    value.clone()
+                } else {
+                    value.resize(self.infer_lhs_width(&target))
+                };
+                self.assign_value(&target, &v);
+            }
+            return;
+        }
+        if let Some(OpenArrayTargets::Names(names, elem_w)) = captured {
             let elem_w = (*elem_w).max(1);
             for (name_opt, d) in names.iter().zip(data) {
                 let Some(en) = name_opt.as_deref() else {
@@ -1612,6 +1726,9 @@ impl Simulator {
         args: &[Expression],
         via: Option<&str>,
     ) -> Option<Value> {
+        // Taken before the actuals are evaluated: an import called in one of
+        // them sets and takes its own.
+        let call_span = take_dpi_call_span();
         let resolved_name = self.resolve_dpi_call_name(sv_name, via)?;
         let sv_name = resolved_name.as_ref();
         // §13.5.3 / §13.5.4: an import call binds its actuals like any
@@ -1690,7 +1807,7 @@ impl Simulator {
         let mut ptr_vals: Vec<Box<*mut c_void>> = Vec::with_capacity(2 * arg_kinds.len());
         let mut string_ptr_cells: Vec<Box<*const std::ffi::c_char>> =
             Vec::with_capacity(arg_kinds.len());
-        let mut open_arrays: Vec<(DpiOpenArrayArg, Option<(Vec<Option<String>>, u32)>)> =
+        let mut open_arrays: Vec<(DpiOpenArrayArg, Option<OpenArrayTargets>)> =
             Vec::with_capacity(arg_kinds.len());
         let mut cstrings: Vec<CString> = Vec::with_capacity(arg_kinds.len());
         let mut logic_aval: Vec<Vec<u32>> = Vec::with_capacity(arg_kinds.len());
@@ -2130,6 +2247,9 @@ impl Simulator {
             self.dpi_context_scope(sv_name)
         };
         let prev_scope = ACTIVE_SCOPE.with(|cell| cell.get());
+        let site =
+            (call_span != crate::ast::Span::dummy()).then(|| (call_span, self.current_src_file()));
+        let prev_site = DPI_CALL_SITE.with(|cell| cell.replace(site));
         if !scope_name.is_empty() {
             // Look up or create a scope handle and pin it for the
             // duration of this call.
@@ -2340,6 +2460,7 @@ impl Simulator {
         // Restore the previous DPI scope so nested DPI calls don't
         // leak scope state across invocations.
         ACTIVE_SCOPE.with(|cell| cell.set(prev_scope));
+        DPI_CALL_SITE.with(|cell| cell.set(prev_site));
         Some(result)
     }
 
@@ -2365,4 +2486,66 @@ fn loaded_c_symbol(cname: &[u8]) -> Option<*mut c_void> {
 #[cfg(not(unix))]
 fn loaded_c_symbol(_cname: &[u8]) -> Option<*mut c_void> {
     None
+}
+
+thread_local! {
+    /// The span of the import call about to run, set where the call is
+    /// evaluated and taken by `exec_dpi_import_call_in`.
+    static DPI_CALL_SPAN: std::cell::Cell<crate::ast::Span> =
+        const { std::cell::Cell::new(crate::ast::Span::dummy()) };
+    /// §H.9.4: the span and source file of the import call running now.
+    static DPI_CALL_SITE: std::cell::Cell<Option<(crate::ast::Span, Option<u32>)>> =
+        const { std::cell::Cell::new(None) };
+    /// The file name `svGetCallerInfo` last returned, valid until the next
+    /// call.
+    static DPI_CALLER_FILE: std::cell::RefCell<std::ffi::CString> =
+        std::cell::RefCell::new(std::ffi::CString::default());
+}
+
+/// Remember the span of the import call about to be made.
+pub(super) fn set_dpi_call_span(span: crate::ast::Span) {
+    DPI_CALL_SPAN.with(|c| c.set(span));
+}
+
+fn take_dpi_call_span() -> crate::ast::Span {
+    DPI_CALL_SPAN.with(|c| c.replace(crate::ast::Span::dummy()))
+}
+
+/// Backend of `svGetCallerInfo` (§H.9.4, `src/svdpi_shim.c`): the file and
+/// line of the SystemVerilog call of the running import. Returns 0, leaving
+/// both untouched, when that is not known (a call from compiled code).
+///
+/// # Safety
+/// `file_name` and `line_number` must each be null or valid for a write.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn xezim_dpi_caller_info(
+    file_name: *mut *const libc::c_char,
+    line_number: *mut libc::c_int,
+) -> libc::c_int {
+    let Some((span, src)) = DPI_CALL_SITE.with(|c| c.get()) else {
+        return 0;
+    };
+    let Some((file, line)) =
+        try_active_dpi("svGetCallerInfo", |sim| sim.span_file_and_line(span, src)).flatten()
+    else {
+        return 0;
+    };
+    let (Ok(file), Ok(line)) = (std::ffi::CString::new(file), libc::c_int::try_from(line)) else {
+        return 0;
+    };
+    DPI_CALLER_FILE.with(|f| {
+        let mut f = f.borrow_mut();
+        *f = file;
+        // SAFETY: the caller's contract; the string lives in this
+        // thread-local until the next call replaces it.
+        unsafe {
+            if !file_name.is_null() {
+                *file_name = f.as_ptr();
+            }
+            if !line_number.is_null() {
+                *line_number = line;
+            }
+        }
+    });
+    1
 }

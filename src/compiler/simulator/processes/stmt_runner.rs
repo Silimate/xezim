@@ -1293,13 +1293,8 @@ impl Simulator {
             }
 
             // Check for timing control — delay or event
-            // §15.5.3 wait_order (a, b, c) pass else fail — a state machine
-            // over the event list. Each step parks the process on ALL not-yet-
-            // expected events (so an out-of-order fire wakes us too), with the
-            // continuation re-entering this statement `armed`. On wake the
-            // `event_triggered_time` stamps identify which event fired: the
-            // expected one advances the sequence (completing it runs `pass`),
-            // any later one runs `fail` (or a loud warning without an else).
+            // §15.5.4: use trigger order, since a timestamp cannot
+            // distinguish a -> b from b -> a in the same slot.
             if let StatementKind::WaitOrder {
                 events,
                 pass,
@@ -1311,39 +1306,21 @@ impl Simulator {
             {
                 let k = *idx as usize;
                 let n = events.len();
-                let stamp_now = |sim: &Self, nm: &str| -> bool {
-                    let now = sim.time;
-                    let canon = sim.resolve_event_key(nm);
-                    if sim.event_triggered_time.get(canon.as_str()) == Some(&now) {
-                        return true;
-                    }
-                    let pref = format!("{}.{}", sim.module.name, canon);
-                    sim.event_triggered_time.get(pref.as_str()) == Some(&now)
-                };
                 let mut next_k = k;
-                let mut outcome: Option<bool> = None; // Some(true)=pass, Some(false)=fail
-                if *armed {
-                    let expected_fired = k < n && stamp_now(self, &events[k].name);
-                    let later_fired = events[k.saturating_add(1)..]
-                        .iter()
-                        .any(|e| stamp_now(self, &e.name));
-                    if expected_fired {
-                        if k + 1 == n {
-                            outcome = Some(true);
-                        } else {
-                            next_k = k + 1;
-                        }
-                    } else if later_fired {
-                        outcome = Some(false);
+                let mut outcome = None;
+                if *armed && let Some(state) = self.wait_order_remaining.remove(&pid) {
+                    match state {
+                        None => outcome = Some(false),
+                        Some(rest) if rest.is_empty() => outcome = Some(true),
+                        Some(rest) => next_k = n - rest.len(),
                     }
-                    // Neither fired this slot (spurious wake): re-park at k.
                 }
                 match outcome {
                     Some(ok) => {
                         let action = if ok { pass } else { fail };
                         if !ok && fail.is_none() {
                             eprintln!(
-                                "[xezim][warning] wait_order sequence violation at time {}: an event fired out of order and the construct has no else clause (IEEE 1800-2017 §15.5.3)",
+                                "[xezim][warning] wait_order sequence violation at time {}: an event fired out of order and the construct has no else clause (IEEE 1800-2017 §15.5.4)",
                                 self.time
                             );
                         }
@@ -1367,22 +1344,7 @@ impl Simulator {
                             .iter()
                             .map(|id| crate::ast::stmt::EventExpr {
                                 edge: None,
-                                expr: Expression::new(
-                                    ExprKind::Ident(Box::new(crate::ast::expr::HierarchicalIdentifier {
-                                        root: None,
-                                        module_scoped: false,
-                                        path: vec![crate::ast::expr::HierPathSegment {
-                                            name: id.clone(),
-                                            selects: Vec::new(),
-                                            scoped: false,
-                                        }],
-                                        span: *span,
-                                        cached_signal_id: crate::ast::cache::SignalCache::new(None),
-                                        cached_resolved_name: crate::ast::cache::NameCache::new(),
-                                        bound: crate::ast::binding::Bound::UNSET,
-                                    })),
-                                    *span,
-                                ),
+                                expr: crate::ast::stmt::wait_order_event(id),
                                 iff: None,
                                 span: *span,
                             })
@@ -1408,12 +1370,24 @@ impl Simulator {
                             })
                         {
                             {
+                                let remaining = events[next_k..].iter().rev().map(|id| {
+                                    let event = crate::ast::stmt::wait_order_event(id);
+                                    let name = self.event_ref_key_static(&event).unwrap_or_else(|| {
+                                        match &event.kind {
+                                            ExprKind::Ident(h) => self.lexical_event_name(&self.resolve_hier_name(h)),
+                                            _ => self.lexical_event_name(&id.name),
+                                        }
+                                    });
+                                    let canon = self.resolve_event_key(&name);
+                                    self.event_triggered_time.intern(&canon)
+                                }).collect();
+                                self.wait_order_remaining.insert(pid, Some(remaining));
                                 let w = self.make_event_waiter(pid, sens, cont);
                                 self.park_event_waiter(w);
                             }
                         } else {
                             eprintln!(
-                                "[xezim][warning] wait_order at time {}: none of the named events resolve to declared events; process will not resume (IEEE 1800-2017 §15.5.3)",
+                                "[xezim][warning] wait_order at time {}: none of the named events resolve to declared events; process will not resume (IEEE 1800-2017 §15.5.4)",
                                 self.time
                             );
                         }
@@ -1731,21 +1705,6 @@ impl Simulator {
                 ..
             } = &stmt.kind
             {
-                // IEEE 1800-2023 §12.4.2/.2.1: the unique/unique0/priority
-                // violation check must fire even though the runner selects the
-                // branch directly below (it does not re-enter `exec_statement`).
-                if sv_parser::is_sv2023()
-                    && unique_priority.is_some()
-                    && !Self::cond_uses_pattern_match(condition)
-                    && self.unique_check_enabled(unique_priority.as_ref())
-                {
-                    self.report_unique_priority_if(
-                        unique_priority.as_ref(),
-                        condition,
-                        else_stmt.as_deref(),
-                        stmt.span,
-                    );
-                }
                 // `if (e matches p)` / `if (... &&& ...)` binds pattern variables,
                 // which only `exec_statement` does; evaluating it here would
                 // produce the match result without the bindings. Leave it alone.
@@ -1757,13 +1716,19 @@ impl Simulator {
                     // `$urandom()`, a VPI `$systf`, `i++`) happened twice.
                     // The compiled-condition cache preserves the once-only
                     // contract: the bytecode runs once per activation.
-                    let cond_true = self
-                        .try_eval_process_cond_bytecode(pid, condition)
-                        .unwrap_or_else(|| self.eval_expr(condition).is_true());
-                    let chosen: Option<&Statement> = if cond_true {
+                    let chosen = if sv_parser::is_sv2023()
+                        && unique_priority.is_some()
+                        && self.unique_check_enabled(unique_priority.as_ref())
+                    {
+                        self.select_qualified_if(
+                            unique_priority.as_ref(), condition, then_stmt, else_stmt.as_deref(), stmt.span,
+                        )
+                    } else if self.try_eval_process_cond_bytecode(pid, condition)
+                        .unwrap_or_else(|| self.eval_expr(condition).is_true())
+                    {
                         Some(then_stmt.as_ref())
                     } else {
-                        else_stmt.as_ref().map(|b| b.as_ref())
+                        else_stmt.as_deref()
                     };
                     match chosen {
                         Some(branch) if self.stmt_is_blocking(branch) => {
@@ -2165,6 +2130,7 @@ impl Simulator {
                         ProcCont::from_frame(frame),
                     );
                 }
+                self.queue_ready_condition_waiters_first();
                 self.auto_loop_vars.truncate(saved_auto_len);
                 if fork_has_scope
                     && let Some(sv) = self.block_scope_saves.pop()
@@ -2173,6 +2139,9 @@ impl Simulator {
                 }
                 if let Some(nm) = block_name {
                     self.register_named_fork(&nm.name, &child_pids);
+                }
+                if self.vpi_cb_mask & vpi_cb::m(vpi_cb::CB_START_OF_THREAD) != 0 {
+                    self.vpi_threads_started(child_pids.iter().copied());
                 }
 
                 // An empty fork (or one whose only items were declarations)
@@ -2485,7 +2454,7 @@ impl Simulator {
                 // the NEXT iteration per §9.4.3). This replay-from-zero path
                 // remains for multi-variable / unhandled shapes that
                 // `foreach_materialize_keys_1d` declined.
-                if self.try_exec_process_loop_bytecode(pid, stmt) {
+                if self.try_exec_process_loop_bytecode(pid, stmt, &stmts[..i]) {
                     i += 1;
                     continue;
                 }

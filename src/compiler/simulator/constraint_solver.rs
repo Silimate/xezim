@@ -1647,7 +1647,15 @@ impl Simulator {
         if csp_ok
             && rand_obj_props.is_empty()
             && !rand_colls.iter().any(|c| c.kind == CollKind::Dyn)
-            && (has_soft || self.rand_order_sensitive(&constraints))
+            && (has_soft
+                || self.rand_order_sensitive(&constraints)
+                // §18.3: intersect scalar constraints with the named enum domain.
+                || (!enum_prop_types.is_empty() && !constraints.is_empty())
+                // §18.5.10: repairing a failed remainder trial with the
+                // residue itself biases that value. The joint solver draws
+                // the free quotient as well. Foreach has its own sampler.
+                || (rand_colls.is_empty()
+                    && constraints.iter().any(|c| c.items.iter().any(Self::body_has_modulo))))
         {
             csp_runs += 1;
             let saved = self
@@ -1729,6 +1737,47 @@ impl Simulator {
             .collect();
         let mut back_ref_added = false;
         let mut prior_props: Option<HashMap<String, Value>> = None;
+        // §18.4.2: whether the randc variables can be solved jointly, each held
+        // to its cycle's unused values.
+        let randc_joint = !randc_set.is_empty()
+            && real_rand_props.is_empty()
+            && rand_obj_props.is_empty()
+            && rand_colls.iter().all(|c| self.randc_coll_joins(c, &randc_set, &constraints))
+            && unpacked_agg_props.is_empty()
+            && self.randomize_subset.is_none();
+        // §18.4.2: the trials draw the elements of a randc array over their
+        // whole type and repair those a constraint rejects, and draw those of
+        // a dynamic array without a cycle. So the joint solve comes first
+        // when either can happen: it repeats no value of an element's cycle.
+        let randc_arrays_first = randc_joint
+            && rand_colls.iter().any(|c| {
+                Self::randc_coll(c, &randc_set)
+                    && (c.kind != CollKind::Fixed || !constraints.is_empty())
+            });
+        if randc_arrays_first
+            && !self.randomize_budget_exhausted
+            && !interrupt_requested()
+            && self.randc_joint_solve(
+                handle,
+                &constraints,
+                &constraint_depth,
+                &csp_rand_props,
+                &rand_colls,
+                &self.randc_cycles(&rand_props, &rand_colls, &randc_set, &enum_prop_types, &array_enums),
+                &csp_signed,
+                &csp_enums,
+                &array_enums,
+            )
+        {
+            return self.finish_randomize_success(
+                handle,
+                nested_under,
+                deferred_entry_len,
+                has_post,
+                has_rand_children,
+            );
+        }
+
         for trial in 0..trials {
             let deferred_trial_mark = self.rand_post_deferred.len();
             // Ctrl-C / SIGTERM: stop searching and let the run shut down.
@@ -3104,6 +3153,17 @@ impl Simulator {
             let mut fe_failed = false;
             let mut all_ok = sizes_ok
                 && self.rand_items_accept(handle, &constraints, &rand_colls, &mut fe_failed);
+            // §18.3: fallback repairs may assign an unnamed encoding.
+            // Check only active random properties, never state variables.
+            if all_ok {
+                all_ok = enum_prop_types.iter().all(|(name, tn)| {
+                    self.heap[handle].as_ref()
+                        .and_then(|inst| inst.read_prop(name))
+                        .filter(|v| !v.has_xz())
+                        .and_then(|v| v.to_u64())
+                        .is_some_and(|v| self.module.enum_members[tn].iter().any(|m| m.1 == v))
+                });
+            }
             // Repairs can overwrite the baseline. Check the implicit enum
             // domain too, including when all explicit constraints are off.
             if sizes_ok {
@@ -3307,6 +3367,36 @@ impl Simulator {
             } else {
                 prior_props = Some(backup);
             }
+        }
+
+        // §18.4.2, §18.5.10: the trials draw each randc variable from its
+        // cycle on its own and then check the set, which fails a set that
+        // ties randc variables together (`c == b; b < d;`). Such a set, when
+        // it is otherwise one the joint solver models, is solved there with
+        // each randc variable held to its cycle's unused values.
+        if randc_joint
+            && !randc_arrays_first
+            && !self.randomize_budget_exhausted
+            && !interrupt_requested()
+            && self.randc_joint_solve(
+                handle,
+                &constraints,
+                &constraint_depth,
+                &csp_rand_props,
+                &rand_colls,
+                &self.randc_cycles(&rand_props, &rand_colls, &randc_set, &enum_prop_types, &array_enums),
+                &csp_signed,
+                &csp_enums,
+                &array_enums,
+            )
+        {
+            return self.finish_randomize_success(
+                handle,
+                nested_under,
+                deferred_entry_len,
+                has_post,
+                has_rand_children,
+            );
         }
 
         for (c, n, elems) in coll_saved {

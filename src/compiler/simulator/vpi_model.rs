@@ -71,6 +71,11 @@ pub(super) struct PortIdx(u32);
 #[derive(Clone, Copy)]
 struct FileIdx(u32);
 #[derive(Clone, Copy)]
+struct LeafIdx(u32);
+/// `xezim_core::elaborate::elided_port_hash` of a full name.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct NameHash(u64);
+#[derive(Clone, Copy)]
 struct InstIdx(usize);
 #[derive(Clone, Default)]
 struct Names(Vec<String>);
@@ -196,6 +201,7 @@ pub(super) mod c {
     pub const TCHK_REF_TERM: c_int = 88;
     pub const EXPR: c_int = 102;
     pub const STMT: c_int = 104;
+    pub const ELSE_STMT: c_int = 73;
     pub const BASE_TYPESPEC: c_int = 703;
     pub const ELEM_TYPESPEC: c_int = 704;
     // One-to-many relations.
@@ -342,6 +348,11 @@ pub(super) mod c {
     pub const COVER: c_int = 688;
     pub const CONCURRENT_ASSERTION: c_int = 740;
     pub const ASSERTION: c_int = 744;
+}
+
+/// The name of an object's type, statements included.
+fn object_type_name(code: c_int) -> Option<&'static str> {
+    type_name(code).or_else(|| vpi_stmts::stmt_type_name(code))
 }
 
 /// `vpi_get_str(vpiType, h)`: the standard spelling of every type code the
@@ -580,6 +591,8 @@ pub(super) struct MScope {
     pub flat_suffix: String,
 }
 
+/// An object as the builder describes it; `VpiModel::add_obj` packs it into
+/// an `Obj`.
 pub(super) struct MObj {
     pub type_code: c_int,
     pub name: String,
@@ -592,9 +605,48 @@ pub(super) struct MObj {
     pub d: OData,
 }
 
+/// An object as the model keeps it. A gate-level design has tens of these per
+/// cell, so no name is stored twice: see `VpiModel::full_name`.
+pub(super) struct Obj {
+    pub type_code: c_int,
+    /// Index into `VpiModel::leaves`.
+    name: u32,
+    full: FullName,
+    pub scope: u32,
+    /// Parent object for a sub-object (a primitive's terminal, a path term).
+    pub parent: u32,
+    pub file: u32,
+    pub line: u32,
+    pub d: OData,
+}
+
+#[derive(Clone, Copy)]
+enum FullName {
+    /// An object without a name.
+    None,
+    /// The scope's full name, then the object's own.
+    Scoped,
+    /// Index into `VpiModel::own_names`.
+    Own(u32),
+}
+
+/// The signal-table name of a variable.
+pub(super) enum FlatName {
+    Own(Box<String>),
+    /// The object's full name from this byte on (it lacks the top's name).
+    Tail(u32),
+}
+
+impl From<String> for FlatName {
+    fn from(s: String) -> Self {
+        FlatName::Own(Box::new(s))
+    }
+}
+
 pub(super) struct VarData {
-    /// Signal-table name the declaration was elaborated to.
-    pub flat: String,
+    /// Signal-table name the declaration was elaborated to
+    /// (`VpiModel::flat_name`).
+    flat: FlatName,
     /// Storage: the signal id (element 0 of an array).
     pub sig: Option<usize>,
     pub td: u32,
@@ -605,7 +657,7 @@ pub(super) struct VarData {
     pub implicit: bool,
     pub is_const: bool,
     /// Struct / union members (objects).
-    pub members: Vec<u32>,
+    pub members: Box<[u32]>,
     /// A member of a packed struct: its bit range in the container.
     pub member_of: u32,
     pub lsb: u32,
@@ -624,13 +676,14 @@ pub(super) struct PortData {
 pub(super) struct ExprData {
     /// Scope the expression's names resolve in.
     pub scope: u32,
-    pub expr: Box<Expression>,
+    /// Shared by the instances of a definition where it is the same.
+    pub expr: std::rc::Rc<Expression>,
 }
 
 pub(super) enum OData {
-    Var(VarData),
+    Var(Box<VarData>),
     Param {
-        flat: String,
+        flat: Box<String>,
         sig: Option<usize>,
         td: u32,
         local: bool,
@@ -639,7 +692,11 @@ pub(super) enum OData {
     Process {
         always_type: c_int,
         stmt: u32,
+        /// Its statement in `VpiModel::stmts`.
+        body: u32,
     },
+    /// A statement: its index in `VpiModel::stmts`.
+    Stmt(u32),
     ContAssign {
         lhs: u32,
         rhs: u32,
@@ -648,8 +705,8 @@ pub(super) enum OData {
     },
     Prim {
         prim_type: c_int,
-        def_name: String,
-        terms: Vec<u32>,
+        def_name: Box<str>,
+        terms: Box<[u32]>,
         delay: u32,
         inputs: u32,
     },
@@ -668,8 +725,8 @@ pub(super) enum OData {
     },
     Expr(ExprData),
     ModPath {
-        ins: Vec<u32>,
-        outs: Vec<u32>,
+        ins: Box<[u32]>,
+        outs: Box<[u32]>,
         cond: u32,
         ifnone: bool,
     },
@@ -717,6 +774,12 @@ pub(super) enum OData {
     Assertion(vpi_assert::AssertRef),
 }
 
+impl OData {
+    fn var(v: VarData) -> Self {
+        OData::Var(Box::new(v))
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum MRef {
     Scope(u32),
@@ -728,16 +791,26 @@ pub(super) struct VpiModel {
     /// on the same thread can reuse its predecessor's stack address.
     owner: u64,
     pub scopes: Vec<MScope>,
-    pub objs: Vec<MObj>,
+    pub objs: Vec<Obj>,
+    /// Object names, each spelling once.
+    leaves: Vec<std::rc::Rc<str>>,
+    leaf_ids: HashMap<std::rc::Rc<str>, LeafIdx>,
+    /// Full names that are not their scope's name and the object's own.
+    own_names: Vec<Box<str>>,
     pub tdescs: Vec<TDesc>,
     pub enums: Vec<EnumDesc>,
     pub structs: Vec<StructDesc>,
     pub files: Vec<String>,
     file_ids: HashMap<String, FileIdx>,
-    /// VPI full name -> object.
-    pub by_name: HashMap<String, MRef>,
+    /// VPI full name -> object, by the hash of the name. A hit is compared
+    /// with the object's own name, so the names need no copy here.
+    by_hash: HashMap<NameHash, MRef>,
+    /// The names `by_hash` cannot hold: two names with one hash, and a
+    /// package's name without its `::`.
+    by_other_name: HashMap<String, MRef>,
     /// Port full name -> port object (a port shares its name with its net).
-    pub port_by_name: HashMap<String, PortIdx>,
+    port_by_hash: HashMap<NameHash, PortIdx>,
+    port_by_other_name: HashMap<String, PortIdx>,
     pub inst_scope: HashMap<isize, u32>,
     /// Top-level instances, then packages.
     pub tops: Vec<u32>,
@@ -750,6 +823,12 @@ pub(super) struct VpiModel {
     /// Objects made on demand (typespecs, ranges), keyed by what they
     /// describe, so asking twice yields the same object.
     memo: HashMap<(u8, u32, u32), u32>,
+    /// The specify blocks of each scope whose objects are not made yet.
+    unfilled_specify: HashMap<u32, Vec<std::rc::Rc<SpecifyDef>>>,
+    /// The statements of the source's procedures (see `vpi_stmts`).
+    pub stmts: Vec<vpi_stmts::StmtDecl>,
+    /// The statement of each named block an application asked about.
+    pub block_stmts: HashMap<u32, u32>,
 }
 
 thread_local! {
@@ -800,10 +879,9 @@ impl VpiModel {
     fn add_scope(&mut self, s: MScope) -> u32 {
         let idx = self.scopes.len() as u32;
         let parent = s.parent;
-        self.by_name
-            .entry(s.full.clone())
-            .or_insert(MRef::Scope(idx));
+        let full = s.full.clone();
         self.scopes.push(s);
+        self.register(&full, MRef::Scope(idx));
         if parent != NONE {
             self.scopes[parent as usize].children.push(idx);
         }
@@ -812,15 +890,161 @@ impl VpiModel {
 
     fn add_obj(&mut self, o: MObj, register: bool, member: bool) -> u32 {
         let idx = self.objs.len() as u32;
-        if register && !o.full.is_empty() {
-            self.by_name.entry(o.full.clone()).or_insert(MRef::Obj(idx));
+        let MObj {
+            type_code,
+            name,
+            full,
+            scope,
+            parent,
+            file,
+            line,
+            mut d,
+        } = o;
+        let packed = if full.is_empty() {
+            FullName::None
+        } else if self
+            .scoped_leaf(scope, &full)
+            .is_some_and(|leaf| leaf == name)
+        {
+            FullName::Scoped
+        } else {
+            self.own_names.push(full.as_str().into());
+            FullName::Own((self.own_names.len() - 1) as u32)
+        };
+        if let OData::Var(v) = &mut d
+            && let FlatName::Own(flat) = &v.flat
+            && full.ends_with(flat.as_str())
+        {
+            v.flat = FlatName::Tail((full.len() - flat.len()) as u32);
         }
-        let scope = o.scope;
-        self.objs.push(o);
+        let name = self.leaf_id(&name);
+        self.objs.push(Obj {
+            type_code,
+            name,
+            full: packed,
+            scope,
+            parent,
+            file,
+            line,
+            d,
+        });
+        if register && !full.is_empty() {
+            self.register(&full, MRef::Obj(idx));
+        }
         if member && scope != NONE {
             self.scopes[scope as usize].members.push(idx);
         }
         idx
+    }
+
+    fn leaf_id(&mut self, name: &str) -> u32 {
+        if let Some(&LeafIdx(i)) = self.leaf_ids.get(name) {
+            return i;
+        }
+        let i = self.leaves.len() as u32;
+        let leaf: std::rc::Rc<str> = name.into();
+        self.leaves.push(leaf.clone());
+        self.leaf_ids.insert(leaf, LeafIdx(i));
+        i
+    }
+
+    /// The part of `full` after the name of `scope`, when it starts with it.
+    fn scoped_leaf<'s>(&self, scope: u32, full: &'s str) -> Option<&'s str> {
+        let sc = self.scopes.get(scope as usize)?;
+        let rest = full.strip_prefix(sc.full.as_str())?;
+        match sc.kind {
+            SKind::Package => Some(rest),
+            _ => rest.strip_prefix('.'),
+        }
+    }
+
+    /// The object's own name; empty when it has none.
+    pub fn name(&self, o: u32) -> &str {
+        &self.leaves[self.objs[o as usize].name as usize]
+    }
+
+    /// The object's VPI full name; empty when it has none.
+    pub fn full_name(&self, o: u32) -> String {
+        let ob = &self.objs[o as usize];
+        match ob.full {
+            FullName::None => String::new(),
+            FullName::Own(i) => self.own_names[i as usize].to_string(),
+            FullName::Scoped => {
+                let sc = &self.scopes[ob.scope as usize];
+                let sep = if sc.kind == SKind::Package { "" } else { "." };
+                format!("{}{}{}", sc.full, sep, self.name(o))
+            }
+        }
+    }
+
+    /// The signal-table name of variable `o`, whose data is `v`.
+    fn flat_name(&self, o: u32, v: &VarData) -> String {
+        match &v.flat {
+            FlatName::Own(s) => s.to_string(),
+            FlatName::Tail(at) => self.full_name(o).split_off(*at as usize),
+        }
+    }
+
+    fn is_named(&self, r: MRef, name: &str) -> bool {
+        match r {
+            MRef::Scope(s) => self.scopes[s as usize].full == name,
+            MRef::Obj(o) => {
+                let ob = &self.objs[o as usize];
+                match ob.full {
+                    FullName::None => false,
+                    FullName::Own(i) => *self.own_names[i as usize] == *name,
+                    FullName::Scoped => self
+                        .scoped_leaf(ob.scope, name)
+                        .is_some_and(|leaf| leaf == self.name(o)),
+                }
+            }
+        }
+    }
+
+    fn name_hash(name: &str) -> NameHash {
+        NameHash(xezim_core::elaborate::elided_port_hash(name))
+    }
+
+    /// The scope or object with the VPI full name `name`.
+    pub fn by_name(&self, name: &str) -> Option<MRef> {
+        match self.by_hash.get(&Self::name_hash(name)) {
+            Some(&r) if self.is_named(r, name) => Some(r),
+            _ => self.by_other_name.get(name).copied(),
+        }
+    }
+
+    /// Let `name` find `r`, unless it finds something already.
+    fn register(&mut self, name: &str, r: MRef) {
+        if self.by_name(name).is_some() {
+            return;
+        }
+        let hash = Self::name_hash(name);
+        if self.is_named(r, name) && !self.by_hash.contains_key(&hash) {
+            self.by_hash.insert(hash, r);
+        } else {
+            self.by_other_name.insert(name.to_string(), r);
+        }
+    }
+
+    fn port_by_name(&self, name: &str) -> Option<u32> {
+        match self.port_by_hash.get(&Self::name_hash(name)) {
+            Some(&PortIdx(p)) if self.is_named(MRef::Obj(p), name) => Some(p),
+            _ => self.port_by_other_name.get(name).map(|&PortIdx(p)| p),
+        }
+    }
+
+    /// Let `name` find port `p`, also when it found another before.
+    fn register_port(&mut self, name: &str, p: u32) {
+        let hash = Self::name_hash(name);
+        let clash = match self.port_by_hash.get(&hash) {
+            Some(&PortIdx(q)) => !self.is_named(MRef::Obj(q), name),
+            None => false,
+        };
+        if clash || !self.is_named(MRef::Obj(p), name) {
+            self.port_by_other_name.insert(name.to_string(), PortIdx(p));
+        } else {
+            self.port_by_hash.insert(hash, PortIdx(p));
+        }
     }
 
     fn add_td(&mut self, t: TDesc) -> u32 {
@@ -954,7 +1178,7 @@ impl VpiModel {
     }
 
     /// An on-demand object, made once per key.
-    fn memo_obj(&mut self, key: (u8, u32, u32), make: impl FnOnce(&mut Self) -> MObj) -> u32 {
+    pub(super) fn memo_obj(&mut self, key: (u8, u32, u32), make: impl FnOnce(&mut Self) -> MObj) -> u32 {
         if let Some(&i) = self.memo.get(&key) {
             return i;
         }
@@ -1057,7 +1281,7 @@ impl VpiModel {
         while s != NONE {
             let sc = &self.scopes[s as usize];
             let key = format!("{}.{}", sc.full, name);
-            if self.by_name.contains_key(&key) {
+            if self.by_name(&key).is_some() {
                 return None;
             }
             if let Some((g, v)) = self.genvars.get(&s) {
@@ -1084,17 +1308,14 @@ impl VpiModel {
             } else {
                 format!("{}.{}", sc.full, name)
             };
-            if let Some(r) = self.by_name.get(&key) {
-                return Some(*r);
+            if let Some(r) = self.by_name(&key) {
+                return Some(r);
             }
             s = sc.parent;
         }
         for &p in &self.packages {
-            if let Some(r) = self
-                .by_name
-                .get(&format!("{}{}", self.scopes[p as usize].full, name))
-            {
-                return Some(*r);
+            if let Some(r) = self.by_name(&format!("{}{}", self.scopes[p as usize].full, name)) {
+                return Some(r);
             }
         }
         None
@@ -1263,8 +1484,16 @@ struct PortDecl {
 }
 
 struct Builder<'a> {
+    /// Expressions of the parsed definitions, by address: the text outlives
+    /// the builder, so an address names one expression.
+    shared_exprs: HashMap<AstKey, std::rc::Rc<Expression>>,
+    /// The specify blocks met so far, by address.
+    specify_defs: HashMap<AstKey, std::rc::Rc<SpecifyDef>>,
     sim: &'a Simulator,
     m: VpiModel,
+    /// The table entry of each procedure's statement, by its address: the
+    /// instances of a module share it.
+    stmt_bodies: HashMap<usize, u32>,
     defs: HashMap<&'a str, (DefRef<'a>, u32)>,
     packages: Vec<(&'a PackageDeclaration, u32)>,
     /// §23.11 `bind` directives, with their source file.
@@ -1356,15 +1585,26 @@ impl<'a> Builder<'a> {
                 structs: Vec::new(),
                 files: Vec::new(),
                 file_ids: HashMap::default(),
-                by_name: HashMap::default(),
-                port_by_name: HashMap::default(),
+                leaves: Vec::new(),
+                leaf_ids: HashMap::default(),
+                own_names: Vec::new(),
+                by_hash: HashMap::default(),
+                by_other_name: HashMap::default(),
+                port_by_hash: HashMap::default(),
+                port_by_other_name: HashMap::default(),
                 inst_scope: HashMap::default(),
                 tops: Vec::new(),
                 packages: Vec::new(),
                 placeholders: HashSet::default(),
                 genvars: HashMap::default(),
                 memo: HashMap::default(),
+                unfilled_specify: HashMap::default(),
+                stmts: Vec::new(),
+                block_stmts: HashMap::default(),
             },
+            shared_exprs: HashMap::default(),
+            specify_defs: HashMap::default(),
+            stmt_bodies: HashMap::default(),
             defs: HashMap::default(),
             packages: Vec::new(),
             binds: Vec::new(),
@@ -1538,7 +1778,7 @@ impl<'a> Builder<'a> {
         let full = self.m.scopes[ctx.scope as usize].full.clone();
         for n in names {
             let vfull = format!("{}.{}", full, n);
-            if self.m.by_name.contains_key(&vfull) {
+            if self.m.by_name(&vfull).is_some() {
                 continue;
             }
             let flat = format!("{}{}", ctx.flat_prefix, n);
@@ -1563,8 +1803,8 @@ impl<'a> Builder<'a> {
                     parent: NONE,
                     file: NONE,
                     line: 0,
-                    d: OData::Var(VarData {
-                        flat,
+                    d: OData::var(VarData {
+                        flat: flat.into(),
                         sig,
                         td,
                         net_type: c::WIRE,
@@ -1572,7 +1812,7 @@ impl<'a> Builder<'a> {
                         automatic: false,
                         implicit: true,
                         is_const: false,
-                        members: Vec::new(),
+                        members: Box::default(),
                         member_of: NONE,
                         lsb: 0,
                         width: 0,
@@ -1778,7 +2018,7 @@ impl<'a> Builder<'a> {
                 let segs: Vec<&str> = rest.split('.').collect();
                 for seg in &segs[..segs.len().saturating_sub(1)] {
                     cur = format!("{}.{}", cur, seg);
-                    if let Some(MRef::Scope(s)) = self.m.by_name.get(&cur) {
+                    if let Some(MRef::Scope(s)) = &self.m.by_name(&cur) {
                         scope = *s;
                     }
                 }
@@ -1981,7 +2221,7 @@ impl<'a> Builder<'a> {
         });
         self.m.packages.push(s);
         // `vpi_handle_by_name("pkg", NULL)` as well as `"pkg::"`.
-        self.m.by_name.entry(name.clone()).or_insert(MRef::Scope(s));
+        self.m.register(&name, MRef::Scope(s));
         let ctx = Ctx {
             scope: s,
             file: fi,
@@ -2042,15 +2282,15 @@ impl<'a> Builder<'a> {
             });
             let d = if ty == c::PARAMETER {
                 OData::Param {
-                    flat: flat.clone(),
+                    flat: Box::new(flat.clone()),
                     sig: Some(id),
                     td,
                     local: false,
                     const_type: c::DEC_CONST,
                 }
             } else {
-                OData::Var(VarData {
-                    flat: flat.clone(),
+                OData::var(VarData {
+                    flat: flat.clone().into(),
                     sig: (id != usize::MAX).then_some(id),
                     td,
                     net_type: if ty == c::NET { c::WIRE } else { 0 },
@@ -2058,7 +2298,7 @@ impl<'a> Builder<'a> {
                     automatic: false,
                     implicit: false,
                     is_const: false,
-                    members: Vec::new(),
+                    members: Box::default(),
                     member_of: NONE,
                     lsb: 0,
                     width: 0,
@@ -2610,7 +2850,7 @@ impl<'a> Builder<'a> {
         }
         let (file, line) = self.loc(if span.start == 0 { name.span } else { span }, ctx.file);
         // A non-ANSI port completed by a later net/variable declaration.
-        if let Some(MRef::Obj(o)) = self.m.by_name.get(&full).copied() {
+        if let Some(MRef::Obj(o)) = self.m.by_name(&full) {
             let keep_dir;
             {
                 let ob = &self.m.objs[o as usize];
@@ -2681,8 +2921,8 @@ impl<'a> Builder<'a> {
                 parent: NONE,
                 file,
                 line,
-                d: OData::Var(VarData {
-                    flat: flat.clone(),
+                d: OData::var(VarData {
+                    flat: flat.clone().into(),
                     sig,
                     td,
                     net_type,
@@ -2690,7 +2930,7 @@ impl<'a> Builder<'a> {
                     automatic,
                     implicit: false,
                     is_const,
-                    members: Vec::new(),
+                    members: Box::default(),
                     member_of: NONE,
                     lsb: 0,
                     width: 0,
@@ -2771,8 +3011,8 @@ impl<'a> Builder<'a> {
                     parent: o,
                     file,
                     line: *line,
-                    d: OData::Var(VarData {
-                        flat: mflat.clone(),
+                    d: OData::var(VarData {
+                        flat: mflat.clone().into(),
                         sig,
                         td,
                         net_type: if net { c::WIRE } else { 0 },
@@ -2780,7 +3020,7 @@ impl<'a> Builder<'a> {
                         automatic: false,
                         implicit: false,
                         is_const: false,
-                        members: Vec::new(),
+                        members: Box::default(),
                         member_of: if sd.packed { o } else { NONE },
                         lsb,
                         width,
@@ -2797,7 +3037,7 @@ impl<'a> Builder<'a> {
             members.push(mo);
         }
         if let OData::Var(v) = &mut self.m.objs[o as usize].d {
-            v.members = members;
+            v.members = members.into();
         }
     }
 
@@ -3023,7 +3263,7 @@ impl<'a> Builder<'a> {
         } else {
             format!("{}.{}", sc.full, a.name.name)
         };
-        if self.m.by_name.contains_key(&full) {
+        if self.m.by_name(&full).is_some() {
             return;
         }
         let mut flat = Self::flat_name(ctx, &a.name.name);
@@ -3072,7 +3312,7 @@ impl<'a> Builder<'a> {
                 file,
                 line,
                 d: OData::Param {
-                    flat,
+                    flat: Box::new(flat),
                     sig,
                     td,
                     local,
@@ -3086,32 +3326,34 @@ impl<'a> Builder<'a> {
 
     // --- expressions ---------------------------------------------------
 
+    /// A copy of `e` with its position in `file`.
+    fn placed(&mut self, e: &Expression, file: u32) -> PlacedExpr {
+        (std::rc::Rc::new(e.clone()), self.loc(e.span, file))
+    }
+
     fn expr_obj(&mut self, e: &Expression, scope: u32, file: u32) -> u32 {
-        let (f, line) = self.loc(e.span, file);
-        let ty = match &e.kind {
-            ExprKind::Number(_) | ExprKind::StringLiteral(_) => c::CONSTANT,
-            ExprKind::Ident(_) => c::REF_OBJ,
-            ExprKind::Index { .. } => c::BIT_SELECT,
-            ExprKind::RangeSelect(_bx_range_select) => { c::PART_SELECT },
-            _ => c::OPERATION,
-        };
-        self.m.add_obj(
-            MObj {
-                type_code: ty,
-                name: String::new(),
-                full: String::new(),
-                scope,
-                parent: NONE,
-                file: f,
-                line,
-                d: OData::Expr(ExprData {
-                    scope,
-                    expr: Box::new(e.clone()),
-                }),
-            },
-            false,
-            false,
-        )
+        self.shared_expr_obj(std::rc::Rc::new(e.clone()), scope, file)
+    }
+
+    /// `expr_obj` of an expression in a definition's text, kept once for all
+    /// instances of the definition.
+    fn source_expr_obj(&mut self, e: &'a Expression, scope: u32, file: u32) -> u32 {
+        let shared = self
+            .shared_exprs
+            .entry(AstKey(std::ptr::from_ref(e) as usize))
+            .or_insert_with(|| std::rc::Rc::new(e.clone()))
+            .clone();
+        self.shared_expr_obj(shared, scope, file)
+    }
+
+    fn shared_expr_obj(
+        &mut self,
+        e: std::rc::Rc<Expression>,
+        scope: u32,
+        file: u32,
+    ) -> u32 {
+        let at = self.loc(e.span, file);
+        self.m.add_expr(&(e, at), scope)
     }
 
     /// An expression object that stands for variable `o` itself.
@@ -3123,7 +3365,7 @@ impl<'a> Builder<'a> {
                 module_scoped: false,
                 path: vec![HierPathSegment {
                     name: Identifier {
-                        name: ob.name.clone(),
+                        name: self.m.name(o).to_string(),
                         span: Span::dummy(),
                     },
                     selects: Vec::new(),
@@ -3150,7 +3392,7 @@ impl<'a> Builder<'a> {
                 line,
                 d: OData::Expr(ExprData {
                     scope,
-                    expr: Box::new(e),
+                    expr: std::rc::Rc::new(e),
                 }),
             },
             false,
@@ -3169,6 +3411,18 @@ impl<'a> Builder<'a> {
         ctx: &Ctx,
     ) {
         let (file, line) = self.loc(span, ctx.file);
+        let key = stmt as *const Statement as usize;
+        let body = match self.stmt_bodies.get(&key) {
+            Some(&b) => b,
+            None => {
+                let mut stmts = std::mem::take(&mut self.m.stmts);
+                let b =
+                    vpi_stmts::declare(stmt, &mut stmts, &mut |span| self.loc(span, ctx.file));
+                self.m.stmts = stmts;
+                self.stmt_bodies.insert(key, b);
+                b
+            }
+        };
         let p = self.m.add_obj(
             MObj {
                 type_code: ty,
@@ -3181,6 +3435,7 @@ impl<'a> Builder<'a> {
                 d: OData::Process {
                     always_type,
                     stmt: NONE,
+                    body,
                 },
             },
             false,
@@ -3448,14 +3703,18 @@ impl<'a> Builder<'a> {
                 })
                 .collect();
             let inputs = dirs.iter().filter(|&&d| d == c::INPUT).count() as u32;
-            let terms: Vec<(&'a Expression, c_int)> =
-                g.terminals.iter().zip(dirs.iter().copied()).collect();
+            let terms: Vec<(std::borrow::Cow<'a, Expression>, c_int)> = g
+                .terminals
+                .iter()
+                .map(std::borrow::Cow::Borrowed)
+                .zip(dirs.iter().copied())
+                .collect();
             self.primitive(
                 g.name.as_ref(),
                 ty,
                 prim_type,
                 def,
-                &terms,
+                terms,
                 gi.delay.as_deref(),
                 inputs,
                 g.span,
@@ -3471,7 +3730,7 @@ impl<'a> Builder<'a> {
         ty: c_int,
         prim_type: c_int,
         def: &str,
-        terms: &[(&Expression, c_int)],
+        terms: Vec<(std::borrow::Cow<'a, Expression>, c_int)>,
         delay: Option<&'a Expression>,
         inputs: u32,
         span: Span,
@@ -3498,8 +3757,8 @@ impl<'a> Builder<'a> {
                 line,
                 d: OData::Prim {
                     prim_type,
-                    def_name: def.to_string(),
-                    terms: Vec::new(),
+                    def_name: def.into(),
+                    terms: Box::default(),
                     delay,
                     inputs,
                 },
@@ -3508,8 +3767,13 @@ impl<'a> Builder<'a> {
             true,
         );
         let mut tv = Vec::new();
-        for (i, (e, dir)) in terms.iter().enumerate() {
-            let expr = self.expr_obj(e, ctx.scope, ctx.file);
+        for (i, (e, dir)) in terms.into_iter().enumerate() {
+            let expr = match e {
+                std::borrow::Cow::Borrowed(e) => self.source_expr_obj(e, ctx.scope, ctx.file),
+                std::borrow::Cow::Owned(e) => {
+                    self.shared_expr_obj(std::rc::Rc::new(e), ctx.scope, ctx.file)
+                }
+            };
             let t = self.m.add_obj(
                 MObj {
                     type_code: c::PRIM_TERM,
@@ -3521,7 +3785,7 @@ impl<'a> Builder<'a> {
                     line,
                     d: OData::PrimTerm {
                         index: i as u32,
-                        dir: *dir,
+                        dir,
                         expr,
                     },
                 },
@@ -3531,7 +3795,7 @@ impl<'a> Builder<'a> {
             tv.push(t);
         }
         if let OData::Prim { terms, .. } = &mut self.m.objs[p as usize].d {
-            *terms = tv;
+            *terms = tv.into();
         }
     }
 
@@ -3555,10 +3819,10 @@ impl<'a> Builder<'a> {
                         _ => None,
                     })
                     .collect();
-                let terms: Vec<(&Expression, c_int)> = exprs
-                    .iter()
+                let terms: Vec<(std::borrow::Cow<'a, Expression>, c_int)> = exprs
+                    .into_iter()
                     .enumerate()
-                    .map(|(i, e)| (e.as_ref(), if i == 0 { c::OUTPUT } else { c::INPUT }))
+                    .map(|(i, e)| (e, if i == 0 { c::OUTPUT } else { c::INPUT }))
                     .collect();
                 let inputs = u.ports.len().saturating_sub(1) as u32;
                 self.primitive(
@@ -3570,7 +3834,7 @@ impl<'a> Builder<'a> {
                         c::COMB_PRIM
                     },
                     &u.name.name,
-                    &terms,
+                    terms,
                     None,
                     inputs,
                     hi.span,
@@ -3683,8 +3947,8 @@ impl<'a> Builder<'a> {
         for (i, pname) in names.iter().enumerate() {
             let decl = decls.iter().find(|d| d.name == *pname);
             let full = format!("{}.{}", scope_full, pname);
-            let low = match self.m.by_name.get(&full) {
-                Some(MRef::Obj(o)) => *o,
+            let low = match self.m.by_name(&full) {
+                Some(MRef::Obj(o)) => o,
                 _ => NONE,
             };
             let dir = decl.map(|d| d.dir).unwrap_or_else(|| match low {
@@ -3769,12 +4033,12 @@ impl<'a> Builder<'a> {
                 false,
                 true,
             );
-            self.m.port_by_name.insert(full, PortIdx(po));
+            self.m.register_port(&full, po);
         }
     }
 
     fn expr_obj_owned(&mut self, e: Expression, scope: u32, file: u32) -> u32 {
-        let o = self.expr_obj(&e, scope, file);
+        let o = self.shared_expr_obj(std::rc::Rc::new(e), scope, file);
         // The port-connection location is the parent's source file, whose
         // span we do not know here; keep only the scope.
         let _ = file;
@@ -4161,7 +4425,7 @@ impl<'a> Builder<'a> {
         } else {
             format!("{}.{}", psc.full, name)
         };
-        if self.m.by_name.contains_key(&full) {
+        if self.m.by_name(&full).is_some() {
             return None;
         }
         let automatic = match lifetime {
@@ -4398,66 +4662,39 @@ impl<'a> Builder<'a> {
 
     // --- specify -------------------------------------------------------
 
+    /// Note the specify block for `VpiModel::fill_specify`.
     fn specify(&mut self, sb: &'a SpecifyBlock, ctx: &Ctx) {
-        for p in &sb.paths {
-            let (file, line) = self.loc(p.span, ctx.file);
-            let cond = match &p.cond {
-                Some(e) => self.expr_obj(e, ctx.scope, ctx.file),
-                None => NONE,
-            };
-            let mp = self.m.add_obj(
-                MObj {
-                    type_code: c::MOD_PATH,
-                    name: String::new(),
-                    full: String::new(),
-                    scope: ctx.scope,
-                    parent: NONE,
-                    file,
-                    line,
-                    d: OData::ModPath {
-                        ins: Vec::new(),
-                        outs: Vec::new(),
-                        cond,
-                        ifnone: p.ifnone,
-                    },
-                },
-                false,
-                true,
-            );
-            let mut ins = Vec::new();
-            let mut outs = Vec::new();
-            for (list, dir, out) in [
-                (&p.srcs, c::INPUT, &mut ins),
-                (&p.dsts, c::OUTPUT, &mut outs),
-            ] {
-                for id in list.iter() {
-                    let e = ident_expr(&id.name);
-                    let expr = self.expr_obj(&e, ctx.scope, ctx.file);
-                    let (f, l) = self.loc(id.span, ctx.file);
-                    out.push(self.m.add_obj(
-                        MObj {
-                            type_code: c::PATH_TERM,
-                            name: String::new(),
-                            full: String::new(),
-                            scope: ctx.scope,
-                            parent: mp,
-                            file: f,
-                            line: l,
-                            d: OData::PathTerm { dir, expr },
-                        },
-                        false,
-                        false,
-                    ));
-                }
+        let key = AstKey(std::ptr::from_ref(sb) as usize);
+        let def = match self.specify_defs.get(&key) {
+            Some(def) => std::rc::Rc::clone(def),
+            None => {
+                let def = std::rc::Rc::new(self.specify_def(sb, ctx.file));
+                self.specify_defs.insert(key, std::rc::Rc::clone(&def));
+                def
             }
-            if let OData::ModPath {
-                ins: i, outs: o, ..
-            } = &mut self.m.objs[mp as usize].d
-            {
-                *i = ins;
-                *o = outs;
-            }
-        }
+        };
+        self.m.unfilled_specify.entry(ctx.scope).or_default().push(def);
+    }
+
+    fn specify_def(&mut self, sb: &SpecifyBlock, file: u32) -> SpecifyDef {
+        let paths = sb
+            .paths
+            .iter()
+            .map(|p| SpecifyPath {
+                at: self.loc(p.span, file),
+                cond: p.cond.as_ref().map(|e| self.placed(e, file)),
+                ifnone: p.ifnone,
+                terms: [(&p.srcs, c::INPUT), (&p.dsts, c::OUTPUT)]
+                    .into_iter()
+                    .flat_map(|(list, dir)| list.iter().map(move |id| (id, dir)))
+                    .map(|(id, dir)| {
+                        let at = self.loc(id.span, file);
+                        (dir, at, self.placed(&ident_expr(&id.name), file))
+                    })
+                    .collect(),
+            })
+            .collect();
+        let mut checks = Vec::new();
         for tc in &sb.timing_checks {
             let (tchk_type, ref_i, data_i, notif_i) = match tc.name.as_str() {
                 "$setup" => (c::SETUP, Some(1), Some(0), Some(3)),
@@ -4474,71 +4711,181 @@ impl<'a> Builder<'a> {
                 "$nochange" => (c::NO_CHANGE, Some(0), Some(1), Some(4)),
                 _ => continue,
             };
-            let (file, line) = self.loc(tc.span, ctx.file);
-            let t = self.m.add_obj(
-                MObj {
-                    type_code: c::TCHK,
-                    name: tc.name.clone(),
-                    full: String::new(),
-                    scope: ctx.scope,
-                    parent: NONE,
-                    file,
-                    line,
-                    d: OData::Tchk {
-                        tchk_type,
-                        ref_term: NONE,
-                        data_term: NONE,
-                        notifier: NONE,
-                    },
-                },
-                false,
-                true,
-            );
-            let term = |b: &mut Self, i: Option<usize>, is_notifier: bool| -> u32 {
-                let Some(Some(a)) = i.and_then(|i| tc.args.get(i)) else {
-                    return NONE;
-                };
-                if is_notifier {
-                    return b.expr_obj(&a.expr, ctx.scope, ctx.file);
-                }
-                let expr = b.expr_obj(&a.expr, ctx.scope, ctx.file);
-                let cond = match &a.cond {
-                    Some(e) => b.expr_obj(e, ctx.scope, ctx.file),
-                    None => NONE,
-                };
-                let edge = match a.edges {
-                    None => 0,
-                    Some(mask) => edge_code(mask),
-                };
-                b.m.add_obj(
-                    MObj {
-                        type_code: c::TCHK_TERM,
-                        name: String::new(),
-                        full: String::new(),
-                        scope: ctx.scope,
-                        parent: t,
-                        file,
-                        line,
-                        d: OData::TchkTerm { edge, expr, cond },
-                    },
-                    false,
-                    false,
-                )
+            let arg = |i: Option<usize>| i.and_then(|i| tc.args.get(i)?.as_ref());
+            let mut term = |i: Option<usize>| {
+                arg(i).map(|a| {
+                    let cond = a.cond.as_ref().map(|e| self.placed(e, file));
+                    (a.edges.map_or(0, edge_code), self.placed(&a.expr, file), cond)
+                })
             };
-            let r = term(self, ref_i, false);
-            let d = term(self, data_i, false);
-            let n = term(self, notif_i, true);
-            if let OData::Tchk {
+            let (ref_term, data_term) = (term(ref_i), term(data_i));
+            checks.push(SpecifyCheck {
+                name: tc.name.clone(),
+                tchk_type,
+                at: self.loc(tc.span, file),
                 ref_term,
                 data_term,
-                notifier,
-                ..
-            } = &mut self.m.objs[t as usize].d
-            {
-                *ref_term = r;
-                *data_term = d;
-                *notifier = n;
+                notifier: arg(notif_i).map(|a| self.placed(&a.expr, file)),
+            });
+        }
+        SpecifyDef { paths, checks }
+    }
+}
+
+/// An expression and its source position: file and line.
+type PlacedExpr = (std::rc::Rc<Expression>, (u32, u32));
+
+/// A specify block as its definition declares it, with the source position
+/// of each construct.
+struct SpecifyDef {
+    paths: Vec<SpecifyPath>,
+    checks: Vec<SpecifyCheck>,
+}
+
+struct SpecifyPath {
+    at: (u32, u32),
+    cond: Option<PlacedExpr>,
+    ifnone: bool,
+    /// Direction, position and name of each terminal, inputs first.
+    terms: Vec<(c_int, (u32, u32), PlacedExpr)>,
+}
+
+/// `vpiEdge` flags, expression and condition of a timing check terminal.
+type SpecifyTerm = (c_int, PlacedExpr, Option<PlacedExpr>);
+
+struct SpecifyCheck {
+    name: String,
+    tchk_type: c_int,
+    at: (u32, u32),
+    ref_term: Option<SpecifyTerm>,
+    data_term: Option<SpecifyTerm>,
+    notifier: Option<PlacedExpr>,
+}
+
+impl VpiModel {
+    /// An object for expression `e`, whose names resolve in `scope`.
+    fn add_expr(&mut self, e: &PlacedExpr, scope: u32) -> u32 {
+        let (expr, (file, line)) = e;
+        let type_code = match &expr.kind {
+            ExprKind::Number(_) | ExprKind::StringLiteral(_) => c::CONSTANT,
+            ExprKind::Ident(_) => c::REF_OBJ,
+            ExprKind::Index { .. } => c::BIT_SELECT,
+            ExprKind::RangeSelect(_) => c::PART_SELECT,
+            _ => c::OPERATION,
+        };
+        let object = MObj {
+            type_code,
+            name: String::new(),
+            full: String::new(),
+            scope,
+            parent: NONE,
+            file: *file,
+            line: *line,
+            d: OData::Expr(ExprData {
+                scope,
+                expr: expr.clone(),
+            }),
+        };
+        self.add_obj(object, false, false)
+    }
+
+    /// Make the module paths and timing checks of scope `s`. They have no
+    /// names, so only an iteration over the scope reaches them, and a
+    /// gate-level design has dozens for each of its cells.
+    fn fill_specify(&mut self, s: u32) {
+        for def in self.unfilled_specify.remove(&s).unwrap_or_default() {
+            for p in &def.paths {
+                self.add_specify_path(s, p);
             }
+            for check in &def.checks {
+                self.add_specify_check(s, check);
+            }
+        }
+    }
+
+    fn add_specify_path(&mut self, scope: u32, p: &SpecifyPath) {
+        let cond = match &p.cond {
+            Some(e) => self.add_expr(e, scope),
+            None => NONE,
+        };
+        let unnamed = |type_code, parent, (file, line), d| MObj {
+            type_code,
+            name: String::new(),
+            full: String::new(),
+            scope,
+            parent,
+            file,
+            line,
+            d,
+        };
+        let path = OData::ModPath {
+            ins: Box::default(),
+            outs: Box::default(),
+            cond,
+            ifnone: p.ifnone,
+        };
+        let mp = self.add_obj(unnamed(c::MOD_PATH, NONE, p.at, path), false, true);
+        let mut terms = [Vec::new(), Vec::new()];
+        for (dir, at, name) in &p.terms {
+            let expr = self.add_expr(name, scope);
+            let term = unnamed(c::PATH_TERM, mp, *at, OData::PathTerm { dir: *dir, expr });
+            terms[usize::from(*dir != c::INPUT)].push(self.add_obj(term, false, false));
+        }
+        if let OData::ModPath { ins, outs, .. } = &mut self.objs[mp as usize].d {
+            let [i, o] = terms;
+            *ins = i.into();
+            *outs = o.into();
+        }
+    }
+
+    fn add_specify_check(&mut self, scope: u32, check: &SpecifyCheck) {
+        let object = |type_code, name, parent, d| MObj {
+            type_code,
+            name,
+            full: String::new(),
+            scope,
+            parent,
+            file: check.at.0,
+            line: check.at.1,
+            d,
+        };
+        let d = OData::Tchk {
+            tchk_type: check.tchk_type,
+            ref_term: NONE,
+            data_term: NONE,
+            notifier: NONE,
+        };
+        let t = self.add_obj(object(c::TCHK, check.name.clone(), NONE, d), false, true);
+        let mut terms = [NONE; 2];
+        for (slot, term) in terms.iter_mut().zip([&check.ref_term, &check.data_term]) {
+            let Some((edge, expr, cond)) = term else {
+                continue;
+            };
+            let expr = self.add_expr(expr, scope);
+            let cond = match cond {
+                Some(e) => self.add_expr(e, scope),
+                None => NONE,
+            };
+            let d = OData::TchkTerm {
+                edge: *edge,
+                expr,
+                cond,
+            };
+            *slot = self.add_obj(object(c::TCHK_TERM, String::new(), t, d), false, false);
+        }
+        let n = match &check.notifier {
+            Some(e) => self.add_expr(e, scope),
+            None => NONE,
+        };
+        if let OData::Tchk {
+            ref_term,
+            data_term,
+            notifier,
+            ..
+        } = &mut self.objs[t as usize].d
+        {
+            [*ref_term, *data_term] = terms;
+            *notifier = n;
         }
     }
 }
@@ -4618,7 +4965,7 @@ fn dyn_bounds(m: &VpiModel, sim: &Simulator, o: u32) -> Option<(i64, i64)> {
     };
     match m.tdescs[v.td as usize].unpacked.first() {
         Some(UDim::Dynamic | UDim::Queue) => {
-            let n = sim.seq_size_opt(&v.flat)
+            let n = sim.seq_size_opt(&m.flat_name(o, v))
                 .unwrap_or(0) as i64;
             Some((0, n - 1))
         }
@@ -4648,7 +4995,7 @@ pub(super) fn scope_handle(m: &VpiModel, s: u32) -> VpiHandle {
 
 fn plain_obj_handle(m: &VpiModel, o: u32) -> VpiHandle {
     let ob = &m.objs[o as usize];
-    let mut h = VpiHandle::signal(o as usize, ob.type_code, &ob.name, &ob.full);
+    let mut h = VpiHandle::signal(o as usize, ob.type_code, m.name(o), &m.full_name(o));
     h.kind = VpiKind::Obj;
     h
 }
@@ -4674,7 +5021,7 @@ fn fixed_count(t: &TDesc) -> Option<u32> {
 pub(super) fn obj_handle(m: &mut VpiModel, sim: &mut Simulator, o: u32) -> VpiHandle {
     let (ty, name, full) = {
         let ob = &m.objs[o as usize];
-        (ob.type_code, ob.name.clone(), ob.full.clone())
+        (ob.type_code, m.name(o).to_string(), m.full_name(o))
     };
     match &m.objs[o as usize].d {
         OData::Var(v) => {
@@ -4800,7 +5147,7 @@ fn expr_handle(m: &mut VpiModel, sim: &mut Simulator, o: u32) -> VpiHandle {
             let name = ident_path(h);
             if let Some(r) = m
                 .resolve_name(scope, &name)
-                .or_else(|| m.by_name.get(&name).copied())
+                .or_else(|| m.by_name(&name))
             {
                 return ref_handle(m, sim, r);
             }
@@ -4864,8 +5211,8 @@ fn flatten_in_place(m: &VpiModel, scope: u32, e: &mut Expression) {
             }
             let flat_of = |r: Option<MRef>| match r {
                 Some(MRef::Obj(o)) => match &m.objs[o as usize].d {
-                    OData::Var(v) => Some(v.flat.clone()),
-                    OData::Param { flat, .. } => Some(flat.clone()),
+                    OData::Var(v) => Some(m.flat_name(o, v)),
+                    OData::Param { flat, .. } => Some(flat.to_string()),
                     _ => None,
                 },
                 _ => None,
@@ -4877,7 +5224,7 @@ fn flatten_in_place(m: &VpiModel, scope: u32, e: &mut Expression) {
                 let name = ident_path(h);
                 flat_of(
                     m.resolve_name(scope, &name)
-                        .or_else(|| m.by_name.get(&name).copied()),
+                        .or_else(|| m.by_name(&name)),
                 )
             } else {
                 None
@@ -4993,12 +5340,9 @@ fn ident(m: &VpiModel, h: &VpiHandle) -> Option<MRef> {
                 None
             }
         }
-        VpiKind::Port => m
-            .port_by_name
-            .get(&h.full_name)
-            .map(|&PortIdx(o)| MRef::Obj(o)),
-        VpiKind::Signal | VpiKind::Memory | VpiKind::Slice => match m.by_name.get(&h.full_name) {
-            Some(&MRef::Obj(o))
+        VpiKind::Port => m.port_by_name(&h.full_name).map(MRef::Obj),
+        VpiKind::Signal | VpiKind::Memory | VpiKind::Slice => match m.by_name(&h.full_name) {
+            Some(MRef::Obj(o))
                 if matches!(m.objs[o as usize].d, OData::Var(_) | OData::Param { .. }) =>
             {
                 Some(MRef::Obj(o))
@@ -5043,9 +5387,9 @@ pub(super) fn put_timeunit(sim: &mut Simulator, h: &VpiHandle) -> i32 {
     with_model(sim, |m, sim| {
         let mut name = h.full_name.as_str();
         let scope = loop {
-            match m.by_name.get(name) {
-                Some(&MRef::Obj(o)) => break m.objs[o as usize].scope,
-                Some(&MRef::Scope(s)) => break s,
+            match m.by_name(name) {
+                Some(MRef::Obj(o)) => break m.objs[o as usize].scope,
+                Some(MRef::Scope(s)) => break s,
                 None => {}
             }
             name = split_select(name)
@@ -5134,7 +5478,7 @@ pub(super) fn handle_by_name(
             }
         }
         for cand in &cands {
-            if let Some(&r) = m.by_name.get(cand) {
+            if let Some(r) = m.by_name(cand) {
                 return Some(Some(ref_handle(m, sim, r)));
             }
         }
@@ -5193,7 +5537,7 @@ fn resolve_select(m: &VpiModel, full: &str) -> Option<(u32, String, Vec<i64>)> {
     while let Some((base, i)) = split_select(s) {
         idx.push(i);
         s = base;
-        if let Some(&MRef::Obj(o)) = m.by_name.get(s) {
+        if let Some(MRef::Obj(o)) = m.by_name(s) {
             idx.reverse();
             return Some((o, s.to_string(), idx));
         }
@@ -5211,8 +5555,8 @@ fn select_chain(
     indices: &[i64],
 ) -> Option<VpiHandle> {
     let (flat, td, sig, net) = match &m.objs[o as usize].d {
-        OData::Var(v) if v.member_of == NONE => (v.flat.clone(), v.td, v.sig, v.net_type != 0),
-        OData::Param { flat, td, sig, .. } => (flat.clone(), *td, *sig, false),
+        OData::Var(v) if v.member_of == NONE => (m.flat_name(o, v), v.td, v.sig, v.net_type != 0),
+        OData::Param { flat, td, sig, .. } => (flat.to_string(), *td, *sig, false),
         _ => return None,
     };
     let t = m.tdescs[td as usize].clone();
@@ -5763,7 +6107,15 @@ fn obj_rel(
                 },
                 OData::Process { stmt, .. } if rel == c::STMT => {
                     let s = *stmt;
-                    return out((s != NONE).then(|| scope_handle(m, s)));
+                    if s != NONE {
+                        return out(Some(scope_handle(m, s)));
+                    }
+                    let r = vpi_stmts::process_stmt(m, o);
+                    return out(r.map(|r| ref_handle(m, sim, r)));
+                }
+                OData::Stmt(_) if matches!(rel, c::STMT | c::ELSE_STMT) => {
+                    let r = vpi_stmts::inner_stmt(m, o, rel == c::ELSE_STMT);
+                    return out(r.map(|r| ref_handle(m, sim, r)));
                 }
                 OData::GenArray { .. } => None,
                 _ => None,
@@ -5841,6 +6193,9 @@ pub(super) fn iterate(
 }
 
 fn scope_iter(m: &mut VpiModel, sim: &mut Simulator, rel: c_int, s: u32) -> Option<Vec<VpiHandle>> {
+    if matches!(rel, c::MOD_PATH | c::TCHK) {
+        m.fill_specify(s);
+    }
     let children: Vec<u32> = m.scopes[s as usize].children.clone();
     let members: Vec<u32> = m.scopes[s as usize].members.clone();
     let kids = |m: &VpiModel, k: &[SKind]| -> Vec<VpiHandle> {
@@ -5853,7 +6208,7 @@ fn scope_iter(m: &mut VpiModel, sim: &mut Simulator, rel: c_int, s: u32) -> Opti
     };
     let objs_where = |m: &mut VpiModel,
                       sim: &mut Simulator,
-                      f: &dyn Fn(&VpiModel, &MObj) -> bool|
+                      f: &dyn Fn(&VpiModel, &Obj) -> bool|
      -> Vec<VpiHandle> {
         let sel: Vec<u32> = members
             .iter()
@@ -5904,6 +6259,10 @@ fn scope_iter(m: &mut VpiModel, sim: &mut Simulator, rel: c_int, s: u32) -> Opti
             v.into_iter().map(|o| obj_handle(m, sim, o)).collect()
         }
         c::PROCESS => objs_where(m, sim, &|_, ob| matches!(ob.d, OData::Process { .. })),
+        c::STMT => {
+            let found = vpi_stmts::scope_stmts(m, s);
+            found.into_iter().map(|r| ref_handle(m, sim, r)).collect()
+        }
         c::PRIMITIVE => objs_where(m, sim, &|_, ob| matches!(ob.d, OData::Prim { .. })),
         c::GATE | c::SWITCH | c::UDP => objs_where(m, sim, &|_, ob| {
             matches!(ob.d, OData::Prim { .. }) && ob.type_code == rel
@@ -5952,6 +6311,11 @@ fn obj_iter(
 ) -> Option<Vec<VpiHandle>> {
     let mut v: Vec<VpiHandle> = Vec::new();
     match rel {
+        c::STMT => {
+            for r in vpi_stmts::obj_stmts(m, o) {
+                v.push(ref_handle(m, sim, r));
+            }
+        }
         c::RANGE => {
             let td = match &m.objs[o as usize].d {
                 OData::Var(v) => v.td,
@@ -6087,7 +6451,7 @@ fn obj_iter(
             }
             let step = if l >= r { -1 } else { 1 };
             let mut i = l;
-            let leaf = m.objs[o as usize].name.clone();
+            let leaf = m.name(o).to_string();
             loop {
                 let phys = if l >= r { i - r } else { r - i };
                 let ty = if is_port {
@@ -6117,7 +6481,7 @@ fn obj_iter(
         c::REG | c::NET | c::MEMORY_WORD | c::VAR_SELECT | c::REG_ARRAY | c::NET_ARRAY => {
             // Elements of an array, outermost dimension.
             let (flat, td) = match &m.objs[o as usize].d {
-                OData::Var(vd) => (vd.flat.clone(), vd.td),
+                OData::Var(vd) => (m.flat_name(o, vd), vd.td),
                 _ => return Some(v),
             };
             let t = m.tdescs[td as usize].clone();
@@ -6195,7 +6559,7 @@ fn obj_iter(
                     line,
                     d: OData::Expr(ExprData {
                         scope,
-                        expr: Box::new(e),
+                        expr: std::rc::Rc::new(e),
                     }),
                 });
                 v.push(obj_handle(m, sim, x));
@@ -6209,7 +6573,7 @@ fn obj_iter(
             if scope == NONE || !matches!(m.objs[o as usize].d, OData::Var(_)) {
                 return Some(v);
             }
-            let name = m.objs[o as usize].name.clone();
+            let name = m.name(o).to_string();
             let mut hits: Vec<u32> = Vec::new();
             if rel == c::PORTS {
                 for &x in &m.scopes[scope as usize].members {
@@ -6593,7 +6957,7 @@ fn bit_get(m: &VpiModel, sim: &Simulator, prop: c_int, h: &VpiHandle) -> Option<
         None => {
             // A port bit: named after its port.
             let (b, _) = split_select(&h.full_name)?;
-            m.port_by_name.get(b)?;
+            m.port_by_name(b)?;
             (NONE, b.to_string())
         }
     };
@@ -6613,8 +6977,8 @@ fn bit_get(m: &VpiModel, sim: &Simulator, prop: c_int, h: &VpiHandle) -> Option<
         c::SCALAR if h.kind == VpiKind::Slice => 1,
         c::VECTOR if h.kind == VpiKind::Slice => 0,
         c::DIRECTION => h.direction,
-        c::PORT_INDEX if h.type_code == c::PORT_BIT => match m.port_by_name.get(base) {
-            Some(&PortIdx(p)) => match &m.objs[p as usize].d {
+        c::PORT_INDEX if h.type_code == c::PORT_BIT => match m.port_by_name(base) {
+            Some(p) => match &m.objs[p as usize].d {
                 OData::Port(pd) => pd.index as c_int,
                 _ => c::UNDEFINED,
             },
@@ -6709,10 +7073,10 @@ fn obj_get(
                         if array {
                             match t.unpacked.first() {
                                 Some(UDim::Dynamic | UDim::Queue) => {
-                                    sim.seq_size_opt(&v.flat)
+                                    sim.seq_size_opt(&m.flat_name(o, v))
                                         .unwrap_or(0) as c_int
                                 }
-                                Some(UDim::Assoc) => sim.assoc_len(&v.flat) as c_int,
+                                Some(UDim::Assoc) => sim.assoc_len(&m.flat_name(o, v)) as c_int,
                                 _ => fixed_count(&t).map(|n| n as c_int).unwrap_or(c::UNDEFINED),
                             }
                         } else if matches!(t.kind, TKind::Event) {
@@ -6949,7 +7313,7 @@ fn obj_get(
                 c::SIZE => *width as c_int,
                 _ => c::UNDEFINED,
             },
-            OData::Modport { .. } => c::UNDEFINED,
+            OData::Modport { .. } | OData::Stmt(_) => c::UNDEFINED,
             OData::ModportIo { dir, expr } => match prop {
                 c::DIRECTION => *dir,
                 c::SIZE => {
@@ -6983,7 +7347,7 @@ pub(super) fn get_str_static(prop: c_int, h: &VpiHandle) -> Option<Option<String
         return None;
     }
     match prop {
-        c::TYPE => Some(type_name(h.type_code).map(str::to_string)),
+        c::TYPE => Some(object_type_name(h.type_code).map(str::to_string)),
         c::FILE | c::DEF_FILE | c::DEF_NAME => Some(None),
         _ => None,
     }
@@ -7012,7 +7376,7 @@ pub(super) fn get_str(sim: &mut Simulator, prop: c_int, h: &VpiHandle) -> Option
         return Some(match prop {
             c::NAME => Some(h.name.clone()),
             c::FULL_NAME => Some(h.full_name.clone()),
-            c::TYPE => type_name(code).map(str::to_string),
+            c::TYPE => object_type_name(code).map(str::to_string),
             _ => unreachable!(),
         });
     }
@@ -7025,7 +7389,7 @@ pub(super) fn get_str(sim: &mut Simulator, prop: c_int, h: &VpiHandle) -> Option
         })
         .flatten()
         .unwrap_or(h.type_code);
-        return Some(type_name(code).map(str::to_string));
+        return Some(object_type_name(code).map(str::to_string));
     }
     let owned = matches!(h.kind, VpiKind::Obj | VpiKind::Scope);
     let r = with_model(sim, |m, _| {
@@ -7065,13 +7429,13 @@ pub(super) fn get_str(sim: &mut Simulator, prop: c_int, h: &VpiHandle) -> Option
             }
             MRef::Obj(o) => {
                 let ob = &m.objs[o as usize];
-                let opt = |s: &String| (!s.is_empty()).then(|| s.clone());
+                let opt = |s: String| (!s.is_empty()).then_some(s);
                 match prop {
-                    c::NAME => opt(&ob.name),
-                    c::FULL_NAME => opt(&ob.full),
+                    c::NAME => opt(m.name(o).to_string()),
+                    c::FULL_NAME => opt(m.full_name(o)),
                     c::FILE => file_of(m, ob.file),
                     c::DEF_NAME => match &ob.d {
-                        OData::Prim { def_name, .. } => Some(def_name.clone()),
+                        OData::Prim { def_name, .. } => Some(def_name.to_string()),
                         _ => None,
                     },
                     _ => None,
@@ -7223,7 +7587,7 @@ mod flat_metadata_tests {
             .expect("first design");
         let owner_slot = std::ptr::from_ref(&sim);
         assert_eq!(
-            with_model(&mut sim, |model, _| model.by_name.contains_key("first.old_signal")),
+            with_model(&mut sim, |model, _| model.by_name("first.old_signal").is_some()),
             Some(true)
         );
 
@@ -7232,8 +7596,8 @@ mod flat_metadata_tests {
         assert_eq!(std::ptr::from_ref(&sim), owner_slot);
         assert_eq!(
             with_model(&mut sim, |model, _| {
-                !model.by_name.contains_key("first.old_signal")
-                    && model.by_name.contains_key("second.new_signal")
+                model.by_name("first.old_signal").is_none()
+                    && model.by_name("second.new_signal").is_some()
             }),
             Some(true)
         );

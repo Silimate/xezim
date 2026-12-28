@@ -18,24 +18,26 @@
 //! of one notifier in the same time step toggle it once.
 //!
 //! Semantics pinned against the reference simulator:
-//! * events at time 0 set no timestamps (only the last-seen values);
+//! * events at time 0 set no timestamps (only the last-seen values), except
+//!   for `$fullskew`, whose window opens on them;
 //! * the setup side of a window excludes a data event simultaneous with the
 //!   reference event, the hold side includes it — `$setup`/`$removal` never
 //!   report simultaneous events, `$hold`/`$recovery` do;
 //! * the window of `$setuphold`/`$recrem` is `(ref - setup, ref + hold)`, so
 //!   a negative limit shifts it past the reference edge (the delayed
-//!   reference/data nets themselves are not delayed);
+//!   reference/data nets are delayed only with `+neg_tchk`, see
+//!   `neg_timing`);
 //! * `$width`/`$period` ignore pulses at or below the threshold (default 0);
 //! * `$timeskew`/`$fullskew` are time-based unless their event_based_flag is
 //!   set: a scheduler deadline reports the violation when the limit elapses.
 //!
-//! Not modelled: the delayed reference/data nets of negative limits (they
-//! follow their source with no delay), and the reference simulator's
-//! zeroing of negative limits when several checks on one signal pair admit
-//! no common delay. A time-based `$fullskew` with remain_active_flag set
-//! behaves as without it.
+//! A `$timeskew`/`$fullskew` timestamp event whose `&&&` condition is false
+//! closes the open window unless remain_active_flag is set (§31.4.2,
+//! §31.4.3).
+use super::neg_timing::NegCheck;
 use super::*;
-use crate::ast::decl::{TIMING_NEGEDGE, TIMING_POSEDGE, TimingCheckArg, timing_edge_bit};
+use crate::ast::decl::{TIMING_NEGEDGE, TIMING_POSEDGE, timing_edge_bit};
+use xezim_core::elaborate::{InstanceExpr, TimingCheckInstance, TimingCheckSite};
 
 /// `+notimingcheck` (and `+nospecify`): do not build timing checks at all.
 static NO_TIMING_CHECKS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -64,16 +66,16 @@ pub(super) struct TcTerm {
     bit: Option<u32>,
     /// Transition mask; `None` = any value change.
     edges: Option<u16>,
-    cond: Option<Arc<Expression>>,
+    cond: Option<InstanceExpr>,
     /// Source spelling (`posedge clk &&& en`).
-    text: String,
+    text: Arc<str>,
 }
 
 /// Event roles of a terminal: the reference event, the opposite reference
 /// edge that closes a `$width` pulse / `$nochange` window, the data event.
 const ROLE_REF: u8 = 0;
 const ROLE_CLOSE: u8 = 1;
-const ROLE_DATA: u8 = 2;
+pub(super) const ROLE_DATA: u8 = 2;
 
 /// The terminals watching one signal, indexed by `CombItem::TimingCheck`.
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -132,6 +134,7 @@ enum TcKind {
         limit1: i64,
         limit2: i64,
         event_based: bool,
+        remain_active: bool,
     },
     Period {
         limit: i64,
@@ -164,6 +167,8 @@ pub(super) struct TimingCheckRt {
     open: Option<(bool, u64)>,
     timer: Option<u64>,
     dormant: bool,
+    /// §31.9: the check is evaluated on delayed signals.
+    neg: Option<Box<NegCheck>>,
     /// Kept out of line: an event touches only the fields above, and a
     /// clock shared by thousands of checks walks all of them.
     cold: Box<TcCold>,
@@ -186,12 +191,16 @@ pub(super) enum TcCond {
     #[default]
     Unbuilt,
     /// The bytecode compiler declined it: the interpreter evaluates it.
-    Interp,
+    /// `None`: no condition, always enabled.
+    Interp(Option<Arc<Expression>>),
     /// The conditioning operand is a one-bit signal (`en`, `~en`,
     /// `en == 1'b1`, `en !== 1'b0`, ...): enabled when the signal's level
     /// (0, 1, 2 = x/z) is in `levels` (bit per level, see `scalar_cond`).
     /// The library-cell shape, read straight from the signal.
     Level { sig: usize, levels: u8 },
+    /// An `&&` of one-bit signals and their comparisons with `1'b0` and
+    /// `1'b1`: enabled when every operand is a known 1.
+    Terms(Box<[super::module_paths::CondTerm]>),
     /// The operand's bytecode and the register that holds its value, with
     /// the enabling levels of its LSB. The first `audits` evaluations also
     /// run the interpreter; a disagreement leaves the condition to the
@@ -209,18 +218,138 @@ pub(super) enum TcCond {
 /// and the condition expressions.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct TcCold {
-    name: String,
-    /// Instance scope and module definition, for SDF matching.
-    scope: String,
-    def_name: String,
-    /// Full instance path for the diagnostics.
-    path: String,
-    loc: Option<String>,
+    name: Arc<str>,
+    site: std::rc::Rc<TcSite>,
+    loc: Option<Arc<str>>,
     reference: TcTerm,
     data: Option<TcTerm>,
     /// `$setuphold`/`$recrem` timestamp_condition / timecheck_condition.
-    stamp_cond: Option<Arc<Expression>>,
-    check_cond: Option<Arc<Expression>>,
+    stamp_cond: Option<InstanceExpr>,
+    check_cond: Option<InstanceExpr>,
+    /// The `delayed_reference` and `delayed_data` nets.
+    delayed: [Option<usize>; 2],
+}
+
+impl TimingCheckRt {
+    pub(super) fn scope(&self) -> &str {
+        &self.cold.site.scope
+    }
+
+    pub(super) fn neg(&self) -> Option<&NegCheck> {
+        self.neg.as_deref()
+    }
+
+    pub(super) fn set_neg(&mut self, neg: Option<NegCheck>) {
+        self.neg = neg.map(Box::new);
+    }
+
+    /// The check as warnings name it.
+    pub(super) fn what(&self) -> String {
+        let loc = self.cold.loc.as_ref();
+        format!(
+            "{} in {}{}",
+            self.cold.name,
+            self.cold.site.path,
+            loc.map(|l| format!(" ({})", l)).unwrap_or_default()
+        )
+    }
+
+    /// A `$setuphold` / `$recrem`: its two signals, setup-side limit and
+    /// hold-side limit.
+    pub(super) fn two_limit_window(&self) -> Option<(usize, usize, [i64; 2])> {
+        let TcKind::Window { setup, hold, .. } = self.kind else {
+            return None;
+        };
+        let data = self.cold.data.as_ref()?;
+        matches!(&*self.cold.name, "$setuphold" | "$recrem").then_some((
+            self.cold.reference.sig,
+            data.sig,
+            [setup, hold],
+        ))
+    }
+
+    /// The named delayed nets and the signal each one copies.
+    pub(super) fn delayed_nets(&self) -> impl Iterator<Item = (usize, usize)> {
+        let reference = Some(self.cold.reference.sig);
+        let data = self.cold.data.as_ref().map(|d| d.sig);
+        self.cold
+            .delayed
+            .into_iter()
+            .zip([reference, data])
+            .filter_map(|(net, sig)| Some((net?, sig?)))
+    }
+
+    /// §31.9.1: how the check runs when its signals have the delays
+    /// `delay_of`, and whether a limit had to be raised to 0. `solved` has
+    /// the limits of a `$setuphold` / `$recrem` the delays were found for.
+    /// The skew checks keep the undelayed signals.
+    pub(super) fn delayed_by(
+        &self,
+        solved: Option<[i64; 2]>,
+        delay_of: impl Fn(usize) -> i64,
+    ) -> (Option<NegCheck>, bool) {
+        let r = delay_of(self.cold.reference.sig);
+        let d = self.cold.data.as_ref().map_or(r, |t| delay_of(t.sig));
+        let shift = d - r;
+        let (shift, limits, clamped) = match self.kind {
+            TcKind::Skew { .. } | TcKind::TimeSkew { .. } | TcKind::FullSkew { .. } => {
+                return (None, false);
+            }
+            TcKind::Period { .. } | TcKind::Width { .. } => (0, [0, 0], false),
+            TcKind::Window { setup, hold, .. } => match (solved, self.two_limit_window()) {
+                (Some(limits), _) => (0, limits, false),
+                (None, Some((_, _, limits))) => (0, limits, false),
+                (None, None) => {
+                    let setup_side = matches!(&*self.cold.name, "$setup" | "$removal");
+                    let (limit, adjusted) = if setup_side {
+                        (setup, setup - shift)
+                    } else {
+                        (hold, hold + shift)
+                    };
+                    let taken = if limit > 0 { adjusted.max(0) } else { 0 };
+                    let limits = if setup_side { [taken, 0] } else { [0, taken] };
+                    (shift, limits, limit > 0 && adjusted <= 0)
+                }
+            },
+            // The window may open after the leading edge or close before
+            // the trailing one: these offsets can be negative.
+            TcKind::Nochange { start, end } => (shift, [start - shift, end + shift], false),
+        };
+        let changed = solved.is_some_and(|limits| {
+            self.two_limit_window()
+                .is_some_and(|(_, _, own)| own != limits)
+        });
+        if r == 0 && d == 0 && !changed {
+            return (None, false);
+        }
+        let delay = [r as u64, d as u64];
+        let neg = NegCheck {
+            delay,
+            shift,
+            limits,
+        };
+        (Some(neg), clamped)
+    }
+
+    /// The limits a data event is compared with, and the shift of the data
+    /// time against the reference time.
+    #[inline]
+    fn effective(&self, a: i64, b: i64) -> (i64, i64, i64) {
+        match &self.neg {
+            None => (a, b, 0),
+            Some(n) => (n.limits[0], n.limits[1], n.shift),
+        }
+    }
+}
+
+/// The instance of a check, shared by its checks.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct TcSite {
+    /// Instance scope and module definition, for SDF matching.
+    scope: Arc<str>,
+    def_name: Arc<str>,
+    /// Full instance path for the diagnostics.
+    path: String,
 }
 
 /// Swap the direction of every transition in an edge mask.
@@ -265,47 +394,70 @@ impl Simulator {
         }
         let mut warnings: Vec<String> = Vec::new();
         let mut watch_of: HashMap<usize, usize> = HashMap::default();
-        for tc in checks {
-            let arg = |i: usize| tc.args.get(i).and_then(|a| a.as_ref());
+        // Shared by the checks of an instance and by the instances of a cell.
+        let mut site: Option<(&std::rc::Rc<TimingCheckSite>, std::rc::Rc<TcSite>)> = None;
+        let mut locs: HashMap<usize, Option<Arc<str>>> = HashMap::default();
+        for tc in &checks {
+            let arg = |i: usize| tc.arg(i);
             let konst = |i: usize| tc.consts.get(i).copied().flatten();
-            let path = self.hier_path(&tc.scope);
-            let loc = self.span_file_line_in(
-                tc.span,
-                self.module.src_file_of_module.get(&tc.def_name).copied(),
-            );
-            let what = format!(
-                "{} in {}{}",
-                tc.name,
-                path,
-                loc.as_ref()
-                    .map(|l| format!(" ({})", l))
-                    .unwrap_or_default()
-            );
-            let (ref_i, data_i): (usize, Option<usize>) = match tc.name.as_str() {
+            let rt_site = match &site {
+                Some((of, s)) if std::rc::Rc::ptr_eq(of, &tc.site) => std::rc::Rc::clone(s),
+                _ => std::rc::Rc::new(TcSite {
+                    scope: Arc::clone(&tc.site.scope),
+                    def_name: Arc::clone(&tc.site.def_name),
+                    path: self.hier_path(&tc.site.scope),
+                }),
+            };
+            site = Some((&tc.site, std::rc::Rc::clone(&rt_site)));
+            let loc = locs
+                .entry(Arc::as_ptr(&tc.check) as usize)
+                .or_insert_with(|| {
+                    self.span_file_line_in(
+                        tc.check.span,
+                        self.module
+                            .src_file_of_module
+                            .get(&*tc.site.def_name)
+                            .copied(),
+                    )
+                    .map(Arc::from)
+                })
+                .clone();
+            let name: &str = &tc.check.name;
+            let what = || {
+                format!(
+                    "{} in {}{}",
+                    name,
+                    rt_site.path,
+                    loc.as_ref()
+                        .map(|l| format!(" ({})", l))
+                        .unwrap_or_default()
+                )
+            };
+            let (ref_i, data_i): (usize, Option<usize>) = match name {
                 "$setup" => (1, Some(0)),
                 "$period" | "$width" => (0, None),
                 _ => (0, Some(1)),
             };
             let limit = |i: usize| konst(i).unwrap_or(0);
             if matches!(
-                tc.name.as_str(),
+                name,
                 "$setup" | "$hold" | "$recovery" | "$removal"
             ) && limit(2) < 0
             {
                 warnings.push(format!(
                     "{}: negative limit {} taken as 0",
-                    what,
+                    what(),
                     self.timing_fmt(limit(2))
                 ));
             }
-            let (kind, notifier_i) = match tc.name.as_str() {
+            let (kind, notifier_i) = match name {
                 // A negative single limit is taken as 0 (it can then never
                 // fire), as in the reference simulator.
                 "$setup" | "$removal" => (
                     TcKind::Window {
                         setup: limit(2).max(0),
                         hold: 0,
-                        recrem: tc.name == "$removal",
+                        recrem: name == "$removal",
                     },
                     3,
                 ),
@@ -313,14 +465,14 @@ impl Simulator {
                     TcKind::Window {
                         setup: 0,
                         hold: limit(2).max(0),
-                        recrem: tc.name == "$recovery",
+                        recrem: name == "$recovery",
                     },
                     3,
                 ),
                 "$setuphold" | "$recrem" => {
                     // $recrem(ref, data, recovery, removal): removal is the
                     // data-before-reference side, recovery the side after.
-                    let (s, h) = if tc.name == "$recrem" {
+                    let (s, h) = if name == "$recrem" {
                         (limit(3), limit(2))
                     } else {
                         (limit(2), limit(3))
@@ -331,7 +483,7 @@ impl Simulator {
                         warnings.push(format!(
                             "{}: limits {} and {} leave no violation window (their sum \
                              must be positive); it never fires",
-                            what,
+                            what(),
                             self.timing_fmt(s),
                             self.timing_fmt(h)
                         ));
@@ -340,7 +492,7 @@ impl Simulator {
                         TcKind::Window {
                             setup: s,
                             hold: h,
-                            recrem: tc.name == "$recrem",
+                            recrem: name == "$recrem",
                         },
                         4,
                     )
@@ -359,6 +511,7 @@ impl Simulator {
                         limit1: limit(2),
                         limit2: limit(3),
                         event_based: konst(5).unwrap_or(0) != 0,
+                        remain_active: konst(6).unwrap_or(0) != 0,
                     },
                     4,
                 ),
@@ -383,19 +536,21 @@ impl Simulator {
             // an event: drop the check quietly.
             let terms = [Some(ref_i), data_i];
             if terms.iter().flatten().any(|&i| {
-                arg(i).is_some_and(|a| matches!(strip_parens(&a.expr).kind, ExprKind::Number(_)))
+                tc.expr(i).is_some_and(|e| {
+                    matches!(strip_parens(&e.flat()).kind, ExprKind::Number(_))
+                })
             }) {
                 continue;
             }
             let mut term = |i: usize, role: &str| {
-                let t = arg(i).and_then(|a| self.resolve_timing_term(a));
+                let t = self.resolve_timing_term(tc, i);
                 if t.is_none() {
                     warnings.push(format!(
                         "{}: {} event `{}` is not a signal or a constant bit-select of one; \
                          check skipped",
-                        what,
+                        what(),
                         role,
-                        arg(i).map(|a| a.text.as_str()).unwrap_or("")
+                        arg(i).map(|a| &*a.text).unwrap_or("")
                     ));
                 }
                 t
@@ -415,31 +570,48 @@ impl Simulator {
             {
                 warnings.push(format!(
                     "{}: the reference event needs an edge (posedge/negedge); check skipped",
-                    what
+                    what()
                 ));
                 continue;
             }
             let notifier = match arg(notifier_i) {
-                Some(a) => match self.resolve_notifier(&a.expr) {
+                Some(a) => match tc
+                    .expr(notifier_i)
+                    .and_then(|e| self.resolve_notifier(&e.flat()))
+                {
                     Some(b) => Some(b),
                     None => {
                         warnings.push(format!(
                             "{}: notifier `{}` is not a variable bit; it is not toggled",
-                            what, a.text
+                            what(),
+                            a.text
                         ));
                         None
                     }
                 },
                 None => None,
             };
-            let (stamp_cond, check_cond) = if matches!(tc.name.as_str(), "$setuphold" | "$recrem") {
-                (
-                    arg(5).map(|a| Arc::new(a.expr.clone())),
-                    arg(6).map(|a| Arc::new(a.expr.clone())),
-                )
+            let (stamp_cond, check_cond) = if matches!(name, "$setuphold" | "$recrem") {
+                (tc.expr(5), tc.expr(6))
             } else {
                 (None, None)
             };
+            // Trailing arguments of the two-limit checks, and of the
+            // vendor form of the single-limit ones.
+            let nets_at = match name {
+                "$setuphold" | "$recrem" => Some(7),
+                "$setup" | "$hold" | "$recovery" | "$removal" => Some(6),
+                _ => None,
+            };
+            let net = |i: usize| match &strip_parens(&tc.expr(i)?.flat()).kind {
+                ExprKind::Ident(h) => self.resolve_ident_id(h, None),
+                _ => None,
+            };
+            let mut delayed = nets_at.map_or([None, None], |i| [net(i), net(i + 1)]);
+            if name == "$setup" {
+                // The data event comes first there, so do its nets.
+                delayed.swap(0, 1);
+            }
             let idx = self.timing_checks.len() as u32;
             self.timing_watch(&mut watch_of, &reference, idx, ROLE_REF, reference.edges);
             if matches!(kind, TcKind::Width { .. } | TcKind::Nochange { .. }) {
@@ -471,16 +643,16 @@ impl Simulator {
                 open: None,
                 timer: None,
                 dormant: false,
+                neg: None,
                 cold: Box::new(TcCold {
-                    name: tc.name.clone(),
-                    scope: tc.scope.clone(),
-                    def_name: tc.def_name.clone(),
-                    path,
-                    loc,
+                    name: Arc::clone(&tc.check.name),
+                    site: std::rc::Rc::clone(&rt_site),
+                    loc: loc.clone(),
                     reference,
                     data,
                     stamp_cond,
                     check_cond,
+                    delayed,
                 }),
             });
         }
@@ -572,7 +744,7 @@ impl Simulator {
     /// module definition.
     pub(super) fn vpi_tchk_ident(&self, i: usize) -> Option<(&str, &str, &str)> {
         let rt = self.timing_checks.get(i)?;
-        Some((&rt.cold.name, &rt.cold.scope, &rt.cold.def_name))
+        Some((&rt.cold.name, &rt.cold.site.scope, &rt.cold.site.def_name))
     }
 
     /// Check `i`'s limits in source-argument order, as `vpi_get_delays`
@@ -581,7 +753,7 @@ impl Simulator {
     /// `$setuphold`/`$recrem`/`$fullskew`, the two offsets of `$nochange`.
     pub(super) fn vpi_tchk_limits(&self, i: usize) -> Option<Vec<i64>> {
         let rt = self.timing_checks.get(i)?;
-        let name = rt.cold.name.as_str();
+        let name = &*rt.cold.name;
         Some(match rt.kind {
             TcKind::Window { setup, hold, .. } => match name {
                 "$setup" | "$removal" => vec![setup],
@@ -618,7 +790,7 @@ impl Simulator {
         let rt = &mut self.timing_checks[i];
         let name = rt.cold.name.clone();
         match &mut rt.kind {
-            TcKind::Window { setup, hold, .. } => match name.as_str() {
+            TcKind::Window { setup, hold, .. } => match &*name {
                 "$setup" | "$removal" => *setup = l[0].max(0),
                 "$hold" | "$recovery" => *hold = l[0].max(0),
                 "$recrem" => {
@@ -643,6 +815,7 @@ impl Simulator {
                 *end = l[1];
             }
         }
+        self.apply_negative_timing();
         Ok(())
     }
 
@@ -671,14 +844,14 @@ impl Simulator {
         }
         for (i, rt) in self.timing_checks.iter().enumerate() {
             let cold = &rt.cold;
-            if let Some(v) = by_cell.get_mut(cold.def_name.as_str()) {
+            if let Some(v) = by_cell.get_mut(&*cold.site.def_name) {
                 v.push(i as u32);
             }
-            if let Some(v) = by_inst.get_mut(cold.scope.as_str()) {
+            if let Some(v) = by_inst.get_mut(&*cold.site.scope) {
                 v.push(i as u32);
             }
-            if cold.path != cold.scope
-                && let Some(v) = by_inst.get_mut(cold.path.as_str())
+            if *cold.site.path != *cold.site.scope
+                && let Some(v) = by_inst.get_mut(cold.site.path.as_str())
             {
                 v.push(i as u32);
             }
@@ -714,8 +887,10 @@ impl Simulator {
 
     /// A terminal (§31.2 specify_terminal_descriptor): a signal, or a
     /// constant bit-select of one. A part-select watches its whole signal.
-    fn resolve_timing_term(&self, a: &TimingCheckArg) -> Option<TcTerm> {
-        let e = strip_parens(&a.expr);
+    fn resolve_timing_term(&self, tc: &TimingCheckInstance, i: usize) -> Option<TcTerm> {
+        let a = tc.arg(i)?;
+        let e = tc.expr(i)?.flat();
+        let e = strip_parens(&e);
         let (sig, bit) = match &e.kind {
             ExprKind::Ident(h) => (self.resolve_ident_id(h, None)?, None),
             ExprKind::Index { .. } => {
@@ -732,8 +907,8 @@ impl Simulator {
             sig,
             bit,
             edges: a.edges,
-            cond: a.cond.as_ref().map(|c| Arc::new(c.clone())),
-            text: a.text.clone(),
+            cond: tc.cond(i),
+            text: Arc::clone(&a.text),
         })
     }
 
@@ -848,6 +1023,7 @@ impl Simulator {
             }
         }
         if self.time == 0 {
+            self.timing_time0_events(w, from, to, &bit_levels);
             return;
         }
         if from != to {
@@ -870,15 +1046,47 @@ impl Simulator {
         }
     }
 
+    /// Time 0: only `$fullskew` takes the change from the initial x.
+    fn timing_time0_events(
+        &mut self,
+        w: usize,
+        from: u8,
+        to: u8,
+        bit_levels: &dyn Fn(&Self, u32) -> (u8, u8),
+    ) {
+        let watch = &self.timing_watches[w];
+        let mut events: Vec<(u32, u8)> = watch.any.clone();
+        if from != to {
+            events.extend(&watch.by_tr[(from * 3 + to) as usize]);
+        }
+        for &(b, mask, idx, role) in &watch.bits {
+            let (from, to) = bit_levels(self, b);
+            if from != to && mask.is_none_or(|m| m & timing_edge_bit(from, to) != 0) {
+                events.push((idx, role));
+            }
+        }
+        for (idx, role) in events {
+            if matches!(
+                self.timing_checks[idx as usize].kind,
+                TcKind::FullSkew { .. }
+            ) {
+                self.timing_dispatch(idx, role);
+            }
+        }
+    }
+
     /// Mid-process settle: the writing process has not suspended yet, so a
     /// condition it assigns next (`clk = 1; en = 0;`) must still be seen —
     /// park the event until it does.
     #[inline]
     fn timing_dispatch(&mut self, idx: u32, role: u8) {
+        if self.hold_neg_event(idx, role) {
+            return;
+        }
         if self.proc_depth > 0 {
             self.timing_pending.push((idx, role));
         } else {
-            self.timing_role_event(idx as usize, role);
+            self.timing_role_event(idx as usize, role, self.time);
         }
     }
 
@@ -889,7 +1097,7 @@ impl Simulator {
         }
         let pending = std::mem::take(&mut self.timing_pending);
         for &(idx, role) in &pending {
-            self.timing_role_event(idx as usize, role);
+            self.timing_role_event(idx as usize, role, self.time);
         }
         let mut pending = pending;
         pending.clear();
@@ -914,10 +1122,17 @@ impl Simulator {
             let (v, x) = self.signal_table[sig].raw_bits();
             return levels >> level(v, x, 0) & 1 != 0;
         }
-        let TcCond::Code { .. } = &self.timing_conds[slot] else {
+        if let TcCond::Terms(terms) = &self.timing_conds[slot] {
+            self.timing_cond_evals[0] += 1;
+            return terms
+                .iter()
+                .all(|t| t.is_true(&self.signal_table[t.sig as usize]));
+        }
+        if let TcCond::Interp(e) = &self.timing_conds[slot] {
+            let e = e.clone();
             self.timing_cond_evals[1] += 1;
-            return self.timing_cond_interp(idx, bit);
-        };
+            return e.is_none_or(|e| self.timing_cond_interp(&e, bit));
+        }
         self.timing_cond_evals[0] += 1;
         // Moved out while it runs: the VM borrows the simulator mutably.
         let TcCond::Code {
@@ -935,8 +1150,11 @@ impl Simulator {
         }
         self.exec_insns(&insns);
         let on = cond_on(&self.vm_regs[reg as usize], levels);
-        if audits > 0 && self.timing_cond_interp(idx, bit) != on {
-            self.timing_conds[slot] = TcCond::Interp;
+        if audits > 0
+            && let Some(e) = self.timing_cond_expr(idx, bit).map(Arc::new)
+            && self.timing_cond_interp(&e, bit) != on
+        {
+            self.timing_conds[slot] = TcCond::Interp(Some(e));
             return !on;
         }
         self.timing_conds[slot] = TcCond::Code {
@@ -950,7 +1168,7 @@ impl Simulator {
     }
 
     /// The expression of condition `bit` of check `idx`.
-    fn timing_cond_expr(&self, idx: usize, bit: u8) -> Option<&Arc<Expression>> {
+    fn timing_cond_expr(&self, idx: usize, bit: u8) -> Option<Expression> {
         let cold = &self.timing_checks[idx].cold;
         match bit {
             COND_REF => cold.reference.cond.as_ref(),
@@ -958,14 +1176,12 @@ impl Simulator {
             COND_STAMP => cold.stamp_cond.as_ref(),
             _ => cold.check_cond.as_ref(),
         }
+        .map(InstanceExpr::flat)
     }
 
-    /// Condition `bit` of check `idx` through the interpreter.
-    fn timing_cond_interp(&mut self, idx: usize, bit: u8) -> bool {
-        let Some(c) = self.timing_cond_expr(idx, bit).cloned() else {
-            return true;
-        };
-        let (operand, levels) = scalar_cond(&c, bit);
+    /// Condition `c`, the `bit` of its check, through the interpreter.
+    fn timing_cond_interp(&mut self, c: &Expression, bit: u8) -> bool {
+        let (operand, levels) = scalar_cond(c, bit);
         // The condition is already in the flat namespace; a scope hint left
         // behind by the previous evaluation must not re-root its names.
         let saved = self.name_resolve_hint.borrow_mut().take();
@@ -977,17 +1193,22 @@ impl Simulator {
     /// Compile condition `bit` of check `idx` (a pure expression over
     /// signals, already in the flat namespace) as a standalone expression.
     fn compile_timing_cond(&self, idx: usize, bit: u8) -> TcCond {
-        let Some(e) = self.timing_cond_expr(idx, bit) else {
-            return TcCond::Interp;
+        let Some(whole) = self.timing_cond_expr(idx, bit) else {
+            return TcCond::Interp(None);
         };
-        if !Self::cond_expr_is_effect_free(e, true) {
-            return TcCond::Interp;
+        if !Self::cond_expr_is_effect_free(&whole, true) {
+            return TcCond::Interp(Some(Arc::new(whole)));
         }
-        let (e, levels) = scalar_cond(e, bit);
+        let (e, levels) = scalar_cond(&whole, bit);
         if let Some(sig) = self.timing_cond_signal(e) {
             // A one-bit value is true exactly at level 1.
             let levels = if levels == 0 { L1 } else { levels };
             return TcCond::Level { sig, levels };
+        }
+        if matches!(&e.kind, ExprKind::Binary { op: BinaryOp::LogAnd, .. })
+            && let Some(terms) = self.cond_terms(e)
+        {
+            return TcCond::Terms(terms);
         }
         let mut compiler = super::bytecode::BytecodeCompiler::new(
             &self.signal_name_to_id,
@@ -1026,7 +1247,7 @@ impl Simulator {
         compiler.top_module_name = Some(self.module.name.clone());
         compiler.require_read_only_calls();
         let Some(reg) = compiler.compile_root_expr(e) else {
-            return TcCond::Interp;
+            return TcCond::Interp(Some(Arc::new(whole)));
         };
         let block = compiler.finish();
         TcCond::Code {
@@ -1051,16 +1272,18 @@ impl Simulator {
             .then_some(id)
     }
 
-    fn timing_role_event(&mut self, idx: usize, role: u8) {
+    /// The event of terminal `role` at time `now` (earlier than the current
+    /// time when the check runs on delayed signals).
+    pub(super) fn timing_role_event(&mut self, idx: usize, role: u8, now: u64) {
         let bit = if role == ROLE_DATA {
             COND_DATA
         } else {
             COND_REF
         };
         if !self.timing_cond_on(idx, bit) {
+            self.timing_skew_cond_false(idx, role != ROLE_DATA);
             return;
         }
-        let now = self.time;
         match role {
             ROLE_REF => self.timing_ref_event(idx, now),
             ROLE_CLOSE => self.timing_ref_close(idx, now),
@@ -1078,8 +1301,9 @@ impl Simulator {
             } => {
                 if let Some(td) = self.timing_checks[idx].data_time {
                     if self.timing_cond_on(idx, COND_CHECK) {
-                        let delta = td as i64 - now as i64;
-                        if window_hit(delta, setup, hold) {
+                        let (s, h, shift) = self.timing_checks[idx].effective(setup, hold);
+                        let delta = td as i64 - now as i64 + shift;
+                        if window_hit(delta, s, h) {
                             let limit = if delta < 0 { setup } else { hold };
                             self.timing_window_violation(idx, delta < 0, recrem, now, td, limit);
                         }
@@ -1123,9 +1347,10 @@ impl Simulator {
             TcKind::Width { .. } => {
                 self.timing_checks[idx].aux_time = Some(now);
             }
-            TcKind::Nochange { start, .. } => {
+            TcKind::Nochange { start, end } => {
+                let (start, _, shift) = rt.effective(start, end);
                 if let Some(td) = rt.data_time {
-                    if (td as i64) > now as i64 - start {
+                    if (td as i64) + shift > now as i64 - start {
                         let msg = self.timing_nochange_msg(idx, now, td);
                         self.timing_violation(idx, msg);
                     }
@@ -1186,8 +1411,9 @@ impl Simulator {
             } => {
                 if let Some(tr) = self.timing_checks[idx].ref_time {
                     if self.timing_cond_on(idx, COND_CHECK) {
-                        let delta = now as i64 - tr as i64;
-                        if window_hit(delta, setup, hold) {
+                        let (s, h, shift) = self.timing_checks[idx].effective(setup, hold);
+                        let delta = now as i64 - tr as i64 + shift;
+                        if window_hit(delta, s, h) {
                             let limit = if delta < 0 { setup } else { hold };
                             self.timing_window_violation(idx, delta < 0, recrem, tr, now, limit);
                         }
@@ -1231,12 +1457,12 @@ impl Simulator {
             }
             TcKind::FullSkew { .. } => self.timing_fullskew_event(idx, false, now),
             TcKind::Nochange { start, end } => {
+                let (start, end, shift) = rt.effective(start, end);
                 if let Some(tl) = rt.ref_time {
+                    let at = now as i64 + shift;
                     let inside = match rt.aux_time {
-                        None => (now as i64) > tl as i64 - start,
-                        Some(tt) => {
-                            (now as i64) < tt as i64 + end && (now as i64) > tl as i64 - start
-                        }
+                        None => at > tl as i64 - start,
+                        Some(tt) => at < tt as i64 + end && at > tl as i64 - start,
                     };
                     if inside {
                         let msg = self.timing_nochange_msg(idx, tl, now);
@@ -1252,11 +1478,11 @@ impl Simulator {
     /// `$skew( ref:t1, data:t2, limit )`, or the data-first order.
     fn timing_pair_msg(&self, idx: usize, ref_first: bool, t1: u64, t2: u64, limit: i64) -> String {
         let rt = &self.timing_checks[idx];
-        let data_text = rt.cold.data.as_ref().map(|d| d.text.as_str()).unwrap_or("");
+        let data_text = rt.cold.data.as_ref().map(|d| &*d.text).unwrap_or("");
         let (first, second) = if ref_first {
-            (rt.cold.reference.text.as_str(), data_text)
+            (&*rt.cold.reference.text, data_text)
         } else {
-            (data_text, rt.cold.reference.text.as_str())
+            (data_text, &*rt.cold.reference.text)
         };
         format!(
             "{}( {}:{}, {}:{}, {} )",
@@ -1269,6 +1495,25 @@ impl Simulator {
         )
     }
 
+    /// §31.4.2, §31.4.3: a timestamp event whose condition is false turns an
+    /// active skew check dormant unless remain_active_flag is set. The
+    /// timestamp event of `$timeskew` is the reference event, that of
+    /// `$fullskew` another event on the terminal that opened the window.
+    fn timing_skew_cond_false(&mut self, idx: usize, is_ref: bool) {
+        let rt = &mut self.timing_checks[idx];
+        let closes = match rt.kind {
+            TcKind::TimeSkew { remain_active, .. } => !remain_active && is_ref,
+            TcKind::FullSkew { remain_active, .. } => {
+                !remain_active && rt.open.is_some_and(|(opener, _)| opener == is_ref)
+            }
+            _ => false,
+        };
+        if closes {
+            rt.open = None;
+            rt.timer = None;
+        }
+    }
+
     /// `$fullskew` event on one terminal (`is_ref`): close a window the
     /// other terminal opened, or open (restart) one.
     fn timing_fullskew_event(&mut self, idx: usize, is_ref: bool, now: u64) {
@@ -1276,6 +1521,7 @@ impl Simulator {
             limit1,
             limit2,
             event_based,
+            ..
         } = self.timing_checks[idx].kind
         else {
             return;
@@ -1310,12 +1556,27 @@ impl Simulator {
 
     /// Earliest armed `$timeskew`/`$fullskew` deadline (scheduler next-time).
     pub(super) fn next_timing_timer(&self) -> Option<u64> {
-        self.timing_timers.iter().map(|&(t, _)| t).min()
+        // Cancelled and superseded windows leave stale queue entries.
+        // They must not advance an otherwise idle design.
+        let skew = self.timing_timers.iter().filter_map(|&(t, idx)| {
+            (self.timing_checks[idx].timer == Some(t)).then_some(t)
+        }).min();
+        skew.into_iter().chain(self.next_neg_event()).min()
     }
 
     /// Report the time-based skew violations whose deadline has come: the
     /// late terminal is printed at the deadline, as it never arrived.
+    #[inline]
     pub(super) fn fire_timing_timers(&mut self) -> bool {
+        // Idle: the body below would return at once.
+        if self.timing_timers.is_empty() {
+            return false;
+        }
+        self.fire_timing_timers_slow()
+    }
+
+    #[inline(never)]
+    fn fire_timing_timers_slow(&mut self) -> bool {
         let now = self.time;
         if !self.timing_timers.iter().any(|&(t, _)| t <= now) {
             return false;
@@ -1361,7 +1622,7 @@ impl Simulator {
             rt.cold.name,
             rt.cold.reference.text,
             self.timing_fmt(tl as i64),
-            rt.cold.data.as_ref().map(|d| d.text.as_str()).unwrap_or(""),
+            rt.cold.data.as_ref().map(|d| &*d.text).unwrap_or(""),
             self.timing_fmt(td as i64),
             self.timing_fmt(start),
             self.timing_fmt(end)
@@ -1380,7 +1641,7 @@ impl Simulator {
         limit: i64,
     ) {
         let rt = &self.timing_checks[idx];
-        let data_text = rt.cold.data.as_ref().map(|d| d.text.as_str()).unwrap_or("");
+        let data_text = rt.cold.data.as_ref().map(|d| &*d.text).unwrap_or("");
         let msg = if setup_side {
             format!(
                 "{}( {}:{}, {}:{}, {} )",
@@ -1413,7 +1674,7 @@ impl Simulator {
             let line = format!(
                 "** Error: {} violation in {} at time {}{}",
                 check,
-                rt.cold.path,
+                rt.cold.site.path,
                 self.timing_fmt(self.time as i64),
                 rt.cold
                     .loc
@@ -1432,7 +1693,7 @@ impl Simulator {
             if self.vpi_cb_mask & vpi_cb::m(vpi_cb::CB_TCHK_VIOLATION) != 0 {
                 let text = format!(
                     "{} violation in {}",
-                    check, self.timing_checks[idx].cold.path
+                    check, self.timing_checks[idx].cold.site.path
                 );
                 self.vpi_notify_tchk(&text);
             }
@@ -1467,11 +1728,11 @@ impl Simulator {
 
     /// Ticks as `<n> <unit>` in the largest unit that keeps `n` integral
     /// (`19500 ps`, `20 ns`).
-    fn timing_fmt(&self, ticks: i64) -> String {
+    pub(super) fn timing_fmt(&self, ticks: i64) -> String {
         if ticks == 0 {
             return "0".to_string();
         }
-        let tick_exp = Self::secs_to_exp(self.tick_s);
+        let tick_exp = self.tick_exp();
         let mut fs = ticks as i128;
         for _ in 0..(tick_exp + 15).max(0) {
             fs *= 10;
@@ -1562,7 +1823,7 @@ fn sdf_set_limits(rt: &mut TimingCheckRt, l: &crate::compiler::sdf::SdfTimingLim
         (None, None) => {}
         _ => return false,
     }
-    let name = rt.cold.name.as_str();
+    let name = &*rt.cold.name;
     // (setup-side value, hold-side value) for the window kinds.
     let (s, h) = match (l.kind.as_str(), name) {
         ("SETUP", "$setup" | "$setuphold") | ("REMOVAL", "$removal" | "$recrem") => (v(0), None),
@@ -1611,7 +1872,7 @@ fn sdf_set_limits(rt: &mut TimingCheckRt, l: &crate::compiler::sdf::SdfTimingLim
     set
 }
 
-fn strip_parens(mut e: &Expression) -> &Expression {
+pub(super) fn strip_parens(mut e: &Expression) -> &Expression {
     while let ExprKind::Paren(inner) = &e.kind {
         e = inner;
     }

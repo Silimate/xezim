@@ -717,33 +717,33 @@ impl Simulator {
         if method == "get_inst_coverage" && !self.cg_merge_instances(&cg_name) {
             return self
                 .cg_named_item_counts(&cg_name, item, &[inst])
-                .map(|(c, t)| (Self::cg_fraction(c, t) * 100.0, c, t));
+                .map(|(c, t, w)| (Self::cg_item_pct(c, t, w), c, t));
         }
         self.cg_type_item_counts(&cg_name, item)
     }
 
-    /// The live instances of a covergroup type.
-    pub(super) fn cg_type_instances(&self, cg_name: &str) -> Vec<&CovergroupInstance> {
-        self.cg_heap
-            .iter()
-            .flatten()
-            .filter(|i| i.cg_name == cg_name)
-            .collect()
+    fn cg_type_instances(&self, cg_name: &str) -> Vec<std::borrow::Cow<'_, CovergroupInstance>> {
+        self.cg_heap.iter().enumerate().filter_map(|(id, g)| {
+            let g = g.as_ref()?;
+            (g.cg_name == cg_name).then(|| self.cg_with_history(id, g))
+        }).collect()
     }
 
     /// §19.8/§19.11 TYPE coverage of one coverpoint or cross: over the
     /// instances' hits added up with `merge_instances`, else the average of
     /// the instances, with their bin counts summed.
     pub(super) fn cg_type_item_counts(&self, cg_name: &str, item: &str) -> Option<(f64, u64, u64)> {
-        let insts = self.cg_type_instances(cg_name);
+        let groups = self.cg_type_instances(cg_name);
+        let insts: Vec<_> = groups.iter().map(|g| g.as_ref()).collect();
         if self.cg_merge_instances(cg_name) || insts.is_empty() {
-            let (c, t) = self.cg_named_item_counts(cg_name, item, &insts)?;
-            return Some((Self::cg_fraction(c, t) * 100.0, c, t));
+            let (c, t, w) = self.cg_named_item_counts(cg_name, item, &insts)?;
+            return Some((Self::cg_item_pct(c, t, w), c, t));
         }
         let (mut pct, mut c, mut t) = (0.0, 0, 0);
         for i in &insts {
-            let (ic, it) = self.cg_named_item_counts(cg_name, item, std::slice::from_ref(i))?;
-            pct += Self::cg_fraction(ic, it) * 100.0;
+            let (ic, it, iw) =
+                self.cg_named_item_counts(cg_name, item, std::slice::from_ref(i))?;
+            pct += Self::cg_item_pct(ic, it, iw);
             c += ic;
             t += it;
         }
@@ -767,7 +767,8 @@ impl Simulator {
     /// Type coverage (percent) and bin counts: of the instances' hits added
     /// up with `merge_instances`, else summed over the instances.
     pub(super) fn cg_type_counts(&self, cg_name: &str) -> (f64, u64, u64) {
-        let insts = self.cg_type_instances(cg_name);
+        let groups = self.cg_type_instances(cg_name);
+        let insts: Vec<_> = groups.iter().map(|g| g.as_ref()).collect();
         let (c, t) = if self.cg_merge_instances(cg_name) {
             self.cg_bin_totals(cg_name, &insts)
         } else {
@@ -954,12 +955,8 @@ impl Simulator {
     /// live instance of the covergroup type (a bin counts as covered
     /// when ANY instance hit it).
     pub(super) fn calculate_type_coverage(&self, cg_name: &str) -> f64 {
-        let insts: Vec<&CovergroupInstance> = self
-            .cg_heap
-            .iter()
-            .flatten()
-            .filter(|i| i.cg_name == cg_name)
-            .collect();
+        let groups = self.cg_type_instances(cg_name);
+        let insts: Vec<_> = groups.iter().map(|g| g.as_ref()).collect();
         if insts.is_empty() {
             return 0.0;
         }
@@ -1025,7 +1022,10 @@ impl Simulator {
     /// were hit at least `option.at_least` times (hits summed over `insts`),
     /// weighted by its `option.weight`; a crossed variable with no
     /// coverpoint of its own is an implicit coverpoint of weight 1 (§19.6).
-    /// A covergroup with no items has 100% coverage.
+    /// A coverpoint or cross with no bin left (every bin ignored) is
+    /// excluded from both the numerator and the denominator
+    /// (§19.11.1(a)/§19.11.2(a)). A covergroup with no items has 100%
+    /// coverage.
     pub(super) fn coverage_over_instances(
         &self,
         cg_name: &str,
@@ -1038,8 +1038,13 @@ impl Simulator {
         };
         let mut total_weight = 0.0f64;
         let mut coverage_sum = 0.0f64;
+        let mut excluded_weight = 0.0f64;
         for item in &def.items {
             if let Some((covered, total, weight)) = self.cg_item_counts(def, item, insts) {
+                if total == 0 {
+                    excluded_weight += weight;
+                    continue;
+                }
                 total_weight += weight;
                 coverage_sum += Self::cg_fraction(covered, total) * weight;
             }
@@ -1047,11 +1052,23 @@ impl Simulator {
         let at_least = self.cg_at_least(def, &[], insts);
         for name in Self::cg_implicit_points(def) {
             let (covered, total) = Self::cg_implicit_point_counts(&name, insts, at_least);
+            if total == 0 {
+                continue;
+            }
             total_weight += 1.0;
             coverage_sum += Self::cg_fraction(covered, total);
         }
         if total_weight == 0.0 {
-            100.0
+            // No item contributes: the covergroup denominator is zero
+            // (§19.11). That case is unchanged here — a covergroup whose
+            // only items are excluded with nonzero weight still reports
+            // 0.0, and one with no items (or only zero-weight items)
+            // still reports 100.0.
+            if excluded_weight > 0.0 {
+                0.0
+            } else {
+                100.0
+            }
         } else {
             (coverage_sum / total_weight) * 100.0
         }
@@ -1062,6 +1079,22 @@ impl Simulator {
             0.0
         } else {
             (covered as f64 / total as f64).min(1.0)
+        }
+    }
+
+    /// Coverage (percent) of one coverpoint or cross queried directly.
+    /// With no bin left the denominator is zero: 0.0 for a nonzero
+    /// weight, 100.0 for weight 0 (§19.11.1(b)(c)/§19.11.2(b)(c)); the
+    /// covered/total counts themselves stay 0/0 (§19.11.1(d)/§19.11.2(d)).
+    pub(super) fn cg_item_pct(covered: u64, total: u64, weight: f64) -> f64 {
+        if total == 0 {
+            if weight == 0.0 {
+                100.0
+            } else {
+                0.0
+            }
+        } else {
+            Self::cg_fraction(covered, total) * 100.0
         }
     }
 
@@ -1146,13 +1179,13 @@ impl Simulator {
         (covered, shape.2)
     }
 
-    /// Covered and total bins of ONE coverpoint or cross.
+    /// Covered and total bins, and the weight, of ONE coverpoint or cross.
     pub(super) fn cg_named_item_counts(
         &self,
         cg_name: &str,
         item_name: &str,
         insts: &[&CovergroupInstance],
-    ) -> Option<(u64, u64)> {
+    ) -> Option<(u64, u64, f64)> {
         let def = self.module.covergroups.get(cg_name)?;
         let item = def.items.iter().find(|it| match it {
             CovergroupItem::Coverpoint(cp) => cp.name.as_ref().is_some_and(|n| n.name == item_name),
@@ -1160,12 +1193,11 @@ impl Simulator {
             _ => false,
         });
         match item {
-            Some(item) => self
-                .cg_item_counts(def, item, insts)
-                .map(|(c, t, _)| (c, t)),
+            Some(item) => self.cg_item_counts(def, item, insts),
             None if Self::cg_implicit_points(def).iter().any(|n| n == item_name) => {
                 let at_least = self.cg_at_least(def, &[], insts);
-                Some(Self::cg_implicit_point_counts(item_name, insts, at_least))
+                let (c, t) = Self::cg_implicit_point_counts(item_name, insts, at_least);
+                Some((c, t, 1.0))
             }
             None => None,
         }
@@ -1425,8 +1457,10 @@ impl Simulator {
                 Self::cg_sampled_width(&cp_name, insts, width_hint),
                 auto_bin_max,
             );
-            // One-value bins wholly excluded by ignore/illegal values are
-            // not bins; wider automatic bins always are.
+            // An automatic bin wholly excluded by ignore/illegal values
+            // has no value associated with it and does not contribute
+            // (§19.11.1); a partly excluded bin keeps its remaining
+            // values.
             let mut bins = Vec::new();
             if group == 1 && space <= 1 << 20 {
                 for v in 0..space as i64 {
@@ -1446,6 +1480,9 @@ impl Simulator {
                     } else {
                         ((k + 1) * group - 1) as i64
                     };
+                    if Self::cg_count_outside(lo, hi, &excl) == 0 {
+                        continue;
+                    }
                     bins.push(CgBin {
                         key: None,
                         name: format!("auto[{}]", k),
@@ -1459,6 +1496,7 @@ impl Simulator {
                 excl,
             };
         }
+        let ignored = self.cg_ignored_sequences(cp, ctor);
         let mut bins = Vec::new();
         for b in &explicit {
             let key = format!("{}.{}", cp_name, b.name.name);
@@ -1469,7 +1507,10 @@ impl Simulator {
             let ranges = self.cg_bin_value_ranges(b, ctor);
             if b.array_form && !b.transitions.is_empty() {
                 // §19.5.2 `name[] = (...)`: one bin per value sequence.
-                for (label, _) in self.cg_trans_sequences(b, ctor) {
+                for (label, atoms) in self.cg_trans_sequences(b, ctor) {
+                    if !Self::cg_trans_remains(&atoms, &ignored) {
+                        continue;
+                    }
                     bins.push(CgBin {
                         key: Some(format!("{}[{}]", key, label.unwrap_or_default())),
                         name: b.name.name.clone(),
@@ -1513,6 +1554,14 @@ impl Simulator {
                         }
                     }
                 }
+            } else if !b.transitions.is_empty()
+                && !ignored.is_empty()
+                && !self
+                    .cg_trans_sequences(b, ctor)
+                    .iter()
+                    .any(|(_, atoms)| Self::cg_trans_remains(atoms, &ignored))
+            {
+                // §19.5.5: every sequence of the bin contains an ignored one.
             } else if b.values.is_empty()
                 || !constant
                 || ranges
@@ -2060,78 +2109,6 @@ impl Simulator {
         out
     }
 
-    /// Start of atom `i` of a transition (with any zero-count atoms after
-    /// it); true when that completes the sequence.
-    pub(super) fn cg_trans_enter(
-        atoms: &[TransAtom],
-        i: usize,
-        next: &mut HashSet<(u32, u32)>,
-    ) -> bool {
-        if i >= atoms.len() {
-            return true;
-        }
-        next.insert((i as u32, 0));
-        atoms[i].min == 0 && Self::cg_trans_enter(atoms, i + 1, next)
-    }
-
-    /// Advance the in-flight attempts `pos` of one transition sequence by a
-    /// sample (None: x or z, which matches no value); every sample also
-    /// starts a new attempt. True when an attempt completes at this sample.
-    pub(super) fn cg_trans_step(
-        atoms: &[TransAtom],
-        pos: &mut HashSet<(u32, u32)>,
-        v: Option<i64>,
-    ) -> bool {
-        use crate::ast::decl::TransRepeatKind;
-        if atoms.is_empty() {
-            return false;
-        }
-        let mut cur = std::mem::take(pos);
-        let _ = Self::cg_trans_enter(atoms, 0, &mut cur);
-        let mut matched = false;
-        for (i, c) in cur {
-            let a = &atoms[i as usize];
-            let inset = v.is_some_and(|v| Self::cg_in_ranges(v, &a.ranges));
-            // Above an unbounded minimum every count behaves alike.
-            let cap = |n: u32| if a.max.is_none() { n.min(a.min) } else { n };
-            let below_max = |n: u32| a.max.is_none_or(|m| n < m);
-            let in_range = |n: u32| n >= a.min && a.max.is_none_or(|m| n <= m);
-            let complete = match a.kind {
-                TransRepeatKind::Consecutive => {
-                    if !inset {
-                        continue;
-                    }
-                    if below_max(c + 1) {
-                        pos.insert((i, cap(c + 1)));
-                    }
-                    in_range(c + 1)
-                }
-                TransRepeatKind::Goto => {
-                    if !inset {
-                        pos.insert((i, c));
-                        continue;
-                    }
-                    if below_max(c + 1) {
-                        pos.insert((i, cap(c + 1)));
-                    }
-                    in_range(c + 1)
-                }
-                TransRepeatKind::NonConsecutive => {
-                    let c1 = if inset { c + 1 } else { c };
-                    if a.max.is_some_and(|m| c1 > m) {
-                        continue;
-                    }
-                    pos.insert((i, cap(c1)));
-                    in_range(c1) && (c1 > 0 || !inset)
-                }
-            };
-            if complete && Self::cg_trans_enter(atoms, i as usize + 1, pos) {
-                matched = true;
-            }
-        }
-        matched
-    }
-
     /// §19.5.1 `name[N]`: the bin's values, in the order written, spread
     /// over N bins, each taking `len / N` of them and the last one also the
     /// remainder (one value per bin when there are fewer values than bins).
@@ -2472,52 +2449,6 @@ impl Simulator {
                 .collect(),
             None => Vec::new(),
         }
-    }
-
-    /// Advance the transition bins of coverpoint `cp` by the sample `vi`;
-    /// returns the keys (and kinds) of the transition bins it completes.
-    pub(super) fn cg_step_transitions(
-        &mut self,
-        handle: usize,
-        cp: &crate::ast::decl::Coverpoint,
-        cp_name: &str,
-        vi: Option<i64>,
-        ctor: &[(String, Value)],
-    ) -> Vec<(String, crate::ast::decl::CoverBinKind)> {
-        let mut out = Vec::new();
-        for bin in cp.bins.iter().filter(|b| !b.transitions.is_empty()) {
-            // §19.5: a transition bin's own `iff` guard — while it is
-            // false the bin does not count and does not step, exactly as
-            // a coverpoint guard suppresses the whole sample.
-            if let Some(g) = &bin.iff_guard
-                && !self.eval_expr(g).is_true()
-            {
-                continue;
-            }
-            let base = format!("{}.{}", cp_name, bin.name.name);
-            let seqs = self.cg_trans_sequences(bin, ctor);
-            let Some(Some(inst)) = self.cg_heap.get_mut(handle) else {
-                break;
-            };
-            let mut hit = false;
-            for (si, (label, atoms)) in seqs.iter().enumerate() {
-                let state = match label {
-                    Some(l) => format!("{}[{}]", base, l),
-                    None => format!("{}#{}", base, si),
-                };
-                let pos = inst.trans_pos.entry(state.clone()).or_default();
-                if Self::cg_trans_step(atoms, pos, vi) {
-                    match label {
-                        Some(_) => out.push((state, bin.kind)),
-                        None => hit = true,
-                    }
-                }
-            }
-            if hit {
-                out.push((base, bin.kind));
-            }
-        }
-        out
     }
 
     /// The product bins (one bin index per axis) a sampled value tuple hits.

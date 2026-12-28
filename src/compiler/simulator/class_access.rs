@@ -205,7 +205,17 @@ impl Simulator {
         self.subroutine_m_entry(key, span.unwrap_or_else(crate::ast::Span::dummy), None)
     }
 
+    #[inline]
     pub(super) fn check_monitor(&mut self) {
+        // Idle: the body below would return at once.
+        if self.monitor_paused || self.monitor.is_none() {
+            return;
+        }
+        self.check_monitor_slow()
+    }
+
+    #[inline(never)]
+    fn check_monitor_slow(&mut self) {
         if self.monitor_paused {
             return;
         }
@@ -531,7 +541,7 @@ impl Simulator {
         //     it cannot contain.
         let probes_inert = hier.path.len() != 1
             || (self.local_dyn.is_empty()
-                && !crate::compiler::simulator::write_tracking::name_bit_may_be_set(
+                && !crate::compiler::simulator::write_tracking::shape_bit_may_be_set(
                     self.pkg_ambiguous_filter,
                     hier.path[0].name.name.as_str(),
                 ));
@@ -912,6 +922,22 @@ impl Simulator {
             || self.has_dynamic_array(name)
             || self.has_assoc_entry(name)
             || self.module.struct_members.contains_key(name)
+    }
+
+    /// §23.9: does the scope of the running process declare `raw`, stored as
+    /// `key`? A variable without a cell of its own (an array, a queue, an
+    /// unpacked structure) is hidden by a formal or a local of that name,
+    /// whose frame holds its parts.
+    fn scope_declares(&self, key: &str, raw: &str) -> bool {
+        self.signal_name_to_id.contains_key(key)
+            || self.unit_scope_decl_exists(key)
+                && (self.modclass_depth.get() > 0
+                    || !self.local_stack.last().is_some_and(|frame| {
+                        frame.keys().any(|k| {
+                            k.strip_prefix(raw)
+                                .is_some_and(|rest| rest.is_empty() || rest.starts_with(['.', '[']))
+                        })
+                    }))
     }
 
     #[inline]
@@ -1332,7 +1358,9 @@ impl Simulator {
                 // Top-scope activation: its own module's names are the
                 // bare keys.
                 Some("") => {
-                    if self.signal_name_to_id.contains_key(raw.as_str()) {
+                    if self.signal_name_to_id.contains_key(raw.as_str())
+                        || self.scope_declares(&raw, &raw)
+                    {
                         return raw;
                     }
                 }
@@ -1350,12 +1378,30 @@ impl Simulator {
                     // §23.9: the scope's own unpacked array / queue / assoc
                     // array (kept out of the signal table) shadows a
                     // same-named one of the top module.
-                    if self.modclass_depth.get() > 0 && self.unit_scope_decl_exists(&scoped) {
+                    if self.scope_declares(&scoped, &raw) {
                         return scoped;
                     }
                     // An input-port net of this instance, left out as
                     // unobserved, would have been found right here.
                     self.signal_name_to_id.check_miss(scoped.as_str());
+                    // §23.9: a name a generate block does not declare is the
+                    // enclosing scope's, up to the instance or the top. The
+                    // hint below may name a scope an earlier hierarchical
+                    // reference of this activation entered (`ar[i].a = a`),
+                    // and a name never resolves downward into it (§23.6).
+                    let mut outermost = scope;
+                    for outer in self.scopes_to_instance(scope).skip(1) {
+                        let scoped = format!("{}.{}", outer, raw);
+                        if self.scope_declares(&scoped, &raw) {
+                            return scoped;
+                        }
+                        outermost = outer;
+                    }
+                    if self.instance_by_path(outermost).is_none()
+                        && self.scope_declares(&raw, &raw)
+                    {
+                        return raw;
+                    }
                 }
                 // No activation (build/detection eval): hint-first, the
                 // order those contexts are built around. A stale
@@ -1384,8 +1430,6 @@ impl Simulator {
                 loop {
                     let scoped = format!("{}.{}", scope, raw);
                     if self.signal_name_to_id.contains_key(scoped.as_str()) {
-                        let parent = parent_of(&scoped).to_string();
-                        *self.name_resolve_hint.borrow_mut() = Some(parent);
                         return scoped;
                     }
                     match scope.rsplit_once('.') {
@@ -1397,10 +1441,6 @@ impl Simulator {
         }
         // Exact dotted name match first.
         if self.signal_name_to_id.contains_key(raw.as_str()) {
-            if raw.contains('.') {
-                let parent = parent_of(&raw).to_string();
-                *self.name_resolve_hint.borrow_mut() = Some(parent);
-            }
             return raw;
         }
         // Fast paths to avoid the O(N) suffix scan below. Critical for tight
@@ -1427,10 +1467,6 @@ impl Simulator {
                 || this.module.var_decl_types.contains_key(name)
         };
         if check_known_or_signal(&raw, self) {
-            if raw.contains('.') {
-                let parent = parent_of(&raw).to_string();
-                *self.name_resolve_hint.borrow_mut() = Some(parent);
-            }
             return raw;
         }
         if let Some((head, rest)) = raw.split_once('.') {
@@ -1444,12 +1480,7 @@ impl Simulator {
                     // §23.6: `top.u.s.m` names member `m` of `u.s`.
                     || (head == self.module.name && self.packed_leaf_of_hier(rest).is_some()))
             {
-                let out = rest.to_string();
-                if out.contains('.') {
-                    let parent = parent_of(&out).to_string();
-                    *self.name_resolve_hint.borrow_mut() = Some(parent);
-                }
-                return out;
+                return rest.to_string();
             }
         }
         let leaf = hier
@@ -1532,8 +1563,6 @@ impl Simulator {
                     }
                 }
                 if let Some(k) = best {
-                    let parent = parent_of(k).to_string();
-                    *self.name_resolve_hint.borrow_mut() = Some(parent);
                     return k.to_string();
                 }
             }
@@ -1657,8 +1686,6 @@ impl Simulator {
                     }
                 }
                 if let Some(k) = best {
-                    let parent = parent_of(k).to_string();
-                    *self.name_resolve_hint.borrow_mut() = Some(parent);
                     return k.to_string();
                 }
             }
@@ -1735,8 +1762,6 @@ impl Simulator {
                             format!("{}.{}", p, rest)
                         };
                         if exists(&full, self) {
-                            let parent = parent_of(&full).to_string();
-                            *self.name_resolve_hint.borrow_mut() = Some(parent);
                             return full;
                         }
                     }
@@ -1749,8 +1774,6 @@ impl Simulator {
                     if self.instance_by_path(&inst).is_some() {
                         let full = format!("{}.{}", inst, rest);
                         if exists(&full, self) {
-                            let parent = parent_of(&full).to_string();
-                            *self.name_resolve_hint.borrow_mut() = Some(parent);
                             return full;
                         }
                     }
@@ -2033,7 +2056,9 @@ impl Simulator {
             if self.forced_signals.is_empty() || !self.forced_signals.contains_key(&id) {
                 let mut range = Value::new(width as u32);
                 range.set_inline_bits((new_v & mask) >> dst.lo, (new_x & mask) >> dst.lo);
-                self.schedule_delayed_slice(id, dst.lo, width as u32, &range, self.sdf_delays[id]);
+                self.schedule_delayed_bits(
+                    id, dst.lo, width as u32, &range, 0, None, None, false,
+                );
             }
             return false;
         }

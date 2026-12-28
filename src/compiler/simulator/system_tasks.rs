@@ -180,6 +180,13 @@ impl Simulator {
         self.comb_dep_edges.clear();
         self.apply_sdf_path_delays();
         self.apply_sdf_timing_limits();
+        self.apply_negative_timing();
+        self.demote_delayed_copies();
+    }
+
+    /// Turn the direct copies onto delayed nets into ones that look the
+    /// delay up.
+    pub(super) fn demote_delayed_copies(&mut self) {
         for e in self.comb_entries.iter_mut() {
             if let CombItem::FastDirectCopy { dst_id, src_id } = e.item {
                 if self.sdf_delays.get(dst_id).copied().unwrap_or(0) > 0 {
@@ -204,7 +211,7 @@ impl Simulator {
     /// when adding dispatcher arms — a missed entry shows up as one spurious
     /// once-only warning, never as wrong simulation.
     pub(super) fn known_system_name(name: &str) -> bool {
-        matches!(
+        pla::Pla::parse(name).is_some() || matches!(
             name,
             "$srandom" | "$get_randstate" | "$set_randstate" | // -- statement-position tasks (exec_system_task arms) --
             "$timeformat" | "$printtimescale" | "$cast" | "$info" | "$warning"
@@ -227,8 +234,14 @@ impl Simulator {
                 | "$writememb" | "$writememh" | "$writememd"
                 | "$dumpfile" | "$dumpvars" | "$dumpoff" | "$dumpon"
                 | "$dumpall" | "$dumpflush" | "$dumplimit"
+                | "$dumpports" | "$dumpportsoff" | "$dumpportson"
+                | "$dumpportsall" | "$dumpportsflush" | "$dumpportslimit"
                 | "$q_initialize" | "$q_add" | "$q_remove" | "$q_exam" | "$q_full"
                 | "$system" | "$stacktrace"
+                | "$set_coverage_db_name" | "$coverage_save" | "$coverage_merge"
+                | "$load_coverage_db"
+                // -- coverage query/control functions (SystemCall eval arms) --
+                | "$coverage_control" | "$coverage_get" | "$coverage_get_max"
                 // -- expression-position functions (SystemCall eval arms) --
                 | "$past" | "$rose" | "$fell" | "$stable" | "$changed"
                 | "$sformatf" | "$psprintf"
@@ -354,6 +367,12 @@ impl Simulator {
                     | "$dumpall"
                     | "$dumpflush"
                     | "$dumplimit"
+                    | "$dumpports"
+                    | "$dumpportsoff"
+                    | "$dumpportson"
+                    | "$dumpportsall"
+                    | "$dumpportsflush"
+                    | "$dumpportslimit"
                     | "$fsdbDumpfile"
                     | "$fsdbDumpvars"
                     | "$vcdpluson"
@@ -365,6 +384,26 @@ impl Simulator {
         }
         match name {
             COV_HIT_TASK => self.cov_hit(args.first()),
+            // §40.3.2 coverage database / control tasks. The value-returning
+            // ones also have expression-position arms; here the result is
+            // discarded, as when called as a statement.
+            "$set_coverage_db_name" => self.cov_set_db_name(args),
+            "$coverage_save" => { self.cov_save(args); }
+            "$coverage_control" => {
+                let _ = self.cov_control(args);
+            }
+            "$coverage_get" => {
+                let _ = self.cov_query(args, false);
+            }
+            "$coverage_get_max" => {
+                let _ = self.cov_query(args, true);
+            }
+            "$coverage_merge" => {
+                let _ = self.cov_load(name, args);
+            }
+            "$load_coverage_db" => {
+                let _ = self.cov_load(name, args);
+            }
             // §21.3.5 $timeformat(units, precision, suffix, min_width). All
             // arguments are optional in xezim's callers; missing ones keep the
             // prior/default value.
@@ -395,40 +434,41 @@ impl Simulator {
             // §21.2.1.4 $printtimescale [(hier)]. Reports the calling scope's
             // time unit and precision.
             "$printtimescale" => {
-                // §20.11: an instance argument selects THAT instance's
+                // §20.4.1: an instance argument selects THAT instance's
                 // module timescale; no argument means the calling scope.
-                let arg_inst: Option<std::borrow::Cow<str>> = args.first().and_then(|a| {
-                    if let ExprKind::Ident(h) = &a.kind {
-                        Some(self.resolve_hier_name(h))
-                    } else {
-                        None
-                    }
-                });
-                let (unit_exp, prec_exp, scope) = if let Some(inst) = arg_inst {
-                    let rel = inst
-                        .strip_prefix(&format!("{}.", self.module.name))
-                        .unwrap_or(&inst);
-                    // Prefix the caller's own instance scope for a relative
-                    // path ($printtimescale(m1) inside tb_top.sub).
-                    let hint = self
+                // The argument names a scope by its path, not a variable.
+                let arg_path = args.first().and_then(|a| self.instance_arg_path(a));
+                let (unit_exp, prec_exp, scope) = if let Some(path) = arg_path {
+                    // A root-relative path, or the root module itself.
+                    let root = &self.module.name;
+                    let rel = path
+                        .strip_prefix(root.as_str())
+                        .and_then(|r| if r.is_empty() { Some("") } else { r.strip_prefix('.') });
+                    // §23.8: a relative path is looked up in the caller's
+                    // instance, then in each enclosing one.
+                    let mut hint = self
                         .process_scope_hint
                         .get(&self.current_pid)
-                        .cloned()
-                        .unwrap_or_default();
-                    let candidates = if hint.is_empty() {
-                        vec![rel.to_string()]
-                    } else {
-                        vec![format!("{}.{}", hint, rel), rel.to_string()]
-                    };
+                        .map_or("", String::as_str);
+                    let mut candidates = Vec::new();
+                    while !hint.is_empty() {
+                        candidates.push(format!("{hint}.{path}"));
+                        hint = hint.rsplit_once('.').map_or("", |(outer, _)| outer);
+                    }
+                    candidates.push(path.clone());
+                    candidates.extend(rel.map(str::to_string));
                     let mut found: Option<(i32, i32, String)> = None;
                     for cand in candidates {
-                        if let Some(def) = self
-                            .module
-                            .instances
-                            .iter()
-                            .find(|i| i.path == cand)
-                            .map(|i| i.def_name.clone())
-                        {
+                        let def = if cand.is_empty() {
+                            Some(self.module.name.to_string())
+                        } else {
+                            self.module
+                                .instances
+                                .iter()
+                                .find(|i| i.path == cand)
+                                .map(|i| i.def_name.to_string())
+                        };
+                        if let Some(def) = def {
                             let ts = self.reported_timescale_exp(&def);
                             found = Some((ts.0, ts.1, self.hier_path(&cand)));
                             break;
@@ -439,7 +479,7 @@ impl Simulator {
                         None => {
                             let def = self.current_module_def().to_string();
                             let (u, p) = self.reported_timescale_exp(&def);
-                            (u, p, self.hier_path(rel))
+                            (u, p, self.hier_path(rel.unwrap_or(&path)))
                         }
                     }
                 } else {
@@ -495,6 +535,13 @@ impl Simulator {
             }
             "$error" => {
                 self.emit_severity("Error", args);
+            }
+            // A VHDL check failure or severity FAILURE (designs lowered from
+            // VHDL by xezim-core): the message is already printed; end the
+            // run with a failing exit status, as GHDL does.
+            "$__vh_fail" if xezim_core::vhdl::enabled() => {
+                self.saw_fatal = true;
+                self.finished = true;
             }
             "$fatal" => {
                 // `$fatal [ ( finish_number [, list_of_arguments] ) ]`. The
@@ -594,14 +641,11 @@ impl Simulator {
             "$monitoroff" => {
                 self.monitor_paused = true;
             }
-            // §18.13.3 $srandom(seed): reseed the thread RNG. As a system task
-            // (not the object method form) it seeds the default stream — the
-            // same stream +seed=<n> selects — so a run can be made repeatable
-            // from inside the source.
+            // §18.13.3 $srandom(seed) reseeds only the calling process.
             "$srandom" => {
                 if let Some(a) = args.first() {
                     let seed = self.eval_expr(a).to_u64().unwrap_or(0);
-                    self.rng = SvRng::from_seed(seed);
+                    *self.process_rng(self.current_pid) = SvRng::from_seed(seed);
                 }
             }
             // §18.13.4 $set_randstate(str): restore a state string produced by
@@ -609,7 +653,7 @@ impl Simulator {
             "$set_randstate" => {
                 if let Some(a) = args.first() {
                     let v = self.eval_expr(a);
-                    self.rng = SvRng::from_state_string(&v.to_string());
+                    *self.process_rng(self.current_pid) = SvRng::from_state_string(&v.to_string());
                 }
             }
             // Non-standard `$deposit(target, value)`: set the target's value
@@ -833,26 +877,45 @@ impl Simulator {
                         return;
                     }
                 }
-                let select = args
-                    .get(4)
-                    .map(|a| self.system_string_arg(a))
-                    .and_then(|s| match s.to_ascii_uppercase().as_str() {
-                        "MINIMUM" => Some(super::sdf::DelaySelect::Min),
-                        "TYPICAL" => Some(super::sdf::DelaySelect::Typ),
-                        "MAXIMUM" => Some(super::sdf::DelaySelect::Max),
-                        _ => None,
-                    })
-                    .or(self.sdf_select)
-                    .unwrap_or(super::sdf::DelaySelect::Typ);
-                // §32.9: arg 2 (config_file) has an implementation-defined
-                // format and is not read; args 3, 5 and 6 are log_file,
-                // scale_factors and scale_type.
                 let text_arg = |s: &mut Self, i: usize| {
-                    args.get(i).map(|a| s.system_string_arg(a)).unwrap_or_default()
+                    args.get(i)
+                        .filter(|a| !matches!(a.kind, ExprKind::Empty))
+                        .map(|a| s.system_string_arg(a).trim().to_string())
+                        .unwrap_or_default()
                 };
+                let config_file = text_arg(self, 2);
                 let log_file = text_arg(self, 3);
-                let factors_text = text_arg(self, 5);
-                let type_text = text_arg(self, 6);
+                let mut config = super::sdf_args::Config::default();
+                if !config_file.is_empty() {
+                    match std::fs::read_to_string(&config_file) {
+                        Ok(text) => config = super::sdf_args::parse_config(&text),
+                        Err(e) => eprintln!(
+                            "Warning: $sdf_annotate cannot read configuration file '{config_file}': {e}"
+                        ),
+                    }
+                    if !config.unknown.is_empty() {
+                        eprintln!(
+                            "Warning: $sdf_annotate reads MTM_SPEC, SCALE_FACTORS and SCALE_TYPE \
+                             from configuration file '{config_file}', not {}",
+                            config.unknown.join(", ")
+                        );
+                    }
+                }
+                // An argument overrides the keyword of the file.
+                let given = |arg: String, keyword: String| {
+                    if arg.is_empty() { keyword } else { arg }
+                };
+                let mtm_text = given(text_arg(self, 4), config.mtm_spec);
+                let factors_text = given(text_arg(self, 5), config.scale_factors);
+                let type_text = given(text_arg(self, 6), config.scale_type);
+                let select = match mtm_text.to_ascii_uppercase().as_str() {
+                    "MINIMUM" => Some(super::sdf::DelaySelect::Min),
+                    "TYPICAL" => Some(super::sdf::DelaySelect::Typ),
+                    "MAXIMUM" => Some(super::sdf::DelaySelect::Max),
+                    _ => None,
+                }
+                .or(self.sdf_select)
+                .unwrap_or(super::sdf::DelaySelect::Typ);
                 let factors = if factors_text.trim().is_empty() {
                     None
                 } else {
@@ -1147,6 +1210,8 @@ impl Simulator {
                     let _ = w.flush_sync();
                 }
             }
+            "$dumpports" | "$dumpportsoff" | "$dumpportson" | "$dumpportsall"
+            | "$dumpportsflush" | "$dumpportslimit" => self.dumpports_task(name, args),
             "$dumplimit" => {
                 // §21.7.1.8: cap the dump at N bytes.
                 self.vcd_limit = args.first().and_then(|a| self.eval_expr(a).to_u64());
@@ -1238,7 +1303,7 @@ impl Simulator {
             "$getpattern" => {
                 self.warn_system_task_once(
                     name,
-                    "Warning: $getpattern ignored — pattern loading is not supported",
+                    "Warning: $getpattern ignored — it is a function for a continuous assignment",
                 );
             }
             // §20.14 (#1839) `$countdrivers` in statement position populates
@@ -1251,17 +1316,22 @@ impl Simulator {
             "$showscopes" => self.exec_showscopes_task(args),
             "$showvars" => self.exec_showvars_task(args),
             "$list" => self.exec_list_task(args),
-            "$key" | "$nokey" | "$log" | "$nolog" | "$input" => {
-                let msg = format!("Warning: {} ignored — interactive task not supported", name);
-                self.warn_system_task_once(name, &msg);
+            "$key" | "$nokey" | "$log" | "$nolog" => self.session_file_task(name, args),
+            "$input" => {
+                self.warn_system_task_once(
+                    name,
+                    "Warning: $input ignored — there is no interactive mode to read commands",
+                );
             }
+            // §20.16.
+            _ if let Some(pla) = pla::Pla::parse(name) => self.pla_task(pla, name, args),
             // A `$name` a VPI module registered with `vpi_register_systf`.
             // Checked last so a builtin always wins.
             _ if self.vpi_systf_registered(name) => {
                 let span = vpi_api::take_task_call_span();
                 self.vpi_call_systf(name, args, span);
             }
-            // §38.36.3 cbUnresolvedSystf may register the name.
+            // §40.3.2.3 cbUnresolvedSystf may register the name.
             _ if self.vpi_cb_mask != 0 && self.vpi_resolve_unknown_systf(name) => {
                 let span = vpi_api::take_task_call_span();
                 self.vpi_call_systf(name, args, span);
@@ -1278,6 +1348,36 @@ impl Simulator {
     pub(super) fn severity_scope(&self) -> String {
         // The reference reports the same scope `%m` names.
         self.m_path()
+    }
+
+    /// The path an instance argument spells (§20.4.1): `u`, `u.v`, `top.u`
+    /// or an element of an instance array, `u[1].v`, each select a constant.
+    fn instance_arg_path(&mut self, e: &Expression) -> Option<String> {
+        match &e.kind {
+            ExprKind::Paren(inner) => self.instance_arg_path(inner),
+            ExprKind::Ident(h) => {
+                let mut path = String::new();
+                for seg in &h.path {
+                    if !path.is_empty() {
+                        path.push('.');
+                    }
+                    path.push_str(&seg.name.name);
+                    for sel in &seg.selects {
+                        path.push_str(&format!("[{}]", self.eval_expr(sel).to_i64()?));
+                    }
+                }
+                Some(path)
+            }
+            ExprKind::Index { expr, index } => {
+                let base = self.instance_arg_path(expr)?;
+                Some(format!("{base}[{}]", self.eval_expr(index).to_i64()?))
+            }
+            ExprKind::MemberAccess(ma) => {
+                let base = self.instance_arg_path(&ma.expr)?;
+                Some(format!("{base}.{}", ma.member.name))
+            }
+            _ => None,
+        }
     }
 
     /// Split `$fatal` arguments into `(message_args, finish_number)` per LRM
@@ -1302,6 +1402,35 @@ impl Simulator {
             }
         }
         (args, 1)
+    }
+
+    /// §20.11: issue diagnostics once, before any initial process starts.
+    pub fn report_elab_system_tasks(&mut self) {
+        for task in std::mem::take(&mut self.module.elab_system_tasks) {
+            let severity = match task.name.as_str() {
+                "$info" => "Info",
+                "$warning" => "Warning",
+                "$error" => "Error",
+                "$fatal" => "Fatal",
+                _ => continue,
+            };
+            let saved = std::mem::replace(&mut self.current_scope, task.scope);
+            let args = if severity == "Fatal" {
+                self.fatal_msg_args(&task.args).0
+            } else {
+                &task.args
+            };
+            let body = if args.is_empty() { String::new() } else { self.format_args(args, "$display") };
+            let scope = self.severity_scope();
+            self.emit_severity_text_in(severity, &body, &scope);
+            self.current_scope = saved;
+            if matches!(severity, "Error" | "Fatal") {
+                self.compile_errors.push(format!("{} in {scope}: {body}", task.name));
+                if severity == "Fatal" {
+                    break;
+                }
+            }
+        }
     }
 
     /// Emit a §20.10 severity-system-task message. Formats the user
@@ -1358,7 +1487,7 @@ impl Simulator {
         self.record_output(ctx.clone());
         self.stdout_writeln(&line);
         self.stdout_writeln(&ctx);
-        // §20.10: `$error` / `$fatal` are run-time errors — §38.36.3 cbError.
+        // §20.10: `$error` / `$fatal` are run-time errors — §40.3.2.3 cbError.
         if self.vpi_cb_mask & vpi_cb::m(vpi_cb::CB_ERROR) != 0
             && matches!(severity, "Error" | "Fatal")
         {
@@ -1688,7 +1817,7 @@ impl Simulator {
             // of another `$sformatf`, etc. (riscv-dv's branch-label code uses
             // the ternary form.) Later string-valued arguments emit their
             // text: `$fwrite(fd, {str, "\n"})` writes text, not a number.
-            if i == 0 && self.expr_is_string_valued(a) {
+            if i == 0 && (self.expr_is_string_valued(a) || self.builtin_method_returns_string(a)) {
                 let fmt = self.eval_expr(a).to_sv_string();
                 let (s, used) = self.format_string_consumed(&fmt, &args[1..], tn);
                 result.push_str(&s);
@@ -1696,7 +1825,7 @@ impl Simulator {
                 continue;
             }
             let v = self.eval_expr(a);
-            if self.expr_is_string_valued(a) {
+            if self.expr_is_string_valued(a) || self.builtin_method_returns_string(a) {
                 result.push_str(&v.to_sv_string());
             } else {
                 // A real argument prints as a real under every default
@@ -1726,6 +1855,25 @@ impl Simulator {
         result
     }
 
+    // §6.16, §6.19.5: classify built-in methods by receiver so a user
+    // function with the same name keeps its declared return type.
+    fn string_builtin_result(&mut self, func: &Expression) -> bool {
+        let name = match &func.kind {
+            ExprKind::MemberAccess(m) => m.member.name.as_str(),
+            ExprKind::Ident(h) if h.path.len() > 1 => h.path.last().unwrap().name.name.as_str(),
+            _ => return false,
+        };
+        if !matches!(name, "name" | "toupper" | "tolower" | "substr") {
+            return false;
+        }
+        let Some(recv) = Self::method_call_receiver(func) else { return false };
+        if name == "name" {
+            self.enum_receiver_type(&recv).is_some()
+        } else {
+            self.operand_is_string(&recv)
+        }
+    }
+
     /// Best-effort check that an expression evaluates to a SystemVerilog string
     /// (so `$write`/`$fwrite` without a format string emits text, not a number).
     /// [`Self::expr_is_string_valued`] for an OPERATOR operand, minus the
@@ -1737,12 +1885,73 @@ impl Simulator {
         {
             return true;
         }
+        if let ExprKind::Call(call) = &expr.kind
+            && self.string_builtin_result(&call.func)
+        {
+            return true;
+        }
         if !self.expr_is_string_valued(expr) {
             return false;
         }
         match &expr.kind {
             ExprKind::Index { expr: base, .. } => !self.string_char_receiver_is_scalar(base),
             _ => true,
+        }
+    }
+
+    /// A call of a built-in method whose result type is `string`: `substr`,
+    /// `toupper` and `tolower` on a string receiver (§6.16.8 to §6.16.10),
+    /// or `name` on an enumeration receiver (§6.19.5.6), with or without
+    /// parentheses (§13.5.5). Such a result is a string, so a display task
+    /// prints it as text when no format specification consumes it
+    /// (§21.2.1.2), not as one decimal number made of its bytes.
+    pub(super) fn builtin_method_returns_string(&mut self, expr: &Expression) -> bool {
+        let (recv, method, nargs): (std::borrow::Cow<Expression>, &str, usize) = match &expr.kind {
+            ExprKind::Paren(inner) => return self.builtin_method_returns_string(inner),
+            ExprKind::Call(call) => match &call.func.kind {
+                ExprKind::MemberAccess(ma) => {
+                    (std::borrow::Cow::Borrowed(&*ma.expr), ma.member.name.as_str(), call.args.len())
+                }
+                ExprKind::Ident(h) if h.path.len() >= 2 && h.root.is_none() => {
+                    let mut r = h.clone();
+                    let last = r.path.pop().expect("path has two segments");
+                    if !last.selects.is_empty() {
+                        return false;
+                    }
+                    let m = h.path.last().map(|s| s.name.name.as_str()).unwrap_or("");
+                    (
+                        std::borrow::Cow::Owned(Expression::new(ExprKind::Ident(r), call.func.span)),
+                        m,
+                        call.args.len(),
+                    )
+                }
+                _ => return false,
+            },
+            // A parenless `e.name` (§13.5.5).
+            ExprKind::MemberAccess(ma) if ma.member.name == "name" => {
+                (std::borrow::Cow::Borrowed(&*ma.expr), "name", 0)
+            }
+            ExprKind::Ident(h)
+                if h.path.len() >= 2
+                    && h.root.is_none()
+                    && h.path.last().is_some_and(|s| s.name.name == "name" && s.selects.is_empty()) =>
+            {
+                let mut r = h.clone();
+                r.path.pop();
+                (
+                    std::borrow::Cow::Owned(Expression::new(ExprKind::Ident(r), expr.span)),
+                    "name",
+                    0,
+                )
+            }
+            _ => return false,
+        };
+        match method {
+            "substr" | "toupper" | "tolower" => {
+                self.expr_is_string_valued(&recv) || self.builtin_method_returns_string(&recv)
+            }
+            "name" if nargs == 0 => self.enum_receiver_type(&recv).is_some(),
+            _ => false,
         }
     }
 
@@ -1811,6 +2020,8 @@ impl Simulator {
                     || self.ident_type_is_string(h, expr, &name, frame.is_some(), task_string)
                     || self.local_struct_member_is_string(h)
                     || self.member_chain_is_string(expr)
+                    // §13.5.5: a method call written without parentheses.
+                    || (h.path.len() >= 2 && self.call_returns_string(expr))
             }
             ExprKind::Index { expr: base, .. } => {
                 (if let ExprKind::Ident(h) = &base.kind {
@@ -3218,12 +3429,11 @@ impl Simulator {
                 // then static type, then assume it's a class name
                 // for `ClassName::method()` calls.
                 let first = &h.path[0].name.name;
+                // The receiver is the path without the method's name.
+                let recv = Expression::new(ExprKind::Ident(Box::new(hier_prefix(h))), h.span);
                 let cn = self
-                    .runtime_recv_class(&Expression {
-                        kind: ExprKind::Ident(Box::new(*h.clone())),
-                        span: h.span,
-                        cached_width: crate::ast::cache::WidthCache::new(None),
-                    })
+                    .runtime_recv_class(&recv)
+                    .or_else(|| self.get_expr_type_name(&recv))
                     .or_else(|| self.var_class_types.get(first).cloned())
                     .or_else(|| Some(first.clone()));
                 let mn = h.path.last().unwrap().name.name.clone();
@@ -3244,13 +3454,7 @@ impl Simulator {
                     | ClassMethodKind::Extern(fd)
                     | ClassMethodKind::PureVirtual(fd) = &cm.kind
                     {
-                        return matches!(
-                            &fd.return_type,
-                            DataType::Simple {
-                                kind: SimpleType::String,
-                                ..
-                            }
-                        );
+                        return self.method_return_is_string(&fd.return_type);
                     }
                     // Task → never returns a string.
                     return false;
@@ -3468,6 +3672,10 @@ impl Simulator {
                                     result.push_str(&self.render_p_value_typed(&v, ty));
                                     continue;
                                 }
+                                if let Some(core) = self.render_p_string_or_enum(arg) {
+                                    result.push_str(&core);
+                                    continue;
+                                }
                                 // §21.2.1.7: a parameter of a structure type.
                                 if let ExprKind::Ident(h) = &arg.kind
                                     && h.path.len() == 1
@@ -3583,14 +3791,16 @@ impl Simulator {
                                     result.push_str(&core);
                                     continue;
                                 }
-                                // A string-valued CALL or concatenation names no
-                                // variable for the typed paths below, so its bytes
-                                // printed as one huge decimal — UVM AVIPs log
-                                // `$sformatf("%0p", cfg.sprint())`.
-                                if matches!(
+                                // §21.2.1.7: preserve expression types even without
+                                // a named variable, including rebased interface members.
+                                let string_expr = matches!(
                                     arg.kind,
                                     ExprKind::Call(_) | ExprKind::Concatenation(_)
-                                ) && self.expr_is_string_valued(arg)
+                                        | ExprKind::SystemCall(_) | ExprKind::Conditional { .. }
+                                        | ExprKind::Paren(_) | ExprKind::Replication(_)
+                                ) && self.operand_has_string_type(arg);
+                                if string_expr || self.vif_rebase_expr(arg)
+                                    .is_some_and(|e| self.operand_has_string_type(&e))
                                 {
                                     let v = self.eval_expr(arg);
                                     result.push_str(&Self::render_p_value(&v, true));
@@ -4440,7 +4650,17 @@ impl Simulator {
     /// Format and emit each queued `$strobe` after NBAs have applied
     /// (called once per event-loop iteration). Drains the queue so
     /// future iters don't replay old strobes.
+    #[inline]
     pub(super) fn drain_pending_strobes(&mut self) {
+        // Idle: the body below would return at once.
+        if self.pending_strobes.is_empty() {
+            return;
+        }
+        self.drain_pending_strobes_slow()
+    }
+
+    #[inline(never)]
+    fn drain_pending_strobes_slow(&mut self) {
         if self.pending_strobes.is_empty() {
             return;
         }
@@ -4490,7 +4710,17 @@ impl Simulator {
     /// queued by program-block code or other reactive-region producers.
     /// Today's behavior: drains and runs whatever's queued. With no
     /// producer wired yet, the queue is empty and this is a cheap no-op.
+    #[inline]
     pub(super) fn drain_reactive_region(&mut self) {
+        // Idle: the body below would return at once.
+        if self.reactive_conts.is_empty() && self.pending_reactive.is_empty() {
+            return;
+        }
+        self.drain_reactive_region_slow()
+    }
+
+    #[inline(never)]
+    fn drain_reactive_region_slow(&mut self) {
         if !self.reactive_conts.is_empty() {
             self.drain_reactive_conts();
         }
@@ -4649,7 +4879,17 @@ impl Simulator {
     /// `uvm_wait_for_nba_region`: `nba <= next_nba; @(nba)`). Resumes in the
     /// Reactive region after all active + inactive (`#0`) deltas have settled
     /// and `apply_nba` has committed the NBA region.
+    #[inline]
     pub(super) fn drain_nba_region_waiters(&mut self) {
+        // Idle: the body below would return at once.
+        if self.nba_region_waiters.is_empty() {
+            return;
+        }
+        self.drain_nba_region_waiters_slow()
+    }
+
+    #[inline(never)]
+    fn drain_nba_region_waiters_slow(&mut self) {
         if self.nba_region_waiters.is_empty() {
             return;
         }
@@ -4684,12 +4924,13 @@ impl Simulator {
     }
 
     /// Check whether any process, task, or function in the design invokes
-    /// `$countdrivers` so `comb_compilation` only retains driver ASTs on demand.
+    /// `$countdrivers` or `$dumpports` so `comb_compilation` only retains driver ASTs on demand.
     pub(super) fn design_uses_countdrivers(&self) -> bool {
         fn expr_has(e: &Expression) -> bool {
             match &e.kind {
                 ExprKind::SystemCall(bx_system_call4) => {let (name, args) = (&bx_system_call4.name, &bx_system_call4.args);
-                    name == "$countdrivers" || args.iter().any(expr_has)
+                    matches!(name.as_str(), "$countdrivers" | "$dumpports")
+                        || args.iter().any(expr_has)
                 }
                 ExprKind::Paren(inner) => { expr_has(inner) },
             ExprKind::Unary { operand: inner, .. } => { expr_has(inner) },
@@ -4853,7 +5094,7 @@ impl Simulator {
             .and_then(|id| self.net_driver_exprs.get(&id))
             .map(|list| {
                 list.iter()
-                    .filter_map(|(d, lhs_bit)| match (bit_idx, lhs_bit) {
+                    .filter_map(|(d, lhs_bit, _)| match (bit_idx, lhs_bit) {
                         (Some(want), Some(lb)) => (*lb == want).then(|| (d.clone(), Some(0))),
                         (Some(want), None) => {
                             usize::try_from(want).ok().map(|b| (d.clone(), Some(b)))
@@ -5053,7 +5294,12 @@ impl Simulator {
         let n = self.signal_table.len();
         for id in 0..n {
             let nm = self.name_for_id(id);
-            if nm.starts_with("__") || nm.contains(".__") {
+            // Nor the nets elaboration adds to carry delays (`<net>$drv<k>`,
+            // `<net>$netdrv`), which are not design objects either.
+            if nm.starts_with("__")
+                || nm.contains(".__")
+                || xezim_core::elaborate::is_delay_stage_net(nm)
+            {
                 continue;
             }
             let local_tail = if prefix.is_empty() {

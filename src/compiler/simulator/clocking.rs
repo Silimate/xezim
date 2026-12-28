@@ -81,7 +81,7 @@ impl Simulator {
             // The unified delayed-NBA map is ordered by (due_time, seq); only
             // the due-now window matters, and within it only partial entries
             // select bits (a whole write is handled as a plain whole drive).
-            for (&(t, seq), payload) in &self.delayed_nba_map {
+            for (&(t, seq), payload) in self.delayed_nba_map.iter() {
                 if t == when {
                     if let DelayedNba::Partial(e) = payload
                         && self.nba_entry_writes(e, id)
@@ -328,28 +328,43 @@ impl Simulator {
     }
 
     /// The edge and post-edge delay of a §14.3 edge output skew
-    /// (`output negedge`, `output negedge #d`) for `net` of block `cb`, or
-    /// None when its skew is a plain delay. `raw` is the clocking-visible name.
-    pub(super) fn clocking_drive_edge(
-        &self,
-        cb: &str,
-        raw: &str,
-        net: &str,
-    ) -> Option<(EdgeKind, u64)> {
+    /// (`output negedge`, `output negedge #d`) of clockvar `raw` of block
+    /// `cb`, or None when its skew is a plain delay.
+    pub(super) fn clocking_drive_edge(&self, cb: &str, raw: &str) -> Option<(EdgeKind, u64)> {
         // §14.4: aliases of one net may declare different skews. Pending
         // drives retain their original clockvar, rather than recovering an
         // arbitrary alias from the shared physical net.
-        let per_sig = |m: &HashMap<String, u64>| m.get(raw).or_else(|| m.get(net)).copied();
+        let clockvar = Self::clockvar_key(raw);
         if let Some(e) = self
             .clocking_sig_out_edge
             .get(cb)
-            .and_then(|m| m.get(raw).or_else(|| m.get(net)))
+            .and_then(|m| m.get(clockvar))
         {
-            let d = self.clocking_sig_out_skew.get(cb).and_then(per_sig);
-            return e.map(|e| (e, d.unwrap_or(0)));
+            let d = self
+                .clocking_sig_out_skew
+                .get(cb)
+                .and_then(|m| m.get(clockvar));
+            return e.map(|e| (e, d.copied().unwrap_or(0)));
         }
         let e = self.clocking_out_edge.get(cb).copied()?;
         Some((e, self.clocking_out_skew.get(cb).copied().unwrap_or(0)))
+    }
+
+    /// §14.4: the delay of a plain output skew of clockvar `raw` of block `cb`.
+    pub(super) fn clocking_drive_skew(&self, cb: &str, raw: &str) -> u64 {
+        self.clocking_sig_out_skew
+            .get(cb)
+            .and_then(|m| m.get(Self::clockvar_key(raw)))
+            .or_else(|| self.clocking_out_skew.get(cb))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// The key of a clockvar in the skew tables of its block. The block of an
+    /// instance or of a generate block names a clockvar by the path of its
+    /// signal (`i.o`), and a drive by the clockvar's own name (`o`).
+    pub(super) fn clockvar_key(name: &str) -> &str {
+        name.rsplit('.').next().unwrap_or(name)
     }
 
     /// Assign a clocking output's net now, with the width and signedness
@@ -505,37 +520,6 @@ impl Simulator {
     /// The skew map is keyed by the clockvar's own name; a renamed clockvar
     /// (`output #2 q = q_drv;`) queues its drive under the bound net, so the
     /// alias map is consulted the other way round (#824).
-    /// §14.5: `sel` (`bus[3:0]`, `mem[2][7:4]`) applied to `base`, the
-    /// sampled value of the net under the selects: the base is swapped for
-    /// the saved value and the select chain evaluated as usual.
-    fn apply_bound_select(&mut self, sel: &Expression, base: Value) -> Value {
-        fn swap_base(e: &mut Expression, saved: Expression) {
-            match &mut e.kind {
-                ExprKind::Index { expr, .. }
-                    if Simulator::select_chain_base(expr).is_some() =>
-                {
-                    swap_base(expr, saved)
-                }
-                ExprKind::RangeSelect(__z)
-                    if Simulator::select_chain_base(&__z.expr).is_some() =>
-                {
-                    swap_base(&mut *__z.expr, saved)
-                }
-                ExprKind::Index { expr, .. } => {
-                    **expr = saved;
-                 },
-            ExprKind::RangeSelect(bx_range_select1) => {let expr = &mut bx_range_select1.expr;
-                    **expr = saved;
-                 }
-                _ => *e = saved,
-            }
-        }
-        let saved = self.make_intra_saved_expr(base, sel.span);
-        let mut e = sel.clone();
-        swap_base(&mut e, saved);
-        self.eval_expr(&e)
-    }
-
     /// §14.5: the signals an expression bound to a clocking input reads, in
     /// first-use order. A name that is not a signal (a parameter folded
     /// away, a function) is left to the expression.
@@ -668,7 +652,17 @@ impl Simulator {
         }
     }
 
+    #[inline]
     pub(super) fn tick_clocking_blocks(&mut self) {
+        // Idle: the body below would return at once.
+        if self.clocking_meta.is_empty() {
+            return;
+        }
+        self.tick_clocking_blocks_slow()
+    }
+
+    #[inline(never)]
+    fn tick_clocking_blocks_slow(&mut self) {
         if self.clocking_meta.is_empty() {
             return;
         }
@@ -733,23 +727,17 @@ impl Simulator {
             // §14.16 `##N` drives: one clocking event elapsed — mature any
             // whose countdown hits zero (honoring output skew), keep the rest.
             if let Some(mut pend) = self.clocking_cycle_pending.remove(&cb) {
-                let dskew = self.clocking_out_skew.get(&cb).copied().unwrap_or(0);
                 let mut keep = Vec::new();
                 for (n, raw, net, val, target) in pend.drain(..) {
                     if n <= 1 {
-                        if let Some((edge, d)) = self.clocking_drive_edge(&cb, &raw, &net) {
+                        if let Some((edge, d)) = self.clocking_drive_edge(&cb, &raw) {
                             self.clocking_edge_out_pending
                                 .entry(cb.clone())
                                 .or_default()
                                 .push((net, val, edge, d, target));
                             continue;
                         }
-                        let skew = self
-                            .clocking_sig_out_skew
-                            .get(&cb)
-                            .and_then(|m| m.get(&raw))
-                            .copied()
-                            .unwrap_or(dskew);
+                        let skew = self.clocking_drive_skew(&cb, &raw);
                         if let Some(t) = target {
                             self.drive_clocking_select(&t, val, skew);
                         } else if let Some(&id) = self.signal_name_to_id.get(net.as_str()) {
@@ -771,9 +759,8 @@ impl Simulator {
             // NOTE: Drive outputs BEFORE sampling inputs so that @(cb) waiters
             // see the new output values when they run in the Reactive region.
             if let Some(pending) = self.clocking_output_pending.remove(&cb) {
-                let dskew = self.clocking_out_skew.get(&cb).copied().unwrap_or(0);
                 for (raw, sig, val, target) in pending {
-                    if let Some((edge, d)) = self.clocking_drive_edge(&cb, &raw, &sig) {
+                    if let Some((edge, d)) = self.clocking_drive_edge(&cb, &raw) {
                         self.clocking_edge_out_pending
                             .entry(cb.clone())
                             .or_default()
@@ -784,12 +771,7 @@ impl Simulator {
                     // `#0` drive on the plain net is scheduled like one made at
                     // this event so a later drive in the same time step replaces
                     // it (§14.16.2).
-                    let skew = self
-                        .clocking_sig_out_skew
-                        .get(&cb)
-                        .and_then(|m| m.get(&raw))
-                        .copied()
-                        .unwrap_or(dskew);
+                    let skew = self.clocking_drive_skew(&cb, &raw);
                     // §14.16.2: a select drive commits as a nonblocking
                     // update at any skew, `#0` included, so it takes its
                     // place among the other drives of the output that
@@ -896,7 +878,7 @@ impl Simulator {
                         .and_then(|m| m.get(vis))
                         .cloned();
                     let v = match (v, bound_sel) {
-                        (Some(v), Some(sel)) => Some(self.apply_bound_select(&sel, v)),
+                        (Some(v), Some(sel)) => self.eval_over_sample(sig, v, &sel),
                         (v, _) => v,
                     };
                     if let Some(v) = v {
@@ -1059,7 +1041,17 @@ impl Simulator {
     /// Reactive region — after `apply_nba` + `tick_clocking_blocks` — so their
     /// continuations read post-edge design state and this cycle's `cb.<in>`
     /// samples (§14.13). Mirrors the Active-region waiter run loop.
+    #[inline]
     pub(super) fn drain_deferred_clocking_conts(&mut self) {
+        // Idle: the body below would return at once.
+        if self.deferred_clocking_guarded.is_empty() && self.deferred_clocking_conts.is_empty() {
+            return;
+        }
+        self.drain_deferred_clocking_conts_slow()
+    }
+
+    #[inline(never)]
+    fn drain_deferred_clocking_conts_slow(&mut self) {
         if !self.deferred_clocking_guarded.is_empty() {
             self.resolve_deferred_clocking_guards();
         }
@@ -1155,14 +1147,16 @@ impl Simulator {
         let i = self.imm_assert_inst(a, kind);
         let key = self.assert_insts[i].key;
         self.note_assert_label(key, label);
-        self.imm_assert_count(i, kind, passed);
+        let scope = self.running_instance_scope().to_owned();
+        self.imm_assert_count(i, kind, passed, &scope);
     }
 
     // silimate: an immediate or deferred outcome also counts in its instance's `assertion_instances` entry
     /// Count one outcome of `assert_insts[i]`, an immediate or deferred
     /// assertion of kind tag `kind`, there and in its statement's
-    /// `assertion_stats` entry.
-    pub(super) fn imm_assert_count(&mut self, i: usize, kind: u8, passed: bool) {
+    /// `assertion_stats` entry, unless coverage control stopped `scope`
+    /// (§40.3.2.1).
+    pub(super) fn imm_assert_count(&mut self, i: usize, kind: u8, passed: bool, scope: &str) {
         let ai = &mut self.assert_insts[i];
         let entry = self.assertion_stats.entry(ai.key).or_insert(AssertionStat {
             kind,
@@ -1170,10 +1164,13 @@ impl Simulator {
             pass_count: 0,
             fail_count: 0,
         });
+        if !self.coverage_control.record(scope, ai.key, passed) {
+            return;
+        }
         if passed {
-            entry.pass_count += 1;
+            entry.pass_count = entry.pass_count.saturating_add(1);
         } else {
-            entry.fail_count += 1;
+            entry.fail_count = entry.fail_count.saturating_add(1);
         }
         ai.attempts += 1;
         if passed {
@@ -1377,7 +1374,7 @@ impl Simulator {
     pub(super) fn flush_deferred_reports(&mut self, pid: usize) {
         self.deferred_asserts.retain(|report| report.pid != pid);
         if !self.pending_unique_violations.is_empty() {
-            self.pending_unique_violations.retain(|(p, _, _, _)| *p != pid);
+            self.pending_unique_violations.retain(|(p, ..)| *p != pid);
         }
     }
 
@@ -1442,7 +1439,7 @@ impl Simulator {
         let pending = std::mem::take(&mut self.deferred_asserts);
         if !self.finished {
             for report in &pending {
-                self.imm_assert_count(report.inst, report.stat_kind, report.passed);
+                self.imm_assert_count(report.inst, report.stat_kind, report.passed, &report.instance_scope);
             }
         }
         self.run_deferred_actions(pending);
@@ -1460,7 +1457,7 @@ impl Simulator {
         }
         if !self.finished {
             for d in &zero {
-                self.imm_assert_count(d.inst, d.stat_kind, d.passed);
+                self.imm_assert_count(d.inst, d.stat_kind, d.passed, &d.instance_scope);
             }
         }
         self.run_deferred_actions(zero);
@@ -1468,7 +1465,17 @@ impl Simulator {
     }
 
     /// Enter Observed only after pending work in the Active region set.
+    #[inline]
     pub(super) fn mature_deferred_observed_if_ready(&mut self) {
+        // Idle: the body below would return at once.
+        if self.deferred_asserts.is_empty() && self.pending_unique_violations.is_empty() {
+            return;
+        }
+        self.mature_deferred_observed_if_ready_slow()
+    }
+
+    #[inline(never)]
+    fn mature_deferred_observed_if_ready_slow(&mut self) {
         let ready = !self.dirty_any
             && !self.vpi_synch_due()
             && !self.vpi_put_due()
@@ -1562,8 +1569,9 @@ impl Simulator {
         message: String,
         atype: u8,
     ) {
+        let scope = self.instance_relative_scope(&self.m_path());
         self.pending_unique_violations
-            .push((self.current_pid, span, message, atype));
+            .push((self.current_pid, span, message, atype, scope));
     }
 
     /// §12.4.2 / §12.5.3: queue a deferred unique/unique0/priority violation
@@ -1668,9 +1676,9 @@ impl Simulator {
             return;
         }
         let pending = std::mem::take(&mut self.pending_unique_violations);
-        for (_pid, span, msg, _atype) in pending {
+        for (_pid, span, msg, _atype, scope) in pending {
             let loc = self
-                .span_file_line_in(span, None)
+                .span_file_line_in(span, self.scope_src_file(Some(&scope)))
                 .map(|l| format!("{l}: "))
                 .unwrap_or_default();
             self.record_output(format!("{loc}{msg}"));
@@ -1678,7 +1686,17 @@ impl Simulator {
         }
     }
 
+    #[inline]
     pub(super) fn drain_observed_region(&mut self) {
+        // Idle: the body below would return at once.
+        if self.pending_observed.is_empty() && self.pending_unique_violations.is_empty() {
+            return;
+        }
+        self.drain_observed_region_slow()
+    }
+
+    #[inline(never)]
+    fn drain_observed_region_slow(&mut self) {
         // IEEE 1800-2023 §12.4.2.1 / §12.5.3.1: mature pending unique/priority
         // violation reports once the Active region set for this time step has
         // settled.
@@ -1718,10 +1736,13 @@ impl Simulator {
                     pass_count: 0,
                     fail_count: 0,
                 });
+            if !self.coverage_control.record(&probe.dedup_scope, probe.stat_key, outcome) {
+                continue;
+            }
             if outcome {
-                stat.pass_count += 1;
+                stat.pass_count = stat.pass_count.saturating_add(1);
             } else {
-                stat.fail_count += 1;
+                stat.fail_count = stat.fail_count.saturating_add(1);
             }
             let ai = &mut self.assert_insts[probe.inst];
             ai.attempts += 1;

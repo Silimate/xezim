@@ -235,6 +235,288 @@ impl Simulator {
         }
     }
 
+    /// Is `c` a collection of `randc` elements?
+    pub(super) fn randc_coll(c: &RandColl, randc: &HashSet<String>) -> bool {
+        randc.contains(c.nd_base.as_ref().map_or(&c.prop, |(base, _)| base))
+    }
+
+    /// Can `randc_joint_solve` take a set with collection `c`? A `randc` one
+    /// needs elements that exist before the solve, to hold each to its cycle.
+    pub(super) fn randc_coll_joins(
+        &self,
+        c: &RandColl,
+        randc: &HashSet<String>,
+        constraints: &[ClassConstraint],
+    ) -> bool {
+        !c.is_object_elem
+            && (!Self::randc_coll(c, randc)
+                || (c.member.is_none()
+                    && c.row_tail.is_none()
+                    && !c.nested
+                    && match c.kind {
+                        CollKind::Fixed => true,
+                        CollKind::Dyn => !Self::csp_size_solved(c, constraints),
+                        _ => false,
+                    }))
+    }
+
+    /// §18.4.2: the randc cycles of an object: one for each variable and one
+    /// for each element of an array, as its name, width and enum type.
+    pub(super) fn randc_cycles(
+        &self,
+        rand_props: &[(String, u32)],
+        rand_colls: &[RandColl],
+        randc_set: &HashSet<String>,
+        enum_prop_types: &HashMap<String, String>,
+        array_enums: &HashMap<String, String>,
+    ) -> Vec<(String, u32, Option<String>)> {
+        let is_array = |n: &String| {
+            rand_colls.iter().any(|c| c.nd_base.as_ref().map_or(&c.prop, |(base, _)| base) == n)
+        };
+        let mut cycles: Vec<(String, u32, Option<String>)> = rand_props
+            .iter()
+            .filter(|(n, _)| randc_set.contains(n) && !is_array(n))
+            .map(|(n, w)| (n.clone(), *w, enum_prop_types.get(n).cloned()))
+            .collect();
+        for c in rand_colls.iter().filter(|c| Self::randc_coll(c, randc_set)) {
+            let elems = match c.kind {
+                CollKind::Dyn => 0..=self.get_queue_size(&c.scoped) as i64 - 1,
+                _ => c.lo..=c.hi,
+            };
+            let enum_type = array_enums.get(&c.prop);
+            cycles.extend(elems.map(|i| (format!("{}[{i}]", c.prop), c.width, enum_type.cloned())));
+        }
+        cycles
+    }
+
+    /// §18.4.2, §18.5.10: solve the `randc` variables of `handle` jointly
+    /// with the rest of the set. The randc variables of a set that ties them
+    /// to each other (`c == b; b < d;`) cannot be drawn one at a time from
+    /// their cycles and then checked: the chance that independent draws agree
+    /// is tiny, so the trials ran out on a set with solutions. Each randc
+    /// variable is held to the values still unused in its cycle (an `inside`
+    /// item in a synthesized block, which also keeps the solve out of the CSP
+    /// cache). If those restrictions conflict, retain each one compatible
+    /// with the previously retained limits.
+    /// The values found are recorded in their cycles as a draw would record
+    /// them. Returns whether the solve succeeded; on failure every cycle is
+    /// as it was.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn randc_joint_solve(
+        &mut self,
+        handle: usize,
+        constraints: &[ClassConstraint],
+        constraint_depth: &[usize],
+        rand_props: &[(String, u32)],
+        colls: &[RandColl],
+        randc: &[(String, u32, Option<String>)],
+        signed_props: &HashSet<String>,
+        enum_props: &HashMap<String, String>,
+        array_enums: &HashMap<String, String>,
+    ) -> bool {
+        let span = crate::ast::Span::new(0, 0);
+        let lit = |v: i64| {
+            let digits = Expression::new(
+                ExprKind::Number(Box::new(NumberLiteral::Integer {
+                    size: None,
+                    signed: true,
+                    base: NumberBase::Decimal,
+                    value: v.unsigned_abs().to_string(),
+                    cached_val: crate::ast::cache::LiteralCache::new(None),
+                })),
+                span,
+            );
+            if v >= 0 {
+                return digits;
+            }
+            Expression::new(
+                ExprKind::Unary { op: UnaryOp::Minus, operand: Box::new(digits) },
+                span,
+            )
+        };
+        let ident = |n: &str| {
+            // An element is named `a[1]` or `m[0][1]`.
+            let (n, selects) = n.split_once('[').unwrap_or((n, ""));
+            let base = Expression::new(
+                ExprKind::Ident(Box::new(crate::ast::expr::HierarchicalIdentifier {
+                    root: None,
+                    module_scoped: false,
+                    path: vec![crate::ast::expr::HierPathSegment {
+                        name: crate::ast::Identifier {
+                            name: n.to_string(),
+                            span,
+                        },
+                        selects: Vec::new(),
+                        scoped: false,
+                    }],
+                    span,
+                    cached_signal_id: crate::ast::cache::SignalCache::new(None),
+                    cached_resolved_name: crate::ast::cache::NameCache::new(),
+                    bound: crate::ast::binding::Bound::UNSET,
+                })),
+                span,
+            );
+            selects.split(['[', ']']).filter(|i| !i.is_empty()).fold(base, |base, i| {
+                let index = lit(i.parse().unwrap_or(0));
+                Expression::new(
+                    ExprKind::Index { expr: Box::new(base), index: Box::new(index) },
+                    span,
+                )
+            })
+        };
+        self.randc_rollback_all();
+        let mut limits = Vec::new();
+        // Keep only one element's domain live, even for large arrays.
+        for (n, w, et) in randc {
+            let dom = self.randc_domain(n, *w, et.as_deref(), None);
+            if dom.is_empty() {
+                return false;
+            }
+            let used = self.randc_used.get(&(handle, n.clone()));
+            // §11.8.1: a signed variable compares by value, not by its bits.
+            let prop = n.split('[').next().unwrap_or(n);
+            let signed = (1..64).contains(w) && self.class_prop_signed_of(handle, prop);
+            let mut avail: Vec<i64> = dom
+                .iter()
+                .copied()
+                .filter(|v| used.is_none_or(|u| !u.contains(v)))
+                .map(|v| v as i64)
+                .map(|v| if signed { v << (64 - w) >> (64 - w) } else { v })
+                .collect();
+            avail.sort_unstable();
+            // An exhausted cycle starts again with this draw.
+            if avail.is_empty() || avail.len() == dom.len() {
+                continue;
+            }
+            let mut range: Vec<ConstraintRange> = Vec::new();
+            let mut i = 0;
+            while i < avail.len() {
+                let mut j = i;
+                while j + 1 < avail.len() && avail[j + 1] == avail[j] + 1 {
+                    j += 1;
+                }
+                range.push(if i == j {
+                    ConstraintRange::Value(lit(avail[i]))
+                } else {
+                    ConstraintRange::Range {
+                        lo: lit(avail[i]),
+                        hi: lit(avail[j]),
+                    }
+                });
+                i = j + 1;
+            }
+            limits.push(ConstraintItem::Inside {
+                expr: ident(n),
+                range,
+                is_dist: false,
+                dist_weights: Vec::new(),
+                span,
+            });
+        }
+        // Try all limits together first. If they conflict, rebuild a
+        // feasible set one limit at a time so independent fields keep
+        // their cycles. Each probe is rolled back before the next one.
+        // A probe can change ordinary rand arrays coupled to the cyclic
+        // elements as well. Restore the entire collection state between probes.
+        let sizes: Vec<_> = colls.iter()
+            .filter(|c| c.kind == CollKind::Dyn)
+            .map(|c| (&c.scoped, self.get_queue_size(&c.scoped)))
+            .collect();
+        let elems: Vec<_> = colls.iter()
+            .flat_map(|c| self.coll_elem_keys(c))
+            .map(|key| (self.read_coll_elem(&key), key))
+            .collect();
+        let mut items = limits.clone();
+        for pass in 0..=limits.len() + 1 {
+            let probe = (1..=limits.len()).contains(&pass);
+            if probe {
+                items.push(limits[pass - 1].clone());
+            }
+            let mut cons = constraints.to_vec();
+            let mut depth = constraint_depth.to_vec();
+            cons.push(ClassConstraint {
+                is_static: false,
+                is_extern: false,
+                has_body: true,
+                name: crate::ast::Identifier {
+                    name: "__randc_cycle__".to_string(),
+                    span,
+                },
+                items: items.clone(),
+                span,
+            });
+            depth.push(0);
+            let saved = self
+                .heap
+                .get(handle)
+                .and_then(|o| o.as_ref())
+                .map(|i| i.snapshot_props());
+            let out = self.rand_csp_solve(
+                handle,
+                &cons,
+                &depth,
+                rand_props,
+                signed_props,
+                enum_props,
+                colls,
+                array_enums,
+                true,
+                &[],
+            );
+            let sat = matches!(out, rand_csp::CspOutcome::Sat);
+            if sat && !probe && !self.randomize_budget_exhausted {
+                for (n, w, _) in randc {
+                    let v = if n.ends_with(']') {
+                        self.read_coll_elem(&format!("{handle}#{n}"))
+                    } else {
+                        let object = self.heap.get(handle).and_then(|o| o.as_ref());
+                        object.and_then(|i| i.read_prop(n)).cloned()
+                    };
+                    let Some(v) = v.and_then(|v| v.resize(*w).to_u64()) else {
+                        continue;
+                    };
+                    let key = (handle, n.clone());
+                    let used = self.randc_used.entry(key.clone()).or_default();
+                    let mut prev = None;
+                    if used.contains(&v) {
+                        prev = Some(used.clone());
+                        used.clear();
+                    }
+                    used.insert(v);
+                    self.randc_pending.insert(key, (v, prev));
+                }
+                return true;
+            }
+            if let (Some(p), Some(Some(inst))) = (saved.as_ref(), self.heap.get_mut(handle)) {
+                inst.restore_props(p);
+            }
+            for &(name, size) in &sizes {
+                if self.get_queue_size(name) != size {
+                    self.resize_coll(name, size);
+                }
+            }
+            for (v, key) in &elems {
+                if let Some(value) = v {
+                    self.write_coll_elem(key, value.clone());
+                } else {
+                    self.sig_remove(key);
+                }
+            }
+            if self.randomize_budget_exhausted || matches!(out, rand_csp::CspOutcome::NotApplicable) {
+                return false;
+            }
+            if pass == 0 {
+                if limits.is_empty() {
+                    return false;
+                }
+                items.clear();
+            } else if probe && !sat {
+                items.pop();
+            }
+        }
+        false
+    }
+
     // =====================================================================
     // IEEE 1800-2017 §18.4 / §18.5.9 / §18.5.10 / §18.5.11 — randomization of
     // COLLECTION members (dynamic arrays, queues, associative arrays, and
@@ -367,6 +649,23 @@ impl Simulator {
                                 .flatten()
                         })
                         .or_else(|| self.resolve_type_param_binding(raw));
+                    // The object's bindings can name the class alone, or an
+                    // alias of its specialization (`typedef Q #(byte) qb;`);
+                    // the object's own specialization keeps the arguments,
+                    // which `this.h = new` needs (§8.25).
+                    let resolved = resolved.map(|r| {
+                        own_spec
+                            .is_some()
+                            .then(|| self.resolve_type_param_with(raw, &own_spec))
+                            .flatten()
+                            .filter(|full| {
+                                let class = self.resolved_class_key(&r);
+                                self.extract_spec_from_string(full).is_some_and(|(base, args)| {
+                                    !args.is_empty() && base == *class.as_ref().unwrap_or(&r)
+                                })
+                            })
+                            .unwrap_or(r)
+                    });
                     if let Some(r) = resolved {
                         tn = Some(r);
                     }
@@ -387,6 +686,15 @@ impl Simulator {
         while let ExprKind::Index { expr, .. } = &lvalue.kind {
             lvalue = expr;
             indexed = true;
+        }
+        // §8.25: C#(T)::p and its typedef alias have no owner object.
+        // Resolve the declared type in the specialization naming the cell.
+        if let Some((spec, prop)) = self.specialized_static_member(lvalue) {
+            let cd = self.module.classes.get(&spec.0)?;
+            let ty = cd.properties.get(prop)?.type_name.as_deref()?;
+            if cd.type_param_names.contains(ty) {
+                return self.resolve_type_param_with(ty, &Some(spec));
+            }
         }
         let (owner, prop) = match &lvalue.kind {
             ExprKind::MemberAccess(bx_member_access) => {let (expr, member) = (&bx_member_access.expr, &bx_member_access.member);

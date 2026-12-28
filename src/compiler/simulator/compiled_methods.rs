@@ -561,6 +561,202 @@ impl Simulator {
             .then_some(TypeParamKind::Class)
     }
 
+    /// §13.5.1, §13.5.2: does `body` use the formal `name` only as a bare,
+    /// whole argument of subroutine calls (`f(t)`, `h.m(t)`), and declare
+    /// nothing of that name? Such a formal never has to live in a register:
+    /// each call's binder reads it from the activation frame by name.
+    /// Anything the scan cannot account for (a member select, an
+    /// assignment, a `with` clause, ...) answers no.
+    pub(super) fn formal_only_passed_whole(body: &[Statement], name: &str) -> bool {
+        let mut scan = crate::compiler::fb_scan::FbScan::new(None);
+        scan.reads_returns = true;
+        scan.count_uses = true;
+        for st in body {
+            scan.stmt(st);
+        }
+        scan.bad.is_none()
+            && !scan.decls.iter().any(|d| d == name)
+            && scan
+                .uses
+                .iter()
+                .find(|u| u.0 == name)
+                .is_none_or(|u| u.1 == u.2)
+    }
+
+    /// §7.2, §13.5.2: the scalar leaves of the unpacked struct `su` bound
+    /// member-wise to the formal `prefix`, as (frame key, kind), spelled as
+    /// the binder keys them (`bind_unpacked_struct_arg`: `t.a`, nested
+    /// `t.inner.a`). A leaf is a `real`/`realtime`, a `string`, an integer
+    /// atom, or an integer vector with at most one `[N-1:0]` range. Anything
+    /// else (an unpacked or dynamic member, an enum, a class handle, a
+    /// packed struct or union, a `shortreal`) is left out, so a body that
+    /// reads it keeps the interpreter.
+    fn struct_formal_scalar_leaves(
+        &self,
+        prefix: &str,
+        su: &crate::ast::types::StructUnionType,
+        depth: u32,
+        out: &mut Vec<(String, super::bytecode::LocalKind)>,
+    ) {
+        if depth > 8 {
+            return;
+        }
+        for m in &su.members {
+            let nested = self.unpacked_struct_of(&m.data_type);
+            for md in &m.declarators {
+                if !self.member_dims(&m.data_type, &md.dimensions).is_empty() {
+                    continue;
+                }
+                let key = format!("{prefix}.{}", md.name.name);
+                match &nested {
+                    Some(inner) => self.struct_formal_scalar_leaves(&key, inner, depth + 1, out),
+                    None => {
+                        if let Some(kind) = self.struct_leaf_kind(&m.data_type) {
+                            out.push((key, kind));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The register kind of a struct leaf of type `dt` (see
+    /// `struct_formal_scalar_leaves`), or None when it is not a scalar the
+    /// method compiler types. The width is the binder's
+    /// (`resolve_type_width`); a resolved type whose own width disagrees
+    /// (dimensions on a typedef use) is refused.
+    fn struct_leaf_kind(&self, dt: &DataType) -> Option<super::bytecode::LocalKind> {
+        use super::bytecode::LocalKind;
+        use crate::ast::types::{
+            IntegerAtomType as A, IntegerVectorType as V, PackedDimension as P, RealType as R,
+            Signing as Sg, SimpleType as St,
+        };
+        let width = resolve_type_width(
+            dt,
+            Some(&self.module.parameters),
+            Some(&self.module.typedefs),
+        );
+        match self.resolve_dt_ref(dt) {
+            DataType::Real {
+                kind: R::Real | R::RealTime,
+                ..
+            } => Some(LocalKind::Real),
+            DataType::Simple {
+                kind: St::String, ..
+            } => Some(LocalKind::Str),
+            DataType::IntegerAtom { kind, signing, .. } => {
+                let own = match kind {
+                    A::Byte => 8,
+                    A::ShortInt => 16,
+                    A::Int | A::Integer => 32,
+                    A::LongInt | A::Time => 64,
+                };
+                (width == own).then_some(LocalKind::Int {
+                    width,
+                    // §6.11: the atoms are signed by default, `time` is not.
+                    signed: match signing {
+                        Some(Sg::Signed) => true,
+                        Some(Sg::Unsigned) => false,
+                        None => !matches!(kind, A::Time),
+                    },
+                    // §6.11: `integer` and `time` are the 4-state atoms.
+                    two_state: !matches!(kind, A::Integer | A::Time),
+                })
+            }
+            DataType::IntegerVector {
+                kind,
+                signing,
+                dimensions,
+                ..
+            } => {
+                let c = |e| {
+                    super::elaborate::const_eval_i64_with_params(e, Some(&self.module.parameters))
+                };
+                // §7.4.1: one `[N-1:0]` range at most, so a compiled select
+                // of the leaf counts from bit 0 as the declared range does.
+                let own = match dimensions.as_slice() {
+                    [] => 1,
+                    [P::Range { left, right, .. }] if c(right) == Some(0) => {
+                        u32::try_from(c(left)?).ok()?.checked_add(1)?
+                    }
+                    _ => return None,
+                };
+                (width == own).then_some(LocalKind::Int {
+                    width,
+                    signed: matches!(signing, Some(Sg::Signed)),
+                    two_state: matches!(kind, V::Bit),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// §7.2, §13.5.1, §13.5.2: can the input formal `port`, bound
+    /// member-wise as the unpacked struct `su`, live in the activation frame
+    /// of a compiled body? Returns the leaves the body reads (empty when it
+    /// only passes the formal whole to calls), or the decline reason.
+    ///
+    /// The binder fills one frame entry per leaf before the body runs, and
+    /// the frame stays the method's own while it runs. A body that reads
+    /// members (`t.a`, rewritten to the leaf keys by `struct_formal_leaves`)
+    /// gets one register per leaf seeded from those entries; a write to a
+    /// member then stays in its register, which is the callee's own copy
+    /// (pass by value). Such a body may not also name the formal whole: a
+    /// call binding it by name from the frame (`frame_args`) would see the
+    /// entries, not the registers. A body that only passes the formal
+    /// whole keeps the `frame_args` route alone.
+    fn admit_struct_frame_formal(
+        &self,
+        cname: &str,
+        spec_id: u32,
+        port: &crate::ast::decl::FunctionPort,
+        su: &crate::ast::types::StructUnionType,
+        body: &[Statement],
+    ) -> Result<Vec<(String, super::bytecode::LocalKind)>, &'static str> {
+        let name = port.name.name.as_str();
+        if port.direction != crate::ast::types::PortDirection::Input {
+            return Err("formal_struct_dir");
+        }
+        let mut leaves = Vec::new();
+        self.struct_formal_scalar_leaves(name, su, 0, &mut leaves);
+        let keys: HashSet<String> = leaves.iter().map(|l| l.0.clone()).collect();
+        let Some((rewritten, reads)) =
+            crate::compiler::struct_formal_leaves::rewrite(body, name, &keys)
+        else {
+            return Err("formal_struct_key");
+        };
+        let mut scan = crate::compiler::fb_scan::FbScan::new(None);
+        scan.reads_returns = true;
+        scan.count_uses = true;
+        for st in &rewritten {
+            scan.stmt(st);
+        }
+        if scan.bad.is_some() || scan.decls.iter().any(|d| d == name) {
+            return Err("formal_struct_use");
+        }
+        let (any, whole) = scan
+            .uses
+            .iter()
+            .find(|u| u.0 == name)
+            .map_or((0, 0), |u| (u.1, u.2));
+        if any != whole || (reads > 0 && any > 0) {
+            return Err("formal_struct_use");
+        }
+        // §8.25: subclasses without parameters of their own share
+        // specialization 0 (`instance_spec_id`), so their plans could bind
+        // the same formal to different structs.
+        if reads > 0 && spec_id == 0 && self.class_is_parameterized(cname) {
+            return Err("formal_struct_shared_spec");
+        }
+        Ok(leaves
+            .into_iter()
+            .filter(|(k, _)| {
+                let local = crate::compiler::struct_formal_leaves::leaf_local_name(k);
+                scan.names.iter().any(|(n, _)| *n == local)
+            })
+            .collect())
+    }
+
     /// §8.25 / §7.2: does `dt` name a TYPE parameter of `cname` that the
     /// active specialization binds to an UNPACKED struct (or tagged union),
     /// i.e. one stored member-wise? A compiled-method plan is keyed by
@@ -598,6 +794,16 @@ impl Simulator {
     /// typedef (width 32) and the compiled `return e` truncates a real value
     /// to int (the `P#(real)::get()` regression: 2.5 -> 3.0). The interpreter
     /// routes the same case through `concrete_ret_conv` to `RetConv::Real`.
+    pub(super) fn dt_is_plain_real(dt: &DataType) -> bool {
+        matches!(
+            dt,
+            DataType::Real {
+                kind: crate::ast::types::RealType::Real | crate::ast::types::RealType::RealTime,
+                ..
+            }
+        )
+    }
+
     pub(super) fn param_result_is_real(&self, cname: &str, dt: &DataType) -> bool {
         let DataType::TypeReference {
             name,
@@ -2180,6 +2386,13 @@ impl Simulator {
         fd: &crate::ast::decl::FunctionDeclaration,
         pkg_scope: Option<&str>,
     ) -> Option<Value> {
+        // Generated helpers pass array bounds and dynamic storage together.
+        // The scalar method compiler can lose the bounds of a nested slice.
+        // Use the normal interpreter for these bodies only. SV helpers in
+        // the same design remain eligible for tiering.
+        if xezim_core::vhdl::enabled() && xezim_core::vhdl::is_generated_span(fd.name.name.span) {
+            return None;
+        }
         if !self.hoisted_static_subroutines.is_empty()
             && self.hoisted_static_subroutines.contains(&fd.name.name.name)
         {
@@ -2451,7 +2664,11 @@ impl Simulator {
                             .is_some()
                         || Self::is_string_data_type(&port.data_type)
                         || self.enum_type_info(&port.data_type).is_some()
-                        || self.scalar_formal_integral(&port.data_type).is_some());
+                        || self.scalar_formal_integral(&port.data_type).is_some()
+                        // §13.5.2: a `real` output / inout is copied in and
+                        // out through the frame like an integral scalar; the
+                        // interpreter's epilogue converts it to the actual.
+                        || Self::dt_is_plain_real(&port.data_type));
                 if !shape_ok {
                     trace_decline("noninput_formal_shape");
                     self.compiled_method_skip.insert((cid, mid, spec_id));
@@ -2510,6 +2727,13 @@ impl Simulator {
                         _ => false,
                     });
             let is_type_param_result = !is_class_result && returns_type_param;
+            // §13.4.1: a `real` result is a width-0 passthrough cell the
+            // compiled `return` converts to real; the interpreter's epilogue
+            // converts the value again exactly as after an interpreted body.
+            let is_real_result = !is_class_result
+                && !is_string_result
+                && !is_void_result
+                && Self::dt_is_plain_real(&_f.return_type);
             let (static_result_width, result_signed) = if is_string_result {
                 (0u32, false)
             } else if is_class_result || is_type_param_result {
@@ -2522,6 +2746,8 @@ impl Simulator {
             } else if is_collection_result {
                 // Collection return: the VALUE leaves via the side channel;
                 // the result register is never consumed by the caller.
+                (0u32, false)
+            } else if is_real_result {
                 (0u32, false)
             } else if let Some(pair) = self.scalar_integral_in(
                 &_f.return_type,
@@ -2545,6 +2771,8 @@ impl Simulator {
             let mut formals: Vec<(String, u32)> = Vec::with_capacity(ports.len());
             let mut class_formals: HashSet<String> = Default::default();
             let mut string_formals: HashSet<String> = Default::default();
+            let mut frame_formals: HashSet<String> = Default::default();
+            let mut frame_leaves: Vec<(String, super::bytecode::LocalKind)> = Vec::new();
             for port in ports {
                 // An unpacked formal (`input bit [7:0] data[]`) is a whole
                 // array; its packed type alone passed the scalar gate below,
@@ -2574,6 +2802,11 @@ impl Simulator {
                 }
                 let w = if is_class {
                     0 // class handle formal; width irrelevant (heap member access)
+                } else if Self::dt_is_plain_real(&port.data_type) {
+                    // §13.5: a `real` formal: the binder has converted the
+                    // actual, so the register keeps the frame's value
+                    // (width 0); the compiler types it real.
+                    0
                 } else if is_string {
                     0 // string formal; raw byte-vector actual, keep source width
                 } else if self.enum_type_info(&port.data_type).is_some() {
@@ -2611,12 +2844,63 @@ impl Simulator {
                     // over its imps, reached every subscriber zeroed. A
                     // formal DECLARED as the struct already declines through
                     // the scalar gate; decline the type-parameter route too.
+                    //
+                    // The interpreter's binder has filled those leaves in
+                    // the activation frame before the block runs, and the
+                    // frame stays the method's own while it runs. An input
+                    // formal the body only hands WHOLE to subroutine calls
+                    // (`foreach (s[i]) s[i].write(t)`) therefore compiles:
+                    // each such call binds its actual from the frame by
+                    // name, exactly as the interpreted call would, so the
+                    // callee receives its own copy of every member (§13.5.1
+                    // pass by value). Any other use still declines.
                     if is_type_param_formal
                         && self.type_param_binds_unpacked_struct(cname, &port.data_type)
                     {
+                        if port.direction == PortDirection::Input
+                            && Self::formal_only_passed_whole(body, &port.name.name)
+                        {
+                            frame_formals.insert(port.name.name.clone());
+                            formals.push((port.name.name.clone(), 0));
+                            continue;
+                        }
+                        // A body that reads members of the formal: see
+                        // `admit_struct_frame_formal`.
+                        if let Some(su) =
+                            self.method_struct_formal_type(&port.data_type, Some(handle))
+                            && let Ok(leaves) =
+                                self.admit_struct_frame_formal(cname, spec_id, port, &su, body)
+                        {
+                            frame_formals.insert(port.name.name.clone());
+                            frame_leaves.extend(leaves);
+                            formals.push((port.name.name.clone(), 0));
+                            continue;
+                        }
                         trace_decline("formal_type_param_struct");
                         self.compiled_method_skip.insert((cid, mid, spec_id));
                         return None;
+                    }
+                    // §7.2, §13.5.2: a formal DECLARED as an unpacked struct
+                    // is bound member-wise too; it lives in the frame on the
+                    // same terms (`admit_struct_frame_formal`).
+                    if !is_type_param_formal
+                        && !cname.starts_with("__free_fn__")
+                        && let Some(su) =
+                            self.method_struct_formal_type(&port.data_type, Some(handle))
+                    {
+                        match self.admit_struct_frame_formal(cname, spec_id, port, &su, body) {
+                            Ok(leaves) => {
+                                frame_formals.insert(port.name.name.clone());
+                                frame_leaves.extend(leaves);
+                                formals.push((port.name.name.clone(), 0));
+                                continue;
+                            }
+                            Err(reason) => {
+                                trace_decline(reason);
+                                self.compiled_method_skip.insert((cid, mid, spec_id));
+                                return None;
+                            }
+                        }
                     }
                     let Some(pw) = (if is_type_param_formal {
                         Some(0)
@@ -2667,6 +2951,24 @@ impl Simulator {
                 }
                 formals.push((port.name.name.clone(), w));
             }
+            // §8.25: a type parameter can shadow a class in T::member.
+            // Leave ambiguous integral results to the activation frame. A
+            // fixed two-state conversion could erase its four-state default.
+            if !is_class_result && !is_string_result && !is_collection_result
+                && !is_real_result && !is_type_param_result
+                && matches!(&_f.return_type, DataType::TypeReference { .. })
+            {
+                let pkg = cname.strip_prefix("__free_fn__");
+                if self.return_var_two_state(
+                    &_f.return_type,
+                    pkg.is_none().then_some(cname),
+                    pkg.filter(|p| !p.is_empty()),
+                ).is_none() {
+                    trace_decline("ambiguous-result-type");
+                    self.compiled_method_skip.insert((cid, mid, spec_id));
+                    return None;
+                }
+            }
             // Parameterized result width must resolve to the actual instance.
             // Only a param-bounded packed return (`logic [W-1:0]` with param W,
             // non-literal bounds) needs the INSTANCE's param scope — flagged so
@@ -2678,6 +2980,7 @@ impl Simulator {
                 && !is_string_result
                 && !is_void_result
                 && !is_collection_result
+                && !is_real_result
                 && !matches!(
                     &_f.return_type,
                     crate::ast::types::DataType::IntegerAtom { .. }
@@ -2692,12 +2995,15 @@ impl Simulator {
                 is_string_result,
                 is_void_result,
                 is_collection_result,
+                is_real_result,
                 is_type_param_result: is_type_param_result
                     && !is_string_result
                     && !is_void_result
                     && !is_collection_result,
                 returns_type_param,
                 string_formals: std::rc::Rc::new(string_formals),
+                frame_formals: std::rc::Rc::new(frame_formals),
+                frame_leaves: std::rc::Rc::new(frame_leaves),
                 coll_members: std::rc::Rc::new(
                     self.without_hidden_colls(self.class_coll_member_names(cname)),
                 ),
@@ -2875,7 +3181,7 @@ impl Simulator {
                 // independent (declared types only), like every plan input.
                 let mut handle_local_types = {
                     let mut m: HashMap<String, String> = HashMap::default();
-                    for port in ports {
+                    for port in ports.iter().filter(|p| !pre.frame_formals.contains(&p.name.name)) {
                         if let Some(cls) = self
                             .typeref_class_name(&port.data_type)
                             .or_else(|| self.resolve_type_param_class_for(handle, cname, &port.data_type))
@@ -3546,6 +3852,15 @@ impl Simulator {
                             .cloned()
                             .collect();
                         facts.instance_field_signed.insert(class.clone(), signed);
+                        let ranges = fields
+                            .iter()
+                            .filter_map(|f| {
+                                let range =
+                                    self.class_prop_range(class, f, widths.get(f).copied())?;
+                                Some((f.clone(), range))
+                            })
+                            .collect();
+                        facts.instance_field_ranges.insert(class.clone(), ranges);
                         facts.instance_field_widths.insert(class.clone(), widths);
                         if let Some(cd) = self.module.classes.get(class.as_str()) {
                             let mut chain = vec![std::sync::Arc::clone(cd)];
@@ -3624,7 +3939,16 @@ impl Simulator {
                                 };
                                 let type_param = matches!(dt, DataType::TypeReference { name, .. }
                                     if !name.has_scope() && cd.type_param_names.contains(&name.name.name));
-                                if type_param || !Self::integral_dt(self.resolve_dt_ref(dt)) {
+                                // §8.25, §6.14: neither a specialization-dependent
+                                // element nor an opaque handle can be sized as a bit.
+                                if type_param || matches!(self.resolve_dt_ref(dt),
+                                    DataType::Simple { kind: crate::ast::types::SimpleType::Chandle, .. }
+                                    | DataType::Interface { .. })
+                                {
+                                    colls.elem_widths.insert(m.clone(), 0);
+                                    continue;
+                                }
+                                if !Self::integral_dt(self.resolve_dt_ref(dt)) {
                                     continue;
                                 }
                                 if sig.is_signed {
@@ -3990,6 +4314,8 @@ impl Simulator {
                         &self.module.queue_vars,
                     );
                     compiler.method_enum_constants = method_enum_constants;
+                    compiler.method_frame_formal_names = (*pre.frame_formals).clone();
+                    compiler.method_frame_leaves = (*pre.frame_leaves).clone();
                     compiler.method_pkg = cname
                         .strip_prefix("__free_fn__")
                         .filter(|p| !p.is_empty())
@@ -4007,6 +4333,12 @@ impl Simulator {
                     compiler.set_method_formal_types(ports);
                     if let CompiledBodyKind::Function(function) = kind {
                         compiler.set_method_return_type(&function.return_type);
+                        let pkg = cname.strip_prefix("__free_fn__");
+                        compiler.method_return_two_state = self.return_var_two_state(
+                            &function.return_type,
+                            pkg.is_none().then_some(cname),
+                            pkg.filter(|p| !p.is_empty()),
+                        );
                     }
                     compiler.set_local_typedef_types(local_typedef_types);
                     compiler.set_unresolved_type_names(unresolved_type_names);
@@ -4072,10 +4404,45 @@ impl Simulator {
                     if method_trace_enabled() {
                         compiler.scope_hint = Some(format!("{}.{}", cname, method_name));
                     }
+                    // §13.4, §23.6: a module-scope helper (`__free_fn__`, no
+                    // package) reads its own instance's variables as signals.
+                    if cname == "__free_fn__" {
+                        compiler.module_helper_scope = Some(
+                            method_name
+                                .rsplit_once('.')
+                                .map_or_else(String::new, |(s, _)| s.to_string()),
+                        );
+                    }
                     if let Some(ref ov) = cname_handle_member_override {
                         compiler.set_handle_member_types_override(cname, ov);
                     }
-                    let body_refs: Vec<&crate::ast::stmt::Statement> = body.iter().collect();
+                    // §13.5.2: the body as the compiler reads it, with each
+                    // read struct leaf spelled as its frame key. A rewrite
+                    // that fails leaves `t.a` as written, which the
+                    // compiler declines (`frame_formal_read`).
+                    let leaf_body = (!pre.frame_leaves.is_empty()).then(|| {
+                        let mut cur = body.to_vec();
+                        for formal in pre.frame_formals.iter() {
+                            let prefix = format!("{formal}.");
+                            let keys: HashSet<String> = pre
+                                .frame_leaves
+                                .iter()
+                                .filter(|(k, _)| k.starts_with(&prefix))
+                                .map(|(k, _)| k.clone())
+                                .collect();
+                            if keys.is_empty() {
+                                continue;
+                            }
+                            if let Some((r, _)) =
+                                crate::compiler::struct_formal_leaves::rewrite(&cur, formal, &keys)
+                            {
+                                cur = r;
+                            }
+                        }
+                        cur
+                    });
+                    let body_refs: Vec<&crate::ast::stmt::Statement> =
+                        leaf_body.as_deref().unwrap_or(body).iter().collect();
                     let compiler_outcome = compiler.compile_class_method(
                         &pre.formals,
                         &pre.class_formals,
@@ -4230,6 +4597,30 @@ impl Simulator {
         let block = &entry.block;
         let this_reg = entry.this_reg;
         let result_reg = entry.result_reg;
+        // §13.5.2: the struct leaves the body reads, from the frame entries
+        // the binder filled; a call whose entries do not match the plan runs
+        // on the interpreter.
+        let leaf_seeds = if pre.frame_leaves.is_empty() {
+            Vec::new()
+        } else {
+            match self.frame_leaf_seeds(&pre.frame_leaves) {
+                Some(seeds) => seeds,
+                None => {
+                    if method_trace_enabled() {
+                        use std::sync::OnceLock;
+                        static SEEN: OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+                            OnceLock::new();
+                        let key = format!("{}.{}", cname, method_name);
+                        SEEN.get_or_init(Default::default)
+                            .lock()
+                            .unwrap()
+                            .insert(key.clone())
+                            .then(|| eprintln!("[FALLBACK] leaf-seed-mismatch scope={key}"));
+                    }
+                    return None;
+                }
+            }
+        };
         if method_trace_enabled() {
             use std::sync::OnceLock;
             static SEEN: OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
@@ -4267,6 +4658,13 @@ impl Simulator {
                 self.vm_regs[reg] = v;
             }
         }
+        // The leaf registers follow the formals (`compile_class_method`).
+        let leaf_base = this_reg as usize + 1 + ports.len();
+        for (j, v) in leaf_seeds.into_iter().enumerate() {
+            if leaf_base + j < block.num_regs as usize {
+                self.vm_regs[leaf_base + j] = v;
+            }
+        }
         // Step 9e: seed a void/ctor result cell with the frame's implicit
         // return local — the interpreter seeded it before entry and its
         // epilogue reads it back (`return_value.or(implicit)`), so a body
@@ -4278,7 +4676,17 @@ impl Simulator {
         // returned null under the gate).
         // §8.25, §13.4.1: a type-parameter result starts at the default of
         // the type bound to it (x or 0), which only the frame has.
-        if pre.is_void_result || pre.is_class_result || pre.is_type_param_result {
+        // §13.4.1: a real result cell starts at the frame's 0.0.
+        if pre.is_void_result
+            || pre.is_class_result
+            || pre.is_type_param_result
+            || pre.is_real_result
+            // §13.4.2: free functions may have a persistent result.
+            || (cname.starts_with("__free_fn__") && !pre.is_string_result && !pre.is_collection_result)
+            // §13.4.1: a named return type can be four-state even if a
+            // same-named type elsewhere in the design is two-state.
+            || matches!(&*pre.return_type, DataType::TypeReference { .. })
+        {
             let reg = result_reg as usize;
             if reg < block.num_regs as usize {
                 self.vm_regs[reg] = frame
@@ -4580,8 +4988,11 @@ impl Simulator {
         // A type-parameter return under id 0 may be bound differently in the
         // next receiver (see `returns_type_param`), which only the full route
         // checks.
+        // A frame formal (§13.5.2) exists only in the binder's frame, which
+        // the direct call never builds.
         if pre.param_able_result
             || (spec_id == 0 && pre.returns_type_param)
+            || !pre.frame_formals.is_empty()
             || self.is_static_method(dclass, method)
         {
             never(self);
@@ -4688,6 +5099,12 @@ impl Simulator {
         // a concrete-signed type-param/enum formal keeps the caller's width
         // but stamps signed; IntegerAtom / literal-packed formals resize to
         // the declared width and stamp; other packed formals keep width.
+        // §13.5: a `real` formal converts an integral actual in the
+        // interpreter's binder, which the per-formal coercion cannot.
+        if f.ports.iter().any(|p| Self::dt_is_plain_real(&p.data_type)) {
+            never(self);
+            return None;
+        }
         use crate::ast::types::DataType as DT;
         let mut coerce: Vec<(Box<str>, u32, Option<bool>)> = Vec::with_capacity(f.ports.len());
         for (i, port) in f.ports.iter().enumerate() {
@@ -4733,7 +5150,10 @@ impl Simulator {
             .max(1);
             if self.dt_is_real(&pre.return_type) {
                 Value::from_f64(0.0)
-            } else if super::elaborate::is_type_two_state(&pre.return_type) {
+            } else if pre.is_class_result || pre.is_void_result || self
+                .return_var_two_state(&pre.return_type, Some(dclass), None)
+                .unwrap_or_else(|| super::elaborate::is_type_two_state(&pre.return_type))
+            {
                 Value::zero(rw)
             } else {
                 Value::new(rw)
@@ -4900,6 +5320,8 @@ impl Simulator {
             result_signed: pre.result_signed,
             is_class_result: pre.is_class_result,
             is_void_result: pre.is_void_result,
+            seed_result: pre.is_void_result || pre.is_class_result
+                || matches!(&*pre.return_type, DataType::TypeReference { .. }),
             accessor,
             writeback,
             is_pure_leaf,
@@ -4943,7 +5365,7 @@ impl Simulator {
         let Some(pre) = self.compiled_method_plans.get(&(cid, mid, 0)).cloned() else {
             return None; // no plan yet: this call goes the interpreter route
         };
-        if !pre.writeback_formals.is_empty() {
+        if !pre.writeback_formals.is_empty() || !pre.frame_formals.is_empty() {
             never(self);
             return None;
         }
@@ -5009,6 +5431,12 @@ impl Simulator {
             never(self);
             return None;
         }
+        // §13.5: see `vm_fast_entry_for` — a `real` formal's conversion
+        // belongs to the interpreter's binder.
+        if fd.ports.iter().any(|p| Self::dt_is_plain_real(&p.data_type)) {
+            never(self);
+            return None;
+        }
         use crate::ast::types::DataType as DT;
         let mut coerce: Vec<(Box<str>, u32, Option<bool>)> = Vec::with_capacity(fd.ports.len());
         for port in fd.ports.iter() {
@@ -5048,7 +5476,10 @@ impl Simulator {
             .max(1);
             if self.dt_is_real(&pre.return_type) {
                 Value::from_f64(0.0)
-            } else if super::elaborate::is_type_two_state(&pre.return_type) {
+            } else if pre.is_class_result || pre.is_void_result || self
+                .return_var_two_state(&pre.return_type, None, self.subroutine_decl_scope(&fd.name.name.name, fd.span, false).as_deref())
+                .unwrap_or_else(|| super::elaborate::is_type_two_state(&pre.return_type))
+            {
                 Value::zero(rw)
             } else {
                 Value::new(rw)
@@ -5064,6 +5495,8 @@ impl Simulator {
             result_signed: pre.result_signed,
             is_class_result: pre.is_class_result,
             is_void_result: pre.is_void_result,
+            seed_result: pre.is_void_result || pre.is_class_result
+                || matches!(&*pre.return_type, DataType::TypeReference { .. }),
             accessor: FastAccessor::None,
             writeback: Box::new([]),
             is_pure_leaf: false,
@@ -5143,7 +5576,7 @@ impl Simulator {
                 self.vm_regs[reg] = v;
             }
         }
-        if (entry.is_void_result || entry.is_class_result)
+        if entry.seed_result
             && (entry.result_reg as usize) < entry.block.num_regs as usize
         {
             self.vm_regs[entry.result_reg as usize] = entry.seed.clone();
@@ -5227,7 +5660,7 @@ impl Simulator {
         let Some(pre) = self.compiled_method_plans.get(&(cid, mid, 0)).cloned() else {
             return None; // no plan yet: this call goes the interpreter route
         };
-        if pre.param_able_result || pre.is_collection_result {
+        if pre.param_able_result || pre.is_collection_result || !pre.frame_formals.is_empty() {
             never(self);
             return None;
         }
@@ -5284,11 +5717,19 @@ impl Simulator {
             this_reg: rc_entry.this_reg,
             result_reg: rc_entry.result_reg,
             coerce: Vec::new(), // no-arg only
-            seed: Value::zero(32),
+            seed: if pre.is_class_result || pre.is_void_result {
+                Value::zero(32)
+            } else if self.return_var_two_state(&pre.return_type, Some(dclass), None) == Some(true) {
+                Value::zero(pre.static_result_width.max(1))
+            } else {
+                Value::new(pre.static_result_width.max(1))
+            },
             result_width: pre.static_result_width,
             result_signed: pre.result_signed,
             is_class_result: pre.is_class_result,
             is_void_result: pre.is_void_result,
+            seed_result: pre.is_void_result || pre.is_class_result
+                || matches!(&*pre.return_type, DataType::TypeReference { .. }),
             accessor: FastAccessor::None,
             writeback: Box::new([]),
             is_pure_leaf: false,
@@ -5373,7 +5814,7 @@ impl Simulator {
         // local seed writes callee registers.
         let caller_regs = self.vm_regs.push_frame(entry.block.num_regs as usize);
         self.vm_regs[entry.this_reg as usize] = Value::from_u64(0, 32);
-        if (entry.is_void_result || entry.is_class_result)
+        if entry.seed_result
             && (entry.result_reg as usize) < entry.block.num_regs as usize
         {
             self.vm_regs[entry.result_reg as usize] = entry.seed.clone();
@@ -5980,7 +6421,7 @@ impl Simulator {
                 self.vm_regs[reg] = v;
             }
         }
-        if (entry.is_void_result || entry.is_class_result) && (entry.result_reg as usize) < num_regs {
+        if entry.seed_result && (entry.result_reg as usize) < num_regs {
             self.vm_regs[entry.result_reg as usize] = entry.seed.clone();
         }
         self.in_function_depth += 1;
@@ -6085,7 +6526,7 @@ impl Simulator {
         if n > ports.len() {
             return false;
         }
-        let plan = self.method_call_plan(&md.method);
+        let plan = self.method_call_plan(&md.class, &md.method);
         if plan.type_gen != self.type_tables_gen || plan.ports.len() < n {
             return false;
         }
@@ -6329,26 +6770,7 @@ impl Simulator {
                 } else {
                     format!("\u{0}vmarg{i}")
                 };
-                let span = crate::ast::Span::dummy();
-                let expr = Expression::new(
-                    ExprKind::Ident(Box::new(HierarchicalIdentifier {
-                        root: None,
-                        module_scoped: false,
-                        path: vec![HierPathSegment {
-                            name: crate::ast::Identifier {
-                                name: name.clone(),
-                                span,
-                            },
-                            selects: Vec::new(),
-                            scoped: false,
-                        }],
-                        span,
-                        cached_signal_id: crate::ast::cache::SignalCache::new(None),
-                        cached_resolved_name: crate::ast::cache::NameCache::new(),
-                        bound: crate::ast::binding::Bound::UNSET,
-                    })),
-                    span,
-                );
+                let expr = Self::frame_name_expr(&name);
                 if let Some(fr) = self.local_stack.last_mut() {
                     fr.make_mut().insert(name, v);
                     if i < 64 {
@@ -6364,6 +6786,106 @@ impl Simulator {
             args.push(self.value_method_arg_expr(&v));
         }
         (args, temps)
+    }
+
+    /// §7.2, §13.5.2: the values of the struct leaves `leaves` (frame key,
+    /// kind) in the current activation frame, for the leaf registers of a
+    /// compiled body. None — the call runs on the interpreter — unless every
+    /// entry exists and already is the value a register of its kind holds:
+    /// a real for a real leaf, text for a string, and for an integral leaf
+    /// its declared width and signedness, with no x or z in a 2-state one.
+    /// The registers then start bit-identical to what the interpreter would
+    /// read.
+    fn frame_leaf_seeds(
+        &self,
+        leaves: &[(String, super::bytecode::LocalKind)],
+    ) -> Option<Vec<Value>> {
+        use super::bytecode::LocalKind;
+        let frame = self.local_stack.last()?;
+        leaves
+            .iter()
+            .map(|(key, kind)| {
+                let v = frame.get(key.as_str())?;
+                let fits = match *kind {
+                    LocalKind::Real => v.is_real,
+                    LocalKind::Str => !v.is_real,
+                    LocalKind::Int {
+                        width,
+                        signed,
+                        two_state,
+                    } => {
+                        !v.is_real
+                            && v.width == width
+                            && v.is_signed == signed
+                            && !(two_state && v.has_xz())
+                    }
+                    LocalKind::Handle => false,
+                };
+                fits.then(|| v.clone())
+            })
+            .collect()
+    }
+
+    /// An actual naming the variable `name` of the caller's frame, which the
+    /// callee's binder resolves by name like any interpreted actual.
+    fn frame_name_expr(name: &str) -> Expression {
+        let span = crate::ast::Span::dummy();
+        Expression::new(
+            ExprKind::Ident(Box::new(HierarchicalIdentifier {
+                root: None,
+                module_scoped: false,
+                path: vec![HierPathSegment {
+                    name: crate::ast::Identifier {
+                        name: name.to_string(),
+                        span,
+                    },
+                    selects: Vec::new(),
+                    scoped: false,
+                }],
+                span,
+                cached_signal_id: crate::ast::cache::SignalCache::new(None),
+                cached_resolved_name: crate::ast::cache::NameCache::new(),
+                bound: crate::ast::binding::Bound::UNSET,
+            })),
+            span,
+        )
+    }
+
+    /// §13.5.1, §13.5.2: rebind each frame actual of a VM call (`frame_args`)
+    /// to its formal's name in the compiled caller's frame, where the
+    /// binder stored it member-wise. The callee's binder then copies an
+    /// input member by member, and writes an `output`/`inout`/`ref` one back
+    /// there, exactly as for the interpreted call. A write-back temp
+    /// `vm_args_with_writeback` made for the position is dropped: the frame
+    /// variable itself is the actual.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn vm_bind_frame_args(
+        &mut self,
+        args: &mut [Expression],
+        temps: &mut VmArgTemps,
+        frame_args: &[(u32, Box<str>)],
+    ) {
+        for (i, name) in frame_args {
+            let i = *i as usize;
+            let Some(slot) = args.get_mut(i) else {
+                continue;
+            };
+            *slot = Self::frame_name_expr(name);
+            // The compiler admits frame actuals at positions 0..64 only.
+            if i < 64 && temps.temps & (1 << i) != 0 {
+                let temp = if temps.strings & (1 << i) != 0 {
+                    format!("{VM_STRING_TEMP}{i}")
+                } else {
+                    format!("\u{0}vmarg{i}")
+                };
+                temps.temps &= !(1 << i);
+                temps.strings &= !(1 << i);
+                if let Some(fr) = self.local_stack.last_mut() {
+                    fr.make_mut().remove(&temp);
+                }
+            }
+        }
     }
 
     /// class-perf row 2: after a VM call whose actuals included frame temps,

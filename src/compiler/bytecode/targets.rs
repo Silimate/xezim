@@ -923,7 +923,12 @@ impl<'a> BytecodeCompiler<'a> {
         if h.root.is_some() || h.path.len() != 1 {
             return false;
         }
-        let name = h.path[0].name.name.as_str();
+        self.frame_bound_name(h.path[0].name.name.as_str())
+    }
+
+    /// Whether `name` is bound in the compiled frame: a formal or local of
+    /// the block or an inlined subroutine, or a member of the method's class.
+    pub(super) fn frame_bound_name(&self, name: &str) -> bool {
         self.local_var_regs.contains_key(name)
             || self.local_var_array.contains_key(name)
             || self.local_array_regs.contains_key(name)
@@ -931,6 +936,154 @@ impl<'a> BytecodeCompiler<'a> {
                 && (self.bare_member_names.contains(name)
                     || self.static_member_names.contains(name)
                     || self.class_shadow_names.contains(name)))
+    }
+
+    /// §6.21, §13.4: whether `name` is bound in the compiled frame in any
+    /// way: as `frame_bound_name` finds it, as a struct formal bound member
+    /// by member or kept in the frame, as a process or block local, or as an
+    /// unrolled loop variable.
+    pub(super) fn frame_binds(&self, name: &str) -> bool {
+        self.frame_bound_name(name)
+            || self.local_var_struct.contains_key(name)
+            || self.local_var_struct_elems.contains_key(name)
+            || self.process_local_names.contains(name)
+            || self.decl_local_regs.contains(name)
+            || self.local_const_vars.contains_key(name)
+            || self.method_frame_formal_names.contains(name)
+    }
+
+    /// §6.21, §13.4: the design signals a select chain rooted in a name
+    /// bound in the frame could be taken for: a variable, net, port, or
+    /// instance or generate block member spelt as the root, alone or followed
+    /// by the chain's members, in the code's scope or a scope above it. Each
+    /// is `(name, first id, id count)`; none when the root is not bound in
+    /// the frame.
+    fn frame_hidden_signals(&self, e: &Expression) -> Vec<(String, usize, usize)> {
+        let mut members = Vec::new();
+        let mut cur = e;
+        let h = loop {
+            match &cur.kind {
+                ExprKind::Index { expr, .. } => cur = expr,
+                ExprKind::RangeSelect(r) => cur = &r.expr,
+                ExprKind::MemberAccess(m) => {
+                    members.push(m.member.name.as_str());
+                    cur = &m.expr;
+                }
+                ExprKind::Paren(inner) => cur = inner,
+                ExprKind::Ident(h) => break h,
+                _ => return Vec::new(),
+            }
+        };
+        let Some(first) = h.path.first() else {
+            return Vec::new();
+        };
+        if h.root.is_some() || h.module_scoped || !self.frame_binds(first.name.name.as_str()) {
+            return Vec::new();
+        }
+        let scope = self.scope_hint.as_deref().unwrap_or("");
+        let mut prefixes = vec![""];
+        prefixes.extend(scope.match_indices('.').map(|(i, _)| &scope[..i]));
+        if !scope.is_empty() {
+            prefixes.push(scope);
+        }
+        let names = h
+            .path
+            .iter()
+            .map(|s| s.name.name.as_str())
+            .chain(members.into_iter().rev());
+        let mut chain = String::new();
+        let mut out = Vec::new();
+        for name in names {
+            if !chain.is_empty() {
+                chain.push('.');
+            }
+            chain.push_str(name);
+            for p in &prefixes {
+                let full = if p.is_empty() {
+                    chain.clone()
+                } else {
+                    format!("{p}.{chain}")
+                };
+                if let Some(&id) = self.signal_name_to_id.get(full.as_str()) {
+                    out.push((full.clone(), id, 1));
+                }
+                if let Some(&(id, lo, hi)) = self.array_first_id.and_then(|a| a.get(full.as_str()))
+                {
+                    out.push((full.clone(), id, (hi - lo).unsigned_abs() as usize + 1));
+                }
+                if let Some((id, dims)) = self.array_nd_first_id.and_then(|a| a.get(full.as_str()))
+                {
+                    let count = dims
+                        .iter()
+                        .map(|(l, r)| (l - r).unsigned_abs() as usize + 1)
+                        .product();
+                    out.push((full, *id, count));
+                }
+            }
+        }
+        out
+    }
+
+    /// §6.21, §13.4: a select chain rooted in a formal or local names that
+    /// variable even where a design signal of its name is visible. Whether
+    /// the code emitted from `start` for `e` reads or writes such a signal
+    /// (`frame_hidden_signals`) instead; that code is then dropped, and the
+    /// statement keeps the interpreter. A local `v` read as `v.R[1]` loaded
+    /// the module's `v`, and a store through it overwrote that variable.
+    pub(super) fn frame_chain_hides(&mut self, e: &Expression, start: usize) -> bool {
+        if self.frame_chain_hit(e, start) != Some(false) {
+            return false;
+        }
+        self.truncate_insns(start);
+        self.bail("frame_name_hides_signal");
+        true
+    }
+
+    /// `frame_chain_hides`'s test: None when the code touches no signal the
+    /// chain's root hides, `Some(true)` when it reads only the signal an
+    /// input formal root was copied from (`note_formal_actual`), which holds
+    /// the formal's value for the whole call, and `Some(false)` otherwise.
+    fn frame_chain_hit(&self, e: &Expression, start: usize) -> Option<bool> {
+        let (mut spans, mut names) = (Vec::new(), Vec::new());
+        for insn in &self.insns[start..] {
+            insn_signal_refs(insn, &mut spans, &mut names);
+        }
+        if spans.is_empty() && names.is_empty() {
+            return None;
+        }
+        let touched: Vec<(String, usize, usize)> = self
+            .frame_hidden_signals(e)
+            .into_iter()
+            .filter(|(name, first, count)| {
+                names.contains(name)
+                    || spans
+                        .iter()
+                        .any(|&(f, n)| f < first + count && *first < f + n)
+            })
+            .collect();
+        if touched.is_empty() {
+            return None;
+        }
+        let copied = Self::chain_root_ident(e)
+            .and_then(|h| self.local_var_regs.get(h.path[0].name.name.as_str()))
+            .and_then(|(reg, _)| self.formal_actual_signals.get(reg));
+        let stores = self.insns[start..].iter().any(insn_stores_signal);
+        Some(copied.is_some_and(|&id| !stores && touched.iter().all(|t| t.1 == id && t.2 == 1)))
+    }
+
+    /// The identifier a select chain starts from.
+    fn chain_root_ident(e: &Expression) -> Option<&HierarchicalIdentifier> {
+        let mut cur = e;
+        loop {
+            match &cur.kind {
+                ExprKind::Index { expr, .. } => cur = expr,
+                ExprKind::RangeSelect(r) => cur = &r.expr,
+                ExprKind::MemberAccess(m) => cur = &m.expr,
+                ExprKind::Paren(inner) => cur = inner,
+                ExprKind::Ident(h) if !h.path.is_empty() => return Some(h),
+                _ => return None,
+            }
+        }
     }
 
     /// §7.4.6: `arr[i]` on a one-dimensional unpacked array names a whole
@@ -946,16 +1099,11 @@ impl<'a> BytecodeCompiler<'a> {
                 && self.arrays_2d_entry(h).is_none())
     }
 
-    /// §7.4.1, §11.5.1: a store through a bit-select or a constant
-    /// part-select of a plain vector declared with an ascending range
-    /// (`logic [0:63] v; v[0:7] = …`, `v[i] <= …`). Its labels count from
-    /// the most significant bit: label `l` of `[L:R]` is physical bit
-    /// `R - l`. The store arms below only rebase descending labels, so this
-    /// maps the labels here and emits the physical store. `None` when the
-    /// target is anything else (a descending vector, an array element, a
-    /// multidimensional packed vector, a local) or a part-select with a
-    /// bound or base that does not fold; those keep their existing paths.
-    fn compile_ascending_select_store(
+    /// §7.4.1, §11.5.1: map plain vector labels to physical bits.
+    /// Constant selects use their self-determined signedness and clip
+    /// against either direction. Dynamic descending stores use the
+    /// ordinary register path.
+    fn compile_vector_select_store(
         &mut self,
         lhs: &Expression,
         val_reg: RegId,
@@ -978,17 +1126,20 @@ impl<'a> BytecodeCompiler<'a> {
         {
             return None;
         }
-        let &[dim] = self.packed_full_dims_of(h)? else {
-            return None;
-        };
-        let (l, r) = dim;
         let id = self.lookup_signal_id(h)?;
         let sig_w = i64::from(self.signal_widths[id]);
-        if l >= r || r - l + 1 != sig_w {
+        let dim = match self.packed_full_dims_of(h) {
+            Some(&[dim]) => dim,
+            // A plain zero-based vector needs no explicit shape entry.
+            None if !nba && sig_w > 0 => (sig_w - 1, 0),
+            _ => return None,
+        };
+        let (l, r) = dim;
+        if (nba && l >= r) || l.abs_diff(r) != (sig_w - 1) as u64 {
             return None;
         }
         // Physical `(high, low)` of a constant select: both labels map, and
-        // the higher label is the lower bit.
+        // the physical endpoints determine the order.
         let phys = |a: i64, b: i64| {
             let (pa, pb) = (Self::label_to_phys(dim, a), Self::label_to_phys(dim, b));
             (pa.max(pb), pa.min(pb))
@@ -1009,6 +1160,7 @@ impl<'a> BytecodeCompiler<'a> {
             ExprKind::Index { index, .. } => match label(index) {
                 Some(Some(c)) => phys(c, c),
                 Some(None) => return Some(true),
+                None if l >= r => return None,
                 None => {
                     // A run-time index: `R - i` (`emit_label_slot`). A
                     // label outside `[L:R]` or an x index lands outside the
@@ -1105,12 +1257,39 @@ impl<'a> BytecodeCompiler<'a> {
         }
     }
 
+    /// §6.21, §13.4: a target rooted in a formal or local stores to it,
+    /// never to a design signal of its name (`frame_chain_hides`).
     pub(super) fn compile_nba_target(
         &mut self,
         lhs: &Expression,
         val_reg: RegId,
         width: u32,
     ) -> bool {
+        let start = self.insns.len();
+        self.compile_nba_target_unchecked(lhs, val_reg, width)
+            && !self.frame_chain_hides(lhs, start)
+    }
+
+    /// Emits the store of `val_reg` to `lhs` (`lhs <= v`), or returns false if
+    /// it can't be compiled. It doesn't check whether the store touches a design
+    /// signal that a formal or local hides: `compile_nba_target` does.
+    fn compile_nba_target_unchecked(
+        &mut self,
+        lhs: &Expression,
+        val_reg: RegId,
+        width: u32,
+    ) -> bool {
+        // §7.4.2: a two-dimensional local bank takes no nonblocking store.
+        if !self.local_array_regs.is_empty()
+            && matches!(
+                lhs.kind,
+                ExprKind::Index { .. } | ExprKind::RangeSelect(_) | ExprKind::Ident(_)
+            )
+            && self.local_bank2_root(lhs).is_some()
+        {
+            self.bail("local_array2_nba");
+            return false;
+        }
         if matches!(lhs.kind, ExprKind::Index { .. } | ExprKind::RangeSelect(_) | ExprKind::MemberAccess(_))
             && self.unnormalized_struct_formal_base(lhs, true)
         {
@@ -1128,7 +1307,7 @@ impl<'a> BytecodeCompiler<'a> {
             return false;
         }
         let val_reg = self.two_state_select_value(lhs, val_reg);
-        if let Some(done) = self.compile_ascending_select_store(lhs, val_reg, true) {
+        if let Some(done) = self.compile_vector_select_store(lhs, val_reg, true) {
             return done;
         }
         match &lhs.kind {
@@ -2467,12 +2646,49 @@ impl<'a> BytecodeCompiler<'a> {
             })
     }
 
+    /// §6.21, §13.4: a target rooted in a formal or local stores to it,
+    /// never to a design signal of its name (`frame_chain_hides`).
     pub(super) fn compile_blocking_target(
         &mut self,
         lhs: &Expression,
         val_reg: RegId,
         width: u32,
     ) -> bool {
+        let start = self.insns.len();
+        self.compile_blocking_target_unchecked(lhs, val_reg, width)
+            && !self.frame_chain_hides(lhs, start)
+    }
+
+    /// Emits the store of `val_reg` to `lhs` (`lhs = v`), or returns false if
+    /// it can't be compiled. It doesn't check whether the store touches a design
+    /// signal that a formal or local hides: `compile_blocking_target` does.
+    fn compile_blocking_target_unchecked(
+        &mut self,
+        lhs: &Expression,
+        val_reg: RegId,
+        width: u32,
+    ) -> bool {
+        // §13.5.2: a frame formal lives in the activation frame only.
+        if self.targets_frame_formal(lhs) {
+            self.bail("frame_formal_target");
+            return false;
+        }
+        // §7.4.2: an element of a two-dimensional local bank; any other
+        // shape over one (a row, a select inside an element) stays on the
+        // interpreter.
+        if !self.local_array_regs.is_empty()
+            && matches!(
+                lhs.kind,
+                ExprKind::Index { .. } | ExprKind::RangeSelect(_) | ExprKind::Ident(_)
+            )
+            && self.local_bank2_root(lhs).is_some()
+        {
+            if let Some((bank, i, j)) = self.local_bank2_elem(lhs) {
+                return self.compile_local_bank2_write(bank, i, j, val_reg);
+            }
+            self.bail("local_array2_target");
+            return false;
+        }
         if matches!(lhs.kind, ExprKind::Index { .. } | ExprKind::RangeSelect(_) | ExprKind::MemberAccess(_))
             && self.unnormalized_struct_formal_base(lhs, true)
         {
@@ -2618,7 +2834,7 @@ impl<'a> BytecodeCompiler<'a> {
         if sel_base.is_some_and(|base| self.sel_base_needs_ast(base))
             && !self.is_unpacked_element_target(lhs)
         {
-            if let Some(done) = self.compile_ascending_select_store(lhs, val_reg, false) {
+            if let Some(done) = self.compile_vector_select_store(lhs, val_reg, false) {
                 return done;
             }
             self.bail("blocking_sel_base_maps");
@@ -2710,7 +2926,9 @@ impl<'a> BytecodeCompiler<'a> {
         if let ExprKind::Ident(hier) = &lhs.kind {
             if let Some((dst, w)) = self.local_var_reg_of(hier) {
                 let name = &hier.path[0].name.name;
-                if self.process_local_names.contains(name) {
+                // Inside an inlined body every register-backed name is the
+                // body's own (the caller's locals are set aside on entry).
+                if self.inlining_stack.is_empty() && self.process_local_names.contains(name) {
                     self.bail("blocking_process_local");
                     return false;
                 }
@@ -3071,6 +3289,26 @@ impl<'a> BytecodeCompiler<'a> {
                     return done;
                 }
                 if self.try_packed_path_blocking(lhs, val_reg) {
+                    return true;
+                }
+                // §7.4.2, §7.4.6: `a[i][j] = v` on a 2-D unpacked array, as
+                // the nonblocking arm stores it: the row-major flat index of
+                // `compile_2d_array_read`, out of range in either dimension
+                // storing nothing. A task updating a module matrix in a
+                // loop (`m[i][j] = m0[i][j]`) kept the whole call on the
+                // interpreter without it.
+                if let ExprKind::Index {
+                    expr: base,
+                    index: i_expr,
+                } = &expr.kind
+                    && let ExprKind::Ident(hier) = &base.kind
+                    && !self.is_assoc_target(hier)
+                    && !self.collection_store_denied(hier)
+                    && let Some((array, flat)) = self.compile_2d_flat_index(hier, i_expr, index)
+                {
+                    self.emit(Insn::BlockingAssignArray(BlockingAssignArrayData::boxed(
+                        array, flat, val_reg, width,
+                    )));
                     return true;
                 }
                 self.bail("blocking_target");
@@ -3494,24 +3732,25 @@ impl<'a> BytecodeCompiler<'a> {
     /// Compile a continuous assign: evaluate RHS, write to pre-resolved LHS.
     /// Returns true if compiled successfully.
     ///
-    /// `delay > 0` compiles a pure explicit-`#N` whole-net assignment to a
+    /// `Some(delay)` compiles a pure explicit-`#N` whole-net assignment to a
     /// `BlockingAssignDelayed` store, whose runtime handler schedules the
     /// write through the delayed-update scheduler instead of committing
-    /// immediately. The RHS is compiled exactly as for the immediate form:
-    /// the real<->int normalization and the glitch/termination comparison all
-    /// happen at schedule time against `signal_table`.
+    /// immediately; `Some(0)` is an explicit zero delay (§4.9.1). The RHS is
+    /// compiled exactly as for the immediate form: the real<->int
+    /// normalization and the glitch/termination comparison all happen at
+    /// schedule time against `signal_table`.
     pub fn compile_cont_assign(
         &mut self,
         lhs: &Expression,
         rhs: &Expression,
         dst_id: usize,
         width: u32,
-        delay: u64,
+        delay: Option<u64>,
     ) -> bool {
         if self.expr_has_string_type_static(lhs) {
             // §6.16: string assignment preserves the actual length. The
             // delayed numeric store carries a width, so use the AST for it.
-            if delay != 0 {
+            if delay.is_some() {
                 return false;
             }
             let Some(value) = self.compile_expr(rhs, 0) else {
@@ -3534,7 +3773,7 @@ impl<'a> BytecodeCompiler<'a> {
         let Some(val_reg) = self.compile_cont_assign_rhs(lhs, rhs, dst_id, width) else {
             return false;
         };
-        if delay > 0 {
+        if let Some(delay) = delay {
             self.emit(Insn::BlockingAssignDelayed(BlockingAssignDelayedData::boxed(
                 as_sig_id(dst_id),
                 val_reg,
@@ -3583,8 +3822,9 @@ impl<'a> BytecodeCompiler<'a> {
     /// [`Self::compile_cont_assign_delay_reg`] for a constant bit- or
     /// part-select of a plain vector, bits `lo .. lo + width` of `dst_id`
     /// (`assign #(d) v[3] = rhs;`), to a `BlockingAssignDelayedSliceReg`
-    /// store. The RHS is sized to the select, as the interpreter sizes it.
-    /// A real or assignment-pattern RHS stays on the interpreter.
+    /// store; with no delay expression, `#0` (§4.9.1). The RHS is sized to
+    /// the select, as the interpreter sizes it. A real or
+    /// assignment-pattern RHS stays on the interpreter.
     #[allow(clippy::too_many_arguments)]
     pub fn compile_cont_assign_delay_slice_reg(
         &mut self,
@@ -3593,11 +3833,11 @@ impl<'a> BytecodeCompiler<'a> {
         dst_id: usize,
         lo: u16,
         width: u16,
-        delay: &Expression,
+        delay: Option<&Expression>,
         precision_diff: i32,
     ) -> bool {
         if width == 0
-            || Self::is_one_step_delay(delay)
+            || delay.is_some_and(Self::is_one_step_delay)
             || self.value_may_be_real(rhs)
             || crate::compiler::packed_assignment_pattern_plan::has_pattern(rhs)
         {
@@ -3606,7 +3846,14 @@ impl<'a> BytecodeCompiler<'a> {
         let Some(val_reg) = self.compile_cont_assign_rhs(lhs, rhs, dst_id, u32::from(width)) else {
             return false;
         };
-        let Some(delay_reg) = self.compile_delay_reg(delay) else {
+        let Some(delay_reg) = (match delay {
+            Some(delay) => self.compile_delay_reg(delay),
+            None => {
+                let r = self.alloc_reg();
+                self.emit(Insn::LoadConst(r, Box::new(Value::from_u64(0, 32))));
+                (!self.register_overflow).then_some(r)
+            }
+        }) else {
             return false;
         };
         self.emit(Insn::BlockingAssignDelayedSliceReg(BlockingAssignDelayedSliceRegData::boxed(
@@ -3797,9 +4044,95 @@ impl<'a> BytecodeCompiler<'a> {
                 self.emit_real_to_int_fit(val_reg, rhs, lhs_width);
             }
             self.emit(Insn::Resize(val_reg, lhs_width));
+            if let Some(done) = self.compile_vector_select_store(lhs, val_reg, false) {
+                return done;
+            }
             self.compile_blocking_target(lhs, val_reg, lhs_width)
         } else {
             false
         }
     }
+}
+
+/// The signals `insn` reads or writes, as id spans `(first, count)`, and the
+/// names of the arrays it addresses.
+fn insn_signal_refs(insn: &Insn, spans: &mut Vec<(usize, usize)>, names: &mut Vec<String>) {
+    let sig = match insn {
+        Insn::LoadSignal(_, s)
+        | Insn::LoadSignalSigned(_, s)
+        | Insn::LoadSignalBit(_, s, _)
+        | Insn::BranchIfSignalFalse(s, _, _)
+        | Insn::BlockingAssign(s, _, _)
+        | Insn::BlockingAssignBitDyn(s, _, _)
+        | Insn::BlockingAssignString(s, _)
+        | Insn::NbaAssign(s, _, _)
+        | Insn::NbaAssignBitDyn(s, _, _) => Some(*s),
+        Insn::LoadSignalRange(d) => Some(d.signal_id),
+        Insn::LoadSignalRangeDyn(d) => Some(d.signal_id),
+        Insn::BlockingAssignRange(d) => Some(d.signal_id),
+        Insn::BlockingAssignRangeDyn(d) => Some(d.signal_id),
+        Insn::NbaAssignRange(d) => Some(d.signal_id),
+        Insn::NbaAssignRangeDyn(d) => Some(d.signal_id),
+        Insn::NbaAssignConst(d) => Some(d.signal_id),
+        Insn::BlockingAssignDelayed(d) => Some(d.signal_id),
+        Insn::BlockingAssignDelayedReg(d) => Some(d.signal_id),
+        Insn::BlockingAssignDelayedSliceReg(d) => Some(d.signal_id),
+        Insn::NbaAssignDelayedReg(d) => Some(d.signal_id),
+        Insn::NbaAssignArrayRead(d) => {
+            spans.push((d.idx_sig as usize, 1));
+            Some(d.dst_sig)
+        }
+        _ => None,
+    };
+    if let Some(s) = sig {
+        spans.push((s as usize, 1));
+    }
+    let array = match insn {
+        Insn::LoadArrayElem(d) => &d.array,
+        Insn::BlockingAssignArray(d) => &d.array,
+        Insn::NbaAssignArray(d) => &d.array,
+        Insn::BlockingAssignArrayRange(d) => &d.array,
+        Insn::NbaAssignArrayRange(d) => &d.array,
+        Insn::NbaAssignArrayRead(d) => &d.array,
+        _ => return,
+    };
+    match &**array {
+        ArrayOperand::Dense {
+            name,
+            first_id,
+            lo,
+            hi,
+            ..
+        } => {
+            spans.push((*first_id, (hi - lo).unsigned_abs() as usize + 1));
+            names.push(name.clone());
+        }
+        ArrayOperand::Named(name) => names.push(name.clone()),
+    }
+}
+
+/// Whether `insn` writes a signal.
+fn insn_stores_signal(insn: &Insn) -> bool {
+    matches!(
+        insn,
+        Insn::BlockingAssign(..)
+            | Insn::BlockingAssignBitDyn(..)
+            | Insn::BlockingAssignString(..)
+            | Insn::BlockingAssignRange(_)
+            | Insn::BlockingAssignRangeDyn(_)
+            | Insn::BlockingAssignDelayed(_)
+            | Insn::BlockingAssignDelayedReg(_)
+            | Insn::BlockingAssignDelayedSliceReg(_)
+            | Insn::BlockingAssignArray(_)
+            | Insn::BlockingAssignArrayRange(_)
+            | Insn::NbaAssign(..)
+            | Insn::NbaAssignBitDyn(..)
+            | Insn::NbaAssignRange(_)
+            | Insn::NbaAssignRangeDyn(_)
+            | Insn::NbaAssignConst(_)
+            | Insn::NbaAssignDelayedReg(_)
+            | Insn::NbaAssignArray(_)
+            | Insn::NbaAssignArrayRange(_)
+            | Insn::NbaAssignArrayRead(_)
+    )
 }

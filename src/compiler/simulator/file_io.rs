@@ -83,6 +83,15 @@ impl ScanInput<'_> {
         while self.take_if(sim, char::is_whitespace).is_some() {}
     }
 
+    /// Whether a string has no character left. A file's end is found by the
+    /// read that meets it (`Simulator::file_eof`).
+    fn text_at_end(&mut self) -> bool {
+        match self {
+            Self::Text(chars) => chars.peek().is_none(),
+            Self::File(_) => false,
+        }
+    }
+
     fn token(
         &mut self,
         sim: &mut Simulator,
@@ -102,13 +111,13 @@ pub(super) struct MemoryTaskTarget {
     /// associative array, the least and greatest address its index type
     /// holds. Wide enough for every address of a 64-bit index type, signed
     /// or unsigned; for an unsigned index type of 128 bits, in `bias` order.
-    lo: i128,
-    hi: i128,
+    pub(super) lo: i128,
+    pub(super) hi: i128,
     /// Element width.
     width: u32,
     /// An associative array with an integral index type, its elements keyed
     /// by address.
-    assoc: bool,
+    pub(super) assoc: bool,
     /// The index type's width (at most 128) and signedness, for an
     /// associative array.
     key: (u32, bool),
@@ -149,6 +158,9 @@ impl Simulator {
             return;
         }
         self.stdout_unsynced = true;
+        if let Some(log) = &mut self.session_log {
+            log.copy(s);
+        }
         let threaded = self.stdout_threaded();
         let sink = self.stdout_sink.get_or_insert_with(|| {
             if threaded {
@@ -166,6 +178,10 @@ impl Simulator {
             return;
         }
         self.stdout_unsynced = true;
+        if let Some(log) = &mut self.session_log {
+            log.copy(s);
+            log.copy("\n");
+        }
         let threaded = self.stdout_threaded();
         let sink = self.stdout_sink.get_or_insert_with(|| {
             if threaded {
@@ -410,6 +426,9 @@ impl Simulator {
     fn scan_format(&mut self, input: &mut ScanInput<'_>, fmt: &str, outs: &[Expression]) -> i64 {
         let mut assigned = 0usize;
         let mut completed_conversion = false;
+        // §21.3.4.3: the string ended where the current conversion or
+        // ordinary character needed more of it.
+        let mut text_ended = false;
         let mut fi = fmt.chars().peekable();
         while let Some(fc) = fi.next() {
             if fc == '%' {
@@ -431,6 +450,7 @@ impl Simulator {
                 if spec != 'c' {
                     input.skip_whitespace(self);
                 }
+                text_ended = input.text_at_end();
                 if spec == '%' {
                     if input.take_if(self, |c| c == '%').is_some() {
                         continue;
@@ -557,9 +577,15 @@ impl Simulator {
                 }
             } else if fc.is_whitespace() {
                 input.skip_whitespace(self);
-            } else if input.take_if(self, |c| c == fc).is_none() {
-                break;
+            } else {
+                text_ended = input.text_at_end();
+                if input.take_if(self, |c| c == fc).is_none() {
+                    break;
+                }
             }
+        }
+        if text_ended && !completed_conversion {
+            return -1;
         }
         if let ScanInput::File(file) = input
             && !completed_conversion
@@ -886,7 +912,12 @@ impl Simulator {
             } else if let Some(f) = self.file_handles.get_mut(&k) {
                 // Byte-exact (Latin-1) so `%c` round-trips every byte value
                 // through a file — see `sv_payload_bytes`.
-                let result = f.write_all(&Self::sv_payload_bytes(payload));
+                // ASCII text is its own byte form.
+                let result = if payload.is_ascii() {
+                    f.write_all(payload.as_bytes())
+                } else {
+                    f.write_all(&Self::sv_payload_bytes(payload))
+                };
                 self.file_writes_pending |= f.has_pending();
                 self.file_io_result(k, result);
             } else if ku == 0x8000_0000 {

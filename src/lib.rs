@@ -247,7 +247,7 @@ fn design_cache_key_for(
     // packed shape keeps its own net; re-elaborate designs cached before
     // the shape guard (core #461).
     hash.text("port-actual-packed-shape-guard-v1");
-    hash.text("constant-enum-cast-width-and-lazy-nettype-array-drivers-v1");
+    hash.text("constant-enum-cast-width-and-lazy-nettype-array-drivers-v2");
     // Re-elaborate designs validated before duplicate package/typedef/interface
     // diagnostics (§3.13, §6.18, §25.3, §26.2) were added.
     hash.text("qualified-package-array-storage-and-pr-validation-v3");
@@ -291,6 +291,14 @@ fn design_cache_key_for(
     hash.text("constant-arithmetic-and-associative-keys-v1");
     // §7.4.2, §8.9: a static class array records the direction of every dimension.
     hash.text("declared-queries-and-conditional-types-v1");
+    // Annex E: modules carry the delay mode of their `delay_mode_*` directive.
+    hash.text("delay-mode-directives-v1");
+    // §8.7, §8.14: recheck constructors and the declared type of chained receivers.
+    hash.text("class-receiver-validation-v1");
+    // §33.4: a configuration named as the top binds the design it configures.
+    hash.text("config-declarations-v1");
+    // §23.8: a hierarchical name's first scope is searched upward only.
+    hash.text("upward-path-heads-v1");
     hash.text(env!("CARGO_PKG_VERSION"));
     hash.text(&config.semantic_salt);
     hash.bytes(&xezim_core::elaborate::max_packed_width().to_le_bytes());
@@ -303,6 +311,8 @@ fn design_cache_key_for(
     hash.bytes(&[compiler::simulator::delay_mode()]);
     // ...and whether a self-latching `always` block runs a second time.
     hash.bytes(&[compiler::simulator::always_rerun_late_inputs() as u8]);
+    // ...and whether an explicit zero delay updates late in the Active region.
+    hash.bytes(&[compiler::simulator::late_zero_delays() as u8]);
     // A run that downgraded driver conflicts to warnings must not serve one
     // that reports them as errors.
     hash.bytes(&[xezim_core::elaborate::relax_driver_conflicts() as u8]);

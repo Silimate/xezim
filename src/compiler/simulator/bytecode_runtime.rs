@@ -5,6 +5,10 @@ use super::*;
 #[allow(unused_imports)]
 use crate::{log_eprintln as eprintln, log_println as println};
 
+/// What `ts_fallback_enter` replaced: the resolve hint, the timescale scope,
+/// the running process and the activation scope.
+pub(super) type TsFallbackScope = (Option<String>, Option<String>, Option<usize>, Option<String>);
+
 /// A full-width mask `Value` with 1-bits in `low..=high` (inclusive), used to
 /// mark the affected bits of a partial (bit/range) NBA so the NBA-region
 /// commit writes only them (#1872 P1 item 5).
@@ -978,6 +982,7 @@ impl Simulator {
                 | Insn::TimeRead(..)
                 | Insn::RealMath(..)
                 | Insn::NbaAssignDelayedReg(..)
+                | Insn::FormatWrite(..)
                 | Insn::LoadDynElem(..)
                 | Insn::QueuePop(..)
                 | Insn::StoreDynElem(..)
@@ -1239,9 +1244,9 @@ impl Simulator {
                     let mut handled = false;
                     if w > 0 && w <= 64 && signal_widths[id] == w {
                         let mask = if w >= 64 { u64::MAX } else { (1u64 << w) - 1 };
-                        let (sv, sx) = vm_regs[*val_reg as usize].raw_bits();
+                        let (sv, sx) = vm_regs[*val_reg as usize].raw_bits_fast();
                         let (sv, sx) = (sv & mask, sx & mask);
-                        let (dv, dx) = view[id].raw_bits();
+                        let (dv, dx) = view[id].raw_bits_fast();
                         if sv == (dv & mask) && sx == (dx & mask) {
                             handled = true;
                         } else if view[id].set_inline_bits(sv, sx) {
@@ -1616,6 +1621,7 @@ impl Simulator {
                 | Insn::TimeRead(..)
                 | Insn::RealMath(..)
                 | Insn::NbaAssignDelayedReg(..)
+                | Insn::FormatWrite(..)
                 | Insn::LoadDynElem(..)
                 | Insn::QueuePop(..)
                 | Insn::StoreDynElem(..)
@@ -1730,7 +1736,7 @@ impl Simulator {
     #[inline(never)]
     pub(super) fn ts_fallback_enter(
         &mut self,
-    ) -> Option<(Option<String>, Option<String>, Option<usize>)> {
+    ) -> Option<TsFallbackScope> {
         let e = self.ts_cur_eidx as usize;
         if e == u32::MAX as usize {
             return None;
@@ -1752,6 +1758,10 @@ impl Simulator {
             )
         });
         let prev_hint = self.name_resolve_hint.borrow().clone();
+        let prev_act = match entry {
+            Some(en) => self.enter_comb_scope(en),
+            None => self.activation_scope.borrow().clone(),
+        };
         let prev_ts = self.timescale_scope_override.take();
         let prev_pid = always_pid.map(|pid| std::mem::replace(&mut self.current_pid, pid));
         self.set_m_block_scope(hint.as_deref());
@@ -1765,16 +1775,17 @@ impl Simulator {
         } else {
             hint
         };
-        Some((prev_hint, prev_ts, prev_pid))
+        Some((prev_hint, prev_ts, prev_pid, prev_act))
     }
 
     #[cold]
     #[inline(never)]
     pub(super) fn ts_fallback_exit(
         &mut self,
-        saved: Option<(Option<String>, Option<String>, Option<usize>)>,
+        saved: Option<TsFallbackScope>,
     ) {
-        if let Some((prev_hint, prev_ts, prev_pid)) = saved {
+        if let Some((prev_hint, prev_ts, prev_pid, prev_act)) = saved {
+            *self.activation_scope.borrow_mut() = prev_act;
             if let Some(pid) = prev_pid {
                 self.current_pid = pid;
             }
@@ -1878,6 +1889,19 @@ impl Simulator {
                 Some(scope.clone())
             };
         }
+        // Native two-state body first (XEZIM_TS_JIT=1): the executor's
+        // stream as machine code; a bail falls through to the paths below,
+        // which run this activation as they would without it.
+        #[cfg(feature = "jit")]
+        if self.ts_jit_on {
+            if let Some(Some((f, off))) = self.ts_native_edge.get(block_idx).copied() {
+                if self.ts_native_edge_run(block_idx, f, off) {
+                    return true;
+                }
+            } else {
+                self.ts_native_note_edge(block_idx);
+            }
+        }
         // Templated AOT slot first (same rc protocol as the JitFn path:
         // 0 = done, 1 = transient X/Z bail — interpreter runs this firing,
         // slot stays armed — >=2 = permanent, disarm).
@@ -1904,6 +1928,8 @@ impl Simulator {
         // directly. Zero-cost when the jit feature is off (jit_fns stays
         // empty; index returns None which short-circuits).
         if let Some(Some(jit_fn)) = self.jit_fns.get(block_idx).copied() {
+            #[cfg(feature = "jit")]
+            self.jit_plain_refresh();
             let self_ptr: *mut u8 = self as *mut Self as *mut u8;
             let rc = unsafe { jit_fn(self_ptr) };
             match rc {
@@ -1932,12 +1958,32 @@ impl Simulator {
                 }
             }
         }
+        // On-demand compilation: one wake of the block's budget; the time
+        // slot's end compiles it once the budget is spent.
+        #[cfg(feature = "jit")]
+        if let Some(n) = self.jit_hot_edge.get_mut(block_idx)
+            && *n > 0
+        {
+            *n -= 1;
+            // A block native two-state code will take waits for it; it
+            // comes back here only if that refuses the stream.
+            if *n == 0 && !(self.ts_jit_on && self.ts_native_edge_eligible(block_idx)) {
+                self.jit_hot_queue.push(block_idx as u32);
+            }
+        }
         // Try the two-state arena after tracing, scope setup, and native dispatch.
         if let Some(h) = self.ts_edge_hdr.get(block_idx).copied()
             && h.kind() != 0
         {
-            return self.ts_guard_and_exec_edge_arena(block_idx, h);
+            #[cfg(feature = "jit")]
+            let w0 = self.ts_loop_work;
+            let ok = self.ts_guard_and_exec_edge_arena(block_idx, h);
+            #[cfg(feature = "jit")]
+            self.ts_native_note_edge_work(block_idx, w0);
+            return ok;
         }
+        #[cfg(feature = "jit")]
+        let w0 = self.ts_loop_work;
         // X-free edge bodies run on u64 words. NBA queue semantics are
         // preserved by StoreNba; blocking stores record §9.2 edge writes
         // through after_signal_write. The resolved slot is checked FIRST so
@@ -1949,6 +1995,8 @@ impl Simulator {
             Some(TsSlot::Yes(ts)) => {
                 let ts = std::sync::Arc::clone(ts);
                 let ok = self.ts_guard_and_exec(&ts);
+                #[cfg(feature = "jit")]
+                self.ts_native_note_edge_work(block_idx, w0);
                 if ok {
                     return true;
                 }
@@ -1977,6 +2025,8 @@ impl Simulator {
                     // interpreter even for a 4-insn 2-flop sync (the old
                     // `>= 8` gate cost 0.85% of c906 memcpy cycles).
                     let ran = self.try_two_state_in(block_idx, &cb, true);
+                    #[cfg(feature = "jit")]
+                    self.ts_native_note_edge_work(block_idx, w0);
                     self.compiled_edge_blocks[block_idx] = Some(cb);
                     if ran {
                         return true;
@@ -2046,8 +2096,19 @@ impl Simulator {
                 // None for every shape the interpreter handles
                 // specially (including omitted default arguments, which
                 // fall back below with `static_class`).
-                if let Some(v) =
-                    self.vm_try_direct_call_from(handle, None, method, Some(mref.as_ref()), base, n)
+                // §13.5.2: a frame actual is bound by name from this frame
+                // (`frame_args`), so only the interpreter's binder can take
+                // the call, never a register-sourced direct entry.
+                let frame_args = b_call_method.frame_args.as_deref();
+                if frame_args.is_none()
+                    && let Some(v) = self.vm_try_direct_call_from(
+                        handle,
+                        None,
+                        method,
+                        Some(mref.as_ref()),
+                        base,
+                        n,
+                    )
                 {
                     self.vm_regs[*dest as usize] = v;
                     self.vm_ret_coll = self.pending_ret_collection.clone();
@@ -2066,7 +2127,8 @@ impl Simulator {
                         .heap
                         .get(handle)
                         .and_then(|i| i.as_ref().map(|inst| inst.class_name.to_string()));
-                    if let Some(ref cn) = callee_class
+                    if frame_args.is_none()
+                        && let Some(ref cn) = callee_class
                         && self.can_stage_vm_value_args(handle, cn, method, n)
                     {
                         self.stage_vm_value_args(base, n);
@@ -2077,7 +2139,7 @@ impl Simulator {
                         self.vm_ret_coll = self.pending_ret_collection.take();
                         local_count += 1;
                     } else {
-                        let (args, temps) = match callee_class {
+                        let (mut args, mut temps) = match callee_class {
                             Some(cn) => self.vm_args_with_writeback(&cn, method, handle, base, n),
                             None => {
                                 let mut a = Vec::with_capacity(n);
@@ -2092,6 +2154,9 @@ impl Simulator {
                                 (a, VmArgTemps::default())
                             }
                         };
+                        if let Some(fa) = frame_args {
+                            self.vm_bind_frame_args(&mut args, &mut temps, fa);
+                        }
                         let result =
                             self.exec_method_call_with_static(handle, method, &args, static_class);
                         if temps.any() {
@@ -2121,14 +2186,17 @@ impl Simulator {
                 // time (§8.15 super / §8.20 non-virtual bare call): run
                 // the body via the hierarchy walk from that class —
                 // non-virtual, ctor chaining included.
-                if let Some(v) = self.vm_try_direct_call_from(
-                    handle,
-                    Some(start_class),
-                    method,
-                    None,
-                    base,
-                    n,
-                ) {
+                let frame_args = b_call_scoped_method.frame_args.as_deref();
+                if frame_args.is_none()
+                    && let Some(v) = self.vm_try_direct_call_from(
+                        handle,
+                        Some(start_class),
+                        method,
+                        None,
+                        base,
+                        n,
+                    )
+                {
                     self.vm_regs[*dest as usize] = v;
                     self.vm_ret_coll = self.pending_ret_collection.clone();
                     local_count += 1;
@@ -2139,7 +2207,10 @@ impl Simulator {
                     .is_some()
                     .then(|| self.enter_light_ast_fallback())
                     .flatten();
-                if handle != 0 && self.can_stage_vm_value_args(handle, start_class, method, n) {
+                if frame_args.is_none()
+                    && handle != 0
+                    && self.can_stage_vm_value_args(handle, start_class, method, n)
+                {
                     self.stage_vm_value_args(base, n);
                     let result =
                         self.exec_method_in_class_hierarchy(handle, start_class, method, &[]);
@@ -2148,8 +2219,11 @@ impl Simulator {
                     self.vm_ret_coll = self.pending_ret_collection.clone();
                     local_count += 1;
                 } else {
-                    let (args, temps) =
+                    let (mut args, mut temps) =
                         self.vm_args_with_writeback(start_class, method, handle, base, n);
+                    if let Some(fa) = frame_args {
+                        self.vm_bind_frame_args(&mut args, &mut temps, fa);
+                    }
                     let result = if handle == 0 {
                         // §8.23: a null receiver still has a legally callable
                         // STATIC target — a static method neither needs nor
@@ -2180,6 +2254,12 @@ impl Simulator {
                 let (dest, fname, arg_start, n_args) = (&b_call_free_function.dest, &b_call_free_function.func, &b_call_free_function.arg_start, &b_call_free_function.n_args);
                 let base = *arg_start as usize;
                 let n = *n_args as usize;
+                // §23.8, §20.3: a hierarchical call runs in the callee's
+                // instance, as `exec_scoped_fn_call` arranges for the AST.
+                let scoped_call = b_call_free_function
+                    .scope
+                    .as_deref()
+                    .map(|sc| self.enter_scoped_free_call(sc));
                 // The callee resolves from the SAME table the compiler
                 // admitted it from; a vanishing entry (module swap)
                 // yields a benign zero like every other missing fn.
@@ -2200,6 +2280,9 @@ impl Simulator {
                     self.vm_regs[*dest as usize] = v;
                     self.vm_ret_coll = self.pending_ret_collection.clone();
                     local_count += 1;
+                    if let Some(saved) = scoped_call {
+                        self.exit_scoped_free_call(saved);
+                    }
                     break 'call;
                 }
                 // DPI imports are NOT in the function table. When the callee
@@ -2299,6 +2382,9 @@ impl Simulator {
                 self.vm_regs[*dest as usize] = result;
                 self.vm_ret_coll = self.pending_ret_collection.clone();
                 local_count += 1;
+                if let Some(saved) = scoped_call {
+                    self.exit_scoped_free_call(saved);
+                }
             }
             Insn::CallStaticScoped(b_call_static_scoped) => {let (dest, names, arg_start, n_args) = (&b_call_static_scoped.dest, &b_call_static_scoped.target, &b_call_static_scoped.arg_start, &b_call_static_scoped.n_args);
                 let (recv, method) = (names.0.as_ref(), names.1.as_ref());
@@ -2569,15 +2655,19 @@ impl Simulator {
                         } else if self.is_associative_array(&an) {
                             self.coll_elem_read(&an, &an, idx_val, 32)
                         } else {
-                            let idx = idx_val.to_i64().unwrap_or(-1);
-                            if idx < 0 || idx as u64 >= self.get_queue_size(&an) {
-                                self.coll_missing_elem_value(&an)
-                                    .unwrap_or_else(|| Value::zero(32))
-                            } else {
-                                let key = self.assoc_key_str(&an, &idx_val);
-                                let elem = Self::name_with_key(&an, &key);
+                            // §7.4.6: a fixed array's labels run over its
+                            // declared range, which need not start at 0.
+                            if let Some(label) = idx_val.to_index().filter(|&i| {
+                                self.fixed_array_has_label(&an, i).unwrap_or_else(|| {
+                                    i >= 0 && (i as u64) < self.get_queue_size(&an)
+                                })
+                            }) {
+                                let elem = Self::name_with_key(&an, &label.to_string());
                                 self.sig_get(&elem)
                                     .cloned()
+                                    .unwrap_or_else(|| Value::zero(32))
+                            } else {
+                                self.coll_missing_elem_value(&an)
                                     .unwrap_or_else(|| Value::zero(32))
                             }
                         }
@@ -2709,12 +2799,20 @@ impl Simulator {
                         }
                         return 1;
                     }
-                    let key = self.assoc_key_str(&an, &idx_val);
-                    // class-perf: pre-sized manual renderer, as in `LoadCollElem`.
-                    let elem_name = Self::name_with_key(&an, &key);
-                    if self.prepare_sequence_write(&an, &idx_val).is_none() {
+                    // §7.4.6: a write with an invalid index, or outside a
+                    // fixed array's declared range, is ignored.
+                    let Some(label) = idx_val.to_index() else {
+                        return 1;
+                    };
+                    let writable = match self.fixed_array_has_label(&an, label) {
+                        Some(in_range) => in_range,
+                        None => self.prepare_sequence_write(&an, &idx_val).is_some(),
+                    };
+                    if !writable {
                         return 1;
                     }
+                    // class-perf: pre-sized manual renderer, as in `LoadCollElem`.
+                    let elem_name = Self::name_with_key(&an, &label.to_string());
                     // §10.7: fit to the DECLARED element width when one
                     // was recorded; otherwise store as-is.
                     let mut fitted = match self.assoc_elem_width(&an) {
@@ -3194,7 +3292,7 @@ impl Simulator {
                     if s < soa_len && self.soa_read_ok[s] {
                         let [v, x] = self.signal_inline_bits[s];
                         if self.soa_shadow {
-                            let (cv, cx) = self.signal_table[s].raw_bits();
+                            let (cv, cx) = self.signal_table[s].raw_bits_fast();
                             if v != cv || x != cx {
                                 eprintln!(
                                     "[SOA-SHADOW] LoadSignal mismatch sid={} inline=({:#x},{:#x}) table=({:#x},{:#x}) — aborting",
@@ -3240,7 +3338,7 @@ impl Simulator {
                     if s < soa_len && self.soa_read_ok[s] {
                         let [v, x] = self.signal_inline_bits[s];
                         if self.soa_shadow {
-                            let (cv, cx) = self.signal_table[s].raw_bits();
+                            let (cv, cx) = self.signal_table[s].raw_bits_fast();
                             if v != cv || x != cx {
                                 eprintln!(
                                     "[SOA-SHADOW] LoadSignalSigned mismatch sid={} inline=({:#x},{:#x}) table=({:#x},{:#x}) — aborting",
@@ -3870,7 +3968,7 @@ impl Simulator {
                             if val.width == 0 {
                                 continue;
                             }
-                            let (v, x) = val.raw_bits();
+                            let (v, x) = val.raw_bits_fast();
                             let mask = vm_mask(val.width);
                             out_v |= (v & mask) << offset;
                             out_x |= (x & mask) << offset;
@@ -3932,7 +4030,7 @@ impl Simulator {
                                 if src.width == 1 && !src.is_fill && !src.is_real {
                                     // `{N{bit}}` over a wide bus: a word fill
                                     // written into the register in place.
-                                    let (v, x) = src.raw_bits();
+                                    let (v, x) = src.raw_bits_fast();
                                     let total = n as u32;
                                     self.vm_regs[d].assign_replicated_bit(v, x, total);
                                 } else {
@@ -4142,6 +4240,15 @@ impl Simulator {
                 Insn::Format(dst, f) => {
                     self.vm_regs[*dst as usize] = Self::exec_format(f, self.vm_regs.as_slice());
                 }
+                // §21.3.1: `write_file_handle_named` on register values.
+                Insn::FormatWrite(d) => {
+                    let raw = self.vm_regs[d.fd as usize].to_i64().unwrap_or(0) as i32;
+                    let mut text = Self::exec_format_text(&d.fmt, self.vm_regs.as_slice());
+                    if d.newline {
+                        text.push('\n');
+                    }
+                    self.write_channels(raw, &text);
+                }
                 Insn::StrOp(b_str_op1) => {let (dst, kind, args) = (&b_str_op1.dest, &b_str_op1.kind, &b_str_op1.args);
                     self.vm_regs[*dst as usize] =
                         Self::exec_str_op(*kind, args, self.vm_regs.as_slice());
@@ -4291,10 +4398,10 @@ impl Simulator {
                         val = val.to_two_state();
                     }
                     if self.signal_widths[id] <= 64 && !self.signal_real[id] {
-                        let (src_v, src_x) = val.raw_bits();
+                        let (src_v, src_x) = val.raw_bits_fast();
                         if let Some(i) = self.nba_slot(id) {
                             let target = &mut self.nba_fast[i].value;
-                            let (base_v, base_x) = target.raw_bits();
+                            let (base_v, base_x) = target.raw_bits_fast();
                             let (new_v, new_x) = Self::compose_inline_range_bits(
                                 base_v, base_x, src_v, src_x, low, high,
                             );
@@ -4307,7 +4414,7 @@ impl Simulator {
                                 high as i64,
                             );
                         } else {
-                            let (base_v, base_x) = self.signal_table[id].raw_bits();
+                            let (base_v, base_x) = self.signal_table[id].raw_bits_fast();
                             let (new_v, new_x) = Self::compose_inline_range_bits(
                                 base_v, base_x, src_v, src_x, low, high,
                             );
@@ -4406,10 +4513,10 @@ impl Simulator {
                             mask: None,
                         });
                     } else if self.signal_widths[id] <= 64 && !self.signal_real[id] {
-                        let (src_v, src_x) = val.raw_bits();
+                        let (src_v, src_x) = val.raw_bits_fast();
                         if let Some(i) = self.nba_slot(id) {
                             let target = &mut self.nba_fast[i].value;
-                            let (base_v, base_x) = target.raw_bits();
+                            let (base_v, base_x) = target.raw_bits_fast();
                             let (new_v, new_x) = Self::compose_inline_range_bits(
                                 base_v, base_x, src_v, src_x, low, high_eff,
                             );
@@ -4419,7 +4526,7 @@ impl Simulator {
                                 &mut self.nba_fast[i], sig_w, low as i64, high_eff as i64,
                             );
                         } else {
-                            let (base_v, base_x) = self.signal_table[id].raw_bits();
+                            let (base_v, base_x) = self.signal_table[id].raw_bits_fast();
                             let (new_v, new_x) = Self::compose_inline_range_bits(
                                 base_v, base_x, src_v, src_x, low, high_eff,
                             );
@@ -4523,9 +4630,16 @@ impl Simulator {
                 // §20.8.2: the interpreter's real math function arm, on the
                 // operands' self-determined values.
                 Insn::RealMath(dest, a, b, op) => {
-                    let x = self.vm_regs[*a as usize].to_f64();
-                    let y = self.vm_regs[*b as usize].to_f64();
-                    self.vm_regs[*dest as usize] = Value::from_f64(op.apply(x, y));
+                    // §20.5: the bit conversions read the operand's bits.
+                    let v = match op.bit_cast(&self.vm_regs[*a as usize]) {
+                        Some(v) => v,
+                        None => {
+                            let x = self.vm_regs[*a as usize].to_f64();
+                            let y = self.vm_regs[*b as usize].to_f64();
+                            Value::from_f64(op.apply(x, y))
+                        }
+                    };
+                    self.vm_regs[*dest as usize] = v;
                 }
                 // §9.4.5, §10.4.2: `lhs <= #(d) rhs` to a whole variable,
                 // scheduled as `exec_nba_value_assign` schedules it.
@@ -4539,42 +4653,54 @@ impl Simulator {
                     // sub-expression; the rest of the statement stays
                     // compiled. Counted in the fallback_reason table so the
                     // remaining interpreter surface stays visible.
-                    let e = payload.0.clone();
-                    let reason = payload.1.clone();
                     self.prof_fallback_insns += 1;
                     let (r, ctxw) = (*r as usize, *ctxw);
                     let v = if payload.2.is_empty() {
-                        self.eval_expr_ctx(&e, ctxw)
+                        self.eval_expr_ctx(&payload.0, ctxw)
                     } else {
-                        self.fb_eval_expr_with_locals(&payload.2, &e, ctxw)
+                        self.fb_eval_expr_with_locals(&payload.2, &payload.0, ctxw)
                     };
                     self.vm_regs[r] = v;
-                    let ent = self
-                        .prof_fallback_by_reason
-                        .entry(reason)
-                        .or_insert((0u64, 0u64));
-                    ent.0 += 1;
+                    if self.profile_timing {
+                        let ent = self
+                            .prof_fallback_by_reason
+                            .entry(payload.1.clone())
+                            .or_insert((0u64, 0u64));
+                        ent.0 += 1;
+                    }
+                    if self.finished {
+                        break;
+                    }
+                }
+                // §10.6.1, §10.6.2: a `release` or `deassign` with nothing to
+                // lift, without the interpreter's set-up.
+                Insn::StmtFallback(payload)
+                    if payload.2.is_empty() && self.skip_idle_release(&payload.0) =>
+                {
                     if self.finished {
                         break;
                     }
                 }
                 Insn::StmtFallback(payload) => {
-                    let s = payload.0.clone();
                     self.prof_fallback_insns += 1;
-                    let r = payload.1.clone();
-                    let t0 = std::time::Instant::now();
+                    // The `[PROF] fallback_reason` table's time and count, kept
+                    // only when profiling: the clock and the reason's hash
+                    // cost more than many of the statements they measure.
+                    let t0 = self.profile_timing.then(std::time::Instant::now);
                     if payload.2.is_empty() {
-                        self.exec_statement(&s);
+                        self.exec_statement(&payload.0);
                     } else {
-                        self.fb_exec_stmt_with_locals(&payload.2, &s);
+                        self.fb_exec_stmt_with_locals(&payload.2, &payload.0);
                     }
-                    let elapsed = t0.elapsed().as_nanos() as u64;
-                    let e = self
-                        .prof_fallback_by_reason
-                        .entry(r)
-                        .or_insert((0u64, 0u64));
-                    e.0 += 1;
-                    e.1 += elapsed;
+                    if let Some(t0) = t0 {
+                        let elapsed = t0.elapsed().as_nanos() as u64;
+                        let e = self
+                            .prof_fallback_by_reason
+                            .entry(payload.1.clone())
+                            .or_insert((0u64, 0u64));
+                        e.0 += 1;
+                        e.1 += elapsed;
+                    }
                     // §20.2: an AST system task can terminate this stream.
                     if self.finished {
                         break;
@@ -4656,7 +4782,7 @@ impl Simulator {
                         } else {
                             (1u64 << src_ref.width) - 1
                         };
-                        let (mut src_v, mut src_x) = src_ref.raw_bits();
+                        let (mut src_v, mut src_x) = src_ref.raw_bits_fast();
                         let eff_mask = dst_mask & src_mask;
                         src_v &= eff_mask;
                         src_x &= eff_mask;
@@ -4665,7 +4791,7 @@ impl Simulator {
                             src_x = 0;
                         }
                         let dst_ref = &self.signal_table[id];
-                        let (dst_v, dst_x) = dst_ref.raw_bits();
+                        let (dst_v, dst_x) = dst_ref.raw_bits_fast();
                         let dst_shape_ok = dst_ref.width == *width
                             && !dst_ref.is_real
                             && !dst_ref.is_fill
@@ -4749,17 +4875,20 @@ impl Simulator {
                     // re-evaluation when it matures). No forced-signal check:
                     // a delayed CA never drives a forced target.
                     let id = *sig_id as usize;
+                    self.note_late_driver(id);
                     let src = &self.vm_regs[*val_reg as usize];
                     let val = if self.signal_real[id] {
                         self.fit_value_to_signal(id, src)
                     } else if src.is_real {
                         Self::real_to_int(src.to_f64(), self.signal_widths[id])
                     } else {
-                        src.clone()
+                        self.two_state_fit(id, src.clone())
                     };
                     if self.signal_table[id] != val {
                         if !self.delayed_update_pending_is(id, &val) {
-                            self.schedule_delayed_transition(id, val, *delay, None, None);
+                            // Only a delay the source gives compiles to this
+                            // store, so a zero one is `#0` (§4.9.1).
+                            self.schedule_delayed_transition(id, val, *delay, None, None, true);
                         }
                     } else {
                         self.cancel_delayed(id);
@@ -4771,6 +4900,7 @@ impl Simulator {
                     // `eval_driver_delays` does. A zero delay still goes
                     // through the scheduler, as it does there.
                     let id = d.signal_id as usize;
+                    self.note_late_driver(id);
                     let delay_val = self.vm_regs[d.delay_reg as usize].clone();
                     let delay = apply_delay_mode(self.compiled_delay_ticks(
                         &delay_val,
@@ -4783,11 +4913,11 @@ impl Simulator {
                     } else if src.is_real {
                         Self::real_to_int(src.to_f64(), self.signal_widths[id])
                     } else {
-                        src.clone()
+                        self.two_state_fit(id, src.clone())
                     };
                     if self.signal_table[id] != val {
                         if !self.delayed_update_pending_is(id, &val) {
-                            self.schedule_delayed_transition(id, val, delay, None, None);
+                            self.schedule_delayed_transition(id, val, delay, None, None, true);
                         }
                     } else {
                         self.cancel_delayed(id);
@@ -4799,6 +4929,7 @@ impl Simulator {
                     // schedules it: one delay for every transition, merged
                     // into the net's pending update by the slice scheduler.
                     let id = d.signal_id as usize;
+                    self.note_late_driver(id);
                     let delay_val = self.vm_regs[d.delay_reg as usize].clone();
                     let delay = apply_delay_mode(self.compiled_delay_ticks(
                         &delay_val,
@@ -4807,7 +4938,7 @@ impl Simulator {
                     ));
                     let (lo, width) = (u32::from(d.lo), u32::from(d.width));
                     let value = self.vm_regs[d.value_reg as usize].resize(width);
-                    self.schedule_delayed_slice(id, lo, width, &value, delay);
+                    self.schedule_delayed_slice(id, lo, width, &value, delay, true);
                 }
                 Insn::BlockingAssignBitDyn(sig_id, idx_reg, val_reg) => {
                     let sig_id = &(*sig_id as usize);
@@ -4912,8 +5043,8 @@ impl Simulator {
                         // is correct; computing `high_eff - low` underflows,
                         // panicking in debug and silently corrupting
                         // neighbouring bits in release.
-                        let (src_v, src_x) = val.raw_bits();
-                        let (base_v, base_x) = self.signal_table[id].raw_bits();
+                        let (src_v, src_x) = val.raw_bits_fast();
+                        let (base_v, base_x) = self.signal_table[id].raw_bits_fast();
                         let (new_v, new_x) = Self::compose_inline_range_bits(
                             base_v, base_x, src_v, src_x, low, high_eff,
                         );
@@ -5019,8 +5150,8 @@ impl Simulator {
                         // is correct; computing `high_eff - low` underflows,
                         // panicking in debug and silently corrupting
                         // neighbouring bits in release.
-                        let (src_v, src_x) = val.raw_bits();
-                        let (base_v, base_x) = self.signal_table[id].raw_bits();
+                        let (src_v, src_x) = val.raw_bits_fast();
+                        let (base_v, base_x) = self.signal_table[id].raw_bits_fast();
                         let (new_v, new_x) = Self::compose_inline_range_bits(
                             base_v, base_x, src_v, src_x, low, high_eff,
                         );
@@ -5104,7 +5235,7 @@ impl Simulator {
                         } else if eid < soa_len && self.soa_read_ok[eid] {
                             let [v, x] = self.signal_inline_bits[eid];
                             if self.soa_shadow {
-                                let (cv, cx) = self.cell_read(eid).raw_bits();
+                                let (cv, cx) = self.cell_read(eid).raw_bits_fast();
                                 if v != cv || x != cx {
                                     eprintln!(
                                         "[SOA-SHADOW] LoadArrayElem mismatch eid={} inline=({:#x},{:#x}) table=({:#x},{:#x}) — aborting",
@@ -5193,7 +5324,7 @@ impl Simulator {
                             if self.packed.is_wide(eid) {
                                 self.queue_packed_wide_nba(eid, val);
                             } else {
-                                let (bv, bx) = val.raw_bits();
+                                let (bv, bx) = val.raw_bits_fast();
                                 self.queue_packed_nba(eid, bv, bx);
                             }
                         } else if let Some(i) = self.nba_slot(eid) {
@@ -5231,7 +5362,7 @@ impl Simulator {
                             if self.packed.is_wide(eid) {
                                 self.packed_store_value(eid, &val);
                             } else {
-                                let (bv, bx) = val.raw_bits();
+                                let (bv, bx) = val.raw_bits_fast();
                                 self.packed_store(eid, bv, bx);
                             }
                         } else {
@@ -5311,7 +5442,7 @@ impl Simulator {
                                             (v, x)
                                         }
                                     };
-                                let (sv, sx) = val.raw_bits();
+                                let (sv, sx) = val.raw_bits_fast();
                                 cv = splice_bits(cv, sv, low, high_eff);
                                 cx = splice_bits(cx, sx, low, high_eff);
                                 self.queue_packed_nba(eid, cv, cx);
@@ -5477,7 +5608,7 @@ impl Simulator {
                                 self.packed_store_value(eid, &cur);
                             } else {
                                 let (mut cv, mut cx, _) = self.packed.raw(eid);
-                                let (sv, sx) = val.raw_bits();
+                                let (sv, sx) = val.raw_bits_fast();
                                 cv = splice_bits(cv, sv, low, high_eff);
                                 cx = splice_bits(cx, sx, low, high_eff);
                                 self.packed_store(eid, cv, cx);

@@ -22,6 +22,256 @@ impl Simulator {
         value
     }
 
+    /// §11.4.14: a streaming concatenation's `slice_size` is a
+    /// `simple_type` or a `constant_expression`. The type form
+    /// (`{<<bit{a}}`, `{<<bit[3:0]{a}}`, `{<<nib_t{a}}`) slices at the
+    /// number of bits in that type; evaluating it as a value reads 0 (a
+    /// type literal carries only its width, §20.6), which the legality
+    /// check below then misreported as a zero slice size and clamped to
+    /// 1 — spurious errors on UVM's `{<<bit{__array}}` pack/unpack
+    /// macros, and silently bit-reversed results for wider types. Size
+    /// the type exactly as `$bits` does, so parameterized types, class
+    /// type parameters and scoped typedefs agree with `$bits(<type>)`.
+    /// `None` when `e` is not a type form: a value name (parameter,
+    /// signal, local, class property) shadowing a typedef name keeps
+    /// its value meaning, as does any other expression. Name lookup
+    /// follows §23.8 scope order: an inner value name shadows an outer
+    /// typedef, and an inner type name (class type parameter, class
+    /// typedef) shadows an outer value name.
+    fn stream_slice_type_bits(&mut self, e: &Expression) -> Option<usize> {
+        let mut e = e;
+        while let ExprKind::Paren(inner) = &e.kind {
+            e = inner;
+        }
+        // The UVM pack/unpack shape `{<<bit{__array}}` runs per field;
+        // a dimension-less vector type is one bit by construction, so
+        // it needs no `$bits` resolution at all.
+        if let ExprKind::TypeLiteral(dt) = &e.kind
+            && matches!(&**dt, DataType::IntegerVector { dimensions, .. } if dimensions.is_empty())
+        {
+            return Some(1);
+        }
+        let is_type = match &e.kind {
+            ExprKind::TypeLiteral(_) => true,
+            ExprKind::MemberAccess(_) => {
+                // `obj.N` where `obj` is a value (a variable shadowing
+                // a class name) is a value expression, not the scoped
+                // typedef `obj::N` the chain key would spell.
+                let mut root = e;
+                while let ExprKind::MemberAccess(bx) = &root.kind {
+                    root = &bx.expr;
+                }
+                let root_is_value = matches!(&root.kind, ExprKind::Ident(h)
+                    if h.path.len() == 1 && h.path[0].selects.is_empty()
+                        && (self.frame_declares(&h.path[0].name.name)
+                            || self.module.parameters.contains_key(&h.path[0].name.name)
+                            || self.signal_name_to_id.contains_key(&h.path[0].name.name)
+                            // A block local is a scoped signal
+                            // (`top.obj`), not a bare-name entry.
+                            || self
+                                .signal_name_to_id
+                                .contains_key(self.resolve_hier_name(h).as_ref())
+                            || self
+                                .module
+                                .parameters
+                                .contains_key(self.resolve_hier_name(h).as_ref())
+                            // A class handle lives in the flat signal
+                            // store, not the signal-id table.
+                            || self.sig_contains_key(&h.path[0].name.name)
+                            || self.sig_contains_key(self.resolve_hier_name(h).as_ref())
+                            || self
+                                .hint_scoped(&h.path[0].name.name)
+                                .is_some_and(|k| self.sig_contains_key(&k))
+                            // The root holds a live object handle, or
+                            // is a declared class-handle variable
+                            // (module-scope and block locals register
+                            // here, not in the signal tables).
+                            || self
+                                .eval_ident_handle(&h.path[0].name.name)
+                                .is_some_and(|handle| handle != 0)
+                            || self.var_class_types.contains_key(&h.path[0].name.name)
+                            || self
+                                .this_stack
+                                .last()
+                                .copied()
+                                .flatten()
+                                .and_then(|handle| self.heap.get(handle))
+                                .and_then(|o| o.as_ref())
+                                .is_some_and(|i| i.contains_prop(&h.path[0].name.name))));
+                !root_is_value
+                    && (self.spec_scoped_type_width(e).is_some()
+                        || Self::expr_scoped_chain_key(e)
+                            .is_some_and(|k| self.module.typedefs.contains_key(&k)))
+            }
+            ExprKind::Ident(h)
+                if h.root.is_none() && h.path.iter().all(|s| s.selects.is_empty()) =>
+            {
+                let leaf = h.path.last()?.name.name.as_str();
+                let resolved = self.resolve_hier_name(h).into_owned();
+                if h.path.len() > 1 {
+                    // A dotted path (`obj.N`, `top.u.sig`) is a
+                    // hierarchical value reference (§23.6), never a
+                    // type: a scoped type name arrives as one
+                    // `p::nib_t` segment or a scoped member access.
+                    // Without this, `obj.N` — a handle variable
+                    // shadowing a class with a typedef `N` — was
+                    // sized as that typedef.
+                    if !h.path[1..].iter().any(|seg| seg.scoped) {
+                        return None;
+                    }
+                    // A qualified name (`p::nib_t`, `C::td`): only the
+                    // full `::`-joined key names the type — a suffix
+                    // match would capture a qualified VALUE that merely
+                    // shares its leaf with an unrelated typedef
+                    // (`p::N` the localparam vs a global typedef `N`).
+                    let key = h
+                        .path
+                        .iter()
+                        .map(|s| s.name.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join("::");
+                    if self.module.parameters.contains_key(&key)
+                        || self.module.parameters.contains_key(&resolved)
+                        || self.signal_name_to_id.contains_key(&key)
+                        || self.signal_name_to_id.contains_key(&resolved)
+                    {
+                        return None;
+                    }
+                    self.module.typedefs.contains_key(&key)
+                        || self.module.typedef_types.contains_key(&key)
+                        || self.module.typedefs.contains_key(&resolved)
+                        || self.module.typedef_types.contains_key(&resolved)
+                        || self.spec_scoped_type_width(e).is_some()
+                } else {
+                    // Inner value names first: a local (in any active
+                    // frame), a class property, or a class value
+                    // parameter/localparam shadows an outer typedef.
+                    // The enclosing class and its bases: inherited
+                    // properties, constants and typedefs are inner
+                    // names too (§8.10).
+                    let mut class_chain: Vec<String> = Vec::new();
+                    let mut cur = self
+                        .class_context_stack
+                        .last()
+                        .and_then(|c| c.clone());
+                    while let Some(ctx) = cur {
+                        if class_chain.len() >= 64 || class_chain.contains(&ctx) {
+                            break;
+                        }
+                        cur = self
+                            .module
+                            .classes
+                            .get(&ctx)
+                            .and_then(|cd| cd.extends.clone());
+                        class_chain.push(ctx);
+                    }
+                    // Not `static_local_names`: that set is global,
+                    // so an out-of-scope static local would shadow a
+                    // typedef; an in-scope one is in an active frame.
+                    let is_inner_value = self.frame_declares(leaf)
+                        || self
+                            .this_stack
+                            .last()
+                            .copied()
+                            .flatten()
+                            .and_then(|handle| self.heap.get(handle))
+                            .and_then(|o| o.as_ref())
+                            .is_some_and(|i| i.contains_prop(leaf))
+                        // A class property or static constant, own or
+                        // inherited — `this` is unbound in a static
+                        // method, so the instance check above misses it.
+                        || class_chain.iter().any(|ctx| {
+                            self.module
+                                .classes
+                                .get(ctx)
+                                .is_some_and(|cd| cd.properties.contains_key(leaf))
+                                || [format!("{ctx}::{leaf}"), format!("{ctx}.{leaf}")]
+                                    .iter()
+                                    .any(|k| self.module.parameters.contains_key(k))
+                        })
+                        || self
+                            .class_spec_value_params()
+                            .is_some_and(|m| m.contains_key(leaf));
+                    if is_inner_value {
+                        return None;
+                    }
+                    // Then inner type names: a class type parameter or
+                    // a typedef of the enclosing class (or of an
+                    // inlined child module, §6.18, §23.10) shadows an
+                    // outer value name.
+                    let is_inner_type = self.resolve_type_param_binding(leaf).is_some()
+                        || self
+                            .class_type_param_default(&DataType::TypeReference {
+                                name: Box::new(crate::ast::types::TypeName {
+                                    scopes: Vec::new(),
+                                    name: crate::ast::Identifier {
+                                        name: leaf.to_string(),
+                                        span: e.span,
+                                    },
+                                    span: e.span,
+                                    bound: Default::default(),
+                                }),
+                                dimensions: Vec::new(),
+                                type_args: Vec::new(),
+                                span: e.span,
+                            })
+                            .is_some()
+                        || class_chain
+                            .iter()
+                            .map(String::as_str)
+                            .chain(self.name_resolve_hint.borrow().as_deref())
+                            .any(|scope| {
+                                [format!("{scope}::{leaf}"), format!("{scope}.{leaf}")]
+                                    .iter()
+                                    .any(|key| {
+                                        self.module.typedefs.contains_key(key)
+                                            || self.module.typedef_types.contains_key(key)
+                                    })
+                            });
+                    if is_inner_type {
+                        true
+                    } else if self.module.parameters.contains_key(leaf)
+                        || self.signal_name_to_id.contains_key(leaf)
+                        || self.module.parameters.contains_key(&resolved)
+                        || self.signal_name_to_id.contains_key(&resolved)
+                        || self.has_array_entry(leaf)
+                        || self.has_dynamic_array(leaf)
+                    {
+                        // An outer value name shadows an outer typedef.
+                        return None;
+                    } else {
+                        self.module.typedefs.contains_key(leaf)
+                            || self.module.typedef_types.contains_key(leaf)
+                            || self.module.typedefs.contains_key(&resolved)
+                            || self.module.typedef_types.contains_key(&resolved)
+                            || atom_type_keyword_width(leaf).is_some()
+                            || self.spec_scoped_type_width(e).is_some()
+                    }
+                }
+            }
+            _ => false,
+        };
+        if !is_type {
+            return None;
+        }
+        let call = Expression::new(
+            ExprKind::SystemCall(Box::new(SystemCallData {
+                name: "$bits".to_string(),
+                args: vec![e.clone()],
+            })),
+            e.span,
+        );
+        // A recognized type form never takes the zero/negative
+        // diagnostic, which §11.4.14 reserves for constant
+        // expressions; a zero-bit type (an empty class typedef)
+        // clamps to the default 1-bit slice.
+        Some(
+            self.eval_expr(&call)
+                .to_u64()
+                .map_or(1, |w| (w as usize).max(1)),
+        )
+    }
+
     /// §11.4.14.4: a streaming concatenation's `slice_size` must be a
     /// strictly positive bit count. A zero or negative slice size
     /// (`{<< 0 {a}}`, or `localparam int NEG = -1; {<< NEG {a}}`) is a
@@ -35,6 +285,9 @@ impl Simulator {
         e: Option<&Expression>,
     ) -> usize {
         let Some(e) = e else { return 1 };
+        if let Some(w) = self.stream_slice_type_bits(e) {
+            return w;
+        }
         let v = self.eval_expr(e);
         let negative = v.is_signed
             && v.width > 0
@@ -150,6 +403,19 @@ impl Simulator {
              }
             _ => {}
         }
+        // §14.13: a member or an element below a clockvar (`cb.s.n[1].v`).
+        if !self.clocking_meta.is_empty()
+            && match &expr.kind {
+                ExprKind::MemberAccess(_) | ExprKind::Index { .. } | ExprKind::RangeSelect(_) => true,
+                ExprKind::Ident(h) => {
+                    h.path.len() >= 2 && h.path.iter().any(|s| !s.selects.is_empty())
+                }
+                _ => false,
+            }
+            && let Some(v) = self.clocking_member_chain_read(expr)
+        {
+            return v;
+        }
         match &expr.kind {
             ExprKind::Ident(h) => {
                 // §7.12: a bare iterator method can omit parentheses.
@@ -216,6 +482,13 @@ impl Simulator {
             }
             ExprKind::SystemCall(bx_system_call) if bx_system_call.name == SVA_SIG_MARKER => {let (_name, args) = (&bx_system_call.name, &bx_system_call.args);
                 return self.sva_sig_read(args);
+            }
+            // §16.9.11 / §16.13.5: a `triggered` / `matched` application
+            // in a boolean context reads its end-point site.
+            ExprKind::SystemCall(bx_system_call)
+                if bx_system_call.name == SEQ_ENDPOINT_MARKER =>
+            {
+                return self.seq_endpoint_marker_value(&bx_system_call.args);
             }
             ExprKind::SystemCall(bx_system_call1) if bx_system_call1.name == VM_INDEX_MARKER => {let _name = &bx_system_call1.name;
                 return self.vm_store_index.clone();
@@ -1013,8 +1286,7 @@ impl Simulator {
                     && last.selects.is_empty()
                     && matches!(last.name.name.as_str(), "triggered" | "matched")
                     && self
-                        .seq_endpoint_leaves
-                        .contains(hier.path[hier.path.len() - 2].name.name.as_str())
+                        .seq_endpoint_leaf_listed(&hier.path[hier.path.len() - 2].name.name)
                 {
                     let head = Expression::new(ExprKind::Ident(Box::new(hier_prefix(hier))), expr.span);
                     if let Some(v) = self.seq_method_value(&head, &last.name.name) {
@@ -1045,6 +1317,7 @@ impl Simulator {
                 if hier.path.len() == 2
                     && hier.path[1].selects.is_empty()
                     && !self.module.classes.is_empty()
+                    && !self.starts_with_class(hier)
                     && self
                         .class_member_names()
                         .statics
@@ -1140,6 +1413,28 @@ impl Simulator {
                 }
                 // LRM §14.3 clocking-block input read — `cb.<sig>` returns
                 // the snapshot taken at the block's most recent clock edge.
+                // §8.9, §8.23: a chain from a static property of a class that
+                // is named by a typedef of its specialization (`nl::st.d`).
+                if hier.path.len() >= 3
+                    && hier.path.iter().all(|s| s.selects.is_empty())
+                    && !self.no_class_objects()
+                    && !self.module.classes.contains_key(&hier.path[0].name.name)
+                    && self
+                        .scoped_static_handle(&hier.path[0].name.name, &hier.path[1].name.name)
+                        .is_some()
+                {
+                    let last = hier.path.len() - 1;
+                    let mut prefix = (**hier).clone();
+                    prefix.path.truncate(last);
+                    prefix.cached_signal_id = crate::ast::cache::SignalCache::new(None);
+                    prefix.cached_resolved_name = crate::ast::cache::NameCache::new();
+                    let owner = Expression::new(ExprKind::Ident(Box::new(prefix)), hier.span);
+                    if let Some(h) = self.eval_handle_expr(&owner).filter(|&h| h != 0)
+                        && let Some(v) = self.read_member_value(h, &hier.path[last].name.name)
+                    {
+                        return v;
+                    }
+                }
                 // `w.r.c` with three or more segments: a handle chain. The
                 // two-segment case above reads the property off the head
                 // handle; longer chains had no such path and fell through to
@@ -1154,8 +1449,15 @@ impl Simulator {
                     && self.bare_name_is_class_channel(hier.path[0].name.name.as_str())
                 {
                     let head = hier.path[0].name.name.as_str();
+                    // §8.23: `C::p.x` starts at the static property of the
+                    // class, not at the variable `C`.
+                    let first = if self.starts_with_class(hier) { 2 } else { 1 };
                     let head_handle = if head == "this" {
                         self.this_stack.last().copied().flatten()
+                    } else if first == 2 {
+                        self.static_prop_key(head, &hier.path[1].name.name)
+                            .and_then(|key| self.class_statics.get(&key)?.to_u64())
+                            .and_then(|h| usize::try_from(h).ok())
                     } else {
                         self.eval_ident_handle(head)
                     };
@@ -1164,28 +1466,23 @@ impl Simulator {
                         let last = hier.path.len() - 1;
                         // (owner, property) when the final hop holds null.
                         let mut null_in: Option<(usize, &str)> = None;
-                        for (k, seg) in hier.path[1..last].iter().enumerate() {
+                        for (k, seg) in hier.path[..last].iter().enumerate().skip(first) {
                             if !ok {
                                 break;
                             }
-                            if k == last - 2 {
+                            if k == last - 1 {
                                 null_in = Some((h, seg.name.name.as_str()));
                             }
-                            match self
-                                .heap
-                                .get(h)
-                                .and_then(|o| o.as_ref())
-                                .and_then(|inst| inst.read_prop(&seg.name.name))
-                                .and_then(|v| v.to_u64())
-                            {
+                            // §8.9: a static property is a hop too.
+                            match self.member_handle(h, &seg.name.name) {
                                 Some(next)
                                     if next != 0
                                         && self
                                             .heap
-                                            .get(next as usize)
+                                            .get(next)
                                             .is_some_and(|o| o.is_some()) =>
                                 {
-                                    h = next as usize;
+                                    h = next;
                                 }
                                 _ => ok = false,
                             }
@@ -1440,7 +1737,9 @@ impl Simulator {
                     // the declared default instead (e.g.
                     // `object_registry#(T,"base_class")::get_type_name()`
                     // must return the string param `Tname`, not `<unknown>`).
-                    if let Some(v) = self.resolve_value_param_from_spec(name) {
+                    if self.plain_constant_scope(name).is_none()
+                        && let Some(v) = self.resolve_value_param_from_spec(name)
+                    {
                         return v;
                     }
                     // §6.19: an enum member declared in THIS class (or an
@@ -1616,6 +1915,13 @@ impl Simulator {
                     }
                     if hier.path.len() == 2 {
                         let prop = &hier.path[1].name.name;
+                        if !hier.path[1].scoped && hier.path[0].selects.is_empty()
+                            && !self.module.classes.is_empty()
+                            && let Some(class) = self.class_of_var(&hier.path[0].name.name)
+                            && let Some(value) = self.class_enum_member(&class, prop)
+                        {
+                            return value;
+                        }
                         // §8.25: the leading segment may be a class TYPE
                         // PARAMETER (e.g. `T::m_type_name` inside a
                         // parameterized-class method). Resolve it
@@ -2270,6 +2576,14 @@ impl Simulator {
                 }
             }
             ExprKind::Binary { op, left, right } => {
+                // §6.23 Type operator comparisons use matching types.
+                if matches!(op, BinaryOp::Eq | BinaryOp::Neq | BinaryOp::CaseEq | BinaryOp::CaseNeq)
+                    && let Some(lhs) = self.type_operator_operand(left)
+                    && let Some(rhs) = self.type_operator_operand(right)
+                {
+                    let negated = matches!(op, BinaryOp::Neq | BinaryOp::CaseNeq);
+                    return Value::from_u64((self.pattern_type_matches(&lhs, &rhs) ^ negated) as u64, 1);
+                }
                 if matches!(op, BinaryOp::Add | BinaryOp::Sub)
                     && let Some(value) =
                         self.plain_literal_add_sub(*op, left, right, ctx_width, unsigned_context)
@@ -2464,7 +2778,18 @@ impl Simulator {
                 // §11.3.2: the struct and collection probes below resolve each
                 // operand several times. Run a receiver call (`get().q`) once,
                 // left operand first, and hold its value for the comparison.
+                // A slice of a collection-returning call is the exception:
+                // pinning runs both sides' calls into the one reserved
+                // return store before the slice comparison can snapshot
+                // the left slice, so the slices compared as one store.
+                let slice_of_coll_call = |e: &Expression| {
+                    matches!(&e.kind, ExprKind::RangeSelect(rs)
+                        if matches!(&rs.expr.kind, ExprKind::Call(c)
+                            if self.call_returns_collection(&c.func)))
+                };
                 if agg_cmp.is_some()
+                    && !slice_of_coll_call(agg_l)
+                    && !slice_of_coll_call(agg_r)
                     && let Some(base) = self.pin_stmt_recv_calls(&[agg_l, agg_r])
                 {
                     let v = self.eval_expr_ctx_inner(expr, ctx_width, unsigned_context);
@@ -3260,6 +3585,24 @@ impl Simulator {
                 } else {
                     let mut pieces = Vec::with_capacity(exprs.len());
                     for p in exprs.iter().rev() {
+                        // §11.4.14.1: an unpacked struct streams its members
+                        // in declaration order.
+                        if let Some((name, su)) = self.stream_struct_operand(p) {
+                            // §6.24.3: a dynamically sized member streams
+                            // its current contents, not one leaf.
+                            pieces.push(if self.struct_streams_member_wise(&su, 0) {
+                                self.struct_member_stream_packed(p, &su)
+                            } else {
+                                self.stream_struct_bits(&name, &su)
+                            });
+                            continue;
+                        }
+                        // An array, a collection or a class object may hold
+                        // such structs too.
+                        if let Some(v) = self.struct_stream_packed(p) {
+                            pieces.push(v);
+                            continue;
+                        }
                         // §11.4.14.1: an associative array streams its entries
                         // in index order, a collection of collections its
                         // elements row by row.
@@ -4092,10 +4435,9 @@ impl Simulator {
                     if is_dyn {
                         self.dollar_bound.pop();
                     }
-                    // §11.5.1: an x/z index into a queue or dynamic array
-                    // reads an all-x element (an associative array's key may
-                    // legitimately carry x bits, so it is left alone).
-                    if !self.is_associative_array(&an) && idx_val.has_xz() && !idx_val.is_real {
+                    // §7.4.6: use the same numeric label as a write, even
+                    // when the index expression is wider than 64 bits.
+                    let Some(label) = idx_val.to_index() else {
                         if let Some(v) = self.coll_missing_elem_value(&an) {
                             return v;
                         }
@@ -4104,9 +4446,8 @@ impl Simulator {
                         }
                         let ew = self.assoc_elem_width(&an).unwrap_or(ctx_width.max(1));
                         return Value::new(ew.max(1));
-                    }
-                    let idx_str = self.assoc_key_str(&an, &idx_val);
-                    let elem_name = Self::name_with_key(&an, &idx_str);
+                    };
+                    let elem_name = Self::name_with_key(&an, &label.to_string());
                     // §7.9 / §7.10.4: an element at or past a queue's or
                     // dynamic array's current SIZE does not exist. Shrinking
                     // (`delete()`, `delete(i)`, `pop_front`/`pop_back`) only
@@ -4115,10 +4456,7 @@ impl Simulator {
                     // element instead of falling through to the element
                     // type's default (x / 0 / null / "" as its type dictates).
                     let in_range = !is_dyn
-                        || self.is_associative_array(&an)
-                        || idx_val
-                            .to_i64()
-                            .is_some_and(|i| i >= 0 && (i as u64) < self.get_queue_size(&an));
+                        || (label >= 0 && (label as u64) < self.get_queue_size(&an));
                     if in_range {
                         if let Some(ev) = self.sig_get(&elem_name) {
                             return ev.clone();

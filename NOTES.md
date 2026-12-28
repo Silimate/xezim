@@ -45,6 +45,12 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   does, so a flop on a `#0` copy of a clock samples what the blocks on the clock
   itself have just written (§4.7, §10.3.3). `XEZIM_LATE_ZERO_DELAYS=0` turns it
   off.
+* A signed index narrower than 32 bits selects by its value: with
+  `logic signed [1:0] k = -1`, `mem[k]` is out of range, not `mem[3]`
+  (§7.4.6, §11.5.1). (aionhw/xezim#2921, not merged there yet)
+* The variable of a `foreach` over a class's fixed array, dynamic array or queue
+  is an `int`, so `i - 1 < 0` holds at index 0 and negative labels are written
+  (§12.7.3). (aionhw/xezim#2922, not merged there yet)
 * `$coverage_control`, `$coverage_get`, `$coverage_get_max`, `$coverage_save` and
   `$coverage_merge` act on the fork's FSM states and leave out what a constant
   condition rules out. A stop also stops the per-instance counts of

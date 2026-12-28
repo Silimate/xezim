@@ -52,6 +52,7 @@ fn lines_with(src: &str, args: &[&str], envs: &[(&str, &str)]) -> Vec<String> {
 /// either, a zero-delay copy of a clock moves with the clock, constant or
 /// run-time delay alike, and a flop on it samples before the flops on the
 /// clock itself have written.
+// silimate: the late order is the fork's default, so `0` turns it off here
 #[test]
 fn the_late_order_is_opt_in() {
     let src = r#"
@@ -73,7 +74,7 @@ endmodule
     let late = ["d=1 s=1 q=1", "d=0 s=0 q=0", "d=1 s=1 q=1"];
     assert_eq!(lines(src), late);
     assert_eq!(lines_with(src, &[], &[("XEZIM_LATE_ZERO_DELAYS", "1")]), late);
-    let at_once = lines_with(src, &[], &[]);
+    let at_once = lines_with(src, &[], &[("XEZIM_LATE_ZERO_DELAYS", "0")]);
     assert_eq!(at_once, ["d=1 s=1 q=0", "d=0 s=0 q=1", "d=1 s=1 q=0"]);
     assert_eq!(lines_with(&src.replace("#(0, 0)", ""), &[FLAG], &[]), at_once);
 }

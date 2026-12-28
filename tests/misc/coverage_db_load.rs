@@ -148,6 +148,7 @@ endmodule";
     let _ = std::fs::remove_dir_all(dir);
 }
 
+// silimate: the fork counts a transition at the end of its time step, hence the `#1`
 #[test]
 fn loaded_fsm_transition_counts_add() {
     let dir = std::env::temp_dir().join(format!("xezim_cov_db_fsm_{}", std::process::id()));
@@ -178,7 +179,7 @@ module top;
     $set_coverage_db_name(name);
     #2 rst = 0;
     repeat (1) @(posedge clk);
-    $finish;
+    #1 $finish;
   end
 endmodule";
 
@@ -251,6 +252,7 @@ fn loaded_covergroup_coverage_adds_to_type_coverage() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+// silimate: a condition or expression of one operand is no item of the fork's, hence the `||`
 #[test]
 fn full_load_validates_all_groups_before_merging_any() {
     let dir = std::env::temp_dir().join(format!("xezim_cov_atomic_{}", std::process::id()));
@@ -264,8 +266,8 @@ module tb;
     void'($value$plusargs("name=%s", name));
     $load_coverage_db(load);
     $set_coverage_db_name(name);
-    if (x) y = 1; else y = 0;
-    y = x == 0;
+    if (x || y) y = 1; else y = 0;
+    y = x == 0 || y;
     $finish;
   end
 endmodule"#;

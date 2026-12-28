@@ -222,6 +222,7 @@ mod relax_string_to_integral;
 mod relax_untyped_output_port;
 mod relax_wildcard_import_conflict;
 mod release_lock;
+mod narrow_signed_index;
 mod sanity_tests;
 mod sim_tests;
 mod single_eval;

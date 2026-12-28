@@ -367,6 +367,7 @@ thread_local! {}
 // Downstream scheduling, coverage and collection behavior merged with the above; the `a...` range
 // is downstream's.
 // IEEE 1364-2005 §6.2.1: Verilog declaration assignments come from --verilog-2005-initializers.
+// a narrow signed index is widened before it addresses an element or bit (§7.4.6, §11.5.1).
 const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_a240;
 
 /// Resolved waits of loops that go through a virtual interface property, keyed
@@ -939,6 +940,7 @@ macro_rules! write_sig {
 // Downstream scheduling, coverage and collection behavior merged with the above; a lower-case
 // letter marks downstream's formats.
 // §11.4.12, §11.5.1: a constant select of a concatenation reads only the operands it names.
+// §7.4.6, §11.5.1: a narrow signed index is widened before it addresses an element or bit.
 const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMBs24";
 
 // Register the actual names written to each table, including dynamically

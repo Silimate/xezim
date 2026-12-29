@@ -14,7 +14,7 @@ use crate::static_array_bounds::for_each_class;
 pub(crate) use bounds::{
     Named, Text, actual, fold_parts, integer, is_query, put_text_order, selects_number, value_of,
 };
-use bounds::{is_order, literal, own_value, settle_bound, value_text};
+use bounds::{bound_number, is_order, literal, own_value, settle_bound, value_text};
 pub(crate) use calls::KnownCalls;
 use std::cell::{Cell, OnceCell};
 use std::sync::Arc;
@@ -279,7 +279,10 @@ fn restore_header(elab: &mut ElaboratedModule, key: &str, source: &Source<'_>) {
                     source,
                     [left, right],
                     *bounds,
-                    &|bound| in_scope(elab, source, &chain, (*in_block, true), bound),
+                    &|bound| {
+                        let bound = in_scope(elab, source, &chain, (*in_block, true), bound)?;
+                        Some(arguments::as_int(bound))
+                    },
                     &|| scopes_of(elab, cd),
                 )
             {

@@ -162,9 +162,15 @@ pub(crate) type ReadOperand<'a> = &'a mut dyn FnMut(&Expression) -> Option<Value
 /// §11.6.1, §11.8: the value of the bound `e`, whose operands have the values that
 /// `read` gives, with their widths and signs. None when one is not known.
 pub(crate) fn value_of(mut e: Expression, read: ReadOperand<'_>) -> Option<i64> {
-    put_operands(&mut e, read)
-        .then(|| const_value(&e))??
-        .to_i64()
+    bound_number(&put_operands(&mut e, read).then(|| const_value(&e))??)
+}
+
+/// §6.9.1, §6.24.1: the number that a range reads for a bound with the value `v`. One of at most
+/// 32 bits is converted to an `int`: the `W - 1` of an unsigned `W` of 0 is -1. A wider one
+/// keeps its value. None when `v` has an x or a z, or doesn't fit in 64 bits.
+pub(super) fn bound_number(v: &Value) -> Option<i64> {
+    let n = v.to_i64()?;
+    Some(if v.width == 32 { (n as i32).into() } else { n })
 }
 
 /// Put what `read` gives for the operands of `e` in their places. False when it

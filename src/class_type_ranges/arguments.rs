@@ -5,7 +5,7 @@
 use super::{
     Around, Place, Source, each_range, each_range_mut, in_place, integer, is_number, place,
 };
-use super::{literal, own_value, reads_name, refolded, vector_arg, vector_arg_mut};
+use super::{bound_number, literal, own_value, reads_name, refolded, vector_arg, vector_arg_mut};
 use xezim_core::SourceDefinition;
 use xezim_core::ast::decl::{DataDeclaration, ModuleItem};
 use xezim_core::ast::expr::{ExprKind, Expression, NumberLiteral};
@@ -100,10 +100,22 @@ fn is_sized(e: &Expression) -> bool {
 /// more stays as written.
 fn known_number(bound: Expression) -> Option<Expression> {
     let v = own_value(&bound)?;
-    Some(match v.to_i64() {
-        Some(n) if v.is_signed || n >= 0 => Expression::new(literal(&integer(n)), bound.span),
+    Some(match bound_number(&v) {
+        Some(n) if v.is_signed || v.width <= 32 || n >= 0 => {
+            Expression::new(literal(&integer(n)), bound.span)
+        }
         _ => bound,
     })
+}
+
+/// The constant `bound` of a default or a base argument with the number that it is, where that
+/// has at most 32 bits. Any other one stays: a run evaluates it.
+pub(super) fn as_int(bound: Expression) -> Expression {
+    let v = own_value(&bound).filter(|v| v.width <= 32);
+    match v.as_ref().and_then(bound_number) {
+        Some(n) => Expression::new(literal(&integer(n)), bound.span),
+        None => bound,
+    }
 }
 
 /// Add the bounds of the class variables among `items` to `out`. `genvars` has those of the

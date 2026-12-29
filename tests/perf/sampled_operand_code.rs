@@ -290,8 +290,9 @@ fn a_past_before_its_history_has_its_operands_sign() {
 /// 32'h4000_0000 at every other tick, where 4 times the first row of
 /// `r[$past(s) - b +: 2]` is 0 again in 32 bits; `u` is 0 at every third, where
 /// `$past(u) - c` is 32'hffff_ffff and names no bit of `o`; and `k` counts from
-/// 0 to 3, one more than the rows of `r`. The first two booleans stay with the
-/// interpreter. The other two compile: their index is two bits wide.
+/// 0 to 3, one more than the rows of `r`. All compile, and the interpreter
+/// evaluates them at these ticks; so does the operand `r[k]` of the last
+/// `$past`.
 const PAST_INDEX: &str = "`timescale 1ps/1ps
 module top;
   logic clk = 0;
@@ -303,7 +304,7 @@ module top;
   logic [1:0] k = 0;
   logic b = 0, c = 1;
   int n = 0;
-  int pc [4], fc [4];
+  int pc [5], fc [5];
   always @(negedge clk) begin
     n <= n + 1;
     if (n >= 5) begin
@@ -316,8 +317,9 @@ module top;
   a1: assert property (@(posedge clk) $isunknown(o[$past(u) - c])) pc[1]++; else fc[1]++;
   a2: assert property (@(posedge clk) $isunknown(r[$past(k)])) pc[2]++; else fc[2]++;
   a3: assert property (@(posedge clk) $isunknown(o[$past(k, 2)])) pc[3]++; else fc[3]++;
+  a4: assert property (@(posedge clk) $isunknown($past(r[k]))) pc[4]++; else fc[4]++;
   initial #198 begin
-    for (int i = 0; i < 4; i++) $display(\"T %0d pass %0d fail %0d\", i, pc[i], fc[i]);
+    for (int i = 0; i < 5; i++) $display(\"T %0d pass %0d fail %0d\", i, pc[i], fc[i]);
     $finish;
   end
 endmodule
@@ -325,16 +327,20 @@ endmodule
 
 /// Before its history `$past` is the variable's initial value, so `a3`, whose
 /// index names a bit of `o` at every tick, is never x.
-const PAST_INDEX_EXPECTED: [&str; 4] = [
+const PAST_INDEX_EXPECTED: [&str; 5] = [
     "T 0 pass 7 fail 13",
     "T 1 pass 4 fail 16",
     "T 2 pass 3 fail 17",
     "T 3 pass 0 fail 20",
+    "T 4 pass 3 fail 17",
 ];
 
-/// The width and the sign of a `$past` count in what its index can reach.
+/// An index that reads `$past` is looked at with the value the boolean
+/// reads, in its width and sign, and the index in an operand of `$past`
+/// with the samples of its tick: where one is out of the range, the
+/// interpreter evaluates the boolean or the operand (§11.5.1).
 #[test]
-fn a_select_whose_past_index_can_wrap_stays_with_the_interpreter() {
+fn a_past_index_out_of_range_goes_to_the_interpreter() {
     let dir = design_dir("past_index", PAST_INDEX);
     for env in MODES {
         for verify in [false, true] {
@@ -347,7 +353,12 @@ fn a_select_whose_past_index_can_wrap_stays_with_the_interpreter() {
             assert_no_divergence(&text, &format!("{env:?}"));
             assert_eq!(
                 refused_of(&text, "sva_leaf"),
-                [("index_range".to_string(), 2, 40)],
+                [("index_value".to_string(), 0, 14)],
+                "{env:?}:\n{text}"
+            );
+            assert_eq!(
+                refused_of(&text, "sampled_operand"),
+                [("index_value".to_string(), 0, 4)],
                 "{env:?}:\n{text}"
             );
         }

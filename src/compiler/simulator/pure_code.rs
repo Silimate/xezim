@@ -32,23 +32,23 @@
 //! operand not known to be signed (the interpreter extends it by its sign,
 //! the compiler with zeros), a fill literal that a cast, `$signed`,
 //! `$unsigned` or a replication gives its own width (the compiler can still
-//! fill the operand beside it), a select of bits or rows of a packed value
-//! declared 2-state (`bit`, `int`) whose index can leave the range or have x
-//! bits (it is 0, and the compiler reads x), a part select, or a select from
-//! a range with negative labels, whose index can wrap below 0 (`i - 1` of an
-//! unsigned `i`: it is x, and the compiler can read bits), a part select of
-//! rows whose bit offset can wrap in 32 bits (the same), or a name that does
-//! not denote the same variable in the flat namespace as in the assertion's
-//! scope leaves the boolean to the interpreter (`[PROF] pure_refused` counts
-//! the booleans and
-//! their evaluations by reason). The copy of a boolean that a property with a
+//! fill the operand beside it), a select with a constant index out of the
+//! range, with an index wider than 32 bits, of a variable whose declared
+//! range is not on file, or one whose declared width or sign the compiler
+//! does not find, or a name that does not denote the same variable in the
+//! flat namespace as in the assertion's scope leaves the boolean to the
+//! interpreter (`[PROF] pure_refused` counts the booleans and their
+//! evaluations by reason). The index of any other select is looked at
+//! before each run (`SelectCheck`): when it has x or z bits or is out of the
+//! range (§11.5.1), the interpreter evaluates the boolean at this tick, which
+//! counts under `index_value`. The copy of a boolean that a property with a
 //! future sampled-value function makes for one tick (`sva_fold_edge`) is
 //! evaluated once, so it is not compiled; its evaluations count under
-//! `folded`. The first `COND_AUDIT_EVALS`
-//! evaluations of a program also run the interpreter. A disagreement leaves
-//! that boolean to the interpreter for good, prints `[PURE-DIVERGE]` and
-//! counts in `audit_off` of `[PROF] pure_exprs`, so a wrong program shows
-//! although the run goes on with the interpreter's value.
+//! `folded`. The first `COND_AUDIT_EVALS` runs of a program also run the
+//! interpreter. A disagreement leaves that boolean to the interpreter for
+//! good, prints `[PURE-DIVERGE]` and counts in `audit_off` of
+//! `[PROF] pure_exprs`, so a wrong program shows although the run goes on
+//! with the interpreter's value.
 //! `XEZIM_PURE_VERIFY=1` checks every evaluation; `XEZIM_PURE_EXPRS=0`
 //! compiles none of them; `XEZIM_PURE_SITES=1` names each refused boolean
 //! and why.
@@ -76,6 +76,41 @@ pub(super) struct PureProg {
     inputs: Box<[SampledInput]>,
     /// The concurrent assertion the inputs' watches belong to.
     input_site: Option<usize>,
+    /// The selects whose index has to be looked at before each run, each
+    /// after those that its own base and index hold.
+    selects: Box<[SelectCheck]>,
+}
+
+/// A select in a compiled boolean whose index is known at run time only.
+/// Out of the range, or with x or z bits in the index, a program can read
+/// another value than the interpreter: x where a 2-state variable gives 0,
+/// one x bit for a whole row, or bits at an offset that wrapped in 32 bits.
+/// So the program runs only when every index is in its range
+/// (`run_in_range`), and else the interpreter evaluates the boolean.
+struct SelectCheck {
+    index: SelectIndex,
+    signed: bool,
+    /// The lowest and the highest index that keep the select in the range.
+    labels: (i64, i64),
+}
+
+/// The index of a `SelectCheck`: a variable by its signal, or the program
+/// of any other expression.
+enum SelectIndex {
+    Signal(usize),
+    Program(PureProg),
+}
+
+/// What a boolean rewritten for the compiler reads.
+struct LeafReads<'a> {
+    /// The cells its names denote, as (first id, count).
+    cells: Vec<(usize, usize)>,
+    /// The sampled-value functions, by the number in their names.
+    inputs: &'a [SampledInput],
+    /// Its selects with an index known at run time only.
+    selects: Vec<SelectCheck>,
+    /// The number of its fill literals (§5.7.1).
+    fills: usize,
 }
 
 impl PureProg {
@@ -87,6 +122,7 @@ impl PureProg {
             reg,
             inputs: Box::default(),
             input_site: None,
+            selects: Box::default(),
         }
     }
 }
@@ -98,10 +134,9 @@ const SAMPLED_INPUT: &str = "__xz_sv_in";
 
 /// A sampled-value function that a compiled boolean reads (§16.9.3). Its
 /// value comes from the history its watch keeps, as the interpreter
-/// computes it (`sampled_fn_via_watch`), and is put in register `reg`
-/// before the program runs.
+/// computes it (`sampled_fn_via_watch`), and is put in a register before
+/// the program runs.
 pub(super) struct SampledInput {
-    reg: RegId,
     /// `$past`, `$rose`, `$fell`, `$stable` or `$changed`.
     name: &'static str,
     widx: usize,
@@ -131,14 +166,6 @@ impl SampledInput {
     }
 }
 
-/// What the names in a boolean rewritten for the compiler denote.
-struct LeafReads<'a> {
-    /// The cells of the design's variables, as (first id, count).
-    cells: Vec<(usize, usize)>,
-    /// The sampled-value functions, by the number in their names.
-    inputs: &'a [SampledInput],
-}
-
 /// The program of one boolean of a concurrent assertion (an
 /// `SvaEdge::Check`), built at its first evaluation. Neither serialized nor
 /// copied: a restored checkpoint or a copied automaton builds it again.
@@ -161,11 +188,13 @@ impl Clone for PureCode {
 
 /// The reasons with a fixed index in `PureStats::reasons`: a boolean copied
 /// for one tick (`PureCode::folded`), a boolean the audit sent back to the
-/// interpreter, and any reason met when the table is full. The first two
+/// interpreter, any reason met when the table is full, and a select whose
+/// index was unknown or out of the range (`SelectCheck`). All but `OTHER`
 /// count evaluations but no refused boolean.
 const FOLDED: u8 = 0;
 const AUDIT_OFF: u8 = 1;
 const OTHER: u8 = 2;
+const INDEX_VALUE: u8 = 3;
 
 impl PureCode {
     /// The code of a boolean that `sva_fold_edge` copied for one tick of a
@@ -212,8 +241,8 @@ pub(super) struct PureStats {
     /// evaluations through the interpreter, and booleans a check sent back
     /// to the interpreter (`audit_off`).
     counts: [u64; 5],
-    /// The reasons a boolean stays with the interpreter, `FOLDED`,
-    /// `AUDIT_OFF` and `OTHER` first and the others in the order first met:
+    /// The reasons a boolean stays with the interpreter, those with a fixed
+    /// index (`FOLDED`) first and the others in the order first met:
     /// the name, the booleans refused for it and their evaluations through
     /// the interpreter. The evaluations add up to `counts[3]`.
     reasons: Vec<(&'static str, u64, u64)>,
@@ -223,7 +252,9 @@ impl Default for PureStats {
     fn default() -> Self {
         Self {
             counts: [0; 5],
-            reasons: vec![("folded", 0, 0), ("audit_off", 0, 0), ("other", 0, 0)],
+            reasons: ["folded", "audit_off", "other", "index_value"]
+                .map(|why| (why, 0, 0))
+                .to_vec(),
         }
     }
 }
@@ -329,21 +360,17 @@ impl Simulator {
         compiler
     }
 
-    /// Run `prog` in a register window of its own and return its value.
+    /// Run `prog` in a register window of its own, with `inputs` in the
+    /// first registers, and return its value.
     /// The program writes nothing: it reads the signal table and its own
     /// registers. The table holds the Preponed samples the tick installed,
     /// but the inline mirror of the native code (`signal_inline_bits`, kept
     /// with `XEZIM_JIT` or `XEZIM_INLINE_BITS=1`) still holds the live
     /// values, so the VM's mirror reads are off while the program runs.
-    pub(super) fn run_pure_prog(&mut self, prog: &PureProg) -> Value {
-        let inputs: Vec<Value> = prog
-            .inputs
-            .iter()
-            .map(|i| self.sampled_input_value(i, prog.input_site))
-            .collect();
+    fn run_pure_prog(&mut self, prog: &PureProg, inputs: &[Value]) -> Value {
         let frame = self.vm_regs.push_frame(prog.num_regs as usize);
-        for (i, v) in prog.inputs.iter().zip(inputs) {
-            self.vm_regs[i.reg as usize] = v;
+        for (k, v) in inputs.iter().enumerate() {
+            self.vm_regs[k] = v.clone();
         }
         let mirror = std::mem::take(&mut self.soa_read_ok);
         self.exec_insns(&prog.insns);
@@ -426,7 +453,6 @@ impl Simulator {
             }
             input.span = e.span;
             out.push(SampledInput {
-                reg: 0,
                 name,
                 widx,
                 operand,
@@ -491,12 +517,35 @@ impl Simulator {
         let mut flat = e.clone();
         let mut inputs = Vec::new();
         self.sva_sampled_inputs(&mut flat, &mut inputs)?;
-        let mut prog = self.compile_sva_leaf(&flat, &mut inputs)?;
+        let mut prog = self.compile_sva_leaf(&flat, &inputs)?;
         if !inputs.is_empty() {
             prog.inputs = inputs.into_boxed_slice();
             prog.input_site = self.active_sva_site;
         }
         Ok(prog)
+    }
+
+    /// The value of `prog` now; None when a select's index has x or z bits
+    /// or is out of the range (`SelectCheck`): then the interpreter has to
+    /// evaluate the expression. The first such select ends the look, so an
+    /// index's own program meets no select out of its range.
+    fn run_in_range(&mut self, prog: &PureProg) -> Option<Value> {
+        let inputs: Vec<Value> = prog
+            .inputs
+            .iter()
+            .map(|i| self.sampled_input_value(i, prog.input_site))
+            .collect();
+        let in_range = prog.selects.iter().all(|s| {
+            let mut index = match &s.index {
+                SelectIndex::Signal(id) => self.signal_table[*id].clone(),
+                SelectIndex::Program(p) => self.run_pure_prog(p, &inputs),
+            };
+            index.is_signed = s.signed;
+            index
+                .to_index()
+                .is_some_and(|i| (s.labels.0..=s.labels.1).contains(&i))
+        });
+        in_range.then(|| self.run_pure_prog(prog, &inputs))
     }
 
     /// Whether the boolean `e` of a sequence's `Check` edge (§16.7) holds
@@ -528,12 +577,13 @@ impl Simulator {
                 code.prog.get_or_init(|| b)
             }
         };
-        let prog = match built {
+        let v = match built {
             Ok(_) if code.off.load(Relaxed) => Err(AUDIT_OFF),
-            b => b.as_ref().map_err(|&why| why),
+            Ok(p) => self.run_in_range(p).ok_or(INDEX_VALUE),
+            Err(why) => Err(*why),
         };
-        let prog = match prog {
-            Ok(p) => p,
+        let v = match v {
+            Ok(v) => v,
             Err(why) => {
                 self.pure_stats.counts[3] += 1;
                 if let Some(r) = self.pure_stats.reasons.get_mut(why as usize) {
@@ -543,7 +593,7 @@ impl Simulator {
             }
         };
         self.pure_stats.counts[2] += 1;
-        let mut held = self.run_pure_prog(prog).is_true();
+        let mut held = v.is_true();
         let audits = code.audits.load(Relaxed);
         if audits > 0 || pure_verify() {
             code.audits.store(audits.saturating_sub(1), Relaxed);
@@ -676,12 +726,13 @@ impl Simulator {
                 code.prog.get_or_init(|| b)
             }
         };
-        let prog = match built {
+        let v = match built {
             Ok(_) if code.off.load(Relaxed) => Err(AUDIT_OFF),
-            b => b.as_ref().map_err(|&why| why),
+            Ok(p) => self.run_in_range(p).ok_or(INDEX_VALUE),
+            Err(why) => Err(*why),
         };
-        let prog = match prog {
-            Ok(p) => p,
+        let mut v = match v {
+            Ok(v) => v,
             Err(why) => {
                 self.pure_stats_op.counts[3] += 1;
                 if let Some(r) = self.pure_stats_op.reasons.get_mut(why as usize) {
@@ -692,7 +743,6 @@ impl Simulator {
             }
         };
         self.pure_stats_op.counts[2] += 1;
-        let mut v = self.run_pure_prog(prog);
         let audits = code.audits.load(Relaxed);
         if audits > 0 || pure_verify() {
             code.audits.store(audits.saturating_sub(1), Relaxed);
@@ -724,31 +774,31 @@ impl Simulator {
     fn compile_sva_leaf(
         &mut self,
         e: &Expression,
-        inputs: &mut [SampledInput],
+        inputs: &[SampledInput],
     ) -> Result<PureProg, &'static str> {
         let mut flat = e.clone();
         let mut reads = LeafReads {
             cells: Vec::new(),
             inputs,
+            selects: Vec::new(),
+            fills: 0,
         };
         self.sva_leaf_flat(&mut flat, &mut reads)?;
-        let cells = reads.cells;
-        self.compile_sva_flat(&flat, &cells, inputs)
+        let mut prog = self.compile_sva_flat(&flat, &reads.cells, inputs)?;
+        prog.selects = reads.selects.into_boxed_slice();
+        Ok(prog)
     }
 
-    /// Bind the `inputs` to registers of `compiler`, each with its own width
-    /// and sign: the registers, in their order. A compiler that is only asked
-    /// about an expression needs them too, or it takes an input for one bit.
-    fn bind_sampled_inputs(
-        compiler: &mut BytecodeCompiler<'_>,
-        inputs: &[SampledInput],
-    ) -> Vec<RegId> {
-        let mut regs = Vec::with_capacity(inputs.len());
+    /// Bind the `inputs`, each with its own width and sign, to the first
+    /// registers of `compiler`: input `k` is register `k` of every program.
+    /// A compiler that is only asked about an expression needs them too, or
+    /// it takes an input for one bit.
+    fn bind_sampled_inputs(compiler: &mut BytecodeCompiler<'_>, inputs: &[SampledInput]) {
         for (k, i) in inputs.iter().enumerate() {
             let (width, signed) = i.width_and_sign();
-            regs.push(compiler.bind_input(&format!("{SAMPLED_INPUT}{k}"), width, signed));
+            let reg = compiler.bind_input(&format!("{SAMPLED_INPUT}{k}"), width, signed);
+            debug_assert_eq!(reg as usize, k);
         }
-        regs
     }
 
     /// Compile `flat`, which `sva_leaf_flat` rewrote and whose names denote
@@ -758,13 +808,10 @@ impl Simulator {
         &self,
         flat: &Expression,
         reads: &[(usize, usize)],
-        inputs: &mut [SampledInput],
+        inputs: &[SampledInput],
     ) -> Result<PureProg, &'static str> {
         let mut compiler = self.pure_compiler();
-        let regs = Self::bind_sampled_inputs(&mut compiler, inputs);
-        for (i, reg) in inputs.iter_mut().zip(regs) {
-            i.reg = reg;
-        }
+        Self::bind_sampled_inputs(&mut compiler, inputs);
         let Some(reg) = compiler.compile_root_expr(flat) else {
             return Err(compiler.bail_reason.unwrap_or("not_compiled"));
         };
@@ -780,8 +827,9 @@ impl Simulator {
     /// becomes its signal's name, a name the assertion's scope resolves
     /// elsewhere becomes the name it resolves to, and `$isunknown(a)`
     /// becomes `(^a) === 1'bx` (§20.9: a reduction XOR is x exactly when an
-    /// operand bit is x or z, §11.4.9). `reads`: what the names denote, its
-    /// cells added here. Err: why the boolean stays with the interpreter.
+    /// operand bit is x or z, §11.4.9). `reads` takes the cells the names
+    /// denote and the selects to check. Err: why the boolean stays with the
+    /// interpreter.
     fn sva_leaf_flat(
         &mut self,
         e: &mut Expression,
@@ -790,8 +838,10 @@ impl Simulator {
         let span = e.span;
         let new = match &mut e.kind {
             ExprKind::Number(n) => {
-                if matches!(**n, NumberLiteral::Real(_) | NumberLiteral::Time(_)) {
-                    return Err("real");
+                match **n {
+                    NumberLiteral::Real(_) | NumberLiteral::Time(_) => return Err("real"),
+                    NumberLiteral::UnbasedUnsized(_) => reads.fills += 1,
+                    _ => {}
                 }
                 None
             }
@@ -945,20 +995,14 @@ impl Simulator {
                 None
             }
             ExprKind::Index { expr, index } => {
-                let first = reads.cells.len();
                 self.sva_leaf_flat(expr, reads)?;
-                let names = first..reads.cells.len();
-                self.sva_leaf_flat(index, reads)?;
-                self.sva_leaf_select(expr, index, None, names, reads)?;
+                self.sva_leaf_index(index, reads)?;
                 None
             }
             ExprKind::RangeSelect(r) => {
-                let first = reads.cells.len();
                 self.sva_leaf_flat(&mut r.expr, reads)?;
-                let names = first..reads.cells.len();
-                self.sva_leaf_flat(&mut r.left, reads)?;
-                self.sva_leaf_flat(&mut r.right, reads)?;
-                self.sva_leaf_select(&r.expr, &r.left, Some(&**r), names, reads)?;
+                self.sva_leaf_index(&mut r.left, reads)?;
+                self.sva_leaf_index(&mut r.right, reads)?;
                 None
             }
             ExprKind::MemberAccess(m) => {
@@ -971,7 +1015,26 @@ impl Simulator {
             x.span = span;
             *e = x;
         }
-        Ok(())
+        self.sva_leaf_select(e, reads)
+    }
+
+    /// `sva_leaf_flat` for the index or a bound of a select, which is
+    /// self-determined (§11.6.1): a fill literal there can have one bit in
+    /// the interpreter and more in a program (`a['1]`, `a[~'0]`,
+    /// `a['1 + 1'b1]`), so one anywhere in `e` leaves the select to the
+    /// interpreter.
+    fn sva_leaf_index(
+        &mut self,
+        e: &mut Expression,
+        reads: &mut LeafReads<'_>,
+    ) -> Result<(), &'static str> {
+        let fills = reads.fills;
+        self.sva_leaf_flat(e, reads)?;
+        if reads.fills == fills {
+            Ok(())
+        } else {
+            Err("fill_literal")
+        }
     }
 
     /// Whether the interpreter and a compiled program read `left === right`
@@ -1056,101 +1119,51 @@ impl Simulator {
         }
     }
 
-    /// Check the select `base[index]`, or the part select `part` of `base`
-    /// that starts at `index`, both flattened; the cells of `base` are
-    /// `reads.cells[names]`, its variable's first. Err: out of the range
-    /// (§11.5.1) the interpreter and a program can read it differently. The
-    /// checked evaluations need not meet such an index.
+    /// Check `e`, flattened, when it is a select (§11.5.1). A constant index
+    /// has to be in the declared range; any other is looked at before each run
+    /// (`SelectCheck`) and has 32 bits at most: with a wider one, a program
+    /// reads another label of a range that goes below 0. Err: why the select
+    /// stays with the interpreter.
     fn sva_leaf_select(
-        &mut self,
-        base: &Expression,
-        index: &Expression,
-        part: Option<&RangeSelectData>,
-        names: std::ops::Range<usize>,
-        reads: &LeafReads<'_>,
+        &self,
+        e: &Expression,
+        reads: &mut LeafReads<'_>,
     ) -> Result<(), &'static str> {
-        let cells = &reads.cells;
-        let constant = names.end == cells.len();
-        let two_state = cells[names]
-            .first()
-            .is_some_and(|&(id, _)| self.signal_two_state.get(id) == Some(&true));
-        if two_state && self.two_state_select_apart(base, index, part, constant, cells) {
-            return Err("two_state_select");
-        }
-        // The right bound of `[l:r]`; the width in `[i +: w]` is never apart.
-        let right = part.map(|r| &*r.right);
+        let index = match &e.kind {
+            ExprKind::Index { index, .. } => index,
+            ExprKind::RangeSelect(r) => &r.left,
+            _ => return Ok(()),
+        };
         let mut compiler = self.pure_compiler();
         Self::bind_sampled_inputs(&mut compiler, reads.inputs);
-        for bound in std::iter::once(index).chain(right) {
-            if compiler.select_apart_out_of_range(base, bound, part.is_some()) {
-                return Err("index_range");
-            }
+        let labels = compiler.select_labels(e)?;
+        if let Some(i) = compiler.fold_select_i64(index) {
+            let inside = (labels.0..=labels.1).contains(&i);
+            return inside.then_some(()).ok_or("index_range");
         }
-        Ok(())
-    }
-
-    /// Whether the select of `sva_leaf_select`, of a variable of a type
-    /// declared 2-state or a part of one, can have an index out of the range
-    /// or with x or z bits: it selects 0 then, and a program reads x. An
-    /// index that reads no variable (`constant`) selects the same bits at
-    /// every evaluation, except one with a sampled-value function, whose
-    /// value is not bound here: it does not compile, so it counts as apart.
-    /// An unsigned 2-state variable of at most 16 bits stays in the range
-    /// when its lowest and highest values do. An element of an unpacked array
-    /// is 0 in both.
-    fn two_state_select_apart(
-        &mut self,
-        base: &Expression,
-        index: &Expression,
-        part: Option<&RangeSelectData>,
-        constant: bool,
-        reads: &[(usize, usize)],
-    ) -> bool {
-        if let ExprKind::Ident(h) = &base.kind {
-            let name = Self::resolve_hier_name_static(h, &self.module);
-            if !self.signal_name_to_id.contains_key(name.as_str())
-                && self.array_first_id.contains_key(name.as_str())
-            {
-                return false;
-            }
+        if !(1..=32).contains(&compiler.lrm_self_width(index)) {
+            return Err("index_width");
         }
-        let span = index.span;
-        let ends = if constant {
-            vec![index.clone()]
-        } else {
-            let ExprKind::Ident(h) = &index.kind else {
-                return true;
-            };
-            let name = Self::resolve_hier_name_static(h, &self.module);
-            let Some(&id) = self.signal_name_to_id.get(name.as_str()) else {
-                return true;
-            };
-            let w = self.infer_width(index);
-            if !self.signal_two_state[id] || self.signal_signed[id] || !(1..=16).contains(&w) {
-                return true;
+        let signed = compiler.expr_signedness(index).ok_or("index_sign")?;
+        let signal = match &index.kind {
+            ExprKind::Ident(h) => {
+                let name = Self::resolve_hier_name_static(h, &self.module);
+                self.signal_name_to_id.get(name.as_str()).copied()
             }
-            vec![
-                super::event_bits::int_literal(0, span),
-                super::event_bits::int_literal((1 << w) - 1, span),
-            ]
+            _ => None,
         };
-        // The value has no x bits, so an x is an index out of the range.
-        ends.into_iter().any(|end| {
-            let select = match part {
-                Some(r) => ExprKind::RangeSelect(Box::new(RangeSelectData {
-                    left: Box::new(end),
-                    ..r.clone()
-                })),
-                None => ExprKind::Index {
-                    expr: Box::new(base.clone()),
-                    index: Box::new(end),
-                },
-            };
-            match self.compile_sva_flat(&Expression::new(select, span), reads, &mut []) {
-                Ok(prog) => self.run_pure_prog(&prog).has_xz(),
-                Err(_) => true,
+        let index = match signal {
+            Some(id) => SelectIndex::Signal(id),
+            None => {
+                SelectIndex::Program(self.compile_sva_flat(index, &reads.cells, reads.inputs)?)
             }
-        })
+        };
+        reads.selects.push(SelectCheck {
+            index,
+            signed,
+            labels,
+        });
+        Ok(())
     }
 
     /// The name a one-argument `SVA_SIG_MARKER` reads. Err: the marker

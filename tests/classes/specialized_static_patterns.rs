@@ -2085,3 +2085,110 @@ endmodule
         ],
     );
 }
+
+/// §6.24.3, §11.4.11, §11.6.1: a conditional between values, as the operand of a
+/// cast, is one value: its arms are extended to the width of the wider one, with
+/// their sign if both are signed. One between arrays selects an array.
+#[test]
+fn conditionals_inside_a_cast() {
+    check(
+        r#"typedef bit [7:0] row_t [2]; typedef logic [7:0] log_t [2];
+class C;
+  static log_t cq [$]; static log_t cm [int]; logic signed [7:0] b;
+  static function log_t mk(int v); mk[0] = v; mk[1] = v + 1; endfunction
+  function void f(bit c, logic [7:0] h); cq[0] = log_t'(c ? h : 16'h0); cm[1] = log_t'(c ? 16'sh0 : b); C::cm[2] = log_t'(c ? b : 16'sh0); endfunction
+endclass
+module top;
+  row_t q [$], m [int], d [], x; log_t l [int], y, lq [$]; bit c; logic u = 1'bx; logic [7:0] h, s [$]; int calls; C o;
+  function automatic logic cond(logic v); calls++; return v; endfunction
+  function automatic void g(bit c, logic [7:0] h); row_t r [$]; r.push_back(row_t'(c ? h : 16'h0)); m[5] = row_t'(c ? 16'h0 : h); $display("T|function %h%h %h%h", r[0][0], r[0][1], m[5][0], m[5][1]); endfunction
+  initial begin
+    x = '{8'h55, 8'h66}; y = '{8'h77, 8'h88}; q.push_back(x); d = new[1]; C::cq.push_back(y); lq.push_back(y); lq.push_back('{8'h21, 8'h22}); lq.push_back('{8'h31, 8'h32}); o = new; o.b = 8'h83; c = 1; h = 8'hf1; s.push_back(8'he2);
+    q[0] = row_t'(c ? h : 16'h0); d[0] = row_t'(!c ? 16'h0 : h); $display("T|unsigned %h%h %h%h", q[0][0], q[0][1], d[0][0], d[0][1]);
+    m[0] = row_t'(c ? 8'sh81 : 16'sh0); m[1] = row_t'(c ? 8'sh81 : 16'h0); m[2] = row_t'(!c ? 16'sh0 : o.b); $display("T|signed %h%h %h%h %h%h", m[0][0], m[0][1], m[1][0], m[1][1], m[2][0], m[2][1]);
+    m[3] = row_t'(c ? (!c ? 16'h0 : h) : 8'h0); m[4] = row_t'(c ? s[0] + h : 16'h0); $display("T|nested %h%h %h%h", m[3][0], m[3][1], m[4][0], m[4][1]);
+    l[0] = c ? log_t'(c ? h : 16'h0) : y; l[1] = !c ? y : log_t'(!c ? 16'h0 : h); l[2] = log_t'(log_t'(c ? h : 16'h0)); $display("T|in an arm %h%h %h%h %h%h", l[0][0], l[0][1], l[1][0], l[1][1], l[2][0], l[2][1]);
+    l[3] = log_t'(cond(u) ? h : 16'h00f0); q.push_back(row_t'(cond(1) ? h : 16'h0)); q.push_front(row_t'(cond(0) ? 16'h0 : 8'sh82)); $display("T|once %h%b %h%h %h%h %0d", l[3][0], l[3][1], q[2][0], q[2][1], q[0][0], q[0][1], calls);
+    l = '{4: log_t'(c ? h : 16'h0), 5: y}; $display("T|item %0d %h%h", l.num(), l[4][0], l[4][1]);
+    o.f(1, 8'h91); $display("T|method %h%h %h%h %h%h", C::cq[0][0], C::cq[0][1], C::cm[1][0], C::cm[1][1], C::cm[2][0], C::cm[2][1]);
+    o.f(0, 8'h91); $display("T|method %h%h %h%h %h%h", C::cq[0][0], C::cq[0][1], C::cm[1][0], C::cm[1][1], C::cm[2][0], C::cm[2][1]);
+    g(1, 8'h92); g(0, 8'h92);
+    l[0] = log_t'(c ? lq[1] : lq[2]); l[1] = log_t'(!c ? l[5] : lq[2]); l[2] = log_t'(c ? C::mk(8'h41) : C::mk(8'h51)); $display("T|rows %h%h %h%h %h%h", l[0][0], l[0][1], l[1][0], l[1][1], l[2][0], l[2][1]);
+    l[3] = log_t'(c ? lq.pop_back() : lq.pop_front()); lq.push_back(log_t'(u ? lq[1] : l[3])); $display("T|rows %h%h %0d %h%h", l[3][0], l[3][1], lq.size(), lq[2][0], lq[2][1]);
+    $finish;
+  end
+endmodule
+"#,
+        &[
+            "unsigned 00f1 00f1",
+            "signed ff81 0081 ff83",
+            "nested 00f1 01d3",
+            "in an arm 00f1 00f1 00f1",
+            "once 001111000x 00f1 0082 3",
+            "item 2 00f1",
+            "method 0091 0000 ff83",
+            "method 0000 ff83 0000",
+            "function 0092 0000",
+            "function 0000 0092",
+            "rows 2122 3132 4142",
+            "rows 3132 3 xxxx",
+        ],
+    );
+}
+
+/// §6.3.1, §6.24.3: a cast gives each element of a row the row's element type,
+/// whatever names it and in every collection: an x or z bit is 0 in a 2-state
+/// element, and the element has the sign of its type.
+#[test]
+fn elements_of_a_cast_row_have_its_element_type() {
+    check(
+        r#"typedef bit [7:0] b8_t; typedef enum b8_t {A = 0, B = 1} en_t; typedef struct packed {bit [3:0] a; b8_t [0:0] b; bit [3:0] c;} ps_t;
+typedef b8_t bit_t [2]; typedef byte byte_t [2]; typedef logic [7:0] log_t [2]; typedef en_t enu_t [2]; typedef ps_t str_t [1];
+class C;
+  static bit_t m [int]; static byte_t q [$]; static log_t l [int];
+  static function void f(logic [15:0] w); m[2] = bit_t'(w); q.push_back(byte_t'(w)); endfunction
+endclass
+class P #(type T = logic [7:0]); typedef T row_t [2]; static T m [int][2]; endclass
+typedef logic [7:0] src_t [2]; typedef P #(byte) p_t; typedef P #(en_t) pe_t; typedef P #() pl_t;
+module top;
+  bit_t m [int], q [$], z; byte_t b [int], bs [$]; log_t l [int]; enu_t e [int]; str_t s [int]; src_t sv, sw; logic [15:0] w; logic u = 1'bx;
+  function automatic src_t mk(); return sv; endfunction
+  function automatic void f(); bit_t lq [$], la [int]; byte_t bq [$]; log_t ll [$]; la[0] = bit_t'(w); lq.push_back(bit_t'(w)); bq.push_back(z); bq[0] = byte_t'(w); ll.push_back(log_t'(w)); $display("T|own %b %b %b %b", lq[0][1], bq[0][1], ll[0][1], la[0][1]); lq.push_back(bit_t'(sv)); lq[0] = bit_t'(sw); $display("T|own copies %b %b", lq[1][1], lq[0][1]); endfunction
+  initial begin
+    w = 16'b0001x01z_001xz010; z = '{1, 2}; q.push_back(z);
+    m[0] = bit_t'(w); b[0] = byte_t'(w); l[0] = log_t'(w); q[0] = bit_t'(w); $display("T|assoc %b %b %b %b", m[0][1], b[0][1], l[0][1], q[0][1]);
+    C::m[1] = bit_t'(w); C::l[1] = log_t'(w); C::f(w); $display("T|static %b %b %b %b", C::m[1][0], C::l[1][0], C::m[2][0], C::q[0][0]);
+    p_t::m[1] = p_t::row_t'(w); pe_t::m[1] = enu_t'(w); pl_t::m[1] = log_t'(w); $display("T|parameter %b %b %b", p_t::m[1][0], pe_t::m[1][0], pl_t::m[1][0]);
+    e[0] = enu_t'(w); s[0] = str_t'(w); $display("T|types %b %b", e[0][1], s[0][0]);
+    l[1] = log_t'(bit_t'(w)); m[1] = bit_t'(log_t'(w)); $display("T|nested casts %b %b", l[1][1], m[1][1]);
+    f(); m = '{3: bit_t'(w)}; b = '{3: byte_t'(w)}; l = '{3: log_t'(w)}; $display("T|item %b %b %b", m[3][1], b[3][1], l[3][1]);
+    m[4] = bit_t'(u ? 16'h1234 : 16'h1235); m[5] = u ? bit_t'(w) : bit_t'(16'h1220); $display("T|x condition %h%h %h%h", m[4][0], m[4][1], m[5][0], m[5][1]);
+    sv = '{8'hx1, 8'h2z}; sw = '{8'hz1, 8'h30}; m[6] = bit_t'(sv); C::m[6] = bit_t'(sv); C::q[0] = byte_t'(sv); C::q.push_back(byte_t'(sw)); l[6] = log_t'(sv); $display("T|copies %h%h %h%h %h%h %h%h %h%h", m[6][0], m[6][1], C::m[6][0], C::m[6][1], C::q[0][0], C::q[0][1], C::q[$][0], C::q[$][1], l[6][0], l[6][1]);
+    m = '{7: bit_t'(sv), 8: bit_t'(mk())}; $display("T|copied items %h%h %h%h", m[7][0], m[7][1], m[8][0], m[8][1]);
+    m[9] = u ? bit_t'(sv) : bit_t'(sw); $display("T|merged copies %h%h", m[9][0], m[9][1]); f();
+    w = 16'hf0f1; sv = '{8'hf2, 8'hf3}; C::q = '{byte_t'(w), byte_t'(sv)}; C::q.push_back(byte_t'(sv)); m[1] = bit_t'(C::q[0]); $display("T|signs %0d %0d %0d %0d", C::q[0][0], C::q[1][1], C::q[2][0], m[1][0]);
+    b[1] = byte_t'(sv); p_t::m[2] = p_t::row_t'(w); bs.push_back(byte_t'(w)); bs.push_back(byte_t'(sv)); $display("T|signs %0d %0d %0d %0d", b[1][1], p_t::m[2][0], bs[0][1], bs[1][1]);
+    $finish;
+  end
+endmodule
+"#,
+        &[
+            "assoc 00100010 00100010 001xz010 00100010",
+            "static 00010010 0001x01z 00010010 00010010",
+            "parameter 00010010 00010010 0001x01z",
+            "types 00100010 0001001000100010",
+            "nested casts 00100010 00100010",
+            "own 00100010 00100010 001xz010 00100010",
+            "own copies 00000000 00000000",
+            "item 00100010 00100010 001xz010",
+            "x condition 1234 1200",
+            "copies 0120 0120 0120 0130 x12z",
+            "copied items 0120 0120",
+            "merged copies 0100",
+            "own 00100010 00100010 001xz010 00100010",
+            "own copies 00100000 00110000",
+            "signs -16 -13 -14 240",
+            "signs -13 -16 -15 -13",
+        ],
+    );
+}

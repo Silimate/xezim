@@ -54,7 +54,16 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   can come from a cast, a conditional, a call or a member of an object, also as
   an item of a pattern (`m = '{4: f(r), 5: row_t'(r)}`, §6.24.1, §7.6,
   §11.4.11). Such an element stayed zero or was left out of an associative
-  array. (Silimate/xezim#665)
+  array. The arms of the conditional can be casts of a value of as many bits
+  (`m[0] = c ? row_t'(16'h1234) : r`, §6.24.3), and if the condition is x, each
+  element that both arms agree on is kept. (Silimate/xezim#665)
+* In a subroutine, a row of a class's static queue, dynamic or associative
+  array copied to or compared with an array declared in the opposite direction
+  is paired from the left (`int x [2:0]; x = C::q[0]` for `static int
+  q[$][0:2]`, §7.6, §11.4.5). The copy lost an element, and `==` was false.
+  Rows of such a collection that are declared descending (`static int
+  q[$][2:0]`) are still paired by index, because the simulator does not keep
+  their direction. (Silimate/xezim#665)
 * A row of strings that a function returns keeps the length of each string
   (§6.16) when it is stored in a module's queue or dynamic array. A whole copy
   of a class's queue or dynamic array keeps rows of more than one dimension

@@ -848,7 +848,7 @@ impl Simulator {
         else {
             return None;
         };
-        if Self::is_scope_member_row(left) || Self::is_scope_member_row(right) {
+        if self.pairs_by_index(&[left, right], [&lb, &rb]) {
             ls = Self::pair_by_index(ls, &rs);
         }
         if !(l_nd || r_nd) {

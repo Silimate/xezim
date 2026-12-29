@@ -1981,6 +1981,7 @@ impl Simulator {
             if let Some(dt) = self.spec_store_elem_type(&spec_key, &prop, width) {
                 class_metadata!(self.module.var_decl_types, insert(spec_key.clone(), dt));
             }
+            self.note_static_row_direction(&spec_key, declared_dims.as_deref());
             if let Some(shape) = shape {
                 if is_assoc {
                     class_metadata!(self.module.coll_shapes, insert(spec_key.clone(), shape));
@@ -4362,6 +4363,25 @@ impl Simulator {
         };
         self.collection_is_static_in(&class, name)
             .then_some((class, key))
+    }
+
+    /// The store of the static collection of structs `name` in an object's
+    /// method, if a class or a specialization qualifies it (§8.9, §8.25);
+    /// `None` for one kept under its bare name and everywhere else.
+    pub(super) fn object_method_struct_coll_key(&self, name: &str) -> Option<String> {
+        if !matches!(self.class_context_stack.last(), Some(Some(_)))
+            || self.this_stack.last().copied().flatten().unwrap_or(0) == 0
+            || !self.design_has_unpacked_structs()
+            || !self.class_member_names().static_or_param.contains(name)
+        {
+            return None;
+        }
+        // §23.9: a struct the method declares hides the collection.
+        let (_, key) = self.bare_static_coll(name)?;
+        (key.contains("::")
+            && self.queue_elem_struct_cow(&key).is_some()
+            && !self.frame_struct_hides(name))
+        .then_some(key)
     }
 
     /// The declared type of the elements in the rows of the static collection

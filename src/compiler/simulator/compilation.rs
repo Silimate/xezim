@@ -66,6 +66,19 @@ impl Simulator {
         }
     }
 
+    /// §7.4.5, §8.9: note that the rows of the static collection `store` have a
+    /// descending dimension (`static int q[$][2:0]`), going by the bounds of a
+    /// row in `array_prop_decl_dims`. They count as ascending all the same (see
+    /// `coll_fixed_row_dims`), so only `pairs_by_index` asks for this.
+    pub(super) fn note_static_row_direction(&mut self, store: &str, row: Option<&[(i64, i64)]>) {
+        if row.is_some_and(|row| row.iter().any(|&(left, right)| left > right)) {
+            class_metadata!(
+                self.module.descending_arrays,
+                insert(Self::name_with_suffix(store, "[]"))
+            );
+        }
+    }
+
     fn prearm_initial_structural_event_waits(&mut self, structural_outputs: &[bool]) {
         let eligible = |stmt: &Statement| {
             Self::plain_structural_event_head(stmt).is_some() && !Self::stmt_has_static_decl(stmt)
@@ -902,6 +915,9 @@ impl Simulator {
                 if let Some(capacity) = capacity {
                     class_metadata!(self.module.queue_max_sizes, insert(name.clone(), capacity));
                 }
+            }
+            if !outer_variable || name.contains("::") {
+                self.note_static_row_direction(&name, declared_dims.as_deref());
             }
             // Not to a module's queue of the same name.
             if let Some(dt) = elem_type

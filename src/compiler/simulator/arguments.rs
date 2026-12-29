@@ -4100,15 +4100,49 @@ impl Simulator {
     }
 
     /// Whether `e` is one element `E::m[i]` of such a static.
-    pub(super) fn is_scope_member_row(e: &Expression) -> bool {
+    fn is_scope_member_row(e: &Expression) -> bool {
         matches!(&e.kind, ExprKind::Index { expr, .. } if Self::is_scope_member(expr))
+    }
+
+    /// Whether `row`, the store of an element, is a row of a class's static
+    /// collection that is declared descending (`static int m[int][2:0]`) but
+    /// counts as ascending (see `coll_fixed_row_dims`).
+    fn counts_as_ascending(&self, row: &str) -> bool {
+        let Some((store, _)) = row.rsplit_once('[') else {
+            return false;
+        };
+        if self.module.descending_arrays.is_empty()
+            || (self.has_array_2d_or_nd(store) && !self.has_dynamic_array(store))
+        {
+            return false;
+        }
+        // `note_static_row_direction` marks the bare store of a name that only
+        // one class has. A class of a package names the store itself.
+        (self.module.descending_arrays).contains(&Self::name_with_suffix(store, "[]"))
+            || self
+                .static_array_store_class(store)
+                .is_some_and(|(cd, member)| {
+                    cd.static_collections
+                        .iter()
+                        .any(|(name, ..)| name == member)
+                        && (cd.array_prop_decl_dims.get(member))
+                            .is_some_and(|row| row.iter().any(|&(left, right)| left > right))
+                })
+    }
+
+    /// Whether a copy or a comparison of two arrays pairs the elements of the same
+    /// index (`pair_by_index`) and not those of the same position (§7.6). That
+    /// is so in a subroutine, where a static is written `E::m[i]`, if one of the
+    /// two `counts_as_ascending`: by position its elements would be reversed.
+    /// `operands` are the arrays as written, where known, and `stores` names both.
+    pub(super) fn pairs_by_index(&self, operands: &[&Expression], stores: [&str; 2]) -> bool {
+        operands.iter().any(|e| Self::is_scope_member_row(e))
+            && stores.iter().any(|store| self.counts_as_ascending(store))
     }
 
     /// The elements `suffixes` of a row in the order of `others`, the elements
     /// of the row it is copied to or from, by suffix or by whole name: those of
-    /// the same index are paired. Unchanged if the indices differ. For a row of
-    /// a static, which counts as ascending (see `coll_fixed_row_dims`) also if
-    /// it is declared `[2:0]`: pairs by position (§7.6) would reverse it.
+    /// the same index are paired. Unchanged if the indices differ.
     pub(super) fn pair_by_index(suffixes: Vec<String>, others: &[String]) -> Vec<String> {
         let paired: Vec<String> = others
             .iter()
@@ -4166,7 +4200,7 @@ impl Simulator {
         let Some((rbase, rsfx, r_nd)) = self.nd_array_operand(rvalue) else {
             return false;
         };
-        if Self::is_scope_member_row(lvalue) || Self::is_scope_member_row(rvalue) {
+        if self.pairs_by_index(&[lvalue, rvalue], [&lbase, &rbase]) {
             lsfx = Self::pair_by_index(lsfx, &rsfx);
         }
         let class_array = !self.no_class_objects()

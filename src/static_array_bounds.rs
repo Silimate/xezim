@@ -1,13 +1,15 @@
 //! §7.4.2, §8.9: the declared direction of every dimension of a static class
 //! array. The class table keeps the (low, high) bounds of a multi-dimensional
 //! one and the direction of its first dimension only, so the inner directions
-//! are read back from the parsed classes before those are dropped.
+//! are read back from the parsed classes before those are dropped. So are those
+//! of the fixed-size rows of a static queue, dynamic or associative array, whose
+//! shape has no direction at all.
 
 use xezim_core::SourceDefinition;
 use xezim_core::ast::Span;
 use xezim_core::ast::decl::{ClassDeclaration, ClassItem, ClassQualifier, ModuleItem, PackageItem};
 use xezim_core::ast::types::{DataType, UnpackedDimension};
-use xezim_core::elaborate::{ElaboratedClass, ElaboratedModule, const_eval_i64_with_params};
+use xezim_core::elaborate::{Dim, ElaboratedClass, ElaboratedModule, const_eval_i64_with_params};
 use xezim_core::hasher::{HashMap, HashSet};
 
 /// A static class property as written.
@@ -20,15 +22,44 @@ struct StaticProp<'a> {
 
 type StaticProps<'a> = HashMap<(&'a str, &'a str), Vec<StaticProp<'a>>>;
 
+/// The (low, high) bounds of each dimension of a multi-dimensional static
+/// array, or of one row of a static collection of fixed-size rows
+/// (`static int q[$][2:0]`). None for any other property.
+fn static_shape(cd: &ElaboratedClass, prop: &str) -> Option<Vec<(i64, i64)>> {
+    if let Some((shape, _)) = cd.static_nd_arrays.get(prop) {
+        return Some(shape.clone());
+    }
+    if !cd.static_collections.iter().any(|(name, ..)| name == prop) {
+        return None;
+    }
+    let (outer, row) = cd.prop_coll_shapes.get(prop)?.dims.split_first()?;
+    if matches!(outer, Dim::Fixed(_)) || row.is_empty() {
+        return None;
+    }
+    row.iter()
+        .map(|dim| match dim {
+            Dim::Fixed(bounds) => *bounds,
+            _ => None,
+        })
+        .collect()
+}
+
 /// Record the declared (left, right) bounds of each multi-dimensional static
 /// class array with a descending dimension (`static int n [2][1:0];`) in
 /// `array_prop_decl_dims`, the table the bounds of an instance array are in.
+/// For a static collection these are the bounds of its rows, one dimension
+/// less than the collection has.
 pub fn record_static_array_bounds(
     definitions: &HashMap<String, SourceDefinition>,
     elab: &mut ElaboratedModule,
 ) {
     let mut arrays: Vec<(String, String)> = (elab.classes.iter())
-        .flat_map(|(key, cd)| (cd.static_nd_arrays.keys()).map(|p| (key.clone(), p.clone())))
+        .flat_map(|(key, cd)| {
+            (cd.static_nd_arrays.keys())
+                .chain(cd.static_collections.iter().map(|(name, ..)| name))
+                .filter(|prop| static_shape(cd, prop).is_some())
+                .map(|prop| (key.clone(), prop.clone()))
+        })
         .collect();
     if arrays.is_empty() {
         return;
@@ -155,7 +186,9 @@ fn declared_bounds(
     props: &StaticProps<'_>,
 ) -> Option<Vec<(i64, i64)>> {
     let cd = elab.classes.get(key)?;
-    let (shape, _) = cd.static_nd_arrays.get(prop)?;
+    let shape = static_shape(cd, prop)?;
+    // The open dimension of a collection is not in `shape`.
+    let open = usize::from(!cd.static_nd_arrays.contains_key(prop));
     let declared: Vec<UnpackedDimension> = match cd.param_sized_props.get(prop) {
         Some(dims) => dims.clone(),
         None => {
@@ -172,10 +205,10 @@ fn declared_bounds(
             let best = decls.iter().map(|d| rank(&d)).max()?;
             let decl = decls.iter().find(|d| rank(d) == best)?;
             let mut dims = decl.dims.to_vec();
-            if dims.len() < shape.len() {
+            if dims.len() < shape.len() + open {
                 dims.extend(typedef_dims(elab, cd, decl.data_type)?);
             }
-            dims
+            dims.split_off(open.min(dims.len()))
         }
     };
     if declared.len() != shape.len() {
@@ -183,7 +216,7 @@ fn declared_bounds(
     }
     let bound = |e| const_eval_i64_with_params(e, Some(&elab.parameters));
     Some(
-        (declared.iter().zip(shape))
+        (declared.iter().zip(&shape))
             .map(|(dim, &(lo, hi))| match dim {
                 // One bound tells the direction (`[N-1:0]`), whatever the
                 // scope of the other's names.

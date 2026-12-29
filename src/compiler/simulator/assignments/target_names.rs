@@ -314,6 +314,11 @@ impl Simulator {
                     if let Some(k) = self.static_method_coll_key(&h.path[0].name.name) {
                         return Some(k);
                     }
+                    // And in an object's method, the elements of a collection
+                    // of structs, which are named flat there too.
+                    if let Some(k) = self.object_method_struct_coll_key(&h.path[0].name.name) {
+                        return Some(k);
+                    }
                 }
                 // §8.25.1: `pkg::Class::static_coll` names that class's
                 // collection in the default specialization, not a package

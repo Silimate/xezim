@@ -2991,8 +2991,11 @@ impl Simulator {
                         // initializers so the collection store exists
                         // under the per-spec key below.
                         self.ensure_bare_scope_statics(&bh.path[0].name.name);
+                        // §8.13, §8.25: a static that the class inherits from
+                        // a specialization is in that one's store.
                         if self.is_associative_array(&member.name)
                             && !self.class_is_parameterized(&bh.path[0].name.name)
+                            && self.inherited_array_spec(&bh.path[0].name.name).is_none()
                         {
                             return Some(member.name.clone());
                         }

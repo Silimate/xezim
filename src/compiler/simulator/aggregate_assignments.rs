@@ -20,6 +20,16 @@ pub(super) enum PushedRow {
     Elements(Vec<Value>),
 }
 
+/// What `row_operand` removed from the source of a row.
+#[derive(Clone, Copy, Default)]
+pub(super) struct RowSource {
+    /// Some if a cast was removed, true if one has 2-state elements.
+    cast: Option<bool>,
+    /// Some if a condition was evaluated, true if a conditional inside the cast
+    /// has an unsigned arm (§11.8.1).
+    selected: Option<bool>,
+}
+
 impl Simulator {
     /// Spread a whole-value pattern over a fixed unpacked array property.
     /// Per-instance array elements live under an instance-scoped storage name,
@@ -7615,11 +7625,12 @@ impl Simulator {
         if let Some((_, (jlo, jhi), _)) = self.array_2d_opt(obj_name)
             && !self.is_queue_or_dyn_row(elem)
         {
-            let cast;
-            (operand, cast) = self.row_operand(arg);
+            let source;
+            (operand, source) = self.row_operand(arg);
             arg = &operand;
-            let cast_dt =
-                cast.and_then(|two_state| Some((self.row_elem_type(obj_name)?, two_state)));
+            let cast_dt = source
+                .cast
+                .and_then(|two_state| Some((self.row_elem_type(obj_name)?, two_state)));
             // §10.9.1 / §7.6: the row pairs by position from its declared
             // left bound (`int q[$][3:1]` takes `'{1,2,3}` as q[i][3] = 1).
             let order = |me: &Self, name: &str, lo: i64, hi: i64, nth: usize| -> Vec<i64> {
@@ -7648,11 +7659,11 @@ impl Simulator {
             // §6.24.3: the operand of a cast, and §11.4.11: the arms of a
             // conditional whose condition is x or z.
             let merged = matches!(arg.kind, ExprKind::Conditional { .. });
-            if (merged || cast.is_some())
+            if (merged || source.cast.is_some())
                 && let Some(dt) = self.row_elem_type(obj_name)
             {
                 let descending = dst.first() > dst.last();
-                if self.assign_row_operand(elem, &[(jlo, jhi)], &[descending], &dt, arg, cast) {
+                if self.assign_row_operand(elem, &[(jlo, jhi)], &[descending], &dt, arg, source) {
                     return;
                 }
             }
@@ -9636,11 +9647,7 @@ impl Simulator {
     /// `missing` only in those that have no value yet.
     fn fill_default_row(&mut self, row: &str, suffixes: &[String], dt: &DataType, missing: bool) {
         let su = self.unpacked_struct_of(dt);
-        let width = super::elaborate::resolve_type_width(
-            dt,
-            Some(&self.module.parameters),
-            Some(&self.module.typedefs),
-        );
+        let width = self.row_elem_width(dt);
         for suffix in suffixes {
             let cell = format!("{row}{suffix}");
             let mut leaves = Vec::new();
@@ -10008,18 +10015,14 @@ impl Simulator {
     /// casts to an unpacked array type (§6.24.1), and in place of a conditional
     /// the arm it selects (§11.4.11). The condition is evaluated. One that is x
     /// or z selects no arm: the result is the conditional with the condition
-    /// `'x`, so that evaluating it does not run the condition again. The second
-    /// result is Some if a cast was removed, also one in the selected arm, with
-    /// true if one of them has 2-state elements. The operand of a cast can be a
-    /// value of as many bits as the array (§6.24.3). A conditional between such
-    /// values is returned whole, with its condition not evaluated, because its
-    /// type and its width depend on both arms (§11.4.11, §11.6.1).
+    /// `'x`, so that evaluating it does not run the condition again. The operand
+    /// of a cast can be a value of as many bits as the array (§6.24.3).
     pub(super) fn row_operand<'e>(
         &mut self,
         mut e: &'e Expression,
-    ) -> (std::borrow::Cow<'e, Expression>, Option<bool>) {
+    ) -> (std::borrow::Cow<'e, Expression>, RowSource) {
         use std::borrow::Cow;
-        let mut removed: Option<bool> = None;
+        let mut source = RowSource::default();
         loop {
             e = match &e.kind {
                 ExprKind::Paren(inner) => inner,
@@ -10029,30 +10032,39 @@ impl Simulator {
                         && self.casts_to_unpacked_array(&cast.args[0]) =>
                 {
                     let two_state = self.casts_to_two_state(&cast.args[0]);
-                    removed = Some(two_state || removed == Some(true));
+                    source.cast = Some(two_state || source.cast == Some(true));
+                    source.selected = source.selected.map(|_| false);
                     &cast.args[1]
-                }
-                ExprKind::Conditional { .. } if removed.is_some() && !self.is_row_value(e) => {
-                    return (Cow::Borrowed(e), removed);
                 }
                 ExprKind::Conditional {
                     condition,
                     then_expr,
                     else_expr,
-                } => match self.uncaptured(|me| me.eval_expr(condition).is_nonzero()) {
-                    Some(true) => then_expr,
-                    Some(false) => else_expr,
-                    None => {
-                        let x = Box::new(NumberLiteral::UnbasedUnsized('x'));
-                        let unknown = ExprKind::Conditional {
-                            condition: Box::new(Expression::new(ExprKind::Number(x), e.span)),
-                            then_expr: then_expr.clone(),
-                            else_expr: else_expr.clone(),
-                        };
-                        return (Cow::Owned(Expression::new(unknown, e.span)), removed);
+                } => {
+                    // The sign of a member of a call's result is not known here
+                    // without running the call.
+                    let unsigned = source.cast.is_some()
+                        && [then_expr, else_expr].iter().any(|arm| {
+                            !matches!(Self::unparen(arm).kind, ExprKind::Call(_))
+                                && !Self::cond_expr_is_effect_free(arm, false)
+                                || self.expression_signed_hint(arm) == Some(false)
+                        });
+                    source.selected = Some(unsigned || source.selected == Some(true));
+                    match self.uncaptured(|me| me.eval_expr(condition).is_nonzero()) {
+                        Some(true) => then_expr,
+                        Some(false) => else_expr,
+                        None => {
+                            let x = Box::new(NumberLiteral::UnbasedUnsized('x'));
+                            let unknown = ExprKind::Conditional {
+                                condition: Box::new(Expression::new(ExprKind::Number(x), e.span)),
+                                then_expr: then_expr.clone(),
+                                else_expr: else_expr.clone(),
+                            };
+                            return (Cow::Owned(Expression::new(unknown, e.span)), source);
+                        }
                     }
-                },
-                _ => return (Cow::Borrowed(e), removed),
+                }
+                _ => return (Cow::Borrowed(e), source),
             };
         }
     }
@@ -10065,7 +10077,7 @@ impl Simulator {
     /// shape, copied element by element in declared order: a variable, a part
     /// of one, a call, or any of these in a cast or a conditional
     /// (`row_operand`). False, with nothing evaluated or written, for any other
-    /// expression, but a conditional that selects one stores default values.
+    /// expression, but default values if a condition selected that one.
     fn assign_fixed_row(
         &mut self,
         base: &str,
@@ -10074,13 +10086,15 @@ impl Simulator {
         dt: &DataType,
         e: &Expression,
     ) -> bool {
-        let e = Self::unparen(e);
-        let conditional = matches!(e.kind, ExprKind::Conditional { .. });
-        let (operand, cast) = self.row_operand(e);
-        let assigned = self.assign_row_operand(base, dims, descending, dt, &operand, cast);
-        // The condition has run, so no other path may evaluate `e` again.
+        let (operand, source) = self.row_operand(e);
+        let assigned = self.assign_row_operand(base, dims, descending, dt, &operand, source);
+        let conditional = source.selected.is_some();
+        // The condition has run, so no other path may evaluate `e` again. Nor may
+        // this one evaluate the operand of a cast again.
         if !assigned && conditional {
-            let _ = self.uncaptured(|me| me.eval_expr(&operand));
+            if source.cast.is_none() {
+                let _ = self.uncaptured(|me| me.eval_expr(&operand));
+            }
             let suffixes = Self::fixed_row_suffixes(dims, descending);
             self.fill_default_row(base, &suffixes, dt, false);
         }
@@ -10088,8 +10102,7 @@ impl Simulator {
     }
 
     /// Whether `e`, the operand of a cast to an unpacked array type, is an array
-    /// itself and not a value of as many bits (§6.24.3). For a conditional, this
-    /// is whether an arm is one. No call or index in `e` is evaluated.
+    /// itself and not a value of as many bits (§6.24.3).
     fn is_row_value(&mut self, e: &Expression) -> bool {
         match &e.kind {
             ExprKind::Paren(inner) => self.is_row_value(inner),
@@ -10104,45 +10117,13 @@ impl Simulator {
             {
                 self.casts_to_unpacked_array(&cast.args[0])
             }
-            _ if matches!(
-                self.unpacked_pattern(e).kind,
-                ExprKind::AssignmentPattern(_)
-            ) || self.is_unpacked_aggregate_operand(e) =>
-            {
-                true
+            _ => {
+                matches!(
+                    self.unpacked_pattern(e).kind,
+                    ExprKind::AssignmentPattern(_)
+                ) || self.is_unpacked_aggregate_operand(e)
             }
-            // The same calls and names that `row_element_names` finds.
-            ExprKind::Call(call) => {
-                self.call_returns_collection(&call.func) || self.is_pop_row_call(e)
-            }
-            ExprKind::Ident(_) | ExprKind::Index { .. } | ExprKind::MemberAccess(_) => {
-                Self::recv_chain_call(e).is_some()
-                    || if Self::cond_expr_is_effect_free(e, false) {
-                        self.row_element_names(e).is_some()
-                    } else {
-                        let probe = Self::with_first_indexes(e);
-                        self.row_element_names(&probe).is_some()
-                    }
-            }
-            _ => false,
         }
-    }
-
-    /// `e` with 0 for each index, for a question about its type.
-    fn with_first_indexes(e: &Expression) -> Expression {
-        let kind = match &e.kind {
-            ExprKind::Index { expr, .. } => ExprKind::Index {
-                expr: Box::new(Self::with_first_indexes(expr)),
-                index: Box::new(Self::int_lit_expr(0, e.span)),
-            },
-            ExprKind::MemberAccess(access) => {
-                let mut access = access.clone();
-                access.expr = Box::new(Self::with_first_indexes(&access.expr));
-                ExprKind::MemberAccess(access)
-            }
-            _ => return e.clone(),
-        };
-        Expression::new(kind, e.span)
     }
 
     /// §11.4.11: assign to the row `base` the arms of a conditional whose
@@ -10168,12 +10149,7 @@ impl Simulator {
             leaves.filter(|_| assigned)
         });
         let suffixes = Self::fixed_row_suffixes(dims, descending);
-        let width = super::elaborate::resolve_type_width(
-            dt,
-            Some(&self.module.parameters),
-            Some(&self.module.typedefs),
-        );
-        let default = self.formal_type_default(dt, width);
+        let default = self.formal_type_default(dt, self.row_elem_width(dt));
         for (i, suffix) in suffixes.iter().enumerate() {
             let cell = format!("{base}{suffix}");
             let [then_value, else_value] = arms.each_ref().map(|leaves| {
@@ -10193,9 +10169,9 @@ impl Simulator {
         }
     }
 
-    /// [`Self::assign_fixed_row`] for `e` without its casts and conditions;
-    /// `cast` is Some if one was a cast, whose operand can also be a value of as
-    /// many bits as the row (§6.24.3), and true if one has 2-state elements.
+    /// [`Self::assign_fixed_row`] for `e` without its casts and conditions, which
+    /// `source` describes. The operand of a cast can also be a value of as many
+    /// bits as the row (§6.24.3).
     fn assign_row_operand(
         &mut self,
         base: &str,
@@ -10203,9 +10179,14 @@ impl Simulator {
         descending: &[bool],
         dt: &DataType,
         e: &Expression,
-        cast: Option<bool>,
+        source: RowSource,
     ) -> bool {
         let e = self.unpacked_pattern(e);
+        let cast = source.cast;
+        let as_bits = |me: &mut Self| {
+            let suffixes = Self::fixed_row_suffixes(dims, descending);
+            cast.is_some() && me.assign_row_bits(base, &suffixes, dt, source, e)
+        };
         match &e.kind {
             ExprKind::AssignmentPattern(items) if !items.is_empty() => {
                 self.assign_pattern_array(base, dims, dt, items, descending);
@@ -10216,23 +10197,18 @@ impl Simulator {
                     self.assign_pattern_array(base, dims, dt, &items, descending);
                     true
                 }
-                None => false,
+                None => as_bits(self),
             },
-            // §6.24.3, §11.4.11: a conditional between values is one value too.
-            // Its condition runs here, so no other path may evaluate it again.
-            ExprKind::Conditional { .. } if cast.is_some() && !self.is_row_value(e) => {
-                let suffixes = Self::fixed_row_suffixes(dims, descending);
-                if !self.assign_row_bits(base, &suffixes, dt, cast, e) {
-                    self.fill_default_row(base, &suffixes, dt, false);
-                }
-                true
-            }
-            // §11.4.11: the condition is x or z, so the arms are merged as arrays.
+            // §11.4.11: the condition is x or z, so the arms are merged: bit by
+            // bit if they are the operand of a cast, and else as arrays.
             ExprKind::Conditional {
                 then_expr,
                 else_expr,
                 ..
             } => {
+                if !self.is_row_value(e) && as_bits(self) {
+                    return true;
+                }
                 let declared: Vec<_> = (dims.iter().zip(descending))
                     .map(|(&(lo, hi), &descending)| {
                         let bound = |i| Box::new(Self::int_lit_expr(i, e.span));
@@ -10292,7 +10268,7 @@ impl Simulator {
                     if cast.is_none() && !matches!(e.kind, ExprKind::MemberAccess(_)) {
                         return false;
                     }
-                    if cast.is_none() || !self.assign_row_bits(base, &suffixes, dt, cast, e) {
+                    if cast.is_none() || !self.assign_row_bits(base, &suffixes, dt, source, e) {
                         self.fill_default_row(base, &suffixes, dt, false);
                     }
                     return true;
@@ -10344,34 +10320,55 @@ impl Simulator {
                 }
                 true
             }
-            _ => {
-                let suffixes = Self::fixed_row_suffixes(dims, descending);
-                cast.is_some() && self.assign_row_bits(base, &suffixes, dt, cast, e)
-            }
+            _ => as_bits(self),
         }
     }
 
     /// §6.24.3: assign the bits of `e`, the operand of a cast, to the elements
     /// `suffixes` of the fixed-size array `base`. False, with nothing written,
-    /// if the elements take no bits.
+    /// if the elements take no bits. The arm that a condition selected gets the
+    /// width of the row, which its conditional must have (§11.6.1).
     fn assign_row_bits(
         &mut self,
         base: &str,
         suffixes: &[String],
         dt: &DataType,
-        cast: Option<bool>,
+        source: RowSource,
         e: &Expression,
     ) -> bool {
-        let stream = Expression::new(
-            ExprKind::StreamOp(Box::new(StreamOpData {
-                left_to_right: false,
-                slice_size: None,
-                exprs: vec![e.clone()],
-            })),
-            e.span,
-        );
-        let bits = self.uncaptured(|me| me.eval_expr(&stream));
-        self.split_row_bits(base, suffixes, dt, cast, bits)
+        let width = self.row_elem_width(dt) * suffixes.len() as u32;
+        let narrow = source.selected.filter(|_| {
+            !matches!(e.kind, ExprKind::Conditional { .. })
+                && self.lrm_self_width(e).is_some_and(|own| own < width)
+        });
+        let mut bits = match narrow {
+            // A select has the same bits in any context, and may be one of an array.
+            Some(unsigned) if !matches!(e.kind, ExprKind::RangeSelect { .. }) => {
+                self.uncaptured(|me| me.eval_expr_typed(e, width, unsigned))
+            }
+            _ => {
+                let stream = Box::new(StreamOpData {
+                    left_to_right: false,
+                    slice_size: None,
+                    exprs: vec![e.clone()],
+                });
+                let stream = Expression::new(ExprKind::StreamOp(stream), e.span);
+                self.uncaptured(|me| me.eval_expr(&stream))
+            }
+        };
+        if narrow.is_some() && bits.width < width {
+            bits = bits.resize(width);
+        }
+        self.split_row_bits(base, suffixes, dt, source.cast, bits)
+    }
+
+    /// The width of an element of type `dt`.
+    fn row_elem_width(&self, dt: &DataType) -> u32 {
+        super::elaborate::resolve_type_width(
+            dt,
+            Some(&self.module.parameters),
+            Some(&self.module.typedefs),
+        )
     }
 
     /// §6.3.1, §6.24.3: `value` as an element of a row that a cast gives elements
@@ -10404,11 +10401,7 @@ impl Simulator {
         cast: Option<bool>,
         bits: Value,
     ) -> bool {
-        let width = super::elaborate::resolve_type_width(
-            dt,
-            Some(&self.module.parameters),
-            Some(&self.module.typedefs),
-        ) as usize;
+        let width = self.row_elem_width(dt) as usize;
         if width == 0
             || bits.width as usize != width * suffixes.len()
             || self.formal_type_default(dt, 32).is_real

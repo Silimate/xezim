@@ -118,9 +118,9 @@ impl<'a> BytecodeCompiler<'a> {
         })
     }
 
-    /// `class_alias_dynamic_width` for `dt`, written in the type `owner`. `in_struct`: it is
-    /// that of a member of a structure that a class typedef names, where a type parameter is
-    /// open too: `decl_width` takes the members from the design's types, which don't have
+    /// `class_alias_dynamic_width` for `dt`, written in the type `owner`, or in the method
+    /// without one. `in_struct`: it is that of a member of a structure, where a type parameter
+    /// is open too: `decl_width` takes the members from the design's types, which don't have
     /// it. `seen` has the typedefs that were looked at.
     fn has_dynamic_width<'b>(
         &'b self,
@@ -132,8 +132,9 @@ impl<'a> BytecodeCompiler<'a> {
         use crate::ast::types::{DataType as D, PackedDimension as P};
         let mut cur = dt;
         let mut owner = owner;
-        let mut class_alias = in_struct;
+        let mut class_alias = in_struct && owner.is_some();
         for _ in 0..64 {
+            let in_method = self.method_mode && owner.is_none();
             match cur {
                 D::TypeReference {
                     name, type_args, ..
@@ -157,14 +158,15 @@ impl<'a> BytecodeCompiler<'a> {
                         return false;
                     }
                     seen.push(key);
-                    class_alias |= self.local_typedef_types.contains_key(key);
+                    // The type of a member that a package has is not open.
+                    let is_open = class_alias && !in_struct;
+                    class_alias = is_open || self.local_typedef_types.contains_key(key);
                     cur = next;
                     owner = Some(key);
                 }
                 D::IntegerVector { dimensions, .. } | D::Implicit { dimensions, .. } => {
                     if !class_alias {
-                        return self.method_mode
-                            && owner.is_none()
+                        return in_method
                             && dimensions.iter().any(|dim| match dim {
                                 P::Range { left, right, .. } => {
                                     self.eval_const_expr(left).is_none()
@@ -181,7 +183,9 @@ impl<'a> BytecodeCompiler<'a> {
                         P::Unsized(_) => true,
                     });
                 }
-                D::Struct(st) if st.packed && class_alias => {
+                // Elaboration writes a structure with a member of a type parameter in place
+                // of the name of its typedef: a method's own one is looked at too.
+                D::Struct(st) if st.packed && (class_alias || in_method) => {
                     let mut members = st.members.iter();
                     return members
                         .any(|m| self.has_dynamic_width(&m.data_type, owner, true, seen));

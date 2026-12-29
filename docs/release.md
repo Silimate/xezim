@@ -64,7 +64,8 @@ The build stops at the first gate that fails:
 2. **cargo-deny** ([`release/deny.toml`](../release/deny.toml)) on what the
    binary links:
    * licenses: permissive only (MIT, Apache-2.0, BSD, ISC, Zlib, BSL-1.0,
-     Unicode-3.0); no GPL, LGPL or other copyleft;
+     Unicode-3.0); no GPL, LGPL or other copyleft, except the MPL-2.0 for the
+     crates of xezim-core's VHDL parser;
    * sources: crates.io, and the pinned xezim-core repository;
    * advisories: every RustSec advisory, unmaintained and unsound crates and
      yanked versions included.

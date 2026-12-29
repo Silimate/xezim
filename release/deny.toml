@@ -34,6 +34,15 @@ allow = [
     "Unicode-3.0",
     "Zlib",
 ]
+# xezim-core's VHDL parser and the two crates that only it uses. The MPL covers
+# their own files, whose source is public; THIRD_PARTY_NOTICES says where.
+# Drop these when the parser goes.
+exceptions = [
+    { allow = ["MPL-2.0"], crate = "vhdl_lang" },
+    { allow = ["MPL-2.0"], crate = "vhdl_lang_macros" },
+    { allow = ["MPL-2.0"], crate = "option-ext" },
+    { allow = ["MPL-2.0"], crate = "pinned_vec" },
+]
 confidence-threshold = 0.93
 # The list is the policy, so a license no crate uses yet stays on it.
 unused-allowed-license = "allow"

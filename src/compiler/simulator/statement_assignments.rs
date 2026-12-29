@@ -1348,25 +1348,9 @@ impl Simulator {
                 return None;
             }
             self.call_return_type(func)
-                .or_else(|| self.static_call_return_type(func))?
+                .or_else(|| self.scoped_call_return_type(func))?
         };
         Some(self.eval_ret_collection(arg, data_type))
-    }
-
-    /// §8.10: the declared return type of a static method called through
-    /// its class, `C::f()`, which `call_return_type` (resolving a receiver
-    /// object) does not answer.
-    fn static_call_return_type(&self, func: &Expression) -> Option<DataType> {
-        let ExprKind::Ident(h) = &func.kind else {
-            return None;
-        };
-        let [cls, m] = h.path.as_slice() else {
-            return None;
-        };
-        if !self.module.classes.contains_key(&cls.name.name) {
-            return None;
-        }
-        self.class_method_return_type(&cls.name.name, &m.name.name)
     }
 
     fn eval_ret_collection(&mut self, arg: &Expression, data_type: DataType) -> Option<String> {
@@ -2396,6 +2380,20 @@ impl Simulator {
             self.recv_call_memo.truncate(base);
             return;
         }
+        // §7.4.5, §11.4.11: a row of a collection takes the elements of a cast's
+        // array, or of the one that a conditional selects. The paths below know
+        // rows only as elements of a fixed array.
+        if self.has_coll_rows
+            && matches!(lvalue.kind, ExprKind::Index { .. })
+            && matches!(
+                Self::unparen(rvalue).kind,
+                ExprKind::SystemCall(_) | ExprKind::Conditional { .. }
+            )
+            && self.assign_unpacked_row(lvalue, rvalue)
+        {
+            self.settle_after_proc_write();
+            return;
+        }
         if let ExprKind::SystemCall(bx_system_call) = &rvalue.kind
             && bx_system_call.name == "$__xz_named_cast"
             && self.unpacked_bitstream_cast_assign(stmt, lvalue, &bx_system_call.args)
@@ -3282,13 +3280,14 @@ impl Simulator {
         // §10.9.1, §10.10, §7.6: a pattern or an unpacked array
         // concatenation written to a row of a multi-dimensional unpacked
         // array, or to an element of a collection of fixed-size arrays,
-        // spreads over the row's elements. Ahead of the packed-target store
-        // below, which took the row for one value.
+        // spreads over the row's elements, and so does an array member of a
+        // structure or an object, written to such an element. Ahead of the
+        // packed-target store below, which took the row for one value.
         if matches!(lvalue.kind, ExprKind::Index { .. })
-            && matches!(
+            && (matches!(
                 self.unpacked_pattern(rvalue).kind,
                 ExprKind::AssignmentPattern(_) | ExprKind::Concatenation(_)
-            )
+            ) || self.has_coll_rows && matches!(rvalue.kind, ExprKind::MemberAccess(_)))
             && self.assign_unpacked_row(lvalue, rvalue)
         {
             self.settle_after_proc_write();

@@ -1027,6 +1027,20 @@ impl Simulator {
         }
     }
 
+    /// §6.24.1: whether the first operand of a cast names an unpacked array
+    /// type.
+    pub(super) fn casts_to_unpacked_array(&self, type_expr: &Expression) -> bool {
+        match &type_expr.kind {
+            ExprKind::TypeLiteral(dt) => {
+                (self.named_type_unpacked_dims(dt)).is_some_and(|dims| !dims.is_empty())
+            }
+            _ => (self.named_cast_key(type_expr)).is_some_and(|key| {
+                self.typedef_unpacked_dims_of(&key)
+                    .is_some_and(|d| !d.is_empty())
+            }),
+        }
+    }
+
     /// The element type and unpacked dimensions of the unpacked type `ty`
     /// (an unpacked array typedef, or an unpacked struct).
     pub(super) fn unpacked_type_shape(

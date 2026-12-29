@@ -3545,6 +3545,8 @@ impl Simulator {
                         if let Some(store) = self.class_nd_store(expr, "") {
                             store
                         } else {
+                            // §8.23: a row of a class's static (`c_t::m[k]`).
+                            // One of an associative array is found by its key.
                             let store = self.static_rows_store(expr)?;
                             if self.is_associative_array(&store) {
                                 return self.assoc_fixed_row_operand(&store, index);
@@ -3629,14 +3631,19 @@ impl Simulator {
     /// (`static int m[int][3]`) that `e` names, in a method (`m`), through an
     /// object (`o.m`) or through a class (`E::m`, `C#(5)::m`), if a class or a
     /// specialization qualifies it. None for anything else, also for a static
-    /// kept under its bare name.
+    /// kept under its bare name, unless `e` is `E::m` in a subroutine.
     pub(super) fn static_rows_store(&mut self, e: &Expression) -> Option<String> {
-        let member = match &e.kind {
-            ExprKind::Ident(h) => &h.path.last()?.name.name,
+        // §8.23: `E::m` is one identifier in a module's process and a member of
+        // a scope in a subroutine, where a bare name can be a local variable.
+        let (member, scoped) = match &e.kind {
+            ExprKind::Ident(h) => (&h.path.last()?.name.name, false),
             ExprKind::MemberAccess(access)
                 if matches!(access.expr.kind, ExprKind::Specialization(_)) =>
             {
-                &access.member.name
+                (&access.member.name, false)
+            }
+            ExprKind::MemberAccess(access) if Self::is_scope_member(e) => {
+                (&access.member.name, true)
             }
             _ => return None,
         };
@@ -3646,7 +3653,36 @@ impl Simulator {
             return None;
         }
         let store = self.expr_assoc_name(e)?;
-        (store.contains("::") && self.coll_fixed_row_dims(&store).is_some()).then_some(store)
+        ((scoped || store.contains("::")) && self.coll_fixed_row_dims(&store).is_some())
+            .then_some(store)
+    }
+
+    /// Whether `e` is `E::m` or `pkg::E::m` (§8.23) as a subroutine has it.
+    pub(super) fn is_scope_member(e: &Expression) -> bool {
+        matches!(&e.kind, ExprKind::MemberAccess(access) if access.scoped
+            && matches!(access.expr.kind, ExprKind::Ident(_) | ExprKind::MemberAccess(_)))
+    }
+
+    /// Whether `e` is one element `E::m[i]` of such a static.
+    pub(super) fn is_scope_member_row(e: &Expression) -> bool {
+        matches!(&e.kind, ExprKind::Index { expr, .. } if Self::is_scope_member(expr))
+    }
+
+    /// The elements `suffixes` of a row in the order of `others`, the elements
+    /// of the row it is copied to or from, by suffix or by whole name: those of
+    /// the same index are paired. Unchanged if the indices differ. For a row of
+    /// a static, which counts as ascending (see `coll_fixed_row_dims`) also if
+    /// it is declared `[2:0]`: pairs by position (§7.6) would reverse it.
+    pub(super) fn pair_by_index(suffixes: Vec<String>, others: &[String]) -> Vec<String> {
+        let paired: Vec<String> = others
+            .iter()
+            .filter_map(|other| suffixes.iter().find(|s| other.ends_with(s.as_str())))
+            .cloned()
+            .collect();
+        let complete = paired.len() == suffixes.len()
+            && others.len() == suffixes.len()
+            && suffixes.iter().all(|s| paired.contains(s));
+        if complete { paired } else { suffixes }
     }
 
     /// Whether a single index selects a fixed unpacked row (§7.6)
@@ -3688,12 +3724,15 @@ impl Simulator {
         {
             return false;
         }
-        let Some((lbase, lsfx, l_nd)) = self.nd_array_operand(lvalue) else {
+        let Some((lbase, mut lsfx, l_nd)) = self.nd_array_operand(lvalue) else {
             return false;
         };
         let Some((rbase, rsfx, r_nd)) = self.nd_array_operand(rvalue) else {
             return false;
         };
+        if Self::is_scope_member_row(lvalue) || Self::is_scope_member_row(rvalue) {
+            lsfx = Self::pair_by_index(lsfx, &rsfx);
+        }
         let class_array = !self.no_class_objects()
             && (Self::class_storage_owner(&lbase).is_some()
                 || Self::class_storage_owner(&rbase).is_some()

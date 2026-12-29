@@ -258,7 +258,11 @@ impl Simulator {
             kind => {
                 let vals = if let ExprKind::Concatenation(items) = kind {
                     self.unpacked_concat_operand_values(items.iter().collect(), true, None)
-                } else if let Some((src, suffixes, _)) = self.nd_array_operand(rhs) {
+                } else if let Some((src, mut suffixes, _)) = self.nd_array_operand(rhs) {
+                    if Self::is_scope_member_row(rhs) {
+                        let cells: Vec<_> = positions.iter().map(|j| format!("[{j}]")).collect();
+                        suffixes = Self::pair_by_index(suffixes, &cells);
+                    }
                     suffixes
                         .iter()
                         .map(|s| {
@@ -1110,6 +1114,8 @@ impl Simulator {
                 continue;
             };
             let target = Self::name_with_key(scoped, &key.to_canon_string());
+            // No value for an item that is assigned in place, below. The class
+            // of a specialization knows only the default of its element type.
             let value =
                 if elem_dt.is_some() || rows.is_some() || self.coll_row_kind(&target).is_some() {
                     None
@@ -1125,7 +1131,7 @@ impl Simulator {
                 };
             entries.push((key, target, value, item.expr()));
         }
-        self.assoc_clear(scoped, true);
+        let signalled = self.assoc_clear(scoped, true);
         if default.is_some() {
             // §7.9.11: the decoded `default:` rides the AssocTable's
             // evaluated_default (per-object), never an owned `{h}#...`
@@ -1136,13 +1142,22 @@ impl Simulator {
             if let Some(value) = value {
                 self.assoc_set_scalar(scoped, key, value);
             } else if let Some((dims, descending, dt)) = &rows {
-                self.assign_fixed_row(&target, dims, descending, dt, e);
+                // §7.8.7: the key is in the array whatever its item is.
+                if !self.assign_fixed_row(&target, dims, descending, dt, e) {
+                    let _ = self.eval_expr(e);
+                    let suffixes = Self::fixed_row_suffixes(dims, descending);
+                    self.fill_default_row(&target, &suffixes, dt, false);
+                }
             } else if self.assoc_row_item(&target, None, e) {
                 continue;
             } else if let Some(dt) = &elem_dt {
                 self.assign_pattern_or_leaf(&target, dt, e);
                 self.assoc_mark_compound(scoped, key, target);
             }
+        }
+        // Clearing an empty array wakes no reader (§9.2.2.2.1).
+        if !signalled && !items.is_empty() {
+            self.touch_queue(scoped);
         }
     }
 
@@ -1744,7 +1759,7 @@ impl Simulator {
         match &self.unpacked_pattern(e).kind {
             ExprKind::AssignmentPattern(items) => {
                 if is_assoc {
-                    self.assoc_clear(name, true);
+                    let signalled = self.assoc_clear(name, true);
                     let compound = elem_dt.is_some_and(|dt| {
                         let r = self.resolve_dt_ref(dt);
                         matches!(r, DataType::Struct(su) if Self::spreads_member_wise(su))
@@ -1791,6 +1806,10 @@ impl Simulator {
                     }
                     if !items.is_empty() {
                         self.mark_struct_coll_owner_present(name);
+                        // Clearing an empty array wakes no reader (§9.2.2.2.1).
+                        if !signalled {
+                            self.touch_queue(name);
+                        }
                     }
                 } else {
                     let exprs: Vec<Expression> =
@@ -2084,7 +2103,7 @@ impl Simulator {
     }
 
     pub(super) fn copy_assoc_entries(&mut self, dst: &str, src: &str) {
-        self.assoc_clear(dst, true);
+        let signalled = self.assoc_clear(dst, true);
         // Propagate key/element metadata onto `dst` when `dst` is a snapshot/nested element.
         if !self.has_assoc_entry(dst)
             && let Some(is_str) = self.assoc_string_keyed_opt(src)
@@ -2322,6 +2341,10 @@ impl Simulator {
         }
         if sig_any || table_any {
             self.mark_struct_coll_owner_present(dst);
+            // Clearing an empty array wakes no reader (§9.2.2.2.1).
+            if !signalled {
+                self.touch_queue(dst);
+            }
         }
     }
 
@@ -6735,9 +6758,13 @@ impl Simulator {
         // elements at `q[i][j]` — evaluating the row to one packed value
         // would land in a phantom scalar `q[i]` that no read ever visits.
         // Dynamic dimensions can have backing bounds in arrays_2d too.
+        let operand;
+        let mut arg = arg;
         if let Some((_, (jlo, jhi), _)) = self.array_2d_opt(obj_name)
             && !self.is_queue_or_dyn_row(elem)
         {
+            operand = self.row_operand(arg);
+            arg = &operand;
             // §10.9.1 / §7.6: the row pairs by position from its declared
             // left bound (`int q[$][3:1]` takes `'{1,2,3}` as q[i][3] = 1).
             let order = |me: &Self, name: &str, lo: i64, hi: i64, nth: usize| -> Vec<i64> {
@@ -6762,7 +6789,14 @@ impl Simulator {
                     return;
                 }
             }
+            let by_index = self.pops_row_by_index(arg);
             let values = match &self.unpacked_pattern(arg).kind {
+                // §13.4.1: the array that a call returns, left to right.
+                ExprKind::Call(_) => self.row_element_names(arg).map(|sources| {
+                    (sources.iter())
+                        .filter_map(|source| self.get_signal_value_by_name(source))
+                        .collect()
+                }),
                 ExprKind::AssignmentPattern(items) => {
                     Some(items.iter().map(|it| self.eval_expr(it.expr())).collect())
                 }
@@ -6778,6 +6812,7 @@ impl Simulator {
                 _ => None,
             };
             if let Some(values) = values {
+                let dst = if by_index { (jlo..=jhi).collect() } else { dst };
                 let mut values = values.into_iter();
                 for j in dst {
                     let v = values.next().unwrap_or_else(|| Value::zero(32));
@@ -8328,7 +8363,7 @@ impl Simulator {
         // for absent-key reads (elaboration records declaration defaults via
         // `assoc_defaults`; a RUN-TIME `m = '{...}` must record it here).
         if self.has_assoc_entry(base) {
-            self.assoc_clear(base, true);
+            let signalled = self.assoc_clear(base, true);
             let compound = matches!(self.resolve_dt_ref(&dt), DataType::Struct(su) if Self::spreads_member_wise(su))
                 || self
                     .coll_shape_at(base)
@@ -8365,6 +8400,10 @@ impl Simulator {
                     }
                     wrote = true;
                 }
+            }
+            // Clearing an empty array wakes no reader (§9.2.2.2.1).
+            if !signalled && wrote {
+                self.touch_queue(base);
             }
             return wrote;
         }
@@ -8513,6 +8552,20 @@ impl Simulator {
             (None, ExprKind::Ident(h)) => self.resolve_hier_name(h).into_owned(),
             _ => return false,
         };
+        // `copy_multi_dim_array` pairs the elements of a variable and of such a
+        // static's row by index.
+        if Self::is_scope_member(cur)
+            && self.has_dynamic_array(&name)
+            && matches!(
+                Self::unparen(rvalue).kind,
+                ExprKind::Ident(_)
+                    | ExprKind::Index { .. }
+                    | ExprKind::MemberAccess(_)
+                    | ExprKind::Conditional { .. }
+            )
+        {
+            return false;
+        }
         if self.has_dynamic_array(&name) || self.is_associative_array(&name) {
             return self.assign_coll_fixed_row(&name, &idx_exprs, rvalue, row_value);
         }
@@ -8580,7 +8633,8 @@ impl Simulator {
     /// associative array of fixed-size arrays (`q[1] = f(r)`): the array that
     /// the call returns is copied left to right. The element just past the end
     /// of a queue is appended, and any other missing one is not written
-    /// (§7.10.1, §7.4.6). True once the call has run. False, with nothing
+    /// (§7.10.1, §7.4.6). An associative array gets the element whatever the
+    /// call returns (§7.8.7). True once the call has run. False, with nothing
     /// evaluated, for any other target or call.
     pub(super) fn assign_call_to_coll_row(
         &mut self,
@@ -8603,21 +8657,39 @@ impl Simulator {
             }
             _ => return false,
         };
-        if self.coll_fixed_row_dims(&store).is_none() || self.queue_elem_struct(&store).is_some() {
+        let su = self.queue_elem_struct(&store);
+        let Some((dims, _)) = self.coll_fixed_row_dims(&store) else {
+            return false;
+        };
+        // §10.4.2: a nonblocking write takes values, and a struct is none.
+        if su.is_some() && self.pattern_nba_leaves.is_some() {
             return false;
         }
+        let by_index = self.pops_row_by_index(call);
         let Some(source) = self.ret_collection_operand(call) else {
             return false;
         };
-        let Some(source) = source else {
+        // An unknown index: nothing is written.
+        let Some((row, mut suffixes, _)) = self.nd_array_operand(target) else {
             return true;
         };
-        let Some((row, suffixes, _)) = self.nd_array_operand(target) else {
-            return true;
-        };
-        if self.get_queue_size(&source) != suffixes.len() as u64 {
+        if by_index {
+            suffixes = Self::fixed_row_suffixes(&dims, &vec![false; dims.len()]);
+        }
+        let returned = source.as_ref().map(|source| self.get_queue_size(source));
+        if returned.is_some_and(|n| n != suffixes.len() as u64) {
+            // §7.6: an array of another size is not assigned, but the key is in
+            // an associative array.
+            if self.is_associative_array(&store)
+                && let Some(dt) = self.row_elem_type(&store)
+            {
+                self.fill_default_row(&row, &suffixes, &dt, true);
+            }
             return true;
         }
+        // §7.10.1, §7.4.6: `row` ends in the evaluated index. The element just
+        // past the end of a queue grows it, and a write to any other element
+        // that a queue or dynamic array does not have is ignored.
         if self.has_dynamic_array(&store) {
             let index = (row.strip_suffix(']'))
                 .and_then(|row| row.rsplit_once('['))
@@ -8626,6 +8698,15 @@ impl Simulator {
                 return true;
             }
         }
+        // §13.4.1: a function that neither returns an array nor assigns its
+        // own name returns that variable's default value.
+        let Some(source) = source else {
+            if let Some(dt) = self.row_elem_type(&store) {
+                self.fill_default_row(&row, &suffixes, &dt, false);
+            }
+            self.touch_queue(&store);
+            return true;
+        };
         // §6.16: a string has the length of its text, not the width that is
         // reserved for an element of a module's queue.
         let strings = (self.module.var_decl_types.get(&store)).is_some_and(|dt| {
@@ -8635,10 +8716,16 @@ impl Simulator {
             )
         });
         for (k, suffix) in suffixes.iter().enumerate() {
-            let value = self
-                .get_signal_value_by_name(&Self::name_with_index(&source, k as i64))
-                .unwrap_or_else(|| Value::zero(32));
+            let from = Self::name_with_index(&source, k as i64);
             let cell = format!("{row}{suffix}");
+            // §7.2: an unpacked struct is its member leaves.
+            if let Some(su) = &su {
+                self.copy_unpacked_struct(&cell, &from, su);
+                continue;
+            }
+            let value = self
+                .get_signal_value_by_name(&from)
+                .unwrap_or_else(|| Value::zero(32));
             if strings {
                 self.set_signal_value_by_name(&cell, value);
             } else {
@@ -8647,6 +8734,63 @@ impl Simulator {
         }
         self.touch_queue(&store);
         true
+    }
+
+    /// Whether `call` pops a row of a queue for which `pop_row_operand` finds no
+    /// direction of the rows, such as a local, a formal, a static or a class
+    /// member: the elements come in the order of their indices, whatever the
+    /// declaration says, and have to be stored in that order. False for a call
+    /// whose receiver has a side effect, since naming the queue evaluates it.
+    fn pops_row_by_index(&mut self, call: &Expression) -> bool {
+        let ExprKind::Call(data) = &Self::unparen(call).kind else {
+            return false;
+        };
+        Self::cond_expr_is_effect_free(&data.func, false)
+            && self.row_queue_pop_call(call).is_some_and(|(queue, _)| {
+                (self.unpacked_decl_dims_of(&queue)).is_none_or(|dims| dims.len() < 2)
+            })
+    }
+
+    /// §7.4.5, §7.8.7: store the default value of the element type `dt` in each
+    /// element `suffixes` of the fixed-size array `row` of a collection, or with
+    /// `missing` only in those that have no value yet.
+    fn fill_default_row(&mut self, row: &str, suffixes: &[String], dt: &DataType, missing: bool) {
+        let su = self.unpacked_struct_of(dt);
+        let width = super::elaborate::resolve_type_width(
+            dt,
+            Some(&self.module.parameters),
+            Some(&self.module.typedefs),
+        );
+        for suffix in suffixes {
+            let cell = format!("{row}{suffix}");
+            let mut leaves = Vec::new();
+            match &su {
+                Some(su) => self.unpacked_struct_leaf_defaults(&cell, su, 0, &mut leaves),
+                None => leaves.push((cell, self.formal_type_default(dt, width), dt.clone())),
+            }
+            for (leaf, value, _) in leaves {
+                if !missing || self.get_signal_value_by_name(&leaf).is_none() {
+                    self.write_pattern_leaf(&leaf, value);
+                }
+            }
+            // §7.8.7: the leaves of a struct do not make the row an entry of an
+            // associative array, which `copy_unpacked_struct` does too.
+            if su.is_some() && self.pattern_nba_leaves.is_none() {
+                self.mark_assoc_struct_entry(&format!("{row}{suffix}"));
+            }
+        }
+    }
+
+    /// The declared type of the elements in the rows of the collection `store`,
+    /// a variable or a class's static.
+    fn row_elem_type(&self, store: &str) -> Option<DataType> {
+        let static_dt = self.spec_static_elem(store).map(|(dt, _)| dt);
+        let dt = static_dt.or_else(|| {
+            (self.module.var_decl_types.get(store))
+                .or_else(|| self.static_coll_elem_type(store))
+                .cloned()
+        })?;
+        Some(self.leaf_elem_type(&dt).into_owned())
     }
 
     /// §7.4.5: the dimensions of one element of the collection `name` (a
@@ -8717,11 +8861,14 @@ impl Simulator {
                     result.push(self.concat_fixed_row_values(&base, &suffixes));
                 }
                 Some(result)
-            } else if let Some((source, suffixes, _)) = self.nd_array_operand(part)
+            } else if let Some((source, mut suffixes, _)) = self.nd_array_operand(part)
                 && let Some(rank) = suffixes.first().and_then(|s| Self::select_count(s))
                 && ((rank == shape.len() && suffixes.len() == cells)
                     || (rank == shape.len() + 1 && suffixes.len() % cells == 0))
             {
+                if Self::is_scope_member_row(part) {
+                    suffixes = Self::pair_by_index(suffixes, &dest_suffix);
+                }
                 Some(
                     suffixes
                         .chunks_exact(cells)
@@ -8955,13 +9102,78 @@ impl Simulator {
         )
     }
 
+    /// The stores of the elements of the unpacked array `e`, in declared order
+    /// (§7.6). A call runs, and one that hands over nothing has none. None, with
+    /// nothing run, if `e` is no such array or is an associative one.
+    fn row_element_names(&mut self, e: &Expression) -> Option<Vec<String>> {
+        if let Some((store, suffixes, _)) = self.nd_array_operand(e) {
+            return Some(suffixes.iter().map(|s| format!("{store}{s}")).collect());
+        }
+        if matches!(e.kind, ExprKind::Call(_)) {
+            let Some(store) = self.ret_collection_operand(e)? else {
+                return Some(Vec::new());
+            };
+            let len = self.get_queue_size(&store) as i64;
+            return Some((0..len).map(|i| Self::name_with_index(&store, i)).collect());
+        }
+        let store = self.foreach_check_operand_name(e)?;
+        if self.is_associative_array(&store) {
+            return None;
+        }
+        Some(self.stream_elem_order(&store)?.0)
+    }
+
+    /// The array or pattern whose elements `e` has: without parentheses and
+    /// casts to an unpacked array type (§6.24.1), and in place of a conditional
+    /// the arm it selects (§11.4.11). The condition is evaluated. One that is x
+    /// or z selects no arm: the result is the conditional with the condition
+    /// `'x`, so that evaluating it does not run the condition again.
+    pub(super) fn row_operand<'e>(
+        &mut self,
+        mut e: &'e Expression,
+    ) -> std::borrow::Cow<'e, Expression> {
+        use std::borrow::Cow;
+        loop {
+            e = match &e.kind {
+                ExprKind::Paren(inner) => inner,
+                ExprKind::SystemCall(cast)
+                    if cast.args.len() == 2
+                        && matches!(cast.name.as_str(), "$__xz_type_cast" | "$__xz_named_cast")
+                        && self.casts_to_unpacked_array(&cast.args[0]) =>
+                {
+                    &cast.args[1]
+                }
+                ExprKind::Conditional {
+                    condition,
+                    then_expr,
+                    else_expr,
+                } => match self.eval_expr(condition).is_nonzero() {
+                    Some(true) => then_expr,
+                    Some(false) => else_expr,
+                    None => {
+                        let x = Box::new(NumberLiteral::UnbasedUnsized('x'));
+                        let unknown = ExprKind::Conditional {
+                            condition: Box::new(Expression::new(ExprKind::Number(x), e.span)),
+                            then_expr: then_expr.clone(),
+                            else_expr: else_expr.clone(),
+                        };
+                        return Cow::Owned(Expression::new(unknown, e.span));
+                    }
+                },
+                _ => return Cow::Borrowed(e),
+            };
+        }
+    }
+
     /// §7.6, §10.9.1, §10.10: assign the row value `e` to the fixed-size
     /// unpacked array stored under `base` (`m[1]`, `q[0]`, `aa[k]`), with
     /// dimensions `dims` (`descending` gives each one's direction) and
     /// elements of type `dt`. `e` is an assignment pattern, an unpacked
     /// array concatenation (`concat_row_items`) or an array of the row's
-    /// shape, copied element by element in declared order. False, with
-    /// nothing written, for any other expression.
+    /// shape, copied element by element in declared order: a variable, a part
+    /// of one, a call, or any of these in a cast or a conditional
+    /// (`row_operand`). False, with nothing evaluated or written, for any other
+    /// expression, but a conditional that selects one stores default values.
     fn assign_fixed_row(
         &mut self,
         base: &str,
@@ -8969,6 +9181,32 @@ impl Simulator {
         descending: &[bool],
         dt: &DataType,
         e: &Expression,
+    ) -> bool {
+        let e = Self::unparen(e);
+        let cast = matches!(e.kind, ExprKind::SystemCall(_));
+        let conditional = matches!(e.kind, ExprKind::Conditional { .. });
+        let operand = self.row_operand(e);
+        let assigned = self.assign_row_operand(base, dims, descending, dt, &operand, cast);
+        // The condition has run, so no other path may evaluate `e` again.
+        if !assigned && conditional {
+            let _ = self.eval_expr(&operand);
+            let suffixes = Self::fixed_row_suffixes(dims, descending);
+            self.fill_default_row(base, &suffixes, dt, false);
+        }
+        assigned || conditional
+    }
+
+    /// [`Self::assign_fixed_row`] for `e` without its casts and conditions;
+    /// `cast` says that a cast was around it, whose operand can also be a value
+    /// of as many bits as the row (§6.24.3).
+    fn assign_row_operand(
+        &mut self,
+        base: &str,
+        dims: &[(i64, i64)],
+        descending: &[bool],
+        dt: &DataType,
+        e: &Expression,
+        cast: bool,
     ) -> bool {
         let e = self.unpacked_pattern(e);
         match &e.kind {
@@ -8983,89 +9221,149 @@ impl Simulator {
                 }
                 None => false,
             },
-            ExprKind::Ident(_) => {
-                // §7.2: an unpacked-struct element is its member leaves; the
-                // struct copy paths own it.
-                if self.unpacked_struct_of(dt).is_some() {
+            // §11.4.11: the condition is x or z, so the arms are merged.
+            ExprKind::Conditional { .. } => {
+                let declared: Vec<_> = (dims.iter().zip(descending))
+                    .map(|(&(lo, hi), &descending)| {
+                        let bound = |i| Box::new(Self::int_lit_expr(i, e.span));
+                        let (left, right) = if descending { (hi, lo) } else { (lo, hi) };
+                        crate::ast::types::UnpackedDimension::Range {
+                            left: bound(left),
+                            right: bound(right),
+                            span: e.span,
+                        }
+                    })
+                    .collect();
+                let merged = self.selected_aggregate_formal_rhs(dt, &declared, e);
+                merged.is_some_and(|m| self.assign_fixed_row(base, dims, descending, dt, &m))
+            }
+            ExprKind::Ident(_)
+            | ExprKind::Index { .. }
+            | ExprKind::MemberAccess(_)
+            | ExprKind::Call(_) => {
+                let su = self.unpacked_struct_of(dt);
+                // §10.4.2: a nonblocking write takes values, and a struct is
+                // none, so its own copy paths do that.
+                if su.is_some() && self.pattern_nba_leaves.is_some() {
                     return false;
                 }
-                let Some((src, sfx, _)) = self.nd_array_operand(e) else {
-                    return false;
+                let suffixes = if self.pops_row_by_index(e) {
+                    Self::fixed_row_suffixes(dims, &vec![false; dims.len()])
+                } else {
+                    Self::fixed_row_suffixes(dims, descending)
                 };
-                let dst = Self::fixed_row_suffixes(dims, descending);
-                if dst.len() != sfx.len()
-                    || format!("{src}{}", sfx[0]) == format!("{base}{}", dst[0])
-                {
-                    return false;
+                let Some(sources) = self.row_element_names(e) else {
+                    // A member that is not found, such as an array in a
+                    // subroutine's own struct, still makes the row an entry of
+                    // an associative array (§7.8.7).
+                    if !cast && !matches!(e.kind, ExprKind::MemberAccess(_)) {
+                        return false;
+                    }
+                    if !cast || !self.assign_row_bits(base, &suffixes, dt, e) {
+                        self.fill_default_row(base, &suffixes, dt, false);
+                    }
+                    return true;
+                };
+                if sources.len() != suffixes.len() {
+                    if cast && !sources.is_empty() {
+                        let values: Vec<Value> = (sources.iter())
+                            .filter_map(|source| self.get_signal_value_by_name(source))
+                            .collect();
+                        if self.split_row_bits(base, &suffixes, dt, Value::concat(&values)) {
+                            return true;
+                        }
+                    }
+                    // §13.4.1: a call that hands over nothing returns the
+                    // default value. §7.6: an array of another size is not
+                    // assigned.
+                    self.fill_default_row(base, &suffixes, dt, !sources.is_empty());
+                    return true;
                 }
-                let vals: Vec<Value> = sfx
-                    .iter()
-                    .map(|s| {
-                        self.get_signal_value_by_name(&format!("{src}{s}"))
+                let suffixes = if Self::is_scope_member_row(e) {
+                    Self::pair_by_index(suffixes, &sources)
+                } else {
+                    suffixes
+                };
+                // The row itself keeps its values.
+                if format!("{base}{}", suffixes[0]) == sources[0] {
+                    self.fill_default_row(base, &suffixes, dt, true);
+                    return true;
+                }
+                // §7.2: an unpacked struct is its member leaves.
+                if let Some(su) = su {
+                    for (suffix, source) in suffixes.iter().zip(&sources) {
+                        self.copy_unpacked_struct(&format!("{base}{suffix}"), source, &su);
+                    }
+                    return true;
+                }
+                let values: Vec<Value> = (sources.iter())
+                    .map(|source| {
+                        self.get_signal_value_by_name(source)
                             .unwrap_or_else(|| Value::zero(32))
                     })
                     .collect();
-                for (d, v) in dst.iter().zip(vals) {
-                    self.write_pattern_leaf(&format!("{base}{d}"), v);
+                for (suffix, value) in suffixes.iter().zip(values) {
+                    self.write_pattern_leaf(&format!("{base}{suffix}"), value);
                 }
                 true
-             },
-            ExprKind::Index { .. } => {
-                // §7.2: an unpacked-struct element is its member leaves; the
-                // struct copy paths own it.
-                if self.unpacked_struct_of(dt).is_some() {
-                    return false;
-                }
-                let Some((src, sfx, _)) = self.nd_array_operand(e) else {
-                    return false;
-                };
-                let dst = Self::fixed_row_suffixes(dims, descending);
-                if dst.len() != sfx.len()
-                    || format!("{src}{}", sfx[0]) == format!("{base}{}", dst[0])
-                {
-                    return false;
-                }
-                let vals: Vec<Value> = sfx
-                    .iter()
-                    .map(|s| {
-                        self.get_signal_value_by_name(&format!("{src}{s}"))
-                            .unwrap_or_else(|| Value::zero(32))
-                    })
-                    .collect();
-                for (d, v) in dst.iter().zip(vals) {
-                    self.write_pattern_leaf(&format!("{base}{d}"), v);
-                }
-                true
-             },
-            ExprKind::MemberAccess(_bx_member_access16) => {
-                // §7.2: an unpacked-struct element is its member leaves; the
-                // struct copy paths own it.
-                if self.unpacked_struct_of(dt).is_some() {
-                    return false;
-                }
-                let Some((src, sfx, _)) = self.nd_array_operand(e) else {
-                    return false;
-                };
-                let dst = Self::fixed_row_suffixes(dims, descending);
-                if dst.len() != sfx.len()
-                    || format!("{src}{}", sfx[0]) == format!("{base}{}", dst[0])
-                {
-                    return false;
-                }
-                let vals: Vec<Value> = sfx
-                    .iter()
-                    .map(|s| {
-                        self.get_signal_value_by_name(&format!("{src}{s}"))
-                            .unwrap_or_else(|| Value::zero(32))
-                    })
-                    .collect();
-                for (d, v) in dst.iter().zip(vals) {
-                    self.write_pattern_leaf(&format!("{base}{d}"), v);
-                }
-                true
-             }
-            _ => false,
+            }
+            _ => {
+                let suffixes = Self::fixed_row_suffixes(dims, descending);
+                cast && self.assign_row_bits(base, &suffixes, dt, e)
+            }
         }
+    }
+
+    /// §6.24.3: assign the bits of `e`, the operand of a cast, to the elements
+    /// `suffixes` of the fixed-size array `base`. False, with nothing written,
+    /// if the elements take no bits.
+    fn assign_row_bits(
+        &mut self,
+        base: &str,
+        suffixes: &[String],
+        dt: &DataType,
+        e: &Expression,
+    ) -> bool {
+        let stream = Expression::new(
+            ExprKind::StreamOp(Box::new(StreamOpData {
+                left_to_right: false,
+                slice_size: None,
+                exprs: vec![e.clone()],
+            })),
+            e.span,
+        );
+        let bits = self.eval_expr(&stream);
+        self.split_row_bits(base, suffixes, dt, bits)
+    }
+
+    /// Store `bits` in the elements `suffixes` of the fixed-size array `base`,
+    /// each of type `dt`, from the left (§6.24.3). False, with nothing written,
+    /// unless the elements take exactly these bits.
+    fn split_row_bits(
+        &mut self,
+        base: &str,
+        suffixes: &[String],
+        dt: &DataType,
+        bits: Value,
+    ) -> bool {
+        let width = super::elaborate::resolve_type_width(
+            dt,
+            Some(&self.module.parameters),
+            Some(&self.module.typedefs),
+        ) as usize;
+        if width == 0
+            || bits.width as usize != width * suffixes.len()
+            || self.formal_type_default(dt, 32).is_real
+            || super::elaborate::is_type_string_resolved(dt, &self.module.typedef_types)
+            || self.unpacked_struct_of(dt).is_some()
+        {
+            return false;
+        }
+        for (i, suffix) in suffixes.iter().rev().enumerate() {
+            let element = bits.range_select((i + 1) * width - 1, i * width);
+            self.write_pattern_leaf(&format!("{base}{suffix}"), element);
+        }
+        true
     }
 
     /// §10.10: an unpacked array concatenation written to a fixed-size row,

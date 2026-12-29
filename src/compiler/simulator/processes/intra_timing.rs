@@ -392,6 +392,8 @@ impl Simulator {
             }
             // §11.6.1: each item in the element type, as without the delay.
             let shape = self.intra_element_shape(&dst);
+            // §8.9: a class's static array has no recorded shape, and
+            // `class_static_item` knows its element type.
             let item = |sim: &mut Self, e: &Expression| {
                 let of_class = match shape {
                     None => sim.class_static_item(&dst, e),

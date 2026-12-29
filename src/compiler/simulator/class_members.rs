@@ -314,7 +314,10 @@ impl Simulator {
                             spec
                         }
                         // A class without parameters: the chain is respelled
-                        // `D::m[i]`, for a fixed array or a collection.
+                        // `D::m[i]`, for a fixed array or a collection. `?`
+                        // leaves a member that is neither to the caller, as
+                        // does a collection's chain that is evaluated as it is
+                        // written.
                         (class, None) => {
                             if !h.path[1].scoped || !self.member_is_static_coll(&class, member) {
                                 self.static_fixed_key_in(&class, member)?;
@@ -2351,6 +2354,15 @@ impl Simulator {
         cls: &str,
         member: &str,
     ) -> Option<String> {
+        let owner = self.pkg_class_name(pkg, cls)?;
+        (self.member_is_static_coll(&owner, member)
+            || self.static_fixed_key_in(&owner, member).is_some())
+        .then_some(owner)
+    }
+
+    /// §26.3: the name under which the class `cls` of the package `pkg` is
+    /// declared, or None if `pkg::cls` names no class.
+    pub(super) fn pkg_class_name(&self, pkg: &str, cls: &str) -> Option<String> {
         if !self.module.packages.contains(pkg)
             || self.signal_name_to_id.contains_key(pkg)
             || self.local_stack.last().is_some_and(|m| m.contains_key(pkg))
@@ -2361,14 +2373,14 @@ impl Simulator {
         if self.module.pkg_var_decls.contains_key(&qualified) {
             return None;
         }
-        let owner = if self
+        if self
             .module
             .class_decl_pkg
             .get(&qualified)
             .is_some_and(|decl_pkg| decl_pkg == pkg)
             && self.module.classes.contains_key(&qualified)
         {
-            qualified
+            Some(qualified)
         } else if self
             .module
             .class_decl_pkg
@@ -2376,13 +2388,10 @@ impl Simulator {
             .is_some_and(|decl_pkg| decl_pkg == pkg)
             && self.module.classes.contains_key(cls)
         {
-            cls.to_string()
+            Some(cls.to_string())
         } else {
-            return None;
-        };
-        (self.member_is_static_coll(&owner, member)
-            || self.static_fixed_key_in(&owner, member).is_some())
-        .then_some(owner)
+            None
+        }
     }
 
     /// Does `pkg::cls::member` name a static collection of the class
@@ -2715,19 +2724,32 @@ impl Simulator {
     /// that several scopes declare is entered as `pkg::alias`. None if `pkg`
     /// is no package, or a variable hides it, and for any other `alias` or
     /// `member`.
-    fn pkg_static_coll_alias(&self, pkg: &str, alias: &str, member: &str) -> Option<String> {
-        if !self.class_member_names().static_or_param.contains(member)
-            || !self.module.packages.contains(pkg)
+    pub(super) fn pkg_static_coll_alias(
+        &self,
+        pkg: &str,
+        alias: &str,
+        member: &str,
+    ) -> Option<String> {
+        if !self.class_member_names().static_or_param.contains(member) {
+            return None;
+        }
+        let name = self.pkg_typedef_name(pkg, alias)?;
+        self.typedef_static_coll_key(&name, member)?;
+        Some(name)
+    }
+
+    /// The name in the typedef table of the typedef `alias` of the package
+    /// `pkg` (see [`Self::pkg_static_coll_alias`]).
+    pub(super) fn pkg_typedef_name(&self, pkg: &str, alias: &str) -> Option<String> {
+        if !self.module.packages.contains(pkg)
             || self.signal_name_to_id.contains_key(pkg)
             || self.local_stack.last().is_some_and(|m| m.contains_key(pkg))
         {
             return None;
         }
-        let name = [format!("{pkg}::{alias}"), alias.to_string()]
+        [format!("{pkg}::{alias}"), alias.to_string()]
             .into_iter()
-            .find(|name| self.module.typedef_types.contains_key(name))?;
-        self.typedef_static_coll_key(&name, member)?;
-        Some(name)
+            .find(|name| self.module.typedef_types.contains_key(name))
     }
 
     /// Whether `expr` names a whole associative array, so that a select of it

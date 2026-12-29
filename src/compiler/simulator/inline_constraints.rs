@@ -1446,6 +1446,7 @@ impl Simulator {
             cur = b.as_ref();
         }
         // A bare name, or a class member reached through a handle (`h.m`).
+        // §23.9: in a method, a static of its class hides a module's array.
         let named = match self.method_static_store(cur) {
             Some(store) if self.is_associative_array(&store) => Some(store),
             _ => self.assoc_array_storage_name(cur),

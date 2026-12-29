@@ -2026,7 +2026,22 @@ impl Simulator {
         if self.module.classes.is_empty() || !r.contains('.') {
             return None;
         }
-        let mut base = r;
+        if let Some((spec, member)) = self.specialized_static_read(r) {
+            let var = member.split(['.', '[']).next()?;
+            if let Some(key) = self.static_fixed_key_in_spec(&spec.0, var, Some(&spec)) {
+                return Some((key, 1, false));
+            }
+            let key = self.static_prop_key_spec(&spec.0, var, Some(&spec))?;
+            let (width, signed) = self.static_cell_width(&key, var).unwrap_or((32, false));
+            return Some((key, width.max(1), signed));
+        }
+        // §26.3: `p::c::m` names the static that `c::m` does, for a typedef `c`
+        // of a class in the package `p`.
+        let unpackaged = r.split_once('.').and_then(|(pkg, rest)| {
+            let (alias, member) = rest.split_once('.')?;
+            Some(format!("{}.{member}", self.pkg_typedef_name(pkg, alias)?))
+        });
+        let mut base = unpackaged.as_deref().unwrap_or(r);
         loop {
             let Some((cls_part, prop)) = base.rsplit_once('.') else {
                 break;
@@ -2072,6 +2087,18 @@ impl Simulator {
         None
     }
 
+    /// §8.25: the specialization and the variable that the name `C#(args).m`
+    /// (`specialized_static_name`) stands for. None for any other name.
+    fn specialized_static_read<'r>(&self, r: &'r str) -> Option<((String, String), &'r str)> {
+        let (class, rest) = r.split_once("#(")?;
+        let (args, member) = rest.rsplit_once(").")?;
+        let spec = Some((class.to_string(), args.to_string()));
+        Some((
+            self.resolve_call_spec_params(spec, &self.lexical_spec())?,
+            member,
+        ))
+    }
+
     /// §8.9, §8.23: the store of the static queue, dynamic or associative
     /// array of a class that the read or written name `r` (`c.m`, `C.m`,
     /// `p.C.m`, or a part of one) belongs to, where `c` is a typedef of the
@@ -2085,6 +2112,11 @@ impl Simulator {
         {
             return None;
         }
+        if let Some((spec, member)) = self.specialized_static_read(r) {
+            let var = member.split(['.', '[']).next()?;
+            return (self.member_is_static_coll(&spec.0, var))
+                .then(|| self.static_prop_key_spec(&spec.0, var, Some(&spec)))?;
+        }
         r.match_indices('.').find_map(|(dot, _)| {
             let scope = &r[..dot];
             let member = r[dot + 1..].split(['.', '[']).next()?;
@@ -2092,7 +2124,11 @@ impl Simulator {
                 return None;
             }
             if let Some((pkg, class)) = scope.split_once('.') {
-                let owner = self.pkg_class_static_owner(pkg, class, member)?;
+                let Some(owner) = self.pkg_class_static_owner(pkg, class, member) else {
+                    // §26.3: a typedef of a class in the package.
+                    let alias = self.pkg_static_coll_alias(pkg, class, member)?;
+                    return self.typedef_static_coll_key(&alias, member);
+                };
                 return (self.member_is_static_coll(&owner, member))
                     .then(|| self.spec_static_coll_key_in_class(member, &owner));
             }

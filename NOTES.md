@@ -60,6 +60,10 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   (`foreach (x[i]) twice[i] = 2 * x[i];`), element by element or whole
   (§13.4.1). The caller got zeros, or kept its old values. An array of two or
   more dimensions is returned too, also by `return x;`. (Silimate/xezim#665)
+* A method formal whose type names an unpacked array, a queue or a dynamic
+  array (`typedef int row_t [3];`) keeps its elements in every call (§6.18,
+  §13.5). They read zero once the method had been compiled, after some 30
+  calls. (Silimate/xezim#665)
 * An array element can be written with an index that is itself a part-select
   (`mem[addr[5:0]] = data`, `h.a[k[0 +: 4]] = v`) while a class object or a
   static class variable exists. The run ended with a stack overflow (§7.4.5,

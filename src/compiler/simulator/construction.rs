@@ -2052,8 +2052,15 @@ impl Simulator {
 
     /// §5.7.1, §6.20.2 (#1798, #1800): evaluate a numeric specialization
     /// fragment as a signed `i64` (preserving sign on `-5`, `8'shFB`, `3'sb101`).
+    /// A real one has such a value when it is whole.
     pub(super) fn spec_number_i64(&self, t: &str) -> Option<i64> {
-        self.eval_spec_number(t, true)?.to_i64()
+        match self.eval_spec_number(t, true) {
+            Some(value) => value.to_i64(),
+            None => {
+                let value = Self::real_spec_value(t.trim())?;
+                (value.fract() == 0.0).then_some(value as i64)
+            }
+        }
     }
 
     /// Parse a specialization-argument numeric MAGNITUDE into a `NumberLiteral`
@@ -5268,8 +5275,8 @@ impl Simulator {
                             .child_type_binding(&class_name_owned, class_def, child, p, type_args)
                             .and_then(|b| Self::project_spec_arg(&b, k));
                         let value = arg.and_then(|arg| {
-                            let number = self.spec_number_i64(&arg).map(Self::signed_i64_value);
-                            number.or_else(|| self.literal_spec_arg(&arg))
+                            self.literal_spec_arg(&arg)
+                                .or_else(|| self.spec_number_i64(&arg).map(Self::signed_i64_value))
                         });
                         binds.extend(value.map(|v| (pname.clone(), v)));
                         continue;
@@ -5286,7 +5293,8 @@ impl Simulator {
                         binds.insert(pname.clone(), Value::from_string(s));
                         continue;
                     }
-                    if let Some(v) = self.spec_number_i64(frag) {
+                    let is_real = Self::real_spec_value(frag).is_some();
+                    if let Some(v) = self.spec_number_i64(frag).filter(|_| !is_real) {
                         binds.insert(pname.clone(), Self::signed_i64_value(v));
                     } else if let Some(v) = leaf_params.get(frag) {
                         binds.insert(pname.clone(), v.clone());

@@ -2319,7 +2319,7 @@ impl Simulator {
                         Some(format!("{sz}'{sgn}{b}{value}"))
                     }
                 },
-                NumberLiteral::Real(r) => Some(format!("{}", r)),
+                NumberLiteral::Real(r) => Some(Self::real_spec_arg(*r)),
                 NumberLiteral::UnbasedUnsized(c) => Some(c.to_string()),
                 // §5.8: a time literal (`48ns`) is the number of time units
                 // of the scope that writes it, like the value it gives a
@@ -2356,6 +2356,10 @@ impl Simulator {
             {let (expr, member) = (&bx_member_access2.expr, &bx_member_access2.member);
                 let scope = self.expr_to_spec_fragment(expr)?;
                 Some(format!("{}::{}", scope, member.name))
+            }
+            // §5.7.2: a real with a sign. The folds below cut a whole one to an integer.
+            ExprKind::Unary { .. } | ExprKind::Paren(_) if Self::signed_real(e).is_some() => {
+                Self::signed_real(e).map(Self::real_spec_arg)
             }
             // §8.25: a value argument matches by value. A constant expression
             // of literals and package parameters (`pkg::N + pkg::K`) is

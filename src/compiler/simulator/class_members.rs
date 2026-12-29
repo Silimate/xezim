@@ -6143,6 +6143,10 @@ impl Simulator {
     /// `sval.width` (§8.25.1, #1798). Returns `None` if `t` is not a numeric
     /// literal.
     pub(super) fn spec_arg_matches_value(&self, t: &str, sval: &Value) -> Option<bool> {
+        if let Some(value) = Self::real_spec_value(t.trim()) {
+            let value = if sval.is_real { value } else { value.round() };
+            return Some(sval.to_f64() == value);
+        }
         let dv = self.eval_spec_number(t, true).or_else(|| {
             self.fold_const_spec_frag(t, true)
                 .and_then(|f| self.eval_spec_number(&f, true))

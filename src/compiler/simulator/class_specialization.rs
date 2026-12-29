@@ -2344,6 +2344,10 @@ impl Simulator {
                                     ptab.insert(k.clone(), Self::signed_i64_value(n));
                                 }
                             }
+                            // §11.3.1: with a real operand the value can be a real one.
+                            if let Some(text) = self.real_operation(&cd.name, e, &bindings) {
+                                return text;
+                            }
                             if let Some(n) =
                                 super::elaborate::const_eval_class_param_i64(e, Some(&ptab))
                             {
@@ -2518,6 +2522,9 @@ impl Simulator {
 
     pub(super) fn canonicalize_spec_frag(&self, frag: &str) -> String {
         let frag_norm = frag.trim();
+        if let Some(value) = Self::real_spec_value(frag_norm) {
+            return Self::real_spec_arg(value);
+        }
         // §8.25, §23.10: a type argument naming the instance's parameters
         // (`logic [u6.TW-1:0]`, see `subst_instance_params`).
         if frag_norm.contains('.')
@@ -2815,7 +2822,8 @@ impl Simulator {
             for (index, parameter) in definition.param_order.iter().enumerate() {
                 if let Some(argument) = arguments.get(index).filter(|a| !a.trim().is_empty()) {
                     supplied.push(parameter.as_str());
-                    if let Some(value) = number(argument) {
+                    let whole = || self.spec_number_i64(argument).map(Self::signed_i64_value);
+                    if let Some(value) = number(argument).or_else(whole) {
                         parameters.insert(parameter.clone(), value);
                     }
                 }
@@ -3195,9 +3203,61 @@ impl Simulator {
     pub(super) fn literal_spec_arg(&mut self, arg: &str) -> Option<Value> {
         match arg.starts_with('"') {
             true => self.eval_spec_arg_fragment(arg, None),
-            false if arg.contains('.') => arg.parse().ok().map(Value::from_f64),
-            false => None,
+            false => Self::real_spec_value(arg).map(Value::from_f64),
         }
+    }
+
+    /// §11.3.1: the value, as an argument, of an operation `e` in the `extends` of `class`
+    /// that reads a real parameter, with the arguments `bindings` of `class`. None for any
+    /// other expression or a type, and when a name in it has no value here.
+    fn real_operation(
+        &self,
+        class: &str,
+        e: &Expression,
+        bindings: &std::collections::HashMap<String, String>,
+    ) -> Option<String> {
+        let is_operation = matches!(
+            e.kind,
+            ExprKind::Unary { .. }
+                | ExprKind::Binary { .. }
+                | ExprKind::Paren(_)
+                | ExprKind::Conditional { .. }
+        );
+        if !is_operation || !self.names_own(class, e) {
+            return None;
+        }
+        let mut names = Vec::new();
+        Self::arg_names(e, &mut names);
+        let mut has_real = false;
+        let mut values: HashMap<String, Value> = HashMap::default();
+        for name in names {
+            let text = bindings.get(&name)?;
+            let real = Self::real_spec_value(text).map(Value::from_f64);
+            has_real |= real.is_some();
+            let value = real.or_else(|| self.eval_spec_number(text, true))?;
+            values.insert(name, value);
+        }
+        let value = has_real.then(|| eval_const_expr_val_env(e, &values))?;
+        (!value.has_xz()).then(|| Self::value_spec_arg(&value, false))
+    }
+
+    /// §5.7.2: the real number `value` as an argument of a specialization. A whole one has
+    /// a point too: `3` is an integer, and a parameter without a type divides it as one.
+    pub(super) fn real_spec_arg(value: f64) -> String {
+        let text = value.to_string();
+        match text.contains('.') || !value.is_finite() {
+            true => text,
+            false => text + ".0",
+        }
+    }
+
+    /// §5.7.2: the value of the argument `arg` when that is a real number, as
+    /// `real_spec_arg` writes it or with a blank after the sign, as in the text of a
+    /// nested `G #(-R)`. None for any other, also for an integer.
+    pub(super) fn real_spec_value(arg: &str) -> Option<f64> {
+        let number = arg.strip_prefix('-').unwrap_or(arg).trim_start();
+        let value: f64 = number.contains('.').then(|| number.parse().ok())??;
+        Some(if arg.starts_with('-') { -value } else { value })
     }
 
     /// §8.13, §8.25: the value of the class parameter `name` in the running method, as the
@@ -3825,6 +3885,11 @@ impl Simulator {
             .find(|(n, _)| n == pname)?
             .1
             .as_ref()?;
+        // A real number with a sign, `-0.5`, is no expression to fold: without its text,
+        // a parameter after it had no place in the signature.
+        if let Some(value) = Self::signed_real(init) {
+            return Some(Self::real_spec_arg(value));
+        }
         match &init.kind {
             ExprKind::Number(_) | ExprKind::StringLiteral(_) => {
                 return self.expr_to_spec_fragment(init);
@@ -3923,6 +3988,25 @@ impl Simulator {
             return None;
         }
         super::elaborate::const_eval_i64_with_params(init, Some(&ptab)).map(|n| n.to_string())
+    }
+
+    /// §5.7.2, §11.4.3: the value of the real literal `e` with any signs and parentheses
+    /// around it (`-0.5`, `-(1.0)`). None for any other expression.
+    pub(super) fn signed_real(e: &Expression) -> Option<f64> {
+        use crate::ast::expr::{NumberLiteral, UnaryOp};
+        match &e.kind {
+            ExprKind::Number(number) => match **number {
+                NumberLiteral::Real(value) => Some(value),
+                _ => None,
+            },
+            ExprKind::Paren(inner) => Self::signed_real(inner),
+            ExprKind::Unary { op, operand } => match op {
+                UnaryOp::Minus => Self::signed_real(operand).map(|value| -value),
+                UnaryOp::Plus => Self::signed_real(operand),
+                _ => None,
+            },
+            _ => None,
+        }
     }
 
     /// `$bits(<named type>)` for `param_default_fragment`: the typedef
@@ -4233,8 +4317,17 @@ impl Simulator {
             });
             let folded = typed.then(|| self.fold_const_spec_frag(f.trim(), true)).flatten();
             let text = folded.unwrap_or_else(|| self.canonicalize_spec_frag(f));
+            // §8.25: `2` and `2.0` are one value of a parameter that has a type.
             match order.get(i) {
-                Some(param) if typed => self.fit_number(cd, param, text),
+                Some(param) if typed => {
+                    let real = Self::real_spec_value(&text);
+                    let whole = real.and_then(|_| self.spec_number_i64(&text));
+                    self.fit_number(cd, param, whole.map_or(text, |n| n.to_string()))
+                }
+                Some(param) if super::type_width_consts::is_real_param(cd, param) => {
+                    let value = self.eval_spec_number(&text, true).filter(|v| !v.has_xz());
+                    value.map_or(text, |v| Self::real_spec_arg(v.to_f64()))
+                }
                 _ => text,
             }
         };

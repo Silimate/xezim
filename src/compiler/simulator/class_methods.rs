@@ -2172,7 +2172,7 @@ impl Simulator {
             return format!("\"{}\"", v.to_string());
         }
         if v.is_real {
-            return format!("{:?}", v.to_f64());
+            return Self::real_spec_arg(v.to_f64());
         }
         match v.to_i64() {
             Some(n) if v.width <= 64 && !v.has_xz() && i32::try_from(n).is_ok() => n.to_string(),

@@ -216,7 +216,10 @@ impl Simulator {
         sig: &str,
         class: &str,
     ) -> Option<HashMap<String, Value>> {
-        let arg_value = |arg: &str| -> Option<Value> { self.eval_spec_number(arg, true) };
+        let arg_value = |arg: &str| -> Option<Value> {
+            let whole = || self.spec_number_i64(arg).map(Self::signed_i64_value);
+            self.eval_spec_number(arg, true).or_else(whole)
+        };
         let mut params = self.copy_param_table();
         let mut scopes = self.class_parameter_scopes(class);
         scopes.reverse();

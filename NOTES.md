@@ -178,6 +178,9 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   §8.13, §8.20, §8.23, §8.25, §11.2.1, §11.6.1, §11.8.2, §13.4.1, §13.4.3,
   §13.5, §18.5, §26.3, §27.4, §35.5.6).
   (Silimate/xezim#619)
+* In a design with a clocking block, a concurrent assertion reads a member of
+  a packed structure that arrives through a port. It read the whole structure
+  (§23.3.3, §16.5.1, issue #691).
 * A continuous assignment of a select of a concatenation whose index is x
   or z (`{a, b}[1'bx]`) reads x (§11.5.1). Compiled code read bit 0.
 * Sized and based literals work as the bounds of a part-select of a formal or

@@ -124,7 +124,8 @@ use serde::ser::{SerializeSeq, Serializer};
 // Clock event lists, sampled sites and the original clock for output skew.
 // Downstream assertion counts and coverage state accompany upstream's scheduler state: the
 // seventh byte is 1 downstream, so no number upstream takes later collides.
-const MAGIC: &[u8; 8] = b"XZCKPT\x01\xb7";
+// §6.24.1, §11.6.1: saved code gives a cast to an integral type that type's width and sign.
+const MAGIC: &[u8; 8] = b"XZCKPT\x01\xb8";
 
 #[derive(Default)]
 struct Session {

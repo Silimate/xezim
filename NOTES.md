@@ -82,6 +82,35 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   (`foreach (x[i]) twice[i] = 2 * x[i];`), element by element or whole
   (§13.4.1). The caller got zeros, or kept its old values. An array of two or
   more dimensions is returned too, also by `return x;`. (Silimate/xezim#665)
+* A size cast (`5'(u)`, `W'(u)` with `W` a parameter) has the sign of its
+  operand, and a cast to an integral type (`int'(v)`, `byte'(v)`, a typedef
+  of the design) the sign of that type, where they set the sign of the
+  expression around them (§6.24.1, §11.8.1). In `12'(u) >= (a & s)` with
+  `u` unsigned and `a` signed and narrower than `s`, `a` is now extended
+  with zeros in interpreted code, as compiled code already did; it was
+  extended by its sign. An assertion's boolean and its twin in an `always`
+  block counted differently, and a compiled boolean's audit then turned
+  the right program off.
+* `$rose`, `$fell`, `$stable`, `$changed`, `$onehot`, `$onehot0` and
+  `$isunknown` are unsigned and `$countones` is signed where they set the
+  sign of the expression around them (§11.8.1, §16.9.3, §20.9). In
+  `$past(c ? $rose(q) : (s2 ? s0 : s3))` with `s0` and `s3` signed, `s3` is
+  now extended with zeros, and in `c ? $countones(v) : s3` by its sign. Both
+  were extended the other way in an assertion's boolean, and a compiled
+  boolean's audit then turned the right program off.
+* A signed signal, local variable or `$past`/`$sampled` value in an
+  assertion's boolean is extended by its sign when its operand is wider, as
+  in `(-a) > u` with `a` signed and narrower than `u` (§11.8.1, §16.5.1).
+  It was extended as unsigned. With compiled booleans the counts also
+  depended on whether the first four evaluations agreed with that reading
+  and on `XEZIM_PURE_VERIFY`.
+* A cast to an integral type (`shortint'(u)`, `int'(u)`, `time'(u)`) is as
+  wide as that type, and has its sign, where it sizes the expression around
+  it (§6.24.1, §11.6.1, §11.8.1). Compiled code counted it as 0 bits wide,
+  so an operator around it took the width of the other operands and cut off
+  the top bits: `s > (c ? 1'b0 : shortint'(u))` with `s` of 9 bits compared
+  only the low 9 bits of the cast. A cast to `time` (unsigned) left
+  `sb + time'(u)` signed, and a signed `sb` was extended by its sign.
 * A blocking store to an element of a two-dimensional array of strings
   through an index that isn't constant (`s[i][j] = v`), in a process loop, a
   clocked block or an `always_comb`, keeps the string's own length (§6.16,
@@ -287,6 +316,41 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Performance**
 
+* The booleans of a concurrent assertion's sequences are compiled to
+  bytecode the first time they are evaluated, and later evaluations run the
+  program (§16.7, Silimate/xezim#684). The interpreter resolved every
+  name and worked out every width again at each evaluation: 400 assertions
+  over members of packed structures, whose 800 booleans are evaluated 5,018
+  times in ten clock cycles, took 68.5 million instructions over those
+  cycles and now take 32.9 million; the same assertions over plain names
+  cost about the same as before (28.9 million instructions interpreted, 29.5
+  million compiled). A boolean stays with the interpreter when it reads a
+  sequence's local variable (§16.10), calls a sampled-value function
+  (§16.9.3), a system function other than `$isunknown`, `$signed` and
+  `$unsigned` or a function that does not inline, names a variable through
+  `$root` or a select that does not fold, or reads an automatic variable, a
+  class member, a string, a real, a dynamic, associative or queue variable
+  or an array of the packed memory arena, or compares by `===` or `!==` a
+  signed literal whose top bit is not 0 with a wider operand not known to be
+  signed, which the interpreter extends by its sign and the compiler with
+  zeros (`refused` counts it under `signed_literal`), or gives a fill literal
+  its own width by a cast, `$signed`, `$unsigned`, a replication or a place
+  in a select's index (`bit'('1)`, `{1{'1}}`, `a['1]`, §5.7.1;
+  `fill_literal`), or has a select with a constant index out of the range
+  (`index_range`), an index wider than 32 bits (`index_width`), a variable
+  whose declared range is not known (`select_range`), or a declared width or
+  sign the compiler does not find (`select_width`, `select_sign`); so does the
+  copy a property with a future sampled-value function makes at each tick. At
+  a tick where the index of a select has x or z bits or is out of the range
+  (§11.5.1), the interpreter evaluates the boolean (`index_value`). The first
+  four runs of a program also run the interpreter; a disagreement leaves the
+  boolean there, prints `[PURE-DIVERGE]` and counts in `audit_off`.
+  `XEZIM_PROFILE_TIMING=1` prints `[PROF] pure_exprs sva_leaf compiled=…
+  refused=… evals_compiled=… evals_interpreted=… audit_off=…` and the
+  booleans and evaluations left to the interpreter by reason;
+  `XEZIM_PURE_EXPRS=0` compiles none, `XEZIM_PURE_VERIFY=1` checks every
+  evaluation and `XEZIM_PURE_SITES=1` names each boolean left to the
+  interpreter and why.
 * A continuous assignment that reads a constant bit or part of an input
   port connected to a concatenation (`i_clk` of a port wired to
   `i_clkph[j]`, with `i_clkph` connected to `{p15, ..., p0}`) reads only the

@@ -880,7 +880,57 @@ impl Simulator {
         n: usize,
     ) -> Option<(Value, Option<Value>)> {
         let (widx, operand) = self.sampled_watch_index(expr, args, n)?;
+        if matches!(&expr.kind, ExprKind::SystemCall(c) if c.name == "$past") {
+            self.set_past_gate(widx, args);
+        }
         Some(self.sampled_cur_and_past(widx, &operand, n))
+    }
+
+    /// The gate of a `$past` with the arguments `args` (§16.9.3), if it has
+    /// one.
+    pub(super) fn past_gate(args: &[Expression]) -> Option<&Expression> {
+        args.get(2)
+            .filter(|a| !matches!(a.kind, ExprKind::Null | ExprKind::Empty))
+    }
+
+    /// Whether two `$past` gates are the same expression. The uses of a named
+    /// property have one text, so the gate `!g` of a formal `g` has the same
+    /// span in each and only its contents tell the uses apart. A
+    /// sampled-value call inside has a history for each place it is written
+    /// at, so those places must agree too.
+    pub(super) fn same_past_gate(a: Option<&Expression>, b: Option<&Expression>) -> bool {
+        let (a, b) = match (a, b) {
+            (None, None) => return true,
+            (Some(a), Some(b)) => (a, b),
+            _ => return false,
+        };
+        let sites = |e: &Expression| {
+            let mut out = Vec::new();
+            Self::collect_sampled_sites_expr(e, &mut out);
+            out
+        };
+        Self::exprs_structurally_eq(a, b) && sites(a) == sites(b)
+    }
+
+    /// Give sampled watch `widx` the gate of the `$past` with the arguments
+    /// `args`, which is evaluated now. The uses of a named property in one
+    /// scope share a watch, so its gate can change at each evaluation; once
+    /// it has changed, the interpreter evaluates the watch's gate for good
+    /// instead of compiling one after the other.
+    fn set_past_gate(&mut self, widx: usize, args: &[Expression]) {
+        let gate = Self::past_gate(args);
+        let w = &mut self.sampled_watches[widx];
+        if !Self::same_past_gate(w.gate.as_ref(), gate) {
+            w.gate = gate.cloned();
+            w.gate_code.gate_changed();
+        }
+        if self.sampled_registering
+            && let Some(g) = args.get(2)
+        {
+            let mut ids = Vec::new();
+            self.collect_sva_signal_ids(g, &mut ids);
+            self.add_sampled_watch_ids(widx, &ids);
+        }
     }
 
     /// The watch that keeps the history of the sampled-value call `expr`
@@ -972,21 +1022,6 @@ impl Simulator {
             implicit_site,
             explicit,
         )?;
-        if let ExprKind::SystemCall(bx_system_call) = &expr.kind {let name = &bx_system_call.name;
-            if name == "$past" {
-                self.sampled_watches[widx].gate = args
-                    .get(2)
-                    .filter(|a| !matches!(a.kind, ExprKind::Null | ExprKind::Empty))
-                    .cloned();
-                if self.sampled_registering
-                    && let Some(g) = args.get(2)
-                {
-                    let mut ids = Vec::new();
-                    self.collect_sva_signal_ids(g, &mut ids);
-                    self.add_sampled_watch_ids(widx, &ids);
-                }
-            }
-        }
         // The watch's operand: a whole array's is the concatenation of its
         // cells, read the same way off the clock's tick.
         if matches!(operand.kind, ExprKind::Ident(_))
@@ -2403,7 +2438,6 @@ impl Simulator {
             site: clock_site,
             op_code: Default::default(),
             gate_code: Default::default(),
-            gate_span: None,
         });
         let mut sample_ids = Vec::new();
         self.collect_sva_signal_ids(operand, &mut sample_ids);

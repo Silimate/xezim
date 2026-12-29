@@ -41,7 +41,11 @@
 //! evaluations by reason). The index of any other select is looked at
 //! before each run (`SelectCheck`): when it has x or z bits or is out of the
 //! range (§11.5.1), the interpreter evaluates the boolean at this tick, which
-//! counts under `index_value`. The copy of a boolean that a property with a
+//! counts under `index_value`. So does a boolean, under `gate_changed`,
+//! whose `$past` has another gate than its watch holds now: the uses of a
+//! named property in one scope share a watch, and each evaluation of the call
+//! gives it that use's gate. The watch's gate stays with the interpreter from
+//! its first change on. The copy of a boolean that a property with a
 //! future sampled-value function makes for one tick (`sva_fold_edge`) is
 //! evaluated once, so it is not compiled; its evaluations count under
 //! `folded`. The first `COND_AUDIT_EVALS` runs of a program also run the
@@ -164,6 +168,14 @@ impl SampledInput {
             (1, false)
         }
     }
+
+    /// `$past`'s gate, if it has one.
+    fn gate(&self) -> Option<&Expression> {
+        match &self.call.kind {
+            ExprKind::SystemCall(c) => Simulator::past_gate(&c.args),
+            _ => None,
+        }
+    }
 }
 
 /// The program of one boolean of a concurrent assertion (an
@@ -188,13 +200,15 @@ impl Clone for PureCode {
 
 /// The reasons with a fixed index in `PureStats::reasons`: a boolean copied
 /// for one tick (`PureCode::folded`), a boolean the audit sent back to the
-/// interpreter, any reason met when the table is full, and a select whose
-/// index was unknown or out of the range (`SelectCheck`). All but `OTHER`
-/// count evaluations but no refused boolean.
+/// interpreter, any reason met when the table is full, a select whose
+/// index was unknown or out of the range (`SelectCheck`), and a `$past` gate
+/// that another use of the same `$past` changed (`set_past_gate`). All but
+/// `OTHER` count evaluations but no refused boolean.
 const FOLDED: u8 = 0;
 const AUDIT_OFF: u8 = 1;
 const OTHER: u8 = 2;
 const INDEX_VALUE: u8 = 3;
+const GATE_CHANGED: u8 = 4;
 
 impl PureCode {
     /// The code of a boolean that `sva_fold_edge` copied for one tick of a
@@ -205,6 +219,15 @@ impl PureCode {
         Self {
             prog: OnceLock::from(Err(FOLDED)),
             ..Self::default()
+        }
+    }
+
+    /// The gate this is the code of has changed: if it was built, the
+    /// interpreter evaluates the watch's gate from now on, and its
+    /// evaluations count under `gate_changed`.
+    pub(super) fn gate_changed(&mut self) {
+        if self.prog.get().is_some() {
+            self.prog = OnceLock::from(Err(GATE_CHANGED));
         }
     }
 }
@@ -252,9 +275,15 @@ impl Default for PureStats {
     fn default() -> Self {
         Self {
             counts: [0; 5],
-            reasons: ["folded", "audit_off", "other", "index_value"]
-                .map(|why| (why, 0, 0))
-                .to_vec(),
+            reasons: [
+                "folded",
+                "audit_off",
+                "other",
+                "index_value",
+                "gate_changed",
+            ]
+            .map(|why| (why, 0, 0))
+            .to_vec(),
         }
     }
 }
@@ -529,11 +558,22 @@ impl Simulator {
         Ok(prog)
     }
 
-    /// The value of `prog` now; None when a select's index has x or z bits
-    /// or is out of the range (`SelectCheck`): then the interpreter has to
-    /// evaluate the expression. The first such select ends the look, so an
-    /// index's own program meets no select out of its range.
-    fn run_in_range(&mut self, prog: &PureProg) -> Option<Value> {
+    /// The value of `prog` now, or why the interpreter has to evaluate the
+    /// expression (an index in `PureStats::reasons`): a select's index has x
+    /// or z bits or is out of the range (`SelectCheck`), or the watch of a
+    /// `$past` has the gate of another use of the property it is written in.
+    /// The interpreter then gives the watch this `$past`'s gate, but only if
+    /// it gets to the call (`a && $past(b, 1, g)`). The first such select
+    /// ends the look, so an index's own program meets no select out of its
+    /// range.
+    fn run_in_range(&mut self, prog: &PureProg) -> Result<Value, u8> {
+        let own_gates = prog.inputs.iter().all(|i| {
+            i.name != "$past"
+                || Self::same_past_gate(self.sampled_watches[i.widx].gate.as_ref(), i.gate())
+        });
+        if !own_gates {
+            return Err(GATE_CHANGED);
+        }
         let inputs: Vec<Value> = prog
             .inputs
             .iter()
@@ -549,7 +589,10 @@ impl Simulator {
                 .to_index()
                 .is_some_and(|i| (s.labels.0..=s.labels.1).contains(&i))
         });
-        in_range.then(|| self.run_pure_prog(prog, &inputs))
+        if !in_range {
+            return Err(INDEX_VALUE);
+        }
+        Ok(self.run_pure_prog(prog, &inputs))
     }
 
     /// Whether the boolean `e` of a sequence's `Check` edge (§16.7) holds
@@ -583,7 +626,7 @@ impl Simulator {
         };
         let v = match built {
             Ok(_) if code.off.load(Relaxed) => Err(AUDIT_OFF),
-            Ok(p) => self.run_in_range(p).ok_or(INDEX_VALUE),
+            Ok(p) => self.run_in_range(p),
             Err(why) => Err(*why),
         };
         let v = match v {
@@ -687,14 +730,6 @@ impl Simulator {
         let code = {
             let w = &mut self.sampled_watches[i];
             if gate {
-                let span = w
-                    .gate
-                    .as_ref()
-                    .map(|g| (g.span.start as usize, g.span.end as usize));
-                if w.gate_span != span {
-                    w.gate_code = PureCode::default();
-                    w.gate_span = span;
-                }
                 std::mem::take(&mut w.gate_code)
             } else {
                 std::mem::take(&mut w.op_code)
@@ -732,7 +767,7 @@ impl Simulator {
         };
         let v = match built {
             Ok(_) if code.off.load(Relaxed) => Err(AUDIT_OFF),
-            Ok(p) => self.run_in_range(p).ok_or(INDEX_VALUE),
+            Ok(p) => self.run_in_range(p),
             Err(why) => Err(*why),
         };
         let mut v = match v {

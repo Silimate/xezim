@@ -7622,7 +7622,7 @@ impl Simulator {
         // Dynamic dimensions can have backing bounds in arrays_2d too.
         let operand;
         let mut arg = arg;
-        if let Some((_, (jlo, jhi), _)) = self.array_2d_opt(obj_name)
+        if let Some((_, (jlo, jhi), width)) = self.array_2d_opt(obj_name)
             && !self.is_queue_or_dyn_row(elem)
         {
             let source;
@@ -7679,13 +7679,18 @@ impl Simulator {
                     Some(items.iter().map(|it| self.eval_expr(it.expr())).collect())
                 }
                 // §10.10: an array operand contributes its elements in order.
-                ExprKind::Concatenation(parts) => {
+                ExprKind::Concatenation(parts) if cast_dt.is_none() => {
                     let expand_rows = self.concat_has_non_array_elements(elem);
-                    Some(self.unpacked_concat_operand_values(
+                    let values = self.unpacked_concat_operand_values(
                         parts.iter().collect(),
                         expand_rows,
                         None,
-                    ))
+                    );
+                    // §6.24.1: in a cast these are bits, which are the elements
+                    // only if each item has the width of one.
+                    let elements =
+                        values.len() == dst.len() && values.iter().all(|v| v.width == width);
+                    (source.cast.is_none() || elements).then_some(values)
                 }
                 _ => None,
             };
@@ -10099,6 +10104,12 @@ impl Simulator {
         if !assigned && conditional {
             if source.cast.is_none() {
                 let _ = self.uncaptured(|me| me.eval_expr(&operand));
+            } else {
+                self.emit_severity_text(
+                    "Error",
+                    "Width do not match between LHS and RHS: streaming concat may not be truncated",
+                );
+                self.saw_fatal = true;
             }
             let suffixes = Self::fixed_row_suffixes(dims, descending);
             self.fill_default_row(base, &suffixes, dt, false);
@@ -10197,12 +10208,23 @@ impl Simulator {
                 self.assign_pattern_array(base, dims, dt, items, descending);
                 true
             }
+            // §6.24.1, §11.4.12: in a cast these are bits and not elements. Only a
+            // string takes no bits.
+            ExprKind::Concatenation(_)
+                if cast.is_some()
+                    && !super::elaborate::is_type_string_resolved(
+                        dt,
+                        &self.module.typedef_types,
+                    ) =>
+            {
+                as_bits(self)
+            }
             ExprKind::Concatenation(parts) => match self.concat_row_items(parts, dims.len()) {
                 Some(items) => {
                     self.assign_pattern_array(base, dims, dt, &items, descending);
                     true
                 }
-                None => as_bits(self),
+                None => false,
             },
             // §11.4.11: the condition is x or z, so the arms are merged: bit by
             // bit if they are the operand of a cast, and else as arrays.

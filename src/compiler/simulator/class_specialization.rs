@@ -2787,7 +2787,9 @@ impl Simulator {
         if let Some(index) = definition.param_order.iter().position(|n| n == name)
             && let Some(argument) = arguments.get(index).filter(|a| !a.trim().is_empty())
         {
-            return number(argument).map(|v| self.fit_class_value_param(definition, name, v, None));
+            let real = || Self::real_spec_value(argument.trim()).map(Value::from_f64);
+            let value = number(argument).or_else(real);
+            return value.map(|v| self.fit_class_value_param(definition, name, v, None));
         }
         if let Some((_, Some(initializer))) =
             definition.param_defaults.iter().find(|(n, _)| n == name)
@@ -2995,9 +2997,15 @@ impl Simulator {
             && (frag.contains("$clog2(")
                 || frag.contains("$signed(")
                 || frag.contains("$unsigned("));
+        // §5.7.2: a point between digits is one of a real number, not of a path.
+        let digit = |c: Option<&u8>| c.is_some_and(u8::is_ascii_digit);
+        let is_real = |i: usize| i > 0 && digit(b.get(i - 1)) && digit(b.get(i + 1));
+        let mut points = (0..b.len()).filter(|&i| b[i] == b'.');
+        let has_real = points.clone().any(is_real);
         if (has_dollar && !allowed_sys)
-            || b.iter()
-                .any(|&c| matches!(c, b'.' | b'"' | b'?' | b'#' | b'[' | b'{'))
+            || !points.all(is_real)
+            || (b.contains(&b'?') && !has_real)
+            || b.iter().any(|&c| matches!(c, b'"' | b'#' | b'[' | b'{'))
             || Self::has_xz_literal(b)
         {
             return None;
@@ -3312,6 +3320,15 @@ impl Simulator {
     #[inline(never)]
     pub(super) fn fold_const_spec_text(&self, text: &str) -> Option<String> {
         let (e, params) = self.const_spec_expr(text)?;
+        // §11.3.1: with a real operand (`4.0 + 1`) the value can be a real one.
+        let mut has_real = params.values().any(|v| v.is_real);
+        Self::walk_operands(&e, &mut |e| has_real |= Self::signed_real(e).is_some());
+        if has_real {
+            let value = eval_const_expr_val_env(&e, &params);
+            if !value.has_xz() {
+                return Some(Self::value_spec_arg(&value, false));
+            }
+        }
         super::elaborate::const_eval_class_param_i64(&e, Some(&params)).map(|n| n.to_string())
     }
 
@@ -3324,7 +3341,9 @@ impl Simulator {
                     ExprKind::Number(__n)
                         if matches!(
                             &**__n,
-                            NumberLiteral::Integer { .. } | NumberLiteral::UnbasedUnsized(_)
+                            NumberLiteral::Integer { .. }
+                                | NumberLiteral::Real(_)
+                                | NumberLiteral::UnbasedUnsized(_)
                         ) => true,
                     ExprKind::Ident(_) => {
                         spec_operand_name(e).is_some_and(|n| ok_name(&n))
@@ -3403,7 +3422,7 @@ impl Simulator {
                 hit.clone()
             } else {
                 let parsed = Self::parse_const_spec_expr(text).or_else(|| {
-                    (text.contains('$') || text.contains("'("))
+                    (text.contains(['$', '.']) || text.contains("'("))
                         .then(|| Self::parse_spec_arg_expr(text))
                         .flatten()
                 });
